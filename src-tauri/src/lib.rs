@@ -350,6 +350,14 @@ pub fn run() {
                 ));
             }
 
+            // Self-heal managed oMLX crashes (bounded circuit breaker) and re-attach external oMLX.
+            let heal_omlx = state.omlx.clone();
+            tauri::async_runtime::spawn(async move {
+                heal_omlx
+                    .run_self_heal_loop(std::time::Duration::from_secs(15), std::future::pending())
+                    .await;
+            });
+
             // Anonymous diagnostics: queued with consent, sent only with Strict Offline Mode off.
             let hw_state = Arc::clone(&state);
             tauri::async_runtime::spawn(state.telemetry.clone().run(move || {
