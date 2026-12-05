@@ -2,6 +2,7 @@ pub mod airdrop;
 pub mod commands;
 pub mod headless;
 pub mod kiosk;
+pub mod profiles;
 pub mod state;
 pub mod telemetry;
 pub mod tutor_host;
@@ -239,9 +240,9 @@ pub fn run() {
             }));
 
             // Auto-enter Kiosk Mode at launch only when explicitly enabled AND a password is set.
-            match state.kiosk.status(&state.db) {
+            match state.kiosk.status(&state.machine_db) {
                 Ok(status) if status.auto_enter && status.has_password => {
-                    if let Err(err) = state.kiosk.enable(&state.db, None, None) {
+                    if let Err(err) = state.kiosk.enable(&state.machine_db, None, None) {
                         tracing::warn!(error = %err, "failed to auto-enter kiosk mode at startup");
                     }
                 }
@@ -279,6 +280,11 @@ pub fn run() {
             commands::kiosk_set_auto_enter,
             commands::kiosk_enable,
             commands::kiosk_disable,
+            commands::profiles_list,
+            commands::profiles_create,
+            commands::profiles_switch,
+            commands::profiles_rename,
+            commands::profiles_delete,
             commands::get_learner_profile,
             commands::update_learner_profile,
             commands::list_subjects_tree,

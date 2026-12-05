@@ -413,6 +413,13 @@ impl DidactumDb {
             Ok(())
         })
     }
+
+    pub fn delete_setting(&self, key: &str) -> Result<(), DbError> {
+        self.write_tx(|tx| {
+            tx.execute("DELETE FROM settings WHERE key = ?1", params![key.trim()])?;
+            Ok(())
+        })
+    }
 }
 
 fn link_attachments_tx(

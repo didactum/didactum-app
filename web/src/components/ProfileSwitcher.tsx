@@ -1,0 +1,242 @@
+// "Who's studying?": several learners share one Mac. Switching needs no password, even in Kiosk
+// Mode, because the lock and everything machine-wide stay put; only deleting waits for the educator.
+
+import { useEffect, useRef, useState } from 'preact/hooks';
+import { call, errorText } from '../api';
+import type { ProfilesReply, ProfilesState, ProfileSummary } from '../types';
+import { Icon } from './Icons';
+import { ConfirmButton, IconButton, Modal, notify } from './ui';
+
+export const PROFILE_COLORS = ['#4f46e5', '#e11d48', '#16a34a', '#d97706', '#0ea5e9', '#9333ea', '#db2777'];
+
+/** Profile colours come from a file on disk; only plain hex reaches the page. */
+export const profileColor = (color: string): string => (/^#[0-9a-f]{6}$/i.test(color) ? color : PROFILE_COLORS[0]);
+
+function Swatches(props: { value: string; onPick: (color: string) => void }) {
+  return (
+    <div class="profile-swatches" role="radiogroup" aria-label="Colour">
+      {PROFILE_COLORS.map((color) => (
+        <button
+          key={color}
+          type="button"
+          role="radio"
+          class="profile-swatch"
+          aria-checked={props.value === color}
+          aria-label={`Colour ${color}`}
+          style={{ background: color }}
+          onClick={() => props.onPick(color)}
+        />
+      ))}
+    </div>
+  );
+}
+
+/** Name and colour, for adding a learner or renaming one. */
+function LearnerForm(props: {
+  label: string;
+  submit: string;
+  name?: string;
+  color?: string;
+  onSave: (name: string, color: string) => Promise<void>;
+  onCancel: () => void;
+}) {
+  const [name, setName] = useState(props.name ?? '');
+  const [color, setColor] = useState(props.color ?? PROFILE_COLORS[1]);
+  const [busy, setBusy] = useState(false);
+  const input = useRef<HTMLInputElement>(null);
+  useEffect(() => input.current?.focus(), []);
+  return (
+    <form
+      class="profile-form-inline"
+      onSubmit={async (event) => {
+        event.preventDefault();
+        if (!name.trim() || busy) return;
+        setBusy(true);
+        try {
+          await props.onSave(name.trim(), color);
+        } catch (error) {
+          notify(errorText(error), 'bad');
+        } finally {
+          setBusy(false);
+        }
+      }}
+    >
+      <input
+        ref={input}
+        aria-label={props.label}
+        placeholder="Name"
+        maxLength={40}
+        value={name}
+        onInput={(e) => setName(e.currentTarget.value)}
+        onKeyDown={(e) => {
+          if (e.key !== 'Escape') return;
+          e.preventDefault();
+          props.onCancel();
+        }}
+      />
+      <Swatches value={color} onPick={setColor} />
+      <div class="panel-actions">
+        <button type="button" class="button" onClick={props.onCancel}>
+          Cancel
+        </button>
+        <button type="submit" class="button primary" disabled={!name.trim() || busy}>
+          {props.submit}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+export interface ProfileSwitcherProps {
+  profiles: ProfilesState | null;
+  /** Kiosk Mode is on: learners can switch and add, not delete. */
+  locked: boolean;
+  onChange: (next: ProfilesState) => void;
+}
+
+/** The pill in the title bar and the dialog it opens. */
+export function ProfileSwitcher(props: ProfileSwitcherProps) {
+  const [open, setOpen] = useState(false);
+  const active = props.profiles?.profiles.find((p) => p.id === props.profiles?.activeProfileId);
+  if (!props.profiles || !active) return null;
+  return (
+    <>
+      <button
+        type="button"
+        class="profile-pill"
+        title={`Studying as ${active.name}. Switch learner`}
+        aria-haspopup="dialog"
+        onClick={() => setOpen(true)}
+      >
+        <span class="dot" style={{ background: profileColor(active.color) }} />
+        <span class="ellipsis">{active.name}</span>
+      </button>
+      {open && (
+        <ProfilesDialog
+          state={props.profiles}
+          locked={props.locked}
+          onChange={props.onChange}
+          onClose={() => setOpen(false)}
+        />
+      )}
+    </>
+  );
+}
+
+function ProfilesDialog(props: {
+  state: ProfilesState;
+  locked: boolean;
+  onChange: (next: ProfilesState) => void;
+  onClose: () => void;
+}) {
+  const [adding, setAdding] = useState(false);
+  const [editing, setEditing] = useState<string | null>(null);
+  const { state } = props;
+  const only = state.profiles.length <= 1;
+
+  const run = async (cmd: string, args: Record<string, unknown>) => {
+    const reply = await call<ProfilesReply>(cmd, args);
+    props.onChange({ activeProfileId: reply.activeProfileId, profiles: reply.profiles });
+    return reply;
+  };
+
+  const switchTo = async (profile: ProfileSummary) => {
+    if (profile.id === state.activeProfileId) return props.onClose();
+    try {
+      await run('profiles_switch', { id: profile.id });
+      props.onClose();
+    } catch (error) {
+      notify(errorText(error), 'bad');
+    }
+  };
+
+  const remove = async (profile: ProfileSummary) => {
+    try {
+      await run('profiles_delete', { id: profile.id });
+      notify(`${profile.name} was deleted.`);
+    } catch (error) {
+      notify(errorText(error), 'bad');
+    }
+  };
+
+  return (
+    <Modal label="Who's studying?" class="panel-dialog" onClose={props.onClose}>
+      <div class="panel-body">
+        <header class="panel-head">
+          <span class="panel-badge">
+            <Icon name="user" />
+          </span>
+          <div>
+            <h2>Who's studying?</h2>
+            <p>Each learner has their own chats, library and review deck.</p>
+          </div>
+          <IconButton icon="close" label="Close" onClick={props.onClose} />
+        </header>
+
+        <ul class="profile-list">
+          {state.profiles.map((profile) =>
+            editing === profile.id ? (
+              <li key={profile.id}>
+                <LearnerForm
+                  label={`New name for ${profile.name}`}
+                  submit="Save"
+                  name={profile.name}
+                  color={profileColor(profile.color)}
+                  onCancel={() => setEditing(null)}
+                  onSave={async (name, color) => {
+                    await run('profiles_rename', { id: profile.id, name, color });
+                    setEditing(null);
+                  }}
+                />
+              </li>
+            ) : (
+              <li key={profile.id} class="profile-row">
+                <button
+                  type="button"
+                  class="profile-choice"
+                  aria-current={profile.id === state.activeProfileId ? 'true' : undefined}
+                  onClick={() => void switchTo(profile)}
+                >
+                  <span class="dot" style={{ background: profileColor(profile.color) }} />
+                  <span class="ellipsis">{profile.name}</span>
+                  {profile.id === state.activeProfileId && <Icon name="check" size={14} />}
+                </button>
+                <button type="button" class="button ghost small" onClick={() => setEditing(profile.id)}>
+                  Rename
+                </button>
+                {!only && !props.locked && (
+                  <ConfirmButton
+                    label={`Delete ${profile.name} and all their work`}
+                    confirmLabel={`Confirm: delete ${profile.name}`}
+                    onConfirm={() => void remove(profile)}
+                  />
+                )}
+              </li>
+            ),
+          )}
+        </ul>
+
+        {adding ? (
+          <LearnerForm
+            label="New learner's name"
+            submit="Add and switch"
+            onCancel={() => setAdding(false)}
+            onSave={async (name, color) => {
+              await run('profiles_create', { name, color, switchTo: true });
+              setAdding(false);
+              props.onClose();
+            }}
+          />
+        ) : (
+          <div class="panel-actions start">
+            <button type="button" class="button" onClick={() => setAdding(true)}>
+              <Icon name="plus" size={14} />
+              <span>Add Learner</span>
+            </button>
+          </div>
+        )}
+        {props.locked && !only && <p class="field-note">Unlock Kiosk Mode to delete a learner.</p>}
+      </div>
+    </Modal>
+  );
+}

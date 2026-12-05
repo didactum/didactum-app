@@ -383,6 +383,28 @@ pub struct KioskStatus {
     pub supported: bool,
 }
 
+/// One learner on a shared Mac. Machine-wide state (Kiosk Mode, oMLX, models, updates) is
+/// never part of a profile; everything a learner studies is.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileSummary {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+    /// Unix milliseconds.
+    pub created_at: i64,
+    /// Unix milliseconds.
+    pub last_used_at: i64,
+}
+
+/// The profile registry, as stored in `<data_dir>/profiles.json` and returned by `profiles_list`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfilesState {
+    pub active_profile_id: String,
+    pub profiles: Vec<ProfileSummary>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LearnerProfile {

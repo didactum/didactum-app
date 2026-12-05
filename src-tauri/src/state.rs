@@ -2,12 +2,12 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use content::{BlobStore, ContentError, ContentServerHandle, ShowingRegistry};
+use content::{BlobStore, ContentError, ContentServerHandle, ShowingRegistry, StoreSlot};
 use db::DidactumDb;
 use omlx::{OmlxConfig, OmlxSupervisor};
 use protocol::{
     ApiError, ErrorCode, ExplainerDetail, InstallProgress, KioskStatus, OmlxStatus,
-    TutorStreamEvent,
+    ProfileSummary, ProfilesState, TutorStreamEvent,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -16,6 +16,7 @@ use tutor::CancelToken;
 
 use crate::airdrop::{AirDropConfig, AirDropInbox};
 use crate::kiosk::KioskManager;
+use crate::profiles::{ActiveProfile, ProfileManager};
 use crate::telemetry::Telemetry;
 use crate::updater::Updater;
 pub use crate::kiosk::{EVENT_KIOSK_STATUS, EVENT_KIOSK_UNLOCK_REQUESTED};
@@ -27,6 +28,7 @@ pub const EVENT_OMLX_STATUS: &str = "didactum:omlx-status";
 pub const EVENT_AIRDROP_RECEIVED: &str = "didactum:airdrop-received";
 pub const EVENT_AIRDROP_WARNING: &str = "didactum:airdrop-warning";
 pub const EVENT_APP_UPDATE_READY: &str = "didactum:app-update-ready";
+pub const EVENT_PROFILE_SWITCHED: &str = "didactum:profile-switched";
 
 const DEFAULT_APP_ORIGINS: &[&str] = &[
     "tauri://localhost",
@@ -71,6 +73,8 @@ pub enum AppEvent {
         version: String,
         notes: String,
     },
+    /// Another learner is now active: everything learner-specific must be reloaded.
+    ProfileSwitched(ProfileSummary),
 }
 
 impl AppEvent {
@@ -85,6 +89,7 @@ impl AppEvent {
             Self::AirDropReceived { .. } => EVENT_AIRDROP_RECEIVED,
             Self::AirDropWarning { .. } => EVENT_AIRDROP_WARNING,
             Self::AppUpdateReady { .. } => EVENT_APP_UPDATE_READY,
+            Self::ProfileSwitched(_) => EVENT_PROFILE_SWITCHED,
         }
     }
 
@@ -113,6 +118,7 @@ impl AppEvent {
             }),
             Self::AirDropWarning { message } => json!({ "message": message }),
             Self::AppUpdateReady { version, notes } => json!({ "version": version, "notes": notes }),
+            Self::ProfileSwitched(profile) => json!({ "profile": profile }),
         }
     }
 
@@ -227,8 +233,14 @@ pub struct AppState {
     pub data_dir: PathBuf,
     pub omlx_dir: PathBuf,
     pub models_dir: PathBuf,
-    pub db: DidactumDb,
-    pub blobs: Arc<BlobStore>,
+    /// Machine-wide settings, Kiosk Mode included. Never swapped.
+    pub machine_db: DidactumDb,
+    /// Who is studying; their database and files are swapped on a switch.
+    pub profiles: ProfileManager,
+    /// What the content server serves: always the active learner's files.
+    store_slot: Arc<StoreSlot>,
+    /// Serializes profile switches and deletes.
+    profile_switch: Mutex<()>,
     pub content_origin: String,
     pub app_origins: Vec<String>,
     pub showings: Arc<ShowingRegistry>,
@@ -255,11 +267,9 @@ impl AppState {
             ))
         })?;
 
-        let db_path = config.data_dir.join("didactum.db");
-        let db = DidactumDb::open(&db_path)?;
-
-        let blobs_dir = config.data_dir.join("blobs");
-        let blobs = Arc::new(BlobStore::open(blobs_dir).map_err(content_error_to_api)?);
+        let machine_db = crate::profiles::open_machine_db(&config.data_dir)?;
+        let profiles = ProfileManager::load(&config.data_dir)?;
+        let store_slot = Arc::new(StoreSlot::new(profiles.active().blobs));
 
         let mut app_origins: Vec<String> = DEFAULT_APP_ORIGINS
             .iter()
@@ -272,13 +282,14 @@ impl AppState {
             }
         }
 
-        let content_server = ContentServerHandle::spawn(Arc::clone(&blobs), app_origins.clone())
+        let content_server =
+            ContentServerHandle::spawn_with_slot(Arc::clone(&store_slot), app_origins.clone())
             .await
             .map_err(content_error_to_api)?;
         let content_origin = content_server.origin.clone();
         let showings = Arc::clone(&content_server.registry);
 
-        let offline_mode = db
+        let offline_mode = machine_db
             .get_setting("offline_mode")?
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
@@ -311,7 +322,9 @@ impl AppState {
         }
 
         let omlx = OmlxSupervisor::new(omlx_cfg);
-        let telemetry = Telemetry::new(db.clone());
+        // Machine-wide like Kiosk and oMLX: the install id, the outbox and consent survive a
+        // learner switch.
+        let telemetry = Telemetry::new(machine_db.clone());
         {
             let observer = telemetry.clone();
             omlx.set_fault_observer(Arc::new(move |fault| observer.record_omlx_fault(fault)));
@@ -322,7 +335,8 @@ impl AppState {
         let (event_tx, _) = broadcast::channel(512);
         let kiosk = KioskManager::new();
         kiosk.set_allow_airdrop(
-            db.get_setting("kiosk_allow_airdrop")?
+            machine_db
+                .get_setting("kiosk_allow_airdrop")?
                 .and_then(|v| v.as_bool())
                 .unwrap_or(AppSettings::default().kiosk_allow_airdrop),
         );
@@ -340,8 +354,10 @@ impl AppState {
             data_dir: config.data_dir,
             omlx_dir,
             models_dir,
-            db,
-            blobs,
+            machine_db,
+            profiles,
+            store_slot,
+            profile_switch: Mutex::new(()),
             content_origin,
             app_origins,
             showings,
@@ -378,23 +394,120 @@ impl AppState {
         let _ = self.event_tx.send(event);
     }
 
+    /// The active learner's knowledge base. A long task should take it once and keep it, so it
+    /// never writes into a learner who was switched to midway.
+    pub fn db(&self) -> DidactumDb {
+        self.profiles.active().db
+    }
+
+    /// The active learner's explainers and attachments.
+    pub fn blobs(&self) -> Arc<BlobStore> {
+        self.profiles.active().blobs
+    }
+
+    /// Settings are machine-wide except the learner's own (`theme`, `learner_profile`).
+    fn settings_db(&self, key: &str) -> DidactumDb {
+        if crate::profiles::is_profile_setting(key) {
+            self.db()
+        } else {
+            self.machine_db.clone()
+        }
+    }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<Value>, ApiError> {
+        Ok(self.settings_db(key).get_setting(key)?)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &Value) -> Result<(), ApiError> {
+        Ok(self.settings_db(key).set_setting(key, value)?)
+    }
+
+    pub fn list_profiles(&self) -> ProfilesState {
+        self.profiles.list()
+    }
+
+    /// Makes another learner active. Kiosk Mode and oMLX are machine-wide and untouched:
+    /// only the learner's database and files change, and what was showing of the last one.
+    pub fn switch_profile(&self, id: &str) -> Result<ProfileSummary, ApiError> {
+        let _serial = self
+            .profile_switch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let next = self.profiles.open(id)?;
+        let summary = self.activate_locked(next)?;
+        self.emit(AppEvent::ProfileSwitched(summary.clone()));
+        Ok(summary)
+    }
+
+    /// Deletes a learner and their data, switching away first if they are the active one.
+    pub fn delete_profile(&self, id: &str) -> Result<ProfilesState, ApiError> {
+        let _serial = self
+            .profile_switch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let listing = self.profiles.list();
+        if listing.profiles.len() <= 1 {
+            return Err(ApiError::bad_request("The last learner cannot be deleted."));
+        }
+        if !listing.profiles.iter().any(|p| p.id == id) {
+            return Err(ApiError::not_found("That learner no longer exists."));
+        }
+        if listing.active_profile_id == id {
+            let fallback = listing
+                .profiles
+                .iter()
+                .filter(|p| p.id != id)
+                .max_by_key(|p| p.last_used_at)
+                .map(|p| p.id.clone())
+                .ok_or_else(|| ApiError::bad_request("The last learner cannot be deleted."))?;
+            let next = self.profiles.open(&fallback)?;
+            let summary = self.activate_locked(next)?;
+            self.emit(AppEvent::ProfileSwitched(summary));
+        }
+        self.profiles.remove(id)?;
+        Ok(self.profiles.list())
+    }
+
+    fn activate_locked(&self, next: ActiveProfile) -> Result<ProfileSummary, ApiError> {
+        let tokens: Vec<CancelToken> = self
+            .active_turns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain()
+            .map(|(_, token)| token)
+            .collect();
+        for token in tokens {
+            token.cancel();
+        }
+        let blobs = Arc::clone(&next.blobs);
+        let summary = self.profiles.activate(next)?;
+        self.store_slot.replace(blobs);
+        self.showings.revoke_all();
+        self.showing_tokens
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.vision_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        Ok(summary)
+    }
+
     pub fn get_settings(&self) -> Result<AppSettings, ApiError> {
         let defaults = AppSettings::default();
         let theme = self
-            .db
             .get_setting("theme")?
             .and_then(|v| v.as_str().map(str::to_string))
             .filter(|t| matches!(t.as_str(), "light" | "dark" | "system"))
             .unwrap_or(defaults.theme);
 
         let offline_mode = self
-            .db
             .get_setting("offline_mode")?
             .and_then(|v| v.as_bool())
             .unwrap_or(defaults.offline_mode);
 
         let stored_model = self
-            .db
             .get_setting("active_model")?
             .and_then(|v| v.as_str().map(str::to_string))
             .filter(|s| !s.trim().is_empty());
@@ -414,20 +527,17 @@ impl AppState {
         };
 
         let onboarding_completed = self
-            .db
             .get_setting("onboarding_completed")?
             .and_then(|v| v.as_bool())
             .unwrap_or(defaults.onboarding_completed);
 
         let get_bool = |key: &str, default: bool| -> Result<bool, ApiError> {
             Ok(self
-                .db
                 .get_setting(key)?
                 .and_then(|v| v.as_bool())
                 .unwrap_or(default))
         };
         let update_url = self
-            .db
             .get_setting("update_url")?
             .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
             .filter(|s| !s.is_empty());

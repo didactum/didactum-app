@@ -17,6 +17,7 @@ use tutor::{
     SyllabusOutline, SyllabusOutlineSubject, TurnFault, TutorError, TutorHost,
 };
 
+use crate::profiles::ActiveProfile;
 use crate::state::{AppEvent, AppState};
 
 /// SQLite `settings` key holding the learner's bracketed profile.
@@ -200,8 +201,12 @@ fn syllabus_outline(syllabus: &Syllabus) -> SyllabusOutline {
 }
 
 /// Concrete [`TutorHost`] backed by [`AppState`] (`DidactumDb`, `BlobStore`, `ShowingRegistry`).
+///
+/// It keeps the learner who was active when it was made, so a turn never writes into a
+/// learner who was switched to while it ran.
 pub struct AppTutorHost {
     state: Arc<AppState>,
+    profile: ActiveProfile,
     /// The model and Deep Reasoning switch this turn runs with, for diagnostics.
     model: String,
     thinking: bool,
@@ -209,8 +214,14 @@ pub struct AppTutorHost {
 
 impl AppTutorHost {
     pub fn new(state: Arc<AppState>) -> Self {
+        let profile = state.profiles.active();
+        Self::for_profile(state, profile)
+    }
+
+    pub fn for_profile(state: Arc<AppState>, profile: ActiveProfile) -> Self {
         Self {
             state,
+            profile,
             model: String::new(),
             thinking: false,
         }
@@ -232,8 +243,8 @@ impl AppTutorHost {
             return Ok((None, None));
         }
         let host = |e: db::DbError| TutorError::Host(e.to_string());
-        let syllabus = self.state.db.active_syllabus().map_err(host)?;
-        let library = self.state.db.list_subjects_tree().map_err(host)?;
+        let syllabus = self.profile.db.active_syllabus().map_err(host)?;
+        let library = self.profile.db.list_subjects_tree().map_err(host)?;
         let category =
             resolve_canonical_category(subject.as_deref(), topic.as_deref(), syllabus.as_ref(), &library)
                 .map_err(TutorError::Rejected)?;
@@ -255,20 +266,20 @@ impl TutorHost for AppTutorHost {
     fn list_library_outline(&self) -> BoxFuture<'_, Result<LibraryOutline, TutorError>> {
         Box::pin(async move {
             let subjects = self
-                .state
+                .profile
                 .db
                 .list_subjects_tree()
                 .map_err(|e| TutorError::Host(e.to_string()))?;
             let recent_explainers = self
-                .state
+                .profile
                 .db
                 .list_explainers(&SearchQuery {
                     limit: Some(25),
                     ..Default::default()
                 })
                 .map_err(|e| TutorError::Host(e.to_string()))?;
-            let stats = self.state.db.get_study_stats().ok();
-            let syllabus = match self.state.db.active_syllabus() {
+            let stats = self.profile.db.get_study_stats().ok();
+            let syllabus = match self.profile.db.active_syllabus() {
                 Ok(active) => active.as_ref().map(syllabus_outline),
                 Err(err) => {
                     tracing::warn!(error = %err, "could not read the active syllabus");
@@ -293,7 +304,7 @@ impl TutorHost for AppTutorHost {
             let (subject, topic) = self.canonical_category(req.subject_name, req.topic_name)?;
             let html = req.html;
             let detail = self
-                .state
+                .profile
                 .db
                 .create_explainer(CreateExplainerInput {
                     title: req.title,
@@ -312,12 +323,12 @@ impl TutorHost for AppTutorHost {
                 })
                 .map_err(|e| TutorError::Host(e.to_string()))?;
 
-            if let Err(err) = self.state.blobs.write_explainer_files(
+            if let Err(err) = self.profile.blobs.write_explainer_files(
                 &detail.summary.id,
                 detail.summary.current_version,
                 &[("index.html".to_string(), html.into_bytes())],
             ) {
-                let _ = self.state.db.delete_explainer(&detail.summary.id);
+                let _ = self.profile.db.delete_explainer(&detail.summary.id);
                 return Err(TutorError::Host(format!(
                     "failed to persist explainer HTML: {err}"
                 )));
@@ -347,7 +358,7 @@ impl TutorHost for AppTutorHost {
         Box::pin(async move {
             // `parse_patch_explainer_args` already sanitized `req.html`.
             if req.difficulty.is_some() || req.tags.is_some() {
-                self.state
+                self.profile
                     .db
                     .organize_explainer(
                         &req.explainer_id,
@@ -361,7 +372,7 @@ impl TutorHost for AppTutorHost {
             }
 
             let detail = self
-                .state
+                .profile
                 .db
                 .record_explainer_version(
                     &req.explainer_id,
@@ -372,7 +383,7 @@ impl TutorHost for AppTutorHost {
                 )
                 .map_err(|e| TutorError::Host(e.to_string()))?;
 
-            self.state
+            self.profile
                 .blobs
                 .write_explainer_files(
                     &detail.summary.id,
@@ -419,7 +430,7 @@ impl TutorHost for AppTutorHost {
             };
 
             let detail = self
-                .state
+                .profile
                 .db
                 .create_explainer(CreateExplainerInput {
                     title: req.title,
@@ -438,19 +449,19 @@ impl TutorHost for AppTutorHost {
                 })
                 .map_err(|e| TutorError::Host(e.to_string()))?;
 
-            if let Err(err) = self.state.blobs.write_explainer_files(
+            if let Err(err) = self.profile.blobs.write_explainer_files(
                 &detail.summary.id,
                 detail.summary.current_version,
                 &[("index.html".to_string(), html.into_bytes())],
             ) {
-                let _ = self.state.db.delete_explainer(&detail.summary.id);
+                let _ = self.profile.db.delete_explainer(&detail.summary.id);
                 return Err(TutorError::Host(format!(
                     "failed to persist quiz HTML: {err}"
                 )));
             }
 
             if let Some(parent_id) = req.source_explainer_id.as_deref() {
-                if let Err(err) = self.state.db.link_explainers(
+                if let Err(err) = self.profile.db.link_explainers(
                     parent_id,
                     &detail.summary.id,
                     LinkRelation::Related,
@@ -499,7 +510,7 @@ impl TutorHost for AppTutorHost {
             let (explainer_id, slug, version, deck_created) =
                 if let Some(target_id) = req.explainer_id.as_deref() {
                     let detail = self
-                        .state
+                        .profile
                         .db
                         .get_explainer(target_id)
                         .map_err(|e| TutorError::Host(e.to_string()))?;
@@ -521,7 +532,7 @@ impl TutorHost for AppTutorHost {
                     });
 
                     let detail = self
-                        .state
+                        .profile
                         .db
                         .create_explainer(CreateExplainerInput {
                             title,
@@ -543,12 +554,12 @@ impl TutorHost for AppTutorHost {
                         })
                         .map_err(|e| TutorError::Host(e.to_string()))?;
 
-                    if let Err(err) = self.state.blobs.write_explainer_files(
+                    if let Err(err) = self.profile.blobs.write_explainer_files(
                         &detail.summary.id,
                         detail.summary.current_version,
                         &[("index.html".to_string(), html.into_bytes())],
                     ) {
-                        let _ = self.state.db.delete_explainer(&detail.summary.id);
+                        let _ = self.profile.db.delete_explainer(&detail.summary.id);
                         return Err(TutorError::Host(format!(
                             "failed to persist flashcard deck HTML: {err}"
                         )));
@@ -563,7 +574,7 @@ impl TutorHost for AppTutorHost {
                 };
 
             let inserted = self
-                .state
+                .profile
                 .db
                 .add_flashcards(&explainer_id, new_cards)
                 .map_err(|e| TutorError::Host(e.to_string()))?;
@@ -592,7 +603,7 @@ impl TutorHost for AppTutorHost {
             let (subject, topic) = self.canonical_category(req.subject_name, req.topic_name)?;
             if let Some(ref sub) = subject {
                 if req.subject_color.is_some() || req.subject_icon.is_some() {
-                    self.state
+                    self.profile
                         .db
                         .upsert_subject(
                             sub,
@@ -605,7 +616,7 @@ impl TutorHost for AppTutorHost {
             }
 
             let detail = self
-                .state
+                .profile
                 .db
                 .organize_explainer(
                     &req.explainer_id,
@@ -643,7 +654,7 @@ impl TutorHost for AppTutorHost {
     ) -> BoxFuture<'_, Result<LinkConceptsResult, TutorError>> {
         Box::pin(async move {
             let link = self
-                .state
+                .profile
                 .db
                 .link_explainers(&req.source_id, &req.target_id, req.relation)
                 .map_err(|e| TutorError::Host(e.to_string()))?;
@@ -664,7 +675,7 @@ impl TutorHost for AppTutorHost {
 
     fn search_library(&self, query: SearchQuery) -> BoxFuture<'_, Result<Vec<SearchHit>, TutorError>> {
         Box::pin(async move {
-            self.state
+            self.profile
                 .db
                 .search(&query)
                 .map_err(|e| TutorError::Host(e.to_string()))
@@ -678,13 +689,13 @@ impl TutorHost for AppTutorHost {
         let id_owned = explainer_id.to_string();
         Box::pin(async move {
             let detail = self
-                .state
+                .profile
                 .db
                 .get_explainer(&id_owned)
                 .map_err(|e| TutorError::Host(e.to_string()))?;
 
             let blob = self
-                .state
+                .profile
                 .blobs
                 .read_explainer_file(
                     &detail.summary.id,
@@ -704,12 +715,12 @@ impl TutorHost for AppTutorHost {
     ) -> BoxFuture<'_, Result<LogMasteryResult, TutorError>> {
         Box::pin(async move {
             let score = self
-                .state
+                .profile
                 .db
                 .log_mastery(&req.explainer_id, req.mastery_score)
                 .map_err(|e| TutorError::Host(e.to_string()))?;
             let detail = self
-                .state
+                .profile
                 .db
                 .get_explainer(&req.explainer_id)
                 .map_err(|e| TutorError::Host(e.to_string()))?;
@@ -728,7 +739,7 @@ impl TutorHost for AppTutorHost {
     }
 
     fn get_learner_profile(&self) -> BoxFuture<'_, Result<Option<LearnerProfile>, String>> {
-        Box::pin(async move { Ok(Some(load_learner_profile(&self.state.db))) })
+        Box::pin(async move { Ok(Some(load_learner_profile(&self.profile.db))) })
     }
 
     fn save_learner_profile(
@@ -736,8 +747,8 @@ impl TutorHost for AppTutorHost {
         req: SaveLearnerProfileRequest,
     ) -> BoxFuture<'_, Result<LearnerProfile, String>> {
         Box::pin(async move {
-            let base = load_learner_profile(&self.state.db);
-            let saved = store_learner_profile(&self.state.db, req.apply_to(base))
+            let base = load_learner_profile(&self.profile.db);
+            let saved = store_learner_profile(&self.profile.db, req.apply_to(base))
                 .map_err(|e| e.to_string())?;
             Ok(saved)
         })

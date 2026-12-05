@@ -91,6 +91,14 @@ impl ShowingRegistry {
         before - showings.len()
     }
 
+    /// Revokes every token, for when the files behind them stop being the learner's.
+    pub fn revoke_all(&self) -> usize {
+        let mut showings = self.lock();
+        let count = showings.len();
+        showings.clear();
+        count
+    }
+
     fn lock(&self) -> MutexGuard<'_, HashMap<String, Showing>> {
         self.showings.lock().unwrap_or_else(PoisonError::into_inner)
     }

@@ -11,6 +11,7 @@ import { LearnerProfileModal } from './components/LearnerProfileModal';
 import { LibraryView } from './components/LibraryView';
 import { type LibraryFilter, NavRail } from './components/NavRail';
 import { OmlxSetupModal } from './components/OmlxSetupModal';
+import { ProfileSwitcher } from './components/ProfileSwitcher';
 import { ReviewDeck } from './components/ReviewDeck';
 import { SearchPalette } from './components/SearchPalette';
 import { UpdateBanner } from './components/UpdateBanner';
@@ -25,6 +26,7 @@ import type {
   InstallProgress,
   KioskStatus,
   OmlxStatus,
+  ProfilesState,
   SearchHit,
   Settings,
   StudyStats,
@@ -45,7 +47,53 @@ const inspectorKey = (event: KeyboardEvent) =>
 const typing = (target: EventTarget | null) =>
   target instanceof HTMLElement && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName));
 
+/**
+ * One learner's studio at a time. A switch remounts the whole studio, so nothing of the last
+ * learner (an open chat, a lesson on stage, a half-typed message) survives into the next one.
+ */
 export function App() {
+  const [profiles, setProfiles] = useState<ProfilesState | null>(null);
+  const [epoch, setEpoch] = useState(0);
+  const activeId = useRef<string | null>(null);
+  // The lock is machine-wide: the next studio starts from the last known status, never unlocked.
+  const kiosk = useRef<KioskStatus | null>(null);
+
+  const applyProfiles = useCallback((next: ProfilesState) => {
+    const previous = activeId.current;
+    activeId.current = next.activeProfileId;
+    if (previous !== null && previous !== next.activeProfileId) setEpoch((n) => n + 1);
+    setProfiles({ activeProfileId: next.activeProfileId, profiles: next.profiles });
+  }, []);
+
+  const rememberKiosk = useCallback((status: KioskStatus) => {
+    kiosk.current = status;
+  }, []);
+
+  useEffect(() => {
+    const reload = () => call<ProfilesState>('profiles_list').then(applyProfiles, () => {});
+    void reload();
+    return subscribeEvents({ profileSwitched: reload, reconnected: reload });
+  }, [applyProfiles]);
+
+  return (
+    <Studio
+      key={epoch}
+      profiles={profiles}
+      onProfiles={applyProfiles}
+      kioskSeed={kiosk.current}
+      onKiosk={rememberKiosk}
+    />
+  );
+}
+
+interface StudioProps {
+  profiles: ProfilesState | null;
+  onProfiles: (next: ProfilesState) => void;
+  kioskSeed: KioskStatus | null;
+  onKiosk: (status: KioskStatus) => void;
+}
+
+function Studio(props: StudioProps) {
   const [status, setStatus] = useState<OmlxStatus | null>(null);
   const tutorName = tutorDisplayName(status);
   const chat = useChat(tutorName);
@@ -65,12 +113,16 @@ export function App() {
   const [chatWidth, setChatWidth] = useState(() => clampChat(Number(readPref('chatWidth')) || 400));
   const [searching, setSearching] = useState(false);
   const [setup, setSetup] = useState<'first' | 'open' | null>(null);
-  const [kiosk, setKiosk] = useState<KioskStatus | null>(null);
+  const [kiosk, setKiosk] = useState<KioskStatus | null>(props.kioskSeed);
   const [kioskDialog, setKioskDialog] = useState<'unlock' | 'setup' | null>(null);
   const [profileOpen, setProfileOpen] = useState(false);
   const [arrivals, setArrivals] = useState<AirDropArrival[]>([]);
   const [allowAirdrop, setAllowAirdrop] = useState(true);
   const locked = kiosk?.active === true;
+  const { onKiosk } = props;
+  useEffect(() => {
+    if (kiosk) onKiosk(kiosk);
+  }, [kiosk, onKiosk]);
   const lockedRef = useRef(locked);
   lockedRef.current = locked;
 
@@ -356,6 +408,7 @@ export function App() {
         <p class="titlebar-title" data-tauri-drag-region>
           {mode === 'review' ? 'Review' : mode === 'graph' ? 'Concept graph' : (onStage?.title ?? 'Study Studio')}
         </p>
+        <ProfileSwitcher profiles={props.profiles} locked={locked} onChange={props.onProfiles} />
         <button type="button" class="titlebar-search" onClick={() => setSearching(true)}>
           <Icon name="search" size={13} />
           <span>Search</span>

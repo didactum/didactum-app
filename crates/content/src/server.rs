@@ -20,7 +20,7 @@ use crate::error::ContentError;
 use crate::html::{build_bootstrap_tags, inject_html_bytes};
 use crate::range::{evaluate_range, RangeOutcome};
 use crate::showing::{Showing, ShowingRegistry};
-use crate::store::{BlobStore, StoredBlob};
+use crate::store::{BlobStore, StoreSlot, StoredBlob};
 use crate::{KIT_CSS, KIT_JS, RUNTIME_JS, RUNTIME_VERSION};
 
 const MAX_HEAD_BYTES: usize = 16 * 1024;
@@ -47,7 +47,7 @@ pub struct ContentServerHandle {
 
 #[derive(Debug)]
 struct Context {
-    store: Arc<BlobStore>,
+    store: Arc<StoreSlot>,
     registry: Arc<ShowingRegistry>,
     app_origins: Vec<String>,
     hosts: [String; 2],
@@ -60,6 +60,15 @@ impl ContentServerHandle {
     /// handshake.
     pub async fn spawn(
         store: Arc<BlobStore>,
+        app_origins: Vec<String>,
+    ) -> Result<Self, ContentError> {
+        Self::spawn_with_slot(Arc::new(StoreSlot::new(store)), app_origins).await
+    }
+
+    /// Like [`Self::spawn`], but serves whichever store the slot holds at each request, so the
+    /// owner can swap the store (one learner's files for another's) without a new port.
+    pub async fn spawn_with_slot(
+        store: Arc<StoreSlot>,
         app_origins: Vec<String>,
     ) -> Result<Self, ContentError> {
         if let Some(bad) = app_origins.iter().find(|o| !is_origin(o)) {
@@ -472,6 +481,7 @@ fn explainer_file(
     let blob =
         match context
             .store
+            .get()
             .read_explainer_file(&showing.explainer_id, showing.version, rel_path)
         {
             Ok(blob) => blob,

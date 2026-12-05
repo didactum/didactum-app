@@ -353,6 +353,25 @@ export interface AppUpdateReady {
   notes: string;
 }
 
+/** One learner on a shared Mac. Kiosk Mode, the AI engine and updates are machine-wide. */
+export interface ProfileSummary {
+  id: string;
+  name: string;
+  color: string;
+  createdAt: number;
+  lastUsedAt: number;
+}
+
+export interface ProfilesState {
+  activeProfileId: string;
+  profiles: ProfileSummary[];
+}
+
+/** What every `profiles_*` change returns: the registry and the learner it was about. */
+export interface ProfilesReply extends ProfilesState {
+  profile?: ProfileSummary;
+}
+
 export interface AppInfo {
   contentOrigin: string;
   appOrigins: string[];
@@ -363,6 +382,7 @@ export interface AppInfo {
   omlxStatus: OmlxStatus;
   kioskStatus: KioskStatus;
   learnerProfile: LearnerProfile;
+  profiles?: ProfilesState;
 }
 
 export interface Showing {
