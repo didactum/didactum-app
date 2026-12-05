@@ -3,12 +3,14 @@ use protocol::constants::limits;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::docx::extract_docx_text;
 use crate::error::TutorError;
 
 pub const DEFAULT_IMAGE_MAX_DIM: u32 = 2048;
 pub const DEFAULT_PDF_MAX_PAGES: u32 = 40;
 pub const DEFAULT_PDF_MAX_OCR_PAGES: u32 = 6;
 pub const MAX_EXTRACTED_TEXT_BYTES: usize = 64 * 1024;
+pub const DOCX_MIME: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -215,6 +217,21 @@ pub fn process_attachment(
     }
 
     let sha256 = hex::encode(Sha256::digest(bytes));
+    if is_docx(filename, mime_type) {
+        let text = extract_docx_text(bytes)?;
+        return Ok(ProcessedAttachment {
+            filename: filename.to_string(),
+            mime_type: DOCX_MIME.to_string(),
+            kind: AttachmentKind::Text,
+            sha256,
+            byte_size: bytes.len(),
+            extracted_text: (!text.is_empty())
+                .then(|| truncate_utf8_with_notice(&text, MAX_EXTRACTED_TEXT_BYTES)),
+            page_count: None,
+            image_data_uris: Vec::new(),
+            normalized_bytes: None,
+        });
+    }
     let kind = detect_attachment_kind(filename, mime_type, bytes)?;
 
     match kind {
@@ -308,6 +325,21 @@ pub fn process_attachment(
             })
         }
     }
+}
+
+fn extension_of(filename: &str) -> String {
+    filename
+        .rsplit('.')
+        .next()
+        .filter(|_| filename.contains('.'))
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+/// A Word document, by name or declared type. Its text comes from [`extract_docx_text`].
+pub fn is_docx(filename: &str, mime_type: &str) -> bool {
+    extension_of(filename) == "docx"
+        || mime_type.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(DOCX_MIME)
 }
 
 fn detect_attachment_kind(
@@ -618,6 +650,41 @@ mod tests {
             .decode(b64)
             .expect("valid base64");
         assert_eq!(&decoded[..3], &[0xFF, 0xD8, 0xFF]);
+    }
+
+    /// A real 16x16 HEIC written by macOS `sips`, the format an iPhone AirDrops.
+    const TINY_HEIC: &[u8] = include_bytes!("../tests/fixtures/tiny.heic");
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_imageio_heic_normalizes_to_valid_jpeg() {
+        for name in ["IMG_0001.HEIC", "scan.heif"] {
+            let processed = process_attachment(name, "", TINY_HEIC).expect("HEIC decodes");
+            assert_eq!(processed.kind, AttachmentKind::Image);
+            assert_eq!(processed.mime_type, "image/jpeg");
+            let jpeg = processed.normalized_bytes.expect("JPEG bytes");
+            assert_eq!(&jpeg[..3], &[0xFF, 0xD8, 0xFF], "{name}: JPEG SOI");
+        }
+    }
+
+    #[test]
+    fn heic_is_classified_as_an_image_on_every_platform() {
+        assert_eq!(&TINY_HEIC[4..12], b"ftypheic");
+        assert_eq!(
+            detect_attachment_kind("IMG_0001.HEIC", "", TINY_HEIC).unwrap(),
+            AttachmentKind::Image
+        );
+    }
+
+    #[test]
+    fn docx_attachments_become_text_with_the_word_mime_type() {
+        let doc = crate::docx::fixtures::docx(true);
+        let processed = process_attachment("Notes.DOCX", "", &doc).expect("docx attachment");
+        assert_eq!(processed.kind, AttachmentKind::Text);
+        assert_eq!(processed.mime_type, DOCX_MIME);
+        let text = processed.extracted_text.expect("docx text");
+        assert!(text.contains("Photosynthesis") && text.contains("Input\tOutput"), "{text}");
+        assert!(process_attachment("broken.docx", DOCX_MIME, b"PK\x03\x04junk").is_err());
     }
 
     #[test]

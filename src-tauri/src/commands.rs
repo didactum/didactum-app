@@ -6,7 +6,7 @@ use base64::Engine as _;
 use db::{AppendMessageInput, DbError, OrganizeExplainerInput, SaveAttachmentInput};
 use omlx::{OmlxInstaller, ProgressSink};
 use protocol::{
-    ApiError, Difficulty, ExplainerKind, FlashcardRating, ModelCatalogItem, SearchQuery,
+    ApiError, Difficulty, ErrorCode, ExplainerKind, FlashcardRating, ModelCatalogItem, SearchQuery,
     SearchScope, TutorStreamEvent,
 };
 use serde::Deserialize;
@@ -115,6 +115,10 @@ pub async fn dispatch_command(
         "delete_conversation" => cmd_delete_conversation(state, args),
         "list_messages" => cmd_list_messages(state, args),
         "upload_attachment" => cmd_upload_attachment(state, args).await,
+        "ingest_airdrop_file" => cmd_ingest_airdrop_file(state, args).await,
+        "share_app_via_airdrop" => Err(ApiError::unavailable(
+            "Sharing Didactum over AirDrop needs the Didactum app on a Mac.",
+        )),
         "send_chat_message" => cmd_send_chat_message(state, args).await,
         "stop_chat_generation" => cmd_stop_chat_generation(state, args),
 
@@ -200,6 +204,9 @@ async fn cmd_update_settings(state: &Arc<AppState>, args: Value) -> Result<Value
                 .as_bool()
                 .ok_or_else(|| ApiError::bad_request(format!("{key} must be a boolean")))?;
             state.db.set_setting(column, &Value::Bool(flag))?;
+            if column == "kiosk_allow_airdrop" {
+                state.kiosk.set_allow_airdrop(flag);
+            }
         }
     }
 
@@ -1040,7 +1047,58 @@ async fn cmd_upload_attachment(state: &Arc<AppState>, args: Value) -> Result<Val
 
     let safe_filename = sanitize_filename(raw_filename)?;
     let raw_bytes = decode_base64_payload(data_base64)?;
+    store_attachment(state, conversation_id, safe_filename, mime_type, raw_bytes).await
+}
 
+/// Attaches a file the AirDrop watcher (or "Open with Didactum") announced, read straight from
+/// disk: no base64 round-trip through the WebView, and no lock shared with a running turn.
+async fn cmd_ingest_airdrop_file(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let conversation_id = opt_str(&args, "conversationId").map(str::to_string);
+    let path = std::path::PathBuf::from(req_str(&args, "path")?);
+    let received = state.airdrop.get(&path).ok_or_else(|| {
+        ApiError::new(
+            ErrorCode::Forbidden,
+            "Only files Didactum announced as received can be studied this way.",
+        )
+    })?;
+
+    let source = received.path.clone();
+    let bytes = tokio::task::spawn_blocking(move || {
+        crate::airdrop::classify(&source)?;
+        std::fs::read(&source).map_err(|e| format!("{}: {e}", source.display()))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("AirDrop read task failed: {e}")))?
+    .map_err(ApiError::bad_request)?;
+
+    let filename = sanitize_filename(&received.filename)?;
+    let mime_type = airdrop_mime_type(&filename).to_string();
+    store_attachment(state, conversation_id, filename, mime_type, bytes).await
+}
+
+fn airdrop_mime_type(filename: &str) -> &'static str {
+    let ext = filename
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "pdf" => "application/pdf",
+        "docx" => tutor::DOCX_MIME,
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "heif" => "image/heif",
+        _ => "image/heic",
+    }
+}
+
+/// Writes the blob, extracts its text and images off the async threads, and records it.
+async fn store_attachment(
+    state: &Arc<AppState>,
+    conversation_id: Option<String>,
+    safe_filename: String,
+    mime_type: String,
+    raw_bytes: Vec<u8>,
+) -> Result<Value, ApiError> {
     let blob_id = uuid::Uuid::new_v4().to_string();
     let blobs = Arc::clone(&state.blobs);
     let blob_id_clone = blob_id.clone();
@@ -1941,6 +1999,64 @@ pub async fn upload_attachment(
         }),
     )
     .await
+}
+
+#[tauri::command]
+pub async fn ingest_airdrop_file(
+    state: State<'_, Arc<AppState>>,
+    path: String,
+    conversation_id: Option<String>,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "ingest_airdrop_file",
+        json!({ "path": path, "conversationId": conversation_id }),
+    )
+    .await
+}
+
+/// Builds (or reuses) the Didactum installer image and opens the AirDrop sheet for it.
+#[tauri::command]
+pub async fn share_app_via_airdrop(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Value, ApiError> {
+    #[cfg(target_os = "macos")]
+    {
+        if state.kiosk.is_active() && !state.kiosk.allow_airdrop() {
+            return Err(ApiError::new(
+                ErrorCode::Forbidden,
+                "AirDrop is turned off for this Kiosk session.",
+            ));
+        }
+        let bundle = crate::airdrop::running_app_bundle().map_err(ApiError::unavailable)?;
+        let cache = dirs::cache_dir()
+            .ok_or_else(|| ApiError::internal("no Caches folder"))?
+            .join("didactum");
+        let version = app.package_info().version.to_string();
+        let dmg = tokio::task::spawn_blocking(move || {
+            crate::airdrop::build_share_dmg(&bundle, &cache, &version)
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("installer build task failed: {e}")))?
+        .map_err(ApiError::internal)?;
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let share_path = dmg.clone();
+        app.run_on_main_thread(move || {
+            let _ = tx.send(crate::kiosk::native::share_file_via_airdrop(&share_path));
+        })
+        .map_err(|e| ApiError::internal(format!("cannot reach the main thread: {e}")))?;
+        rx.await
+            .map_err(|_| ApiError::internal("the main thread dropped the AirDrop request"))?
+            .map_err(ApiError::unavailable)?;
+        Ok(json!({ "dmgPath": dmg.display().to_string() }))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        dispatch_command(&state, "share_app_via_airdrop", json!({})).await
+    }
 }
 
 #[tauri::command]

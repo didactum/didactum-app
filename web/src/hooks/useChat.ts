@@ -296,6 +296,13 @@ export function useChat(tutorName = 'Tutor') {
     [ensureConversation],
   );
 
+  /** Attaches a file the backend announced (AirDrop, Open with), read from disk by the backend. */
+  const ingestAirDrop = useCallback(
+    async (path: string): Promise<AttachmentRecord> =>
+      call<AttachmentRecord>('ingest_airdrop_file', { path, conversationId: await ensureConversation() }),
+    [ensureConversation],
+  );
+
   const removeAttachment = useCallback((key: string) => setAttachments((all) => all.filter((a) => a.key !== key)), []);
 
   /** Puts a prompt in the composer for the student to read and send. */
@@ -313,6 +320,7 @@ export function useChat(tutorName = 'Tutor') {
     setDraft,
     attachments,
     addFiles,
+    ingestAirDrop,
     removeAttachment,
     focusRequest,
     prefill,

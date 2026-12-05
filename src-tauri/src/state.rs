@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast;
 use tutor::CancelToken;
 
+use crate::airdrop::{AirDropConfig, AirDropInbox};
 use crate::kiosk::KioskManager;
 pub use crate::kiosk::{EVENT_KIOSK_STATUS, EVENT_KIOSK_UNLOCK_REQUESTED};
 
@@ -22,6 +23,7 @@ pub const EVENT_INSTALL_PROGRESS: &str = "didactum:install-progress";
 pub const EVENT_LIBRARY_CHANGED: &str = "didactum:library-changed";
 pub const EVENT_OMLX_STATUS: &str = "didactum:omlx-status";
 pub const EVENT_AIRDROP_RECEIVED: &str = "didactum:airdrop-received";
+pub const EVENT_AIRDROP_WARNING: &str = "didactum:airdrop-warning";
 pub const EVENT_APP_UPDATE_READY: &str = "didactum:app-update-ready";
 
 const DEFAULT_APP_ORIGINS: &[&str] = &[
@@ -57,6 +59,11 @@ pub enum AppEvent {
         filename: String,
         size_bytes: u64,
         kind: String,
+        via_airdrop: bool,
+    },
+    /// The AirDrop watcher cannot do its job (for example, no access to Downloads).
+    AirDropWarning {
+        message: String,
     },
     AppUpdateReady {
         version: String,
@@ -74,6 +81,7 @@ impl AppEvent {
             Self::KioskStatus(_) => EVENT_KIOSK_STATUS,
             Self::KioskUnlockRequested => EVENT_KIOSK_UNLOCK_REQUESTED,
             Self::AirDropReceived { .. } => EVENT_AIRDROP_RECEIVED,
+            Self::AirDropWarning { .. } => EVENT_AIRDROP_WARNING,
             Self::AppUpdateReady { .. } => EVENT_APP_UPDATE_READY,
         }
     }
@@ -92,13 +100,16 @@ impl AppEvent {
                 filename,
                 size_bytes,
                 kind,
+                via_airdrop,
             } => json!({
                 "id": id,
                 "path": path,
                 "filename": filename,
                 "sizeBytes": size_bytes,
                 "kind": kind,
+                "viaAirdrop": via_airdrop,
             }),
+            Self::AirDropWarning { message } => json!({ "message": message }),
             Self::AppUpdateReady { version, notes } => json!({ "version": version, "notes": notes }),
         }
     }
@@ -226,6 +237,9 @@ pub struct AppState {
     pub active_turns: Mutex<HashMap<String, CancelToken>>,
     pub vision_cache: Mutex<HashMap<String, Vec<String>>>,
     showing_tokens: Mutex<HashMap<String, Vec<String>>>,
+    /// Files announced to the UI; touched only by the AirDrop watcher and `ingest_airdrop_file`.
+    pub airdrop: Arc<AirDropInbox>,
+    airdrop_watcher: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl AppState {
@@ -298,6 +312,11 @@ impl AppState {
         }
         let (event_tx, _) = broadcast::channel(512);
         let kiosk = KioskManager::new();
+        kiosk.set_allow_airdrop(
+            db.get_setting("kiosk_allow_airdrop")?
+                .and_then(|v| v.as_bool())
+                .unwrap_or(AppSettings::default().kiosk_allow_airdrop),
+        );
         {
             let status_tx = event_tx.clone();
             kiosk.set_status_observer(Arc::new(move |status| {
@@ -321,7 +340,24 @@ impl AppState {
             active_turns: Mutex::new(HashMap::new()),
             vision_cache: Mutex::new(HashMap::new()),
             showing_tokens: Mutex::new(HashMap::new()),
+            airdrop: Arc::new(AirDropInbox::default()),
+            airdrop_watcher: Mutex::new(None),
         })
+    }
+
+    /// Starts the AirDrop watcher on its own task (replacing any running one). It shares no
+    /// lock with tutor turns: only the event sender and the inbox.
+    pub fn start_airdrop_watcher(&self, config: AirDropConfig) {
+        let handle =
+            crate::airdrop::spawn_watcher(config, Arc::clone(&self.airdrop), self.event_tx.clone());
+        let previous = self
+            .airdrop_watcher
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(handle);
+        if let Some(old) = previous {
+            old.abort();
+        }
     }
 
     pub fn emit(&self, event: AppEvent) {
@@ -440,6 +476,14 @@ impl AppState {
 
     /// Cancels active tutor turns, stops oMLX, and shuts down the loopback content server.
     pub async fn shutdown(&self) {
+        if let Some(watcher) = self
+            .airdrop_watcher
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            watcher.abort();
+        }
         let tokens: Vec<CancelToken> = {
             let mut turns = self
                 .active_turns

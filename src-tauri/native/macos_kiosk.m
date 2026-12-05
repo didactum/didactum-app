@@ -10,6 +10,13 @@ typedef NSApplicationTerminateReply (*DidactumTerminateIMP)(id, SEL, NSApplicati
 static _Atomic int32_t g_kiosk_locked = 0;
 static _Atomic(DidactumUnlockCallback) g_unlock_callback = NULL;
 
+// AirDrop policy, pushed from Rust (`kiosk::AIRDROP_UI_BUNDLE_IDS`). Main thread only for the set.
+static _Atomic int32_t g_kiosk_allow_airdrop = 1;
+static NSSet<NSString *> *g_airdrop_ui_ids = nil;
+static _Atomic int32_t g_airdrop_share_active = 0;
+static uint64_t g_airdrop_share_generation = 0;
+static const NSTimeInterval kAirDropShareTimeoutSec = 30.0;
+
 static BOOL g_has_saved_state = NO;
 static __weak NSWindow *g_main_window = nil;
 static NSRect g_saved_frame;
@@ -117,6 +124,15 @@ static void didactum_rebuild_shields(NSWindow *mainWin) {
         [shield orderFrontRegardless];
         [g_shield_windows addObject:shield];
     }
+}
+
+/// Whether a locked kiosk lets `bundleId` keep focus: only the AirDrop/notification helpers,
+/// only while the educator allows AirDrop. Everything else is reclaimed at once.
+static BOOL didactum_kiosk_may_yield_to(NSString *bundleId) {
+    if (atomic_load(&g_kiosk_allow_airdrop) == 0 || bundleId == nil || g_airdrop_ui_ids == nil) {
+        return NO;
+    }
+    return [g_airdrop_ui_ids containsObject:bundleId];
 }
 
 static void didactum_reassert_kiosk_main_thread(void) {
@@ -232,7 +248,18 @@ static void didactum_register_observers(void) {
                     if (atomic_load(&g_kiosk_locked) == 0) {
                         return;
                     }
-                    dispatch_async(dispatch_get_main_queue(), ^{
+                    // The frontmost app is settled a moment after we resign; judge it then.
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
+                                   dispatch_get_main_queue(), ^{
+                        if (atomic_load(&g_kiosk_locked) == 0) {
+                            return;
+                        }
+                        NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+                        pid_t selfPid = [[NSRunningApplication currentApplication] processIdentifier];
+                        if (front != nil && front.processIdentifier != selfPid &&
+                            didactum_kiosk_may_yield_to(front.bundleIdentifier)) {
+                            return;
+                        }
                         didactum_reassert_kiosk_main_thread();
                     });
                 }];
@@ -267,6 +294,9 @@ static void didactum_register_observers(void) {
                     NSRunningApplication *activated = note.userInfo[NSWorkspaceApplicationKey];
                     pid_t selfPid = [[NSRunningApplication currentApplication] processIdentifier];
                     if (activated != nil && activated.processIdentifier != selfPid) {
+                        if (didactum_kiosk_may_yield_to(activated.bundleIdentifier)) {
+                            return;
+                        }
                         dispatch_async(dispatch_get_main_queue(), ^{
                             didactum_reassert_kiosk_main_thread();
                         });
@@ -479,5 +509,121 @@ int32_t didactum_kiosk_exit(void *ns_window_ptr) {
         g_saved_first_responder = nil;
     });
 
+    return result;
+}
+
+void didactum_kiosk_set_airdrop_policy(int32_t allow, const char *const *ids, size_t count) {
+    NSMutableSet<NSString *> *set = [NSMutableSet setWithCapacity:count];
+    for (size_t i = 0; ids != NULL && i < count; i++) {
+        if (ids[i] != NULL) {
+            [set addObject:[NSString stringWithUTF8String:ids[i]]];
+        }
+    }
+    atomic_store(&g_kiosk_allow_airdrop, allow != 0 ? 1 : 0);
+    NSSet<NSString *> *frozen = [set copy];
+    if (NSApp == nil) {
+        g_airdrop_ui_ids = frozen;
+        return;
+    }
+    didactum_run_on_main_sync(^{
+        g_airdrop_ui_ids = frozen;
+    });
+}
+
+/* ---------------- sending a file over AirDrop ---------------- */
+
+static void didactum_airdrop_share_finished_main_thread(void) {
+    if (atomic_exchange(&g_airdrop_share_active, 0) == 0) {
+        return;
+    }
+    if (atomic_load(&g_kiosk_locked) == 0) {
+        return;
+    }
+    NSWindow *mainWin = g_main_window;
+    if (mainWin != nil) {
+        [mainWin setLevel:(NSMainMenuWindowLevel - 1)];
+    }
+    didactum_reassert_kiosk_main_thread();
+}
+
+@interface DidactumAirDropShareDelegate : NSObject <NSSharingServiceDelegate>
+@end
+
+@implementation DidactumAirDropShareDelegate
+- (void)sharingService:(__unused NSSharingService *)sharingService didShareItems:(__unused NSArray *)items {
+    didactum_airdrop_share_finished_main_thread();
+}
+
+- (void)sharingService:(__unused NSSharingService *)sharingService
+    didFailToShareItems:(__unused NSArray *)items
+                  error:(__unused NSError *)error {
+    didactum_airdrop_share_finished_main_thread();
+}
+
+- (NSWindow *)sharingService:(__unused NSSharingService *)sharingService
+    sourceWindowForShareItems:(__unused NSArray *)items
+          sharingContentScope:(__unused NSSharingContentScope *)sharingContentScope {
+    return g_main_window ?: [NSApp keyWindow];
+}
+@end
+
+// NSSharingService has no strong reference to its delegate.
+static DidactumAirDropShareDelegate *g_airdrop_share_delegate = nil;
+static NSSharingService *g_airdrop_share_service = nil;
+
+/// Sends `path_utf8` with the AirDrop service only (never the share picker, which would offer
+/// Notes, Mail and extensions). Returns 0 once the AirDrop sheet is up; -1 bad input,
+/// -2 AirDrop unavailable (Wi-Fi/Bluetooth off), -3 refused in exam kiosk, -4 a share is open.
+int32_t didactum_share_file_via_airdrop(const char *path_utf8) {
+    if (path_utf8 == NULL || NSApp == nil) {
+        return -1;
+    }
+    NSString *path = [NSString stringWithUTF8String:path_utf8];
+    if (path == nil || ![[NSFileManager defaultManager] fileExistsAtPath:path]) {
+        return -1;
+    }
+    __block int32_t result = 0;
+    didactum_run_on_main_sync(^{
+        BOOL locked = atomic_load(&g_kiosk_locked) != 0;
+        if (locked && atomic_load(&g_kiosk_allow_airdrop) == 0) {
+            result = -3;
+            return;
+        }
+        if (atomic_load(&g_airdrop_share_active) != 0) {
+            result = -4;
+            return;
+        }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        NSSharingService *svc = [NSSharingService sharingServiceNamed:NSSharingServiceNameSendViaAirDrop];
+#pragma clang diagnostic pop
+        NSURL *url = [NSURL fileURLWithPath:path];
+        if (svc == nil || ![svc canPerformWithItems:@[ url ]]) {
+            result = -2;
+            return;
+        }
+        if (g_airdrop_share_delegate == nil) {
+            g_airdrop_share_delegate = [DidactumAirDropShareDelegate new];
+        }
+        svc.delegate = g_airdrop_share_delegate;
+        g_airdrop_share_service = svc;
+        atomic_store(&g_airdrop_share_active, 1);
+        uint64_t generation = ++g_airdrop_share_generation;
+
+        if (locked) {
+            // Let the AirDrop sheet draw above the kiosk window until it finishes or times out.
+            NSWindow *mainWin = g_main_window;
+            if (mainWin != nil) {
+                [mainWin setLevel:NSNormalWindowLevel];
+            }
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kAirDropShareTimeoutSec * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (generation == g_airdrop_share_generation) {
+                didactum_airdrop_share_finished_main_thread();
+            }
+        });
+        [svc performWithItems:@[ url ]];
+    });
     return result;
 }

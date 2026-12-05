@@ -1,3 +1,4 @@
+pub mod airdrop;
 pub mod commands;
 pub mod headless;
 pub mod kiosk;
@@ -62,6 +63,9 @@ fn wire_macos_kiosk(app: &tauri::App, state: &Arc<AppState>) {
         *guard = Some(app.handle().clone());
     }
     kiosk::native::set_unlock_callback(Some(on_native_unlock_requested));
+    state
+        .kiosk
+        .set_airdrop_policy_hook(Arc::new(kiosk::native::set_airdrop_policy));
 
     let handle_for_guard = app.handle().clone();
     let _ = handle_for_guard.run_on_main_thread(|| {
@@ -208,6 +212,14 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             wire_macos_kiosk(app, &state);
 
+            // Its own task: a lesson being generated never delays an AirDropped file.
+            if let Some(config) = airdrop::AirDropConfig::from_env() {
+                let watcher_state = Arc::clone(&state);
+                tauri::async_runtime::block_on(async move {
+                    watcher_state.start_airdrop_watcher(config);
+                });
+            }
+
             // Auto-enter Kiosk Mode at launch only when explicitly enabled AND a password is set.
             match state.kiosk.status(&state.db) {
                 Ok(status) if status.auto_enter && status.has_password => {
@@ -269,6 +281,8 @@ pub fn run() {
             commands::delete_conversation,
             commands::list_messages,
             commands::upload_attachment,
+            commands::ingest_airdrop_file,
+            commands::share_app_via_airdrop,
             commands::send_chat_message,
             commands::stop_chat_generation,
         ])
@@ -285,6 +299,18 @@ pub fn run() {
                 }
                 if !shut_down_for_run.swap(true, Ordering::SeqCst) {
                     tauri::async_runtime::block_on(state.shutdown());
+                }
+            }
+        }
+        // "Open with Didactum" and files dropped on the Dock icon join the AirDrop queue.
+        #[cfg(target_os = "macos")]
+        RunEvent::Opened { urls } => {
+            if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
+                for path in urls.iter().filter_map(|url| url.to_file_path().ok()) {
+                    match state.airdrop.register(&path) {
+                        Ok(received) => state.emit(received.event()),
+                        Err(message) => state.emit(AppEvent::AirDropWarning { message }),
+                    }
                 }
             }
         }

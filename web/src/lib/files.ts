@@ -3,7 +3,7 @@
 export const ATTACHMENT_BYTES = 64 * 1024 * 1024;
 
 const EXTENSIONS = [
-  'pdf', 'png', 'jpg', 'jpeg', 'heic', 'heif', 'webp', 'gif', 'tif', 'tiff', 'bmp',
+  'pdf', 'docx', 'png', 'jpg', 'jpeg', 'heic', 'heif', 'webp', 'gif', 'tif', 'tiff', 'bmp',
   'md', 'markdown', 'txt', 'csv', 'json', 'jsonl', 'html', 'css', 'xml', 'yaml', 'yml', 'toml', 'tex',
   'py', 'js', 'ts', 'tsx', 'jsx', 'rs', 'go', 'java', 'kt', 'swift', 'c', 'h', 'cpp', 'hpp', 'cs',
   'rb', 'php', 'sh', 'sql', 'r', 'jl', 'm', 'lua', 'scala', 'hs', 'ml', 'ipynb',
@@ -15,6 +15,7 @@ const extensionOf = (name: string) => name.slice(name.lastIndexOf('.') + 1).toLo
 
 const MIME_BY_EXTENSION: Record<string, string> = {
   pdf: 'application/pdf',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   heic: 'image/heic',
   heif: 'image/heif',
   md: 'text/markdown',
@@ -24,7 +25,7 @@ const MIME_BY_EXTENSION: Record<string, string> = {
 /** Why this file cannot be attached, or null. */
 export function attachmentProblem(file: { name: string; size: number; type: string }): string | null {
   if (!EXTENSIONS.includes(extensionOf(file.name)) && !/^(image|text)\//.test(file.type)) {
-    return `${file.name}: only PDFs, images, Markdown, code and text files can be read.`;
+    return `${file.name}: only PDFs, Word documents, images, Markdown, code and text files can be read.`;
   }
   if (file.size > ATTACHMENT_BYTES) return `${file.name} is larger than 64 MB.`;
   if (file.size === 0) return `${file.name} is empty.`;

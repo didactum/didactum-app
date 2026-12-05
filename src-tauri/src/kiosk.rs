@@ -37,7 +37,24 @@ const RECOVERY_GROUP_LEN: usize = 4;
 
 const MIN_PASSWORD_CHARS: usize = 4;
 
+/// macOS helpers that may take focus from a locked kiosk while AirDrop is allowed: the AirDrop
+/// accept/decline prompt, its sharing UI and notification banners. Exact bundle ids only;
+/// Finder, Photos, Preview, Safari and every other app always lose focus straight back.
+pub const AIRDROP_UI_BUNDLE_IDS: &[&str] = &[
+    "com.apple.Sharing.AirDropUI",
+    "com.apple.UserNotificationCenter",
+    "com.apple.notificationcenterui",
+    "com.apple.SharingUIService",
+    "com.apple.share.AirDrop.send",
+];
+
+/// Whether a locked kiosk lets the app `bundle_id` stay in front.
+pub fn kiosk_may_yield_focus_to(bundle_id: Option<&str>, allow_airdrop: bool) -> bool {
+    allow_airdrop && bundle_id.is_some_and(|id| AIRDROP_UI_BUNDLE_IDS.contains(&id))
+}
+
 pub type PlatformKioskHook = Arc<dyn Fn(bool) -> Result<(), String> + Send + Sync>;
+pub type AirDropPolicyHook = Arc<dyn Fn(bool) + Send + Sync>;
 pub type StatusObserver = Arc<dyn Fn(KioskStatus) + Send + Sync>;
 pub type ClockFn = Arc<dyn Fn() -> i64 + Send + Sync>;
 
@@ -287,6 +304,8 @@ enum SecretMatch {
 
 struct KioskInner {
     active: AtomicBool,
+    allow_airdrop: AtomicBool,
+    airdrop_policy_hook: Mutex<Option<AirDropPolicyHook>>,
     supported: bool,
     pbkdf2_iterations: u32,
     auth_lock: Mutex<()>,
@@ -336,6 +355,8 @@ impl KioskManager {
         Self {
             inner: Arc::new(KioskInner {
                 active: AtomicBool::new(false),
+                allow_airdrop: AtomicBool::new(true),
+                airdrop_policy_hook: Mutex::new(None),
                 supported: cfg!(target_os = "macos"),
                 pbkdf2_iterations: iterations,
                 auth_lock: Mutex::new(()),
@@ -365,6 +386,35 @@ impl KioskManager {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         *guard = Some(observer);
+    }
+
+    /// Classroom (`true`): AirDrop prompts may surface over the lock and Didactum may be shared.
+    /// Exam (`false`): nothing but Didactum, ever.
+    pub fn set_allow_airdrop(&self, allow: bool) {
+        self.inner.allow_airdrop.store(allow, Ordering::SeqCst);
+        let hook = self
+            .inner
+            .airdrop_policy_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            hook(allow);
+        }
+    }
+
+    pub fn allow_airdrop(&self) -> bool {
+        self.inner.allow_airdrop.load(Ordering::SeqCst)
+    }
+
+    /// Registers the native policy push (the macOS shim); it is called once with the current value.
+    pub fn set_airdrop_policy_hook(&self, hook: AirDropPolicyHook) {
+        hook(self.allow_airdrop());
+        *self
+            .inner
+            .airdrop_policy_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(hook);
     }
 
     pub fn is_active(&self) -> bool {
@@ -758,15 +808,46 @@ fn read_optional_i64(db: &DidactumDb, key: &str) -> Result<Option<i64>, ApiError
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 pub mod native {
-    use std::ffi::c_void;
+    use std::ffi::{c_char, c_void, CString};
+
+    use super::AIRDROP_UI_BUNDLE_IDS;
 
     extern "C" {
+        fn didactum_kiosk_set_airdrop_policy(allow: i32, ids: *const *const c_char, count: usize);
+        fn didactum_share_file_via_airdrop(path_utf8: *const c_char) -> i32;
         fn didactum_kiosk_enter(ns_window_ptr: *mut c_void) -> i32;
         fn didactum_kiosk_exit(ns_window_ptr: *mut c_void) -> i32;
         fn didactum_kiosk_is_locked() -> i32;
         fn didactum_kiosk_is_main_thread() -> i32;
         fn didactum_kiosk_install_terminate_guard();
         fn didactum_kiosk_set_unlock_callback(cb: Option<extern "C" fn()>);
+    }
+
+    /// Pushes the AirDrop allowlist (owned by [`AIRDROP_UI_BUNDLE_IDS`]) and the flag to AppKit.
+    pub fn set_airdrop_policy(allow: bool) {
+        let owned: Vec<CString> = AIRDROP_UI_BUNDLE_IDS
+            .iter()
+            .filter_map(|id| CString::new(*id).ok())
+            .collect();
+        let ptrs: Vec<*const c_char> = owned.iter().map(|c| c.as_ptr()).collect();
+        // SAFETY: `ptrs` holds `ptrs.len()` NUL-terminated strings that outlive the call; the
+        // shim copies them into an NSSet before returning.
+        unsafe { didactum_kiosk_set_airdrop_policy(i32::from(allow), ptrs.as_ptr(), ptrs.len()) };
+    }
+
+    /// Opens the AirDrop sharing service (never the full share picker) for `path`.
+    pub fn share_file_via_airdrop(path: &std::path::Path) -> Result<(), String> {
+        let c_path = CString::new(path.to_string_lossy().as_bytes())
+            .map_err(|_| "path contains a NUL byte".to_string())?;
+        // SAFETY: `c_path` is a valid NUL-terminated string for the duration of the call; the
+        // shim runs the AppKit work on the main thread and copies the path.
+        match unsafe { didactum_share_file_via_airdrop(c_path.as_ptr()) } {
+            0 => Ok(()),
+            -2 => Err("AirDrop is not available. Turn on Wi-Fi and Bluetooth, then try again.".into()),
+            -3 => Err("AirDrop is turned off for this Kiosk session.".into()),
+            -4 => Err("An AirDrop share is already open.".into()),
+            rc => Err(format!("AirDrop could not start (code {rc}).")),
+        }
     }
 
     pub fn is_locked() -> bool {

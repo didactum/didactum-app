@@ -282,6 +282,16 @@ export interface Settings {
   thinkingEnabled?: boolean;
 }
 
+/** A study file that just landed in Downloads (AirDrop) or was opened with Didactum. */
+export interface AirDropArrival {
+  id: string;
+  path: string;
+  filename: string;
+  sizeBytes: number;
+  kind: 'image' | 'pdf' | 'docx' | string;
+  viaAirdrop?: boolean;
+}
+
 export interface AppInfo {
   contentOrigin: string;
   appOrigins: string[];

@@ -40,6 +40,7 @@ const PATHS = {
   lock: 'M7 11V8a5 5 0 0 1 10 0v3M5 11h14v10H5zM12 15v2.5',
   user: 'M12 4a4 4 0 1 0 0 8 4 4 0 0 0 0-8ZM4 21a8 8 0 0 1 16 0',
   copy: 'M9 9h11v11H9zM5 15V4h11',
+  airdrop: 'M12 13.5v.1M8.6 16.9a4.8 4.8 0 1 1 6.8 0M5.8 19.7a8.8 8.8 0 1 1 12.4 0',
 } as const;
 
 export type IconName = keyof typeof PATHS;

@@ -1134,3 +1134,174 @@ async fn omlx_ipc_names_the_served_model_and_gates_updates_on_offline_mode() {
     }
     state.shutdown().await;
 }
+
+/// Live QA: a file AirDropped while the tutor is mid-lesson used to be missed. The watcher runs
+/// on its own task with no lock shared with the turn, so arrivals are announced (and can be
+/// ingested) while a generation is still streaming.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn airdrop_arrivals_are_announced_and_ingested_while_a_lesson_is_generating() {
+    use didactum_desktop_lib::airdrop::AirDropConfig;
+
+    let dir = TestDir::new("airdrop");
+    let downloads = dir.path().join("Downloads");
+    std::fs::create_dir_all(&downloads).unwrap();
+    std::fs::write(downloads.join("already-here.pdf"), make_minimal_pdf("old")).unwrap();
+
+    // An oMLX that streams one token and then never finishes: the turn stays in flight.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let release = Arc::new(Notify::new());
+    let release_srv = Arc::clone(&release);
+    tokio::spawn(async move {
+        let Ok((mut stream, _)) = listener.accept().await else { return };
+        let _ = read_http_request(&mut stream).await;
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let _ = stream.write_all(head.as_bytes()).await;
+        let first = sse_chunk(&json!({ "choices": [{ "delta": { "content": "Building the lesson..." } }] }));
+        let _ = stream.write_all(format!("{:x}\r\n{first}\r\n", first.len()).as_bytes()).await;
+        let _ = stream.flush().await;
+        release_srv.notified().await;
+    });
+
+    let state = init_state(&dir, Some(format!("http://127.0.0.1:{}", addr.port()))).await;
+    dispatch_command(&state, "update_settings", json!({ "activeModel": "inkling-mock" }))
+        .await
+        .unwrap();
+    let conv = dispatch_command(&state, "create_conversation", json!({})).await.unwrap();
+    let conv_id = conv["id"].as_str().unwrap().to_string();
+
+    let mut rx = state.event_tx.subscribe();
+    state.start_airdrop_watcher(AirDropConfig {
+        interval: Duration::from_millis(250),
+        ..AirDropConfig::new(&downloads)
+    });
+    dispatch_command(
+        &state,
+        "send_chat_message",
+        json!({ "conversationId": conv_id, "content": "Teach me photosynthesis" }),
+    )
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(AppEvent::TutorEvent(TutorStreamEvent::TextDelta { .. })) = rx.recv().await {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the lesson is streaming");
+
+    let heic: &[u8] = include_bytes!("../../crates/tutor/tests/fixtures/tiny.heic");
+    let arrivals: [(&str, Vec<u8>); 4] = [
+        ("leaf.png", make_valid_png_2x2()),
+        ("chapter.pdf", make_minimal_pdf("Chlorophyll absorbs red and blue light strongly")),
+        ("notes.docx", docx_with_text("Stomata open in daylight")),
+        ("IMG_0042.HEIC", heic.to_vec()),
+    ];
+    // Partial, hidden and lying files land too; none may be announced.
+    std::fs::write(downloads.join("big.pdf.download"), b"%PDF-1.4 partial").unwrap();
+    std::fs::write(downloads.join("movie.heic.part"), heic).unwrap();
+    std::fs::write(downloads.join(".secret.pdf"), make_minimal_pdf("hidden")).unwrap();
+    std::fs::write(downloads.join("fake.pdf"), b"MZ this is not a pdf").unwrap();
+
+    let mut announced = Vec::new();
+    for (name, bytes) in &arrivals {
+        std::fs::write(downloads.join(name), bytes).unwrap();
+        let event = timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AppEvent::AirDropReceived { filename, path, kind, size_bytes, .. }) = rx.recv().await {
+                    break (filename, path, kind, size_bytes);
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{name} was not announced within 2 s of landing"));
+        assert_eq!(event.0, *name);
+        assert_eq!(event.3, bytes.len() as u64);
+        announced.push(event);
+    }
+    assert!(
+        state.active_turns.lock().unwrap().contains_key(&conv_id),
+        "the lesson was still generating the whole time"
+    );
+    let kinds: Vec<&str> = announced.iter().map(|e| e.2.as_str()).collect();
+    assert_eq!(kinds, ["image", "pdf", "docx", "image"]);
+
+    // Nothing else is announced: not the pre-existing file, not the partial/hidden/fake ones.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    while let Ok(ev) = rx.try_recv() {
+        if let AppEvent::AirDropReceived { filename, .. } = ev {
+            panic!("unexpected announcement of {filename}");
+        }
+    }
+
+    // Ingest the Word file mid-generation, straight from disk.
+    let docx_path = &announced[2].1;
+    let record = timeout(
+        Duration::from_secs(5),
+        dispatch_command(
+            &state,
+            "ingest_airdrop_file",
+            json!({ "path": docx_path, "conversationId": conv_id }),
+        ),
+    )
+    .await
+    .expect("ingest is not blocked by the running turn")
+    .expect("ingest succeeds");
+    assert_eq!(record["filename"], "notes.docx");
+    assert!(record["extractedText"].as_str().unwrap().contains("Stomata open in daylight"));
+
+    // Only announced files can be read this way.
+    let refused = dispatch_command(
+        &state,
+        "ingest_airdrop_file",
+        json!({ "path": downloads.join("already-here.pdf") }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, protocol::ErrorCode::Forbidden);
+
+    release.notify_waiters();
+    state.shutdown().await;
+}
+
+/// A one-paragraph `.docx`, stored (uncompressed) so the fixture needs no zip crate.
+fn docx_with_text(text: &str) -> Vec<u8> {
+    let xml = format!(
+        r#"<w:document xmlns:w="w"><w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>"#
+    );
+    let name = b"word/document.xml";
+    let data = xml.as_bytes();
+    let crc = crc32(data);
+    let mut header = Vec::new();
+    for v in [20u16, 0, 0, 0, 0] {
+        header.extend_from_slice(&v.to_le_bytes()); // version, flags, stored, time, date
+    }
+    header.extend_from_slice(&crc.to_le_bytes());
+    header.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    header.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    header.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    header.extend_from_slice(&0u16.to_le_bytes());
+
+    let mut zip = 0x0403_4b50u32.to_le_bytes().to_vec();
+    zip.extend_from_slice(&header);
+    zip.extend_from_slice(name);
+    zip.extend_from_slice(data);
+    let cd_offset = zip.len() as u32;
+    let mut central = 0x0201_4b50u32.to_le_bytes().to_vec();
+    central.extend_from_slice(&20u16.to_le_bytes());
+    central.extend_from_slice(&header);
+    central.extend_from_slice(&[0; 10]); // comment len, disk, internal and external attrs
+    central.extend_from_slice(&0u32.to_le_bytes()); // local header offset
+    central.extend_from_slice(name);
+    zip.extend_from_slice(&central);
+    zip.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    zip.extend_from_slice(&[0; 4]);
+    zip.extend_from_slice(&1u16.to_le_bytes());
+    zip.extend_from_slice(&1u16.to_le_bytes());
+    zip.extend_from_slice(&(central.len() as u32).to_le_bytes());
+    zip.extend_from_slice(&cd_offset.to_le_bytes());
+    zip.extend_from_slice(&0u16.to_le_bytes());
+    zip
+}
