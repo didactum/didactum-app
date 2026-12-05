@@ -1,0 +1,801 @@
+//! Shared Kiosk-safe CLI sandboxing, binary probing, wrapper unwrapping, and process-lifecycle
+//! helpers used by on-device CLI providers (`agy` and `claude`).
+
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use tokio::process::Command;
+use uuid::Uuid;
+
+pub const VALID_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+pub const DEFAULT_EFFORT: &str = "medium";
+
+pub const OFFLINE_FORBIDDEN_MSG: &str =
+    "Strict Offline Mode blocks cloud models. Switch to local oMLX or turn off Strict Offline Mode.";
+
+/// Unified test-only Seatbelt bypass environment flag (never honored in production builds unless
+/// an explicit binary override env var is also configured).
+pub const ENV_TEST_SKIP_SEATBELT: &str = "DIDACTUM_TEST_SKIP_SEATBELT";
+
+/// How long an `installed: false` CLI probe result is cached before automatically re-probing so
+/// post-launch CLI installations are discovered without restarting Didactum.
+pub const ABSENT_CACHE_TTL: Duration = Duration::from_secs(60);
+
+#[cfg(target_os = "macos")]
+pub const SANDBOX_EXEC_BIN: &str = "/usr/bin/sandbox-exec";
+
+/// Minimal host environment allowlist forwarded into contained CLI subprocesses after `env_clear()`.
+const BASE_ENV_ALLOWLIST: &[&str] = &[
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "PATH",
+    "SHELL",
+    "TERM",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "XDG_CONFIG_HOME",
+    "__CF_USER_TEXT_ENCODING",
+];
+
+pub fn valid_efforts_vec() -> Vec<String> {
+    VALID_EFFORTS.iter().map(|s| (*s).to_string()).collect()
+}
+
+pub fn is_valid_effort(effort: &str) -> bool {
+    VALID_EFFORTS.contains(&effort)
+}
+
+/// Validates a model identifier against a strict safe token charset (no whitespace, shell meta,
+/// or leading dashes that could be parsed as CLI flags).
+pub fn is_valid_model_id(model: &str) -> bool {
+    if model.is_empty() || model.len() > 128 {
+        return false;
+    }
+    let mut chars = model.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphanumeric() {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/'))
+}
+
+pub fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Searches `path_env` (`PATH`) for an executable file named `binary_name`.
+pub fn find_in_path(binary_name: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    let path_val = path_env?;
+    for dir in std::env::split_paths(path_val) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(binary_name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Probes for a CLI binary using an explicit env override first (strict: a non-empty override that
+/// does not exist returns `None` without falling back), then `PATH`, then ordered `fallbacks`.
+pub fn probe_binary_with(
+    binary_name: &str,
+    env_override: Option<&str>,
+    path_env: Option<&OsStr>,
+    fallbacks: &[PathBuf],
+) -> Option<PathBuf> {
+    if let Some(raw) = env_override {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(trimmed);
+            return is_executable_file(&candidate).then_some(candidate);
+        }
+    }
+
+    if let Some(found) = find_in_path(binary_name, path_env) {
+        return Some(found);
+    }
+
+    fallbacks.iter().find(|p| is_executable_file(p)).cloned()
+}
+
+/// Resolved executable target for running a CLI binary under Seatbelt.
+///
+/// Homebrew Cask shims (e.g. `/opt/homebrew/bin/agy` as a `#!/bin/sh` `command_wrapper`) and
+/// symlinked binaries (e.g. `~/.local/bin/claude -> ~/.local/share/claude/versions/<ver>`) are
+/// unwrapped in Rust before invoking `sandbox-exec` so Seatbelt never needs `/bin/sh`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedExec {
+    pub raw_path: PathBuf,
+    pub exec_path: PathBuf,
+    pub extra_env: Vec<(String, String)>,
+}
+
+fn is_valid_env_key(key: &str) -> bool {
+    let mut chars = key.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn unquote_shell_value(raw: &str) -> String {
+    let s = raw.trim();
+    if s.len() >= 2
+        && ((s.starts_with('\'') && s.ends_with('\''))
+            || (s.starts_with('"') && s.ends_with('"')))
+    {
+        return s[1..s.len() - 1].to_string();
+    }
+    s.to_string()
+}
+
+fn split_shell_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut has_token = false;
+
+    for ch in line.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            has_token = true;
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            match ch {
+                '"' => in_double = false,
+                '\\' => escaped = true,
+                _ => cur.push(ch),
+            }
+            continue;
+        }
+        match ch {
+            '#' if !has_token => break,
+            '\'' => {
+                in_single = true;
+                has_token = true;
+            }
+            '"' => {
+                in_double = true;
+                has_token = true;
+            }
+            '\\' => {
+                escaped = true;
+                has_token = true;
+            }
+            c if c.is_ascii_whitespace() => {
+                if has_token {
+                    words.push(std::mem::take(&mut cur));
+                    has_token = false;
+                }
+            }
+            ';' => {
+                if has_token {
+                    words.push(std::mem::take(&mut cur));
+                    has_token = false;
+                }
+                break;
+            }
+            _ => {
+                cur.push(ch);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        words.push(cur);
+    }
+    words
+}
+
+/// Parses a simple `#!/bin/sh` / `#!/bin/bash` `exec` wrapper (such as Homebrew Cask
+/// `command_wrapper` shims) into `(target_path, exported_env_pairs)`.
+pub fn parse_shell_wrapper(
+    script: &str,
+    script_dir: &Path,
+) -> Option<(PathBuf, Vec<(String, String)>)> {
+    if !script.starts_with("#!") {
+        return None;
+    }
+    let mut env_vars = Vec::new();
+    for raw_line in script.lines().skip(1) {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let words = split_shell_words(line);
+        if words.is_empty() {
+            continue;
+        }
+
+        // `export KEY=VALUE` or `export KEY="VALUE"`
+        if words[0] == "export" {
+            for item in &words[1..] {
+                if let Some((k, v)) = item.split_once('=') {
+                    if is_valid_env_key(k) {
+                        env_vars.push((k.to_string(), unquote_shell_value(v)));
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Leading inline `KEY=VAL ...` optionally followed by `exec ...`
+        let mut idx = 0usize;
+        let mut inline_env = Vec::new();
+        while idx < words.len() {
+            if let Some((k, v)) = words[idx].split_once('=') {
+                if is_valid_env_key(k) {
+                    inline_env.push((k.to_string(), unquote_shell_value(v)));
+                    idx += 1;
+                    continue;
+                }
+            }
+            break;
+        }
+
+        if idx == words.len() {
+            env_vars.extend(inline_env);
+            continue;
+        }
+
+        if words[idx] == "exec" {
+            env_vars.extend(inline_env);
+            idx += 1;
+            // Skip `exec -a name` if present.
+            if words.get(idx).map(String::as_str) == Some("-a") {
+                idx += 2;
+            }
+            // Skip `env` wrapper and any `KEY=VAL` pairs after `env`.
+            if words
+                .get(idx)
+                .map(|w| w == "env" || w == "/usr/bin/env")
+                .unwrap_or(false)
+            {
+                idx += 1;
+                while idx < words.len() {
+                    if let Some((k, v)) = words[idx].split_once('=') {
+                        if is_valid_env_key(k) {
+                            env_vars.push((k.to_string(), unquote_shell_value(v)));
+                            idx += 1;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+            }
+            if let Some(target_raw) = words.get(idx) {
+                let candidate = PathBuf::from(target_raw);
+                let resolved = if candidate.is_absolute() {
+                    candidate
+                } else {
+                    script_dir.join(candidate)
+                };
+                return Some((resolved, env_vars));
+            }
+        }
+    }
+    None
+}
+
+/// Resolves symlinks and simple `#!/bin/sh` `exec` wrappers (such as Homebrew Cask
+/// `command_wrapper` shims) to the underlying Mach-O binary so Seatbelt never needs `/bin/sh`.
+pub fn resolve_exec_target(binary: &Path) -> ResolvedExec {
+    let mut current = std::fs::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf());
+    let mut extra_env = Vec::new();
+
+    for _ in 0..4 {
+        let Ok(mut file) = std::fs::File::open(&current) else {
+            break;
+        };
+        let mut buf = [0u8; 4096];
+        let Ok(n) = std::io::Read::read(&mut file, &mut buf) else {
+            break;
+        };
+        if !buf[..n].starts_with(b"#!") {
+            break;
+        }
+        let Ok(script) = std::str::from_utf8(&buf[..n]) else {
+            break;
+        };
+        let dir = current.parent().unwrap_or_else(|| Path::new("/"));
+        let Some((next_target, envs)) = parse_shell_wrapper(script, dir) else {
+            break;
+        };
+        if !is_executable_file(&next_target) {
+            break;
+        }
+        let next_canonical = std::fs::canonicalize(&next_target).unwrap_or(next_target);
+        if next_canonical == current {
+            break;
+        }
+        extra_env.extend(envs);
+        current = next_canonical;
+    }
+
+    ResolvedExec {
+        raw_path: binary.to_path_buf(),
+        exec_path: current,
+        extra_env,
+    }
+}
+
+/// Fast liveness check for a cached CLI binary path and its unwrapped execution target.
+///
+/// Detects deleted/moved binaries, broken symlinks, and stale shell wrappers whose `exec` target
+/// disappeared (e.g. after Homebrew Cask or `claude update` swaps versions) without spawning a
+/// subprocess.
+pub fn is_cached_binary_alive(binary_path: Option<&str>) -> bool {
+    let Some(raw) = binary_path else {
+        return false;
+    };
+    let path = Path::new(raw);
+    if !is_executable_file(path) {
+        return false;
+    }
+
+    let mut current = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    for _ in 0..4 {
+        let Ok(mut file) = std::fs::File::open(&current) else {
+            return false;
+        };
+        let mut buf = [0u8; 4096];
+        let Ok(n) = std::io::Read::read(&mut file, &mut buf) else {
+            return false;
+        };
+        if !buf[..n].starts_with(b"#!") {
+            break;
+        }
+        let Ok(script) = std::str::from_utf8(&buf[..n]) else {
+            break;
+        };
+        let dir = current.parent().unwrap_or_else(|| Path::new("/"));
+        let Some((next_target, _)) = parse_shell_wrapper(script, dir) else {
+            break;
+        };
+        if !is_executable_file(&next_target) {
+            return false;
+        }
+        let next_canonical = std::fs::canonicalize(&next_target).unwrap_or(next_target);
+        if next_canonical == current {
+            break;
+        }
+        current = next_canonical;
+    }
+
+    is_executable_file(&current)
+}
+
+/// Computes an optional parent package directory when `canonical_binary` differs from
+/// `binary_path` (e.g. a Homebrew symlink, Caskroom wrapper, or versioned install dir).
+pub fn resolve_cellar_dir(binary_path: &Path, canonical_binary: &Path) -> Option<PathBuf> {
+    if binary_path == canonical_binary {
+        return None;
+    }
+    let parent = canonical_binary.parent()?;
+    // If `<pkg>/bin/<exe>` or `<pkg>/versions/<ver>`, grant the package root `<pkg>` so adjacent
+    // dyld/runtime files load cleanly under Seatbelt.
+    if matches!(
+        parent.file_name().and_then(|n| n.to_str()),
+        Some("bin" | "versions")
+    ) {
+        if let Some(pkg_root) = parent.parent() {
+            return Some(pkg_root.to_path_buf());
+        }
+    }
+    Some(parent.to_path_buf())
+}
+
+/// RAII unique per-call empty scratch workspace directory removed automatically on drop.
+pub struct TempWorkDir {
+    path: PathBuf,
+}
+
+impl TempWorkDir {
+    pub fn create(prefix: &str) -> std::io::Result<Self> {
+        let dir = std::env::temp_dir().join(format!("didactum-{prefix}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        // Canonicalize so macOS `/var` / `/tmp` symlinks resolve to `/private/...` for Seatbelt.
+        let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
+        Ok(Self { path: canonical })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempWorkDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Whether Seatbelt bypass is permitted (strictly restricted to test harnesses with
+/// `DIDACTUM_TEST_SKIP_SEATBELT=1` or a provider-specific test flag + binary override — never
+/// active in production).
+pub fn seatbelt_bypass_allowed(
+    legacy_flag_env: Option<&str>,
+    bin_override_env: Option<&str>,
+) -> bool {
+    let flag = std::env::var(ENV_TEST_SKIP_SEATBELT).ok().as_deref() == Some("1")
+        || legacy_flag_env.is_some_and(|k| std::env::var(k).ok().as_deref() == Some("1"));
+    if !flag {
+        return false;
+    }
+    cfg!(test)
+        || bin_override_env.is_some_and(|k| {
+            std::env::var(k)
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty())
+        })
+}
+
+/// Parameters describing how a provider wraps its CLI command inside macOS Seatbelt.
+pub struct SeatbeltSpec<'a> {
+    pub profile_filename: &'a str,
+    pub profile_body: String,
+    pub binary_param: &'a str,
+    pub real_binary_param: &'a str,
+    pub cellar_param: &'a str,
+    pub legacy_no_seatbelt_env: &'a str,
+    pub bin_override_env: &'a str,
+}
+
+/// Builds a contained CLI [`Command`] wrapped in macOS Seatbelt (`sandbox-exec`) with
+/// `env_clear()`, an explicit environment allowlist, wrapper-extracted env vars, isolated
+/// `work_dir`, and `kill_on_drop(true)`.
+pub fn build_contained_command(
+    resolved: &ResolvedExec,
+    work_dir: &Path,
+    cli_args: &[String],
+    seatbelt: &SeatbeltSpec<'_>,
+    extra_env_allowlist: &[&str],
+    override_env: &[(&str, &OsStr)],
+) -> Result<Command, String> {
+    let binary = &resolved.raw_path;
+    let canonical_binary = &resolved.exec_path;
+
+    let mut cmd = {
+        #[cfg(target_os = "macos")]
+        {
+            if !seatbelt_bypass_allowed(
+                Some(seatbelt.legacy_no_seatbelt_env),
+                Some(seatbelt.bin_override_env),
+            ) && Path::new(SANDBOX_EXEC_BIN).exists()
+            {
+                let profile_path = work_dir.join(seatbelt.profile_filename);
+                std::fs::write(&profile_path, &seatbelt.profile_body)
+                    .map_err(|e| format!("failed to write Seatbelt profile: {e}"))?;
+
+                let home = dirs::home_dir()
+                    .map(|h| std::fs::canonicalize(&h).unwrap_or(h))
+                    .ok_or_else(|| "home directory unavailable for Seatbelt".to_string())?;
+
+                let mut sb = Command::new(SANDBOX_EXEC_BIN);
+                sb.arg("-f")
+                    .arg(&profile_path)
+                    .arg("-D")
+                    .arg(format!("{}={}", seatbelt.binary_param, binary.display()))
+                    .arg("-D")
+                    .arg(format!(
+                        "{}={}",
+                        seatbelt.real_binary_param,
+                        canonical_binary.display()
+                    ))
+                    .arg("-D")
+                    .arg(format!("HOME={}", home.display()))
+                    .arg("-D")
+                    .arg(format!("WORK={}", work_dir.display()));
+
+                if let Some(cellar) = resolve_cellar_dir(binary, canonical_binary) {
+                    sb.arg("-D")
+                        .arg(format!("{}={}", seatbelt.cellar_param, cellar.display()));
+                }
+
+                // Execute the resolved Mach-O binary directly so symlinks and Homebrew
+                // `command_wrapper` shell shims work cleanly under `(deny process-exec*)`
+                // with zero `/bin/sh` allowance.
+                sb.arg(canonical_binary).args(cli_args);
+                sb
+            } else {
+                let mut direct = Command::new(canonical_binary);
+                direct.args(cli_args);
+                direct
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (binary, seatbelt);
+            let mut direct = Command::new(canonical_binary);
+            direct.args(cli_args);
+            direct
+        }
+    };
+
+    // Strip parent environment completely and forward only an explicit allowlist.
+    cmd.env_clear();
+    let mut saw_path = false;
+    let mut saw_home = false;
+    for key in BASE_ENV_ALLOWLIST
+        .iter()
+        .chain(extra_env_allowlist.iter())
+    {
+        if let Some(val) = std::env::var_os(key) {
+            if *key == "PATH" {
+                saw_path = true;
+            } else if *key == "HOME" {
+                saw_home = true;
+            }
+            cmd.env(key, val);
+        }
+    }
+    if !saw_path {
+        cmd.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+    }
+    if !saw_home {
+        if let Some(home) = dirs::home_dir() {
+            cmd.env("HOME", home);
+        }
+    }
+    for (k, v) in &resolved.extra_env {
+        cmd.env(k, v);
+    }
+    cmd.env("TMPDIR", work_dir);
+    for (k, v) in override_env {
+        cmd.env(k, v);
+    }
+    cmd.current_dir(work_dir).kill_on_drop(true);
+
+    Ok(cmd)
+}
+
+/// Detects when a Seatbelt-wrapped child failed to exec the target binary (so the caller can
+/// classify it as `SpawnFailed` and trigger transparent re-probe self-healing).
+pub fn looks_like_sandbox_spawn_failure(
+    exit_status: std::process::ExitStatus,
+    stderr: &str,
+) -> bool {
+    if exit_status.success() {
+        return false;
+    }
+    if matches!(exit_status.code(), Some(71 | 126 | 127)) {
+        return true;
+    }
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("no such file or directory")
+        || lower.contains("permission denied")
+        || lower.contains("exec format error")
+        || lower.contains("bad interpreter")
+}
+
+/// Terminates a running child process and reaps its exit status cleanly on cancel, Layer 2
+/// security violation, stream error, or timeout.
+pub async fn kill_and_reap(child: &mut tokio::process::Child) {
+    let _ = child.kill().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+
+    fn write_exec(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, body).expect("write exec");
+        let mut perms = std::fs::metadata(&path).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).expect("chmod +x");
+        path
+    }
+
+    #[test]
+    fn validates_efforts_and_model_ids() {
+        for e in VALID_EFFORTS {
+            assert!(is_valid_effort(e));
+        }
+        assert_eq!(valid_efforts_vec().len(), VALID_EFFORTS.len());
+        assert!(!is_valid_effort("turbo"));
+        assert!(is_valid_model_id("gemini-4-neon"));
+        assert!(is_valid_model_id("claude/sonnet:4.6"));
+        assert!(!is_valid_model_id("-leading-dash"));
+        assert!(!is_valid_model_id("has space"));
+    }
+
+    #[test]
+    fn probes_override_then_path_then_fallbacks() {
+        let tmp = TempWorkDir::create("probe-test").expect("tmp");
+        let path_dir = tmp.path().join("path-bin");
+        let fb_dir = tmp.path().join("fallback-bin");
+        std::fs::create_dir_all(&path_dir).unwrap();
+        std::fs::create_dir_all(&fb_dir).unwrap();
+
+        let path_bin = write_exec(&path_dir, "demo", "#!/bin/sh\nexit 0\n");
+        let fb_bin = write_exec(&fb_dir, "demo", "#!/bin/sh\nexit 0\n");
+        let override_bin = write_exec(tmp.path(), "override-demo", "#!/bin/sh\nexit 0\n");
+
+        // Explicit override wins over PATH and fallbacks.
+        assert_eq!(
+            probe_binary_with(
+                "demo",
+                Some(override_bin.to_str().unwrap()),
+                Some(path_dir.as_os_str()),
+                std::slice::from_ref(&fb_bin),
+            ),
+            Some(override_bin)
+        );
+        // Non-existent explicit override returns None (strict).
+        assert_eq!(
+            probe_binary_with(
+                "demo",
+                Some(tmp.path().join("missing").to_str().unwrap()),
+                Some(path_dir.as_os_str()),
+                std::slice::from_ref(&fb_bin),
+            ),
+            None
+        );
+        // PATH wins over fallback.
+        assert_eq!(
+            probe_binary_with(
+                "demo",
+                None,
+                Some(path_dir.as_os_str()),
+                std::slice::from_ref(&fb_bin),
+            ),
+            Some(path_bin)
+        );
+        // Fallback used when not in PATH.
+        assert_eq!(
+            probe_binary_with(
+                "demo",
+                None,
+                Some(&OsString::from("")),
+                std::slice::from_ref(&fb_bin),
+            ),
+            Some(fb_bin)
+        );
+    }
+
+    #[test]
+    fn detects_dead_wrapper_target_in_is_cached_binary_alive() {
+        let tmp = TempWorkDir::create("alive-test").expect("tmp");
+        let real_bin = write_exec(tmp.path(), "real-bin", "\x7fELF-mock");
+        let wrapper = write_exec(
+            tmp.path(),
+            "shim",
+            &format!("#!/bin/sh\nexec '{}' \"$@\"\n", real_bin.display()),
+        );
+
+        assert!(is_cached_binary_alive(wrapper.to_str()));
+        std::fs::remove_file(&real_bin).expect("delete target");
+        assert!(
+            !is_cached_binary_alive(wrapper.to_str()),
+            "wrapper pointing to removed target must be reported dead"
+        );
+    }
+
+    #[test]
+    fn temp_work_dir_cleans_up_on_drop() {
+        let path = {
+            let dir = TempWorkDir::create("drop-test").expect("tmp");
+            let p = dir.path().to_path_buf();
+            assert!(p.exists());
+            p
+        };
+        assert!(!path.exists(), "TempWorkDir must remove itself on drop");
+    }
+
+    #[tokio::test]
+    async fn build_contained_command_clears_unallowlisted_parent_env() {
+        let tmp = TempWorkDir::create("env-clear").expect("tmp");
+        let script = write_exec(
+            tmp.path(),
+            "print-env",
+            "#!/bin/sh\nprintf 'SECRET=%s|TMP=%s|EXTRA=%s\n' \"$DIDACTUM_TEST_SECRET_LEAK\" \"$TMPDIR\" \"$ALLOWLISTED_TEST_VAR\"\n",
+        );
+        std::env::set_var("DIDACTUM_TEST_SECRET_LEAK", "must-not-leak");
+        std::env::set_var("ALLOWLISTED_TEST_VAR", "ok-value");
+        std::env::set_var(ENV_TEST_SKIP_SEATBELT, "1");
+
+        let resolved = resolve_exec_target(&script);
+        let spec = SeatbeltSpec {
+            profile_filename: ".test.sb",
+            profile_body: String::new(),
+            binary_param: "BIN",
+            real_binary_param: "BIN_REAL",
+            cellar_param: "BIN_PKG",
+            legacy_no_seatbelt_env: "UNUSED_NO_SB",
+            bin_override_env: "UNUSED_BIN",
+        };
+        let mut cmd = build_contained_command(
+            &resolved,
+            tmp.path(),
+            &[],
+            &spec,
+            &["ALLOWLISTED_TEST_VAR"],
+            &[],
+        )
+        .expect("build command");
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let out = cmd.output().await.expect("run print-env");
+        std::env::remove_var("DIDACTUM_TEST_SECRET_LEAK");
+        std::env::remove_var("ALLOWLISTED_TEST_VAR");
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("SECRET=|"),
+            "unallowlisted parent env must be stripped: {stdout}"
+        );
+        assert!(
+            stdout.contains(&format!("TMP={}|", tmp.path().display())),
+            "TMPDIR must point to isolated work_dir: {stdout}"
+        );
+        assert!(
+            stdout.contains("EXTRA=ok-value"),
+            "explicitly allowlisted env var should pass through: {stdout}"
+        );
+    }
+
+    #[tokio::test]
+    async fn kill_and_reap_terminates_sleeping_child_quickly() {
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = cmd.spawn().expect("spawn sleep");
+        let started = std::time::Instant::now();
+        kill_and_reap(&mut child).await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(child.try_wait().expect("try_wait").is_some());
+    }
+}

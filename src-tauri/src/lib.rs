@@ -1,6 +1,7 @@
 pub mod agy;
 pub mod airdrop;
 pub mod claude_cli;
+pub mod cli_sandbox;
 pub mod commands;
 pub mod headless;
 pub mod kiosk;
@@ -262,6 +263,11 @@ pub fn run() {
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
             let state = Arc::new(state);
             app.manage(Arc::clone(&state));
+            // Pre-warm on-device CLI discovery concurrently so StudioMenu opens instantaneously.
+            let prewarm_state = Arc::clone(&state);
+            tauri::async_runtime::spawn(async move {
+                let _ = tokio::join!(prewarm_state.agy.status(), prewarm_state.claude.status());
+            });
             // From here on a Rust panic is written to machine.db before the process dies.
             telemetry::install_panic_hook(state.telemetry.clone(), Some(state.omlx.log_ring()));
 
