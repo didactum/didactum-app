@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 // Several learners share one Mac: one tap switches, adding needs no password, the last learner stays.
 import { render } from 'preact';
+import { useState } from 'preact/hooks';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ProfileSwitcher } from '../src/components/ProfileSwitcher';
@@ -50,26 +51,40 @@ const button = (text: RegExp) => [...root.querySelectorAll('button')].find((b) =
 const labelled = (text: RegExp) =>
   [...root.querySelectorAll('button')].find((b) => text.test(b.getAttribute('aria-label') ?? ''));
 
+/** Stands in for the Studio menu's Switch / Add: it opens the dialog, which closes itself. */
+function Opener(props: { profiles: ProfilesState; locked: boolean; onChange: (next: ProfilesState) => void }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <button type="button" class="open-learners" onClick={() => setOpen(true)}>
+        open
+      </button>
+      {open && (
+        <ProfileSwitcher state={props.profiles} locked={props.locked} onChange={props.onChange} onClose={() => setOpen(false)} />
+      )}
+    </>
+  );
+}
+
 const mount = (profiles: ProfilesState, locked = false) => {
   const onChange = vi.fn();
-  render(<ProfileSwitcher profiles={profiles} locked={locked} onChange={onChange} />, root);
+  render(<Opener profiles={profiles} locked={locked} onChange={onChange} />, root);
   return onChange;
 };
 
-describe('the profile pill', () => {
-  it('shows the active learner and opens the switcher without a password', async () => {
+describe('the learner switcher', () => {
+  it('opens without a password, even in Kiosk Mode, and marks the active learner', async () => {
     mount(state('leo', maya, leo), true);
-    const pill = root.querySelector('.profile-pill')!;
-    expect(pill.textContent).toBe('Leo');
-    await click(pill);
+    await click(root.querySelector('.open-learners'));
     expect(root.querySelector('dialog[open]')).not.toBeNull();
+    expect(root.querySelector('.profile-choice[aria-current="true"]')!.textContent).toBe('Leo');
     expect(call).not.toHaveBeenCalled();
   });
 
   it('switches learners with one tap', async () => {
     const onChange = mount(state('default', maya, leo));
     call.mockResolvedValueOnce({ ...state('leo', maya, leo), profile: leo });
-    await click(root.querySelector('.profile-pill'));
+    await click(root.querySelector('.open-learners'));
     await click(button(/^Leo$/));
     expect(call).toHaveBeenCalledWith('profiles_switch', { id: 'leo' });
     expect(onChange).toHaveBeenCalledWith(state('leo', maya, leo));
@@ -80,7 +95,7 @@ describe('the profile pill', () => {
     const onChange = mount(state('default', maya));
     const sam = learner('sam', 'Sam', '#d97706');
     call.mockResolvedValueOnce({ ...state('sam', maya, sam), profile: sam });
-    await click(root.querySelector('.profile-pill'));
+    await click(root.querySelector('.open-learners'));
     await click(button(/Add Learner/));
     const name = root.querySelector<HTMLInputElement>('input[aria-label="New learner\'s name"]')!;
     name.value = '  Sam ';
@@ -93,12 +108,12 @@ describe('the profile pill', () => {
 
   it('never offers to delete the last learner, nor any learner while Kiosk Mode is on', async () => {
     mount(state('default', maya));
-    await click(root.querySelector('.profile-pill'));
+    await click(root.querySelector('.open-learners'));
     expect(labelled(/Delete/)).toBeUndefined();
 
     render(null, root);
     mount(state('default', maya, leo), true);
-    await click(root.querySelector('.profile-pill'));
+    await click(root.querySelector('.open-learners'));
     expect(labelled(/Delete/)).toBeUndefined();
     expect(root.textContent).toContain('Unlock Kiosk Mode to delete a learner.');
   });
@@ -106,7 +121,7 @@ describe('the profile pill', () => {
   it('deletes another learner only after a second, confirming tap', async () => {
     const onChange = mount(state('default', maya, leo));
     call.mockResolvedValueOnce(state('default', maya));
-    await click(root.querySelector('.profile-pill'));
+    await click(root.querySelector('.open-learners'));
     await click(labelled(/Delete Leo/));
     expect(call).not.toHaveBeenCalled();
     await click(labelled(/Confirm: delete Leo/));

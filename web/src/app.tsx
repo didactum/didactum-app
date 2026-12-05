@@ -4,7 +4,6 @@ import { askedByClick } from './channel';
 import { AirDropToast } from './components/AirDropToast';
 import { ChatPane } from './components/ChatPane';
 import { ConceptGraph } from './components/ConceptGraph';
-import { EnginePicker } from './components/EnginePicker';
 import { ExplainerStage, type StageTarget } from './components/ExplainerStage';
 import { Icon } from './components/Icons';
 import { KioskModal } from './components/KioskModal';
@@ -15,16 +14,16 @@ import { OmlxSetupModal } from './components/OmlxSetupModal';
 import { ProfileSwitcher } from './components/ProfileSwitcher';
 import { ReviewDeck } from './components/ReviewDeck';
 import { SearchPalette } from './components/SearchPalette';
-import { UpdatePill } from './components/UpdatePill';
+import { StudioMenu } from './components/StudioMenu';
 import { IconButton, notify, Toasts } from './components/ui';
 import { useChat } from './hooks/useChat';
 import { detectLocale, hasChosenLocale, isRtl, type Locale, matchLocale, setLocale, t, useLocale } from './i18n';
-import { aiStatus, tutorDisplayName } from './lib/format';
+import { activeCli, detectUnified, type Engines, fetchEngines, tutorName as engineTutorName } from './lib/engines';
+import { aiStatus } from './lib/format';
 import { applyTheme, readPref, storedTheme, writePref } from './lib/prefs';
 import { installErrorReporting } from './lib/telemetry';
 import { turnActive } from './lib/stream';
 import type {
-  AgyStatus,
   AirDropArrival,
   ExplainerDetail,
   InstallProgress,
@@ -106,14 +105,11 @@ function Studio(props: StudioProps) {
   const locale = useLocale();
   const rtl = isRtl(locale);
   const [status, setStatus] = useState<OmlxStatus | null>(null);
-  const [agy, setAgy] = useState<AgyStatus | null>(null);
-  const offlineMode = status?.offlineMode ?? agy?.offlineMode ?? true;
-  const agyActive = Boolean(agy?.installed && agy.engineProvider === 'agy');
-  const activeAgyModel = agy?.models.find((m) => m.id === (agy.agyModel ?? agy.defaultModel));
-  const tutorName =
-    agyActive && !offlineMode
-      ? activeAgyModel?.label.replace(/\s*\((low|medium|high|xhigh|max)\)\s*$/i, '').trim() || 'agy'
-      : tutorDisplayName(status);
+  const [engines, setEngines] = useState<Engines | null>(null);
+  const offlineMode = status?.offlineMode ?? engines?.offlineMode ?? true;
+  // A cloud CLI (agy or Claude) answers instead of the local model.
+  const cliActive = activeCli(engines) !== null;
+  const tutorName = engineTutorName(engines && { ...engines, offlineMode }, status);
   const chat = useChat(tutorName);
   const [theme, setTheme] = useState<Theme>(storedTheme);
   const [thinking, setThinking] = useState(false);
@@ -134,6 +130,7 @@ function Studio(props: StudioProps) {
   const [kiosk, setKiosk] = useState<KioskStatus | null>(props.kioskSeed);
   const [kioskDialog, setKioskDialog] = useState<'unlock' | 'setup' | null>(null);
   const [profileOpen, setProfileOpen] = useState(false);
+  const [learnersOpen, setLearnersOpen] = useState(false);
   const [arrivals, setArrivals] = useState<AirDropArrival[]>([]);
   const [allowAirdrop, setAllowAirdrop] = useState(true);
   const locked = kiosk?.active === true;
@@ -248,9 +245,8 @@ function Studio(props: StudioProps) {
       // A reloaded WebView must come back locked, so the lock is read with everything else.
       call<KioskStatus>('kiosk_status').catch(() => null),
       call<LearnerProfile>('get_learner_profile').catch(() => null),
-      call<AgyStatus>('agy_status').catch(() => null),
     ]).then(
-      ([settings, omlx, lock, profile, agyInfo]) => {
+      async ([settings, omlx, lock, profile]) => {
         if (profile) {
           profileRef.current = profile;
           const stored = matchLocale(profile.language) ?? 'en';
@@ -260,14 +256,17 @@ function Studio(props: StudioProps) {
           else setLocale(stored);
         }
         setStatus(omlx);
-        if (agyInfo) setAgy(agyInfo);
         if (lock) setKiosk(lock);
         setAllowAirdrop(settings.kioskAllowAirdrop !== false);
         if (settings.theme === 'light' || settings.theme === 'dark') setTheme(settings.theme);
         setThinking(settings.thinkingEnabled === true);
-        const agyReady = Boolean(agyInfo?.installed && agyInfo.engineProvider === 'agy' && !omlx.offlineMode);
+        // Settings say which engine API the backend speaks; only then is it asked.
+        detectUnified(settings);
+        const found = await fetchEngines().catch(() => null);
+        if (found) setEngines(found);
+        const cliReady = activeCli(found) !== null && !omlx.offlineMode;
         const readyInEnvironment =
-          agyReady || (omlx.running && Boolean(omlx.activeModel || omlx.loadedModels.length > 0));
+          cliReady || (omlx.running && Boolean(omlx.activeModel || omlx.loadedModels.length > 0));
         if (readyInEnvironment) {
           if (!settings.onboardingCompleted) {
             call('update_settings', { onboardingCompleted: true }).catch(() => {});
@@ -294,7 +293,7 @@ function Studio(props: StudioProps) {
         libraryChanged,
         omlxStatus: (next) => {
           setStatus(next);
-          setAgy((prev) => (prev ? { ...prev, offlineMode: next.offlineMode } : prev));
+          setEngines((prev) => (prev ? { ...prev, offlineMode: next.offlineMode } : prev));
         },
         kioskStatus: applyKiosk,
         kioskUnlockRequested: () => {
@@ -312,7 +311,7 @@ function Studio(props: StudioProps) {
         reconnected: () => {
           libraryChanged();
           refreshStatus();
-          call<AgyStatus>('agy_status').then(setAgy, () => {});
+          fetchEngines().then((found) => found && setEngines(found), () => {});
           call<KioskStatus>('kiosk_status').then(applyKiosk, () => {});
         },
       }),
@@ -438,7 +437,7 @@ function Studio(props: StudioProps) {
     // Anything short of a click inside the explainer leaves the prompt waiting in the composer.
     const clicked = askedByClick(navigator.userActivation?.isActive, performance.now() - ownInput.current);
     const busy = chat.turn?.status === 'streaming' || chat.turn?.status === 'stopping';
-    const engineReady = agyActive ? !offlineMode : aiStatus(status).state === 'ready';
+    const engineReady = cliActive ? !offlineMode : aiStatus(status).state === 'ready';
     if (clicked && !busy && engineReady) {
       void chat.send(prompt, { activeExplainerId: source.id });
     } else {
@@ -459,7 +458,7 @@ function Studio(props: StudioProps) {
     });
   };
 
-  const ready = agyActive ? !offlineMode : aiStatus(status).state === 'ready';
+  const ready = cliActive ? !offlineMode : aiStatus(status).state === 'ready';
   const focused = focus && mode === 'studio' && target !== null;
   // `explainer` is whatever loaded last. While another one loads, or when it fails to open, the
   // chat must not keep pointing the tutor at the previous one.
@@ -473,26 +472,12 @@ function Studio(props: StudioProps) {
         <p class="titlebar-title" data-tauri-drag-region dir="auto">
           {mode === 'review' ? t('app.review') : mode === 'graph' ? t('app.conceptGraph') : (onStage?.title ?? t('app.studio'))}
         </p>
-        <ProfileSwitcher profiles={props.profiles} locked={locked} onChange={props.onProfiles} />
-        <EnginePicker agy={agy} omlx={status} offlineMode={offlineMode} onChange={setAgy} />
-        <button type="button" class="titlebar-search" onClick={() => setSearching(true)}>
-          <Icon name="search" size={13} />
-          <span>{t('app.search')}</span>
-          <kbd>⌘K</kbd>
-        </button>
-        {locked ? (
+        {locked && (
           <button type="button" class="kiosk-pill" onClick={toggleKiosk} title={t('app.kioskUnlockTitle')}>
-            <Icon name="lock" size={13} />
+            <Icon name="lock" size={12} />
             <span>{t('app.kioskLocked')}</span>
           </button>
-        ) : (
-          kiosk && <IconButton icon="lock" label={t('app.kioskShortcut')} onClick={toggleKiosk} />
         )}
-        <IconButton
-          icon={theme === 'dark' ? 'sun' : 'moon'}
-          label={theme === 'dark' ? t('app.toLight') : t('app.toDark')}
-          onClick={() => changeTheme(theme === 'dark' ? 'light' : 'dark')}
-        />
       </header>
 
       <NavRail
@@ -503,9 +488,7 @@ function Studio(props: StudioProps) {
         subjects={subjects}
         conversations={chat.conversations}
         activeConversationId={chat.activeId}
-        status={status}
         tutorName={tutorName}
-        kiosk={kiosk}
         onFilter={applyFilter}
         onSearch={() => setSearching(true)}
         onNewChat={newChat}
@@ -515,12 +498,26 @@ function Studio(props: StudioProps) {
           void chat.select(id);
         }}
         onDeleteChat={(id) => void chat.remove(id)}
-        onOpenSettings={openSetup}
-        onOpenProfile={() => setProfileOpen(true)}
-        onToggleKiosk={toggleKiosk}
-        onShareApp={!locked || allowAirdrop ? shareApp : undefined}
         onLibraryChanged={libraryChanged}
-        onLanguage={changeLanguage}
+        footer={
+          <StudioMenu
+            profiles={props.profiles}
+            engines={engines}
+            omlx={status}
+            theme={theme}
+            locked={locked}
+            kioskAvailable={kiosk !== null}
+            collapsed={railCollapsed}
+            onEngines={setEngines}
+            onTheme={changeTheme}
+            onLanguage={changeLanguage}
+            onSwitchLearner={() => setLearnersOpen(true)}
+            onLearningProfile={() => setProfileOpen(true)}
+            onToggleKiosk={toggleKiosk}
+            onShare={!locked || allowAirdrop ? shareApp : undefined}
+            onOpenSettings={openSetup}
+          />
+        }
       />
 
       <main class="workspace">
@@ -548,8 +545,8 @@ function Studio(props: StudioProps) {
               onSetupAi={locked ? undefined : openSetup}
               thinking={thinking}
               onThinking={changeThinking}
-              agyActive={agyActive}
-              agyOfflineBlocked={agyActive && offlineMode}
+              agyActive={cliActive}
+              agyOfflineBlocked={cliActive && offlineMode}
             />
             <div
               class="splitter"
@@ -628,7 +625,14 @@ function Studio(props: StudioProps) {
           onClose={closeSetup}
         />
       )}
-      <UpdatePill hidden={locked} />
+      {learnersOpen && props.profiles && (
+        <ProfileSwitcher
+          state={props.profiles}
+          locked={locked}
+          onChange={props.onProfiles}
+          onClose={() => setLearnersOpen(false)}
+        />
+      )}
       {profileOpen && (
         <LearnerProfileModal
           tutorName={tutorName}

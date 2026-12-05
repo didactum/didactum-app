@@ -33,12 +33,20 @@ body,
   display: flex;
   align-items: center;
   gap: 10px;
-  /* Physical on purpose: the window's traffic lights sit on the left in every language. */
-  padding: 0 10px 0 84px;
+  /* Physical on purpose: the window's traffic lights sit on the left in every language. Both
+     sides match, so the lesson title sits in the true centre of the window. */
+  padding: 0 84px;
   background: var(--panel);
   border-bottom: 1px solid var(--line);
   user-select: none;
   -webkit-user-select: none;
+}
+
+/* Mirrors the sidebar toggle, keeping the title centred. */
+.titlebar::after {
+  content: '';
+  flex: none;
+  width: 28px;
 }
 
 .titlebar-title {
@@ -52,25 +60,6 @@ body,
   text-align: center;
   font-family: var(--serif);
   color: var(--ink-muted);
-}
-
-.titlebar-search {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  height: 25px;
-  padding-block: 0;
-  padding-inline: 9px 6px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-small);
-  background: var(--canvas);
-  color: var(--ink-muted);
-  font-size: 12px;
-}
-
-.titlebar-search:hover {
-  border-color: var(--line-strong);
-  color: var(--ink);
 }
 
 /* ---- navigation rail ---- */
@@ -260,23 +249,7 @@ body,
   padding: 3px 0;
 }
 
-.ai-pill {
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  margin: 8px 10px 10px;
-  padding: 8px 11px;
-  border-radius: 99px;
-  border: 1px solid var(--line-strong);
-  background: var(--card);
-  font-weight: 600;
-}
-
-.ai-pill .ellipsis {
-  flex: 1;
-}
-
+/* The engine's status light, beside its name in the Studio menu. */
 .ai-light {
   flex: none;
   width: 8px;
@@ -295,7 +268,6 @@ body,
 }
 
 .ai-setup {
-  border-color: var(--accent);
   color: var(--accent);
 }
 
@@ -316,9 +288,8 @@ body,
   .rail-new span,
   .rail-item > span:not(.count),
   .rail-section,
-  .ai-pill .ellipsis,
-  .rail-item kbd,
-  .ai-light {
+  .studio-anchor-text,
+  .studio-anchor-chevron {
     display: none;
   }
   .rail-head,
@@ -345,9 +316,11 @@ body,
     padding: 0 4px;
     font-size: 10px;
   }
-  .ai-pill {
-    justify-content: center;
+  .rail-foot {
     margin-inline: 8px;
+  }
+  .studio-anchor {
+    justify-content: center;
     padding-inline: 0;
   }
 }
@@ -1041,80 +1014,38 @@ button.tool-pill:hover {
   .app:not(.focused) {
     --rail: 58px;
   }
-  .app:not(.focused) .rail :is(.wordmark, .rail-search span, .rail-search kbd, .rail-new span, .rail-section, .ai-pill .ellipsis, .rail-item kbd),
-  .app:not(.focused) .rail .rail-item > span:not(.count) {
+  .app:not(.focused) .rail :is(.wordmark, .rail-search span, .rail-search kbd, .rail-new span, .rail-section),
+  .app:not(.focused) .rail .rail-item > span:not(.count),
+  .app:not(.focused) .rail :is(.studio-anchor-text, .studio-anchor-chevron) {
     display: none;
   }
-  .titlebar-search span {
-    display: none;
+  .app:not(.focused) .studio-anchor {
+    justify-content: center;
+    padding-inline: 0;
   }
-}
-
-/* ---- rail footer: profile and kiosk ---- */
-
-.rail-foot {
-  flex: none;
-  margin: 0 10px;
-  padding-top: 8px;
-  border-top: 1px solid var(--line);
-}
-
-/* The language picker looks like the rail items around it; the native select keeps it accessible. */
-.language-picker {
-  cursor: pointer;
-}
-
-.language-picker select {
-  flex: 1;
-  min-width: 0;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  cursor: pointer;
-  appearance: none;
-}
-
-.language-picker select:focus-visible {
-  outline: none;
-}
-
-.language-picker:has(select:focus-visible) {
-  outline: 2px solid var(--accent);
-  outline-offset: -2px;
-}
-
-.rail-item kbd {
-  margin-inline-start: auto;
-  font-size: 10px;
-  padding: 2px 4px;
-}
-
-.ai-pill.static {
-  cursor: default;
 }
 
 /* ---- kiosk: locked to studying ---- */
 
+/* The only chrome the title bar keeps while locked: a quiet way back to the educator. */
 .kiosk-pill {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  height: 25px;
-  padding: 0 11px;
+  gap: 6px;
+  height: 24px;
+  margin-inline-start: auto;
+  padding: 0 10px;
   border-radius: 99px;
-  border: 1px solid var(--accent);
   background: var(--accent-soft);
   color: var(--accent);
-  font-size: 12px;
-  font-weight: 700;
+  font-size: 11.5px;
+  font-weight: 600;
   white-space: nowrap;
+  transition: background-color 140ms var(--ease);
 }
 
 .kiosk-pill:hover {
-  background: var(--accent);
-  color: var(--on-accent);
+  background: color-mix(in srgb, var(--accent) 24%, transparent);
 }
 
 /* A full-screen window on a notched MacBook: the bar grows by the notch's height, the title sits
@@ -1133,59 +1064,8 @@ button.tool-pill:hover {
   line-height: 38px;
 }
 
-.kiosk .titlebar-search {
-  margin-inline-start: auto;
-}
-
-/* ---- app update: a quiet pill, never a modal ---- */
-
-.update-pill {
-  position: fixed;
-  inset-inline-end: 16px;
-  bottom: 16px;
-  z-index: 55;
-  display: grid;
-  justify-items: end;
-  gap: 6px;
-  max-width: min(320px, calc(100vw - 32px));
-}
-
-.update-pill-face {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 3px 10px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  background: var(--panel);
-  color: var(--ink-muted);
-  font-size: 12px;
-  opacity: 0.8;
-  cursor: pointer;
-}
-
-.update-pill-face:hover,
-.update-pill-face:focus-visible {
-  opacity: 1;
-}
-
-.update-pill-face svg {
-  width: 13px;
-  height: 13px;
-}
-
-.update-pill-detail {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 10px;
-  border-radius: 10px;
-  background: var(--panel);
-  box-shadow: var(--shadow);
-}
-
-.update-pill-detail small {
-  color: var(--ink-muted);
+.kiosk .titlebar::after {
+  display: none;
 }
 
 .composer-tools {
@@ -1199,183 +1079,380 @@ button.tool-pill:hover {
   font-size: 12px;
 }
 
-/* ---- learner profiles ---- */
+/* ---- Studio menu: one calm anchor for everything that is not learning ---- */
 
-.profile-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  max-width: 180px;
-  height: 25px;
-  padding: 0 11px 0 9px;
-  border-radius: 99px;
-  border: 1px solid var(--line);
-  background: var(--canvas);
-  color: var(--ink);
-  font-size: 12px;
-  font-weight: 600;
-  white-space: nowrap;
+.rail-foot {
+  flex: none;
+  margin: 0 10px;
+  padding: 6px 0 10px;
+  border-top: 1px solid var(--line);
 }
 
-.profile-pill:hover {
-  border-color: var(--line-strong);
-}
-
-/* ---- Kiosk-safe engine / model / effort picker ---- */
-
-.engine-anchor {
+.studio-menu-anchor {
   position: relative;
 }
 
-.engine-pill {
-  display: inline-flex;
+.studio-anchor {
+  position: relative;
+  display: flex;
   align-items: center;
-  gap: 6px;
-  max-width: 260px;
-  height: 25px;
-  padding: 0 9px;
-  border-radius: 99px;
-  border: 1px solid var(--line);
-  background: var(--canvas);
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  padding-block: 6px;
+  padding-inline: 10px 8px;
+  border-radius: var(--radius);
   color: var(--ink);
-  font-size: 12px;
-  font-weight: 600;
-  white-space: nowrap;
+  transition: background-color 140ms var(--ease);
 }
 
-.engine-pill.agy {
-  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+.studio-anchor:hover,
+.studio-anchor[aria-expanded='true'] {
   background: var(--accent-soft);
 }
 
-.engine-pill:hover {
-  border-color: var(--line-strong);
+.studio-anchor > .dot {
+  width: 10px;
+  height: 10px;
 }
 
-.engine-popover {
-  inset-inline-start: auto;
-  inset-inline-end: 0;
-  z-index: 40;
-  width: 320px;
-  gap: 12px;
-}
-
-.engine-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.engine-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 7px;
-  border-radius: 99px;
-  background: var(--card);
-  border: 1px solid var(--line);
-  color: var(--ink-muted);
-  font-size: 10.5px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.engine-provider-toggle {
+.studio-anchor-text {
+  flex: 1;
+  min-width: 0;
   display: grid;
-  grid-template-columns: 1fr 1fr;
-}
-
-.engine-provider-toggle button:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-.engine-section {
-  display: grid;
-  gap: 6px;
-}
-
-.engine-section-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--ink-muted);
-}
-
-.engine-search {
-  width: 100%;
-  padding: 5px 8px;
-  border-radius: var(--radius-small);
-  border: 1px solid var(--line);
-  background: var(--canvas);
-  color: var(--ink);
-  font-size: 12px;
-}
-
-.engine-model-list {
-  max-height: 210px;
-  overflow-y: auto;
-  display: grid;
-  gap: 6px;
-  padding: 4px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-small);
-  background: var(--canvas);
-}
-
-.engine-model-group {
-  display: grid;
-  gap: 2px;
-}
-
-.engine-group-label {
-  padding: 2px 6px;
-  font-size: 10.5px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--ink-muted);
-}
-
-.engine-model-option {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  width: 100%;
-  padding: 5px 8px;
-  border-radius: var(--radius-small);
-  font-size: 12.5px;
+  gap: 1px;
   text-align: start;
 }
 
-.engine-model-option:hover {
-  background: var(--accent-soft);
+.studio-anchor-name {
+  font-weight: 600;
+  line-height: 1.25;
 }
 
-.engine-model-option[aria-selected='true'] {
-  background: var(--card);
-  font-weight: 600;
+.studio-anchor-engine,
+.studio-row-value {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--ink-muted);
+  font-size: 11.5px;
+  line-height: 1.3;
+}
+
+.studio-anchor-engine .ai-light,
+.studio-row-value .ai-light {
+  width: 6px;
+  height: 6px;
+}
+
+.studio-anchor-engine.ai-setup,
+.studio-row-value.ai-setup {
   color: var(--accent);
 }
 
-.engine-effort-toggle {
-  display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-}
-
-.engine-effort-toggle button {
-  padding: 4px 2px;
-  font-size: 11px;
-  text-align: center;
-}
-
-.engine-note {
-  font-size: 12px;
+.studio-anchor-chevron {
   color: var(--ink-muted);
-  line-height: 1.4;
+}
+
+/* A staged update: one small dot, never a banner. */
+.studio-update-dot {
+  position: absolute;
+  top: 7px;
+  inset-inline-end: 6px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--panel);
+}
+
+.studio-avatar {
+  --learner: #4f46e5;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--learner) 26%, var(--card));
+  box-shadow: inset 0 0 0 1.5px var(--learner);
+  color: var(--ink);
+  font: 600 12px/1 var(--sans);
+}
+
+.studio-avatar.large {
+  width: 36px;
+  height: 36px;
+  font: 700 15px/1 var(--serif);
+}
+
+.rail-collapsed:not(.focused) .studio-anchor {
+  min-height: 40px;
+}
+
+/* The layer itself: fixed to the viewport so the rail never clips it. */
+.studio-menu {
+  position: fixed;
+  z-index: 60;
+  display: grid;
+  width: min(300px, calc(100vw - 16px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 6px;
+  background: var(--panel);
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+  transform-origin: bottom left;
+  animation: studio-in 200ms var(--ease);
+}
+
+[dir='rtl'] .studio-menu {
+  transform-origin: bottom right;
+}
+
+@keyframes studio-in {
+  from {
+    opacity: 0.35;
+    transform: translateY(6px) scale(0.985);
+  }
+}
+
+.studio-learner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 8px 10px;
+}
+
+.studio-learner-text {
+  display: grid;
+  min-width: 0;
+}
+
+.studio-learner-text strong {
+  font: 700 15px/1.25 var(--serif);
+}
+
+.studio-learner-text small {
+  color: var(--ink-muted);
+  font-size: 11.5px;
+}
+
+.studio-learner-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  padding: 0 6px 8px;
+}
+
+.studio-chip {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 0;
+  height: 30px;
+  padding-inline: 8px;
+  border-radius: var(--radius-small);
+  border: 1px solid var(--line);
+  background: var(--card);
+  font-size: 12px;
+  font-weight: 600;
+  transition: background-color 140ms var(--ease), border-color 140ms var(--ease);
+}
+
+.studio-chip:hover {
+  background: var(--card-hover);
+  border-color: var(--line-strong);
+}
+
+.studio-chip > .icon {
+  color: var(--ink-muted);
+}
+
+/* Groups are separated by a hairline, not by labels: each row names itself. */
+.studio-group,
+.studio-update {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
+
+.studio-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 32px;
+  padding: 6px 8px;
+  border-radius: var(--radius-small);
+  color: var(--ink);
+  text-align: start;
+  transition: background-color 120ms var(--ease);
+}
+
+.studio-row > .icon:first-child,
+.studio-row-end {
+  color: var(--ink-muted);
+}
+
+.studio-row > .ellipsis {
+  flex: 1;
+}
+
+button.studio-row:hover:not(:disabled) {
+  background: var(--accent-soft);
+}
+
+.studio-row:focus-visible,
+.studio-chip:focus-visible {
+  outline-offset: -2px;
+}
+
+.studio-row.static {
+  cursor: default;
+}
+
+.studio-row-value {
+  max-width: 55%;
+  font-size: 12px;
+}
+
+.studio-row kbd {
+  font-size: 10px;
+  padding: 2px 4px;
+}
+
+.studio-tutor {
+  display: grid;
+  gap: 10px;
+  margin: 2px 0 6px;
+  padding: 10px;
+  border-radius: var(--radius-small);
+  background: var(--canvas);
+}
+
+.studio-providers {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+}
+
+.studio-providers button,
+.studio-efforts button {
+  padding: 4px 6px;
+  font-size: 12px;
+  text-align: center;
+  white-space: nowrap;
+}
+
+.studio-providers button:disabled {
+  cursor: not-allowed;
+}
+
+.studio-field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 5px 4px;
+}
+
+.studio-field-label {
+  grid-column: 1 / -1;
+  color: var(--ink-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.studio-efforts {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: repeat(var(--efforts, 4), minmax(0, 1fr));
+}
+
+.studio-note {
+  color: var(--ink-muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.studio-note.quiet {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+}
+
+/* Native selects keep the platform's keyboard and screen-reader behaviour; only the face is ours. */
+.studio-select {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.studio-select select {
+  appearance: none;
+  padding-block: 5px;
+  padding-inline: 9px 26px;
+  font-size: 12.5px;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.studio-select > .icon {
+  position: absolute;
+  inset-inline-end: 8px;
+  color: var(--ink-muted);
+  pointer-events: none;
+}
+
+.studio-language > .icon:first-child {
+  inset-inline: 9px auto;
+}
+
+.studio-language select {
+  padding-inline-start: 29px;
+}
+
+.studio-prefs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 6px 6px;
+}
+
+.studio-language {
+  flex: 1;
+}
+
+.studio-theme {
+  flex: none;
+  padding: 2px;
+}
+
+.studio-theme button {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 26px;
+  padding: 0;
+}
+
+.studio-update {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 8px 4px;
+  font-size: 12.5px;
+}
+
+.studio-update > .icon {
+  color: var(--accent);
+}
+
+.studio-update > .ellipsis {
+  flex: 1;
 }

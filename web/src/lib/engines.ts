@@ -1,0 +1,229 @@
+// One view of the tutor engines, whichever backend answers: today's `agy_status`, or the unified
+// `engines_status` that adds the Claude Code CLI. The Studio menu reads only this shape.
+
+import { call } from '../api';
+import type { AgyEffort, AgyStatus, OmlxStatus, Settings } from '../types';
+import { aiStatus, modelShortName, servedModel, tutorDisplayName, type AiState } from './format';
+
+export type Provider = 'omlx' | 'agy' | 'claude';
+export type CliProvider = Exclude<Provider, 'omlx'>;
+
+/** Every effort a CLI may accept, weakest first. */
+export const EFFORTS: readonly AgyEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+const EFFORT_SUFFIX = /-(low|medium|high|xhigh|max)$/i;
+const LABEL_SUFFIX = /\s*\((low|medium|high|xhigh|max)\)\s*$/i;
+
+/** A base model (`gemini-4-neon`) with the efforts it really supports. */
+export interface CliModel {
+  id: string;
+  label: string;
+  efforts: AgyEffort[];
+  /** CLI ids per effort, when the CLI lists one model per effort (`gemini-4-neon-high`). */
+  variants: Partial<Record<AgyEffort, string>>;
+}
+
+export interface CliEngine {
+  installed: boolean;
+  models: CliModel[];
+  /** Efforts the CLI takes for a model that lists none of its own. */
+  efforts: AgyEffort[];
+  /** The selected base model id. */
+  model: string | null;
+  effort: AgyEffort;
+  error: string | null;
+}
+
+export interface Engines {
+  provider: Provider;
+  offlineMode: boolean;
+  agy: CliEngine | null;
+  claude: CliEngine | null;
+}
+
+const isEffort = (value: unknown): value is AgyEffort =>
+  typeof value === 'string' && (EFFORTS as readonly string[]).includes(value);
+
+const efforts = (raw: unknown): AgyEffort[] =>
+  Array.isArray(raw) ? EFFORTS.filter((e) => raw.includes(e)) : [];
+
+const str = (value: unknown): string | null => (typeof value === 'string' && value.trim() ? value : null);
+
+export const stripEffort = (id: string): string => id.replace(EFFORT_SUFFIX, '');
+
+/** `Gemini 4 Neon (High)` -> `Gemini 4 Neon`; an id without a label becomes `gemini-4-neon`. */
+export const cleanLabel = (label: string | null | undefined, id: string): string =>
+  (label ?? '').replace(LABEL_SUFFIX, '').trim() || stripEffort(id);
+
+/**
+ * Collapses one-model-per-effort listings into base models. A backend that already groups them
+ * (each model carrying `efforts`) passes through untouched.
+ */
+export function groupModels(raw: unknown): CliModel[] {
+  if (!Array.isArray(raw)) return [];
+  const byBase = new Map<string, CliModel>();
+  for (const entry of raw) {
+    const record = (entry ?? {}) as { id?: unknown; label?: unknown; efforts?: unknown };
+    const id = str(record.id);
+    if (!id) continue;
+    const own = efforts(record.efforts);
+    const suffix = EFFORT_SUFFIX.exec(id)?.[1]?.toLowerCase();
+    const grouped = Array.isArray(record.efforts) || !isEffort(suffix);
+    const base = grouped ? id : stripEffort(id);
+    const model = byBase.get(base) ?? { id: base, label: cleanLabel(str(record.label), base), efforts: [], variants: {} };
+    if (grouped) {
+      model.efforts = EFFORTS.filter((e) => model.efforts.includes(e) || own.includes(e));
+    } else {
+      model.variants[suffix] = id;
+      model.efforts = EFFORTS.filter((e) => model.efforts.includes(e) || e === suffix);
+    }
+    byBase.set(base, model);
+  }
+  return [...byBase.values()];
+}
+
+/** The efforts the pills offer for a model: its own, else whatever the CLI takes. */
+export function effortsFor(engine: CliEngine, modelId: string | null): AgyEffort[] {
+  const model = engine.models.find((m) => m.id === modelId);
+  return model?.efforts.length ? model.efforts : engine.efforts;
+}
+
+/** The nearest supported effort, preferring the stronger one on a tie. */
+export function clampEffort(effort: AgyEffort, supported: readonly AgyEffort[]): AgyEffort {
+  if (supported.length === 0 || supported.includes(effort)) return effort;
+  const want = EFFORTS.indexOf(effort);
+  return [...supported].sort(
+    (a, b) => Math.abs(EFFORTS.indexOf(a) - want) - Math.abs(EFFORTS.indexOf(b) - want) || EFFORTS.indexOf(b) - EFFORTS.indexOf(a),
+  )[0];
+}
+
+function cliEngine(raw: unknown, selectedModel: unknown, selectedEffort: unknown): CliEngine | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const record = raw as { installed?: unknown; models?: unknown; efforts?: unknown; defaultModel?: unknown; error?: unknown };
+  const models = groupModels(record.models);
+  const wanted = str(selectedModel) ?? str(record.defaultModel);
+  const model =
+    (wanted && (models.find((m) => m.id === wanted) ?? models.find((m) => m.id === stripEffort(wanted)))?.id) ||
+    models[0]?.id ||
+    null;
+  const engine: CliEngine = {
+    installed: record.installed === true,
+    models,
+    efforts: efforts(record.efforts),
+    model,
+    effort: isEffort(selectedEffort) ? selectedEffort : 'medium',
+    error: str(record.error),
+  };
+  engine.effort = clampEffort(engine.effort, effortsFor(engine, model));
+  return engine;
+}
+
+const provider = (value: unknown): Provider => (value === 'agy' || value === 'claude' ? value : 'omlx');
+
+/** Today's `agy_status` reply. */
+export function fromAgyStatus(agy: AgyStatus): Engines {
+  return {
+    provider: provider(agy.engineProvider),
+    offlineMode: agy.offlineMode,
+    agy: cliEngine(agy, agy.agyModel, agy.agyEffort),
+    claude: null,
+  };
+}
+
+/** `engines_status`: `{ provider, offlineMode, omlx, agy, claude, agyModel, agyEffort, claudeModel, claudeEffort }`. */
+export function fromEnginesStatus(raw: Record<string, unknown>): Engines {
+  return {
+    provider: provider(raw.provider ?? raw.engineProvider),
+    offlineMode: raw.offlineMode !== false,
+    agy: cliEngine(raw.agy, raw.agyModel, raw.agyEffort),
+    claude: cliEngine(raw.claude, raw.claudeModel, raw.claudeEffort),
+  };
+}
+
+const looksUnified = (raw: Record<string, unknown>) => 'provider' in raw && ('agy' in raw || 'claude' in raw);
+
+/** Either reply shape, or null when it is neither. */
+export function normalizeEngines(raw: unknown): Engines | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const record = raw as Record<string, unknown>;
+  if (looksUnified(record)) return fromEnginesStatus(record);
+  if ('installed' in record && 'engineProvider' in record) return fromAgyStatus(raw as AgyStatus);
+  return null;
+}
+
+/**
+ * Whether the backend speaks `engines_status`. Settings that carry a Claude selection come from a
+ * backend that has it; asking an older one would only earn a 404.
+ */
+let unified = false;
+export const detectUnified = (settings: Partial<Settings> | Record<string, unknown> | null | undefined): boolean =>
+  (unified = Boolean(settings && ('claudeModel' in settings || 'claudeEffort' in settings)));
+
+export async function fetchEngines(): Promise<Engines | null> {
+  if (unified) return normalizeEngines(await call<unknown>('engines_status'));
+  return normalizeEngines(await call<unknown>('agy_status'));
+}
+
+/** Installed CLI providers, in the order the selector shows them. */
+export function installedProviders(engines: Engines | null): CliProvider[] {
+  if (!engines) return [];
+  return (['agy', 'claude'] as const).filter((p) => engines[p]?.installed);
+}
+
+/** The engine the tutor actually answers with: a CLI only when it is installed. */
+export function activeCli(engines: Engines | null): CliEngine | null {
+  if (!engines || engines.provider === 'omlx') return null;
+  const engine = engines[engines.provider];
+  return engine?.installed ? engine : null;
+}
+
+export interface Selection {
+  provider: Provider;
+  model?: string | null;
+  effort?: AgyEffort;
+}
+
+/** The `set_inference_selection` arguments for a choice, resolving per-effort CLI ids. */
+export function selectionArgs(engines: Engines, next: Selection): Record<string, unknown> {
+  if (next.provider === 'omlx') return { provider: 'omlx' };
+  const engine = engines[next.provider];
+  const modelId = next.model ?? engine?.model ?? null;
+  const supported = engine ? effortsFor(engine, modelId) : [];
+  const effort = clampEffort(next.effort ?? engine?.effort ?? 'medium', supported);
+  const model = engine?.models.find((m) => m.id === modelId);
+  const cliId = model?.variants[effort] ?? modelId ?? undefined;
+  return next.provider === 'agy'
+    ? { provider: 'agy', agyModel: cliId, agyEffort: effort }
+    : { provider: 'claude', claudeModel: cliId, claudeEffort: effort };
+}
+
+/** Applies a selection and returns the engines as the backend now sees them. */
+export async function applySelection(engines: Engines, next: Selection): Promise<Engines> {
+  const reply = await call<unknown>('set_inference_selection', selectionArgs(engines, next));
+  const parsed = normalizeEngines(reply);
+  // A unified backend that still answers with the agy-only shape is re-read in full.
+  if (parsed && (!unified || looksUnified(reply as Record<string, unknown>))) return parsed;
+  return (await fetchEngines()) ?? engines;
+}
+
+/** The selected CLI model's clean name (`Gemini 4 Neon`, `Claude Sonnet`). */
+export function cliLabel(engines: Engines | null): string | null {
+  const cli = activeCli(engines);
+  if (!cli) return null;
+  return cli.models.find((m) => m.id === cli.model)?.label || (engines!.provider === 'claude' ? 'Claude' : 'agy');
+}
+
+/** What the tutor is called in copy: the CLI model's clean name, or the local model's family. */
+export function tutorName(engines: Engines | null, omlx: OmlxStatus | null): string {
+  const cli = cliLabel(engines);
+  return cli && !engines!.offlineMode ? cli : tutorDisplayName(omlx);
+}
+
+/** A one-word engine status for the Studio anchor's quiet sub-label, with its light. */
+export function engineSummary(engines: Engines | null, omlx: OmlxStatus | null): { state: AiState; label: string; title: string } {
+  const cli = cliLabel(engines);
+  if (cli) return { state: engines!.offlineMode ? 'offline' : 'ready', label: cli, title: cli };
+  const ai = aiStatus(omlx);
+  const short = modelShortName(servedModel(omlx));
+  return { state: ai.state, label: ai.state === 'ready' && short ? short : ai.label, title: ai.label };
+}
