@@ -391,18 +391,44 @@ async function main() {
 
     // Wait for initial oMLX status: because oMLX + Inkling are already running,
     // Didactum must NOT pop up the first-run install wizard!
-    await waitFor('initial oMLX status loaded', () => cdp.eval(`
-      document.body.textContent.includes('Ready · Inkling')
-    `, sessionId));
+    // The single Studio anchor reports the engine quietly: a ready light and the model's family.
+    const studioAnchor = `document.querySelector('[data-testid="studio-menu-trigger"]')`;
+    await waitFor('initial oMLX status loaded', () => cdp.eval(`(() => {
+      const anchor = ${studioAnchor};
+      return Boolean(anchor && anchor.querySelector('[data-ai="ready"]') && /Inkling/.test(anchor.textContent || ''));
+    })()`, sessionId));
     await new Promise((r) => setTimeout(r, 250));
     const unwantedSetup = await cdp.eval(`Boolean(document.querySelector('dialog[open]'))`, sessionId);
     assert.equal(unwantedSetup, false, 'Must NOT show first-run install wizard when oMLX + Inkling are already running');
 
-    // Open Local AI settings manually and prove it shows Connected Engine with NO install/download buttons
-    await cdp.eval(`(() => {
-      const btn = [...document.querySelectorAll('.rail button')].find(b => /Ready · Inkling/i.test(b.textContent || ''));
-      btn.click();
-    })()`, sessionId);
+    // "More with less": the canvas chrome is the sidebar toggle and the title; everything else
+    // that is not learning sits behind ONE anchor at the foot of the rail.
+    const chrome = await cdp.eval(`({
+      anchors: document.querySelectorAll('[data-testid="studio-menu-trigger"]').length,
+      titlebarButtons: document.querySelectorAll('.titlebar button').length,
+      footButtons: document.querySelectorAll('.rail-foot button').length,
+      legacy: document.querySelectorAll('.titlebar-search, .profile-pill, .engine-pill, .update-pill, .ai-pill, .language-picker').length,
+    })`, sessionId);
+    assert.deepEqual(chrome, { anchors: 1, titlebarButtons: 1, footButtons: 1, legacy: 0 }, `Studio chrome must be one anchor: ${JSON.stringify(chrome)}`);
+
+    // Level 1: the one progressive menu holds learner, tutor, preferences and classroom actions.
+    await cdp.eval(`${studioAnchor}.click()`, sessionId);
+    const menuText = await waitFor('Studio menu open', () => cdp.eval(`(() => {
+      const menu = document.querySelector('[data-testid="studio-menu"]');
+      return menu ? menu.textContent : null;
+    })()`, sessionId));
+    for (const part of ['Learner 1', 'Switch / Add', 'Learning Profile', 'AI Tutor', 'Ready · Inkling', 'Kiosk Mode', 'Share Didactum (AirDrop)', 'Settings & Updates']) {
+      assert.ok(menuText.includes(part), `Studio menu must offer "${part}": ${menuText}`);
+    }
+    const menuControls = await cdp.eval(`({
+      languages: document.querySelectorAll('[data-testid="studio-menu"] select[aria-label="Language"] option').length,
+      theme: document.querySelectorAll('[data-testid="studio-menu"] .studio-theme button').length,
+    })`, sessionId);
+    assert.deepEqual(menuControls, { languages: 12, theme: 2 }, 'Studio menu must carry all 12 languages and the theme toggle');
+    console.log('[e2e] Single Studio anchor + progressive menu verified (learner, AI tutor, 12 languages, theme, kiosk, AirDrop, settings)');
+
+    // Level 2: Settings & Updates opens the Local AI drawer, showing Connected Engine with NO install/download buttons
+    await cdp.eval(`document.querySelector('[data-testid="studio-menu"] [data-action="settings"]').click()`, sessionId);
     const settingsText = await waitFor('Local AI settings drawer', () => cdp.eval(`(() => {
       const d = document.querySelector('dialog[open]');
       const txt = d?.textContent || '';
@@ -410,7 +436,9 @@ async function main() {
     })()`, sessionId));
     assert.ok(!settingsText.includes('Install oMLX.app'), 'Must NOT offer Install oMLX.app when environment oMLX is detected');
     assert.ok(!settingsText.includes('Install via uv'), 'Must NOT offer Install via uv when environment oMLX is detected');
-    assert.ok(!settingsText.includes('Download'), 'Must NOT offer Download buttons when environment oMLX is detected');
+    // Strict Offline Mode's note mentions downloads; what must be absent is a Download button.
+    const downloadButtons = await cdp.eval(`[...document.querySelectorAll('dialog[open] button')].filter((b) => /Download/i.test(b.textContent || '')).length`, sessionId);
+    assert.equal(downloadButtons, 0, 'Must NOT offer Download buttons when environment oMLX is detected');
     console.log('[e2e] Verified environment-aware Connected engine UI (zero install/download prompts)');
     await cdp.eval(`(() => {
       const closeBtn = document.querySelector('dialog[open] button[aria-label="Close"]');
@@ -644,8 +672,18 @@ async function main() {
     const railChats = `document.querySelectorAll('.rail-section.chats .rail-row').length`;
     const chatsBefore = await cdp.eval(railChats, sessionId);
     assert.ok(chatsBefore > 0, 'the first learner has study chats');
-    await cdp.eval(`document.querySelector('.profile-pill').click()`, sessionId);
-    await waitFor('Profile switcher open', () => cdp.eval(`Boolean(document.querySelector('dialog[open] .profile-list'))`, sessionId));
+    // Learners are switched from the single Studio anchor: anchor -> Switch / Add -> "Who's studying?".
+    const learnerName = `document.querySelector('[data-testid="studio-menu-trigger"] .studio-anchor-name')?.textContent`;
+    const openLearners = async (label) => {
+      await cdp.eval(`document.querySelector('[data-testid="studio-menu-trigger"]').click()`, sessionId);
+      await waitFor(`${label}: Studio menu open`, () => cdp.eval(`Boolean(document.querySelector('[data-testid="studio-menu"] [data-action="switch-learner"]'))`, sessionId));
+      await cdp.eval(`document.querySelector('[data-testid="studio-menu"] [data-action="switch-learner"]').click()`, sessionId);
+      await waitFor(`${label}: profile switcher open`, () => cdp.eval(`
+        Boolean(document.querySelector('dialog[open] .profile-choice')) && !document.querySelector('[data-testid="studio-menu"]')
+      `, sessionId));
+    };
+    assert.equal(await cdp.eval(learnerName, sessionId), 'Learner 1', 'the anchor names the active learner');
+    await openLearners('Add Leo');
     await cdp.eval(`[...document.querySelectorAll('dialog[open] button')].find((b) => /Add Learner/.test(b.textContent)).click()`, sessionId);
     await waitFor('Add learner form', () => cdp.eval(`Boolean(document.querySelector('.profile-form-inline input'))`, sessionId));
     await cdp.eval(`(() => {
@@ -659,14 +697,14 @@ async function main() {
     }
     await cdp.eval(`[...document.querySelectorAll('dialog[open] button')].find((b) => /Add and switch/.test(b.textContent)).click()`, sessionId);
     await waitFor('Switched to Leo', () => cdp.eval(`
-      document.querySelector('.profile-pill')?.textContent === 'Leo' && ${railChats} === 0
+      ${learnerName} === 'Leo' && ${railChats} === 0
         && !document.querySelector('dialog[open]')
     `, sessionId));
-    await cdp.eval(`document.querySelector('.profile-pill').click()`, sessionId);
-    await waitFor('Profile switcher open again', () => cdp.eval(`Boolean(document.querySelector('dialog[open] .profile-choice'))`, sessionId));
-    await cdp.eval(`[...document.querySelectorAll('.profile-choice')].find((b) => b.textContent === 'Learner 1').click()`, sessionId);
+    await openLearners('Back to Learner 1');
+    await cdp.eval(`[...document.querySelectorAll('dialog[open] .profile-choice')].find((b) => b.textContent === 'Learner 1').click()`, sessionId);
     await waitFor('Back to the first learner', () => cdp.eval(`
-      document.querySelector('.profile-pill')?.textContent === 'Learner 1' && ${railChats} === ${chatsBefore}
+      ${learnerName} === 'Learner 1' && ${railChats} === ${chatsBefore}
+        && document.querySelectorAll('[data-testid="studio-menu-trigger"]').length === 1
     `, sessionId));
     console.log('[e2e] Learner profiles: Leo starts empty, Learner 1 gets', chatsBefore, 'chats back');
 

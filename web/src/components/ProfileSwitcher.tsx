@@ -89,47 +89,15 @@ function LearnerForm(props: {
 }
 
 export interface ProfileSwitcherProps {
-  profiles: ProfilesState | null;
+  state: ProfilesState;
   /** Kiosk Mode is on: learners can switch and add, not delete. */
   locked: boolean;
   onChange: (next: ProfilesState) => void;
-}
-
-/** The pill in the title bar and the dialog it opens. */
-export function ProfileSwitcher(props: ProfileSwitcherProps) {
-  const [open, setOpen] = useState(false);
-  const active = props.profiles?.profiles.find((p) => p.id === props.profiles?.activeProfileId);
-  if (!props.profiles || !active) return null;
-  return (
-    <>
-      <button
-        type="button"
-        class="profile-pill"
-        title={t('profiles.studyingAs', { name: active.name })}
-        aria-haspopup="dialog"
-        onClick={() => setOpen(true)}
-      >
-        <span class="dot" style={{ background: profileColor(active.color) }} />
-        <span class="ellipsis">{active.name}</span>
-      </button>
-      {open && (
-        <ProfilesDialog
-          state={props.profiles}
-          locked={props.locked}
-          onChange={props.onChange}
-          onClose={() => setOpen(false)}
-        />
-      )}
-    </>
-  );
-}
-
-function ProfilesDialog(props: {
-  state: ProfilesState;
-  locked: boolean;
-  onChange: (next: ProfilesState) => void;
   onClose: () => void;
-}) {
+}
+
+/** "Who's studying?": opened from the Studio menu's Switch / Add. */
+export function ProfileSwitcher(props: ProfileSwitcherProps) {
   const [adding, setAdding] = useState(false);
   const [editing, setEditing] = useState<string | null>(null);
   const { state } = props;
