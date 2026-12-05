@@ -1,11 +1,21 @@
 /* The studio frame: title bar, navigation rail, tutor chat and explainer canvas. */
 
+html,
+body,
+#root {
+  height: 100%;
+  max-height: 100dvh;
+  overflow: hidden;
+}
+
 .app {
   --rail: 244px;
   display: grid;
   grid-template-columns: var(--rail) minmax(0, 1fr);
   grid-template-rows: var(--titlebar) minmax(0, 1fr);
   height: 100%;
+  max-height: 100dvh;
+  overflow: hidden;
 }
 
 .app.rail-collapsed {
@@ -81,6 +91,7 @@
 }
 
 .rail-head {
+  flex: none;
   display: grid;
   gap: 8px;
   padding: 12px 10px 10px;
@@ -250,6 +261,7 @@
 }
 
 .ai-pill {
+  flex: none;
   display: flex;
   align-items: center;
   gap: 9px;
@@ -347,6 +359,7 @@
   grid-column: 2;
   min-width: 0;
   min-height: 0;
+  overflow: hidden;
   display: grid;
   grid-template: minmax(0, 1fr) / minmax(0, 1fr);
 }
@@ -355,7 +368,9 @@
   display: grid;
   grid-template-columns: minmax(280px, var(--chat-width)) 5px minmax(400px, 1fr);
   grid-template-rows: minmax(0, 1fr);
+  min-width: 0;
   min-height: 0;
+  overflow: hidden;
 }
 
 .focused .studio {
@@ -387,6 +402,7 @@
   flex-direction: column;
   min-width: 0;
   min-height: 0;
+  overflow: hidden;
 }
 
 .chat-scroll {
@@ -708,6 +724,8 @@ button.tool-pill:hover {
 }
 
 .composer-wrap {
+  flex: none;
+  min-height: 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 8px;
@@ -727,6 +745,7 @@ button.tool-pill:hover {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 6px;
+  min-height: 0;
   padding: 8px;
   background: var(--panel);
   border: 1px solid var(--line-strong);
@@ -820,6 +839,7 @@ button.tool-pill:hover {
 }
 
 .stage-head {
+  flex: none;
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
@@ -878,6 +898,7 @@ button.tool-pill:hover {
 }
 
 .stage-meta {
+  flex: none;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
