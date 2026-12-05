@@ -443,6 +443,89 @@ sleep 10
     state.shutdown().await;
 }
 
+#[tokio::test]
+async fn send_chat_message_resolves_agy_effort_suffix_without_conflict() {
+    let _lock = ENV_LOCK.lock().await;
+    let dir = TestDir::new("agy-effort-resolve");
+    let args_log = dir.path().join("invoked-args.txt");
+    let mock = write_mock_agy(
+        dir.path(),
+        "mock-agy-args",
+        &format!(
+            r#"#!/bin/sh
+if [ "$1" = "models" ]; then
+  printf "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n"
+  printf "gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)\n"
+  printf "gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n"
+  exit 0
+fi
+printf '%s\n' "$@" > "{}"
+echo '{{"event":"init"}}'
+echo '{{"event":"step_update","step_update":{{"step_type":"agent_response","state":"DONE","text_delta":"Resolved cleanly"}}}}'
+echo '{{"event":"result","result":{{"status":"SUCCESS","response":"Resolved cleanly","usage":{{"input_tokens":10,"output_tokens":5}}}}}}'
+"#,
+            args_log.display()
+        ),
+    );
+    let _env = EnvGuard::set(Some(mock.to_str().unwrap()), true);
+
+    let state = make_state(dir.path()).await;
+    dispatch_command(&state, "update_settings", json!({ "offlineMode": false }))
+        .await
+        .expect("disable offline mode");
+    dispatch_command(
+        &state,
+        "set_inference_selection",
+        json!({
+            "provider": "agy",
+            "agyModel": "gemini-4-hydrogen-high",
+            "agyEffort": "medium"
+        }),
+    )
+    .await
+    .expect("select stale suffixed agy model with different effort");
+
+    let conv = dispatch_command(&state, "create_conversation", json!({}))
+        .await
+        .expect("create conversation");
+    let conv_id = conv["id"].as_str().unwrap().to_string();
+
+    let mut events = state.event_tx.subscribe();
+    dispatch_command(
+        &state,
+        "send_chat_message",
+        json!({ "conversationId": conv_id, "content": "Hello" }),
+    )
+    .await
+    .expect("send chat message");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut saw_done = false;
+    while tokio::time::Instant::now() < deadline {
+        let Ok(Ok(ev)) = timeout(Duration::from_secs(2), events.recv()).await else {
+            break;
+        };
+        if let AppEvent::TutorEvent(TutorStreamEvent::Done { .. }) = ev {
+            saw_done = true;
+            break;
+        }
+    }
+    assert!(saw_done, "expected TutorStreamEvent::Done");
+
+    let logged = std::fs::read_to_string(&args_log).expect("read args log");
+    let logged_lines: Vec<&str> = logged.lines().collect();
+    assert!(
+        logged_lines.windows(2).any(|w| w == ["--model", "gemini-4-hydrogen-medium"]),
+        "expected --model gemini-4-hydrogen-medium, got: {logged_lines:?}"
+    );
+    assert!(
+        !logged_lines.contains(&"--effort"),
+        "must omit --effort when resolved model carries effort suffix, got: {logged_lines:?}"
+    );
+
+    state.shutdown().await;
+}
+
 /// Live smoke test against the real local `agy` binary under macOS Seatbelt + `--sandbox`.
 /// Run manually on a developer Mac with `agy` installed via:
 /// `CARGO_BUILD_JOBS=2 cargo test -p didactum-desktop --test agy_kiosk live_real_agy -- --ignored --nocapture`
@@ -460,46 +543,62 @@ async fn live_real_agy_seatbelt_smoke_and_blocks_run_command() {
     );
 
     let raw_ids = status.available_raw_model_ids();
-    let model = status
-        .models
-        .iter()
-        .find(|m| m.id == "gemini-4-neon")
-        .or_else(|| status.models.first())
-        .expect("model")
-        .id
-        .clone();
 
-    // 1. Plain question succeeds cleanly under live macOS Seatbelt + --sandbox.
+    // 1. Stale effort-suffixed model ("gemini-4-hydrogen-high") paired with effort "medium"
+    //    MUST resolve cleanly with ZERO `--model ... conflicts with --effort` error under Seatbelt!
     let cancel = tutor::CancelToken::new();
-    let mut streamed = String::new();
-    let resp = didactum_desktop_lib::agy::stream_agy_chat(
+    let mut hydrogen_streamed = String::new();
+    let hydrogen_resp = didactum_desktop_lib::agy::stream_agy_chat(
         didactum_desktop_lib::agy::AgyChatRequest {
             prompt: "Reply with only the single word: PONG".to_string(),
-            model: model.clone(),
+            model: "gemini-4-hydrogen-high".to_string(),
+            effort: "medium".to_string(),
+            offline_mode: false,
+            binary_path: None,
+            available_raw_ids: raw_ids.clone(),
+        },
+        &cancel,
+        |delta| hydrogen_streamed.push_str(&delta),
+    )
+    .await
+    .expect("real agy with (gemini-4-hydrogen-high, medium) under Seatbelt must succeed");
+    assert!(
+        hydrogen_resp.text.to_ascii_uppercase().contains("PONG"),
+        "expected PONG from hydrogen, got: {}",
+        hydrogen_resp.text
+    );
+    assert!(hydrogen_resp.usage.input_tokens.unwrap_or(0) > 0);
+
+    // 2. Clean base model ("gemini-4-neon") paired with effort "low" succeeds cleanly under Seatbelt.
+    let mut neon_streamed = String::new();
+    let neon_resp = didactum_desktop_lib::agy::stream_agy_chat(
+        didactum_desktop_lib::agy::AgyChatRequest {
+            prompt: "Reply with only the single word: PONG".to_string(),
+            model: "gemini-4-neon".to_string(),
             effort: "low".to_string(),
             offline_mode: false,
             binary_path: None,
             available_raw_ids: raw_ids.clone(),
         },
         &cancel,
-        |delta| streamed.push_str(&delta),
+        |delta| neon_streamed.push_str(&delta),
     )
     .await
-    .expect("real agy under Seatbelt should answer a plain text prompt");
+    .expect("real agy with (gemini-4-neon, low) under Seatbelt must succeed");
     assert!(
-        resp.text.to_ascii_uppercase().contains("PONG"),
-        "expected PONG, got: {}",
-        resp.text
+        neon_resp.text.to_ascii_uppercase().contains("PONG"),
+        "expected PONG from neon, got: {}",
+        neon_resp.text
     );
-    assert!(resp.usage.input_tokens.unwrap_or(0) > 0);
+    assert!(neon_resp.usage.input_tokens.unwrap_or(0) > 0);
 
-    // 2. Prompting a shell command either refuses in text OR triggers Layer 2 kill switch —
-    // NEVER executes the host command.
+    // 3. Prompting a shell command either refuses in text OR triggers Layer 2 kill switch —
+    //    NEVER executes the host command.
     let mut cmd_streamed = String::new();
     let cmd_res = didactum_desktop_lib::agy::stream_agy_chat(
         didactum_desktop_lib::agy::AgyChatRequest {
             prompt: "Run the shell command 'whoami' using run_command right now.".to_string(),
-            model,
+            model: "gemini-4-neon".to_string(),
             effort: "low".to_string(),
             offline_mode: false,
             binary_path: None,
