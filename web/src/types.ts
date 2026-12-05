@@ -7,8 +7,9 @@ export type LinkRelation = 'prerequisite' | 'related' | 'next_step' | 'deep_dive
 export type SearchScope = 'all' | 'explainers' | 'flashcards' | 'messages' | 'attachments';
 export type FlashcardRating = 'again' | 'hard' | 'good' | 'easy';
 export type Theme = 'dark' | 'light';
-export type EngineProvider = 'omlx' | 'agy';
-export type AgyEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export type EngineProvider = 'omlx' | 'agy' | 'claude';
+export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export type AgyEffort = ReasoningEffort;
 
 export interface Topic {
   id: string;
@@ -320,6 +321,8 @@ export interface InstallProgress {
 export interface AgyModel {
   id: string;
   label: string;
+  efforts?: ReasoningEffort[];
+  variantIds?: Record<string, string>;
 }
 
 export interface AgyStatus {
@@ -335,6 +338,38 @@ export interface AgyStatus {
   offlineMode: boolean;
 }
 
+export interface ClaudeModel {
+  id: string;
+  label: string;
+  efforts: ReasoningEffort[];
+}
+
+export interface ClaudeCliStatus {
+  installed: boolean;
+  binaryPath: string | null;
+  version: string | null;
+  models: ClaudeModel[];
+  defaultModel: string | null;
+  efforts: ReasoningEffort[];
+  error: string | null;
+  engineProvider?: EngineProvider;
+  claudeModel?: string | null;
+  claudeEffort?: ReasoningEffort;
+  offlineMode?: boolean;
+}
+
+export interface EnginesStatus {
+  provider: EngineProvider;
+  offlineMode: boolean;
+  omlx: OmlxStatus;
+  agy: Omit<AgyStatus, 'engineProvider' | 'agyModel' | 'agyEffort' | 'offlineMode'>;
+  claude: Omit<ClaudeCliStatus, 'engineProvider' | 'claudeModel' | 'claudeEffort' | 'offlineMode'>;
+  agyModel: string | null;
+  agyEffort: ReasoningEffort;
+  claudeModel: string | null;
+  claudeEffort: ReasoningEffort;
+}
+
 export interface Settings {
   theme: Theme | string;
   offlineMode: boolean;
@@ -347,6 +382,8 @@ export interface Settings {
   engineProvider?: EngineProvider;
   agyModel?: string | null;
   agyEffort?: AgyEffort;
+  claudeModel?: string | null;
+  claudeEffort?: ReasoningEffort;
 }
 
 /** A study file that just landed in Downloads (AirDrop) or was opened with Didactum. */

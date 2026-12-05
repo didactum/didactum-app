@@ -994,15 +994,17 @@ fn trailing_tag_prefix_len(text: &str, tag: &str) -> usize {
     0
 }
 
-fn build_external_prompt(
+fn build_external_prompt_parts(
     system_prompt: &str,
     history: &[ChatMessage],
     user_text: &str,
     attachments: &[ProcessedAttachment],
-) -> String {
-    let mut out = String::with_capacity(system_prompt.len() + 2048);
-    out.push_str(system_prompt);
-    out.push_str(EXTERNAL_EXPLAINER_PROTOCOL_NOTE);
+) -> (String, String) {
+    let mut system_out = String::with_capacity(system_prompt.len() + 512);
+    system_out.push_str(system_prompt);
+    system_out.push_str(EXTERNAL_EXPLAINER_PROTOCOL_NOTE);
+
+    let mut user_out = String::with_capacity(1024);
 
     let history_items: Vec<&ChatMessage> = history
         .iter()
@@ -1010,13 +1012,13 @@ fn build_external_prompt(
         .collect();
 
     if !history_items.is_empty() {
-        out.push_str("\n\n## Conversation History\n");
+        user_out.push_str("\n\n## Conversation History\n");
         for msg in history_items {
             let role_label = if msg.role == "user" { "Learner" } else { "Tutor" };
-            out.push_str(role_label);
-            out.push_str(": ");
-            out.push_str(msg.content.trim());
-            out.push_str("\n\n");
+            user_out.push_str(role_label);
+            user_out.push_str(": ");
+            user_out.push_str(msg.content.trim());
+            user_out.push_str("\n\n");
         }
     }
 
@@ -1034,9 +1036,9 @@ fn build_external_prompt(
         None => String::new(),
     };
 
-    out.push_str("\n\n## Current Learner Message\n");
-    out.push_str(user_body.trim());
-    out
+    user_out.push_str("\n\n## Current Learner Message\n");
+    user_out.push_str(user_body.trim());
+    (system_out, user_out)
 }
 
 /// Executes a tutor turn through an external text-streaming generator (such as Kiosk-safe `agy`),
@@ -1050,6 +1052,25 @@ pub async fn run_external_turn<F, Fut>(
 ) -> Result<TurnOutput, TutorError>
 where
     F: FnOnce(String, Box<dyn FnMut(String) + Send>) -> Fut,
+    Fut: std::future::Future<Output = Result<ExternalTurnResult, TutorError>>,
+{
+    run_external_turn_with_system(req, host, event_tx, move |system_prompt, user_prompt, on_delta| {
+        let combined = format!("{system_prompt}{user_prompt}");
+        generate(combined, on_delta)
+    })
+    .await
+}
+
+/// Variant of [`run_external_turn`] that passes the tutor system prompt and user conversation
+/// prompt separately for CLIs that accept `--system-prompt` (such as Claude Code).
+pub async fn run_external_turn_with_system<F, Fut>(
+    req: TurnRequest,
+    host: &dyn TutorHost,
+    event_tx: &mpsc::UnboundedSender<TutorStreamEvent>,
+    generate: F,
+) -> Result<TurnOutput, TutorError>
+where
+    F: FnOnce(String, String, Box<dyn FnMut(String) + Send>) -> Fut,
     Fut: std::future::Future<Output = Result<ExternalTurnResult, TutorError>>,
 {
     let conv_id = req.conversation_id.clone();
@@ -1083,7 +1104,8 @@ where
     let locale = resolve_locale(profile.as_ref().map_or("", |p| p.language.as_str()));
     let system_prompt =
         build_system_prompt_with_profile(&outline, req.active_explainer.as_ref(), profile.as_ref());
-    let prompt = build_external_prompt(&system_prompt, &req.history, &req.user_text, &req.attachments);
+    let (system_part, user_part) =
+        build_external_prompt_parts(&system_prompt, &req.history, &req.user_text, &req.attachments);
 
     let filter = std::sync::Arc::new(std::sync::Mutex::new(ExplainerTagFilter::new()));
     let filter_cb = std::sync::Arc::clone(&filter);
@@ -1101,7 +1123,7 @@ where
         }
     });
 
-    let ext_result = match generate(prompt, on_delta).await {
+    let ext_result = match generate(system_part, user_part, on_delta).await {
         Ok(res) => res,
         Err(err) => {
             if !matches!(err, TutorError::Cancelled) {

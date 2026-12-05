@@ -50,6 +50,8 @@ const MACHINE_SETTINGS: &[&str] = &[
     "engine_provider",
     "agy_model",
     "agy_effort",
+    "claude_model",
+    "claude_effort",
 ];
 
 pub fn is_profile_setting(key: &str) -> bool {

@@ -9,12 +9,15 @@ import type {
   AgyStatus,
   AirDropArrival,
   AppUpdateReady,
+  ClaudeCliStatus,
   EngineProvider,
+  EnginesStatus,
   InstallProgress,
   KioskStatus,
   LibraryChanged,
   OmlxStatus,
   ProfileSummary,
+  ReasoningEffort,
 } from './types';
 
 export const isTauri = (): boolean => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -70,10 +73,18 @@ export const getAgyStatus = (): Promise<AgyStatus> => call<AgyStatus>('agy_statu
 
 export const refreshAgyModels = (): Promise<AgyStatus> => call<AgyStatus>('agy_refresh_models');
 
+export const getClaudeStatus = (): Promise<ClaudeCliStatus> =>
+  call<ClaudeCliStatus>('claude_status');
+
+export const getEnginesStatus = (): Promise<EnginesStatus> =>
+  call<EnginesStatus>('engines_status');
+
 export const setInferenceSelection = (selection: {
   provider: EngineProvider;
   agyModel?: string;
   agyEffort?: AgyEffort;
+  claudeModel?: string;
+  claudeEffort?: ReasoningEffort;
 }): Promise<AgyStatus> => call<AgyStatus>('set_inference_selection', selection);
 
 export const EVENTS = {

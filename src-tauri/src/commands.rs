@@ -91,6 +91,8 @@ pub async fn dispatch_command(
 
         "agy_status" => cmd_agy_status(state).await,
         "agy_refresh_models" => cmd_agy_refresh_models(state).await,
+        "claude_status" => cmd_claude_status(state).await,
+        "engines_status" => cmd_engines_status(state).await,
         "set_inference_selection" => cmd_set_inference_selection(state, args).await,
 
         "app_update_status" => to_json(state.updater.status()),
@@ -179,6 +181,8 @@ fn is_status_poll(cmd: &str) -> bool {
             | "omlx_status"
             | "omlx_models"
             | "agy_status"
+            | "claude_status"
+            | "engines_status"
             | "app_update_status"
             | "app_update_resume"
             | "kiosk_status"
@@ -498,7 +502,7 @@ fn store_update_source(state: &Arc<AppState>, value: &Value) -> Result<(), ApiEr
     state.set_setting("update_url", &stored)
 }
 
-/* ---------------- agy (on-device CLI, Kiosk-safe) ---------------- */
+/* ---------------- agy & claude (on-device CLIs, Kiosk-safe) ---------------- */
 
 fn agy_status_payload(
     status: &crate::agy::AgyStatus,
@@ -522,6 +526,56 @@ fn agy_status_payload(
     })
 }
 
+fn claude_status_payload(
+    status: &crate::claude_cli::ClaudeCliStatus,
+    settings: &crate::state::AppSettings,
+) -> Value {
+    let selected_model = settings
+        .claude_model
+        .clone()
+        .or_else(|| status.default_model.clone());
+    json!({
+        "installed": status.installed,
+        "binaryPath": status.binary_path,
+        "version": status.version,
+        "models": status.models,
+        "defaultModel": status.default_model,
+        "efforts": status.efforts,
+        "error": status.error,
+        "engineProvider": settings.engine_provider,
+        "claudeModel": selected_model,
+        "claudeEffort": settings.claude_effort,
+        "offlineMode": settings.offline_mode,
+    })
+}
+
+fn engines_status_payload(
+    omlx: &protocol::OmlxStatus,
+    agy: &crate::agy::AgyStatus,
+    claude: &crate::claude_cli::ClaudeCliStatus,
+    settings: &crate::state::AppSettings,
+) -> Value {
+    let selected_agy_model = settings
+        .agy_model
+        .clone()
+        .or_else(|| agy.default_model.clone());
+    let selected_claude_model = settings
+        .claude_model
+        .clone()
+        .or_else(|| claude.default_model.clone());
+    json!({
+        "provider": settings.engine_provider,
+        "offlineMode": settings.offline_mode,
+        "omlx": omlx,
+        "agy": agy,
+        "claude": claude,
+        "agyModel": selected_agy_model,
+        "agyEffort": settings.agy_effort,
+        "claudeModel": selected_claude_model,
+        "claudeEffort": settings.claude_effort,
+    })
+}
+
 async fn cmd_agy_status(state: &Arc<AppState>) -> Result<Value, ApiError> {
     let status = state.agy.status().await;
     let settings = state.get_settings()?;
@@ -534,18 +588,40 @@ async fn cmd_agy_refresh_models(state: &Arc<AppState>) -> Result<Value, ApiError
     Ok(agy_status_payload(&status, &settings))
 }
 
-/// Switches between local `omlx` and Kiosk-safe `agy`, and selects the `agy` model and reasoning
-/// effort. Intentionally allowed while Kiosk Mode is locked (never checks `state.kiosk.is_active()`).
+async fn cmd_claude_status(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    let status = state.claude.status().await;
+    let settings = state.get_settings()?;
+    Ok(claude_status_payload(&status, &settings))
+}
+
+async fn cmd_engines_status(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    let (omlx, agy, claude) = tokio::join!(
+        state.omlx.refresh_health(),
+        state.agy.status(),
+        state.claude.status()
+    );
+    let settings = state.get_settings()?;
+    Ok(engines_status_payload(&omlx, &agy, &claude, &settings))
+}
+
+/// Switches between local `omlx`, Kiosk-safe `agy`, and Kiosk-safe `claude`, and selects model
+/// and reasoning effort. Intentionally allowed while Kiosk Mode is locked (never checks
+/// `state.kiosk.is_active()`).
 async fn cmd_set_inference_selection(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let provider = req_str(&args, "provider")?;
-    if !matches!(provider, crate::agy::PROVIDER_OMLX | crate::agy::PROVIDER_AGY) {
+    if !matches!(
+        provider,
+        crate::agy::PROVIDER_OMLX | crate::agy::PROVIDER_AGY | crate::claude_cli::PROVIDER_CLAUDE
+    ) {
         return Err(ApiError::bad_request(
-            "provider must be either 'omlx' or 'agy'",
+            "provider must be 'omlx', 'agy', or 'claude'",
         ));
     }
 
     let agy_model = opt_str(&args, "agyModel").or_else(|| opt_str(&args, "agy_model"));
     let agy_effort = opt_str(&args, "agyEffort").or_else(|| opt_str(&args, "agy_effort"));
+    let claude_model = opt_str(&args, "claudeModel").or_else(|| opt_str(&args, "claude_model"));
+    let claude_effort = opt_str(&args, "claudeEffort").or_else(|| opt_str(&args, "claude_effort"));
 
     if let Some(model) = agy_model {
         if !crate::agy::is_valid_model_id(model) {
@@ -564,8 +640,25 @@ async fn cmd_set_inference_selection(state: &Arc<AppState>, args: Value) -> Resu
         }
     }
 
+    if let Some(model) = claude_model {
+        if !crate::agy::is_valid_model_id(model) {
+            return Err(ApiError::bad_request(format!(
+                "invalid claude model identifier '{model}'"
+            )));
+        }
+    }
+
+    if let Some(effort) = claude_effort {
+        if !crate::agy::is_valid_effort(effort) {
+            return Err(ApiError::bad_request(format!(
+                "invalid claude effort '{effort}' (expected one of: {})",
+                crate::agy::VALID_EFFORTS.join(", ")
+            )));
+        }
+    }
+
     let current_settings = state.get_settings()?;
-    let agy_status = state.agy.status().await;
+    let (agy_status, claude_status) = tokio::join!(state.agy.status(), state.claude.status());
 
     if provider == crate::agy::PROVIDER_AGY {
         if current_settings.offline_mode {
@@ -577,6 +670,18 @@ async fn cmd_set_inference_selection(state: &Arc<AppState>, args: Value) -> Resu
         if !agy_status.installed {
             return Err(ApiError::unavailable(
                 "The agy CLI is not installed on this Mac.",
+            ));
+        }
+    } else if provider == crate::claude_cli::PROVIDER_CLAUDE {
+        if current_settings.offline_mode {
+            return Err(ApiError::new(
+                ErrorCode::Forbidden,
+                crate::claude_cli::OFFLINE_FORBIDDEN_MSG,
+            ));
+        }
+        if !claude_status.installed {
+            return Err(ApiError::unavailable(
+                "Claude Code CLI is not installed on this Mac.",
             ));
         }
     }
@@ -595,8 +700,37 @@ async fn cmd_set_inference_selection(state: &Arc<AppState>, args: Value) -> Resu
         state.set_setting("agy_effort", &Value::String(effort.to_string()))?;
     }
 
+    if let Some(model) = claude_model {
+        state.set_setting("claude_model", &Value::String(model.to_string()))?;
+    } else if provider == crate::claude_cli::PROVIDER_CLAUDE
+        && current_settings.claude_model.is_none()
+    {
+        let fallback = claude_status
+            .default_model
+            .as_deref()
+            .unwrap_or(crate::claude_cli::DEFAULT_CLAUDE_MODEL);
+        state.set_setting("claude_model", &Value::String(fallback.to_string()))?;
+    }
+
+    if let Some(effort) = claude_effort {
+        state.set_setting("claude_effort", &Value::String(effort.to_string()))?;
+    }
+
     let updated = state.get_settings()?;
-    Ok(agy_status_payload(&agy_status, &updated))
+    // Keep backwards-compatible AgyStatus fields at top level while also returning unified
+    // Claude selection fields for callers that inspect all providers.
+    let mut payload = agy_status_payload(&agy_status, &updated);
+    if let Some(map) = payload.as_object_mut() {
+        let selected_claude = updated
+            .claude_model
+            .clone()
+            .or_else(|| claude_status.default_model.clone());
+        map.insert("provider".to_string(), json!(updated.engine_provider));
+        map.insert("claude".to_string(), json!(claude_status));
+        map.insert("claudeModel".to_string(), json!(selected_claude));
+        map.insert("claudeEffort".to_string(), json!(updated.claude_effort));
+    }
+    Ok(payload)
 }
 
 fn update_inputs(state: &Arc<AppState>) -> Result<(Option<String>, bool), ApiError> {
@@ -1907,6 +2041,12 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
             model: String,
             effort: String,
             binary_path: Option<std::path::PathBuf>,
+            available_raw_ids: Vec<String>,
+        },
+        Claude {
+            model: String,
+            effort: String,
+            binary_path: Option<std::path::PathBuf>,
         },
     }
 
@@ -1924,6 +2064,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                 "The agy CLI is not installed on this Mac.",
             ));
         }
+        let available_raw_ids = agy_status.available_raw_model_ids();
         let agy_model = settings
             .agy_model
             .clone()
@@ -1940,6 +2081,36 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
             model: agy_model,
             effort: agy_effort,
             binary_path: agy_status.binary_path.map(std::path::PathBuf::from),
+            available_raw_ids,
+        }
+    } else if settings.engine_provider == crate::claude_cli::PROVIDER_CLAUDE {
+        // Layer 3 — Strict Offline Mode blocks cloud models before anything spawns.
+        if settings.offline_mode {
+            return Err(ApiError::new(
+                ErrorCode::Forbidden,
+                crate::claude_cli::OFFLINE_FORBIDDEN_MSG,
+            ));
+        }
+        let claude_status = state.claude.status().await;
+        if !claude_status.installed {
+            return Err(ApiError::unavailable(
+                "Claude Code CLI is not installed on this Mac.",
+            ));
+        }
+        let claude_model = settings
+            .claude_model
+            .clone()
+            .or(claude_status.default_model)
+            .unwrap_or_else(|| crate::claude_cli::DEFAULT_CLAUDE_MODEL.to_string());
+        let claude_effort = if crate::agy::is_valid_effort(&settings.claude_effort) {
+            settings.claude_effort.clone()
+        } else {
+            crate::agy::DEFAULT_EFFORT.to_string()
+        };
+        ChatBackend::Claude {
+            model: claude_model,
+            effort: claude_effort,
+            binary_path: claude_status.binary_path.map(std::path::PathBuf::from),
         }
     } else {
         let base_url = state.omlx.base_url().ok_or_else(|| {
@@ -2037,6 +2208,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                 model,
                 effort,
                 binary_path,
+                available_raw_ids,
             } => {
                 let host = AppTutorHost::for_profile(Arc::clone(&bg_state), profile)
                     .for_model(model.clone(), effort != "low");
@@ -2049,6 +2221,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                         effort,
                         offline_mode: false,
                         binary_path,
+                        available_raw_ids,
                     };
                     match crate::agy::stream_agy_chat(agy_req, &cancel_for_agy, move |delta| {
                         on_delta(delta);
@@ -2069,6 +2242,57 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                         }
                     }
                 })
+                .await
+            }
+            ChatBackend::Claude {
+                model,
+                effort,
+                binary_path,
+            } => {
+                let host = AppTutorHost::for_profile(Arc::clone(&bg_state), profile)
+                    .for_model(format!("claude:{model}"), effort != "low");
+                let cancel_for_claude = cancel.clone();
+                let telemetry_state = Arc::clone(&bg_state);
+                tutor::run_external_turn_with_system(
+                    req,
+                    &host,
+                    &turn_tx,
+                    move |system_prompt, user_prompt, mut on_delta| async move {
+                        let claude_req = crate::claude_cli::ClaudeChatRequest {
+                            prompt: user_prompt.trim_start().to_string(),
+                            system_prompt: Some(system_prompt),
+                            model,
+                            effort,
+                            offline_mode: false,
+                            binary_path,
+                        };
+                        match crate::claude_cli::stream_claude_chat(
+                            claude_req,
+                            &cancel_for_claude,
+                            move |delta| {
+                                on_delta(delta);
+                            },
+                        )
+                        .await
+                        {
+                            Ok(resp) => Ok(tutor::ExternalTurnResult {
+                                usage: Some(resp.usage.to_stream_usage()),
+                                timing: resp.timing,
+                            }),
+                            Err(err) => {
+                                if matches!(
+                                    err,
+                                    crate::claude_cli::ClaudeChatError::SecurityViolation { .. }
+                                ) {
+                                    telemetry_state
+                                        .telemetry
+                                        .record_error("kiosk_error", serde_json::Map::new());
+                                }
+                                Err(err.to_tutor_error())
+                            }
+                        }
+                    },
+                )
                 .await
             }
         };
@@ -2462,11 +2686,23 @@ pub async fn agy_refresh_models(state: State<'_, Arc<AppState>>) -> Result<Value
 }
 
 #[tauri::command]
+pub async fn claude_status(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "claude_status", json!({})).await
+}
+
+#[tauri::command]
+pub async fn engines_status(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "engines_status", json!({})).await
+}
+
+#[tauri::command]
 pub async fn set_inference_selection(
     state: State<'_, Arc<AppState>>,
     provider: String,
     agy_model: Option<String>,
     agy_effort: Option<String>,
+    claude_model: Option<String>,
+    claude_effort: Option<String>,
 ) -> Result<Value, ApiError> {
     dispatch_command(
         &state,
@@ -2475,6 +2711,8 @@ pub async fn set_inference_selection(
             "provider": provider,
             "agyModel": agy_model,
             "agyEffort": agy_effort,
+            "claudeModel": claude_model,
+            "claudeEffort": claude_effort,
         }),
     )
     .await

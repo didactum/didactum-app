@@ -18,6 +18,7 @@ use tutor::CancelToken;
 
 use crate::agy::{AgyManager, DEFAULT_EFFORT, PROVIDER_AGY, PROVIDER_OMLX};
 use crate::airdrop::{AirDropConfig, AirDropInbox};
+use crate::claude_cli::{ClaudeCliManager, DEFAULT_CLAUDE_MODEL, PROVIDER_CLAUDE};
 use crate::kiosk::KioskManager;
 use crate::profiles::{ActiveProfile, ProfileManager};
 use crate::telemetry::Telemetry;
@@ -165,15 +166,21 @@ pub struct AppSettings {
     pub kiosk_allow_airdrop: bool,
     #[serde(default)]
     pub thinking_enabled: bool,
-    /// Selected tutor engine provider: `"omlx"` (local default) or `"agy"`.
+    /// Selected tutor engine provider: `"omlx"` (local default), `"agy"`, or `"claude"`.
     #[serde(default = "default_engine_provider")]
     pub engine_provider: String,
-    /// Selected `agy` CLI model id when using `agy`.
+    /// Selected `agy` CLI model id (clean base model id or full id) when using `agy`.
     #[serde(default)]
     pub agy_model: Option<String>,
     /// Selected `agy` CLI reasoning effort (`low | medium | high | xhigh | max`).
     #[serde(default = "default_agy_effort")]
     pub agy_effort: String,
+    /// Selected Claude Code CLI model id (`sonnet | opus | haiku` or explicit id).
+    #[serde(default = "default_claude_model")]
+    pub claude_model: Option<String>,
+    /// Selected Claude Code CLI reasoning effort (`low | medium | high | xhigh | max`).
+    #[serde(default = "default_agy_effort")]
+    pub claude_effort: String,
 }
 
 fn default_true() -> bool {
@@ -186,6 +193,10 @@ fn default_engine_provider() -> String {
 
 fn default_agy_effort() -> String {
     DEFAULT_EFFORT.to_string()
+}
+
+fn default_claude_model() -> Option<String> {
+    Some(DEFAULT_CLAUDE_MODEL.to_string())
 }
 
 impl Default for AppSettings {
@@ -202,6 +213,8 @@ impl Default for AppSettings {
             engine_provider: default_engine_provider(),
             agy_model: None,
             agy_effort: default_agy_effort(),
+            claude_model: default_claude_model(),
+            claude_effort: default_agy_effort(),
         }
     }
 }
@@ -280,6 +293,7 @@ pub struct AppState {
     content_server: tokio::sync::Mutex<Option<ContentServerHandle>>,
     pub omlx: OmlxSupervisor,
     pub agy: AgyManager,
+    pub claude: ClaudeCliManager,
     pub kiosk: KioskManager,
     pub updater: Updater,
     pub telemetry: Telemetry,
@@ -426,6 +440,7 @@ impl AppState {
             content_server: tokio::sync::Mutex::new(Some(content_server)),
             omlx,
             agy: AgyManager::new(),
+            claude: ClaudeCliManager::new(),
             kiosk,
             updater: Updater::default(),
             telemetry,
@@ -696,7 +711,7 @@ impl AppState {
         let engine_provider = self
             .get_setting("engine_provider")?
             .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
-            .filter(|p| matches!(p.as_str(), PROVIDER_OMLX | PROVIDER_AGY))
+            .filter(|p| matches!(p.as_str(), PROVIDER_OMLX | PROVIDER_AGY | PROVIDER_CLAUDE))
             .unwrap_or(defaults.engine_provider);
 
         let agy_model = self
@@ -710,6 +725,18 @@ impl AppState {
             .filter(|e| crate::agy::is_valid_effort(e))
             .unwrap_or(defaults.agy_effort);
 
+        let claude_model = self
+            .get_setting("claude_model")?
+            .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
+            .filter(|s| !s.is_empty() && crate::agy::is_valid_model_id(s))
+            .or(defaults.claude_model);
+
+        let claude_effort = self
+            .get_setting("claude_effort")?
+            .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
+            .filter(|e| crate::agy::is_valid_effort(e))
+            .unwrap_or(defaults.claude_effort);
+
         Ok(AppSettings {
             theme,
             offline_mode,
@@ -722,6 +749,8 @@ impl AppState {
             engine_provider,
             agy_model,
             agy_effort,
+            claude_model,
+            claude_effort,
         })
     }
 
