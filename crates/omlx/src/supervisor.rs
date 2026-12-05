@@ -1,7 +1,7 @@
 //! Runs `omlx serve` (or connects to one already running) and reports its state.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::os::unix::process::ExitStatusExt;
@@ -51,6 +51,104 @@ pub enum OmlxFault {
 }
 
 pub type FaultObserver = Arc<dyn Fn(OmlxFault) + Send + Sync>;
+
+/// Lines kept in [`LogRing`].
+pub const LOG_RING_LINES: usize = 30;
+/// A raw line is cut here before it is kept; the diagnostics scrubber cuts further.
+const LOG_LINE_MAX_CHARS: usize = 1000;
+/// How much of the oMLX log tail is read when a fault is noticed.
+const LOG_TAIL_BYTES: usize = 16 * 1024;
+
+/// The newest [`LOG_RING_LINES`] lines of oMLX output and supervisor lifecycle notes, for a
+/// crash report. Raw: the keys this supervisor minted are masked, but everything else must go
+/// through the diagnostics scrubber before it leaves the process.
+#[derive(Debug, Default)]
+pub struct LogRing {
+    lines: Mutex<VecDeque<String>>,
+}
+
+impl LogRing {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Keep each non-blank line of `text`, evicting the oldest beyond the cap.
+    pub fn push(&self, text: &str) {
+        let mut lines = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
+        for line in text.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()) {
+            if lines.len() == LOG_RING_LINES {
+                lines.pop_front();
+            }
+            lines.push_back(mask_minted_keys(&line.chars().take(LOG_LINE_MAX_CHARS).collect::<String>()));
+        }
+    }
+
+    /// Oldest first.
+    pub fn snapshot(&self) -> Vec<String> {
+        self.lines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Like [`Self::snapshot`], but never blocks: for a panic hook, which may run on a thread
+    /// that already holds the lock. Empty when the lock is taken.
+    pub fn try_snapshot(&self) -> Vec<String> {
+        match self.lines.try_lock() {
+            Ok(lines) => lines.iter().cloned().collect(),
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().iter().cloned().collect(),
+            Err(std::sync::TryLockError::WouldBlock) => Vec::new(),
+        }
+    }
+}
+
+/// Replace every key this supervisor could have minted (`didactum-` + 32 hex) with a marker.
+fn mask_minted_keys(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(at) = rest.find(KEY_PREFIX) {
+        let after = &rest[at + KEY_PREFIX.len()..];
+        let hex = after.bytes().take_while(u8::is_ascii_hexdigit).count();
+        out.push_str(&rest[..at]);
+        if hex >= 16 {
+            out.push_str("<api-key>");
+            rest = &after[hex..];
+        } else {
+            out.push_str(KEY_PREFIX);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The last `max_lines` lines of `path`, reading at most [`LOG_TAIL_BYTES`] from its end.
+fn read_log_tail(path: &Path, max_lines: usize) -> Vec<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(LOG_TAIL_BYTES as u64);
+    let mut bytes = Vec::new();
+    if file.seek(SeekFrom::Start(start)).is_err() || file.read_to_end(&mut bytes).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines: Vec<&str> = text.lines().collect();
+    // A tail that starts mid-line starts with a fragment.
+    if start > 0 && !lines.is_empty() {
+        lines.remove(0);
+    }
+    let lines: Vec<String> = lines
+        .into_iter()
+        .filter(|l| !l.trim().is_empty())
+        .map(str::to_string)
+        .collect();
+    lines[lines.len().saturating_sub(max_lines)..].to_vec()
+}
 
 /// Marks keys this supervisor minted, so only those are ever scrubbed from disk.
 const KEY_PREFIX: &str = "didactum-";
@@ -159,6 +257,7 @@ struct Inner {
     lifecycle: tokio::sync::Mutex<()>,
     downloads: Mutex<HashSet<String>>,
     fault_observer: Mutex<Option<FaultObserver>>,
+    log_ring: Arc<LogRing>,
 }
 
 impl Drop for Inner {
@@ -206,6 +305,7 @@ impl OmlxSupervisor {
                 lifecycle: tokio::sync::Mutex::new(()),
                 downloads: Mutex::new(HashSet::new()),
                 fault_observer: Mutex::new(None),
+                log_ring: Arc::new(LogRing::new()),
             }),
             startup_timeout: Duration::from_secs(180),
             stop_grace: Duration::from_secs(3),
@@ -243,7 +343,48 @@ impl OmlxSupervisor {
             .unwrap_or_else(PoisonError::into_inner) = Some(observer);
     }
 
+    /// The newest oMLX log lines and lifecycle notes (at most [`LOG_RING_LINES`]), oldest
+    /// first. Raw text: scrub it before it leaves the process.
+    pub fn recent_logs(&self) -> Vec<String> {
+        self.inner.log_ring.snapshot()
+    }
+
+    /// The ring behind [`Self::recent_logs`], for readers that outlive a borrow (a panic hook).
+    pub fn log_ring(&self) -> Arc<LogRing> {
+        Arc::clone(&self.inner.log_ring)
+    }
+
+    /// Note a fault in the ring; for a crash, a timeout or an OOM, pull in the log tail first so
+    /// the observer sees what oMLX said last.
+    fn note_fault(&self, fault: OmlxFault) {
+        let ring = &self.inner.log_ring;
+        let note = match fault {
+            OmlxFault::CrashExit { exit_code, signal, uptime_s } => {
+                ring.push(&read_log_tail(&self.log_path(), LOG_RING_LINES).join("\n"));
+                let fmt = |v: Option<String>| v.unwrap_or_else(|| "-".into());
+                format!(
+                    "[didactum] oMLX exited: code={} signal={} uptime_s={}",
+                    fmt(exit_code.map(|v| v.to_string())),
+                    fmt(signal.map(|v| v.to_string())),
+                    fmt(uptime_s.map(|v| v.to_string())),
+                )
+            }
+            OmlxFault::StartupTimeout => {
+                ring.push(&read_log_tail(&self.log_path(), LOG_RING_LINES).join("\n"));
+                format!("[didactum] oMLX did not answer within {} s", self.startup_timeout.as_secs())
+            }
+            OmlxFault::Oom507 => {
+                ring.push(&read_log_tail(&self.log_path(), LOG_RING_LINES).join("\n"));
+                "[didactum] oMLX: HTTP 507, not enough memory to load the model".into()
+            }
+            OmlxFault::Auth401 => "[didactum] oMLX rejected the API key (HTTP 401)".into(),
+            OmlxFault::Http(status) => format!("[didactum] oMLX answered HTTP {status}"),
+        };
+        ring.push(&note);
+    }
+
     fn report(&self, fault: OmlxFault) {
+        self.note_fault(fault);
         let observer = self
             .inner
             .fault_observer
@@ -534,6 +675,9 @@ impl OmlxSupervisor {
                 state.loading = true;
                 state.last_error = None;
                 state.trusts_remote_code = trusts_remote_code;
+                self.inner
+                    .log_ring
+                    .push(&format!("[didactum] oMLX launched on port {port}"));
                 None
             }
         };
@@ -1367,6 +1511,32 @@ fn encode_segment(segment: &str) -> String {
 #[cfg(test)]
 mod learner_tests {
     use super::*;
+
+    #[test]
+    fn the_log_ring_keeps_the_newest_30_lines_with_minted_keys_masked() {
+        let ring = LogRing::new();
+        for n in 0..45 {
+            ring.push(&format!("line {n}\n\n"));
+        }
+        ring.push("auth didactum-0123456789abcdef0123456789abcdef ok; didactum-app stays");
+        let lines = ring.snapshot();
+        assert_eq!(lines.len(), LOG_RING_LINES);
+        assert_eq!(lines[0], "line 16", "the oldest lines were evicted");
+        assert_eq!(lines[29], "auth <api-key> ok; didactum-app stays");
+        assert_eq!(ring.try_snapshot(), lines);
+    }
+
+    #[test]
+    fn the_log_tail_drops_a_leading_fragment_and_keeps_the_last_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("omlx.log");
+        let body: String = (0..5000).map(|n| format!("log line {n}\n")).collect();
+        std::fs::write(&path, body).unwrap();
+        let tail = read_log_tail(&path, LOG_RING_LINES);
+        assert_eq!(tail.len(), LOG_RING_LINES);
+        assert_eq!(tail.last().map(String::as_str), Some("log line 4999"));
+        assert!(read_log_tail(&dir.path().join("missing.log"), 5).is_empty());
+    }
 
     const HELP: &str = "usage: omlx serve [--paged-ssd-cache-dir DIR] [--paged-ssd-cache-max-size SIZE]\n  --hot-cache-max-size SIZE\n  --hot-cache-write-through";
 

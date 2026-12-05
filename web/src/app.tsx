@@ -20,6 +20,7 @@ import { useChat } from './hooks/useChat';
 import { detectLocale, hasChosenLocale, isRtl, type Locale, matchLocale, setLocale, t, useLocale } from './i18n';
 import { aiStatus, tutorDisplayName } from './lib/format';
 import { applyTheme, readPref, storedTheme, writePref } from './lib/prefs';
+import { installErrorReporting } from './lib/telemetry';
 import { turnActive } from './lib/stream';
 import type {
   AirDropArrival,
@@ -70,6 +71,9 @@ export function App() {
   const rememberKiosk = useCallback((status: KioskStatus) => {
     kiosk.current = status;
   }, []);
+
+  // Uncaught errors in this window go out as scrubbed diagnostics; detached on unmount.
+  useEffect(() => installErrorReporting(), []);
 
   useEffect(() => {
     const reload = () => call<ProfilesState>('profiles_list').then(applyProfiles, () => {});

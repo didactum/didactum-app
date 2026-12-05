@@ -121,6 +121,8 @@ pub fn run() {
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
             let state = Arc::new(state);
             app.manage(Arc::clone(&state));
+            // From here on a Rust panic is written to machine.db before the process dies.
+            telemetry::install_panic_hook(state.telemetry.clone(), Some(state.omlx.log_ring()));
 
             // Bridge all backend AppEvents to Tauri window listeners.
             let mut rx = state.event_tx.subscribe();
@@ -280,6 +282,7 @@ pub fn run() {
             commands::send_chat_message,
             commands::stop_chat_generation,
             commands::telemetry_record_explainer,
+            commands::telemetry_report_frontend_error,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Didactum");

@@ -1589,3 +1589,32 @@ async fn a_single_learner_install_upgrades_with_its_work_and_kiosk_password_inta
     call(&state, "kiosk_disable", json!({ "secret": "chalk-board" })).await;
     state.shutdown().await;
 }
+
+#[tokio::test]
+async fn frontend_errors_are_scrubbed_capped_and_forgotten_when_sharing_stops() {
+    let dir = TestDir::new("frontend-errors");
+    let state = init_state(&dir, None).await;
+    let home = format!("/{}/hana", ["Us", "ers"].concat());
+    let args = json!({
+        "category": "frontend_error",
+        "summary": format!("TypeError: x is undefined at {home}/a.js?token=abc"),
+        "stackFrame": "at render (index.js:10:4)",
+    });
+    let mut queued = Vec::new();
+    for _ in 0..6 {
+        queued.push(call(&state, "telemetry_report_frontend_error", args.clone()).await["queued"].clone());
+    }
+    assert_eq!(queued, [true, true, true, true, true, false].map(Value::from));
+    assert!(dispatch_command(&state, "telemetry_report_frontend_error", json!({ "summary": " " })).await.is_err());
+
+    let rows = state.machine_db.peek_diagnostics(10).unwrap();
+    assert_eq!(rows.len(), 5);
+    let report: Value = serde_json::from_str(&rows[0].payload_json).unwrap();
+    assert_eq!(report["summary"], "TypeError: x is undefined at /Users/<redacted>/a.js");
+    assert_eq!(report["log_lines"], json!(["at render (index.js:10:4)"]));
+    assert!(report["install_id"].as_str().is_some_and(|id| id.len() == 36));
+
+    call(&state, "update_settings", json!({ "telemetryEnabled": false })).await;
+    assert_eq!(state.machine_db.diagnostics_len().unwrap(), 0, "turning sharing off drops reports");
+    assert_eq!(state.machine_db.telemetry_queue_len().unwrap(), 0, "and queued events");
+}

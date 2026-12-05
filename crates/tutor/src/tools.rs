@@ -315,6 +315,10 @@ pub trait TutorHost: Send + Sync {
     /// A turn failed. Hosts that keep diagnostics override this; it must not block.
     fn record_turn_fault(&self, _fault: TurnFault, _turn_index: usize) {}
 
+    /// Model-authored explainer HTML was sanitized (and saved, unless `tally.rejected`). Hosts
+    /// that keep diagnostics override this; it must not block.
+    fn record_sanitizer(&self, _tally: SanitizerTally) {}
+
     /// The learner's saved profile, injected into every turn's system prompt. Hosts that persist
     /// it override this; the default says "none saved", which the prompt handles.
     fn get_learner_profile(&self) -> BoxFuture<'_, Result<Option<LearnerProfile>, String>> {
@@ -845,6 +849,32 @@ pub fn escape_script_json(raw_json: &str) -> String {
 
 /// Study Kit markup that cannot render is refused BEFORE anything is saved, so the model sees
 /// the exact fix on its next turn instead of the learner seeing an error box.
+/// What sanitizing one model-authored explainer did, as numbers: for diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SanitizerTally {
+    pub kind: ExplainerKind,
+    /// External scripts, links, imports and iframes removed.
+    pub stripped: usize,
+    /// The HTML could not render and was refused.
+    pub rejected: bool,
+}
+
+/// Sanitize model-authored HTML, noting the outcome in `tally` whether or not it is refused.
+fn sanitize_model_html(
+    raw_html: &str,
+    kind: ExplainerKind,
+    tally: &mut Option<SanitizerTally>,
+) -> Result<SanitizeReport, String> {
+    let sanitized = sanitize_explainer_html(raw_html);
+    *tally = Some(SanitizerTally {
+        kind,
+        stripped: sanitized.total_stripped(),
+        rejected: !sanitized.errors.is_empty(),
+    });
+    reject_unrenderable(&sanitized)?;
+    Ok(sanitized)
+}
+
 fn reject_unrenderable(report: &SanitizeReport) -> Result<(), String> {
     if report.errors.is_empty() {
         return Ok(());
@@ -858,6 +888,14 @@ fn reject_unrenderable(report: &SanitizeReport) -> Result<(), String> {
 
 /// Parse and normalize a `create_explainer` tool invocation payload.
 pub fn parse_create_explainer_args(args: &Value) -> Result<(CreateExplainerRequest, Vec<String>), String> {
+    parse_create_explainer_args_tallied(args, &mut None)
+}
+
+/// [`parse_create_explainer_args`], also reporting what the sanitizer did.
+pub fn parse_create_explainer_args_tallied(
+    args: &Value,
+    tally: &mut Option<SanitizerTally>,
+) -> Result<(CreateExplainerRequest, Vec<String>), String> {
     let title = required_str(args, "title", limits::TITLE_MAX)?;
     let summary = required_str(args, "summary", limits::SUMMARY_MAX)?;
     let raw_html = required_nonempty_str(args, "html")?;
@@ -874,8 +912,7 @@ pub fn parse_create_explainer_args(args: &Value) -> Result<(CreateExplainerReque
     let version_note = optional_trimmed(args, "version_note")
         .unwrap_or_else(|| "Initial explainer".to_string());
 
-    let sanitized = sanitize_explainer_html(raw_html);
-    reject_unrenderable(&sanitized)?;
+    let sanitized = sanitize_model_html(raw_html, kind, tally)?;
     Ok((
         CreateExplainerRequest {
             title,
@@ -895,6 +932,15 @@ pub fn parse_create_explainer_args(args: &Value) -> Result<(CreateExplainerReque
 
 /// Parse and normalize a `patch_explainer` tool invocation payload.
 pub fn parse_patch_explainer_args(args: &Value) -> Result<(PatchExplainerRequest, Vec<String>), String> {
+    parse_patch_explainer_args_tallied(args, &mut None)
+}
+
+/// [`parse_patch_explainer_args`], also reporting what the sanitizer did. A patch does not say
+/// its explainer's kind, so the tally names the default kind.
+pub fn parse_patch_explainer_args_tallied(
+    args: &Value,
+    tally: &mut Option<SanitizerTally>,
+) -> Result<(PatchExplainerRequest, Vec<String>), String> {
     let explainer_id = required_nonempty_str(args, "explainer_id")?.trim().to_string();
     let raw_html = required_nonempty_str(args, "html")?;
     let version_note = required_str(args, "version_note", 240)?;
@@ -903,8 +949,7 @@ pub fn parse_patch_explainer_args(args: &Value) -> Result<(PatchExplainerRequest
     let difficulty = optional_str(args, "difficulty").map(Difficulty::parse);
     let tags = args.get("tags").map(|v| parse_tags(Some(v)));
 
-    let sanitized = sanitize_explainer_html(raw_html);
-    reject_unrenderable(&sanitized)?;
+    let sanitized = sanitize_model_html(raw_html, ExplainerKind::Explainer, tally)?;
     Ok((
         PatchExplainerRequest {
             explainer_id,
@@ -1331,6 +1376,26 @@ mod tests {
         let japanese = compile_quiz_html("算数", "", Difficulty::Advanced, &[question], resolve_locale("ja"));
         assert!(japanese.contains("<html lang=\"ja\" dir=\"ltr\">"));
         assert!(japanese.contains("クイズ · 上級"), "{japanese}");
+    }
+
+    #[test]
+    fn the_sanitizer_tally_counts_stripped_references_and_refusals() {
+        let cdn = ["https://", "cdn.example/x.js"].concat();
+        let args = json!({
+            "title": "Waves", "summary": "s", "kind": "cheatsheet",
+            "html": format!("<!doctype html><html><body><script src=\"{cdn}\"></script><iframe src=\"x\"></iframe><p>ok</p></body></html>"),
+        });
+        let mut tally = None;
+        assert!(parse_create_explainer_args_tallied(&args, &mut tally).is_ok());
+        assert_eq!(tally, Some(SanitizerTally { kind: ExplainerKind::Cheatsheet, stripped: 2, rejected: false }));
+
+        let broken = json!({
+            "explainer_id": "x", "version_note": "v",
+            "html": "<!doctype html><html><body><didactum-quiz><script type=\"application/json\">[{oops</script></didactum-quiz></body></html>",
+        });
+        let mut tally = None;
+        assert!(parse_patch_explainer_args_tallied(&broken, &mut tally).is_err());
+        assert_eq!(tally.map(|t| (t.stripped, t.rejected)), Some((0, true)), "a refusal is still counted");
     }
 
     #[test]

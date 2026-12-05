@@ -14,7 +14,8 @@ use tutor::{
     CreateExplainerRequest, CreateFlashcardsRequest, CreateQuizRequest, ExplainerReadResult,
     ExplainerWriteResult, FlashcardsWriteResult, LibraryOutline, LinkConceptsRequest,
     LinkConceptsResult, LogMasteryRequest, LogMasteryResult, OrganizeLibraryRequest,
-    InferenceSample, OrganizeLibraryResult, PatchExplainerRequest, SaveLearnerProfileRequest,
+    InferenceSample, OrganizeLibraryResult, PatchExplainerRequest, SanitizerTally,
+    SaveLearnerProfileRequest,
     SyllabusOutline, SyllabusOutlineSubject, TurnFault, TutorError, TutorHost,
 };
 
@@ -263,6 +264,16 @@ impl TutorHost for AppTutorHost {
 
     fn record_turn_fault(&self, fault: TurnFault, turn_index: usize) {
         self.state.telemetry.record_turn_fault(fault, turn_index);
+    }
+
+    fn record_sanitizer(&self, tally: SanitizerTally) {
+        self.state.telemetry.record_explainer(
+            tally.kind,
+            None,
+            None,
+            None,
+            Some((tally.stripped, tally.rejected)),
+        );
     }
 
     fn list_library_outline(&self) -> BoxFuture<'_, Result<LibraryOutline, TutorError>> {

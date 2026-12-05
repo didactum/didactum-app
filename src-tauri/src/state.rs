@@ -330,9 +330,13 @@ impl AppState {
         // Machine-wide like Kiosk and oMLX: the install id, the outbox and consent survive a
         // learner switch.
         let telemetry = Telemetry::new(machine_db.clone());
+        telemetry.set_host_facts(&omlx.status().hardware);
         {
-            let observer = telemetry.clone();
-            omlx.set_fault_observer(Arc::new(move |fault| observer.record_omlx_fault(fault)));
+            let (observer, omlx_log) = (telemetry.clone(), omlx.log_ring());
+            omlx.set_fault_observer(Arc::new(move |fault| {
+                observer.record_omlx_fault(fault);
+                observer.record_omlx_crash_report(fault, &omlx_log.snapshot());
+            }));
         }
         if auto_discovered {
             let _ = omlx.refresh_health().await;

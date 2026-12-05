@@ -14,10 +14,11 @@ use crate::error::TutorError;
 use crate::media::{AttachmentKind, ProcessedAttachment};
 use crate::prompt::build_system_prompt_with_profile;
 use crate::tools::{
-    parse_create_explainer_args, parse_create_flashcards_args, parse_create_quiz_args,
+    parse_create_explainer_args_tallied, parse_create_flashcards_args, parse_create_quiz_args,
     parse_get_explainer_args, parse_link_concepts_args, parse_log_mastery_args,
-    parse_organize_library_args, parse_patch_explainer_args, parse_save_learner_profile_args,
-    parse_search_library_args, tutor_tool_definitions, InferenceSample, TurnFault, TutorHost,
+    parse_organize_library_args, parse_patch_explainer_args_tallied, parse_save_learner_profile_args,
+    parse_search_library_args, tutor_tool_definitions, InferenceSample, SanitizerTally, TurnFault,
+    TutorHost,
     TOOL_CREATE_EXPLAINER,
     TOOL_CREATE_FLASHCARDS, TOOL_CREATE_QUIZ, TOOL_GET_EXPLAINER, TOOL_LINK_CONCEPTS,
     TOOL_LOG_MASTERY, TOOL_ORGANIZE_LIBRARY, TOOL_PATCH_EXPLAINER, TOOL_SAVE_LEARNER_PROFILE,
@@ -461,6 +462,16 @@ fn strip_json_code_fence(input: &str) -> Option<&str> {
     Some(body.trim())
 }
 
+/// Run a parse that sanitizes model HTML, and hand the host what the sanitizer did.
+fn tallied<T>(host: &dyn TutorHost, parse: impl FnOnce(&mut Option<SanitizerTally>) -> T) -> T {
+    let mut tally = None;
+    let parsed = parse(&mut tally);
+    if let Some(tally) = tally {
+        host.record_sanitizer(tally);
+    }
+    parsed
+}
+
 async fn execute_tool(
     tool_id: &str,
     tool_name: &str,
@@ -469,7 +480,7 @@ async fn execute_tool(
     locale: Locale,
 ) -> ToolOutcome {
     match tool_name {
-        TOOL_CREATE_EXPLAINER => match parse_create_explainer_args(args) {
+        TOOL_CREATE_EXPLAINER => match tallied(host, |t| parse_create_explainer_args_tallied(args, t)) {
             Ok((req, warnings)) => match host.create_explainer(req).await {
                 Ok(res) => ToolOutcome {
                     compact_json: json!({
@@ -497,7 +508,7 @@ async fn execute_tool(
             },
             Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
         },
-        TOOL_PATCH_EXPLAINER => match parse_patch_explainer_args(args) {
+        TOOL_PATCH_EXPLAINER => match tallied(host, |t| parse_patch_explainer_args_tallied(args, t)) {
             Ok((req, warnings)) => match host.patch_explainer(req).await {
                 Ok(res) => ToolOutcome {
                     compact_json: json!({

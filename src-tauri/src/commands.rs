@@ -151,6 +151,7 @@ pub async fn dispatch_command(
         "stop_chat_generation" => cmd_stop_chat_generation(state, args),
 
         "telemetry_record_explainer" => cmd_telemetry_record_explainer(state, &args),
+        "telemetry_report_frontend_error" => cmd_telemetry_report_frontend_error(state, &args),
 
         unknown => Err(ApiError::not_found(format!("unknown command '{unknown}'"))),
     }
@@ -235,6 +236,9 @@ async fn cmd_update_settings(state: &Arc<AppState>, args: Value) -> Result<Value
             state.set_setting(column, &Value::Bool(flag))?;
             if column == "kiosk_allow_airdrop" {
                 state.kiosk.set_allow_airdrop(flag);
+            }
+            if column == "telemetry_enabled" && !flag {
+                state.telemetry.forget_pending();
             }
         }
     }
@@ -598,8 +602,25 @@ fn cmd_telemetry_record_explainer(state: &Arc<AppState>, args: &Value) -> Result
         .filter(|k| crate::telemetry::KIT_FAULT_KINDS.contains(k));
     state
         .telemetry
-        .record_explainer(kind, render_ms, fault, opt_str(args, "locale"));
+        .record_explainer(kind, render_ms, fault, opt_str(args, "locale"), None);
     Ok(json!({ "ok": true }))
+}
+
+/// A JavaScript error from the app window. Everything is scrubbed and capped on this side, and
+/// at most five a minute are kept; the answer says whether this one was.
+fn cmd_telemetry_report_frontend_error(state: &Arc<AppState>, args: &Value) -> Result<Value, ApiError> {
+    let summary = opt_str(args, "summary")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| ApiError::bad_request("summary must be a non-empty string"))?;
+    // Bound the work before scrubbing: nothing past this survives the 240-character cap anyway.
+    let clip = |s: &str| s.chars().take(2_000).collect::<String>();
+    let stack_frame = opt_str(args, "stackFrame").map(clip);
+    let queued = state.telemetry.report_frontend_error(
+        opt_str(args, "category"),
+        &clip(summary),
+        stack_frame.as_deref(),
+    );
+    Ok(json!({ "queued": queued }))
 }
 
 async fn cmd_app_update_set_source(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
@@ -2520,6 +2541,21 @@ pub async fn telemetry_record_explainer(
             "kitFaultKind": kit_fault_kind,
             "locale": locale,
         }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn telemetry_report_frontend_error(
+    state: State<'_, Arc<AppState>>,
+    category: Option<String>,
+    summary: String,
+    stack_frame: Option<String>,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "telemetry_report_frontend_error",
+        json!({ "category": category, "summary": summary, "stackFrame": stack_frame }),
     )
     .await
 }

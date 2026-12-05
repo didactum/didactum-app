@@ -24,4 +24,4 @@ pub use installer::{
     compare_versions, detect_omlx_binary, detect_omlx_version, DetectedBinary, OmlxInstaller,
     ProgressSink,
 };
-pub use supervisor::{FaultObserver, OmlxConfig, OmlxFault, OmlxSupervisor};
+pub use supervisor::{FaultObserver, LogRing, OmlxConfig, OmlxFault, OmlxSupervisor, LOG_RING_LINES};
