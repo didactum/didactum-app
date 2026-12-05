@@ -14,6 +14,7 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
+  copyFileSync,
   createReadStream,
   existsSync,
   lstatSync,
@@ -275,13 +276,20 @@ function buildAppIfNeeded(opts) {
     console.log('[distribute] Checking hygiene...');
     run(process.execPath, [join('scripts', 'check-hygiene.mjs')]);
     console.log('[distribute] Building macOS app bundle...');
+    const releaseEnv = {
+      ...process.env,
+      CARGO_BUILD_JOBS: process.env.CARGO_BUILD_JOBS || '2',
+      RUSTFLAGS: buildReleaseRustflags(),
+    };
     run('npx', ['tauri', 'build', '--bundles', 'app'], {
-      env: {
-        ...process.env,
-        CARGO_BUILD_JOBS: process.env.CARGO_BUILD_JOBS || '2',
-        RUSTFLAGS: buildReleaseRustflags(),
-      },
+      env: releaseEnv,
     });
+    console.log('[distribute] Building didactum_mcp stdio binary...');
+    run(
+      'cargo',
+      ['build', '--release', '--locked', '-p', 'didactum-desktop', '--bin', 'didactum_mcp'],
+      { env: releaseEnv },
+    );
   }
 
   const appPath = APP_CANDIDATES.find((candidate) => existsSync(candidate));
@@ -292,6 +300,12 @@ function buildAppIfNeeded(opts) {
   }
 
   if (!opts.skipBuild) {
+    const mcpBinSrc = join(rootDir, 'target', 'release', 'didactum_mcp');
+    const mcpBinDest = join(appPath, 'Contents', 'MacOS', 'didactum_mcp');
+    if (existsSync(mcpBinSrc)) {
+      copyFileSync(mcpBinSrc, mcpBinDest);
+      chmodSync(mcpBinDest, 0o755);
+    }
     stripAndCheckReleaseBinaries(appPath);
   }
 

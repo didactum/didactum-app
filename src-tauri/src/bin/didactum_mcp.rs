@@ -683,6 +683,8 @@ async fn handle_engines(target: &ControlTarget) -> Result<Value, String> {
             "omlxModel": settings.get("activeModel").cloned().unwrap_or(Value::Null),
             "agyModel": settings.get("agyModel").cloned().unwrap_or(Value::Null),
             "agyEffort": settings.get("agyEffort").cloned().unwrap_or(Value::Null),
+            "claudeModel": settings.get("claudeModel").cloned().unwrap_or(Value::Null),
+            "claudeEffort": settings.get("claudeEffort").cloned().unwrap_or(Value::Null),
             "offlineMode": settings.get("offlineMode").cloned().unwrap_or(Value::Null),
         },
         "omlx": {
@@ -703,27 +705,46 @@ async fn handle_select_engine(target: &ControlTarget, args: &Value) -> Result<Va
         .ok_or_else(|| "missing required string field 'provider'".to_string())?;
     let model = args
         .get("model")
-        .or_else(|| args.get("agyModel"))
+        .or_else(|| {
+            if provider == "claude" {
+                args.get("claudeModel")
+            } else {
+                args.get("agyModel")
+            }
+        })
         .or_else(|| args.get("modelId"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let effort = args
         .get("effort")
-        .or_else(|| args.get("agyEffort"))
+        .or_else(|| {
+            if provider == "claude" {
+                args.get("claudeEffort")
+            } else {
+                args.get("agyEffort")
+            }
+        })
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
     let mut sel_args = Map::new();
     sel_args.insert("provider".to_string(), json!(provider));
-    if let Some(m) = model {
-        sel_args.insert("agyModel".to_string(), json!(m));
-        sel_args.insert("model".to_string(), json!(m));
-    }
-    if let Some(e) = effort {
-        sel_args.insert("agyEffort".to_string(), json!(e));
-        sel_args.insert("effort".to_string(), json!(e));
+    if provider == "claude" {
+        if let Some(m) = model {
+            sel_args.insert("claudeModel".to_string(), json!(m));
+        }
+        if let Some(e) = effort {
+            sel_args.insert("claudeEffort".to_string(), json!(e));
+        }
+    } else if provider == "agy" {
+        if let Some(m) = model {
+            sel_args.insert("agyModel".to_string(), json!(m));
+        }
+        if let Some(e) = effort {
+            sel_args.insert("agyEffort".to_string(), json!(e));
+        }
     }
 
     let selection =

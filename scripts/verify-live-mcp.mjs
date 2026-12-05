@@ -498,14 +498,31 @@ async function main() {
     });
 
     if (opts.liveCli) {
-      await step('--live-cli sends a real tutor turn via detected CLI engine', async () => {
+      await step('--live-cli sends real tutor turns via every detected CLI engine', async () => {
         const agyReady = Boolean(enginesData?.agy?.installed);
         const claudeReady = Boolean(
           enginesData?.claude?.installed && enginesData?.claude?.backendIntegrated !== false,
         );
-        const provider = agyReady ? 'agy' : claudeReady ? 'claude' : null;
+        const targets = [];
+        if (agyReady) {
+          // Prefer gemini-4-hydrogen + medium when present to regress-test the effort-suffix conflict fix.
+          const agyModels = Array.isArray(enginesData?.agy?.models) ? enginesData.agy.models : [];
+          const hydrogen = agyModels.find((m) => typeof m?.id === 'string' && m.id.includes('hydrogen'));
+          targets.push({
+            provider: 'agy',
+            model: hydrogen?.id || undefined,
+            effort: hydrogen ? 'medium' : 'low',
+          });
+        }
+        if (claudeReady) {
+          targets.push({
+            provider: 'claude',
+            model: 'sonnet',
+            effort: 'low',
+          });
+        }
         assert.ok(
-          provider,
+          targets.length > 0,
           'No supported CLI engine (agy/claude) detected for --live-cli verification',
         );
 
@@ -514,24 +531,32 @@ async function main() {
           const online = await client.callTool('didactum_settings', { offlineMode: false });
           assert.equal(online.isError, false, online.text);
 
-          const sel = await client.callTool('didactum_select_engine', {
-            provider,
-            effort: 'low',
-          });
-          assert.equal(sel.isError, false, sel.text);
+          for (const target of targets) {
+            const selArgs = { provider: target.provider, effort: target.effort };
+            if (target.model) selArgs.model = target.model;
+            const sel = await client.callTool('didactum_select_engine', selArgs);
+            assert.equal(sel.isError, false, `[${target.provider}] select failed: ${sel.text}`);
 
-          const turn = await client.callTool(
-            'didactum_chat_send',
-            { message: 'Reply with OK', timeoutSecs: 90 },
-            100_000,
-          );
-          assert.equal(turn.isError, false, turn.text);
-          assert.equal(turn.data.ok, true, `CLI chat turn failed: ${turn.text}`);
-          assert.equal(turn.data.error, null, `unexpected CLI error: ${turn.data.error}`);
-          assert.ok(
-            typeof turn.data.text === 'string' && turn.data.text.trim().length > 0,
-            'empty CLI reply text',
-          );
+            const turn = await client.callTool(
+              'didactum_chat_send',
+              { message: 'Reply with OK', timeoutSecs: 90 },
+              100_000,
+            );
+            assert.equal(turn.isError, false, `[${target.provider}] chat failed: ${turn.text}`);
+            assert.equal(turn.data.ok, true, `[${target.provider}] CLI chat turn failed: ${turn.text}`);
+            assert.equal(
+              turn.data.error,
+              null,
+              `[${target.provider}] unexpected CLI error: ${turn.data.error}`,
+            );
+            assert.ok(
+              typeof turn.data.text === 'string' && turn.data.text.trim().length > 0,
+              `[${target.provider}] empty CLI reply text`,
+            );
+            console.log(
+              `  [live-cli] ${target.provider}${target.model ? ` (${target.model} / ${target.effort})` : ` (${target.effort})`} OK in ${turn.data.elapsedMs}ms`,
+            );
+          }
         } finally {
           await client.callTool('didactum_select_engine', {
             provider: prevSettings.engineProvider || 'omlx',
