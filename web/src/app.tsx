@@ -13,6 +13,7 @@ import { type LibraryFilter, NavRail } from './components/NavRail';
 import { OmlxSetupModal } from './components/OmlxSetupModal';
 import { ReviewDeck } from './components/ReviewDeck';
 import { SearchPalette } from './components/SearchPalette';
+import { UpdateBanner } from './components/UpdateBanner';
 import { IconButton, notify, Toasts } from './components/ui';
 import { useChat } from './hooks/useChat';
 import { aiStatus, tutorDisplayName } from './lib/format';
@@ -49,6 +50,7 @@ export function App() {
   const tutorName = tutorDisplayName(status);
   const chat = useChat(tutorName);
   const [theme, setTheme] = useState<Theme>(storedTheme);
+  const [thinking, setThinking] = useState(false);
   const [subjects, setSubjects] = useState<Subject[]>([]);
   const [stats, setStats] = useState<StudyStats | null>(null);
   const [revision, setRevision] = useState(0);
@@ -125,6 +127,14 @@ export function App() {
     call('update_settings', { theme: next }).catch((reason) => notify(errorText(reason), 'bad'));
   }, []);
 
+  const changeThinking = useCallback((next: boolean) => {
+    setThinking(next);
+    call('update_settings', { thinkingEnabled: next }).catch((reason) => {
+      setThinking(!next);
+      notify(errorText(reason), 'bad');
+    });
+  }, []);
+
   useEffect(() => applyTheme(theme), [theme]);
   useEffect(() => writePref('rail', railCollapsed ? 'collapsed' : 'open'), [railCollapsed]);
   useEffect(() => writePref('chatWidth', String(chatWidth)), [chatWidth]);
@@ -159,6 +169,7 @@ export function App() {
         if (lock) setKiosk(lock);
         setAllowAirdrop(settings.kioskAllowAirdrop !== false);
         if (settings.theme === 'light' || settings.theme === 'dark') setTheme(settings.theme);
+        setThinking(settings.thinkingEnabled === true);
         const readyInEnvironment = omlx.running && Boolean(omlx.activeModel || omlx.loadedModels.length > 0);
         if (readyInEnvironment) {
           if (!settings.onboardingCompleted) {
@@ -415,6 +426,8 @@ export function App() {
               activeExplainer={onStage && { id: onStage.id, title: onStage.title }}
               onOpenExplainer={openExplainer}
               onSetupAi={locked ? undefined : openSetup}
+              thinking={thinking}
+              onThinking={changeThinking}
             />
             <div
               class="splitter"
@@ -489,6 +502,7 @@ export function App() {
           onClose={closeSetup}
         />
       )}
+      <UpdateBanner hidden={locked} />
       {profileOpen && <LearnerProfileModal tutorName={tutorName} onClose={() => setProfileOpen(false)} />}
       {kioskDialog && kiosk && (
         <KioskModal

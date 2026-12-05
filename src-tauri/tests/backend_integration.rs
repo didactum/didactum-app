@@ -1305,3 +1305,57 @@ fn docx_with_text(text: &str) -> Vec<u8> {
     zip.extend_from_slice(&0u16.to_le_bytes());
     zip
 }
+
+#[tokio::test]
+async fn app_updates_refuse_while_kiosk_is_locked_and_honour_offline_mode() {
+    let dir = TestDir::new("app-update");
+    let state = init_state(&dir, None).await;
+
+    // A healthy start leaves the stamp a pending relaunch waits for.
+    assert!(dir.path().join("update_boot_ok").is_file());
+
+    // A typo is refused before it is stored.
+    let bad = dispatch_command(&state, "app_update_set_source", json!({ "source": "dist" }))
+        .await
+        .unwrap_err();
+    assert!(bad.to_string().contains("update source"), "{bad}");
+
+    // Offline (the default): a network source is blocked without a request being made.
+    let saved = dispatch_command(
+        &state,
+        "app_update_set_source",
+        json!({ "source": "https://updates.invalid/latest.json" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved["updateUrl"], "https://updates.invalid/latest.json");
+    let status = dispatch_command(&state, "app_update_check", json!({})).await.unwrap();
+    assert_eq!((status["state"].as_str(), status["blocked"].as_str()), (Some("blocked"), Some("offline_mode")));
+
+    // A local folder is allowed offline; an empty one simply has no manifest.
+    let folder = dir.path().join("dist");
+    std::fs::create_dir_all(&folder).unwrap();
+    dispatch_command(&state, "app_update_set_source", json!({ "source": folder.display().to_string() }))
+        .await
+        .unwrap();
+    let missing = dispatch_command(&state, "app_update_check", json!({})).await.unwrap_err();
+    assert!(missing.to_string().contains("no update manifest"), "{missing}");
+
+    dispatch_command(&state, "kiosk_set_password", json!({ "newPassword": "chalk-board" }))
+        .await
+        .unwrap();
+    dispatch_command(&state, "kiosk_enable", json!({ "password": "chalk-board" }))
+        .await
+        .unwrap();
+    let refused = dispatch_command(&state, "app_update_apply", json!({})).await.unwrap_err();
+    assert!(refused.to_string().contains("Kiosk Mode"), "{refused}");
+    // Refused before anything was stopped: the app keeps serving.
+    dispatch_command(&state, "get_settings", json!({})).await.unwrap();
+    dispatch_command(&state, "kiosk_disable", json!({ "password": "chalk-board" }))
+        .await
+        .unwrap();
+
+    // Unlocked, with nothing staged, applying is a plain refusal too.
+    let nothing = dispatch_command(&state, "app_update_apply", json!({})).await.unwrap_err();
+    assert!(nothing.to_string().contains("no update is ready"), "{nothing}");
+}

@@ -4,6 +4,7 @@ pub mod headless;
 pub mod kiosk;
 pub mod state;
 pub mod tutor_host;
+pub mod updater;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -220,6 +221,9 @@ pub fn run() {
                 });
             }
 
+            // Stage updates quietly while the learner studies; applying waits for them.
+            tauri::async_runtime::spawn(commands::stage_updates_in_background(Arc::clone(&state)));
+
             // Auto-enter Kiosk Mode at launch only when explicitly enabled AND a password is set.
             match state.kiosk.status(&state.db) {
                 Ok(status) if status.auto_enter && status.has_password => {
@@ -251,6 +255,11 @@ pub fn run() {
             commands::omlx_set_active_model,
             commands::omlx_check_update,
             commands::omlx_update,
+            commands::app_update_status,
+            commands::app_update_check,
+            commands::app_update_stage,
+            commands::app_update_apply,
+            commands::app_update_set_source,
             commands::kiosk_status,
             commands::kiosk_set_password,
             commands::kiosk_set_auto_enter,

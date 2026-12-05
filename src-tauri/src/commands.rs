@@ -18,6 +18,7 @@ use tutor::{
 };
 
 use crate::state::{content_error_to_api, AppEvent, AppState};
+use crate::updater;
 use crate::tutor_host::{load_learner_profile, store_learner_profile, AppTutorHost};
 
 const DEFAULT_CONVERSATION_TITLE: &str = "New Study Session";
@@ -79,6 +80,12 @@ pub async fn dispatch_command(
         "omlx_set_active_model" => cmd_omlx_set_active_model(state, args).await,
         "omlx_check_update" => cmd_omlx_check_update(state).await,
         "omlx_update" => cmd_omlx_update(state).await,
+
+        "app_update_status" => to_json(state.updater.status()),
+        "app_update_check" => cmd_app_update_check(state).await,
+        "app_update_stage" => cmd_app_update_stage(state).await,
+        "app_update_apply" => cmd_app_update_apply(state).await,
+        "app_update_set_source" => cmd_app_update_set_source(state, args).await,
 
         "kiosk_status" => cmd_kiosk_status(state),
         "kiosk_set_password" => cmd_kiosk_set_password(state, args),
@@ -211,19 +218,7 @@ async fn cmd_update_settings(state: &Arc<AppState>, args: Value) -> Result<Value
     }
 
     if let Some(url_val) = obj.get("updateUrl") {
-        match url_val {
-            Value::Null => state.db.set_setting("update_url", &Value::Null)?,
-            Value::String(url) => {
-                let trimmed = url.trim();
-                let stored = if trimmed.is_empty() {
-                    Value::Null
-                } else {
-                    Value::String(trimmed.to_string())
-                };
-                state.db.set_setting("update_url", &stored)?;
-            }
-            _ => return Err(ApiError::bad_request("updateUrl must be a string or null")),
-        }
+        store_update_source(state, url_val)?;
     }
 
     if let Some(onboard_val) = obj.get("onboardingCompleted") {
@@ -433,6 +428,134 @@ async fn cmd_omlx_update(state: &Arc<AppState>) -> Result<Value, ApiError> {
         .await?;
     state.emit(AppEvent::OmlxStatus(status.clone()));
     to_json(status)
+}
+
+/* ---------------- app updates ---------------- */
+
+fn store_update_source(state: &Arc<AppState>, value: &Value) -> Result<(), ApiError> {
+    let stored = match value {
+        Value::Null => Value::Null,
+        Value::String(raw) if raw.trim().is_empty() => Value::Null,
+        Value::String(raw) => {
+            updater::parse_location(raw)?;
+            Value::String(raw.trim().to_string())
+        }
+        _ => return Err(ApiError::bad_request("update source must be a string or null")),
+    };
+    Ok(state.db.set_setting("update_url", &stored)?)
+}
+
+fn update_inputs(state: &Arc<AppState>) -> Result<(Option<String>, bool), ApiError> {
+    let settings = state.get_settings()?;
+    Ok((settings.update_url, settings.offline_mode))
+}
+
+fn running_exe() -> Result<std::path::PathBuf, ApiError> {
+    std::env::current_exe()
+        .and_then(|p| p.canonicalize())
+        .map_err(|e| ApiError::internal(format!("cannot locate the running app: {e}")))
+}
+
+async fn cmd_app_update_check(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    let (setting, offline) = update_inputs(state)?;
+    to_json(state.updater.check(setting.as_deref(), offline).await?)
+}
+
+async fn cmd_app_update_stage(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    let (setting, offline) = update_inputs(state)?;
+    let exe = running_exe()?;
+    if let Some(staged) = state
+        .updater
+        .check_and_stage(setting.as_deref(), offline, &exe)
+        .await?
+    {
+        state.emit(AppEvent::AppUpdateReady {
+            version: staged.version,
+            notes: staged.notes,
+        });
+    }
+    to_json(state.updater.status())
+}
+
+/// Swap the staged build in and hand over to the relaunch helper. The caller exits
+/// the process afterwards; nothing here runs while Kiosk Mode holds the screen.
+async fn cmd_app_update_apply(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    if state.kiosk.is_active() {
+        return Err(updater::Refusal {
+            reason: updater::Blocked::KioskActive,
+            message: "Kiosk Mode is on. An educator must unlock it before Didactum can restart to update."
+                .into(),
+        }
+        .into());
+    }
+    let staged = state
+        .updater
+        .ready()
+        .ok_or_else(|| ApiError::conflict("no update is ready to apply"))?;
+    if !staged.staged_app.is_dir() {
+        state.updater.clear();
+        return Err(ApiError::conflict("the staged update is gone; check for updates again"));
+    }
+    let exe = running_exe()?;
+    let app = updater::locate_app(&exe)?;
+    let old_executable = exe
+        .strip_prefix(&app)
+        .map(std::path::Path::to_path_buf)
+        .map_err(|_| ApiError::internal("the running executable is outside its bundle"))?;
+
+    // Stop the engine and turns cleanly before the bundle under them moves.
+    state.shutdown().await;
+    let prev = updater::previous_path(&app);
+    updater::swap_in(&staged.staged_app, &app, &prev).map_err(|e| {
+        ApiError::internal(format!("could not install the update ({e}); restart Didactum to continue"))
+    })?;
+    let _ = std::fs::remove_dir_all(&staged.staging_dir);
+    let lsregister = state.updater.tools.lsregister.clone();
+    if let Err(error) = std::process::Command::new(&lsregister)
+        .arg("-f")
+        .arg(&app)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+    {
+        tracing::warn!(%error, "could not refresh Launch Services");
+    }
+    updater::Relaunch {
+        pid: std::process::id(),
+        app,
+        prev,
+        stamp: state.data_dir.join(updater::BOOT_OK_STAMP),
+        new_executable: staged.executable,
+        old_executable,
+        lsregister,
+        window_secs: updater::ROLLBACK_WINDOW_SECS,
+    }
+    .command()
+    .spawn()
+    .map_err(|e| ApiError::internal(format!("could not start the relaunch helper: {e}")))?;
+    state.updater.clear();
+    Ok(json!({ "relaunching": true, "version": staged.version }))
+}
+
+async fn cmd_app_update_set_source(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    store_update_source(state, args.get("source").unwrap_or(&Value::Null))?;
+    to_json(state.get_settings()?)
+}
+
+/// After launch, and every six hours, stage a newer build if one is published. A
+/// learner sees only the "ready" banner; failures stay in the log and the status.
+pub async fn stage_updates_in_background(state: Arc<AppState>) {
+    tokio::time::sleep(std::time::Duration::from_secs(45)).await;
+    loop {
+        if state.updater.ready().is_none() {
+            match cmd_app_update_stage(&state).await {
+                Ok(_) => {}
+                Err(error) => tracing::info!(error = %error, "background update check"),
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(6 * 60 * 60)).await;
+    }
 }
 
 /* ---------------- kiosk ---------------- */
@@ -1179,6 +1302,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
     })?;
     let api_key = state.omlx.api_key().unwrap_or_default();
     let model = resolve_active_model(state)?;
+    let thinking_enabled = state.get_settings()?.thinking_enabled;
 
     let history = state.db.list_messages(&conversation_id)?;
 
@@ -1223,7 +1347,8 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
 
     tokio::spawn(async move {
         let client_cfg = InklingClientConfig::new(base_url, api_key, model)
-            .with_affinity_key(format!("didactum-{bg_conv_id}"));
+            .with_affinity_key(format!("didactum-{bg_conv_id}"))
+            .with_thinking(thinking_enabled);
         let client = InklingClient::new(client_cfg);
         let engine = TutorEngine::new(client);
         let host = AppTutorHost::new(Arc::clone(&bg_state));
@@ -1522,14 +1647,31 @@ pub async fn get_settings(state: State<'_, Arc<AppState>>) -> Result<Value, ApiE
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // Tauri maps each setting to its own argument.
 pub async fn update_settings(
     state: State<'_, Arc<AppState>>,
     theme: Option<String>,
     offline_mode: Option<bool>,
     active_model: Option<Value>,
     onboarding_completed: Option<bool>,
+    update_url: Option<Value>,
+    thinking_enabled: Option<bool>,
+    telemetry_enabled: Option<bool>,
+    kiosk_allow_airdrop: Option<bool>,
 ) -> Result<Value, ApiError> {
     let mut map = serde_json::Map::new();
+    if let Some(v) = update_url {
+        map.insert("updateUrl".to_string(), v);
+    }
+    for (key, flag) in [
+        ("thinkingEnabled", thinking_enabled),
+        ("telemetryEnabled", telemetry_enabled),
+        ("kioskAllowAirdrop", kiosk_allow_airdrop),
+    ] {
+        if let Some(v) = flag {
+            map.insert(key.to_string(), Value::Bool(v));
+        }
+    }
     if let Some(v) = theme {
         map.insert("theme".to_string(), Value::String(v));
     }
@@ -1608,6 +1750,40 @@ pub async fn omlx_set_active_model(
         json!({ "modelId": model_id }),
     )
     .await
+}
+
+#[tauri::command]
+pub async fn app_update_status(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "app_update_status", json!({})).await
+}
+
+#[tauri::command]
+pub async fn app_update_check(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "app_update_check", json!({})).await
+}
+
+#[tauri::command]
+pub async fn app_update_stage(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "app_update_stage", json!({})).await
+}
+
+#[tauri::command]
+pub async fn app_update_apply(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Value, ApiError> {
+    let result = dispatch_command(&state, "app_update_apply", json!({})).await?;
+    // The relaunch helper waits for this process to be gone before it starts the new build.
+    app.exit(0);
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn app_update_set_source(
+    state: State<'_, Arc<AppState>>,
+    source: Option<String>,
+) -> Result<Value, ApiError> {
+    dispatch_command(&state, "app_update_set_source", json!({ "source": source })).await
 }
 
 #[tauri::command]

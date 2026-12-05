@@ -16,6 +16,7 @@ use tutor::CancelToken;
 
 use crate::airdrop::{AirDropConfig, AirDropInbox};
 use crate::kiosk::KioskManager;
+use crate::updater::Updater;
 pub use crate::kiosk::{EVENT_KIOSK_STATUS, EVENT_KIOSK_UNLOCK_REQUESTED};
 
 pub const EVENT_TUTOR: &str = "didactum:tutor-event";
@@ -233,6 +234,7 @@ pub struct AppState {
     content_server: tokio::sync::Mutex<Option<ContentServerHandle>>,
     pub omlx: OmlxSupervisor,
     pub kiosk: KioskManager,
+    pub updater: Updater,
     pub event_tx: broadcast::Sender<AppEvent>,
     pub active_turns: Mutex<HashMap<String, CancelToken>>,
     pub vision_cache: Mutex<HashMap<String, Vec<String>>>,
@@ -324,6 +326,9 @@ impl AppState {
             }));
         }
 
+        // Everything that can fail has started: tell a pending update relaunch this build works.
+        crate::updater::write_boot_ok(&config.data_dir);
+
         Ok(Self {
             data_dir: config.data_dir,
             omlx_dir,
@@ -336,6 +341,7 @@ impl AppState {
             content_server: tokio::sync::Mutex::new(Some(content_server)),
             omlx,
             kiosk,
+            updater: Updater::default(),
             event_tx,
             active_turns: Mutex::new(HashMap::new()),
             vision_cache: Mutex::new(HashMap::new()),

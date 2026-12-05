@@ -1063,3 +1063,37 @@ button.tool-pill:hover {
 .kiosk .titlebar-search {
   margin-left: auto;
 }
+
+/* ---- app update: a quiet pill, never a modal ---- */
+
+.update-banner {
+  position: fixed;
+  left: 50%;
+  bottom: 16px;
+  z-index: 55;
+  transform: translateX(-50%);
+  max-width: min(560px, calc(100vw - 32px));
+  box-shadow: var(--shadow);
+}
+
+.update-banner p {
+  display: grid;
+}
+
+.update-banner small {
+  color: var(--ink-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.reasoning-toggle button {
+  padding: 2px 9px;
+  font-size: 12px;
+}

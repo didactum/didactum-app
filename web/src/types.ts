@@ -292,6 +292,23 @@ export interface AirDropArrival {
   viaAirdrop?: boolean;
 }
 
+/** The app's own update, staged quietly while the learner studies. */
+export interface AppUpdateStatus {
+  state: 'idle' | 'up_to_date' | 'available' | 'staging' | 'ready' | 'blocked' | 'error';
+  currentVersion: string;
+  latestVersion?: string;
+  notes?: string;
+  source?: string;
+  sourceOrigin?: 'env' | 'settings' | 'default';
+  blocked?: 'no_source' | 'offline_mode' | 'dev_build' | 'read_only_volume' | 'needs_user_applications_fallback' | 'kiosk_active';
+  message?: string;
+}
+
+export interface AppUpdateReady {
+  version: string;
+  notes: string;
+}
+
 export interface AppInfo {
   contentOrigin: string;
   appOrigins: string[];

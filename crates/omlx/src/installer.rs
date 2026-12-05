@@ -18,10 +18,12 @@ use crate::error::{OmlxError, Result};
 use crate::hardware::{free_disk_bytes, macos_major, probe_macos_version};
 use crate::http;
 
-pub const OMLX_RELEASES_URL: &str = "https://api.github.com/repos/jundot/omlx/releases/latest";
+/// Didactum's own oMLX build: upstream plus the learner patches (prefix cache, ANE compile cache).
+pub const OMLX_RELEASES_URL: &str = "https://api.github.com/repos/masterfasa/omlx/releases/latest";
 pub const OMLX_RELEASES_LIST_URL: &str =
-    "https://api.github.com/repos/jundot/omlx/releases?per_page=15";
+    "https://api.github.com/repos/masterfasa/omlx/releases?per_page=15";
 const APP_NAME: &str = "oMLX.app";
+/// Python for a wheel that does not pin one (`py3-none-any`, `abi3`).
 const UV_PYTHON: &str = "3.12";
 const VERSION_CMD_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -556,12 +558,16 @@ impl OmlxInstaller {
             "Finding the oMLX Python package",
             None,
         );
-        let wheel_tag = format!("-cp{}-", UV_PYTHON.replace('.', ""));
-        let wheel = self
+        let (wheel, python) = self
             .release_assets()
             .await?
             .into_iter()
-            .find(|a| a.name.ends_with(".whl") && a.name.contains(&wheel_tag))
+            .filter_map(|asset| {
+                let (rank, python) = wheel_rank(&asset.name)?;
+                Some((rank, asset, python))
+            })
+            .max_by_key(|(rank, _, _)| *rank)
+            .map(|(_, asset, python)| (asset, python))
             .ok_or_else(|| OmlxError::NotFound("the release has no Python package".into()))?;
         let mut spec = format!("omlx @ {}", wheel.url);
         if let Some(digest) = &wheel.sha256 {
@@ -589,7 +595,7 @@ impl OmlxInstaller {
             &[
                 "venv".as_ref(),
                 "--python".as_ref(),
-                UV_PYTHON.as_ref(),
+                python.as_ref(),
                 venv.as_os_str(),
             ],
             Duration::from_secs(600),
@@ -643,6 +649,39 @@ fn dmg_rank(name: &str, major: u32) -> Option<(bool, u32)> {
     let high = numbers.next().unwrap_or(low);
     // A newer macOS than any named build takes the newest older one.
     (major >= low).then_some((major <= high, high))
+}
+
+/// Rank a release wheel for an Apple Silicon Mac, with the Python it needs; `None`
+/// means unusable. Names follow PEP 427: `omlx-0.8.5-cp312-cp312-macosx_15_0_arm64.whl`.
+/// A native arm64 build beats universal2, which beats pure Python; among those the
+/// default Python (3.12) is preferred, then newer ones.
+fn wheel_rank(name: &str) -> Option<((u8, u8), String)> {
+    let lower = name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".whl")?;
+    let mut tags = stem.rsplitn(4, '-');
+    let platform = tags.next()?;
+    let _abi = tags.next()?;
+    let python = tags.next()?;
+    let platform_rank = platform
+        .split('.')
+        .filter_map(|tag| match tag {
+            "any" => Some(1),
+            t if t.starts_with("macosx_") && t.ends_with("_universal2") => Some(2),
+            t if t.starts_with("macosx_") && t.ends_with("_arm64") => Some(3),
+            _ => None,
+        })
+        .max()?;
+    let (python_rank, version) = python
+        .split('.')
+        .filter_map(|tag| match tag {
+            "cp312" => Some((4, "3.12")),
+            "cp313" => Some((3, "3.13")),
+            "cp311" => Some((2, "3.11")),
+            "py3" => Some((1, UV_PYTHON)),
+            _ => None,
+        })
+        .max()?;
+    Some(((platform_rank, python_rank), version.to_string()))
 }
 
 /// Mount points listed by `hdiutil attach -plist`.
@@ -885,11 +924,20 @@ fn probe_version_cli(binary_path: &Path) -> Option<String> {
     extract_semver(&stdout).or_else(|| extract_semver(&stderr))
 }
 
+/// `v0.9.0-rc1`, `0.9.0.dev2`, `0.9.0a1`, `0.9.0b2` and `0.9.0rc1` are previews; a word
+/// that merely contains the letters (`source`, `search`) is not.
 fn is_prerelease_tag(tag: &str) -> bool {
     let lower = tag.to_ascii_lowercase();
-    ["-rc", "-dev", "-alpha", "-beta", "rc", "a0", "b0"]
+    let bytes = lower.as_bytes();
+    let marker_at = |at: usize, len: usize| {
+        let before = at.checked_sub(1).map(|i| bytes[i]);
+        let after = bytes.get(at + len).copied();
+        let opens = matches!(before, Some(b'-' | b'.' | b'_')) || before.is_some_and(|b| b.is_ascii_digit());
+        opens && after.is_none_or(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-'))
+    };
+    ["rc", "dev", "alpha", "beta", "a", "b", "pre", "preview"]
         .iter()
-        .any(|needle| lower.contains(needle))
+        .any(|marker| lower.match_indices(marker).any(|(at, _)| marker_at(at, marker.len())))
 }
 
 /// Extract a semver token matching `v?(\d+\.\d+\.\d+...)` (at least `major.minor.patch`
@@ -989,6 +1037,50 @@ mod tests {
         touch(&cli);
         let found = detect_in(&own, &apps, None, &[]).unwrap();
         assert_eq!((found.source, found.path), ("applications", cli));
+    }
+
+    #[test]
+    fn previews_are_recognised_without_matching_ordinary_words() {
+        for tag in ["v0.9.0-rc1", "v0.9.0.rc2", "0.9.0rc1", "v0.9.0-dev", "0.9.0.dev3", "0.9.0a1", "0.9.0b2", "v1.0.0-beta"] {
+            assert!(is_prerelease_tag(tag), "{tag}");
+        }
+        for tag in ["v0.8.5.1", "v0.8.5-source", "search-0.8.5", "v0.8.5-arm64", "v0.8.4"] {
+            assert!(!is_prerelease_tag(tag), "{tag}");
+        }
+    }
+
+    #[test]
+    fn picks_a_wheel_this_mac_can_install_and_its_python() {
+        fn pick<'a>(names: &[&'a str]) -> Option<(&'a str, String)> {
+            names
+                .iter()
+                .filter_map(|n| Some((wheel_rank(n)?, *n)))
+                .max_by_key(|((rank, _), _)| *rank)
+                .map(|((_, python), n)| (n, python))
+        }
+        for (name, python) in [
+            ("omlx-0.8.5-cp311-cp311-macosx_14_0_arm64.whl", "3.11"),
+            ("omlx-0.8.5-cp312-cp312-macosx_15_0_universal2.whl", "3.12"),
+            ("omlx-0.8.5-cp313-cp313-macosx_15_0_arm64.whl", "3.13"),
+            ("omlx-0.8.5-py3-none-any.whl", "3.12"),
+        ] {
+            assert_eq!(pick(&[name]), Some((name, python.to_string())), "{name}");
+        }
+        assert_eq!(pick(&["omlx-0.8.5-cp312-cp312-macosx_15_0_x86_64.whl", "omlx-0.8.5.tar.gz"]), None);
+        let all = [
+            "omlx-0.8.5-py3-none-any.whl",
+            "omlx-0.8.5-cp311-cp311-macosx_14_0_arm64.whl",
+            "omlx-0.8.5-cp312-cp312-macosx_15_0_universal2.whl",
+            "omlx-0.8.5-cp312-cp312-macosx_15_0_arm64.whl",
+        ];
+        assert_eq!(pick(&all).unwrap().0, all[3]);
+    }
+
+    #[test]
+    fn releases_come_from_didactums_omlx_build() {
+        let installer = OmlxInstaller::new("/nonexistent");
+        assert!(installer.release_url.starts_with("https://api.github.com/repos/masterfasa/omlx/releases/latest"));
+        assert!(installer.releases_list_url.starts_with("https://api.github.com/repos/masterfasa/omlx/releases?"));
     }
 
     #[test]

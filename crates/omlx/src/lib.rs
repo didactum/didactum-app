@@ -9,6 +9,7 @@ pub mod hardware;
 mod http;
 pub mod installer;
 mod process;
+pub mod remote;
 pub mod supervisor;
 
 pub use catalog::{import_local_model_dir, model_catalog, model_family, model_short_name};

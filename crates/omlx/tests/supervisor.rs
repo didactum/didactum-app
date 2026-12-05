@@ -418,63 +418,100 @@ esac
     ));
 }
 
-#[tokio::test]
-async fn qwen4_requires_omlx_080_and_sets_trust_remote_code_when_supported() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let base = root.join("base");
-    let models = root.join("models");
-    let qwen_dir = models.join("mlx-community/Qwen4-35B-A3B-oQ4e-mtp");
-    std::fs::create_dir_all(&qwen_dir).unwrap();
-    std::fs::write(qwen_dir.join("config.json"), r#"{"model_type":"qwen4"}"#).unwrap();
-
-    // Older oMLX (< 0.8.0) gives helpful version hint when activating Qwen4.
-    let cli = base.join("oMLX.app/Contents/MacOS/omlx-cli");
-    std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
-    script(&cli, "#!/bin/sh\nexit 0\n");
-    write_plist(&base.join("oMLX.app"), "0.7.9");
-
-    let sup = OmlxSupervisor::new(OmlxConfig::new(&base, &models));
-    let err = sup.set_active_model("Qwen4-35B-A3B-oQ4e-mtp").await.unwrap_err();
-    assert!(err.to_string().contains("0.8.0"), "{err}");
-
-    // Newer oMLX (>= 0.8.0) launches with OMLX_TRUST_REMOTE_CODE=1, --trust-remote-code, and HF_HUB_OFFLINE=1.
-    write_plist(&base.join("oMLX.app"), "0.8.5");
-    script(
-        &cli,
-        r#"#!/usr/bin/env python3
+const LEARNER_MOCK_OMLX: &str = r#"#!/usr/bin/env python3
 import http.server, json, os, socketserver, sys, threading
-threading.Timer(30, os._exit, [3]).daemon = True
+t = threading.Timer(30, os._exit, [3]); t.daemon = True; t.start()
 argv = sys.argv[1:]
 if argv[:2] == ["serve", "--help"]:
-    print("--trust-remote-code")
+    print("usage: omlx serve [--paged-ssd-cache-dir DIR] [--paged-ssd-cache-max-size SIZE]")
+    print("  --hot-cache-max-size SIZE   --hot-cache-write-through")
     sys.exit(0)
 host = argv[argv.index("--host") + 1]
 port = int(argv[argv.index("--port") + 1])
 base = argv[argv.index("--base-path") + 1]
-with open(os.path.join(base, "launch.json"), "w") as f:
-    json.dump({"args": argv, "trust_env": os.environ.get("OMLX_TRUST_REMOTE_CODE"), "offline": os.environ.get("HF_HUB_OFFLINE")}, f)
+with open(os.path.join(base, "launches.jsonl"), "a") as f:
+    f.write(json.dumps({"args": argv, "trust_env": os.environ.get("OMLX_TRUST_REMOTE_CODE"),
+                        "ane": os.environ.get("OMLX_QWEN35_ANE_COMPILE_CACHE"),
+                        "offline": os.environ.get("HF_HUB_OFFLINE")}) + "\n")
 class H(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        body = json.dumps({"status": "healthy"} if self.path == "/health" else {"models": [{"id": "Qwen4-35B-A3B-oQ4e-mtp", "loaded": True}]}).encode()
+    def reply(self, body):
+        data = json.dumps(body).encode()
         self.send_response(200)
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(body)
+        self.wfile.write(data)
+    def do_GET(self):
+        self.reply({"status": "healthy"} if self.path == "/health" else {"models": [{"id": "Qwen4-35B-A3B-oQ4e-mtp", "loaded": True}]})
+    def do_POST(self):
+        self.reply({"status": "ok"})
 class S(socketserver.ThreadingMixIn, socketserver.TCPServer):
     daemon_threads = True
 S((host, port), H).serve_forever()
-"#,
-    );
+"#;
+
+fn launches(base: &Path) -> Vec<Value> {
+    std::fs::read_to_string(base.join("launches.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn qwen4_requires_omlx_080_and_runs_with_trust_env_and_learner_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let base = root.join("base");
+    let models = root.join("models");
+    std::fs::create_dir_all(&models).unwrap();
+
+    // Older oMLX (< 0.8.0) gives helpful version hint when activating Qwen4.
+    let qwen_dir = models.join("mlx-community/Qwen4-35B-A3B-oQ4e-mtp");
+    std::fs::create_dir_all(&qwen_dir).unwrap();
+    std::fs::write(qwen_dir.join("config.json"), r#"{"model_type":"qwen4"}"#).unwrap();
+    let cli = base.join("oMLX.app/Contents/MacOS/omlx-cli");
+    std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+    script(&cli, "#!/bin/sh\nexit 0\n");
+    write_plist(&base.join("oMLX.app"), "0.7.9");
+    let sup = OmlxSupervisor::new(OmlxConfig::new(&base, &models));
+    let err = sup.set_active_model("Qwen4-35B-A3B-oQ4e-mtp").await.unwrap_err();
+    assert!(err.to_string().contains("0.8.0"), "{err}");
+
+    // Boot with no Qwen4 on disk: no remote-code consent, learner cache flags on.
+    std::fs::remove_dir_all(&qwen_dir).unwrap();
+    write_plist(&base.join("oMLX.app"), "0.8.5");
+    script(&cli, LEARNER_MOCK_OMLX);
     let mut cfg = OmlxConfig::new(&base, &models);
     cfg.port = 0;
     let sup = OmlxSupervisor::new(cfg)
         .with_timeouts(Duration::from_secs(30), Duration::from_millis(500));
-    let status = sup.start().await.unwrap();
+    sup.start().await.unwrap();
+    let first = &launches(&base)[0];
+    assert_eq!(first["trust_env"], Value::Null);
+    assert_eq!(first["ane"], "1");
+    assert_eq!(first["offline"], "1");
+    let args: Vec<&str> = first["args"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    assert!(!args.contains(&"--trust-remote-code"), "{args:?}");
+    let cache_dir = base.join("cache");
+    let at = args.iter().position(|a| *a == "--paged-ssd-cache-dir").unwrap();
+    assert_eq!(args[at + 1], cache_dir.to_str().unwrap());
+    assert!(args.windows(2).any(|w| w == ["--paged-ssd-cache-max-size", "20GB"]), "{args:?}");
+    assert!(args.contains(&"--hot-cache-max-size"), "{args:?}");
+
+    // Qwen4 arrives after boot: selecting it restarts the server with consent.
+    let (_, first_pid) = sup.process_ids().unwrap();
+    std::fs::create_dir_all(&qwen_dir).unwrap();
+    std::fs::write(qwen_dir.join("config.json"), r#"{"model_type":"qwen4"}"#).unwrap();
+    let status = sup.set_active_model("Qwen4-35B-A3B-oQ4e-mtp").await.unwrap();
     assert_eq!(status.active_model.as_deref(), Some("Qwen4-35B-A3B-oQ4e-mtp"));
-    let launch: Value = serde_json::from_slice(&std::fs::read(base.join("launch.json")).unwrap()).unwrap();
-    assert_eq!(launch["trust_env"], "1");
-    assert_eq!(launch["offline"], "1");
-    assert!(launch["args"].as_array().unwrap().iter().any(|v| v == "--trust-remote-code"));
+    let all = launches(&base);
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert_eq!(all[1]["trust_env"], "1");
+    assert_ne!(sup.process_ids().unwrap().1, first_pid);
+    wait_until("the first server to exit", || !alive(first_pid));
+
+    // Already consenting: selecting it again does not restart.
+    sup.set_active_model("Qwen4-35B-A3B-oQ4e-mtp").await.unwrap();
+    assert_eq!(launches(&base).len(), 2);
     sup.stop().await.unwrap();
 }

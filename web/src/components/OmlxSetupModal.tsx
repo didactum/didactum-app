@@ -4,7 +4,7 @@
 import { useEffect, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
 import { aiStatus, groupModelsByFamily, managedExternally as isManagedExternally, tutorDisplayName, versionLabel } from '../lib/format';
-import type { InstallProgress, ModelCatalogItem, OmlxStatus, OmlxUpdateInfo, Theme } from '../types';
+import type { AppUpdateStatus, InstallProgress, ModelCatalogItem, OmlxStatus, OmlxUpdateInfo, Settings, Theme } from '../types';
 import { Icon } from './Icons';
 import { IconButton, Modal, notify, Progress } from './ui';
 
@@ -26,6 +26,8 @@ export function OmlxSetupModal(props: {
   const [error, setError] = useState<string | null>(null);
   const [path, setPath] = useState('');
   const [update, setUpdate] = useState<OmlxUpdateInfo | null>(null);
+  const [appUpdate, setAppUpdate] = useState<AppUpdateStatus | null>(null);
+  const [updateSource, setUpdateSource] = useState('');
   const tutorName = tutorDisplayName(status);
 
   const refresh = async () => {
@@ -38,7 +40,11 @@ export function OmlxSetupModal(props: {
     }
   };
 
-  useEffect(() => void refresh(), []);
+  useEffect(() => {
+    void refresh();
+    call<Settings>('get_settings').then((s) => setUpdateSource(s.updateUrl ?? ''), () => {});
+    call<AppUpdateStatus>('app_update_status').then(setAppUpdate, () => {});
+  }, []);
 
   const run = async (key: string, work: () => Promise<unknown>) => {
     setBusy(key);
@@ -64,7 +70,14 @@ export function OmlxSetupModal(props: {
     });
 
   const hardware = status?.hardware;
-  const installing = busy === 'dmg' || busy === 'uv';
+  const installing = busy === 'install' || busy === 'uv';
+  const appUpdateLine = (u: AppUpdateStatus | null): string | null => {
+    if (!u) return null;
+    if (u.state === 'ready') return `Didactum ${u.latestVersion} is ready. Restart from the banner to apply it.`;
+    if (u.state === 'available') return `Didactum ${u.latestVersion} is available.`;
+    if (u.state === 'up_to_date') return `Didactum ${u.currentVersion} is up to date.`;
+    return u.message ?? null;
+  };
   const managedExternally = isManagedExternally(status);
   const updating = busy === 'update';
   const servedModels = (models ?? []).filter((m) => m.installed);
@@ -275,11 +288,13 @@ export function OmlxSetupModal(props: {
                 </>
               ) : (
                 <div class="stack">
-                  <button type="button" class="button primary wide" disabled={busy !== null} onClick={() => void command('dmg', 'omlx_install', { method: 'dmg' })}>
-                    Install oMLX.app (Recommended — Metal Kernels)
+                  {/* The app image first (precompiled Metal kernels); a Python wheel via uv if no image fits. */}
+                  <button type="button" class="button primary wide" disabled={busy !== null} onClick={() => void command('install', 'omlx_install')}>
+                    <Icon name="download" size={14} />
+                    Install Local AI Engine
                   </button>
-                  <button type="button" class="button wide" disabled={busy !== null} onClick={() => void command('uv', 'omlx_install', { method: 'uv' })}>
-                    Install via uv
+                  <button type="button" class="link" disabled={busy !== null} onClick={() => void command('uv', 'omlx_install', { method: 'uv' })}>
+                    Install the Python package with uv instead
                   </button>
                   <button type="button" class="link" disabled={busy !== null} onClick={() => void run('detect', async () => {})}>
                     I installed it myself: detect again
@@ -416,6 +431,61 @@ export function OmlxSetupModal(props: {
             </section>
           </>
         )}
+
+        <section>
+          <h3>App updates</h3>
+          <p class="rail-hint">
+            Didactum {appUpdate?.currentVersion ?? ''} installs newer builds by itself while you study. Point it at a
+            distribution folder (a USB stick or shared drive works offline) or a URL.
+          </p>
+          <form
+            class="import"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void run('app-source', async () => {
+                await call('app_update_set_source', { source: updateSource.trim() || null });
+                setAppUpdate(await call<AppUpdateStatus>('app_update_check'));
+              });
+            }}
+          >
+            <label>
+              Update source
+              <input
+                value={updateSource}
+                placeholder="/Volumes/Dist/didactum or http://host:8765/latest.json"
+                spellcheck={false}
+                onInput={(e) => setUpdateSource(e.currentTarget.value)}
+              />
+            </label>
+            <button type="submit" class="button" disabled={busy !== null}>
+              Save
+            </button>
+          </form>
+          <div class="engine">
+            <span>
+              <strong>{appUpdateLine(appUpdate) ?? 'Not checked yet'}</strong>
+            </span>
+            {appUpdate?.state === 'available' ? (
+              <button
+                type="button"
+                class="button primary"
+                disabled={busy !== null}
+                onClick={() => void run('app-stage', async () => setAppUpdate(await call<AppUpdateStatus>('app_update_stage')))}
+              >
+                {busy === 'app-stage' ? 'Downloading…' : 'Download Update'}
+              </button>
+            ) : (
+              <button
+                type="button"
+                class="button"
+                disabled={busy !== null}
+                onClick={() => void run('app-check', async () => setAppUpdate(await call<AppUpdateStatus>('app_update_check')))}
+              >
+                {busy === 'app-check' ? 'Checking…' : 'Check Now'}
+              </button>
+            )}
+          </div>
+        </section>
       </div>
     </Modal>
   );

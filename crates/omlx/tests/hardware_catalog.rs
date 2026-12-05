@@ -8,27 +8,17 @@ use omlx::{
 const GIB: u64 = 1 << 30;
 
 #[test]
-fn each_ram_tier_recommends_exactly_its_inkling_variant() {
+fn every_ram_bracket_recommends_exactly_one_model() {
     let empty = tempfile::tempdir().unwrap();
     for (ram, expected) in [
         (16, vec!["mlx-community/Inkling-2-Mini-oQ2.5e-mtp"]),
+        (18, vec!["mlx-community/Inkling-2-Mini-oQ2.5e-mtp"]),
         (24, vec!["mlx-community/Inkling-2-Mini-oQ4e-mtp"]),
         (32, vec!["mlx-community/Inkling-2-Mini-oQ4e-mtp"]),
         (36, vec!["lmstudio-community/Inkling-2-Mini-MLX-6bit"]),
-        (
-            48,
-            vec![
-                "lmstudio-community/Inkling-2-Mini-MLX-6bit",
-                "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
-            ],
-        ),
-        (
-            64,
-            vec![
-                "lmstudio-community/Inkling-2-Mini-MLX-6bit",
-                "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
-            ],
-        ),
+        (48, vec!["mlx-community/Qwen4-35B-A3B-oQ4e-mtp"]),
+        (64, vec!["mlx-community/Qwen4-35B-A3B-oQ4e-mtp"]),
+        (128, vec!["mlx-community/Qwen4-35B-A3B-oQ4e-mtp"]),
     ] {
         let hw = classify_hardware("arm64", "26.1", ram * GIB, Some(0), 500 * GIB);
         let catalog = model_catalog(&hw, empty.path());
