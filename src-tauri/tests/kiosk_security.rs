@@ -443,3 +443,35 @@ fn macos_native_shim_links_and_handles_null_safely() {
     let exit_res = unsafe { native::exit(std::ptr::null_mut()) };
     assert!(exit_res.is_ok());
 }
+
+#[test]
+fn airdrop_prompts_may_surface_over_the_lock_only_in_classroom_mode() {
+    use didactum_desktop_lib::kiosk::kiosk_may_yield_focus_to as may_yield;
+
+    assert!(may_yield(Some("com.apple.Sharing.AirDropUI"), true));
+    assert!(!may_yield(Some("com.apple.Sharing.AirDropUI"), false), "exam mode");
+    // "Open in Finder / Photos" and every other app are always reclaimed.
+    for escape in [
+        "com.apple.finder",
+        "com.apple.Safari",
+        "com.apple.Photos",
+        "com.apple.Preview",
+        "com.apple.Notes",
+        "com.apple.Terminal",
+        "com.apple.systempreferences",
+        "com.apple.sharing.airdropui",
+        "com.apple.Sharing.AirDropUI.evil",
+    ] {
+        assert!(!may_yield(Some(escape), true), "{escape}");
+    }
+    assert!(!may_yield(None, true), "an app with no bundle id");
+
+    let kiosk = KioskManager::new();
+    assert!(kiosk.allow_airdrop(), "classroom is the default");
+    let pushed = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&pushed);
+    kiosk.set_airdrop_policy_hook(Arc::new(move |allow| sink.lock().unwrap().push(allow)));
+    kiosk.set_allow_airdrop(false);
+    assert!(!kiosk.allow_airdrop());
+    assert_eq!(*pushed.lock().unwrap(), [true, false], "AppKit hears the current value and every change");
+}

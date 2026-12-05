@@ -967,3 +967,57 @@ dialog::backdrop {
   font-family: var(--mono);
   font-size: 12px;
 }
+
+/* ---- AirDrop queue ---- */
+
+.airdrop-queue {
+  position: fixed;
+  top: 52px;
+  right: 16px;
+  z-index: 55;
+  display: grid;
+  gap: 8px;
+  width: min(380px, calc(100vw - 32px));
+}
+
+.airdrop-card {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 6px 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: var(--card);
+  box-shadow: var(--shadow);
+}
+
+.airdrop-card > .icon {
+  color: var(--accent);
+}
+
+.airdrop-text {
+  display: grid;
+  min-width: 0;
+}
+
+.airdrop-text small,
+.airdrop-staged,
+.airdrop-tip {
+  color: var(--ink-muted);
+  font-size: 12px;
+}
+
+.airdrop-actions {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.airdrop-staged,
+.airdrop-tip {
+  margin: 0;
+  padding: 0 4px;
+}

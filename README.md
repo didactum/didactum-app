@@ -15,13 +15,16 @@ searchable library. No account, no cloud, no data leaving the machine.
 - **A library that organizes itself.** Every explainer is categorized, linked to its prerequisites
   and indexed for full-text search (`⌘K`, with facets such as `sub:`, `kind:`, `tag:`, `due:today`,
   `mastery:low`). Flashcards are scheduled with SM-2 spaced repetition.
-- **Kiosk Mode.** A password-locked, full-screen mode for classrooms and younger learners.
+- **Kiosk Mode.** A password-locked, full-screen mode for classrooms and younger learners. In
+  classroom mode AirDrop prompts may appear over the lock; exam mode allows nothing but Didactum.
+- **AirDrop in and out.** Photos (HEIC, PNG, JPEG), PDFs and Word documents saved to Downloads
+  appear in a queue at once, even mid-answer, ready to study. "Share Didactum (AirDrop)" sends
+  the app itself to a nearby Mac, without any of the sender's chats or library.
 - **A tutor that knows the learner.** A short profile (level, goals, preferred language, answer
   length) shapes every answer; the tutor can answer in the learner's language.
 - **Portable.** Any explainer exports as a single self-contained `.html` file.
 
-On the way: AirDrop capture into the library, peer sharing between Macs, right-to-left layouts,
-and an opt-in update channel.
+On the way: right-to-left layouts and an opt-in update channel.
 
 ## Requirements
 

@@ -37,6 +37,13 @@
     ],
     "macOS": {
       "minimumSystemVersion": "14.0"
-    }
+    },
+    "fileAssociations": [
+      { "ext": ["heic", "heif"], "contentTypes": ["public.heic", "public.heif"], "name": "HEIC Photo", "role": "Viewer", "rank": "Alternate" },
+      { "ext": ["jpg", "jpeg"], "contentTypes": ["public.jpeg"], "name": "JPEG Image", "role": "Viewer", "rank": "Alternate" },
+      { "ext": ["png"], "contentTypes": ["public.png"], "name": "PNG Image", "role": "Viewer", "rank": "Alternate" },
+      { "ext": ["pdf"], "contentTypes": ["com.adobe.pdf"], "name": "PDF Document", "role": "Viewer", "rank": "Alternate" },
+      { "ext": ["docx"], "contentTypes": ["org.openxmlformats.wordprocessingml.document"], "name": "Word Document", "role": "Viewer", "rank": "Alternate" }
+    ]
   }
 }

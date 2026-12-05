@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText, subscribeEvents } from './api';
 import { askedByClick } from './channel';
+import { AirDropToast } from './components/AirDropToast';
 import { ChatPane } from './components/ChatPane';
 import { ConceptGraph } from './components/ConceptGraph';
 import { ExplainerStage, type StageTarget } from './components/ExplainerStage';
@@ -16,7 +17,9 @@ import { IconButton, notify, Toasts } from './components/ui';
 import { useChat } from './hooks/useChat';
 import { aiStatus, tutorDisplayName } from './lib/format';
 import { applyTheme, readPref, storedTheme, writePref } from './lib/prefs';
+import { turnActive } from './lib/stream';
 import type {
+  AirDropArrival,
   ExplainerDetail,
   InstallProgress,
   KioskStatus,
@@ -63,6 +66,8 @@ export function App() {
   const [kiosk, setKiosk] = useState<KioskStatus | null>(null);
   const [kioskDialog, setKioskDialog] = useState<'unlock' | 'setup' | null>(null);
   const [profileOpen, setProfileOpen] = useState(false);
+  const [arrivals, setArrivals] = useState<AirDropArrival[]>([]);
+  const [allowAirdrop, setAllowAirdrop] = useState(true);
   const locked = kiosk?.active === true;
   const lockedRef = useRef(locked);
   lockedRef.current = locked;
@@ -152,6 +157,7 @@ export function App() {
       ([settings, omlx, lock]) => {
         setStatus(omlx);
         if (lock) setKiosk(lock);
+        setAllowAirdrop(settings.kioskAllowAirdrop !== false);
         if (settings.theme === 'light' || settings.theme === 'dark') setTheme(settings.theme);
         const readyInEnvironment = omlx.running && Boolean(omlx.activeModel || omlx.loadedModels.length > 0);
         if (readyInEnvironment) {
@@ -184,6 +190,9 @@ export function App() {
           if (lockedRef.current) setKioskDialog('unlock');
         },
         menu: (event) => handlers.current.menu(event.action),
+        airdropReceived: (arrival) =>
+          setArrivals((all) => (all.some((a) => a.id === arrival.id) ? all : [...all, arrival])),
+        airdropWarning: ({ message }) => notify(message, 'bad'),
         reconnected: () => {
           libraryChanged();
           refreshStatus();
@@ -309,6 +318,19 @@ export function App() {
     }
   };
 
+  const shareApp = () => {
+    notify('Preparing Didactum for AirDrop…');
+    call('share_app_via_airdrop').catch((reason) => notify(errorText(reason), 'bad'));
+  };
+
+  const changeAllowAirdrop = (allow: boolean) => {
+    setAllowAirdrop(allow);
+    call('update_settings', { kioskAllowAirdrop: allow }).catch((reason) => {
+      setAllowAirdrop(!allow);
+      notify(errorText(reason), 'bad');
+    });
+  };
+
   const ready = aiStatus(status).state === 'ready';
   const focused = focus && mode === 'studio' && target !== null;
   // `explainer` is whatever loaded last. While another one loads, or when it fails to open, the
@@ -366,6 +388,7 @@ export function App() {
         onOpenSettings={openSetup}
         onOpenProfile={() => setProfileOpen(true)}
         onToggleKiosk={toggleKiosk}
+        onShareApp={!locked || allowAirdrop ? shareApp : undefined}
         onLibraryChanged={libraryChanged}
       />
 
@@ -468,8 +491,27 @@ export function App() {
       )}
       {profileOpen && <LearnerProfileModal tutorName={tutorName} onClose={() => setProfileOpen(false)} />}
       {kioskDialog && kiosk && (
-        <KioskModal mode={kioskDialog} status={kiosk} onStatus={applyKiosk} onClose={() => setKioskDialog(null)} />
+        <KioskModal
+          mode={kioskDialog}
+          status={kiosk}
+          allowAirdrop={allowAirdrop}
+          onAllowAirdrop={changeAllowAirdrop}
+          onStatus={applyKiosk}
+          onClose={() => setKioskDialog(null)}
+        />
       )}
+      <AirDropToast
+        arrivals={arrivals}
+        streaming={turnActive(chat.turn)}
+        ingest={(arrival) => chat.ingestAirDrop(arrival.path)}
+        study={(records) => {
+          setMode('studio');
+          setFocus(false);
+          void chat.send('', { attach: records });
+        }}
+        stop={chat.stop}
+        onDone={(id) => setArrivals((all) => all.filter((a) => a.id !== id))}
+      />
       <Toasts />
     </div>
   );

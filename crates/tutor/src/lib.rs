@@ -1,4 +1,5 @@
 pub mod client;
+pub mod docx;
 pub mod engine;
 pub mod error;
 pub mod media;
@@ -14,9 +15,10 @@ pub use client::{
 };
 pub use engine::{TurnOutput, TurnRequest, TutorEngine};
 pub use error::TutorError;
+pub use docx::{extract_docx_text, MAX_DOCX_INFLATED_BYTES};
 pub use media::{
-    extract_pdf, normalize_image_to_jpeg, process_attachment, AttachmentKind, PdfExtraction,
-    ProcessedAttachment,
+    extract_pdf, is_docx, normalize_image_to_jpeg, process_attachment, AttachmentKind,
+    PdfExtraction, ProcessedAttachment, DOCX_MIME,
 };
 pub use prompt::{build_system_prompt, build_system_prompt_with_profile, DIDACTUM_STATIC_SYSTEM_PROMPT};
 pub use sanitizer::{

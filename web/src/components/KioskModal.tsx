@@ -4,6 +4,7 @@
 import { useEffect, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
 import type { EnableKioskResult, KioskStatus, SetPasswordResult } from '../types';
+import { AIRDROP_TIP } from './AirDropToast';
 import { Icon } from './Icons';
 import { Modal, notify } from './ui';
 
@@ -194,6 +195,8 @@ function PasswordPair(props: {
 
 function Setup(props: {
   status: KioskStatus;
+  allowAirdrop: boolean;
+  onAllowAirdrop: (allow: boolean) => void;
   onStatus: (s: KioskStatus) => void;
   onClose: () => void;
   /** True while a recovery code is on screen and must not be dismissed by accident. */
@@ -331,6 +334,21 @@ function Setup(props: {
             </div>
           )}
 
+          <div class="toggle">
+            <span>
+              <strong>Allow AirDrop (classroom)</strong>
+              <small>Students can receive files and share Didactum. Turn off for exams: nothing but Didactum.</small>
+              {props.allowAirdrop && <small>{AIRDROP_TIP}</small>}
+            </span>
+            <input
+              type="checkbox"
+              role="switch"
+              aria-label="Allow AirDrop in Kiosk Mode"
+              checked={props.allowAirdrop}
+              onChange={(e) => props.onAllowAirdrop(e.currentTarget.checked)}
+            />
+          </div>
+
           <details class="disclosure" open={changing} onToggle={(e) => setChanging(e.currentTarget.open)}>
             <summary>Change password</summary>
             <div class="disclosure-body">
@@ -378,6 +396,9 @@ function Setup(props: {
 export function KioskModal(props: {
   mode: 'unlock' | 'setup';
   status: KioskStatus;
+  /** Classroom (true) lets AirDrop prompts surface over the lock; exam (false) does not. */
+  allowAirdrop?: boolean;
+  onAllowAirdrop?: (allow: boolean) => void;
   onStatus: (status: KioskStatus) => void;
   onClose: () => void;
 }) {
@@ -388,7 +409,16 @@ export function KioskModal(props: {
       class="panel-dialog"
       onClose={() => !guarded && props.onClose()}
     >
-      {props.mode === 'unlock' ? <Unlock {...props} /> : <Setup {...props} onGuard={setGuarded} />}
+      {props.mode === 'unlock' ? (
+        <Unlock {...props} />
+      ) : (
+        <Setup
+          {...props}
+          allowAirdrop={props.allowAirdrop ?? true}
+          onAllowAirdrop={props.onAllowAirdrop ?? (() => {})}
+          onGuard={setGuarded}
+        />
+      )}
     </Modal>
   );
 }

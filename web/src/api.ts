@@ -4,7 +4,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { BRAND } from './brand.generated';
-import type { InstallProgress, KioskStatus, LibraryChanged, OmlxStatus } from './types';
+import type { AirDropArrival, InstallProgress, KioskStatus, LibraryChanged, OmlxStatus } from './types';
 
 export const isTauri = (): boolean => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
@@ -63,6 +63,8 @@ export const EVENTS = {
   kioskStatus: `${BRAND.MSG_PREFIX}kiosk-status`,
   kioskUnlockRequested: `${BRAND.MSG_PREFIX}kiosk-unlock-requested`,
   menu: `${BRAND.MSG_PREFIX}menu`,
+  airdropReceived: `${BRAND.MSG_PREFIX}airdrop-received`,
+  airdropWarning: `${BRAND.MSG_PREFIX}airdrop-warning`,
 } as const;
 
 /** A native menu pick (`{ action: 'kiosk_toggle' }`) forwarded by the desktop shell. */
@@ -79,6 +81,10 @@ export interface EventHandlers {
   /** ⌘Q, closing the window or the Unlock pill asked to leave Kiosk Mode. */
   kioskUnlockRequested?: () => void;
   menu?: (event: MenuEvent) => void;
+  /** A study file landed in Downloads, or was opened with Didactum. */
+  airdropReceived?: (arrival: AirDropArrival) => void;
+  /** The AirDrop watcher cannot see Downloads (privacy permission) or similar. */
+  airdropWarning?: (warning: { message: string }) => void;
   /** The stream dropped and came back, so events may have been missed. */
   reconnected?: () => void;
 }
@@ -93,6 +99,8 @@ export function subscribeEvents(handlers: EventHandlers): () => void {
     [EVENTS.kioskStatus, handlers.kioskStatus],
     [EVENTS.kioskUnlockRequested, handlers.kioskUnlockRequested && (() => handlers.kioskUnlockRequested?.())],
     [EVENTS.menu, handlers.menu],
+    [EVENTS.airdropReceived, handlers.airdropReceived],
+    [EVENTS.airdropWarning, handlers.airdropWarning],
   ];
 
   if (isTauri()) {

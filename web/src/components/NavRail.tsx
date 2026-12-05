@@ -81,6 +81,8 @@ export interface NavRailProps {
   onOpenSettings: () => void;
   onOpenProfile: () => void;
   onToggleKiosk: () => void;
+  /** Absent when sharing is not allowed (exam Kiosk Mode). */
+  onShareApp?: () => void;
   onLibraryChanged: () => void;
 }
 
@@ -282,6 +284,14 @@ export function NavRail(props: NavRailProps) {
             <span>My Profile</span>
           </button>
         </li>
+        {props.onShareApp && (
+          <li>
+            <button type="button" class="rail-item" title="Send Didactum to a nearby Mac with AirDrop" onClick={props.onShareApp}>
+              <Icon name="airdrop" />
+              <span>Share Didactum (AirDrop)</span>
+            </button>
+          </li>
+        )}
         {props.kiosk && !props.kiosk.active && (
           <li>
             <button type="button" class="rail-item" title="Kiosk Mode (⌘⇧L)" onClick={props.onToggleKiosk}>
