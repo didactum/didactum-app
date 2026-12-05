@@ -28,6 +28,7 @@ export function OmlxSetupModal(props: {
   const [update, setUpdate] = useState<OmlxUpdateInfo | null>(null);
   const [appUpdate, setAppUpdate] = useState<AppUpdateStatus | null>(null);
   const [updateSource, setUpdateSource] = useState('');
+  const [diagnostics, setDiagnostics] = useState(true);
   const tutorName = tutorDisplayName(status);
 
   const refresh = async () => {
@@ -42,7 +43,10 @@ export function OmlxSetupModal(props: {
 
   useEffect(() => {
     void refresh();
-    call<Settings>('get_settings').then((s) => setUpdateSource(s.updateUrl ?? ''), () => {});
+    call<Settings>('get_settings').then((s) => {
+      setUpdateSource(s.updateUrl ?? '');
+      setDiagnostics(s.telemetryEnabled ?? true);
+    }, () => {});
     call<AppUpdateStatus>('app_update_status').then(setAppUpdate, () => {});
   }, []);
 
@@ -431,6 +435,29 @@ export function OmlxSetupModal(props: {
             </section>
           </>
         )}
+
+        <section>
+          <h3>Privacy</h3>
+          <label class="toggle">
+            <span>
+              <strong>Share anonymous hardware &amp; performance diagnostics — never prompts or personal files</strong>
+              <small>Chip, memory, model speed and error kinds help us tune Didactum for every Mac. Nothing is sent in Strict Offline Mode.</small>
+            </span>
+            <input
+              type="checkbox"
+              role="switch"
+              checked={diagnostics}
+              disabled={busy !== null}
+              onChange={(e) => {
+                const enabled = e.currentTarget.checked;
+                void run('diagnostics', async () => {
+                  await call('update_settings', { telemetryEnabled: enabled });
+                  setDiagnostics(enabled);
+                });
+              }}
+            />
+          </label>
+        </section>
 
         <section>
           <h3>App updates</h3>

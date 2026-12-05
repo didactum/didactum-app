@@ -19,8 +19,9 @@ pub use discover::{
 };
 pub use error::{OmlxError, Result};
 pub use hardware::{classify_hardware, probe_hardware};
+pub use http::{post_json, PostOutcome};
 pub use installer::{
     compare_versions, detect_omlx_binary, detect_omlx_version, DetectedBinary, OmlxInstaller,
     ProgressSink,
 };
-pub use supervisor::{OmlxConfig, OmlxSupervisor};
+pub use supervisor::{FaultObserver, OmlxConfig, OmlxFault, OmlxSupervisor};

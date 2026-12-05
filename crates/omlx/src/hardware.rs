@@ -92,6 +92,50 @@ fn probe_arch() -> String {
     arch
 }
 
+/// `Apple M3 Pro`: the marketing chip name, never a serial.
+pub fn chip_model() -> Option<String> {
+    command_line("/usr/sbin/sysctl", &["-n", "machdep.cpu.brand_string"])
+}
+
+/// GPU cores, from the AGX accelerator's registry entry.
+pub fn gpu_core_count() -> Option<u64> {
+    parse_gpu_core_count(&command_line(
+        "/usr/sbin/ioreg",
+        &["-r", "-c", "AGXAccelerator", "-d", "1"],
+    )?)
+}
+
+fn parse_gpu_core_count(ioreg: &str) -> Option<u64> {
+    ioreg.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        (key.trim() == "\"gpu-core-count\"").then(|| value.trim().parse().ok())?
+    })
+}
+
+/// `iogpu.wired_limit_mb`; 0 means the macOS default.
+pub fn wired_limit_mb() -> Option<u64> {
+    sysctl_u64("iogpu.wired_limit_mb")
+}
+
+/// The kernel's memory pressure: `normal`, `warn` or `critical`.
+pub fn memory_pressure() -> Option<&'static str> {
+    memory_pressure_label(sysctl_u64("kern.memorystatus_vm_pressure_level")?)
+}
+
+fn memory_pressure_label(level: u64) -> Option<&'static str> {
+    match level {
+        1 => Some("normal"),
+        2 => Some("warn"),
+        4 => Some("critical"),
+        _ => None,
+    }
+}
+
+/// Major version of the running macOS (`15`).
+pub fn macos_major_version() -> Option<u32> {
+    macos_major(&probe_macos_version())
+}
+
 fn sysctl_u64(name: &str) -> Option<u64> {
     command_line("/usr/sbin/sysctl", &["-n", name])?
         .parse()
@@ -136,4 +180,20 @@ pub fn free_disk_bytes(path: &Path) -> u64 {
 
 fn round1(value: f64) -> f64 {
     (value * 10.0).round() / 10.0
+}
+
+#[cfg(test)]
+mod telemetry_fact_tests {
+    use super::*;
+
+    #[test]
+    fn gpu_cores_and_pressure_levels_parse() {
+        let ioreg = "+-o AGXAcceleratorG15X  <class AGXAcceleratorG15X>\n    {\n      \"gpu-core-count\" = 18\n      \"model\" = \"Apple M3 Pro\"\n    }";
+        assert_eq!(parse_gpu_core_count(ioreg), Some(18));
+        assert_eq!(parse_gpu_core_count("nothing here"), None);
+        assert_eq!(
+            [1, 2, 4, 0].map(memory_pressure_label),
+            [Some("normal"), Some("warn"), Some("critical"), None]
+        );
+    }
 }

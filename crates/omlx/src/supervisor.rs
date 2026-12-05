@@ -4,7 +4,8 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::os::unix::process::ExitStatusExt;
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -30,8 +31,30 @@ use crate::installer::{
 };
 use crate::process::ManagedProcess;
 
+/// A server fault, reported to the observer set with [`OmlxSupervisor::set_fault_observer`].
+/// Numbers and kinds only: never log text, paths or prompts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OmlxFault {
+    /// The managed server exited by itself.
+    CrashExit {
+        exit_code: Option<i32>,
+        signal: Option<i32>,
+        uptime_s: Option<u64>,
+    },
+    StartupTimeout,
+    /// HTTP 507 loading a model: not enough memory.
+    Oom507,
+    /// The server refused the API key.
+    Auth401,
+    /// Any other error status from the server.
+    Http(u16),
+}
+
+pub type FaultObserver = Arc<dyn Fn(OmlxFault) + Send + Sync>;
+
 /// Marks keys this supervisor minted, so only those are ever scrubbed from disk.
 const KEY_PREFIX: &str = "didactum-";
+const KEY_REJECTED: &str = "oMLX rejected the API key";
 const MODEL_LOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const QWEN4_MIN_OMLX_VERSION: &str = "0.8.0";
 const QWEN4_MIN_VERSION_HINT: &str =
@@ -114,6 +137,8 @@ struct State {
     generation: u64,
     /// The managed server was launched with `OMLX_TRUST_REMOTE_CODE=1`.
     trusts_remote_code: bool,
+    /// When the managed server was spawned, for the uptime of a crash.
+    launched_at: Option<Instant>,
 }
 
 impl State {
@@ -133,6 +158,7 @@ struct Inner {
     /// Serialises start and restart. `stop` never waits for it.
     lifecycle: tokio::sync::Mutex<()>,
     downloads: Mutex<HashSet<String>>,
+    fault_observer: Mutex<Option<FaultObserver>>,
 }
 
 impl Drop for Inner {
@@ -179,6 +205,7 @@ impl OmlxSupervisor {
                 state: Mutex::new(state),
                 lifecycle: tokio::sync::Mutex::new(()),
                 downloads: Mutex::new(HashSet::new()),
+                fault_observer: Mutex::new(None),
             }),
             startup_timeout: Duration::from_secs(180),
             stop_grace: Duration::from_secs(3),
@@ -205,6 +232,35 @@ impl OmlxSupervisor {
     pub fn with_discovery_candidates(mut self, candidates: Vec<DiscoveryCandidate>) -> Self {
         self.discovery_candidates = Some(candidates);
         self
+    }
+
+    /// Called (off any lock) for each server fault; replaces a previous observer.
+    pub fn set_fault_observer(&self, observer: FaultObserver) {
+        *self
+            .inner
+            .fault_observer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(observer);
+    }
+
+    fn report(&self, fault: OmlxFault) {
+        let observer = self
+            .inner
+            .fault_observer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(observer) = observer {
+            observer(fault);
+        }
+    }
+
+    fn crash(status: &ExitStatus, launched_at: Option<Instant>) -> OmlxFault {
+        OmlxFault::CrashExit {
+            exit_code: status.code(),
+            signal: status.signal(),
+            uptime_s: launched_at.map(|t| t.elapsed().as_secs()),
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -352,11 +408,13 @@ impl OmlxSupervisor {
             return;
         };
         let key = state.api_key.clone();
+        let fault = Self::crash(&status, state.launched_at.take());
         state.process = None;
         state.clear_server();
         state.last_error = Some(self.exit_report(&status.to_string(), key.as_deref()));
         drop(state);
         scrub_persisted_key(&self.inner.config.base_dir);
+        self.report(fault);
     }
 
     fn log_path(&self) -> PathBuf {
@@ -470,6 +528,7 @@ impl OmlxSupervisor {
             } else {
                 state.clear_server();
                 state.process = Some(process);
+                state.launched_at = Some(Instant::now());
                 state.port = port;
                 state.api_key = Some(key.clone());
                 state.loading = true;
@@ -492,9 +551,12 @@ impl OmlxSupervisor {
                     return Err(cancelled());
                 }
                 let exit = state.process.as_mut().and_then(ManagedProcess::exited);
-                if exit.is_some() {
+                if let Some(status) = &exit {
+                    let launched_at = state.launched_at.take();
                     state.process = None;
                     state.clear_server();
+                    drop(state);
+                    self.report(Self::crash(status, launched_at));
                 }
                 exit
             };
@@ -512,6 +574,7 @@ impl OmlxSupervisor {
                 }
             }
             if Instant::now() >= deadline {
+                self.report(OmlxFault::StartupTimeout);
                 self.terminate().await?;
                 return Err(OmlxError::Unavailable(format!(
                     "oMLX did not answer within {} s",
@@ -596,8 +659,10 @@ impl OmlxSupervisor {
                 }
             }
         }
+        let mut key_newly_rejected = false;
         if let Some(Ok((401 | 403, _))) = listing {
-            state.last_error = Some("oMLX rejected the API key".into());
+            key_newly_rejected = state.last_error.as_deref() != Some(KEY_REJECTED);
+            state.last_error = Some(KEY_REJECTED.into());
         } else if let Some(models) = status_models.filter(|m| !m.is_empty()) {
             state.loaded_models = models;
         } else if let Some(Ok((200, value))) = fallback_models {
@@ -651,6 +716,10 @@ impl OmlxSupervisor {
             if qwen4_active {
                 state.last_error = Some(QWEN4_MIN_VERSION_HINT.to_string());
             }
+        }
+        drop(state);
+        if key_newly_rejected {
+            self.report(OmlxFault::Auth401);
         }
     }
 
@@ -907,11 +976,13 @@ impl OmlxSupervisor {
                     )))
                 }
                 507 => {
+                    self.report(OmlxFault::Oom507);
                     return Err(OmlxError::Unavailable(format!(
                         "not enough memory to load {model_id}: {detail}"
                     )))
                 }
                 _ => {
+                    self.report(OmlxFault::Http(status));
                     return Err(OmlxError::Unavailable(format!(
                         "could not load {model_id} (HTTP {status}): {detail}"
                     )))

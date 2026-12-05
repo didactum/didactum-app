@@ -94,6 +94,34 @@ impl Server {
     }
 }
 
+/// What a fire-and-forget JSON POST got back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PostOutcome {
+    pub status: u16,
+    /// `Retry-After` in seconds, when the server sent one.
+    pub retry_after: Option<Duration>,
+}
+
+/// POST a JSON body and report the status, discarding the response body. Plain `http://`
+/// is refused except to loopback, so diagnostics only ever leave the Mac encrypted.
+pub async fn post_json(url: &str, body: serde_json::Value, limit: Duration) -> Result<PostOutcome> {
+    let mut request = Request::get(url);
+    request.method = Method::POST;
+    request.json = Some(body);
+    request.timeout = limit;
+    let response = send(request).await?;
+    Ok(PostOutcome {
+        status: response.status.as_u16(),
+        retry_after: retry_after(&response.headers),
+    })
+}
+
+/// `Retry-After` as delta-seconds. The HTTP-date form is ignored: callers back off anyway.
+fn retry_after(headers: &Headers) -> Option<Duration> {
+    let raw = headers.get(header::RETRY_AFTER)?.to_str().ok()?.trim();
+    raw.parse::<u64>().ok().map(Duration::from_secs)
+}
+
 pub(crate) struct Response {
     pub status: StatusCode,
     pub headers: Headers,

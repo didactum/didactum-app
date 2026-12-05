@@ -3,6 +3,7 @@ pub mod commands;
 pub mod headless;
 pub mod kiosk;
 pub mod state;
+pub mod telemetry;
 pub mod tutor_host;
 pub mod updater;
 
@@ -224,6 +225,19 @@ pub fn run() {
             // Stage updates quietly while the learner studies; applying waits for them.
             tauri::async_runtime::spawn(commands::stage_updates_in_background(Arc::clone(&state)));
 
+            // Anonymous diagnostics: queued with consent, sent only with Strict Offline Mode off.
+            let hw_state = Arc::clone(&state);
+            tauri::async_runtime::spawn(state.telemetry.clone().run(move || {
+                let status = hw_state.omlx.status();
+                hw_state.telemetry.set_omlx_version(status.omlx_version.clone());
+                Some(telemetry::hardware_snapshot(
+                    &status.hardware,
+                    status.omlx_version.as_deref(),
+                    status.install_source.as_deref(),
+                    status.active_model.as_deref(),
+                ))
+            }));
+
             // Auto-enter Kiosk Mode at launch only when explicitly enabled AND a password is set.
             match state.kiosk.status(&state.db) {
                 Ok(status) if status.auto_enter && status.has_password => {
@@ -294,6 +308,7 @@ pub fn run() {
             commands::share_app_via_airdrop,
             commands::send_chat_message,
             commands::stop_chat_generation,
+            commands::telemetry_record_explainer,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Didactum");
