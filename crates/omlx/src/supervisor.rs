@@ -112,6 +112,8 @@ struct State {
     last_error: Option<String>,
     /// Bumped by `stop`, so work started earlier knows to give up.
     generation: u64,
+    /// The managed server was launched with `OMLX_TRUST_REMOTE_CODE=1`.
+    trusts_remote_code: bool,
 }
 
 impl State {
@@ -443,12 +445,22 @@ impl OmlxSupervisor {
                 command.env_remove(name);
             }
         }
-        if models_dir_has_qwen4(&config.models_dir) {
+        // Qwen4 ships custom modelling code. oMLX reads the consent from the
+        // environment; it has no command-line flag for it.
+        let trusts_remote_code = models_dir_has_qwen4(&config.models_dir);
+        if trusts_remote_code {
             command.env("OMLX_TRUST_REMOTE_CODE", "1");
-            if supports_trust_remote_code(&binary.path).await {
-                command.arg("--trust-remote-code");
-            }
+        } else {
+            command.env_remove("OMLX_TRUST_REMOTE_CODE");
         }
+        // Cache the Neural Engine compile of Qwen3.5-family vision towers across launches.
+        command.env("OMLX_QWEN35_ANE_COMPILE_CACHE", "1");
+        let help = serve_help(&binary.path).await;
+        command.args(learner_cache_args(
+            &help,
+            &config.base_dir,
+            self.inner.hardware.total_ram_gb,
+        ));
 
         let process = ManagedProcess::spawn(&command, &self.log_path(), self.stop_grace)?;
         let unwanted = {
@@ -462,6 +474,7 @@ impl OmlxSupervisor {
                 state.api_key = Some(key.clone());
                 state.loading = true;
                 state.last_error = None;
+                state.trusts_remote_code = trusts_remote_code;
                 None
             }
         };
@@ -861,6 +874,9 @@ impl OmlxSupervisor {
                 }
             }
         }
+        if !external && is_qwen4_model(model_id, &self.inner.config.models_dir) {
+            self.restart_to_trust_remote_code().await?;
+        }
         if external && self.state().loaded_models.iter().any(|m| m == model_id) {
             let mut state = self.state();
             state.active_model = Some(model_id.to_string());
@@ -951,12 +967,36 @@ impl OmlxSupervisor {
 
         let models_dir = &self.inner.config.models_dir;
         download::direct(&self.hf_endpoint, repo_id, models_dir, progress).await?;
+        if !external && models_dir_has_qwen4(models_dir) && self.restart_to_trust_remote_code().await? {
+            return Ok(());
+        }
         if let Some(server) = self.server().filter(|_| self.status().running) {
             if let Err(error) = server.call(Method::POST, "/admin/api/reload", None).await {
                 tracing::warn!(%error, "oMLX did not rescan its models");
             }
         }
         Ok(())
+    }
+
+    /// A Qwen4 model that arrived after launch needs a server started with
+    /// `OMLX_TRUST_REMOTE_CODE=1`. Restart a running managed server that lacks it, keeping
+    /// the active model. Returns whether a restart happened.
+    async fn restart_to_trust_remote_code(&self) -> Result<bool> {
+        let generation = self.state().generation;
+        let _lifecycle = self.inner.lifecycle.lock().await;
+        let needed = {
+            let state = self.state();
+            state.process.is_some()
+                && !state.trusts_remote_code
+                && models_dir_has_qwen4(&self.inner.config.models_dir)
+        };
+        if !needed {
+            return Ok(false);
+        }
+        tracing::info!("restarting oMLX so it may run the Qwen4 model code");
+        self.terminate().await?;
+        self.launch(generation).await?;
+        Ok(true)
     }
 
     /// (watchdog pid, omlx pid) of the managed server, for diagnostics.
@@ -1112,19 +1152,75 @@ fn dir_looks_like_qwen4(dir: &Path) -> bool {
     raw.to_ascii_lowercase().contains("qwen4")
 }
 
-async fn supports_trust_remote_code(binary: &Path) -> bool {
+/// `omlx serve --help`, or empty when it cannot be read. Cached per binary and mtime:
+/// a Python CLI takes about a second to print it.
+async fn serve_help(binary: &Path) -> String {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    type Key = (PathBuf, Option<std::time::SystemTime>);
+    static CACHE: OnceLock<Mutex<HashMap<Key, String>>> = OnceLock::new();
+
+    let mtime = std::fs::metadata(binary).and_then(|m| m.modified()).ok();
+    let key = (binary.to_path_buf(), mtime);
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(help) = cache.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
+        return help.clone();
+    }
     let mut cmd = tokio::process::Command::new(binary);
     cmd.args(["serve", "--help"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(2), cmd.output()).await else {
-        return false;
+    let help = match tokio::time::timeout(Duration::from_secs(10), cmd.output()).await {
+        Ok(Ok(output)) => format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+        _ => return String::new(),
     };
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    stdout.contains("--trust-remote-code") || stderr.contains("--trust-remote-code")
+    cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(key, help.clone());
+    help
+}
+
+/// Prefix-cache flags tuned for a learner: one long system prompt and a growing
+/// conversation, so the KV prefix is reused turn after turn. Only flags this oMLX
+/// advertises are passed; an older build simply runs without them.
+pub(crate) fn learner_cache_args(help: &str, base_dir: &Path, total_ram_gb: f64) -> Vec<std::ffi::OsString> {
+    let supports = |flag: &str| {
+        help.split(|c: char| c.is_whitespace() || matches!(c, ',' | '[' | ']' | '='))
+            .any(|word| word == flag)
+    };
+    let mut args: Vec<std::ffi::OsString> = Vec::new();
+    if supports("--paged-ssd-cache-dir") {
+        args.push("--paged-ssd-cache-dir".into());
+        args.push(base_dir.join("cache").into_os_string());
+        if supports("--paged-ssd-cache-max-size") {
+            args.extend(["--paged-ssd-cache-max-size".into(), "20GB".into()]);
+        }
+    }
+    let hot = hot_cache_size(total_ram_gb);
+    if supports("--hot-cache-max-size") {
+        args.extend(["--hot-cache-max-size".into(), hot.into()]);
+        if hot != "0" && supports("--hot-cache-write-through") {
+            args.push("--hot-cache-write-through".into());
+        }
+    }
+    args
+}
+
+/// In-RAM prefix cache by host RAM: none where the model already fills memory.
+fn hot_cache_size(total_ram_gb: f64) -> &'static str {
+    match total_ram_gb {
+        gb if gb >= 47.5 => "8GB",
+        gb if gb >= 35.5 => "4GB",
+        gb if gb >= 23.5 => "2GB",
+        _ => "0",
+    }
 }
 
 fn choose_port(host: &str, preferred: u16) -> Result<u16> {
@@ -1195,4 +1291,39 @@ fn encode_segment(segment: &str) -> String {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod learner_tests {
+    use super::*;
+
+    const HELP: &str = "usage: omlx serve [--paged-ssd-cache-dir DIR] [--paged-ssd-cache-max-size SIZE]\n  --hot-cache-max-size SIZE\n  --hot-cache-write-through";
+
+    fn args(help: &str, ram: f64) -> Vec<String> {
+        learner_cache_args(help, Path::new("/base"), ram)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn learner_cache_flags_scale_with_ram_and_follow_the_help_text() {
+        assert_eq!(
+            args(HELP, 64.0),
+            [
+                "--paged-ssd-cache-dir", "/base/cache", "--paged-ssd-cache-max-size", "20GB",
+                "--hot-cache-max-size", "8GB", "--hot-cache-write-through",
+            ]
+        );
+        for (ram, hot) in [(16.0, "0"), (24.0, "2GB"), (32.0, "2GB"), (36.0, "4GB"), (48.0, "8GB"), (128.0, "8GB")] {
+            let got = args(HELP, ram);
+            let at = got.iter().position(|a| a == "--hot-cache-max-size").unwrap();
+            assert_eq!(got[at + 1], hot, "{ram} GB");
+            assert_eq!(got.contains(&"--hot-cache-write-through".to_string()), hot != "0", "{ram} GB");
+        }
+        // An oMLX that does not know the flags gets none of them, not a failed launch.
+        assert!(args("usage: omlx serve [--host HOST] [--port PORT]", 64.0).is_empty());
+        // A flag named only as a prefix of another is not support.
+        assert!(args("--hot-cache-max-size-mb N", 64.0).is_empty());
+    }
 }

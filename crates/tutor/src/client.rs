@@ -59,6 +59,9 @@ pub struct InklingClientConfig {
     pub max_tokens: u32,
     pub temperature: f32,
     pub affinity_key: Option<String>,
+    /// Deep Reasoning. Off by default: a learner waiting on an answer gets the first
+    /// token sooner when the model skips its thinking pass.
+    pub thinking_enabled: bool,
 }
 
 impl InklingClientConfig {
@@ -74,7 +77,13 @@ impl InklingClientConfig {
             max_tokens: omlx_defaults::DEFAULT_MAX_TOKENS,
             temperature: omlx_defaults::DEFAULT_TEMPERATURE,
             affinity_key: None,
+            thinking_enabled: false,
         }
+    }
+
+    pub fn with_thinking(mut self, enabled: bool) -> Self {
+        self.thinking_enabled = enabled;
+        self
     }
 
     pub fn with_affinity_key(mut self, key: impl Into<String>) -> Self {
@@ -359,7 +368,10 @@ impl InklingClient {
         messages: &[ChatCompletionMessage],
         tools: &[ToolDefinition],
     ) -> Result<String, TutorError> {
+        // Keys are sorted on the way out, so the prefix stays byte-identical turn to turn
+        // and oMLX can reuse its KV cache for it.
         let mut payload = serde_json::json!({
+            "chat_template_kwargs": { "enable_thinking": self.config.thinking_enabled },
             "max_tokens": self.config.max_tokens,
             "messages": messages,
             "model": self.config.model,
@@ -770,6 +782,24 @@ struct SseFunctionDelta {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thinking_is_off_unless_deep_reasoning_is_chosen() {
+        let body = |client: InklingClient| -> Value {
+            serde_json::from_str(&client.build_request_body(&[], &[]).unwrap()).unwrap()
+        };
+        let quick = body(InklingClient::new(InklingClientConfig::new("http://127.0.0.1:1", "", "m")));
+        assert_eq!(quick["chat_template_kwargs"], serde_json::json!({ "enable_thinking": false }));
+        let deep = body(InklingClient::new(
+            InklingClientConfig::new("http://127.0.0.1:1", "", "m").with_thinking(true),
+        ));
+        assert_eq!(deep["chat_template_kwargs"]["enable_thinking"], true);
+        // The canonical body leads with the template switch, keys sorted.
+        let raw = InklingClient::new(InklingClientConfig::new("http://127.0.0.1:1", "", "m"))
+            .build_request_body(&[], &[])
+            .unwrap();
+        assert!(raw.starts_with(r#"{"chat_template_kwargs":{"enable_thinking":false},"max_tokens":"#), "{raw}");
+    }
 
     #[test]
     fn canonical_json_sorts_nested_keys_deterministically() {

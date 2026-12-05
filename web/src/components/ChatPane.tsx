@@ -131,6 +131,9 @@ export function ChatPane(props: {
   onOpenExplainer: (id: string) => void;
   /** Absent while Kiosk Mode is locked: the engine is not the learner's to configure. */
   onSetupAi?: () => void;
+  /** Deep Reasoning: the model thinks before answering. Quick (off) answers sooner. */
+  thinking: boolean;
+  onThinking: (on: boolean) => void;
 }) {
   const { chat } = props;
   const [dragging, setDragging] = useState(false);
@@ -295,10 +298,30 @@ export function ChatPane(props: {
                 e.currentTarget.value = '';
               }}
             />
-            <button type="button" class="button ghost" onClick={() => picker.current?.click()}>
-              <Icon name="attach" />
-              Attach
-            </button>
+            <span class="composer-tools">
+              <button type="button" class="button ghost" onClick={() => picker.current?.click()}>
+                <Icon name="attach" />
+                Attach
+              </button>
+              <span class="segmented reasoning-toggle" role="group" aria-label="Reasoning">
+                <button
+                  type="button"
+                  aria-pressed={!props.thinking}
+                  title="Answers start right away"
+                  onClick={() => props.onThinking(false)}
+                >
+                  Quick
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={props.thinking}
+                  title="Thinks it through first: slower, for hard problems"
+                  onClick={() => props.onThinking(true)}
+                >
+                  Deep Reasoning
+                </button>
+              </span>
+            </span>
             {busy ? (
               <button type="button" class="button stop" disabled={chat.turn?.status === 'stopping'} onClick={() => void chat.stop()}>
                 <Icon name="stop" size={14} />

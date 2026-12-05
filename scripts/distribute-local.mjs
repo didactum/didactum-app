@@ -1,7 +1,13 @@
 #!/usr/bin/env node
 /**
- * Distribute unsigned or locally signed Didactum.app over LAN (zero-quarantine curl rail)
- * or via AirDrop DMG. Zero external dependencies (Node ESM built-ins + macOS CLI tools).
+ * Build Didactum's distribution folder and hand it out: over the LAN (zero-quarantine curl
+ * rail), via AirDrop DMG, or as a folder a classroom copies to a USB stick or file share.
+ *
+ * Every mode first produces the same trio, which is also what the in-app updater reads:
+ *   Didactum.app.tar.gz      the ad-hoc (or Developer ID) signed app
+ *   Didactum-Installer.dmg   drag-to-Applications image with install notes
+ *   latest.json              version, build SHA and SHA-256 of both
+ * Zero external dependencies (Node ESM built-ins + macOS CLI tools).
  */
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -14,6 +20,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -26,6 +33,9 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const DIST_DIR = join(ROOT, 'dist');
+const ARCHIVE_NAME = 'Didactum.app.tar.gz';
+const DMG_NAME = 'Didactum-Installer.dmg';
+const MANIFEST_NAME = 'latest.json';
 const DEFAULT_PORT = 8765;
 const APP_NAME = 'Didactum.app';
 const APP_CANDIDATES = [
@@ -34,15 +44,19 @@ const APP_CANDIDATES = [
 ];
 
 function usage() {
-  return `Usage: node scripts/distribute-local.mjs [--serve | --airdrop] [options]
+  return `Usage: node scripts/distribute-local.mjs [--dist | --serve | --airdrop] [options]
 
-Modes:
-  --serve                 Build/sign, archive dist/Didactum.app.tar.gz, and serve
-                          a zero-quarantine curl installer over the local network
-  --airdrop               Build/sign and package dist/Didactum-Installer.dmg for AirDrop
+Modes (each builds the distribution folder first):
+  --dist                  Build/sign and write ${ARCHIVE_NAME}, ${DMG_NAME} and
+                          ${MANIFEST_NAME} to dist/ (point Didactum's update source at it)
+  --serve                 ...then serve it, plus a zero-quarantine curl installer,
+                          over the local network
+  --airdrop               ...then name the DMG to AirDrop
   --help, -h              Show this help text
 
 Options:
+  --out <dir>             Write the distribution folder here instead of dist/
+  --notes <text>          Release notes shown in the app's update banner
   --skip-build            Reuse existing target/release/bundle/macos/Didactum.app
   --sign-adhoc            Bottom-up ad-hoc codesign (default: true; disable with --no-sign-adhoc)
   --developer-id <id>     Sign with a Developer ID identity (hardened runtime + timestamp)
@@ -50,6 +64,7 @@ Options:
   --serve-models <dir>    Also serve local MLX model files at /models/<file> for classroom sync
 
 Examples:
+  node scripts/distribute-local.mjs --dist --out /Volumes/Classroom/didactum --notes "Faster quizzes"
   node scripts/distribute-local.mjs --serve
   node scripts/distribute-local.mjs --skip-build --serve --port 8765 --serve-models ~/models
   node scripts/distribute-local.mjs --airdrop
@@ -58,8 +73,11 @@ Examples:
 
 function parseArgs(argv) {
   const opts = {
+    dist: false,
     serve: false,
     airdrop: false,
+    out: DIST_DIR,
+    notes: '',
     skipBuild: false,
     signAdhoc: true,
     developerId: null,
@@ -72,6 +90,20 @@ function parseArgs(argv) {
     const arg = argv[i];
     if (arg === '--help' || arg === '-h') {
       opts.help = true;
+    } else if (arg === '--dist') {
+      opts.dist = true;
+    } else if (arg === '--out') {
+      const dir = argv[++i];
+      if (!dir) throw new Error('--out requires a directory path');
+      opts.out = resolve(dir);
+    } else if (arg.startsWith('--out=')) {
+      opts.out = resolve(arg.slice('--out='.length));
+    } else if (arg === '--notes') {
+      const text = argv[++i];
+      if (text === undefined) throw new Error('--notes requires text');
+      opts.notes = text;
+    } else if (arg.startsWith('--notes=')) {
+      opts.notes = arg.slice('--notes='.length);
     } else if (arg === '--serve') {
       opts.serve = true;
     } else if (arg === '--airdrop') {
@@ -314,16 +346,15 @@ open -a "$TARGET"
 `;
 }
 
-function serveDistribution(appPath, opts) {
-  mkdirSync(DIST_DIR, { recursive: true });
-  const archivePath = join(DIST_DIR, 'Didactum.app.tar.gz');
-  console.log(`[distribute] Creating ${relative(ROOT, archivePath)}...`);
-  run('tar', ['-czf', archivePath, '-C', dirname(appPath), APP_NAME], {
-    env: { ...process.env, COPYFILE_DISABLE: '1' },
-  });
-
-  const archiveSha256 = sha256File(archivePath);
-  const archiveSize = statSync(archivePath).size;
+function serveDistribution(dist, opts) {
+  const archivePath = dist.archivePath;
+  const archiveSha256 = dist.manifest.sha256;
+  const archiveSize = dist.manifest.size;
+  const files = new Map([
+    [`/${ARCHIVE_NAME}`, { path: archivePath, type: 'application/gzip' }],
+    [`/${DMG_NAME}`, { path: dist.dmgPath, type: 'application/x-apple-diskimage' }],
+    [`/${MANIFEST_NAME}`, { path: dist.manifestPath, type: 'application/json', fresh: true }],
+  ]);
 
   let modelFiles = [];
   let modelMap = new Map();
@@ -364,13 +395,15 @@ function serveDistribution(appPath, opts) {
       return;
     }
 
-    if (urlPath === '/Didactum.app.tar.gz') {
+    const file = files.get(urlPath);
+    if (file) {
       res.writeHead(200, {
-        'Content-Type': 'application/gzip',
-        'Content-Length': archiveSize,
+        'Content-Type': file.type,
+        'Content-Length': statSync(file.path).size,
+        ...(file.fresh ? { 'Cache-Control': 'no-store' } : {}),
       });
       if (req.method === 'HEAD') return res.end();
-      createReadStream(archivePath).pipe(res);
+      createReadStream(file.path).pipe(res);
       return;
     }
 
@@ -399,16 +432,19 @@ function serveDistribution(appPath, opts) {
     }
 
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end('Not found. Try /install.sh or /Didactum.app.tar.gz\n');
+    res.end(`Not found. Try /install.sh, /${MANIFEST_NAME} or /${ARCHIVE_NAME}\n`);
   });
 
   server.listen(opts.port, '0.0.0.0', () => {
     console.log('');
-    console.log(`[distribute] Archive SHA-256: ${archiveSha256}`);
+    console.log(`[distribute] Archive SHA-256: ${archiveSha256} (${archiveSize} bytes)`);
     console.log(`[distribute] Serving on 0.0.0.0:${opts.port} (LAN IP: ${lanIp})`);
     console.log('');
     console.log('Run this 1-line command on the target MacBook:');
     console.log(`  curl -fsSL ${defaultBaseUrl}/install.sh | sh`);
+    console.log('');
+    console.log('Installed copies update themselves from this update source:');
+    console.log(`  ${defaultBaseUrl}/${MANIFEST_NAME}`);
     console.log('');
     console.log('Press Ctrl+C to stop serving.');
   });
@@ -420,27 +456,34 @@ function serveDistribution(appPath, opts) {
   process.on('SIGTERM', shutdown);
 }
 
-function packageAirdropDmg(appPath) {
-  mkdirSync(DIST_DIR, { recursive: true });
-  const dmgPath = join(DIST_DIR, 'Didactum-Installer.dmg');
+const README_INSTALL = `Didactum — Install
+==================
+
+1. Drag Didactum.app onto the Applications folder icon.
+2. Open Didactum from Applications.
+
+If macOS says Didactum "cannot be opened" or "is damaged" (macOS 15 Sequoia and later):
+
+   System Settings > Privacy & Security > scroll to Security > "Open Anyway",
+   then confirm with your password or Touch ID.
+
+Or, in Terminal, clear the download quarantine once and open it:
+
+   xattr -dr com.apple.quarantine /Applications/Didactum.app && open -a Didactum
+
+(macOS marks files received over AirDrop, the web or a USB stick as quarantined. This
+build is signed locally rather than notarised by Apple, so it needs that one approval.)
+
+Updates: Didactum installs newer builds from the same distribution folder by itself.
+`;
+
+function packageDmg(appPath, outDir) {
+  const dmgPath = join(outDir, DMG_NAME);
   const stageDir = mkdtempSync(join(tmpdir(), 'didactum-dmg-'));
   try {
     run('ditto', [appPath, join(stageDir, APP_NAME)]);
     symlinkSync('/Applications', join(stageDir, 'Applications'));
-    writeFileSync(
-      join(stageDir, 'README-Install.txt'),
-      `Didactum Local Install (AirDrop)
-=================================
-
-1. Drag Didactum.app onto the Applications folder icon.
-2. Open Terminal and run this one-line trust & launch command:
-
-   xattr -cr /Applications/Didactum.app && open -a Didactum
-
-(macOS adds a quarantine flag to files received via AirDrop; clearing it
-once allows the locally built app to launch without Gatekeeper warnings.)
-`,
-    );
+    writeFileSync(join(stageDir, 'README-Install.txt'), README_INSTALL);
     rmSync(dmgPath, { force: true });
     run('hdiutil', [
       'create',
@@ -453,10 +496,59 @@ once allows the locally built app to launch without Gatekeeper warnings.)
       'UDZO',
       dmgPath,
     ]);
-    console.log(`[distribute] AirDrop DMG ready: ${dmgPath}`);
   } finally {
     rmSync(stageDir, { recursive: true, force: true });
   }
+  return dmgPath;
+}
+
+function appVersion() {
+  const conf = JSON.parse(readFileSync(join(ROOT, 'src-tauri', 'tauri.conf.json'), 'utf8'));
+  if (typeof conf.version !== 'string' || !conf.version) throw new Error('tauri.conf.json has no version');
+  return conf.version;
+}
+
+function buildSha() {
+  try {
+    return execFileSync('git', ['rev-parse', '--short=12', 'HEAD'], { cwd: ROOT, encoding: 'utf8' }).trim();
+  } catch {
+    return 'unknown';
+  }
+}
+
+/** The canonical trio, written to `opts.out`. `latest.json` appears last, so a reader never
+ * sees a manifest whose archive is still being written. */
+function produceDist(appPath, opts) {
+  const outDir = opts.out;
+  mkdirSync(outDir, { recursive: true });
+  const archivePath = join(outDir, ARCHIVE_NAME);
+  const manifestPath = join(outDir, MANIFEST_NAME);
+  rmSync(manifestPath, { force: true });
+
+  console.log(`[distribute] Creating ${archivePath}...`);
+  run('tar', ['-czf', archivePath, '-C', dirname(appPath), APP_NAME], {
+    env: { ...process.env, COPYFILE_DISABLE: '1' },
+  });
+  console.log(`[distribute] Creating ${join(outDir, DMG_NAME)}...`);
+  const dmgPath = packageDmg(appPath, outDir);
+
+  const manifest = {
+    version: appVersion(),
+    buildSha: buildSha(),
+    sha256: sha256File(archivePath),
+    size: statSync(archivePath).size,
+    url: ARCHIVE_NAME,
+    dmgUrl: DMG_NAME,
+    dmgSha256: sha256File(dmgPath),
+    minMacos: '14.0',
+    notes: opts.notes,
+    publishedAt: new Date().toISOString(),
+  };
+  const temp = `${manifestPath}.tmp`;
+  writeFileSync(temp, `${JSON.stringify(manifest, null, 2)}\n`);
+  renameSync(temp, manifestPath);
+  console.log(`[distribute] Distribution folder ready: ${outDir} (Didactum ${manifest.version}, ${manifest.buildSha})`);
+  return { archivePath, dmgPath, manifestPath, manifest };
 }
 
 function main() {
@@ -465,17 +557,18 @@ function main() {
     process.stdout.write(usage());
     return;
   }
-  if (!opts.serve && !opts.airdrop) {
+  if (!opts.dist && !opts.serve && !opts.airdrop) {
     process.stderr.write(usage());
     process.exit(1);
   }
 
   const appPath = buildAppIfNeeded(opts);
+  const dist = produceDist(appPath, opts);
   if (opts.airdrop) {
-    packageAirdropDmg(appPath);
+    console.log(`[distribute] AirDrop this disk image: ${dist.dmgPath}`);
   }
   if (opts.serve) {
-    serveDistribution(appPath, opts);
+    serveDistribution(dist, opts);
   }
 }
 

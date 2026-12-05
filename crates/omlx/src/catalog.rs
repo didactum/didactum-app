@@ -11,6 +11,12 @@ use protocol::{HardwareProfile, ModelCatalogItem};
 use crate::error::{OmlxError, Result};
 use crate::hardware::{free_disk_bytes, TIER_BALANCED, TIER_COMPACT, TIER_HIGH, TIER_UNSUPPORTED};
 
+/// RAM bracket edges (GiB). A "24 GB" Mac reports 24.0; the half-gigabyte slack keeps a
+/// machine that reports a hair under its marketing size in its own bracket.
+const BRACKET_24: f64 = 23.5;
+const BRACKET_36: f64 = 35.5;
+const BRACKET_48: f64 = 47.5;
+
 pub const INKLING_FAMILY: &str = "inkling";
 pub const QWEN4_FAMILY: &str = "qwen4";
 
@@ -53,8 +59,10 @@ pub struct CatalogEntry {
     pub display_name: &'static str,
     pub size_gb: f64,
     pub min_ram_gb: u32,
-    /// Minimum total host RAM (GiB) required before `recommended_for_host` can be true.
+    /// The host RAM bracket (GiB, `[min, max)`) this entry is the one recommendation for.
+    /// The brackets tile the whole range, so every supported Mac gets exactly one.
     pub min_recommend_ram_gb: f64,
+    pub max_recommend_ram_gb: f64,
 }
 
 /// Repository ids and sizes were checked against huggingface.co on 2026-11-29 / 2026-12-05.
@@ -67,6 +75,7 @@ pub const INKLING_CATALOG: [CatalogEntry; 4] = [
         size_gb: 11.6,
         min_ram_gb: 16,
         min_recommend_ram_gb: 0.0,
+        max_recommend_ram_gb: BRACKET_24,
     },
     CatalogEntry {
         tier: TIER_BALANCED,
@@ -75,7 +84,8 @@ pub const INKLING_CATALOG: [CatalogEntry; 4] = [
         display_name: "Inkling 2 Mini · Balanced (4-bit)",
         size_gb: 16.9,
         min_ram_gb: 24,
-        min_recommend_ram_gb: 0.0,
+        min_recommend_ram_gb: BRACKET_24,
+        max_recommend_ram_gb: BRACKET_36,
     },
     CatalogEntry {
         tier: TIER_HIGH,
@@ -84,7 +94,8 @@ pub const INKLING_CATALOG: [CatalogEntry; 4] = [
         display_name: "Inkling 2 Mini · High precision (6-bit)",
         size_gb: 17.7,
         min_ram_gb: 36,
-        min_recommend_ram_gb: 0.0,
+        min_recommend_ram_gb: BRACKET_36,
+        max_recommend_ram_gb: BRACKET_48,
     },
     CatalogEntry {
         tier: TIER_HIGH,
@@ -93,7 +104,8 @@ pub const INKLING_CATALOG: [CatalogEntry; 4] = [
         display_name: "Qwen4 35B-A3B · High-Capacity VLM (4-bit)",
         size_gb: 35.2,
         min_ram_gb: 48,
-        min_recommend_ram_gb: 47.5,
+        min_recommend_ram_gb: BRACKET_48,
+        max_recommend_ram_gb: f64::INFINITY,
     },
 ];
 
@@ -121,8 +133,9 @@ pub fn model_catalog(hw: &HardwareProfile, models_dir: &Path) -> Vec<ModelCatalo
             .iter()
             .position(|m| m.id == name && (m.relative == name || m.relative == entry.repo_id))
             .map(|index| local.remove(index));
-        let recommended =
-            hw.tier == entry.tier && hw.total_ram_gb >= entry.min_recommend_ram_gb;
+        let recommended = hw.tier != TIER_UNSUPPORTED
+            && hw.total_ram_gb >= entry.min_recommend_ram_gb
+            && hw.total_ram_gb < entry.max_recommend_ram_gb;
         items.push(ModelCatalogItem {
             id: name.to_string(),
             display_name: entry.display_name.to_string(),

@@ -362,6 +362,18 @@ pub(crate) async fn download(
     sha256: Option<&str>,
     progress: &(dyn Fn(u64) + Send + Sync),
 ) -> Result<()> {
+    download_with(url, destination, size, sha256, false, progress).await
+}
+
+/// `download`, optionally permitting plain `http://` to a LAN host the user named.
+pub(crate) async fn download_with(
+    url: &str,
+    destination: &Path,
+    size: Option<u64>,
+    sha256: Option<&str>,
+    allow_remote_http: bool,
+    progress: &(dyn Fn(u64) + Send + Sync),
+) -> Result<()> {
     let mut part = destination.as_os_str().to_owned();
     part.push(".part");
     let part = std::path::PathBuf::from(part);
@@ -391,6 +403,7 @@ pub(crate) async fn download(
     if size != Some(done) || done == 0 {
         let mut request = Request::get(url);
         request.range_from = (done > 0).then_some(done);
+        request.allow_remote_http = allow_remote_http;
         let mut response = send(request).await?;
         if done > 0 && response.status == StatusCode::OK {
             // The server ignored the range: start over.

@@ -4,7 +4,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { BRAND } from './brand.generated';
-import type { AirDropArrival, InstallProgress, KioskStatus, LibraryChanged, OmlxStatus } from './types';
+import type { AirDropArrival, AppUpdateReady, InstallProgress, KioskStatus, LibraryChanged, OmlxStatus } from './types';
 
 export const isTauri = (): boolean => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
@@ -65,6 +65,7 @@ export const EVENTS = {
   menu: `${BRAND.MSG_PREFIX}menu`,
   airdropReceived: `${BRAND.MSG_PREFIX}airdrop-received`,
   airdropWarning: `${BRAND.MSG_PREFIX}airdrop-warning`,
+  appUpdateReady: `${BRAND.MSG_PREFIX}app-update-ready`,
 } as const;
 
 /** A native menu pick (`{ action: 'kiosk_toggle' }`) forwarded by the desktop shell. */
@@ -85,6 +86,8 @@ export interface EventHandlers {
   airdropReceived?: (arrival: AirDropArrival) => void;
   /** The AirDrop watcher cannot see Downloads (privacy permission) or similar. */
   airdropWarning?: (warning: { message: string }) => void;
+  /** A newer build is verified and waiting for a restart. */
+  appUpdateReady?: (update: AppUpdateReady) => void;
   /** The stream dropped and came back, so events may have been missed. */
   reconnected?: () => void;
 }
@@ -101,6 +104,7 @@ export function subscribeEvents(handlers: EventHandlers): () => void {
     [EVENTS.menu, handlers.menu],
     [EVENTS.airdropReceived, handlers.airdropReceived],
     [EVENTS.airdropWarning, handlers.airdropWarning],
+    [EVENTS.appUpdateReady, handlers.appUpdateReady],
   ];
 
   if (isTauri()) {
