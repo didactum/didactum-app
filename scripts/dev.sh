@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Developer entry point.
-#   up    check the toolchain and the JS dependencies
-#   gate  the same checks CI runs, in the same order
+#   up          check the toolchain and the JS dependencies
+#   gate        the same checks CI runs, in the same order
+#   verify-mcp  build headless + MCP binaries and run live MCP verification
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
@@ -38,8 +39,22 @@ gate() {
   echo "GATE PASSED"
 }
 
+verify_mcp() {
+  local step
+  run() { step="$1"; shift; echo "==> $step"; "$@"; }
+  trap 'echo "VERIFY-MCP FAILED at: $step" >&2' ERR
+  if [[ ! -f assets/runtime.js || ! -f assets/kit.js || ! -f assets/kit.css ]]; then
+    run "build assets" node scripts/build-assets.mjs
+  fi
+  run "build didactum_headless + didactum_mcp" \
+    cargo build --bin didactum_headless --bin didactum_mcp --locked
+  run "live MCP harness" node scripts/verify-live-mcp.mjs "$@"
+  echo "VERIFY-MCP PASSED"
+}
+
 case "${1:-}" in
   up) up ;;
   gate) gate ;;
-  *) echo "usage: scripts/dev.sh up|gate" >&2; exit 2 ;;
+  verify-mcp) shift; verify_mcp "$@" ;;
+  *) echo "usage: scripts/dev.sh up|gate|verify-mcp" >&2; exit 2 ;;
 esac
