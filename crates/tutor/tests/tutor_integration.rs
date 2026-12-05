@@ -62,6 +62,7 @@ impl TutorHost for MockHost {
                     average_mastery: 0.5,
                     total_quizzes_taken: 1,
                 }),
+                syllabus: None,
             })
         })
     }

@@ -29,6 +29,50 @@ export interface Subject {
   topics: Topic[];
 }
 
+/** A canonical syllabus (crates/db/src/syllabus.rs): the names lessons are filed under. */
+export interface SyllabusTopic {
+  name: string;
+  code: string;
+  aliases: string[];
+}
+
+export interface SyllabusSubject {
+  name: string;
+  code: string;
+  aliases: string[];
+  topics: SyllabusTopic[];
+}
+
+export interface Syllabus {
+  id: string;
+  name: string;
+  isActive: boolean;
+  isBuiltin: boolean;
+  createdAt: number;
+  subjects: SyllabusSubject[];
+}
+
+export interface SyllabusSummary {
+  id: string;
+  name: string;
+  isActive: boolean;
+  isBuiltin: boolean;
+  createdAt: number;
+  subjectCount: number;
+  topicCount: number;
+}
+
+export interface SyllabusList {
+  syllabi: SyllabusSummary[];
+  pendingUndoBatchId: string | null;
+}
+
+export interface ReclassifyReport {
+  batchId: string | null;
+  moved: { explainerId: string; title: string; subjectName: string; topicName: string | null }[];
+  unmatched: string[];
+}
+
 export interface ExplainerSummary {
   id: string;
   slug: string;

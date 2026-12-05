@@ -4,6 +4,7 @@ import { type LibrarySort, plural, relativeTime, searchQuery, sortExplainers } f
 import type { ExplainerKind, ExplainerSummary, SearchQuery, Subject } from '../types';
 import { Icon } from './Icons';
 import { type LibraryFilter, subjectColor } from './NavRail';
+import { SyllabusModal } from './SyllabusModal';
 import { EmptyState, KindBadge, MasteryRing, SubjectPill } from './ui';
 
 const KIND_TABS: [ExplainerKind | null, string][] = [
@@ -91,6 +92,7 @@ export function LibraryView(props: {
   const [items, setItems] = useState<ExplainerSummary[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [retry, setRetry] = useState(0);
+  const [syllabusOpen, setSyllabusOpen] = useState(false);
   const fixedKind = KIND_VIEWS.some((k) => k === filter.view);
 
   useEffect(() => {
@@ -139,13 +141,20 @@ export function LibraryView(props: {
         )}
         <div class="library-title">
           <h1>{titleFor(filter, props.subjects)}</h1>
-          {due > 0 && (
-            <button type="button" class="button primary" onClick={() => props.onReview(subject?.slug)}>
-              <Icon name="flashcards" />
-              Review {plural(due, 'card')}
+          <div class="panel-actions">
+            <button type="button" class="button ghost" onClick={() => setSyllabusOpen(true)}>
+              <Icon name="library" />
+              Syllabus
             </button>
-          )}
+            {due > 0 && (
+              <button type="button" class="button primary" onClick={() => props.onReview(subject?.slug)}>
+                <Icon name="flashcards" />
+                Review {plural(due, 'card')}
+              </button>
+            )}
+          </div>
         </div>
+        {syllabusOpen && <SyllabusModal tutorName={props.tutorName} onClose={() => setSyllabusOpen(false)} />}
         <div class="filter-bar">
           {!fixedKind && (
             <div class="segmented" role="group" aria-label="Kind">

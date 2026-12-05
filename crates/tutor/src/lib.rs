@@ -17,7 +17,7 @@ pub use engine::{TurnOutput, TurnRequest, TutorEngine};
 pub use error::TutorError;
 pub use docx::{extract_docx_text, MAX_DOCX_INFLATED_BYTES};
 pub use media::{
-    extract_pdf, is_docx, normalize_image_to_jpeg, process_attachment, AttachmentKind,
+    extract_pdf, is_docx, normalize_image_to_jpeg, ocr_image_text, process_attachment, AttachmentKind,
     PdfExtraction, ProcessedAttachment, DOCX_MIME,
 };
 pub use prompt::{build_system_prompt, build_system_prompt_with_profile, DIDACTUM_STATIC_SYSTEM_PROMPT};
@@ -30,5 +30,5 @@ pub use tools::{
     ExplainerWriteResult, FlashcardInput, FlashcardsWriteResult, InferenceSample, LibraryOutline,
     LinkConceptsRequest, LinkConceptsResult, LogMasteryRequest, LogMasteryResult,
     OrganizeLibraryRequest, OrganizeLibraryResult, PatchExplainerRequest, QuizQuestionInput,
-    SaveLearnerProfileRequest, TurnFault, TutorHost,
+    SaveLearnerProfileRequest, SyllabusOutline, SyllabusOutlineSubject, TurnFault, TutorHost,
 };

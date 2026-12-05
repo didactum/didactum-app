@@ -1,6 +1,6 @@
 use protocol::types::{ExplainerSummary, LearnerProfile};
 
-use crate::tools::LibraryOutline;
+use crate::tools::{LibraryOutline, SyllabusOutline};
 
 /// Static core kept byte-identical across turns and sessions so oMLX's SSD KV prefix cache
 /// achieves maximum reuse. Everything that varies (learner profile, library) comes after it.
@@ -124,6 +124,29 @@ fn push_learner_profile(prompt: &mut String, profile: Option<&LearnerProfile>) {
     ));
 }
 
+/// Render the `[ACTIVE SYLLABUS]` directory and the filing rules every write tool obeys. It
+/// follows the profile, so the static prefix above stays byte-identical for the KV cache.
+fn push_syllabus(prompt: &mut String, syllabus: Option<&SyllabusOutline>) {
+    let Some(syllabus) = syllabus.filter(|s| !s.subjects.is_empty()) else {
+        return;
+    };
+    prompt.push_str(&format!("\n[ACTIVE SYLLABUS] {}\n", syllabus.name));
+    for subject in &syllabus.subjects {
+        if subject.topics.is_empty() {
+            prompt.push_str(&format!("- {}\n", subject.name));
+        } else {
+            prompt.push_str(&format!("- {}: {}\n", subject.name, subject.topics.join("; ")));
+        }
+    }
+    prompt.push_str(
+        "CATEGORIZATION RULES (create_explainer, create_quiz, create_flashcards, organize_library):\n\
+         - ALWAYS set `subject` to one subject name above, spelled exactly (or a subject already in the library tree below), and `topic` to one of its units.\n\
+         - NEVER use my question or request as a subject or topic: not \"Why is the sky blue\", not \"Help with my homework\". Map it to its discipline: Physics -> Optics & Waves.\n\
+         - Cross-disciplinary request: choose ONE primary subject and put the other disciplines in `tags`.\n\
+         - If a tool answers that the category must come from the active syllabus, nothing was saved: pick from this list and call it again.\n",
+    );
+}
+
 /// Build the full system prompt without a learner profile. See [`build_system_prompt_with_profile`].
 pub fn build_system_prompt(
     outline: &LibraryOutline,
@@ -133,8 +156,8 @@ pub fn build_system_prompt(
 }
 
 /// Build the full system prompt: invariant core first (for KV prefix caching), then the
-/// `[LEARNER PROFILE]` brackets, then a deterministic snapshot of the current Subject -> Topic
-/// library tree and active explainer context.
+/// `[LEARNER PROFILE]` brackets, the `[ACTIVE SYLLABUS]` directory, then a deterministic
+/// snapshot of the current Subject -> Topic library tree and active explainer context.
 pub fn build_system_prompt_with_profile(
     outline: &LibraryOutline,
     active_explainer: Option<&ExplainerSummary>,
@@ -143,6 +166,7 @@ pub fn build_system_prompt_with_profile(
     let mut prompt = String::with_capacity(DIDACTUM_STATIC_SYSTEM_PROMPT.len() + 2048);
     prompt.push_str(DIDACTUM_STATIC_SYSTEM_PROMPT);
     push_learner_profile(&mut prompt, profile);
+    push_syllabus(&mut prompt, outline.syllabus.as_ref());
     prompt.push_str("\n## Current Library Context\n");
 
     if let Some(stats) = &outline.stats {
@@ -251,6 +275,23 @@ mod tests {
         let with = build_system_prompt_with_profile(&LibraryOutline::default(), None, Some(&profile));
         assert!(with.starts_with(DIDACTUM_STATIC_SYSTEM_PROMPT));
         assert!(with.contains("[LEARNER PROFILE]\nconfigured=true\nwho: nurse, Dallas"));
+
+        // So must the syllabus: it follows the profile, ahead of the per-turn library snapshot.
+        let outline = LibraryOutline {
+            syllabus: Some(SyllabusOutline {
+                name: "Standard Syllabus".into(),
+                subjects: vec![crate::tools::SyllabusOutlineSubject {
+                    name: "Physics".into(),
+                    topics: vec!["Optics & Waves".into()],
+                }],
+            }),
+            ..Default::default()
+        };
+        let with = build_system_prompt_with_profile(&outline, None, Some(&profile));
+        assert!(with.starts_with(DIDACTUM_STATIC_SYSTEM_PROMPT));
+        let at = |needle: &str| with.find(needle).unwrap_or_else(|| panic!("missing {needle}"));
+        assert!(at("[LEARNER PROFILE]") < at("[ACTIVE SYLLABUS]"));
+        assert!(at("- Physics: Optics & Waves") < at("## Current Library Context"));
     }
 
     #[test]

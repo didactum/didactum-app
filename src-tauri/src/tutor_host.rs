@@ -1,7 +1,12 @@
 use std::sync::Arc;
 
-use db::{CreateExplainerInput, DidactumDb, NewFlashcard, OrganizeExplainerInput};
-use protocol::{ApiError, ExplainerKind, LearnerProfile, LinkRelation, SearchHit, SearchQuery};
+use db::{
+    looks_like_prompt_echo, match_key, CreateExplainerInput, DidactumDb, NewFlashcard,
+    OrganizeExplainerInput, Syllabus,
+};
+use protocol::{
+    ApiError, ExplainerKind, LearnerProfile, LinkRelation, SearchHit, SearchQuery, Subject,
+};
 use serde_json::Value;
 use tutor::{
     compile_flashcards_html, compile_quiz_html, sanitize_explainer_html, BoxFuture,
@@ -9,7 +14,7 @@ use tutor::{
     ExplainerWriteResult, FlashcardsWriteResult, LibraryOutline, LinkConceptsRequest,
     LinkConceptsResult, LogMasteryRequest, LogMasteryResult, OrganizeLibraryRequest,
     InferenceSample, OrganizeLibraryResult, PatchExplainerRequest, SaveLearnerProfileRequest,
-    TurnFault, TutorError, TutorHost,
+    SyllabusOutline, SyllabusOutlineSubject, TurnFault, TutorError, TutorHost,
 };
 
 use crate::state::{AppEvent, AppState};
@@ -68,6 +73,132 @@ pub fn store_learner_profile(
     Ok(profile)
 }
 
+/// Where a lesson may be filed, after snapping to the active syllabus' spelling.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CanonicalCategory {
+    pub subject: Option<String>,
+    pub topic: Option<String>,
+}
+
+const CATEGORY_RULE: &str = "Category must come from the active syllabus, not the user's prompt.";
+
+/// Library subjects the learner made that are real names (not echoes, not syllabus subjects).
+fn custom_subjects<'a>(syllabus: Option<&Syllabus>, library: &'a [Subject]) -> Vec<&'a str> {
+    library
+        .iter()
+        .map(|s| s.name.as_str())
+        .filter(|name| !looks_like_prompt_echo(name))
+        .filter(|name| syllabus.is_none_or(|syl| syl.find_subject(name).is_none()))
+        .collect()
+}
+
+fn subject_choices(syllabus: Option<&Syllabus>, library: &[Subject]) -> String {
+    let mut names: Vec<&str> = syllabus.map(Syllabus::subject_names).unwrap_or_default();
+    names.extend(custom_subjects(syllabus, library).into_iter().take(20));
+    format!("[{}]", names.join(", "))
+}
+
+/// Snaps a tool's `subject`/`topic` to the active syllabus, or refuses it with the fix.
+///
+/// 1. A syllabus subject or unit named exactly, in any case, or by an alias (`"AP Bio"`,
+///    `"الفيزياء"`) becomes its canonical spelling; a unit given as the subject files under its
+///    subject.
+/// 2. A subject the learner already has in the library is accepted.
+/// 3. Anything that reads like the learner's request (a question, a sentence, "help with", "my
+///    ...") is refused, and so is a new subject outside an active syllabus. The error lists the
+///    valid subjects so the tutor repairs the call on its next turn.
+pub fn resolve_canonical_category(
+    raw_subject: Option<&str>,
+    raw_topic: Option<&str>,
+    syllabus: Option<&Syllabus>,
+    library: &[Subject],
+) -> Result<CanonicalCategory, String> {
+    let subject_in = raw_subject.map(str::trim).filter(|s| !s.is_empty());
+    let topic_in = raw_topic.map(str::trim).filter(|s| !s.is_empty());
+    let echo_error = || format!("{CATEGORY_RULE} Choose one of: {}", subject_choices(syllabus, library));
+
+    let Some(syllabus) = syllabus else {
+        // No active syllabus: any real name goes, a pasted request does not.
+        if subject_in.into_iter().chain(topic_in).any(looks_like_prompt_echo) {
+            return Err(echo_error());
+        }
+        return Ok(CanonicalCategory {
+            subject: subject_in.map(str::to_string),
+            topic: topic_in.map(str::to_string),
+        });
+    };
+
+    let unit_of = |subject: &db::SyllabusSubject, raw: &str| -> Result<String, String> {
+        if let Some(topic) = syllabus.find_topic(subject, raw) {
+            return Ok(topic.name.clone());
+        }
+        if looks_like_prompt_echo(raw) {
+            let units: Vec<&str> = subject.topics.iter().map(|t| t.name.as_str()).collect();
+            return Err(format!(
+                "{CATEGORY_RULE} The topic must be a {} unit, not the request. Choose one of: [{}]",
+                subject.name,
+                units.join(", ")
+            ));
+        }
+        // A finer unit the syllabus does not list is fine under a syllabus subject.
+        Ok(raw.to_string())
+    };
+
+    let Some(raw) = subject_in else {
+        let Some(topic) = topic_in else {
+            return Ok(CanonicalCategory::default());
+        };
+        if let Some((subject, unit)) = syllabus.find_topic_anywhere(topic) {
+            return Ok(CanonicalCategory { subject: Some(subject.name.clone()), topic: Some(unit.name.clone()) });
+        }
+        if looks_like_prompt_echo(topic) {
+            return Err(echo_error());
+        }
+        return Ok(CanonicalCategory { subject: None, topic: Some(topic.to_string()) });
+    };
+
+    if let Some(subject) = syllabus.find_subject(raw) {
+        let topic = topic_in.map(|t| unit_of(subject, t)).transpose()?;
+        return Ok(CanonicalCategory { subject: Some(subject.name.clone()), topic });
+    }
+    if let Some((subject, unit)) = syllabus.find_topic_anywhere(raw) {
+        let topic = match topic_in {
+            Some(t) => unit_of(subject, t)?,
+            None => unit.name.clone(),
+        };
+        return Ok(CanonicalCategory { subject: Some(subject.name.clone()), topic: Some(topic) });
+    }
+    if looks_like_prompt_echo(raw) {
+        return Err(echo_error());
+    }
+    let key = match_key(raw);
+    if let Some(own) = custom_subjects(Some(syllabus), library).into_iter().find(|n| match_key(n) == key) {
+        if topic_in.is_some_and(looks_like_prompt_echo) {
+            return Err(format!("{CATEGORY_RULE} The topic must name a unit of {own}, not the request."));
+        }
+        return Ok(CanonicalCategory { subject: Some(own.to_string()), topic: topic_in.map(str::to_string) });
+    }
+    Err(format!(
+        "{CATEGORY_RULE} '{raw}' is not a subject of the \"{}\" syllabus. Choose one of: {}, and put finer detail in `topic` or `tags`.",
+        syllabus.name,
+        subject_choices(Some(syllabus), library)
+    ))
+}
+
+fn syllabus_outline(syllabus: &Syllabus) -> SyllabusOutline {
+    SyllabusOutline {
+        name: syllabus.name.clone(),
+        subjects: syllabus
+            .subjects
+            .iter()
+            .map(|s| SyllabusOutlineSubject {
+                name: s.name.clone(),
+                topics: s.topics.iter().map(|t| t.name.clone()).collect(),
+            })
+            .collect(),
+    }
+}
+
 /// Concrete [`TutorHost`] backed by [`AppState`] (`DidactumDb`, `BlobStore`, `ShowingRegistry`).
 pub struct AppTutorHost {
     state: Arc<AppState>,
@@ -89,6 +220,24 @@ impl AppTutorHost {
         self.model = model.into();
         self.thinking = thinking;
         self
+    }
+
+    /// The canonical (subject, topic) for a write tool, or the self-repair error.
+    fn canonical_category(
+        &self,
+        subject: Option<String>,
+        topic: Option<String>,
+    ) -> Result<(Option<String>, Option<String>), TutorError> {
+        if subject.is_none() && topic.is_none() {
+            return Ok((None, None));
+        }
+        let host = |e: db::DbError| TutorError::Host(e.to_string());
+        let syllabus = self.state.db.active_syllabus().map_err(host)?;
+        let library = self.state.db.list_subjects_tree().map_err(host)?;
+        let category =
+            resolve_canonical_category(subject.as_deref(), topic.as_deref(), syllabus.as_ref(), &library)
+                .map_err(TutorError::Rejected)?;
+        Ok((category.subject, category.topic))
     }
 }
 
@@ -119,10 +268,18 @@ impl TutorHost for AppTutorHost {
                 })
                 .map_err(|e| TutorError::Host(e.to_string()))?;
             let stats = self.state.db.get_study_stats().ok();
+            let syllabus = match self.state.db.active_syllabus() {
+                Ok(active) => active.as_ref().map(syllabus_outline),
+                Err(err) => {
+                    tracing::warn!(error = %err, "could not read the active syllabus");
+                    None
+                }
+            };
             Ok(LibraryOutline {
                 subjects,
                 recent_explainers,
                 stats,
+                syllabus,
             })
         })
     }
@@ -133,6 +290,7 @@ impl TutorHost for AppTutorHost {
     ) -> BoxFuture<'_, Result<ExplainerWriteResult, TutorError>> {
         Box::pin(async move {
             // `parse_create_explainer_args` already sanitized `req.html`.
+            let (subject, topic) = self.canonical_category(req.subject_name, req.topic_name)?;
             let html = req.html;
             let detail = self
                 .state
@@ -143,8 +301,8 @@ impl TutorHost for AppTutorHost {
                     kind: req.kind,
                     difficulty: req.difficulty,
                     summary: req.summary,
-                    subject: req.subject_name,
-                    topic: req.topic_name,
+                    subject,
+                    topic,
                     tags: req.tags,
                     pinned: false,
                     html_body: html.clone(),
@@ -246,6 +404,7 @@ impl TutorHost for AppTutorHost {
         req: CreateQuizRequest,
     ) -> BoxFuture<'_, Result<ExplainerWriteResult, TutorError>> {
         Box::pin(async move {
+            let (subject, topic) = self.canonical_category(req.subject_name, req.topic_name)?;
             // The parser ships sanitized HTML; only a host-side compile fallback needs a pass.
             let html = if req.html.trim().is_empty() {
                 sanitize_explainer_html(&compile_quiz_html(
@@ -268,8 +427,8 @@ impl TutorHost for AppTutorHost {
                     kind: ExplainerKind::Quiz,
                     difficulty: req.difficulty,
                     summary: req.summary,
-                    subject: req.subject_name,
-                    topic: req.topic_name,
+                    subject,
+                    topic,
                     tags: req.tags,
                     pinned: false,
                     html_body: html.clone(),
@@ -351,6 +510,8 @@ impl TutorHost for AppTutorHost {
                         false,
                     )
                 } else {
+                    let (subject, topic) =
+                        self.canonical_category(req.subject_name, req.topic_name)?;
                     let title = req
                         .title
                         .clone()
@@ -371,8 +532,8 @@ impl TutorHost for AppTutorHost {
                                 "Spaced-repetition deck with {} active-recall cards.",
                                 req.cards.len()
                             ),
-                            subject: req.subject_name,
-                            topic: req.topic_name,
+                            subject,
+                            topic,
                             tags: req.tags,
                             pinned: false,
                             html_body: html.clone(),
@@ -428,7 +589,8 @@ impl TutorHost for AppTutorHost {
         req: OrganizeLibraryRequest,
     ) -> BoxFuture<'_, Result<OrganizeLibraryResult, TutorError>> {
         Box::pin(async move {
-            if let Some(ref sub) = req.subject_name {
+            let (subject, topic) = self.canonical_category(req.subject_name, req.topic_name)?;
+            if let Some(ref sub) = subject {
                 if req.subject_color.is_some() || req.subject_icon.is_some() {
                     self.state
                         .db
@@ -448,8 +610,8 @@ impl TutorHost for AppTutorHost {
                 .organize_explainer(
                     &req.explainer_id,
                     OrganizeExplainerInput {
-                        subject: req.subject_name.map(Some),
-                        topic: req.topic_name.map(Some),
+                        subject: subject.map(Some),
+                        topic: topic.map(Some),
                         tags: req.tags,
                         pinned: req.pinned,
                         ..Default::default()
@@ -579,5 +741,92 @@ impl TutorHost for AppTutorHost {
                 .map_err(|e| e.to_string())?;
             Ok(saved)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn standard() -> Syllabus {
+        Syllabus {
+            id: "std".into(),
+            name: db::STANDARD_SYLLABUS_NAME.into(),
+            is_active: true,
+            is_builtin: true,
+            created_at: 0,
+            subjects: db::standard_syllabus(),
+        }
+    }
+
+    fn library(names: &[&str]) -> Vec<Subject> {
+        names
+            .iter()
+            .map(|name| Subject {
+                id: name.to_string(),
+                slug: name.to_lowercase(),
+                name: name.to_string(),
+                color: "#F7D16C".into(),
+                icon: "book".into(),
+                sort_order: 0,
+                explainer_count: 1,
+                topics: Vec::new(),
+            })
+            .collect()
+    }
+
+    fn resolve(subject: Option<&str>, topic: Option<&str>, lib: &[Subject]) -> Result<(Option<String>, Option<String>), String> {
+        resolve_canonical_category(subject, topic, Some(&standard()), lib).map(|c| (c.subject, c.topic))
+    }
+
+    fn filed(subject: &str, topic: Option<&str>) -> Result<(Option<String>, Option<String>), String> {
+        Ok((Some(subject.to_string()), topic.map(str::to_string)))
+    }
+
+    #[test]
+    fn aliases_and_other_languages_snap_to_the_canonical_spelling() {
+        assert_eq!(resolve(Some("AP Bio"), Some("mitosis"), &[]), filed("Biology", Some("Cell Biology")));
+        assert_eq!(resolve(Some("الفيزياء"), Some("light"), &[]), filed("Physics", Some("Optics & Waves")));
+        assert_eq!(resolve(Some("physics"), Some("optics and waves"), &[]), filed("Physics", Some("Optics & Waves")));
+        assert_eq!(resolve(Some("Algebra"), None, &[]), filed("Mathematics", Some("Algebra")), "a unit given as the subject");
+        assert_eq!(resolve(None, Some("Calculus"), &[]), filed("Mathematics", Some("Calculus")));
+        assert_eq!(resolve(Some("Biology"), Some("Lab safety"), &[]), filed("Biology", Some("Lab safety")), "finer units are fine");
+        assert_eq!(resolve(None, None, &[]), Ok((None, None)));
+    }
+
+    #[test]
+    fn prompt_echoes_are_refused_with_the_valid_subjects_to_choose_from() {
+        for (subject, topic) in [
+            (Some("Explain why the sky is blue?"), None),
+            (Some("Help me with my algebra homework"), None),
+            (Some("Physics"), Some("Why is the sky blue")),
+            (None, Some("help with my essay")),
+        ] {
+            let err = resolve(subject, topic, &[]).expect_err("an echo must not be filed");
+            assert!(err.starts_with("Category must come from the active syllabus, not the user's prompt."), "{err}");
+            assert!(err.contains("Choose one of: ["), "{err}");
+        }
+        let err = resolve(Some("Explain why the sky is blue?"), None, &[]).unwrap_err();
+        assert!(err.contains("[Mathematics, Physics, Chemistry, Biology,"), "{err}");
+        let err = resolve(Some("Physics"), Some("Why is the sky blue"), &[]).unwrap_err();
+        assert!(err.contains("Optics & Waves"), "a topic error lists the subject's units: {err}");
+    }
+
+    #[test]
+    fn the_learners_own_subjects_pass_and_invented_ones_do_not() {
+        let lib = library(&["Cooking", "Why is the sky blue"]);
+        assert_eq!(resolve(Some("cooking"), Some("Knife skills"), &lib), filed("Cooking", Some("Knife skills")));
+        let err = resolve(Some("Quantum Basketweaving"), None, &lib).unwrap_err();
+        assert!(err.contains("'Quantum Basketweaving' is not a subject"), "{err}");
+        assert!(err.contains("Health & Medicine, Cooking]"), "custom subjects are offered too: {err}");
+        assert!(!err.contains("Why is the sky blue"), "an old echo folder is never offered: {err}");
+        assert!(resolve(Some("Why is the sky blue"), None, &lib).is_err(), "an existing echo folder is still refused");
+    }
+
+    #[test]
+    fn with_the_syllabus_switched_off_only_echoes_are_refused() {
+        let off = |s: &str| resolve_canonical_category(Some(s), None, None, &[]);
+        assert_eq!(off("Quantum Basketweaving").unwrap().subject.as_deref(), Some("Quantum Basketweaving"));
+        assert!(off("how to bake bread").is_err());
     }
 }
