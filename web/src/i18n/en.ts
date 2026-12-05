@@ -287,9 +287,9 @@ export const en = {
   'airdrop.staged': '{files} will be studied when this answer finishes.',
 
   'update.ready': 'Didactum v{version} ready',
-  'update.later': 'Later',
+  'update.whenAway': 'Installs when you quit or step away',
   'update.restarting': 'Restarting…',
-  'update.restart': 'Restart to apply',
+  'update.restart': 'Restart now',
 
   'kiosk.title': 'Kiosk Mode',
   'kiosk.unlockTitle': 'Unlock Kiosk Mode',
@@ -405,7 +405,7 @@ export const en = {
   'omlx.downloading': 'Downloading…',
   'omlx.downloadUpdate': 'Download Update',
   'omlx.checkNow': 'Check Now',
-  'omlx.appReady': 'Didactum {version} is ready. Restart from the banner to apply it.',
+  'omlx.appReady': 'Didactum {version} is ready. It installs by itself when Didactum quits, the Mac sleeps, or nobody has used it for 10 minutes.',
   'omlx.appAvailable': 'Didactum {version} is available.',
   'omlx.appUpToDate': 'Didactum {version} is up to date.',
 

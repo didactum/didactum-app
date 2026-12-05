@@ -493,7 +493,16 @@ export function OmlxSetupModal(props: {
             <span>
               <strong>{appUpdateLine(appUpdate) ?? t('omlx.notChecked')}</strong>
             </span>
-            {appUpdate?.state === 'available' ? (
+            {appUpdate?.state === 'ready' ? (
+              <button
+                type="button"
+                class="button"
+                disabled={busy !== null}
+                onClick={() => void run('app-apply', async () => void (await call('app_update_apply')))}
+              >
+                {busy === 'app-apply' ? t('update.restarting') : t('update.restart')}
+              </button>
+            ) : appUpdate?.state === 'available' ? (
               <button
                 type="button"
                 class="button primary"

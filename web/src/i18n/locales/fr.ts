@@ -286,9 +286,9 @@ export const fr: Messages = {
   'airdrop.staged': '{files} seront étudiés à la fin de cette réponse.',
 
   'update.ready': 'Didactum v{version} est prêt',
-  'update.later': 'Plus tard',
+  'update.whenAway': 'S’installe à la fermeture ou pendant une pause',
   'update.restarting': 'Redémarrage…',
-  'update.restart': 'Redémarrer pour appliquer',
+  'update.restart': 'Redémarrer maintenant',
 
   'kiosk.title': 'Mode kiosque',
   'kiosk.unlockTitle': 'Déverrouiller le mode kiosque',
@@ -404,7 +404,7 @@ export const fr: Messages = {
   'omlx.downloading': 'Téléchargement…',
   'omlx.downloadUpdate': 'Télécharger la mise à jour',
   'omlx.checkNow': 'Vérifier maintenant',
-  'omlx.appReady': 'Didactum {version} est prêt. Redémarrez depuis le bandeau pour l’appliquer.',
+  'omlx.appReady': 'Didactum {version} est prêt. Il s’installe tout seul quand Didactum se ferme, que le Mac se met en veille ou que personne ne l’utilise pendant 10 minutes.',
   'omlx.appAvailable': 'Didactum {version} est disponible.',
   'omlx.appUpToDate': 'Didactum {version} est à jour.',
 

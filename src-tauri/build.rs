@@ -26,6 +26,7 @@ fn main() {
             .compile("didactum_macos_kiosk");
         println!("cargo:rustc-link-lib=framework=AppKit");
         println!("cargo:rustc-link-lib=framework=Foundation");
+        println!("cargo:rustc-link-lib=framework=CoreGraphics");
     }
 
     tauri_build::build()

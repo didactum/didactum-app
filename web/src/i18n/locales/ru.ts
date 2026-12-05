@@ -288,9 +288,9 @@ export const ru: Messages = {
   'airdrop.staged': '{files} — изучим, когда закончится этот ответ.',
 
   'update.ready': 'Didactum v{version} готов',
-  'update.later': 'Позже',
+  'update.whenAway': 'Установится при выходе или в перерыве',
   'update.restarting': 'Перезапуск…',
-  'update.restart': 'Перезапустить',
+  'update.restart': 'Перезапустить сейчас',
 
   'kiosk.title': 'Режим киоска',
   'kiosk.unlockTitle': 'Разблокировать режим киоска',
@@ -406,7 +406,7 @@ export const ru: Messages = {
   'omlx.downloading': 'Скачивание…',
   'omlx.downloadUpdate': 'Скачать обновление',
   'omlx.checkNow': 'Проверить сейчас',
-  'omlx.appReady': 'Didactum {version} готов. Перезапустите из баннера, чтобы применить.',
+  'omlx.appReady': 'Didactum {version} готов. Он установится сам, когда Didactum закроется, Mac уйдёт в сон или им никто не будет пользоваться 10 минут.',
   'omlx.appAvailable': 'Доступен Didactum {version}.',
   'omlx.appUpToDate': 'Didactum {version} — последняя версия.',
 

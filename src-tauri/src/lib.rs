@@ -22,6 +22,17 @@ use crate::state::{AppEvent, AppState, AppStateConfig};
 
 #[cfg(target_os = "macos")]
 static NATIVE_UNLOCK_APP_HANDLE: OnceLock<Mutex<Option<tauri::AppHandle>>> = OnceLock::new();
+/// The state the native sleep callback wakes the silent updater through.
+#[cfg(target_os = "macos")]
+static SLEEP_STATE: OnceLock<Arc<AppState>> = OnceLock::new();
+
+/// `NSWorkspaceWillSleepNotification`: let the silent updater swap a staged build in.
+#[cfg(target_os = "macos")]
+extern "C" fn on_native_will_sleep() {
+    if let Some(state) = SLEEP_STATE.get() {
+        state.sleep_notify.notify_one();
+    }
+}
 
 #[cfg(target_os = "macos")]
 extern "C" fn on_native_unlock_requested() {
@@ -66,6 +77,9 @@ fn wire_macos_kiosk(app: &tauri::App, state: &Arc<AppState>) {
         *guard = Some(app.handle().clone());
     }
     kiosk::native::set_unlock_callback(Some(on_native_unlock_requested));
+    let _ = SLEEP_STATE.set(Arc::clone(state));
+    kiosk::native::set_sleep_callback(Some(on_native_will_sleep));
+    state.set_system_idle_probe(Box::new(kiosk::native::system_idle));
     state
         .kiosk
         .set_airdrop_policy_hook(Arc::new(kiosk::native::set_airdrop_policy));
@@ -93,6 +107,42 @@ fn wire_macos_kiosk(app: &tauri::App, state: &Arc<AppState>) {
         rx.recv()
             .map_err(|_| "main thread dropped kiosk response channel".to_string())?
     }));
+}
+
+/// The silent updater swapped a build in: exit through the Kiosk guard (this exit
+/// only) and let the helper start the new build, rolling back if it cannot boot.
+fn relaunch_into(handle: &tauri::AppHandle, state: &Arc<AppState>, applied: &commands::Applied) {
+    let Some(relaunch) = &applied.relaunch else {
+        return;
+    };
+    state.updater_relaunching.store(true, Ordering::SeqCst);
+    #[cfg(target_os = "macos")]
+    kiosk::native::allow_updater_exit(true);
+    if let Err(error) = commands::spawn_relaunch(relaunch) {
+        // The new build is in place; the next launch starts it.
+        tracing::error!(%error, "could not start the relaunch helper");
+    }
+    handle.exit(0);
+}
+
+/// The last thing a quitting app does: a staged build goes in now (renames only, no
+/// relaunch; the next launch confirms it or the boot check rolls it back). Otherwise,
+/// or if that fails, a plain shutdown.
+async fn finish(state: &Arc<AppState>) {
+    let quitting_with_update = !state.updater_relaunching.load(Ordering::SeqCst)
+        && state.updater.ready().is_some();
+    if quitting_with_update {
+        if let Ok(exe) = std::env::current_exe().and_then(|p| p.canonicalize()) {
+            match commands::apply_staged_update(state, updater::Trigger::Quit, &exe).await {
+                Ok(applied) => {
+                    tracing::info!(version = %applied.version, swap_ms = applied.swap.as_millis() as u64, "update installed on quit");
+                    return;
+                }
+                Err(error) => tracing::warn!(%error, "update not installed on quit"),
+            }
+        }
+    }
+    state.shutdown().await;
 }
 
 pub fn run() {
@@ -131,6 +181,11 @@ pub fn run() {
                 loop {
                     match rx.recv().await {
                         Ok(ev) => {
+                            if ev.is_learner_activity() {
+                                if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
+                                    state.touch_activity();
+                                }
+                            }
                             if let AppEvent::LanguageChanged(locale) = &ev {
                                 let (handle, locale) = (app_handle.clone(), *locale);
                                 let _ = app_handle.run_on_main_thread(move || {
@@ -182,8 +237,18 @@ pub fn run() {
                 });
             }
 
-            // Stage updates quietly while the learner studies; applying waits for them.
+            // Stage updates quietly while the learner studies; they go in on quit, on sleep,
+            // or once nobody has touched the Mac for a while.
             tauri::async_runtime::spawn(commands::stage_updates_in_background(Arc::clone(&state)));
+            if let Ok(exe) = std::env::current_exe().and_then(|p| p.canonicalize()) {
+                let handle = app.handle().clone();
+                let relaunch_state = Arc::clone(&state);
+                tauri::async_runtime::spawn(commands::apply_updates_when_idle(
+                    Arc::clone(&state),
+                    exe,
+                    move |applied| relaunch_into(&handle, &relaunch_state, &applied),
+                ));
+            }
 
             // Anonymous diagnostics: queued with consent, sent only with Strict Offline Mode off.
             let hw_state = Arc::clone(&state);
@@ -198,9 +263,20 @@ pub fn run() {
                 ))
             }));
 
+            // After an update: report how it went, and put the learner back where they were
+            // (Kiosk Mode included) before anything else reads the active profile.
+            let running_app = std::env::current_exe()
+                .and_then(|p| p.canonicalize())
+                .ok()
+                .and_then(|exe| updater::locate_app(&exe).ok());
+            let resumed = commands::resume_after_update(&state, running_app.as_deref());
+            if resumed != commands::ResumeReport::default() {
+                tracing::info!(?resumed, "resumed after an update");
+            }
+
             // Auto-enter Kiosk Mode at launch only when explicitly enabled AND a password is set.
             match state.kiosk.status(&state.machine_db) {
-                Ok(status) if status.auto_enter && status.has_password => {
+                Ok(status) if status.auto_enter && status.has_password && !state.kiosk.is_active() => {
                     if let Err(err) = state.kiosk.enable(&state.machine_db, None, None) {
                         tracing::warn!(error = %err, "failed to auto-enter kiosk mode at startup");
                     }
@@ -234,6 +310,7 @@ pub fn run() {
             commands::app_update_stage,
             commands::app_update_apply,
             commands::app_update_set_source,
+            commands::app_update_resume,
             commands::kiosk_status,
             commands::kiosk_set_password,
             commands::kiosk_set_auto_enter,
@@ -290,13 +367,14 @@ pub fn run() {
     app.run(move |app_handle, event| match event {
         RunEvent::ExitRequested { api, .. } => {
             if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
-                if state.kiosk.is_active() {
+                // Kiosk Mode holds every exit but the updater's own relaunch.
+                if !state.may_exit() {
                     api.prevent_exit();
                     state.emit(AppEvent::KioskUnlockRequested);
                     return;
                 }
                 if !shut_down_for_run.swap(true, Ordering::SeqCst) {
-                    tauri::async_runtime::block_on(state.shutdown());
+                    tauri::async_runtime::block_on(finish(&state));
                 }
             }
         }
@@ -314,7 +392,7 @@ pub fn run() {
         }
         RunEvent::Exit if !shut_down_for_run.swap(true, Ordering::SeqCst) => {
             if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
-                tauri::async_runtime::block_on(state.shutdown());
+                tauri::async_runtime::block_on(finish(&state));
             }
         }
         _ => {}

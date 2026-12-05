@@ -14,7 +14,7 @@ import { OmlxSetupModal } from './components/OmlxSetupModal';
 import { ProfileSwitcher } from './components/ProfileSwitcher';
 import { ReviewDeck } from './components/ReviewDeck';
 import { SearchPalette } from './components/SearchPalette';
-import { UpdateBanner } from './components/UpdateBanner';
+import { UpdatePill } from './components/UpdatePill';
 import { IconButton, notify, Toasts } from './components/ui';
 import { useChat } from './hooks/useChat';
 import { detectLocale, hasChosenLocale, isRtl, type Locale, matchLocale, setLocale, t, useLocale } from './i18n';
@@ -309,6 +309,16 @@ function Studio(props: StudioProps) {
     return () => clearInterval(poll);
   }, [status?.loading, refreshStatus]);
 
+  // After a silent update relaunch, reopen the conversation the learner had on screen.
+  useEffect(() => {
+    call<{ conversationId: string | null }>('app_update_resume').then(
+      ({ conversationId }) => {
+        if (conversationId) void chat.select(conversationId);
+      },
+      () => {},
+    );
+  }, [chat.select]);
+
   const newChat = useCallback(() => {
     setMode('studio');
     setFocus(false);
@@ -597,7 +607,7 @@ function Studio(props: StudioProps) {
           onClose={closeSetup}
         />
       )}
-      <UpdateBanner hidden={locked} />
+      <UpdatePill hidden={locked} />
       {profileOpen && (
         <LearnerProfileModal
           tutorName={tutorName}

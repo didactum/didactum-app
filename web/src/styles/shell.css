@@ -1118,25 +1118,53 @@ button.tool-pill:hover {
 
 /* ---- app update: a quiet pill, never a modal ---- */
 
-.update-banner {
+.update-pill {
   position: fixed;
-  left: 50%;
+  inset-inline-end: 16px;
   bottom: 16px;
   z-index: 55;
-  transform: translateX(-50%);
-  max-width: min(560px, calc(100vw - 32px));
+  display: grid;
+  justify-items: end;
+  gap: 6px;
+  max-width: min(320px, calc(100vw - 32px));
+}
+
+.update-pill-face {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--ink-muted);
+  font-size: 12px;
+  opacity: 0.8;
+  cursor: pointer;
+}
+
+.update-pill-face:hover,
+.update-pill-face:focus-visible {
+  opacity: 1;
+}
+
+.update-pill-face svg {
+  width: 13px;
+  height: 13px;
+}
+
+.update-pill-detail {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--panel);
   box-shadow: var(--shadow);
 }
 
-.update-banner p {
-  display: grid;
-}
-
-.update-banner small {
+.update-pill-detail small {
   color: var(--ink-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .composer-tools {

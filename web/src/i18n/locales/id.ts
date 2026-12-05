@@ -286,9 +286,9 @@ export const id: Messages = {
   'airdrop.staged': '{files} akan dipelajari setelah jawaban ini selesai.',
 
   'update.ready': 'Didactum v{version} siap',
-  'update.later': 'Nanti',
+  'update.whenAway': 'Dipasang saat Anda keluar atau beristirahat',
   'update.restarting': 'Memulai ulang…',
-  'update.restart': 'Mulai ulang untuk menerapkan',
+  'update.restart': 'Mulai ulang sekarang',
 
   'kiosk.title': 'Mode kios',
   'kiosk.unlockTitle': 'Buka mode kios',
@@ -404,7 +404,7 @@ export const id: Messages = {
   'omlx.downloading': 'Mengunduh…',
   'omlx.downloadUpdate': 'Unduh pembaruan',
   'omlx.checkNow': 'Periksa sekarang',
-  'omlx.appReady': 'Didactum {version} siap. Mulai ulang dari spanduk untuk menerapkannya.',
+  'omlx.appReady': 'Didactum {version} siap. Akan terpasang otomatis saat Didactum ditutup, Mac tidur, atau tidak dipakai selama 10 menit.',
   'omlx.appAvailable': 'Didactum {version} tersedia.',
   'omlx.appUpToDate': 'Didactum {version} sudah terbaru.',
 

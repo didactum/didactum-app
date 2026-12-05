@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
 
 use content::{BlobStore, ContentError, ContentServerHandle, ShowingRegistry, StoreSlot};
 use db::DidactumDb;
@@ -125,6 +127,11 @@ impl AppEvent {
             Self::ProfileSwitched(profile) => json!({ "profile": profile }),
             Self::LanguageChanged(locale) => json!({ "locale": locale.code, "dir": locale.dir() }),
         }
+    }
+
+    /// Something a learner did, even when it reached Didactum from outside (an AirDrop).
+    pub fn is_learner_activity(&self) -> bool {
+        matches!(self, Self::AirDropReceived { .. } | Self::ProfileSwitched(_))
     }
 
     pub fn library_changed(
@@ -261,6 +268,28 @@ pub struct AppState {
     /// Files announced to the UI; touched only by the AirDrop watcher and `ingest_airdrop_file`.
     pub airdrop: Arc<AirDropInbox>,
     airdrop_watcher: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// When a learner last did something in Didactum (ms since the epoch).
+    last_activity_ms: AtomicI64,
+    /// Seconds since anyone touched the keyboard or mouse, from the OS (the macOS shim).
+    system_idle_probe: OnceLock<SystemIdleProbe>,
+    /// Woken when macOS announces it is about to sleep.
+    pub sleep_notify: tokio::sync::Notify,
+    /// Set only when the updater itself is exiting to relaunch a new build: the one
+    /// exit Kiosk Mode lets through.
+    pub updater_relaunching: AtomicBool,
+    /// The conversation the learner last opened or wrote in.
+    open_conversation: Mutex<Option<String>>,
+    /// The conversation to reopen after an update relaunch, handed to the UI once.
+    resume_conversation: Mutex<Option<String>>,
+}
+
+pub type SystemIdleProbe = Box<dyn Fn() -> Option<Duration> + Send + Sync>;
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
 }
 
 impl AppState {
@@ -383,7 +412,83 @@ impl AppState {
             showing_tokens: Mutex::new(HashMap::new()),
             airdrop: Arc::new(AirDropInbox::default()),
             airdrop_watcher: Mutex::new(None),
+            last_activity_ms: AtomicI64::new(now_ms()),
+            system_idle_probe: OnceLock::new(),
+            sleep_notify: tokio::sync::Notify::new(),
+            updater_relaunching: AtomicBool::new(false),
+            open_conversation: Mutex::new(None),
+            resume_conversation: Mutex::new(None),
         })
+    }
+
+    /// A learner did something: a silent update waits another full idle period.
+    pub fn touch_activity(&self) {
+        self.last_activity_ms.fetch_max(now_ms(), Ordering::SeqCst);
+    }
+
+    /// How long nobody has used Didactum — nor, where the OS says, the Mac at all: a
+    /// learner reading a lesson moves the mouse, one in another app is not idle either.
+    pub fn idle_duration(&self) -> Duration {
+        let since = now_ms().saturating_sub(self.last_activity_ms.load(Ordering::SeqCst));
+        let in_app = Duration::from_millis(u64::try_from(since).unwrap_or(0));
+        match self.system_idle_probe.get().and_then(|probe| probe()) {
+            Some(system) => in_app.min(system),
+            None => in_app,
+        }
+    }
+
+    /// Registers the OS idle clock (once; the macOS shim in `lib.rs`).
+    pub fn set_system_idle_probe(&self, probe: SystemIdleProbe) {
+        let _ = self.system_idle_probe.set(probe);
+    }
+
+    /// Whether the app may exit now: Kiosk Mode holds every exit but the updater's own
+    /// relaunch, so a learner's Cmd+Q or window close stays locked.
+    pub fn may_exit(&self) -> bool {
+        !self.kiosk.is_active() || self.updater_relaunching.load(Ordering::SeqCst)
+    }
+
+    /// Whether a tutor turn is streaming: a silent update never interrupts one.
+    pub fn is_generating(&self) -> bool {
+        !self
+            .active_turns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    }
+
+    pub fn active_profile_id(&self) -> String {
+        self.profiles.list().active_profile_id
+    }
+
+    /// Remembers the conversation on screen, for a seamless resume after an update.
+    pub fn note_conversation(&self, id: &str) {
+        *self
+            .open_conversation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(id.to_string());
+    }
+
+    pub fn open_conversation(&self) -> Option<String> {
+        self.open_conversation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn set_resume_conversation(&self, id: Option<String>) {
+        *self
+            .resume_conversation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = id;
+    }
+
+    /// The conversation to reopen after an update relaunch; `None` after the first ask.
+    pub fn take_resume_conversation(&self) -> Option<String> {
+        self.resume_conversation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 
     /// Starts the AirDrop watcher on its own task (replacing any running one). It shares no
@@ -644,6 +749,11 @@ impl AppState {
 
         if let Err(err) = self.omlx.stop().await {
             tracing::warn!(error = %err, "error stopping oMLX during shutdown");
+        }
+        for db in [self.machine_db.clone(), self.db()] {
+            if let Err(err) = db.checkpoint() {
+                tracing::warn!(error = %err, "could not checkpoint the database during shutdown");
+            }
         }
 
         let server = {

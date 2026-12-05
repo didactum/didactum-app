@@ -286,9 +286,9 @@ export const ko: Messages = {
   'airdrop.staged': '이 답변이 끝나면 {files}을(를) 공부합니다.',
 
   'update.ready': 'Didactum v{version} 준비 완료',
-  'update.later': '나중에',
+  'update.whenAway': '종료하거나 자리를 비우면 설치됩니다',
   'update.restarting': '다시 시작하는 중…',
-  'update.restart': '다시 시작하여 적용',
+  'update.restart': '지금 다시 시작',
 
   'kiosk.title': '키오스크 모드',
   'kiosk.unlockTitle': '키오스크 모드 잠금 해제',
@@ -404,7 +404,7 @@ export const ko: Messages = {
   'omlx.downloading': '다운로드 중…',
   'omlx.downloadUpdate': '업데이트 다운로드',
   'omlx.checkNow': '지금 확인',
-  'omlx.appReady': 'Didactum {version}이(가) 준비되었습니다. 배너에서 다시 시작하여 적용하세요.',
+  'omlx.appReady': 'Didactum {version}이(가) 준비되었습니다. Didactum을 종료하거나 Mac이 잠자기에 들어가거나 10분 동안 사용하지 않으면 자동으로 설치됩니다.',
   'omlx.appAvailable': 'Didactum {version}을(를) 사용할 수 있습니다.',
   'omlx.appUpToDate': 'Didactum {version}이(가) 최신입니다.',
 

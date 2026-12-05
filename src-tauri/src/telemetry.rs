@@ -1027,6 +1027,25 @@ impl Telemetry {
             let _ = done_rx.recv_timeout(PANIC_WRITE_TIMEOUT);
         }
     }
+
+    /// A swap's outcome, reported by the build that started after it: `from` is the
+    /// build it replaced, and `trigger` / `in_kiosk` say how and where it went in.
+    pub fn record_update_outcome(&self, report: &UpdateOutcome<'_>) {
+        let mut raw = Map::new();
+        raw.insert("from_version".into(), report.from_version.into());
+        raw.insert("source_kind".into(), report.source_kind.into());
+        raw.insert("outcome".into(), report.outcome.into());
+        if let Some(version) = report.to_version {
+            raw.insert("to_version".into(), version.into());
+        }
+        if let Some(trigger) = report.trigger {
+            raw.insert("trigger".into(), trigger.into());
+        }
+        if let Some(in_kiosk) = report.in_kiosk {
+            raw.insert("in_kiosk".into(), in_kiosk.into());
+        }
+        self.record(Source::Update, raw);
+    }
 }
 
 fn combine(events: FlushOutcome, diagnostics: FlushOutcome) -> FlushOutcome {
@@ -1073,6 +1092,17 @@ pub fn install_panic_hook(telemetry: Telemetry, omlx_log: Option<Arc<omlx::LogRi
         }
         previous(info);
     }));
+}
+
+/// See [`Telemetry::record_update_outcome`].
+#[derive(Debug, Clone, Copy)]
+pub struct UpdateOutcome<'a> {
+    pub from_version: &'a str,
+    pub to_version: Option<&'a str>,
+    pub source_kind: &'a str,
+    pub outcome: &'a str,
+    pub trigger: Option<&'a str>,
+    pub in_kiosk: Option<bool>,
 }
 
 /* ---------------- facts ---------------- */

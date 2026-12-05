@@ -63,6 +63,14 @@ pub async fn dispatch_command(
     args: Value,
 ) -> Result<Value, ApiError> {
     let args = if args.is_null() { json!({}) } else { args };
+    if !is_status_poll(cmd) {
+        state.touch_activity();
+    }
+    if matches!(cmd, "list_messages" | "send_chat_message") {
+        if let Some(id) = args.get("conversationId").and_then(Value::as_str) {
+            state.note_conversation(id);
+        }
+    }
 
     match cmd {
         "get_app_info" => cmd_get_app_info(state).await,
@@ -86,6 +94,7 @@ pub async fn dispatch_command(
         "app_update_stage" => cmd_app_update_stage(state).await,
         "app_update_apply" => cmd_app_update_apply(state).await,
         "app_update_set_source" => cmd_app_update_set_source(state, args).await,
+        "app_update_resume" => Ok(json!({ "conversationId": state.take_resume_conversation() })),
 
         "kiosk_status" => cmd_kiosk_status(state),
         "kiosk_set_password" => cmd_kiosk_set_password(state, args),
@@ -155,6 +164,23 @@ pub async fn dispatch_command(
 
         unknown => Err(ApiError::not_found(format!("unknown command '{unknown}'"))),
     }
+}
+
+/// What the UI asks on its own, on a timer or at start: not a sign that anyone is there.
+fn is_status_poll(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "get_app_info"
+            | "get_settings"
+            | "omlx_status"
+            | "omlx_models"
+            | "app_update_status"
+            | "app_update_resume"
+            | "kiosk_status"
+            | "profiles_list"
+            | "get_study_stats"
+            | "telemetry_record_explainer"
+    )
 }
 
 /* ---------------- app & settings ---------------- */
@@ -504,8 +530,9 @@ async fn cmd_app_update_stage(state: &Arc<AppState>) -> Result<Value, ApiError> 
     to_json(state.updater.status())
 }
 
-/// Swap the staged build in and hand over to the relaunch helper. The caller exits
-/// the process afterwards; nothing here runs while Kiosk Mode holds the screen.
+/// "Restart now": swap the staged build in and hand over to the relaunch helper. The
+/// caller exits the process afterwards. Kiosk Mode refuses: only an educator who has
+/// unlocked it restarts by hand (silent updates re-enter it by themselves).
 async fn cmd_app_update_apply(state: &Arc<AppState>) -> Result<Value, ApiError> {
     if state.kiosk.is_active() {
         return Err(updater::Refusal {
@@ -515,6 +542,37 @@ async fn cmd_app_update_apply(state: &Arc<AppState>) -> Result<Value, ApiError> 
         }
         .into());
     }
+    let exe = running_exe()?;
+    let applied = apply_staged_update(state, updater::Trigger::Manual, &exe).await?;
+    if let Some(relaunch) = &applied.relaunch {
+        spawn_relaunch(relaunch)?;
+    }
+    Ok(json!({ "relaunching": true, "version": applied.version }))
+}
+
+/// A staged build, swapped into place.
+#[derive(Debug)]
+pub struct Applied {
+    pub version: String,
+    /// The helper that starts the new build and rolls it back if it cannot boot;
+    /// `None` on quit, where the learner's next launch starts it.
+    pub relaunch: Option<updater::Relaunch>,
+    /// How long the bundle swap itself took (renames only).
+    pub swap: std::time::Duration,
+}
+
+/// Swap the verified staged build in for `trigger`.
+///
+/// Leaves `update_pending_*` behind for the next start to report, and, when the app is
+/// to relaunch, the learner, conversation and Kiosk Mode to come back to. Once the swap
+/// has succeeded, stops oMLX and checkpoints SQLite. A silent trigger (sleep, idle) is
+/// refused while a tutor turn is streaming. The caller spawns `relaunch` and exits.
+pub async fn apply_staged_update(
+    state: &Arc<AppState>,
+    trigger: updater::Trigger,
+    exe: &Path,
+) -> Result<Applied, ApiError> {
+    use updater::Trigger;
     let staged = state
         .updater
         .ready()
@@ -523,38 +581,59 @@ async fn cmd_app_update_apply(state: &Arc<AppState>) -> Result<Value, ApiError> 
         state.updater.clear();
         return Err(ApiError::conflict("the staged update is gone; check for updates again"));
     }
-    let exe = running_exe()?;
-    let app = updater::locate_app(&exe)?;
+    if matches!(trigger, Trigger::Sleep | Trigger::Idle) && state.is_generating() {
+        return Err(ApiError::conflict("a lesson is being generated; the update waits"));
+    }
+    let app = updater::locate_app(exe)?;
     let old_executable = exe
         .strip_prefix(&app)
-        .map(std::path::Path::to_path_buf)
+        .map(Path::to_path_buf)
         .map_err(|_| ApiError::internal("the running executable is outside its bundle"))?;
-
     let source_kind = crate::telemetry::update_source_kind(update_inputs(state)?.0.as_deref());
-    // Stop the engine and turns cleanly before the bundle under them moves.
-    state.shutdown().await;
-    let prev = updater::previous_path(&app);
-    updater::swap_in(&staged.staged_app, &app, &prev)
-        .map_err(|e| {
-            ApiError::internal(format!("could not install the update ({e}); restart Didactum to continue"))
-        })
-        .inspect_err(|error| record_update_failure(state, source_kind, error))?;
-    state
-        .telemetry
-        .record_update(Some(&staged.version), source_kind, "applied", None);
-    let _ = std::fs::remove_dir_all(&staged.staging_dir);
-    let lsregister = state.updater.tools.lsregister.clone();
-    if let Err(error) = std::process::Command::new(&lsregister)
-        .arg("-f")
-        .arg(&app)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-    {
-        tracing::warn!(%error, "could not refresh Launch Services");
+    let in_kiosk = state.kiosk.is_active();
+
+    let db = &state.machine_db;
+    let put = |key: &str, value: Value| db.set_setting(key, &value).map_err(ApiError::from);
+    put(updater::PENDING_FROM, json!(updater::current_version()))?;
+    put(updater::PENDING_TO, json!(staged.version))?;
+    put(updater::PENDING_TRIGGER, json!(trigger.as_str()))?;
+    put(updater::PENDING_IN_KIOSK, json!(in_kiosk))?;
+    if trigger.relaunches() {
+        put(updater::RESUME_KIOSK, json!(in_kiosk))?;
+        put(updater::RESUME_PROFILE, json!(state.active_profile_id()))?;
+        put(updater::RESUME_CONVERSATION, json!(state.open_conversation()))?;
     }
-    updater::Relaunch {
+
+    // The swap goes first: if it fails, nothing has been stopped and the learner keeps
+    // a working app. The engine and the databases live in the data folder, not the bundle.
+    let prev = updater::previous_path(&app);
+    let started = std::time::Instant::now();
+    let stale = match updater::swap_in_fast(&staged.staged_app, &app, &prev) {
+        Ok(stale) => stale,
+        Err(e) => {
+            clear_settings(state, updater::PENDING_KEYS);
+            clear_settings(state, &[updater::RESUME_KIOSK, updater::RESUME_PROFILE, updater::RESUME_CONVERSATION]);
+            let error = ApiError::internal(format!(
+                "could not install the update ({e}); restart Didactum to continue"
+            ));
+            record_update_failure(state, source_kind, &error);
+            return Err(error);
+        }
+    };
+    let swap = started.elapsed();
+    // Stop turns and oMLX cleanly and fold the WAL in before the process goes.
+    state.shutdown().await;
+    tracing::info!(version = %staged.version, trigger = trigger.as_str(), swap_ms = swap.as_millis() as u64, "update swapped in");
+    state.updater.clear();
+    // Off the critical path: the empty staging folder, the build before last, Launch Services.
+    let _ = std::fs::remove_dir_all(&staged.staging_dir);
+    if let Some(stale) = stale {
+        updater::remove_in_background(&stale);
+    }
+    let lsregister = state.updater.tools().lsregister;
+    refresh_launch_services(&lsregister, &app, trigger.relaunches());
+
+    let relaunch = trigger.relaunches().then(|| updater::Relaunch {
         pid: std::process::id(),
         app,
         prev,
@@ -563,12 +642,146 @@ async fn cmd_app_update_apply(state: &Arc<AppState>) -> Result<Value, ApiError> 
         old_executable,
         lsregister,
         window_secs: updater::ROLLBACK_WINDOW_SECS,
+    });
+    Ok(Applied {
+        version: staged.version,
+        relaunch,
+        swap,
+    })
+}
+
+fn refresh_launch_services(lsregister: &Path, app: &Path, wait: bool) {
+    let mut command = std::process::Command::new(lsregister);
+    command
+        .arg("-f")
+        .arg(app)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let result = if wait {
+        command.status().map(|_| ())
+    } else {
+        command.spawn().map(|_| ())
+    };
+    if let Err(error) = result {
+        tracing::warn!(%error, "could not refresh Launch Services");
     }
-    .command()
-    .spawn()
-    .map_err(|e| ApiError::internal(format!("could not start the relaunch helper: {e}")))?;
-    state.updater.clear();
-    Ok(json!({ "relaunching": true, "version": staged.version }))
+}
+
+/// Start the detached helper that launches the new build and rolls it back if it
+/// cannot boot within the window.
+pub fn spawn_relaunch(relaunch: &updater::Relaunch) -> Result<(), ApiError> {
+    relaunch
+        .command()
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| ApiError::internal(format!("could not start the relaunch helper: {e}")))
+}
+
+fn clear_settings(state: &Arc<AppState>, keys: &[&str]) {
+    for key in keys {
+        if let Err(error) = state.machine_db.set_setting(key, &Value::Null) {
+            tracing::warn!(%error, key, "could not clear an update setting");
+        }
+    }
+}
+
+/// What the first start after an update found and did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResumeReport {
+    /// `applied` or `rolled_back`, as `app.update` recorded it.
+    pub outcome: Option<&'static str>,
+    pub kiosk_resumed: bool,
+    pub profile_restored: Option<String>,
+}
+
+/// On start: report how a pending swap ended, then put the learner back where the
+/// silent relaunch took them from — their profile, their conversation, and Kiosk Mode
+/// if it was on and still has a password. Every resume key is one-shot and cleared
+/// before it is acted on, so a build that crashes while resuming cannot loop on it.
+/// `app` is the running bundle (`None` in a development build).
+pub fn resume_after_update(state: &Arc<AppState>, app: Option<&Path>) -> ResumeReport {
+    let db = &state.machine_db;
+    let get = |key: &str| db.get_setting(key).ok().flatten();
+    let text = |key: &str| get(key).and_then(|v| v.as_str().map(str::to_string));
+    let mut report = ResumeReport::default();
+
+    let failed = app.map(updater::failed_path).filter(|p| p.exists());
+    let pending_to = text(updater::PENDING_TO);
+    let outcome = if failed.is_some() {
+        Some("rolled_back")
+    } else if pending_to.as_deref() == Some(updater::current_version()) {
+        Some("applied")
+    } else {
+        None
+    };
+    if let Some(outcome) = outcome {
+        let from = text(updater::PENDING_FROM).unwrap_or_else(|| updater::current_version().into());
+        let trigger = text(updater::PENDING_TRIGGER)
+            .and_then(|t| updater::Trigger::parse(&t))
+            .map(updater::Trigger::as_str);
+        let setting = state.get_settings().ok().and_then(|s| s.update_url);
+        state.telemetry.record_update_outcome(&crate::telemetry::UpdateOutcome {
+            from_version: &from,
+            to_version: pending_to.as_deref(),
+            source_kind: crate::telemetry::update_source_kind(setting.as_deref()),
+            outcome,
+            trigger,
+            in_kiosk: get(updater::PENDING_IN_KIOSK).and_then(|v| v.as_bool()),
+        });
+        if outcome == "rolled_back" {
+            let summary = format!(
+                "update to {} did not boot and was rolled back to {from}",
+                pending_to.as_deref().unwrap_or("an unknown version")
+            );
+            let lines: Vec<String> = trigger.map(|t| format!("trigger: {t}")).into_iter().collect();
+            state.telemetry.record_diagnostic("updater_failure", "updater_error", &summary, &lines, None);
+        }
+        report.outcome = Some(outcome);
+    }
+    if let Some(failed) = failed {
+        tracing::warn!(path = %failed.display(), "the last update could not boot and was rolled back");
+        if let Err(error) = std::fs::remove_dir_all(&failed) {
+            tracing::warn!(%error, "could not remove the rolled-back build");
+        }
+    }
+    if outcome.is_some() || pending_to.is_some() {
+        clear_settings(state, updater::PENDING_KEYS);
+    }
+
+    let resume_kiosk = get(updater::RESUME_KIOSK).and_then(|v| v.as_bool()) == Some(true);
+    let resume_profile = text(updater::RESUME_PROFILE);
+    let resume_conversation = text(updater::RESUME_CONVERSATION);
+    clear_settings(state, &[updater::RESUME_KIOSK, updater::RESUME_PROFILE, updater::RESUME_CONVERSATION]);
+
+    if let Some(id) = resume_profile {
+        let known = state.list_profiles().profiles.iter().any(|p| p.id == id);
+        if known && id != state.active_profile_id() {
+            match state.switch_profile(&id) {
+                Ok(_) => report.profile_restored = Some(id),
+                Err(error) => tracing::warn!(%error, "could not restore the learner after an update"),
+            }
+        } else if known {
+            report.profile_restored = Some(id);
+        }
+    }
+    state.set_resume_conversation(resume_conversation);
+
+    if resume_kiosk && !state.kiosk.is_active() {
+        match state.kiosk.status(&state.machine_db) {
+            Ok(status) if status.has_password => {
+                match state.kiosk.enable(&state.machine_db, None, None) {
+                    Ok(_) => report.kiosk_resumed = true,
+                    Err(error) => tracing::warn!(%error, "could not re-enter Kiosk Mode after an update"),
+                }
+            }
+            Ok(_) => tracing::info!("Kiosk Mode had no password left to re-enter with after the update"),
+            Err(error) => tracing::warn!(%error, "could not read Kiosk Mode after an update"),
+        }
+    } else if resume_kiosk {
+        report.kiosk_resumed = true;
+    }
+    report
 }
 
 /// A failed update: its error code (never its message) as `app.update` and `app.error`.
@@ -584,6 +797,11 @@ fn record_update_failure(state: &Arc<AppState>, source_kind: &str, error: &ApiEr
     let code = code.as_ref().and_then(Value::as_str);
     state.telemetry.record_update(None, source_kind, "failed", code);
     state.telemetry.record_error("updater_error", serde_json::Map::new());
+    // The message is scrubbed of paths, URLs and secrets before it is queued.
+    let summary = format!("update failed: {}", code.unwrap_or("unknown"));
+    state
+        .telemetry
+        .record_diagnostic("updater_failure", "updater_error", &summary, std::slice::from_ref(&error.message), None);
 }
 
 /// Render timing and a classified fault from the explainer stage: numbers and enums only.
@@ -628,18 +846,65 @@ async fn cmd_app_update_set_source(state: &Arc<AppState>, args: Value) -> Result
     to_json(state.get_settings()?)
 }
 
-/// After launch, and every six hours, stage a newer build if one is published. A
-/// learner sees only the "ready" banner; failures stay in the log and the status.
+/// 15 s after launch, then every four hours (plus up to 20 minutes of jitter, so a
+/// classroom of Macs does not ask at once), stage a newer build if one is published,
+/// and look for a newer oMLX while no lesson is being generated. Nothing pops up: a
+/// learner sees at most a quiet pill, and failures stay in the log and the status.
 pub async fn stage_updates_in_background(state: Arc<AppState>) {
-    tokio::time::sleep(std::time::Duration::from_secs(45)).await;
+    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
     loop {
         if state.updater.ready().is_none() {
-            match cmd_app_update_stage(&state).await {
-                Ok(_) => {}
-                Err(error) => tracing::info!(error = %error, "background update check"),
+            if let Err(error) = cmd_app_update_stage(&state).await {
+                tracing::info!(error = %error, "background update check");
             }
         }
-        tokio::time::sleep(std::time::Duration::from_secs(6 * 60 * 60)).await;
+        if !state.is_generating() {
+            quietly_check_omlx(&state).await;
+        }
+        let jitter = u64::from(uuid::Uuid::new_v4().as_u128() as u16) % (20 * 60);
+        tokio::time::sleep(std::time::Duration::from_secs(4 * 60 * 60 + jitter)).await;
+    }
+}
+
+/// Look for a newer oMLX that Didactum manages, and only log it: replacing the engine
+/// stays an educator's choice in Settings, so an inference is never cut off.
+async fn quietly_check_omlx(state: &Arc<AppState>) {
+    match cmd_omlx_check_update(state).await {
+        Ok(info) => tracing::debug!(info = %info, "background oMLX update check"),
+        Err(error) => tracing::debug!(error = %error, "background oMLX update check"),
+    }
+}
+
+/// Swaps a staged build in when nobody is using the Mac: as it goes to sleep, or after
+/// the idle threshold, never under a streaming lesson. Wakes on `sleep_notify` or every
+/// 30 s. `relaunch` receives the swapped-in build and must exit the process; the loop
+/// ends once it has been called.
+pub async fn apply_updates_when_idle<F>(state: Arc<AppState>, exe: std::path::PathBuf, relaunch: F)
+where
+    F: Fn(Applied) + Send + 'static,
+{
+    let threshold = updater::idle_threshold();
+    loop {
+        let going_to_sleep = tokio::select! {
+            () = state.sleep_notify.notified() => true,
+            () = tokio::time::sleep(std::time::Duration::from_secs(30)) => false,
+        };
+        let Some(trigger) = updater::silent_trigger(
+            state.updater.ready().is_some(),
+            state.is_generating(),
+            going_to_sleep,
+            state.idle_duration(),
+            threshold,
+        ) else {
+            continue;
+        };
+        match apply_staged_update(&state, trigger, &exe).await {
+            Ok(applied) => {
+                relaunch(applied);
+                return;
+            }
+            Err(error) => tracing::info!(error = %error, trigger = trigger.as_str(), "silent update not applied"),
+        }
     }
 }
 
@@ -2004,8 +2269,16 @@ pub async fn app_update_apply(
 ) -> Result<Value, ApiError> {
     let result = dispatch_command(&state, "app_update_apply", json!({})).await?;
     // The relaunch helper waits for this process to be gone before it starts the new build.
+    state
+        .updater_relaunching
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     app.exit(0);
     Ok(result)
+}
+
+#[tauri::command]
+pub async fn app_update_resume(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "app_update_resume", json!({})).await
 }
 
 #[tauri::command]
