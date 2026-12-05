@@ -16,6 +16,7 @@ use tutor::CancelToken;
 
 use crate::airdrop::{AirDropConfig, AirDropInbox};
 use crate::kiosk::KioskManager;
+use crate::telemetry::Telemetry;
 use crate::updater::Updater;
 pub use crate::kiosk::{EVENT_KIOSK_STATUS, EVENT_KIOSK_UNLOCK_REQUESTED};
 
@@ -235,6 +236,7 @@ pub struct AppState {
     pub omlx: OmlxSupervisor,
     pub kiosk: KioskManager,
     pub updater: Updater,
+    pub telemetry: Telemetry,
     pub event_tx: broadcast::Sender<AppEvent>,
     pub active_turns: Mutex<HashMap<String, CancelToken>>,
     pub vision_cache: Mutex<HashMap<String, Vec<String>>>,
@@ -309,6 +311,11 @@ impl AppState {
         }
 
         let omlx = OmlxSupervisor::new(omlx_cfg);
+        let telemetry = Telemetry::new(db.clone());
+        {
+            let observer = telemetry.clone();
+            omlx.set_fault_observer(Arc::new(move |fault| observer.record_omlx_fault(fault)));
+        }
         if auto_discovered {
             let _ = omlx.refresh_health().await;
         }
@@ -342,6 +349,7 @@ impl AppState {
             omlx,
             kiosk,
             updater: Updater::default(),
+            telemetry,
             event_tx,
             active_turns: Mutex::new(HashMap::new()),
             vision_cache: Mutex::new(HashMap::new()),

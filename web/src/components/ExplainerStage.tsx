@@ -3,6 +3,7 @@ import { call, errorText } from '../api';
 import { createExplainerHost, type ExplainerHost } from '../channel';
 import { DIFFICULTY_LABEL, faultSummary } from '../lib/format';
 import { downloadText } from '../lib/files';
+import { reportExplainer } from '../lib/telemetry';
 import type { ExplainerDetail, Showing, Subject, Theme } from '../types';
 import { Icon } from './Icons';
 import { OrganizePopover } from './OrganizePopover';
@@ -81,6 +82,9 @@ export function ExplainerStage(props: ExplainerStageProps) {
   useLayoutEffect(() => {
     if (!showing) return;
     const explainer = { ...showing.explainer };
+    const kind = showing.explainer.kind;
+    const openedAt = performance.now();
+    let rendered = false;
     const created = createExplainerHost({
       explainer,
       frameWindow: () => frame.current?.contentWindow,
@@ -99,8 +103,16 @@ export function ExplainerStage(props: ExplainerStageProps) {
           latest.current.onLibraryChanged();
         }
       },
-      onFault: setFault,
+      onFault: (message) => {
+        setFault(message);
+        reportExplainer(kind, { fault: message });
+      },
       onOpen: setLink,
+      onReady: () => {
+        if (rendered) return;
+        rendered = true;
+        reportExplainer(kind, { renderMs: performance.now() - openedAt });
+      },
     });
     host.current = created;
     window.addEventListener('message', created.handleWindowMessage);

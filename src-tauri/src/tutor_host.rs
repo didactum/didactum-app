@@ -8,8 +8,8 @@ use tutor::{
     CreateExplainerRequest, CreateFlashcardsRequest, CreateQuizRequest, ExplainerReadResult,
     ExplainerWriteResult, FlashcardsWriteResult, LibraryOutline, LinkConceptsRequest,
     LinkConceptsResult, LogMasteryRequest, LogMasteryResult, OrganizeLibraryRequest,
-    OrganizeLibraryResult, PatchExplainerRequest, SaveLearnerProfileRequest, TutorError,
-    TutorHost,
+    InferenceSample, OrganizeLibraryResult, PatchExplainerRequest, SaveLearnerProfileRequest,
+    TurnFault, TutorError, TutorHost,
 };
 
 use crate::state::{AppEvent, AppState};
@@ -71,15 +71,38 @@ pub fn store_learner_profile(
 /// Concrete [`TutorHost`] backed by [`AppState`] (`DidactumDb`, `BlobStore`, `ShowingRegistry`).
 pub struct AppTutorHost {
     state: Arc<AppState>,
+    /// The model and Deep Reasoning switch this turn runs with, for diagnostics.
+    model: String,
+    thinking: bool,
 }
 
 impl AppTutorHost {
     pub fn new(state: Arc<AppState>) -> Self {
-        Self { state }
+        Self {
+            state,
+            model: String::new(),
+            thinking: false,
+        }
+    }
+
+    pub fn for_model(mut self, model: impl Into<String>, thinking: bool) -> Self {
+        self.model = model.into();
+        self.thinking = thinking;
+        self
     }
 }
 
 impl TutorHost for AppTutorHost {
+    fn record_inference(&self, sample: InferenceSample) {
+        self.state
+            .telemetry
+            .record_inference(&self.model, self.thinking, &sample);
+    }
+
+    fn record_turn_fault(&self, fault: TurnFault, turn_index: usize) {
+        self.state.telemetry.record_turn_fault(fault, turn_index);
+    }
+
     fn list_library_outline(&self) -> BoxFuture<'_, Result<LibraryOutline, TutorError>> {
         Box::pin(async move {
             let subjects = self

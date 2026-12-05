@@ -6,7 +6,8 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::client::{
-    CancelToken, ChatCompletionMessage, InklingClient, StreamDelta, ToolDefinition,
+    http_status_of, CancelToken, ChatCompletionMessage, InklingClient, StreamDelta,
+    ToolDefinition,
 };
 use crate::error::TutorError;
 use crate::media::{AttachmentKind, ProcessedAttachment};
@@ -15,7 +16,8 @@ use crate::tools::{
     parse_create_explainer_args, parse_create_flashcards_args, parse_create_quiz_args,
     parse_get_explainer_args, parse_link_concepts_args, parse_log_mastery_args,
     parse_organize_library_args, parse_patch_explainer_args, parse_save_learner_profile_args,
-    parse_search_library_args, tutor_tool_definitions, TutorHost, TOOL_CREATE_EXPLAINER,
+    parse_search_library_args, tutor_tool_definitions, InferenceSample, TurnFault, TutorHost,
+    TOOL_CREATE_EXPLAINER,
     TOOL_CREATE_FLASHCARDS, TOOL_CREATE_QUIZ, TOOL_GET_EXPLAINER, TOOL_LINK_CONCEPTS,
     TOOL_LOG_MASTERY, TOOL_ORGANIZE_LIBRARY, TOOL_PATCH_EXPLAINER, TOOL_SAVE_LEARNER_PROFILE,
     TOOL_SEARCH_LIBRARY,
@@ -175,6 +177,12 @@ impl TutorEngine {
             {
                 Ok(r) => r,
                 Err(err) => {
+                    if !matches!(err, TutorError::Cancelled) {
+                        host.record_turn_fault(
+                            TurnFault::Stream { http_status: http_status_of(&err) },
+                            turn,
+                        );
+                    }
                     let _ = event_tx.send(TutorStreamEvent::Error {
                         conversation_id: conv_id,
                         message: err.to_string(),
@@ -182,6 +190,13 @@ impl TutorEngine {
                     return Err(err);
                 }
             };
+
+            host.record_inference(InferenceSample {
+                usage: resp.usage.clone(),
+                timing: resp.timing,
+                finish_reason: resp.finish_reason.clone(),
+                tool_calls: resp.tool_calls.len(),
+            });
 
             if !resp.reasoning.is_empty() {
                 if !accumulated_reasoning.is_empty() {
@@ -285,6 +300,7 @@ impl TutorEngine {
                         tool_error_outcome(&tc.id, &tool_name, &msg)
                     }
                     Err(parse_err) => {
+                        host.record_turn_fault(TurnFault::MalformedToolJson, turn);
                         warn!(
                             conversation_id = %conv_id,
                             tool = %tool_name,
@@ -345,6 +361,7 @@ impl TutorEngine {
             }
         }
 
+        host.record_turn_fault(TurnFault::MaxTurns, self.max_turns);
         let err = TutorError::MaxTurnsExceeded(self.max_turns);
         let _ = event_tx.send(TutorStreamEvent::Error {
             conversation_id: conv_id,

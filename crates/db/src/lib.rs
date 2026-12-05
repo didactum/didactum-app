@@ -7,6 +7,7 @@ pub mod html_text;
 pub mod search;
 pub mod sm2;
 pub mod taxonomy;
+pub mod telemetry;
 
 pub use chat::{AppendMessageInput, SaveAttachmentInput};
 pub use db::DidactumDb;
@@ -15,4 +16,5 @@ pub use explainers::{ConceptGraph, CreateExplainerInput, OrganizeExplainerInput}
 pub use export::export_standalone_html;
 pub use html_text::extract_plain_text;
 pub use search::{build_fts_match, parse_search_query, MasteryBand, ParsedSearchQuery};
+pub use telemetry::{TelemetryRow, TELEMETRY_QUEUE_CAP};
 pub use sm2::{compute_sm2, NewFlashcard, Sm2Step, EASE_FLOOR};

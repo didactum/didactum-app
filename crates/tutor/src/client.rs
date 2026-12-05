@@ -284,6 +284,54 @@ pub struct CompletionResponse {
     pub reasoning: String,
     pub tool_calls: Vec<AssistantToolCall>,
     pub finish_reason: Option<String>,
+    /// Server-reported usage (oMLX sends it on a trailing chunk with `choices: []`).
+    pub usage: Option<StreamUsage>,
+    /// Client-side timings of this stream.
+    pub timing: StreamTiming,
+}
+
+/// The `usage` object oMLX attaches to the last SSE chunk when `stream_options.include_usage`
+/// is set. Every field is optional: older servers send only the token counts.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct StreamUsage {
+    #[serde(default)]
+    pub prompt_tokens: Option<u64>,
+    #[serde(default)]
+    pub completion_tokens: Option<u64>,
+    #[serde(default)]
+    pub prompt_tokens_details: Option<PromptTokensDetails>,
+    /// Seconds oMLX spent loading the model for this request.
+    #[serde(default)]
+    pub model_load_duration: Option<f64>,
+    /// Seconds to the first token, as the server measured it.
+    #[serde(default)]
+    pub time_to_first_token: Option<f64>,
+    #[serde(default)]
+    pub time_to_first_visible_token: Option<f64>,
+    #[serde(default)]
+    pub prompt_tokens_per_second: Option<f64>,
+    #[serde(default)]
+    pub generation_tokens_per_second: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct PromptTokensDetails {
+    #[serde(default)]
+    pub cached_tokens: Option<u64>,
+}
+
+impl StreamUsage {
+    pub fn cached_tokens(&self) -> Option<u64> {
+        self.prompt_tokens_details.as_ref()?.cached_tokens
+    }
+}
+
+/// Milliseconds from sending the request: first byte of any delta, first answer text, end.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StreamTiming {
+    pub ttft_ms: Option<u64>,
+    pub first_visible_ms: Option<u64>,
+    pub total_ms: u64,
 }
 
 /// Recursively sort all JSON object keys to guarantee deterministic serialization
@@ -344,6 +392,21 @@ pub fn to_canonical_json_string(value: &Value) -> Result<String, TutorError> {
     Ok(out)
 }
 
+const HTTP_STATUS_PREFIX: &str = "oMLX returned HTTP ";
+
+/// The status oMLX answered with, when `err` is a non-200 answer (not a transport failure).
+pub fn http_status_of(err: &TutorError) -> Option<u16> {
+    let TutorError::Http(message) = err else {
+        return None;
+    };
+    message
+        .strip_prefix(HTTP_STATUS_PREFIX)?
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
+}
+
 #[derive(Clone)]
 pub struct InklingClient {
     config: InklingClientConfig,
@@ -376,6 +439,7 @@ impl InklingClient {
             "messages": messages,
             "model": self.config.model,
             "stream": true,
+            "stream_options": { "include_usage": true },
             "temperature": self.config.temperature,
         });
 
@@ -408,6 +472,7 @@ impl InklingClient {
 
         let body_json = self.build_request_body(messages, tools)?;
         let url = self.config.completions_url();
+        let started = std::time::Instant::now();
         let api_key = if self.config.api_key.is_empty() {
             "didactum-local"
         } else {
@@ -455,13 +520,13 @@ impl InklingClient {
             }
             let detail = String::from_utf8_lossy(&err_buf);
             return Err(TutorError::Http(format!(
-                "oMLX returned HTTP {}: {}",
+                "{HTTP_STATUS_PREFIX}{}: {}",
                 status.as_u16(),
                 detail.trim()
             )));
         }
 
-        let mut acc = SseAccumulator::default();
+        let mut acc = SseAccumulator::started_at(started);
         let mut line_buf = Vec::<u8>::with_capacity(4096);
 
         loop {
@@ -591,7 +656,6 @@ fn partial_tag_suffix(buf: &str, tag: &str) -> usize {
         .unwrap_or(0)
 }
 
-#[derive(Default)]
 struct SseAccumulator {
     content: String,
     reasoning: String,
@@ -599,9 +663,38 @@ struct SseAccumulator {
     last_tool_index: usize,
     finish_reason: Option<String>,
     think: ThinkSplitter,
+    usage: Option<StreamUsage>,
+    started: std::time::Instant,
+    ttft_ms: Option<u64>,
+    first_visible_ms: Option<u64>,
+}
+
+impl Default for SseAccumulator {
+    fn default() -> Self {
+        Self::started_at(std::time::Instant::now())
+    }
 }
 
 impl SseAccumulator {
+    fn started_at(started: std::time::Instant) -> Self {
+        Self {
+            content: String::new(),
+            reasoning: String::new(),
+            tool_calls: BTreeMap::new(),
+            last_tool_index: 0,
+            finish_reason: None,
+            think: ThinkSplitter::default(),
+            usage: None,
+            started,
+            ttft_ms: None,
+            first_visible_ms: None,
+        }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
     /// Process a single SSE line. Returns `Ok(true)` on `[DONE]`.
     fn feed_sse_line<F>(&mut self, line: &str, on_delta: &mut F) -> Result<bool, TutorError>
     where
@@ -627,6 +720,12 @@ impl SseAccumulator {
         let chunk: SseChunk = serde_json::from_str(payload)
             .map_err(|e| TutorError::Protocol(format!("malformed SSE JSON chunk: {e}: {payload}")))?;
 
+        // oMLX sends `usage` on its own trailing chunk whose `choices` is `[]`: take it before
+        // the empty-choices early return below, or it is lost.
+        if let Some(usage) = chunk.usage {
+            self.usage = Some(usage);
+        }
+
         let Some(choice) = chunk.choices.into_iter().next() else {
             return Ok(false);
         };
@@ -645,6 +744,14 @@ impl SseAccumulator {
             .reasoning_content
             .filter(|s| !s.is_empty())
             .or_else(|| delta.reasoning.filter(|s| !s.is_empty()));
+
+        if self.ttft_ms.is_none()
+            && (reasoning_piece.is_some()
+                || delta.content.as_deref().is_some_and(|c| !c.is_empty())
+                || delta.tool_calls.as_ref().is_some_and(|t| !t.is_empty()))
+        {
+            self.ttft_ms = Some(self.elapsed_ms());
+        }
 
         if let Some(thinking) = reasoning_piece {
             self.reasoning.push_str(&thinking);
@@ -697,6 +804,9 @@ impl SseAccumulator {
             self.reasoning.push_str(&piece);
             on_delta(StreamDelta::Thinking(piece));
         } else {
+            if self.first_visible_ms.is_none() && !piece.trim().is_empty() {
+                self.first_visible_ms = Some(self.elapsed_ms());
+            }
             self.content.push_str(&piece);
             on_delta(StreamDelta::Text(piece));
         }
@@ -713,6 +823,11 @@ impl SseAccumulator {
     }
 
     fn finish(self) -> CompletionResponse {
+        let timing = StreamTiming {
+            ttft_ms: self.ttft_ms,
+            first_visible_ms: self.first_visible_ms,
+            total_ms: self.elapsed_ms(),
+        };
         let tool_calls = self
             .tool_calls
             .into_iter()
@@ -740,6 +855,8 @@ impl SseAccumulator {
             reasoning: self.reasoning,
             tool_calls,
             finish_reason: self.finish_reason,
+            usage: self.usage,
+            timing,
         }
     }
 }
@@ -748,6 +865,8 @@ impl SseAccumulator {
 struct SseChunk {
     #[serde(default)]
     choices: Vec<SseChoice>,
+    #[serde(default)]
+    usage: Option<StreamUsage>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -859,6 +978,35 @@ mod tests {
                 StreamDelta::Text("Creating explainer...".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn usage_on_the_trailing_empty_choices_chunk_is_kept() {
+        let lines = [
+            r#"data: {"choices":[{"delta":{"content":"Hi"},"finish_reason":null}]}"#,
+            r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+            r#"data: {"choices":[],"usage":{"prompt_tokens":1200,"completion_tokens":40,"prompt_tokens_details":{"cached_tokens":900},"model_load_duration":0.0,"time_to_first_token":0.21,"time_to_first_visible_token":0.25,"prompt_tokens_per_second":5400.5,"generation_tokens_per_second":61.2}}"#,
+            "data: [DONE]",
+        ];
+        let mut acc = SseAccumulator::default();
+        for line in lines {
+            if acc.feed_sse_line(line, &mut |_| {}).unwrap() {
+                break;
+            }
+        }
+        let resp = acc.finish();
+        let usage = resp.usage.expect("usage from the choices-less chunk");
+        assert_eq!((usage.prompt_tokens, usage.completion_tokens), (Some(1200), Some(40)));
+        assert_eq!(usage.cached_tokens(), Some(900));
+        assert_eq!(usage.generation_tokens_per_second, Some(61.2));
+        assert_eq!(resp.finish_reason.as_deref(), Some("stop"));
+        assert!(resp.timing.ttft_ms.is_some() && resp.timing.first_visible_ms.is_some());
+
+        // The request asks for it, and the key order stays canonical for the KV prefix cache.
+        let raw = InklingClient::new(InklingClientConfig::new("http://127.0.0.1:1", "", "m"))
+            .build_request_body(&[], &[])
+            .unwrap();
+        assert!(raw.contains(r#""stream":true,"stream_options":{"include_usage":true},"temperature":"#), "{raw}");
     }
 
     /// Streams `chunks` through the accumulator as `delta.content` and returns (deltas, response).

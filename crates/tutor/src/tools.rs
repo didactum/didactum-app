@@ -222,6 +222,24 @@ pub struct LogMasteryResult {
     pub mastery_score: f64,
 }
 
+/// Numbers from one model call, for the host's diagnostics. Carries no text by construction.
+#[derive(Debug, Clone, Default)]
+pub struct InferenceSample {
+    pub usage: Option<crate::client::StreamUsage>,
+    pub timing: crate::client::StreamTiming,
+    pub finish_reason: Option<String>,
+    pub tool_calls: usize,
+}
+
+/// A turn that failed in a way worth counting. `turn_index` is the tool round it happened in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnFault {
+    /// The stream to the model failed; `http_status` when oMLX answered with an error status.
+    Stream { http_status: Option<u16> },
+    MalformedToolJson,
+    MaxTurns,
+}
+
 /// Decoupled host boundary allowing `crates/tutor` to operate independently of
 /// SQLite (`crates/db`) and the content sandbox (`crates/content`).
 pub trait TutorHost: Send + Sync {
@@ -271,6 +289,12 @@ pub trait TutorHost: Send + Sync {
         &self,
         req: LogMasteryRequest,
     ) -> BoxFuture<'_, Result<LogMasteryResult, TutorError>>;
+
+    /// One model call finished. Hosts that keep diagnostics override this; it must not block.
+    fn record_inference(&self, _sample: InferenceSample) {}
+
+    /// A turn failed. Hosts that keep diagnostics override this; it must not block.
+    fn record_turn_fault(&self, _fault: TurnFault, _turn_index: usize) {}
 
     /// The learner's saved profile, injected into every turn's system prompt. Hosts that persist
     /// it override this; the default says "none saved", which the prompt handles.

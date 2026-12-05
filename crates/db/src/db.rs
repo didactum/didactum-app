@@ -8,6 +8,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBeha
 use crate::error::DbError;
 
 const INIT_SQL: &str = include_str!("../migrations/001_init.sql");
+const TELEMETRY_QUEUE_SQL: &str = include_str!("../migrations/002_telemetry_queue.sql");
 
 /// Thread-safe handle to Didactum's local SQLite + FTS5 knowledge database.
 ///
@@ -118,6 +119,10 @@ fn apply_migrations(conn: &Connection) -> Result<(), DbError> {
     if version < 1 {
         conn.execute_batch(INIT_SQL)?;
         conn.execute_batch("PRAGMA user_version = 1;")?;
+    }
+    if version < 2 {
+        conn.execute_batch(TELEMETRY_QUEUE_SQL)?;
+        conn.execute_batch("PRAGMA user_version = 2;")?;
     }
     Ok(())
 }

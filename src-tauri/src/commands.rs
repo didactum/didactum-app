@@ -122,12 +122,20 @@ pub async fn dispatch_command(
         "delete_conversation" => cmd_delete_conversation(state, args),
         "list_messages" => cmd_list_messages(state, args),
         "upload_attachment" => cmd_upload_attachment(state, args).await,
-        "ingest_airdrop_file" => cmd_ingest_airdrop_file(state, args).await,
+        "ingest_airdrop_file" => {
+            let result = cmd_ingest_airdrop_file(state, args).await;
+            if result.is_err() {
+                state.telemetry.record_error("airdrop_error", serde_json::Map::new());
+            }
+            result
+        }
         "share_app_via_airdrop" => Err(ApiError::unavailable(
             "Sharing Didactum over AirDrop needs the Didactum app on a Mac.",
         )),
         "send_chat_message" => cmd_send_chat_message(state, args).await,
         "stop_chat_generation" => cmd_stop_chat_generation(state, args),
+
+        "telemetry_record_explainer" => cmd_telemetry_record_explainer(state, &args),
 
         unknown => Err(ApiError::not_found(format!("unknown command '{unknown}'"))),
     }
@@ -464,11 +472,16 @@ async fn cmd_app_update_check(state: &Arc<AppState>) -> Result<Value, ApiError> 
 async fn cmd_app_update_stage(state: &Arc<AppState>) -> Result<Value, ApiError> {
     let (setting, offline) = update_inputs(state)?;
     let exe = running_exe()?;
-    if let Some(staged) = state
+    let source_kind = crate::telemetry::update_source_kind(setting.as_deref());
+    let staged = state
         .updater
         .check_and_stage(setting.as_deref(), offline, &exe)
-        .await?
-    {
+        .await
+        .inspect_err(|error| record_update_failure(state, source_kind, error))?;
+    if let Some(staged) = staged {
+        state
+            .telemetry
+            .record_update(Some(&staged.version), source_kind, "staged", None);
         state.emit(AppEvent::AppUpdateReady {
             version: staged.version,
             notes: staged.notes,
@@ -503,12 +516,18 @@ async fn cmd_app_update_apply(state: &Arc<AppState>) -> Result<Value, ApiError> 
         .map(std::path::Path::to_path_buf)
         .map_err(|_| ApiError::internal("the running executable is outside its bundle"))?;
 
+    let source_kind = crate::telemetry::update_source_kind(update_inputs(state)?.0.as_deref());
     // Stop the engine and turns cleanly before the bundle under them moves.
     state.shutdown().await;
     let prev = updater::previous_path(&app);
-    updater::swap_in(&staged.staged_app, &app, &prev).map_err(|e| {
-        ApiError::internal(format!("could not install the update ({e}); restart Didactum to continue"))
-    })?;
+    updater::swap_in(&staged.staged_app, &app, &prev)
+        .map_err(|e| {
+            ApiError::internal(format!("could not install the update ({e}); restart Didactum to continue"))
+        })
+        .inspect_err(|error| record_update_failure(state, source_kind, error))?;
+    state
+        .telemetry
+        .record_update(Some(&staged.version), source_kind, "applied", None);
     let _ = std::fs::remove_dir_all(&staged.staging_dir);
     let lsregister = state.updater.tools.lsregister.clone();
     if let Err(error) = std::process::Command::new(&lsregister)
@@ -536,6 +555,41 @@ async fn cmd_app_update_apply(state: &Arc<AppState>) -> Result<Value, ApiError> 
     .map_err(|e| ApiError::internal(format!("could not start the relaunch helper: {e}")))?;
     state.updater.clear();
     Ok(json!({ "relaunching": true, "version": staged.version }))
+}
+
+/// A failed update: its error code (never its message) as `app.update` and `app.error`.
+/// Refusals (no source, Strict Offline Mode, Kiosk Mode, a dev build) are not failures.
+fn record_update_failure(state: &Arc<AppState>, source_kind: &str, error: &ApiError) {
+    if matches!(
+        error.code,
+        ErrorCode::NotFound | ErrorCode::Forbidden | ErrorCode::Conflict
+    ) {
+        return;
+    }
+    let code = serde_json::to_value(error.code).ok();
+    let code = code.as_ref().and_then(Value::as_str);
+    state.telemetry.record_update(None, source_kind, "failed", code);
+    state.telemetry.record_error("updater_error", serde_json::Map::new());
+}
+
+/// Render timing and a classified fault from the explainer stage: numbers and enums only.
+fn cmd_telemetry_record_explainer(state: &Arc<AppState>, args: &Value) -> Result<Value, ApiError> {
+    let kind: ExplainerKind = args
+        .get("explainerKind")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .ok_or_else(|| ApiError::bad_request("explainerKind must be a known explainer kind"))?;
+    let render_ms = args
+        .get("renderMs")
+        .and_then(Value::as_f64)
+        .filter(|ms| ms.is_finite() && *ms >= 0.0)
+        .map(|ms| ms.round() as u64);
+    let fault = opt_str(args, "kitFaultKind")
+        .filter(|k| crate::telemetry::KIT_FAULT_KINDS.contains(k));
+    state
+        .telemetry
+        .record_explainer(kind, render_ms, fault, opt_str(args, "locale"));
+    Ok(json!({ "ok": true }))
 }
 
 async fn cmd_app_update_set_source(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
@@ -1346,12 +1400,12 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
     let user_prompt_for_title = content.clone();
 
     tokio::spawn(async move {
+        let host = AppTutorHost::new(Arc::clone(&bg_state)).for_model(model.clone(), thinking_enabled);
         let client_cfg = InklingClientConfig::new(base_url, api_key, model)
             .with_affinity_key(format!("didactum-{bg_conv_id}"))
             .with_thinking(thinking_enabled);
         let client = InklingClient::new(client_cfg);
         let engine = TutorEngine::new(client);
-        let host = AppTutorHost::new(Arc::clone(&bg_state));
 
         let (turn_tx, mut turn_rx) = tokio::sync::mpsc::unbounded_channel::<TutorStreamEvent>();
         let fwd_state = Arc::clone(&bg_state);
@@ -1412,6 +1466,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                         }));
                     }
                     Err(err) => {
+                        bg_state.telemetry.record_error("db_error", serde_json::Map::new());
                         bg_state.emit(AppEvent::TutorEvent(TutorStreamEvent::Error {
                             conversation_id: bg_conv_id.clone(),
                             message: format!("failed to persist assistant response: {err}"),
@@ -2172,6 +2227,27 @@ pub async fn upload_attachment(
             "filename": filename,
             "mimeType": mime_type,
             "dataBase64": data_base64,
+        }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn telemetry_record_explainer(
+    state: State<'_, Arc<AppState>>,
+    explainer_kind: String,
+    render_ms: Option<f64>,
+    kit_fault_kind: Option<String>,
+    locale: Option<String>,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "telemetry_record_explainer",
+        json!({
+            "explainerKind": explainer_kind,
+            "renderMs": render_ms,
+            "kitFaultKind": kit_fault_kind,
+            "locale": locale,
         }),
     )
     .await

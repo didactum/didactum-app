@@ -8,10 +8,10 @@ pub mod sanitizer;
 pub mod tools;
 
 pub use client::{
-    canonicalize_json, to_canonical_json_string, AssistantToolCall, CancelToken,
+    canonicalize_json, http_status_of, to_canonical_json_string, AssistantToolCall, CancelToken,
     ChatCompletionMessage, CompletionResponse, ContentPart, FunctionCall, ImageUrlPart,
-    InklingClient, InklingClientConfig, MessageContent, StreamDelta, ToolDefinition,
-    ToolFunctionDef,
+    InklingClient, InklingClientConfig, MessageContent, PromptTokensDetails, StreamDelta,
+    StreamTiming, StreamUsage, ToolDefinition, ToolFunctionDef,
 };
 pub use engine::{TurnOutput, TurnRequest, TutorEngine};
 pub use error::TutorError;
@@ -27,8 +27,8 @@ pub use sanitizer::{
 pub use tools::{
     compile_flashcards_html, compile_quiz_html, tutor_tool_definitions, BoxFuture,
     CreateExplainerRequest, CreateFlashcardsRequest, CreateQuizRequest, ExplainerReadResult,
-    ExplainerWriteResult, FlashcardInput, FlashcardsWriteResult, LibraryOutline,
+    ExplainerWriteResult, FlashcardInput, FlashcardsWriteResult, InferenceSample, LibraryOutline,
     LinkConceptsRequest, LinkConceptsResult, LogMasteryRequest, LogMasteryResult,
     OrganizeLibraryRequest, OrganizeLibraryResult, PatchExplainerRequest, QuizQuestionInput,
-    SaveLearnerProfileRequest, TutorHost,
+    SaveLearnerProfileRequest, TurnFault, TutorHost,
 };

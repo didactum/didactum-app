@@ -30,6 +30,8 @@ export interface ExplainerHostDeps {
   onAction?: (name: string, payload: unknown) => void;
   onFault?: (message: string) => void;
   onOpen?: (url: string) => void;
+  /** The page said hello and got its port: it is up. Once per document. */
+  onReady?: () => void;
 }
 
 export interface ExplainerHost {
@@ -159,6 +161,7 @@ export function createExplainerHost(deps: ExplainerHostDeps): ExplainerHost {
         '*',
         [channel.port2],
       );
+      deps.onReady?.();
     },
     setTheme(theme) {
       if (port) send(port, { type: type('theme'), theme });
