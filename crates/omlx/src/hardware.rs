@@ -131,6 +131,92 @@ fn memory_pressure_label(level: u64) -> Option<&'static str> {
     }
 }
 
+/// Swap in use, in MB, from `vm.swapusage` (`total = 2048.00M  used = 1093.25M  free = ...`).
+pub fn swap_used_mb() -> Option<u64> {
+    parse_swap_used_mb(&command_line("/usr/sbin/sysctl", &["-n", "vm.swapusage"])?)
+}
+
+fn parse_swap_used_mb(swapusage: &str) -> Option<u64> {
+    let rest = swapusage.split("used = ").nth(1)?;
+    let token = rest.split_whitespace().next()?;
+    let (number, scale) = match token.chars().last()? {
+        'M' => (&token[..token.len() - 1], 1.0),
+        'G' => (&token[..token.len() - 1], 1024.0),
+        'K' => (&token[..token.len() - 1], 1.0 / 1024.0),
+        _ => (token, 1.0),
+    };
+    let mb = number.parse::<f64>().ok()? * scale;
+    (mb.is_finite() && mb >= 0.0).then(|| mb.round() as u64)
+}
+
+/// `NSProcessInfo.thermalState`: `nominal`, `fair`, `serious` or `critical`.
+pub fn thermal_state() -> Option<&'static str> {
+    thermal_state_label(process_info::thermal_state()?)
+}
+
+fn thermal_state_label(state: i64) -> Option<&'static str> {
+    match state {
+        0 => Some("nominal"),
+        1 => Some("fair"),
+        2 => Some("serious"),
+        3 => Some("critical"),
+        _ => None,
+    }
+}
+
+/// `NSProcessInfo.isLowPowerModeEnabled`.
+pub fn low_power_mode() -> Option<bool> {
+    process_info::low_power_mode()
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod process_info {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyClass, AnyObject, Bool};
+
+    // NSProcessInfo lives in Foundation; link it so the class resolves in any binary.
+    #[link(name = "Foundation", kind = "framework")]
+    extern "C" {}
+
+    fn shared() -> Option<&'static AnyObject> {
+        let class = AnyClass::get(c"NSProcessInfo")?;
+        // SAFETY: `+[NSProcessInfo processInfo]` takes no arguments and returns the
+        // process-wide singleton, which lives for the whole process.
+        let info: *mut AnyObject = unsafe { msg_send![class, processInfo] };
+        // SAFETY: non-null, and the singleton is never deallocated.
+        unsafe { info.as_ref() }
+    }
+
+    pub(super) fn thermal_state() -> Option<i64> {
+        let info = shared()?;
+        // SAFETY: `thermalState` is a readonly NSInteger property (macOS 10.10.3+).
+        let state: isize = unsafe { msg_send![info, thermalState] };
+        i64::try_from(state).ok()
+    }
+
+    pub(super) fn low_power_mode() -> Option<bool> {
+        let info = shared()?;
+        let selector = objc2::sel!(isLowPowerModeEnabled);
+        if !info.class().responds_to(selector) {
+            return None;
+        }
+        // SAFETY: the instance responds to `isLowPowerModeEnabled`, a readonly BOOL property.
+        let enabled: Bool = unsafe { msg_send![info, isLowPowerModeEnabled] };
+        Some(enabled.as_bool())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod process_info {
+    pub(super) fn thermal_state() -> Option<i64> {
+        None
+    }
+    pub(super) fn low_power_mode() -> Option<bool> {
+        None
+    }
+}
+
 /// Major version of the running macOS (`15`).
 pub fn macos_major_version() -> Option<u32> {
     macos_major(&probe_macos_version())
@@ -195,5 +281,23 @@ mod telemetry_fact_tests {
             [1, 2, 4, 0].map(memory_pressure_label),
             [Some("normal"), Some("warn"), Some("critical"), None]
         );
+    }
+
+    #[test]
+    fn swap_and_thermal_state_parse() {
+        let swap = "total = 6144.00M  used = 4890.25M  free = 1253.75M  (encrypted)";
+        assert_eq!(parse_swap_used_mb(swap), Some(4890));
+        assert_eq!(parse_swap_used_mb("total = 0.00M  used = 0.00M  free = 0.00M"), Some(0));
+        assert_eq!(parse_swap_used_mb("total = 4.00G  used = 1.50G  free = 2.50G"), Some(1536));
+        assert_eq!(parse_swap_used_mb("garbage"), None);
+        assert_eq!(
+            [0, 1, 2, 3, 9].map(thermal_state_label),
+            [Some("nominal"), Some("fair"), Some("serious"), Some("critical"), None]
+        );
+        // On a Mac the live probes answer; elsewhere they degrade to None, never panic.
+        if cfg!(target_os = "macos") {
+            assert!(thermal_state().is_some());
+            assert!(low_power_mode().is_some());
+        }
     }
 }

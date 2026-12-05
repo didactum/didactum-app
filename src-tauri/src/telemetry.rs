@@ -1,19 +1,27 @@
 //! Anonymous diagnostics: what the learner's Mac is, how fast the model runs on it, and what
-//! broke. Never prompts, learner text, file names, paths, log lines or hardware serials.
+//! broke. Never prompts, learner text, file names or hardware serials.
 //!
 //! Events are sanitized against the same per-source allowlists the server enforces, then wait
 //! in the SQLite `telemetry_queue` ring. They are queued only with consent, and they leave the
 //! Mac only with consent AND Strict Offline Mode off. A row is deleted only after a 2xx.
+//!
+//! Crash and error reports (a Rust panic, an oMLX crash, a frontend error) carry a short summary
+//! and at most 30 log lines, each passed through [`scrub_diagnostic_line`] before it is stored.
+//! They wait in the `telemetry_diagnostics` ring under the same consent rules, so a panic written
+//! while the process dies ships on the next online launch.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use db::DidactumDb;
 use omlx::{OmlxFault, PostOutcome};
 use protocol::{ExplainerKind, HardwareProfile};
 use rand::Rng;
+use regex::{Captures, Regex};
 use serde_json::{json, Map, Value};
 use tutor::{InferenceSample, TurnFault};
 
@@ -21,6 +29,8 @@ use crate::state::AppSettings;
 
 pub const DEFAULT_ENDPOINT: &str = "https://didactum.org/api/telemetry/events";
 pub const ENDPOINT_ENV: &str = "DIDACTUM_TELEMETRY_URL";
+pub const DEFAULT_DIAGNOSTICS_ENDPOINT: &str = "https://didactum.org/api/telemetry/diagnostics";
+pub const DIAGNOSTICS_ENDPOINT_ENV: &str = "DIDACTUM_DIAGNOSTICS_URL";
 pub const PROPERTY: &str = "didactum-app";
 
 pub const SETTING_INSTALL_ID: &str = "telemetry_install_id";
@@ -35,6 +45,25 @@ const IDLE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const BACKOFF_FIRST: Duration = Duration::from_secs(30);
 const BACKOFF_MAX: Duration = Duration::from_secs(60 * 60);
 const RETRY_AFTER_MAX: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Diagnostic reports sent per flush, one request each (the server allows 6 a minute).
+pub const MAX_DIAGNOSTICS_PER_FLUSH: usize = 5;
+/// Log lines a report carries at most.
+pub const DIAGNOSTIC_LOG_LINES: usize = 30;
+/// A scrubbed summary or log line is cut to this many characters.
+pub const DIAGNOSTIC_LINE_MAX: usize = 240;
+/// Frontend errors accepted per rolling minute; the rest are dropped.
+pub const FRONTEND_ERRORS_PER_MINUTE: usize = 5;
+/// The report kinds the server accepts.
+pub const DIAGNOSTIC_KINDS: &[&str] = &[
+    "rust_panic",
+    "frontend_error",
+    "omlx_crash",
+    "updater_failure",
+    "runtime_error",
+];
+/// How long a panic waits for its report to reach SQLite before the process goes on dying.
+const PANIC_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The five sources the server accepts from the Mac app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +115,9 @@ pub const ERROR_CATEGORIES: &[&str] = &[
     "updater_error",
     "airdrop_error",
     "db_error",
+    "rust_panic",
+    "frontend_error",
+    "kiosk_error",
 ];
 const FINISH_REASONS: &[&str] = &["stop", "length", "tool_calls", "cancelled", "error"];
 pub const KIT_FAULT_KINDS: &[&str] = &[
@@ -117,6 +149,9 @@ fn fields(source: Source) -> &'static [(&'static str, Rule)] {
             ("has_native_kernels", Rule::Bool),
             ("model_family", Rule::Token),
             ("model_quant", Rule::Token),
+            ("swap_used_mb", Rule::Int(0, 4_194_304)),
+            ("thermal_state", Rule::OneOf(&["nominal", "fair", "serious", "critical"])),
+            ("low_power_mode", Rule::Bool),
             ("install_id", Rule::InstallId),
         ],
         Source::Inference => &[
@@ -136,6 +171,7 @@ fn fields(source: Source) -> &'static [(&'static str, Rule)] {
             ("memory_pressure", Rule::OneOf(&["normal", "warn", "critical"])),
             ("finish_reason", Rule::OneOf(FINISH_REASONS)),
             ("tool_calls", Rule::Int(0, 1000)),
+            ("install_id", Rule::InstallId),
         ],
         Source::Error => &[
             ("category", Rule::OneOf(ERROR_CATEGORIES)),
@@ -146,6 +182,7 @@ fn fields(source: Source) -> &'static [(&'static str, Rule)] {
             ("turn_index", Rule::Int(0, 10_000)),
             ("app_version", Rule::Version),
             ("omlx_version", Rule::Version),
+            ("install_id", Rule::InstallId),
         ],
         Source::Explainer => &[
             ("explainer_kind", Rule::Token),
@@ -155,6 +192,7 @@ fn fields(source: Source) -> &'static [(&'static str, Rule)] {
             ("kit_fault_kind", Rule::OneOf(KIT_FAULT_KINDS)),
             ("locale", Rule::Locale),
             ("app_version", Rule::Version),
+            ("install_id", Rule::InstallId),
         ],
         Source::Update => &[
             ("from_version", Rule::Version),
@@ -162,6 +200,9 @@ fn fields(source: Source) -> &'static [(&'static str, Rule)] {
             ("source_kind", Rule::OneOf(&["local_dir", "lan_http", "github"])),
             ("outcome", Rule::OneOf(&["staged", "applied", "rolled_back", "failed"])),
             ("error_code", Rule::Token),
+            ("trigger", Rule::OneOf(&["quit", "sleep", "idle", "manual"])),
+            ("in_kiosk", Rule::Bool),
+            ("install_id", Rule::InstallId),
         ],
     }
 }
@@ -234,6 +275,89 @@ pub fn sanitize(source: Source, raw: &Map<String, Value>) -> Option<Map<String, 
     Some(out)
 }
 
+/* ---------------- the diagnostic line scrubber ---------------- */
+
+struct Scrubber {
+    query: Regex,
+    bearer: Regex,
+    vendor_token: Regex,
+    assignment: Regex,
+    long_hex: Regex,
+    email: Regex,
+    home: Regex,
+    windows_home: Regex,
+    ipv4: Regex,
+    ipv6: Regex,
+}
+
+fn scrubber() -> &'static Scrubber {
+    static SCRUBBER: OnceLock<Scrubber> = OnceLock::new();
+    SCRUBBER.get_or_init(|| {
+        let re = |pattern: &str| Regex::new(pattern).expect("scrubber pattern compiles");
+        Scrubber {
+            // `?name=value...` up to whitespace: a URL's query, or one glued to a path.
+            query: re(r"\?[A-Za-z0-9_.%\[\]-]+=[^\s]*"),
+            bearer: re(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+"),
+            vendor_token: re(r"\b(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}|sk-[A-Za-z0-9_-]{8,})"),
+            assignment: re(
+                r#"(?i)\b(token|access_token|api_?key|apikey|secret|password|passwd|pwd|cookie|set-cookie|authorization)(\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s,;&]+)"#,
+            ),
+            long_hex: re(r"\b[0-9A-Fa-f]{32,}\b"),
+            email: re(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
+            home: re(r"/(Users|home)/[^/\s]+"),
+            windows_home: re(r"(?i)\b([A-Z]):\\Users\\[^\\\s]+"),
+            ipv4: re(r"\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b"),
+            // Full eight-group addresses, or compressed ones with `::` and at least one group.
+            ipv6: re(concat!(
+                r"(?i)\b(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}\b",
+                r"|\b(?:[0-9a-f]{1,4}:){1,6}(?::[0-9a-f]{1,4}\b){1,6}",
+                r"|(?:^|[^0-9A-Za-z:])::(?:[0-9a-f]{1,4}:){0,5}[0-9a-f]{1,4}\b",
+            )),
+        }
+    })
+}
+
+/// Make one line of log or error text safe to leave the Mac: user home folders, emails, public IP
+/// addresses, bearer and vendor tokens, `secret=...` assignments, long hex secrets and URL query
+/// strings are replaced; control characters become spaces; the result is trimmed and cut to
+/// [`DIAGNOSTIC_LINE_MAX`] characters. Loopback (`127.0.0.1`, `::1`) and `0.0.0.0` are kept.
+pub fn scrub_diagnostic_line(line: &str) -> String {
+    let s = scrubber();
+    let text: String = line
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let text = s.query.replace_all(&text, "");
+    let text = s.bearer.replace_all(&text, "[REDACTED]");
+    let text = s.vendor_token.replace_all(&text, "[REDACTED]");
+    let text = s.assignment.replace_all(&text, "${1}${2}[REDACTED]");
+    let text = s.long_hex.replace_all(&text, "[REDACTED]");
+    let text = s.email.replace_all(&text, "<redacted-email>");
+    let text = s.home.replace_all(&text, |c: &Captures| format!("/{}/<redacted>", &c[1]));
+    let text = s
+        .windows_home
+        .replace_all(&text, |c: &Captures| format!("{}:\\Users\\<redacted>", &c[1]));
+    let text = s.ipv4.replace_all(&text, |c: &Captures| {
+        let octets: Vec<u16> = (1..=4).filter_map(|i| c[i].parse().ok()).collect();
+        let valid = octets.len() == 4 && octets.iter().all(|o| *o <= 255);
+        let kept = !valid || octets[0] == 127 || octets == [0, 0, 0, 0];
+        if kept { c[0].to_string() } else { "<redacted-ip>".into() }
+    });
+    // Rust paths (`db::Error`) look like compressed IPv6; an address has a digit.
+    let text = s.ipv6.replace_all(&text, |c: &Captures| {
+        let found = &c[0];
+        let lead = found.chars().take_while(|ch| !ch.is_ascii_hexdigit() && *ch != ':').collect::<String>();
+        let address = &found[lead.len()..];
+        if address == "::1" || !address.bytes().any(|b| b.is_ascii_digit()) {
+            found.to_string()
+        } else {
+            format!("{lead}<redacted-ip>")
+        }
+    });
+    let squeezed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    squeezed.chars().take(DIAGNOSTIC_LINE_MAX).collect()
+}
+
 /* ---------------- consent ---------------- */
 
 /// What the learner allowed. Read straight from SQLite so recording never waits on oMLX.
@@ -301,33 +425,81 @@ pub enum FlushOutcome {
     Failed,
 }
 
+/// Facts about the Mac a crash report carries, captured at launch so a panic never probes.
+#[derive(Debug, Clone, Default)]
+struct HostFacts {
+    chip_model: Option<String>,
+    ram_tier: Option<String>,
+    macos_major: Option<u32>,
+}
+
 #[derive(Clone)]
 pub struct Telemetry {
     db: DidactumDb,
     endpoint: Option<String>,
+    diagnostics_endpoint: Option<String>,
     transport: Arc<dyn Transport>,
     /// The oMLX version last seen, for error events raised where asking would recurse.
     omlx_version: Arc<Mutex<Option<String>>>,
+    host: Arc<Mutex<HostFacts>>,
+    /// When each recent frontend error was accepted, for the per-minute cap.
+    frontend_errors: Arc<Mutex<VecDeque<Instant>>>,
+    started: Instant,
+}
+
+/// `Some(None)` when `var` turns shipping off (`off` or empty), `None` when it is unset.
+fn endpoint_from_env(var: &str) -> Option<Option<String>> {
+    match std::env::var(var) {
+        Ok(raw) if raw.trim().is_empty() || raw.trim().eq_ignore_ascii_case("off") => Some(None),
+        Ok(raw) => Some(Some(raw.trim().to_string())),
+        Err(_) => None,
+    }
+}
+
+/// The diagnostics endpoint beside an events endpoint (`.../events` -> `.../diagnostics`), so a
+/// staging events URL never sends crash reports to production. `None` for any other shape.
+pub fn diagnostics_endpoint_for(events: Option<&str>) -> Option<String> {
+    let base = events?.trim_end_matches('/').strip_suffix("/events")?;
+    Some(format!("{base}/diagnostics"))
 }
 
 impl Telemetry {
     /// `DIDACTUM_TELEMETRY_URL` overrides the endpoint; `off` (or empty) disables shipping.
+    /// `DIDACTUM_DIAGNOSTICS_URL` does the same for crash reports, which otherwise go beside the
+    /// events endpoint.
     pub fn new(db: DidactumDb) -> Self {
-        let endpoint = match std::env::var(ENDPOINT_ENV) {
-            Ok(raw) if raw.trim().is_empty() || raw.trim().eq_ignore_ascii_case("off") => None,
-            Ok(raw) => Some(raw.trim().to_string()),
-            Err(_) => Some(DEFAULT_ENDPOINT.to_string()),
-        };
-        Self::with_transport(db, endpoint, Arc::new(RustlsTransport))
+        let endpoint = endpoint_from_env(ENDPOINT_ENV).unwrap_or_else(|| Some(DEFAULT_ENDPOINT.to_string()));
+        let diagnostics = endpoint_from_env(DIAGNOSTICS_ENDPOINT_ENV)
+            .unwrap_or_else(|| diagnostics_endpoint_for(endpoint.as_deref()));
+        Self::with_transport(db, endpoint, Arc::new(RustlsTransport)).with_diagnostics_endpoint(diagnostics)
     }
 
     pub fn with_transport(db: DidactumDb, endpoint: Option<String>, transport: Arc<dyn Transport>) -> Self {
         Self {
+            diagnostics_endpoint: diagnostics_endpoint_for(endpoint.as_deref()),
             db,
             endpoint,
             transport,
             omlx_version: Arc::new(Mutex::new(None)),
+            host: Arc::new(Mutex::new(HostFacts::default())),
+            frontend_errors: Arc::new(Mutex::new(VecDeque::new())),
+            started: Instant::now(),
         }
+    }
+
+    pub fn with_diagnostics_endpoint(mut self, endpoint: Option<String>) -> Self {
+        self.diagnostics_endpoint = endpoint;
+        self
+    }
+
+    /// Capture what a crash report says about the Mac, once, while probing is still safe.
+    pub fn set_host_facts(&self, hardware: &HardwareProfile) {
+        let facts = HostFacts {
+            chip_model: chip_and_cores().0.clone(),
+            ram_tier: Some(hardware.tier.clone()),
+            macos_major: hardware.macos_version.trim().split('.').next().and_then(|m| m.parse().ok()),
+        };
+        *self.host.lock().unwrap_or_else(PoisonError::into_inner) = facts;
     }
 
     pub fn set_omlx_version(&self, version: Option<String>) {
@@ -338,10 +510,16 @@ impl Telemetry {
         self.omlx_version.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
-    /// Sanitize and queue one event, if the learner consented. Never fails the caller.
-    pub fn record(&self, source: Source, raw: Map<String, Value>) -> bool {
+    /// Sanitize and queue one event, if the learner consented. Never fails the caller. Every
+    /// event carries the anonymous install id, so the server can tie it to its host profile.
+    pub fn record(&self, source: Source, mut raw: Map<String, Value>) -> bool {
         if !Consent::read(&self.db).enabled {
             return false;
+        }
+        if !raw.contains_key("install_id") {
+            if let Some(id) = self.install_id() {
+                raw.insert("install_id".into(), id.into());
+            }
         }
         let Some(mut event) = sanitize(source, &raw) else {
             return false;
@@ -361,9 +539,20 @@ impl Telemetry {
         }
     }
 
-    /// Send one batch (at most 20 events and 14 KB) and delete it on 2xx.
+    /// Send one batch of events (at most 20 events and 14 KB), then up to
+    /// [`MAX_DIAGNOSTICS_PER_FLUSH`] crash reports; each row is deleted only on 2xx. No request
+    /// at all without consent or with Strict Offline Mode on.
     pub async fn flush_once(&self) -> FlushOutcome {
-        let (Some(endpoint), true) = (self.endpoint.as_deref(), Consent::read(&self.db).may_send()) else {
+        if !Consent::read(&self.db).may_send() {
+            return FlushOutcome::NotAllowed;
+        }
+        let events = self.flush_events().await;
+        let diagnostics = self.flush_diagnostics().await;
+        combine(events, diagnostics)
+    }
+
+    async fn flush_events(&self) -> FlushOutcome {
+        let Some(endpoint) = self.endpoint.as_deref() else {
             return FlushOutcome::NotAllowed;
         };
         let Ok(rows) = self.db.peek_telemetry(MAX_BATCH_EVENTS) else {
@@ -415,6 +604,57 @@ impl Telemetry {
         }
     }
 
+    /// One report per request, oldest first. A 429 or a failure stops the round and keeps the
+    /// rest; a report the server refuses as malformed or too large (400, 413, 422) can never
+    /// be sent, so it is dropped rather than block the queue.
+    async fn flush_diagnostics(&self) -> FlushOutcome {
+        let Some(endpoint) = self.diagnostics_endpoint.as_deref() else {
+            return FlushOutcome::NotAllowed;
+        };
+        let Ok(rows) = self.db.peek_diagnostics(MAX_DIAGNOSTICS_PER_FLUSH) else {
+            return FlushOutcome::Failed;
+        };
+        let mut sent = 0;
+        for row in rows {
+            let Ok(report) = serde_json::from_str::<Value>(&row.payload_json) else {
+                let _ = self.db.delete_diagnostic(row.id);
+                continue;
+            };
+            match self.transport.post(endpoint, report).await {
+                Ok(outcome) if (200..300).contains(&outcome.status) => {
+                    let _ = self.db.delete_diagnostic(row.id);
+                    sent += 1;
+                }
+                Ok(PostOutcome { status: 429, retry_after }) => {
+                    return FlushOutcome::RetryAfter(retry_after.unwrap_or(BACKOFF_FIRST).min(RETRY_AFTER_MAX));
+                }
+                Ok(PostOutcome { status: 400 | 413 | 422, .. }) => {
+                    tracing::debug!("a diagnostic report was refused as malformed; dropping it");
+                    let _ = self.db.delete_diagnostic(row.id);
+                }
+                Ok(outcome) => {
+                    tracing::debug!(status = outcome.status, "diagnostic report refused");
+                    return FlushOutcome::Failed;
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "diagnostics endpoint unreachable");
+                    return FlushOutcome::Failed;
+                }
+            }
+        }
+        if sent > 0 {
+            FlushOutcome::Sent(sent)
+        } else {
+            FlushOutcome::Empty
+        }
+    }
+
+    /// The learner turned sharing off: nothing already waiting may leave later.
+    pub fn forget_pending(&self) {
+        let _ = self.db.clear_telemetry();
+        let _ = self.db.clear_diagnostics();
+    }
+
     /// Ship forever: a random 5-45 s after launch, then whenever there is something to send.
     pub async fn run(self, hardware: impl Fn() -> Option<Map<String, Value>> + Send + 'static) {
         let jitter = rand::thread_rng().gen_range(5..=45);
@@ -427,9 +667,15 @@ impl Telemetry {
             let wait = match self.flush_once().await {
                 FlushOutcome::Sent(_) => {
                     backoff = BACKOFF_FIRST;
-                    match self.db.telemetry_queue_len() {
-                        Ok(n) if n > 0 => Duration::from_secs(2),
-                        _ => IDLE_INTERVAL,
+                    let reports = self.db.diagnostics_len().unwrap_or(0);
+                    let events = self.db.telemetry_queue_len().unwrap_or(0);
+                    if reports > 0 {
+                        // Reports go one per request, and the server allows 6 a minute.
+                        Duration::from_secs(60)
+                    } else if events > 0 {
+                        Duration::from_secs(2)
+                    } else {
+                        IDLE_INTERVAL
                     }
                 }
                 FlushOutcome::NotAllowed | FlushOutcome::Empty => IDLE_INTERVAL,
@@ -464,7 +710,7 @@ impl Telemetry {
 
     /// Queue the hardware snapshot once a day, or sooner when the app, oMLX or model changes.
     /// Returns whether it was queued.
-    pub fn record_hardware(&self, mut snapshot: Map<String, Value>, now: i64) -> bool {
+    pub fn record_hardware(&self, snapshot: Map<String, Value>, now: i64) -> bool {
         // Without consent nothing is queued, and no install id is ever minted.
         if !Consent::read(&self.db).enabled {
             return false;
@@ -480,9 +726,6 @@ impl Telemetry {
         let fresh = last_ts.is_some_and(|ts| now - ts < HARDWARE_EVERY_SECS && ts <= now);
         if fresh && last_sig.as_deref() == Some(signature.as_str()) {
             return false;
-        }
-        if let Some(id) = self.install_id() {
-            snapshot.insert("install_id".into(), id.into());
         }
         if !self.record(Source::Hardware, snapshot) {
             return false;
@@ -592,17 +835,24 @@ impl Telemetry {
         self.record_error(category, extra);
     }
 
-    /// From the explainer stage: numbers and enums only, validated again here.
+    /// From the explainer stage: numbers and enums only, validated again here. `sanitizer` is
+    /// what sanitizing model-authored HTML did: how many external references it stripped, and
+    /// whether the HTML was refused as unrenderable.
     pub fn record_explainer(
         &self,
         kind: ExplainerKind,
         render_ms: Option<u64>,
         kit_fault_kind: Option<&str>,
         locale: Option<&str>,
+        sanitizer: Option<(usize, bool)>,
     ) {
         let mut raw = Map::new();
         raw.insert("explainer_kind".into(), kind.as_str().into());
         raw.insert("app_version".into(), app_version().into());
+        if let Some((stripped, rejected)) = sanitizer {
+            raw.insert("sanitizer_stripped_count".into(), stripped.into());
+            raw.insert("sanitizer_rejected".into(), rejected.into());
+        }
         if let Some(ms) = render_ms {
             raw.insert("render_ms".into(), ms.into());
         }
@@ -628,6 +878,201 @@ impl Telemetry {
         }
         self.record(Source::Update, raw);
     }
+
+    /* ---- crash and error reports ---- */
+
+    /// Queue a crash or error report, if the learner consented: `summary` and the newest
+    /// [`DIAGNOSTIC_LOG_LINES`] of `log_lines` are scrubbed, and the report carries only the
+    /// install id, versions and coarse host facts besides. An unknown kind or category is
+    /// dropped. Returns whether it was queued.
+    pub fn record_diagnostic(
+        &self,
+        kind: &str,
+        category: &str,
+        summary: &str,
+        log_lines: &[String],
+        uptime_s: Option<u64>,
+    ) -> bool {
+        if !Consent::read(&self.db).enabled {
+            return false;
+        }
+        let Some(report) = self.diagnostic_report(kind, category, summary, log_lines, uptime_s) else {
+            return false;
+        };
+        match self.db.enqueue_diagnostic(&Value::Object(report).to_string(), now_secs()) {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::debug!(%error, "could not queue a diagnostic report");
+                false
+            }
+        }
+    }
+
+    fn diagnostic_report(
+        &self,
+        kind: &str,
+        category: &str,
+        summary: &str,
+        log_lines: &[String],
+        uptime_s: Option<u64>,
+    ) -> Option<Map<String, Value>> {
+        if !DIAGNOSTIC_KINDS.contains(&kind) || !ERROR_CATEGORIES.contains(&category) {
+            return None;
+        }
+        let install_id = self.install_id()?;
+        let summary = match scrub_diagnostic_line(summary) {
+            s if s.is_empty() => category.to_string(),
+            s => s,
+        };
+        let lines: Vec<Value> = log_lines[log_lines.len().saturating_sub(DIAGNOSTIC_LOG_LINES)..]
+            .iter()
+            .map(|line| scrub_diagnostic_line(line))
+            .filter(|line| !line.is_empty())
+            .map(Value::from)
+            .collect();
+        let host = self.host.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let mut report = Map::new();
+        report.insert("install_id".into(), install_id.into());
+        report.insert("kind".into(), kind.into());
+        report.insert("category".into(), category.into());
+        report.insert("summary".into(), summary.into());
+        report.insert("log_lines".into(), lines.into());
+        // Optional facts pass the same checks as events, so the server never refuses a report
+        // over a malformed version or chip name.
+        let optional = [
+            ("app_version", Rule::Version, Some(Value::from(app_version()))),
+            ("omlx_version", Rule::Version, self.omlx_version().map(Value::from)),
+            ("chip_model", Rule::Chip, host.chip_model.map(Value::from)),
+            ("ram_tier", Rule::Token, host.ram_tier.map(Value::from)),
+            ("macos_major", Rule::Int(0, 99), host.macos_major.map(Value::from)),
+            ("uptime_s", Rule::Int(0, 31_536_000), uptime_s.map(Value::from)),
+        ];
+        for (key, rule, value) in optional {
+            if let Some(value) = value.as_ref().and_then(|v| check(rule, v)) {
+                report.insert(key.into(), value);
+            }
+        }
+        Some(report)
+    }
+
+    /// An oMLX crash, startup timeout or out-of-memory, with the newest oMLX log lines.
+    /// Other faults are ordinary error events only.
+    pub fn record_omlx_crash_report(&self, fault: OmlxFault, log_lines: &[String]) -> bool {
+        let (category, summary, uptime_s) = match fault {
+            OmlxFault::CrashExit { exit_code, signal, uptime_s } => {
+                let how = match (exit_code, signal) {
+                    (_, Some(signal)) => format!("signal {signal}"),
+                    (Some(code), None) => format!("exit code {code}"),
+                    (None, None) => "an unknown status".into(),
+                };
+                ("omlx_crash_exit", format!("oMLX exited with {how}"), uptime_s)
+            }
+            OmlxFault::StartupTimeout => {
+                ("omlx_startup_timeout", "oMLX did not answer before the startup deadline".into(), None)
+            }
+            OmlxFault::Oom507 => ("omlx_oom_507", "oMLX ran out of memory loading a model (HTTP 507)".into(), None),
+            OmlxFault::Auth401 | OmlxFault::Http(_) => return false,
+        };
+        self.record_diagnostic("omlx_crash", category, &summary, log_lines, uptime_s)
+    }
+
+    /// A JavaScript error from the app window: at most [`FRONTEND_ERRORS_PER_MINUTE`] a minute,
+    /// queued as an `app.error` event and a scrubbed report. `category` is `frontend_error`
+    /// unless the window names `kiosk_error`.
+    pub fn report_frontend_error(&self, category: Option<&str>, summary: &str, stack_frame: Option<&str>) -> bool {
+        if !Consent::read(&self.db).enabled || !self.take_frontend_slot(Instant::now()) {
+            return false;
+        }
+        let category = match category {
+            Some("kiosk_error") => "kiosk_error",
+            _ => "frontend_error",
+        };
+        let uptime_s = self.started.elapsed().as_secs();
+        let mut extra = Map::new();
+        extra.insert("uptime_s".into(), uptime_s.into());
+        self.record_error(category, extra);
+        let lines: Vec<String> = stack_frame.map(str::to_string).into_iter().collect();
+        self.record_diagnostic("frontend_error", category, summary, &lines, Some(uptime_s))
+    }
+
+    fn take_frontend_slot(&self, now: Instant) -> bool {
+        let mut recent = self.frontend_errors.lock().unwrap_or_else(PoisonError::into_inner);
+        while recent.front().is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60)) {
+            recent.pop_front();
+        }
+        if recent.len() >= FRONTEND_ERRORS_PER_MINUTE {
+            return false;
+        }
+        recent.push_back(now);
+        true
+    }
+
+    /// Write a panic's report from a helper thread and wait at most [`PANIC_WRITE_TIMEOUT`]: the
+    /// panicking thread may hold the database lock, and a crash must never become a hang.
+    fn persist_panic(&self, summary: String, log_lines: Vec<String>) {
+        let telemetry = self.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("didactum-panic-report".into())
+            .spawn(move || {
+                let uptime_s = telemetry.started.elapsed().as_secs();
+                if telemetry.record_diagnostic("rust_panic", "rust_panic", &summary, &log_lines, Some(uptime_s)) {
+                    let mut extra = Map::new();
+                    extra.insert("uptime_s".into(), uptime_s.into());
+                    telemetry.record_error("rust_panic", extra);
+                }
+                let _ = done_tx.send(());
+            });
+        if spawned.is_ok() {
+            let _ = done_rx.recv_timeout(PANIC_WRITE_TIMEOUT);
+        }
+    }
+}
+
+fn combine(events: FlushOutcome, diagnostics: FlushOutcome) -> FlushOutcome {
+    use FlushOutcome::*;
+    match (events, diagnostics) {
+        (RetryAfter(a), RetryAfter(b)) => RetryAfter(a.max(b)),
+        (RetryAfter(wait), _) | (_, RetryAfter(wait)) => RetryAfter(wait),
+        (Failed, _) | (_, Failed) => Failed,
+        (Sent(a), Sent(b)) => Sent(a + b),
+        (Sent(n), _) | (_, Sent(n)) => Sent(n),
+        (NotAllowed, NotAllowed) => NotAllowed,
+        _ => Empty,
+    }
+}
+
+/// `panicked at src/x.rs:12:5: message`, from a panic's location and payload.
+fn panic_summary(info: &std::panic::PanicHookInfo<'_>) -> String {
+    let payload = info.payload();
+    let message = payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "non-string panic payload".into());
+    match info.location() {
+        Some(at) => format!("panicked at {}:{}:{}: {message}", at.file(), at.line(), at.column()),
+        None => format!("panicked: {message}"),
+    }
+}
+
+/// Record every Rust panic as a `rust_panic` report (location, scrubbed message and the newest
+/// oMLX log lines) in SQLite before the process dies, so it ships on the next online launch;
+/// then hand over to the hook that was installed before.
+pub fn install_panic_hook(telemetry: Telemetry, omlx_log: Option<Arc<omlx::LogRing>>) {
+    let previous = std::panic::take_hook();
+    let busy = AtomicBool::new(false);
+    std::panic::set_hook(Box::new(move |info| {
+        // A panic while reporting a panic only chains.
+        if !busy.swap(true, Ordering::SeqCst) {
+            let thread = std::thread::current();
+            let mut lines = vec![format!("thread: {}", thread.name().unwrap_or("unnamed"))];
+            lines.extend(omlx_log.as_ref().map(|ring| ring.try_snapshot()).unwrap_or_default());
+            telemetry.persist_panic(panic_summary(info), lines);
+            busy.store(false, Ordering::SeqCst);
+        }
+        previous(info);
+    }));
 }
 
 /* ---------------- facts ---------------- */
@@ -678,6 +1123,13 @@ pub fn omlx_source_token(source: Option<&str>) -> Option<&'static str> {
     })
 }
 
+/// The chip name and GPU core count: fixed for the life of the process, and `ioreg` is not free,
+/// so probed once.
+fn chip_and_cores() -> &'static (Option<String>, Option<u64>) {
+    static CHIP: OnceLock<(Option<String>, Option<u64>)> = OnceLock::new();
+    CHIP.get_or_init(|| (omlx::hardware::chip_model(), omlx::hardware::gpu_core_count()))
+}
+
 /// The hardware snapshot: chip, cores, memory, disk, versions and the active model's kind.
 pub fn hardware_snapshot(
     hardware: &HardwareProfile,
@@ -691,9 +1143,7 @@ pub fn hardware_snapshot(
             raw.insert(key.into(), value);
         }
     };
-    // Fixed for the life of the process, and `ioreg` is not free: probe once.
-    static CHIP: OnceLock<(Option<String>, Option<u64>)> = OnceLock::new();
-    let (chip, cores) = CHIP.get_or_init(|| (omlx::hardware::chip_model(), omlx::hardware::gpu_core_count()));
+    let (chip, cores) = chip_and_cores();
     put("chip_model", chip.clone().map(Value::from));
     put("gpu_cores", cores.map(Value::from));
     put("ram_gb", Some(json!(hardware.total_ram_gb.round())));
@@ -701,6 +1151,9 @@ pub fn hardware_snapshot(
     put("wired_limit_mb", omlx::hardware::wired_limit_mb().map(Value::from));
     put("free_disk_gb", Some(json!(hardware.free_disk_gb.round())));
     put("macos_major", omlx::hardware::macos_major_version().map(Value::from));
+    put("swap_used_mb", omlx::hardware::swap_used_mb().map(Value::from));
+    put("thermal_state", omlx::hardware::thermal_state().map(Value::from));
+    put("low_power_mode", omlx::hardware::low_power_mode().map(Value::from));
     put("app_version", Some(app_version().into()));
     put("omlx_version", omlx_version.map(Value::from));
     put("omlx_source", omlx_source_token(omlx_source).map(Value::from));
@@ -761,6 +1214,7 @@ mod tests {
         status: u16,
         retry_after: Option<Duration>,
         last_body: Mutex<Option<Value>>,
+        urls: Mutex<Vec<String>>,
     }
 
     impl Fake {
@@ -770,6 +1224,7 @@ mod tests {
                 status,
                 retry_after,
                 last_body: Mutex::new(None),
+                urls: Mutex::new(Vec::new()),
             })
         }
         fn calls(&self) -> usize {
@@ -778,8 +1233,9 @@ mod tests {
     }
 
     impl Transport for Fake {
-        fn post<'a>(&'a self, _url: &'a str, body: Value) -> BoxFuture<'a, Result<PostOutcome, String>> {
+        fn post<'a>(&'a self, url: &'a str, body: Value) -> BoxFuture<'a, Result<PostOutcome, String>> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            self.urls.lock().unwrap().push(url.to_string());
             *self.last_body.lock().unwrap() = Some(body);
             let outcome = PostOutcome { status: self.status, retry_after: self.retry_after };
             Box::pin(async move { Ok(outcome) })
@@ -909,5 +1365,215 @@ mod tests {
         assert_eq!(model_quant("my-model"), "unknown");
         assert_eq!(iso8601(0), "1970-01-01T00:00:00Z");
         assert_eq!(iso8601(1_796_491_260), "2026-12-05T17:21:00Z");
+    }
+
+    /// Built at runtime so this file never holds a literal home path, address or token.
+    fn home(name: &str) -> String {
+        format!("/{}/{name}", ["Us", "ers"].concat())
+    }
+
+    fn report_rows(telemetry: &Telemetry) -> Vec<Value> {
+        telemetry
+            .db
+            .peek_diagnostics(100)
+            .unwrap()
+            .iter()
+            .map(|row| serde_json::from_str(&row.payload_json).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn the_scrubber_removes_paths_people_addresses_and_secrets() {
+        let ghp = format!("{}_{}", "ghp", "A1b2C3d4E5f6G7h8I9j0K1l2");
+        let pat = format!("{}_{}", "github_pat", "11ABCDEFG0123456789_abcdef");
+        let hex = "0123456789abcdef".repeat(3);
+        let cases: Vec<(String, String)> = vec![
+            (format!("open {}/Library/notes.pdf failed", home("alice")), format!("open {} failed", "/Users/<redacted>/Library/notes.pdf")),
+            ("cd /home/bob/src && run".into(), "cd /home/<redacted>/src && run".into()),
+            (r"C:\Users\carol\AppData\x.log".into(), r"C:\Users\<redacted>\AppData\x.log".into()),
+            ("mail jane.doe+x@example.com now".into(), "mail <redacted-email> now".into()),
+            ("peer 203.0.113.7:443 and 8.8.8.8".into(), "peer <redacted-ip>:443 and <redacted-ip>".into()),
+            ("bind 127.0.0.1:8000 and 0.0.0.0".into(), "bind 127.0.0.1:8000 and 0.0.0.0".into()),
+            ("v6 2001:db8::8a2e:370:7334 fe80::1 ::1".into(), "v6 <redacted-ip> <redacted-ip> ::1".into()),
+            ("Authorization: Bearer abc.def-ghi".into(), "Authorization: [REDACTED]".into()),
+            (format!("token {ghp} and {pat}"), "token [REDACTED] and [REDACTED]".into()),
+            ("key sk-abcdefghijklmnop".into(), "key [REDACTED]".into()),
+            ("password=hunter2, cookie=sid=1 token: 'x y'".into(), "password=[REDACTED], cookie=[REDACTED] token: [REDACTED]".into()),
+            (format!("digest {hex} done"), "digest [REDACTED] done".into()),
+            ("GET https://hf.co/api/models?search=my+essay&x=1 404".into(), "GET https://hf.co/api/models 404".into()),
+            ("line\none\r\ttab\u{7}".into(), "line one tab".into()),
+            // Not addresses: timestamps, versions, Rust paths.
+            ("12:34:56 db::Error at std::panic v0.8.1".into(), "12:34:56 db::Error at std::panic v0.8.1".into()),
+        ];
+        for (raw, want) in cases {
+            assert_eq!(scrub_diagnostic_line(&raw), want, "scrubbing {raw:?}");
+        }
+        let long = scrub_diagnostic_line(&"x".repeat(1000));
+        assert_eq!(long.chars().count(), DIAGNOSTIC_LINE_MAX);
+    }
+
+    #[test]
+    fn every_source_carries_the_install_id_and_the_new_host_fields_pass() {
+        let fake = Fake::answering(204, None);
+        let telemetry = setup(true, false, &fake);
+        telemetry.record_hardware(
+            json!({ "swap_used_mb": 4890, "thermal_state": "serious", "low_power_mode": true })
+                .as_object()
+                .unwrap()
+                .clone(),
+            1_000,
+        );
+        telemetry.record_inference("mlx-community/Inkling-2-Mini-4bit", false, &InferenceSample::default());
+        telemetry.record_error("rust_panic", Map::new());
+        telemetry.record_explainer(ExplainerKind::Explainer, Some(12), None, None, Some((3, true)));
+        telemetry.record(
+            Source::Update,
+            json!({ "outcome": "applied", "trigger": "idle", "in_kiosk": false }).as_object().unwrap().clone(),
+        );
+        let rows = telemetry.db.peek_telemetry(10).unwrap();
+        let events: Vec<Value> = rows.iter().map(|r| serde_json::from_str(&r.payload_json).unwrap()).collect();
+        let id = telemetry.install_id().unwrap();
+        let types: Vec<&str> = events.iter().map(|e| e["type"].as_str().unwrap()).collect();
+        assert_eq!(types, ["app.hardware", "app.inference", "app.error", "app.explainer", "app.update"]);
+        assert!(events.iter().all(|e| e["install_id"] == id.as_str()), "{events:?}");
+        assert_eq!(
+            (&events[0]["swap_used_mb"], &events[0]["thermal_state"], &events[0]["low_power_mode"]),
+            (&json!(4890), &json!("serious"), &json!(true))
+        );
+        assert_eq!((&events[3]["sanitizer_stripped_count"], &events[3]["sanitizer_rejected"]), (&json!(3), &json!(true)));
+        assert_eq!((&events[4]["trigger"], &events[4]["in_kiosk"]), (&json!("idle"), &json!(false)));
+        let hot = json!({ "thermal_state": "on fire", "swap_used_mb": -5 });
+        let out = sanitize(Source::Hardware, hot.as_object().unwrap()).unwrap();
+        assert_eq!(Value::Object(out), json!({ "swap_used_mb": 0 }));
+    }
+
+    #[tokio::test]
+    async fn diagnostics_ship_one_per_request_only_with_consent_and_online() {
+        let fake = Fake::answering(204, None);
+        let offline = setup(true, true, &fake);
+        let line = vec![format!("loading {}/models/x", home("dana"))];
+        assert!(offline.record_diagnostic("omlx_crash", "omlx_crash_exit", "boom", &line, Some(3)));
+        assert_eq!(offline.flush_once().await, FlushOutcome::NotAllowed);
+        assert_eq!(fake.calls(), 0, "Strict Offline Mode makes no request");
+
+        let refused = setup(false, false, &fake);
+        assert!(!refused.record_diagnostic("rust_panic", "rust_panic", "boom", &[], None));
+        assert_eq!(refused.flush_once().await, FlushOutcome::NotAllowed);
+        assert_eq!((fake.calls(), refused.db.diagnostics_len().unwrap()), (0, 0));
+
+        let limited = Fake::answering(429, Some(Duration::from_secs(90)));
+        let transport: Arc<dyn Transport> = limited.clone();
+        let online = setup(true, false, &limited);
+        for n in 0..7 {
+            online.record_diagnostic("runtime_error", "db_error", &format!("fault {n}"), &[], None);
+        }
+        assert!(!online.record_diagnostic("made_up", "db_error", "x", &[], None), "unknown kind");
+        assert!(!online.record_diagnostic("runtime_error", "free text", "x", &[], None), "unknown category");
+        assert_eq!(online.flush_once().await, FlushOutcome::RetryAfter(Duration::from_secs(90)));
+        assert_eq!(online.db.diagnostics_len().unwrap(), 7, "a 429 keeps every report");
+        drop(transport);
+
+        let down = Fake::answering(503, None);
+        let retry = Telemetry::with_transport(online.db.clone(), online.endpoint.clone(), down.clone());
+        assert_eq!(retry.flush_once().await, FlushOutcome::Failed);
+        assert_eq!((down.calls(), retry.db.diagnostics_len().unwrap()), (1, 7), "a 5xx keeps them");
+
+        let ok = Fake::answering(202, None);
+        let ship = Telemetry::with_transport(online.db.clone(), online.endpoint.clone(), ok.clone());
+        assert_eq!(ship.flush_once().await, FlushOutcome::Sent(MAX_DIAGNOSTICS_PER_FLUSH));
+        assert_eq!(ship.db.diagnostics_len().unwrap(), 2);
+        assert!(ok.urls.lock().unwrap().iter().all(|u| u == "https://example.invalid/diagnostics"));
+        let body = ok.last_body.lock().unwrap().clone().unwrap();
+        assert_eq!((body["kind"].as_str(), body["summary"].as_str()), (Some("runtime_error"), Some("fault 4")));
+        assert_eq!(body["install_id"], ship.install_id().unwrap().as_str());
+
+        let bad = Fake::answering(400, None);
+        let drop_bad = Telemetry::with_transport(online.db.clone(), online.endpoint.clone(), bad.clone());
+        assert_eq!(drop_bad.flush_once().await, FlushOutcome::Empty);
+        assert_eq!(drop_bad.db.diagnostics_len().unwrap(), 0, "a malformed report cannot block the queue");
+    }
+
+    #[test]
+    fn an_omlx_crash_report_carries_the_scrubbed_last_30_lines() {
+        let fake = Fake::answering(204, None);
+        let telemetry = setup(true, false, &fake);
+        telemetry.set_omlx_version(Some("0.8.1".into()));
+        let mut lines: Vec<String> = (0..40).map(|n| format!("step {n}")).collect();
+        lines.push(format!("Traceback: {}/venv/lib/x.py contact ops@example.com", home("erin")));
+        let fault = OmlxFault::CrashExit { exit_code: None, signal: Some(9), uptime_s: Some(42) };
+        assert!(telemetry.record_omlx_crash_report(fault, &lines));
+        assert!(!telemetry.record_omlx_crash_report(OmlxFault::Auth401, &lines), "only crashes carry logs");
+        let report = &report_rows(&telemetry)[0];
+        assert_eq!((report["kind"].as_str(), report["category"].as_str()), (Some("omlx_crash"), Some("omlx_crash_exit")));
+        assert_eq!(report["summary"], "oMLX exited with signal 9");
+        assert_eq!((&report["uptime_s"], &report["omlx_version"]), (&json!(42), &json!("0.8.1")));
+        let logs = report["log_lines"].as_array().unwrap();
+        assert_eq!(logs.len(), DIAGNOSTIC_LOG_LINES);
+        assert_eq!(logs[0], "step 11");
+        assert_eq!(logs[29], "Traceback: /Users/<redacted>/venv/lib/x.py contact <redacted-email>");
+    }
+
+    #[test]
+    fn frontend_errors_are_scrubbed_and_capped_at_five_a_minute() {
+        let fake = Fake::answering(204, None);
+        let telemetry = setup(true, false, &fake);
+        let summary = format!("TypeError: cannot read {}/Desktop/essay.txt", home("finn"));
+        let accepted: Vec<bool> = (0..7)
+            .map(|_| telemetry.report_frontend_error(Some("anything"), &summary, Some("at app.js:12:5")))
+            .collect();
+        assert_eq!(accepted, [true, true, true, true, true, false, false]);
+        let reports = report_rows(&telemetry);
+        assert_eq!(reports.len(), FRONTEND_ERRORS_PER_MINUTE);
+        assert_eq!(reports[0]["summary"], "TypeError: cannot read /Users/<redacted>/Desktop/essay.txt");
+        assert_eq!((reports[0]["kind"].as_str(), reports[0]["category"].as_str()), (Some("frontend_error"), Some("frontend_error")));
+        assert_eq!(reports[0]["log_lines"], json!(["at app.js:12:5"]));
+        assert_eq!(telemetry.db.telemetry_queue_len().unwrap(), 5, "one app.error event each");
+        // The window rolls: a minute later there is room again.
+        assert!(telemetry.take_frontend_slot(Instant::now() + Duration::from_secs(61)));
+    }
+
+    #[tokio::test]
+    async fn a_panic_is_written_before_the_thread_dies_and_ships_on_the_next_launch() {
+        let fake = Fake::answering(204, None);
+        let telemetry = setup(true, false, &fake);
+        let ring = Arc::new(omlx::LogRing::new());
+        ring.push("oMLX: model loaded");
+        install_panic_hook(telemetry.clone(), Some(ring));
+
+        let secret = home("gail");
+        let joined = std::thread::Builder::new()
+            .name("lesson-worker".into())
+            .spawn(move || panic!("could not open {secret}/notes.md"))
+            .unwrap()
+            .join();
+        assert!(joined.is_err());
+
+        // The hook is process-wide: pick this panic out of any another test raised.
+        let report = report_rows(&telemetry)
+            .into_iter()
+            .find(|r| r["summary"].as_str().is_some_and(|s| s.contains("notes.md")))
+            .expect("the panic was persisted");
+        assert_eq!((report["kind"].as_str(), report["category"].as_str()), (Some("rust_panic"), Some("rust_panic")));
+        let summary = report["summary"].as_str().unwrap();
+        assert!(summary.starts_with("panicked at ") && summary.contains("telemetry.rs:"), "{summary}");
+        assert!(summary.ends_with("could not open /Users/<redacted>/notes.md"), "{summary}");
+        assert_eq!(report["log_lines"], json!(["thread: lesson-worker", "oMLX: model loaded"]));
+
+        // The next launch: a fresh recorder over the same database ships it.
+        let next = Telemetry::with_transport(telemetry.db.clone(), telemetry.endpoint.clone(), fake.clone());
+        assert!(matches!(next.flush_once().await, FlushOutcome::Sent(n) if n >= 2));
+        assert_eq!(next.db.diagnostics_len().unwrap(), 0);
+        assert!(fake.urls.lock().unwrap().iter().any(|u| u.ends_with("/diagnostics")));
+    }
+
+    #[test]
+    fn diagnostics_follow_a_custom_events_endpoint_and_never_guess_otherwise() {
+        assert_eq!(diagnostics_endpoint_for(Some(DEFAULT_ENDPOINT)).as_deref(), Some(DEFAULT_DIAGNOSTICS_ENDPOINT));
+        assert_eq!(
+            diagnostics_endpoint_for(Some("https://staging.example/api/telemetry/events/")).as_deref(),
+            Some("https://staging.example/api/telemetry/diagnostics")
+        );
+        assert_eq!(diagnostics_endpoint_for(Some("https://collector.example/ingest")), None);
+        assert_eq!(diagnostics_endpoint_for(None), None);
     }
 }

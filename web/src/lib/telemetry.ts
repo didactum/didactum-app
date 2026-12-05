@@ -57,3 +57,69 @@ export function explainerTelemetryArgs(
 export function reportExplainer(explainerKind: string, measured: { renderMs?: number; fault?: string }): void {
   call('telemetry_record_explainer', { ...explainerTelemetryArgs(explainerKind, measured) }).catch(() => {});
 }
+
+/* ---------------- frontend errors ---------------- */
+
+export interface FrontendErrorArgs {
+  category: 'frontend_error';
+  summary: string;
+  stackFrame?: string;
+}
+
+const SUMMARY_MAX = 200;
+
+/**
+ * An error's name and message with every quoted run removed (engines quote the offending input,
+ * which can be learner text), plus the first stack frame. The Rust side scrubs it all again.
+ */
+export function frontendErrorArgs(error: unknown, fallback = 'Error'): FrontendErrorArgs | null {
+  const err = error instanceof Error ? error : null;
+  const raw = err ? `${err.name}: ${err.message}` : typeof error === 'string' ? error : fallback;
+  const summary = raw
+    .replace(/"[^"]*"|'[^']*'|`[^`]*`|“[^”]*”/g, '"…"')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, SUMMARY_MAX);
+  if (!summary) return null;
+  const args: FrontendErrorArgs = { category: 'frontend_error', summary };
+  const frame = err?.stack
+    ?.split('\n')
+    .map((line) => line.trim())
+    .find((line) => /^at\s|@/.test(line));
+  if (frame) args.stackFrame = frame.replace(/\?[^\s:)]*/g, '').slice(0, SUMMARY_MAX);
+  return args;
+}
+
+type ErrorTarget = Pick<EventTarget, 'addEventListener' | 'removeEventListener'>;
+type Send = (args: FrontendErrorArgs) => void;
+
+const sendFrontendError: Send = (args) => {
+  call('telemetry_report_frontend_error', { ...args }).catch(() => {});
+};
+
+/**
+ * Report uncaught errors and unhandled rejections from the app window. Returns the detach
+ * function. A burst of the same error is sent once; the Rust side caps the rest.
+ */
+export function installErrorReporting(target: ErrorTarget = window, send: Send = sendFrontendError): () => void {
+  let last = '';
+  const report = (error: unknown, fallback: string) => {
+    const args = frontendErrorArgs(error, fallback);
+    if (!args || args.summary === last) return;
+    last = args.summary;
+    send(args);
+  };
+  const onError = (event: Event) => {
+    const e = event as ErrorEvent;
+    report(e.error ?? e.message, 'Uncaught error');
+  };
+  const onRejection = (event: Event) => {
+    report((event as PromiseRejectionEvent).reason, 'Unhandled rejection');
+  };
+  target.addEventListener('error', onError);
+  target.addEventListener('unhandledrejection', onRejection);
+  return () => {
+    target.removeEventListener('error', onError);
+    target.removeEventListener('unhandledrejection', onRejection);
+  };
+}

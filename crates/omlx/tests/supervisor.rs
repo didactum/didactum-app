@@ -515,3 +515,37 @@ async fn qwen4_requires_omlx_080_and_runs_with_trust_env_and_learner_cache() {
     assert_eq!(launches(&base).len(), 2);
     sup.stop().await.unwrap();
 }
+
+/// Writes 40 lines (one quoting its API key) and exits 7 before ever listening.
+const CRASHING_OMLX: &str = "#!/bin/sh\ni=0\nwhile [ $i -lt 40 ]; do echo \"boot step $i\" >&2; i=$((i+1)); done\necho \"Traceback: key=$OMLX_API_KEY\" >&2\nexit 7\n";
+
+#[tokio::test]
+async fn a_crash_hands_the_observer_the_last_30_log_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let binary = root.join("crashing-omlx");
+    script(&binary, CRASHING_OMLX);
+    let mut config = OmlxConfig::new(root.join("base"), root.join("models"));
+    config.port = 0;
+    config.binary_override = Some(binary);
+    let supervisor =
+        OmlxSupervisor::new(config).with_timeouts(Duration::from_secs(30), Duration::from_millis(500));
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    {
+        let (seen, ring) = (seen.clone(), supervisor.log_ring());
+        supervisor.set_fault_observer(std::sync::Arc::new(move |fault| {
+            seen.lock().unwrap().push((fault, ring.snapshot()));
+        }));
+    }
+
+    assert!(supervisor.start().await.is_err());
+
+    let seen = seen.lock().unwrap();
+    let (fault, lines) = seen.first().expect("the crash was reported");
+    assert!(matches!(fault, omlx::OmlxFault::CrashExit { exit_code: Some(7), .. }), "{fault:?}");
+    assert_eq!(lines.len(), omlx::LOG_RING_LINES);
+    assert_eq!(lines.last().unwrap(), "[didactum] oMLX exited: code=7 signal=- uptime_s=0");
+    assert_eq!(lines[lines.len() - 2], "Traceback: key=<api-key>", "the minted key never survives");
+    assert!(lines.iter().any(|l| l == "boot step 39"));
+    assert_eq!(supervisor.recent_logs(), *lines);
+}

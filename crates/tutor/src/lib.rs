@@ -30,5 +30,5 @@ pub use tools::{
     ExplainerWriteResult, FlashcardInput, FlashcardsWriteResult, InferenceSample, LibraryOutline,
     LinkConceptsRequest, LinkConceptsResult, LogMasteryRequest, LogMasteryResult,
     OrganizeLibraryRequest, OrganizeLibraryResult, PatchExplainerRequest, QuizQuestionInput,
-    SaveLearnerProfileRequest, SyllabusOutline, SyllabusOutlineSubject, TurnFault, TutorHost,
+    SanitizerTally, SaveLearnerProfileRequest, SyllabusOutline, SyllabusOutlineSubject, TurnFault, TutorHost,
 };

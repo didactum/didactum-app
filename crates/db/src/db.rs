@@ -10,6 +10,7 @@ use crate::error::DbError;
 const INIT_SQL: &str = include_str!("../migrations/001_init.sql");
 const TELEMETRY_QUEUE_SQL: &str = include_str!("../migrations/002_telemetry_queue.sql");
 const SYLLABUS_SQL: &str = include_str!("../migrations/003_syllabus.sql");
+const TELEMETRY_DIAGNOSTICS_SQL: &str = include_str!("../migrations/004_telemetry_diagnostics.sql");
 
 /// Thread-safe handle to Didactum's local SQLite + FTS5 knowledge database.
 ///
@@ -139,6 +140,10 @@ fn apply_migrations(conn: &Connection) -> Result<(), DbError> {
                 return Err(err);
             }
         }
+    }
+    if version < 4 {
+        conn.execute_batch(TELEMETRY_DIAGNOSTICS_SQL)?;
+        conn.execute_batch("PRAGMA user_version = 4;")?;
     }
     Ok(())
 }
