@@ -13,6 +13,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
 use crate::commands;
+use crate::mcp_control::{ControlMode, McpControlConfig, McpControlServer};
 use crate::state::{AppState, AppStateConfig};
 
 /// Maximum HTTP request header size (32 KiB).
@@ -34,6 +35,7 @@ pub struct HeadlessServer {
     addr: SocketAddr,
     url: String,
     state: Arc<AppState>,
+    mcp_control: Option<McpControlServer>,
     stop_tx: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
 }
@@ -65,6 +67,10 @@ impl HeadlessServer {
         if let Some(airdrop) = crate::airdrop::AirDropConfig::from_env_override() {
             state.start_airdrop_watcher(airdrop);
         }
+        let mcp_control = match McpControlConfig::from_env(ControlMode::Headless) {
+            Some(mcp_cfg) => Some(McpControlServer::spawn(Arc::clone(&state), mcp_cfg, None).await?),
+            None => None,
+        };
         let (stop_tx, stop_rx) = watch::channel(false);
 
         let ctx = Arc::new(ServerContext {
@@ -78,6 +84,7 @@ impl HeadlessServer {
             addr,
             url,
             state,
+            mcp_control,
             stop_tx,
             task: Some(task),
         })
@@ -99,11 +106,19 @@ impl HeadlessServer {
         &self.state
     }
 
-    /// Gracefully stops accepting requests, closes SSE streams, and shuts down `AppState`.
+    pub fn mcp_control(&self) -> Option<&McpControlServer> {
+        self.mcp_control.as_ref()
+    }
+
+    /// Gracefully stops accepting requests, closes SSE streams, removes the MCP control
+    /// file (if enabled), and shuts down `AppState`.
     pub async fn shutdown(mut self) {
         let _ = self.stop_tx.send(true);
         if let Some(task) = self.task.take() {
             let _ = task.await;
+        }
+        if let Some(mcp) = self.mcp_control.take() {
+            mcp.shutdown().await;
         }
         self.state.shutdown().await;
     }
