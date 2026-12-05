@@ -6,6 +6,7 @@ pub mod export;
 pub mod html_text;
 pub mod search;
 pub mod sm2;
+pub mod syllabus;
 pub mod taxonomy;
 pub mod telemetry;
 
@@ -16,5 +17,10 @@ pub use explainers::{ConceptGraph, CreateExplainerInput, OrganizeExplainerInput}
 pub use export::export_standalone_html;
 pub use html_text::extract_plain_text;
 pub use search::{build_fts_match, parse_search_query, MasteryBand, ParsedSearchQuery};
+pub use syllabus::{
+    looks_like_prompt_echo, match_key, parse_syllabus_outline, standard_syllabus, ReclassifiedExplainer,
+    ReclassifyReport, Syllabus, SyllabusSubject, SyllabusSummary, SyllabusTopic, MAX_SYLLABUS_TEXT_BYTES,
+    STANDARD_SYLLABUS_NAME,
+};
 pub use telemetry::{TelemetryRow, TELEMETRY_QUEUE_CAP};
 pub use sm2::{compute_sm2, NewFlashcard, Sm2Step, EASE_FLOOR};

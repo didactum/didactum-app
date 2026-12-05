@@ -266,7 +266,7 @@ async fn spawn_mock_omlx_serving(model_id: &'static str) -> (String, Arc<Mutex<V
                             "kind": "explainer",
                             "difficulty": "intermediate",
                             "summary": "Build periodic waveforms interactively from sinusoidal harmonics.",
-                            "subject": "Signals",
+                            "subject": "Mathematics",
                             "topic": "Fourier Analysis",
                             "tags": ["fourier", "harmonics"],
                             "html": "<!doctype html><html><head><title>Fourier</title></head><body><h1>Fourier Harmonic Synthesis</h1><p>Superposition of orthogonal sine harmonics.</p></body></html>",
@@ -279,7 +279,7 @@ async fn spawn_mock_omlx_serving(model_id: &'static str) -> (String, Arc<Mutex<V
                             "slug": "fourier-mastery-quiz",
                             "summary": "Check understanding of Fourier harmonics.",
                             "difficulty": "intermediate",
-                            "subject": "Signals",
+                            "subject": "Mathematics",
                             "topic": "Fourier Analysis",
                             "tags": ["fourier", "quiz"],
                             "questions": [
@@ -304,7 +304,7 @@ async fn spawn_mock_omlx_serving(model_id: &'static str) -> (String, Arc<Mutex<V
                         let flashcards_args = json!({
                             "title": "Fourier Recall Deck",
                             "slug": "fourier-recall-deck",
-                            "subject": "Signals",
+                            "subject": "Mathematics",
                             "topic": "Fourier Analysis",
                             "tags": ["fourier", "cards"],
                             "cards": [
@@ -323,8 +323,8 @@ async fn spawn_mock_omlx_serving(model_id: &'static str) -> (String, Arc<Mutex<V
 
                         let organize_args = json!({
                             "explainer_id": "fourier-harmonic-synthesis",
-                            "subject": "Signals & Systems",
-                            "topic": "Harmonic Analysis",
+                            "subject": "AP Physics",
+                            "topic": "waves",
                             "tags": ["fourier", "harmonics", "dsp"],
                             "pinned": true
                         })
@@ -574,7 +574,9 @@ async fn full_command_dispatcher_and_tutor_round_trip() {
     .expect("open_explainer_showing");
     let showing_url = showing["url"].as_str().unwrap();
     let explainer_id = showing["explainer"]["id"].as_str().unwrap().to_string();
-    assert_eq!(showing["explainer"]["subjectName"], "Signals & Systems");
+    // The tutor said "AP Physics" / "waves": the host filed it under the syllabus' spelling.
+    assert_eq!(showing["explainer"]["subjectName"], "Physics");
+    assert_eq!(showing["explainer"]["topicName"], "Optics & Waves");
     assert_eq!(showing["explainer"]["pinned"], true);
 
     let stripped = showing_url.strip_prefix("http://").unwrap();

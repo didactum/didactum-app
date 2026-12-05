@@ -17,6 +17,10 @@ pub enum TutorError {
     #[error("host error: {0}")]
     Host(String),
 
+    /// A tool call the host refused with a fix the model must apply; shown to it verbatim.
+    #[error("{0}")]
+    Rejected(String),
+
     #[error("tutor turn cancelled")]
     Cancelled,
 

@@ -1,0 +1,152 @@
+# Didactum Standard Syllabus: the built-in canonical subject and unit names.
+#
+#   = Subject | alias, alias, ...      a subject, its AP/IB shorthands and names in other languages
+#   - Unit | keyword, keyword, ...     a syllabus unit and the keywords that identify its lessons
+#
+# Names here are what the library shows and what the tutor must file lessons under.
+
+= Mathematics | Math, Maths, AP Calc, AP Calculus, AP Calculus AB, AP Calculus BC, AP Stats, AP Statistics, AP Precalc, IB Math, IB Maths, IB Math AA, IB Math AI, Algebra 1, Algebra 2, Matemáticas, Matematicas, Mathématiques, Mathematiques, Mathematik, Matemática, Matematica, 数学, 수학, الرياضيات, गणित, Математика
+- Arithmetic & Number Sense | arithmetic, fractions, decimals, percentages, percent, ratios, number sense, prime numbers, multiplication, division
+- Algebra | algebra, equations, linear equations, quadratic, quadratics, polynomials, inequalities, functions, exponents, logarithms, slope
+- Geometry | geometry, triangles, circles, angles, pythagorean theorem, pythagorean, area, volume, congruence, similarity
+- Trigonometry | trigonometry, trig, sine, cosine, tangent, unit circle, radians
+- Precalculus | precalculus, pre-calculus, conic sections, sequences and series, sequences, rational functions
+- Calculus | calculus, derivatives, derivative, integrals, integral, limits, differentiation, integration, chain rule
+- Statistics & Probability | statistics, probability, mean, median, standard deviation, normal distribution, distributions, regression, hypothesis testing, sampling distribution
+- Linear Algebra | linear algebra, matrices, matrix, vectors, eigenvalues, eigenvectors, determinants
+- Discrete Mathematics | discrete math, discrete mathematics, combinatorics, graph theory, set theory, permutations, combinations, number theory
+
+= Physics | AP Physics, AP Physics 1, AP Physics 2, AP Physics C, IB Physics, Física, Fisica, Physique, Physik, 物理, 物理学, 물리, 물리학, الفيزياء, भौतिकी, भौतिक विज्ञान, Физика
+- Mechanics & Motion | mechanics, motion, kinematics, velocity, acceleration, newton's laws, newtons laws, force, forces, momentum, friction, projectile motion, gravity, gravitation
+- Energy & Work | energy, work and energy, kinetic energy, potential energy, conservation of energy, power
+- Optics & Waves | optics, light, waves, wave, sound, refraction, reflection, diffraction, lenses, rainbow, rainbows, sky, blue sky, rayleigh scattering, scattering, wavelength, frequency
+- Electricity & Magnetism | electricity, magnetism, circuits, circuit, voltage, electric current, resistance, ohm's law, electric field, magnetic field, electromagnetism
+- Thermodynamics | thermodynamics, heat, temperature, entropy, gas laws, thermal energy
+- Modern & Quantum Physics | quantum, quantum mechanics, quantum physics, relativity, atomic physics, nuclear physics, photons, photon, radioactivity
+- Astronomy & Astrophysics | astronomy, astrophysics, planets, stars, galaxies, solar system, black holes, black hole, cosmology, universe, orbits
+- Fluids | fluids, fluid dynamics, pressure, buoyancy, density, bernoulli
+
+= Chemistry | Chem, AP Chem, AP Chemistry, IB Chem, IB Chemistry, Química, Quimica, Chimie, Chemie, Chimica, 化学, 화학, الكيمياء, रसायन विज्ञान, Химия
+- Atomic Structure & Periodic Table | atom, atoms, atomic structure, periodic table, electrons, electron configuration, isotopes, elements
+- Chemical Bonding | bonding, chemical bonds, chemical bond, covalent, ionic, molecules, lewis structures, molecular geometry, intermolecular forces
+- Stoichiometry & Reactions | stoichiometry, chemical reactions, chemical reaction, moles, mole, balancing equations, limiting reagent
+- States of Matter & Solutions | states of matter, solutions, solubility, concentration, molarity, phase changes, ideal gas
+- Kinetics & Equilibrium | kinetics, reaction rate, reaction rates, equilibrium, le chatelier, catalyst, catalysts
+- Acids & Bases | acids, bases, acid, ph, buffers, titration
+- Thermochemistry | thermochemistry, enthalpy, calorimetry, gibbs free energy, exothermic, endothermic
+- Electrochemistry | electrochemistry, redox, oxidation, reduction, galvanic cell, batteries
+- Organic Chemistry | organic chemistry, orgo, hydrocarbons, functional groups, alkanes, polymers
+
+= Biology | Bio, AP Bio, AP Biology, IB Bio, IB Biology, Life Science, Biología, Biologia, Biologie, 生物, 生物学, 생물, 생물학, الأحياء, علم الأحياء, जीव विज्ञान, Биология
+- Cell Biology | cell, cells, cell biology, organelles, mitochondria, cell membrane, cell division, mitosis, meiosis
+- Genetics & Heredity | genetics, genes, gene, dna, rna, heredity, mendel, inheritance, mutation, mutations, chromosomes, crispr
+- Evolution | evolution, natural selection, darwin, speciation, adaptation
+- Ecology | ecology, ecosystems, ecosystem, food web, food chain, biomes, biodiversity
+- Human Anatomy & Physiology | anatomy, physiology, organs, human body, circulatory system, digestive system, respiratory system, skeletal system, heart
+- Plant Biology | plants, plant, photosynthesis, botany
+- Microbiology | microbiology, bacteria, viruses, virus, microbes, fungi
+- Molecular Biology & Biochemistry | molecular biology, biochemistry, proteins, enzymes, cellular respiration, metabolism, atp
+
+= Computer Science | CS, Comp Sci, CompSci, AP CS, AP CSA, AP CS A, AP CSP, AP Computer Science, AP Computer Science A, AP Computer Science Principles, IB Computer Science, Programming, Coding, Informática, Informatica, Ciencias de la Computación, Informatique, Ciência da Computação, 计算机科学, コンピュータサイエンス, 情報科学, 컴퓨터 과학, علوم الحاسوب, कंप्यूटर विज्ञान, Информатика
+- Programming Fundamentals | programming, coding, variables, loops, conditionals, python, javascript, java, rust, code
+- Data Structures | data structures, arrays, linked lists, stacks, queues, binary trees, hash tables, hash map
+- Algorithms | algorithms, algorithm, sorting, searching, recursion, big o, complexity, dynamic programming, binary search
+- Computer Systems & Architecture | computer architecture, operating systems, cpu, computer memory, binary, bits, hardware
+- Networks & the Internet | networks, networking, internet, tcp, http, protocols, web
+- Databases | databases, database, sql, data modeling
+- Software Engineering | software engineering, testing, version control, git, design patterns, debugging
+- Artificial Intelligence & Machine Learning | artificial intelligence, ai, machine learning, neural networks, neural network, deep learning, llm
+- Cybersecurity | cybersecurity, security, encryption, cryptography, hacking, passwords
+
+= Earth & Environmental Science | Earth Science, Environmental Science, APES, AP Environmental Science, AP Enviro, IB ESS, Geology, Ciencias de la Tierra, Ciencias Ambientales, Sciences de la Terre, Sciences de l'environnement, Geowissenschaften, Umweltwissenschaften, Ciências da Terra, Ciências Ambientais, Scienze della Terra, Scienze Ambientali, 地球科学, 环境科学, 環境科学, 지구과학, 환경과학, علوم الأرض, علوم البيئة, पृथ्वी विज्ञान, पर्यावरण विज्ञान, Науки о Земле
+- Geology & Plate Tectonics | geology, rocks, minerals, plate tectonics, earthquakes, earthquake, volcanoes, volcano
+- Weather & Climate | weather, climate, meteorology, atmosphere, clouds, storms, hurricanes
+- Climate Change | climate change, global warming, greenhouse effect, greenhouse gases, carbon emissions
+- Oceans & the Water Cycle | oceans, ocean, water cycle, hydrology, tides, oceanography
+- Natural Resources & Energy | natural resources, renewable energy, fossil fuels, solar power, sustainability
+- Pollution & Conservation | pollution, conservation, recycling, deforestation, environmental impact
+- Earth History & Fossils | fossils, fossil, geologic time, earth history, dinosaurs
+
+= World History | History, AP World, AP World History, AP Euro, AP European History, IB History, Global History, Historia Universal, Historia, Histoire, Histoire mondiale, Geschichte, Weltgeschichte, História, Storia, 世界史, 历史, 歴史, 세계사, 역사, التاريخ, इतिहास, История, Всемирная история
+- Ancient Civilizations | ancient civilizations, ancient egypt, mesopotamia, ancient greece, ancient rome, roman empire, ancient china, indus valley
+- The Medieval World | middle ages, medieval, feudalism, byzantine, crusades, islamic golden age, mongols
+- Renaissance & Reformation | renaissance, reformation, enlightenment, scientific revolution
+- Exploration & Empires | age of exploration, colonialism, colonization, empires, ottoman empire, mughal empire, columbian exchange
+- Revolutions & Industrialization | industrial revolution, french revolution, revolutions, industrialization, nationalism
+- The World Wars | world war, world war i, world war ii, ww1, ww2, wwi, wwii, holocaust
+- Cold War & Decolonization | cold war, decolonization, soviet union, ussr, berlin wall
+- Globalization & the Modern World | globalization, united nations, modern world, 21st century
+
+= US History & Civics | US & Civics History, APUSH, AP US History, AP Gov, AP Government, AP US Government, AP US Gov, US History, American History, Civics, Government, Social Studies, Historia de Estados Unidos, Educación Cívica, Histoire des États-Unis, Éducation civique, Gemeinschaftskunde, Staatskunde, História dos EUA, Educação Cívica, Educazione Civica, 美国历史, 公民, アメリカ史, 미국사, 사회, التاريخ الأمريكي, التربية المدنية, अमेरिकी इतिहास, नागरिक शास्त्र, История США, Обществознание
+- Colonial America & Revolution | colonial america, thirteen colonies, american revolution, declaration of independence, founding fathers
+- The Constitution | constitution, bill of rights, amendments, federalism, separation of powers, checks and balances
+- Civil War & Reconstruction | civil war, reconstruction, slavery, abolition, lincoln, emancipation
+- Gilded Age & Progressive Era | gilded age, progressive era, immigration, robber barons
+- Twentieth-Century America | great depression, new deal, civil rights movement, civil rights, vietnam war
+- Government & Elections | government, congress, supreme court, president, elections, voting, branches of government, civics
+- Rights & Citizenship | rights, citizenship, first amendment, due process
+
+= Economics | Econ, AP Econ, AP Micro, AP Macro, AP Microeconomics, AP Macroeconomics, IB Economics, IB Econ, Economía, Economia, Économie, Economie, Wirtschaft, Volkswirtschaftslehre, 经济学, 経済学, 경제학, الاقتصاد, अर्थशास्त्र, Экономика
+- Supply & Demand | supply and demand, supply, demand, elasticity, market equilibrium, prices
+- Microeconomics | microeconomics, consumer choice, utility, firms, market structures, monopoly, competition
+- Macroeconomics | macroeconomics, gdp, inflation, unemployment, economic growth, recession
+- Money & Banking | money, banking, banks, interest rates, central bank, federal reserve, monetary policy
+- Fiscal Policy | fiscal policy, taxes, taxation, government spending, budget deficit
+- International Trade | international trade, trade, tariffs, exchange rates, comparative advantage
+- Personal Finance | personal finance, budgeting, saving, investing, credit, loans, stocks
+
+= Literature & Writing | English, ELA, English Language Arts, AP Lit, AP Literature, AP Lang, AP English, IB English, IB Literature, Literature, Writing, Reading, Literatura, Littérature, Litterature, Literatur, Letteratura, 文学, 문학, الأدب, साहित्य, Литература
+- Reading Comprehension | reading comprehension, main idea, inference, close reading
+- Literary Analysis | literary analysis, theme, themes, symbolism, characterization, literary devices, metaphor, irony
+- Poetry | poetry, poem, poems, sonnet, meter, rhyme
+- Fiction & the Novel | novel, novels, fiction, short story, short stories, narrative, plot
+- Drama & Shakespeare | drama, shakespeare, hamlet, macbeth, tragedy, playwright
+- Essay Writing | essay, essays, thesis, argumentative essay, persuasive writing, research paper
+- Grammar & Style | grammar, punctuation, sentence structure, style, spelling
+- Rhetoric | rhetoric, rhetorical analysis, ethos, pathos, logos
+
+= Psychology | Psych, AP Psych, AP Psychology, IB Psychology, IB Psych, Psicología, Psicologia, Psychologie, 心理学, 심리학, علم النفس, मनोविज्ञान, Психология
+- Research Methods | research methods, experimental design, correlation, case study
+- Biological Psychology | biological psychology, neuroscience, brain, neurons, neurotransmitters
+- Sensation & Perception | sensation, perception, illusions, optical illusions
+- Learning & Memory | memory, conditioning, classical conditioning, operant conditioning, forgetting
+- Cognition & Intelligence | cognition, intelligence, iq, problem solving, language acquisition
+- Developmental Psychology | developmental psychology, child development, piaget, adolescence, attachment
+- Personality | personality, big five, personality traits, freud
+- Mental Health & Disorders | mental health, anxiety, depression, disorders, therapy
+- Social Psychology | social psychology, conformity, obedience, attitudes, prejudice
+
+= Philosophy & Logic | Philosophy, Logic, IB Philosophy, Theory of Knowledge, TOK, Ethics, Filosofía, Filosofia, Philosophie, 哲学, 철학, الفلسفة, दर्शनशास्त्र, Философия
+- Logic & Critical Thinking | logic, critical thinking, fallacies, logical fallacies, syllogism, deduction, induction
+- Ethics | ethics, morality, utilitarianism, kant, virtue ethics, moral philosophy
+- Epistemology | epistemology, skepticism, theory of knowledge, justified belief
+- Metaphysics | metaphysics, free will, existence, consciousness, personal identity
+- Political Philosophy | political philosophy, justice, social contract, locke, hobbes, rousseau
+- History of Philosophy | socrates, plato, aristotle, descartes, nietzsche, ancient philosophy
+
+= Foreign Languages | World Languages, Languages, Language Learning, Modern Languages, ESL, EFL, AP Spanish, AP French, AP Chinese, AP German, AP Japanese, AP Italian, IB Language B, Spanish, French, German, Chinese, Mandarin, Japanese, Korean, Arabic, Hindi, Russian, Italian, Portuguese, Idiomas, Lenguas Extranjeras, Langues étrangères, Fremdsprachen, Línguas Estrangeiras, Lingue Straniere, 外语, 外国語, 외국어, اللغات الأجنبية, विदेशी भाषाएँ, Иностранные языки
+- Vocabulary | vocabulary, vocab, phrases, flashcard vocabulary
+- Grammar & Conjugation | conjugation, conjugations, verb tenses, tenses, subjunctive, gender agreement
+- Listening & Speaking | listening, speaking, pronunciation, conversation, dialogue
+- Reading & Writing Practice | translation, translating, reading practice, writing practice
+- Culture & Society | culture, customs, traditions
+- Scripts & Writing Systems | alphabet, kanji, hiragana, katakana, hangul, pinyin, cyrillic, writing system
+
+= Art & Music | Art, Music, Arts, Fine Arts, Visual Arts, AP Art History, AP Music Theory, IB Visual Arts, IB Music, Arte, Música, Musica, Arts plastiques, Musique, Kunst, Musik, Artes, 艺术, 音乐, 美術, 音楽, 미술, 음악, الفن, الموسيقى, कला, संगीत, Искусство, Музыка
+- Art History | art history, renaissance art, impressionism, modern art, painters
+- Drawing & Painting | drawing, painting, sketching, watercolor, perspective drawing
+- Design & Color Theory | graphic design, color theory, typography, visual composition
+- Music Theory | music theory, scales, chords, harmony, intervals, key signatures, rhythm
+- Music History | music history, composers, classical music, baroque, mozart, beethoven, jazz
+- Instruments & Performance | piano, guitar, violin, singing, instrument, instruments
+- Photography & Media Arts | photography, film, filmmaking, digital art, animation
+
+= Health & Medicine | Health, Medicine, Medical, Nursing, Pre-Med, Premed, Health Science, PE, Physical Education, Salud, Medicina, Santé, Sante, Médecine, Gesundheit, Medizin, Saúde, Salute, 健康, 医学, 건강, 의학, الصحة, الطب, स्वास्थ्य, चिकित्सा, Здоровье, Медицина
+- Nutrition | nutrition, diet, vitamins, calories, macronutrients, healthy eating
+- Fitness & Exercise | fitness, exercise, physical education, sports, workout
+- Diseases & Immunity | disease, diseases, infection, infections, immune system, immunity, vaccines, vaccine, pandemic
+- Pharmacology | pharmacology, drugs, medication, medications, dosage, antibiotics
+- Mental & Emotional Wellbeing | wellbeing, well-being, mindfulness, sleep, stress management
+- First Aid & Safety | first aid, cpr, injury, injuries, emergency
+- Clinical Medicine | diagnosis, symptoms, clinical, patient care, physical exam
+- Public Health | public health, epidemiology, healthcare, health policy

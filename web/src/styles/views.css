@@ -1021,3 +1021,85 @@ dialog::backdrop {
   margin: 0;
   padding: 0 4px;
 }
+
+/* ---- syllabus drawer ---- */
+
+.syllabus-choices {
+  display: grid;
+  gap: 6px;
+  list-style: none;
+}
+
+.syllabus-choices li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.syllabus-choice {
+  flex: 1;
+  display: grid;
+  gap: 2px;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--card);
+  color: var(--ink);
+  text-align: left;
+}
+
+.syllabus-choice span {
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.syllabus-choice[aria-pressed='true'] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.syllabus-subjects {
+  display: grid;
+  gap: 4px;
+}
+
+.syllabus-subjects summary {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 0;
+  cursor: pointer;
+}
+
+.syllabus-subjects summary span {
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.syllabus-subjects ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 2px 0 8px;
+  list-style: none;
+}
+
+.syllabus .field textarea {
+  color: var(--ink);
+  font-size: 13px;
+  resize: vertical;
+}
+
+.syllabus-report {
+  display: grid;
+  gap: 4px;
+  font-size: 13px;
+  list-style: none;
+}
+
+.syllabus-report li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}

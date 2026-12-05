@@ -102,6 +102,15 @@ pub async fn dispatch_command(
         "delete_subject" => cmd_delete_subject(state, args),
         "delete_topic" => cmd_delete_topic(state, args),
 
+        "syllabus_list" => cmd_syllabus_list(state),
+        "syllabus_get_active" => to_json(state.db.active_syllabus()?),
+        "syllabus_set_active" => cmd_syllabus_set_active(state, args),
+        "syllabus_import_text" => cmd_syllabus_import_text(state, args),
+        "syllabus_import_file" => cmd_syllabus_import_file(state, args).await,
+        "syllabus_delete" => cmd_syllabus_delete(state, args),
+        "reclassify_uncategorized_explainers" => cmd_reclassify_uncategorized(state),
+        "reclassify_undo" => cmd_reclassify_undo(state, args),
+
         "list_explainers" => cmd_list_explainers(state, args),
         "get_explainer" => cmd_get_explainer(state, args),
         "open_explainer_showing" => cmd_open_explainer_showing(state, args),
@@ -725,6 +734,94 @@ fn cmd_delete_subject(state: &Arc<AppState>, args: Value) -> Result<Value, ApiEr
     state.db.delete_subject(id)?;
     state.emit(AppEvent::library_changed(None, None, None));
     Ok(json!({ "ok": true }))
+}
+
+/* ---------------- syllabus ---------------- */
+
+fn cmd_syllabus_list(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    Ok(json!({
+        "syllabi": state.db.list_syllabi()?,
+        "pendingUndoBatchId": state.db.pending_reclassify_undo()?,
+    }))
+}
+
+fn cmd_syllabus_set_active(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    to_json(state.db.set_active_syllabus(opt_str(&args, "id"))?)
+}
+
+/// Parses an outline offline and stores it (active unless `activate: false`).
+fn import_syllabus_text(
+    state: &Arc<AppState>,
+    text: &str,
+    name: Option<&str>,
+    activate: bool,
+) -> Result<Value, ApiError> {
+    if text.trim().is_empty() {
+        return Err(ApiError::bad_request("the syllabus is empty: paste its outline or choose a file"));
+    }
+    let subjects = db::parse_syllabus_outline(text, name.unwrap_or(""));
+    let name = name.map(str::to_string).unwrap_or_else(|| match subjects.as_slice() {
+        [only] => only.name.clone(),
+        _ => "School Syllabus".to_string(),
+    });
+    to_json(state.db.import_syllabus(&name, &subjects, activate)?)
+}
+
+fn cmd_syllabus_import_text(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let text = req_str(&args, "text")?;
+    if text.len() > db::MAX_SYLLABUS_TEXT_BYTES {
+        return Err(ApiError::bad_request("the syllabus is longer than 256 KB: paste its outline only"));
+    }
+    let activate = args.get("activate").and_then(Value::as_bool).unwrap_or(true);
+    import_syllabus_text(state, text, opt_str(&args, "name"), activate)
+}
+
+/// Reads a PDF, Word document, text/Markdown file or photo (on-device OCR) and imports it.
+async fn cmd_syllabus_import_file(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let filename = sanitize_filename(req_str(&args, "filename")?)?;
+    let mime_type = opt_str(&args, "mimeType").unwrap_or("").to_string();
+    let bytes = decode_base64_payload(req_str(&args, "dataBase64")?)?;
+    let activate = args.get("activate").and_then(Value::as_bool).unwrap_or(true);
+
+    let read_name = filename.clone();
+    let text = tokio::task::spawn_blocking(move || -> Result<String, tutor::TutorError> {
+        let processed = tutor::process_attachment(&read_name, &mime_type, &bytes)?;
+        match processed.kind {
+            AttachmentKind::Image => tutor::ocr_image_text(&bytes),
+            _ => Ok(processed.extracted_text.unwrap_or_default()),
+        }
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("syllabus read task failed: {e}")))?
+    .map_err(|e| ApiError::bad_request(e.to_string()))?;
+
+    if text.trim().is_empty() {
+        return Err(ApiError::bad_request(format!(
+            "no text could be read from {filename}: paste the outline instead"
+        )));
+    }
+    let stem = filename.rsplit_once('.').map_or(filename.as_str(), |(stem, _)| stem);
+    let name = opt_str(&args, "name").unwrap_or(stem);
+    import_syllabus_text(state, &text, Some(name), activate)
+}
+
+fn cmd_syllabus_delete(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    state.db.delete_syllabus(req_str(&args, "id")?)?;
+    Ok(json!({ "ok": true }))
+}
+
+fn cmd_reclassify_uncategorized(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    let report = state.db.reclassify_uncategorized_explainers()?;
+    if !report.moved.is_empty() {
+        state.emit(AppEvent::library_changed(None, None, None));
+    }
+    to_json(report)
+}
+
+fn cmd_reclassify_undo(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let restored = state.db.undo_reclassify(opt_str(&args, "batchId"))?;
+    state.emit(AppEvent::library_changed(None, None, None));
+    Ok(json!({ "restored": restored }))
 }
 
 fn cmd_delete_topic(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
@@ -1999,6 +2096,82 @@ pub async fn delete_topic(
     id: String,
 ) -> Result<Value, ApiError> {
     dispatch_command(&state, "delete_topic", json!({ "id": id })).await
+}
+
+#[tauri::command]
+pub async fn syllabus_list(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "syllabus_list", json!({})).await
+}
+
+#[tauri::command]
+pub async fn syllabus_get_active(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "syllabus_get_active", json!({})).await
+}
+
+#[tauri::command]
+pub async fn syllabus_set_active(
+    state: State<'_, Arc<AppState>>,
+    id: Option<String>,
+) -> Result<Value, ApiError> {
+    dispatch_command(&state, "syllabus_set_active", json!({ "id": id })).await
+}
+
+#[tauri::command]
+pub async fn syllabus_import_text(
+    state: State<'_, Arc<AppState>>,
+    text: String,
+    name: Option<String>,
+    activate: Option<bool>,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "syllabus_import_text",
+        json!({ "text": text, "name": name, "activate": activate }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn syllabus_import_file(
+    state: State<'_, Arc<AppState>>,
+    filename: String,
+    mime_type: Option<String>,
+    data_base64: String,
+    name: Option<String>,
+    activate: Option<bool>,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "syllabus_import_file",
+        json!({
+            "filename": filename,
+            "mimeType": mime_type,
+            "dataBase64": data_base64,
+            "name": name,
+            "activate": activate,
+        }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn syllabus_delete(state: State<'_, Arc<AppState>>, id: String) -> Result<Value, ApiError> {
+    dispatch_command(&state, "syllabus_delete", json!({ "id": id })).await
+}
+
+#[tauri::command]
+pub async fn reclassify_uncategorized_explainers(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Value, ApiError> {
+    dispatch_command(&state, "reclassify_uncategorized_explainers", json!({})).await
+}
+
+#[tauri::command]
+pub async fn reclassify_undo(
+    state: State<'_, Arc<AppState>>,
+    batch_id: Option<String>,
+) -> Result<Value, ApiError> {
+    dispatch_command(&state, "reclassify_undo", json!({ "batchId": batch_id })).await
 }
 
 #[tauri::command]

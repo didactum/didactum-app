@@ -9,6 +9,7 @@ use crate::error::DbError;
 
 const INIT_SQL: &str = include_str!("../migrations/001_init.sql");
 const TELEMETRY_QUEUE_SQL: &str = include_str!("../migrations/002_telemetry_queue.sql");
+const SYLLABUS_SQL: &str = include_str!("../migrations/003_syllabus.sql");
 
 /// Thread-safe handle to Didactum's local SQLite + FTS5 knowledge database.
 ///
@@ -123,6 +124,21 @@ fn apply_migrations(conn: &Connection) -> Result<(), DbError> {
     if version < 2 {
         conn.execute_batch(TELEMETRY_QUEUE_SQL)?;
         conn.execute_batch("PRAGMA user_version = 2;")?;
+    }
+    if version < 3 {
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let applied = conn
+            .execute_batch(SYLLABUS_SQL)
+            .map_err(DbError::from)
+            .and_then(|()| crate::syllabus::seed_standard_syllabus(conn))
+            .and_then(|()| conn.execute_batch("PRAGMA user_version = 3;").map_err(DbError::from));
+        match applied {
+            Ok(()) => conn.execute_batch("COMMIT;")?,
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(err);
+            }
+        }
     }
     Ok(())
 }

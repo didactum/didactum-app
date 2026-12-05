@@ -349,6 +349,50 @@ int32_t didactum_extract_pdf(
     }
 }
 
+/// Vision OCR of a photo (HEIC/JPEG/PNG...), EXIF-oriented, as NUL-terminated UTF-8 lines.
+int32_t didactum_ocr_image(const uint8_t *data, size_t len, char **out_utf8) {
+    if (data == NULL || len == 0 || out_utf8 == NULL) {
+        return -1;
+    }
+    *out_utf8 = NULL;
+
+    @autoreleasepool {
+        NSData *inputData = [NSData dataWithBytes:data length:len];
+        CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)inputData, NULL);
+        if (source == NULL || CGImageSourceGetCount(source) == 0) {
+            if (source != NULL) {
+                CFRelease(source);
+            }
+            return -2;
+        }
+        NSDictionary *thumbOpts = @{
+            (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+            (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
+            (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(4096),
+        };
+        CGImageRef image = CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)thumbOpts);
+        CFRelease(source);
+        if (image == NULL) {
+            return -3;
+        }
+        NSString *text = didactum_run_vision_ocr(image);
+        CGImageRelease(image);
+
+        const char *utf8 = [text UTF8String];
+        size_t textLen = (utf8 != NULL) ? strlen(utf8) : 0;
+        char *buf = (char *)malloc(textLen + 1);
+        if (buf == NULL) {
+            return -4;
+        }
+        if (textLen > 0) {
+            memcpy(buf, utf8, textLen);
+        }
+        buf[textLen] = '\0';
+        *out_utf8 = buf;
+        return 0;
+    }
+}
+
 void didactum_free_buf(void *ptr) {
     if (ptr != NULL) {
         free(ptr);

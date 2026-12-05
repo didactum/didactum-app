@@ -22,6 +22,24 @@ pub struct LibraryOutline {
     pub subjects: Vec<Subject>,
     pub recent_explainers: Vec<ExplainerSummary>,
     pub stats: Option<StudyStats>,
+    /// The active canonical syllabus lessons must be filed under; `None` when switched off.
+    #[serde(default)]
+    pub syllabus: Option<SyllabusOutline>,
+}
+
+/// The names the tutor may file under: the active syllabus' subjects and their units.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyllabusOutline {
+    pub name: String,
+    pub subjects: Vec<SyllabusOutlineSubject>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyllabusOutlineSubject {
+    pub name: String,
+    pub topics: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -68,6 +68,8 @@ mod macos_ffi {
             out_json_utf8: *mut *mut c_char,
         ) -> i32;
 
+        fn didactum_ocr_image(data: *const u8, len: usize, out_utf8: *mut *mut c_char) -> i32;
+
         fn didactum_free_buf(ptr: *mut c_void);
     }
 
@@ -108,6 +110,28 @@ mod macos_ffi {
         unsafe { didactum_free_buf(out_ptr.cast()) };
 
         Ok(jpeg)
+    }
+
+    pub fn ocr_image_text(bytes: &[u8]) -> Result<String, TutorError> {
+        if bytes.is_empty() {
+            return Err(TutorError::Media("empty image payload".to_string()));
+        }
+        let mut out: *mut c_char = std::ptr::null_mut();
+        // SAFETY: `bytes` is a valid slice; `out` receives a NUL-terminated UTF-8 buffer
+        // allocated via `malloc`, which we free via `didactum_free_buf`.
+        let rc = unsafe { didactum_ocr_image(bytes.as_ptr(), bytes.len(), &mut out) };
+        if rc != 0 || out.is_null() {
+            if !out.is_null() {
+                // SAFETY: `out` was allocated by `didactum_ocr_image`.
+                unsafe { didactum_free_buf(out.cast()) };
+            }
+            return Err(TutorError::Media(format!("macOS Vision OCR failed (rc={rc})")));
+        }
+        // SAFETY: `out` is a valid NUL-terminated C string from `didactum_ocr_image`.
+        let text = unsafe { CStr::from_ptr(out) }.to_string_lossy().into_owned();
+        // SAFETY: freeing buffer allocated by `didactum_ocr_image`.
+        unsafe { didactum_free_buf(out.cast()) };
+        Ok(text)
     }
 
     pub fn extract_pdf(
@@ -169,6 +193,19 @@ pub fn normalize_image_to_jpeg(bytes: &[u8], max_dim: u32) -> Result<Vec<u8>, Tu
             return Err(TutorError::Media("empty image payload".to_string()));
         }
         Ok(bytes.to_vec())
+    }
+}
+
+/// Read the text in a photo (a printed syllabus, a whiteboard) with on-device Vision OCR.
+pub fn ocr_image_text(bytes: &[u8]) -> Result<String, TutorError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_ffi::ocr_image_text(bytes)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = bytes;
+        Err(TutorError::Media("reading text from photos needs macOS".to_string()))
     }
 }
 
