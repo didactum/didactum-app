@@ -140,6 +140,42 @@ static BOOL didactum_kiosk_may_yield_to(NSString *bundleId) {
     return [g_airdrop_ui_ids containsObject:bundleId];
 }
 
+/// The frame the kiosk window should hold on `screen`: the whole screen minus the notch band
+/// (safeAreaInsets.top), bottom edge flush with the screen's bottom. Mirrored by
+/// `kiosk::fit_kiosk_frame` in Rust, which carries the unit tests.
+static NSRect didactum_kiosk_target_frame_for_screen(NSScreen *screen) {
+    NSRect f = screen.frame;
+    if (@available(macOS 12.0, *)) {
+        CGFloat safeTop = screen.safeAreaInsets.top;
+        if (safeTop > 0 && safeTop < f.size.height) {
+            f.size.height -= safeTop;
+        }
+    }
+    return f;
+}
+
+/// Places `win` on its screen and undoes AppKit's constrainFrameRect: when it pushed a titled
+/// window down (notch band, or a menu bar that is not hidden yet): the bottom never sits below
+/// the screen's bottom edge.
+static void didactum_kiosk_fit_window(NSWindow *win) {
+    if (win == nil) {
+        return;
+    }
+    NSScreen *screen = win.screen ?: [NSScreen mainScreen];
+    if (screen == nil) {
+        return;
+    }
+    NSRect target = didactum_kiosk_target_frame_for_screen(screen);
+    [win setFrame:target display:YES animate:NO];
+    NSRect actual = [win frame];
+    if (actual.origin.y < screen.frame.origin.y) {
+        CGFloat cut = screen.frame.origin.y - actual.origin.y;
+        NSRect clamped = NSMakeRect(screen.frame.origin.x, screen.frame.origin.y, actual.size.width,
+                                    fmax(200.0, actual.size.height - cut));
+        [win setFrame:clamped display:YES animate:NO];
+    }
+}
+
 static void didactum_reassert_kiosk_main_thread(void) {
     if (atomic_load(&g_kiosk_locked) == 0 || NSApp == nil) {
         return;
@@ -154,10 +190,7 @@ static void didactum_reassert_kiosk_main_thread(void) {
 
     NSWindow *mainWin = g_main_window;
     if (mainWin != nil) {
-        NSScreen *targetScreen = mainWin.screen ?: [NSScreen mainScreen];
-        if (targetScreen != nil) {
-            [mainWin setFrame:targetScreen.frame display:YES animate:NO];
-        }
+        didactum_kiosk_fit_window(mainWin);
         [mainWin setLevel:(NSMainMenuWindowLevel - 1)];
         [mainWin makeKeyAndOrderFront:nil];
     }
@@ -234,10 +267,7 @@ static void didactum_register_observers(void) {
                     }
                     NSWindow *mainWin = g_main_window;
                     if (mainWin != nil) {
-                        NSScreen *targetScreen = mainWin.screen ?: [NSScreen mainScreen];
-                        if (targetScreen != nil) {
-                            [mainWin setFrame:targetScreen.frame display:YES animate:NO];
-                        }
+                        didactum_kiosk_fit_window(mainWin);
                         didactum_rebuild_shields(mainWin);
                         [mainWin makeKeyAndOrderFront:nil];
                     }
@@ -490,10 +520,20 @@ int32_t didactum_kiosk_enter(void *ns_window_ptr) {
         // Level 23 (NSMainMenuWindowLevel - 1) so NSOpenPanel/NSSavePanel can sit at 24 above us.
         [win setLevel:(NSMainMenuWindowLevel - 1)];
 
-        NSScreen *targetScreen = win.screen ?: [NSScreen mainScreen];
-        if (targetScreen != nil) {
-            [win setFrame:targetScreen.frame display:YES animate:NO];
-        }
+        didactum_kiosk_fit_window(win);
+        // HideDock | HideMenuBar settle on a later runloop pass; re-fit once they have, so
+        // constrainFrameRect: no longer clamps against the old menu bar.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (atomic_load(&g_kiosk_locked) != 0) {
+                didactum_kiosk_fit_window(g_main_window);
+            }
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (atomic_load(&g_kiosk_locked) != 0) {
+                didactum_kiosk_fit_window(g_main_window);
+            }
+        });
 
         didactum_rebuild_shields(win);
         didactum_register_observers();
