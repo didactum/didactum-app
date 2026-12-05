@@ -10,7 +10,7 @@ use ::http::Method;
 use crate::catalog::validate_model_dir;
 use crate::error::{OmlxError, Result};
 use crate::hardware::free_disk_bytes;
-use crate::http::{self, Server};
+use crate::http::{self, Failure, RetryPolicy, Server};
 use crate::installer::{byte_progress, emit, ProgressSink};
 
 pub(crate) const HF_ENDPOINT: &str = "https://huggingface.co";
@@ -41,25 +41,28 @@ struct RepoFile {
 
 /// Download a repository into `models_dir/owner/name`. Work happens in a hidden
 /// folder, resumes across attempts and is moved into place only when complete.
+/// Each file retries per `file_retry`; each metadata request per `metadata_retry`.
 pub(crate) async fn direct(
     endpoint: &str,
     repo_id: &str,
     models_dir: &Path,
     progress: &ProgressSink,
+    file_retry: &RetryPolicy,
+    metadata_retry: &RetryPolicy,
 ) -> Result<()> {
     let (owner, name) = split_repo_id(repo_id)?;
     let endpoint = endpoint.trim_end_matches('/');
     let destination = models_dir.join(owner).join(name);
     emit(progress, "resolving", format!("Looking up {repo_id}"), None);
 
-    let revision = get_json(&format!("{endpoint}/api/models/{repo_id}/revision/main"))
+    let revision = get_json(&format!("{endpoint}/api/models/{repo_id}/revision/main"), metadata_retry)
         .await?
         .0["sha"]
         .as_str()
         .filter(|sha| !sha.is_empty() && sha.chars().all(|c| c.is_ascii_hexdigit()))
         .ok_or_else(|| OmlxError::Unavailable("the repository has no revision".into()))?
         .to_string();
-    let files = list_files(endpoint, repo_id, &revision).await?;
+    let files = list_files(endpoint, repo_id, &revision, metadata_retry).await?;
 
     let staging = models_dir
         .join(".downloads")
@@ -96,12 +99,14 @@ pub(crate) async fn direct(
             );
             let report = report.clone();
             let before = completed;
-            http::download(
+            http::download_with_retry_policy(
                 &url,
                 &target,
                 Some(file.size),
                 file.sha256.as_deref(),
+                false,
                 &move |done| report(before + done),
+                file_retry,
             )
             .await?;
         }
@@ -135,33 +140,45 @@ fn prepare_staging(staging: &Path, destination: &Path, revision: &str) -> Result
     std::fs::write(&marker, revision).map_err(OmlxError::io("record download revision"))
 }
 
-async fn get_json(url: &str) -> Result<(serde_json::Value, http::Headers)> {
+/// GET a Hugging Face JSON document, retrying a transient hiccup per `policy`.
+async fn get_json(url: &str, policy: &RetryPolicy) -> Result<(serde_json::Value, http::Headers)> {
+    http::with_retry(policy, "Hugging Face metadata", || get_json_once(url)).await
+}
+
+async fn get_json_once(url: &str) -> std::result::Result<(serde_json::Value, http::Headers), Failure> {
     let response = http::send(http::Request::get(url)).await?;
     match response.status.as_u16() {
         200 => {
             let headers = response.headers.clone();
             Ok((response.json().await?, headers))
         }
-        401 | 403 => Err(OmlxError::NotFound(
+        401 | 403 => Err(Failure::permanent(OmlxError::NotFound(
             "that Hugging Face repository does not exist or needs access".into(),
-        )),
-        404 => Err(OmlxError::NotFound(
-            "that Hugging Face repository does not exist".into(),
-        )),
-        status => Err(OmlxError::Unavailable(format!(
-            "Hugging Face answered HTTP {status}"
         ))),
+        404 => Err(Failure::permanent(OmlxError::NotFound(
+            "that Hugging Face repository does not exist".into(),
+        ))),
+        status => Err(Failure::status(
+            response.status,
+            &response.headers,
+            OmlxError::Unavailable(format!("Hugging Face answered HTTP {status}")),
+        )),
     }
 }
 
-async fn list_files(endpoint: &str, repo_id: &str, revision: &str) -> Result<Vec<RepoFile>> {
+async fn list_files(
+    endpoint: &str,
+    repo_id: &str,
+    revision: &str,
+    policy: &RetryPolicy,
+) -> Result<Vec<RepoFile>> {
     let mut next = Some(format!(
         "{endpoint}/api/models/{repo_id}/tree/{revision}?recursive=true"
     ));
     let mut files = Vec::new();
     for _page in 0..50 {
         let Some(url) = next.take() else { break };
-        let (listing, headers) = get_json(&url).await?;
+        let (listing, headers) = get_json(&url, policy).await?;
         for entry in listing.as_array().into_iter().flatten() {
             if entry["type"] != "file" {
                 continue;

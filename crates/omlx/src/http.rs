@@ -1,6 +1,7 @@
 //! Small HTTP/1.1 client on hyper + rustls (ring). One connection per request:
 //! the callers make a handful of requests, not a stream of them.
 
+use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,6 +25,149 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_REDIRECTS: usize = 10;
 const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
 const USER_AGENT: &str = "didactum";
+
+/// Tries [`download`] makes before a transient failure is surfaced.
+pub(crate) const DOWNLOAD_MAX_ATTEMPTS: u32 = 4;
+
+/// How a transfer recovers from a transient failure: a dropped, stalled or cut-short
+/// connection, a timeout, or HTTP 408, 429, 500, 502, 503 or 504. Anything else (401, 403,
+/// 404, a refused redirect, a local disk error) fails at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryPolicy {
+    /// Tries in total, the first included.
+    pub max_attempts: u32,
+    /// Wait before the second try; each later wait is `growth` times the one before.
+    pub first_backoff: Duration,
+    pub growth: u32,
+    /// A `Retry-After` on HTTP 429 or 503 replaces the backoff, up to this ceiling.
+    pub max_retry_after: Duration,
+    /// Clean re-fetches from byte 0 after a size or SHA-256 mismatch.
+    pub integrity_refetches: u32,
+}
+
+impl RetryPolicy {
+    /// Model and installer downloads: 4 tries, 1 s, 2 s, 4 s apart, and one clean re-fetch.
+    pub const DOWNLOAD: Self = Self {
+        max_attempts: DOWNLOAD_MAX_ATTEMPTS,
+        first_backoff: Duration::from_secs(1),
+        growth: 2,
+        max_retry_after: Duration::from_secs(30),
+        integrity_refetches: 1,
+    };
+
+    /// Hugging Face metadata: 3 tries, 500 ms then 1500 ms apart.
+    pub const METADATA: Self = Self {
+        max_attempts: 3,
+        first_backoff: Duration::from_millis(500),
+        growth: 3,
+        max_retry_after: Duration::from_secs(30),
+        integrity_refetches: 0,
+    };
+
+    /// The wait before retry number `retry` (1 for the second try).
+    fn delay(&self, retry: u32, retry_after: Option<Duration>) -> Duration {
+        retry_after.map_or_else(
+            || {
+                self.first_backoff
+                    .saturating_mul(self.growth.saturating_pow(retry.saturating_sub(1)))
+            },
+            |wait| wait.min(self.max_retry_after),
+        )
+    }
+}
+
+/// A failed try, and whether another could succeed.
+#[derive(Debug)]
+pub(crate) struct Failure {
+    pub error: OmlxError,
+    transient: bool,
+    retry_after: Option<Duration>,
+}
+
+impl Failure {
+    pub fn permanent(error: OmlxError) -> Self {
+        Self {
+            error,
+            transient: false,
+            retry_after: None,
+        }
+    }
+
+    /// An error status: transient for 408, 429 and 5xx gateway trouble, with the
+    /// server's `Retry-After` honoured on 429 and 503.
+    pub fn status(status: StatusCode, headers: &Headers, error: OmlxError) -> Self {
+        let code = status.as_u16();
+        Self {
+            error,
+            transient: matches!(code, 408 | 429 | 500 | 502 | 503 | 504),
+            retry_after: matches!(code, 429 | 503)
+                .then(|| retry_after(headers))
+                .flatten(),
+        }
+    }
+}
+
+impl From<OmlxError> for Failure {
+    /// The network said no (reset, timeout, stall, cut short): try again. A refusal this
+    /// client made on purpose, a bad URL or a local IO error will not change: stop.
+    fn from(error: OmlxError) -> Self {
+        let transient = match &error {
+            OmlxError::Unavailable(why) => ![
+                "refusing",
+                "too many redirects",
+                "redirect without a location",
+                "response too large",
+                "invalid JSON response",
+            ]
+            .iter()
+            .any(|permanent| why.starts_with(permanent)),
+            _ => false,
+        };
+        Self {
+            error,
+            transient,
+            retry_after: None,
+        }
+    }
+}
+
+/// Run `attempt` until it succeeds, retrying transient failures (and integrity failures,
+/// from scratch) as `policy` allows. `what` names the transfer in the log, never a path.
+pub(crate) async fn with_retry<T, F, Fut>(policy: &RetryPolicy, what: &str, mut attempt: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = std::result::Result<T, Failure>>,
+{
+    let mut tries = 1;
+    let mut refetches = 0;
+    loop {
+        let failure = match attempt().await {
+            Ok(value) => return Ok(value),
+            Err(failure) => failure,
+        };
+        let delay = if failure.transient && tries < policy.max_attempts {
+            tries += 1;
+            policy.delay(tries - 1, failure.retry_after)
+        } else if matches!(failure.error, OmlxError::Integrity(_))
+            && refetches < policy.integrity_refetches
+        {
+            // The corrupt partial file is already gone: start again from byte 0.
+            refetches += 1;
+            Duration::ZERO
+        } else {
+            return Err(failure.error);
+        };
+        tracing::warn!(
+            what,
+            tries,
+            refetches,
+            delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+            error = %failure.error,
+            "transfer failed; retrying"
+        );
+        tokio::time::sleep(delay).await;
+    }
+}
 
 pub(crate) struct Request<'a> {
     pub method: Method,
@@ -193,6 +337,11 @@ fn parse(url: &str) -> Result<Target> {
             .path_and_query()
             .map_or_else(|| "/".to_string(), |p| p.as_str().to_string()),
     })
+}
+
+/// `url` names a loopback host (and parses).
+pub(crate) fn is_loopback_url(url: &str) -> bool {
+    parse(url).is_ok_and(|target| is_loopback(&target.host))
 }
 
 fn is_loopback(host: &str) -> bool {
@@ -382,7 +531,8 @@ impl Sha256 {
 
 /// Download `url` to `destination`, resuming from `destination.part` and checking
 /// size and digest before the final name appears. `progress` receives the bytes
-/// present so far.
+/// present so far. Transient failures are retried per [`RetryPolicy::DOWNLOAD`], each
+/// retry resuming the `.part` file with `Range`.
 pub(crate) async fn download(
     url: &str,
     destination: &Path,
@@ -402,6 +552,48 @@ pub(crate) async fn download_with(
     allow_remote_http: bool,
     progress: &(dyn Fn(u64) + Send + Sync),
 ) -> Result<()> {
+    download_with_retry_policy(
+        url,
+        destination,
+        size,
+        sha256,
+        allow_remote_http,
+        progress,
+        &RetryPolicy::DOWNLOAD,
+    )
+    .await
+}
+
+/// `download_with` under an explicit retry policy.
+pub(crate) async fn download_with_retry_policy(
+    url: &str,
+    destination: &Path,
+    size: Option<u64>,
+    sha256: Option<&str>,
+    allow_remote_http: bool,
+    progress: &(dyn Fn(u64) + Send + Sync),
+    policy: &RetryPolicy,
+) -> Result<()> {
+    let what = destination
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    with_retry(policy, &what, || {
+        download_once(url, destination, size, sha256, allow_remote_http, progress)
+    })
+    .await
+}
+
+/// One try: resume the `.part` file, then verify it whole.
+async fn download_once(
+    url: &str,
+    destination: &Path,
+    size: Option<u64>,
+    sha256: Option<&str>,
+    allow_remote_http: bool,
+    progress: &(dyn Fn(u64) + Send + Sync),
+) -> std::result::Result<(), Failure> {
     let mut part = destination.as_os_str().to_owned();
     part.push(".part");
     let part = std::path::PathBuf::from(part);
@@ -438,10 +630,12 @@ pub(crate) async fn download_with(
             hasher = Sha256::new()?;
             done = 0;
         } else if !response.status.is_success() {
-            return Err(OmlxError::Unavailable(format!(
-                "download failed with HTTP {}",
-                response.status.as_u16()
-            )));
+            let code = response.status.as_u16();
+            return Err(Failure::status(
+                response.status,
+                &response.headers,
+                OmlxError::Unavailable(format!("download failed with HTTP {code}")),
+            ));
         }
         let mut file = tokio::fs::OpenOptions::new()
             .create(true)
@@ -451,7 +645,16 @@ pub(crate) async fn download_with(
             .open(&part)
             .await
             .map_err(OmlxError::io("create download file"))?;
-        while let Some(chunk) = response.chunk().await? {
+        loop {
+            let chunk = match response.chunk().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(error) => {
+                    // Land what arrived before the next try measures the file to resume it.
+                    let _ = file.flush().await;
+                    return Err(error.into());
+                }
+            };
             file.write_all(&chunk)
                 .await
                 .map_err(OmlxError::io("write download"))?;
@@ -467,7 +670,7 @@ pub(crate) async fn download_with(
     let size_ok = size.is_none_or(|total| total == done);
     if !size_ok && size.is_some_and(|total| done < total) {
         // Keep the partial file: the next attempt resumes it.
-        return Err(OmlxError::Unavailable("download was cut short".into()));
+        return Err(OmlxError::Unavailable("download was cut short".into()).into());
     }
     let digest_ok = sha256.is_none_or(|expected| expected.eq_ignore_ascii_case(&hasher.finish()));
     if !size_ok || !digest_ok {
@@ -481,9 +684,11 @@ pub(crate) async fn download_with(
                 .unwrap_or_default()
                 .to_string_lossy(),
             if size_ok { "SHA-256" } else { "size" }
-        )));
+        ))
+        .into());
     }
     tokio::fs::rename(&part, destination)
         .await
-        .map_err(OmlxError::io("finish download"))
+        .map_err(OmlxError::io("finish download"))?;
+    Ok(())
 }

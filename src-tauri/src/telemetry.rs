@@ -812,6 +812,14 @@ impl Telemetry {
                 extra.insert("http_status".into(), status.into());
                 "omlx_http_error"
             }
+            OmlxFault::SelfHealed { attempt } => {
+                extra.insert("attempt".into(), attempt.into());
+                "omlx_self_healed"
+            }
+            OmlxFault::HealCircuitOpen { restarts } => {
+                extra.insert("restarts".into(), restarts.into());
+                "omlx_heal_circuit_open"
+            }
         };
         self.record_error(category, extra);
     }
@@ -971,7 +979,10 @@ impl Telemetry {
                 ("omlx_startup_timeout", "oMLX did not answer before the startup deadline".into(), None)
             }
             OmlxFault::Oom507 => ("omlx_oom_507", "oMLX ran out of memory loading a model (HTTP 507)".into(), None),
-            OmlxFault::Auth401 | OmlxFault::Http(_) => return false,
+            OmlxFault::Auth401
+            | OmlxFault::Http(_)
+            | OmlxFault::SelfHealed { .. }
+            | OmlxFault::HealCircuitOpen { .. } => return false,
         };
         self.record_diagnostic("omlx_crash", category, &summary, log_lines, uptime_s)
     }

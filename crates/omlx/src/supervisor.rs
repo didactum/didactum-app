@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{HashSet, VecDeque};
+use std::future::Future;
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::os::unix::process::ExitStatusExt;
@@ -9,7 +10,7 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use http::Method;
+use ::http::Method;
 use protocol::constants::omlx_defaults;
 use protocol::{HardwareProfile, OmlxStatus};
 use rand::RngCore;
@@ -23,7 +24,8 @@ use crate::discover::{
 use crate::download::{self, AdminOutcome};
 use crate::error::{OmlxError, Result};
 use crate::hardware::{free_disk_bytes, probe_hardware};
-use crate::http::Server;
+use crate::http::{self, Server};
+pub use crate::http::RetryPolicy;
 use crate::installer::{
     cleanup_temp_app, compare_versions, detect_omlx_binary, detect_omlx_version,
     detect_omlx_version_cached, emit, emit_error, extract_semver, swap_app_bundle, DetectedBinary,
@@ -48,9 +50,102 @@ pub enum OmlxFault {
     Auth401,
     /// Any other error status from the server.
     Http(u16),
+    /// The self-heal loop restarted a managed server that had crashed; `attempt` counts
+    /// restarts within the current [`HealPolicy::window`].
+    SelfHealed { attempt: u32 },
+    /// The server crashed again after `restarts` automatic restarts within the window, so
+    /// self-healing stopped until the window frees up or the user starts it.
+    HealCircuitOpen { restarts: u32 },
 }
 
 pub type FaultObserver = Arc<dyn Fn(OmlxFault) + Send + Sync>;
+
+/// When the self-heal loop may restart a crashed managed server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HealPolicy {
+    /// Automatic restarts allowed within `window`; one more crash opens the circuit.
+    pub max_restarts: usize,
+    pub window: Duration,
+    /// Wait before restart 1, 2, 3, ...; the last entry repeats.
+    pub backoff: Vec<Duration>,
+}
+
+impl Default for HealPolicy {
+    /// 3 restarts per 10 minutes, waiting 2 s, 5 s, then 15 s.
+    fn default() -> Self {
+        Self {
+            max_restarts: 3,
+            window: Duration::from_secs(10 * 60),
+            backoff: [2, 5, 15].map(Duration::from_secs).to_vec(),
+        }
+    }
+}
+
+/// What [`OmlxSupervisor::heal_if_crashed`] found and did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HealOutcome {
+    /// The server is running (or was started meanwhile by someone else).
+    Healthy,
+    /// Nothing to heal: no managed server was ever started here, or a discovered one is in use.
+    NotManaged,
+    /// The user stopped the server; it stays stopped.
+    UserStopped,
+    /// Strict Offline Mode keeps the loop off a non-loopback external server.
+    Offline,
+    /// The configured external server answered again and is attached.
+    Reattached,
+    /// The crashed managed server was restarted and answers.
+    Healed { attempt: u32 },
+    /// Too many restarts within the window: not restarting for now.
+    CircuitOpen,
+    Failed(String),
+}
+
+/// Recent automatic restarts, for the circuit breaker.
+#[derive(Debug, Default)]
+struct HealTracker {
+    recent: VecDeque<Instant>,
+    /// The open circuit was already reported, so it is reported once per opening.
+    open_reported: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Admission {
+    Restart { attempt: u32, delay: Duration },
+    Open { newly: bool, restarts: u32 },
+}
+
+impl HealTracker {
+    /// Admit and record a restart at `now`, or refuse it while the window is full.
+    fn admit(&mut self, now: Instant, policy: &HealPolicy) -> Admission {
+        while self
+            .recent
+            .front()
+            .is_some_and(|at| now.saturating_duration_since(*at) >= policy.window)
+        {
+            self.recent.pop_front();
+        }
+        let count = self.recent.len();
+        let restarts = u32::try_from(count).unwrap_or(u32::MAX);
+        if count >= policy.max_restarts {
+            let newly = !self.open_reported;
+            self.open_reported = true;
+            return Admission::Open { newly, restarts };
+        }
+        self.open_reported = false;
+        self.recent.push_back(now);
+        let delay = policy
+            .backoff
+            .get(count)
+            .or(policy.backoff.last())
+            .copied()
+            .unwrap_or_default();
+        Admission::Restart {
+            attempt: restarts.saturating_add(1),
+            delay,
+        }
+    }
+}
 
 /// Lines kept in [`LogRing`].
 pub const LOG_RING_LINES: usize = 30;
@@ -237,6 +332,10 @@ struct State {
     trusts_remote_code: bool,
     /// When the managed server was spawned, for the uptime of a crash.
     launched_at: Option<Instant>,
+    /// `start` brought a managed server up at least once, so a crash may be healed.
+    ever_started: bool,
+    /// The user stopped the server: the self-heal loop leaves it alone until `start`.
+    stopped_by_user: bool,
 }
 
 impl State {
@@ -258,6 +357,7 @@ struct Inner {
     downloads: Mutex<HashSet<String>>,
     fault_observer: Mutex<Option<FaultObserver>>,
     log_ring: Arc<LogRing>,
+    heal: Mutex<HealTracker>,
 }
 
 impl Drop for Inner {
@@ -279,6 +379,9 @@ pub struct OmlxSupervisor {
     stop_grace: Duration,
     hf_endpoint: String,
     discovery_candidates: Option<Vec<DiscoveryCandidate>>,
+    download_retry: RetryPolicy,
+    metadata_retry: RetryPolicy,
+    heal_policy: HealPolicy,
 }
 
 enum Health {
@@ -306,11 +409,15 @@ impl OmlxSupervisor {
                 downloads: Mutex::new(HashSet::new()),
                 fault_observer: Mutex::new(None),
                 log_ring: Arc::new(LogRing::new()),
+                heal: Mutex::new(HealTracker::default()),
             }),
             startup_timeout: Duration::from_secs(180),
             stop_grace: Duration::from_secs(3),
             hf_endpoint: download::HF_ENDPOINT.to_string(),
             discovery_candidates: None,
+            download_retry: RetryPolicy::DOWNLOAD,
+            metadata_retry: RetryPolicy::METADATA,
+            heal_policy: HealPolicy::default(),
         }
     }
 
@@ -324,6 +431,19 @@ impl OmlxSupervisor {
     /// Use a Hugging Face mirror for direct downloads.
     pub fn with_hf_endpoint(mut self, endpoint: impl Into<String>) -> Self {
         self.hf_endpoint = endpoint.into();
+        self
+    }
+
+    /// How direct downloads retry each file and each metadata request.
+    pub fn with_retry_policies(mut self, files: RetryPolicy, metadata: RetryPolicy) -> Self {
+        self.download_retry = files;
+        self.metadata_retry = metadata;
+        self
+    }
+
+    /// When [`Self::heal_if_crashed`] may restart a crashed server.
+    pub fn with_heal_policy(mut self, policy: HealPolicy) -> Self {
+        self.heal_policy = policy;
         self
     }
 
@@ -379,6 +499,12 @@ impl OmlxSupervisor {
             }
             OmlxFault::Auth401 => "[didactum] oMLX rejected the API key (HTTP 401)".into(),
             OmlxFault::Http(status) => format!("[didactum] oMLX answered HTTP {status}"),
+            OmlxFault::SelfHealed { attempt } => {
+                format!("[didactum] oMLX restarted after a crash (automatic restart {attempt})")
+            }
+            OmlxFault::HealCircuitOpen { restarts } => format!(
+                "[didactum] oMLX crashed again after {restarts} automatic restarts; not restarting it for now"
+            ),
         };
         ring.push(&note);
     }
@@ -580,7 +706,13 @@ impl OmlxSupervisor {
         if self.external_url().is_some() {
             let status = self.refresh_health().await;
             return match status.running {
-                true => Ok(status),
+                true => {
+                    let mut state = self.state();
+                    if state.generation == generation {
+                        state.stopped_by_user = false;
+                    }
+                    Ok(status)
+                }
                 false => {
                     Err(OmlxError::Unavailable(status.last_error.unwrap_or_else(
                         || "the external oMLX is not reachable".into(),
@@ -589,7 +721,8 @@ impl OmlxSupervisor {
             };
         }
         self.reap();
-        if self.state().process.is_none() {
+        let launched = self.state().process.is_none();
+        if launched {
             if let Err(error) = self.launch(generation).await {
                 let mut state = self.state();
                 // A start the user cancelled is not a fault to display.
@@ -597,6 +730,19 @@ impl OmlxSupervisor {
                     state.last_error = Some(error.to_string());
                 }
                 return Err(error);
+            }
+        }
+        {
+            let mut state = self.state();
+            if state.generation == generation && state.process.is_some() {
+                state.ever_started = true;
+                state.stopped_by_user = false;
+                drop(state);
+                // A start the user asked for gets a fresh restart budget.
+                if launched {
+                    *self.inner.heal.lock().unwrap_or_else(PoisonError::into_inner) =
+                        HealTracker::default();
+                }
             }
         }
         Ok(self.status())
@@ -929,6 +1075,7 @@ impl OmlxSupervisor {
             let mut state = self.state();
             state.generation += 1;
             state.last_error = None;
+            state.stopped_by_user = true;
         }
         let result = self.terminate().await;
         // A start in flight sees the new generation; wait until it has cleaned
@@ -1181,7 +1328,15 @@ impl OmlxSupervisor {
         }
 
         let models_dir = &self.inner.config.models_dir;
-        download::direct(&self.hf_endpoint, repo_id, models_dir, progress).await?;
+        download::direct(
+            &self.hf_endpoint,
+            repo_id,
+            models_dir,
+            progress,
+            &self.download_retry,
+            &self.metadata_retry,
+        )
+        .await?;
         if !external && models_dir_has_qwen4(models_dir) && self.restart_to_trust_remote_code().await? {
             return Ok(());
         }
@@ -1224,6 +1379,138 @@ impl OmlxSupervisor {
     pub fn close_watchdog_stdin(&self) {
         if let Some(process) = self.state().process.as_mut() {
             process.close_stdin();
+        }
+    }
+
+    /// Restart a managed server that crashed, or re-attach a configured external one that
+    /// came back. Never touches a server the user stopped, never downloads, and in Strict
+    /// Offline Mode contacts nothing but loopback. Restarts go through the circuit breaker
+    /// of [`HealPolicy`]; each one, and each opening of the circuit, is reported as a fault.
+    pub async fn heal_if_crashed(&self) -> HealOutcome {
+        self.reap();
+        if let Some(url) = self.configured_external_url() {
+            return self.reattach_external(&url).await;
+        }
+        // A start, stop or restart is under way; it owns the server right now.
+        if self.inner.lifecycle.try_lock().is_err() {
+            return HealOutcome::Healthy;
+        }
+        let generation = {
+            let state = self.state();
+            if state.discovered.is_some() || !state.ever_started {
+                return HealOutcome::NotManaged;
+            }
+            if state.stopped_by_user {
+                return HealOutcome::UserStopped;
+            }
+            if state.process.is_some() {
+                return HealOutcome::Healthy;
+            }
+            state.generation
+        };
+
+        let admission = self
+            .inner
+            .heal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .admit(Instant::now(), &self.heal_policy);
+        let (attempt, delay) = match admission {
+            Admission::Restart { attempt, delay } => (attempt, delay),
+            Admission::Open { newly, restarts } => {
+                if newly {
+                    tracing::warn!(restarts, "oMLX keeps crashing; automatic restarts paused");
+                    self.report(OmlxFault::HealCircuitOpen { restarts });
+                }
+                return HealOutcome::CircuitOpen;
+            }
+        };
+        tracing::warn!(
+            attempt,
+            delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+            "oMLX crashed; restarting it"
+        );
+        tokio::time::sleep(delay).await;
+
+        let _lifecycle = self.inner.lifecycle.lock().await;
+        self.reap();
+        {
+            let state = self.state();
+            if state.stopped_by_user || state.generation != generation {
+                return HealOutcome::UserStopped;
+            }
+            if state.process.is_some() {
+                return HealOutcome::Healthy;
+            }
+        }
+        match self.launch(generation).await {
+            Ok(()) => {
+                self.report(OmlxFault::SelfHealed { attempt });
+                HealOutcome::Healed { attempt }
+            }
+            Err(error) => {
+                let why = error.to_string();
+                let mut state = self.state();
+                if state.generation == generation {
+                    state.last_error = Some(why.clone());
+                }
+                drop(state);
+                tracing::warn!(attempt, "oMLX did not come back after an automatic restart");
+                HealOutcome::Failed(why)
+            }
+        }
+    }
+
+    async fn reattach_external(&self, url: &str) -> HealOutcome {
+        let (stopped, connected, offline) = {
+            let state = self.state();
+            (state.stopped_by_user, state.connected, state.offline_mode)
+        };
+        if stopped {
+            return HealOutcome::UserStopped;
+        }
+        if connected {
+            return HealOutcome::Healthy;
+        }
+        if offline && !http::is_loopback_url(url) {
+            return HealOutcome::Offline;
+        }
+        let status = self.refresh_health().await;
+        if status.running {
+            HealOutcome::Reattached
+        } else {
+            HealOutcome::Failed(
+                status
+                    .last_error
+                    .unwrap_or_else(|| "the external oMLX is not reachable".into()),
+            )
+        }
+    }
+
+    /// Every `interval`, notice a managed server that died and heal it (see
+    /// [`Self::heal_if_crashed`]), until `cancel` completes. The loop borrows this
+    /// supervisor, so a spawned loop keeps the server's owner alive until cancelled.
+    pub async fn run_self_heal_loop(&self, interval: Duration, cancel: impl Future<Output = ()>) {
+        tokio::pin!(cancel);
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut cancel => return,
+                () = tokio::time::sleep(interval) => {}
+            }
+            let outcome = tokio::select! {
+                biased;
+                () = &mut cancel => return,
+                outcome = self.heal_if_crashed() => outcome,
+            };
+            match outcome {
+                HealOutcome::Healed { attempt } => {
+                    tracing::info!(attempt, "oMLX is back after a crash");
+                }
+                HealOutcome::Reattached => tracing::info!("the external oMLX is back"),
+                HealOutcome::Failed(_) => tracing::debug!("oMLX self-heal did not succeed"),
+                _ => {}
+            }
         }
     }
 }
@@ -1511,6 +1798,22 @@ fn encode_segment(segment: &str) -> String {
 #[cfg(test)]
 mod learner_tests {
     use super::*;
+
+    #[test]
+    fn the_heal_circuit_reopens_once_the_oldest_restart_leaves_the_window() {
+        let policy = HealPolicy::default();
+        let mut tracker = HealTracker::default();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let restart = |attempt, delay| Admission::Restart { attempt, delay: Duration::from_secs(delay) };
+        assert_eq!(tracker.admit(at(0), &policy), restart(1, 2));
+        assert_eq!(tracker.admit(at(60), &policy), restart(2, 5));
+        assert_eq!(tracker.admit(at(120), &policy), restart(3, 15));
+        assert_eq!(tracker.admit(at(180), &policy), Admission::Open { newly: true, restarts: 3 });
+        assert_eq!(tracker.admit(at(599), &policy), Admission::Open { newly: false, restarts: 3 });
+        // Ten minutes after the first restart, one slot is free again.
+        assert_eq!(tracker.admit(at(600), &policy), restart(3, 15));
+    }
 
     #[test]
     fn the_log_ring_keeps_the_newest_30_lines_with_minted_keys_masked() {
