@@ -459,10 +459,11 @@ async fn live_real_agy_seatbelt_smoke_and_blocks_run_command() {
         "expected agy models to return at least one model"
     );
 
+    let raw_ids = status.available_raw_model_ids();
     let model = status
         .models
         .iter()
-        .find(|m| m.id == "gemini-4-neon-low")
+        .find(|m| m.id == "gemini-4-neon")
         .or_else(|| status.models.first())
         .expect("model")
         .id
@@ -478,6 +479,7 @@ async fn live_real_agy_seatbelt_smoke_and_blocks_run_command() {
             effort: "low".to_string(),
             offline_mode: false,
             binary_path: None,
+            available_raw_ids: raw_ids.clone(),
         },
         &cancel,
         |delta| streamed.push_str(&delta),
@@ -501,6 +503,7 @@ async fn live_real_agy_seatbelt_smoke_and_blocks_run_command() {
             effort: "low".to_string(),
             offline_mode: false,
             binary_path: None,
+            available_raw_ids: raw_ids,
         },
         &cancel,
         |delta| cmd_streamed.push_str(&delta),

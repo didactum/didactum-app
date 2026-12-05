@@ -1907,6 +1907,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
             model: String,
             effort: String,
             binary_path: Option<std::path::PathBuf>,
+            available_raw_ids: Vec<String>,
         },
     }
 
@@ -1924,6 +1925,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                 "The agy CLI is not installed on this Mac.",
             ));
         }
+        let available_raw_ids = agy_status.available_raw_model_ids();
         let agy_model = settings
             .agy_model
             .clone()
@@ -1940,6 +1942,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
             model: agy_model,
             effort: agy_effort,
             binary_path: agy_status.binary_path.map(std::path::PathBuf::from),
+            available_raw_ids,
         }
     } else {
         let base_url = state.omlx.base_url().ok_or_else(|| {
@@ -2037,6 +2040,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                 model,
                 effort,
                 binary_path,
+                available_raw_ids,
             } => {
                 let host = AppTutorHost::for_profile(Arc::clone(&bg_state), profile)
                     .for_model(model.clone(), effort != "low");
@@ -2049,6 +2053,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                         effort,
                         offline_mode: false,
                         binary_path,
+                        available_raw_ids,
                     };
                     match crate::agy::stream_agy_chat(agy_req, &cancel_for_agy, move |delta| {
                         on_delta(delta);

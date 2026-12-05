@@ -9,6 +9,7 @@
 //! - Layer 2: NDJSON stream tool-violation kill switch (kills the child PID immediately on any
 //!   `step_type == "tool"` event).
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -48,6 +49,10 @@ pub const KIOSK_LOCKDOWN_SETTINGS: &str = r#"{"allowNonWorkspaceAccess":false,"t
 pub struct AgyModel {
     pub id: String,
     pub label: String,
+    #[serde(default)]
+    pub efforts: Vec<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub variant_ids: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -72,6 +77,72 @@ impl AgyStatus {
             error: None,
         }
     }
+
+    /// Returns every raw CLI model ID represented by the discovered grouped models.
+    pub fn available_raw_model_ids(&self) -> Vec<String> {
+        let mut ids = Vec::new();
+        for model in &self.models {
+            if model.variant_ids.is_empty() {
+                ids.push(model.id.clone());
+            } else {
+                for &effort in VALID_EFFORTS {
+                    if let Some(raw) = model.variant_ids.get(effort) {
+                        ids.push(raw.clone());
+                    }
+                }
+            }
+        }
+        ids
+    }
+}
+
+/// Splits a trailing `-<effort>` suffix (where `<effort>` is in [`VALID_EFFORTS`]) from a raw
+/// `agy` model ID, returning `Some((base_id, effort))`.
+pub fn split_effort_suffix(id: &str) -> Option<(&str, &str)> {
+    let (base, suffix) = id.rsplit_once('-')?;
+    if !base.is_empty() && is_valid_effort(suffix) {
+        Some((base, suffix))
+    } else {
+        None
+    }
+}
+
+fn effort_rank(effort: &str) -> Option<usize> {
+    VALID_EFFORTS.iter().position(|&e| e == effort)
+}
+
+fn strip_effort_label_suffix(label: &str) -> String {
+    let trimmed = label.trim();
+    if let Some(open) = trimmed.rfind('(') {
+        if trimmed.ends_with(')') {
+            let inner = trimmed[open + 1..trimmed.len() - 1]
+                .trim()
+                .to_ascii_lowercase();
+            if is_valid_effort(&inner) {
+                return trimmed[..open].trim_end().to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Picks the closest available effort in `available` for `requested`, using the canonical order
+/// `low < medium < high < xhigh < max` (ties prefer the lower effort).
+fn pick_closest_effort<'a>(requested: &str, available: &[&'a str]) -> Option<&'a str> {
+    if available.is_empty() {
+        return None;
+    }
+    if let Some(&exact) = available.iter().find(|&&e| e == requested) {
+        return Some(exact);
+    }
+    let req_rank = effort_rank(requested).unwrap_or(1);
+    available
+        .iter()
+        .copied()
+        .min_by_key(|&cand| {
+            let rank = effort_rank(cand).unwrap_or(usize::MAX);
+            (rank.abs_diff(req_rank), rank)
+        })
 }
 
 pub fn valid_efforts_vec() -> Vec<String> {
@@ -126,6 +197,9 @@ pub struct AgyChatRequest {
     pub effort: String,
     pub offline_mode: bool,
     pub binary_path: Option<PathBuf>,
+    /// Raw model IDs discovered from `agy models` so `(model, effort)` resolves cleanly without
+    /// ever passing a conflicting `--model <base>-<effort>` + `--effort <other>` pair.
+    pub available_raw_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -223,7 +297,7 @@ impl AgyManager {
     }
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
@@ -292,11 +366,18 @@ pub fn probe_agy_binary_with(
     fallbacks.into_iter().find(|p| is_executable_file(p))
 }
 
-/// Parses tab-separated `<model_id>\t<Display Name>` lines from `agy models` output, skipping
-/// status lines (such as `Fetching available models...`), blank lines, and invalid entries.
+/// Parses tab-separated `<model_id>\t<Display Name>` lines from `agy models` output into
+/// deduplicated base models with their supported efforts list and raw variant IDs.
+///
+/// For example, `gemini-4-neon-high`, `gemini-4-neon-xhigh`, `gemini-4-neon-medium`, and
+/// `gemini-4-neon-low` collapse into one [`AgyModel`] with `id: "gemini-4-neon"`,
+/// `label: "Gemini 4 Neon"`, and `efforts: ["low", "medium", "high", "xhigh"]`.
+/// Standalone models without an effort suffix (such as `gemini-pro-orchestrator-neon`) keep
+/// `efforts: []`.
 pub fn parse_agy_models_output(stdout: &str) -> Vec<AgyModel> {
-    let mut models = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut models: Vec<AgyModel> = Vec::new();
+    let mut base_index: HashMap<String, usize> = HashMap::new();
+    let mut seen_raw = std::collections::HashSet::new();
 
     for raw_line in stdout.lines() {
         // Strip carriage returns in case a spinner prefix appeared on the same line.
@@ -312,12 +393,49 @@ pub fn parse_agy_models_output(stdout: &str) -> Vec<AgyModel> {
         if !is_valid_model_id(id) || label.is_empty() {
             continue;
         }
-        if seen.insert(id.to_string()) {
+        if !seen_raw.insert(id.to_string()) {
+            continue;
+        }
+
+        if let Some((base_id, effort)) = split_effort_suffix(id) {
+            let base_label = strip_effort_label_suffix(label);
+            let idx = *base_index.entry(base_id.to_string()).or_insert_with(|| {
+                let next = models.len();
+                models.push(AgyModel {
+                    id: base_id.to_string(),
+                    label: base_label,
+                    efforts: Vec::new(),
+                    variant_ids: HashMap::new(),
+                });
+                next
+            });
+            let entry = &mut models[idx];
+            entry
+                .variant_ids
+                .insert(effort.to_string(), id.to_string());
+            if !entry.efforts.iter().any(|e| e == effort) {
+                entry.efforts.push(effort.to_string());
+            }
+        } else if let Some(&idx) = base_index.get(id) {
+            // Standalone row appeared after an effort-suffixed row with the same base id; keep
+            // the grouped entry intact.
+            let _ = idx;
+        } else {
+            let next = models.len();
+            base_index.insert(id.to_string(), next);
             models.push(AgyModel {
                 id: id.to_string(),
                 label: label.to_string(),
+                efforts: Vec::new(),
+                variant_ids: HashMap::new(),
             });
         }
+    }
+
+    for model in &mut models {
+        model
+            .efforts
+            .sort_by_key(|e| effort_rank(e).unwrap_or(usize::MAX));
     }
 
     models
@@ -385,19 +503,19 @@ pub async fn discover_agy() -> AgyStatus {
     }
 }
 
-/// Resolved executable target for running `agy` under Seatbelt.
+/// Resolved executable target for running a CLI binary under Seatbelt.
 ///
-/// Homebrew Cask (`brew install --cask antigravity-cli`) installs `/opt/homebrew/bin/agy` as a
-/// `#!/bin/sh` `command_wrapper` that sets `AGY_CLI_DISABLE_AUTO_UPDATE` and `exec`s the real
-/// Mach-O binary in `/opt/homebrew/Caskroom/antigravity-cli/<ver>/antigravity`. Seatbelt denies
-/// `/bin/sh` execution by design, so we unwrap simple shell wrappers in Rust before invoking
-/// `sandbox-exec` and launch the real Mach-O binary directly with zero relaxation of Seatbelt.
+/// Homebrew Cask shims (e.g. `/opt/homebrew/bin/agy` as a `#!/bin/sh` `command_wrapper`) and
+/// symlinked binaries (e.g. `~/.local/bin/claude -> ~/.local/share/claude/versions/<ver>`) are
+/// unwrapped in Rust before invoking `sandbox-exec` so Seatbelt never needs `/bin/sh`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedAgyExec {
+pub struct ResolvedExec {
     pub raw_path: PathBuf,
     pub exec_path: PathBuf,
     pub extra_env: Vec<(String, String)>,
 }
+
+pub type ResolvedAgyExec = ResolvedExec;
 
 fn is_valid_env_key(key: &str) -> bool {
     let mut chars = key.chars();
@@ -576,7 +694,7 @@ fn parse_shell_wrapper(script: &str, script_dir: &Path) -> Option<(PathBuf, Vec<
 
 /// Resolves symlinks and simple `#!/bin/sh` `exec` wrappers (such as Homebrew Cask
 /// `command_wrapper` shims) to the underlying Mach-O binary so Seatbelt never needs `/bin/sh`.
-pub fn resolve_agy_exec(binary: &Path) -> ResolvedAgyExec {
+pub fn resolve_exec_target(binary: &Path) -> ResolvedExec {
     let mut current = std::fs::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf());
     let mut extra_env = Vec::new();
 
@@ -609,22 +727,31 @@ pub fn resolve_agy_exec(binary: &Path) -> ResolvedAgyExec {
         current = next_canonical;
     }
 
-    ResolvedAgyExec {
+    ResolvedExec {
         raw_path: binary.to_path_buf(),
         exec_path: current,
         extra_env,
     }
 }
 
+/// Alias of [`resolve_exec_target`] kept for backwards compatibility.
+pub fn resolve_agy_exec(binary: &Path) -> ResolvedAgyExec {
+    resolve_exec_target(binary)
+}
+
 /// Computes an optional parent package directory when `canonical_binary` differs from
-/// `binary_path` (e.g. a Homebrew symlink or Caskroom wrapper).
+/// `binary_path` (e.g. a Homebrew symlink, Caskroom wrapper, or versioned install dir).
 pub fn resolve_cellar_dir(binary_path: &Path, canonical_binary: &Path) -> Option<PathBuf> {
     if binary_path == canonical_binary {
         return None;
     }
     let parent = canonical_binary.parent()?;
-    // If `<pkg>/bin/agy`, grant the package root `<pkg>` so adjacent dyld/runtime files load.
-    if parent.file_name().and_then(|n| n.to_str()) == Some("bin") {
+    // If `<pkg>/bin/<exe>` or `<pkg>/versions/<ver>`, grant the package root `<pkg>` so adjacent
+    // dyld/runtime files load cleanly under Seatbelt.
+    if matches!(
+        parent.file_name().and_then(|n| n.to_str()),
+        Some("bin" | "versions")
+    ) {
         if let Some(pkg_root) = parent.parent() {
             return Some(pkg_root.to_path_buf());
         }
@@ -835,15 +962,83 @@ fn seatbelt_bypass_allowed() -> bool {
             .is_some_and(|v| !v.trim().is_empty())
 }
 
-/// Builds the locked-down Layer 1 arguments passed to `agy`.
-pub fn build_agy_cli_args(model: &str, effort: &str, prompt: &str) -> Vec<String> {
-    vec![
-        "--output-format".to_string(),
-        "stream-json".to_string(),
-        "--model".to_string(),
-        model.to_string(),
-        "--effort".to_string(),
-        effort.to_string(),
+/// Resolves `(requested_model, requested_effort)` against the discovered raw `agy` model IDs
+/// into the exact `(cli_model, optional_cli_effort)` pair that avoids `agy`'s
+/// `--model <id>-<effort> conflicts with --effort=<other>` rejection.
+///
+/// Rules:
+/// - Strips any stale `-low/-medium/-high/-xhigh/-max` suffix from `requested_model` to find
+///   its base ID.
+/// - If `available_raw_ids` contains effort-suffixed variants for that base ID, selects the
+///   matching variant (clamping to the closest available effort if `requested_effort` is not
+///   supported by that base model) and OMITS `--effort`.
+/// - Otherwise, if `requested_model` itself ends with an effort suffix, passes it as-is and
+///   OMITS `--effort`.
+/// - Only emits `--effort <level>` when the resolved model ID does NOT end with an effort suffix.
+pub fn resolve_agy_cli_invocation(
+    requested_model: &str,
+    requested_effort: &str,
+    available_raw_ids: &[String],
+) -> (String, Option<String>) {
+    let base = split_effort_suffix(requested_model)
+        .map(|(b, _)| b)
+        .unwrap_or(requested_model);
+
+    let mut variants: HashMap<&str, &str> = HashMap::new();
+    for raw in available_raw_ids {
+        if let Some((raw_base, raw_effort)) = split_effort_suffix(raw) {
+            if raw_base == base {
+                variants.insert(raw_effort, raw.as_str());
+            }
+        }
+    }
+
+    if !variants.is_empty() {
+        let available_efforts: Vec<&str> = variants.keys().copied().collect();
+        if let Some(chosen_effort) = pick_closest_effort(requested_effort, &available_efforts) {
+            if let Some(&variant_id) = variants.get(chosen_effort) {
+                return (variant_id.to_string(), None);
+            }
+        }
+    }
+
+    if split_effort_suffix(requested_model).is_some() {
+        return (requested_model.to_string(), None);
+    }
+
+    (
+        requested_model.to_string(),
+        Some(requested_effort.to_string()),
+    )
+}
+
+/// Resolves the model/effort pair into the `--model` (and optional `--effort`) CLI flags.
+pub fn resolve_agy_cli_args(
+    requested_model: &str,
+    requested_effort: &str,
+    available_raw_ids: &[String],
+) -> Vec<String> {
+    let (model, effort_opt) =
+        resolve_agy_cli_invocation(requested_model, requested_effort, available_raw_ids);
+    let mut args = vec!["--model".to_string(), model];
+    if let Some(effort) = effort_opt {
+        args.push("--effort".to_string());
+        args.push(effort);
+    }
+    args
+}
+
+/// Builds the locked-down Layer 1 arguments passed to `agy`, resolving effort-suffixed models
+/// cleanly so `--model` and `--effort` never conflict.
+pub fn build_agy_cli_args_with_models(
+    model: &str,
+    effort: &str,
+    prompt: &str,
+    available_raw_ids: &[String],
+) -> Vec<String> {
+    let mut args = vec!["--output-format".to_string(), "stream-json".to_string()];
+    args.extend(resolve_agy_cli_args(model, effort, available_raw_ids));
+    args.extend([
         "--mode".to_string(),
         "accept-edits".to_string(),
         "--sandbox".to_string(),
@@ -851,7 +1046,14 @@ pub fn build_agy_cli_args(model: &str, effort: &str, prompt: &str) -> Vec<String
         "--settings".to_string(),
         KIOSK_LOCKDOWN_SETTINGS.to_string(),
         format!("-p={prompt}"),
-    ]
+    ]);
+    args
+}
+
+/// Builds the locked-down Layer 1 arguments passed to `agy` when no discovered raw model list
+/// is available.
+pub fn build_agy_cli_args(model: &str, effort: &str, prompt: &str) -> Vec<String> {
+    build_agy_cli_args_with_models(model, effort, prompt, &[])
 }
 
 /// Runs a single contained `agy` chat turn with all 4 Kiosk safety layers enforced.
@@ -894,7 +1096,12 @@ where
     let resolved = resolve_agy_exec(&binary);
 
     let work = TempWorkDir::create()?;
-    let agy_args = build_agy_cli_args(&req.model, &req.effort, &req.prompt);
+    let agy_args = build_agy_cli_args_with_models(
+        &req.model,
+        &req.effort,
+        &req.prompt,
+        &req.available_raw_ids,
+    );
 
     let mut cmd = build_contained_command(&resolved, &work.path, &agy_args)?;
     for (k, v) in &resolved.extra_env {
@@ -1117,33 +1324,110 @@ mod tests {
     }
 
     #[test]
-    fn parses_agy_models_output_and_skips_status_lines() {
+    fn parses_agy_models_output_into_grouped_base_models_and_skips_status_lines() {
         let raw = "\
 Fetching available models...\n\
 \n\
 gemini-4-neon-high\tGemini 4 Neon (High)\n\
+gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n\
 gemini-4-neon-medium\tGemini 4 Neon (Medium)\n\
+gemini-4-neon-low\tGemini 4 Neon (Low)\n\
+gemini-4-carbon-medium\tGemini 4 Carbon (Medium)\n\
+gemini-4-carbon-high\tGemini 4 Carbon (High)\n\
+gemini-4-carbon-low\tGemini 4 Carbon (Low)\n\
+gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n\
+gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)\n\
+gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)\n\
+gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n\
+gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n\
+gemini-pro-orchestrator\tOrchestrator (Carbon)\n\
+gemini-pro-orchestrator-argon\tOrchestrator (Argon)\n\
+claude-opus-5-5-low\tClaude Opus 5.5 (Low)\n\
 claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)\n\
+claude-opus-5-5-high\tClaude Opus 5.5 (High)\n\
+claude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)\n\
 claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)\n\
 claude-sonnet-5-5-medium\tDuplicate Ignored\n\
 bad id with spaces\tShould Skip\n\
 -leading-dash\tShould Skip\n\
-\r⠋ Spinner...\rclaude-opus-5-5-high\tClaude Opus 5.5 (High)\n\
+\r⠋ Spinner...\rclaude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)\n\
 ";
         let models = parse_agy_models_output(raw);
         let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(
             ids,
             vec![
-                "gemini-4-neon-high",
-                "gemini-4-neon-medium",
-                "claude-opus-5-5-medium",
-                "claude-sonnet-5-5-medium",
-                "claude-opus-5-5-high",
+                "gemini-4-neon",
+                "gemini-4-carbon",
+                "gemini-4-hydrogen",
+                "gemini-pro-orchestrator-neon",
+                "gemini-pro-orchestrator",
+                "gemini-pro-orchestrator-argon",
+                "claude-opus-5-5",
+                "claude-sonnet-5-5",
             ]
         );
-        assert_eq!(models[0].label, "Gemini 4 Neon (High)");
-        assert_eq!(models[3].label, "Claude Sonnet 5.5 (Medium)");
+        assert_eq!(models[0].label, "Gemini 4 Neon");
+        assert_eq!(models[0].efforts, vec!["low", "medium", "high", "xhigh"]);
+        assert_eq!(
+            models[0].variant_ids.get("xhigh").map(String::as_str),
+            Some("gemini-4-neon-xhigh")
+        );
+
+        assert_eq!(models[1].label, "Gemini 4 Carbon");
+        assert_eq!(models[1].efforts, vec!["low", "medium", "high"]);
+
+        assert_eq!(models[3].label, "Orchestrator (Neon)");
+        assert!(models[3].efforts.is_empty());
+        assert!(models[3].variant_ids.is_empty());
+
+        assert_eq!(models[7].label, "Claude Sonnet 5.5");
+        assert_eq!(models[7].efforts, vec!["low", "medium", "high"]);
+    }
+
+    #[test]
+    fn resolves_agy_cli_args_without_effort_suffix_conflicts() {
+        let raw_ids: Vec<String> = [
+            "gemini-4-neon-low",
+            "gemini-4-neon-medium",
+            "gemini-4-neon-high",
+            "gemini-4-neon-xhigh",
+            "gemini-4-carbon-low",
+            "gemini-4-carbon-medium",
+            "gemini-4-carbon-high",
+            "gemini-4-hydrogen-low",
+            "gemini-4-hydrogen-medium",
+            "gemini-4-hydrogen-high",
+            "gemini-4-hydrogen-xhigh",
+            "gemini-pro-orchestrator",
+            "gemini-pro-orchestrator-neon",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+        // Stale suffixed model + different requested effort -> swaps suffix & omits --effort.
+        let args = resolve_agy_cli_args("gemini-4-hydrogen-high", "medium", &raw_ids);
+        assert_eq!(args, vec!["--model", "gemini-4-hydrogen-medium"]);
+
+        // Clean base model + requested effort -> picks matching variant & omits --effort.
+        let args = resolve_agy_cli_args("gemini-4-hydrogen", "low", &raw_ids);
+        assert_eq!(args, vec!["--model", "gemini-4-hydrogen-low"]);
+
+        // Unsupported effort on model -> clamps cleanly to closest available effort & omits --effort.
+        let args = resolve_agy_cli_args("gemini-4-carbon", "xhigh", &raw_ids);
+        assert_eq!(args, vec!["--model", "gemini-4-carbon-high"]);
+
+        // Standalone model without effort variants -> passes --effort alongside --model.
+        let args = resolve_agy_cli_args("gemini-pro-orchestrator", "medium", &raw_ids);
+        assert_eq!(
+            args,
+            vec!["--model", "gemini-pro-orchestrator", "--effort", "medium"]
+        );
+
+        // Without discovered variants, a suffixed model still omits --effort to prevent conflicts.
+        let args = resolve_agy_cli_args("gemini-4-hydrogen-high", "medium", &[]);
+        assert_eq!(args, vec!["--model", "gemini-4-hydrogen-high"]);
     }
 
     #[test]
@@ -1251,6 +1535,7 @@ bad id with spaces\tShould Skip\n\
         assert!(args.contains(&"accept-edits".to_string()));
         assert!(args.contains(&"--settings".to_string()));
         assert!(args.contains(&"-p=Explain gravity".to_string()));
+        assert!(!args.contains(&"--effort".to_string()));
         assert!(!args.iter().any(|a| a.contains("dangerously-skip-permissions")));
     }
 
@@ -1307,6 +1592,7 @@ bad id with spaces\tShould Skip\n\
                 effort: "medium".to_string(),
                 offline_mode: true,
                 binary_path: Some(script),
+                available_raw_ids: Vec::new(),
             },
             &cancel,
             |_| {},
@@ -1341,6 +1627,7 @@ echo '{"event":"result","result":{"status":"SUCCESS","response":"Force = mass * 
                 effort: "high".to_string(),
                 offline_mode: false,
                 binary_path: Some(script),
+                available_raw_ids: Vec::new(),
             },
             &cancel,
             |delta| chunks.push(delta),
@@ -1384,6 +1671,7 @@ echo escaped > {}
                 effort: "medium".to_string(),
                 offline_mode: false,
                 binary_path: Some(script),
+                available_raw_ids: Vec::new(),
             },
             &cancel,
             |_| {},
@@ -1430,6 +1718,7 @@ sleep 15
                 effort: "low".to_string(),
                 offline_mode: false,
                 binary_path: Some(script),
+                available_raw_ids: Vec::new(),
             },
             &cancel,
             |_| {},
