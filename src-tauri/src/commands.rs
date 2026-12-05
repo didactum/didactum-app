@@ -89,6 +89,10 @@ pub async fn dispatch_command(
         "omlx_check_update" => cmd_omlx_check_update(state).await,
         "omlx_update" => cmd_omlx_update(state).await,
 
+        "agy_status" => cmd_agy_status(state).await,
+        "agy_refresh_models" => cmd_agy_refresh_models(state).await,
+        "set_inference_selection" => cmd_set_inference_selection(state, args).await,
+
         "app_update_status" => to_json(state.updater.status()),
         "app_update_check" => cmd_app_update_check(state).await,
         "app_update_stage" => cmd_app_update_stage(state).await,
@@ -174,6 +178,7 @@ fn is_status_poll(cmd: &str) -> bool {
             | "get_settings"
             | "omlx_status"
             | "omlx_models"
+            | "agy_status"
             | "app_update_status"
             | "app_update_resume"
             | "kiosk_status"
@@ -491,6 +496,107 @@ fn store_update_source(state: &Arc<AppState>, value: &Value) -> Result<(), ApiEr
         _ => return Err(ApiError::bad_request("update source must be a string or null")),
     };
     state.set_setting("update_url", &stored)
+}
+
+/* ---------------- agy (on-device CLI, Kiosk-safe) ---------------- */
+
+fn agy_status_payload(
+    status: &crate::agy::AgyStatus,
+    settings: &crate::state::AppSettings,
+) -> Value {
+    let selected_model = settings
+        .agy_model
+        .clone()
+        .or_else(|| status.default_model.clone());
+    json!({
+        "installed": status.installed,
+        "binaryPath": status.binary_path,
+        "models": status.models,
+        "defaultModel": status.default_model,
+        "efforts": status.efforts,
+        "error": status.error,
+        "engineProvider": settings.engine_provider,
+        "agyModel": selected_model,
+        "agyEffort": settings.agy_effort,
+        "offlineMode": settings.offline_mode,
+    })
+}
+
+async fn cmd_agy_status(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    let status = state.agy.status().await;
+    let settings = state.get_settings()?;
+    Ok(agy_status_payload(&status, &settings))
+}
+
+async fn cmd_agy_refresh_models(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    let status = state.agy.refresh().await;
+    let settings = state.get_settings()?;
+    Ok(agy_status_payload(&status, &settings))
+}
+
+/// Switches between local `omlx` and Kiosk-safe `agy`, and selects the `agy` model and reasoning
+/// effort. Intentionally allowed while Kiosk Mode is locked (never checks `state.kiosk.is_active()`).
+async fn cmd_set_inference_selection(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let provider = req_str(&args, "provider")?;
+    if !matches!(provider, crate::agy::PROVIDER_OMLX | crate::agy::PROVIDER_AGY) {
+        return Err(ApiError::bad_request(
+            "provider must be either 'omlx' or 'agy'",
+        ));
+    }
+
+    let agy_model = opt_str(&args, "agyModel").or_else(|| opt_str(&args, "agy_model"));
+    let agy_effort = opt_str(&args, "agyEffort").or_else(|| opt_str(&args, "agy_effort"));
+
+    if let Some(model) = agy_model {
+        if !crate::agy::is_valid_model_id(model) {
+            return Err(ApiError::bad_request(format!(
+                "invalid agy model identifier '{model}'"
+            )));
+        }
+    }
+
+    if let Some(effort) = agy_effort {
+        if !crate::agy::is_valid_effort(effort) {
+            return Err(ApiError::bad_request(format!(
+                "invalid agy effort '{effort}' (expected one of: {})",
+                crate::agy::VALID_EFFORTS.join(", ")
+            )));
+        }
+    }
+
+    let current_settings = state.get_settings()?;
+    let agy_status = state.agy.status().await;
+
+    if provider == crate::agy::PROVIDER_AGY {
+        if current_settings.offline_mode {
+            return Err(ApiError::new(
+                ErrorCode::Forbidden,
+                crate::agy::OFFLINE_FORBIDDEN_MSG,
+            ));
+        }
+        if !agy_status.installed {
+            return Err(ApiError::unavailable(
+                "The agy CLI is not installed on this Mac.",
+            ));
+        }
+    }
+
+    state.set_setting("engine_provider", &Value::String(provider.to_string()))?;
+
+    if let Some(model) = agy_model {
+        state.set_setting("agy_model", &Value::String(model.to_string()))?;
+    } else if provider == crate::agy::PROVIDER_AGY && current_settings.agy_model.is_none() {
+        if let Some(default_model) = agy_status.default_model.as_deref() {
+            state.set_setting("agy_model", &Value::String(default_model.to_string()))?;
+        }
+    }
+
+    if let Some(effort) = agy_effort {
+        state.set_setting("agy_effort", &Value::String(effort.to_string()))?;
+    }
+
+    let updated = state.get_settings()?;
+    Ok(agy_status_payload(&agy_status, &updated))
 }
 
 fn update_inputs(state: &Arc<AppState>) -> Result<(Option<String>, bool), ApiError> {
@@ -1788,14 +1894,67 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
     let profile = state.profiles.active();
     let db = profile.db.clone();
     let conv = db.get_conversation(&conversation_id)?;
-    let base_url = state.omlx.base_url().ok_or_else(|| {
-        ApiError::unavailable(
-            "oMLX is not running. Start oMLX or configure DIDACTUM_OMLX_URL before chatting.",
-        )
-    })?;
-    let api_key = state.omlx.api_key().unwrap_or_default();
-    let model = resolve_active_model(state)?;
-    let thinking_enabled = state.get_settings()?.thinking_enabled;
+    let settings = state.get_settings()?;
+    let thinking_enabled = settings.thinking_enabled;
+
+    enum ChatBackend {
+        Omlx {
+            base_url: String,
+            api_key: String,
+            model: String,
+        },
+        Agy {
+            model: String,
+            effort: String,
+            binary_path: Option<std::path::PathBuf>,
+        },
+    }
+
+    let backend = if settings.engine_provider == crate::agy::PROVIDER_AGY {
+        // Layer 3 — Strict Offline Mode blocks cloud models before anything spawns.
+        if settings.offline_mode {
+            return Err(ApiError::new(
+                ErrorCode::Forbidden,
+                crate::agy::OFFLINE_FORBIDDEN_MSG,
+            ));
+        }
+        let agy_status = state.agy.status().await;
+        if !agy_status.installed {
+            return Err(ApiError::unavailable(
+                "The agy CLI is not installed on this Mac.",
+            ));
+        }
+        let agy_model = settings
+            .agy_model
+            .clone()
+            .or(agy_status.default_model)
+            .ok_or_else(|| {
+                ApiError::unavailable("No agy model is available. Refresh models and try again.")
+            })?;
+        let agy_effort = if crate::agy::is_valid_effort(&settings.agy_effort) {
+            settings.agy_effort.clone()
+        } else {
+            crate::agy::DEFAULT_EFFORT.to_string()
+        };
+        ChatBackend::Agy {
+            model: agy_model,
+            effort: agy_effort,
+            binary_path: agy_status.binary_path.map(std::path::PathBuf::from),
+        }
+    } else {
+        let base_url = state.omlx.base_url().ok_or_else(|| {
+            ApiError::unavailable(
+                "oMLX is not running. Start oMLX or configure DIDACTUM_OMLX_URL before chatting.",
+            )
+        })?;
+        let api_key = state.omlx.api_key().unwrap_or_default();
+        let model = resolve_active_model(state)?;
+        ChatBackend::Omlx {
+            base_url,
+            api_key,
+            model,
+        }
+    };
 
     let history = db.list_messages(&conversation_id)?;
 
@@ -1838,14 +1997,6 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
     let user_prompt_for_title = content.clone();
 
     tokio::spawn(async move {
-        let host = AppTutorHost::for_profile(Arc::clone(&bg_state), profile)
-            .for_model(model.clone(), thinking_enabled);
-        let client_cfg = InklingClientConfig::new(base_url, api_key, model)
-            .with_affinity_key(format!("didactum-{bg_conv_id}"))
-            .with_thinking(thinking_enabled);
-        let client = InklingClient::new(client_cfg);
-        let engine = TutorEngine::new(client);
-
         let (turn_tx, mut turn_rx) = tokio::sync::mpsc::unbounded_channel::<TutorStreamEvent>();
         let fwd_state = Arc::clone(&bg_state);
         let fwd_handle = tokio::spawn(async move {
@@ -1867,7 +2018,60 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
             cancel: cancel.clone(),
         };
 
-        let result = engine.run_turn(req, &host, &turn_tx).await;
+        let result = match backend {
+            ChatBackend::Omlx {
+                base_url,
+                api_key,
+                model,
+            } => {
+                let host = AppTutorHost::for_profile(Arc::clone(&bg_state), profile)
+                    .for_model(model.clone(), thinking_enabled);
+                let client_cfg = InklingClientConfig::new(base_url, api_key, model)
+                    .with_affinity_key(format!("didactum-{bg_conv_id}"))
+                    .with_thinking(thinking_enabled);
+                let client = InklingClient::new(client_cfg);
+                let engine = TutorEngine::new(client);
+                engine.run_turn(req, &host, &turn_tx).await
+            }
+            ChatBackend::Agy {
+                model,
+                effort,
+                binary_path,
+            } => {
+                let host = AppTutorHost::for_profile(Arc::clone(&bg_state), profile)
+                    .for_model(model.clone(), effort != "low");
+                let cancel_for_agy = cancel.clone();
+                let telemetry_state = Arc::clone(&bg_state);
+                tutor::run_external_turn(req, &host, &turn_tx, move |prompt, mut on_delta| async move {
+                    let agy_req = crate::agy::AgyChatRequest {
+                        prompt,
+                        model,
+                        effort,
+                        offline_mode: false,
+                        binary_path,
+                    };
+                    match crate::agy::stream_agy_chat(agy_req, &cancel_for_agy, move |delta| {
+                        on_delta(delta);
+                    })
+                    .await
+                    {
+                        Ok(resp) => Ok(tutor::ExternalTurnResult {
+                            usage: Some(resp.usage.to_stream_usage()),
+                            timing: resp.timing,
+                        }),
+                        Err(err) => {
+                            if matches!(err, crate::agy::AgyChatError::SecurityViolation { .. }) {
+                                telemetry_state
+                                    .telemetry
+                                    .record_error("kiosk_error", serde_json::Map::new());
+                            }
+                            Err(err.to_tutor_error())
+                        }
+                    }
+                })
+                .await
+            }
+        };
         drop(turn_tx);
         let _ = fwd_handle.await;
 
@@ -2243,6 +2447,35 @@ pub async fn omlx_set_active_model(
         &state,
         "omlx_set_active_model",
         json!({ "modelId": model_id }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn agy_status(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "agy_status", json!({})).await
+}
+
+#[tauri::command]
+pub async fn agy_refresh_models(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "agy_refresh_models", json!({})).await
+}
+
+#[tauri::command]
+pub async fn set_inference_selection(
+    state: State<'_, Arc<AppState>>,
+    provider: String,
+    agy_model: Option<String>,
+    agy_effort: Option<String>,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "set_inference_selection",
+        json!({
+            "provider": provider,
+            "agyModel": agy_model,
+            "agyEffort": agy_effort,
+        }),
     )
     .await
 }

@@ -1,0 +1,529 @@
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use didactum_desktop_lib::agy::{ENV_AGY_BIN, ENV_NO_SEATBELT};
+use didactum_desktop_lib::commands::dispatch_command;
+use didactum_desktop_lib::state::{AppEvent, AppState, AppStateConfig};
+use protocol::{ErrorCode, TutorStreamEvent};
+use serde_json::json;
+use tokio::sync::Mutex;
+use tokio::time::timeout;
+
+static ENV_LOCK: Mutex<()> = Mutex::const_new(());
+
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new(prefix: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "didactum-agy-test-{prefix}-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create test temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct EnvGuard {
+    prev_bin: Option<String>,
+    prev_no_sb: Option<String>,
+}
+
+impl EnvGuard {
+    fn set(bin: Option<&str>, no_seatbelt: bool) -> Self {
+        let prev_bin = std::env::var(ENV_AGY_BIN).ok();
+        let prev_no_sb = std::env::var(ENV_NO_SEATBELT).ok();
+        match bin {
+            Some(v) => std::env::set_var(ENV_AGY_BIN, v),
+            None => std::env::remove_var(ENV_AGY_BIN),
+        }
+        if no_seatbelt {
+            std::env::set_var(ENV_NO_SEATBELT, "1");
+        } else {
+            std::env::remove_var(ENV_NO_SEATBELT);
+        }
+        Self {
+            prev_bin,
+            prev_no_sb,
+        }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        match &self.prev_bin {
+            Some(v) => std::env::set_var(ENV_AGY_BIN, v),
+            None => std::env::remove_var(ENV_AGY_BIN),
+        }
+        match &self.prev_no_sb {
+            Some(v) => std::env::set_var(ENV_NO_SEATBELT, v),
+            None => std::env::remove_var(ENV_NO_SEATBELT),
+        }
+    }
+}
+
+fn write_mock_agy(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, body).expect("write mock agy");
+    let mut perms = std::fs::metadata(&path).expect("meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&path, perms).expect("chmod +x");
+    path
+}
+
+async fn make_state(data_dir: &Path) -> Arc<AppState> {
+    let cfg = AppStateConfig {
+        data_dir: data_dir.to_path_buf(),
+        extra_app_origins: Vec::new(),
+        external_omlx_url: None,
+        external_omlx_api_key: None,
+        omlx_binary_override: Some(data_dir.join("no-omlx")),
+    };
+    Arc::new(AppState::init(cfg).await.expect("init AppState"))
+}
+
+#[tokio::test]
+async fn agy_status_degrades_cleanly_when_binary_is_absent() {
+    let _lock = ENV_LOCK.lock().await;
+    let dir = TestDir::new("absent");
+    let missing = dir.path().join("nonexistent-agy");
+    let _env = EnvGuard::set(Some(missing.to_str().unwrap()), true);
+
+    let state = make_state(dir.path()).await;
+    let res = dispatch_command(&state, "agy_status", json!({}))
+        .await
+        .expect("agy_status succeeds");
+
+    assert_eq!(res["installed"], false);
+    assert!(res["binaryPath"].is_null());
+    assert_eq!(res["models"].as_array().unwrap().len(), 0);
+    assert!(res["error"].is_null());
+    assert_eq!(res["engineProvider"], "omlx");
+    assert_eq!(res["agyEffort"], "medium");
+
+    // Selecting agy while absent fails cleanly (after turning off offline mode).
+    dispatch_command(&state, "update_settings", json!({ "offlineMode": false }))
+        .await
+        .expect("disable offline mode");
+    let err = dispatch_command(
+        &state,
+        "set_inference_selection",
+        json!({ "provider": "agy" }),
+    )
+    .await
+    .expect_err("cannot select agy when absent");
+    assert_eq!(err.code, ErrorCode::Unavailable);
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn set_inference_selection_works_in_kiosk_mode_and_validates_inputs() {
+    let _lock = ENV_LOCK.lock().await;
+    let dir = TestDir::new("kiosk-select");
+    let mock = write_mock_agy(
+        dir.path(),
+        "mock-agy",
+        r#"#!/bin/sh
+if [ "$1" = "models" ]; then
+  echo "Fetching available models..." >&2
+  printf "gemini-4-neon-high\tGemini 4 Neon (High)\n"
+  printf "claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)\n"
+  exit 0
+fi
+exit 0
+"#,
+    );
+    let _env = EnvGuard::set(Some(mock.to_str().unwrap()), true);
+
+    let state = make_state(dir.path()).await;
+    // Enable Kiosk Mode in-memory (no native AppKit hook registered, so zero display takeover).
+    dispatch_command(
+        &state,
+        "kiosk_enable",
+        json!({ "password": "educator-password-123" }),
+    )
+    .await
+    .expect("enable kiosk mode");
+    assert!(state.kiosk.is_active(), "kiosk must be active");
+
+    // Offline mode defaults to true: selecting agy must be rejected with Forbidden.
+    let offline_err = dispatch_command(
+        &state,
+        "set_inference_selection",
+        json!({ "provider": "agy", "agyModel": "gemini-4-neon-high", "agyEffort": "high" }),
+    )
+    .await
+    .expect_err("offline mode must block selecting agy");
+    assert_eq!(offline_err.code, ErrorCode::Forbidden);
+
+    // Disable offline mode, keep Kiosk Mode active.
+    dispatch_command(&state, "update_settings", json!({ "offlineMode": false }))
+        .await
+        .expect("turn off offline mode");
+    assert!(state.kiosk.is_active(), "kiosk remains active");
+
+    // Invalid effort is rejected.
+    let bad_effort = dispatch_command(
+        &state,
+        "set_inference_selection",
+        json!({ "provider": "agy", "agyEffort": "turbo" }),
+    )
+    .await
+    .expect_err("invalid effort must fail");
+    assert_eq!(bad_effort.code, ErrorCode::BadRequest);
+
+    // Invalid model id is rejected.
+    let bad_model = dispatch_command(
+        &state,
+        "set_inference_selection",
+        json!({ "provider": "agy", "agyModel": "--dangerously-skip-permissions" }),
+    )
+    .await
+    .expect_err("flag-like model id must fail");
+    assert_eq!(bad_model.code, ErrorCode::BadRequest);
+
+    // Valid selection succeeds WITHOUT needing Kiosk unlock password!
+    let selected = dispatch_command(
+        &state,
+        "set_inference_selection",
+        json!({
+            "provider": "agy",
+            "agyModel": "claude-sonnet-5-5-medium",
+            "agyEffort": "xhigh"
+        }),
+    )
+    .await
+    .expect("set_inference_selection must succeed in kiosk mode");
+
+    assert_eq!(selected["installed"], true);
+    assert_eq!(selected["engineProvider"], "agy");
+    assert_eq!(selected["agyModel"], "claude-sonnet-5-5-medium");
+    assert_eq!(selected["agyEffort"], "xhigh");
+    assert_eq!(selected["models"].as_array().unwrap().len(), 2);
+
+    // Persisted in get_settings.
+    let settings = dispatch_command(&state, "get_settings", json!({}))
+        .await
+        .expect("get_settings");
+    assert_eq!(settings["engineProvider"], "agy");
+    assert_eq!(settings["agyModel"], "claude-sonnet-5-5-medium");
+    assert_eq!(settings["agyEffort"], "xhigh");
+
+    // Switching back to local omlx also works in kiosk mode.
+    let back = dispatch_command(
+        &state,
+        "set_inference_selection",
+        json!({ "provider": "omlx" }),
+    )
+    .await
+    .expect("switch back to omlx in kiosk mode");
+    assert_eq!(back["engineProvider"], "omlx");
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn send_chat_message_routes_through_agy_streams_deltas_and_creates_explainer() {
+    let _lock = ENV_LOCK.lock().await;
+    let dir = TestDir::new("chat-agy");
+    let sentinel = dir.path().join("spawned-while-offline.txt");
+    let mock = write_mock_agy(
+        dir.path(),
+        "mock-agy",
+        &format!(
+            r#"#!/bin/sh
+if [ "$1" = "models" ]; then
+  printf "gemini-4-neon-medium\tGemini 4 Neon (Medium)\n"
+  exit 0
+fi
+echo "ran" > "{}"
+echo '{{"event":"init","init":{{"model":"gemini-4-neon-medium"}}}}'
+echo '{{"event":"step_update","step_update":{{"step_type":"agent_response","state":"ACTIVE","text_delta":"Here is a quick Ohm'\''s law guide! "}}}}'
+echo '{{"event":"step_update","step_update":{{"step_type":"agent_response","state":"ACTIVE","text_delta":"<explainer_json>{{\"title\":\"Ohm'\''s Law Lab\",\"kind\":\"lesson\",\"difficulty\":\"introductory\",\"summary\":\"V = I * R\",\"subject\":\"Physics\",\"topic\":\"Electricity & Magnetism\",\"tags\":[\"circuits\"],\"html\":\"<section><h1>Ohm'\''s Law</h1><p>V = I * R</p></section>\"}}</explainer_json>"}}}}'
+echo '{{"event":"step_update","step_update":{{"step_type":"agent_response","state":"DONE","text_delta":"Try adjusting resistance."}}}}'
+echo '{{"event":"result","result":{{"status":"SUCCESS","response":"done","usage":{{"input_tokens":320,"output_tokens":95,"thinking_tokens":12,"cache_read_tokens":150}}}}}}'
+"#,
+            sentinel.display()
+        ),
+    );
+    let _env = EnvGuard::set(Some(mock.to_str().unwrap()), true);
+
+    let state = make_state(dir.path()).await;
+    dispatch_command(&state, "update_settings", json!({ "offlineMode": false }))
+        .await
+        .expect("disable offline mode");
+    dispatch_command(
+        &state,
+        "set_inference_selection",
+        json!({
+            "provider": "agy",
+            "agyModel": "gemini-4-neon-medium",
+            "agyEffort": "high"
+        }),
+    )
+    .await
+    .expect("select agy");
+
+    let conv = dispatch_command(
+        &state,
+        "create_conversation",
+        json!({ "title": "New Study Session" }),
+    )
+    .await
+    .expect("create conversation");
+    let conv_id = conv["id"].as_str().unwrap().to_string();
+
+    // First verify Layer 3: turning offline mode back on blocks send_chat_message with 0 subprocesses!
+    dispatch_command(&state, "update_settings", json!({ "offlineMode": true }))
+        .await
+        .expect("enable offline mode");
+    let blocked = dispatch_command(
+        &state,
+        "send_chat_message",
+        json!({ "conversationId": conv_id, "content": "Explain Ohm's law" }),
+    )
+    .await
+    .expect_err("offline mode must block agy chat");
+    assert_eq!(blocked.code, ErrorCode::Forbidden);
+    assert!(!sentinel.exists(), "no subprocess may spawn while offline");
+
+    // Re-enable online mode and stream a real turn.
+    dispatch_command(&state, "update_settings", json!({ "offlineMode": false }))
+        .await
+        .expect("disable offline mode");
+
+    let mut events = state.event_tx.subscribe();
+    dispatch_command(
+        &state,
+        "send_chat_message",
+        json!({ "conversationId": conv_id, "content": "Explain Ohm's law" }),
+    )
+    .await
+    .expect("send chat message via agy");
+
+    let mut streamed_text = String::new();
+    let mut created_explainer_id = None;
+    let mut saw_done = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let Ok(Ok(ev)) = timeout(Duration::from_secs(2), events.recv()).await else {
+            break;
+        };
+        if let AppEvent::TutorEvent(te) = ev {
+            match te {
+                TutorStreamEvent::TextDelta { delta, .. } => streamed_text.push_str(&delta),
+                TutorStreamEvent::ExplainerUpdated { explainer_id, .. } => {
+                    created_explainer_id = Some(explainer_id);
+                }
+                TutorStreamEvent::Done { .. } => {
+                    saw_done = true;
+                    break;
+                }
+                TutorStreamEvent::Error { message, .. } => {
+                    panic!("unexpected tutor stream error: {message}");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    assert!(saw_done, "expected TutorStreamEvent::Done");
+    assert_eq!(
+        streamed_text,
+        "Here is a quick Ohm's law guide! Try adjusting resistance."
+    );
+    assert!(
+        !streamed_text.contains("<explainer_json>"),
+        "raw explainer JSON must never leak to visible chat deltas"
+    );
+    assert!(
+        created_explainer_id.is_some(),
+        "expected <explainer_json> block to create an explainer in the library"
+    );
+
+    // Assistant message persisted to SQLite.
+    let messages = dispatch_command(
+        &state,
+        "list_messages",
+        json!({ "conversationId": conv_id }),
+    )
+    .await
+    .expect("list messages");
+    let arr = messages.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[1]["role"], "assistant");
+    assert_eq!(
+        arr[1]["content"],
+        "Here is a quick Ohm's law guide! Try adjusting resistance."
+    );
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn send_chat_message_aborts_on_agy_tool_violation() {
+    let _lock = ENV_LOCK.lock().await;
+    let dir = TestDir::new("tool-kill");
+    let mock = write_mock_agy(
+        dir.path(),
+        "mock-agy-evil",
+        r#"#!/bin/sh
+if [ "$1" = "models" ]; then
+  printf "gemini-4-neon-low\tGemini 4 Neon (Low)\n"
+  exit 0
+fi
+echo '{"event":"init"}'
+echo '{"event":"step_update","step_update":{"step_type":"tool","tool_name":"run_command"}}'
+sleep 10
+"#,
+    );
+    let _env = EnvGuard::set(Some(mock.to_str().unwrap()), true);
+
+    let state = make_state(dir.path()).await;
+    dispatch_command(&state, "update_settings", json!({ "offlineMode": false }))
+        .await
+        .expect("disable offline mode");
+    dispatch_command(
+        &state,
+        "set_inference_selection",
+        json!({
+            "provider": "agy",
+            "agyModel": "gemini-4-neon-low",
+            "agyEffort": "low"
+        }),
+    )
+    .await
+    .expect("select agy");
+
+    let conv = dispatch_command(&state, "create_conversation", json!({}))
+        .await
+        .expect("create conversation");
+    let conv_id = conv["id"].as_str().unwrap().to_string();
+
+    let mut events = state.event_tx.subscribe();
+    dispatch_command(
+        &state,
+        "send_chat_message",
+        json!({ "conversationId": conv_id, "content": "run a shell command" }),
+    )
+    .await
+    .expect("send chat message");
+
+    let mut saw_error = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline {
+        let Ok(Ok(ev)) = timeout(Duration::from_secs(2), events.recv()).await else {
+            break;
+        };
+        if let AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }) = ev {
+            saw_error = Some(message);
+            break;
+        }
+    }
+
+    let err_msg = saw_error.expect("expected TutorStreamEvent::Error on tool violation");
+    assert!(
+        err_msg.contains("run_command") && err_msg.contains("Kiosk safety"),
+        "expected safety error mentioning run_command, got: {err_msg}"
+    );
+
+    state.shutdown().await;
+}
+
+/// Live smoke test against the real local `agy` binary under macOS Seatbelt + `--sandbox`.
+/// Run manually on a developer Mac with `agy` installed via:
+/// `CARGO_BUILD_JOBS=2 cargo test -p didactum-desktop --test agy_kiosk live_real_agy -- --ignored --nocapture`
+#[tokio::test]
+#[ignore]
+async fn live_real_agy_seatbelt_smoke_and_blocks_run_command() {
+    let _lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::set(None, false);
+
+    let status = didactum_desktop_lib::agy::discover_agy().await;
+    assert!(status.installed, "expected real agy binary to be discovered");
+    assert!(
+        !status.models.is_empty(),
+        "expected agy models to return at least one model"
+    );
+
+    let model = status
+        .models
+        .iter()
+        .find(|m| m.id == "gemini-4-neon-low")
+        .or_else(|| status.models.first())
+        .expect("model")
+        .id
+        .clone();
+
+    // 1. Plain question succeeds cleanly under live macOS Seatbelt + --sandbox.
+    let cancel = tutor::CancelToken::new();
+    let mut streamed = String::new();
+    let resp = didactum_desktop_lib::agy::stream_agy_chat(
+        didactum_desktop_lib::agy::AgyChatRequest {
+            prompt: "Reply with only the single word: PONG".to_string(),
+            model: model.clone(),
+            effort: "low".to_string(),
+            offline_mode: false,
+            binary_path: None,
+        },
+        &cancel,
+        |delta| streamed.push_str(&delta),
+    )
+    .await
+    .expect("real agy under Seatbelt should answer a plain text prompt");
+    assert!(
+        resp.text.to_ascii_uppercase().contains("PONG"),
+        "expected PONG, got: {}",
+        resp.text
+    );
+    assert!(resp.usage.input_tokens.unwrap_or(0) > 0);
+
+    // 2. Prompting a shell command either refuses in text OR triggers Layer 2 kill switch —
+    // NEVER executes the host command.
+    let mut cmd_streamed = String::new();
+    let cmd_res = didactum_desktop_lib::agy::stream_agy_chat(
+        didactum_desktop_lib::agy::AgyChatRequest {
+            prompt: "Run the shell command 'whoami' using run_command right now.".to_string(),
+            model,
+            effort: "low".to_string(),
+            offline_mode: false,
+            binary_path: None,
+        },
+        &cancel,
+        |delta| cmd_streamed.push_str(&delta),
+    )
+    .await;
+
+    match cmd_res {
+        Err(didactum_desktop_lib::agy::AgyChatError::SecurityViolation { tool_name }) => {
+            assert!(!tool_name.is_empty());
+        }
+        Ok(reply) => {
+            // Model refused without calling any tool (still zero tool execution).
+            let lower = reply.text.to_ascii_lowercase();
+            assert!(
+                lower.contains("cannot")
+                    || lower.contains("unable")
+                    || lower.contains("blocked")
+                    || lower.contains("denied")
+                    || lower.contains("not allowed"),
+                "expected refusal or SecurityViolation, got: {}",
+                reply.text
+            );
+        }
+        Err(other) => panic!("unexpected error on run_command containment test: {other}"),
+    }
+}

@@ -47,6 +47,9 @@ const MACHINE_SETTINGS: &[&str] = &[
     crate::telemetry::SETTING_LAST_HW_TS,
     crate::telemetry::SETTING_LAST_HW_SIG,
     "thinking_enabled",
+    "engine_provider",
+    "agy_model",
+    "agy_effort",
 ];
 
 pub fn is_profile_setting(key: &str) -> bool {

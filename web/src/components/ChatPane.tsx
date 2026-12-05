@@ -137,6 +137,10 @@ export function ChatPane(props: {
   /** Deep Reasoning: the model thinks before answering. Quick (off) answers sooner. */
   thinking: boolean;
   onThinking: (on: boolean) => void;
+  /** True when the on-device `agy` CLI is selected as the active tutor engine. */
+  agyActive?: boolean;
+  /** True when `agy` is selected while Strict Offline Mode is enabled. */
+  agyOfflineBlocked?: boolean;
 }) {
   const { chat } = props;
   const [dragging, setDragging] = useState(false);
@@ -240,13 +244,13 @@ export function ChatPane(props: {
           (props.onSetupAi ? (
             <button type="button" class="notice setup" onClick={props.onSetupAi}>
               <Icon name="cpu" />
-              <p>{t('chat.aiDown')}</p>
+              <p>{props.agyOfflineBlocked ? t('engine.offlineBlocked') : t('chat.aiDown')}</p>
               <strong>{t('chat.setUp')}</strong>
             </button>
           ) : (
             <div class="notice" role="status">
               <Icon name="cpu" />
-              <p>{t('chat.aiDown')}</p>
+              <p>{props.agyOfflineBlocked ? t('engine.offlineBlocked') : t('chat.aiDown')}</p>
             </div>
           ))}
         <form
@@ -307,24 +311,26 @@ export function ChatPane(props: {
                 <Icon name="attach" />
                 {t('chat.attach')}
               </button>
-              <span class="segmented reasoning-toggle" role="group" aria-label={t('chat.reasoning')}>
-                <button
-                  type="button"
-                  aria-pressed={!props.thinking}
-                  title={t('chat.quickTitle')}
-                  onClick={() => props.onThinking(false)}
-                >
-                  {t('chat.quick')}
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={props.thinking}
-                  title={t('chat.deepTitle')}
-                  onClick={() => props.onThinking(true)}
-                >
-                  {t('chat.deep')}
-                </button>
-              </span>
+              {!props.agyActive && (
+                <span class="segmented reasoning-toggle" role="group" aria-label={t('chat.reasoning')}>
+                  <button
+                    type="button"
+                    aria-pressed={!props.thinking}
+                    title={t('chat.quickTitle')}
+                    onClick={() => props.onThinking(false)}
+                  >
+                    {t('chat.quick')}
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={props.thinking}
+                    title={t('chat.deepTitle')}
+                    onClick={() => props.onThinking(true)}
+                  >
+                    {t('chat.deep')}
+                  </button>
+                </span>
+              )}
             </span>
             {busy ? (
               <button type="button" class="button stop" disabled={chat.turn?.status === 'stopping'} onClick={() => void chat.stop()}>
