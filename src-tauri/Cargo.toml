@@ -20,6 +20,10 @@ path = "src/main.rs"
 name = "didactum_headless"
 path = "src/bin/didactum_headless.rs"
 
+[[bin]]
+name = "didactum_mcp"
+path = "src/bin/didactum_mcp.rs"
+
 [build-dependencies]
 cc.workspace = true
 tauri-build.workspace = true
