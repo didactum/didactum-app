@@ -24,7 +24,13 @@ pub struct ParsedSearchQuery {
     pub max_mastery: Option<f64>,
     pub mastery_band: Option<MasteryBand>,
     pub text_tokens: Vec<String>,
+    /// FTS5 query over the tokens the `unicode61` tokenizer can segment.
     pub fts_match: Option<String>,
+    /// Tokens in unsegmented or clitic-prefixed scripts (Han, Kana, Hangul,
+    /// Arabic), matched as substrings: FTS5 indexes a run of Han characters as
+    /// one token and `الفيزياء` as one word, so `量子` or `فيزياء` alone would
+    /// never match them. ANDed with `fts_match` when both are present.
+    pub substring_terms: Vec<String>,
     pub limit: usize,
 }
 
@@ -133,7 +139,11 @@ pub fn parse_search_query(query: &SearchQuery) -> ParsedSearchQuery {
         .map(|m| if m > 1.0 { (m / 100.0).clamp(0.0, 1.0) } else { m.clamp(0.0, 1.0) })
         .or(max_mastery);
 
-    let fts_match = build_fts_match(&text_tokens);
+    let (substring_terms, fts_tokens): (Vec<String>, Vec<String>) = text_tokens
+        .iter()
+        .cloned()
+        .partition(|t| needs_substring_match(t));
+    let fts_match = build_fts_match(&fts_tokens);
 
     ParsedSearchQuery {
         scope: query.scope.unwrap_or(SearchScope::All),
@@ -147,6 +157,7 @@ pub fn parse_search_query(query: &SearchQuery) -> ParsedSearchQuery {
         mastery_band,
         text_tokens,
         fts_match,
+        substring_terms,
         limit: query.limit.unwrap_or(50).clamp(1, 500),
     }
 }
@@ -172,6 +183,73 @@ pub fn build_fts_match(tokens: &[String]) -> Option<String> {
         None
     } else {
         Some(parts.join(" AND "))
+    }
+}
+
+/// True for a token the FTS5 `unicode61` tokenizer cannot usefully segment:
+/// it contains Han, Hiragana, Katakana, Hangul or Arabic letters.
+pub fn needs_substring_match(token: &str) -> bool {
+    token.chars().any(|c| {
+        matches!(c as u32,
+            0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF // Arabic
+            | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF                 // Arabic presentation forms
+            | 0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF // Hangul
+            | 0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F // Kana
+            | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF // Han
+            | 0x20000..=0x2FA1F)
+    })
+}
+
+/// One `(col LIKE ? OR ...)` group per term, ANDed, with `%`/`_`/`\` escaped so
+/// a term always matches literally. `None` when there are no terms.
+fn substring_clause(columns: &[&str], terms: &[String], params: &mut Vec<SqlValue>) -> Option<String> {
+    if terms.is_empty() {
+        return None;
+    }
+    let groups: Vec<String> = terms
+        .iter()
+        .map(|term| {
+            let escaped = term
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            params.push(SqlValue::Text(format!("%{escaped}%")));
+            let idx = params.len();
+            let ors: Vec<String> = columns
+                .iter()
+                .map(|c| format!("{c} LIKE ?{idx} ESCAPE '\\'"))
+                .collect();
+            format!("({})", ors.join(" OR "))
+        })
+        .collect();
+    Some(groups.join(" AND "))
+}
+
+/// Substring match for `parsed.substring_terms` over every indexed explainer
+/// column; the query must join `explainer_fts`.
+pub(crate) fn append_explainer_substring(
+    parsed: &ParsedSearchQuery,
+    clauses: &mut Vec<String>,
+    params: &mut Vec<SqlValue>,
+) {
+    clauses.extend(substring_clause(
+        &[
+            "explainer_fts.title",
+            "explainer_fts.summary",
+            "explainer_fts.tags",
+            "explainer_fts.subject_name",
+            "explainer_fts.topic_name",
+            "explainer_fts.body",
+        ],
+        &parsed.substring_terms,
+        params,
+    ));
+}
+
+impl ParsedSearchQuery {
+    /// True when the query carries free text of either kind.
+    pub fn has_text(&self) -> bool {
+        self.fts_match.is_some() || !self.substring_terms.is_empty()
     }
 }
 
@@ -287,7 +365,7 @@ impl DidactumDb {
                 SearchScope::All => {
                     search_explainers(conn, &parsed, now, &mut hits)?;
                     search_flashcards(conn, &parsed, now, &mut hits)?;
-                    if !has_explainer_only_facets(&parsed) && parsed.fts_match.is_some() {
+                    if !has_explainer_only_facets(&parsed) && parsed.has_text() {
                         search_messages(conn, &parsed, &mut hits)?;
                         search_attachments(conn, &parsed, &mut hits)?;
                     }
@@ -325,6 +403,15 @@ fn search_explainers(
             "snippet(explainer_fts, -1, '<mark>', '</mark>', '…', 24)",
             "bm25(explainer_fts, 0.0, 10.0, 5.0, 4.0, 3.0, 3.0, 1.0)",
         )
+    } else if !parsed.substring_terms.is_empty() {
+        (
+            "FROM explainer_fts
+             JOIN explainers e ON e.id = explainer_fts.explainer_id
+             LEFT JOIN subjects s ON s.id = e.subject_id
+             LEFT JOIN topics t ON t.id = e.topic_id",
+            "e.summary",
+            "0.0",
+        )
     } else {
         (
             "FROM explainers e
@@ -335,6 +422,7 @@ fn search_explainers(
         )
     };
 
+    append_explainer_substring(parsed, &mut clauses, &mut params);
     append_explainer_filters(parsed, now, &mut clauses, &mut params);
 
     let where_sql = if clauses.is_empty() {
@@ -403,6 +491,16 @@ fn search_flashcards(
             "snippet(flashcards_fts, -1, '<mark>', '</mark>', '…', 24)",
             "bm25(flashcards_fts, 0.0, 0.0, 5.0, 3.0, 2.0)",
         )
+    } else if !parsed.substring_terms.is_empty() {
+        (
+            "FROM flashcards_fts
+             JOIN flashcards fc ON fc.id = flashcards_fts.flashcard_id
+             JOIN explainers e ON e.id = fc.explainer_id
+             LEFT JOIN subjects s ON s.id = e.subject_id
+             LEFT JOIN topics t ON t.id = e.topic_id",
+            "fc.back",
+            "0.0",
+        )
     } else if matches!(parsed.scope, SearchScope::Flashcards) {
         (
             "FROM flashcards fc
@@ -417,6 +515,11 @@ fn search_flashcards(
         return Ok(());
     };
 
+    clauses.extend(substring_clause(
+        &["flashcards_fts.front", "flashcards_fts.back", "flashcards_fts.hint"],
+        &parsed.substring_terms,
+        &mut params,
+    ));
     append_explainer_filters(parsed, now, &mut clauses, &mut params);
     if parsed.due_only {
         let idx = params.len() + 1;
@@ -487,6 +590,15 @@ fn search_messages(
             "snippet(messages_fts, -1, '<mark>', '</mark>', '…', 24)",
             "bm25(messages_fts, 0.0, 0.0, 1.0)",
         )
+    } else if !parsed.substring_terms.is_empty() {
+        (
+            "FROM messages_fts
+             JOIN messages m ON m.id = messages_fts.message_id
+             JOIN conversations c ON c.id = m.conversation_id
+             LEFT JOIN subjects s ON s.id = c.subject_id",
+            "substr(m.content, 1, 200)",
+            "0.0",
+        )
     } else {
         (
             "FROM messages m
@@ -497,6 +609,11 @@ fn search_messages(
         )
     };
 
+    clauses.extend(substring_clause(
+        &["messages_fts.content"],
+        &parsed.substring_terms,
+        &mut params,
+    ));
     if let Some(ref sub) = parsed.subject {
         let trimmed = sub.trim();
         let slug = slugify(trimmed);
@@ -570,6 +687,15 @@ fn search_attachments(
             "snippet(attachments_fts, -1, '<mark>', '</mark>', '…', 24)",
             "bm25(attachments_fts, 0.0, 0.0, 4.0, 1.0)",
         )
+    } else if !parsed.substring_terms.is_empty() {
+        (
+            "FROM attachments_fts
+             JOIN attachments a ON a.id = attachments_fts.attachment_id
+             LEFT JOIN conversations c ON c.id = a.conversation_id
+             LEFT JOIN subjects s ON s.id = c.subject_id",
+            "COALESCE(substr(a.extracted_text, 1, 200), a.filename)",
+            "0.0",
+        )
     } else {
         (
             "FROM attachments a
@@ -580,6 +706,11 @@ fn search_attachments(
         )
     };
 
+    clauses.extend(substring_clause(
+        &["attachments_fts.filename", "attachments_fts.extracted_text"],
+        &parsed.substring_terms,
+        &mut params,
+    ));
     if let Some(ref sub) = parsed.subject {
         let trimmed = sub.trim();
         let slug = slugify(trimmed);

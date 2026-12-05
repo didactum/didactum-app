@@ -16,7 +16,7 @@ use crate::db::{
 };
 use crate::error::DbError;
 use crate::html_text::extract_plain_text;
-use crate::search::{append_explainer_filters, parse_search_query};
+use crate::search::{append_explainer_filters, append_explainer_substring, parse_search_query};
 
 /// Input payload for [`DidactumDb::create_explainer`].
 #[derive(Debug, Clone)]
@@ -260,6 +260,14 @@ impl DidactumDb {
                      LEFT JOIN topics t ON t.id = e.topic_id",
                     "ORDER BY bm25(explainer_fts, 0.0, 10.0, 5.0, 4.0, 3.0, 3.0, 1.0) ASC, e.pinned DESC, e.updated_at DESC",
                 )
+            } else if !parsed.substring_terms.is_empty() {
+                (
+                    "FROM explainer_fts
+                     JOIN explainers e ON e.id = explainer_fts.explainer_id
+                     LEFT JOIN subjects s ON s.id = e.subject_id
+                     LEFT JOIN topics t ON t.id = e.topic_id",
+                    "ORDER BY e.pinned DESC, e.updated_at DESC",
+                )
             } else {
                 (
                     "FROM explainers e
@@ -269,6 +277,7 @@ impl DidactumDb {
                 )
             };
 
+            append_explainer_substring(&parsed, &mut clauses, &mut params);
             append_explainer_filters(&parsed, now, &mut clauses, &mut params);
 
             let where_sql = if clauses.is_empty() {

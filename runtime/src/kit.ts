@@ -3,6 +3,7 @@
  * Works without the SDK too (exported standalone pages), just without reporting.
  */
 import { compileExpression, isReservedName, type Compiled, type Scope } from './expression.js';
+import { kitText } from './i18n.js';
 import { appendRichText, renderMath } from './math.js';
 import type { DidactumSdk, ProgressReport } from './types.js';
 
@@ -170,8 +171,8 @@ class Quiz extends KitElement {
         const correctCount = totalCount - missed.length;
         const score = correctCount / totalCount;
         summary.append(
-          h('p', {}, `You scored ${correctCount} of ${totalCount} (${Math.round(score * 100)}%)`),
-          button('Try again', 'dk-button', render),
+          h('p', {}, kitText('scored', { correct: correctCount, total: totalCount, percent: Math.round(score * 100) })),
+          button(kitText('tryAgain'), 'dk-button', render),
         );
         report({
           kind: 'quiz_submit',
@@ -190,7 +191,7 @@ class Quiz extends KitElement {
             for (const other of choices) other.disabled = true;
             node.classList.add(right ? 'is-correct' : 'is-wrong');
             choices[question.answer].classList.add('is-correct');
-            const verdict = right ? 'Correct!' : 'Not quite.';
+            const verdict = kitText(right ? 'correct' : 'notQuite');
             feedback.append(
               h('strong', {}, verdict),
               ' ',
@@ -204,7 +205,7 @@ class Quiz extends KitElement {
         });
         return h(
           'div',
-          { class: 'dk-question', role: 'group', 'aria-label': `Question ${index + 1}` },
+          { class: 'dk-question', role: 'group', 'aria-label': kitText('question', { n: index + 1 }) },
           rich('p', 'dk-prompt', question.q),
           ...choices,
           feedback,
@@ -275,11 +276,11 @@ class Flashcards extends KitElement {
     const draw = (focus: boolean) => {
       const card = queue[0];
       if (!card) {
-        const restart = button('Review again', 'dk-button', () => {
+        const restart = button(kitText('reviewAgain'), 'dk-button', () => {
           queue = [...cards];
           draw(true);
         });
-        this.replaceChildren(h('p', { class: 'dk-summary' }, 'Deck complete.'), restart);
+        this.replaceChildren(h('p', { class: 'dk-summary' }, kitText('deckComplete')), restart);
         if (focus) restart.focus();
         return;
       }
@@ -291,7 +292,7 @@ class Flashcards extends KitElement {
       if (flipped) {
         controls.append(
           ...RATINGS.map((rating, i) => {
-            const label = `${rating[0].toUpperCase()}${rating.slice(1)}`;
+            const label = kitText(rating);
             const node = button(label, `dk-button dk-${rating}`, () => rate(rating));
             node.setAttribute('aria-keyshortcuts', String(i + 1));
             return node;
@@ -301,13 +302,13 @@ class Flashcards extends KitElement {
         controls.append(
           hinted
             ? rich('p', 'dk-hint', card.hint)
-            : button('Show hint', 'dk-button dk-quiet', () => {
+            : button(kitText('showHint'), 'dk-button dk-quiet', () => {
                 hinted = true;
                 draw(true);
               }),
         );
       }
-      const left = h('p', { class: 'dk-count' }, `${queue.length} left`);
+      const left = h('p', { class: 'dk-count' }, kitText('left', { n: queue.length }));
       this.replaceChildren(face, controls, left);
       if (focus) face.focus();
     };
@@ -348,7 +349,7 @@ class Stepper extends KitElement {
     );
     if (!steps.length) throw new Error('needs <section> children');
     const stepTitle = (step: HTMLElement, index: number) =>
-      step.dataset.title || step.getAttribute('title') || `Step ${index + 1}`;
+      step.dataset.title || step.getAttribute('title') || kitText('step', { n: index + 1 });
     const position = Array.from(document.querySelectorAll(this.localName)).indexOf(this);
     const key = position > 0 ? `step-${position + 1}` : 'step';
     const saved = sdk()?.store?.get(key);
@@ -361,7 +362,7 @@ class Stepper extends KitElement {
       dot.setAttribute('aria-label', stepTitle(step, index));
       return dot;
     });
-    const back = button('Previous', 'dk-button dk-quiet', () => show(current - 1));
+    const back = button(kitText('previous'), 'dk-button dk-quiet', () => show(current - 1));
     const forward = button('', 'dk-button', () => {
       if (!done.has(current)) {
         done.add(current);
@@ -382,7 +383,7 @@ class Stepper extends KitElement {
       title.textContent = stepTitle(steps[current], current);
       back.disabled = current === 0;
       const last = current === steps.length - 1;
-      forward.textContent = last ? (done.has(current) ? 'Done ✓' : 'Finish') : 'Next';
+      forward.textContent = last ? kitText(done.has(current) ? 'done' : 'finish') : kitText('next');
       forward.disabled = last && done.has(current);
     };
 
@@ -473,7 +474,7 @@ class Plot extends KitElement {
     const chart = svg('svg', {
       viewBox: `0 0 ${WIDTH} ${HEIGHT}`,
       role: 'img',
-      'aria-label': `Graph of y = ${formula}`,
+      'aria-label': kitText('graphOf', { formula }),
     });
 
     const sample = (): number[] => {
@@ -567,7 +568,7 @@ class Plot extends KitElement {
     });
 
     draw();
-    this.replaceChildren(h('p', { class: 'dk-count' }, `y = ${formula}`), chart, ...sliders);
+    this.replaceChildren(h('p', { class: 'dk-count dk-formula' }, `y = ${formula}`), chart, ...sliders);
   }
 }
 

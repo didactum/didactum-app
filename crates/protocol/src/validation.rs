@@ -20,30 +20,92 @@ pub fn is_slug(s: &str) -> bool {
 }
 
 /// Convert arbitrary text into a clean valid slug.
+///
+/// Latin letters with diacritics fold to their base letter (`Física` → `fisica`).
+/// Characters with no ASCII form (Arabic, Han, Kana, Hangul, Devanagari,
+/// Cyrillic, ...) cannot be spelled in a slug, so a deterministic FNV-1a
+/// fingerprint of the whole input stands in for them: `الفيزياء` → `u-<8hex>`,
+/// `量子 gate` → `gate-<8hex>`. Without it every such name collapsed onto the
+/// same slug, and slug lookups silently merged unrelated subjects and topics.
 pub fn slugify(input: &str) -> String {
+    const SUFFIX_LEN: usize = 9; // "-" + 8 hex digits
     let mut out = String::new();
     let mut prev_dash = true;
+    let mut dropped_letters = false;
     for ch in input.chars() {
-        let lower = ch.to_ascii_lowercase();
-        if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
-            out.push(lower);
-            prev_dash = false;
-        } else if !prev_dash && !out.is_empty() {
-            out.push('-');
-            prev_dash = true;
+        let folded = fold_latin(ch);
+        if folded.is_empty() && ch.is_alphanumeric() {
+            dropped_letters = true;
         }
-        if out.len() >= limits::SLUG_MAX {
-            break;
+        for lower in folded.chars().map(|c| c.to_ascii_lowercase()) {
+            if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
+                if out.len() < limits::SLUG_MAX {
+                    out.push(lower);
+                }
+                prev_dash = false;
+            } else if !prev_dash && !out.is_empty() && out.len() < limits::SLUG_MAX {
+                out.push('-');
+                prev_dash = true;
+            }
         }
+    }
+    if dropped_letters {
+        out.truncate(limits::SLUG_MAX - SUFFIX_LEN);
     }
     while out.ends_with('-') {
         out.pop();
+    }
+    if dropped_letters {
+        let hash = format!("{:08x}", fnv1a_32(input.trim().as_bytes()));
+        if out.is_empty() {
+            return format!("u-{hash}");
+        }
+        return format!("{out}-{hash}");
     }
     if out.is_empty() {
         "explainer".to_string()
     } else {
         out
     }
+}
+
+/// FNV-1a, 32-bit: tiny, stable across releases and platforms.
+fn fnv1a_32(bytes: &[u8]) -> u32 {
+    bytes.iter().fold(0x811c_9dc5_u32, |hash, b| {
+        (hash ^ u32::from(*b)).wrapping_mul(0x0100_0193)
+    })
+}
+
+/// ASCII spelling of a Latin letter with a diacritic; the char itself when it is
+/// already ASCII; empty when there is no ASCII spelling.
+fn fold_latin(ch: char) -> std::borrow::Cow<'static, str> {
+    use std::borrow::Cow;
+    if ch.is_ascii() {
+        return Cow::Owned(ch.to_string());
+    }
+    let s = match ch {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' | 'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'Ā' | 'Ă' | 'Ą' => "a",
+        'æ' | 'Æ' => "ae",
+        'ç' | 'ć' | 'č' | 'Ç' | 'Ć' | 'Č' => "c",
+        'ď' | 'đ' | 'Ď' | 'Đ' | 'ð' | 'Ð' => "d",
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ė' | 'ę' | 'ě' | 'È' | 'É' | 'Ê' | 'Ë' | 'Ē' | 'Ė' | 'Ę' | 'Ě' => "e",
+        'ğ' | 'Ğ' => "g",
+        'ì' | 'í' | 'î' | 'ï' | 'ī' | 'į' | 'ı' | 'Ì' | 'Í' | 'Î' | 'Ï' | 'Ī' | 'Į' | 'İ' => "i",
+        'ł' | 'ľ' | 'Ł' | 'Ľ' => "l",
+        'ñ' | 'ń' | 'ň' | 'Ñ' | 'Ń' | 'Ň' => "n",
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ő' | 'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' | 'Ō' | 'Ő' => "o",
+        'œ' | 'Œ' => "oe",
+        'ř' | 'Ř' => "r",
+        'ś' | 'š' | 'ş' | 'Ś' | 'Š' | 'Ş' => "s",
+        'ß' => "ss",
+        'ť' | 'ţ' | 'Ť' | 'Ţ' => "t",
+        'þ' | 'Þ' => "th",
+        'ù' | 'ú' | 'û' | 'ü' | 'ū' | 'ů' | 'ű' | 'ų' | 'Ù' | 'Ú' | 'Û' | 'Ü' | 'Ū' | 'Ů' | 'Ű' | 'Ų' => "u",
+        'ý' | 'ÿ' | 'Ý' | 'Ÿ' => "y",
+        'ź' | 'ż' | 'ž' | 'Ź' | 'Ż' | 'Ž' => "z",
+        _ => "",
+    };
+    Cow::Borrowed(s)
 }
 
 /// Validate a relative explainer asset path (blocks traversal, null bytes, leading slashes).
@@ -144,12 +206,44 @@ mod tests {
         assert!(!is_slug("-leading"));
         assert!(!is_slug("trailing-"));
         assert_eq!(slugify("Newton's 2nd Law!"), "newton-s-2nd-law");
+        assert_eq!(slugify("!!!"), "explainer");
 
         assert!(is_safe_path("index.html"));
         assert!(is_safe_path("assets/diagram.svg"));
         assert!(!is_safe_path("/etc/passwd"));
         assert!(!is_safe_path("a/../b.html"));
         assert!(!is_safe_path("a\\b.html"));
+    }
+
+    #[test]
+    fn non_latin_names_get_distinct_stable_slugs() {
+        // Pairs that collapsed onto one slug before: same script, different words.
+        let pairs = [
+            ("الفيزياء", "الكيمياء"),      // Arabic: physics / chemistry
+            ("物理学", "化学"),            // Chinese
+            ("ぶつり", "かがく"),          // Japanese kana
+            ("물리학", "화학"),            // Korean
+            ("भौतिकी", "रसायन"),          // Hindi
+            ("Физика", "Химия"),          // Russian
+            ("量子 gate", "光 gate"),     // mixed: the ASCII part alone would collide
+        ];
+        for (a, b) in pairs {
+            let (sa, sb) = (slugify(a), slugify(b));
+            assert_ne!(sa, sb, "{a} and {b} must not share a slug");
+            for s in [&sa, &sb] {
+                assert!(is_slug(s), "{s} must be a valid slug");
+            }
+            assert_eq!(sa, slugify(a), "slugify must be deterministic");
+        }
+        assert!(slugify("الفيزياء").starts_with("u-"));
+        assert_eq!(slugify("الفيزياء").len(), 10);
+        assert!(slugify("量子 gate").starts_with("gate-"));
+        // Latin with diacritics transliterates and never needs a fingerprint.
+        assert_eq!(slugify("Física Cuántica"), "fisica-cuantica");
+        assert_eq!(slugify("Größe"), "grosse");
+        // Long mixed input still yields a valid, bounded slug.
+        let long = format!("{} 量子", "a".repeat(120));
+        assert!(is_slug(&slugify(&long)));
     }
 
     #[test]

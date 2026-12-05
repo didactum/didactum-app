@@ -508,6 +508,7 @@ fn explainer_file(
 fn html_page(context: &Context, host: &str, showing: Showing, blob: &StoredBlob) -> Response {
     // The origin the browser actually used, so CSP and injected URLs match the document.
     let content_origin = format!("http://{host}");
+    let locale = context.registry.locale();
     let bootstrap = IframeBootstrap {
         protocol: PROTOCOL_VERSION,
         app_origins: context.app_origins.clone(),
@@ -517,8 +518,8 @@ fn html_page(context: &Context, host: &str, showing: Showing, blob: &StoredBlob)
         theme: showing.theme,
         state: showing.state,
         store: showing.store,
-        locale: None,
-        dir: None,
+        locale: Some(locale.code.to_string()),
+        dir: Some(locale.dir().to_string()),
     };
     let tags = build_bootstrap_tags(&bootstrap, RUNTIME_VERSION, &content_origin);
     Response::new(200, inject_html_bytes(&blob.bytes, &tags))

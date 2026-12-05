@@ -634,3 +634,105 @@ fn html_plain_text_and_offline_standalone_export_have_zero_external_urls() {
     assert!(!exported.contains("</script><script>alert(1)"));
     assert!(exported.contains("\\u003c/script>"));
 }
+
+#[test]
+fn cjk_and_arabic_search_match_substrings_across_scopes() {
+    let db = DidactumDb::open_in_memory().expect("in-memory db");
+    let make = |title: &str, subject: &str, body: &str| {
+        db.create_explainer(CreateExplainerInput {
+            title: title.to_string(),
+            subject: Some(subject.to_string()),
+            html_body: format!("<p>{body}</p>"),
+            ..Default::default()
+        })
+        .expect("create explainer")
+    };
+    let zh = make("量子力学入门", "物理学", "量子纠缠是一种 quantum gate 现象。");
+    let ja = make("光合成のしくみ", "生物", "植物は光エネルギーを使う。");
+    let ko = make("미적분학 기초", "수학", "도함수는 변화율이다.");
+    let ar = make("مقدمة في الفيزياء", "الفيزياء", "الطاقة الحركية تعتمد على السرعة.");
+    let chem = make("مقدمة في الكيمياء", "الكيمياء", "الذرة هي وحدة المادة.");
+
+    // Two Arabic subjects must stay two subjects (they shared one slug before).
+    assert_ne!(ar.summary.subject_id, chem.summary.subject_id);
+
+    let ids = |q: &str, scope: SearchScope| -> Vec<String> {
+        db.search(&SearchQuery {
+            q: q.to_string(),
+            scope: Some(scope),
+            ..Default::default()
+        })
+        .expect("search")
+        .into_iter()
+        .map(|h| h.explainer_id.unwrap_or(h.id))
+        .collect()
+    };
+
+    // A word inside an unsegmented Han/Kana/Hangul run.
+    assert_eq!(ids("量子", SearchScope::Explainers), vec![zh.summary.id.clone()]);
+    assert_eq!(ids("光エネルギー", SearchScope::Explainers), vec![ja.summary.id.clone()]);
+    assert_eq!(ids("도함수", SearchScope::Explainers), vec![ko.summary.id.clone()]);
+    // Arabic word without its ال prefix.
+    assert_eq!(ids("فيزياء", SearchScope::Explainers), vec![ar.summary.id.clone()]);
+    assert_eq!(ids("الذرة", SearchScope::Explainers), vec![chem.summary.id.clone()]);
+    // Mixed query: the FTS token and the substring term are ANDed.
+    assert_eq!(ids("量子 gate", SearchScope::Explainers), vec![zh.summary.id.clone()]);
+    assert!(ids("量子 photon", SearchScope::Explainers).is_empty());
+    // Facets still apply alongside a substring term.
+    assert_eq!(ids("sub:الفيزياء طاقة", SearchScope::Explainers), vec![ar.summary.id.clone()]);
+    assert!(ids("sub:الكيمياء طاقة", SearchScope::Explainers).is_empty());
+    // LIKE wildcards in the query are literal.
+    assert!(ids("量%", SearchScope::Explainers).is_empty());
+    // The library list uses the same parser.
+    let listed = db
+        .list_explainers(&SearchQuery { q: "力学".to_string(), ..Default::default() })
+        .expect("list");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, zh.summary.id);
+
+    db.add_flashcards(
+        &zh.summary.id,
+        vec![NewFlashcard {
+            front: "什么是量子纠缠？".to_string(),
+            back: "两个粒子的状态相互关联。".to_string(),
+            hint: None,
+        }],
+    )
+    .expect("add flashcard");
+    assert_eq!(ids("纠缠", SearchScope::Flashcards), vec![zh.summary.id.clone()]);
+
+    let conv = db.create_conversation("学习", None, None).expect("conv");
+    let att = db
+        .save_attachment(SaveAttachmentInput {
+            conversation_id: Some(conv.id.clone()),
+            message_id: None,
+            filename: "ノート.pdf".to_string(),
+            mime_type: "application/pdf".to_string(),
+            byte_size: 10,
+            sha256: "00".to_string(),
+            storage_path: "blobs/n.pdf".to_string(),
+            extracted_text: Some("熱力学の第二法則".to_string()),
+            page_count: Some(1),
+        })
+        .expect("attachment");
+    let msg = db
+        .append_message(AppendMessageInput {
+            conversation_id: conv.id.clone(),
+            role: "user".to_string(),
+            content: "엔트로피가 뭐예요?".to_string(),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            attachment_ids: Vec::new(),
+        })
+        .expect("message");
+    assert_eq!(ids("엔트로피", SearchScope::Messages), vec![msg.id.clone()]);
+    assert_eq!(ids("第二法則", SearchScope::Attachments), vec![att.id.clone()]);
+    // Scope All reaches messages and attachments for substring-only queries too.
+    let all: Vec<String> = db
+        .search(&SearchQuery { q: "엔트로피".to_string(), ..Default::default() })
+        .expect("search all")
+        .into_iter()
+        .map(|h| h.id)
+        .collect();
+    assert_eq!(all, vec![msg.id]);
+}

@@ -2,6 +2,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use protocol::constants::limits;
+use protocol::locale::Locale;
 use protocol::types::{
     Difficulty, ExplainerDetail, ExplainerKind, ExplainerSummary, LearnerProfile, LinkRelation,
     SearchHit, SearchQuery, SearchScope, StudyStats, Subject,
@@ -721,10 +722,38 @@ const KIT_PAGE_CSS: &str = r#"
   .dk-tip { margin: 1rem 0 0; text-align: center; color: var(--dk-muted, #bcc7bd); font-size: 0.9rem; }
 "#;
 
-fn kit_page(title: &str, body: &str) -> String {
+/// The words a compiled quiz or deck page says around its Study Kit element.
+struct KitPageText {
+    quiz: &'static str,
+    cards: &'static str, // {n}
+    flip: &'static str,
+    keys: &'static str,
+    levels: [&'static str; 3], // introductory, intermediate, advanced
+}
+
+fn kit_page_text(locale: Locale) -> KitPageText {
+    let t = |quiz, cards, flip, keys, levels| KitPageText { quiz, cards, flip, keys, levels };
+    match locale.code {
+        "es" => t("Cuestionario", "{n} tarjetas", "Voltea cada tarjeta y valora qué tan bien la sabías.", "Espacio voltea la tarjeta · 1 Otra vez · 2 Difícil · 3 Bien · 4 Fácil", ["introductorio", "intermedio", "avanzado"]),
+        "zh-Hans" => t("测验", "{n} 张卡片", "翻开每张卡片，然后评价你掌握得如何。", "空格键翻卡 · 1 重来 · 2 困难 · 3 良好 · 4 简单", ["入门", "中级", "高级"]),
+        "hi" => t("क्विज़", "{n} कार्ड", "हर कार्ड पलटें, फिर बताएँ कि आप उसे कितनी अच्छी तरह जानते थे।", "स्पेस से कार्ड पलटें · 1 फिर से · 2 कठिन · 3 अच्छा · 4 आसान", ["प्रारंभिक", "मध्यम", "उन्नत"]),
+        "ar" => t("اختبار", "عدد البطاقات: {n}", "اقلب كل بطاقة، ثم قيّم مدى معرفتك بها.", "مفتاح المسافة يقلب البطاقة · 1 مرة أخرى · 2 صعب · 3 جيد · 4 سهل", ["تمهيدي", "متوسط", "متقدم"]),
+        "fr" => t("Quiz", "{n} cartes", "Retournez chaque carte, puis évaluez à quel point vous la connaissiez.", "Espace retourne la carte · 1 À revoir · 2 Difficile · 3 Bien · 4 Facile", ["introductif", "intermédiaire", "avancé"]),
+        "pt" => t("Quiz", "{n} cartões", "Vire cada cartão e avalie o quanto você sabia.", "Espaço vira o cartão · 1 De novo · 2 Difícil · 3 Bom · 4 Fácil", ["introdutório", "intermediário", "avançado"]),
+        "de" => t("Quiz", "{n} Karten", "Dreh jede Karte um und bewerte, wie gut du sie wusstest.", "Leertaste dreht die Karte · 1 Nochmal · 2 Schwer · 3 Gut · 4 Leicht", ["Einstieg", "Mittelstufe", "Fortgeschritten"]),
+        "ja" => t("クイズ", "カード {n} 枚", "カードをめくって、どれだけ覚えていたかを評価しましょう。", "スペースキーでめくる · 1 もう一度 · 2 難しい · 3 普通 · 4 簡単", ["入門", "中級", "上級"]),
+        "ko" => t("퀴즈", "카드 {n}장", "카드를 뒤집어 보고 얼마나 잘 알았는지 평가하세요.", "스페이스로 카드 뒤집기 · 1 다시 · 2 어려움 · 3 보통 · 4 쉬움", ["입문", "중급", "고급"]),
+        "ru" => t("Тест", "Карточек: {n}", "Переверните каждую карточку и оцените, насколько хорошо вы её знали.", "Пробел переворачивает карточку · 1 Снова · 2 Трудно · 3 Хорошо · 4 Легко", ["вводный", "средний", "продвинутый"]),
+        "id" => t("Kuis", "{n} kartu", "Balik setiap kartu, lalu nilai seberapa baik Anda mengingatnya.", "Spasi membalik kartu · 1 Ulang · 2 Sulit · 3 Baik · 4 Mudah", ["pengantar", "menengah", "lanjutan"]),
+        _ => t("Quiz", "{n} cards", "Flip each card, then rate how well you knew it.", "Space flips the card · 1 Again · 2 Hard · 3 Good · 4 Easy", ["introductory", "intermediate", "advanced"]),
+    }
+}
+
+fn kit_page(title: &str, body: &str, locale: Locale) -> String {
     let esc_title = escape_html(title);
+    let (lang, dir) = (locale.code, locale.dir());
     format!(
-        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"color-scheme\" content=\"dark light\">\n<title>{esc_title}</title>\n<style>{KIT_PAGE_CSS}</style>\n</head>\n<body>\n<main class=\"dk-page\">\n{body}\n</main>\n</body>\n</html>\n"
+        "<!doctype html>\n<html lang=\"{lang}\" dir=\"{dir}\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"color-scheme\" content=\"dark light\">\n<title>{esc_title}</title>\n<style>{KIT_PAGE_CSS}</style>\n</head>\n<body>\n<main class=\"dk-page\">\n{body}\n</main>\n</body>\n</html>\n"
     )
 }
 
@@ -743,6 +772,7 @@ pub fn compile_quiz_html(
     summary: &str,
     difficulty: Difficulty,
     questions: &[QuizQuestionInput],
+    locale: Locale,
 ) -> String {
     let items = questions
         .iter()
@@ -758,17 +788,24 @@ pub fn compile_quiz_html(
         .collect();
     let esc_title = escape_html(title);
     let esc_summary = escape_html(summary);
+    let text = kit_page_text(locale);
+    let level = match difficulty {
+        Difficulty::Introductory => text.levels[0],
+        Difficulty::Intermediate => text.levels[1],
+        Difficulty::Advanced => text.levels[2],
+    };
+    let (quiz, esc_level) = (text.quiz, escape_html(level));
     let esc_diff = escape_html(difficulty.as_str());
     let body = format!(
-        "<header class=\"dk-hero\">\n<span class=\"dk-badge\">Quiz · {esc_diff}</span>\n<h1>{esc_title}</h1>\n<p>{esc_summary}</p>\n</header>\n<didactum-quiz data-title=\"{esc_title}\" data-difficulty=\"{esc_diff}\">\n{}\n</didactum-quiz>",
+        "<header class=\"dk-hero\">\n<span class=\"dk-badge\">{quiz} · {esc_level}</span>\n<h1>{esc_title}</h1>\n<p>{esc_summary}</p>\n</header>\n<didactum-quiz data-title=\"{esc_title}\" data-difficulty=\"{esc_diff}\">\n{}\n</didactum-quiz>",
         json_script(items)
     );
-    kit_page(title, &body)
+    kit_page(title, &body, locale)
 }
 
 /// Compile a self-contained offline HTML flashcard deck: one `<didactum-flashcards>` holding the
 /// canonical bare JSON array `[{ front, back, hint? }]` that `kit.js` renders.
-pub fn compile_flashcards_html(title: &str, cards: &[FlashcardInput]) -> String {
+pub fn compile_flashcards_html(title: &str, cards: &[FlashcardInput], locale: Locale) -> String {
     let items = cards
         .iter()
         .map(|c| {
@@ -780,12 +817,14 @@ pub fn compile_flashcards_html(title: &str, cards: &[FlashcardInput]) -> String 
         })
         .collect();
     let esc_title = escape_html(title);
+    let text = kit_page_text(locale);
+    let count = text.cards.replace("{n}", &cards.len().to_string());
+    let (flip, keys) = (text.flip, text.keys);
     let body = format!(
-        "<header class=\"dk-hero\">\n<span class=\"dk-badge\">Flashcards · {} cards</span>\n<h1>{esc_title}</h1>\n<p>Flip each card, then rate how well you knew it.</p>\n</header>\n<didactum-flashcards data-title=\"{esc_title}\">\n{}\n</didactum-flashcards>\n<p class=\"dk-tip\">Space flips the card · 1 Again · 2 Hard · 3 Good · 4 Easy</p>",
-        cards.len(),
+        "<header class=\"dk-hero\">\n<span class=\"dk-badge\">{count}</span>\n<h1>{esc_title}</h1>\n<p>{flip}</p>\n</header>\n<didactum-flashcards data-title=\"{esc_title}\">\n{}\n</didactum-flashcards>\n<p class=\"dk-tip\">{keys}</p>",
         json_script(items)
     );
-    kit_page(title, &body)
+    kit_page(title, &body, locale)
 }
 
 pub fn escape_html(input: &str) -> String {
@@ -881,7 +920,7 @@ pub fn parse_patch_explainer_args(args: &Value) -> Result<(PatchExplainerRequest
 }
 
 /// Parse a `create_quiz` tool invocation payload and compile its offline HTML.
-pub fn parse_create_quiz_args(args: &Value) -> Result<CreateQuizRequest, String> {
+pub fn parse_create_quiz_args(args: &Value, locale: Locale) -> Result<CreateQuizRequest, String> {
     let title = required_str(args, "title", limits::TITLE_MAX)?;
     let slug = normalize_slug(optional_str(args, "slug"), &title);
     let summary = optional_trimmed(args, "summary")
@@ -948,7 +987,7 @@ pub fn parse_create_quiz_args(args: &Value) -> Result<CreateQuizRequest, String>
         });
     }
 
-    let compiled_html = compile_quiz_html(&title, &summary, difficulty, &questions);
+    let compiled_html = compile_quiz_html(&title, &summary, difficulty, &questions, locale);
     let sanitized = sanitize_explainer_html(&compiled_html);
     reject_unrenderable(&sanitized)?;
 
@@ -967,7 +1006,7 @@ pub fn parse_create_quiz_args(args: &Value) -> Result<CreateQuizRequest, String>
 }
 
 /// Parse a `create_flashcards` tool invocation payload and optionally compile an offline deck.
-pub fn parse_create_flashcards_args(args: &Value) -> Result<CreateFlashcardsRequest, String> {
+pub fn parse_create_flashcards_args(args: &Value, locale: Locale) -> Result<CreateFlashcardsRequest, String> {
     let cards_val = args
         .get("cards")
         .and_then(Value::as_array)
@@ -1006,7 +1045,7 @@ pub fn parse_create_flashcards_args(args: &Value) -> Result<CreateFlashcardsRequ
         optional_str(args, "slug").map(|s| normalize_slug(Some(s), &deck_title))
     };
     let deck_html = if create_deck {
-        let sanitized = sanitize_explainer_html(&compile_flashcards_html(&deck_title, &cards));
+        let sanitized = sanitize_explainer_html(&compile_flashcards_html(&deck_title, &cards, locale));
         reject_unrenderable(&sanitized)?;
         Some(sanitized.html)
     } else {
@@ -1201,6 +1240,7 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use protocol::locale::{resolve_locale, DEFAULT_LOCALE};
 
     #[test]
     fn ten_tool_schemas_are_sorted_and_complete() {
@@ -1237,6 +1277,7 @@ mod tests {
                 explanation: "A*v = lambda*v scales v along its span.".to_string(),
                 concept: Some("eigenvectors".to_string()),
             }],
+            DEFAULT_LOCALE,
         );
         let q_report = sanitize_explainer_html(&quiz_html);
         assert_eq!(q_report.total_stripped(), 0);
@@ -1257,6 +1298,7 @@ mod tests {
                 back: "A is singular (non-invertible).".to_string(),
                 hint: Some("Think about volume scaling.".to_string()),
             }],
+            DEFAULT_LOCALE,
         );
         let f_report = sanitize_explainer_html(&deck_html);
         assert_eq!(f_report.total_stripped(), 0);
@@ -1267,6 +1309,28 @@ mod tests {
         ));
         assert!(!deck_html.contains("customElements.define"));
         assert_eq!(f_report.html, deck_html.trim());
+        assert!(deck_html.contains("<html lang=\"en\" dir=\"ltr\">"));
+    }
+
+    #[test]
+    fn compiled_pages_speak_the_learner_language_and_direction() {
+        let card = FlashcardInput { front: "قطة".to_string(), back: "cat".to_string(), hint: None };
+        let arabic = compile_flashcards_html("مفردات", &[card], resolve_locale("ar"));
+        assert!(arabic.contains("<html lang=\"ar\" dir=\"rtl\">"), "{arabic}");
+        assert!(arabic.contains("عدد البطاقات: 1") && !arabic.contains("Flip each card"), "{arabic}");
+        let report = sanitize_explainer_html(&arabic);
+        assert!(report.errors.is_empty() && report.total_stripped() == 0, "{:?}", report.errors);
+
+        let question = QuizQuestionInput {
+            prompt: "1+1?".to_string(),
+            choices: vec!["2".to_string(), "3".to_string()],
+            correct_index: 0,
+            explanation: String::new(),
+            concept: None,
+        };
+        let japanese = compile_quiz_html("算数", "", Difficulty::Advanced, &[question], resolve_locale("ja"));
+        assert!(japanese.contains("<html lang=\"ja\" dir=\"ltr\">"));
+        assert!(japanese.contains("クイズ · 上級"), "{japanese}");
     }
 
     #[test]
@@ -1300,6 +1364,6 @@ mod tests {
         let profile = req.into_profile();
         assert!(profile.configured);
         assert_eq!((profile.who.as_str(), profile.location.as_str(), profile.level.as_str()), ("nurse", "Dallas", "advanced"));
-        assert_eq!(profile.language, "English");
+        assert_eq!(profile.language, "en");
     }
 }

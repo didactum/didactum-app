@@ -17,6 +17,7 @@ import { SearchPalette } from './components/SearchPalette';
 import { UpdateBanner } from './components/UpdateBanner';
 import { IconButton, notify, Toasts } from './components/ui';
 import { useChat } from './hooks/useChat';
+import { detectLocale, hasChosenLocale, isRtl, type Locale, matchLocale, setLocale, t, useLocale } from './i18n';
 import { aiStatus, tutorDisplayName } from './lib/format';
 import { applyTheme, readPref, storedTheme, writePref } from './lib/prefs';
 import { turnActive } from './lib/stream';
@@ -25,6 +26,7 @@ import type {
   ExplainerDetail,
   InstallProgress,
   KioskStatus,
+  LearnerProfile,
   OmlxStatus,
   ProfilesState,
   SearchHit,
@@ -94,6 +96,9 @@ interface StudioProps {
 }
 
 function Studio(props: StudioProps) {
+  // Re-renders the whole tree in the new language; `t` reads the same locale.
+  const locale = useLocale();
+  const rtl = isRtl(locale);
   const [status, setStatus] = useState<OmlxStatus | null>(null);
   const tutorName = tutorDisplayName(status);
   const chat = useChat(tutorName);
@@ -125,6 +130,20 @@ function Studio(props: StudioProps) {
   }, [kiosk, onKiosk]);
   const lockedRef = useRef(locked);
   lockedRef.current = locked;
+  /** The stored profile: a language change must not mark an unanswered profile configured. */
+  const profileRef = useRef<LearnerProfile | null>(null);
+
+  /** One language for the app, the tutor's replies and new lessons: the profile stores it. */
+  const changeLanguage = useCallback((next: Locale) => {
+    setLocale(next);
+    call<LearnerProfile>('update_learner_profile', {
+      language: next,
+      configured: profileRef.current?.configured ?? false,
+    }).then(
+      (stored) => (profileRef.current = stored),
+      (reason) => notify(errorText(reason), 'bad'),
+    );
+  }, []);
 
   const timer = useRef<ReturnType<typeof setTimeout>>();
   /** When the app itself last took a click or key. Input inside the explainer frame never lands here. */
@@ -215,8 +234,17 @@ function Studio(props: StudioProps) {
       call<OmlxStatus>('omlx_status'),
       // A reloaded WebView must come back locked, so the lock is read with everything else.
       call<KioskStatus>('kiosk_status').catch(() => null),
+      call<LearnerProfile>('get_learner_profile').catch(() => null),
     ]).then(
-      ([settings, omlx, lock]) => {
+      ([settings, omlx, lock, profile]) => {
+        if (profile) {
+          profileRef.current = profile;
+          const stored = matchLocale(profile.language) ?? 'en';
+          const system = detectLocale();
+          // First boot on this Mac: a profile still on the default follows the system language.
+          if (!hasChosenLocale() && stored === 'en' && system !== 'en') changeLanguage(system);
+          else setLocale(stored);
+        }
         setStatus(omlx);
         if (lock) setKiosk(lock);
         setAllowAirdrop(settings.kioskAllowAirdrop !== false);
@@ -256,6 +284,11 @@ function Studio(props: StudioProps) {
         airdropReceived: (arrival) =>
           setArrivals((all) => (all.some((a) => a.id === arrival.id) ? all : [...all, arrival])),
         airdropWarning: ({ message }) => notify(message, 'bad'),
+        languageChanged: ({ locale: next }) => {
+          const matched = matchLocale(next);
+          if (matched) setLocale(matched);
+          call<LearnerProfile>('get_learner_profile').then((p) => (profileRef.current = p), () => {});
+        },
         reconnected: () => {
           libraryChanged();
           refreshStatus();
@@ -359,7 +392,7 @@ function Studio(props: StudioProps) {
       setFocus(false);
       return void chat.select(hit.conversationId);
     }
-    notify('That file is not attached to a chat any more.');
+    notify(t('app.fileGone'));
   };
 
   const closeSetup = () => {
@@ -382,7 +415,7 @@ function Studio(props: StudioProps) {
   };
 
   const shareApp = () => {
-    notify('Preparing Didactum for AirDrop…');
+    notify(t('app.preparingAirdrop'));
     call('share_app_via_airdrop').catch((reason) => notify(errorText(reason), 'bad'));
   };
 
@@ -404,27 +437,27 @@ function Studio(props: StudioProps) {
   return (
     <div class={`app ${railCollapsed ? 'rail-collapsed' : ''} ${focused ? 'focused' : ''} ${locked ? 'kiosk' : ''}`}>
       <header class="titlebar" data-tauri-drag-region>
-        <IconButton icon="sidebar" label="Toggle sidebar (⌘\)" onClick={() => setRailCollapsed(!railCollapsed)} />
-        <p class="titlebar-title" data-tauri-drag-region>
-          {mode === 'review' ? 'Review' : mode === 'graph' ? 'Concept graph' : (onStage?.title ?? 'Study Studio')}
+        <IconButton icon="sidebar" label={t('app.toggleSidebar')} onClick={() => setRailCollapsed(!railCollapsed)} />
+        <p class="titlebar-title" data-tauri-drag-region dir="auto">
+          {mode === 'review' ? t('app.review') : mode === 'graph' ? t('app.conceptGraph') : (onStage?.title ?? t('app.studio'))}
         </p>
         <ProfileSwitcher profiles={props.profiles} locked={locked} onChange={props.onProfiles} />
         <button type="button" class="titlebar-search" onClick={() => setSearching(true)}>
           <Icon name="search" size={13} />
-          <span>Search</span>
+          <span>{t('app.search')}</span>
           <kbd>⌘K</kbd>
         </button>
         {locked ? (
-          <button type="button" class="kiosk-pill" onClick={toggleKiosk} title="Enter the educator password to leave Kiosk Mode (⌘⇧L)">
+          <button type="button" class="kiosk-pill" onClick={toggleKiosk} title={t('app.kioskUnlockTitle')}>
             <Icon name="lock" size={13} />
-            <span>Kiosk Locked · Unlock</span>
+            <span>{t('app.kioskLocked')}</span>
           </button>
         ) : (
-          kiosk && <IconButton icon="lock" label="Kiosk Mode (⌘⇧L)" onClick={toggleKiosk} />
+          kiosk && <IconButton icon="lock" label={t('app.kioskShortcut')} onClick={toggleKiosk} />
         )}
         <IconButton
           icon={theme === 'dark' ? 'sun' : 'moon'}
-          label={theme === 'dark' ? 'Switch to Parchment Light' : 'Switch to Chalkboard Dark'}
+          label={theme === 'dark' ? t('app.toLight') : t('app.toDark')}
           onClick={() => changeTheme(theme === 'dark' ? 'light' : 'dark')}
         />
       </header>
@@ -454,6 +487,7 @@ function Studio(props: StudioProps) {
         onToggleKiosk={toggleKiosk}
         onShareApp={!locked || allowAirdrop ? shareApp : undefined}
         onLibraryChanged={libraryChanged}
+        onLanguage={changeLanguage}
       />
 
       <main class="workspace">
@@ -486,7 +520,7 @@ function Studio(props: StudioProps) {
               class="splitter"
               role="separator"
               aria-orientation="vertical"
-              aria-label="Resize the tutor chat"
+              aria-label={t('app.resizeChat')}
               aria-valuemin={CHAT_MIN}
               aria-valuemax={CHAT_MAX}
               aria-valuenow={chatWidth}
@@ -494,13 +528,17 @@ function Studio(props: StudioProps) {
               onKeyDown={(e) => {
                 if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
                 e.preventDefault();
-                setChatWidth((w) => clampChat(w + (e.key === 'ArrowLeft' ? -24 : 24)));
+                // The arrow moves the divider: toward the chat's own edge shrinks it.
+                const shrink = rtl ? 'ArrowRight' : 'ArrowLeft';
+                setChatWidth((w) => clampChat(w + (e.key === shrink ? -24 : 24)));
               }}
               onPointerDown={(e) => e.currentTarget.setPointerCapture(e.pointerId)}
               onPointerMove={(e) => {
                 const el = e.currentTarget;
                 if (!el.hasPointerCapture(e.pointerId)) return;
-                setChatWidth(clampChat(e.clientX - el.parentElement!.getBoundingClientRect().left));
+                // The chat sits at the inline start: the left edge, or the right one in RTL.
+                const rect = el.parentElement!.getBoundingClientRect();
+                setChatWidth(clampChat(rtl ? rect.right - e.clientX : e.clientX - rect.left));
               }}
             />
             {target ? (
@@ -534,7 +572,7 @@ function Studio(props: StudioProps) {
                   setReviewSubject(subjectSlug);
                   setMode('review');
                 }}
-                onStartLesson={() => chat.prefill('Teach me ')}
+                onStartLesson={() => chat.prefill(t('app.teachMe'))}
                 tutorName={tutorName}
               />
             )}
@@ -556,7 +594,17 @@ function Studio(props: StudioProps) {
         />
       )}
       <UpdateBanner hidden={locked} />
-      {profileOpen && <LearnerProfileModal tutorName={tutorName} onClose={() => setProfileOpen(false)} />}
+      {profileOpen && (
+        <LearnerProfileModal
+          tutorName={tutorName}
+          onClose={() => setProfileOpen(false)}
+          onSaved={(stored) => {
+            profileRef.current = stored;
+            const chosen = matchLocale(stored.language);
+            if (chosen) setLocale(chosen);
+          }}
+        />
+      )}
       {kioskDialog && kiosk && (
         <KioskModal
           mode={kioskDialog}

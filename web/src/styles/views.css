@@ -7,7 +7,8 @@
   min-width: 0;
   min-height: 0;
   overflow-y: auto;
-  padding: 18px 20px 24px 14px;
+  padding-block: 18px 24px;
+  padding-inline: 14px 20px;
 }
 
 .library-head {
@@ -67,7 +68,7 @@
   background: var(--card);
   border: 1px solid var(--line);
   border-radius: var(--radius);
-  text-align: left;
+  text-align: start;
   transition: transform 180ms var(--ease), border-color 180ms var(--ease), box-shadow 180ms var(--ease);
 }
 
@@ -125,7 +126,7 @@ button.card:hover {
 }
 
 .card-when {
-  margin-left: auto;
+  margin-inline-start: auto;
   font-size: 11.5px;
   color: var(--ink-muted);
 }
@@ -156,7 +157,7 @@ button.card:hover {
 }
 
 .review-head .button {
-  margin-left: auto;
+  margin-inline-start: auto;
 }
 
 .review-count {
@@ -236,7 +237,7 @@ button.card:hover {
 }
 
 .deck-meta .link:last-child {
-  margin-left: auto;
+  margin-inline-start: auto;
 }
 
 .rating-bar {
@@ -566,7 +567,7 @@ dialog::backdrop {
   max-width: 180px;
   font-size: 11.5px;
   color: var(--ink-muted);
-  text-align: right;
+  text-align: end;
 }
 
 .palette-foot {
@@ -582,8 +583,15 @@ dialog::backdrop {
   width: min(460px, 100vw);
   height: 100%;
   max-height: 100%;
-  margin: 0 0 0 auto;
-  border-width: 0 0 0 1px;
+  margin-block: 0;
+  margin-inline: auto 0;
+  border-width: 0;
+  border-inline-start-width: 1px;
+  --arrive-from: 24px;
+}
+
+[dir='rtl'] .drawer {
+  --arrive-from: -24px;
 }
 
 .drawer[open] {
@@ -594,7 +602,7 @@ dialog::backdrop {
 
 @keyframes arrive {
   from {
-    transform: translateX(24px);
+    transform: translateX(var(--arrive-from));
   }
 }
 
@@ -973,7 +981,7 @@ dialog::backdrop {
 .airdrop-queue {
   position: fixed;
   top: 52px;
-  right: 16px;
+  inset-inline-end: 16px;
   z-index: 55;
   display: grid;
   gap: 8px;
@@ -1045,7 +1053,7 @@ dialog::backdrop {
   border-radius: var(--radius);
   background: var(--card);
   color: var(--ink);
-  text-align: left;
+  text-align: start;
 }
 
 .syllabus-choice span {
@@ -1134,7 +1142,7 @@ dialog::backdrop {
   color: var(--ink);
   font-size: 14px;
   font-weight: 600;
-  text-align: left;
+  text-align: start;
 }
 
 .profile-choice:hover {

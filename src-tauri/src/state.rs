@@ -29,6 +29,7 @@ pub const EVENT_AIRDROP_RECEIVED: &str = "didactum:airdrop-received";
 pub const EVENT_AIRDROP_WARNING: &str = "didactum:airdrop-warning";
 pub const EVENT_APP_UPDATE_READY: &str = "didactum:app-update-ready";
 pub const EVENT_PROFILE_SWITCHED: &str = "didactum:profile-switched";
+pub const EVENT_LANGUAGE_CHANGED: &str = "didactum:language-changed";
 
 const DEFAULT_APP_ORIGINS: &[&str] = &[
     "tauri://localhost",
@@ -75,6 +76,8 @@ pub enum AppEvent {
     },
     /// Another learner is now active: everything learner-specific must be reloaded.
     ProfileSwitched(ProfileSummary),
+    /// The learner's language changed (from Settings or from the tutor).
+    LanguageChanged(protocol::locale::Locale),
 }
 
 impl AppEvent {
@@ -90,6 +93,7 @@ impl AppEvent {
             Self::AirDropWarning { .. } => EVENT_AIRDROP_WARNING,
             Self::AppUpdateReady { .. } => EVENT_APP_UPDATE_READY,
             Self::ProfileSwitched(_) => EVENT_PROFILE_SWITCHED,
+            Self::LanguageChanged(_) => EVENT_LANGUAGE_CHANGED,
         }
     }
 
@@ -119,6 +123,7 @@ impl AppEvent {
             Self::AirDropWarning { message } => json!({ "message": message }),
             Self::AppUpdateReady { version, notes } => json!({ "version": version, "notes": notes }),
             Self::ProfileSwitched(profile) => json!({ "profile": profile }),
+            Self::LanguageChanged(locale) => json!({ "locale": locale.code, "dir": locale.dir() }),
         }
     }
 
@@ -350,6 +355,8 @@ impl AppState {
         // Everything that can fail has started: tell a pending update relaunch this build works.
         crate::updater::write_boot_ok(&config.data_dir);
 
+        showings.set_locale(&crate::tutor_host::load_learner_profile(&profiles.active().db).language);
+
         Ok(Self {
             data_dir: config.data_dir,
             omlx_dir,
@@ -491,7 +498,19 @@ impl AppState {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+        // The language is the learner's own: pages, the menu bar and the UI follow the new one.
+        self.set_learner_language(&crate::tutor_host::load_learner_profile(&self.db()).language);
         Ok(summary)
+    }
+
+    /// Makes `language` the one explainer pages boot with and tells the shell, which
+    /// relabels the menu bar and the UI. Emits only on an actual change.
+    pub fn set_learner_language(&self, language: &str) {
+        let locale = protocol::locale::resolve_locale(language);
+        if self.showings.locale() != locale {
+            self.showings.set_locale(locale.code);
+            self.emit(AppEvent::LanguageChanged(locale));
+        }
     }
 
     pub fn get_settings(&self) -> Result<AppSettings, ApiError> {

@@ -1,5 +1,7 @@
 // Study material the tutor can read (mirrors the classification in crates/tutor/src/media.rs).
 
+import { t } from '../i18n';
+
 export const ATTACHMENT_BYTES = 64 * 1024 * 1024;
 
 const EXTENSIONS = [
@@ -25,10 +27,10 @@ const MIME_BY_EXTENSION: Record<string, string> = {
 /** Why this file cannot be attached, or null. */
 export function attachmentProblem(file: { name: string; size: number; type: string }): string | null {
   if (!EXTENSIONS.includes(extensionOf(file.name)) && !/^(image|text)\//.test(file.type)) {
-    return `${file.name}: only PDFs, Word documents, images, Markdown, code and text files can be read.`;
+    return t('file.unsupported', { file: file.name });
   }
-  if (file.size > ATTACHMENT_BYTES) return `${file.name} is larger than 64 MB.`;
-  if (file.size === 0) return `${file.name} is empty.`;
+  if (file.size > ATTACHMENT_BYTES) return t('file.tooLarge', { file: file.name });
+  if (file.size === 0) return t('file.empty', { file: file.name });
   return null;
 }
 

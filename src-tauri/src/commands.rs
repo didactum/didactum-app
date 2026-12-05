@@ -749,7 +749,9 @@ fn cmd_update_learner_profile(state: &Arc<AppState>, args: Value) -> Result<Valu
         Some(_) => return Err(ApiError::bad_request("configured must be a boolean")),
     };
 
-    to_json(store_learner_profile(&state.db(), profile)?)
+    let saved = store_learner_profile(&state.db(), profile)?;
+    state.set_learner_language(&saved.language);
+    to_json(saved)
 }
 
 /* ---------------- taxonomy ---------------- */

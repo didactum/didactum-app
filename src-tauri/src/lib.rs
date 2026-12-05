@@ -2,6 +2,7 @@ pub mod airdrop;
 pub mod commands;
 pub mod headless;
 pub mod kiosk;
+pub mod menu;
 pub mod profiles;
 pub mod state;
 pub mod telemetry;
@@ -14,7 +15,6 @@ use std::sync::Arc;
 use std::sync::{Mutex, OnceLock};
 
 use serde_json::json;
-use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 use tracing_subscriber::EnvFilter;
 
@@ -129,6 +129,14 @@ pub fn run() {
                 loop {
                     match rx.recv().await {
                         Ok(ev) => {
+                            if let AppEvent::LanguageChanged(locale) = &ev {
+                                let (handle, locale) = (app_handle.clone(), *locale);
+                                let _ = app_handle.run_on_main_thread(move || {
+                                    if let Err(err) = menu::install(&handle, locale) {
+                                        tracing::warn!(error = %err, "could not relabel the menu bar");
+                                    }
+                                });
+                            }
                             let _ = app_handle.emit(ev.name(), ev.payload());
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
@@ -139,59 +147,8 @@ pub fn run() {
                 }
             });
 
-            // Native macOS menu bar with kiosk-safe quit & without Services or Space fullscreen.
-            let quit_app = MenuItemBuilder::with_id("quit_app", "Quit Didactum")
-                .accelerator("CmdOrCtrl+Q")
-                .build(app)?;
-            let app_menu = SubmenuBuilder::new(app, "Didactum")
-                .about(None)
-                .separator()
-                .hide()
-                .hide_others()
-                .show_all()
-                .separator()
-                .item(&quit_app)
-                .build()?;
-
-            let new_chat = MenuItemBuilder::with_id("new_chat", "New Chat")
-                .accelerator("CmdOrCtrl+N")
-                .build(app)?;
-            let file_menu = SubmenuBuilder::new(app, "File")
-                .item(&new_chat)
-                .separator()
-                .close_window()
-                .build()?;
-
-            let edit_menu = SubmenuBuilder::new(app, "Edit")
-                .undo()
-                .redo()
-                .separator()
-                .cut()
-                .copy()
-                .paste()
-                .select_all()
-                .build()?;
-
-            let search_library = MenuItemBuilder::with_id("search_library", "Search Library")
-                .accelerator("CmdOrCtrl+K")
-                .build(app)?;
-            let toggle_sidebar = MenuItemBuilder::with_id("toggle_sidebar", "Toggle Sidebar")
-                .accelerator("CmdOrCtrl+\\")
-                .build(app)?;
-            let kiosk_toggle = MenuItemBuilder::with_id("kiosk_toggle", "Kiosk Mode")
-                .accelerator("CmdOrCtrl+Shift+L")
-                .build(app)?;
-            let view_menu = SubmenuBuilder::new(app, "View")
-                .item(&search_library)
-                .item(&toggle_sidebar)
-                .separator()
-                .item(&kiosk_toggle)
-                .build()?;
-
-            let menu = MenuBuilder::new(app)
-                .items(&[&app_menu, &file_menu, &edit_menu, &view_menu])
-                .build()?;
-            app.set_menu(menu)?;
+            // Native menu bar in the learner's language; rebuilt when it changes.
+            menu::install(app.handle(), state.showings.locale())?;
 
             app.on_menu_event(|handle, event| {
                 let id = event.id().as_ref();

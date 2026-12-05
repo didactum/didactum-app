@@ -4,11 +4,14 @@
 
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
+import { t, tn } from '../i18n';
 import { mimeTypeOf, toBase64 } from '../lib/files';
-import { plural } from '../lib/format';
 import type { ReclassifyReport, Syllabus, SyllabusList } from '../types';
 import { Icon } from './Icons';
 import { IconButton, Modal, notify } from './ui';
+
+const counts = (subjects: number, units: number) =>
+  t('syllabus.counts', { subjects: tn('count.subject', subjects), units: tn('count.unit', units) });
 
 export const SYLLABUS_ACCEPT = '.pdf,.docx,.txt,.md,.markdown,.png,.jpg,.jpeg,.heic,.heif,.webp,.tif,.tiff';
 
@@ -51,12 +54,12 @@ export function SyllabusModal(props: { tutorName: string; onClose: () => void })
   const choose = (id: string | null) =>
     run('switch', async () => {
       const next = await call<Syllabus | null>('syllabus_set_active', { id });
-      notify(next ? `Lessons now file under ${next.name}.` : 'Syllabus off: the tutor may name subjects freely.');
+      notify(next ? t('syllabus.filedUnder', { name: next.name }) : t('syllabus.off'));
     });
 
   const imported = (syllabus: Syllabus) => {
     const units = syllabus.subjects.reduce((sum, s) => sum + s.topics.length, 0);
-    notify(`${syllabus.name}: ${plural(syllabus.subjects.length, 'subject')}, ${plural(units, 'unit')}.`);
+    notify(t('syllabus.imported', { name: syllabus.name, counts: counts(syllabus.subjects.length, units) }));
     setPasted('');
     setName('');
   };
@@ -81,14 +84,18 @@ export function SyllabusModal(props: { tutorName: string; onClose: () => void })
   const remove = (id: string, label: string) =>
     run('delete', async () => {
       await call('syllabus_delete', { id });
-      notify(`${label} deleted.`);
+      notify(t('syllabus.deleted', { name: label }));
     });
 
   const organize = () =>
     run('organize', async () => {
       const result = await call<ReclassifyReport>('reclassify_uncategorized_explainers');
       setReport(result);
-      notify(result.moved.length ? `Filed ${plural(result.moved.length, 'lesson')}.` : 'Nothing to file: every lesson already has a home.');
+      notify(
+        result.moved.length
+          ? t('syllabus.filed', { lessons: tn('count.lesson', result.moved.length) })
+          : t('syllabus.nothingToFile'),
+      );
     });
 
   const undo = () =>
@@ -97,19 +104,19 @@ export function SyllabusModal(props: { tutorName: string; onClose: () => void })
         batchId: list?.pendingUndoBatchId ?? undefined,
       });
       setReport(null);
-      notify(`Put ${plural(restored, 'lesson')} back where ${restored === 1 ? 'it was' : 'they were'}.`);
+      notify(tn('syllabus.undone', restored));
     });
 
-  const tutor = props.tutorName === 'Tutor' ? 'Your tutor' : props.tutorName;
+  const tutor = props.tutorName === 'Tutor' ? t('syllabus.yourTutor') : props.tutorName;
 
   return (
-    <Modal label="Syllabus" class="drawer syllabus" onClose={props.onClose}>
+    <Modal label={t('syllabus.title')} class="drawer syllabus" onClose={props.onClose}>
       <header class="drawer-head">
         <div>
-          <h2>Syllabus</h2>
-          <p>Lessons are filed under these subjects and units. {tutor} picks from them, never from the wording of your question.</p>
+          <h2>{t('syllabus.title')}</h2>
+          <p>{t('syllabus.intro', { tutor })}</p>
         </div>
-        <IconButton icon="close" label="Close" onClick={props.onClose} />
+        <IconButton icon="close" label={t('common.close')} onClick={props.onClose} />
       </header>
 
       <div class="drawer-body">
@@ -120,10 +127,10 @@ export function SyllabusModal(props: { tutorName: string; onClose: () => void })
           </p>
         )}
         {list === null ? (
-          !error && <p class="rail-hint">Reading your syllabus…</p>
+          !error && <p class="rail-hint">{t('syllabus.reading')}</p>
         ) : (
           <>
-            <section aria-label="Choose a syllabus">
+            <section aria-label={t('syllabus.choose')}>
               <ul class="syllabus-choices">
                 {list.syllabi.map((item) => (
                   <li key={item.id}>
@@ -136,12 +143,12 @@ export function SyllabusModal(props: { tutorName: string; onClose: () => void })
                     >
                       <strong>{item.name}</strong>
                       <span>
-                        {item.isBuiltin ? 'Built in · ' : ''}
-                        {plural(item.subjectCount, 'subject')}, {plural(item.topicCount, 'unit')}
+                        {item.isBuiltin ? `${t('syllabus.builtIn')} · ` : ''}
+                        {counts(item.subjectCount, item.topicCount)}
                       </span>
                     </button>
                     {!item.isBuiltin && (
-                      <IconButton icon="trash" label={`Delete ${item.name}`} disabled={busy !== null} onClick={() => void remove(item.id, item.name)} />
+                      <IconButton icon="trash" label={t('syllabus.deleteLabel', { name: item.name })} disabled={busy !== null} onClick={() => void remove(item.id, item.name)} />
                     )}
                   </li>
                 ))}
@@ -153,22 +160,22 @@ export function SyllabusModal(props: { tutorName: string; onClose: () => void })
                     disabled={busy !== null}
                     onClick={() => active !== null && void choose(null)}
                   >
-                    <strong>No syllabus</strong>
-                    <span>Any subject name except a pasted question</span>
+                    <strong>{t('syllabus.none')}</strong>
+                    <span>{t('syllabus.noneHint')}</span>
                   </button>
                 </li>
               </ul>
             </section>
 
             {active && (
-              <section aria-label={`${active.name} subjects`}>
+              <section aria-label={t('syllabus.subjectsOf', { name: active.name })}>
                 <h3>{active.name}</h3>
                 <div class="syllabus-subjects">
                   {active.subjects.map((subject) => (
                     <details key={subject.name}>
                       <summary>
                         {subject.name}
-                        <span>{plural(subject.topics.length, 'unit')}</span>
+                        <span>{tn('count.unit', subject.topics.length)}</span>
                       </summary>
                       <ul>
                         {subject.topics.map((topic) => (
@@ -184,21 +191,18 @@ export function SyllabusModal(props: { tutorName: string; onClose: () => void })
               </section>
             )}
 
-            <section aria-label="Unfiled lessons">
-              <h3>Unfiled lessons</h3>
-              <p class="rail-hint">
-                Files lessons with no subject, a “General” subject, or a question for a subject under the matching syllabus unit. Nothing is
-                guessed: lessons without a clear match stay where they are.
-              </p>
+            <section aria-label={t('syllabus.unfiled')}>
+              <h3>{t('syllabus.unfiled')}</h3>
+              <p class="rail-hint">{t('syllabus.unfiledHint')}</p>
               <div class="panel-actions start">
                 <button type="button" class="button primary" disabled={busy !== null || active === null} onClick={() => void organize()}>
                   <Icon name="spark" />
-                  {busy === 'organize' ? 'Organizing…' : 'Auto-organize Unfiled Lessons'}
+                  {busy === 'organize' ? t('syllabus.organizing') : t('syllabus.organize')}
                 </button>
                 {list.pendingUndoBatchId && (
                   <button type="button" class="button ghost" disabled={busy !== null} onClick={() => void undo()}>
                     <Icon name="history" />
-                    Undo
+                    {t('syllabus.undo')}
                   </button>
                 )}
               </div>
@@ -214,34 +218,34 @@ export function SyllabusModal(props: { tutorName: string; onClose: () => void })
                       </span>
                     </li>
                   ))}
-                  {report.unmatched.length > 0 && <li class="rail-hint">{plural(report.unmatched.length, 'lesson')} left as they were.</li>}
+                  {report.unmatched.length > 0 && <li class="rail-hint">{t('syllabus.leftAlone', { lessons: tn('count.lesson', report.unmatched.length) })}</li>}
                 </ul>
               )}
             </section>
 
-            <section aria-label="Import a syllabus">
-              <h3>Import your school's syllabus</h3>
-              <p class="rail-hint">Paste the outline or choose a PDF, Word document, text file or photo. Headings, “Unit 1: …” lines and lists become subjects and units; it is read on this Mac.</p>
+            <section aria-label={t('syllabus.import')}>
+              <h3>{t('syllabus.importTitle')}</h3>
+              <p class="rail-hint">{t('syllabus.importHint')}</p>
               <label class="field">
-                <span>Name</span>
-                <input value={name} placeholder="e.g. Lincoln High AP Biology" maxLength={80} onInput={(e) => setName(e.currentTarget.value)} />
+                <span>{t('syllabus.name')}</span>
+                <input value={name} placeholder={t('syllabus.namePlaceholder')} maxLength={80} onInput={(e) => setName(e.currentTarget.value)} />
               </label>
               <label class="field">
-                <span>Outline</span>
+                <span>{t('syllabus.outline')}</span>
                 <textarea
                   rows={7}
                   value={pasted}
-                  placeholder={'AP Biology\nUnit 1: Chemistry of Life\nUnit 2: Cell Structure and Function'}
+                  placeholder={t('syllabus.outlinePlaceholder')}
                   onInput={(e) => setPasted(e.currentTarget.value)}
                 />
               </label>
               <div class="panel-actions start">
                 <button type="button" class="button primary" disabled={busy !== null || !pasted.trim()} onClick={() => void importText()}>
-                  {busy === 'import' ? 'Importing…' : 'Import pasted outline'}
+                  {busy === 'import' ? t('syllabus.importing') : t('syllabus.importPasted')}
                 </button>
                 <button type="button" class="button ghost" disabled={busy !== null} onClick={() => fileInput.current?.click()}>
                   <Icon name="attach" />
-                  Choose a file
+                  {t('syllabus.chooseFile')}
                 </button>
                 <input
                   ref={fileInput}

@@ -455,7 +455,7 @@ fn default_risk() -> String {
     "medium, tell me the odds".to_string()
 }
 fn default_language() -> String {
-    "English".to_string()
+    crate::locale::DEFAULT_LOCALE.code.to_string()
 }
 
 impl Default for LearnerProfile {

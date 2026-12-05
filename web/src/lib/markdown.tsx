@@ -13,7 +13,7 @@ const INLINE =
 function Formula({ source }: { source: string }) {
   const ref = useRef<HTMLSpanElement>(null);
   useLayoutEffect(() => ref.current!.replaceChildren(mathNodes(source)), [source]);
-  return <span ref={ref} class="dk-math" role="math" aria-label={source} />;
+  return <span ref={ref} class="dk-math" dir="ltr" role="math" aria-label={source} />;
 }
 
 function inline(text: string): ComponentChildren[] {
@@ -22,7 +22,7 @@ function inline(text: string): ComponentChildren[] {
   for (const match of text.matchAll(INLINE)) {
     const [token, code, strong, em, math, link] = match;
     if (match.index > last) out.push(text.slice(last, match.index));
-    if (code) out.push(<code>{token.slice(1, -1)}</code>);
+    if (code) out.push(<code dir="ltr">{token.slice(1, -1)}</code>);
     else if (strong) out.push(<strong>{inline(token.slice(2, -2))}</strong>);
     else if (em) out.push(<em>{inline(token.slice(1, -1))}</em>);
     else if (math) out.push(<Formula source={token.replace(/^\$+|\$+$/g, '').trim()} />);
@@ -70,20 +70,20 @@ export function Markdown({ text }: { text: string }) {
       for (i++; i < lines.length && !FENCE.test(lines[i]!); i++) body.push(lines[i]!);
       i++;
       blocks.push(
-        <pre>
+        <pre dir="ltr">
           <code>{body.join('\n')}</code>
         </pre>,
       );
     } else if (HEADING.test(line)) {
       const [, hashes, title] = HEADING.exec(line)!;
       const Tag = hashes!.length <= 2 ? 'h3' : 'h4';
-      blocks.push(<Tag>{inline(title!)}</Tag>);
+      blocks.push(<Tag dir="auto">{inline(title!)}</Tag>);
       i++;
     } else if (BULLET.test(line)) {
       blocks.push(
         <ul>
           {take(BULLET).map((item) => (
-            <li>{inline(item)}</li>
+            <li dir="auto">{inline(item)}</li>
           ))}
         </ul>,
       );
@@ -91,12 +91,12 @@ export function Markdown({ text }: { text: string }) {
       blocks.push(
         <ol>
           {take(NUMBERED).map((item) => (
-            <li>{inline(item)}</li>
+            <li dir="auto">{inline(item)}</li>
           ))}
         </ol>,
       );
     } else if (QUOTE.test(line)) {
-      blocks.push(<blockquote>{inline(take(QUOTE).join(' '))}</blockquote>);
+      blocks.push(<blockquote dir="auto">{inline(take(QUOTE).join(' '))}</blockquote>);
     } else if (TABLE.test(line)) {
       const rows: string[][] = [];
       while (i < lines.length && TABLE.test(lines[i]!)) {
@@ -108,7 +108,7 @@ export function Markdown({ text }: { text: string }) {
           <table>
             <tbody>
               {body.map((cells, r) => (
-                <tr>{cells.map((c) => (r === 0 ? <th>{inline(c)}</th> : <td>{inline(c)}</td>))}</tr>
+                <tr>{cells.map((c) => (r === 0 ? <th dir="auto">{inline(c)}</th> : <td dir="auto">{inline(c)}</td>))}</tr>
               ))}
             </tbody>
           </table>
@@ -117,7 +117,7 @@ export function Markdown({ text }: { text: string }) {
     } else {
       const para = [line];
       for (i++; i < lines.length && lines[i]!.trim() && !startsBlock(lines[i]!); i++) para.push(lines[i]!);
-      blocks.push(<p>{inline(para.join('\n'))}</p>);
+      blocks.push(<p dir="auto">{inline(para.join('\n'))}</p>);
     }
   }
   return <div class="md">{blocks}</div>;

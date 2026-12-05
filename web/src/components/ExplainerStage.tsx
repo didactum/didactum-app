@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
 import { createExplainerHost, type ExplainerHost } from '../channel';
-import { DIFFICULTY_LABEL, faultSummary } from '../lib/format';
+import { t } from '../i18n';
+import { difficultyLabel, faultSummary } from '../lib/format';
 import { downloadText } from '../lib/files';
 import { reportExplainer } from '../lib/telemetry';
 import type { ExplainerDetail, Showing, Subject, Theme } from '../types';
@@ -161,7 +162,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
         explainerId: detail.id,
       });
       downloadText(filename, html);
-      notify(`Exported ${filename}`);
+      notify(t('stage.exported', { file: filename }));
     } catch (reason) {
       notify(errorText(reason), 'bad');
     }
@@ -170,7 +171,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
   const shownVersion = version ?? detail?.currentVersion;
 
   return (
-    <section class="stage" aria-label="Explainer canvas">
+    <section class="stage" aria-label={t('stage.label')}>
       <header class="stage-head">
         <div class="crumbs">
           {detail?.subjectId && (
@@ -189,16 +190,16 @@ export function ExplainerStage(props: ExplainerStageProps) {
               <Icon name="chevron" size={12} />
             </>
           )}
-          <h1 class="ellipsis">{detail?.title ?? 'Opening…'}</h1>
+          <h1 class="ellipsis" dir="auto">{detail?.title ?? t('stage.opening')}</h1>
         </div>
         <div class="stage-actions">
           {detail && (
             <>
               {detail.versions.length > 1 && (
-                <label class="version" title="Version history">
+                <label class="version" title={t('stage.versions')}>
                   <Icon name="history" />
                   <select
-                    aria-label="Version history"
+                    aria-label={t('stage.versions')}
                     value={shownVersion}
                     onChange={(e) => {
                       const chosen = Number(e.currentTarget.value);
@@ -216,18 +217,18 @@ export function ExplainerStage(props: ExplainerStageProps) {
                   </select>
                 </label>
               )}
-              <IconButton icon="pin" label={detail.pinned ? 'Unpin' : 'Pin'} pressed={detail.pinned} onClick={() => void togglePin()} />
-              <IconButton icon="download" label="Export offline .html" onClick={() => void exportHtml()} />
-              <IconButton icon="reload" label="Restart explainer" onClick={() => setReload((n) => n + 1)} />
+              <IconButton icon="pin" label={detail.pinned ? t('stage.unpin') : t('stage.pin')} pressed={detail.pinned} onClick={() => void togglePin()} />
+              <IconButton icon="download" label={t('stage.export')} onClick={() => void exportHtml()} />
+              <IconButton icon="reload" label={t('stage.restart')} onClick={() => setReload((n) => n + 1)} />
             </>
           )}
           <IconButton
             icon={props.focus ? 'unfocus' : 'focus'}
-            label={props.focus ? 'Leave Focus Mode' : 'Focus Mode'}
+            label={props.focus ? t('stage.leaveFocus') : t('stage.focus')}
             pressed={props.focus}
             onClick={props.onToggleFocus}
           />
-          <IconButton icon="close" label="Close and browse the library" onClick={props.onClose} />
+          <IconButton icon="close" label={t('stage.close')} onClick={props.onClose} />
         </div>
       </header>
 
@@ -235,7 +236,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
         <div class="stage-meta">
           <MasteryRing score={detail.masteryScore} size={28} />
           <KindBadge kind={detail.kind} />
-          <span class="badge">{DIFFICULTY_LABEL[detail.difficulty]}</span>
+          <span class="badge">{difficultyLabel(detail.difficulty)}</span>
           {detail.tags.map((tag) => (
             <span key={tag} class="tag">
               #{tag}
@@ -244,7 +245,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
           <span class="organize-anchor">
             <button type="button" class="button ghost small" aria-expanded={organizing} onClick={() => setOrganizing(!organizing)}>
               <Icon name="tag" size={13} />
-              Organize
+              {t('stage.organize')}
             </button>
             {organizing && (
               <OrganizePopover
@@ -269,7 +270,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
         <div class="notice glitch" role="alert">
           <Icon name="alert" />
           <p class="glitch-text" title={fault}>
-            <strong>Glitch detected</strong>
+            <strong>{t('stage.glitch')}</strong>
             <span class="ellipsis">{faultSummary(fault)}</span>
           </p>
           <button
@@ -283,42 +284,42 @@ export function ExplainerStage(props: ExplainerStageProps) {
               );
             }}
           >
-            Auto-Fix with {props.tutorName}
+            {t('stage.autofix', { tutor: props.tutorName })}
           </button>
-          <IconButton icon="close" label="Dismiss" onClick={() => setFault(null)} />
+          <IconButton icon="close" label={t('common.dismiss')} onClick={() => setFault(null)} />
         </div>
       )}
 
       {link && (
         <div class="notice" role="status">
           <Icon name="link" />
-          <p class="ellipsis">This page links outside Didactum: {link}</p>
+          <p class="ellipsis">{t('stage.external', { link })}</p>
           <button
             type="button"
             class="button small"
             onClick={() =>
               void navigator.clipboard.writeText(link).then(
                 () => {
-                  notify('Link copied');
+                  notify(t('stage.linkCopied'));
                   setLink(null);
                 },
-                () => notify('The link could not be copied.', 'bad'),
+                () => notify(t('stage.copyFailed'), 'bad'),
               )
             }
           >
-            Copy link
+            {t('stage.copyLink')}
           </button>
-          <IconButton icon="close" label="Dismiss" onClick={() => setLink(null)} />
+          <IconButton icon="close" label={t('common.dismiss')} onClick={() => setLink(null)} />
         </div>
       )}
 
       <div class="board">
         {error ? (
           <div class="empty">
-            <h2>This explainer would not open</h2>
+            <h2>{t('stage.openFailed')}</h2>
             <p>{error}</p>
             <button type="button" class="button primary" onClick={() => setReload((n) => n + 1)}>
-              Try again
+              {t('common.tryAgain')}
             </button>
           </div>
         ) : showing ? (
@@ -332,7 +333,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
           />
         ) : (
           <div class="board-loading" role="status">
-            Wiping the board…
+            {t('stage.loading')}
           </div>
         )}
       </div>

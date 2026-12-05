@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
-import { DIFFICULTY_LABEL, KIND_LABEL } from '../lib/format';
+import { t } from '../i18n';
+import { DIFFICULTIES, difficultyLabel, EXPLAINER_KINDS, kindLabel } from '../lib/format';
 import type { Difficulty, ExplainerDetail, ExplainerKind, Subject } from '../types';
 import { notify } from './ui';
 
@@ -73,13 +74,13 @@ export function OrganizePopover(props: {
     <form
       ref={ref}
       class="popover organize"
-      aria-label="Organize explainer"
+      aria-label={t('organize.label')}
       onSubmit={save}
       onKeyDown={(e) => e.key === 'Escape' && (e.stopPropagation(), props.onClose())}
     >
       <label>
-        Subject
-        <input list="subject-names" value={subject} maxLength={80} placeholder="Unfiled" onInput={(e) => setSubject(e.currentTarget.value)} />
+        {t('organize.subject')}
+        <input list="subject-names" value={subject} maxLength={80} placeholder={t('common.unfiled')} dir="auto" onInput={(e) => setSubject(e.currentTarget.value)} />
         <datalist id="subject-names">
           {props.subjects.map((s) => (
             <option key={s.id} value={s.name} />
@@ -87,8 +88,8 @@ export function OrganizePopover(props: {
         </datalist>
       </label>
       <label>
-        Topic
-        <input list="topic-names" value={topic} maxLength={80} placeholder="None" onInput={(e) => setTopic(e.currentTarget.value)} />
+        {t('organize.topic')}
+        <input list="topic-names" value={topic} maxLength={80} placeholder={t('organize.none')} dir="auto" onInput={(e) => setTopic(e.currentTarget.value)} />
         <datalist id="topic-names">
           {topics.map((t) => (
             <option key={t.id} value={t.name} />
@@ -97,39 +98,39 @@ export function OrganizePopover(props: {
       </label>
       <div class="field-pair">
         <label>
-          Kind
+          {t('library.kind')}
           <select value={kind} onChange={(e) => setKind(e.currentTarget.value as ExplainerKind)}>
-            {Object.entries(KIND_LABEL).map(([value, label]) => (
+            {EXPLAINER_KINDS.map((value) => (
               <option key={value} value={value}>
-                {label}
+                {kindLabel(value)}
               </option>
             ))}
           </select>
         </label>
         <label>
-          Difficulty
+          {t('organize.difficulty')}
           <select value={difficulty} onChange={(e) => setDifficulty(e.currentTarget.value as Difficulty)}>
-            {Object.entries(DIFFICULTY_LABEL).map(([value, label]) => (
+            {DIFFICULTIES.map((value) => (
               <option key={value} value={value}>
-                {label}
+                {difficultyLabel(value)}
               </option>
             ))}
           </select>
         </label>
       </div>
       <label>
-        Tags, separated by commas
-        <input value={tags} placeholder="exam, optics" onInput={(e) => setTags(e.currentTarget.value)} />
+        {t('organize.tags')}
+        <input value={tags} placeholder={t('organize.tagsExample')} dir="auto" onInput={(e) => setTags(e.currentTarget.value)} />
       </label>
       <footer>
         <button type="button" class="button danger" onClick={() => void remove()}>
-          {confirming ? 'Delete for good?' : 'Delete'}
+          {confirming ? t('organize.deleteForGood') : t('common.delete')}
         </button>
         <button type="button" class="button ghost" onClick={props.onClose}>
-          Cancel
+          {t('common.cancel')}
         </button>
         <button type="submit" class="button primary" disabled={busy}>
-          Save
+          {t('common.save')}
         </button>
       </footer>
     </form>
