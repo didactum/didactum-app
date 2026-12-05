@@ -104,6 +104,40 @@ static void didactum_rebuild_shields(NSWindow *mainWin) {
     }
 
     NSScreen *mainScreen = mainWin.screen ?: [NSScreen mainScreen];
+    // On notched displays, mainWin sits flush below safeAreaInsets.top so AppKit never pushes
+    // its bottom off-screen. Cover the notch band itself with a non-activating black panel so
+    // desktop wallpaper cannot peek out beside the camera housing.
+    if (mainScreen != nil) {
+        if (@available(macOS 12.0, *)) {
+            CGFloat safeTop = mainScreen.safeAreaInsets.top;
+            NSRect f = mainScreen.frame;
+            if (safeTop > 0 && safeTop < f.size.height) {
+                NSRect localNotchRect = NSMakeRect(0, f.size.height - safeTop, f.size.width, safeTop);
+                NSRect globalNotchRect = NSMakeRect(f.origin.x, NSMaxY(f) - safeTop, f.size.width, safeTop);
+                NSPanel *notchShield = [[NSPanel alloc]
+                    initWithContentRect:localNotchRect
+                              styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
+                                backing:NSBackingStoreBuffered
+                                  defer:NO
+                                 screen:mainScreen];
+                [notchShield setFrame:globalNotchRect display:YES];
+                [notchShield setBackgroundColor:[NSColor blackColor]];
+                [notchShield setOpaque:YES];
+                [notchShield setHasShadow:NO];
+                [notchShield setIgnoresMouseEvents:NO];
+                [notchShield setMovable:NO];
+                [notchShield setHidesOnDeactivate:NO];
+                [notchShield setReleasedWhenClosed:NO];
+                [notchShield setLevel:(NSMainMenuWindowLevel - 1)];
+                [notchShield setCollectionBehavior:(NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                                    NSWindowCollectionBehaviorStationary |
+                                                    NSWindowCollectionBehaviorIgnoresCycle)];
+                [notchShield orderFrontRegardless];
+                [g_shield_windows addObject:notchShield];
+            }
+        }
+    }
+
     for (NSScreen *screen in [NSScreen screens]) {
         if (mainScreen != nil && [screen isEqual:mainScreen]) {
             continue;

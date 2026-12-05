@@ -475,3 +475,52 @@ fn airdrop_prompts_may_surface_over_the_lock_only_in_classroom_mode() {
     assert!(!kiosk.allow_airdrop());
     assert_eq!(*pushed.lock().unwrap(), [true, false], "AppKit hears the current value and every change");
 }
+
+#[test]
+fn kiosk_frame_fits_notched_macbook_air_and_never_clips_bottom() {
+    use didactum_desktop_lib::kiosk::{
+        fit_kiosk_frame, kiosk_target_frame, ScreenRect, MIN_KIOSK_FRAME_HEIGHT,
+    };
+
+    // MacBook Air 13" M2/M3/M4 notched display (1470x956, 37pt notch band).
+    let air_notched = ScreenRect::new(0.0, 0.0, 1470.0, 956.0);
+    let fitted_notched = fit_kiosk_frame(air_notched, 37.0, 0.0);
+    assert_eq!(fitted_notched, ScreenRect::new(0.0, 0.0, 1470.0, 919.0));
+    assert_eq!(fitted_notched.min_y(), 0.0, "bottom edge must stay flush at y=0");
+    assert_eq!(fitted_notched.max_y(), 919.0, "top edge must sit flush below notch");
+
+    // Even if AppKit still pushes a notched window down during menu-bar hide animation,
+    // the post-clamp brings the bottom edge back to screen.y with zero cutoff.
+    let notched_with_shift = fit_kiosk_frame(air_notched, 37.0, 12.0);
+    assert_eq!(notched_with_shift, ScreenRect::new(0.0, 0.0, 1470.0, 907.0));
+    assert_eq!(notched_with_shift.min_y(), 0.0);
+
+    // MacBook Air 13" M1 non-notched (1440x900, safe_top=0) where AppKit clamps down by 24pt
+    // against an unhidden menu bar: bottom must recover to y=0, height=876.
+    let air_m1 = ScreenRect::new(0.0, 0.0, 1440.0, 900.0);
+    let fitted_m1 = fit_kiosk_frame(air_m1, 0.0, 24.0);
+    assert_eq!(fitted_m1, ScreenRect::new(0.0, 0.0, 1440.0, 876.0));
+    assert_eq!(fitted_m1.min_y(), 0.0, "bottom edge must never drop below y=0");
+
+    // Secondary external display stacked below primary (negative origin.y = -1080).
+    let lower_display = ScreenRect::new(1470.0, -1080.0, 1920.0, 1080.0);
+    let fitted_lower = fit_kiosk_frame(lower_display, 0.0, 25.0);
+    assert_eq!(fitted_lower, ScreenRect::new(1470.0, -1080.0, 1920.0, 1055.0));
+    assert_eq!(fitted_lower.min_y(), -1080.0, "bottom edge must sit flush at -1080");
+
+    // Secondary external display stacked above primary (positive origin.y = 956) with safe_top.
+    let upper_display = ScreenRect::new(0.0, 956.0, 2560.0, 1440.0);
+    let fitted_upper = fit_kiosk_frame(upper_display, 32.0, 0.0);
+    assert_eq!(fitted_upper, ScreenRect::new(0.0, 956.0, 2560.0, 1408.0));
+    assert_eq!(fitted_upper.min_y(), 956.0);
+
+    // Guard rails: extreme shift floors at MIN_KIOSK_FRAME_HEIGHT, and non-finite/oversized
+    // safe_top values never invert or corrupt the frame.
+    let extreme = fit_kiosk_frame(air_m1, 0.0, 850.0);
+    assert_eq!(extreme.y, 0.0);
+    assert_eq!(extreme.height, MIN_KIOSK_FRAME_HEIGHT);
+
+    assert_eq!(kiosk_target_frame(air_m1, -10.0), air_m1);
+    assert_eq!(kiosk_target_frame(air_m1, f64::NAN), air_m1);
+    assert_eq!(kiosk_target_frame(air_m1, 900.0), air_m1);
+}

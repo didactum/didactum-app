@@ -53,6 +53,83 @@ pub fn kiosk_may_yield_focus_to(bundle_id: Option<&str>, allow_airdrop: bool) ->
     allow_airdrop && bundle_id.is_some_and(|id| AIRDROP_UI_BUNDLE_IDS.contains(&id))
 }
 
+/// Axis-aligned rectangle in macOS AppKit screen coordinates (`y` grows upward;
+/// `y` is the bottom edge and `y + height` is the top edge).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScreenRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl ScreenRect {
+    pub const fn new(x: f64, y: f64, width: f64, height: f64) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// Bottom edge (`origin.y` in AppKit coordinates).
+    pub const fn min_y(self) -> f64 {
+        self.y
+    }
+
+    /// Top edge (`origin.y + size.height` in AppKit coordinates).
+    pub fn max_y(self) -> f64 {
+        self.y + self.height
+    }
+}
+
+/// Minimum clamped kiosk window height in points, matching `macos_kiosk.m`.
+pub const MIN_KIOSK_FRAME_HEIGHT: f64 = 200.0;
+
+/// Computes the initial kiosk target frame for `screen`, subtracting the top notch band
+/// (`safe_top`, i.e. `NSScreen.safeAreaInsets.top`) while keeping the bottom edge flush
+/// with `screen.y`. Mirrors `didactum_kiosk_target_frame_for_screen` in `macos_kiosk.m`.
+pub fn kiosk_target_frame(screen: ScreenRect, safe_top: f64) -> ScreenRect {
+    let mut f = screen;
+    if safe_top.is_finite() && safe_top > 0.0 && safe_top < f.height {
+        f.height -= safe_top;
+    }
+    f
+}
+
+/// Mirrors `didactum_kiosk_fit_window` in `macos_kiosk.m`: computes the target frame for
+/// `screen` (respecting `safe_top`), then applies the bottom-edge recovery clamp if AppKit's
+/// `constrainFrameRect:toScreen:` pushed the titled window downward by `appkit_downward_shift`
+/// points (e.g., against a menu bar that has not finished hiding yet).
+///
+/// Guarantees the returned frame's bottom edge is never below `screen.y`.
+pub fn fit_kiosk_frame(screen: ScreenRect, safe_top: f64, appkit_downward_shift: f64) -> ScreenRect {
+    let target = kiosk_target_frame(screen, safe_top);
+    let shift = if appkit_downward_shift.is_finite() && appkit_downward_shift > 0.0 {
+        appkit_downward_shift
+    } else {
+        0.0
+    };
+    let actual = ScreenRect {
+        x: target.x,
+        y: target.y - shift,
+        width: target.width,
+        height: target.height,
+    };
+    if actual.y < screen.y {
+        let cut = screen.y - actual.y;
+        ScreenRect {
+            x: screen.x,
+            y: screen.y,
+            width: actual.width,
+            height: (actual.height - cut).max(MIN_KIOSK_FRAME_HEIGHT),
+        }
+    } else {
+        actual
+    }
+}
+
 pub type PlatformKioskHook = Arc<dyn Fn(bool) -> Result<(), String> + Send + Sync>;
 pub type AirDropPolicyHook = Arc<dyn Fn(bool) + Send + Sync>;
 pub type StatusObserver = Arc<dyn Fn(KioskStatus) + Send + Sync>;
