@@ -385,8 +385,239 @@ pub async fn discover_agy() -> AgyStatus {
     }
 }
 
+/// Resolved executable target for running `agy` under Seatbelt.
+///
+/// Homebrew Cask (`brew install --cask antigravity-cli`) installs `/opt/homebrew/bin/agy` as a
+/// `#!/bin/sh` `command_wrapper` that sets `AGY_CLI_DISABLE_AUTO_UPDATE` and `exec`s the real
+/// Mach-O binary in `/opt/homebrew/Caskroom/antigravity-cli/<ver>/antigravity`. Seatbelt denies
+/// `/bin/sh` execution by design, so we unwrap simple shell wrappers in Rust before invoking
+/// `sandbox-exec` and launch the real Mach-O binary directly with zero relaxation of Seatbelt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedAgyExec {
+    pub raw_path: PathBuf,
+    pub exec_path: PathBuf,
+    pub extra_env: Vec<(String, String)>,
+}
+
+fn is_valid_env_key(key: &str) -> bool {
+    let mut chars = key.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn unquote_shell_value(raw: &str) -> String {
+    let s = raw.trim();
+    if s.len() >= 2
+        && ((s.starts_with('\'') && s.ends_with('\''))
+            || (s.starts_with('"') && s.ends_with('"')))
+    {
+        return s[1..s.len() - 1].to_string();
+    }
+    s.to_string()
+}
+
+fn split_shell_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut has_token = false;
+
+    for ch in line.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            has_token = true;
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            match ch {
+                '"' => in_double = false,
+                '\\' => escaped = true,
+                _ => cur.push(ch),
+            }
+            continue;
+        }
+        match ch {
+            '#' if !has_token => break,
+            '\'' => {
+                in_single = true;
+                has_token = true;
+            }
+            '"' => {
+                in_double = true;
+                has_token = true;
+            }
+            '\\' => {
+                escaped = true;
+                has_token = true;
+            }
+            c if c.is_ascii_whitespace() => {
+                if has_token {
+                    words.push(std::mem::take(&mut cur));
+                    has_token = false;
+                }
+            }
+            ';' => {
+                if has_token {
+                    words.push(std::mem::take(&mut cur));
+                    has_token = false;
+                }
+                break;
+            }
+            _ => {
+                cur.push(ch);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        words.push(cur);
+    }
+    words
+}
+
+fn parse_shell_wrapper(script: &str, script_dir: &Path) -> Option<(PathBuf, Vec<(String, String)>)> {
+    if !script.starts_with("#!") {
+        return None;
+    }
+    let mut env_vars = Vec::new();
+    for raw_line in script.lines().skip(1) {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let words = split_shell_words(line);
+        if words.is_empty() {
+            continue;
+        }
+
+        // `export KEY=VALUE` or `export KEY="VALUE"`
+        if words[0] == "export" {
+            for item in &words[1..] {
+                if let Some((k, v)) = item.split_once('=') {
+                    if is_valid_env_key(k) {
+                        env_vars.push((k.to_string(), unquote_shell_value(v)));
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Leading inline `KEY=VAL ...` optionally followed by `exec ...`
+        let mut idx = 0usize;
+        let mut inline_env = Vec::new();
+        while idx < words.len() {
+            if let Some((k, v)) = words[idx].split_once('=') {
+                if is_valid_env_key(k) {
+                    inline_env.push((k.to_string(), unquote_shell_value(v)));
+                    idx += 1;
+                    continue;
+                }
+            }
+            break;
+        }
+
+        if idx == words.len() {
+            env_vars.extend(inline_env);
+            continue;
+        }
+
+        if words[idx] == "exec" {
+            env_vars.extend(inline_env);
+            idx += 1;
+            // Skip `exec -a name` if present.
+            if words.get(idx).map(String::as_str) == Some("-a") {
+                idx += 2;
+            }
+            // Skip `env` wrapper and any `KEY=VAL` pairs after `env`.
+            if words
+                .get(idx)
+                .map(|w| w == "env" || w == "/usr/bin/env")
+                .unwrap_or(false)
+            {
+                idx += 1;
+                while idx < words.len() {
+                    if let Some((k, v)) = words[idx].split_once('=') {
+                        if is_valid_env_key(k) {
+                            env_vars.push((k.to_string(), unquote_shell_value(v)));
+                            idx += 1;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+            }
+            if let Some(target_raw) = words.get(idx) {
+                let candidate = PathBuf::from(target_raw);
+                let resolved = if candidate.is_absolute() {
+                    candidate
+                } else {
+                    script_dir.join(candidate)
+                };
+                return Some((resolved, env_vars));
+            }
+        }
+    }
+    None
+}
+
+/// Resolves symlinks and simple `#!/bin/sh` `exec` wrappers (such as Homebrew Cask
+/// `command_wrapper` shims) to the underlying Mach-O binary so Seatbelt never needs `/bin/sh`.
+pub fn resolve_agy_exec(binary: &Path) -> ResolvedAgyExec {
+    let mut current = std::fs::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf());
+    let mut extra_env = Vec::new();
+
+    for _ in 0..4 {
+        let Ok(mut file) = std::fs::File::open(&current) else {
+            break;
+        };
+        let mut buf = [0u8; 4096];
+        let Ok(n) = std::io::Read::read(&mut file, &mut buf) else {
+            break;
+        };
+        if !buf[..n].starts_with(b"#!") {
+            break;
+        }
+        let Ok(script) = std::str::from_utf8(&buf[..n]) else {
+            break;
+        };
+        let dir = current.parent().unwrap_or_else(|| Path::new("/"));
+        let Some((next_target, envs)) = parse_shell_wrapper(script, dir) else {
+            break;
+        };
+        if !is_executable_file(&next_target) {
+            break;
+        }
+        let next_canonical = std::fs::canonicalize(&next_target).unwrap_or(next_target);
+        if next_canonical == current {
+            break;
+        }
+        extra_env.extend(envs);
+        current = next_canonical;
+    }
+
+    ResolvedAgyExec {
+        raw_path: binary.to_path_buf(),
+        exec_path: current,
+        extra_env,
+    }
+}
+
 /// Computes an optional parent package directory when `canonical_binary` differs from
-/// `binary_path` (e.g. a Homebrew symlink into `/opt/homebrew/Cellar/antigravity-cli/...`).
+/// `binary_path` (e.g. a Homebrew symlink or Caskroom wrapper).
 pub fn resolve_cellar_dir(binary_path: &Path, canonical_binary: &Path) -> Option<PathBuf> {
     if binary_path == canonical_binary {
         return None;
@@ -660,12 +891,15 @@ where
         Some(_) => return Err(AgyChatError::NotInstalled),
         None => probe_agy_binary().ok_or(AgyChatError::NotInstalled)?,
     };
-    let canonical_binary = std::fs::canonicalize(&binary).unwrap_or_else(|_| binary.clone());
+    let resolved = resolve_agy_exec(&binary);
 
     let work = TempWorkDir::create()?;
     let agy_args = build_agy_cli_args(&req.model, &req.effort, &req.prompt);
 
-    let mut cmd = build_contained_command(&binary, &canonical_binary, &work.path, &agy_args)?;
+    let mut cmd = build_contained_command(&resolved, &work.path, &agy_args)?;
+    for (k, v) in &resolved.extra_env {
+        cmd.env(k, v);
+    }
     cmd.current_dir(&work.path)
         .env("TMPDIR", &work.path)
         .stdin(Stdio::null())
@@ -817,11 +1051,12 @@ where
 }
 
 fn build_contained_command(
-    binary: &Path,
-    canonical_binary: &Path,
+    resolved: &ResolvedAgyExec,
     work_dir: &Path,
     agy_args: &[String],
 ) -> Result<Command, AgyChatError> {
+    let binary = &resolved.raw_path;
+    let canonical_binary = &resolved.exec_path;
     #[cfg(target_os = "macos")]
     {
         if !seatbelt_bypass_allowed() && Path::new(SANDBOX_EXEC_BIN).exists() {
@@ -853,13 +1088,15 @@ fn build_contained_command(
                 cmd.arg("-D").arg(format!("AGY_CELLAR={}", cellar.display()));
             }
 
-            cmd.arg(binary).args(agy_args);
+            // Execute the resolved Mach-O binary directly so symlinks and Homebrew `command_wrapper`
+            // shell shims work cleanly under `(deny process-exec*)` with zero `/bin/sh` allowance.
+            cmd.arg(canonical_binary).args(agy_args);
             return Ok(cmd);
         }
     }
 
-    let _ = (canonical_binary, work_dir);
-    let mut cmd = Command::new(binary);
+    let _ = (binary, work_dir);
+    let mut cmd = Command::new(canonical_binary);
     cmd.args(agy_args);
     Ok(cmd)
 }
@@ -1202,5 +1439,63 @@ sleep 15
 
         assert_eq!(err, AgyChatError::Cancelled);
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn resolve_agy_exec_unwraps_homebrew_cask_command_wrapper() {
+        let tmp = TempWorkDir::create().expect("tmp");
+        let real_bin = write_executable_script(&tmp.path, "antigravity", "\x7fELF-mock-binary");
+        let wrapper = write_executable_script(
+            &tmp.path,
+            "agy",
+            &format!(
+                "#!/bin/sh\nexport AGY_CLI_DISABLE_AUTO_UPDATE=\"true\"\nexec '{}' \"$@\"\n",
+                real_bin.display()
+            ),
+        );
+
+        let resolved = resolve_agy_exec(&wrapper);
+        assert_eq!(resolved.raw_path, wrapper);
+        assert_eq!(
+            resolved.exec_path,
+            std::fs::canonicalize(&real_bin).expect("canonical real_bin")
+        );
+        assert_eq!(
+            resolved.extra_env,
+            vec![(
+                "AGY_CLI_DISABLE_AUTO_UPDATE".to_string(),
+                "true".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn resolve_agy_exec_unwraps_inline_env_and_exec_env_wrapper() {
+        let tmp = TempWorkDir::create().expect("tmp");
+        let real_bin = write_executable_script(&tmp.path, "antigravity", "\x7fELF-mock-binary");
+        let wrapper = write_executable_script(
+            &tmp.path,
+            "agy-env",
+            &format!(
+                "#!/bin/bash\nFOO='bar' exec /usr/bin/env AGY_CLI_DISABLE_AUTO_UPDATE=true \"{}\" \"$@\"\n",
+                real_bin.display()
+            ),
+        );
+
+        let resolved = resolve_agy_exec(&wrapper);
+        assert_eq!(
+            resolved.exec_path,
+            std::fs::canonicalize(&real_bin).expect("canonical real_bin")
+        );
+        assert_eq!(
+            resolved.extra_env,
+            vec![
+                ("FOO".to_string(), "bar".to_string()),
+                (
+                    "AGY_CLI_DISABLE_AUTO_UPDATE".to_string(),
+                    "true".to_string()
+                ),
+            ]
+        );
     }
 }

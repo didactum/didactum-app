@@ -1,7 +1,7 @@
 {
   "name": "didactum-app",
   "private": true,
-  "version": "0.1.1",
+  "version": "0.1.2",
   "scripts": {
     "build:assets": "node scripts/build-assets.mjs",
     "check:hygiene": "node scripts/check-hygiene.mjs",
