@@ -14,8 +14,8 @@ pub use client::{
     StreamTiming, StreamUsage, ToolDefinition, ToolFunctionDef,
 };
 pub use engine::{
-    run_external_turn, run_external_turn_with_system, ExplainerTagFilter, ExternalTurnResult,
-    TurnOutput, TurnRequest, TutorEngine,
+    run_external_turn, run_external_turn_with_callbacks, run_external_turn_with_system,
+    ExplainerTagFilter, ExternalDelta, ExternalTurnResult, TurnOutput, TurnRequest, TutorEngine,
 };
 pub use error::TutorError;
 pub use docx::{extract_docx_text, MAX_DOCX_INFLATED_BYTES};

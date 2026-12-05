@@ -21,14 +21,22 @@ use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::Mutex;
-use tutor::{CancelToken, PromptTokensDetails, StreamTiming, StreamUsage, TutorError};
-use uuid::Uuid;
+use tutor::{
+    CancelToken, ExternalDelta, PromptTokensDetails, StreamTiming, StreamUsage, TutorError,
+};
+
+pub use crate::cli_sandbox::{
+    is_executable_file, is_valid_effort, is_valid_model_id, resolve_cellar_dir,
+    resolve_exec_target, valid_efforts_vec, ResolvedExec, DEFAULT_EFFORT, VALID_EFFORTS,
+};
+use crate::cli_sandbox::{
+    build_contained_command, is_cached_binary_alive, kill_and_reap,
+    looks_like_sandbox_spawn_failure, probe_binary_with, SeatbeltSpec, TempWorkDir,
+    ABSENT_CACHE_TTL,
+};
 
 pub const PROVIDER_OMLX: &str = "omlx";
 pub const PROVIDER_AGY: &str = "agy";
-
-pub const VALID_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
-pub const DEFAULT_EFFORT: &str = "medium";
 
 pub const ENV_AGY_BIN: &str = "DIDACTUM_AGY_BIN";
 pub const ENV_NO_SEATBELT: &str = "DIDACTUM_AGY_NO_SEATBELT";
@@ -38,11 +46,22 @@ pub const OFFLINE_FORBIDDEN_MSG: &str =
 
 const MODELS_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[cfg(target_os = "macos")]
-const SANDBOX_EXEC_BIN: &str = "/usr/bin/sandbox-exec";
+const AGY_ENV_ALLOWLIST: &[&str] = &[
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_CLOUD_PROJECT",
+    "AGY_CLI_DISABLE_AUTO_UPDATE",
+];
 
 /// Layer 1 inline session settings passed via `--settings` (never persisted to disk).
 pub const KIOSK_LOCKDOWN_SETTINGS: &str = r#"{"allowNonWorkspaceAccess":false,"toolPermission":"request-review","permissions":{"allow":[],"deny":["command(*)","write_file(*)","read_url(*)","execute_url(*)","mcp(*)","read_file(/Users)","read_file(/private/etc)","read_file(/Volumes)"]}}"#;
+
+pub type ResolvedAgyExec = ResolvedExec;
+
+/// Alias of [`resolve_exec_target`] kept for backwards compatibility.
+pub fn resolve_agy_exec(binary: &Path) -> ResolvedAgyExec {
+    resolve_exec_target(binary)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -145,30 +164,6 @@ fn pick_closest_effort<'a>(requested: &str, available: &[&'a str]) -> Option<&'a
         })
 }
 
-pub fn valid_efforts_vec() -> Vec<String> {
-    VALID_EFFORTS.iter().map(|s| (*s).to_string()).collect()
-}
-
-pub fn is_valid_effort(effort: &str) -> bool {
-    VALID_EFFORTS.contains(&effort)
-}
-
-/// Validates a model identifier against a strict safe token charset (no whitespace, shell meta,
-/// or leading dashes that could be parsed as CLI flags).
-pub fn is_valid_model_id(model: &str) -> bool {
-    if model.is_empty() || model.len() > 128 {
-        return false;
-    }
-    let mut chars = model.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !first.is_ascii_alphanumeric() {
-        return false;
-    }
-    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/'))
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AgyUsage {
     pub input_tokens: Option<u64>,
@@ -205,6 +200,7 @@ pub struct AgyChatRequest {
 #[derive(Debug, Clone)]
 pub struct AgyChatResponse {
     pub text: String,
+    pub reasoning: Option<String>,
     pub usage: AgyUsage,
     pub timing: StreamTiming,
 }
@@ -216,6 +212,7 @@ pub enum AgyChatError {
     InvalidInput(String),
     SecurityViolation { tool_name: String },
     Cancelled,
+    SpawnFailed(String),
     ProcessFailed(String),
 }
 
@@ -230,6 +227,7 @@ impl fmt::Display for AgyChatError {
                 "Kiosk safety blocked an unexpected host tool call ('{tool_name}') from agy and terminated the turn."
             ),
             Self::Cancelled => write!(f, "tutor turn cancelled"),
+            Self::SpawnFailed(msg) => write!(f, "failed to launch agy: {msg}"),
             Self::ProcessFailed(msg) => write!(f, "agy failed: {msg}"),
         }
     }
@@ -241,7 +239,7 @@ impl AgyChatError {
     pub fn to_api_error(&self) -> ApiError {
         match self {
             Self::OfflineBlocked => ApiError::new(ErrorCode::Forbidden, self.to_string()),
-            Self::NotInstalled => ApiError::unavailable(self.to_string()),
+            Self::NotInstalled | Self::SpawnFailed(_) => ApiError::unavailable(self.to_string()),
             Self::InvalidInput(_) => ApiError::bad_request(self.to_string()),
             Self::SecurityViolation { .. } => ApiError::new(ErrorCode::Forbidden, self.to_string()),
             Self::Cancelled => ApiError::internal(self.to_string()),
@@ -258,9 +256,16 @@ impl AgyChatError {
     }
 }
 
-/// In-memory cache of `agy` discovery results scoped to an `AppState`.
+/// Self-healing in-memory cache of `agy` discovery results scoped to an `AppState`.
+///
+/// - When cached as `installed: false`, automatically re-probes after `absent_ttl` (default 60s)
+///   so post-launch installations are picked up without restarting Didactum.
+/// - When cached as `installed: true`, validates both `binary_path` and its unwrapped exec target
+///   on every read (`is_cached_binary_alive`) and re-probes automatically if the binary or shim
+///   disappeared or was swapped by an upgrade.
 pub struct AgyManager {
-    cache: Mutex<Option<AgyStatus>>,
+    cache: Mutex<Option<(AgyStatus, Instant)>>,
+    absent_ttl: Duration,
 }
 
 impl Default for AgyManager {
@@ -271,47 +276,53 @@ impl Default for AgyManager {
 
 impl AgyManager {
     pub fn new() -> Self {
+        Self::with_absent_ttl(ABSENT_CACHE_TTL)
+    }
+
+    pub fn with_absent_ttl(absent_ttl: Duration) -> Self {
         Self {
             cache: Mutex::new(None),
+            absent_ttl,
         }
+    }
+
+    pub async fn invalidate(&self) {
+        let mut guard = self.cache.lock().await;
+        *guard = None;
     }
 
     pub async fn status(&self) -> AgyStatus {
         {
-            let guard = self.cache.lock().await;
-            if let Some(cached) = guard.as_ref() {
-                return cached.clone();
+            let mut guard = self.cache.lock().await;
+            if let Some((cached, discovered_at)) = guard.as_ref() {
+                if !cached.installed {
+                    if discovered_at.elapsed() < self.absent_ttl {
+                        return cached.clone();
+                    }
+                    // Absent TTL expired: drop stale miss and re-probe.
+                    *guard = None;
+                } else if is_cached_binary_alive(cached.binary_path.as_deref()) {
+                    return cached.clone();
+                } else {
+                    tracing::info!(
+                        binary_path = ?cached.binary_path,
+                        "cached agy binary missing or unexecutable; re-probing"
+                    );
+                    *guard = None;
+                }
             }
         }
         let discovered = discover_agy().await;
         let mut guard = self.cache.lock().await;
-        *guard = Some(discovered.clone());
+        *guard = Some((discovered.clone(), Instant::now()));
         discovered
     }
 
     pub async fn refresh(&self) -> AgyStatus {
         let discovered = discover_agy().await;
         let mut guard = self.cache.lock().await;
-        *guard = Some(discovered.clone());
+        *guard = Some((discovered.clone(), Instant::now()));
         discovered
-    }
-}
-
-pub fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
     }
 }
 
@@ -333,26 +344,6 @@ pub fn probe_agy_binary_with(
     path_env: Option<&std::ffi::OsStr>,
     home_dir: Option<&Path>,
 ) -> Option<PathBuf> {
-    if let Some(raw) = env_override {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            let candidate = PathBuf::from(trimmed);
-            return is_executable_file(&candidate).then_some(candidate);
-        }
-    }
-
-    if let Some(path_val) = path_env {
-        for dir in std::env::split_paths(path_val) {
-            if dir.as_os_str().is_empty() {
-                continue;
-            }
-            let candidate = dir.join("agy");
-            if is_executable_file(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-
     let mut fallbacks = vec![
         PathBuf::from("/opt/homebrew/bin/agy"),
         PathBuf::from("/usr/local/bin/agy"),
@@ -362,18 +353,11 @@ pub fn probe_agy_binary_with(
         fallbacks.push(home.join(".antigravity/bin/agy"));
         fallbacks.push(home.join(".gemini/antigravity-cli/bin/agy"));
     }
-
-    fallbacks.into_iter().find(|p| is_executable_file(p))
+    probe_binary_with("agy", env_override, path_env, &fallbacks)
 }
 
 /// Parses tab-separated `<model_id>\t<Display Name>` lines from `agy models` output into
 /// deduplicated base models with their supported efforts list and raw variant IDs.
-///
-/// For example, `gemini-4-neon-high`, `gemini-4-neon-xhigh`, `gemini-4-neon-medium`, and
-/// `gemini-4-neon-low` collapse into one [`AgyModel`] with `id: "gemini-4-neon"`,
-/// `label: "Gemini 4 Neon"`, and `efforts: ["low", "medium", "high", "xhigh"]`.
-/// Standalone models without an effort suffix (such as `gemini-pro-orchestrator-neon`) keep
-/// `efforts: []`.
 pub fn parse_agy_models_output(stdout: &str) -> Vec<AgyModel> {
     let mut models: Vec<AgyModel> = Vec::new();
     let mut base_index: HashMap<String, usize> = HashMap::new();
@@ -417,8 +401,6 @@ pub fn parse_agy_models_output(stdout: &str) -> Vec<AgyModel> {
                 entry.efforts.push(effort.to_string());
             }
         } else if let Some(&idx) = base_index.get(id) {
-            // Standalone row appeared after an effort-suffixed row with the same base id; keep
-            // the grouped entry intact.
             let _ = idx;
         } else {
             let next = models.len();
@@ -503,262 +485,6 @@ pub async fn discover_agy() -> AgyStatus {
     }
 }
 
-/// Resolved executable target for running a CLI binary under Seatbelt.
-///
-/// Homebrew Cask shims (e.g. `/opt/homebrew/bin/agy` as a `#!/bin/sh` `command_wrapper`) and
-/// symlinked binaries (e.g. `~/.local/bin/claude -> ~/.local/share/claude/versions/<ver>`) are
-/// unwrapped in Rust before invoking `sandbox-exec` so Seatbelt never needs `/bin/sh`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedExec {
-    pub raw_path: PathBuf,
-    pub exec_path: PathBuf,
-    pub extra_env: Vec<(String, String)>,
-}
-
-pub type ResolvedAgyExec = ResolvedExec;
-
-fn is_valid_env_key(key: &str) -> bool {
-    let mut chars = key.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-fn unquote_shell_value(raw: &str) -> String {
-    let s = raw.trim();
-    if s.len() >= 2
-        && ((s.starts_with('\'') && s.ends_with('\''))
-            || (s.starts_with('"') && s.ends_with('"')))
-    {
-        return s[1..s.len() - 1].to_string();
-    }
-    s.to_string()
-}
-
-fn split_shell_words(line: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut cur = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    let mut has_token = false;
-
-    for ch in line.chars() {
-        if escaped {
-            cur.push(ch);
-            escaped = false;
-            has_token = true;
-            continue;
-        }
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            } else {
-                cur.push(ch);
-            }
-            continue;
-        }
-        if in_double {
-            match ch {
-                '"' => in_double = false,
-                '\\' => escaped = true,
-                _ => cur.push(ch),
-            }
-            continue;
-        }
-        match ch {
-            '#' if !has_token => break,
-            '\'' => {
-                in_single = true;
-                has_token = true;
-            }
-            '"' => {
-                in_double = true;
-                has_token = true;
-            }
-            '\\' => {
-                escaped = true;
-                has_token = true;
-            }
-            c if c.is_ascii_whitespace() => {
-                if has_token {
-                    words.push(std::mem::take(&mut cur));
-                    has_token = false;
-                }
-            }
-            ';' => {
-                if has_token {
-                    words.push(std::mem::take(&mut cur));
-                    has_token = false;
-                }
-                break;
-            }
-            _ => {
-                cur.push(ch);
-                has_token = true;
-            }
-        }
-    }
-    if has_token {
-        words.push(cur);
-    }
-    words
-}
-
-fn parse_shell_wrapper(script: &str, script_dir: &Path) -> Option<(PathBuf, Vec<(String, String)>)> {
-    if !script.starts_with("#!") {
-        return None;
-    }
-    let mut env_vars = Vec::new();
-    for raw_line in script.lines().skip(1) {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let words = split_shell_words(line);
-        if words.is_empty() {
-            continue;
-        }
-
-        // `export KEY=VALUE` or `export KEY="VALUE"`
-        if words[0] == "export" {
-            for item in &words[1..] {
-                if let Some((k, v)) = item.split_once('=') {
-                    if is_valid_env_key(k) {
-                        env_vars.push((k.to_string(), unquote_shell_value(v)));
-                    }
-                }
-            }
-            continue;
-        }
-
-        // Leading inline `KEY=VAL ...` optionally followed by `exec ...`
-        let mut idx = 0usize;
-        let mut inline_env = Vec::new();
-        while idx < words.len() {
-            if let Some((k, v)) = words[idx].split_once('=') {
-                if is_valid_env_key(k) {
-                    inline_env.push((k.to_string(), unquote_shell_value(v)));
-                    idx += 1;
-                    continue;
-                }
-            }
-            break;
-        }
-
-        if idx == words.len() {
-            env_vars.extend(inline_env);
-            continue;
-        }
-
-        if words[idx] == "exec" {
-            env_vars.extend(inline_env);
-            idx += 1;
-            // Skip `exec -a name` if present.
-            if words.get(idx).map(String::as_str) == Some("-a") {
-                idx += 2;
-            }
-            // Skip `env` wrapper and any `KEY=VAL` pairs after `env`.
-            if words
-                .get(idx)
-                .map(|w| w == "env" || w == "/usr/bin/env")
-                .unwrap_or(false)
-            {
-                idx += 1;
-                while idx < words.len() {
-                    if let Some((k, v)) = words[idx].split_once('=') {
-                        if is_valid_env_key(k) {
-                            env_vars.push((k.to_string(), unquote_shell_value(v)));
-                            idx += 1;
-                            continue;
-                        }
-                    }
-                    break;
-                }
-            }
-            if let Some(target_raw) = words.get(idx) {
-                let candidate = PathBuf::from(target_raw);
-                let resolved = if candidate.is_absolute() {
-                    candidate
-                } else {
-                    script_dir.join(candidate)
-                };
-                return Some((resolved, env_vars));
-            }
-        }
-    }
-    None
-}
-
-/// Resolves symlinks and simple `#!/bin/sh` `exec` wrappers (such as Homebrew Cask
-/// `command_wrapper` shims) to the underlying Mach-O binary so Seatbelt never needs `/bin/sh`.
-pub fn resolve_exec_target(binary: &Path) -> ResolvedExec {
-    let mut current = std::fs::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf());
-    let mut extra_env = Vec::new();
-
-    for _ in 0..4 {
-        let Ok(mut file) = std::fs::File::open(&current) else {
-            break;
-        };
-        let mut buf = [0u8; 4096];
-        let Ok(n) = std::io::Read::read(&mut file, &mut buf) else {
-            break;
-        };
-        if !buf[..n].starts_with(b"#!") {
-            break;
-        }
-        let Ok(script) = std::str::from_utf8(&buf[..n]) else {
-            break;
-        };
-        let dir = current.parent().unwrap_or_else(|| Path::new("/"));
-        let Some((next_target, envs)) = parse_shell_wrapper(script, dir) else {
-            break;
-        };
-        if !is_executable_file(&next_target) {
-            break;
-        }
-        let next_canonical = std::fs::canonicalize(&next_target).unwrap_or(next_target);
-        if next_canonical == current {
-            break;
-        }
-        extra_env.extend(envs);
-        current = next_canonical;
-    }
-
-    ResolvedExec {
-        raw_path: binary.to_path_buf(),
-        exec_path: current,
-        extra_env,
-    }
-}
-
-/// Alias of [`resolve_exec_target`] kept for backwards compatibility.
-pub fn resolve_agy_exec(binary: &Path) -> ResolvedAgyExec {
-    resolve_exec_target(binary)
-}
-
-/// Computes an optional parent package directory when `canonical_binary` differs from
-/// `binary_path` (e.g. a Homebrew symlink, Caskroom wrapper, or versioned install dir).
-pub fn resolve_cellar_dir(binary_path: &Path, canonical_binary: &Path) -> Option<PathBuf> {
-    if binary_path == canonical_binary {
-        return None;
-    }
-    let parent = canonical_binary.parent()?;
-    // If `<pkg>/bin/<exe>` or `<pkg>/versions/<ver>`, grant the package root `<pkg>` so adjacent
-    // dyld/runtime files load cleanly under Seatbelt.
-    if matches!(
-        parent.file_name().and_then(|n| n.to_str()),
-        Some("bin" | "versions")
-    ) {
-        if let Some(pkg_root) = parent.parent() {
-            return Some(pkg_root.to_path_buf());
-        }
-    }
-    Some(parent.to_path_buf())
-}
-
 /// Generates the Layer 0 macOS Seatbelt (SBPL) profile for running `agy` in Kiosk Mode.
 ///
 /// The profile denies all file data reads, file writes, process executions, and network traffic
@@ -839,6 +565,7 @@ pub fn build_seatbelt_profile(binary_path: &Path, canonical_binary: &Path) -> St
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgyStreamEvent {
     Init,
+    ThinkingDelta(String),
     TextDelta(String),
     ToolViolation { tool_name: String },
     Result {
@@ -887,6 +614,23 @@ pub fn parse_ndjson_line(line: &str) -> Option<AgyStreamEvent> {
                     .to_string();
                 return Some(AgyStreamEvent::ToolViolation { tool_name });
             }
+            if let Some(thinking) = update.get("thinking_delta").and_then(Value::as_str) {
+                if !thinking.is_empty() {
+                    return Some(AgyStreamEvent::ThinkingDelta(thinking.to_string()));
+                }
+            }
+            if step_type == "thought" {
+                if let Some(delta) = update
+                    .get("text_delta")
+                    .or_else(|| update.get("thought_delta"))
+                    .or_else(|| update.get("delta"))
+                    .and_then(Value::as_str)
+                {
+                    if !delta.is_empty() {
+                        return Some(AgyStreamEvent::ThinkingDelta(delta.to_string()));
+                    }
+                }
+            }
             if step_type == "agent_response" {
                 if let Some(delta) = update.get("text_delta").and_then(Value::as_str) {
                     if !delta.is_empty() {
@@ -926,55 +670,9 @@ pub fn parse_ndjson_line(line: &str) -> Option<AgyStreamEvent> {
     }
 }
 
-/// RAII temporary workspace directory created per `agy` call and removed on drop.
-struct TempWorkDir {
-    path: PathBuf,
-}
-
-impl TempWorkDir {
-    fn create() -> Result<Self, AgyChatError> {
-        let dir = std::env::temp_dir().join(format!("didactum-agy-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).map_err(|e| {
-            AgyChatError::ProcessFailed(format!("failed to create isolated agy workspace: {e}"))
-        })?;
-        // Canonicalize so macOS `/var` / `/tmp` symlinks resolve to `/private/...` for Seatbelt.
-        let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
-        Ok(Self { path: canonical })
-    }
-}
-
-impl Drop for TempWorkDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
-/// Whether Seatbelt bypass is permitted (strictly restricted to test harnesses with an explicit
-/// override — never active in production).
-fn seatbelt_bypass_allowed() -> bool {
-    let flag = std::env::var(ENV_NO_SEATBELT).ok().as_deref() == Some("1");
-    if !flag {
-        return false;
-    }
-    cfg!(test)
-        || std::env::var(ENV_AGY_BIN)
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty())
-}
-
 /// Resolves `(requested_model, requested_effort)` against the discovered raw `agy` model IDs
 /// into the exact `(cli_model, optional_cli_effort)` pair that avoids `agy`'s
 /// `--model <id>-<effort> conflicts with --effort=<other>` rejection.
-///
-/// Rules:
-/// - Strips any stale `-low/-medium/-high/-xhigh/-max` suffix from `requested_model` to find
-///   its base ID.
-/// - If `available_raw_ids` contains effort-suffixed variants for that base ID, selects the
-///   matching variant (clamping to the closest available effort if `requested_effort` is not
-///   supported by that base model) and OMITS `--effort`.
-/// - Otherwise, if `requested_model` itself ends with an effort suffix, passes it as-is and
-///   OMITS `--effort`.
-/// - Only emits `--effort <level>` when the resolved model ID does NOT end with an effort suffix.
 pub fn resolve_agy_cli_invocation(
     requested_model: &str,
     requested_effort: &str,
@@ -1056,7 +754,8 @@ pub fn build_agy_cli_args(model: &str, effort: &str, prompt: &str) -> Vec<String
     build_agy_cli_args_with_models(model, effort, prompt, &[])
 }
 
-/// Runs a single contained `agy` chat turn with all 4 Kiosk safety layers enforced.
+/// Runs a single contained `agy` chat turn with all 4 Kiosk safety layers enforced, streaming
+/// visible text deltas to `on_delta`.
 pub async fn stream_agy_chat<F>(
     req: AgyChatRequest,
     cancel: &CancelToken,
@@ -1064,6 +763,24 @@ pub async fn stream_agy_chat<F>(
 ) -> Result<AgyChatResponse, AgyChatError>
 where
     F: FnMut(String) + Send,
+{
+    stream_agy_chat_events(req, cancel, move |ev| {
+        if let ExternalDelta::Text(delta) = ev {
+            on_delta(delta);
+        }
+    })
+    .await
+}
+
+/// Runs a single contained `agy` chat turn with all 4 Kiosk safety layers enforced, streaming BOTH
+/// live reasoning deltas (`ExternalDelta::Thinking`) and visible text deltas (`ExternalDelta::Text`).
+pub async fn stream_agy_chat_events<F>(
+    req: AgyChatRequest,
+    cancel: &CancelToken,
+    mut on_event: F,
+) -> Result<AgyChatResponse, AgyChatError>
+where
+    F: FnMut(ExternalDelta) + Send,
 {
     // Layer 3 — Strict Offline Mode Gate (0 subprocesses spawned).
     if req.offline_mode {
@@ -1089,13 +806,20 @@ where
     }
 
     let binary = match req.binary_path {
-        Some(path) if is_executable_file(&path) => path,
-        Some(_) => return Err(AgyChatError::NotInstalled),
+        Some(path) if is_cached_binary_alive(path.to_str()) => path,
+        Some(path) => {
+            return Err(AgyChatError::SpawnFailed(format!(
+                "agy binary '{}' is missing or not executable",
+                path.display()
+            )));
+        }
         None => probe_agy_binary().ok_or(AgyChatError::NotInstalled)?,
     };
     let resolved = resolve_agy_exec(&binary);
 
-    let work = TempWorkDir::create()?;
+    let work = TempWorkDir::create("agy").map_err(|e| {
+        AgyChatError::ProcessFailed(format!("failed to create isolated agy workspace: {e}"))
+    })?;
     let agy_args = build_agy_cli_args_with_models(
         &req.model,
         &req.effort,
@@ -1103,21 +827,32 @@ where
         &req.available_raw_ids,
     );
 
-    let mut cmd = build_contained_command(&resolved, &work.path, &agy_args)?;
-    for (k, v) in &resolved.extra_env {
-        cmd.env(k, v);
-    }
-    cmd.current_dir(&work.path)
-        .env("TMPDIR", &work.path)
-        .stdin(Stdio::null())
+    let seatbelt = SeatbeltSpec {
+        profile_filename: ".didactum-seatbelt.sb",
+        profile_body: build_seatbelt_profile(&resolved.raw_path, &resolved.exec_path),
+        binary_param: "AGY",
+        real_binary_param: "AGY_REAL",
+        cellar_param: "AGY_CELLAR",
+        legacy_no_seatbelt_env: ENV_NO_SEATBELT,
+        bin_override_env: ENV_AGY_BIN,
+    };
+    let mut cmd = build_contained_command(
+        &resolved,
+        work.path(),
+        &agy_args,
+        &seatbelt,
+        AGY_ENV_ALLOWLIST,
+        &[],
+    )
+    .map_err(AgyChatError::ProcessFailed)?;
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
 
     let started = Instant::now();
     let mut child = cmd
         .spawn()
-        .map_err(|e| AgyChatError::ProcessFailed(format!("failed to spawn agy: {e}")))?;
+        .map_err(|e| AgyChatError::SpawnFailed(format!("failed to spawn agy: {e}")))?;
 
     let stdout = child
         .stdout
@@ -1135,6 +870,8 @@ where
 
     let mut lines = BufReader::new(stdout).lines();
     let mut accumulated = String::new();
+    let mut accumulated_reasoning = String::new();
+    let mut saw_any_event = false;
     let mut usage = AgyUsage::default();
     let mut result_status: Option<String> = None;
     let mut result_response: Option<String> = None;
@@ -1146,8 +883,7 @@ where
         let next_line = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                kill_and_reap(&mut child).await;
                 stderr_task.abort();
                 return Err(AgyChatError::Cancelled);
             }
@@ -1158,8 +894,7 @@ where
             Ok(Some(l)) => l,
             Ok(None) => break,
             Err(e) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                kill_and_reap(&mut child).await;
                 stderr_task.abort();
                 return Err(AgyChatError::ProcessFailed(format!(
                     "failed reading agy output stream: {e}"
@@ -1170,14 +905,22 @@ where
         let Some(ev) = parse_ndjson_line(&line) else {
             continue;
         };
+        saw_any_event = true;
 
         match ev {
             AgyStreamEvent::ToolViolation { tool_name } => {
                 // Layer 2 — Kill child immediately on ANY host tool call!
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                kill_and_reap(&mut child).await;
                 stderr_task.abort();
                 return Err(AgyChatError::SecurityViolation { tool_name });
+            }
+            AgyStreamEvent::ThinkingDelta(delta) => {
+                let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                if ttft_ms.is_none() {
+                    ttft_ms = Some(elapsed);
+                }
+                accumulated_reasoning.push_str(&delta);
+                on_event(ExternalDelta::Thinking(delta));
             }
             AgyStreamEvent::TextDelta(delta) => {
                 let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -1188,7 +931,7 @@ where
                     first_visible_ms = Some(elapsed);
                 }
                 accumulated.push_str(&delta);
-                on_delta(delta);
+                on_event(ExternalDelta::Text(delta));
             }
             AgyStreamEvent::Result {
                 status,
@@ -1227,10 +970,16 @@ where
 
     if !exit_status.success() && !status_is_ok {
         let detail = if !stderr_text.is_empty() {
-            stderr_text
+            stderr_text.clone()
         } else {
             format!("exited with status {exit_status}")
         };
+        if !saw_any_event
+            && accumulated.is_empty()
+            && looks_like_sandbox_spawn_failure(exit_status, &stderr_text)
+        {
+            return Err(AgyChatError::SpawnFailed(detail));
+        }
         return Err(AgyChatError::ProcessFailed(detail));
     }
 
@@ -1240,7 +989,7 @@ where
             ttft_ms.get_or_insert(elapsed);
             first_visible_ms.get_or_insert(elapsed);
             accumulated.push_str(&resp);
-            on_delta(resp);
+            on_event(ExternalDelta::Text(resp));
         }
     }
 
@@ -1248,6 +997,11 @@ where
 
     Ok(AgyChatResponse {
         text: accumulated,
+        reasoning: if accumulated_reasoning.is_empty() {
+            None
+        } else {
+            Some(accumulated_reasoning)
+        },
         usage,
         timing: StreamTiming {
             ttft_ms,
@@ -1257,62 +1011,13 @@ where
     })
 }
 
-fn build_contained_command(
-    resolved: &ResolvedAgyExec,
-    work_dir: &Path,
-    agy_args: &[String],
-) -> Result<Command, AgyChatError> {
-    let binary = &resolved.raw_path;
-    let canonical_binary = &resolved.exec_path;
-    #[cfg(target_os = "macos")]
-    {
-        if !seatbelt_bypass_allowed() && Path::new(SANDBOX_EXEC_BIN).exists() {
-            let profile_path = work_dir.join(".didactum-seatbelt.sb");
-            let profile = build_seatbelt_profile(binary, canonical_binary);
-            std::fs::write(&profile_path, profile).map_err(|e| {
-                AgyChatError::ProcessFailed(format!("failed to write Seatbelt profile: {e}"))
-            })?;
-
-            let home = dirs::home_dir()
-                .map(|h| std::fs::canonicalize(&h).unwrap_or(h))
-                .ok_or_else(|| {
-                    AgyChatError::ProcessFailed("home directory unavailable for Seatbelt".into())
-                })?;
-
-            let mut cmd = Command::new(SANDBOX_EXEC_BIN);
-            cmd.arg("-f")
-                .arg(&profile_path)
-                .arg("-D")
-                .arg(format!("AGY={}", binary.display()))
-                .arg("-D")
-                .arg(format!("AGY_REAL={}", canonical_binary.display()))
-                .arg("-D")
-                .arg(format!("HOME={}", home.display()))
-                .arg("-D")
-                .arg(format!("WORK={}", work_dir.display()));
-
-            if let Some(cellar) = resolve_cellar_dir(binary, canonical_binary) {
-                cmd.arg("-D").arg(format!("AGY_CELLAR={}", cellar.display()));
-            }
-
-            // Execute the resolved Mach-O binary directly so symlinks and Homebrew `command_wrapper`
-            // shell shims work cleanly under `(deny process-exec*)` with zero `/bin/sh` allowance.
-            cmd.arg(canonical_binary).args(agy_args);
-            return Ok(cmd);
-        }
-    }
-
-    let _ = (binary, work_dir);
-    let mut cmd = Command::new(canonical_binary);
-    cmd.args(agy_args);
-    Ok(cmd)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::ffi::OsString;
     use std::os::unix::fs::PermissionsExt;
+
+    static TEST_ENV_LOCK: Mutex<()> = Mutex::const_new(());
 
     fn write_executable_script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
@@ -1406,26 +1111,21 @@ bad id with spaces\tShould Skip\n\
         .map(str::to_string)
         .collect();
 
-        // Stale suffixed model + different requested effort -> swaps suffix & omits --effort.
         let args = resolve_agy_cli_args("gemini-4-hydrogen-high", "medium", &raw_ids);
         assert_eq!(args, vec!["--model", "gemini-4-hydrogen-medium"]);
 
-        // Clean base model + requested effort -> picks matching variant & omits --effort.
         let args = resolve_agy_cli_args("gemini-4-hydrogen", "low", &raw_ids);
         assert_eq!(args, vec!["--model", "gemini-4-hydrogen-low"]);
 
-        // Unsupported effort on model -> clamps cleanly to closest available effort & omits --effort.
         let args = resolve_agy_cli_args("gemini-4-carbon", "xhigh", &raw_ids);
         assert_eq!(args, vec!["--model", "gemini-4-carbon-high"]);
 
-        // Standalone model without effort variants -> passes --effort alongside --model.
         let args = resolve_agy_cli_args("gemini-pro-orchestrator", "medium", &raw_ids);
         assert_eq!(
             args,
             vec!["--model", "gemini-pro-orchestrator", "--effort", "medium"]
         );
 
-        // Without discovered variants, a suffixed model still omits --effort to prevent conflicts.
         let args = resolve_agy_cli_args("gemini-4-hydrogen-high", "medium", &[]);
         assert_eq!(args, vec!["--model", "gemini-4-hydrogen-high"]);
     }
@@ -1438,48 +1138,42 @@ bad id with spaces\tShould Skip\n\
 
     #[test]
     fn probes_binary_override_path_and_home_fallbacks() {
-        let tmp = TempWorkDir::create().expect("tmp");
-        let bin_dir = tmp.path.join("bin");
+        let tmp = TempWorkDir::create("agy-probe").expect("tmp");
+        let bin_dir = tmp.path().join("bin");
         std::fs::create_dir_all(&bin_dir).expect("mkdir");
         let mock_bin = write_executable_script(&bin_dir, "agy", "#!/bin/sh\nexit 0\n");
 
-        // 1. Explicit env override wins.
         let found = probe_agy_binary_with(
             Some(mock_bin.to_str().unwrap()),
             Some(&OsString::from("")),
-            Some(&tmp.path),
+            Some(tmp.path()),
         );
         assert_eq!(found, Some(mock_bin.clone()));
 
-        // 2. Non-existent explicit env override returns None (does not fall back).
-        let missing = tmp.path.join("does-not-exist");
+        let missing = tmp.path().join("does-not-exist");
         let not_found = probe_agy_binary_with(
             Some(missing.to_str().unwrap()),
             Some(&OsString::from(bin_dir.as_os_str())),
-            Some(&tmp.path),
+            Some(tmp.path()),
         );
         assert_eq!(not_found, None);
 
-        // 3. Discovers via PATH when no env override is given.
         let via_path = probe_agy_binary_with(
             None,
             Some(&OsString::from(bin_dir.as_os_str())),
-            Some(&tmp.path),
+            Some(tmp.path()),
         );
         assert_eq!(via_path, Some(mock_bin));
 
-        // 4. Discovers via $HOME/.local/bin/agy fallback when not in PATH.
-        let home_bin = tmp.path.join(".local/bin");
+        let home_bin = tmp.path().join(".local/bin");
         std::fs::create_dir_all(&home_bin).expect("mkdir home bin");
         let home_agy = write_executable_script(&home_bin, "agy", "#!/bin/sh\nexit 0\n");
-        let via_home = probe_agy_binary_with(
-            None,
-            Some(&OsString::from("")),
-            Some(&tmp.path),
+        let via_home =
+            probe_agy_binary_with(None, Some(&OsString::from("")), Some(tmp.path()));
+        assert!(
+            via_home == Some(PathBuf::from("/opt/homebrew/bin/agy"))
+                || via_home == Some(home_agy)
         );
-        // On machines where /opt/homebrew/bin/agy exists, that takes precedence before $HOME;
-        // otherwise $HOME/.local/bin/agy is picked.
-        assert!(via_home == Some(PathBuf::from("/opt/homebrew/bin/agy")) || via_home == Some(home_agy));
     }
 
     #[test]
@@ -1515,7 +1209,6 @@ bad id with spaces\tShould Skip\n\
         assert!(profile.contains("(remote tcp \"*:443\")"));
         assert!(profile.contains("history.jsonl"));
         assert!(profile.contains("settings.json"));
-        // Verify no legacy branding leaked into the profile.
         let legacy_brand = ["tee", "tra"].concat();
         assert!(!profile.to_ascii_lowercase().contains(&legacy_brand));
 
@@ -1540,7 +1233,27 @@ bad id with spaces\tShould Skip\n\
     }
 
     #[test]
-    fn parses_ndjson_deltas_results_and_tool_violations() {
+    fn parses_ndjson_deltas_thinking_results_and_tool_violations() {
+        let thought_step = parse_ndjson_line(
+            r#"{"event":"step_update","step_update":{"step_type":"thought","state":"ACTIVE","text_delta":"Considering gravity..."}}"#,
+        );
+        assert_eq!(
+            thought_step,
+            Some(AgyStreamEvent::ThinkingDelta(
+                "Considering gravity...".to_string()
+            ))
+        );
+
+        let thinking_field = parse_ndjson_line(
+            r#"{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","thinking_delta":"Step 1: recall F=ma"}}"#,
+        );
+        assert_eq!(
+            thinking_field,
+            Some(AgyStreamEvent::ThinkingDelta(
+                "Step 1: recall F=ma".to_string()
+            ))
+        );
+
         let delta = parse_ndjson_line(
             r#"{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"Hello "}}"#,
         );
@@ -1577,10 +1290,10 @@ bad id with spaces\tShould Skip\n\
 
     #[tokio::test]
     async fn offline_mode_blocks_agy_with_zero_subprocesses_spawned() {
-        let tmp = TempWorkDir::create().expect("tmp");
-        let sentinel = tmp.path.join("spawned.txt");
+        let tmp = TempWorkDir::create("agy-offline").expect("tmp");
+        let sentinel = tmp.path().join("spawned.txt");
         let script = write_executable_script(
-            &tmp.path,
+            tmp.path(),
             "mock-agy",
             &format!("#!/bin/sh\necho spawned > {}\n", sentinel.display()),
         );
@@ -1605,13 +1318,15 @@ bad id with spaces\tShould Skip\n\
     }
 
     #[tokio::test]
-    async fn streams_ndjson_deltas_and_returns_usage() {
-        let tmp = TempWorkDir::create().expect("tmp");
+    async fn streams_ndjson_thinking_and_text_deltas_and_returns_usage() {
+        let tmp = TempWorkDir::create("agy-stream").expect("tmp");
         let script = write_executable_script(
-            &tmp.path,
+            tmp.path(),
             "mock-agy",
             r#"#!/bin/sh
 echo '{"event":"init","init":{"model":"claude-sonnet-5-5-medium"}}'
+echo '{"event":"step_update","step_update":{"step_type":"thought","state":"ACTIVE","text_delta":"Recall Newton second law. "}}'
+echo '{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","thinking_delta":"Write equation."}}'
 echo '{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"Force = "}}'
 echo '{"event":"step_update","step_update":{"step_type":"agent_response","state":"DONE","text_delta":"mass * acceleration"}}'
 echo '{"event":"result","result":{"status":"SUCCESS","response":"Force = mass * acceleration","usage":{"input_tokens":120,"output_tokens":14,"thinking_tokens":3,"cache_read_tokens":80}}}'
@@ -1619,8 +1334,9 @@ echo '{"event":"result","result":{"status":"SUCCESS","response":"Force = mass * 
         );
         std::env::set_var(ENV_NO_SEATBELT, "1");
         let cancel = CancelToken::new();
-        let mut chunks = Vec::new();
-        let resp = stream_agy_chat(
+        let mut thinking_chunks = Vec::new();
+        let mut text_chunks = Vec::new();
+        let resp = stream_agy_chat_events(
             AgyChatRequest {
                 prompt: "What is F=ma?".to_string(),
                 model: "claude-sonnet-5-5-medium".to_string(),
@@ -1630,13 +1346,24 @@ echo '{"event":"result","result":{"status":"SUCCESS","response":"Force = mass * 
                 available_raw_ids: Vec::new(),
             },
             &cancel,
-            |delta| chunks.push(delta),
+            |ev| match ev {
+                ExternalDelta::Thinking(t) => thinking_chunks.push(t),
+                ExternalDelta::Text(t) => text_chunks.push(t),
+            },
         )
         .await
         .expect("stream succeeds");
 
-        assert_eq!(chunks, vec!["Force = ", "mass * acceleration"]);
+        assert_eq!(
+            thinking_chunks,
+            vec!["Recall Newton second law. ", "Write equation."]
+        );
+        assert_eq!(text_chunks, vec!["Force = ", "mass * acceleration"]);
         assert_eq!(resp.text, "Force = mass * acceleration");
+        assert_eq!(
+            resp.reasoning.as_deref(),
+            Some("Recall Newton second law. Write equation.")
+        );
         assert_eq!(resp.usage.input_tokens, Some(120));
         assert_eq!(resp.usage.output_tokens, Some(14));
         assert_eq!(resp.usage.thinking_tokens, Some(3));
@@ -1646,10 +1373,10 @@ echo '{"event":"result","result":{"status":"SUCCESS","response":"Force = mass * 
 
     #[tokio::test]
     async fn tool_violation_kills_child_immediately_and_returns_security_error() {
-        let tmp = TempWorkDir::create().expect("tmp");
-        let marker = tmp.path.join("after-tool.txt");
+        let tmp = TempWorkDir::create("agy-tool").expect("tmp");
+        let marker = tmp.path().join("after-tool.txt");
         let script = write_executable_script(
-            &tmp.path,
+            tmp.path(),
             "mock-agy-tool",
             &format!(
                 r#"#!/bin/sh
@@ -1694,9 +1421,9 @@ echo escaped > {}
 
     #[tokio::test]
     async fn cancellation_kills_running_agy_child() {
-        let tmp = TempWorkDir::create().expect("tmp");
+        let tmp = TempWorkDir::create("agy-cancel").expect("tmp");
         let script = write_executable_script(
-            &tmp.path,
+            tmp.path(),
             "mock-agy-slow",
             r#"#!/bin/sh
 echo '{"event":"init"}'
@@ -1732,10 +1459,10 @@ sleep 15
 
     #[test]
     fn resolve_agy_exec_unwraps_homebrew_cask_command_wrapper() {
-        let tmp = TempWorkDir::create().expect("tmp");
-        let real_bin = write_executable_script(&tmp.path, "antigravity", "\x7fELF-mock-binary");
+        let tmp = TempWorkDir::create("agy-wrap").expect("tmp");
+        let real_bin = write_executable_script(tmp.path(), "antigravity", "\x7fELF-mock-binary");
         let wrapper = write_executable_script(
-            &tmp.path,
+            tmp.path(),
             "agy",
             &format!(
                 "#!/bin/sh\nexport AGY_CLI_DISABLE_AUTO_UPDATE=\"true\"\nexec '{}' \"$@\"\n",
@@ -1760,10 +1487,10 @@ sleep 15
 
     #[test]
     fn resolve_agy_exec_unwraps_inline_env_and_exec_env_wrapper() {
-        let tmp = TempWorkDir::create().expect("tmp");
-        let real_bin = write_executable_script(&tmp.path, "antigravity", "\x7fELF-mock-binary");
+        let tmp = TempWorkDir::create("agy-wrap-env").expect("tmp");
+        let real_bin = write_executable_script(tmp.path(), "antigravity", "\x7fELF-mock-binary");
         let wrapper = write_executable_script(
-            &tmp.path,
+            tmp.path(),
             "agy-env",
             &format!(
                 "#!/bin/bash\nFOO='bar' exec /usr/bin/env AGY_CLI_DISABLE_AUTO_UPDATE=true \"{}\" \"$@\"\n",
@@ -1786,5 +1513,54 @@ sleep 15
                 ),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn manager_auto_heals_stale_cached_binary_and_absent_ttl() {
+        let _lock = TEST_ENV_LOCK.lock().await;
+        let tmp = TempWorkDir::create("agy-heal").expect("tmp");
+        let bin_path = tmp.path().join("mock-agy");
+        let prev = std::env::var(ENV_AGY_BIN).ok();
+        std::env::set_var(ENV_AGY_BIN, &bin_path);
+
+        // 1. Binary starts absent -> cached as installed: false.
+        let mgr = AgyManager::with_absent_ttl(Duration::from_millis(30));
+        let s1 = mgr.status().await;
+        assert!(!s1.installed);
+
+        // 2. Binary appears after launch; once absent TTL expires, status() discovers it automatically!
+        write_executable_script(
+            tmp.path(),
+            "mock-agy",
+            "#!/bin/sh\nprintf 'gemini-4-neon-low\\tGemini 4 Neon (Low)\\n'\n",
+        );
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        let s2 = mgr.status().await;
+        assert!(s2.installed, "absent TTL expiry must auto-discover new binary");
+        assert_eq!(s2.models.len(), 1);
+
+        // 3. Cached binary is deleted -> next status() immediately detects staleness and re-probes!
+        std::fs::remove_file(&bin_path).expect("remove mock-agy");
+        let s3 = mgr.status().await;
+        assert!(
+            !s3.installed,
+            "deleted cached binary must be detected immediately on status()"
+        );
+
+        // 4. Explicit invalidate() + new binary works immediately without waiting for TTL.
+        write_executable_script(
+            tmp.path(),
+            "mock-agy",
+            "#!/bin/sh\nprintf 'gemini-4-neon-high\\tGemini 4 Neon (High)\\n'\n",
+        );
+        mgr.invalidate().await;
+        let s4 = mgr.status().await;
+        assert!(s4.installed);
+        assert_eq!(s4.models.len(), 1);
+
+        match prev {
+            Some(v) => std::env::set_var(ENV_AGY_BIN, v),
+            None => std::env::remove_var(ENV_AGY_BIN),
+        }
     }
 }

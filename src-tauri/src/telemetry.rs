@@ -118,6 +118,8 @@ pub const ERROR_CATEGORIES: &[&str] = &[
     "rust_panic",
     "frontend_error",
     "kiosk_error",
+    "dependency_healed",
+    "dependency_incident",
 ];
 const FINISH_REASONS: &[&str] = &["stop", "length", "tool_calls", "cancelled", "error"];
 pub const KIT_FAULT_KINDS: &[&str] = &[
@@ -175,6 +177,9 @@ fn fields(source: Source) -> &'static [(&'static str, Rule)] {
         ],
         Source::Error => &[
             ("category", Rule::OneOf(ERROR_CATEGORIES)),
+            ("dependency", Rule::Token),
+            ("recovery", Rule::Token),
+            ("kind", Rule::Token),
             ("exit_code", Rule::Int(-255, 255)),
             ("signal", Rule::Int(0, 64)),
             ("http_status", Rule::Int(0, 599)),

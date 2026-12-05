@@ -886,12 +886,20 @@ fn looks_like_leaked_tool_fragment(text: &str) -> bool {
     false
 }
 
-/// Result returned by an external text-streaming engine (such as contained `agy`) to
+/// Result returned by an external text-streaming engine (such as contained `agy` or `claude`) to
 /// [`run_external_turn`].
 #[derive(Debug, Clone, Default)]
 pub struct ExternalTurnResult {
     pub usage: Option<StreamUsage>,
     pub timing: StreamTiming,
+}
+
+/// Live stream chunk emitted by an external CLI provider during
+/// [`run_external_turn_with_callbacks`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalDelta {
+    Text(String),
+    Thinking(String),
 }
 
 const EXTERNAL_EXPLAINER_PROTOCOL_NOTE: &str = "\n\n## Text-Only Kiosk Mode Output Protocol\n\
@@ -1073,6 +1081,33 @@ where
     F: FnOnce(String, String, Box<dyn FnMut(String) + Send>) -> Fut,
     Fut: std::future::Future<Output = Result<ExternalTurnResult, TutorError>>,
 {
+    run_external_turn_with_callbacks(
+        req,
+        host,
+        event_tx,
+        move |system_part, user_part, mut on_event| {
+            let text_only: Box<dyn FnMut(String) + Send> = Box::new(move |chunk| {
+                on_event(ExternalDelta::Text(chunk));
+            });
+            generate(system_part, user_part, text_only)
+        },
+    )
+    .await
+}
+
+/// Executes a tutor turn through an external CLI provider that can stream BOTH live reasoning
+/// (`ExternalDelta::Thinking`) and visible prose (`ExternalDelta::Text`), persisting accumulated
+/// reasoning into [`TurnOutput::reasoning`] alongside extracted `<explainer_json>` artifacts.
+pub async fn run_external_turn_with_callbacks<F, Fut>(
+    req: TurnRequest,
+    host: &dyn TutorHost,
+    event_tx: &mpsc::UnboundedSender<TutorStreamEvent>,
+    generate: F,
+) -> Result<TurnOutput, TutorError>
+where
+    F: FnOnce(String, String, Box<dyn FnMut(ExternalDelta) + Send>) -> Fut,
+    Fut: std::future::Future<Output = Result<ExternalTurnResult, TutorError>>,
+{
     let conv_id = req.conversation_id.clone();
 
     if req.cancel.is_cancelled() {
@@ -1109,21 +1144,37 @@ where
 
     let filter = std::sync::Arc::new(std::sync::Mutex::new(ExplainerTagFilter::new()));
     let filter_cb = std::sync::Arc::clone(&filter);
+    let reasoning = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let reasoning_cb = std::sync::Arc::clone(&reasoning);
     let tx_cb = event_tx.clone();
     let conv_cb = conv_id.clone();
 
-    let on_delta: Box<dyn FnMut(String) + Send> = Box::new(move |chunk: String| {
-        if let Ok(mut guard) = filter_cb.lock() {
-            guard.push(&chunk, |visible| {
-                let _ = tx_cb.send(TutorStreamEvent::TextDelta {
-                    conversation_id: conv_cb.clone(),
-                    delta: visible,
+    let on_event: Box<dyn FnMut(ExternalDelta) + Send> = Box::new(move |ev: ExternalDelta| match ev {
+        ExternalDelta::Text(chunk) => {
+            if let Ok(mut guard) = filter_cb.lock() {
+                guard.push(&chunk, |visible| {
+                    let _ = tx_cb.send(TutorStreamEvent::TextDelta {
+                        conversation_id: conv_cb.clone(),
+                        delta: visible,
+                    });
                 });
+            }
+        }
+        ExternalDelta::Thinking(chunk) => {
+            if chunk.is_empty() {
+                return;
+            }
+            if let Ok(mut guard) = reasoning_cb.lock() {
+                guard.push_str(&chunk);
+            }
+            let _ = tx_cb.send(TutorStreamEvent::ThinkingDelta {
+                conversation_id: conv_cb.clone(),
+                delta: chunk,
             });
         }
     });
 
-    let ext_result = match generate(system_part, user_part, on_delta).await {
+    let ext_result = match generate(system_part, user_part, on_event).await {
         Ok(res) => res,
         Err(err) => {
             if !matches!(err, TutorError::Cancelled) {
@@ -1150,6 +1201,11 @@ where
                 delta: tail,
             });
         })
+    };
+
+    let accumulated_reasoning = match reasoning.lock() {
+        Ok(mut guard) => std::mem::take(&mut *guard),
+        Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
     };
 
     let mut all_tool_records = Vec::new();
@@ -1217,7 +1273,11 @@ where
     Ok(TurnOutput {
         message_id,
         content: visible_text.trim().to_string(),
-        reasoning: None,
+        reasoning: if accumulated_reasoning.is_empty() {
+            None
+        } else {
+            Some(accumulated_reasoning)
+        },
         tool_calls: all_tool_records,
         turns_used: 1,
         updated_explainer_ids,
@@ -1435,5 +1495,45 @@ mod tests {
         assert_eq!(visible, "Here is your lesson!  Hope that helps!");
         assert_eq!(streamed, visible);
         assert_eq!(blocks, vec![r#"{"title":"Waves","html":"<p>Hi</p>"}"#]);
+    }
+
+    #[tokio::test]
+    async fn external_turn_with_callbacks_streams_thinking_and_persists_reasoning() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let out = run_external_turn_with_callbacks(
+            TurnRequest {
+                conversation_id: "c-ext-think".into(),
+                history: Vec::new(),
+                user_text: "What is 6 * 7?".into(),
+                attachments: Vec::new(),
+                active_explainer: None,
+                cancel: CancelToken::new(),
+            },
+            &Quiet,
+            &tx,
+            |_sys, _user, mut emit| async move {
+                emit(ExternalDelta::Thinking("6 times 7 is ".into()));
+                emit(ExternalDelta::Thinking("42.".into()));
+                emit(ExternalDelta::Text("The answer is 42.".into()));
+                Ok(ExternalTurnResult::default())
+            },
+        )
+        .await
+        .expect("external turn succeeds");
+
+        assert_eq!(out.content, "The answer is 42.");
+        assert_eq!(out.reasoning.as_deref(), Some("6 times 7 is 42."));
+
+        let mut thinking = String::new();
+        let mut text = String::new();
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                TutorStreamEvent::ThinkingDelta { delta, .. } => thinking.push_str(&delta),
+                TutorStreamEvent::TextDelta { delta, .. } => text.push_str(&delta),
+                _ => {}
+            }
+        }
+        assert_eq!(thinking, "6 times 7 is 42.");
+        assert_eq!(text, "The answer is 42.");
     }
 }

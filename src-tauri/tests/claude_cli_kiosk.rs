@@ -491,6 +491,182 @@ sleep 10
     state.shutdown().await;
 }
 
+#[tokio::test]
+async fn send_chat_message_streams_claude_thinking_deltas_and_self_heals_spawn_failure() {
+    let _lock = ENV_LOCK.lock().await;
+    let dir = TestDir::new("claude-heal-think");
+    let attempt_file = dir.path().join("attempt.flag");
+    let mock = write_mock_claude(
+        dir.path(),
+        "mock-claude-heal",
+        &format!(
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "2.1.336 (Claude Code)"
+  exit 0
+fi
+cat >/dev/null
+if [ ! -f "{0}" ]; then
+  echo first > "{0}"
+  echo "exec: stale claude shim: No such file or directory" >&2
+  exit 127
+fi
+echo '{{"type":"system","subtype":"init","tools":[]}}'
+echo '{{"type":"stream_event","event":{{"type":"content_block_delta","index":0,"delta":{{"type":"thinking_delta","thinking":"Deriving kinetic energy..."}}}}}}'
+echo '{{"type":"stream_event","event":{{"type":"content_block_delta","index":1,"delta":{{"type":"text_delta","text":"KE = 1/2 mv^2"}}}}}}'
+echo '{{"type":"result","subtype":"success","is_error":false,"result":"KE = 1/2 mv^2","usage":{{"input_tokens":10,"output_tokens":8,"output_tokens_details":{{"thinking_tokens":6}}}}}}'
+"#,
+            attempt_file.display()
+        ),
+    );
+    let missing_agy = dir.path().join("nonexistent-agy");
+    let _env = EnvGuard::set(
+        Some(mock.to_str().unwrap()),
+        true,
+        Some(missing_agy.to_str().unwrap()),
+    );
+
+    let state = make_state(dir.path()).await;
+    dispatch_command(
+        &state,
+        "update_settings",
+        json!({ "offlineMode": false, "telemetryEnabled": true }),
+    )
+    .await
+    .expect("enable online + telemetry");
+    dispatch_command(
+        &state,
+        "set_inference_selection",
+        json!({
+            "provider": "claude",
+            "claudeModel": "sonnet",
+            "claudeEffort": "medium"
+        }),
+    )
+    .await
+    .expect("select claude");
+
+    let conv = dispatch_command(&state, "create_conversation", json!({}))
+        .await
+        .expect("create conversation");
+    let conv_id = conv["id"].as_str().unwrap().to_string();
+
+    let mut events = state.event_tx.subscribe();
+    dispatch_command(
+        &state,
+        "send_chat_message",
+        json!({ "conversationId": conv_id, "content": "What is kinetic energy?" }),
+    )
+    .await
+    .expect("send chat message");
+
+    let mut thinking = String::new();
+    let mut text = String::new();
+    let mut saw_done = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let Ok(Ok(ev)) = timeout(Duration::from_secs(2), events.recv()).await else {
+            break;
+        };
+        if let AppEvent::TutorEvent(te) = ev {
+            match te {
+                TutorStreamEvent::ThinkingDelta { delta, .. } => thinking.push_str(&delta),
+                TutorStreamEvent::TextDelta { delta, .. } => text.push_str(&delta),
+                TutorStreamEvent::Done { .. } => {
+                    saw_done = true;
+                    break;
+                }
+                TutorStreamEvent::Error { message, .. } => {
+                    panic!("expected transparent self-heal, got error: {message}");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    assert!(saw_done, "expected self-healed claude turn to succeed");
+    assert_eq!(thinking, "Deriving kinetic energy...");
+    assert_eq!(text, "KE = 1/2 mv^2");
+
+    let messages = dispatch_command(
+        &state,
+        "list_messages",
+        json!({ "conversationId": conv_id }),
+    )
+    .await
+    .expect("list messages");
+    let arr = messages.as_array().unwrap();
+    assert_eq!(arr[1]["reasoning"], "Deriving kinetic energy...");
+
+    let rows = state.machine_db.peek_telemetry(20).expect("peek telemetry");
+    assert!(
+        rows.iter().any(|r| {
+            r.payload_json.contains("\"category\":\"dependency_healed\"")
+                && r.payload_json.contains("\"dependency\":\"claude\"")
+                && r.payload_json.contains("\"recovery\":\"reprobe\"")
+        }),
+        "expected dependency_healed telemetry event, got: {rows:?}"
+    );
+
+    // Unrecoverable SpawnFailed -> dependency_incident + actionable Local AI Studio menu error.
+    let broken = write_mock_claude(
+        dir.path(),
+        "mock-claude-broken",
+        &format!(
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "2.1.336 (Claude Code)"
+  exit 0
+fi
+rm -f "{0}"
+echo "No such file or directory" >&2
+exit 127
+"#,
+            dir.path().join("mock-claude-broken").display()
+        ),
+    );
+    std::env::set_var(ENV_CLAUDE_BIN, &broken);
+    state.claude.refresh().await;
+
+    let mut err_events = state.event_tx.subscribe();
+    dispatch_command(
+        &state,
+        "send_chat_message",
+        json!({ "conversationId": conv_id, "content": "Second question" }),
+    )
+    .await
+    .expect("send second message");
+
+    let mut saw_error = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let Ok(Ok(ev)) = timeout(Duration::from_secs(2), err_events.recv()).await else {
+            break;
+        };
+        if let AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }) = ev {
+            saw_error = Some(message);
+            break;
+        }
+    }
+    let err_msg = saw_error.expect("expected actionable error when claude re-probe fails");
+    assert!(
+        err_msg.contains("Local AI") && err_msg.contains("Studio menu"),
+        "expected actionable Local AI / Studio menu guidance, got: {err_msg}"
+    );
+
+    let rows = state.machine_db.peek_telemetry(20).expect("peek telemetry");
+    assert!(
+        rows.iter().any(|r| {
+            r.payload_json.contains("\"category\":\"dependency_incident\"")
+                && r.payload_json.contains("\"dependency\":\"claude\"")
+                && r.payload_json.contains("\"kind\":\"unavailable\"")
+        }),
+        "expected dependency_incident telemetry event, got: {rows:?}"
+    );
+
+    state.shutdown().await;
+}
+
 /// Live smoke test against the real local `claude` CLI binary under macOS Seatbelt.
 /// Run manually on a developer Mac with Claude Code CLI installed via:
 /// `CARGO_BUILD_JOBS=2 cargo test -p didactum-desktop --test claude_cli_kiosk live_real_claude -- --ignored --nocapture`

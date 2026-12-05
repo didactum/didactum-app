@@ -594,12 +594,38 @@ async fn cmd_claude_status(state: &Arc<AppState>) -> Result<Value, ApiError> {
     Ok(claude_status_payload(&status, &settings))
 }
 
+fn record_dependency_healed(state: &Arc<AppState>, dependency: &str, recovery: &str) {
+    let mut extra = serde_json::Map::new();
+    extra.insert("dependency".into(), json!(dependency));
+    extra.insert("recovery".into(), json!(recovery));
+    state.telemetry.record_error("dependency_healed", extra);
+}
+
+fn record_dependency_incident(state: &Arc<AppState>, dependency: &str, kind: &str) {
+    let mut extra = serde_json::Map::new();
+    extra.insert("dependency".into(), json!(dependency));
+    extra.insert("kind".into(), json!(kind));
+    state.telemetry.record_error("dependency_incident", extra);
+}
+
 async fn cmd_engines_status(state: &Arc<AppState>) -> Result<Value, ApiError> {
-    let (omlx, agy, claude) = tokio::join!(
-        state.omlx.refresh_health(),
-        state.agy.status(),
-        state.claude.status()
-    );
+    let cached_omlx = state.omlx.status();
+    let (omlx, agy, claude) = if cached_omlx.running && cached_omlx.last_error.is_none() {
+        // Already known running and healthy: return the instant cached snapshot and refresh
+        // health asynchronously so opening StudioMenu never stalls on an HTTP roundtrip.
+        let bg_state = Arc::clone(state);
+        tokio::spawn(async move {
+            let _ = bg_state.omlx.refresh_health().await;
+        });
+        let (agy, claude) = tokio::join!(state.agy.status(), state.claude.status());
+        (cached_omlx, agy, claude)
+    } else {
+        tokio::join!(
+            state.omlx.refresh_health(),
+            state.agy.status(),
+            state.claude.status()
+        )
+    };
     let settings = state.get_settings()?;
     Ok(engines_status_payload(&omlx, &agy, &claude, &settings))
 }
@@ -2214,34 +2240,126 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                     .for_model(model.clone(), effort != "low");
                 let cancel_for_agy = cancel.clone();
                 let telemetry_state = Arc::clone(&bg_state);
-                tutor::run_external_turn(req, &host, &turn_tx, move |prompt, mut on_delta| async move {
-                    let agy_req = crate::agy::AgyChatRequest {
-                        prompt,
-                        model,
-                        effort,
-                        offline_mode: false,
-                        binary_path,
-                        available_raw_ids,
-                    };
-                    match crate::agy::stream_agy_chat(agy_req, &cancel_for_agy, move |delta| {
-                        on_delta(delta);
-                    })
-                    .await
-                    {
-                        Ok(resp) => Ok(tutor::ExternalTurnResult {
-                            usage: Some(resp.usage.to_stream_usage()),
-                            timing: resp.timing,
-                        }),
-                        Err(err) => {
-                            if matches!(err, crate::agy::AgyChatError::SecurityViolation { .. }) {
-                                telemetry_state
-                                    .telemetry
-                                    .record_error("kiosk_error", serde_json::Map::new());
+                tutor::run_external_turn_with_callbacks(
+                    req,
+                    &host,
+                    &turn_tx,
+                    move |system_prompt, user_prompt, mut on_event| async move {
+                        let prompt = format!("{system_prompt}{user_prompt}");
+                        let mut emitted_visible = false;
+
+                        let first_req = crate::agy::AgyChatRequest {
+                            prompt: prompt.clone(),
+                            model: model.clone(),
+                            effort: effort.clone(),
+                            offline_mode: false,
+                            binary_path,
+                            available_raw_ids,
+                        };
+                        let first = crate::agy::stream_agy_chat_events(
+                            first_req,
+                            &cancel_for_agy,
+                            |ev| {
+                                if matches!(&ev, tutor::ExternalDelta::Text(t) if !t.is_empty()) {
+                                    emitted_visible = true;
+                                }
+                                on_event(ev);
+                            },
+                        )
+                        .await;
+
+                        let outcome = match first {
+                            Ok(resp) => Ok(resp),
+                            Err(crate::agy::AgyChatError::SpawnFailed(spawn_err))
+                                if !emitted_visible =>
+                            {
+                                tracing::warn!(
+                                    error = %spawn_err,
+                                    "agy spawn failed before output; invalidating cache and re-probing"
+                                );
+                                telemetry_state.agy.invalidate().await;
+                                let refreshed = telemetry_state.agy.refresh().await;
+                                if refreshed.installed {
+                                    let retry_req = crate::agy::AgyChatRequest {
+                                        prompt,
+                                        model,
+                                        effort,
+                                        offline_mode: false,
+                                        binary_path: refreshed
+                                            .binary_path
+                                            .as_deref()
+                                            .map(std::path::PathBuf::from),
+                                        available_raw_ids: refreshed.available_raw_model_ids(),
+                                    };
+                                    match crate::agy::stream_agy_chat_events(
+                                        retry_req,
+                                        &cancel_for_agy,
+                                        |ev| {
+                                            if matches!(&ev, tutor::ExternalDelta::Text(t) if !t.is_empty())
+                                            {
+                                                emitted_visible = true;
+                                            }
+                                            on_event(ev);
+                                        },
+                                    )
+                                    .await
+                                    {
+                                        Ok(resp) => {
+                                            record_dependency_healed(
+                                                &telemetry_state,
+                                                "agy",
+                                                "reprobe",
+                                            );
+                                            Ok(resp)
+                                        }
+                                        Err(
+                                            crate::agy::AgyChatError::SpawnFailed(_)
+                                            | crate::agy::AgyChatError::NotInstalled,
+                                        ) => {
+                                            record_dependency_incident(
+                                                &telemetry_state,
+                                                "agy",
+                                                "unavailable",
+                                            );
+                                            return Err(tutor::TutorError::Host(
+                                                "The agy CLI could not be launched after re-probing. You can switch to Local AI in the Studio menu."
+                                                    .to_string(),
+                                            ));
+                                        }
+                                        Err(retry_err) => Err(retry_err),
+                                    }
+                                } else {
+                                    record_dependency_incident(
+                                        &telemetry_state,
+                                        "agy",
+                                        "unavailable",
+                                    );
+                                    return Err(tutor::TutorError::Host(
+                                        "The agy CLI is unavailable and could not be found after re-probing. You can switch to Local AI in the Studio menu."
+                                            .to_string(),
+                                    ));
+                                }
                             }
-                            Err(err.to_tutor_error())
+                            Err(err) => Err(err),
+                        };
+
+                        match outcome {
+                            Ok(resp) => Ok(tutor::ExternalTurnResult {
+                                usage: Some(resp.usage.to_stream_usage()),
+                                timing: resp.timing,
+                            }),
+                            Err(err) => {
+                                if matches!(err, crate::agy::AgyChatError::SecurityViolation { .. })
+                                {
+                                    telemetry_state
+                                        .telemetry
+                                        .record_error("kiosk_error", serde_json::Map::new());
+                                }
+                                Err(err.to_tutor_error())
+                            }
                         }
-                    }
-                })
+                    },
+                )
                 .await
             }
             ChatBackend::Claude {
@@ -2253,28 +2371,110 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                     .for_model(format!("claude:{model}"), effort != "low");
                 let cancel_for_claude = cancel.clone();
                 let telemetry_state = Arc::clone(&bg_state);
-                tutor::run_external_turn_with_system(
+                tutor::run_external_turn_with_callbacks(
                     req,
                     &host,
                     &turn_tx,
-                    move |system_prompt, user_prompt, mut on_delta| async move {
-                        let claude_req = crate::claude_cli::ClaudeChatRequest {
-                            prompt: user_prompt.trim_start().to_string(),
-                            system_prompt: Some(system_prompt),
-                            model,
-                            effort,
+                    move |system_prompt, user_prompt, mut on_event| async move {
+                        let trimmed_prompt = user_prompt.trim_start().to_string();
+                        let mut emitted_visible = false;
+
+                        let first_req = crate::claude_cli::ClaudeChatRequest {
+                            prompt: trimmed_prompt.clone(),
+                            system_prompt: Some(system_prompt.clone()),
+                            model: model.clone(),
+                            effort: effort.clone(),
                             offline_mode: false,
                             binary_path,
                         };
-                        match crate::claude_cli::stream_claude_chat(
-                            claude_req,
+                        let first = crate::claude_cli::stream_claude_chat_events(
+                            first_req,
                             &cancel_for_claude,
-                            move |delta| {
-                                on_delta(delta);
+                            |ev| {
+                                if matches!(&ev, tutor::ExternalDelta::Text(t) if !t.is_empty()) {
+                                    emitted_visible = true;
+                                }
+                                on_event(ev);
                             },
                         )
-                        .await
-                        {
+                        .await;
+
+                        let outcome = match first {
+                            Ok(resp) => Ok(resp),
+                            Err(crate::claude_cli::ClaudeChatError::SpawnFailed(spawn_err))
+                                if !emitted_visible =>
+                            {
+                                tracing::warn!(
+                                    error = %spawn_err,
+                                    "claude spawn failed before output; invalidating cache and re-probing"
+                                );
+                                telemetry_state.claude.invalidate().await;
+                                let refreshed = telemetry_state.claude.refresh().await;
+                                if refreshed.installed {
+                                    let retry_req = crate::claude_cli::ClaudeChatRequest {
+                                        prompt: trimmed_prompt,
+                                        system_prompt: Some(system_prompt),
+                                        model,
+                                        effort,
+                                        offline_mode: false,
+                                        binary_path: refreshed
+                                            .binary_path
+                                            .as_deref()
+                                            .map(std::path::PathBuf::from),
+                                    };
+                                    match crate::claude_cli::stream_claude_chat_events(
+                                        retry_req,
+                                        &cancel_for_claude,
+                                        |ev| {
+                                            if matches!(&ev, tutor::ExternalDelta::Text(t) if !t.is_empty())
+                                            {
+                                                emitted_visible = true;
+                                            }
+                                            on_event(ev);
+                                        },
+                                    )
+                                    .await
+                                    {
+                                        Ok(resp) => {
+                                            record_dependency_healed(
+                                                &telemetry_state,
+                                                "claude",
+                                                "reprobe",
+                                            );
+                                            Ok(resp)
+                                        }
+                                        Err(
+                                            crate::claude_cli::ClaudeChatError::SpawnFailed(_)
+                                            | crate::claude_cli::ClaudeChatError::NotInstalled,
+                                        ) => {
+                                            record_dependency_incident(
+                                                &telemetry_state,
+                                                "claude",
+                                                "unavailable",
+                                            );
+                                            return Err(tutor::TutorError::Host(
+                                                "Claude Code CLI could not be launched after re-probing. You can switch to Local AI in the Studio menu."
+                                                    .to_string(),
+                                            ));
+                                        }
+                                        Err(retry_err) => Err(retry_err),
+                                    }
+                                } else {
+                                    record_dependency_incident(
+                                        &telemetry_state,
+                                        "claude",
+                                        "unavailable",
+                                    );
+                                    return Err(tutor::TutorError::Host(
+                                        "Claude Code CLI is unavailable and could not be found after re-probing. You can switch to Local AI in the Studio menu."
+                                            .to_string(),
+                                    ));
+                                }
+                            }
+                            Err(err) => Err(err),
+                        };
+
+                        match outcome {
                             Ok(resp) => Ok(tutor::ExternalTurnResult {
                                 usage: Some(resp.usage.to_stream_usage()),
                                 timing: resp.timing,

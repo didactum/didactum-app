@@ -522,6 +522,182 @@ echo '{{"event":"result","result":{{"status":"SUCCESS","response":"Resolved clea
         !logged_lines.contains(&"--effort"),
         "must omit --effort when resolved model carries effort suffix, got: {logged_lines:?}"
     );
+    assert!(
+        logged_lines.contains(&"--disable-slash-commands"),
+        "must pass --disable-slash-commands for fast Kiosk startup, got: {logged_lines:?}"
+    );
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn send_chat_message_streams_agy_thinking_deltas_and_self_heals_spawn_failure() {
+    let _lock = ENV_LOCK.lock().await;
+    let dir = TestDir::new("agy-heal-think");
+    let attempt_file = dir.path().join("attempt.flag");
+    let mock = write_mock_agy(
+        dir.path(),
+        "mock-agy-heal",
+        &format!(
+            r#"#!/bin/sh
+if [ "$1" = "models" ]; then
+  printf "gemini-4-neon-medium\tGemini 4 Neon (Medium)\n"
+  exit 0
+fi
+if [ ! -f "{0}" ]; then
+  echo first > "{0}"
+  echo "exec: stale shim: No such file or directory" >&2
+  exit 127
+fi
+echo '{{"event":"init"}}'
+echo '{{"event":"step_update","step_update":{{"step_type":"thought","state":"ACTIVE","text_delta":"Thinking about waves..."}}}}'
+echo '{{"event":"step_update","step_update":{{"step_type":"agent_response","state":"DONE","text_delta":"Waves transfer energy."}}}}'
+echo '{{"event":"result","result":{{"status":"SUCCESS","response":"Waves transfer energy.","usage":{{"input_tokens":40,"output_tokens":10,"thinking_tokens":8}}}}}}'
+"#,
+            attempt_file.display()
+        ),
+    );
+    let _env = EnvGuard::set(Some(mock.to_str().unwrap()), true);
+
+    let state = make_state(dir.path()).await;
+    dispatch_command(
+        &state,
+        "update_settings",
+        json!({ "offlineMode": false, "telemetryEnabled": true }),
+    )
+    .await
+    .expect("enable online + telemetry");
+    dispatch_command(
+        &state,
+        "set_inference_selection",
+        json!({
+            "provider": "agy",
+            "agyModel": "gemini-4-neon",
+            "agyEffort": "medium"
+        }),
+    )
+    .await
+    .expect("select agy");
+
+    let conv = dispatch_command(&state, "create_conversation", json!({}))
+        .await
+        .expect("create conversation");
+    let conv_id = conv["id"].as_str().unwrap().to_string();
+
+    let mut events = state.event_tx.subscribe();
+    dispatch_command(
+        &state,
+        "send_chat_message",
+        json!({ "conversationId": conv_id, "content": "Explain waves" }),
+    )
+    .await
+    .expect("send chat message");
+
+    let mut thinking = String::new();
+    let mut text = String::new();
+    let mut saw_done = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let Ok(Ok(ev)) = timeout(Duration::from_secs(2), events.recv()).await else {
+            break;
+        };
+        if let AppEvent::TutorEvent(te) = ev {
+            match te {
+                TutorStreamEvent::ThinkingDelta { delta, .. } => thinking.push_str(&delta),
+                TutorStreamEvent::TextDelta { delta, .. } => text.push_str(&delta),
+                TutorStreamEvent::Done { .. } => {
+                    saw_done = true;
+                    break;
+                }
+                TutorStreamEvent::Error { message, .. } => {
+                    panic!("expected transparent self-heal, got error: {message}");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    assert!(saw_done, "expected self-healed turn to finish cleanly");
+    assert_eq!(thinking, "Thinking about waves...");
+    assert_eq!(text, "Waves transfer energy.");
+
+    // Reasoning persisted on assistant message.
+    let messages = dispatch_command(
+        &state,
+        "list_messages",
+        json!({ "conversationId": conv_id }),
+    )
+    .await
+    .expect("list messages");
+    let arr = messages.as_array().unwrap();
+    assert_eq!(arr[1]["reasoning"], "Thinking about waves...");
+
+    // Zero-PII dependency_healed telemetry queued.
+    let rows = state.machine_db.peek_telemetry(20).expect("peek telemetry");
+    assert!(
+        rows.iter().any(|r| {
+            r.payload_json.contains("\"category\":\"dependency_healed\"")
+                && r.payload_json.contains("\"dependency\":\"agy\"")
+                && r.payload_json.contains("\"recovery\":\"reprobe\"")
+        }),
+        "expected dependency_healed telemetry event, got: {rows:?}"
+    );
+
+    // Now test unrecoverable SpawnFailed -> records dependency_incident and returns actionable error.
+    let broken = write_mock_agy(
+        dir.path(),
+        "mock-agy-broken",
+        &format!(
+            r#"#!/bin/sh
+if [ "$1" = "models" ]; then
+  printf "gemini-4-neon-medium\tGemini 4 Neon (Medium)\n"
+  exit 0
+fi
+rm -f "{0}"
+echo "No such file or directory" >&2
+exit 127
+"#,
+            dir.path().join("mock-agy-broken").display()
+        ),
+    );
+    std::env::set_var(ENV_AGY_BIN, &broken);
+    state.agy.refresh().await;
+
+    let mut err_events = state.event_tx.subscribe();
+    dispatch_command(
+        &state,
+        "send_chat_message",
+        json!({ "conversationId": conv_id, "content": "Second question" }),
+    )
+    .await
+    .expect("send second message");
+
+    let mut saw_error = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let Ok(Ok(ev)) = timeout(Duration::from_secs(2), err_events.recv()).await else {
+            break;
+        };
+        if let AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }) = ev {
+            saw_error = Some(message);
+            break;
+        }
+    }
+    let err_msg = saw_error.expect("expected actionable error when re-probe fails");
+    assert!(
+        err_msg.contains("Local AI") && err_msg.contains("Studio menu"),
+        "expected actionable Local AI / Studio menu guidance, got: {err_msg}"
+    );
+
+    let rows = state.machine_db.peek_telemetry(20).expect("peek telemetry");
+    assert!(
+        rows.iter().any(|r| {
+            r.payload_json.contains("\"category\":\"dependency_incident\"")
+                && r.payload_json.contains("\"dependency\":\"agy\"")
+                && r.payload_json.contains("\"kind\":\"unavailable\"")
+        }),
+        "expected dependency_incident telemetry event, got: {rows:?}"
+    );
 
     state.shutdown().await;
 }

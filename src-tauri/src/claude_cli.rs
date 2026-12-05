@@ -23,12 +23,18 @@ use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::Mutex;
-use tutor::{CancelToken, PromptTokensDetails, StreamTiming, StreamUsage, TutorError};
-use uuid::Uuid;
+use tutor::{
+    CancelToken, ExternalDelta, PromptTokensDetails, StreamTiming, StreamUsage, TutorError,
+};
 
-use crate::agy::{
+pub use crate::cli_sandbox::{
     is_executable_file, is_valid_effort, is_valid_model_id, resolve_cellar_dir,
     resolve_exec_target, valid_efforts_vec, ResolvedExec, VALID_EFFORTS,
+};
+use crate::cli_sandbox::{
+    build_contained_command, is_cached_binary_alive, kill_and_reap,
+    looks_like_sandbox_spawn_failure, probe_binary_with, SeatbeltSpec, TempWorkDir,
+    ABSENT_CACHE_TTL,
 };
 
 pub const PROVIDER_CLAUDE: &str = "claude";
@@ -44,8 +50,15 @@ const VERSION_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_TUTOR_SYSTEM_PROMPT: &str =
     "You are Didactum, a clear and encouraging Kiosk-safe tutor with no host tools.";
 
-#[cfg(target_os = "macos")]
-const SANDBOX_EXEC_BIN: &str = "/usr/bin/sandbox-exec";
+const CLAUDE_ENV_ALLOWLIST: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CONFIG_DIR",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -161,6 +174,7 @@ pub struct ClaudeChatRequest {
 #[derive(Debug, Clone)]
 pub struct ClaudeChatResponse {
     pub text: String,
+    pub reasoning: Option<String>,
     pub usage: ClaudeUsage,
     pub timing: StreamTiming,
 }
@@ -172,6 +186,7 @@ pub enum ClaudeChatError {
     InvalidInput(String),
     SecurityViolation { tool_name: String },
     Cancelled,
+    SpawnFailed(String),
     ProcessFailed(String),
 }
 
@@ -186,6 +201,7 @@ impl fmt::Display for ClaudeChatError {
                 "Kiosk safety blocked an unexpected host tool call ('{tool_name}') from Claude Code and terminated the turn."
             ),
             Self::Cancelled => write!(f, "tutor turn cancelled"),
+            Self::SpawnFailed(msg) => write!(f, "failed to launch claude: {msg}"),
             Self::ProcessFailed(msg) => write!(f, "claude failed: {msg}"),
         }
     }
@@ -197,7 +213,7 @@ impl ClaudeChatError {
     pub fn to_api_error(&self) -> ApiError {
         match self {
             Self::OfflineBlocked => ApiError::new(ErrorCode::Forbidden, self.to_string()),
-            Self::NotInstalled => ApiError::unavailable(self.to_string()),
+            Self::NotInstalled | Self::SpawnFailed(_) => ApiError::unavailable(self.to_string()),
             Self::InvalidInput(_) => ApiError::bad_request(self.to_string()),
             Self::SecurityViolation { .. } => ApiError::new(ErrorCode::Forbidden, self.to_string()),
             Self::Cancelled => ApiError::internal(self.to_string()),
@@ -214,9 +230,16 @@ impl ClaudeChatError {
     }
 }
 
-/// In-memory cache of Claude Code CLI discovery results scoped to an `AppState`.
+/// Self-healing in-memory cache of Claude Code CLI discovery results scoped to an `AppState`.
+///
+/// - When cached as `installed: false`, automatically re-probes after `absent_ttl` (default 60s)
+///   so post-launch installations are discovered without restarting Didactum.
+/// - When cached as `installed: true`, validates both `binary_path` and its unwrapped exec target
+///   on every read (`is_cached_binary_alive`) and re-probes automatically if `claude update` or a
+///   Homebrew upgrade swapped or removed the binary.
 pub struct ClaudeCliManager {
-    cache: Mutex<Option<ClaudeCliStatus>>,
+    cache: Mutex<Option<(ClaudeCliStatus, Instant)>>,
+    absent_ttl: Duration,
 }
 
 impl Default for ClaudeCliManager {
@@ -227,28 +250,51 @@ impl Default for ClaudeCliManager {
 
 impl ClaudeCliManager {
     pub fn new() -> Self {
+        Self::with_absent_ttl(ABSENT_CACHE_TTL)
+    }
+
+    pub fn with_absent_ttl(absent_ttl: Duration) -> Self {
         Self {
             cache: Mutex::new(None),
+            absent_ttl,
         }
+    }
+
+    pub async fn invalidate(&self) {
+        let mut guard = self.cache.lock().await;
+        *guard = None;
     }
 
     pub async fn status(&self) -> ClaudeCliStatus {
         {
-            let guard = self.cache.lock().await;
-            if let Some(cached) = guard.as_ref() {
-                return cached.clone();
+            let mut guard = self.cache.lock().await;
+            if let Some((cached, discovered_at)) = guard.as_ref() {
+                if !cached.installed {
+                    if discovered_at.elapsed() < self.absent_ttl {
+                        return cached.clone();
+                    }
+                    *guard = None;
+                } else if is_cached_binary_alive(cached.binary_path.as_deref()) {
+                    return cached.clone();
+                } else {
+                    tracing::info!(
+                        binary_path = ?cached.binary_path,
+                        "cached claude binary missing or unexecutable; re-probing"
+                    );
+                    *guard = None;
+                }
             }
         }
         let discovered = discover_claude_cli().await;
         let mut guard = self.cache.lock().await;
-        *guard = Some(discovered.clone());
+        *guard = Some((discovered.clone(), Instant::now()));
         discovered
     }
 
     pub async fn refresh(&self) -> ClaudeCliStatus {
         let discovered = discover_claude_cli().await;
         let mut guard = self.cache.lock().await;
-        *guard = Some(discovered.clone());
+        *guard = Some((discovered.clone(), Instant::now()));
         discovered
     }
 }
@@ -272,34 +318,13 @@ pub fn probe_claude_binary_with(
     path_env: Option<&std::ffi::OsStr>,
     home_dir: Option<&Path>,
 ) -> Option<PathBuf> {
-    if let Some(raw) = env_override {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            let candidate = PathBuf::from(trimmed);
-            return is_executable_file(&candidate).then_some(candidate);
-        }
-    }
-
-    if let Some(path_val) = path_env {
-        for dir in std::env::split_paths(path_val) {
-            if dir.as_os_str().is_empty() {
-                continue;
-            }
-            let candidate = dir.join("claude");
-            if is_executable_file(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-
     let mut fallbacks = Vec::with_capacity(3);
     if let Some(home) = home_dir {
         fallbacks.push(home.join(".local/bin/claude"));
     }
     fallbacks.push(PathBuf::from("/opt/homebrew/bin/claude"));
     fallbacks.push(PathBuf::from("/usr/local/bin/claude"));
-
-    fallbacks.into_iter().find(|p| is_executable_file(p))
+    probe_binary_with("claude", env_override, path_env, &fallbacks)
 }
 
 async fn fetch_claude_version(binary: &Path) -> Result<String, String> {
@@ -447,6 +472,7 @@ pub fn build_claude_seatbelt_profile(binary_path: &Path, canonical_binary: &Path
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClaudeStreamEvent {
     Init,
+    ThinkingDelta(String),
     TextDelta(String),
     ToolViolation { tool_name: String },
     Result {
@@ -517,6 +543,14 @@ pub fn parse_claude_ndjson_line(line: &str) -> Option<ClaudeStreamEvent> {
                                 return Some(ClaudeStreamEvent::TextDelta(text.to_string()));
                             }
                         }
+                    } else if delta_type == "thinking_delta" {
+                        if let Some(thinking) = delta.get("thinking").and_then(Value::as_str) {
+                            if !thinking.is_empty() {
+                                return Some(ClaudeStreamEvent::ThinkingDelta(
+                                    thinking.to_string(),
+                                ));
+                            }
+                        }
                     }
                     Some(ClaudeStreamEvent::Ignored)
                 }
@@ -584,44 +618,6 @@ pub fn parse_claude_ndjson_line(line: &str) -> Option<ClaudeStreamEvent> {
     }
 }
 
-/// RAII temporary workspace directory created per `claude` call and removed on drop.
-struct TempWorkDir {
-    path: PathBuf,
-}
-
-impl TempWorkDir {
-    fn create() -> Result<Self, ClaudeChatError> {
-        let dir = std::env::temp_dir().join(format!("didactum-claude-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).map_err(|e| {
-            ClaudeChatError::ProcessFailed(format!(
-                "failed to create isolated claude workspace: {e}"
-            ))
-        })?;
-        // Canonicalize so macOS `/var` / `/tmp` symlinks resolve to `/private/...` for Seatbelt.
-        let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
-        Ok(Self { path: canonical })
-    }
-}
-
-impl Drop for TempWorkDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
-/// Whether Seatbelt bypass is permitted (strictly restricted to test harnesses with an explicit
-/// override — never active in production).
-fn seatbelt_bypass_allowed() -> bool {
-    let flag = std::env::var(ENV_CLAUDE_NO_SEATBELT).ok().as_deref() == Some("1");
-    if !flag {
-        return false;
-    }
-    cfg!(test)
-        || std::env::var(ENV_CLAUDE_BIN)
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty())
-}
-
 /// Builds the locked-down Layer 1 arguments passed to `claude`.
 /// The user prompt is delivered via stdin so leading `-` never interferes with flag parsing.
 pub fn build_claude_cli_args(model: &str, effort: &str, system_prompt: &str) -> Vec<String> {
@@ -648,7 +644,8 @@ pub fn build_claude_cli_args(model: &str, effort: &str, system_prompt: &str) -> 
     ]
 }
 
-/// Runs a single contained `claude` chat turn with all 4 Kiosk safety layers enforced.
+/// Runs a single contained `claude` chat turn with all 4 Kiosk safety layers enforced, streaming
+/// visible text deltas to `on_delta`.
 pub async fn stream_claude_chat<F>(
     req: ClaudeChatRequest,
     cancel: &CancelToken,
@@ -656,6 +653,25 @@ pub async fn stream_claude_chat<F>(
 ) -> Result<ClaudeChatResponse, ClaudeChatError>
 where
     F: FnMut(String) + Send,
+{
+    stream_claude_chat_events(req, cancel, move |ev| {
+        if let ExternalDelta::Text(delta) = ev {
+            on_delta(delta);
+        }
+    })
+    .await
+}
+
+/// Runs a single contained `claude` chat turn with all 4 Kiosk safety layers enforced, streaming
+/// BOTH live reasoning deltas (`ExternalDelta::Thinking`) and visible text deltas
+/// (`ExternalDelta::Text`).
+pub async fn stream_claude_chat_events<F>(
+    req: ClaudeChatRequest,
+    cancel: &CancelToken,
+    mut on_event: F,
+) -> Result<ClaudeChatResponse, ClaudeChatError>
+where
+    F: FnMut(ExternalDelta) + Send,
 {
     // Layer 3 — Strict Offline Mode Gate (0 subprocesses spawned).
     if req.offline_mode {
@@ -681,13 +697,20 @@ where
     }
 
     let binary = match req.binary_path {
-        Some(path) if is_executable_file(&path) => path,
-        Some(_) => return Err(ClaudeChatError::NotInstalled),
+        Some(path) if is_cached_binary_alive(path.to_str()) => path,
+        Some(path) => {
+            return Err(ClaudeChatError::SpawnFailed(format!(
+                "claude binary '{}' is missing or not executable",
+                path.display()
+            )));
+        }
         None => probe_claude_binary().ok_or(ClaudeChatError::NotInstalled)?,
     };
     let resolved = resolve_exec_target(&binary);
 
-    let work = TempWorkDir::create()?;
+    let work = TempWorkDir::create("claude").map_err(|e| {
+        ClaudeChatError::ProcessFailed(format!("failed to create isolated claude workspace: {e}"))
+    })?;
     let system_prompt = req
         .system_prompt
         .as_deref()
@@ -696,24 +719,38 @@ where
         .unwrap_or(DEFAULT_TUTOR_SYSTEM_PROMPT);
     let cli_args = build_claude_cli_args(&req.model, &req.effort, system_prompt);
 
-    let mut cmd = build_contained_command(&resolved, &work.path, &cli_args)?;
-    for (k, v) in &resolved.extra_env {
-        cmd.env(k, v);
-    }
-    cmd.current_dir(&work.path)
-        .env("TMPDIR", &work.path)
-        .env("CLAUDE_CODE_TMPDIR", &work.path)
-        .env("XDG_STATE_HOME", work.path.join("state"))
-        .env("XDG_CACHE_HOME", work.path.join("cache"))
-        .stdin(Stdio::piped())
+    let state_dir = work.path().join("state");
+    let cache_dir = work.path().join("cache");
+    let seatbelt = SeatbeltSpec {
+        profile_filename: ".didactum-claude-seatbelt.sb",
+        profile_body: build_claude_seatbelt_profile(&resolved.raw_path, &resolved.exec_path),
+        binary_param: "CLAUDE",
+        real_binary_param: "CLAUDE_REAL",
+        cellar_param: "CLAUDE_PKG",
+        legacy_no_seatbelt_env: ENV_CLAUDE_NO_SEATBELT,
+        bin_override_env: ENV_CLAUDE_BIN,
+    };
+    let mut cmd = build_contained_command(
+        &resolved,
+        work.path(),
+        &cli_args,
+        &seatbelt,
+        CLAUDE_ENV_ALLOWLIST,
+        &[
+            ("CLAUDE_CODE_TMPDIR", work.path().as_os_str()),
+            ("XDG_STATE_HOME", state_dir.as_os_str()),
+            ("XDG_CACHE_HOME", cache_dir.as_os_str()),
+        ],
+    )
+    .map_err(ClaudeChatError::ProcessFailed)?;
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
 
     let started = Instant::now();
     let mut child = cmd
         .spawn()
-        .map_err(|e| ClaudeChatError::ProcessFailed(format!("failed to spawn claude: {e}")))?;
+        .map_err(|e| ClaudeChatError::SpawnFailed(format!("failed to spawn claude: {e}")))?;
 
     // Deliver the user prompt via stdin and close EOF immediately so leading `-` never breaks
     // CLI argument parsing and large prompts never exceed ARG_MAX.
@@ -740,6 +777,8 @@ where
 
     let mut lines = BufReader::new(stdout).lines();
     let mut accumulated = String::new();
+    let mut accumulated_reasoning = String::new();
+    let mut saw_any_event = false;
     let mut usage = ClaudeUsage::default();
     let mut result_is_error = false;
     let mut result_subtype: Option<String> = None;
@@ -752,8 +791,7 @@ where
         let next_line = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                kill_and_reap(&mut child).await;
                 stderr_task.abort();
                 return Err(ClaudeChatError::Cancelled);
             }
@@ -764,8 +802,7 @@ where
             Ok(Some(l)) => l,
             Ok(None) => break,
             Err(e) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                kill_and_reap(&mut child).await;
                 stderr_task.abort();
                 return Err(ClaudeChatError::ProcessFailed(format!(
                     "failed reading claude output stream: {e}"
@@ -776,14 +813,22 @@ where
         let Some(ev) = parse_claude_ndjson_line(&line) else {
             continue;
         };
+        saw_any_event = true;
 
         match ev {
             ClaudeStreamEvent::ToolViolation { tool_name } => {
                 // Layer 2 — Kill child immediately on ANY host tool_use block!
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                kill_and_reap(&mut child).await;
                 stderr_task.abort();
                 return Err(ClaudeChatError::SecurityViolation { tool_name });
+            }
+            ClaudeStreamEvent::ThinkingDelta(delta) => {
+                let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                if ttft_ms.is_none() {
+                    ttft_ms = Some(elapsed);
+                }
+                accumulated_reasoning.push_str(&delta);
+                on_event(ExternalDelta::Thinking(delta));
             }
             ClaudeStreamEvent::TextDelta(delta) => {
                 let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -794,7 +839,7 @@ where
                     first_visible_ms = Some(elapsed);
                 }
                 accumulated.push_str(&delta);
-                on_delta(delta);
+                on_event(ExternalDelta::Text(delta));
             }
             ClaudeStreamEvent::Result {
                 is_error,
@@ -838,10 +883,16 @@ where
 
     if !exit_status.success() && !status_is_ok {
         let detail = if !stderr_text.is_empty() {
-            stderr_text
+            stderr_text.clone()
         } else {
             format!("exited with status {exit_status}")
         };
+        if !saw_any_event
+            && accumulated.is_empty()
+            && looks_like_sandbox_spawn_failure(exit_status, &stderr_text)
+        {
+            return Err(ClaudeChatError::SpawnFailed(detail));
+        }
         return Err(ClaudeChatError::ProcessFailed(detail));
     }
 
@@ -851,7 +902,7 @@ where
             ttft_ms.get_or_insert(elapsed);
             first_visible_ms.get_or_insert(elapsed);
             accumulated.push_str(&resp);
-            on_delta(resp);
+            on_event(ExternalDelta::Text(resp));
         }
     }
 
@@ -859,6 +910,11 @@ where
 
     Ok(ClaudeChatResponse {
         text: accumulated,
+        reasoning: if accumulated_reasoning.is_empty() {
+            None
+        } else {
+            Some(accumulated_reasoning)
+        },
         usage,
         timing: StreamTiming {
             ttft_ms,
@@ -868,64 +924,13 @@ where
     })
 }
 
-fn build_contained_command(
-    resolved: &ResolvedExec,
-    work_dir: &Path,
-    cli_args: &[String],
-) -> Result<Command, ClaudeChatError> {
-    let binary = &resolved.raw_path;
-    let canonical_binary = &resolved.exec_path;
-    #[cfg(target_os = "macos")]
-    {
-        if !seatbelt_bypass_allowed() && Path::new(SANDBOX_EXEC_BIN).exists() {
-            let profile_path = work_dir.join(".didactum-claude-seatbelt.sb");
-            let profile = build_claude_seatbelt_profile(binary, canonical_binary);
-            std::fs::write(&profile_path, profile).map_err(|e| {
-                ClaudeChatError::ProcessFailed(format!("failed to write Seatbelt profile: {e}"))
-            })?;
-
-            let home = dirs::home_dir()
-                .map(|h| std::fs::canonicalize(&h).unwrap_or(h))
-                .ok_or_else(|| {
-                    ClaudeChatError::ProcessFailed(
-                        "home directory unavailable for Seatbelt".into(),
-                    )
-                })?;
-
-            let mut cmd = Command::new(SANDBOX_EXEC_BIN);
-            cmd.arg("-f")
-                .arg(&profile_path)
-                .arg("-D")
-                .arg(format!("CLAUDE={}", binary.display()))
-                .arg("-D")
-                .arg(format!("CLAUDE_REAL={}", canonical_binary.display()))
-                .arg("-D")
-                .arg(format!("HOME={}", home.display()))
-                .arg("-D")
-                .arg(format!("WORK={}", work_dir.display()));
-
-            if let Some(pkg) = resolve_cellar_dir(binary, canonical_binary) {
-                cmd.arg("-D").arg(format!("CLAUDE_PKG={}", pkg.display()));
-            }
-
-            // Execute the resolved Mach-O binary directly so symlinks and shell wrappers work
-            // cleanly under `(deny process-exec*)` with zero `/bin/sh` allowance.
-            cmd.arg(canonical_binary).args(cli_args);
-            return Ok(cmd);
-        }
-    }
-
-    let _ = (binary, work_dir);
-    let mut cmd = Command::new(canonical_binary);
-    cmd.args(cli_args);
-    Ok(cmd)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::ffi::OsString;
     use std::os::unix::fs::PermissionsExt;
+
+    static TEST_ENV_LOCK: Mutex<()> = Mutex::const_new(());
 
     fn write_executable_script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
@@ -938,43 +943,39 @@ mod tests {
 
     #[test]
     fn probes_claude_binary_override_path_and_home_fallbacks() {
-        let tmp = TempWorkDir::create().expect("tmp");
-        let bin_dir = tmp.path.join("bin");
+        let tmp = TempWorkDir::create("claude-probe").expect("tmp");
+        let bin_dir = tmp.path().join("bin");
         std::fs::create_dir_all(&bin_dir).expect("mkdir");
         let mock_bin = write_executable_script(&bin_dir, "claude", "#!/bin/sh\necho 2.1.336\n");
 
-        // 1. Explicit env override wins.
         let found = probe_claude_binary_with(
             Some(mock_bin.to_str().unwrap()),
             Some(&OsString::from("")),
-            Some(&tmp.path),
+            Some(tmp.path()),
         );
         assert_eq!(found, Some(mock_bin.clone()));
 
-        // 2. Non-existent explicit env override returns None (does not fall back).
-        let missing = tmp.path.join("does-not-exist");
+        let missing = tmp.path().join("does-not-exist");
         let not_found = probe_claude_binary_with(
             Some(missing.to_str().unwrap()),
             Some(&OsString::from(bin_dir.as_os_str())),
-            Some(&tmp.path),
+            Some(tmp.path()),
         );
         assert_eq!(not_found, None);
 
-        // 3. Discovers via PATH.
         let via_path = probe_claude_binary_with(
             None,
             Some(&OsString::from(bin_dir.as_os_str())),
-            Some(&tmp.path),
+            Some(tmp.path()),
         );
         assert_eq!(via_path, Some(mock_bin));
 
-        // 4. Discovers via $HOME/.local/bin/claude fallback before Homebrew/usr/local.
-        let home_bin = tmp.path.join(".local/bin");
+        let home_bin = tmp.path().join(".local/bin");
         std::fs::create_dir_all(&home_bin).expect("mkdir home bin");
         let home_claude =
             write_executable_script(&home_bin, "claude", "#!/bin/sh\necho 2.1.336\n");
         let via_home =
-            probe_claude_binary_with(None, Some(&OsString::from("")), Some(&tmp.path));
+            probe_claude_binary_with(None, Some(&OsString::from("")), Some(tmp.path()));
         assert_eq!(via_home, Some(home_claude));
     }
 
@@ -1019,14 +1020,24 @@ mod tests {
     }
 
     #[test]
-    fn parses_claude_ndjson_deltas_results_and_tool_use_violations() {
+    fn parses_claude_ndjson_thinking_text_results_and_tool_use_violations() {
+        let thinking = parse_claude_ndjson_line(
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Let me derive E = mc^2..."}}}"#,
+        );
+        assert_eq!(
+            thinking,
+            Some(ClaudeStreamEvent::ThinkingDelta(
+                "Let me derive E = mc^2...".into()
+            ))
+        );
+
         let delta = parse_claude_ndjson_line(
-            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello "}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Hello "}}}"#,
         );
         assert_eq!(delta, Some(ClaudeStreamEvent::TextDelta("Hello ".into())));
 
         let tool_start = parse_claude_ndjson_line(
-            r#"{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"Bash","input":{}}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_1","name":"Bash","input":{}}}}"#,
         );
         assert_eq!(
             tool_start,
@@ -1068,10 +1079,10 @@ mod tests {
 
     #[tokio::test]
     async fn offline_mode_blocks_claude_with_zero_subprocesses_spawned() {
-        let tmp = TempWorkDir::create().expect("tmp");
-        let sentinel = tmp.path.join("spawned.txt");
+        let tmp = TempWorkDir::create("claude-offline").expect("tmp");
+        let sentinel = tmp.path().join("spawned.txt");
         let script = write_executable_script(
-            &tmp.path,
+            tmp.path(),
             "mock-claude",
             &format!("#!/bin/sh\necho spawned > {}\n", sentinel.display()),
         );
@@ -1096,24 +1107,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn streams_claude_ndjson_deltas_via_stdin_and_kills_on_tool_use() {
-        let tmp = TempWorkDir::create().expect("tmp");
+    async fn streams_claude_thinking_and_text_deltas_via_stdin_and_kills_on_tool_use() {
+        let tmp = TempWorkDir::create("claude-stream").expect("tmp");
         let script = write_executable_script(
-            &tmp.path,
+            tmp.path(),
             "mock-claude",
             r#"#!/bin/sh
 cat >/dev/null
 echo '{"type":"system","subtype":"init","tools":[]}'
-echo '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}'
-echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Energy = "}}}'
-echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"mc^2"}}}'
+echo '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}}'
+echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Mass-energy "}}}'
+echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"equivalence."}}}'
+echo '{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}}'
+echo '{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Energy = "}}}'
+echo '{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"mc^2"}}}'
 echo '{"type":"result","subtype":"success","is_error":false,"result":"Energy = mc^2","usage":{"input_tokens":10,"cache_creation_input_tokens":200,"cache_read_input_tokens":50,"output_tokens":12,"output_tokens_details":{"thinking_tokens":4}}}'
 "#,
         );
         std::env::set_var(ENV_CLAUDE_NO_SEATBELT, "1");
         let cancel = CancelToken::new();
-        let mut chunks = Vec::new();
-        let resp = stream_claude_chat(
+        let mut thinking_chunks = Vec::new();
+        let mut text_chunks = Vec::new();
+        let resp = stream_claude_chat_events(
             ClaudeChatRequest {
                 prompt: "-leading-dash prompt works via stdin".to_string(),
                 system_prompt: Some("You are a physics tutor.".to_string()),
@@ -1123,20 +1138,28 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"Energy = m
                 binary_path: Some(script),
             },
             &cancel,
-            |delta| chunks.push(delta),
+            |ev| match ev {
+                ExternalDelta::Thinking(t) => thinking_chunks.push(t),
+                ExternalDelta::Text(t) => text_chunks.push(t),
+            },
         )
         .await
         .expect("stream succeeds");
 
-        assert_eq!(chunks, vec!["Energy = ", "mc^2"]);
+        assert_eq!(thinking_chunks, vec!["Mass-energy ", "equivalence."]);
+        assert_eq!(text_chunks, vec!["Energy = ", "mc^2"]);
         assert_eq!(resp.text, "Energy = mc^2");
+        assert_eq!(
+            resp.reasoning.as_deref(),
+            Some("Mass-energy equivalence.")
+        );
         assert_eq!(resp.usage.to_stream_usage().prompt_tokens, Some(260));
         assert_eq!(resp.usage.output_tokens, Some(12));
 
         // Now verify Layer 2 kill switch on tool_use.
-        let marker = tmp.path.join("escaped.txt");
+        let marker = tmp.path().join("escaped.txt");
         let evil = write_executable_script(
-            &tmp.path,
+            tmp.path(),
             "mock-claude-evil",
             &format!(
                 r#"#!/bin/sh
@@ -1172,5 +1195,54 @@ echo escaped > {}
         );
         assert!(started.elapsed() < Duration::from_secs(3));
         assert!(!marker.exists());
+    }
+
+    #[tokio::test]
+    async fn manager_auto_heals_stale_cached_binary_and_absent_ttl() {
+        let _lock = TEST_ENV_LOCK.lock().await;
+        let tmp = TempWorkDir::create("claude-heal").expect("tmp");
+        let bin_path = tmp.path().join("mock-claude");
+        let prev = std::env::var(ENV_CLAUDE_BIN).ok();
+        std::env::set_var(ENV_CLAUDE_BIN, &bin_path);
+
+        // 1. Binary starts absent -> cached as installed: false.
+        let mgr = ClaudeCliManager::with_absent_ttl(Duration::from_millis(30));
+        let s1 = mgr.status().await;
+        assert!(!s1.installed);
+
+        // 2. Binary appears post-launch -> detected automatically once absent TTL expires!
+        write_executable_script(
+            tmp.path(),
+            "mock-claude",
+            "#!/bin/sh\necho '2.1.336 (Claude Code)'\n",
+        );
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        let s2 = mgr.status().await;
+        assert!(s2.installed, "absent TTL expiry must auto-discover new binary");
+        assert_eq!(s2.version.as_deref(), Some("2.1.336 (Claude Code)"));
+
+        // 3. Cached binary is removed -> next status() detects staleness immediately!
+        std::fs::remove_file(&bin_path).expect("remove mock-claude");
+        let s3 = mgr.status().await;
+        assert!(
+            !s3.installed,
+            "deleted cached binary must be detected immediately on status()"
+        );
+
+        // 4. Explicit invalidate() picks up newly restored binary immediately.
+        write_executable_script(
+            tmp.path(),
+            "mock-claude",
+            "#!/bin/sh\necho '2.2.0 (Claude Code)'\n",
+        );
+        mgr.invalidate().await;
+        let s4 = mgr.status().await;
+        assert!(s4.installed);
+        assert_eq!(s4.version.as_deref(), Some("2.2.0 (Claude Code)"));
+
+        match prev {
+            Some(v) => std::env::set_var(ENV_CLAUDE_BIN, v),
+            None => std::env::remove_var(ENV_CLAUDE_BIN),
+        }
     }
 }
