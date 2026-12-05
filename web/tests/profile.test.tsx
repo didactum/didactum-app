@@ -72,7 +72,8 @@ describe('learner profile', () => {
       sources: 'official sites first',
       hates: 'generic answers, old info',
       risk: 'medium, tell me the odds',
-      language: 'English',
+      // The language is stored as one of the twelve codes, whatever name it was saved under.
+      language: 'en',
       configured: true,
     });
   });

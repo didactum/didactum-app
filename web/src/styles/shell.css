@@ -23,6 +23,7 @@
   display: flex;
   align-items: center;
   gap: 10px;
+  /* Physical on purpose: the window's traffic lights sit on the left in every language. */
   padding: 0 10px 0 84px;
   background: var(--panel);
   border-bottom: 1px solid var(--line);
@@ -48,7 +49,8 @@
   align-items: center;
   gap: 8px;
   height: 25px;
-  padding: 0 6px 0 9px;
+  padding-block: 0;
+  padding-inline: 9px 6px;
   border: 1px solid var(--line);
   border-radius: var(--radius-small);
   background: var(--canvas);
@@ -70,7 +72,7 @@
   min-height: 0;
   overflow: hidden;
   background: var(--panel);
-  border-right: 1px solid var(--line);
+  border-inline-end: 1px solid var(--line);
 }
 
 .focused .rail {
@@ -134,7 +136,7 @@
   min-width: 0;
   padding: 5px 8px;
   border-radius: var(--radius-small);
-  text-align: left;
+  text-align: start;
 }
 
 .rail-item > span:not(.dot, .count, .mastery-pill) {
@@ -185,7 +187,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 0 4px 8px;
+  padding: 0 0 4px;
+  padding-inline-start: 8px;
 }
 
 .rail-section h2 {
@@ -227,9 +230,10 @@
 }
 
 .rail-topics {
-  margin: 1px 0 4px 18px;
-  padding-left: 6px;
-  border-left: 1px solid var(--line);
+  margin-block: 1px 4px;
+  margin-inline: 18px 0;
+  padding-inline-start: 6px;
+  border-inline-start: 1px solid var(--line);
 }
 
 .mastery-pill {
@@ -325,7 +329,7 @@
   .count.hot {
     position: absolute;
     top: -1px;
-    right: -3px;
+    inset-inline-end: -3px;
     padding: 0 4px;
     font-size: 10px;
   }
@@ -426,7 +430,7 @@
   gap: 11px;
   width: 100%;
   padding: 12px 6px;
-  text-align: left;
+  text-align: start;
   font-size: 14px;
 }
 
@@ -495,7 +499,19 @@
 
 .md ul,
 .md ol {
-  padding-left: 20px;
+  padding-inline-start: 20px;
+}
+
+/* Code and formulas read left to right inside any language. */
+.md code,
+.md pre,
+.dk-math {
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+
+.md pre {
+  text-align: left;
 }
 
 .md li + li {
@@ -581,7 +597,7 @@
 .md td {
   padding: 4px 10px;
   border: 1px solid var(--line-strong);
-  text-align: left;
+  text-align: start;
 }
 
 .thinking {
@@ -603,6 +619,15 @@
 
 .thinking[open] .twist {
   transform: rotate(90deg);
+}
+
+/* Chevrons point along the reading direction. */
+[dir='rtl'] .icon[data-icon='chevron'] {
+  transform: scaleX(-1);
+}
+
+[dir='rtl'] .thinking[open] .twist {
+  transform: scaleX(-1) rotate(90deg);
 }
 
 .thinking.live summary {
@@ -630,7 +655,7 @@
   background: var(--panel);
   font-size: 12.5px;
   line-height: 1.4;
-  text-align: left;
+  text-align: start;
 }
 
 .tool-pill.ok > .icon:first-child {
@@ -790,7 +815,8 @@ button.tool-pill:hover {
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-  padding: 8px 12px 0 8px;
+  padding-block: 8px 0;
+  padding-inline: 8px 12px;
 }
 
 .stage-head {
@@ -841,7 +867,7 @@ button.tool-pill:hover {
   display: flex;
   align-items: center;
   gap: 4px;
-  margin-right: 4px;
+  margin-inline-end: 4px;
   color: var(--ink-muted);
 }
 
@@ -866,7 +892,7 @@ button.tool-pill:hover {
 .popover {
   position: absolute;
   top: calc(100% + 6px);
-  left: 0;
+  inset-inline-start: 0;
   z-index: 20;
   width: 300px;
   display: grid;
@@ -902,7 +928,7 @@ button.tool-pill:hover {
 }
 
 .organize footer .danger {
-  margin-right: auto;
+  margin-inline-end: auto;
 }
 
 .stage > .notice {
@@ -1012,8 +1038,34 @@ button.tool-pill:hover {
   border-top: 1px solid var(--line);
 }
 
+/* The language picker looks like the rail items around it; the native select keeps it accessible. */
+.language-picker {
+  cursor: pointer;
+}
+
+.language-picker select {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  appearance: none;
+}
+
+.language-picker select:focus-visible {
+  outline: none;
+}
+
+.language-picker:has(select:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
 .rail-item kbd {
-  margin-left: auto;
+  margin-inline-start: auto;
   font-size: 10px;
   padding: 2px 4px;
 }
@@ -1056,12 +1108,12 @@ button.tool-pill:hover {
 
 .kiosk .titlebar-title {
   flex: 0 1 calc(50vw - 170px);
-  text-align: left;
+  text-align: start;
   line-height: 38px;
 }
 
 .kiosk .titlebar-search {
-  margin-left: auto;
+  margin-inline-start: auto;
 }
 
 /* ---- app update: a quiet pill, never a modal ---- */

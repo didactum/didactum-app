@@ -9,6 +9,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use rand::RngCore;
+use protocol::locale::{resolve_locale, Locale, DEFAULT_LOCALE};
 use serde_json::Value;
 
 const TOKEN_BYTES: usize = 24;
@@ -27,6 +28,8 @@ pub struct Showing {
 #[derive(Debug, Default)]
 pub struct ShowingRegistry {
     showings: Mutex<HashMap<String, Showing>>,
+    /// The learner's language; every page load boots with it. `None` until set.
+    locale: Mutex<Option<Locale>>,
 }
 
 impl ShowingRegistry {
@@ -57,6 +60,19 @@ impl ShowingRegistry {
         self.lock()
             .insert(showing.token.clone(), showing.clone());
         showing
+    }
+
+    /// Sets the language every explainer page boots with from now on (any tag or name).
+    pub fn set_locale(&self, language: &str) {
+        *self.locale.lock().unwrap_or_else(PoisonError::into_inner) = Some(resolve_locale(language));
+    }
+
+    /// The language pages boot with: the learner's, else English.
+    pub fn locale(&self) -> Locale {
+        self.locale
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .unwrap_or(DEFAULT_LOCALE)
     }
 
     pub fn resolve(&self, token: &str) -> Option<Showing> {

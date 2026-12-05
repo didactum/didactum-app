@@ -1,4 +1,5 @@
 use protocol::constants::limits;
+use protocol::locale::{resolve_locale, Locale};
 use protocol::types::{ChatMessage, ExplainerSummary, ToolCallRecord, TutorStreamEvent};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -117,6 +118,8 @@ impl TutorEngine {
                 None
             }
         };
+        // Quizzes and decks the tools compile speak the learner's language.
+        let locale = resolve_locale(profile.as_ref().map_or("", |p| p.language.as_str()));
         let system_prompt =
             build_system_prompt_with_profile(&outline, req.active_explainer.as_ref(), profile.as_ref());
         let mut messages = Vec::with_capacity(req.history.len() + 4);
@@ -290,7 +293,7 @@ impl TutorEngine {
 
                 let outcome = match parse_tool_arguments(&tc.function.arguments) {
                     Ok(args_val) => {
-                        execute_tool(&tc.id, &tool_name, &args_val, host).await
+                        execute_tool(&tc.id, &tool_name, &args_val, host, locale).await
                     }
                     Err(parse_err) if truncated => {
                         warn!(conversation_id = %conv_id, tool = %tool_name, "tool call cut off by the token limit");
@@ -463,6 +466,7 @@ async fn execute_tool(
     tool_name: &str,
     args: &Value,
     host: &dyn TutorHost,
+    locale: Locale,
 ) -> ToolOutcome {
     match tool_name {
         TOOL_CREATE_EXPLAINER => match parse_create_explainer_args(args) {
@@ -519,7 +523,7 @@ async fn execute_tool(
             },
             Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
         },
-        TOOL_CREATE_QUIZ => match parse_create_quiz_args(args) {
+        TOOL_CREATE_QUIZ => match parse_create_quiz_args(args, locale) {
             Ok(req) => {
                 let q_count = req.questions.len();
                 match host.create_quiz(req).await {
@@ -551,7 +555,7 @@ async fn execute_tool(
             }
             Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
         },
-        TOOL_CREATE_FLASHCARDS => match parse_create_flashcards_args(args) {
+        TOOL_CREATE_FLASHCARDS => match parse_create_flashcards_args(args, locale) {
             Ok(req) => match host.create_flashcards(req).await {
                 Ok(res) => {
                     let count = res.card_ids.len();
@@ -984,13 +988,14 @@ mod tests {
             TOOL_SAVE_LEARNER_PROFILE,
             &json!({"who": "nurse", "location": "Dallas", "use_case": "boards"}),
             &Quiet,
+            protocol::locale::DEFAULT_LOCALE,
         )
         .await;
         let v: Value = serde_json::from_str(&ok.compact_json).unwrap();
         assert_eq!((v["ok"].clone(), v["profile"]["location"].clone()), (json!(true), json!("Dallas")));
         assert!(ok.record.ok && !ok.library_changed);
 
-        let missing = execute_tool("t2", TOOL_SAVE_LEARNER_PROFILE, &json!({"who": "nurse"}), &Quiet).await;
+        let missing = execute_tool("t2", TOOL_SAVE_LEARNER_PROFILE, &json!({"who": "nurse"}), &Quiet, protocol::locale::DEFAULT_LOCALE).await;
         assert!(!missing.record.ok);
         assert!(missing.compact_json.contains("location"), "{}", missing.compact_json);
     }

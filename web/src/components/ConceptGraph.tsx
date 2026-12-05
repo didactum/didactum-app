@@ -1,16 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
+import { type MessageKey, t } from '../i18n';
 import { percent } from '../lib/format';
 import { layoutGraph, type Point } from '../lib/graph';
 import type { ConceptGraph as Graph, LinkRelation } from '../types';
 import { IconButton, EmptyState } from './ui';
 import { subjectColor } from './NavRail';
 
-const RELATIONS: [LinkRelation, string][] = [
-  ['prerequisite', 'Prerequisite'],
-  ['next_step', 'Next step'],
-  ['related', 'Related'],
-  ['deep_dive', 'Deep dive'],
+const RELATIONS: [LinkRelation, MessageKey][] = [
+  ['prerequisite', 'graph.prerequisite'],
+  ['next_step', 'graph.nextStep'],
+  ['related', 'graph.related'],
+  ['deep_dive', 'graph.deepDive'],
 ];
 
 const RADIUS = 20;
@@ -50,35 +51,35 @@ export function ConceptGraph(props: { revision: number; onOpen: (id: string) => 
 
   const subjects = new Map<string, string>();
   for (const n of graph?.nodes ?? []) {
-    subjects.set(n.subjectName ?? 'Unfiled', n.subjectColor ? subjectColor(n.subjectColor) : '#B9C5BC');
+    subjects.set(n.subjectName ?? t('common.unfiled'), n.subjectColor ? subjectColor(n.subjectColor) : '#B9C5BC');
   }
 
   return (
-    <section class="graph" aria-label="Concept graph">
+    <section class="graph" aria-label={t('app.conceptGraph')}>
       <header class="library-title">
-        <h1>Concept graph</h1>
+        <h1>{t('app.conceptGraph')}</h1>
         <div class="row">
-          <IconButton icon="plus" label="Zoom in" onClick={() => zoomBy(1.25)} />
-          <button type="button" class="button ghost small" onClick={() => zoomBy(0.8)} aria-label="Zoom out">
+          <IconButton icon="plus" label={t('graph.zoomIn')} onClick={() => zoomBy(1.25)} />
+          <button type="button" class="button ghost small" onClick={() => zoomBy(0.8)} aria-label={t('graph.zoomOut')}>
             −
           </button>
           <button type="button" class="button ghost small" onClick={() => setView({ zoom: 1, x: 0, y: 0 })}>
-            Fit
+            {t('graph.fit')}
           </button>
         </div>
       </header>
 
       {error ? (
-        <EmptyState title="The graph would not load">
+        <EmptyState title={t('graph.loadFailed')}>
           <p>{error}</p>
         </EmptyState>
       ) : !graph || !layout ? (
         <div class="board-loading" role="status">
-          Drawing your concepts…
+          {t('graph.drawing')}
         </div>
       ) : graph.nodes.length === 0 ? (
-        <EmptyState title="No concepts yet">
-          <p>As {props.tutorName} builds lessons and links them, your map of ideas grows here.</p>
+        <EmptyState title={t('graph.empty')}>
+          <p>{t('graph.emptyHint', { tutor: props.tutorName })}</p>
         </EmptyState>
       ) : (
         <>
@@ -134,7 +135,11 @@ export function ConceptGraph(props: { revision: number; onOpen: (id: string) => 
               {graph.nodes.map((node) => {
                 const p = layout.points.get(node.id)!;
                 const color = node.subjectColor ? subjectColor(node.subjectColor) : '#B9C5BC';
-                const label = `${node.title}, ${node.subjectName ?? 'Unfiled'}, mastery ${percent(node.masteryScore)}%`;
+                const label = t('graph.node', {
+                  title: node.title,
+                  subject: node.subjectName ?? t('common.unfiled'),
+                  value: percent(node.masteryScore),
+                });
                 return (
                   <g
                     key={node.id}
@@ -179,10 +184,10 @@ export function ConceptGraph(props: { revision: number; onOpen: (id: string) => 
                 <svg width="26" height="8" aria-hidden="true">
                   <line class={`edge edge-${relation}`} x1="1" y1="4" x2="25" y2="4" />
                 </svg>
-                {label}
+                {t(label)}
               </span>
             ))}
-            <span class="legend-note">A fuller node means higher mastery.</span>
+            <span class="legend-note">{t('graph.legend')}</span>
           </footer>
         </>
       )}

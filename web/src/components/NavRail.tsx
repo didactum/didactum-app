@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
-import { aiStatus, plural } from '../lib/format';
+import { LANGUAGES, type Locale, type MessageKey, t, tn, useLocale } from '../i18n';
+import { aiStatus } from '../lib/format';
 import type { Conversation, KioskStatus, OmlxStatus, Subject } from '../types';
 import { BrandMark, Icon, type IconName } from './Icons';
 import { ConfirmButton, notify } from './ui';
@@ -13,16 +14,37 @@ export interface LibraryFilter {
   topicId?: string;
 }
 
-const VIEWS: [SmartView, string, IconName][] = [
-  ['all', 'All Library', 'library'],
-  ['due', 'Due Today', 'due'],
-  ['lesson', 'Lessons', 'lesson'],
-  ['quiz', 'Quizzes', 'quiz'],
-  ['flashcards', 'Flashcards', 'flashcards'],
-  ['weak', 'Weakest Concepts', 'weak'],
-  ['pinned', 'Pinned', 'pin'],
-  ['graph', 'Concept Graph', 'graph'],
+const VIEWS: [SmartView, MessageKey, IconName][] = [
+  ['all', 'nav.all', 'library'],
+  ['due', 'nav.due', 'due'],
+  ['lesson', 'nav.lessons', 'lesson'],
+  ['quiz', 'nav.quizzes', 'quiz'],
+  ['flashcards', 'nav.flashcards', 'flashcards'],
+  ['weak', 'nav.weak', 'weak'],
+  ['pinned', 'nav.pinned', 'pin'],
+  ['graph', 'nav.graph', 'graph'],
 ];
+
+/** The quick language switcher: changes the app, the tutor and new lessons at once. */
+export function LanguagePicker(props: { onChange: (locale: Locale) => void; class?: string }) {
+  const locale = useLocale();
+  return (
+    <label class={`language-picker ${props.class ?? ''}`} title={t('nav.languageTitle')}>
+      <Icon name="globe" />
+      <select
+        aria-label={t('common.language')}
+        value={locale}
+        onChange={(e) => props.onChange(e.currentTarget.value as Locale)}
+      >
+        {LANGUAGES.map((l) => (
+          <option key={l.code} value={l.code} lang={l.code}>
+            {l.native}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
 
 /** Subject colours are free text in the database; only plain hex reaches the page. */
 export const subjectColor = (color: string): string => (/^#[0-9a-f]{3,8}$/i.test(color) ? color : '#F7D16C');
@@ -84,6 +106,7 @@ export interface NavRailProps {
   /** Absent when sharing is not allowed (exam Kiosk Mode). */
   onShareApp?: () => void;
   onLibraryChanged: () => void;
+  onLanguage: (locale: Locale) => void;
 }
 
 export function NavRail(props: NavRailProps) {
@@ -104,26 +127,28 @@ export function NavRail(props: NavRailProps) {
   };
 
   return (
-    <nav class="rail" aria-label="Library">
+    <nav class="rail" aria-label={t('nav.library')}>
       <div class="rail-head">
         <div class="brand">
           <BrandMark />
           <span class="wordmark">Didactum</span>
         </div>
-        <button type="button" class="rail-search" onClick={props.onSearch} title="Quick Search (⌘K)">
+        <button type="button" class="rail-search" onClick={props.onSearch} title={t('nav.quickSearchTitle')}>
           <Icon name="search" />
-          <span>Quick Search</span>
+          <span>{t('nav.quickSearch')}</span>
           <kbd>⌘K</kbd>
         </button>
-        <button type="button" class="button primary rail-new" onClick={props.onNewChat} title="New Chat (⌘N)">
+        <button type="button" class="button primary rail-new" onClick={props.onNewChat} title={t('nav.newChatTitle')}>
           <Icon name="plus" />
-          <span>New Chat</span>
+          <span>{t('nav.newChat')}</span>
         </button>
       </div>
 
       <div class="rail-scroll">
         <ul class="rail-list">
-          {VIEWS.map(([view, label, icon]) => (
+          {VIEWS.map(([view, key, icon]) => {
+            const label = t(key);
+            return (
             <li key={view}>
               <button
                 type="button"
@@ -135,25 +160,26 @@ export function NavRail(props: NavRailProps) {
                 <Icon name={icon} />
                 <span>{label}</span>
                 {view === 'due' && props.dueCount > 0 && (
-                  <span class="count hot" aria-label={plural(props.dueCount, 'card') + ' due'}>
+                  <span class="count hot" aria-label={t('nav.cardsDue', { cards: tn('count.card', props.dueCount) })}>
                     {props.dueCount}
                   </span>
                 )}
               </button>
             </li>
-          ))}
+            );
+          })}
         </ul>
 
         <section class="rail-section">
           <header>
-            <h2>Subjects</h2>
-            <button type="button" class="icon-button" aria-label="Add subject" title="Add subject" onClick={() => setAdding('')}>
+            <h2>{t('nav.subjects')}</h2>
+            <button type="button" class="icon-button" aria-label={t('nav.addSubject')} title={t('nav.addSubject')} onClick={() => setAdding('')}>
               <Icon name="plus" size={14} />
             </button>
           </header>
           {adding === '' && (
             <InlineAdd
-              label="New subject name"
+              label={t('nav.newSubject')}
               onDone={() => setAdding(null)}
               onAdd={async (name) => {
                 const color = SWATCHES[props.subjects.length % SWATCHES.length];
@@ -163,7 +189,7 @@ export function NavRail(props: NavRailProps) {
             />
           )}
           {props.subjects.length === 0 && adding === null && (
-            <p class="rail-hint">{props.tutorName} files new lessons into subjects as it creates them.</p>
+            <p class="rail-hint">{t('nav.subjectsHint', { tutor: props.tutorName })}</p>
           )}
           <ul class="rail-list">
             {props.subjects.map((subject) => {
@@ -175,7 +201,7 @@ export function NavRail(props: NavRailProps) {
                       type="button"
                       class="twisty"
                       aria-expanded={expanded}
-                      aria-label={`${expanded ? 'Collapse' : 'Expand'} ${subject.name}`}
+                      aria-label={t(expanded ? 'nav.collapse' : 'nav.expand', { name: subject.name })}
                       onClick={() => setOpen({ ...open, [subject.id]: !expanded })}
                     >
                       <Icon name={expanded ? 'down' : 'chevron'} size={13} />
@@ -195,8 +221,8 @@ export function NavRail(props: NavRailProps) {
                     </button>
                     <ConfirmButton
                       class="row-action"
-                      label={`Delete subject ${subject.name} (explainers are kept)`}
-                      confirmLabel={`Confirm: delete ${subject.name}`}
+                      label={t('nav.deleteSubject', { name: subject.name })}
+                      confirmLabel={t('nav.confirmDelete', { name: subject.name })}
                       onConfirm={() => void remove('delete_subject', subject.id)}
                     />
                   </div>
@@ -211,14 +237,14 @@ export function NavRail(props: NavRailProps) {
                             onClick={() => props.onFilter({ view: 'all', subjectId: subject.id, topicId: topic.id })}
                           >
                             <span class="ellipsis">{topic.name}</span>
-                            <span class="mastery-pill" title={`${plural(topic.explainerCount, 'item')}, mastery`}>
+                            <span class="mastery-pill" title={t('nav.topicMastery', { items: tn('count.item', topic.explainerCount) })}>
                               {Math.round(topic.masteryPct)}%
                             </span>
                           </button>
                           <ConfirmButton
                             class="row-action"
-                            label={`Delete topic ${topic.name} (explainers are kept)`}
-                            confirmLabel={`Confirm: delete ${topic.name}`}
+                            label={t('nav.deleteTopic', { name: topic.name })}
+                            confirmLabel={t('nav.confirmDelete', { name: topic.name })}
                             onConfirm={() => void remove('delete_topic', topic.id)}
                           />
                         </li>
@@ -226,7 +252,7 @@ export function NavRail(props: NavRailProps) {
                       <li>
                         {adding === subject.id ? (
                           <InlineAdd
-                            label="New topic name"
+                            label={t('nav.newTopic')}
                             onDone={() => setAdding(null)}
                             onAdd={async (name) => {
                               await call('upsert_topic', { subjectId: subject.id, name });
@@ -236,7 +262,7 @@ export function NavRail(props: NavRailProps) {
                         ) : (
                           <button type="button" class="rail-item subtle" onClick={() => setAdding(subject.id)}>
                             <Icon name="plus" size={13} />
-                            <span>Topic</span>
+                            <span>{t('nav.topic')}</span>
                           </button>
                         )}
                       </li>
@@ -250,9 +276,9 @@ export function NavRail(props: NavRailProps) {
 
         <section class="rail-section chats">
           <header>
-            <h2>Recent Study Chats</h2>
+            <h2>{t('nav.recentChats')}</h2>
           </header>
-          {props.conversations.length === 0 && <p class="rail-hint">Your study chats will be listed here.</p>}
+          {props.conversations.length === 0 && <p class="rail-hint">{t('nav.chatsHint')}</p>}
           <ul class="rail-list">
             {props.conversations.map((c) => (
               <li key={c.id} class="rail-row">
@@ -267,8 +293,8 @@ export function NavRail(props: NavRailProps) {
                 </button>
                 <ConfirmButton
                   class="row-action"
-                  label={`Delete chat ${c.title}`}
-                  confirmLabel={`Confirm: delete ${c.title}`}
+                  label={t('nav.deleteChat', { name: c.title })}
+                  confirmLabel={t('nav.confirmDelete', { name: c.title })}
                   onConfirm={() => props.onDeleteChat(c.id)}
                 />
               </li>
@@ -279,24 +305,27 @@ export function NavRail(props: NavRailProps) {
 
       <ul class="rail-list rail-foot">
         <li>
-          <button type="button" class="rail-item" title="My Profile: the brackets your tutor reads" onClick={props.onOpenProfile}>
+          <LanguagePicker class="rail-item" onChange={props.onLanguage} />
+        </li>
+        <li>
+          <button type="button" class="rail-item" title={t('nav.profileTitle')} onClick={props.onOpenProfile}>
             <Icon name="user" />
-            <span>My Profile</span>
+            <span>{t('nav.profile')}</span>
           </button>
         </li>
         {props.onShareApp && (
           <li>
-            <button type="button" class="rail-item" title="Send Didactum to a nearby Mac with AirDrop" onClick={props.onShareApp}>
+            <button type="button" class="rail-item" title={t('nav.shareTitle')} onClick={props.onShareApp}>
               <Icon name="airdrop" />
-              <span>Share Didactum (AirDrop)</span>
+              <span>{t('nav.share')}</span>
             </button>
           </li>
         )}
         {props.kiosk && !props.kiosk.active && (
           <li>
-            <button type="button" class="rail-item" title="Kiosk Mode (⌘⇧L)" onClick={props.onToggleKiosk}>
+            <button type="button" class="rail-item" title={t('app.kioskShortcut')} onClick={props.onToggleKiosk}>
               <Icon name="lock" />
-              <span>Kiosk Mode</span>
+              <span>{t('nav.kiosk')}</span>
               <kbd>⌘⇧L</kbd>
             </button>
           </li>
@@ -309,7 +338,7 @@ export function NavRail(props: NavRailProps) {
           <span class="ellipsis">{ai.label}</span>
         </div>
       ) : (
-        <button type="button" class={`ai-pill ai-${ai.state}`} onClick={props.onOpenSettings} title={`${ai.label}. Local AI settings`}>
+        <button type="button" class={`ai-pill ai-${ai.state}`} onClick={props.onOpenSettings} title={t('nav.aiSettings', { status: ai.label })}>
           <span class="ai-light" />
           <span class="ellipsis">{ai.label}</span>
           <Icon name="cpu" />

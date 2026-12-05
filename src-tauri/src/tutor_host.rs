@@ -7,6 +7,7 @@ use db::{
 use protocol::{
     ApiError, ExplainerKind, LearnerProfile, LinkRelation, SearchHit, SearchQuery, Subject,
 };
+use protocol::locale::resolve_locale;
 use serde_json::Value;
 use tutor::{
     compile_flashcards_html, compile_quiz_html, sanitize_explainer_html, BoxFuture,
@@ -58,7 +59,8 @@ pub fn normalize_profile(profile: LearnerProfile) -> LearnerProfile {
         sources: clean(profile.sources, defaults.sources),
         hates: clean(profile.hates, defaults.hates),
         risk: clean(profile.risk, defaults.risk),
-        language: clean(profile.language, defaults.language),
+        // Always one of the twelve supported tags; names and regional tags map onto them.
+        language: resolve_locale(&profile.language).code.to_string(),
     }
 }
 
@@ -423,6 +425,7 @@ impl TutorHost for AppTutorHost {
                     &req.summary,
                     req.difficulty,
                     &req.questions,
+                    self.state.showings.locale(),
                 ))
                 .html
             } else {
@@ -528,7 +531,12 @@ impl TutorHost for AppTutorHost {
                         .clone()
                         .unwrap_or_else(|| "Flashcards Study Deck".to_string());
                     let html = req.deck_html.unwrap_or_else(|| {
-                        sanitize_explainer_html(&compile_flashcards_html(&title, &req.cards)).html
+                        sanitize_explainer_html(&compile_flashcards_html(
+                            &title,
+                            &req.cards,
+                            self.state.showings.locale(),
+                        ))
+                        .html
                     });
 
                     let detail = self
@@ -750,6 +758,7 @@ impl TutorHost for AppTutorHost {
             let base = load_learner_profile(&self.profile.db);
             let saved = store_learner_profile(&self.profile.db, req.apply_to(base))
                 .map_err(|e| e.to_string())?;
+            self.state.set_learner_language(&saved.language);
             Ok(saved)
         })
     }

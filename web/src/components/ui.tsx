@@ -2,7 +2,8 @@
 
 import { Component, type ComponentChildren } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { KIND_LABEL, percent } from '../lib/format';
+import { t } from '../i18n';
+import { kindLabel, percent } from '../lib/format';
 import type { ExplainerKind } from '../types';
 import { Icon, type IconName } from './Icons';
 
@@ -117,7 +118,7 @@ export function ConfirmButton(props: { label: string; confirmLabel: string; onCo
         props.onConfirm();
       }}
     >
-      {armed ? <span>Delete?</span> : <Icon name="trash" size={14} />}
+      {armed ? <span>{t('common.deleteConfirm')}</span> : <Icon name="trash" size={14} />}
     </button>
   );
 }
@@ -126,7 +127,7 @@ export function KindBadge({ kind }: { kind: ExplainerKind }) {
   return (
     <span class="badge">
       <Icon name={kind} size={12} />
-      {KIND_LABEL[kind]}
+      {kindLabel(kind)}
     </span>
   );
 }
@@ -135,7 +136,7 @@ export function SubjectPill({ name, color }: { name: string | null; color: strin
   return (
     <span class="subject-pill">
       <span class="dot" style={{ background: color ?? 'var(--ink-muted)' }} />
-      {name ?? 'Unfiled'}
+      {name ?? t('common.unfiled')}
     </span>
   );
 }
@@ -143,7 +144,7 @@ export function SubjectPill({ name, color }: { name: string | null; color: strin
 export function MasteryRing({ score, size = 34 }: { score: number; size?: number }) {
   const value = percent(score);
   return (
-    <svg class="mastery-ring" width={size} height={size} viewBox="0 0 36 36" role="img" aria-label={`Mastery ${value}%`}>
+    <svg class="mastery-ring" width={size} height={size} viewBox="0 0 36 36" role="img" aria-label={t('common.mastery', { value })}>
       <circle class="track" cx="18" cy="18" r="15.5" />
       {value > 0 && <circle class="value" cx="18" cy="18" r="15.5" pathLength={100} stroke-dasharray={`${value} 100`} />}
       <text x="18" y="21.4" text-anchor="middle">
@@ -186,10 +187,10 @@ export class ErrorBoundary extends Component<{ children: ComponentChildren }, { 
     if (this.state.error === null) return this.props.children;
     return (
       <div class="empty fatal">
-        <h2>Something went wrong on this screen</h2>
+        <h2>{t('common.crashTitle')}</h2>
         <p>{this.state.error}</p>
         <button type="button" class="button primary" onClick={() => location.reload()}>
-          Reload the studio
+          {t('common.reload')}
         </button>
       </div>
     );

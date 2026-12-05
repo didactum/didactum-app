@@ -1,25 +1,26 @@
 import { useEffect, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
-import { type LibrarySort, plural, relativeTime, searchQuery, sortExplainers } from '../lib/format';
+import { type MessageKey, t, tn } from '../i18n';
+import { type LibrarySort, relativeTime, searchQuery, sortExplainers } from '../lib/format';
 import type { ExplainerKind, ExplainerSummary, SearchQuery, Subject } from '../types';
 import { Icon } from './Icons';
 import { type LibraryFilter, subjectColor } from './NavRail';
 import { SyllabusModal } from './SyllabusModal';
 import { EmptyState, KindBadge, MasteryRing, SubjectPill } from './ui';
 
-const KIND_TABS: [ExplainerKind | null, string][] = [
-  [null, 'All'],
-  ['lesson', 'Lessons'],
-  ['quiz', 'Quizzes'],
-  ['flashcards', 'Flashcards'],
-  ['explainer', 'Explainers'],
-  ['cheatsheet', 'Cheatsheets'],
+const KIND_TABS: [ExplainerKind | null, MessageKey][] = [
+  [null, 'library.all'],
+  ['lesson', 'nav.lessons'],
+  ['quiz', 'nav.quizzes'],
+  ['flashcards', 'nav.flashcards'],
+  ['explainer', 'library.explainers'],
+  ['cheatsheet', 'library.cheatsheets'],
 ];
 
-const SORTS: [LibrarySort, string][] = [
-  ['recent', 'Recent'],
-  ['mastery', 'Mastery'],
-  ['due', 'Due Cards'],
+const SORTS: [LibrarySort, MessageKey][] = [
+  ['recent', 'library.recent'],
+  ['mastery', 'library.mastery'],
+  ['due', 'library.dueCards'],
 ];
 
 const KIND_VIEWS = ['lesson', 'quiz', 'flashcards'] as const;
@@ -38,14 +39,14 @@ function queryFor(filter: LibraryFilter, kind: ExplainerKind | null): SearchQuer
 function titleFor(filter: LibraryFilter, subjects: Subject[]): string {
   const subject = subjects.find((s) => s.id === filter.subjectId);
   if (subject) return subject.topics.find((t) => t.id === filter.topicId)?.name ?? subject.name;
-  const titles: Partial<Record<LibraryFilter['view'], string>> = {
-    lesson: 'Lessons',
-    quiz: 'Quizzes',
-    flashcards: 'Flashcard decks',
-    weak: 'Weakest concepts',
-    pinned: 'Pinned',
+  const titles: Partial<Record<LibraryFilter['view'], MessageKey>> = {
+    lesson: 'nav.lessons',
+    quiz: 'nav.quizzes',
+    flashcards: 'library.flashcardDecks',
+    weak: 'library.weak',
+    pinned: 'nav.pinned',
   };
-  return titles[filter.view] ?? 'Your library';
+  return t(titles[filter.view] ?? 'library.yours');
 }
 
 function Card({ item, onOpen }: { item: ExplainerSummary; onOpen: (id: string) => void }) {
@@ -57,8 +58,8 @@ function Card({ item, onOpen }: { item: ExplainerSummary; onOpen: (id: string) =
           {item.pinned && <Icon name="pin" size={14} class="card-pin" />}
           <MasteryRing score={item.masteryScore} />
         </span>
-        <span class="card-title">{item.title}</span>
-        {item.summary && <span class="card-summary">{item.summary}</span>}
+        <span class="card-title" dir="auto">{item.title}</span>
+        {item.summary && <span class="card-summary" dir="auto">{item.summary}</span>}
         <span class="card-tags">
           {item.tags.slice(0, 4).map((tag) => (
             <span key={tag} class="tag">
@@ -68,7 +69,7 @@ function Card({ item, onOpen }: { item: ExplainerSummary; onOpen: (id: string) =
         </span>
         <span class="card-foot">
           <KindBadge kind={item.kind} />
-          {item.dueCards > 0 && <span class="badge due">{plural(item.dueCards, 'card')} due</span>}
+          {item.dueCards > 0 && <span class="badge due">{t('nav.cardsDue', { cards: tn('count.card', item.dueCards) })}</span>}
           <span class="card-when">{relativeTime(item.updatedAt)}</span>
         </span>
       </button>
@@ -121,12 +122,12 @@ export function LibraryView(props: {
   const due = shown.reduce((sum, item) => sum + item.dueCards, 0);
 
   return (
-    <section class="library" aria-label="Library">
+    <section class="library" aria-label={t('nav.library')}>
       <header class="library-head">
         {subject && (
-          <nav class="crumbs" aria-label="Breadcrumb">
+          <nav class="crumbs" aria-label={t('library.breadcrumb')}>
             <button type="button" onClick={() => props.onFilter({ view: 'all' })}>
-              Library
+              {t('nav.library')}
             </button>
             <Icon name="chevron" size={12} />
             {filter.topicId && (
@@ -144,12 +145,12 @@ export function LibraryView(props: {
           <div class="panel-actions">
             <button type="button" class="button ghost" onClick={() => setSyllabusOpen(true)}>
               <Icon name="library" />
-              Syllabus
+              {t('syllabus.title')}
             </button>
             {due > 0 && (
               <button type="button" class="button primary" onClick={() => props.onReview(subject?.slug)}>
                 <Icon name="flashcards" />
-                Review {plural(due, 'card')}
+                {t('library.review', { cards: tn('count.card', due) })}
               </button>
             )}
           </div>
@@ -157,18 +158,18 @@ export function LibraryView(props: {
         {syllabusOpen && <SyllabusModal tutorName={props.tutorName} onClose={() => setSyllabusOpen(false)} />}
         <div class="filter-bar">
           {!fixedKind && (
-            <div class="segmented" role="group" aria-label="Kind">
+            <div class="segmented" role="group" aria-label={t('library.kind')}>
               {KIND_TABS.map(([value, label]) => (
                 <button key={label} type="button" aria-pressed={kind === value} onClick={() => setKind(value)}>
-                  {label}
+                  {t(label)}
                 </button>
               ))}
             </div>
           )}
-          <div class="segmented sort" role="group" aria-label="Sort by">
+          <div class="segmented sort" role="group" aria-label={t('library.sortBy')}>
             {SORTS.map(([value, label]) => (
               <button key={value} type="button" aria-pressed={sort === value} onClick={() => setSort(value)}>
-                {label}
+                {t(label)}
               </button>
             ))}
           </div>
@@ -176,10 +177,10 @@ export function LibraryView(props: {
       </header>
 
       {error ? (
-        <EmptyState title="The library would not load">
+        <EmptyState title={t('library.loadFailed')}>
           <p>{error}</p>
           <button type="button" class="button" onClick={() => setRetry((n) => n + 1)}>
-            Try again
+            {t('common.tryAgain')}
           </button>
         </EmptyState>
       ) : items === null ? (
@@ -189,16 +190,16 @@ export function LibraryView(props: {
           ))}
         </ul>
       ) : shown.length === 0 ? (
-        <EmptyState title={filter.view === 'weak' ? 'No weak spots right now' : 'Nothing on this shelf yet'}>
+        <EmptyState title={t(filter.view === 'weak' ? 'library.noWeak' : 'library.emptyShelf')}>
           <p>
             {filter.view === 'weak'
-              ? 'Concepts below 60% mastery gather here after quizzes and reviews.'
+              ? t('library.weakHint')
               : filter.view === 'pinned'
-                ? 'Pin an explainer from its header to keep it close.'
-                : `Ask ${props.tutorName} to teach you something, or attach your slides, and the lesson will be filed here.`}
+                ? t('library.pinnedHint')
+                : t('library.emptyHint', { tutor: props.tutorName })}
           </p>
           <button type="button" class="button primary" onClick={props.onStartLesson}>
-            Ask {props.tutorName}
+            {t('library.ask', { tutor: props.tutorName })}
           </button>
         </EmptyState>
       ) : (

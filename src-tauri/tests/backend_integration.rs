@@ -1060,7 +1060,8 @@ async fn learner_profile_ipc_merges_persists_and_is_shared_with_the_tutor_host()
 
     let initial = dispatch_command(&state, "get_learner_profile", json!({})).await.unwrap();
     assert_eq!(initial["configured"], false);
-    assert_eq!(initial["language"], "English");
+    assert_eq!(initial["language"], "en");
+    assert_eq!(state.showings.locale().code, "en");
 
     let updated = dispatch_command(
         &state,
@@ -1087,12 +1088,18 @@ async fn learner_profile_ipc_merges_persists_and_is_shared_with_the_tutor_host()
         })
         .await
         .unwrap();
-    assert_eq!(from_tool.language, "Español");
+    // Any name for a supported language is stored as its tag, and pages boot with it.
+    assert_eq!(from_tool.language, "es");
+    assert_eq!(state.showings.locale().code, "es");
     assert_eq!(from_tool.who, "nursing student, Dallas", "the tool layers over the editor's brackets");
     let seen_by_tutor = host.get_learner_profile().await.unwrap().unwrap();
     assert_eq!(seen_by_tutor, from_tool);
     let reread = dispatch_command(&state, "get_learner_profile", json!({})).await.unwrap();
-    assert_eq!(reread["language"], "Español");
+    assert_eq!(reread["language"], "es");
+    dispatch_command(&state, "update_learner_profile", json!({ "language": "ar" }))
+        .await
+        .unwrap();
+    assert_eq!(state.showings.locale().dir(), "rtl");
 
     // A blank bracket falls back to its default instead of leaving the tutor an empty line.
     let reset = dispatch_command(&state, "update_learner_profile", json!({ "who": "   " }))
@@ -1421,6 +1428,7 @@ async fn learners_are_fully_partitioned_and_switching_back_finds_everything_inta
     call(&state, "create_conversation", json!({ "title": "Maya's fractions" })).await;
     write_explainer(&state, "Fractions", "fractions").await;
     call(&state, "update_settings", json!({ "theme": "dark" })).await;
+    call(&state, "update_learner_profile", json!({ "language": "ar" })).await;
     call(&state, "syllabus_import_text", json!({ "name": "Maya's Year 7", "text": "Maths\n- Fractions" })).await;
     let showing = call(&state, "open_explainer_showing", json!({ "idOrSlug": "fractions" })).await;
     let maya_url = showing["url"].as_str().unwrap().to_string();
@@ -1439,6 +1447,7 @@ async fn learners_are_fully_partitioned_and_switching_back_finds_everything_inta
     assert_eq!(count(&state, "list_conversations").await, 0);
     assert_eq!(count(&state, "list_explainers").await, 0);
     assert_eq!(call(&state, "get_settings", json!({})).await["theme"], "light");
+    assert_eq!(state.showings.locale().code, "en", "the language is the learner's own");
     assert_eq!(call(&state, "syllabus_get_active", json!({})).await["name"], "Standard Syllabus");
     assert_eq!(get(&maya_url).await, 404, "Maya's open lesson must not be served to Leo");
     dispatch_command(&state, "get_explainer", json!({ "idOrSlug": "fractions" }))
@@ -1455,6 +1464,7 @@ async fn learners_are_fully_partitioned_and_switching_back_finds_everything_inta
     assert_eq!(explainers.as_array().unwrap().len(), 1);
     assert_eq!(explainers[0]["slug"], "fractions");
     assert_eq!(call(&state, "get_settings", json!({})).await["theme"], "dark");
+    assert_eq!(state.showings.locale().dir(), "rtl", "Maya's Arabic comes back with her");
     assert_eq!(call(&state, "syllabus_get_active", json!({})).await["name"], "Maya's Year 7");
     let again = call(&state, "open_explainer_showing", json!({ "idOrSlug": "fractions" })).await;
     assert_eq!(get(again["url"].as_str().unwrap()).await, 200, "same port, Maya's files again");
@@ -1465,6 +1475,7 @@ async fn learners_are_fully_partitioned_and_switching_back_finds_everything_inta
     let state = init_state(&dir, None).await;
     let listed = call(&state, "profiles_list", json!({})).await;
     assert_eq!(listed["activeProfileId"], maya_id.as_str());
+    assert_eq!(state.showings.locale().code, "ar");
     assert_eq!(count(&state, "list_explainers").await, 1);
     state.shutdown().await;
 }

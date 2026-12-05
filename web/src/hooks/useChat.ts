@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import { t } from '../i18n';
 import { call, errorText } from '../api';
 import { notify } from '../components/ui';
 import { attachmentProblem, mimeTypeOf, toBase64 } from '../lib/files';
@@ -31,7 +32,7 @@ const localMessage = (conversationId: string, role: string, content: string, ext
 });
 
 /** `tutorName` is only copy (`Qwen4 is still answering`); it never reaches the backend. */
-export function useChat(tutorName = 'Tutor') {
+export function useChat(tutorName = t('ai.tutor')) {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Record<string, ChatMessage[]>>({});
@@ -177,7 +178,7 @@ export function useChat(tutorName = 'Tutor') {
       }
       if (turnActive(turnsRef.current[id])) {
         setDraft(content);
-        notify(`${tutorNameRef.current} is still answering. Your message is waiting in the composer.`);
+        notify(t('chat.stillAnswering', { tutor: tutorNameRef.current }));
         return;
       }
 
@@ -289,7 +290,7 @@ export function useChat(tutorName = 'Tutor') {
           setAttachments((all) => all.map((a) => (a.key === key ? { ...a, record } : a)));
         } catch (error) {
           setAttachments((all) => all.filter((a) => a.key !== key));
-          notify(`${file.name} could not be read. ${errorText(error)}`, 'bad');
+          notify(t('airdrop.unreadable', { file: file.name, error: errorText(error) }), 'bad');
         }
       }
     },

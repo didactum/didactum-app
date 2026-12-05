@@ -3,14 +3,13 @@
 
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { errorText } from '../api';
-import { plural } from '../lib/format';
+import { t, tn } from '../i18n';
 import type { AirDropArrival, AttachmentRecord } from '../types';
 import { Icon } from './Icons';
 import { notify } from './ui';
 
-export const AIRDROP_TIP = 'AirDrop photos: choose Save to Downloads to study right away.';
-
-const KIND_LABEL: Record<string, string> = { image: 'Photo', pdf: 'PDF', docx: 'Word document' };
+const KIND_LABEL = { image: 'airdrop.photo', pdf: 'airdrop.pdf', docx: 'airdrop.docx' } as const;
+const kindLabel = (kind: string) => t(KIND_LABEL[kind as keyof typeof KIND_LABEL] ?? 'airdrop.file');
 
 const sizeLabel = (bytes: number): string =>
   bytes >= 1024 * 1024 ? `${(bytes / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
@@ -56,7 +55,7 @@ export function AirDropToast(props: AirDropToastProps) {
         if (action === 'interrupt') await live.current.stop();
       }
     } catch (error) {
-      notify(`${arrival.filename} could not be read. ${errorText(error)}`, 'bad');
+      notify(t('airdrop.unreadable', { file: arrival.filename, error: errorText(error) }), 'bad');
     } finally {
       setWorking((all) => {
         const next = new Set(all);
@@ -69,7 +68,7 @@ export function AirDropToast(props: AirDropToastProps) {
   if (props.arrivals.length === 0 && staged.length === 0) return null;
 
   return (
-    <aside class="airdrop-queue" aria-label="Received files">
+    <aside class="airdrop-queue" aria-label={t('airdrop.label')}>
       {props.arrivals.map((arrival) => {
         const busy = working.has(arrival.id);
         return (
@@ -78,7 +77,7 @@ export function AirDropToast(props: AirDropToastProps) {
             <div class="airdrop-text">
               <strong class="ellipsis">{arrival.filename}</strong>
               <small>
-                {KIND_LABEL[arrival.kind] ?? 'File'} · {sizeLabel(arrival.sizeBytes)}
+                {kindLabel(arrival.kind)} · {sizeLabel(arrival.sizeBytes)}
                 {arrival.viaAirdrop ? ' · AirDrop' : ''}
               </small>
             </div>
@@ -86,19 +85,19 @@ export function AirDropToast(props: AirDropToastProps) {
               {props.streaming ? (
                 <>
                   <button type="button" class="button primary" disabled={busy} onClick={() => void take(arrival, 'queue')}>
-                    Queue Next
+                    {t('airdrop.queue')}
                   </button>
                   <button type="button" class="button" disabled={busy} onClick={() => void take(arrival, 'interrupt')}>
-                    Interrupt &amp; Study
+                    {t('airdrop.interrupt')}
                   </button>
                 </>
               ) : (
                 <button type="button" class="button primary" disabled={busy} onClick={() => void take(arrival, 'study')}>
-                  Study Now
+                  {t('airdrop.study')}
                 </button>
               )}
               <button type="button" class="button ghost" disabled={busy} onClick={() => props.onDone(arrival.id)}>
-                Dismiss
+                {t('common.dismiss')}
               </button>
             </div>
           </div>
@@ -106,10 +105,10 @@ export function AirDropToast(props: AirDropToastProps) {
       })}
       {staged.length > 0 && (
         <p class="airdrop-staged" role="status">
-          {plural(staged.length, 'file')} will be studied when this answer finishes.
+          {t('airdrop.staged', { files: tn('count.file', staged.length) })}
         </p>
       )}
-      <p class="airdrop-tip">{AIRDROP_TIP}</p>
+      <p class="airdrop-tip">{t('airdrop.tip')}</p>
     </aside>
   );
 }

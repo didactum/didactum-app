@@ -4,6 +4,7 @@
 import { useEffect, useState } from 'preact/hooks';
 import { call, errorText, subscribeEvents } from '../api';
 import type { AppUpdateReady, AppUpdateStatus } from '../types';
+import { t } from '../i18n';
 import { Icon } from './Icons';
 import { notify } from './ui';
 
@@ -40,14 +41,14 @@ export function UpdateBanner(props: { hidden: boolean }) {
     <div class="notice update-banner" role="status">
       <Icon name="download" />
       <p>
-        <strong>Didactum v{update.version} ready</strong>
+        <strong>{t('update.ready', { version: update.version })}</strong>
         {update.notes && <small>{update.notes}</small>}
       </p>
       <button type="button" class="button small" disabled={applying} onClick={() => setDismissed(update.version)}>
-        Later
+        {t('update.later')}
       </button>
       <button type="button" class="button small primary" disabled={applying} onClick={() => void restart()}>
-        {applying ? 'Restarting…' : 'Restart to apply'}
+        {applying ? t('update.restarting') : t('update.restart')}
       </button>
     </div>
   );

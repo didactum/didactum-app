@@ -3,34 +3,37 @@ import type { Chat } from '../hooks/useChat';
 import { ACCEPT } from '../lib/files';
 import { Markdown } from '../lib/markdown';
 import { type LiveTurn, type ToolActivity, turnActive } from '../lib/stream';
-import { plural } from '../lib/format';
+import { type MessageKey, t, tn } from '../i18n';
 import type { AttachmentRecord, ChatMessage } from '../types';
 import { Icon } from './Icons';
 
-const STARTERS: { text: string; attach?: boolean }[] = [
-  { text: 'Upload lecture slides or notes to generate an interactive lesson + quiz', attach: true },
-  { text: 'Explain Fourier Transforms with an interactive wave visualizer' },
-  { text: 'Quiz me on my weakest topics' },
+const STARTERS: { key: MessageKey; attach?: boolean }[] = [
+  { key: 'chat.starterAttach', attach: true },
+  { key: 'chat.starterFourier' },
+  { key: 'chat.starterWeak' },
 ];
 
-const RUNNING_LABEL: Record<string, string> = {
-  create_explainer: 'Building an interactive lesson…',
-  patch_explainer: 'Revising the lesson…',
-  create_quiz: 'Writing a quiz…',
-  create_flashcards: 'Making flashcards…',
-  organize_library: 'Filing it in your library…',
-  link_concepts: 'Linking concepts…',
-  search_library: 'Searching your library…',
-  get_explainer: 'Reading an explainer…',
-  log_mastery: 'Noting your progress…',
-};
+const TOOLS = new Set([
+  'create_explainer',
+  'patch_explainer',
+  'create_quiz',
+  'create_flashcards',
+  'organize_library',
+  'link_concepts',
+  'search_library',
+  'get_explainer',
+  'log_mastery',
+]);
+
+const runningLabel = (name: string): string =>
+  TOOLS.has(name) ? t(`chat.tool.${name}` as MessageKey) : t('chat.toolRunning', { name });
 
 function Thinking({ text, live }: { text: string; live: boolean }) {
   return (
     <details class={`thinking ${live ? 'live' : ''}`}>
       <summary>
         <Icon name="chevron" size={13} class="twist" />
-        {live ? 'Thinking…' : 'Reasoning'}
+        {live ? t('chat.thinking') : t('chat.reasoning')}
       </summary>
       <div>{text}</div>
     </details>
@@ -38,12 +41,12 @@ function Thinking({ text, live }: { text: string; live: boolean }) {
 }
 
 function ToolPill({ tool, onOpen }: { tool: ToolActivity; onOpen: (id: string) => void }) {
-  const label = tool.running ? (RUNNING_LABEL[tool.name] ?? `Running ${tool.name}…`) : tool.summary || tool.name;
+  const label = tool.running ? runningLabel(tool.name) : tool.summary || tool.name;
   const className = `tool-pill ${tool.running ? 'running' : tool.ok ? 'ok' : 'failed'}`;
   const icon = <Icon name={tool.running ? 'tool' : tool.ok ? 'check' : 'alert'} size={13} />;
   if (tool.explainerId && tool.ok && !tool.running) {
     return (
-      <button type="button" class={className} onClick={() => onOpen(tool.explainerId!)} title="Open in the canvas">
+      <button type="button" class={className} onClick={() => onOpen(tool.explainerId!)} title={t('chat.openCanvas')}>
         {icon}
         <span>{label}</span>
         <Icon name="chevron" size={13} />
@@ -63,10 +66,10 @@ function Chip({ record, filename, onRemove }: { record: AttachmentRecord | null;
     <span class={`chip ${record ? '' : 'uploading'}`}>
       <Icon name="file" size={13} />
       <span class="ellipsis">{filename}</span>
-      {record?.pageCount ? <span class="chip-meta">{plural(record.pageCount, 'page')}</span> : null}
-      {!record && <span class="chip-meta">reading…</span>}
+      {record?.pageCount ? <span class="chip-meta">{tn('count.page', record.pageCount)}</span> : null}
+      {!record && <span class="chip-meta">{t('chat.reading')}</span>}
       {onRemove && (
-        <button type="button" aria-label={`Remove ${filename}`} onClick={onRemove}>
+        <button type="button" aria-label={t('chat.remove', { name: filename })} onClick={onRemove}>
           <Icon name="close" size={12} />
         </button>
       )}
@@ -77,7 +80,7 @@ function Chip({ record, filename, onRemove }: { record: AttachmentRecord | null;
 function Message({ message, onOpen, tutorName }: { message: ChatMessage; onOpen: (id: string) => void; tutorName: string }) {
   if (message.role === 'user') {
     return (
-      <article class="msg msg-user" aria-label="You">
+      <article class="msg msg-user" aria-label={t('chat.you')}>
         {message.attachments.length > 0 && (
           <div class="chips">
             {message.attachments.map((a) => (
@@ -85,7 +88,7 @@ function Message({ message, onOpen, tutorName }: { message: ChatMessage; onOpen:
             ))}
           </div>
         )}
-        <p>{message.content}</p>
+        <p dir="auto">{message.content}</p>
       </article>
     );
   }
@@ -117,7 +120,7 @@ function Live({ turn, onOpen, tutorName }: { turn: LiveTurn; onOpen: (id: string
           <span />
         </p>
       )}
-      {turn.status === 'stopped' && <p class="turn-note">Stopped.</p>}
+      {turn.status === 'stopped' && <p class="turn-note">{t('chat.stopped')}</p>}
     </article>
   );
 }
@@ -174,7 +177,7 @@ export function ChatPane(props: {
   return (
     <section
       class={`chat ${dragging ? 'dragging' : ''}`}
-      aria-label="Tutor chat"
+      aria-label={t('chat.label')}
       onDragOver={(e) => {
         if (!e.dataTransfer?.types.includes('Files')) return;
         e.preventDefault();
@@ -197,17 +200,17 @@ export function ChatPane(props: {
       >
         {empty ? (
           <div class="chat-empty">
-            <h1>What are we studying?</h1>
-            <p>Your tutor runs on this Mac. It teaches, builds interactive lessons and files them in your library.</p>
+            <h1>{t('chat.emptyTitle')}</h1>
+            <p>{t('chat.emptyBody')}</p>
             <ul>
               {STARTERS.map((starter) => (
-                <li key={starter.text}>
+                <li key={starter.key}>
                   <button
                     type="button"
-                    onClick={() => (starter.attach ? picker.current?.click() : chat.prefill(starter.text))}
+                    onClick={() => (starter.attach ? picker.current?.click() : chat.prefill(t(starter.key)))}
                   >
                     <Icon name={starter.attach ? 'attach' : 'spark'} />
-                    <span>{starter.text}</span>
+                    <span>{t(starter.key)}</span>
                   </button>
                 </li>
               ))}
@@ -222,9 +225,9 @@ export function ChatPane(props: {
             {chat.turn?.status === 'error' && (
               <div class="notice bad" role="alert">
                 <Icon name="alert" />
-                <p>{props.tutorName} could not answer. {chat.turn.error}</p>
+                <p>{t('chat.failed', { tutor: props.tutorName, error: chat.turn.error ?? '' })}</p>
                 <button type="button" class="button" onClick={() => chat.retry(props.activeExplainer?.id)}>
-                  Try again
+                  {t('common.tryAgain')}
                 </button>
               </div>
             )}
@@ -237,13 +240,13 @@ export function ChatPane(props: {
           (props.onSetupAi ? (
             <button type="button" class="notice setup" onClick={props.onSetupAi}>
               <Icon name="cpu" />
-              <p>Local AI is not running. Your library still works offline.</p>
-              <strong>Set up</strong>
+              <p>{t('chat.aiDown')}</p>
+              <strong>{t('chat.setUp')}</strong>
             </button>
           ) : (
             <div class="notice" role="status">
               <Icon name="cpu" />
-              <p>Local AI is not running. Your library still works offline.</p>
+              <p>{t('chat.aiDown')}</p>
             </div>
           ))}
         <form
@@ -263,15 +266,16 @@ export function ChatPane(props: {
           {props.activeExplainer && (
             <p class="composer-context">
               <Icon name="link" size={12} />
-              <span class="ellipsis">Asking about “{props.activeExplainer.title}”</span>
+              <span class="ellipsis">{t('chat.asking', { title: props.activeExplainer.title })}</span>
             </p>
           )}
           <textarea
             ref={input}
             rows={1}
             value={chat.draft}
-            aria-label={`Message ${props.tutorName}`}
-            placeholder="Ask, or drop in slides and notes…"
+            aria-label={t('chat.message', { tutor: props.tutorName })}
+            placeholder={t('chat.placeholder')}
+            dir="auto"
             onInput={(e) => chat.setDraft(e.currentTarget.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
@@ -301,36 +305,36 @@ export function ChatPane(props: {
             <span class="composer-tools">
               <button type="button" class="button ghost" onClick={() => picker.current?.click()}>
                 <Icon name="attach" />
-                Attach
+                {t('chat.attach')}
               </button>
-              <span class="segmented reasoning-toggle" role="group" aria-label="Reasoning">
+              <span class="segmented reasoning-toggle" role="group" aria-label={t('chat.reasoning')}>
                 <button
                   type="button"
                   aria-pressed={!props.thinking}
-                  title="Answers start right away"
+                  title={t('chat.quickTitle')}
                   onClick={() => props.onThinking(false)}
                 >
-                  Quick
+                  {t('chat.quick')}
                 </button>
                 <button
                   type="button"
                   aria-pressed={props.thinking}
-                  title="Thinks it through first: slower, for hard problems"
+                  title={t('chat.deepTitle')}
                   onClick={() => props.onThinking(true)}
                 >
-                  Deep Reasoning
+                  {t('chat.deep')}
                 </button>
               </span>
             </span>
             {busy ? (
               <button type="button" class="button stop" disabled={chat.turn?.status === 'stopping'} onClick={() => void chat.stop()}>
                 <Icon name="stop" size={14} />
-                {chat.turn?.status === 'stopping' ? 'Stopping…' : 'Stop'}
+                {chat.turn?.status === 'stopping' ? t('chat.stopping') : t('chat.stop')}
               </button>
             ) : (
               <button type="submit" class="button primary" disabled={!canSend}>
                 <Icon name="send" size={14} />
-                Send
+                {t('chat.send')}
               </button>
             )}
           </div>
@@ -339,7 +343,7 @@ export function ChatPane(props: {
       {dragging && (
         <div class="drop-veil" aria-hidden="true">
           <Icon name="attach" size={28} />
-          <p>Drop PDFs, images, notes or code</p>
+          <p>{t('chat.drop')}</p>
         </div>
       )}
     </section>

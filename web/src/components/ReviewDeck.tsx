@@ -1,16 +1,16 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
-import { plural } from '../lib/format';
+import { type MessageKey, t, tn } from '../i18n';
 import { Markdown } from '../lib/markdown';
 import type { Flashcard, FlashcardRating } from '../types';
 import { Icon } from './Icons';
 import { EmptyState, notify, Progress } from './ui';
 
-const RATINGS: [FlashcardRating, string][] = [
-  ['again', 'Again'],
-  ['hard', 'Hard'],
-  ['good', 'Good'],
-  ['easy', 'Easy'],
+const RATINGS: [FlashcardRating, MessageKey][] = [
+  ['again', 'rate.again'],
+  ['hard', 'rate.hard'],
+  ['good', 'rate.good'],
+  ['easy', 'rate.easy'],
 ];
 
 const typing = (target: EventTarget | null) =>
@@ -65,9 +65,9 @@ export function ReviewDeck(props: {
       }
       setNext(
         rating === 'again'
-          ? 'It will come round again shortly.'
+          ? t('review.comesBack')
           : updated
-            ? `Next review in ${plural(updated.intervalDays, 'day')}.`
+            ? t('review.nextIn', { days: tn('count.day', updated.intervalDays) })
             : '',
       );
       setFlipped(false);
@@ -107,31 +107,31 @@ export function ReviewDeck(props: {
   const total = done + (queue?.length ?? 0);
 
   return (
-    <section ref={root} class="review" aria-label="Flashcard review" tabIndex={-1}>
+    <section ref={root} class="review" aria-label={t('review.label')} tabIndex={-1}>
       <header class="review-head">
-        <h1>Review</h1>
-        {total > 0 && <Progress value={(done / total) * 100} label={`${done} of ${total} cards learned`} />}
+        <h1>{t('app.review')}</h1>
+        {total > 0 && <Progress value={(done / total) * 100} label={t('review.progress', { done, total })} />}
         {total > 0 && (
           <span class="review-count">
             {done} / {total}
           </span>
         )}
         <button type="button" class="button ghost" onClick={props.onExit}>
-          End session
+          {t('review.end')}
           <kbd>Esc</kbd>
         </button>
       </header>
 
       {error ? (
-        <EmptyState title="Your cards would not load">
+        <EmptyState title={t('review.loadFailed')}>
           <p>{error}</p>
           <button type="button" class="button" onClick={() => setAttempt((n) => n + 1)}>
-            Try again
+            {t('common.tryAgain')}
           </button>
         </EmptyState>
       ) : queue === null ? (
         <div class="board-loading" role="status">
-          Gathering today’s cards…
+          {t('review.gathering')}
         </div>
       ) : !card ? (
         <div class="celebrate" role="status">
@@ -140,19 +140,21 @@ export function ReviewDeck(props: {
             <path class="chalk-stroke late" pathLength={1} d="M28 126c48-9 101-9 146-2" />
             <path class="chalk-dust" d="M34 38v12M28 44h12M171 74v10M166 79h10M44 98v6M41 101h6" />
           </svg>
-          <h2>{done > 0 ? 'The board is clear' : 'Nothing due today'}</h2>
+          <h2>{t(done > 0 ? 'review.clear' : 'review.nothingDue')}</h2>
           <p>
             {done > 0
-              ? `${plural(done, 'card')} reviewed${lapses ? `, ${plural(lapses, 'lapse')} caught early` : ' without a lapse'}.`
-              : 'Your cards are resting until their next review date.'}
+              ? lapses
+                ? t('review.doneLapses', { cards: tn('count.card', done), lapses: tn('count.lapse', lapses) })
+                : t('review.doneClean', { cards: tn('count.card', done) })
+              : t('review.resting')}
           </p>
           <div class="row">
             <button type="button" class="button primary" onClick={props.onExit}>
-              Back to the studio
+              {t('review.back')}
             </button>
             {done > 0 && (
               <button type="button" class="button" onClick={() => setAttempt((n) => n + 1)}>
-                Check for more
+                {t('review.more')}
               </button>
             )}
           </div>
@@ -163,7 +165,7 @@ export function ReviewDeck(props: {
             type="button"
             key={card.id}
             class={`flashcard ${flipped ? 'flipped' : ''}`}
-            aria-label={flipped ? 'Answer. Activate to see the question' : 'Question. Activate to reveal the answer'}
+            aria-label={flipped ? t('review.answerSide') : t('review.questionSide')}
             onClick={() => setFlipped(!flipped)}
           >
             <span class="face front" aria-hidden={flipped}>
@@ -177,27 +179,27 @@ export function ReviewDeck(props: {
           <div class="deck-meta">
             <button type="button" class="link" onClick={() => props.onOpenExplainer(card.explainerId)}>
               <Icon name="link" size={13} />
-              {card.explainerTitle ?? 'Open source'}
+              {card.explainerTitle ?? t('review.openSource')}
             </button>
             {card.hint && !flipped && !hinted && (
               <button type="button" class="link" onClick={() => setHinted(true)}>
-                Show hint <kbd>H</kbd>
+                {t('review.showHint')} <kbd>H</kbd>
               </button>
             )}
           </div>
           {flipped ? (
-            <div class="rating-bar" role="group" aria-label="How well did you remember it?">
+            <div class="rating-bar" role="group" aria-label={t('review.howWell')}>
               {RATINGS.map(([rating, label], i) => (
                 <button key={rating} type="button" class={`rate rate-${rating}`} disabled={saving} onClick={() => void rate(rating)}>
                   <kbd>{i + 1}</kbd>
-                  {label}
+                  {t(label)}
                 </button>
               ))}
             </div>
           ) : (
             <div class="rating-bar">
               <button type="button" class="button primary wide" onClick={() => setFlipped(true)}>
-                Show answer
+                {t('review.showAnswer')}
                 <kbd>Space</kbd>
               </button>
             </div>

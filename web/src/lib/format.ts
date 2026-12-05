@@ -1,18 +1,11 @@
+import { getLocale, t, tn } from '../i18n';
 import type { Difficulty, ExplainerKind, ExplainerSummary, OmlxStatus, SearchQuery } from '../types';
 
-export const KIND_LABEL: Record<ExplainerKind, string> = {
-  lesson: 'Lesson',
-  quiz: 'Quiz',
-  flashcards: 'Flashcards',
-  explainer: 'Explainer',
-  cheatsheet: 'Cheatsheet',
-};
+export const EXPLAINER_KINDS: readonly ExplainerKind[] = ['lesson', 'quiz', 'flashcards', 'explainer', 'cheatsheet'];
+export const DIFFICULTIES: readonly Difficulty[] = ['introductory', 'intermediate', 'advanced'];
 
-export const DIFFICULTY_LABEL: Record<Difficulty, string> = {
-  introductory: 'Introductory',
-  intermediate: 'Intermediate',
-  advanced: 'Advanced',
-};
+export const kindLabel = (kind: ExplainerKind): string => t(`kind.${kind}`);
+export const difficultyLabel = (difficulty: Difficulty): string => t(`difficulty.${difficulty}`);
 
 export const searchQuery = (partial: Partial<SearchQuery> = {}): SearchQuery => ({
   q: '',
@@ -23,16 +16,14 @@ export const searchQuery = (partial: Partial<SearchQuery> = {}): SearchQuery => 
 
 export const percent = (score: number): number => Math.round(Math.max(0, Math.min(1, score || 0)) * 100);
 
-export const plural = (count: number, one: string, many = `${one}s`): string => `${count} ${count === 1 ? one : many}`;
-
 export function relativeTime(seconds: number | null, now = Date.now() / 1000): string {
-  if (!seconds) return 'never';
+  if (!seconds) return t('time.never');
   const ago = Math.max(0, now - seconds);
-  if (ago < 60) return 'just now';
-  if (ago < 3600) return `${Math.floor(ago / 60)} min ago`;
-  if (ago < 86_400) return `${Math.floor(ago / 3600)} h ago`;
-  if (ago < 86_400 * 14) return `${plural(Math.floor(ago / 86_400), 'day')} ago`;
-  return new Date(seconds * 1000).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  if (ago < 60) return t('time.justNow');
+  if (ago < 3600) return t('time.minutesAgo', { n: Math.floor(ago / 60) });
+  if (ago < 86_400) return t('time.hoursAgo', { n: Math.floor(ago / 3600) });
+  if (ago < 86_400 * 14) return tn('time.daysAgo', Math.floor(ago / 86_400));
+  return new Date(seconds * 1000).toLocaleDateString(getLocale(), { month: 'short', day: 'numeric' });
 }
 
 export type LibrarySort = 'recent' | 'mastery' | 'due';
@@ -70,7 +61,7 @@ export function groupModelsByFamily<T extends { family: string }>(models: T[]): 
   const order = [...FAMILY_ORDER, 'mlx'];
   return order
     .filter((family) => by.has(family))
-    .map((family) => ({ family, label: FAMILY_LABEL[family] ?? 'Other MLX models', models: by.get(family)! }));
+    .map((family) => ({ family, label: FAMILY_LABEL[family] ?? t('ai.otherModels'), models: by.get(family)! }));
 }
 
 /** `0.8.5` and `v0.8.5` both read `v0.8.5`. */
@@ -95,20 +86,23 @@ export const servedModel = (status: OmlxStatus | null): string | null =>
 
 /** What to call the tutor in copy: the loaded model's family, or `Tutor` while none is loaded. */
 export function tutorDisplayName(status: OmlxStatus | null): string {
-  return modelShortName(status?.running ? servedModel(status) : null) || 'Tutor';
+  return modelShortName(status?.running ? servedModel(status) : null) || t('ai.tutor');
 }
+
+/** True when no model is loaded and copy should say "your tutor" instead of a model name. */
+export const isGenericTutor = (name: string): boolean => name === t('ai.tutor');
 
 /** oMLX that Didactum neither installed nor owns (a cluster or another app's server). */
 export const managedExternally = (status: OmlxStatus | null): boolean => Boolean(status?.installed && !status.binaryPath);
 
 export function aiStatus(status: OmlxStatus | null): { state: AiState; label: string } {
-  if (!status) return { state: 'unknown', label: 'Checking local AI…' };
-  if (!status.installed) return { state: 'setup', label: 'Setup Local AI' };
-  if (status.loading) return { state: 'loading', label: 'Loading…' };
+  if (!status) return { state: 'unknown', label: t('ai.checking') };
+  if (!status.installed) return { state: 'setup', label: t('ai.setup') };
+  if (status.loading) return { state: 'loading', label: t('ai.loading') };
   if (status.running) {
     const name = modelShortName(servedModel(status));
-    return { state: 'ready', label: name ? `Ready · ${name}` : 'Ready' };
+    return { state: 'ready', label: name ? t('ai.readyModel', { name }) : t('ai.ready') };
   }
-  if (status.offlineMode) return { state: 'offline', label: 'Offline Mode' };
-  return { state: 'stopped', label: 'Engine stopped' };
+  if (status.offlineMode) return { state: 'offline', label: t('ai.offline') };
+  return { state: 'stopped', label: t('ai.stopped') };
 }

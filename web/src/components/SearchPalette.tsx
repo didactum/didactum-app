@@ -1,17 +1,18 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
+import { type MessageKey, t } from '../i18n';
 import { percent, searchQuery } from '../lib/format';
 import { Snippet } from '../lib/snippet';
 import type { SearchHit, SearchScope, Subject } from '../types';
 import { Icon, type IconName } from './Icons';
 import { Modal } from './ui';
 
-const SCOPES: [SearchScope, string][] = [
-  ['all', 'All'],
-  ['explainers', 'Explainers'],
-  ['flashcards', 'Flashcards'],
-  ['messages', 'Chats'],
-  ['attachments', 'Files'],
+const SCOPES: [SearchScope, MessageKey][] = [
+  ['all', 'library.all'],
+  ['explainers', 'library.explainers'],
+  ['flashcards', 'nav.flashcards'],
+  ['messages', 'search.chats'],
+  ['attachments', 'search.files'],
 ];
 
 const FACETS = ['kind:lesson', 'kind:quiz', 'kind:flashcards', 'due:today', 'mastery:low'];
@@ -94,7 +95,7 @@ export function SearchPalette(props: {
   };
 
   return (
-    <Modal label="Search your library" class="palette" onClose={props.onClose}>
+    <Modal label={t('search.label')} class="palette" onClose={props.onClose}>
       <div class="palette-input">
         <Icon name="search" size={18} />
         <input
@@ -104,8 +105,9 @@ export function SearchPalette(props: {
           aria-expanded="true"
           aria-controls="palette-results"
           aria-activedescendant={hits?.length ? `hit-${active}` : undefined}
-          aria-label="Search lessons, cards, chats and files"
-          placeholder="Search lessons, cards, chats and files"
+          aria-label={t('search.placeholder')}
+          placeholder={t('search.placeholder')}
+          dir="auto"
           spellcheck={false}
           onInput={(e) => setText(e.currentTarget.value)}
           onKeyDown={onKey}
@@ -113,7 +115,7 @@ export function SearchPalette(props: {
         <kbd>Esc</kbd>
       </div>
       <div class="palette-controls">
-        <div class="segmented" role="group" aria-label="Scope">
+        <div class="segmented" role="group" aria-label={t('search.scope')}>
           {SCOPES.map(([value, label]) => (
             <button
               key={value}
@@ -125,7 +127,7 @@ export function SearchPalette(props: {
                 input.current?.focus();
               }}
             >
-              {label}
+              {t(label)}
             </button>
           ))}
         </div>
@@ -141,7 +143,7 @@ export function SearchPalette(props: {
         </div>
         {picking && (
           <div class="facets subjects">
-            {props.subjects.length === 0 && <span class="rail-hint">No subjects yet.</span>}
+            {props.subjects.length === 0 && <span class="rail-hint">{t('search.noSubjects')}</span>}
             {props.subjects.map((s) => (
               <button
                 key={s.id}
@@ -155,7 +157,7 @@ export function SearchPalette(props: {
           </div>
         )}
       </div>
-      <ul class="results" id="palette-results" role="listbox" aria-label="Results" ref={list}>
+      <ul class="results" id="palette-results" role="listbox" aria-label={t('search.results')} ref={list}>
         {hits?.map((hit, i) => (
           <li
             key={`${hit.hitType}-${hit.id}`}
@@ -167,9 +169,9 @@ export function SearchPalette(props: {
           >
             <Icon name={hit.kind && hit.hitType === 'explainer' ? hit.kind : HIT_ICON[hit.hitType]} />
             <div>
-              <p class="hit-title ellipsis">{hit.title}</p>
+              <p class="hit-title ellipsis" dir="auto">{hit.title}</p>
               {hit.snippet && (
-                <p class="hit-snippet">
+                <p class="hit-snippet" dir="auto">
                   <Snippet text={hit.snippet} />
                 </p>
               )}
@@ -182,7 +184,7 @@ export function SearchPalette(props: {
         ))}
       </ul>
       <p class="palette-foot" role="status">
-        {error ?? (hits === null ? 'Searching…' : hits.length === 0 ? 'No matches. Try fewer words or remove a filter.' : '↑ ↓ to move · Enter to open')}
+        {error ?? (hits === null ? t('search.searching') : hits.length === 0 ? t('search.none') : t('search.help'))}
       </p>
     </Modal>
   );

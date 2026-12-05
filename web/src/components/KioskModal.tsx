@@ -4,7 +4,7 @@
 import { useEffect, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
 import type { EnableKioskResult, KioskStatus, SetPasswordResult } from '../types';
-import { AIRDROP_TIP } from './AirDropToast';
+import { t } from '../i18n';
 import { Icon } from './Icons';
 import { Modal, notify } from './ui';
 
@@ -44,7 +44,7 @@ function Unlock(props: { status: KioskStatus; onStatus: (s: KioskStatus) => void
       const next = await call<KioskStatus>('kiosk_disable', { secret });
       props.onStatus(next);
       if (!next.hasPassword && props.status.hasPassword) {
-        notify('Recovery code accepted. Set a new educator password in Kiosk settings.');
+        notify(t('kiosk.recoveryAccepted'));
       }
       props.onClose();
     } catch (reason) {
@@ -69,19 +69,19 @@ function Unlock(props: { status: KioskStatus; onStatus: (s: KioskStatus) => void
           <Icon name="lock" size={18} />
         </span>
         <div>
-          <h2>Kiosk Mode is on</h2>
-          <p>Enter the educator password, or your recovery code, to leave.</p>
+          <h2>{t('kiosk.onTitle')}</h2>
+          <p>{t('kiosk.onBody')}</p>
         </div>
       </header>
       <label class="field">
-        <span>Educator password or recovery code</span>
+        <span>{t('kiosk.secretLabel')}</span>
         <input
           type="password"
           autocomplete="off"
           spellcheck={false}
           autofocus
           value={secret}
-          placeholder="Password or DIDACTUM-XXXX-XXXX-XXXX"
+          placeholder={t('kiosk.secretPlaceholder')}
           disabled={wait > 0}
           onInput={(e) => setSecret(e.currentTarget.value)}
         />
@@ -89,7 +89,7 @@ function Unlock(props: { status: KioskStatus; onStatus: (s: KioskStatus) => void
       {wait > 0 ? (
         <p class="notice bad" role="alert">
           <Icon name="alert" />
-          <span>Too many attempts. Try again in {wait}s.</span>
+          <span>{t('kiosk.tooMany', { seconds: wait })}</span>
         </p>
       ) : (
         error && (
@@ -101,10 +101,10 @@ function Unlock(props: { status: KioskStatus; onStatus: (s: KioskStatus) => void
       )}
       <div class="panel-actions">
         <button type="button" class="button ghost" onClick={props.onClose}>
-          Stay in Kiosk Mode
+          {t('kiosk.stay')}
         </button>
         <button type="submit" class="button primary" disabled={!secret || busy || wait > 0}>
-          {busy ? 'Checking…' : 'Unlock'}
+          {busy ? t('common.checking') : t('kiosk.unlock')}
         </button>
       </div>
     </form>
@@ -122,11 +122,11 @@ function Recovery(props: { code: string; confirmLabel: string; onConfirm: () => 
           <Icon name="check" size={18} />
         </span>
         <div>
-          <h2>Save your recovery code</h2>
-          <p>It is the only way back in if the password is forgotten. It works once and is never shown again.</p>
+          <h2>{t('kiosk.saveCode')}</h2>
+          <p>{t('kiosk.saveCodeBody')}</p>
         </div>
       </header>
-      <p class="recovery-code" role="status" aria-label="Recovery code">
+      <p class="recovery-code" role="status" aria-label={t('kiosk.code')}>
         {props.code}
       </p>
       <div class="panel-actions start">
@@ -135,23 +135,23 @@ function Recovery(props: { code: string; confirmLabel: string; onConfirm: () => 
           class="button"
           onClick={() => {
             navigator.clipboard?.writeText(props.code).then(
-              () => notify('Recovery code copied.'),
-              () => notify('Copy failed. Write the code down instead.', 'bad'),
+              () => notify(t('kiosk.codeCopied')),
+              () => notify(t('kiosk.copyFailed'), 'bad'),
             );
           }}
         >
           <Icon name="copy" size={14} />
-          Copy
+          {t('kiosk.copy')}
         </button>
       </div>
       <label class="check">
         <input type="checkbox" checked={saved} onChange={(e) => setSaved(e.currentTarget.checked)} />
-        <span>I have saved this recovery code somewhere safe.</span>
+        <span>{t('kiosk.savedCheck')}</span>
       </label>
       <div class="panel-actions">
         {props.onLater && (
           <button type="button" class="button ghost" onClick={props.onLater}>
-            Not now
+            {t('kiosk.notNow')}
           </button>
         )}
         <button type="button" class="button primary" disabled={!saved} onClick={props.onConfirm}>
@@ -176,17 +176,17 @@ function PasswordPair(props: {
   return (
     <>
       <label class="field">
-        <span>{props.label ?? 'Educator password'}</span>
+        <span>{props.label ?? t('kiosk.password')}</span>
         <input
           type="password"
           autocomplete="new-password"
           value={props.password}
-          placeholder={`At least ${MIN_PASSWORD} characters`}
+          placeholder={t('kiosk.atLeast', { n: MIN_PASSWORD })}
           onInput={(e) => props.onPassword(e.currentTarget.value)}
         />
       </label>
       <label class="field">
-        <span>Confirm password</span>
+        <span>{t('kiosk.confirmPassword')}</span>
         <input type="password" autocomplete="new-password" value={props.confirm} onInput={(e) => props.onConfirm(e.currentTarget.value)} />
       </label>
     </>
@@ -263,14 +263,14 @@ function Setup(props: {
     work(async () => {
       props.onStatus(await call<KioskStatus>('kiosk_set_auto_enter', { password: autoPassword, autoEnter: wantAuto }));
       setAutoPassword('');
-      notify(wantAuto ? 'Kiosk Mode will start when Didactum launches.' : 'Kiosk Mode will no longer start automatically.');
+      notify(t(wantAuto ? 'kiosk.autoOn' : 'kiosk.autoOff'));
     });
 
   if (step.kind === 'recovery') {
     return (
       <Recovery
         code={step.code}
-        confirmLabel={step.enter ? 'I’ve saved this recovery code — Continue into Kiosk' : 'Done'}
+        confirmLabel={t(step.enter ? 'kiosk.continue' : 'kiosk.done')}
         onLater={step.enter ? props.onClose : undefined}
         onConfirm={() => (step.enter ? void enter(step.password, step.autoEnter || undefined) : props.onClose())}
       />
@@ -286,35 +286,31 @@ function Setup(props: {
           <Icon name="lock" size={18} />
         </span>
         <div>
-          <h2>Kiosk Mode</h2>
-          <p>
-            {status.hasPassword
-              ? 'Keeps Didactum full screen and locked to studying until the educator password is entered.'
-              : 'Set an educator password first. It is the only way out of Kiosk Mode.'}
-          </p>
+          <h2>{t('kiosk.title')}</h2>
+          <p>{t(status.hasPassword ? 'kiosk.introSet' : 'kiosk.introNew')}</p>
         </div>
       </header>
 
       {!status.hasPassword ? (
         <>
           <PasswordPair password={password} confirm={confirm} onPassword={setPassword} onConfirm={setConfirm} />
-          {mismatch && <p class="field-note bad">The two passwords do not match.</p>}
+          {mismatch && <p class="field-note bad">{t('kiosk.mismatch')}</p>}
           <label class="check">
             <input type="checkbox" checked={autoEnter} onChange={(e) => setAutoEnter(e.currentTarget.checked)} />
-            <span>Auto-enter Kiosk Mode when Didactum launches</span>
+            <span>{t('kiosk.autoEnterCheck')}</span>
           </label>
         </>
       ) : (
         <>
           <button type="button" class="button primary wide" disabled={busy} onClick={() => void enter()}>
             <Icon name="lock" size={14} />
-            Enter Kiosk Mode
+            {t('kiosk.enter')}
           </button>
 
           <div class="toggle">
             <span>
-              <strong>Auto-enter on launch</strong>
-              <small>Didactum locks itself every time it opens.</small>
+              <strong>{t('kiosk.autoTitle')}</strong>
+              <small>{t('kiosk.autoBody')}</small>
             </span>
             <input type="checkbox" role="switch" checked={wantAuto} onChange={(e) => setWantAuto(e.currentTarget.checked)} />
           </div>
@@ -323,43 +319,43 @@ function Setup(props: {
               <input
                 type="password"
                 autocomplete="off"
-                aria-label="Educator password to confirm"
-                placeholder="Educator password to confirm"
+                aria-label={t('kiosk.confirmWith')}
+                placeholder={t('kiosk.confirmWith')}
                 value={autoPassword}
                 onInput={(e) => setAutoPassword(e.currentTarget.value)}
               />
               <button type="button" class="button" disabled={busy || !autoPassword} onClick={() => void saveAuto()}>
-                Save
+                {t('common.save')}
               </button>
             </div>
           )}
 
           <div class="toggle">
             <span>
-              <strong>Allow AirDrop (classroom)</strong>
-              <small>Students can receive files and share Didactum. Turn off for exams: nothing but Didactum.</small>
-              {props.allowAirdrop && <small>{AIRDROP_TIP}</small>}
+              <strong>{t('kiosk.airdropTitle')}</strong>
+              <small>{t('kiosk.airdropBody')}</small>
+              {props.allowAirdrop && <small>{t('airdrop.tip')}</small>}
             </span>
             <input
               type="checkbox"
               role="switch"
-              aria-label="Allow AirDrop in Kiosk Mode"
+              aria-label={t('kiosk.airdropAria')}
               checked={props.allowAirdrop}
               onChange={(e) => props.onAllowAirdrop(e.currentTarget.checked)}
             />
           </div>
 
           <details class="disclosure" open={changing} onToggle={(e) => setChanging(e.currentTarget.open)}>
-            <summary>Change password</summary>
+            <summary>{t('kiosk.change')}</summary>
             <div class="disclosure-body">
               <label class="field">
-                <span>Current password</span>
+                <span>{t('kiosk.current')}</span>
                 <input type="password" autocomplete="off" value={current} onInput={(e) => setCurrent(e.currentTarget.value)} />
               </label>
-              <PasswordPair label="New password" password={password} confirm={confirm} onPassword={setPassword} onConfirm={setConfirm} />
-              {mismatch && <p class="field-note bad">The two passwords do not match.</p>}
+              <PasswordPair label={t('kiosk.new')} password={password} confirm={confirm} onPassword={setPassword} onConfirm={setConfirm} />
+              {mismatch && <p class="field-note bad">{t('kiosk.mismatch')}</p>}
               <button type="button" class="button" disabled={busy || !current || !passwordOk} onClick={() => void change()}>
-                Change password and get a new recovery code
+                {t('kiosk.changeSubmit')}
               </button>
             </div>
           </details>
@@ -374,18 +370,16 @@ function Setup(props: {
       )}
 
       <p class="field-note">
-        {status.supported
-          ? 'Kiosk Mode blocks quitting, closing and switching away inside Didactum. The power button, Spotlight and force quit belong to macOS: use Screen Time or MDM for a hard lock.'
-          : 'This build can only lock Didactum’s own window. Full-screen lock needs macOS, and the power button belongs to macOS itself.'}
+        {t(status.supported ? 'kiosk.noteSupported' : 'kiosk.noteUnsupported')}
       </p>
 
       <div class="panel-actions">
         <button type="button" class="button ghost" onClick={props.onClose}>
-          Close
+          {t('common.close')}
         </button>
         {!status.hasPassword && (
           <button type="button" class="button primary" disabled={busy || !passwordOk} onClick={() => void create()}>
-            Create password
+            {t('kiosk.create')}
           </button>
         )}
       </div>
@@ -405,7 +399,7 @@ export function KioskModal(props: {
   const [guarded, setGuarded] = useState(false);
   return (
     <Modal
-      label={props.mode === 'unlock' ? 'Unlock Kiosk Mode' : 'Kiosk Mode'}
+      label={t(props.mode === 'unlock' ? 'kiosk.unlockTitle' : 'kiosk.title')}
       class="panel-dialog"
       onClose={() => !guarded && props.onClose()}
     >

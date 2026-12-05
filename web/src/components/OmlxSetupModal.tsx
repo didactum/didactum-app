@@ -3,7 +3,15 @@
 
 import { useEffect, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
-import { aiStatus, groupModelsByFamily, managedExternally as isManagedExternally, tutorDisplayName, versionLabel } from '../lib/format';
+import { t } from '../i18n';
+import {
+  aiStatus,
+  groupModelsByFamily,
+  isGenericTutor,
+  managedExternally as isManagedExternally,
+  tutorDisplayName,
+  versionLabel,
+} from '../lib/format';
 import type { AppUpdateStatus, InstallProgress, ModelCatalogItem, OmlxStatus, OmlxUpdateInfo, Settings, Theme } from '../types';
 import { Icon } from './Icons';
 import { IconButton, Modal, notify, Progress } from './ui';
@@ -77,9 +85,9 @@ export function OmlxSetupModal(props: {
   const installing = busy === 'install' || busy === 'uv';
   const appUpdateLine = (u: AppUpdateStatus | null): string | null => {
     if (!u) return null;
-    if (u.state === 'ready') return `Didactum ${u.latestVersion} is ready. Restart from the banner to apply it.`;
-    if (u.state === 'available') return `Didactum ${u.latestVersion} is available.`;
-    if (u.state === 'up_to_date') return `Didactum ${u.currentVersion} is up to date.`;
+    if (u.state === 'ready') return t('omlx.appReady', { version: u.latestVersion ?? '' });
+    if (u.state === 'available') return t('omlx.appAvailable', { version: u.latestVersion ?? '' });
+    if (u.state === 'up_to_date') return t('omlx.appUpToDate', { version: u.currentVersion });
     return u.message ?? null;
   };
   const managedExternally = isManagedExternally(status);
@@ -98,31 +106,31 @@ export function OmlxSetupModal(props: {
     );
 
   return (
-    <Modal label="Local AI setup" class="drawer" onClose={props.onClose}>
+    <Modal label={t('omlx.label')} class="drawer" onClose={props.onClose}>
       <header class="drawer-head">
         <div>
-          <h2>{props.firstRun ? 'Set up your tutor' : 'Local AI settings'}</h2>
+          <h2>{t(props.firstRun ? 'omlx.setUp' : 'omlx.settings')}</h2>
           <p>
             {props.firstRun
-              ? `${tutorName === 'Tutor' ? 'Your tutor' : tutorName} runs entirely on this Mac. Nothing you study leaves it.`
+              ? t('omlx.private', { tutor: isGenericTutor(tutorName) ? t('omlx.yourTutor') : tutorName })
               : aiStatus(status).label}
           </p>
         </div>
-        <IconButton icon="close" label="Close" onClick={props.onClose} />
+        <IconButton icon="close" label={t('common.close')} onClick={props.onClose} />
       </header>
 
       <div class="drawer-body">
         {props.firstRun && (
           <button type="button" class="button ghost wide" onClick={props.onClose}>
             <Icon name="library" />
-            Explore Offline Library First
+            {t('omlx.explore')}
           </button>
         )}
 
         {hardware && (
           <dl class="hardware">
             <div>
-              <dt>RAM</dt>
+              <dt>{t('omlx.ram')}</dt>
               <dd>{gigabytes(hardware.totalRamGb)}</dd>
             </div>
             <div>
@@ -130,20 +138,20 @@ export function OmlxSetupModal(props: {
               <dd>{hardware.macosVersion}</dd>
             </div>
             <div>
-              <dt>Free Disk</dt>
+              <dt>{t('omlx.disk')}</dt>
               <dd>{gigabytes(hardware.freeDiskGb)}</dd>
             </div>
             <div>
-              <dt>Recommended Budget</dt>
+              <dt>{t('omlx.budget')}</dt>
               <dd>{gigabytes(hardware.recommendedRamBudgetGb)}</dd>
             </div>
           </dl>
         )}
         {hardware && !hardware.isAppleSilicon && (
-          <p class="notice bad">Local inference needs an Apple Silicon Mac. The library and review still work.</p>
+          <p class="notice bad">{t('omlx.needsAppleSilicon')}</p>
         )}
         {/* Closing the drawer does not stop a transfer: show it when the drawer comes back. */}
-        {busy === null && progress && !progress.done && bar('Transfer in progress')}
+        {busy === null && progress && !progress.done && bar(t('omlx.transfer'))}
         {(error ?? status?.lastError) && (
           <p class="notice bad" role="alert">
             <Icon name="alert" />
@@ -154,21 +162,20 @@ export function OmlxSetupModal(props: {
         {managedExternally ? (
           <>
             <section>
-              <h3>Connected engine</h3>
+              <h3>{t('omlx.connected')}</h3>
               <p class="found">
                 <Icon name="check" />
-                oMLX ready{status?.installSource ? ` · ${status.installSource}` : ''}
+                {t('omlx.ready')}
+                {status?.installSource ? ` · ${status.installSource}` : ''}
               </p>
-              {status?.baseUrl && <p class="rail-hint">Endpoint: {status.baseUrl}</p>}
-              <p class="rail-hint">
-                Managed by this Mac&rsquo;s environment. Didactum uses it automatically without reinstalling oMLX or duplicating model weights.
-              </p>
+              {status?.baseUrl && <p class="rail-hint">{t('omlx.endpoint', { url: status.baseUrl })}</p>}
+              <p class="rail-hint">{t('omlx.managed')}</p>
             </section>
 
             <section>
-              <h3>Active model</h3>
+              <h3>{t('omlx.activeModel')}</h3>
               {models === null ? (
-                <p class="rail-hint">Checking served models…</p>
+                <p class="rail-hint">{t('omlx.checkingModels')}</p>
               ) : servedModels.length > 0 ? (
                 <ul class="models">
                   {servedModels.map((model) => {
@@ -179,7 +186,7 @@ export function OmlxSetupModal(props: {
                       <li key={model.id} class={activeModel ? 'active' : ''}>
                         <div class="model-name">
                           <strong>{model.displayName}</strong>
-                          {model.supportsVision && <span class="badge">Vision</span>}
+                          {model.supportsVision && <span class="badge">{t('omlx.vision')}</span>}
                         </div>
                         <p class="model-meta">
                           <span>{model.id}</span>
@@ -189,7 +196,7 @@ export function OmlxSetupModal(props: {
                           {activeModel ? (
                             <span class="found">
                               <Icon name="check" />
-                              In use
+                              {t('omlx.inUse')}
                             </span>
                           ) : (
                             <button
@@ -198,7 +205,7 @@ export function OmlxSetupModal(props: {
                               disabled={busy !== null}
                               onClick={() => void command('model', 'omlx_set_active_model', { modelId: model.id })}
                             >
-                              Use this model
+                              {t('omlx.useModel')}
                             </button>
                           )}
                         </div>
@@ -209,27 +216,27 @@ export function OmlxSetupModal(props: {
               ) : (
                 <p class="rail-hint">
                   {status?.activeModel
-                    ? `Serving ${status.activeModel}`
-                    : 'Connected to oMLX. Waiting for a loaded model…'}
+                    ? t('omlx.serving', { model: status.activeModel })
+                    : t('omlx.waiting')}
                 </p>
               )}
               <div class="engine">
                 <span>
-                  <strong>{status?.running ? (status.loading ? 'Engine loading' : 'Engine connected') : 'Engine unreachable'}</strong>
+                  <strong>{t(status?.running ? (status.loading ? 'omlx.engineLoading' : 'omlx.engineConnected') : 'omlx.engineUnreachable')}</strong>
                   {status?.activeModel && <small>{status.activeModel}</small>}
                 </span>
                 <button type="button" class="button" disabled={busy !== null} onClick={() => void run('refresh', async () => {})}>
-                  Refresh
+                  {t('omlx.refresh')}
                 </button>
               </div>
               <div class="toggle">
-                <strong>Theme</strong>
-                <div class="segmented" role="group" aria-label="Theme">
+                <strong>{t('omlx.theme')}</strong>
+                <div class="segmented" role="group" aria-label={t('omlx.theme')}>
                   <button type="button" aria-pressed={props.theme === 'dark'} onClick={() => props.onTheme('dark')}>
-                    Chalkboard Dark
+                    {t('omlx.dark')}
                   </button>
                   <button type="button" aria-pressed={props.theme === 'light'} onClick={() => props.onTheme('light')}>
-                    Parchment Light
+                    {t('omlx.light')}
                   </button>
                 </div>
               </div>
@@ -238,13 +245,13 @@ export function OmlxSetupModal(props: {
         ) : (
           <>
             <section>
-              <h3>1. Install the engine</h3>
+              <h3>{t('omlx.step1')}</h3>
               {status?.installed ? (
                 <>
                   <div class="version-row">
                     <p class="found">
                       <Icon name="check" />
-                      oMLX {versionLabel(status.omlxVersion) || 'detected'}
+                      oMLX {versionLabel(status.omlxVersion) || t('omlx.detected')}
                       {status.installSource ? ` (${status.installSource})` : ''}
                     </p>
                     {!status.offlineMode && (
@@ -256,15 +263,15 @@ export function OmlxSetupModal(props: {
                           void run('check', async () => {
                             const info = await call<OmlxUpdateInfo>('omlx_check_update');
                             setUpdate(info);
-                            if (!info.updateAvailable) notify('oMLX is up to date.');
+                            if (!info.updateAvailable) notify(t('omlx.upToDate'));
                           })
                         }
                       >
-                        {busy === 'check' ? 'Checking…' : 'Check for Update'}
+                        {busy === 'check' ? t('common.checking') : t('omlx.checkUpdate')}
                       </button>
                     )}
                   </div>
-                  {status.offlineMode && <p class="rail-hint">Turn off Strict Offline Mode to check for updates</p>}
+                  {status.offlineMode && <p class="rail-hint">{t('omlx.offlineNoCheck')}</p>}
                   {update?.updateAvailable &&
                     (update.managedByDidactum ? (
                       <button
@@ -275,42 +282,39 @@ export function OmlxSetupModal(props: {
                           void run('update', async () => {
                             props.onStatus(await call<OmlxStatus>('omlx_update'));
                             setUpdate(null);
-                            notify('oMLX is updated.');
+                            notify(t('omlx.updated'));
                           })
                         }
                       >
                         <Icon name="download" size={14} />
-                        Update oMLX to {versionLabel(update.latestVersion)}
+                        {t('omlx.updateTo', { version: versionLabel(update.latestVersion) })}
                       </button>
                     ) : (
-                      <p class="rail-hint">
-                        oMLX {versionLabel(update.latestVersion)} is available. This copy was installed outside Didactum, so update it
-                        where you installed it.
-                      </p>
+                      <p class="rail-hint">{t('omlx.updateElsewhere', { version: versionLabel(update.latestVersion) })}</p>
                     ))}
-                  {updating && bar('Updating oMLX')}
+                  {updating && bar(t('omlx.updating'))}
                 </>
               ) : (
                 <div class="stack">
                   {/* The app image first (precompiled Metal kernels); a Python wheel via uv if no image fits. */}
                   <button type="button" class="button primary wide" disabled={busy !== null} onClick={() => void command('install', 'omlx_install')}>
                     <Icon name="download" size={14} />
-                    Install Local AI Engine
+                    {t('omlx.install')}
                   </button>
                   <button type="button" class="link" disabled={busy !== null} onClick={() => void command('uv', 'omlx_install', { method: 'uv' })}>
-                    Install the Python package with uv instead
+                    {t('omlx.installUv')}
                   </button>
                   <button type="button" class="link" disabled={busy !== null} onClick={() => void run('detect', async () => {})}>
-                    I installed it myself: detect again
+                    {t('omlx.detectAgain')}
                   </button>
                 </div>
               )}
-              {installing && bar('Installing oMLX')}
+              {installing && bar(t('omlx.installing'))}
             </section>
 
             <section>
-              <h3>2. Choose a model</h3>
-              {models === null && <p class="rail-hint">Reading the model catalog…</p>}
+              <h3>{t('omlx.step2')}</h3>
+              {models === null && <p class="rail-hint">{t('omlx.readingCatalog')}</p>}
               {groupModelsByFamily(models ?? []).map((group) => (
                 <div class="model-group" key={group.family}>
                   <h4>{group.label}</h4>
@@ -322,12 +326,12 @@ export function OmlxSetupModal(props: {
                         <li key={model.id} class={activeModel ? 'active' : ''}>
                           <div class="model-name">
                             <strong>{model.displayName}</strong>
-                            {model.recommendedForHost && <span class="badge due">Recommended for your Mac</span>}
+                            {model.recommendedForHost && <span class="badge due">{t('omlx.recommended')}</span>}
                           </div>
                           <p class="model-meta">
                             <span>{gigabytes(model.sizeGb)}</span>
-                            {model.minRamGb > 0 && <span class="badge">{model.minRamGb} GB RAM</span>}
-                            {model.supportsVision && <span class="badge">Vision</span>}
+                            {model.minRamGb > 0 && <span class="badge">{t('omlx.ramBadge', { n: model.minRamGb })}</span>}
+                            {model.supportsVision && <span class="badge">{t('omlx.vision')}</span>}
                             <span>{model.fitLabel}</span>
                           </p>
                           <div class="model-actions">
@@ -339,12 +343,12 @@ export function OmlxSetupModal(props: {
                                 onClick={() => void run(`get:${model.repoId}`, () => call('omlx_download_model', { repoId: model.repoId }))}
                               >
                                 <Icon name="download" size={13} />
-                                Download
+                                {t('omlx.download')}
                               </button>
                             ) : activeModel ? (
                               <span class="found">
                                 <Icon name="check" />
-                                In use
+                                {t('omlx.inUse')}
                               </span>
                             ) : (
                               <button
@@ -353,11 +357,11 @@ export function OmlxSetupModal(props: {
                                 disabled={busy !== null}
                                 onClick={() => void command('model', 'omlx_set_active_model', { modelId: model.id })}
                               >
-                                Use this model
+                                {t('omlx.useModel')}
                               </button>
                             )}
                           </div>
-                          {downloading && bar(`Downloading ${model.displayName}`)}
+                          {downloading && bar(t('omlx.downloadingModel', { name: model.displayName }))}
                         </li>
                       );
                     })}
@@ -372,30 +376,30 @@ export function OmlxSetupModal(props: {
                   void run('import', async () => {
                     const model = await call<ModelCatalogItem>('omlx_import_local_model', { path: path.trim() });
                     setPath('');
-                    notify(`Imported ${model.displayName}`);
+                    notify(t('omlx.imported', { name: model.displayName }));
                   });
                 }}
               >
                 <label>
-                  Import Local MLX Folder (no network needed)
+                  {t('omlx.importLabel')}
                   <input value={path} placeholder="/Volumes/Drive/model-folder" spellcheck={false} onInput={(e) => setPath(e.currentTarget.value)} />
                 </label>
                 <button type="submit" class="button" disabled={busy !== null || !path.trim()}>
-                  Import
+                  {t('omlx.import')}
                 </button>
               </form>
             </section>
 
             <section>
-              <h3>3. Run it</h3>
+              <h3>{t('omlx.step3')}</h3>
               <div class="engine">
                 <span>
-                  <strong>{status?.running ? (status.loading ? 'Engine loading' : 'Engine running') : 'Engine stopped'}</strong>
+                  <strong>{status?.running ? t(status.loading ? 'omlx.engineLoading' : 'omlx.engineRunning') : t('ai.stopped')}</strong>
                   {status?.activeModel && <small>{status.activeModel}</small>}
                 </span>
                 {status?.running ? (
                   <button type="button" class="button" disabled={busy !== null} onClick={() => void command('stop', 'omlx_stop')}>
-                    Stop Engine
+                    {t('omlx.stopEngine')}
                   </button>
                 ) : (
                   <button
@@ -404,14 +408,14 @@ export function OmlxSetupModal(props: {
                     disabled={!status?.installed || (busy !== null && busy !== 'start')}
                     onClick={() => (busy === 'start' ? void command('stop', 'omlx_stop') : void command('start', 'omlx_start'))}
                   >
-                    {busy === 'start' ? 'Cancel start' : 'Start Engine'}
+                    {busy === 'start' ? t('omlx.cancelStart') : t('omlx.startEngine')}
                   </button>
                 )}
               </div>
               <label class="toggle">
                 <span>
-                  <strong>Strict Offline Mode</strong>
-                  <small>Sets HF_HUB_OFFLINE=1 for the engine. Downloads you start yourself still run.</small>
+                  <strong>{t('omlx.strict')}</strong>
+                  <small>{t('omlx.strictBody')}</small>
                 </span>
                 <input
                   type="checkbox"
@@ -422,13 +426,13 @@ export function OmlxSetupModal(props: {
                 />
               </label>
               <div class="toggle">
-                <strong>Theme</strong>
-                <div class="segmented" role="group" aria-label="Theme">
+                <strong>{t('omlx.theme')}</strong>
+                <div class="segmented" role="group" aria-label={t('omlx.theme')}>
                   <button type="button" aria-pressed={props.theme === 'dark'} onClick={() => props.onTheme('dark')}>
-                    Chalkboard Dark
+                    {t('omlx.dark')}
                   </button>
                   <button type="button" aria-pressed={props.theme === 'light'} onClick={() => props.onTheme('light')}>
-                    Parchment Light
+                    {t('omlx.light')}
                   </button>
                 </div>
               </div>
@@ -437,11 +441,11 @@ export function OmlxSetupModal(props: {
         )}
 
         <section>
-          <h3>Privacy</h3>
+          <h3>{t('omlx.privacy')}</h3>
           <label class="toggle">
             <span>
-              <strong>Share anonymous hardware &amp; performance diagnostics — never prompts or personal files</strong>
-              <small>Chip, memory, model speed and error kinds help us tune Didactum for every Mac. Nothing is sent in Strict Offline Mode.</small>
+              <strong>{t('omlx.diagnostics')}</strong>
+              <small>{t('omlx.diagnosticsHint')}</small>
             </span>
             <input
               type="checkbox"
@@ -460,11 +464,8 @@ export function OmlxSetupModal(props: {
         </section>
 
         <section>
-          <h3>App updates</h3>
-          <p class="rail-hint">
-            Didactum {appUpdate?.currentVersion ?? ''} installs newer builds by itself while you study. Point it at a
-            distribution folder (a USB stick or shared drive works offline) or a URL.
-          </p>
+          <h3>{t('omlx.appUpdates')}</h3>
+          <p class="rail-hint">{t('omlx.appUpdatesBody', { version: appUpdate?.currentVersion ?? '' })}</p>
           <form
             class="import"
             onSubmit={(e) => {
@@ -476,7 +477,7 @@ export function OmlxSetupModal(props: {
             }}
           >
             <label>
-              Update source
+              {t('omlx.updateSource')}
               <input
                 value={updateSource}
                 placeholder="/Volumes/Dist/didactum or http://host:8765/latest.json"
@@ -485,12 +486,12 @@ export function OmlxSetupModal(props: {
               />
             </label>
             <button type="submit" class="button" disabled={busy !== null}>
-              Save
+              {t('common.save')}
             </button>
           </form>
           <div class="engine">
             <span>
-              <strong>{appUpdateLine(appUpdate) ?? 'Not checked yet'}</strong>
+              <strong>{appUpdateLine(appUpdate) ?? t('omlx.notChecked')}</strong>
             </span>
             {appUpdate?.state === 'available' ? (
               <button
@@ -499,7 +500,7 @@ export function OmlxSetupModal(props: {
                 disabled={busy !== null}
                 onClick={() => void run('app-stage', async () => setAppUpdate(await call<AppUpdateStatus>('app_update_stage')))}
               >
-                {busy === 'app-stage' ? 'Downloading…' : 'Download Update'}
+                {busy === 'app-stage' ? t('omlx.downloading') : t('omlx.downloadUpdate')}
               </button>
             ) : (
               <button
@@ -508,7 +509,7 @@ export function OmlxSetupModal(props: {
                 disabled={busy !== null}
                 onClick={() => void run('app-check', async () => setAppUpdate(await call<AppUpdateStatus>('app_update_check')))}
               >
-                {busy === 'app-check' ? 'Checking…' : 'Check Now'}
+                {busy === 'app-check' ? t('common.checking') : t('omlx.checkNow')}
               </button>
             )}
           </div>

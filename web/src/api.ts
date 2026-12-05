@@ -75,6 +75,7 @@ export const EVENTS = {
   airdropWarning: `${BRAND.MSG_PREFIX}airdrop-warning`,
   appUpdateReady: `${BRAND.MSG_PREFIX}app-update-ready`,
   profileSwitched: `${BRAND.MSG_PREFIX}profile-switched`,
+  languageChanged: `${BRAND.MSG_PREFIX}language-changed`,
 } as const;
 
 /** A native menu pick (`{ action: 'kiosk_toggle' }`) forwarded by the desktop shell. */
@@ -96,6 +97,8 @@ export interface EventHandlers {
   /** The AirDrop watcher cannot see Downloads (privacy permission) or similar. */
   airdropWarning?: (warning: { message: string }) => void;
   /** A newer build is verified and waiting for a restart. */
+  /** The learner's language changed, from Settings or from the tutor. */
+  languageChanged?: (change: { locale: string; dir: 'ltr' | 'rtl' }) => void;
   appUpdateReady?: (update: AppUpdateReady) => void;
   /** Another learner is active: everything learner-specific must be reloaded. */
   profileSwitched?: (event: { profile: ProfileSummary }) => void;
@@ -117,6 +120,7 @@ export function subscribeEvents(handlers: EventHandlers): () => void {
     [EVENTS.airdropWarning, handlers.airdropWarning],
     [EVENTS.appUpdateReady, handlers.appUpdateReady],
     [EVENTS.profileSwitched, handlers.profileSwitched],
+    [EVENTS.languageChanged, handlers.languageChanged],
   ];
 
   if (isTauri()) {

@@ -2,6 +2,7 @@ include!(concat!(env!("OUT_DIR"), "/brand_generated.rs"));
 
 pub mod constants;
 pub mod error;
+pub mod locale;
 pub mod types;
 pub mod validation;
 

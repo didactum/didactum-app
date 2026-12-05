@@ -519,7 +519,7 @@ fn is_doctype_ci(declaration: &str) -> bool {
 
 fn wrap_html_fragment(fragment: &str) -> String {
     format!(
-        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Didactum Explainer</title>\n</head>\n<body>\n{fragment}\n</body>\n</html>\n"
+        "<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Didactum Explainer</title>\n</head>\n<body>\n{fragment}\n</body>\n</html>\n"
     )
 }
 
@@ -1362,7 +1362,8 @@ mod tests {
         assert!(report.wrapped_fragment);
         assert_eq!(report.total_stripped(), 0);
         assert!(report.html.starts_with("<!doctype html>"));
-        assert!(report.html.contains("<html lang=\"en\">"));
+        // No `lang`: the runtime gives the page the learner's language when it is served.
+        assert!(report.html.contains("<html>\n<head>"));
         assert!(report.html.contains("<didactum-plot data-fn=\"sin(x)\"></didactum-plot>"));
         assert!(report.html.contains("</html>"));
     }

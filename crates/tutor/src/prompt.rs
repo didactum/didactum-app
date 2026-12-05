@@ -1,3 +1,4 @@
+use protocol::locale::{resolve_locale, Locale};
 use protocol::types::{ExplainerSummary, LearnerProfile};
 
 use crate::tools::{LibraryOutline, SyllabusOutline};
@@ -120,7 +121,28 @@ fn push_learner_profile(prompt: &mut String, profile: Option<&LearnerProfile>) {
         profile.sources,
         profile.hates,
         profile.risk,
-        profile.language,
+        language_label(&profile.language),
+    ));
+    push_language_directive(prompt, resolve_locale(&profile.language));
+}
+
+fn language_label(raw: &str) -> String {
+    let locale = resolve_locale(raw);
+    let direction = if locale.rtl { "right-to-left" } else { "left-to-right" };
+    format!("{} ({}, {}, {direction})", locale.english, locale.native, locale.code)
+}
+
+/// What the language bracket means for everything the tutor writes. Varies with the
+/// profile, so it lives after the static prefix and never breaks its cache.
+fn push_language_directive(prompt: &mut String, locale: Locale) {
+    let (name, code, dir) = (locale.english, locale.code, locale.dir());
+    prompt.push_str(&format!(
+        "\n[LANGUAGE]\nReply to me in {name}. Write every lesson, quiz, flashcard deck and stepper you build in {name} too: open each explainer with `<html lang=\"{code}\" dir=\"{dir}\">`, and write the visible text inside `<didactum-quiz>`, `<didactum-flashcards>` and `<didactum-stepper>` (questions, options, explanations, card faces, hints, step titles) in {name}. Keep JSON keys, `data-fn` formulas, math notation and code exactly as the Study Kit rules give them: they stay Latin and left-to-right.{}\n",
+        if locale.rtl {
+            " In this right-to-left page, use logical CSS (`margin-inline-start`, `text-align: start`) instead of left/right, and wrap inline math or code inside sentences in `<bdi dir=\"ltr\">`."
+        } else {
+            ""
+        }
     ));
 }
 
@@ -292,6 +314,24 @@ mod tests {
         let at = |needle: &str| with.find(needle).unwrap_or_else(|| panic!("missing {needle}"));
         assert!(at("[LEARNER PROFILE]") < at("[ACTIVE SYLLABUS]"));
         assert!(at("- Physics: Optics & Waves") < at("## Current Library Context"));
+    }
+
+    #[test]
+    fn the_language_bracket_directs_replies_and_lessons_after_the_cached_prefix() {
+        let profile = LearnerProfile { language: "ar".into(), ..Default::default() };
+        let prompt = build_system_prompt_with_profile(&LibraryOutline::default(), None, Some(&profile));
+        assert!(prompt.starts_with(DIDACTUM_STATIC_SYSTEM_PROMPT));
+        assert!(prompt.contains("language: Arabic (العربية, ar, right-to-left)"));
+        let directive = &prompt[prompt.find("[LANGUAGE]").expect("language directive")..];
+        assert!(directive.contains("Reply to me in Arabic"));
+        assert!(directive.contains("<html lang=\"ar\" dir=\"rtl\">"));
+        assert!(directive.contains("<bdi dir=\"ltr\">"));
+
+        // A legacy free-text value still resolves; a left-to-right language gets no RTL advice.
+        let legacy = LearnerProfile { language: "Japanese".into(), ..Default::default() };
+        let prompt = build_system_prompt_with_profile(&LibraryOutline::default(), None, Some(&legacy));
+        assert!(prompt.contains("<html lang=\"ja\" dir=\"ltr\">"));
+        assert!(!prompt.contains("<bdi"));
     }
 
     #[test]

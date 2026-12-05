@@ -150,6 +150,11 @@ async fn serves_a_showing_with_bootstrap_and_offline_csp() {
     ] {
         assert!(html.contains(needle), "{needle}");
     }
+    // English until the learner picks a language; the next load boots with theirs.
+    assert!(html.contains("\"locale\":\"en\",\"dir\":\"ltr\""), "{html}");
+    server.registry.set_locale("Arabic");
+    let arabic = String::from_utf8(get(port, &format!("{base}/")).await.body).unwrap();
+    assert!(arabic.contains("\"locale\":\"ar\",\"dir\":\"rtl\""), "{arabic}");
     for path in [
         format!("/__didactum/kit.{version}.css"),
         format!("/__didactum/runtime.{version}.js"),

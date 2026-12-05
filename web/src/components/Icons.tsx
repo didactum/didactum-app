@@ -41,6 +41,7 @@ const PATHS = {
   user: 'M12 4a4 4 0 1 0 0 8 4 4 0 0 0 0-8ZM4 21a8 8 0 0 1 16 0',
   copy: 'M9 9h11v11H9zM5 15V4h11',
   airdrop: 'M12 13.5v.1M8.6 16.9a4.8 4.8 0 1 1 6.8 0M5.8 19.7a8.8 8.8 0 1 1 12.4 0',
+  globe: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18ZM3.5 9h17M3.5 15h17M12 3c-2.4 2.6-3.6 5.6-3.6 9s1.2 6.4 3.6 9M12 3c2.4 2.6 3.6 5.6 3.6 9s-1.2 6.4-3.6 9',
 } as const;
 
 export type IconName = keyof typeof PATHS;
@@ -58,6 +59,7 @@ export function Icon({ name, size = 16, class: className }: { name: IconName; si
       stroke-linecap="round"
       stroke-linejoin="round"
       aria-hidden="true"
+      data-icon={name}
     >
       <path d={PATHS[name]} />
     </svg>

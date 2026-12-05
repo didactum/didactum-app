@@ -2,12 +2,19 @@
 
 import { useEffect, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
-import { BRACKETS, bracketPreview, profilePayload } from '../lib/profile';
+import { t } from '../i18n';
+import { isGenericTutor } from '../lib/format';
+import { BRACKETS, bracketPreview, editableProfile, profilePayload } from '../lib/profile';
 import type { LearnerProfile } from '../types';
 import { Icon } from './Icons';
 import { IconButton, Modal, notify } from './ui';
 
-export function LearnerProfileModal(props: { tutorName: string; onClose: () => void }) {
+export function LearnerProfileModal(props: {
+  tutorName: string;
+  onClose: () => void;
+  /** The profile as stored, after every save: the app follows its language. */
+  onSaved?: (profile: LearnerProfile) => void;
+}) {
   const [saved, setSaved] = useState<LearnerProfile | null>(null);
   const [draft, setDraft] = useState<LearnerProfile | null>(null);
   const [busy, setBusy] = useState(false);
@@ -15,7 +22,8 @@ export function LearnerProfileModal(props: { tutorName: string; onClose: () => v
 
   useEffect(() => {
     call<LearnerProfile>('get_learner_profile').then(
-      (profile) => {
+      (stored) => {
+        const profile = editableProfile(stored);
         setSaved(profile);
         setDraft(profile);
       },
@@ -23,14 +31,17 @@ export function LearnerProfileModal(props: { tutorName: string; onClose: () => v
     );
   }, []);
 
-  const save = async (next: LearnerProfile, done: string) => {
+  const save = async (next: LearnerProfile, done: 'profile.saved' | 'profile.resetDone') => {
     setBusy(true);
     setError(null);
     try {
-      const stored = await call<LearnerProfile>('update_learner_profile', { ...profilePayload(next), configured: true });
+      const stored = editableProfile(
+        await call<LearnerProfile>('update_learner_profile', { ...profilePayload(next), configured: true }),
+      );
       setSaved(stored);
       setDraft(stored);
-      notify(done);
+      props.onSaved?.(stored);
+      notify(t(done));
     } catch (reason) {
       setError(errorText(reason));
     } finally {
@@ -41,16 +52,13 @@ export function LearnerProfileModal(props: { tutorName: string; onClose: () => v
   const dirty = draft !== null && saved !== null && BRACKETS.some(({ key }) => draft[key] !== saved[key]);
 
   return (
-    <Modal label="My Profile" class="drawer" onClose={props.onClose}>
+    <Modal label={t('profile.title')} class="drawer" onClose={props.onClose}>
       <header class="drawer-head">
         <div>
-          <h2>My Profile</h2>
-          <p>
-            These brackets tell {props.tutorName === 'Tutor' ? 'your tutor' : props.tutorName} who it is teaching. You change the
-            brackets, never the tutor.
-          </p>
+          <h2>{t('profile.title')}</h2>
+          <p>{t('profile.intro', { tutor: isGenericTutor(props.tutorName) ? t('profile.yourTutor') : props.tutorName })}</p>
         </div>
-        <IconButton icon="close" label="Close" onClick={props.onClose} />
+        <IconButton icon="close" label={t('common.close')} onClick={props.onClose} />
       </header>
 
       <div class="drawer-body">
@@ -61,26 +69,40 @@ export function LearnerProfileModal(props: { tutorName: string; onClose: () => v
           </p>
         )}
         {draft === null ? (
-          !error && <p class="rail-hint">Reading your profile…</p>
+          !error && <p class="rail-hint">{t('profile.reading')}</p>
         ) : (
           <>
             <form
               class="profile-form"
               onSubmit={(e) => {
                 e.preventDefault();
-                if (dirty && !busy) void save(draft, 'Profile saved.');
+                if (dirty && !busy) void save(draft, 'profile.saved');
               }}
             >
               {BRACKETS.map((field) => (
                 <label key={field.key} class="field">
-                  <span>{field.label}</span>
-                  <input
-                    value={draft[field.key]}
-                    placeholder={field.hint}
-                    maxLength={240}
-                    list={field.options ? `bracket-${field.key}` : undefined}
-                    onInput={(e) => setDraft({ ...draft, [field.key]: e.currentTarget.value })}
-                  />
+                  <span>{t(field.label)}</span>
+                  {field.choices ? (
+                    <select
+                      value={draft[field.key] || field.hint}
+                      onChange={(e) => setDraft({ ...draft, [field.key]: e.currentTarget.value })}
+                    >
+                      {field.choices.map((choice) => (
+                        <option key={choice.value} value={choice.value} lang={choice.value}>
+                          {choice.label}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      value={draft[field.key]}
+                      placeholder={field.hint}
+                      maxLength={240}
+                      dir="auto"
+                      list={field.options ? `bracket-${field.key}` : undefined}
+                      onInput={(e) => setDraft({ ...draft, [field.key]: e.currentTarget.value })}
+                    />
+                  )}
                   {field.options && (
                     <datalist id={`bracket-${field.key}`}>
                       {field.options.map((option) => (
@@ -95,24 +117,24 @@ export function LearnerProfileModal(props: { tutorName: string; onClose: () => v
                   type="button"
                   class="button ghost"
                   disabled={busy}
-                  title="Blank brackets fall back to the defaults shown in grey"
-                  onClick={() => void save({ ...draft, ...Object.fromEntries(BRACKETS.map((f) => [f.key, ''])) }, 'Brackets reset to defaults.')}
+                  title={t('profile.resetTitle')}
+                  onClick={() => void save({ ...draft, ...Object.fromEntries(BRACKETS.filter((f) => !f.choices).map((f) => [f.key, ''])) }, 'profile.resetDone')}
                 >
-                  Reset to defaults
+                  {t('profile.reset')}
                 </button>
                 <button type="submit" class="button primary" disabled={busy || !dirty}>
-                  {busy ? 'Saving…' : 'Save profile'}
+                  {busy ? t('profile.saving') : t('profile.save')}
                 </button>
               </div>
             </form>
 
-            <section class="bracket-preview" aria-label="Bracket preview">
-              <h3>What the tutor reads</h3>
+            <section class="bracket-preview" aria-label={t('profile.preview')}>
+              <h3>{t('profile.reads')}</h3>
               <dl>
                 {bracketPreview(draft).map((row) => (
                   <div key={row.key}>
                     <dt>{row.label}</dt>
-                    <dd class={row.blank ? 'blank' : undefined}>
+                    <dd class={row.blank ? 'blank' : undefined} dir="auto">
                       <span class="bracket">[</span>
                       {row.value}
                       <span class="bracket">]</span>
@@ -120,7 +142,7 @@ export function LearnerProfileModal(props: { tutorName: string; onClose: () => v
                   </div>
                 ))}
               </dl>
-              {!draft.configured && <p class="rail-hint">Not saved yet: the tutor will ask you three quick questions in chat, or save here.</p>}
+              {!draft.configured && <p class="rail-hint">{t('profile.notSaved')}</p>}
             </section>
           </>
         )}
