@@ -9,6 +9,11 @@ typedef NSApplicationTerminateReply (*DidactumTerminateIMP)(id, SEL, NSApplicati
 
 static _Atomic int32_t g_kiosk_locked = 0;
 static _Atomic(DidactumUnlockCallback) g_unlock_callback = NULL;
+/* Set only by the updater's own relaunch: the one terminate Kiosk Mode lets through. */
+static _Atomic int32_t g_updater_exit = 0;
+typedef void (*DidactumSleepCallback)(void);
+static _Atomic(DidactumSleepCallback) g_sleep_callback = NULL;
+static id<NSObject> g_sleep_observer = nil;
 
 // AirDrop policy, pushed from Rust (`kiosk::AIRDROP_UI_BUNDLE_IDS`). Main thread only for the set.
 static _Atomic int32_t g_kiosk_allow_airdrop = 1;
@@ -310,7 +315,7 @@ static NSApplicationTerminateReply didactum_application_should_terminate(
     SEL _cmd,
     NSApplication *sender
 ) {
-    if (atomic_load(&g_kiosk_locked) != 0) {
+    if (atomic_load(&g_kiosk_locked) != 0 && atomic_load(&g_updater_exit) == 0) {
         DidactumUnlockCallback cb = atomic_load(&g_unlock_callback);
         if (cb != NULL) {
             cb();
@@ -379,6 +384,44 @@ int32_t didactum_kiosk_is_locked(void) {
 
 void didactum_kiosk_set_unlock_callback(DidactumUnlockCallback cb) {
     atomic_store(&g_unlock_callback, cb);
+}
+
+/* The updater is exiting to relaunch a verified build: let that one terminate through. */
+void didactum_kiosk_allow_updater_exit(int32_t allow) {
+    atomic_store(&g_updater_exit, allow != 0 ? 1 : 0);
+}
+
+/* Seconds since the last keyboard, mouse or trackpad event in this login session. */
+double didactum_system_idle_seconds(void) {
+    CFTimeInterval idle = CGEventSourceSecondsSinceLastEventType(
+        kCGEventSourceStateCombinedSessionState, kCGAnyInputEventType);
+    return idle < 0 ? 0 : idle;
+}
+
+/* `cb` runs on the main thread when macOS announces it is about to sleep. Kept apart
+ * from the Kiosk observers, which come and go with the lock: this one lives as long as
+ * the app. Passing NULL removes it. */
+void didactum_set_sleep_callback(DidactumSleepCallback cb) {
+    atomic_store(&g_sleep_callback, cb);
+    didactum_run_on_main_sync(^{
+        NSNotificationCenter *wsNc = [[NSWorkspace sharedWorkspace] notificationCenter];
+        if (g_sleep_observer != nil) {
+            [wsNc removeObserver:g_sleep_observer];
+            g_sleep_observer = nil;
+        }
+        if (cb == NULL) {
+            return;
+        }
+        g_sleep_observer = [wsNc addObserverForName:NSWorkspaceWillSleepNotification
+                                             object:nil
+                                              queue:[NSOperationQueue mainQueue]
+                                         usingBlock:^(__unused NSNotification *note) {
+                                             DidactumSleepCallback current = atomic_load(&g_sleep_callback);
+                                             if (current != NULL) {
+                                                 current();
+                                             }
+                                         }];
+    });
 }
 
 void didactum_kiosk_install_terminate_guard(void) {

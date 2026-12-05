@@ -821,6 +821,30 @@ pub mod native {
         fn didactum_kiosk_is_main_thread() -> i32;
         fn didactum_kiosk_install_terminate_guard();
         fn didactum_kiosk_set_unlock_callback(cb: Option<extern "C" fn()>);
+        fn didactum_kiosk_allow_updater_exit(allow: i32);
+        fn didactum_system_idle_seconds() -> f64;
+        fn didactum_set_sleep_callback(cb: Option<extern "C" fn()>);
+    }
+
+    /// Lets the next terminate through the Kiosk guard. Only the updater's own relaunch
+    /// calls this; a learner's Cmd+Q stays blocked.
+    pub fn allow_updater_exit(allow: bool) {
+        // SAFETY: Atomically stores a flag read by `applicationShouldTerminate:`.
+        unsafe { didactum_kiosk_allow_updater_exit(i32::from(allow)) };
+    }
+
+    /// Time since the last keyboard, mouse or trackpad event in this login session.
+    pub fn system_idle() -> Option<std::time::Duration> {
+        // SAFETY: A pure CoreGraphics query, safe from any thread.
+        let secs = unsafe { didactum_system_idle_seconds() };
+        secs.is_finite().then(|| std::time::Duration::from_secs_f64(secs.max(0.0)))
+    }
+
+    /// `cb` runs on the main thread when macOS is about to sleep (`None` removes it).
+    pub fn set_sleep_callback(cb: Option<extern "C" fn()>) {
+        // SAFETY: The shim stores the pointer atomically and registers its observer on the
+        // main thread.
+        unsafe { didactum_set_sleep_callback(cb) };
     }
 
     /// Pushes the AirDrop allowlist (owned by [`AIRDROP_UI_BUNDLE_IDS`]) and the flag to AppKit.

@@ -286,9 +286,9 @@ export const ja: Messages = {
   'airdrop.staged': 'この回答が終わったら{files}を学習します。',
 
   'update.ready': 'Didactum v{version} の準備ができました',
-  'update.later': 'あとで',
+  'update.whenAway': '終了時や離席中にインストールされます',
   'update.restarting': '再起動中…',
-  'update.restart': '再起動して適用',
+  'update.restart': '今すぐ再起動',
 
   'kiosk.title': 'キオスクモード',
   'kiosk.unlockTitle': 'キオスクモードを解除',
@@ -404,7 +404,7 @@ export const ja: Messages = {
   'omlx.downloading': 'ダウンロード中…',
   'omlx.downloadUpdate': 'アップデートをダウンロード',
   'omlx.checkNow': '今すぐ確認',
-  'omlx.appReady': 'Didactum {version} の準備ができました。バナーから再起動して適用してください。',
+  'omlx.appReady': 'Didactum {version} の準備ができました。Didactum の終了時、Mac のスリープ時、または 10 分間使われていないときに自動でインストールされます。',
   'omlx.appAvailable': 'Didactum {version} が利用できます。',
   'omlx.appUpToDate': 'Didactum {version} は最新です。',
 

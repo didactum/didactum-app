@@ -286,9 +286,9 @@ export const hi: Messages = {
   'airdrop.staged': 'यह जवाब पूरा होते ही {files} पढ़ी जाएँगी।',
 
   'update.ready': 'Didactum v{version} तैयार है',
-  'update.later': 'बाद में',
+  'update.whenAway': 'बंद करने या दूर जाने पर इंस्टॉल होगा',
   'update.restarting': 'फिर से शुरू हो रहा है…',
-  'update.restart': 'लागू करने के लिए फिर से शुरू करें',
+  'update.restart': 'अभी फिर से शुरू करें',
 
   'kiosk.title': 'कियोस्क मोड',
   'kiosk.unlockTitle': 'कियोस्क मोड अनलॉक करें',
@@ -404,7 +404,7 @@ export const hi: Messages = {
   'omlx.downloading': 'डाउनलोड हो रहा है…',
   'omlx.downloadUpdate': 'अपडेट डाउनलोड करें',
   'omlx.checkNow': 'अभी जाँचें',
-  'omlx.appReady': 'Didactum {version} तैयार है। लागू करने के लिए बैनर से फिर से शुरू करें।',
+  'omlx.appReady': 'Didactum {version} तैयार है। Didactum बंद होने, Mac के स्लीप में जाने या 10 मिनट तक उपयोग न होने पर यह अपने आप इंस्टॉल हो जाएगा।',
   'omlx.appAvailable': 'Didactum {version} उपलब्ध है।',
   'omlx.appUpToDate': 'Didactum {version} नवीनतम है।',
 

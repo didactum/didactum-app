@@ -286,9 +286,9 @@ export const zhHans: Messages = {
   'airdrop.staged': '本次回答结束后将学习{files}。',
 
   'update.ready': 'Didactum v{version} 已就绪',
-  'update.later': '稍后',
+  'update.whenAway': '退出或离开时自动安装',
   'update.restarting': '正在重新启动…',
-  'update.restart': '重新启动以应用',
+  'update.restart': '立即重新启动',
 
   'kiosk.title': '展台模式',
   'kiosk.unlockTitle': '解锁展台模式',
@@ -404,7 +404,7 @@ export const zhHans: Messages = {
   'omlx.downloading': '正在下载…',
   'omlx.downloadUpdate': '下载更新',
   'omlx.checkNow': '立即检查',
-  'omlx.appReady': 'Didactum {version} 已就绪。从横幅重新启动即可应用。',
+  'omlx.appReady': 'Didactum {version} 已就绪。Didactum 退出、Mac 睡眠或 10 分钟无人使用时会自动安装。',
   'omlx.appAvailable': 'Didactum {version} 可用。',
   'omlx.appUpToDate': 'Didactum {version} 已是最新版本。',
 

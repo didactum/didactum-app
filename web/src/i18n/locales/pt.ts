@@ -286,9 +286,9 @@ export const pt: Messages = {
   'airdrop.staged': '{files} serão estudados quando esta resposta terminar.',
 
   'update.ready': 'Didactum v{version} está pronto',
-  'update.later': 'Depois',
+  'update.whenAway': 'Instala quando você sai ou se ausenta',
   'update.restarting': 'Reiniciando…',
-  'update.restart': 'Reiniciar para aplicar',
+  'update.restart': 'Reiniciar agora',
 
   'kiosk.title': 'Modo quiosque',
   'kiosk.unlockTitle': 'Desbloquear o modo quiosque',
@@ -404,7 +404,7 @@ export const pt: Messages = {
   'omlx.downloading': 'Baixando…',
   'omlx.downloadUpdate': 'Baixar atualização',
   'omlx.checkNow': 'Verificar agora',
-  'omlx.appReady': 'O Didactum {version} está pronto. Reinicie pelo aviso para aplicar.',
+  'omlx.appReady': 'O Didactum {version} está pronto. Ele se instala sozinho quando o Didactum é fechado, o Mac entra em repouso ou ninguém o usa por 10 minutos.',
   'omlx.appAvailable': 'O Didactum {version} está disponível.',
   'omlx.appUpToDate': 'O Didactum {version} está atualizado.',
 

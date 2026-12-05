@@ -1618,3 +1618,286 @@ async fn frontend_errors_are_scrubbed_capped_and_forgotten_when_sharing_stops() 
     assert_eq!(state.machine_db.diagnostics_len().unwrap(), 0, "turning sharing off drops reports");
     assert_eq!(state.machine_db.telemetry_queue_len().unwrap(), 0, "and queued events");
 }
+
+/* ---------------- silent updates ---------------- */
+
+mod silent_updates {
+    use super::*;
+    use didactum_desktop_lib::commands::{apply_staged_update, resume_after_update};
+    use didactum_desktop_lib::updater::{self, Trigger};
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+
+    fn script(path: &Path, body: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn fake_app(app: &Path, version: &str) {
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        std::fs::write(
+            app.join("Contents/Info.plist"),
+            format!(
+                "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>\n\
+                 <key>CFBundleExecutable</key>\n<string>didactum-desktop</string>\n\
+                 <key>CFBundleShortVersionString</key>\n<string>{version}</string>\n</dict></plist>"
+            ),
+        )
+        .unwrap();
+        script(&app.join("Contents/MacOS/didactum-desktop"), "#!/bin/sh\nexit 0\n");
+    }
+
+    fn bundle_version(app: &Path) -> String {
+        let plist = std::fs::read_to_string(app.join("Contents/Info.plist")).unwrap();
+        let after = plist.split("CFBundleShortVersionString</key>\n<string>").nth(1).unwrap();
+        after.split('<').next().unwrap().to_string()
+    }
+
+    /// A distribution folder holding `version`, as `distribute-local.mjs --dist` writes it.
+    fn dist_folder(root: &Path, version: &str) -> PathBuf {
+        let build = root.join("build");
+        fake_app(&build.join("Didactum.app"), version);
+        let dist = root.join("dist");
+        std::fs::create_dir_all(&dist).unwrap();
+        let archive = dist.join("Didactum.app.tar.gz");
+        let status = std::process::Command::new("/usr/bin/tar")
+            .env("COPYFILE_DISABLE", "1")
+            .arg("-czf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&build)
+            .arg("Didactum.app")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let bytes = std::fs::read(&archive).unwrap();
+        let manifest = json!({
+            "version": version, "sha256": hex::encode(Sha256::digest(&bytes)), "size": bytes.len(),
+            "url": "Didactum.app.tar.gz", "notes": "Faster quizzes",
+        });
+        std::fs::write(dist.join("latest.json"), manifest.to_string()).unwrap();
+        dist
+    }
+
+    struct Staged {
+        state: Arc<AppState>,
+        app: PathBuf,
+        exe: PathBuf,
+        data: PathBuf,
+    }
+
+    /// A running `Didactum.app` with 99.0.0 verified and staged beside it. `codesign`
+    /// and Launch Services are stubbed; nothing touches AppKit.
+    async fn staged(dir: &TestDir) -> Staged {
+        let root = dir.path().canonicalize().unwrap();
+        let data = root.join("data");
+        let state = Arc::new(
+            AppState::init(AppStateConfig {
+                data_dir: data.clone(),
+                extra_app_origins: Vec::new(),
+                external_omlx_url: None,
+                external_omlx_api_key: None,
+                omlx_binary_override: None,
+            })
+            .await
+            .expect("init AppState"),
+        );
+        script(&root.join("bin/codesign"), "#!/bin/sh\nexit 0\n");
+        state.updater.set_tools(updater::Tools {
+            tar: "/usr/bin/tar".into(),
+            xattr: "/usr/bin/true".into(),
+            codesign: root.join("bin/codesign"),
+            plutil: "/usr/bin/plutil".into(),
+            lsregister: "/usr/bin/true".into(),
+        });
+        let app = root.join("Applications/Didactum.app");
+        fake_app(&app, updater::current_version());
+        let exe = app.join("Contents/MacOS/didactum-desktop");
+        let dist = dist_folder(&root, "99.0.0");
+        let setting = format!("file://{}", dist.display());
+        let ready = state.updater.check_and_stage(Some(&setting), true, &exe).await.unwrap();
+        assert_eq!(ready.unwrap().version, "99.0.0");
+        Staged { state, app, exe, data }
+    }
+
+    fn setting(state: &AppState, key: &str) -> Option<Value> {
+        state.machine_db.get_setting(key).unwrap().filter(|v| !v.is_null())
+    }
+
+    fn update_events(state: &AppState) -> Vec<Value> {
+        state
+            .machine_db
+            .peek_telemetry(100)
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.event_type == "app.update")
+            .map(|row| serde_json::from_str(&row.payload_json).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_public_feed_is_built_in_and_a_distribution_folder_overrides_it() {
+        let dir = TestDir::new("update-feed");
+        let state = init_state(&dir, None).await;
+        // Offline (the default): the built-in feed is named but never fetched.
+        let status = call(&state, "app_update_check", json!({})).await;
+        assert_eq!(
+            status["source"],
+            "https://github.com/didactum/didactum-app/releases/latest/download/latest.json"
+        );
+        assert_eq!((status["sourceOrigin"].as_str(), status["blocked"].as_str()), (Some("default"), Some("offline_mode")));
+
+        let folder = dir.path().join("usb");
+        std::fs::create_dir_all(&folder).unwrap();
+        call(&state, "app_update_set_source", json!({ "source": folder.display().to_string() })).await;
+        dispatch_command(&state, "app_update_check", json!({})).await.unwrap_err();
+        let status = call(&state, "app_update_status", json!({})).await;
+        assert_eq!(status["sourceOrigin"], "settings");
+        assert_eq!(status["source"], folder.join("latest.json").display().to_string());
+        state.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_silent_update_waits_for_the_lesson_then_relaunches_into_kiosk_mode_for_the_same_learner() {
+        let dir = TestDir::new("update-kiosk");
+        let Staged { state, app, exe, data } = staged(&dir).await;
+        call(&state, "kiosk_set_password", json!({ "newPassword": "chalk-board" })).await;
+        let ada = call(&state, "profiles_create", json!({ "name": "Ada", "switchTo": true })).await;
+        let ada = ada["profile"]["id"].as_str().unwrap().to_string();
+        let conversation = call(&state, "create_conversation", json!({})).await["id"].as_str().unwrap().to_string();
+        call(&state, "list_messages", json!({ "conversationId": conversation })).await;
+        call(&state, "kiosk_enable", json!({ "password": "chalk-board" })).await;
+
+        // A lesson is streaming: neither sleep nor idle may cut it off.
+        state
+            .active_turns
+            .lock()
+            .unwrap()
+            .insert(conversation.clone(), tutor::CancelToken::new());
+        assert!(state.is_generating());
+        let ready = state.updater.ready().is_some();
+        assert_eq!(updater::silent_trigger(ready, state.is_generating(), true, Duration::MAX, Duration::ZERO), None);
+        let refused = apply_staged_update(&state, Trigger::Idle, &exe).await.unwrap_err();
+        assert!(refused.to_string().contains("lesson"), "{refused}");
+        assert_eq!(bundle_version(&app), updater::current_version(), "nothing moved");
+        state.active_turns.lock().unwrap().clear();
+
+        // Idle counts from the last thing the learner did; sleep does not wait for it.
+        let ten_minutes = Duration::from_secs(updater::DEFAULT_IDLE_APPLY_SECS);
+        call(&state, "list_explainers", json!({})).await;
+        assert!(state.idle_duration() < ten_minutes);
+        assert_eq!(updater::silent_trigger(ready, false, false, state.idle_duration(), ten_minutes), None);
+        assert_eq!(updater::silent_trigger(ready, false, true, state.idle_duration(), ten_minutes), Some(Trigger::Sleep));
+        let trigger = updater::silent_trigger(ready, false, false, state.idle_duration(), Duration::ZERO);
+        assert_eq!(trigger, Some(Trigger::Idle));
+
+        // A learner's quit stays locked; only the updater's own relaunch may exit.
+        assert!(!state.may_exit());
+        let applied = apply_staged_update(&state, Trigger::Idle, &exe).await.unwrap();
+        state.updater_relaunching.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(state.may_exit());
+        assert!(state.kiosk.is_active(), "the lock is never lifted, only the exit let through");
+
+        assert_eq!(bundle_version(&app), "99.0.0");
+        assert_eq!(bundle_version(&updater::previous_path(&app)), updater::current_version());
+        let relaunch = applied.relaunch.expect("a silent update relaunches");
+        assert_eq!((relaunch.pid, relaunch.window_secs), (std::process::id(), 10));
+        assert_eq!(relaunch.stamp, data.join(updater::BOOT_OK_STAMP));
+        assert_eq!(setting(&state, updater::RESUME_KIOSK), Some(json!(true)));
+        assert_eq!(setting(&state, updater::RESUME_PROFILE), Some(json!(ada)));
+        assert_eq!(setting(&state, updater::RESUME_CONVERSATION), Some(json!(conversation)));
+        assert_eq!(setting(&state, updater::PENDING_TO), Some(json!("99.0.0")));
+        assert_eq!(setting(&state, updater::PENDING_TRIGGER), Some(json!("idle")));
+        drop(state);
+
+        // The new build starts (this test binary plays it): Kiosk Mode and Ada come back.
+        let next = init_state_at(&data).await;
+        assert!(data.join(updater::BOOT_OK_STAMP).is_file());
+        assert!(!next.kiosk.is_active() && next.active_profile_id() == ada);
+        next.machine_db
+            .set_setting(updater::PENDING_TO, &json!(updater::current_version()))
+            .unwrap();
+        let report = resume_after_update(&next, Some(&app));
+        assert_eq!(report.outcome, Some("applied"));
+        assert!(report.kiosk_resumed && next.kiosk.is_active());
+        assert_eq!(report.profile_restored.as_deref(), Some(ada.as_str()));
+        assert_eq!(call(&next, "app_update_resume", json!({})).await["conversationId"], json!(conversation));
+        assert_eq!(call(&next, "app_update_resume", json!({})).await["conversationId"], Value::Null);
+        for key in [updater::RESUME_KIOSK, updater::RESUME_PROFILE, updater::RESUME_CONVERSATION]
+            .iter()
+            .chain(updater::PENDING_KEYS)
+        {
+            assert_eq!(setting(&next, key), None, "{key} is one-shot");
+        }
+        let events = update_events(&next);
+        let applied = events.iter().find(|e| e["outcome"] == "applied").expect("app.update applied");
+        assert_eq!((&applied["trigger"], &applied["in_kiosk"]), (&json!("idle"), &json!(true)));
+        assert_eq!(applied["to_version"], updater::current_version());
+
+        // A second start finds nothing to resume.
+        next.kiosk.disable(&next.machine_db, "chalk-board").unwrap();
+        assert_eq!(resume_after_update(&next, Some(&app)), Default::default());
+        assert!(!next.kiosk.is_active());
+        next.shutdown().await;
+    }
+
+    async fn init_state_at(data: &Path) -> Arc<AppState> {
+        Arc::new(
+            AppState::init(AppStateConfig {
+                data_dir: data.to_path_buf(),
+                extra_app_origins: Vec::new(),
+                external_omlx_url: None,
+                external_omlx_api_key: None,
+                omlx_binary_override: None,
+            })
+            .await
+            .expect("init AppState"),
+        )
+    }
+
+    #[tokio::test]
+    async fn quitting_swaps_the_staged_build_in_without_relaunching() {
+        let dir = TestDir::new("update-quit");
+        let Staged { state, app, exe, .. } = staged(&dir).await;
+        let applied = apply_staged_update(&state, Trigger::Quit, &exe).await.unwrap();
+        assert!(applied.relaunch.is_none(), "the learner's next launch starts it");
+        // Two renames on one volume; the old `prev` is removed off the critical path.
+        assert!(applied.swap < Duration::from_millis(50), "{:?}", applied.swap);
+        assert_eq!(bundle_version(&app), "99.0.0");
+        assert!(state.updater.ready().is_none());
+        assert_eq!(setting(&state, updater::PENDING_TRIGGER), Some(json!("quit")));
+        assert_eq!(setting(&state, updater::RESUME_PROFILE), None, "nothing to resume on quit");
+    }
+
+    #[tokio::test]
+    async fn a_rolled_back_build_is_reported_once_and_cleared() {
+        let dir = TestDir::new("update-rollback");
+        let state = init_state(&dir, None).await;
+        assert!(dir.path().join(updater::BOOT_OK_STAMP).is_file(), "a healthy start is stamped");
+        let app = dir.path().join("Applications/Didactum.app");
+        fake_app(&app, updater::current_version());
+        let failed = updater::failed_path(&app);
+        fake_app(&failed, "99.0.0");
+        for (key, value) in [
+            (updater::PENDING_FROM, json!(updater::current_version())),
+            (updater::PENDING_TO, json!("99.0.0")),
+            (updater::PENDING_TRIGGER, json!("sleep")),
+            (updater::PENDING_IN_KIOSK, json!(false)),
+            (updater::RESUME_KIOSK, json!(true)),
+        ] {
+            state.machine_db.set_setting(key, &value).unwrap();
+        }
+
+        let report = resume_after_update(&state, Some(&app));
+        assert_eq!(report.outcome, Some("rolled_back"));
+        assert!(!failed.exists(), "the broken build is removed");
+        assert!(!report.kiosk_resumed && !state.kiosk.is_active(), "no password, no lock");
+        assert_eq!(setting(&state, updater::RESUME_KIOSK), None);
+        let events = update_events(&state);
+        let rolled = events.iter().find(|e| e["outcome"] == "rolled_back").expect("app.update rolled_back");
+        assert_eq!((&rolled["to_version"], &rolled["trigger"]), (&json!("99.0.0"), &json!("sleep")));
+        assert_eq!(resume_after_update(&state, Some(&app)).outcome, None, "reported once");
+        state.shutdown().await;
+    }
+}

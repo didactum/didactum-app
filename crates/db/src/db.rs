@@ -71,6 +71,17 @@ impl DidactumDb {
         })
     }
 
+    /// Folds the write-ahead log back into the database file, so a build swapped in
+    /// underneath finds one self-contained file.
+    pub fn checkpoint(&self) -> Result<(), DbError> {
+        let conn = self
+            .writer
+            .lock()
+            .map_err(|_| DbError::Conflict("database writer lock poisoned".to_string()))?;
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        Ok(())
+    }
+
     pub(crate) fn read<T>(
         &self,
         f: impl FnOnce(&Connection) -> Result<T, DbError>,

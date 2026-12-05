@@ -1,13 +1,16 @@
 //! Didactum's own updates, from a build & distribution folder or a release feed.
 //!
 //! The flow never interrupts a learner: a new build is found, downloaded, verified
-//! and unpacked beside the running app while they study, and only swapped in when
-//! they choose "Restart to apply". A bundle that cannot boot is swapped back out.
+//! and unpacked beside the running app while they study, and swapped in only when
+//! nobody is using it — on quit, when the Mac goes to sleep, or after ten idle
+//! minutes with no lesson being generated (Kiosk Mode included, which is re-entered
+//! after the relaunch). A bundle that cannot boot is swapped back out.
 //!
 //! Where updates come from, in order: `DIDACTUM_UPDATE_URL`, the `update_url`
-//! setting, then the release feed of the repository baked in at build time with
-//! `DIDACTUM_UPDATE_REPO=<owner>/<repo>`. A source is a `latest.json` manifest (or a
-//! folder holding one) on disk, on a mounted volume, or at an `http(s)` URL.
+//! setting, then the public release feed of `didactum/didactum-app` (another
+//! `<owner>/<repo>` can be baked in with `DIDACTUM_UPDATE_REPO`, and `none` turns the
+//! built-in feed off). A source is a `latest.json` manifest (or a folder holding one)
+//! on disk, on a mounted volume, or at an `http(s)` URL.
 //!
 //! Strict Offline Mode allows a folder on disk and loopback servers, and nothing that
 //! would leave the machine.
@@ -28,8 +31,26 @@ pub const MANIFEST_NAME: &str = "latest.json";
 pub const BOOT_OK_STAMP: &str = "update_boot_ok";
 /// How long a new build has to start before it is rolled back.
 pub const ROLLBACK_WINDOW_SECS: u32 = 10;
-/// `<owner>/<repo>` whose GitHub releases are the default feed, set at build time.
-const DEFAULT_REPO: Option<&str> = option_env!("DIDACTUM_UPDATE_REPO");
+/// The public repository whose GitHub releases are the built-in feed.
+pub const PUBLIC_REPO: &str = "didactum/didactum-app";
+/// A different `<owner>/<repo>` baked in at build time; `none` or empty disables the feed.
+const BAKED_REPO: Option<&str> = option_env!("DIDACTUM_UPDATE_REPO");
+/// How long nobody may have touched the Mac before a staged build is swapped in.
+pub const DEFAULT_IDLE_APPLY_SECS: u64 = 600;
+
+/* ---------------- machine settings the swap leaves for the next start ---------------- */
+
+/// One-shot: the relaunched build re-enters Kiosk Mode (only if a password is still set).
+pub const RESUME_KIOSK: &str = "update_resume_kiosk";
+/// One-shot: the learner who was active when the build was swapped.
+pub const RESUME_PROFILE: &str = "update_resume_profile_id";
+/// One-shot: the conversation that was open, handed to the UI once.
+pub const RESUME_CONVERSATION: &str = "update_resume_conversation_id";
+pub const PENDING_FROM: &str = "update_pending_from_version";
+pub const PENDING_TO: &str = "update_pending_to_version";
+pub const PENDING_TRIGGER: &str = "update_pending_trigger";
+pub const PENDING_IN_KIOSK: &str = "update_pending_in_kiosk";
+pub const PENDING_KEYS: &[&str] = &[PENDING_FROM, PENDING_TO, PENDING_TRIGGER, PENDING_IN_KIOSK];
 const LSREGISTER: &str = "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister";
 
 pub fn current_version() -> &'static str {
@@ -179,10 +200,88 @@ pub fn resolve_source(
     }))
 }
 
+/// The built-in feed's repository: `didactum/didactum-app` unless the build said otherwise.
+pub fn default_repo() -> Option<&'static str> {
+    baked_repo(BAKED_REPO)
+}
+
+fn baked_repo(raw: Option<&'static str>) -> Option<&'static str> {
+    match raw.map(str::trim) {
+        None => Some(PUBLIC_REPO),
+        Some(off) if off.is_empty() || off.eq_ignore_ascii_case("none") => None,
+        Some(repo) => Some(repo),
+    }
+}
+
 /// The source this app would use now.
 pub fn configured_source(setting: Option<&str>) -> Result<Option<UpdateSource>, ApiError> {
     let env = std::env::var("DIDACTUM_UPDATE_URL").ok();
-    resolve_source(env.as_deref(), setting, DEFAULT_REPO)
+    resolve_source(env.as_deref(), setting, default_repo())
+}
+
+/* ---------------- when to swap ---------------- */
+
+/// What swapped a staged build in, as `app.update` reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Trigger {
+    /// The learner quit: swap, do not relaunch.
+    Quit,
+    /// The Mac is going to sleep: swap and relaunch.
+    Sleep,
+    /// Nobody has touched the Mac for the idle threshold: swap and relaunch.
+    Idle,
+    /// An educator pressed "Restart now".
+    Manual,
+}
+
+impl Trigger {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Quit => "quit",
+            Self::Sleep => "sleep",
+            Self::Idle => "idle",
+            Self::Manual => "manual",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        [Self::Quit, Self::Sleep, Self::Idle, Self::Manual]
+            .into_iter()
+            .find(|t| t.as_str() == raw)
+    }
+
+    /// Whether the app starts again by itself after the swap.
+    pub fn relaunches(self) -> bool {
+        self != Self::Quit
+    }
+}
+
+/// The idle threshold: `DIDACTUM_UPDATE_IDLE_SECS`, else ten minutes.
+pub fn idle_threshold() -> Duration {
+    let secs = std::env::var("DIDACTUM_UPDATE_IDLE_SECS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_IDLE_APPLY_SECS);
+    Duration::from_secs(secs)
+}
+
+/// Whether a staged build may be swapped in unasked: never under a lesson being
+/// generated, always as the Mac sleeps, and after `threshold` of nobody touching it.
+pub fn silent_trigger(
+    staged_ready: bool,
+    generating: bool,
+    going_to_sleep: bool,
+    idle: Duration,
+    threshold: Duration,
+) -> Option<Trigger> {
+    if !staged_ready || generating {
+        return None;
+    }
+    if going_to_sleep {
+        return Some(Trigger::Sleep);
+    }
+    (idle >= threshold).then_some(Trigger::Idle)
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -733,20 +832,69 @@ pub fn previous_path(app: &Path) -> PathBuf {
     app.with_file_name(format!(".{name}.prev"))
 }
 
+/// `.Didactum.app.failed` beside the app: a build the relaunch helper rolled back.
+/// Hidden, so Finder never offers a broken copy to open; the next start reports and removes it.
+pub fn failed_path(app: &Path) -> PathBuf {
+    let name = app.file_name().and_then(OsStr::to_str).unwrap_or("Didactum.app");
+    app.with_file_name(format!(".{name}.failed"))
+}
+
 /// Move `app` aside to `prev` and `staged` into its place. Both renames stay on one
 /// volume, so each is atomic; if the second fails the first is undone.
 pub fn swap_in(staged: &Path, app: &Path, prev: &Path) -> std::io::Result<()> {
-    match std::fs::remove_dir_all(prev) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+    if let Some(stale) = swap_in_fast(staged, app, prev)? {
+        remove_stale(&stale)?;
     }
+    Ok(())
+}
+
+/// [`swap_in`] with nothing but renames on the critical path: an older `prev` is
+/// renamed aside rather than deleted, and returned for the caller to remove when
+/// it has time (on quit, a detached `rm`).
+pub fn swap_in_fast(staged: &Path, app: &Path, prev: &Path) -> std::io::Result<Option<PathBuf>> {
+    let stale = prev.with_file_name(format!(
+        "{}.stale-{}",
+        prev.file_name().and_then(OsStr::to_str).unwrap_or(".Didactum.app.prev"),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let stale = match std::fs::rename(prev, &stale) {
+        Ok(()) => Some(stale),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
     std::fs::rename(app, prev)?;
     if let Err(error) = std::fs::rename(staged, app) {
         std::fs::rename(prev, app)?;
+        if let Some(stale) = &stale {
+            let _ = std::fs::rename(stale, prev);
+        }
         return Err(error);
     }
-    Ok(())
+    Ok(stale)
+}
+
+fn remove_stale(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Remove `path` in a detached process so an exiting app does not wait for it.
+pub fn remove_in_background(path: &Path) {
+    use std::os::unix::process::CommandExt;
+    if let Err(error) = std::process::Command::new("/bin/rm")
+        .arg("-rf")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+    {
+        tracing::warn!(%error, "could not clear the previous build");
+        let _ = remove_stale(path);
+    }
 }
 
 /// Waits for the old process to exit, starts the new build, and if it has not
@@ -754,6 +902,7 @@ pub fn swap_in(staged: &Path, app: &Path, prev: &Path) -> std::io::Result<()> {
 /// own PID, puts the previous build back and starts that instead.
 const RELAUNCH_HELPER: &str = r#"
 pid=$1; app=$2; prev=$3; stamp=$4; new_exe=$5; old_exe=$6; lsreg=$7; window=$8
+failed="$(dirname "$app")/.$(basename "$app").failed"
 i=0
 while kill -0 "$pid" 2>/dev/null; do
   i=$((i + 1)); [ "$i" -gt 600 ] && break
@@ -771,9 +920,9 @@ done
 [ -f "$stamp" ] && exit 0
 echo "didactum update: new build did not start; rolling back" >&2
 kill "$new" 2>/dev/null; sleep 0.5; kill -9 "$new" 2>/dev/null
-rm -rf "$app.failed"
-mv "$app" "$app.failed" || exit 1
-mv "$prev" "$app" || { mv "$app.failed" "$app"; exit 1; }
+rm -rf "$failed"
+mv "$app" "$failed" || exit 1
+mv "$prev" "$app" || { mv "$failed" "$app"; exit 1; }
 "$lsreg" -f "$app" >/dev/null 2>&1
 "$app/$old_exe" </dev/null >/dev/null 2>&1 &
 exit 0
@@ -862,7 +1011,7 @@ pub struct Updater {
     phase: Mutex<(Phase, Option<UpdateSource>)>,
     /// One check or stage at a time.
     work: tokio::sync::Mutex<()>,
-    pub tools: Tools,
+    tools: Mutex<Tools>,
 }
 
 impl Default for Updater {
@@ -876,8 +1025,18 @@ impl Updater {
         Self {
             phase: Mutex::new((Phase::Idle, None)),
             work: tokio::sync::Mutex::new(()),
-            tools,
+            tools: Mutex::new(tools),
         }
+    }
+
+    /// The system tools staging and applying run.
+    pub fn tools(&self) -> Tools {
+        self.tools.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Swap the system tools (tests stub `codesign` and `lsregister`).
+    pub fn set_tools(&self, tools: Tools) {
+        *self.tools.lock().unwrap_or_else(PoisonError::into_inner) = tools;
     }
 
     fn set(&self, phase: Phase, source: Option<UpdateSource>) {
@@ -1013,7 +1172,7 @@ impl Updater {
             }
         };
         self.set(Phase::Staging(manifest.clone()), Some(source.clone()));
-        match stage(&source, &manifest, offline, &app, &self.tools).await {
+        match stage(&source, &manifest, offline, &app, &self.tools()).await {
             Ok(staged) => {
                 self.set(Phase::Ready(staged.clone()), Some(source));
                 Ok(Some(staged))
@@ -1136,6 +1295,47 @@ mod tests {
         assert!(pick(None, None, None).is_none());
         assert!(resolve_source(None, Some("relative/dist"), None).is_err());
         assert!(resolve_source(None, Some("ftp://example.org/x"), None).is_err());
+    }
+
+    #[test]
+    fn the_public_release_feed_is_built_in_and_still_overridable() {
+        assert_eq!(baked_repo(None), Some(PUBLIC_REPO));
+        assert_eq!(baked_repo(Some("none")), None);
+        assert_eq!(baked_repo(Some("  ")), None);
+        assert_eq!(baked_repo(Some("school/fork")), Some("school/fork"));
+
+        let feed = resolve_source(None, None, baked_repo(None)).unwrap().unwrap();
+        assert_eq!(feed.origin, SourceOrigin::Default);
+        assert_eq!(
+            feed.manifest,
+            Location::Url("https://github.com/didactum/didactum-app/releases/latest/download/latest.json".into())
+        );
+        assert_eq!(feed.github_repo.as_deref(), Some("didactum/didactum-app"), "the Releases API fallback");
+
+        let usb = resolve_source(None, Some("/Volumes/USB/didactum"), baked_repo(None)).unwrap().unwrap();
+        assert_eq!(usb.origin, SourceOrigin::Settings);
+        let lan = resolve_source(Some("http://lan-host:8765/latest.json"), Some("/Volumes/USB"), baked_repo(None))
+            .unwrap()
+            .unwrap();
+        assert_eq!(lan.origin, SourceOrigin::Env);
+    }
+
+    #[test]
+    fn a_staged_build_goes_in_on_sleep_or_idle_but_never_under_a_live_lesson() {
+        let ten = Duration::from_secs(DEFAULT_IDLE_APPLY_SECS);
+        let due = |ready, generating, sleeping, idle_secs| {
+            silent_trigger(ready, generating, sleeping, Duration::from_secs(idle_secs), ten)
+        };
+        assert_eq!(due(true, false, false, 600), Some(Trigger::Idle), "exactly the threshold counts");
+        assert_eq!(due(true, false, false, 599), None);
+        assert_eq!(due(true, false, true, 0), Some(Trigger::Sleep));
+        assert_eq!(due(true, true, true, 9_999), None, "a tutor stream is never cut off");
+        assert_eq!(due(true, true, false, 9_999), None);
+        assert_eq!(due(false, false, true, 9_999), None, "nothing staged, nothing to do");
+        for t in [Trigger::Quit, Trigger::Sleep, Trigger::Idle, Trigger::Manual] {
+            assert_eq!(Trigger::parse(t.as_str()), Some(t));
+        }
+        assert!(!Trigger::Quit.relaunches() && Trigger::Idle.relaunches());
     }
 
     #[test]
@@ -1348,7 +1548,8 @@ mod tests {
         let root = TestDir::new();
         let (app, launched) = relaunch(&root.0, "#!/bin/sh\nexit 1\n", 5);
         assert!(std::fs::read_to_string(app.join("Contents/Info.plist")).unwrap().contains("1.0.0"));
-        assert!(root.0.join("Didactum.app.failed/Contents/Info.plist").is_file());
+        assert!(failed_path(&app).join("Contents/Info.plist").is_file(), "kept, hidden, for the next start to report");
+        assert!(!root.0.join("Didactum.app.failed").exists(), "Finder never shows a broken copy");
         assert_eq!(wait_for(&launched).trim(), "old");
     }
 

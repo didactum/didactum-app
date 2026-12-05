@@ -288,9 +288,9 @@ export const ar: Messages = {
   'airdrop.staged': 'ستُدرس {files} عند انتهاء هذه الإجابة.',
 
   'update.ready': 'Didactum ‏v{version} جاهز',
-  'update.later': 'لاحقًا',
+  'update.whenAway': 'يُثبَّت عند الإغلاق أو الابتعاد',
   'update.restarting': 'جارٍ إعادة التشغيل…',
-  'update.restart': 'إعادة التشغيل للتطبيق',
+  'update.restart': 'إعادة التشغيل الآن',
 
   'kiosk.title': 'وضع الكشك',
   'kiosk.unlockTitle': 'فتح قفل وضع الكشك',
@@ -406,7 +406,7 @@ export const ar: Messages = {
   'omlx.downloading': 'جارٍ التنزيل…',
   'omlx.downloadUpdate': 'تنزيل التحديث',
   'omlx.checkNow': 'تحقق الآن',
-  'omlx.appReady': 'Didactum {version} جاهز. أعد التشغيل من الشريط لتطبيقه.',
+  'omlx.appReady': 'Didactum {version} جاهز. سيُثبَّت تلقائيًا عند إغلاق Didactum أو دخول Mac في وضع السكون أو بعد 10 دقائق دون استخدام.',
   'omlx.appAvailable': 'يتوفر Didactum {version}.',
   'omlx.appUpToDate': 'Didactum {version} محدّث.',
 
