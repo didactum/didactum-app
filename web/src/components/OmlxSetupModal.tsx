@@ -79,6 +79,7 @@ export function OmlxSetupModal(props: {
     run('offline', async () => {
       props.onStatus(await call<OmlxStatus>('omlx_set_offline_mode', { offline }));
       await call('update_settings', { offlineMode: offline });
+      setAppUpdate(await call<AppUpdateStatus>('app_update_status'));
     });
 
   const hardware = status?.hardware;
@@ -412,19 +413,6 @@ export function OmlxSetupModal(props: {
                   </button>
                 )}
               </div>
-              <label class="toggle">
-                <span>
-                  <strong>{t('omlx.strict')}</strong>
-                  <small>{t('omlx.strictBody')}</small>
-                </span>
-                <input
-                  type="checkbox"
-                  role="switch"
-                  checked={status?.offlineMode ?? true}
-                  disabled={busy !== null}
-                  onChange={(e) => void setOffline(e.currentTarget.checked)}
-                />
-              </label>
               <div class="toggle">
                 <strong>{t('omlx.theme')}</strong>
                 <div class="segmented" role="group" aria-label={t('omlx.theme')}>
@@ -442,6 +430,19 @@ export function OmlxSetupModal(props: {
 
         <section>
           <h3>{t('omlx.privacy')}</h3>
+          <label class="toggle">
+            <span>
+              <strong>{t('omlx.strict')}</strong>
+              <small>{t('omlx.strictBody')}</small>
+            </span>
+            <input
+              type="checkbox"
+              role="switch"
+              checked={status?.offlineMode ?? true}
+              disabled={busy !== null}
+              onChange={(e) => void setOffline(e.currentTarget.checked)}
+            />
+          </label>
           <label class="toggle">
             <span>
               <strong>{t('omlx.diagnostics')}</strong>
