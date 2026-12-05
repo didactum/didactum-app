@@ -13,7 +13,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::{PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use protocol::constants::limits;
 use protocol::validation::is_safe_path;
@@ -569,5 +569,27 @@ fn stored_file(path: &str, bytes: &[u8]) -> StoredFile {
         byte_size: bytes.len() as u64,
         sha256: sha256_hex(bytes),
         content_type: content_type_for_path(path).to_string(),
+    }
+}
+
+/// The store the content server reads from, swappable while it runs.
+#[derive(Debug)]
+pub struct StoreSlot {
+    current: RwLock<Arc<BlobStore>>,
+}
+
+impl StoreSlot {
+    pub fn new(store: Arc<BlobStore>) -> Self {
+        Self {
+            current: RwLock::new(store),
+        }
+    }
+
+    pub fn get(&self) -> Arc<BlobStore> {
+        Arc::clone(&self.current.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    pub fn replace(&self, store: Arc<BlobStore>) {
+        *self.current.write().unwrap_or_else(PoisonError::into_inner) = store;
     }
 }

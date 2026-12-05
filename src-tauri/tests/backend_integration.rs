@@ -1361,3 +1361,220 @@ async fn app_updates_refuse_while_kiosk_is_locked_and_honour_offline_mode() {
     let nothing = dispatch_command(&state, "app_update_apply", json!({})).await.unwrap_err();
     assert!(nothing.to_string().contains("no update is ready"), "{nothing}");
 }
+
+/* ---------------- learner profiles ---------------- */
+
+async fn write_explainer(state: &Arc<AppState>, title: &str, slug: &str) -> String {
+    use didactum_desktop_lib::tutor_host::AppTutorHost;
+    use protocol::{Difficulty, ExplainerKind};
+    use tutor::{CreateExplainerRequest, TutorHost};
+
+    let host = AppTutorHost::new(Arc::clone(state));
+    host.create_explainer(CreateExplainerRequest {
+        title: title.to_string(),
+        slug: slug.to_string(),
+        kind: ExplainerKind::Explainer,
+        difficulty: Difficulty::Introductory,
+        summary: format!("{title} in one page"),
+        subject_name: None,
+        topic_name: None,
+        tags: Vec::new(),
+        html: format!("<!doctype html><html><body><h1>{title}</h1></body></html>"),
+        version_note: "first".to_string(),
+    })
+    .await
+    .expect("create explainer")
+    .explainer_id
+}
+
+async fn get(url: &str) -> u16 {
+    let stripped = url.strip_prefix("http://").unwrap();
+    let (host_port, path) = stripped.split_once('/').unwrap();
+    http_call(host_port, "GET", &format!("/{path}"), None).await.0
+}
+
+async fn call(state: &Arc<AppState>, cmd: &str, args: Value) -> Value {
+    dispatch_command(state, cmd, args)
+        .await
+        .unwrap_or_else(|e| panic!("{cmd} failed: {e}"))
+}
+
+async fn count(state: &Arc<AppState>, cmd: &str) -> usize {
+    call(state, cmd, json!({})).await.as_array().map_or(0, Vec::len)
+}
+
+#[tokio::test]
+async fn learners_are_fully_partitioned_and_switching_back_finds_everything_intact() {
+    let dir = TestDir::new("profiles-partition");
+    let state = init_state(&dir, None).await;
+    let mut events = state.event_tx.subscribe();
+
+    let maya = call(&state, "profiles_create", json!({ "name": "Maya", "color": "#E11D48", "switchTo": true })).await;
+    let maya_id = maya["profile"]["id"].as_str().unwrap().to_string();
+    assert_eq!(maya["activeProfileId"], maya_id.as_str());
+    assert_eq!(maya["profile"]["color"], "#e11d48");
+    let leo = call(&state, "profiles_create", json!({ "name": "Leo", "color": "#16a34a" })).await;
+    let leo_id = leo["profile"]["id"].as_str().unwrap().to_string();
+    assert_eq!(leo["activeProfileId"], maya_id.as_str(), "creating without switchTo stays put");
+    assert_eq!(leo["profiles"].as_array().unwrap().len(), 3);
+
+    call(&state, "create_conversation", json!({ "title": "Maya's fractions" })).await;
+    write_explainer(&state, "Fractions", "fractions").await;
+    call(&state, "update_settings", json!({ "theme": "dark" })).await;
+    call(&state, "syllabus_import_text", json!({ "name": "Maya's Year 7", "text": "Maths\n- Fractions" })).await;
+    let showing = call(&state, "open_explainer_showing", json!({ "idOrSlug": "fractions" })).await;
+    let maya_url = showing["url"].as_str().unwrap().to_string();
+    assert_eq!(get(&maya_url).await, 200);
+
+    let switched = call(&state, "profiles_switch", json!({ "id": leo_id })).await;
+    assert_eq!(switched["activeProfileId"], leo_id.as_str());
+    let announced = loop {
+        match timeout(Duration::from_secs(2), events.recv()).await.unwrap().unwrap() {
+            AppEvent::ProfileSwitched(p) if p.id == leo_id => break p,
+            _ => {}
+        }
+    };
+    assert_eq!(announced.name, "Leo");
+
+    assert_eq!(count(&state, "list_conversations").await, 0);
+    assert_eq!(count(&state, "list_explainers").await, 0);
+    assert_eq!(call(&state, "get_settings", json!({})).await["theme"], "light");
+    assert_eq!(call(&state, "syllabus_get_active", json!({})).await["name"], "Standard Syllabus");
+    assert_eq!(get(&maya_url).await, 404, "Maya's open lesson must not be served to Leo");
+    dispatch_command(&state, "get_explainer", json!({ "idOrSlug": "fractions" }))
+        .await
+        .unwrap_err();
+    write_explainer(&state, "Volcanoes", "volcanoes").await;
+    assert_eq!(count(&state, "list_explainers").await, 1);
+
+    call(&state, "profiles_switch", json!({ "id": maya_id })).await;
+    let convs = call(&state, "list_conversations", json!({})).await;
+    assert_eq!(convs.as_array().unwrap().len(), 1);
+    assert_eq!(convs[0]["title"], "Maya's fractions");
+    let explainers = call(&state, "list_explainers", json!({})).await;
+    assert_eq!(explainers.as_array().unwrap().len(), 1);
+    assert_eq!(explainers[0]["slug"], "fractions");
+    assert_eq!(call(&state, "get_settings", json!({})).await["theme"], "dark");
+    assert_eq!(call(&state, "syllabus_get_active", json!({})).await["name"], "Maya's Year 7");
+    let again = call(&state, "open_explainer_showing", json!({ "idOrSlug": "fractions" })).await;
+    assert_eq!(get(again["url"].as_str().unwrap()).await, 200, "same port, Maya's files again");
+
+    // The registry survives a restart, active learner included.
+    state.shutdown().await;
+    drop(state);
+    let state = init_state(&dir, None).await;
+    let listed = call(&state, "profiles_list", json!({})).await;
+    assert_eq!(listed["activeProfileId"], maya_id.as_str());
+    assert_eq!(count(&state, "list_explainers").await, 1);
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn switching_learners_never_unlocks_or_resets_kiosk_mode() {
+    let dir = TestDir::new("profiles-kiosk");
+    let state = init_state(&dir, None).await;
+    call(&state, "kiosk_set_password", json!({ "newPassword": "chalk-board" })).await;
+    call(&state, "kiosk_enable", json!({ "password": "chalk-board" })).await;
+    // Five wrong guesses, as the lockout records them (real guesses cost 600k PBKDF2 rounds each).
+    let until = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        + 15_000;
+    state.machine_db.set_setting("kiosk_failed_attempts", &json!(5)).unwrap();
+    state.machine_db.set_setting("kiosk_locked_until_ms", &json!(until)).unwrap();
+    let before = call(&state, "kiosk_status", json!({})).await;
+    assert_eq!(before["active"], true);
+    assert_eq!(before["failedAttempts"], 5);
+    assert_eq!(before["lockedUntilMs"], until);
+    let hashes = |state: &Arc<AppState>| {
+        ["kiosk_password_hash", "kiosk_recovery_hash"]
+            .map(|key| state.machine_db.get_setting(key).unwrap())
+    };
+    let hashes_before = hashes(&state);
+    assert!(hashes_before.iter().all(Option::is_some));
+
+    // A learner can add and switch to a brand-new profile while locked, with no password...
+    let fresh = call(&state, "profiles_create", json!({ "name": "Leo", "switchTo": true })).await;
+    let fresh_id = fresh["profile"]["id"].as_str().unwrap().to_string();
+    // ...and that profile brings no Kiosk state of its own.
+    assert_eq!(call(&state, "kiosk_status", json!({})).await, before);
+    assert!(state.kiosk.is_active());
+    assert_eq!(hashes(&state), hashes_before);
+    assert_eq!(state.db().get_setting("kiosk_password_hash").unwrap(), None);
+    let still_locked_out = dispatch_command(&state, "kiosk_disable", json!({ "secret": "chalk-board" }))
+        .await
+        .unwrap_err();
+    assert!(still_locked_out.to_string().contains("Too many failed attempts"), "{still_locked_out}");
+
+    // Back again: nothing about the lock moved either way.
+    call(&state, "profiles_switch", json!({ "id": "default" })).await;
+    assert_eq!(call(&state, "kiosk_status", json!({})).await, before);
+
+    // Deleting a learner's work waits for the educator.
+    let refused = dispatch_command(&state, "profiles_delete", json!({ "id": fresh_id }))
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("Unlock"), "{refused}");
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_last_learner_cannot_be_deleted_and_deleting_the_active_one_switches_first() {
+    let dir = TestDir::new("profiles-delete");
+    let state = init_state(&dir, None).await;
+    let only = call(&state, "profiles_list", json!({})).await;
+    assert_eq!(only["activeProfileId"], "default");
+    assert_eq!(only["profiles"][0]["name"], "Learner 1");
+    let refused = dispatch_command(&state, "profiles_delete", json!({ "id": "default" }))
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("last learner"), "{refused}");
+
+    let leo = call(&state, "profiles_create", json!({ "name": "Leo", "switchTo": true })).await;
+    let leo_id = leo["profile"]["id"].as_str().unwrap().to_string();
+    write_explainer(&state, "Volcanoes", "volcanoes").await;
+    let leo_dir = dir.path().join("profiles").join(&leo_id);
+    assert!(leo_dir.join("didactum.db").exists());
+
+    let renamed = call(&state, "profiles_rename", json!({ "id": leo_id, "name": " Leonardo ", "color": "#0ea5e9" })).await;
+    assert_eq!(renamed["profile"]["name"], "Leonardo");
+    dispatch_command(&state, "profiles_rename", json!({ "id": leo_id, "name": "" }))
+        .await
+        .unwrap_err();
+    dispatch_command(&state, "profiles_switch", json!({ "id": "../machine" }))
+        .await
+        .unwrap_err();
+
+    let after = call(&state, "profiles_delete", json!({ "id": leo_id })).await;
+    assert_eq!(after["activeProfileId"], "default");
+    assert_eq!(after["profiles"].as_array().unwrap().len(), 1);
+    assert!(!leo_dir.exists(), "a deleted learner's files are gone");
+    assert_eq!(count(&state, "list_explainers").await, 0);
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_single_learner_install_upgrades_with_its_work_and_kiosk_password_intact() {
+    let dir = TestDir::new("profiles-upgrade");
+    // Lay out the pre-profiles install: one database and one blob store at the root.
+    {
+        let legacy = db::DidactumDb::open(&dir.path().join("didactum.db")).unwrap();
+        let kiosk = didactum_desktop_lib::kiosk::KioskManager::new();
+        kiosk.set_password(&legacy, None, "chalk-board").unwrap();
+        legacy.create_conversation("Before profiles", None, None).unwrap();
+        legacy.set_setting("learner_profile", &json!({ "configured": true, "who": "night-shift nurse" })).unwrap();
+    }
+
+    let state = init_state(&dir, None).await;
+    let listed = call(&state, "profiles_list", json!({})).await;
+    assert_eq!(listed["activeProfileId"], "default");
+    let convs = call(&state, "list_conversations", json!({})).await;
+    assert_eq!(convs[0]["title"], "Before profiles");
+    assert_eq!(call(&state, "get_learner_profile", json!({})).await["who"], "night-shift nurse");
+    assert_eq!(call(&state, "kiosk_status", json!({})).await["hasPassword"], true);
+    call(&state, "kiosk_enable", json!({ "password": "chalk-board" })).await;
+    assert!(state.kiosk.is_active(), "the old password still locks");
+    call(&state, "kiosk_disable", json!({ "secret": "chalk-board" })).await;
+    state.shutdown().await;
+}

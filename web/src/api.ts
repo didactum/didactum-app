@@ -4,7 +4,15 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { BRAND } from './brand.generated';
-import type { AirDropArrival, AppUpdateReady, InstallProgress, KioskStatus, LibraryChanged, OmlxStatus } from './types';
+import type {
+  AirDropArrival,
+  AppUpdateReady,
+  InstallProgress,
+  KioskStatus,
+  LibraryChanged,
+  OmlxStatus,
+  ProfileSummary,
+} from './types';
 
 export const isTauri = (): boolean => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
@@ -66,6 +74,7 @@ export const EVENTS = {
   airdropReceived: `${BRAND.MSG_PREFIX}airdrop-received`,
   airdropWarning: `${BRAND.MSG_PREFIX}airdrop-warning`,
   appUpdateReady: `${BRAND.MSG_PREFIX}app-update-ready`,
+  profileSwitched: `${BRAND.MSG_PREFIX}profile-switched`,
 } as const;
 
 /** A native menu pick (`{ action: 'kiosk_toggle' }`) forwarded by the desktop shell. */
@@ -88,6 +97,8 @@ export interface EventHandlers {
   airdropWarning?: (warning: { message: string }) => void;
   /** A newer build is verified and waiting for a restart. */
   appUpdateReady?: (update: AppUpdateReady) => void;
+  /** Another learner is active: everything learner-specific must be reloaded. */
+  profileSwitched?: (event: { profile: ProfileSummary }) => void;
   /** The stream dropped and came back, so events may have been missed. */
   reconnected?: () => void;
 }
@@ -105,6 +116,7 @@ export function subscribeEvents(handlers: EventHandlers): () => void {
     [EVENTS.airdropReceived, handlers.airdropReceived],
     [EVENTS.airdropWarning, handlers.airdropWarning],
     [EVENTS.appUpdateReady, handlers.appUpdateReady],
+    [EVENTS.profileSwitched, handlers.profileSwitched],
   ];
 
   if (isTauri()) {

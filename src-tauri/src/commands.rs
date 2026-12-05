@@ -93,6 +93,12 @@ pub async fn dispatch_command(
         "kiosk_enable" => cmd_kiosk_enable(state, args),
         "kiosk_disable" => cmd_kiosk_disable(state, args),
 
+        "profiles_list" => to_json(state.list_profiles()),
+        "profiles_create" => cmd_profiles_create(state, args),
+        "profiles_switch" => cmd_profiles_switch(state, args),
+        "profiles_rename" => cmd_profiles_rename(state, args),
+        "profiles_delete" => cmd_profiles_delete(state, args),
+
         "get_learner_profile" => cmd_get_learner_profile(state),
         "update_learner_profile" => cmd_update_learner_profile(state, args),
 
@@ -103,7 +109,7 @@ pub async fn dispatch_command(
         "delete_topic" => cmd_delete_topic(state, args),
 
         "syllabus_list" => cmd_syllabus_list(state),
-        "syllabus_get_active" => to_json(state.db.active_syllabus()?),
+        "syllabus_get_active" => to_json(state.db().active_syllabus()?),
         "syllabus_set_active" => cmd_syllabus_set_active(state, args),
         "syllabus_import_text" => cmd_syllabus_import_text(state, args),
         "syllabus_import_file" => cmd_syllabus_import_file(state, args).await,
@@ -154,7 +160,7 @@ pub async fn dispatch_command(
 
 async fn cmd_get_app_info(state: &Arc<AppState>) -> Result<Value, ApiError> {
     let settings = state.get_settings()?;
-    let study_stats = state.db.get_study_stats()?;
+    let study_stats = state.db().get_study_stats()?;
     let omlx_status = state.omlx.refresh_health().await;
     Ok(json!({
         "contentOrigin": state.content_origin,
@@ -164,8 +170,9 @@ async fn cmd_get_app_info(state: &Arc<AppState>) -> Result<Value, ApiError> {
         "theme": settings.theme,
         "studyStats": study_stats,
         "omlxStatus": omlx_status,
-        "kioskStatus": state.kiosk.status(&state.db)?,
-        "learnerProfile": load_learner_profile(&state.db),
+        "kioskStatus": state.kiosk.status(&state.machine_db)?,
+        "learnerProfile": load_learner_profile(&state.db()),
+        "profiles": state.list_profiles(),
     }))
 }
 
@@ -187,7 +194,7 @@ async fn cmd_update_settings(state: &Arc<AppState>, args: Value) -> Result<Value
             .ok_or_else(|| {
                 ApiError::bad_request("theme must be one of 'light', 'dark', or 'system'")
             })?;
-        state.db.set_setting("theme", &Value::String(theme.to_string()))?;
+        state.set_setting("theme", &Value::String(theme.to_string()))?;
     }
 
     if let Some(offline_val) = obj.get("offlineMode") {
@@ -195,21 +202,19 @@ async fn cmd_update_settings(state: &Arc<AppState>, args: Value) -> Result<Value
             .as_bool()
             .ok_or_else(|| ApiError::bad_request("offlineMode must be a boolean"))?;
         let status = state.omlx.set_offline_mode(offline).await?;
-        state.db.set_setting("offline_mode", &Value::Bool(offline))?;
+        state.set_setting("offline_mode", &Value::Bool(offline))?;
         state.emit(AppEvent::OmlxStatus(status));
     }
 
     if let Some(model_val) = obj.get("activeModel") {
         if model_val.is_null() {
-            state.db.set_setting("active_model", &Value::Null)?;
+            state.set_setting("active_model", &Value::Null)?;
         } else if let Some(model) = model_val.as_str() {
             let trimmed = model.trim();
             if trimmed.is_empty() {
-                state.db.set_setting("active_model", &Value::Null)?;
+                state.set_setting("active_model", &Value::Null)?;
             } else {
-                state
-                    .db
-                    .set_setting("active_model", &Value::String(trimmed.to_string()))?;
+                state.set_setting("active_model", &Value::String(trimmed.to_string()))?;
             }
         } else {
             return Err(ApiError::bad_request(
@@ -227,7 +232,7 @@ async fn cmd_update_settings(state: &Arc<AppState>, args: Value) -> Result<Value
             let flag = val
                 .as_bool()
                 .ok_or_else(|| ApiError::bad_request(format!("{key} must be a boolean")))?;
-            state.db.set_setting(column, &Value::Bool(flag))?;
+            state.set_setting(column, &Value::Bool(flag))?;
             if column == "kiosk_allow_airdrop" {
                 state.kiosk.set_allow_airdrop(flag);
             }
@@ -242,9 +247,7 @@ async fn cmd_update_settings(state: &Arc<AppState>, args: Value) -> Result<Value
         let done = onboard_val
             .as_bool()
             .ok_or_else(|| ApiError::bad_request("onboardingCompleted must be a boolean"))?;
-        state
-            .db
-            .set_setting("onboarding_completed", &Value::Bool(done))?;
+        state.set_setting("onboarding_completed", &Value::Bool(done))?;
     }
 
     to_json(state.get_settings()?)
@@ -399,7 +402,7 @@ async fn cmd_omlx_set_offline_mode(state: &Arc<AppState>, args: Value) -> Result
         .ok_or_else(|| ApiError::bad_request("missing boolean field 'offline'"))?;
 
     let status = state.omlx.set_offline_mode(offline).await?;
-    state.db.set_setting("offline_mode", &Value::Bool(offline))?;
+    state.set_setting("offline_mode", &Value::Bool(offline))?;
     state.emit(AppEvent::OmlxStatus(status.clone()));
     to_json(status)
 }
@@ -407,9 +410,7 @@ async fn cmd_omlx_set_offline_mode(state: &Arc<AppState>, args: Value) -> Result
 async fn cmd_omlx_set_active_model(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let model_id = req_str(&args, "modelId")?;
     let status = state.omlx.set_active_model(model_id).await?;
-    state
-        .db
-        .set_setting("active_model", &Value::String(model_id.to_string()))?;
+    state.set_setting("active_model", &Value::String(model_id.to_string()))?;
     state.emit(AppEvent::OmlxStatus(status.clone()));
     to_json(status)
 }
@@ -459,7 +460,7 @@ fn store_update_source(state: &Arc<AppState>, value: &Value) -> Result<(), ApiEr
         }
         _ => return Err(ApiError::bad_request("update source must be a string or null")),
     };
-    Ok(state.db.set_setting("update_url", &stored)?)
+    state.set_setting("update_url", &stored)
 }
 
 fn update_inputs(state: &Arc<AppState>) -> Result<(Option<String>, bool), ApiError> {
@@ -627,15 +628,62 @@ fn opt_secret<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
+/* ---------------- learner profiles ---------------- */
+
+/// The registry after a change, with the learner it was about.
+fn profiles_reply(
+    state: &Arc<AppState>,
+    profile: &protocol::ProfileSummary,
+) -> Result<Value, ApiError> {
+    let mut reply = to_json(state.list_profiles())?;
+    reply["profile"] = to_json(profile)?;
+    Ok(reply)
+}
+
+fn cmd_profiles_create(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let name = req_str(&args, "name")?;
+    let color = opt_str(&args, "color").unwrap_or(crate::profiles::DEFAULT_PROFILE_COLOR);
+    let mut profile = state.profiles.create(name, color)?;
+    if args.get("switchTo").and_then(Value::as_bool).unwrap_or(false) {
+        profile = state.switch_profile(&profile.id)?;
+    }
+    profiles_reply(state, &profile)
+}
+
+fn cmd_profiles_switch(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let profile = state.switch_profile(req_str(&args, "id")?)?;
+    profiles_reply(state, &profile)
+}
+
+fn cmd_profiles_rename(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    // A blank name is a mistake to report, not a field left out.
+    let raw = |key: &str| args.get(key).and_then(Value::as_str);
+    let profile = state
+        .profiles
+        .rename(req_str(&args, "id")?, raw("name"), raw("color"))?;
+    profiles_reply(state, &profile)
+}
+
+/// Deleting erases a learner's work, so in Kiosk Mode it waits for the educator to unlock.
+fn cmd_profiles_delete(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    if state.kiosk.is_active() {
+        return Err(ApiError::new(
+            ErrorCode::Forbidden,
+            "Unlock Kiosk Mode to delete a learner.",
+        ));
+    }
+    to_json(state.delete_profile(req_str(&args, "id")?)?)
+}
+
 fn cmd_kiosk_status(state: &Arc<AppState>) -> Result<Value, ApiError> {
-    to_json(state.kiosk.status(&state.db)?)
+    to_json(state.kiosk.status(&state.machine_db)?)
 }
 
 fn cmd_kiosk_set_password(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let new_password = req_str(&args, "newPassword")?;
     let result = state
         .kiosk
-        .set_password(&state.db, opt_secret(&args, "currentPassword"), new_password)?;
+        .set_password(&state.machine_db, opt_secret(&args, "currentPassword"), new_password)?;
     to_json(result)
 }
 
@@ -645,14 +693,14 @@ fn cmd_kiosk_set_auto_enter(state: &Arc<AppState>, args: Value) -> Result<Value,
         .and_then(Value::as_bool)
         .ok_or_else(|| ApiError::bad_request("missing boolean field 'autoEnter'"))?;
     let password = args.get("password").and_then(Value::as_str).unwrap_or("");
-    to_json(state.kiosk.set_auto_enter(&state.db, password, auto_enter)?)
+    to_json(state.kiosk.set_auto_enter(&state.machine_db, password, auto_enter)?)
 }
 
 fn cmd_kiosk_enable(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let auto_enter = args.get("autoEnter").and_then(Value::as_bool);
     let result = state
         .kiosk
-        .enable(&state.db, opt_secret(&args, "password"), auto_enter)?;
+        .enable(&state.machine_db, opt_secret(&args, "password"), auto_enter)?;
     to_json(result)
 }
 
@@ -660,20 +708,20 @@ fn cmd_kiosk_disable(state: &Arc<AppState>, args: Value) -> Result<Value, ApiErr
     let secret = opt_secret(&args, "secret")
         .or_else(|| opt_secret(&args, "password"))
         .unwrap_or("");
-    to_json(state.kiosk.disable(&state.db, secret)?)
+    to_json(state.kiosk.disable(&state.machine_db, secret)?)
 }
 
 /* ---------------- learner profile ---------------- */
 
 fn cmd_get_learner_profile(state: &Arc<AppState>) -> Result<Value, ApiError> {
-    to_json(load_learner_profile(&state.db))
+    to_json(load_learner_profile(&state.db()))
 }
 
 fn cmd_update_learner_profile(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let obj = args
         .as_object()
         .ok_or_else(|| ApiError::bad_request("update_learner_profile expects a JSON object"))?;
-    let mut profile = load_learner_profile(&state.db);
+    let mut profile = load_learner_profile(&state.db());
 
     for (key, slot) in [
         ("who", &mut profile.who),
@@ -701,13 +749,13 @@ fn cmd_update_learner_profile(state: &Arc<AppState>, args: Value) -> Result<Valu
         Some(_) => return Err(ApiError::bad_request("configured must be a boolean")),
     };
 
-    to_json(store_learner_profile(&state.db, profile)?)
+    to_json(store_learner_profile(&state.db(), profile)?)
 }
 
 /* ---------------- taxonomy ---------------- */
 
 fn cmd_list_subjects_tree(state: &Arc<AppState>) -> Result<Value, ApiError> {
-    to_json(state.db.list_subjects_tree()?)
+    to_json(state.db().list_subjects_tree()?)
 }
 
 fn cmd_upsert_subject(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
@@ -715,7 +763,7 @@ fn cmd_upsert_subject(state: &Arc<AppState>, args: Value) -> Result<Value, ApiEr
     let color = opt_str(&args, "color");
     let icon = opt_str(&args, "icon");
     let sort_order = args.get("sortOrder").and_then(Value::as_i64);
-    let subject = state.db.upsert_subject(name, color, icon, sort_order)?;
+    let subject = state.db().upsert_subject(name, color, icon, sort_order)?;
     state.emit(AppEvent::library_changed(None, None, None));
     to_json(subject)
 }
@@ -724,14 +772,14 @@ fn cmd_upsert_topic(state: &Arc<AppState>, args: Value) -> Result<Value, ApiErro
     let subject_id = req_str(&args, "subjectId")?;
     let name = req_str(&args, "name")?;
     let sort_order = args.get("sortOrder").and_then(Value::as_i64);
-    let topic = state.db.upsert_topic(subject_id, name, sort_order)?;
+    let topic = state.db().upsert_topic(subject_id, name, sort_order)?;
     state.emit(AppEvent::library_changed(None, None, None));
     to_json(topic)
 }
 
 fn cmd_delete_subject(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let id = req_str(&args, "id")?;
-    state.db.delete_subject(id)?;
+    state.db().delete_subject(id)?;
     state.emit(AppEvent::library_changed(None, None, None));
     Ok(json!({ "ok": true }))
 }
@@ -739,19 +787,20 @@ fn cmd_delete_subject(state: &Arc<AppState>, args: Value) -> Result<Value, ApiEr
 /* ---------------- syllabus ---------------- */
 
 fn cmd_syllabus_list(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    let db = state.db();
     Ok(json!({
-        "syllabi": state.db.list_syllabi()?,
-        "pendingUndoBatchId": state.db.pending_reclassify_undo()?,
+        "syllabi": db.list_syllabi()?,
+        "pendingUndoBatchId": db.pending_reclassify_undo()?,
     }))
 }
 
 fn cmd_syllabus_set_active(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
-    to_json(state.db.set_active_syllabus(opt_str(&args, "id"))?)
+    to_json(state.db().set_active_syllabus(opt_str(&args, "id"))?)
 }
 
 /// Parses an outline offline and stores it (active unless `activate: false`).
 fn import_syllabus_text(
-    state: &Arc<AppState>,
+    db: &db::DidactumDb,
     text: &str,
     name: Option<&str>,
     activate: bool,
@@ -764,7 +813,7 @@ fn import_syllabus_text(
         [only] => only.name.clone(),
         _ => "School Syllabus".to_string(),
     });
-    to_json(state.db.import_syllabus(&name, &subjects, activate)?)
+    to_json(db.import_syllabus(&name, &subjects, activate)?)
 }
 
 fn cmd_syllabus_import_text(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
@@ -773,11 +822,13 @@ fn cmd_syllabus_import_text(state: &Arc<AppState>, args: Value) -> Result<Value,
         return Err(ApiError::bad_request("the syllabus is longer than 256 KB: paste its outline only"));
     }
     let activate = args.get("activate").and_then(Value::as_bool).unwrap_or(true);
-    import_syllabus_text(state, text, opt_str(&args, "name"), activate)
+    import_syllabus_text(&state.db(), text, opt_str(&args, "name"), activate)
 }
 
 /// Reads a PDF, Word document, text/Markdown file or photo (on-device OCR) and imports it.
 async fn cmd_syllabus_import_file(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    // The learner who chose the file gets the syllabus, even if another is switched to mid-read.
+    let db = state.db();
     let filename = sanitize_filename(req_str(&args, "filename")?)?;
     let mime_type = opt_str(&args, "mimeType").unwrap_or("").to_string();
     let bytes = decode_base64_payload(req_str(&args, "dataBase64")?)?;
@@ -802,16 +853,16 @@ async fn cmd_syllabus_import_file(state: &Arc<AppState>, args: Value) -> Result<
     }
     let stem = filename.rsplit_once('.').map_or(filename.as_str(), |(stem, _)| stem);
     let name = opt_str(&args, "name").unwrap_or(stem);
-    import_syllabus_text(state, &text, Some(name), activate)
+    import_syllabus_text(&db, &text, Some(name), activate)
 }
 
 fn cmd_syllabus_delete(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
-    state.db.delete_syllabus(req_str(&args, "id")?)?;
+    state.db().delete_syllabus(req_str(&args, "id")?)?;
     Ok(json!({ "ok": true }))
 }
 
 fn cmd_reclassify_uncategorized(state: &Arc<AppState>) -> Result<Value, ApiError> {
-    let report = state.db.reclassify_uncategorized_explainers()?;
+    let report = state.db().reclassify_uncategorized_explainers()?;
     if !report.moved.is_empty() {
         state.emit(AppEvent::library_changed(None, None, None));
     }
@@ -819,14 +870,14 @@ fn cmd_reclassify_uncategorized(state: &Arc<AppState>) -> Result<Value, ApiError
 }
 
 fn cmd_reclassify_undo(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
-    let restored = state.db.undo_reclassify(opt_str(&args, "batchId"))?;
+    let restored = state.db().undo_reclassify(opt_str(&args, "batchId"))?;
     state.emit(AppEvent::library_changed(None, None, None));
     Ok(json!({ "restored": restored }))
 }
 
 fn cmd_delete_topic(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let id = req_str(&args, "id")?;
-    state.db.delete_topic(id)?;
+    state.db().delete_topic(id)?;
     state.emit(AppEvent::library_changed(None, None, None));
     Ok(json!({ "ok": true }))
 }
@@ -844,19 +895,19 @@ fn parse_search_query_arg(val: Option<&Value>) -> Result<SearchQuery, ApiError> 
 
 fn cmd_list_explainers(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let query = parse_search_query_arg(args.get("query"))?;
-    let list = state.db.list_explainers(&query)?;
+    let list = state.db().list_explainers(&query)?;
     to_json(list)
 }
 
 fn cmd_get_explainer(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let id_or_slug = req_str(&args, "idOrSlug")?;
-    let detail = state.db.get_explainer(id_or_slug)?;
+    let detail = state.db().get_explainer(id_or_slug)?;
     to_json(detail)
 }
 
 fn cmd_open_explainer_showing(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let id_or_slug = req_str(&args, "idOrSlug")?;
-    let detail = state.db.get_explainer(id_or_slug)?;
+    let detail = state.db().get_explainer(id_or_slug)?;
     let version = args
         .get("version")
         .and_then(Value::as_i64)
@@ -864,7 +915,7 @@ fn cmd_open_explainer_showing(state: &Arc<AppState>, args: Value) -> Result<Valu
 
     // Ensure the requested version's HTML exists in the blob store before issuing a showing.
     state
-        .blobs
+        .blobs()
         .read_explainer_file(&detail.summary.id, version, "index.html")
         .map_err(content_error_to_api)?;
 
@@ -955,7 +1006,7 @@ fn cmd_organize_explainer(state: &Arc<AppState>, args: Value) -> Result<Value, A
     let title = opt_str(&args, "title").map(str::to_string);
     let summary = opt_str(&args, "summary").map(str::to_string);
 
-    let detail = state.db.organize_explainer(
+    let detail = state.db().organize_explainer(
         explainer_id,
         OrganizeExplainerInput {
             subject,
@@ -979,13 +1030,13 @@ fn cmd_organize_explainer(state: &Arc<AppState>, args: Value) -> Result<Value, A
 
 fn cmd_delete_explainer(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let explainer_id = req_str(&args, "explainerId")?;
-    let detail = state.db.get_explainer(explainer_id)?;
+    let detail = state.db().get_explainer(explainer_id)?;
     let canonical_id = detail.summary.id;
 
     state.revoke_showings(&canonical_id);
-    state.db.delete_explainer(&canonical_id)?;
+    state.db().delete_explainer(&canonical_id)?;
     state
-        .blobs
+        .blobs()
         .delete_explainer(&canonical_id)
         .map_err(content_error_to_api)?;
 
@@ -999,15 +1050,15 @@ fn cmd_delete_explainer(state: &Arc<AppState>, args: Value) -> Result<Value, Api
 
 fn cmd_list_concept_graph(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let subject = opt_str(&args, "subject");
-    let graph = state.db.list_concept_graph(subject)?;
+    let graph = state.db().list_concept_graph(subject)?;
     to_json(graph)
 }
 
 fn cmd_export_explainer_html(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let explainer_id = req_str(&args, "explainerId")?;
-    let detail = state.db.get_explainer(explainer_id)?;
+    let detail = state.db().get_explainer(explainer_id)?;
     let blob = state
-        .blobs
+        .blobs()
         .read_explainer_file(
             &detail.summary.id,
             detail.summary.current_version,
@@ -1032,7 +1083,7 @@ fn cmd_search_library(state: &Arc<AppState>, args: Value) -> Result<Value, ApiEr
     } else {
         parse_search_query_arg(Some(&args))?
     };
-    let hits = state.db.search(&query)?;
+    let hits = state.db().search(&query)?;
     to_json(hits)
 }
 
@@ -1063,8 +1114,8 @@ fn cmd_explainer_store_patch(state: &Arc<AppState>, args: Value) -> Result<Value
         changes.push((key, val));
     }
 
-    let store = state.db.patch_explainer_store(explainer_id, &changes)?;
-    if let Ok(detail) = state.db.get_explainer(explainer_id) {
+    let store = state.db().patch_explainer_store(explainer_id, &changes)?;
+    if let Ok(detail) = state.db().get_explainer(explainer_id) {
         state.refresh_showings_for_explainer(&detail);
     }
 
@@ -1104,13 +1155,13 @@ fn cmd_explainer_action(state: &Arc<AppState>, args: Value) -> Result<Value, Api
                 })
                 .unwrap_or_default();
 
-            let attempt = state.db.record_quiz_attempt(
+            let attempt = state.db().record_quiz_attempt(
                 explainer_id,
                 correct_count,
                 total_count,
                 missed_concepts,
             )?;
-            let detail = state.db.get_explainer(&attempt.explainer_id)?;
+            let detail = state.db().get_explainer(&attempt.explainer_id)?;
             state.emit(AppEvent::library_changed(
                 Some(detail.summary.id.clone()),
                 Some(detail.summary.slug.clone()),
@@ -1139,9 +1190,9 @@ fn cmd_explainer_action(state: &Arc<AppState>, args: Value) -> Result<Value, Api
                 .filter(|s| !s.is_empty());
 
             if let Some(cid) = card_id {
-                match state.db.rate_flashcard(cid, rating) {
+                match state.db().rate_flashcard(cid, rating) {
                     Ok(card) => {
-                        let stats = state.db.get_study_stats()?;
+                        let stats = state.db().get_study_stats()?;
                         state.emit(AppEvent::library_changed(
                             Some(card.explainer_id.clone()),
                             None,
@@ -1162,9 +1213,9 @@ fn cmd_explainer_action(state: &Arc<AppState>, args: Value) -> Result<Value, Api
                 }
             }
 
-            let detail = state.db.get_explainer(explainer_id)?;
+            let detail = state.db().get_explainer(explainer_id)?;
             state
-                .db
+                .db()
                 .log_mastery(&detail.summary.id, detail.summary.mastery_score)?;
             state.emit(AppEvent::library_changed(
                 Some(detail.summary.id.clone()),
@@ -1185,8 +1236,8 @@ fn cmd_explainer_action(state: &Arc<AppState>, args: Value) -> Result<Value, Api
             if let Some(step) = payload.get("step").and_then(Value::as_i64) {
                 changes.push(("last_completed_step".to_string(), Some(step.to_string())));
             }
-            let store = state.db.patch_explainer_store(explainer_id, &changes)?;
-            if let Ok(detail) = state.db.get_explainer(explainer_id) {
+            let store = state.db().patch_explainer_store(explainer_id, &changes)?;
+            if let Ok(detail) = state.db().get_explainer(explainer_id) {
                 state.refresh_showings_for_explainer(&detail);
             }
             Ok(json!({
@@ -1229,7 +1280,7 @@ fn cmd_list_due_flashcards(state: &Arc<AppState>, args: Value) -> Result<Value, 
         .map(|n| n as usize);
 
     if let Some(sub) = subject_slug {
-        let matching_explainers = state.db.list_explainers(&SearchQuery {
+        let matching_explainers = state.db().list_explainers(&SearchQuery {
             subject: Some(sub.to_string()),
             due_only: true,
             limit: Some(500),
@@ -1238,7 +1289,7 @@ fn cmd_list_due_flashcards(state: &Arc<AppState>, args: Value) -> Result<Value, 
         let allowed_ids: HashSet<String> =
             matching_explainers.into_iter().map(|e| e.id).collect();
         let cap = limit.unwrap_or(100).clamp(1, 500);
-        let all_due = state.db.list_due_flashcards(None, Some(500))?;
+        let all_due = state.db().list_due_flashcards(None, Some(500))?;
         let filtered: Vec<_> = all_due
             .into_iter()
             .filter(|c| allowed_ids.contains(&c.explainer_id))
@@ -1247,7 +1298,7 @@ fn cmd_list_due_flashcards(state: &Arc<AppState>, args: Value) -> Result<Value, 
         return to_json(filtered);
     }
 
-    let cards = state.db.list_due_flashcards(explainer_id, limit)?;
+    let cards = state.db().list_due_flashcards(explainer_id, limit)?;
     to_json(cards)
 }
 
@@ -1257,8 +1308,8 @@ fn cmd_rate_flashcard(state: &Arc<AppState>, args: Value) -> Result<Value, ApiEr
         .get("rating")
         .ok_or_else(|| ApiError::bad_request("missing field 'rating'"))?;
     let rating = parse_rating(rating_val)?;
-    let card = state.db.rate_flashcard(card_id, rating)?;
-    let stats = state.db.get_study_stats()?;
+    let card = state.db().rate_flashcard(card_id, rating)?;
+    let stats = state.db().get_study_stats()?;
     state.emit(AppEvent::library_changed(
         Some(card.explainer_id.clone()),
         None,
@@ -1271,13 +1322,13 @@ fn cmd_rate_flashcard(state: &Arc<AppState>, args: Value) -> Result<Value, ApiEr
 }
 
 fn cmd_get_study_stats(state: &Arc<AppState>) -> Result<Value, ApiError> {
-    to_json(state.db.get_study_stats()?)
+    to_json(state.db().get_study_stats()?)
 }
 
 /* ---------------- conversations & tutor chat ---------------- */
 
 fn cmd_list_conversations(state: &Arc<AppState>) -> Result<Value, ApiError> {
-    to_json(state.db.list_conversations(None)?)
+    to_json(state.db().list_conversations(None)?)
 }
 
 fn cmd_create_conversation(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
@@ -1285,7 +1336,7 @@ fn cmd_create_conversation(state: &Arc<AppState>, args: Value) -> Result<Value, 
     let subject_id = opt_str(&args, "subjectId");
     let active_explainer_id = opt_str(&args, "activeExplainerId");
     let conv = state
-        .db
+        .db()
         .create_conversation(title, subject_id, active_explainer_id)?;
     to_json(conv)
 }
@@ -1302,13 +1353,13 @@ fn cmd_delete_conversation(state: &Arc<AppState>, args: Value) -> Result<Value, 
     if let Some(token) = cancelled {
         token.cancel();
     }
-    state.db.delete_conversation(id)?;
+    state.db().delete_conversation(id)?;
     Ok(json!({ "ok": true }))
 }
 
 fn cmd_list_messages(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let conversation_id = req_str(&args, "conversationId")?;
-    to_json(state.db.list_messages(conversation_id)?)
+    to_json(state.db().list_messages(conversation_id)?)
 }
 
 async fn cmd_upload_attachment(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
@@ -1374,7 +1425,7 @@ async fn store_attachment(
     raw_bytes: Vec<u8>,
 ) -> Result<Value, ApiError> {
     let blob_id = uuid::Uuid::new_v4().to_string();
-    let blobs = Arc::clone(&state.blobs);
+    let blobs = state.blobs();
     let blob_id_clone = blob_id.clone();
     let fname_for_blob = safe_filename.clone();
     let bytes_for_blob = raw_bytes.clone();
@@ -1396,7 +1447,7 @@ async fn store_attachment(
     .map_err(|e| ApiError::bad_request(e.to_string()))?;
 
     let storage_path = format!("attachments/{blob_id}/{safe_filename}");
-    let record = state.db.save_attachment(SaveAttachmentInput {
+    let record = state.db().save_attachment(SaveAttachmentInput {
         conversation_id,
         message_id: None,
         filename: safe_filename,
@@ -1445,7 +1496,10 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         ));
     }
 
-    let conv = state.db.get_conversation(&conversation_id)?;
+    // The whole turn stays with the learner who sent it, even if another one is switched to.
+    let profile = state.profiles.active();
+    let db = profile.db.clone();
+    let conv = db.get_conversation(&conversation_id)?;
     let base_url = state.omlx.base_url().ok_or_else(|| {
         ApiError::unavailable(
             "oMLX is not running. Start oMLX or configure DIDACTUM_OMLX_URL before chatting.",
@@ -1455,15 +1509,13 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
     let model = resolve_active_model(state)?;
     let thinking_enabled = state.get_settings()?.thinking_enabled;
 
-    let history = state.db.list_messages(&conversation_id)?;
+    let history = db.list_messages(&conversation_id)?;
 
     if let Some(ref eid) = active_explainer_id {
-        let _ = state
-            .db
-            .update_conversation(&conversation_id, None, None, Some(Some(eid.as_str())));
+        let _ = db.update_conversation(&conversation_id, None, None, Some(Some(eid.as_str())));
     }
 
-    let user_message = state.db.append_message(AppendMessageInput {
+    let user_message = db.append_message(AppendMessageInput {
         conversation_id: conversation_id.clone(),
         role: "user".to_string(),
         content: content.clone(),
@@ -1472,11 +1524,12 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         attachment_ids,
     })?;
 
-    let processed_attachments = build_processed_attachments(state, &user_message.attachments);
+    let processed_attachments =
+        build_processed_attachments(state, &profile.blobs, &user_message.attachments);
     let effective_explainer_id = active_explainer_id.or_else(|| conv.active_explainer_id.clone());
     let active_explainer = effective_explainer_id
         .as_deref()
-        .and_then(|id| state.db.get_explainer(id).ok())
+        .and_then(|id| db.get_explainer(id).ok())
         .map(|d| d.summary);
 
     let cancel = CancelToken::new();
@@ -1497,7 +1550,8 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
     let user_prompt_for_title = content.clone();
 
     tokio::spawn(async move {
-        let host = AppTutorHost::new(Arc::clone(&bg_state)).for_model(model.clone(), thinking_enabled);
+        let host = AppTutorHost::for_profile(Arc::clone(&bg_state), profile)
+            .for_model(model.clone(), thinking_enabled);
         let client_cfg = InklingClientConfig::new(base_url, api_key, model)
             .with_affinity_key(format!("didactum-{bg_conv_id}"))
             .with_thinking(thinking_enabled);
@@ -1531,7 +1585,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
 
         match result {
             Ok(output) => {
-                match bg_state.db.append_message(AppendMessageInput {
+                match db.append_message(AppendMessageInput {
                     conversation_id: bg_conv_id.clone(),
                     role: "assistant".to_string(),
                     content: output.content,
@@ -1550,7 +1604,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                         };
                         let last_explainer = output.updated_explainer_ids.last().map(String::as_str);
                         if new_title.is_some() || last_explainer.is_some() {
-                            let _ = bg_state.db.update_conversation(
+                            let _ = db.update_conversation(
                                 &bg_conv_id,
                                 new_title.as_deref(),
                                 None,
@@ -1709,6 +1763,7 @@ fn resolve_active_model(state: &Arc<AppState>) -> Result<String, ApiError> {
 
 fn build_processed_attachments(
     state: &Arc<AppState>,
+    blobs: &content::BlobStore,
     records: &[protocol::AttachmentRecord],
 ) -> Vec<ProcessedAttachment> {
     let cache = state
@@ -1734,7 +1789,7 @@ fn build_processed_attachments(
             if image_data_uris.is_empty() && matches!(kind, AttachmentKind::Image | AttachmentKind::Pdf) {
                 if let Some(rest) = rec.storage_path.strip_prefix("attachments/") {
                     if let Some((blob_id, fname)) = rest.split_once('/') {
-                        if let Ok(blob) = state.blobs.read_attachment(blob_id, fname) {
+                        if let Ok(blob) = blobs.read_attachment(blob_id, fname) {
                             if let Ok(reproc) =
                                 tutor::process_attachment(&rec.filename, &rec.mime_type, &blob.bytes)
                             {
@@ -2046,6 +2101,47 @@ pub async fn update_learner_profile(
         }),
     )
     .await
+}
+
+#[tauri::command]
+pub async fn profiles_list(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "profiles_list", json!({})).await
+}
+
+#[tauri::command]
+pub async fn profiles_create(
+    state: State<'_, Arc<AppState>>,
+    name: String,
+    color: Option<String>,
+    switch_to: Option<bool>,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "profiles_create",
+        json!({ "name": name, "color": color, "switchTo": switch_to }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn profiles_switch(state: State<'_, Arc<AppState>>, id: String) -> Result<Value, ApiError> {
+    dispatch_command(&state, "profiles_switch", json!({ "id": id })).await
+}
+
+#[tauri::command]
+pub async fn profiles_rename(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+    name: Option<String>,
+    color: Option<String>,
+) -> Result<Value, ApiError> {
+    dispatch_command(&state, "profiles_rename", json!({ "id": id, "name": name, "color": color }))
+        .await
+}
+
+#[tauri::command]
+pub async fn profiles_delete(state: State<'_, Arc<AppState>>, id: String) -> Result<Value, ApiError> {
+    dispatch_command(&state, "profiles_delete", json!({ "id": id })).await
 }
 
 #[tauri::command]

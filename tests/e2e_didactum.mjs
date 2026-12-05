@@ -640,7 +640,37 @@ async function main() {
     assert.ok(!/<link[^>]+href=["']https?:/i.test(expData.html), 'Export must have ZERO external stylesheet URLs');
     console.log('[e2e] Standalone offline .html export verified (', expData.html.length, 'bytes, zero external URLs)');
 
-    // 10. Hard zero-defect assertions
+    // 10. A second learner on the same Mac: their own empty studio, then back to the first one's.
+    const railChats = `document.querySelectorAll('.rail-section.chats .rail-row').length`;
+    const chatsBefore = await cdp.eval(railChats, sessionId);
+    assert.ok(chatsBefore > 0, 'the first learner has study chats');
+    await cdp.eval(`document.querySelector('.profile-pill').click()`, sessionId);
+    await waitFor('Profile switcher open', () => cdp.eval(`Boolean(document.querySelector('.profile-list'))`, sessionId));
+    await cdp.eval(`[...document.querySelectorAll('dialog[open] button')].find((b) => /Add Learner/.test(b.textContent)).click()`, sessionId);
+    await waitFor('Add learner form', () => cdp.eval(`Boolean(document.querySelector('.profile-form-inline input'))`, sessionId));
+    await cdp.eval(`(() => {
+      const inp = document.querySelector('.profile-form-inline input');
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(inp, 'Leo');
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`, sessionId);
+    if (process.env.E2E_SCREENSHOT) {
+      const shot = await cdp.send('Page.captureScreenshot', { format: 'png' }, sessionId);
+      fs.writeFileSync(process.env.E2E_SCREENSHOT.replace(/\.png$/, '-profiles.png'), Buffer.from(shot.data, 'base64'));
+    }
+    await cdp.eval(`[...document.querySelectorAll('dialog[open] button')].find((b) => /Add and switch/.test(b.textContent)).click()`, sessionId);
+    await waitFor('Switched to Leo', () => cdp.eval(`
+      document.querySelector('.profile-pill')?.textContent === 'Leo' && ${railChats} === 0
+        && !document.querySelector('dialog[open]')
+    `, sessionId));
+    await cdp.eval(`document.querySelector('.profile-pill').click()`, sessionId);
+    await waitFor('Profile switcher open again', () => cdp.eval(`Boolean(document.querySelector('.profile-choice'))`, sessionId));
+    await cdp.eval(`[...document.querySelectorAll('.profile-choice')].find((b) => b.textContent === 'Learner 1').click()`, sessionId);
+    await waitFor('Back to the first learner', () => cdp.eval(`
+      document.querySelector('.profile-pill')?.textContent === 'Learner 1' && ${railChats} === ${chatsBefore}
+    `, sessionId));
+    console.log('[e2e] Learner profiles: Leo starts empty, Learner 1 gets', chatsBefore, 'chats back');
+
+    // 11. Hard zero-defect assertions
     assert.deepEqual(externalRequests, [], `Forbidden external network requests: ${externalRequests.join(', ')}`);
     assert.deepEqual(badRequests, [], `HTTP >= 400 responses: ${badRequests.join(', ')}`);
     assert.deepEqual(consoleErrors, [], `Console errors: ${consoleErrors.join('; ')}`);

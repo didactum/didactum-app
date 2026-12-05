@@ -9,7 +9,7 @@ pub mod showing;
 pub mod store;
 
 pub use error::ContentError;
-pub use store::{content_type_for_path, BlobStore, StoredBlob, StoredFile};
+pub use store::{content_type_for_path, BlobStore, StoreSlot, StoredBlob, StoredFile};
 pub use html::{
     build_bootstrap_tags, inject_html_bytes, should_inject_html, HtmlTagInjector, HELD_MOST,
 };
