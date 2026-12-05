@@ -1,0 +1,465 @@
+//! Self-healing: downloads that survive dropped connections and server hiccups, and an
+//! oMLX supervisor that restarts a crashed server without ever overriding the user.
+
+mod common;
+
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use common::{recorder, script};
+use omlx::supervisor::{HealOutcome, HealPolicy, RetryPolicy};
+use omlx::{OmlxConfig, OmlxError, OmlxFault, OmlxSupervisor};
+use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+const WEIGHTS: &[u8] = b"weights-one-0123456789";
+const WEIGHTS_SHA256: &str = "5353dcfa1050460149bd88cdf1eb796a122f732e8174408a67007e2309d17306";
+const WEIGHTS_PATH: &str = "/org/model/resolve/abc123/model.safetensors";
+
+#[derive(Clone)]
+enum Reply {
+    /// The body, honouring `Range: bytes=N-`.
+    Body(Vec<u8>),
+    /// Promise the (ranged) body, send only `send` bytes of it, then hang up.
+    CutShort { body: Vec<u8>, send: usize },
+    /// A bare status, with extra header lines.
+    Status(u16, &'static str),
+}
+
+/// A loopback server that plays a script of replies per path; the last reply repeats.
+struct Scripted {
+    url: String,
+    script: Arc<Mutex<HashMap<String, VecDeque<Reply>>>>,
+    /// `path` or `path bytes=N-`, in arrival order.
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+impl Scripted {
+    async fn start() -> Self {
+        Self::serve(TcpListener::bind("127.0.0.1:0").await.unwrap())
+    }
+
+    fn serve(listener: TcpListener) -> Self {
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let script: Arc<Mutex<HashMap<String, VecDeque<Reply>>>> = Arc::default();
+        let requests: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (plays, log) = (script.clone(), requests.clone());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut head = Vec::new();
+                let mut buffer = [0u8; 4096];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buffer).await {
+                        Ok(n) if n > 0 => head.extend_from_slice(&buffer[..n]),
+                        _ => break,
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+                let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let from: usize = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("range: bytes=")?.strip_suffix('-')?.parse().ok())
+                    .unwrap_or(0);
+                log.lock().unwrap().push(match from {
+                    0 => path.clone(),
+                    n => format!("{path} bytes={n}-"),
+                });
+                let reply = plays.lock().unwrap().get_mut(&path).and_then(|queue| {
+                    if queue.len() > 1 {
+                        queue.pop_front()
+                    } else {
+                        queue.front().cloned()
+                    }
+                });
+                let ranged = |body: &[u8]| match from {
+                    n if n > 0 && n < body.len() => (
+                        "206 Partial Content".to_string(),
+                        format!("Content-Range: bytes {n}-{}/{}\r\n", body.len() - 1, body.len()),
+                        body[n..].to_vec(),
+                    ),
+                    _ => ("200 OK".to_string(), String::new(), body.to_vec()),
+                };
+                let (status, extra, body, send) = match reply {
+                    Some(Reply::Body(body)) => {
+                        let (status, extra, body) = ranged(&body);
+                        let send = body.len();
+                        (status, extra, body, send)
+                    }
+                    Some(Reply::CutShort { body, send }) => {
+                        let (status, extra, body) = ranged(&body);
+                        (status, extra, body, send)
+                    }
+                    Some(Reply::Status(code, extra)) => {
+                        (format!("{code} Scripted"), extra.to_string(), Vec::new(), 0)
+                    }
+                    None => ("404 Not Found".to_string(), String::new(), Vec::new(), 0),
+                };
+                let header = format!(
+                    "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(&body[..send]).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        Self {
+            url,
+            script,
+            requests,
+        }
+    }
+
+    fn play(&self, path: &str, replies: impl IntoIterator<Item = Reply>) {
+        self.script
+            .lock()
+            .unwrap()
+            .insert(path.to_string(), replies.into_iter().collect());
+    }
+
+    fn requests_for(&self, path: &str) -> Vec<String> {
+        let requests = self.requests.lock().unwrap();
+        requests
+            .iter()
+            .filter(|r| r.split(' ').next() == Some(path))
+            .cloned()
+            .collect()
+    }
+}
+
+fn json_body(value: serde_json::Value) -> Reply {
+    Reply::Body(value.to_string().into_bytes())
+}
+
+/// A one-model repository whose weights are scripted by each test.
+fn repository(server: &Scripted, weights: impl IntoIterator<Item = Reply>) {
+    let config = br#"{"model_type":"inkling2_loop"}"#;
+    server.play(
+        "/api/models/org/model/revision/main",
+        [json_body(json!({"sha": "abc123"}))],
+    );
+    server.play(
+        "/api/models/org/model/tree/abc123?recursive=true",
+        [json_body(json!([
+            {"type": "file", "path": "config.json", "size": config.len()},
+            {"type": "file", "path": "model.safetensors", "size": 134,
+             "lfs": {"oid": WEIGHTS_SHA256, "size": WEIGHTS.len()}},
+        ]))],
+    );
+    server.play(
+        "/org/model/resolve/abc123/config.json",
+        [Reply::Body(config.to_vec())],
+    );
+    server.play(WEIGHTS_PATH, weights);
+}
+
+/// Production schedules with millisecond waits; `Retry-After` keeps its 30 s ceiling.
+const FAST_FILES: RetryPolicy = RetryPolicy {
+    first_backoff: Duration::from_millis(10),
+    ..RetryPolicy::DOWNLOAD
+};
+const FAST_METADATA: RetryPolicy = RetryPolicy {
+    first_backoff: Duration::from_millis(10),
+    ..RetryPolicy::METADATA
+};
+
+fn downloader(root: &Path, server: &Scripted) -> OmlxSupervisor {
+    OmlxSupervisor::new(OmlxConfig::new(root.join("omlx"), root.join("models")))
+        .with_hf_endpoint(&server.url)
+}
+
+#[tokio::test]
+async fn a_cut_short_transfer_and_a_503_resume_from_the_partial_file_and_verify() {
+    let root = tempfile::tempdir().unwrap();
+    let server = Scripted::start().await;
+    repository(
+        &server,
+        [
+            Reply::CutShort {
+                body: WEIGHTS.to_vec(),
+                send: 8,
+            },
+            Reply::Status(503, "Retry-After: 1\r\n"),
+            Reply::Body(WEIGHTS.to_vec()),
+        ],
+    );
+    // A metadata hiccup is retried too.
+    server.play(
+        "/api/models/org/model/revision/main",
+        [
+            Reply::Status(502, ""),
+            json_body(json!({"sha": "abc123"})),
+        ],
+    );
+    let supervisor = downloader(root.path(), &server).with_retry_policies(FAST_FILES, FAST_METADATA);
+
+    let started = Instant::now();
+    let (progress, _) = recorder();
+    supervisor
+        .download_model("org/model", progress)
+        .await
+        .unwrap();
+
+    let model = root.path().join("models/org/model");
+    assert_eq!(std::fs::read(model.join("model.safetensors")).unwrap(), WEIGHTS);
+    assert_eq!(
+        server.requests_for(WEIGHTS_PATH),
+        [
+            WEIGHTS_PATH.to_string(),
+            format!("{WEIGHTS_PATH} bytes=8-"),
+            format!("{WEIGHTS_PATH} bytes=8-"),
+        ],
+        "every retry resumes after the 8 bytes that arrived"
+    );
+    assert_eq!(server.requests_for("/api/models/org/model/revision/main").len(), 2);
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "the 503's Retry-After was honoured"
+    );
+}
+
+#[tokio::test]
+async fn corrupt_bytes_are_discarded_and_fetched_again_from_byte_zero() {
+    let root = tempfile::tempdir().unwrap();
+    let server = Scripted::start().await;
+    repository(
+        &server,
+        [
+            Reply::Body(vec![b'x'; WEIGHTS.len()]),
+            Reply::Body(WEIGHTS.to_vec()),
+        ],
+    );
+    let supervisor = downloader(root.path(), &server).with_retry_policies(FAST_FILES, FAST_METADATA);
+
+    let (progress, _) = recorder();
+    supervisor
+        .download_model("org/model", progress)
+        .await
+        .unwrap();
+
+    let model = root.path().join("models/org/model");
+    assert_eq!(std::fs::read(model.join("model.safetensors")).unwrap(), WEIGHTS);
+    assert_eq!(
+        server.requests_for(WEIGHTS_PATH),
+        [WEIGHTS_PATH, WEIGHTS_PATH],
+        "the re-fetch starts from byte 0, not from the corrupt file"
+    );
+}
+
+#[tokio::test]
+async fn a_404_fails_at_once_without_retrying() {
+    let root = tempfile::tempdir().unwrap();
+    let server = Scripted::start().await;
+    repository(&server, [Reply::Status(404, "")]);
+    // Production policy: a retry would show as a second request after a 1 s wait.
+    let supervisor = downloader(root.path(), &server);
+
+    let started = Instant::now();
+    let (progress, _) = recorder();
+    let result = supervisor.download_model("org/model", progress).await;
+
+    assert!(
+        matches!(&result, Err(OmlxError::Unavailable(why)) if why.contains("HTTP 404")),
+        "{result:?}"
+    );
+    assert_eq!(server.requests_for(WEIGHTS_PATH).len(), 1);
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+/// Accepts only the command line Didactum sends, and answers health and model listings.
+const MOCK_OMLX: &str = r#"#!/usr/bin/env python3
+import http.server, json, os, socketserver, sys, threading
+
+# Never outlive a broken test run by long.
+expiry = threading.Timer(90, os._exit, [3])
+expiry.daemon = True
+expiry.start()
+
+argv = sys.argv[1:]
+if argv[:2] != ["serve", "--headless"] or argv[2::2] != [
+        "--host", "--port", "--base-path", "--model-dir", "--memory-guard"]:
+    sys.exit("unknown command line: %r" % argv)
+flags = dict(zip(argv[2::2], argv[3::2]))
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def reply(self, status, body):
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path == "/health":
+            self.reply(200, {"status": "healthy"})
+        elif self.path == "/v1/models/status":
+            self.reply(200, {"models": [{"id": "tiny", "loaded": True}]})
+        else:
+            self.reply(404, {})
+
+    def log_message(self, *args):
+        pass
+
+class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    daemon_threads = True
+
+Server((flags["--host"], int(flags["--port"])), Handler).serve_forever()
+"#;
+
+/// Restarts at once, so the circuit breaker is what the test observes.
+fn managed(root: &Path) -> OmlxSupervisor {
+    let binary = root.join("mock-omlx");
+    script(&binary, MOCK_OMLX);
+    let mut config = OmlxConfig::new(root.join("base"), root.join("models"));
+    config.port = 0;
+    config.binary_override = Some(binary);
+    OmlxSupervisor::new(config)
+        .with_timeouts(Duration::from_secs(30), Duration::from_millis(500))
+        .with_heal_policy(HealPolicy {
+            backoff: vec![Duration::ZERO],
+            ..HealPolicy::default()
+        })
+}
+
+fn record_faults(supervisor: &OmlxSupervisor) -> Arc<Mutex<Vec<OmlxFault>>> {
+    let faults: Arc<Mutex<Vec<OmlxFault>>> = Arc::default();
+    let sink = faults.clone();
+    supervisor.set_fault_observer(Arc::new(move |fault| sink.lock().unwrap().push(fault)));
+    faults
+}
+
+fn omlx_pid(supervisor: &OmlxSupervisor) -> u32 {
+    supervisor.process_ids().expect("oMLX is running").1
+}
+
+/// SIGKILL exactly the managed oMLX, as a crash would.
+fn kill(pid: u32) {
+    let status = std::process::Command::new("/bin/kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting until {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Kill the server and wait until the supervisor has noticed.
+async fn crash(supervisor: &OmlxSupervisor) {
+    kill(omlx_pid(supervisor));
+    until("the crash is noticed", || !supervisor.status().running).await;
+}
+
+#[tokio::test]
+async fn a_crashed_server_heals_three_times_then_the_circuit_opens() {
+    let root = tempfile::tempdir().unwrap();
+    let supervisor = managed(root.path());
+    let faults = record_faults(&supervisor);
+    assert_eq!(supervisor.heal_if_crashed().await, HealOutcome::NotManaged);
+
+    supervisor.start().await.unwrap();
+    assert_eq!(supervisor.heal_if_crashed().await, HealOutcome::Healthy);
+    for attempt in 1..=3 {
+        let before = omlx_pid(&supervisor);
+        crash(&supervisor).await;
+        assert_eq!(supervisor.heal_if_crashed().await, HealOutcome::Healed { attempt });
+        assert!(supervisor.status().running);
+        assert_ne!(omlx_pid(&supervisor), before);
+    }
+
+    crash(&supervisor).await;
+    assert_eq!(supervisor.heal_if_crashed().await, HealOutcome::CircuitOpen);
+    assert_eq!(supervisor.heal_if_crashed().await, HealOutcome::CircuitOpen);
+    assert!(!supervisor.status().running);
+
+    let faults = faults.lock().unwrap().clone();
+    let healed: Vec<_> = faults
+        .iter()
+        .filter_map(|f| match f {
+            OmlxFault::SelfHealed { attempt } => Some(*attempt),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(healed, [1, 2, 3]);
+    let opened = faults
+        .iter()
+        .filter(|f| **f == OmlxFault::HealCircuitOpen { restarts: 3 })
+        .count();
+    assert_eq!(opened, 1, "the open circuit is reported once: {faults:?}");
+    let crashes = faults
+        .iter()
+        .filter(|f| matches!(f, OmlxFault::CrashExit { .. }))
+        .count();
+    assert_eq!(crashes, 4);
+}
+
+#[tokio::test]
+async fn the_heal_loop_restarts_a_crash_but_never_a_server_the_user_stopped() {
+    let root = tempfile::tempdir().unwrap();
+    let supervisor = managed(root.path());
+    supervisor.start().await.unwrap();
+    let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
+    let healer = supervisor.clone();
+    let looping = tokio::spawn(async move {
+        healer
+            .run_self_heal_loop(Duration::from_millis(50), async {
+                let _ = cancelled.await;
+            })
+            .await;
+    });
+
+    let before = omlx_pid(&supervisor);
+    kill(before);
+    until("the loop restarts oMLX", || {
+        supervisor.process_ids().is_some_and(|(_, pid)| pid != before) && supervisor.status().running
+    })
+    .await;
+
+    supervisor.stop().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(supervisor.process_ids().is_none(), "a stopped server stays stopped");
+    assert!(!supervisor.status().running);
+    assert_eq!(supervisor.heal_if_crashed().await, HealOutcome::UserStopped);
+
+    cancel.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), looping)
+        .await
+        .expect("the loop ends when cancelled")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_external_server_is_reattached_when_it_comes_back() {
+    let root = tempfile::tempdir().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut config = OmlxConfig::new(root.path().join("base"), root.path().join("models"));
+    config.external_base_url = Some(format!("http://127.0.0.1:{port}"));
+    let supervisor = OmlxSupervisor::new(config);
+    assert!(matches!(supervisor.heal_if_crashed().await, HealOutcome::Failed(_)));
+
+    let server = Scripted::serve(TcpListener::bind(("127.0.0.1", port)).await.unwrap());
+    server.play("/health", [json_body(json!({"status": "healthy"}))]);
+    assert_eq!(supervisor.heal_if_crashed().await, HealOutcome::Reattached);
+    assert!(supervisor.status().running);
+    assert_eq!(supervisor.heal_if_crashed().await, HealOutcome::Healthy);
+
+    supervisor.stop().await.unwrap();
+    assert_eq!(supervisor.heal_if_crashed().await, HealOutcome::UserStopped);
+
+    // Strict Offline Mode (the default) keeps the loop off anything but loopback.
+    let mut remote = OmlxConfig::new(root.path().join("base"), root.path().join("models"));
+    remote.external_base_url = Some("http://omlx.example:8000".into());
+    assert_eq!(OmlxSupervisor::new(remote).heal_if_crashed().await, HealOutcome::Offline);
+}
