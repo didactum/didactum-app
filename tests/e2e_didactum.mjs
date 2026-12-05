@@ -645,7 +645,7 @@ async function main() {
     const chatsBefore = await cdp.eval(railChats, sessionId);
     assert.ok(chatsBefore > 0, 'the first learner has study chats');
     await cdp.eval(`document.querySelector('.profile-pill').click()`, sessionId);
-    await waitFor('Profile switcher open', () => cdp.eval(`Boolean(document.querySelector('.profile-list'))`, sessionId));
+    await waitFor('Profile switcher open', () => cdp.eval(`Boolean(document.querySelector('dialog[open] .profile-list'))`, sessionId));
     await cdp.eval(`[...document.querySelectorAll('dialog[open] button')].find((b) => /Add Learner/.test(b.textContent)).click()`, sessionId);
     await waitFor('Add learner form', () => cdp.eval(`Boolean(document.querySelector('.profile-form-inline input'))`, sessionId));
     await cdp.eval(`(() => {
@@ -663,7 +663,7 @@ async function main() {
         && !document.querySelector('dialog[open]')
     `, sessionId));
     await cdp.eval(`document.querySelector('.profile-pill').click()`, sessionId);
-    await waitFor('Profile switcher open again', () => cdp.eval(`Boolean(document.querySelector('.profile-choice'))`, sessionId));
+    await waitFor('Profile switcher open again', () => cdp.eval(`Boolean(document.querySelector('dialog[open] .profile-choice'))`, sessionId));
     await cdp.eval(`[...document.querySelectorAll('.profile-choice')].find((b) => b.textContent === 'Learner 1').click()`, sessionId);
     await waitFor('Back to the first learner', () => cdp.eval(`
       document.querySelector('.profile-pill')?.textContent === 'Learner 1' && ${railChats} === ${chatsBefore}
