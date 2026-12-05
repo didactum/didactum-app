@@ -3,10 +3,11 @@
  * Build Didactum's distribution folder and hand it out: over the LAN (zero-quarantine curl
  * rail), via AirDrop DMG, or as a folder a classroom copies to a USB stick or file share.
  *
- * Every mode first produces the same trio, which is also what the in-app updater reads:
+ * Every mode first produces the canonical distribution files (also read by the in-app updater):
  *   Didactum.app.tar.gz      the ad-hoc (or Developer ID) signed app
- *   Didactum-Installer.dmg   drag-to-Applications image with install notes
- *   latest.json              version, build SHA and SHA-256 of both
+ *   Didactum-Installer.dmg   1-click installer command + drag-to-Applications image + install notes
+ *   install.sh               zero-quarantine curl installer (SHA-256 + codesign + lsregister)
+ *   latest.json              version, build SHA and SHA-256 of archive and DMG
  * Zero external dependencies (Node ESM built-ins + macOS CLI tools).
  */
 import { createHash } from 'node:crypto';
@@ -27,7 +28,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:http';
-import { networkInterfaces, tmpdir } from 'node:os';
+import { homedir, networkInterfaces, tmpdir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -35,7 +36,13 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const DIST_DIR = join(ROOT, 'dist');
 const ARCHIVE_NAME = 'Didactum.app.tar.gz';
 const DMG_NAME = 'Didactum-Installer.dmg';
+const INSTALL_SCRIPT_NAME = 'install.sh';
+const DMG_INSTALL_COMMAND = 'Install Didactum.command';
 const MANIFEST_NAME = 'latest.json';
+const DEFAULT_RELEASE_BASE_URL =
+  'https://github.com/didactum/didactum-app/releases/latest/download';
+const LSREGISTER =
+  '/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister';
 const DEFAULT_PORT = 8765;
 const APP_NAME = 'Didactum.app';
 const APP_CANDIDATES = [
@@ -47,8 +54,8 @@ function usage() {
   return `Usage: node scripts/distribute-local.mjs [--dist | --serve | --airdrop] [options]
 
 Modes (each builds the distribution folder first):
-  --dist                  Build/sign and write ${ARCHIVE_NAME}, ${DMG_NAME} and
-                          ${MANIFEST_NAME} to dist/ (point Didactum's update source at it)
+  --dist                  Build/sign and write ${ARCHIVE_NAME}, ${DMG_NAME},
+                          ${INSTALL_SCRIPT_NAME} and ${MANIFEST_NAME} to dist/
   --serve                 ...then serve it, plus a zero-quarantine curl installer,
                           over the local network
   --airdrop               ...then name the DMG to AirDrop
@@ -56,6 +63,8 @@ Modes (each builds the distribution folder first):
 
 Options:
   --out <dir>             Write the distribution folder here instead of dist/
+  --base-url <url>        Default download base URL baked into dist/${INSTALL_SCRIPT_NAME}
+                          (default: DIDACTUM_DIST_URL or ${DEFAULT_RELEASE_BASE_URL})
   --notes <text>          Release notes shown in the app's update banner
   --skip-build            Reuse existing target/release/bundle/macos/Didactum.app
   --sign-adhoc            Bottom-up ad-hoc codesign (default: true; disable with --no-sign-adhoc)
@@ -71,12 +80,13 @@ Examples:
 `;
 }
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const opts = {
     dist: false,
     serve: false,
     airdrop: false,
     out: DIST_DIR,
+    baseUrl: (process.env.DIDACTUM_DIST_URL || DEFAULT_RELEASE_BASE_URL).replace(/\/+$/, ''),
     notes: '',
     skipBuild: false,
     signAdhoc: true,
@@ -98,6 +108,12 @@ function parseArgs(argv) {
       opts.out = resolve(dir);
     } else if (arg.startsWith('--out=')) {
       opts.out = resolve(arg.slice('--out='.length));
+    } else if (arg === '--base-url') {
+      const url = argv[++i];
+      if (!url) throw new Error('--base-url requires a URL');
+      opts.baseUrl = url.replace(/\/+$/, '');
+    } else if (arg.startsWith('--base-url=')) {
+      opts.baseUrl = arg.slice('--base-url='.length).replace(/\/+$/, '');
     } else if (arg === '--notes') {
       const text = argv[++i];
       if (text === undefined) throw new Error('--notes requires text');
@@ -221,6 +237,37 @@ function signAppBundle(appPath, developerId) {
   run('codesign', ['--verify', '--verbose=2', appPath]);
 }
 
+export function buildReleaseRustflags(env = process.env, rootDir = ROOT, homeDir = homedir()) {
+  const cargoHome = env.CARGO_HOME || join(homeDir, '.cargo');
+  const rustupHome = env.RUSTUP_HOME || join(homeDir, '.rustup');
+  const flags = [
+    env.RUSTFLAGS?.trim() || '',
+    `--remap-path-prefix=${rootDir}=/didactum`,
+    `--remap-path-prefix=${cargoHome}=/cargo`,
+    `--remap-path-prefix=${rustupHome}=/rustup`,
+    `--remap-path-prefix=${homeDir}=/home`,
+    '-C strip=symbols',
+  ].filter(Boolean);
+  return flags.join(' ');
+}
+
+function stripAndCheckReleaseBinaries(appPath) {
+  const macosDir = join(appPath, 'Contents', 'MacOS');
+  if (!existsSync(macosDir)) return;
+  for (const entry of readdirSync(macosDir)) {
+    const binPath = join(macosDir, entry);
+    const st = lstatSync(binPath);
+    if (!st.isFile() || !isMachOBinary(binPath)) continue;
+    try {
+      run('strip', ['-x', binPath]);
+    } catch {
+      // Already stripped by rustc `-C strip=symbols`.
+    }
+    console.log(`[distribute] Checking binary hygiene for ${entry}...`);
+    run(process.execPath, [join('scripts', 'check-hygiene.mjs'), '--no-history', '--binary', binPath]);
+  }
+}
+
 function buildAppIfNeeded(opts) {
   if (!opts.skipBuild) {
     console.log('[distribute] Building runtime and web assets...');
@@ -228,7 +275,13 @@ function buildAppIfNeeded(opts) {
     console.log('[distribute] Checking hygiene...');
     run(process.execPath, [join('scripts', 'check-hygiene.mjs')]);
     console.log('[distribute] Building macOS app bundle...');
-    run('npx', ['tauri', 'build', '--bundles', 'app']);
+    run('npx', ['tauri', 'build', '--bundles', 'app'], {
+      env: {
+        ...process.env,
+        CARGO_BUILD_JOBS: process.env.CARGO_BUILD_JOBS || '2',
+        RUSTFLAGS: buildReleaseRustflags(),
+      },
+    });
   }
 
   const appPath = APP_CANDIDATES.find((candidate) => existsSync(candidate));
@@ -236,6 +289,10 @@ function buildAppIfNeeded(opts) {
     throw new Error(
       `Could not find ${APP_NAME}. Checked:\n  - ${APP_CANDIDATES.join('\n  - ')}\nRun without --skip-build first.`,
     );
+  }
+
+  if (!opts.skipBuild) {
+    stripAndCheckReleaseBinaries(appPath);
   }
 
   if (opts.developerId || opts.signAdhoc) {
@@ -294,7 +351,8 @@ function shellSingleQuote(str) {
   return `'${str.replace(/'/g, `'\\''`)}'`;
 }
 
-function buildInstallScript({ baseUrl, archiveSha256, modelFiles }) {
+export function buildInstallScript({ baseUrl, archiveSha256 = '', modelFiles = [] }) {
+  const normalizedBaseUrl = baseUrl.replace(/\/+$/, '');
   const modelSnippet =
     modelFiles.length > 0
       ? `
@@ -315,19 +373,37 @@ curl -fSL --progress-bar "$BASE_URL/models/${encoded}" -o "$MODELS_DIR"/${qRel}`
   return `#!/bin/sh
 set -eu
 
-BASE_URL=${shellSingleQuote(baseUrl)}
+DEFAULT_BASE_URL=${shellSingleQuote(normalizedBaseUrl)}
+BASE_URL="\${DIDACTUM_DIST_URL:-$DEFAULT_BASE_URL}"
+BASE_URL="\${BASE_URL%/}"
 EXPECTED_SHA256=${shellSingleQuote(archiveSha256)}
+LSREGISTER=${shellSingleQuote(LSREGISTER)}
+
 TMPDIR_INSTALL="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR_INSTALL"' EXIT INT TERM
 
-echo "Downloading Didactum.app from $BASE_URL..."
-curl -fSL --progress-bar "$BASE_URL/Didactum.app.tar.gz" -o "$TMPDIR_INSTALL/Didactum.app.tar.gz"
+if [ -z "$EXPECTED_SHA256" ] || [ -n "\${DIDACTUM_DIST_URL:-}" ]; then
+  echo "Fetching release manifest from $BASE_URL/${MANIFEST_NAME}..."
+  MANIFEST_JSON="$(curl -fsSL "$BASE_URL/${MANIFEST_NAME}")"
+  EXPECTED_SHA256="$(printf '%s\\n' "$MANIFEST_JSON" | sed -n 's/.*"sha256"[[:space:]]*:[[:space:]]*"\\([0-9a-fA-F]\\{64\\}\\)".*/\\1/p' | head -n 1)"
+  if [ -z "$EXPECTED_SHA256" ]; then
+    echo "Error: could not read archive sha256 from $BASE_URL/${MANIFEST_NAME}" >&2
+    exit 1
+  fi
+fi
+
+echo "Downloading ${ARCHIVE_NAME} from $BASE_URL..."
+curl -fSL --progress-bar "$BASE_URL/${ARCHIVE_NAME}" -o "$TMPDIR_INSTALL/${ARCHIVE_NAME}"
 
 echo "Verifying SHA-256 checksum..."
-printf '%s  %s\n' "$EXPECTED_SHA256" "$TMPDIR_INSTALL/Didactum.app.tar.gz" | shasum -a 256 -c -
+printf '%s  %s\\n' "$EXPECTED_SHA256" "$TMPDIR_INSTALL/${ARCHIVE_NAME}" | shasum -a 256 -c -
 
-echo "Extracting Didactum.app..."
-tar -xzf "$TMPDIR_INSTALL/Didactum.app.tar.gz" -C "$TMPDIR_INSTALL"
+echo "Extracting ${APP_NAME}..."
+tar -xzf "$TMPDIR_INSTALL/${ARCHIVE_NAME}" -C "$TMPDIR_INSTALL"
+if [ ! -d "$TMPDIR_INSTALL/${APP_NAME}" ]; then
+  echo "Error: archive did not contain ${APP_NAME}" >&2
+  exit 1
+fi
 
 if [ -w /Applications ]; then
   DEST="/Applications"
@@ -336,13 +412,65 @@ else
   mkdir -p "$DEST"
 fi
 
-TARGET="$DEST/Didactum.app"
+TARGET="$DEST/${APP_NAME}"
 rm -rf "$TARGET"
-mv "$TMPDIR_INSTALL/Didactum.app" "$TARGET"
-xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null || true
+mv "$TMPDIR_INSTALL/${APP_NAME}" "$TARGET"
+
+/usr/bin/xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null || true
+
+echo "Verifying code signature..."
+/usr/bin/codesign --verify --deep --strict "$TARGET"
+
+if [ -x "$LSREGISTER" ]; then
+  "$LSREGISTER" -f "$TARGET" >/dev/null 2>&1 || true
+fi
 ${modelSnippet}
 echo "Installed Didactum to $TARGET"
-open -a "$TARGET"
+open "$TARGET"
+`;
+}
+
+export function buildDmgInstallCommand() {
+  return `#!/bin/sh
+set -eu
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SRC="$SCRIPT_DIR/${APP_NAME}"
+LSREGISTER=${shellSingleQuote(LSREGISTER)}
+
+if [ ! -d "$SRC" ]; then
+  echo "Error: ${APP_NAME} was not found beside this installer ($SCRIPT_DIR)." >&2
+  exit 1
+fi
+
+if [ -w /Applications ]; then
+  DEST="/Applications"
+else
+  DEST="$HOME/Applications"
+  mkdir -p "$DEST"
+fi
+
+TARGET="$DEST/${APP_NAME}"
+STAGING="$DEST/.${APP_NAME}.installing.$$"
+trap 'rm -rf "$STAGING"' EXIT INT TERM
+
+echo "Installing Didactum to $TARGET..."
+rm -rf "$STAGING"
+ditto "$SRC" "$STAGING"
+rm -rf "$TARGET"
+mv "$STAGING" "$TARGET"
+
+echo "Clearing macOS download quarantine..."
+/usr/bin/xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null || true
+
+if [ -x "$LSREGISTER" ]; then
+  "$LSREGISTER" -f "$TARGET" >/dev/null 2>&1 || true
+fi
+
+echo ""
+echo "Didactum has been installed to $TARGET and unquarantined."
+echo "Opening Didactum..."
+open "$TARGET"
 `;
 }
 
@@ -456,25 +584,35 @@ function serveDistribution(dist, opts) {
   process.on('SIGTERM', shutdown);
 }
 
-const README_INSTALL = `Didactum — Install
+export const README_INSTALL = `Didactum — Install
 ==================
 
+Option 1 — 1-Click Installer (from this disk image)
+---------------------------------------------------
+Double-click "Install Didactum.command" (or right-click -> Open).
+It copies Didactum.app to Applications, clears macOS download quarantine,
+registers the app, and opens Didactum automatically.
+
+Option 2 — Zero-Quarantine 1-Line Terminal Install (no Gatekeeper warning)
+--------------------------------------------------------------------------
+  curl -fsSL ${DEFAULT_RELEASE_BASE_URL}/${INSTALL_SCRIPT_NAME} | sh
+
+Option 3 — Manual Drag-and-Drop
+-------------------------------
 1. Drag Didactum.app onto the Applications folder icon.
 2. Open Didactum from Applications.
 
-If macOS says Didactum "cannot be opened" or "is damaged" (macOS 15 Sequoia and later):
+If macOS says Didactum "cannot be opened" or "is damaged" (macOS 15 Sequoia+):
 
    System Settings > Privacy & Security > scroll to Security > "Open Anyway",
    then confirm with your password or Touch ID.
 
-Or, in Terminal, clear the download quarantine once and open it:
+Or clear quarantine once in Terminal:
 
-   xattr -dr com.apple.quarantine /Applications/Didactum.app && open -a Didactum
+   xattr -dr com.apple.quarantine /Applications/Didactum.app && open /Applications/Didactum.app
 
-(macOS marks files received over AirDrop, the web or a USB stick as quarantined. This
-build is signed locally rather than notarised by Apple, so it needs that one approval.)
-
-Updates: Didactum installs newer builds from the same distribution folder by itself.
+Updates: Didactum updates itself quietly from GitHub Releases (or a local/LAN
+distribution folder).
 `;
 
 function packageDmg(appPath, outDir) {
@@ -483,6 +621,9 @@ function packageDmg(appPath, outDir) {
   try {
     run('ditto', [appPath, join(stageDir, APP_NAME)]);
     symlinkSync('/Applications', join(stageDir, 'Applications'));
+    const installCmdPath = join(stageDir, DMG_INSTALL_COMMAND);
+    writeFileSync(installCmdPath, buildDmgInstallCommand());
+    chmodSync(installCmdPath, 0o755);
     writeFileSync(join(stageDir, 'README-Install.txt'), README_INSTALL);
     rmSync(dmgPath, { force: true });
     run('hdiutil', [
@@ -516,12 +657,13 @@ function buildSha() {
   }
 }
 
-/** The canonical trio, written to `opts.out`. `latest.json` appears last, so a reader never
- * sees a manifest whose archive is still being written. */
+/** The canonical distribution files, written to `opts.out`. `latest.json` appears last, so a
+ * reader never sees a manifest whose archive is still being written. */
 function produceDist(appPath, opts) {
   const outDir = opts.out;
   mkdirSync(outDir, { recursive: true });
   const archivePath = join(outDir, ARCHIVE_NAME);
+  const installScriptPath = join(outDir, INSTALL_SCRIPT_NAME);
   const manifestPath = join(outDir, MANIFEST_NAME);
   rmSync(manifestPath, { force: true });
 
@@ -532,10 +674,22 @@ function produceDist(appPath, opts) {
   console.log(`[distribute] Creating ${join(outDir, DMG_NAME)}...`);
   const dmgPath = packageDmg(appPath, outDir);
 
+  const archiveSha256 = sha256File(archivePath);
+  console.log(`[distribute] Writing ${installScriptPath}...`);
+  writeFileSync(
+    installScriptPath,
+    buildInstallScript({
+      baseUrl: opts.baseUrl,
+      archiveSha256,
+      modelFiles: [],
+    }),
+  );
+  chmodSync(installScriptPath, 0o755);
+
   const manifest = {
     version: appVersion(),
     buildSha: buildSha(),
-    sha256: sha256File(archivePath),
+    sha256: archiveSha256,
     size: statSync(archivePath).size,
     url: ARCHIVE_NAME,
     dmgUrl: DMG_NAME,
@@ -548,7 +702,7 @@ function produceDist(appPath, opts) {
   writeFileSync(temp, `${JSON.stringify(manifest, null, 2)}\n`);
   renameSync(temp, manifestPath);
   console.log(`[distribute] Distribution folder ready: ${outDir} (Didactum ${manifest.version}, ${manifest.buildSha})`);
-  return { archivePath, dmgPath, manifestPath, manifest };
+  return { archivePath, dmgPath, installScriptPath, manifestPath, manifest };
 }
 
 function main() {
@@ -572,4 +726,6 @@ function main() {
   }
 }
 
-main();
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main();
+}

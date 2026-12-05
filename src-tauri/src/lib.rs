@@ -9,6 +9,7 @@ pub mod telemetry;
 pub mod tutor_host;
 pub mod updater;
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 #[cfg(target_os = "macos")]
@@ -19,6 +20,93 @@ use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 use tracing_subscriber::EnvFilter;
 
 use crate::state::{AppEvent, AppState, AppStateConfig};
+
+/// Returns the enclosing `.app` bundle directory for `exe_path`, or `None` for non-bundle
+/// and Cargo dev/build paths (`target/debug/...`, `target/release/...`).
+pub fn enclosing_app_bundle(exe_path: &Path) -> Option<PathBuf> {
+    let components: Vec<_> = exe_path.components().collect();
+    let in_cargo_target = components.windows(2).any(|w| {
+        w[0].as_os_str() == "target"
+            && matches!(w[1].as_os_str().to_str(), Some("debug" | "release"))
+    });
+    if in_cargo_target {
+        return None;
+    }
+    exe_path
+        .ancestors()
+        .skip(1)
+        .find(|p| p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("app")))
+        .map(Path::to_path_buf)
+}
+
+#[cfg(target_os = "macos")]
+fn self_unquarantine_bundle(bundle: &Path, exe: &Path) {
+    use std::process::{Command, Stdio};
+
+    let has_quarantine = |target: &Path| -> bool {
+        Command::new("/usr/bin/xattr")
+            .args(["-p", "com.apple.quarantine"])
+            .arg(target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+
+    if !has_quarantine(bundle) && !has_quarantine(exe) {
+        return;
+    }
+
+    match Command::new("/usr/bin/xattr")
+        .args(["-dr", "com.apple.quarantine"])
+        .arg(bundle)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        Ok(status) if status.success() => {
+            tracing::info!(bundle = %bundle.display(), "cleared com.apple.quarantine from app bundle");
+        }
+        Ok(status) => {
+            tracing::debug!(
+                bundle = %bundle.display(),
+                code = status.code(),
+                "could not clear com.apple.quarantine (volume may be read-only)"
+            );
+        }
+        Err(error) => {
+            tracing::debug!(
+                bundle = %bundle.display(),
+                %error,
+                "failed to invoke xattr for self-unquarantine"
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_macos_self_unquarantine() {
+    let Ok(exe) = std::env::current_exe().and_then(|p| p.canonicalize()) else {
+        return;
+    };
+    let Some(bundle) = enclosing_app_bundle(&exe) else {
+        return;
+    };
+    if bundle.to_string_lossy().contains("/AppTranslocation/") {
+        tracing::debug!(
+            bundle = %bundle.display(),
+            "skipping self-unquarantine on read-only AppTranslocation mount"
+        );
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("didactum-unquarantine".into())
+        .spawn(move || {
+            self_unquarantine_bundle(&bundle, &exe);
+        });
+}
 
 #[cfg(target_os = "macos")]
 static NATIVE_UNLOCK_APP_HANDLE: OnceLock<Mutex<Option<tauri::AppHandle>>> = OnceLock::new();
@@ -227,6 +315,9 @@ pub fn run() {
             });
 
             #[cfg(target_os = "macos")]
+            spawn_macos_self_unquarantine();
+
+            #[cfg(target_os = "macos")]
             wire_macos_kiosk(app, &state);
 
             // Its own task: a lesson being generated never delays an AirDropped file.
@@ -397,4 +488,48 @@ pub fn run() {
         }
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::enclosing_app_bundle;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn enclosing_app_bundle_detects_installed_apps_and_skips_dev_paths() {
+        assert_eq!(
+            enclosing_app_bundle(Path::new(
+                "/Applications/Didactum.app/Contents/MacOS/didactum-desktop"
+            )),
+            Some(PathBuf::from("/Applications/Didactum.app"))
+        );
+        assert_eq!(
+            enclosing_app_bundle(Path::new(
+                "/Volumes/Classroom/Didactum.app/Contents/MacOS/didactum-desktop"
+            )),
+            Some(PathBuf::from("/Volumes/Classroom/Didactum.app"))
+        );
+        assert_eq!(
+            enclosing_app_bundle(Path::new("/workspace/didactum-app/target/debug/didactum-desktop")),
+            None
+        );
+        assert_eq!(
+            enclosing_app_bundle(Path::new("target/debug/didactum-desktop")),
+            None
+        );
+        assert_eq!(
+            enclosing_app_bundle(Path::new(
+                "/workspace/didactum-app/target/release/bundle/macos/Didactum.app/Contents/MacOS/didactum-desktop"
+            )),
+            None
+        );
+        assert_eq!(
+            enclosing_app_bundle(Path::new("/usr/local/bin/didactum-desktop")),
+            None
+        );
+        assert_eq!(
+            enclosing_app_bundle(Path::new("/Applications/Didactum.app")),
+            None
+        );
+    }
 }
