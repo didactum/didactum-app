@@ -1,0 +1,1136 @@
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use base64::Engine as _;
+use didactum_desktop_lib::commands::dispatch_command;
+use didactum_desktop_lib::headless::HeadlessServer;
+use didactum_desktop_lib::state::{AppEvent, AppState, AppStateConfig};
+use protocol::TutorStreamEvent;
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
+use tokio::time::timeout;
+
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new(prefix: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "didactum-u5a-{prefix}-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create test temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let mut a: u32 = 1;
+    let mut b: u32 = 0;
+    for &byte in data {
+        a = (a + u32::from(byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    (b << 16) | a
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(data);
+    let crc = crc32(&out[start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+fn make_valid_png_2x2() -> Vec<u8> {
+    let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&2u32.to_be_bytes());
+    ihdr.extend_from_slice(&2u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    push_png_chunk(&mut png, b"IHDR", &ihdr);
+
+    let raw: Vec<u8> = vec![
+        0, 21, 37, 31, 255, 247, 209, 108, 255,
+        0, 245, 241, 232, 255, 107, 79, 55, 255,
+    ];
+    let mut zlib = vec![0x78, 0x01, 0x01];
+    let len = raw.len() as u16;
+    zlib.extend_from_slice(&len.to_le_bytes());
+    zlib.extend_from_slice(&(!len).to_le_bytes());
+    zlib.extend_from_slice(&raw);
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+    push_png_chunk(&mut png, b"IDAT", &zlib);
+    push_png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+fn make_minimal_pdf(text: &str) -> Vec<u8> {
+    let escaped = text
+        .replace('\\', "\\\\")
+        .replace('(', "\\(")
+        .replace(')', "\\)");
+    let stream_body = format!("BT /F1 18 Tf 72 720 Td ({escaped}) Tj ET\n");
+    let objects = [
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+        "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_string(),
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>\nendobj\n".to_string(),
+        format!(
+            "4 0 obj\n<< /Length {} >>\nstream\n{}endstream\nendobj\n",
+            stream_body.len(),
+            stream_body
+        ),
+        "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_string(),
+    ];
+
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut offsets = vec![0usize];
+    for obj in &objects {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(obj.as_bytes());
+    }
+    let xref_offset = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+    pdf.extend_from_slice(b"0000000000 65535 f \n");
+    for off in offsets.iter().skip(1) {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+            objects.len() + 1,
+            xref_offset
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
+async fn read_http_request(stream: &mut TcpStream) -> (String, String, Vec<u8>) {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let head_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        let n = stream.read(&mut tmp).await.expect("read req");
+        assert!(n > 0, "unexpected EOF reading request");
+        buf.extend_from_slice(&tmp[..n]);
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    let mut body = buf[head_end + 4..].to_vec();
+    let first = head.lines().next().unwrap_or("");
+    let mut parts = first.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let path = parts.next().unwrap_or("").to_string();
+
+    let content_len = head
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+
+    while body.len() < content_len {
+        let n = stream.read(&mut tmp).await.expect("read req body");
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(content_len);
+    (method, path, body)
+}
+
+async fn http_call(
+    host_port: &str,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+) -> (u16, String, Vec<u8>) {
+    let mut stream = TcpStream::connect(host_port).await.expect("connect");
+    let body_bytes = body.unwrap_or(&[]);
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body_bytes.len()
+    );
+    if body.is_some() {
+        req.push_str("Content-Type: application/json\r\n");
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).await.unwrap();
+    if !body_bytes.is_empty() {
+        stream.write_all(body_bytes).await.unwrap();
+    }
+    stream.flush().await.unwrap();
+
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).await.unwrap();
+    let sep = resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP response separator");
+    let head = String::from_utf8_lossy(&resp[..sep]).into_owned();
+    let status: u16 = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    (status, head, resp[sep + 4..].to_vec())
+}
+
+fn sse_chunk(payload: &Value) -> String {
+    format!("data: {}\n\n", serde_json::to_string(payload).unwrap())
+}
+
+async fn spawn_mock_omlx() -> (String, Arc<Mutex<Vec<Value>>>) {
+    spawn_mock_omlx_serving("inkling-mock").await
+}
+
+async fn spawn_mock_omlx_serving(model_id: &'static str) -> (String, Arc<Mutex<Vec<Value>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let recorded = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let recorded_clone = Arc::clone(&recorded);
+    let turn_counter = Arc::new(AtomicUsize::new(0));
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let rec = Arc::clone(&recorded_clone);
+            let turns = Arc::clone(&turn_counter);
+            tokio::spawn(async move {
+                let (method, path, body) = read_http_request(&mut stream).await;
+                if method == "GET" && path == "/health" {
+                    let payload = r#"{"status":"ok"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                if method == "GET" && path == "/v1/models/status" {
+                    let payload = format!(r#"{{"models":[{{"id":"{model_id}","loaded":true}}]}}"#);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                if method == "POST" && path == "/v1/chat/completions" {
+                    let parsed: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+                    rec.lock().unwrap().push(parsed);
+                    let turn = turns.fetch_add(1, Ordering::SeqCst);
+
+                    let sse_body = if turn == 0 {
+                        let explainer_args = json!({
+                            "title": "Fourier Harmonic Synthesis",
+                            "slug": "fourier-harmonic-synthesis",
+                            "kind": "explainer",
+                            "difficulty": "intermediate",
+                            "summary": "Build periodic waveforms interactively from sinusoidal harmonics.",
+                            "subject": "Signals",
+                            "topic": "Fourier Analysis",
+                            "tags": ["fourier", "harmonics"],
+                            "html": "<!doctype html><html><head><title>Fourier</title></head><body><h1>Fourier Harmonic Synthesis</h1><p>Superposition of orthogonal sine harmonics.</p></body></html>",
+                            "version_note": "Initial lesson"
+                        })
+                        .to_string();
+
+                        let quiz_args = json!({
+                            "title": "Fourier Mastery Quiz",
+                            "slug": "fourier-mastery-quiz",
+                            "summary": "Check understanding of Fourier harmonics.",
+                            "difficulty": "intermediate",
+                            "subject": "Signals",
+                            "topic": "Fourier Analysis",
+                            "tags": ["fourier", "quiz"],
+                            "questions": [
+                                {
+                                    "prompt": "Which harmonics compose a symmetric square wave?",
+                                    "choices": ["Odd harmonics only", "Even harmonics only"],
+                                    "correct_index": 0,
+                                    "explanation": "Odd symmetry cancels even harmonic coefficients.",
+                                    "concept": "square-wave-symmetry"
+                                },
+                                {
+                                    "prompt": "What decays as 1/n in a square wave series?",
+                                    "choices": ["Harmonic amplitude", "Fundamental period"],
+                                    "correct_index": 0,
+                                    "explanation": "The nth odd harmonic amplitude scales as 4/(pi*n).",
+                                    "concept": "amplitude-decay"
+                                }
+                            ]
+                        })
+                        .to_string();
+
+                        let flashcards_args = json!({
+                            "title": "Fourier Recall Deck",
+                            "slug": "fourier-recall-deck",
+                            "subject": "Signals",
+                            "topic": "Fourier Analysis",
+                            "tags": ["fourier", "cards"],
+                            "cards": [
+                                {
+                                    "front": "What is the Gibbs phenomenon overshoot?",
+                                    "back": "Roughly 9% overshoot near jump discontinuities.",
+                                    "hint": "Think about partial sums at a step edge."
+                                },
+                                {
+                                    "front": "State Parseval's theorem qualitatively.",
+                                    "back": "Total signal energy in time equals total spectral energy in frequency."
+                                }
+                            ]
+                        })
+                        .to_string();
+
+                        let organize_args = json!({
+                            "explainer_id": "fourier-harmonic-synthesis",
+                            "subject": "Signals & Systems",
+                            "topic": "Harmonic Analysis",
+                            "tags": ["fourier", "harmonics", "dsp"],
+                            "pinned": true
+                        })
+                        .to_string();
+
+                        let mut out = String::new();
+                        out.push_str(&sse_chunk(&json!({
+                            "choices": [{"delta": {"reasoning_content": "Planning explainer, quiz, flashcards, and taxonomy."}}]
+                        })));
+                        for (idx, (id, name, args)) in [
+                            ("call_1", "create_explainer", explainer_args),
+                            ("call_2", "create_quiz", quiz_args),
+                            ("call_3", "create_flashcards", flashcards_args),
+                            ("call_4", "organize_library", organize_args),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            out.push_str(&sse_chunk(&json!({
+                                "choices": [{
+                                    "delta": {
+                                        "tool_calls": [{
+                                            "index": idx,
+                                            "id": id,
+                                            "type": "function",
+                                            "function": { "name": name, "arguments": args }
+                                        }]
+                                    }
+                                }]
+                            })));
+                        }
+                        out.push_str(&sse_chunk(&json!({
+                            "choices": [{"delta": {}, "finish_reason": "tool_calls"}]
+                        })));
+                        out.push_str("data: [DONE]\n\n");
+                        out
+                    } else {
+                        let mut out = String::new();
+                        out.push_str(&sse_chunk(&json!({
+                            "choices": [{"delta": {"content": "Created your Fourier lesson, mastery quiz, and SM-2 flashcard deck."}}]
+                        })));
+                        out.push_str(&sse_chunk(&json!({
+                            "choices": [{"delta": {}, "finish_reason": "stop"}]
+                        })));
+                        out.push_str("data: [DONE]\n\n");
+                        out
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse_body}",
+                        sse_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    (format!("http://127.0.0.1:{}", addr.port()), recorded)
+}
+
+#[tokio::test]
+async fn full_command_dispatcher_and_tutor_round_trip() {
+    let dir = TestDir::new("roundtrip");
+    let (mock_url, recorded_reqs) = spawn_mock_omlx().await;
+
+    let state = Arc::new(
+        AppState::init(AppStateConfig {
+            data_dir: dir.path().to_path_buf(),
+            extra_app_origins: Vec::new(),
+            external_omlx_url: Some(mock_url),
+            external_omlx_api_key: Some("test-key".to_string()),
+            omlx_binary_override: None,
+        })
+        .await
+        .expect("init AppState"),
+    );
+
+    // 1. get_app_info + settings
+    let info = dispatch_command(&state, "get_app_info", json!({}))
+        .await
+        .expect("get_app_info");
+    assert!(info["contentOrigin"]
+        .as_str()
+        .unwrap()
+        .starts_with("http://127.0.0.1:"));
+    assert_eq!(info["theme"], "light");
+    assert_eq!(info["omlxStatus"]["running"], true);
+    assert!(info["appOrigins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|o| o == "tauri://localhost"));
+
+    let updated_settings = dispatch_command(
+        &state,
+        "update_settings",
+        json!({ "theme": "dark", "onboardingCompleted": true }),
+    )
+    .await
+    .expect("update_settings");
+    assert_eq!(updated_settings["theme"], "dark");
+    assert_eq!(updated_settings["onboardingCompleted"], true);
+
+    // 2. create_conversation + upload_attachment (PDF + PNG)
+    let conv = dispatch_command(&state, "create_conversation", json!({}))
+        .await
+        .expect("create_conversation");
+    let conv_id = conv["id"].as_str().unwrap().to_string();
+    assert_eq!(conv["title"], "New Study Session");
+
+    let pdf_bytes = make_minimal_pdf(
+        "Laplace Transform Resonant Poles and Fourier Spectrum lecture handout notes for study",
+    );
+    let pdf_att = dispatch_command(
+        &state,
+        "upload_attachment",
+        json!({
+            "conversationId": conv_id,
+            "filename": "lecture_handout.pdf",
+            "mimeType": "application/pdf",
+            "dataBase64": base64::engine::general_purpose::STANDARD.encode(&pdf_bytes),
+        }),
+    )
+    .await
+    .expect("upload PDF attachment");
+    let pdf_att_id = pdf_att["id"].as_str().unwrap().to_string();
+    #[cfg(target_os = "macos")]
+    assert!(
+        pdf_att["extractedText"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Resonant Poles"),
+        "expected PDFKit extracted text, got: {pdf_att}"
+    );
+
+    let png_bytes = make_valid_png_2x2();
+    let png_att = dispatch_command(
+        &state,
+        "upload_attachment",
+        json!({
+            "conversationId": conv_id,
+            "filename": "waveform.png",
+            "mimeType": "image/png",
+            "dataBase64": base64::engine::general_purpose::STANDARD.encode(&png_bytes),
+        }),
+    )
+    .await
+    .expect("upload PNG attachment");
+    let png_att_id = png_att["id"].as_str().unwrap().to_string();
+    {
+        let cache = state.vision_cache.lock().unwrap();
+        let cached = cache.get(&png_att_id).expect("PNG cached for VLM");
+        assert!(cached[0].starts_with("data:image/jpeg;base64,"));
+    }
+
+    // 3. send_chat_message -> streams tool calls + Done after assistant message is persisted
+    let mut events_rx = state.event_tx.subscribe();
+    let send_res = dispatch_command(
+        &state,
+        "send_chat_message",
+        json!({
+            "conversationId": conv_id,
+            "content": "Teach me Fourier harmonic synthesis from my lecture handout",
+            "attachmentIds": [pdf_att_id, png_att_id],
+        }),
+    )
+    .await
+    .expect("send_chat_message");
+    assert_eq!(send_res["userMessage"]["attachments"].as_array().unwrap().len(), 2);
+
+    let mut saw_library_changed = false;
+    let mut saw_text_delta = false;
+    let mut done_message_id = None;
+    timeout(Duration::from_secs(10), async {
+        loop {
+            match events_rx.recv().await.expect("broadcast event") {
+                AppEvent::LibraryChanged(_) => saw_library_changed = true,
+                AppEvent::TutorEvent(TutorStreamEvent::TextDelta { .. }) => saw_text_delta = true,
+                AppEvent::TutorEvent(TutorStreamEvent::Done { message_id, .. }) => {
+                    done_message_id = Some(message_id);
+                    break;
+                }
+                AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }) => {
+                    panic!("unexpected tutor error: {message}");
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for TutorStreamEvent::Done");
+
+    assert!(saw_library_changed);
+    assert!(saw_text_delta);
+    let done_id = done_message_id.expect("Done message_id");
+
+    // Verify assistant message was persisted BEFORE Done fired, and conversation was auto-titled
+    let messages = dispatch_command(&state, "list_messages", json!({ "conversationId": conv_id }))
+        .await
+        .expect("list_messages");
+    let msgs = messages.as_array().unwrap();
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[1]["id"], done_id);
+    assert_eq!(msgs[1]["role"], "assistant");
+    assert_eq!(msgs[1]["toolCalls"].as_array().unwrap().len(), 4);
+    assert!(msgs[1]["toolCalls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|tc| tc["ok"] == true));
+
+    let convs = dispatch_command(&state, "list_conversations", json!({}))
+        .await
+        .expect("list_conversations");
+    assert_ne!(convs[0]["title"], "New Study Session");
+
+    // Verify multimodal PNG image_url + PDF extracted text reached mock oMLX
+    {
+        let reqs = recorded_reqs.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        let first_req_str = serde_json::to_string(&reqs[0]).unwrap();
+        assert!(first_req_str.contains("data:image/jpeg;base64,"));
+        #[cfg(target_os = "macos")]
+        assert!(first_req_str.contains("Resonant Poles"));
+        let tool_msgs: Vec<&Value> = reqs[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .collect();
+        assert_eq!(tool_msgs.len(), 4);
+        for tm in tool_msgs {
+            let parsed_tool_res: Value =
+                serde_json::from_str(tm["content"].as_str().unwrap()).unwrap();
+            assert_eq!(parsed_tool_res["ok"], true, "tool result failed: {parsed_tool_res}");
+        }
+    }
+
+    // 4. open_explainer_showing -> real loopback HTTP 200 with strict CSP + window.__DIDACTUM__
+    let showing = dispatch_command(
+        &state,
+        "open_explainer_showing",
+        json!({ "idOrSlug": "fourier-harmonic-synthesis" }),
+    )
+    .await
+    .expect("open_explainer_showing");
+    let showing_url = showing["url"].as_str().unwrap();
+    let explainer_id = showing["explainer"]["id"].as_str().unwrap().to_string();
+    assert_eq!(showing["explainer"]["subjectName"], "Signals & Systems");
+    assert_eq!(showing["explainer"]["pinned"], true);
+
+    let stripped = showing_url.strip_prefix("http://").unwrap();
+    let (host_port, req_path) = stripped.split_once('/').unwrap();
+    let (status, head, body) = http_call(host_port, "GET", &format!("/{req_path}"), None).await;
+    assert_eq!(status, 200);
+    let head_lower = head.to_ascii_lowercase();
+    assert!(head_lower.contains("connect-src 'none'"), "CSP headers: {head}");
+    assert!(head_lower.contains("frame-src 'none'"), "CSP headers: {head}");
+    let body_str = String::from_utf8(body).unwrap();
+    assert!(body_str.contains("window.__DIDACTUM__="));
+    assert!(body_str.contains("Fourier Harmonic Synthesis"));
+
+    // 5. explainer_action: quiz_submit + flashcard_rate + step_complete + ask_tutor
+    let quiz_res = dispatch_command(
+        &state,
+        "explainer_action",
+        json!({
+            "explainerId": "fourier-mastery-quiz",
+            "name": "quiz_submit",
+            "payload": {
+                "correctCount": 1,
+                "totalCount": 2,
+                "missedConcepts": ["amplitude-decay"]
+            }
+        }),
+    )
+    .await
+    .expect("quiz_submit");
+    assert_eq!(quiz_res["ok"], true);
+    assert!((quiz_res["result"]["attempt"]["score"].as_f64().unwrap() - 0.5).abs() < 1e-6);
+
+    let quiz_detail = dispatch_command(
+        &state,
+        "get_explainer",
+        json!({ "idOrSlug": "fourier-mastery-quiz" }),
+    )
+    .await
+    .expect("get quiz");
+    assert_eq!(quiz_detail["recentQuizzes"].as_array().unwrap().len(), 1);
+    assert!((quiz_detail["masteryScore"].as_f64().unwrap() - 0.5).abs() < 1e-6);
+
+    let due_before = dispatch_command(&state, "list_due_flashcards", json!({}))
+        .await
+        .expect("list_due_flashcards");
+    assert_eq!(due_before.as_array().unwrap().len(), 2);
+    let card_id = due_before[0]["id"].as_str().unwrap().to_string();
+
+    let rate_res = dispatch_command(
+        &state,
+        "explainer_action",
+        json!({
+            "explainerId": "fourier-recall-deck",
+            "name": "flashcard_rate",
+            "payload": { "cardId": card_id, "rating": "good" }
+        }),
+    )
+    .await
+    .expect("flashcard_rate");
+    assert_eq!(rate_res["ok"], true);
+    assert_eq!(rate_res["result"]["card"]["repetitions"], 1);
+    assert_eq!(rate_res["result"]["card"]["intervalDays"], 1);
+
+    let due_after = dispatch_command(&state, "list_due_flashcards", json!({}))
+        .await
+        .expect("list_due_flashcards after rating");
+    assert_eq!(due_after.as_array().unwrap().len(), 1);
+
+    let step_res = dispatch_command(
+        &state,
+        "explainer_action",
+        json!({
+            "explainerId": explainer_id,
+            "name": "step_complete",
+            "payload": { "step": 2, "total": 4 }
+        }),
+    )
+    .await
+    .expect("step_complete");
+    assert_eq!(step_res["result"]["store"]["last_completed_step"], "2");
+
+    let ask_res = dispatch_command(
+        &state,
+        "explainer_action",
+        json!({
+            "explainerId": explainer_id,
+            "name": "ask_tutor",
+            "payload": { "prompt": "Why does Gibbs overshoot stay at 9%?" }
+        }),
+    )
+    .await
+    .expect("ask_tutor");
+    assert_eq!(ask_res["result"]["forwarded"], true);
+
+    // 6. search_library finds explainer, flashcard, and PDF attachment text
+    let exp_hits = dispatch_command(
+        &state,
+        "search_library",
+        json!({ "query": { "q": "Harmonic", "scope": "explainers" } }),
+    )
+    .await
+    .expect("search explainers");
+    assert!(exp_hits
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|h| h["slug"] == "fourier-harmonic-synthesis"));
+
+    let card_hits = dispatch_command(
+        &state,
+        "search_library",
+        json!({ "query": { "q": "Gibbs", "scope": "flashcards" } }),
+    )
+    .await
+    .expect("search flashcards");
+    assert!(!card_hits.as_array().unwrap().is_empty());
+
+    #[cfg(target_os = "macos")]
+    {
+        let att_hits = dispatch_command(
+            &state,
+            "search_library",
+            json!({ "query": { "q": "Resonant", "scope": "attachments" } }),
+        )
+        .await
+        .expect("search attachments");
+        assert!(att_hits
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["title"] == "lecture_handout.pdf"));
+    }
+
+    // 7. export_explainer_html produces clean self-contained offline HTML
+    let exported = dispatch_command(
+        &state,
+        "export_explainer_html",
+        json!({ "explainerId": explainer_id }),
+    )
+    .await
+    .expect("export_explainer_html");
+    assert_eq!(exported["filename"], "fourier-harmonic-synthesis.html");
+    let html = exported["html"].as_str().unwrap();
+    assert!(html.contains("window.__DIDACTUM__"));
+    assert!(html.contains("<style data-didactum-kit>"));
+    assert!(html.contains("<script data-didactum-offline>"));
+    assert!(html.contains("<script data-didactum-kit>"));
+    assert!(!html.contains("http://127.0.0.1"));
+
+    // 7.5. patch_explainer updates active showing to v2 & link_concepts populates concept graph
+    {
+        use didactum_desktop_lib::tutor_host::AppTutorHost;
+        use tutor::{LinkConceptsRequest, PatchExplainerRequest, TutorHost};
+
+        let host = AppTutorHost::new(Arc::clone(&state));
+        let patched = host
+            .patch_explainer(PatchExplainerRequest {
+                explainer_id: explainer_id.clone(),
+                title: None,
+                summary: None,
+                difficulty: None,
+                tags: None,
+                html: "<!doctype html><html><head><title>Fourier v2</title></head><body><h1>Fourier v2 Interactive</h1></body></html>".to_string(),
+                version_note: "Added v2 interactive section".to_string(),
+            })
+            .await
+            .expect("patch_explainer");
+        assert_eq!(patched.version, 2);
+
+        let token = showing["token"].as_str().unwrap();
+        let v2_path = format!("/s/{token}/v/2/");
+        let (st_v2, _, body_v2) = http_call(host_port, "GET", &v2_path, None).await;
+        assert_eq!(st_v2, 200);
+        assert!(String::from_utf8_lossy(&body_v2).contains("Fourier v2 Interactive"));
+
+        host.link_concepts(LinkConceptsRequest {
+            source_id: "fourier-harmonic-synthesis".to_string(),
+            target_id: "fourier-mastery-quiz".to_string(),
+            relation: protocol::LinkRelation::NextStep,
+        })
+        .await
+        .expect("link_concepts");
+
+        let graph = dispatch_command(&state, "list_concept_graph", json!({}))
+            .await
+            .expect("list_concept_graph");
+        assert!(!graph["edges"].as_array().unwrap().is_empty());
+    }
+
+    // 8. delete_explainer revokes active showings
+    let del = dispatch_command(
+        &state,
+        "delete_explainer",
+        json!({ "explainerId": explainer_id }),
+    )
+    .await
+    .expect("delete_explainer");
+    assert_eq!(del["ok"], true);
+    let (revoked_status, _, _) = http_call(host_port, "GET", &format!("/{req_path}"), None).await;
+    assert_eq!(revoked_status, 404);
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn headless_server_commands_sse_and_static_spa() {
+    let dir = TestDir::new("headless");
+    let web_dist = dir.path().join("web_dist");
+    std::fs::create_dir_all(&web_dist).unwrap();
+    std::fs::write(
+        web_dist.join("index.html"),
+        "<!doctype html><html><body>Didactum App Shell</body></html>",
+    )
+    .unwrap();
+    std::fs::write(web_dist.join("app.js"), "console.log('didactum');").unwrap();
+
+    let server = HeadlessServer::spawn(
+        "127.0.0.1:0",
+        web_dist,
+        AppStateConfig {
+            data_dir: dir.path().join("data"),
+            extra_app_origins: Vec::new(),
+            external_omlx_url: None,
+            external_omlx_api_key: None,
+            omlx_binary_override: None,
+        },
+    )
+    .await
+    .expect("spawn HeadlessServer");
+
+    let host_port = server.addr().to_string();
+    let expected_origin = server.url().to_string();
+
+    // 1. Static files + SPA fallback
+    let (st_root, hd_root, body_root) = http_call(&host_port, "GET", "/", None).await;
+    assert_eq!(st_root, 200);
+    assert!(hd_root.to_ascii_lowercase().contains("text/html"));
+    assert!(String::from_utf8_lossy(&body_root).contains("Didactum App Shell"));
+
+    let (st_spa, _, body_spa) = http_call(&host_port, "GET", "/library/physics", None).await;
+    assert_eq!(st_spa, 200);
+    assert!(String::from_utf8_lossy(&body_spa).contains("Didactum App Shell"));
+
+    let (st_js, hd_js, _) = http_call(&host_port, "GET", "/app.js", None).await;
+    assert_eq!(st_js, 200);
+    assert!(hd_js.to_ascii_lowercase().contains("javascript"));
+
+    // 2. POST /api/cmd/get_app_info includes the headless server's own origin in appOrigins
+    let (st_info, _, body_info) =
+        http_call(&host_port, "POST", "/api/cmd/get_app_info", Some(b"{}")).await;
+    assert_eq!(st_info, 200);
+    let info: Value = serde_json::from_slice(&body_info).unwrap();
+    assert!(info["appOrigins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|o| o == &expected_origin));
+
+    // 3. Unknown command returns 404 ApiError
+    let (st_err, _, body_err) =
+        http_call(&host_port, "POST", "/api/cmd/no_such_command", Some(b"{}")).await;
+    assert_eq!(st_err, 404);
+    let err_val: Value = serde_json::from_slice(&body_err).unwrap();
+    assert_eq!(err_val["code"], "not_found");
+
+    // 4. GET /api/events streams live SSE frames on mutations
+    let mut sse_stream = TcpStream::connect(&host_port).await.unwrap();
+    let sse_req = format!(
+        "GET /api/events HTTP/1.1\r\nHost: {host_port}\r\nAccept: text/event-stream\r\n\r\n"
+    );
+    sse_stream.write_all(sse_req.as_bytes()).await.unwrap();
+    sse_stream.flush().await.unwrap();
+
+    // Read initial headers + `: connected` frame
+    let mut initial_buf = vec![0u8; 1024];
+    let n = timeout(Duration::from_secs(3), sse_stream.read(&mut initial_buf))
+        .await
+        .expect("SSE connect timeout")
+        .unwrap();
+    let initial_text = String::from_utf8_lossy(&initial_buf[..n]);
+    assert!(initial_text.contains("text/event-stream"));
+
+    // Trigger a library mutation via HTTP command
+    let (st_sub, _, _) = http_call(
+        &host_port,
+        "POST",
+        "/api/cmd/upsert_subject",
+        Some(br#"{"name":"Thermodynamics"}"#),
+    )
+    .await;
+    assert_eq!(st_sub, 200);
+
+    let mut event_buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let n = sse_stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0);
+            event_buf.extend_from_slice(&chunk[..n]);
+            let text = String::from_utf8_lossy(&event_buf);
+            if text.contains("event: didactum:library-changed") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("SSE didactum:library-changed event");
+
+    drop(sse_stream);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn stop_chat_generation_cancels_inflight_turn() {
+    let dir = TestDir::new("cancel");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let release = Arc::new(Notify::new());
+    let release_srv = Arc::clone(&release);
+
+    tokio::spawn(async move {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            return;
+        };
+        let _ = read_http_request(&mut stream).await;
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let _ = stream.write_all(head.as_bytes()).await;
+        let first = sse_chunk(&json!({
+            "choices": [{"delta": {"content": "Starting long derivation..."}}]
+        }));
+        let frame = format!("{:x}\r\n{first}\r\n", first.len());
+        let _ = stream.write_all(frame.as_bytes()).await;
+        let _ = stream.flush().await;
+        // Hold stream open until test finishes or cancels.
+        release_srv.notified().await;
+    });
+
+    let state = Arc::new(
+        AppState::init(AppStateConfig {
+            data_dir: dir.path().to_path_buf(),
+            extra_app_origins: Vec::new(),
+            external_omlx_url: Some(format!("http://127.0.0.1:{}", addr.port())),
+            external_omlx_api_key: None,
+            omlx_binary_override: None,
+        })
+        .await
+        .unwrap(),
+    );
+
+    // This mock never lists a loaded model, so the stored choice is what the turn runs on.
+    dispatch_command(&state, "update_settings", json!({ "activeModel": "inkling-mock" }))
+        .await
+        .unwrap();
+    let conv = dispatch_command(&state, "create_conversation", json!({}))
+        .await
+        .unwrap();
+    let conv_id = conv["id"].as_str().unwrap().to_string();
+
+    let mut rx = state.event_tx.subscribe();
+    dispatch_command(
+        &state,
+        "send_chat_message",
+        json!({ "conversationId": conv_id, "content": "Derive Maxwell equations" }),
+    )
+    .await
+    .unwrap();
+
+    // Wait for first streamed token before cancelling
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(AppEvent::TutorEvent(TutorStreamEvent::TextDelta { .. })) = rx.recv().await {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("first delta");
+
+    let stop_res = dispatch_command(
+        &state,
+        "stop_chat_generation",
+        json!({ "conversationId": conv_id }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(stop_res["stopped"], true);
+
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. })) = rx.recv().await {
+                assert!(message.to_ascii_lowercase().contains("cancel"), "{message}");
+                break;
+            }
+        }
+    })
+    .await
+    .expect("cancelled error event");
+
+    release.notify_waiters();
+    state.shutdown().await;
+}
+
+async fn init_state(dir: &TestDir, omlx_url: Option<String>) -> Arc<AppState> {
+    Arc::new(
+        AppState::init(AppStateConfig {
+            data_dir: dir.path().to_path_buf(),
+            extra_app_origins: Vec::new(),
+            external_omlx_url: omlx_url,
+            external_omlx_api_key: None,
+            omlx_binary_override: None,
+        })
+        .await
+        .expect("init AppState"),
+    )
+}
+
+#[tokio::test]
+async fn kiosk_ipc_locks_and_unlocks_with_the_educator_password() {
+    let dir = TestDir::new("kiosk-ipc");
+    let state = init_state(&dir, None).await;
+
+    let fresh = dispatch_command(&state, "kiosk_status", json!({})).await.unwrap();
+    assert_eq!(fresh["active"], false);
+    assert_eq!(fresh["hasPassword"], false);
+
+    // No password yet: locking must refuse rather than trap the learner in with no way out.
+    let refused = dispatch_command(&state, "kiosk_enable", json!({})).await.unwrap_err();
+    assert!(refused.to_string().contains("password"), "{refused}");
+
+    let made = dispatch_command(&state, "kiosk_set_password", json!({ "newPassword": "chalk-board" }))
+        .await
+        .unwrap();
+    let code = made["recoveryCode"].as_str().unwrap();
+    assert!(code.starts_with("DIDACTUM-"), "{code}");
+    assert_eq!(made["status"]["hasPassword"], true);
+
+    let locked = dispatch_command(&state, "kiosk_enable", json!({ "password": "chalk-board" }))
+        .await
+        .unwrap();
+    assert_eq!(locked["status"]["active"], true);
+    assert!(locked.get("recoveryCode").is_none(), "the code is shown once, at creation");
+
+    let info = dispatch_command(&state, "get_app_info", json!({})).await.unwrap();
+    assert_eq!(info["kioskStatus"]["active"], true);
+    assert_eq!(info["learnerProfile"]["configured"], false);
+
+    dispatch_command(&state, "kiosk_disable", json!({ "secret": "wrong-guess" }))
+        .await
+        .unwrap_err();
+    assert!(state.kiosk.is_active(), "a wrong secret must leave the lock on");
+
+    // `password` is accepted as an alias of `secret`.
+    let open = dispatch_command(&state, "kiosk_disable", json!({ "password": "chalk-board" }))
+        .await
+        .unwrap();
+    assert_eq!(open["active"], false);
+    assert!(!state.kiosk.is_active());
+
+    // Auto-enter is only changed by someone who knows the password.
+    dispatch_command(&state, "kiosk_set_auto_enter", json!({ "password": "nope", "autoEnter": true }))
+        .await
+        .unwrap_err();
+    let auto = dispatch_command(
+        &state,
+        "kiosk_set_auto_enter",
+        json!({ "password": "chalk-board", "autoEnter": true }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(auto["autoEnter"], true);
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn learner_profile_ipc_merges_persists_and_is_shared_with_the_tutor_host() {
+    use didactum_desktop_lib::tutor_host::AppTutorHost;
+    use tutor::{SaveLearnerProfileRequest, TutorHost};
+
+    let dir = TestDir::new("profile-ipc");
+    let state = init_state(&dir, None).await;
+
+    let initial = dispatch_command(&state, "get_learner_profile", json!({})).await.unwrap();
+    assert_eq!(initial["configured"], false);
+    assert_eq!(initial["language"], "English");
+
+    let updated = dispatch_command(
+        &state,
+        "update_learner_profile",
+        json!({ "who": "  nursing   student, Dallas ", "level": "advanced", "location": null }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated["who"], "nursing student, Dallas");
+    assert_eq!(updated["level"], "advanced");
+    assert_eq!(updated["location"], "Chicago, IL", "an unset bracket keeps its value");
+    assert_eq!(updated["configured"], true);
+
+    dispatch_command(&state, "update_learner_profile", json!({ "who": 7 }))
+        .await
+        .unwrap_err();
+
+    // A save from the tutor's tool lands in the same row the editor reads.
+    let host = AppTutorHost::new(Arc::clone(&state));
+    let from_tool = host
+        .save_learner_profile(SaveLearnerProfileRequest {
+            language: Some("Español".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(from_tool.language, "Español");
+    assert_eq!(from_tool.who, "nursing student, Dallas", "the tool layers over the editor's brackets");
+    let seen_by_tutor = host.get_learner_profile().await.unwrap().unwrap();
+    assert_eq!(seen_by_tutor, from_tool);
+    let reread = dispatch_command(&state, "get_learner_profile", json!({})).await.unwrap();
+    assert_eq!(reread["language"], "Español");
+
+    // A blank bracket falls back to its default instead of leaving the tutor an empty line.
+    let reset = dispatch_command(&state, "update_learner_profile", json!({ "who": "   " }))
+        .await
+        .unwrap();
+    assert_eq!(reset["who"], "student, late teen, Chicago");
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn omlx_ipc_names_the_served_model_and_gates_updates_on_offline_mode() {
+    let dir = TestDir::new("omlx-ipc");
+    let (mock_url, _recorded) = spawn_mock_omlx_serving("Qwen4-35B-A3B-oQ4e-mtp").await;
+    let state = init_state(&dir, Some(mock_url)).await;
+
+    let status = dispatch_command(&state, "omlx_status", json!({})).await.unwrap();
+    assert_eq!(status["running"], true);
+    assert_eq!(status["loadedModels"][0], "Qwen4-35B-A3B-oQ4e-mtp");
+
+    let models = dispatch_command(&state, "omlx_models", json!({})).await.unwrap();
+    let served = models
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "Qwen4-35B-A3B-oQ4e-mtp")
+        .expect("the served model is listed");
+    assert_eq!(served["family"], "qwen4");
+    assert_eq!(served["installed"], true);
+
+    // A stored choice the server no longer serves must not shadow the live model.
+    dispatch_command(&state, "update_settings", json!({ "activeModel": "gone-model" }))
+        .await
+        .unwrap();
+    let settings = dispatch_command(&state, "get_settings", json!({})).await.unwrap();
+    assert_eq!(settings["activeModel"], "Qwen4-35B-A3B-oQ4e-mtp");
+
+    // Offline mode is on by default: GitHub is never contacted behind the learner's back.
+    for cmd in ["omlx_check_update", "omlx_update"] {
+        let err = dispatch_command(&state, cmd, json!({})).await.unwrap_err();
+        assert!(err.to_string().contains("Strict Offline Mode"), "{cmd}: {err}");
+    }
+    state.shutdown().await;
+}

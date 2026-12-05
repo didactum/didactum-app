@@ -1,0 +1,1198 @@
+//! Runs `omlx serve` (or connects to one already running) and reports its state.
+
+use std::cmp::Ordering;
+use std::collections::HashSet;
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use http::Method;
+use protocol::constants::omlx_defaults;
+use protocol::{HardwareProfile, OmlxStatus};
+use rand::RngCore;
+
+use crate::catalog::{
+    model_family, scan_models_dir, validate_model_dir, INKLING_FAMILY, QWEN4_FAMILY,
+};
+use crate::discover::{
+    self, discover_running_omlx, probe_candidates, DiscoveredServer, DiscoveryCandidate,
+};
+use crate::download::{self, AdminOutcome};
+use crate::error::{OmlxError, Result};
+use crate::hardware::{free_disk_bytes, probe_hardware};
+use crate::http::Server;
+use crate::installer::{
+    cleanup_temp_app, compare_versions, detect_omlx_binary, detect_omlx_version,
+    detect_omlx_version_cached, emit, emit_error, extract_semver, swap_app_bundle, DetectedBinary,
+    OmlxInstaller, ProgressSink,
+};
+use crate::process::ManagedProcess;
+
+/// Marks keys this supervisor minted, so only those are ever scrubbed from disk.
+const KEY_PREFIX: &str = "didactum-";
+const MODEL_LOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const QWEN4_MIN_OMLX_VERSION: &str = "0.8.0";
+const QWEN4_MIN_VERSION_HINT: &str =
+    "Qwen4 requires oMLX v0.8.0 or newer — click Update oMLX";
+
+#[derive(Clone)]
+pub struct OmlxConfig {
+    /// oMLX `--base-path`; also where Didactum installs its own copy of oMLX.
+    pub base_dir: PathBuf,
+    pub models_dir: PathBuf,
+    pub host: String,
+    /// Preferred port. If it is taken (or 0) a free one is chosen.
+    pub port: u16,
+    pub offline_mode: bool,
+    pub binary_override: Option<PathBuf>,
+    /// Use this already-running oMLX instead of launching one.
+    pub external_base_url: Option<String>,
+    pub external_api_key: Option<String>,
+    /// Human-readable description of where `external_base_url` came from
+    /// (e.g. `"local oMLX router (127.0.0.1:8094)"`).
+    pub external_source: Option<String>,
+    /// Allow `refresh_health` to dynamically discover a running local oMLX server
+    /// started after Didactum launched. Defaults to `false` so hermetic tests stay isolated.
+    pub auto_discover: bool,
+}
+
+impl OmlxConfig {
+    pub fn new(base_dir: impl Into<PathBuf>, models_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            base_dir: base_dir.into(),
+            models_dir: models_dir.into(),
+            host: omlx_defaults::DEFAULT_HOST.to_string(),
+            port: omlx_defaults::DEFAULT_PORT,
+            offline_mode: true,
+            binary_override: None,
+            external_base_url: None,
+            external_api_key: None,
+            external_source: None,
+            auto_discover: false,
+        }
+    }
+}
+
+impl std::fmt::Debug for OmlxConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OmlxConfig")
+            .field("base_dir", &self.base_dir)
+            .field("models_dir", &self.models_dir)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("offline_mode", &self.offline_mode)
+            .field("binary_override", &self.binary_override)
+            .field("external_base_url", &self.external_base_url)
+            .field(
+                "external_api_key",
+                &self.external_api_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("auto_discover", &self.auto_discover)
+            .finish()
+    }
+}
+
+#[derive(Default)]
+struct State {
+    process: Option<ManagedProcess>,
+    port: u16,
+    api_key: Option<String>,
+    /// External endpoint found via `try_rediscover`.
+    discovered: Option<DiscoveredServer>,
+    external_version: Option<String>,
+    /// An external server answered the last probe.
+    connected: bool,
+    ready: bool,
+    loading: bool,
+    offline_mode: bool,
+    active_model: Option<String>,
+    loaded_models: Vec<String>,
+    last_error: Option<String>,
+    /// Bumped by `stop`, so work started earlier knows to give up.
+    generation: u64,
+}
+
+impl State {
+    fn clear_server(&mut self) {
+        self.connected = false;
+        self.ready = false;
+        self.loading = false;
+        self.api_key = None;
+        self.loaded_models.clear();
+    }
+}
+
+struct Inner {
+    config: OmlxConfig,
+    hardware: HardwareProfile,
+    state: Mutex<State>,
+    /// Serialises start and restart. `stop` never waits for it.
+    lifecycle: tokio::sync::Mutex<()>,
+    downloads: Mutex<HashSet<String>>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        // Dropping the process closes its stdin, which stops oMLX.
+        let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+        if state.process.take().is_some() {
+            scrub_persisted_key(&self.config.base_dir);
+        }
+    }
+}
+
+/// Cheap to clone; all clones control the same server, which stops when the last
+/// clone is dropped.
+#[derive(Clone)]
+pub struct OmlxSupervisor {
+    inner: Arc<Inner>,
+    startup_timeout: Duration,
+    stop_grace: Duration,
+    hf_endpoint: String,
+    discovery_candidates: Option<Vec<DiscoveryCandidate>>,
+}
+
+enum Health {
+    Ready {
+        default_model: Option<String>,
+        version: Option<String>,
+    },
+    Loading,
+    Down(String),
+}
+
+impl OmlxSupervisor {
+    pub fn new(config: OmlxConfig) -> Self {
+        let hardware = probe_hardware(&config.models_dir);
+        let state = State {
+            offline_mode: config.offline_mode,
+            ..State::default()
+        };
+        Self {
+            inner: Arc::new(Inner {
+                config,
+                hardware,
+                state: Mutex::new(state),
+                lifecycle: tokio::sync::Mutex::new(()),
+                downloads: Mutex::new(HashSet::new()),
+            }),
+            startup_timeout: Duration::from_secs(180),
+            stop_grace: Duration::from_secs(3),
+            hf_endpoint: download::HF_ENDPOINT.to_string(),
+            discovery_candidates: None,
+        }
+    }
+
+    /// How long to wait for the port to answer, and for a clean exit.
+    pub fn with_timeouts(mut self, startup: Duration, stop_grace: Duration) -> Self {
+        self.startup_timeout = startup;
+        self.stop_grace = stop_grace;
+        self
+    }
+
+    /// Use a Hugging Face mirror for direct downloads.
+    pub fn with_hf_endpoint(mut self, endpoint: impl Into<String>) -> Self {
+        self.hf_endpoint = endpoint.into();
+        self
+    }
+
+    /// Override the loopback candidate list probed by `try_rediscover` (for tests).
+    #[doc(hidden)]
+    pub fn with_discovery_candidates(mut self, candidates: Vec<DiscoveryCandidate>) -> Self {
+        self.discovery_candidates = Some(candidates);
+        self
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn configured_external_url(&self) -> Option<String> {
+        let url = self.inner.config.external_base_url.as_deref()?;
+        let url = url.trim().trim_end_matches('/');
+        let url = url.strip_suffix("/v1").unwrap_or(url);
+        (!url.is_empty()).then(|| url.to_string())
+    }
+
+    fn external_url(&self) -> Option<String> {
+        if let Some(url) = self.configured_external_url() {
+            return Some(url);
+        }
+        self.state()
+            .discovered
+            .as_ref()
+            .map(|d| d.base_url.clone())
+    }
+
+    /// Server root, without `/v1`. `None` while nothing is running.
+    pub fn base_url(&self) -> Option<String> {
+        if let Some(url) = self.external_url() {
+            return Some(url);
+        }
+        let state = self.state();
+        state.process.as_ref()?;
+        let host = match self.inner.config.host.as_str() {
+            "0.0.0.0" => "127.0.0.1".to_string(),
+            "::" => "[::1]".to_string(),
+            host if host.contains(':') => format!("[{host}]"),
+            host => host.to_string(),
+        };
+        Some(format!("http://{host}:{}", state.port))
+    }
+
+    /// Bearer key for `base_url`. For a managed server it lives only in memory
+    /// and changes at every launch.
+    pub fn api_key(&self) -> Option<String> {
+        if self.configured_external_url().is_some() {
+            return self.inner.config.external_api_key.clone();
+        }
+        let state = self.state();
+        if let Some(discovered) = &state.discovered {
+            return discovered.api_key.clone();
+        }
+        state.api_key.clone()
+    }
+
+    fn server(&self) -> Option<Server> {
+        Some(Server {
+            base_url: self.base_url()?,
+            api_key: self.api_key(),
+        })
+    }
+
+    fn binary(&self) -> Option<DetectedBinary> {
+        match &self.inner.config.binary_override {
+            Some(path) => path.is_file().then(|| DetectedBinary {
+                path: path.clone(),
+                source: "override",
+            }),
+            None => detect_omlx_binary(&self.inner.config.base_dir),
+        }
+    }
+
+    /// Current state without touching the network.
+    pub fn status(&self) -> OmlxStatus {
+        self.reap();
+        let configured_external = self.configured_external_url().is_some();
+        let external = self.external_url().is_some();
+        let binary = if external { None } else { self.binary() };
+        let base_url = self.base_url();
+        let mut hardware = self.inner.hardware.clone();
+        let free = free_disk_bytes(&self.inner.config.models_dir);
+        hardware.free_disk_gb = (free as f64 / 1e8).round() / 10.0;
+
+        let state = self.state();
+        let running = state.process.is_some() || state.connected;
+        let omlx_version = if external {
+            state.external_version.clone()
+        } else {
+            binary
+                .as_ref()
+                .and_then(|b| detect_omlx_version_cached(&b.path))
+        };
+        let install_source = if configured_external {
+            Some(
+                self.inner
+                    .config
+                    .external_source
+                    .clone()
+                    .unwrap_or_else(|| "external".to_string()),
+            )
+        } else if let Some(discovered) = &state.discovered {
+            Some(discovered.source.clone())
+        } else {
+            binary.as_ref().map(|b| b.source.to_string())
+        };
+        let mut last_error = state.last_error.clone();
+        if last_error.is_none()
+            && !external
+            && omlx_version
+                .as_deref()
+                .is_some_and(|v| compare_versions(v, QWEN4_MIN_OMLX_VERSION) == Ordering::Less)
+        {
+            let qwen4_active = state
+                .active_model
+                .as_deref()
+                .is_some_and(|m| is_qwen4_model(m, &self.inner.config.models_dir))
+                || state
+                    .loaded_models
+                    .iter()
+                    .any(|m| is_qwen4_model(m, &self.inner.config.models_dir));
+            if qwen4_active {
+                last_error = Some(QWEN4_MIN_VERSION_HINT.to_string());
+            }
+        }
+        OmlxStatus {
+            installed: external || binary.is_some(),
+            install_source,
+            binary_path: binary.map(|b| b.path.display().to_string()),
+            omlx_version,
+            running,
+            loading: running && state.loading,
+            offline_mode: state.offline_mode,
+            base_url: base_url.filter(|_| running),
+            active_model: state.active_model.clone(),
+            loaded_models: state.loaded_models.clone(),
+            hardware,
+            last_error,
+        }
+    }
+
+    /// Notice a server that exited by itself.
+    fn reap(&self) {
+        let mut state = self.state();
+        let Some(status) = state.process.as_mut().and_then(ManagedProcess::exited) else {
+            return;
+        };
+        let key = state.api_key.clone();
+        state.process = None;
+        state.clear_server();
+        state.last_error = Some(self.exit_report(&status.to_string(), key.as_deref()));
+        drop(state);
+        scrub_persisted_key(&self.inner.config.base_dir);
+    }
+
+    fn log_path(&self) -> PathBuf {
+        self.inner.config.base_dir.join("logs/didactum-omlx.log")
+    }
+
+    fn exit_report(&self, status: &str, key: Option<&str>) -> String {
+        let log = std::fs::read(self.log_path()).unwrap_or_default();
+        let log = String::from_utf8_lossy(&log[log.len().saturating_sub(2000)..]).into_owned();
+        let log = match key {
+            Some(key) => log.replace(key, "<api-key>"),
+            None => log,
+        };
+        format!("oMLX exited ({status}). {}", log.trim())
+    }
+
+    /// Start the server and return once its port answers. It may still be
+    /// preloading (`loading: true`). Does nothing if already running.
+    pub async fn start(&self) -> Result<OmlxStatus> {
+        let generation = self.state().generation;
+        let _lifecycle = self.inner.lifecycle.lock().await;
+        if self.external_url().is_some() {
+            let status = self.refresh_health().await;
+            return match status.running {
+                true => Ok(status),
+                false => {
+                    Err(OmlxError::Unavailable(status.last_error.unwrap_or_else(
+                        || "the external oMLX is not reachable".into(),
+                    )))
+                }
+            };
+        }
+        self.reap();
+        if self.state().process.is_none() {
+            if let Err(error) = self.launch(generation).await {
+                let mut state = self.state();
+                // A start the user cancelled is not a fault to display.
+                if state.generation == generation {
+                    state.last_error = Some(error.to_string());
+                }
+                return Err(error);
+            }
+        }
+        Ok(self.status())
+    }
+
+    /// Spawn and wait for the port. The caller holds the lifecycle lock.
+    async fn launch(&self, generation: u64) -> Result<()> {
+        let config = &self.inner.config;
+        let cancelled = || OmlxError::Conflict("oMLX start was cancelled".into());
+        if self.state().generation != generation {
+            return Err(cancelled());
+        }
+        let binary = self
+            .binary()
+            .ok_or_else(|| OmlxError::NotFound("oMLX is not installed".into()))?;
+        for dir in [&config.base_dir, &config.models_dir] {
+            std::fs::create_dir_all(dir).map_err(OmlxError::io("create oMLX folders"))?;
+        }
+        // A previous run that was killed may have left its key behind.
+        scrub_persisted_key(&config.base_dir);
+
+        let port = choose_port(&config.host, config.port)?;
+        let key = new_api_key();
+        let mut command = Command::new(&binary.path);
+        command
+            .args(["serve", "--headless", "--host", &config.host, "--port"])
+            .arg(port.to_string())
+            .arg("--base-path")
+            .arg(&config.base_dir)
+            .arg("--model-dir")
+            .arg(&config.models_dir)
+            .args(["--memory-guard", "balanced"])
+            .env("OMLX_API_KEY", &key)
+            .env("HF_HUB_DISABLE_XET", "1")
+            .env("PYTHONUNBUFFERED", "1");
+        // Inherited settings must not redirect the server.
+        for name in ["OMLX_HOST", "OMLX_PORT", "OMLX_MODEL_DIR", "OMLX_BASE_PATH"] {
+            command.env_remove(name);
+        }
+        let offline = self.state().offline_mode;
+        for name in ["HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"] {
+            if offline {
+                command.env(name, "1");
+            } else {
+                command.env_remove(name);
+            }
+        }
+        if models_dir_has_qwen4(&config.models_dir) {
+            command.env("OMLX_TRUST_REMOTE_CODE", "1");
+            if supports_trust_remote_code(&binary.path).await {
+                command.arg("--trust-remote-code");
+            }
+        }
+
+        let process = ManagedProcess::spawn(&command, &self.log_path(), self.stop_grace)?;
+        let unwanted = {
+            let mut state = self.state();
+            if state.generation != generation {
+                Some(process)
+            } else {
+                state.clear_server();
+                state.process = Some(process);
+                state.port = port;
+                state.api_key = Some(key.clone());
+                state.loading = true;
+                state.last_error = None;
+                None
+            }
+        };
+        if let Some(process) = unwanted {
+            self.shut_down(process).await?;
+            return Err(cancelled());
+        }
+
+        let deadline = Instant::now() + self.startup_timeout;
+        loop {
+            let server = self.server();
+            let exit = {
+                let mut state = self.state();
+                if state.generation != generation {
+                    return Err(cancelled());
+                }
+                let exit = state.process.as_mut().and_then(ManagedProcess::exited);
+                if exit.is_some() {
+                    state.process = None;
+                    state.clear_server();
+                }
+                exit
+            };
+            if let Some(status) = exit {
+                scrub_persisted_key(&config.base_dir);
+                return Err(OmlxError::Unavailable(
+                    self.exit_report(&status.to_string(), Some(&key)),
+                ));
+            }
+            if let Some(server) = server {
+                let health = probe(&server).await;
+                if !matches!(health, Health::Down(_)) {
+                    self.apply(generation, &server, health).await;
+                    return Ok(());
+                }
+            }
+            if Instant::now() >= deadline {
+                self.terminate().await?;
+                return Err(OmlxError::Unavailable(format!(
+                    "oMLX did not answer within {} s",
+                    self.startup_timeout.as_secs()
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Record a health result, and the loaded models when it is up.
+    async fn apply(&self, generation: u64, server: &Server, health: Health) {
+        let listing = match health {
+            Health::Down(_) => None,
+            _ => Some(server.call(Method::GET, "/v1/models/status", None).await),
+        };
+        let status_models = listing.as_ref().and_then(|res| match res {
+            Ok((200, value)) => Some(extract_status_models(value)),
+            _ => None,
+        });
+        let need_v1_models = match (&health, &listing, &status_models) {
+            (Health::Down(_), _, _) => false,
+            (_, Some(Ok((401 | 403, _))), _) => false,
+            (_, _, Some(models)) if !models.is_empty() => false,
+            _ => true,
+        };
+        let fallback_models = if need_v1_models {
+            Some(server.call(Method::GET, "/v1/models", None).await)
+        } else {
+            None
+        };
+        // The server may have saved its settings, key included, while starting.
+        if self.external_url().is_none() {
+            scrub_persisted_key(&self.inner.config.base_dir);
+        }
+
+        let configured_external = self.configured_external_url().is_some();
+        let external = self.external_url().is_some();
+        let local_version = if external {
+            None
+        } else {
+            self.binary()
+                .and_then(|b| detect_omlx_version_cached(&b.path))
+        };
+        let mut state = self.state();
+        if state.generation != generation {
+            return;
+        }
+        let mut health_default_model: Option<String> = None;
+        match health {
+            Health::Ready {
+                default_model,
+                version,
+            } => {
+                health_default_model = default_model;
+                if external && version.is_some() {
+                    state.external_version = version;
+                }
+                state.ready = true;
+                state.loading = false;
+                state.connected = external;
+                state.last_error = None;
+            }
+            Health::Loading => {
+                state.loading = true;
+                state.connected = external;
+                state.last_error = None;
+            }
+            Health::Down(why) => {
+                state.connected = false;
+                // If a dynamically discovered server disappeared, clear it so a
+                // future refresh can rediscover or fall back to local launch.
+                if !configured_external && state.discovered.is_some() {
+                    state.discovered = None;
+                    state.external_version = None;
+                }
+                // A managed server that has never answered is still starting;
+                // one that answered before and went quiet is in trouble.
+                state.loading = !external && !state.ready;
+                if external || state.ready {
+                    state.last_error = Some(why);
+                }
+            }
+        }
+        if let Some(Ok((401 | 403, _))) = listing {
+            state.last_error = Some("oMLX rejected the API key".into());
+        } else if let Some(models) = status_models.filter(|m| !m.is_empty()) {
+            state.loaded_models = models;
+        } else if let Some(Ok((200, value))) = fallback_models {
+            state.loaded_models = value["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|m| m["id"].as_str().map(str::to_string))
+                .collect();
+        }
+        if state.loaded_models.is_empty() {
+            if let Some(default_model) = health_default_model.clone() {
+                state.loaded_models.push(default_model);
+            }
+        }
+        if !state.loaded_models.is_empty() {
+            let need_pick = match state.active_model.as_deref() {
+                None => true,
+                Some(cur) if cur.trim().is_empty() => true,
+                Some(cur) if !state.loaded_models.iter().any(|m| m == cur) => true,
+                _ => false,
+            };
+            if need_pick {
+                let picked = health_default_model
+                    .filter(|m| state.loaded_models.iter().any(|x| x == m))
+                    .or_else(|| {
+                        state
+                            .loaded_models
+                            .iter()
+                            .find(|m| matches!(model_family(m), QWEN4_FAMILY | INKLING_FAMILY))
+                            .cloned()
+                    })
+                    .or_else(|| state.loaded_models.first().cloned());
+                state.active_model = picked;
+            }
+        }
+        if !external
+            && state.last_error.is_none()
+            && local_version
+                .as_deref()
+                .is_some_and(|v| compare_versions(v, QWEN4_MIN_OMLX_VERSION) == Ordering::Less)
+        {
+            let qwen4_active = state
+                .active_model
+                .as_deref()
+                .is_some_and(|m| is_qwen4_model(m, &self.inner.config.models_dir))
+                || state
+                    .loaded_models
+                    .iter()
+                    .any(|m| is_qwen4_model(m, &self.inner.config.models_dir));
+            if qwen4_active {
+                state.last_error = Some(QWEN4_MIN_VERSION_HINT.to_string());
+            }
+        }
+    }
+
+    /// Dynamically probe for an already-running local oMLX server started after
+    /// Didactum launched. Returns `true` if one was found and bound.
+    pub async fn try_rediscover(&self) -> bool {
+        if self.external_url().is_some()
+            || self.state().process.is_some()
+            || self.inner.config.binary_override.is_some()
+            || discover::autodiscover_disabled()
+        {
+            return false;
+        }
+        let found = match &self.discovery_candidates {
+            Some(candidates) => probe_candidates(candidates).await,
+            None => discover_running_omlx().await,
+        };
+        let Some(server) = found else {
+            return false;
+        };
+        let mut state = self.state();
+        if self.configured_external_url().is_some()
+            || state.discovered.is_some()
+            || state.process.is_some()
+        {
+            return false;
+        }
+        state.discovered = Some(server);
+        state.last_error = None;
+        true
+    }
+
+    /// Probe `/health` and update the state.
+    pub async fn refresh_health(&self) -> OmlxStatus {
+        self.reap();
+        if self.inner.config.auto_discover
+            && self.external_url().is_none()
+            && self.state().process.is_none()
+            && self.inner.config.binary_override.is_none()
+        {
+            let _ = self.try_rediscover().await;
+        }
+        if self.external_url().is_none() {
+            if let Some(binary) = self.binary() {
+                if detect_omlx_version_cached(&binary.path).is_none() {
+                    let path = binary.path;
+                    let _ = tokio::task::spawn_blocking(move || detect_omlx_version(&path)).await;
+                }
+            }
+        }
+        let generation = self.state().generation;
+        if let Some(server) = self.server() {
+            let health = probe(&server).await;
+            self.apply(generation, &server, health).await;
+        }
+        self.status()
+    }
+
+    /// Stop the managed server (or disconnect from an external one) and wait
+    /// until none of its processes remain. Also cancels a start in progress.
+    pub async fn stop(&self) -> Result<()> {
+        {
+            let mut state = self.state();
+            state.generation += 1;
+            state.last_error = None;
+        }
+        let result = self.terminate().await;
+        // A start in flight sees the new generation; wait until it has cleaned
+        // up anything it spawned.
+        drop(self.inner.lifecycle.lock().await);
+        result
+    }
+
+    async fn terminate(&self) -> Result<()> {
+        let process = {
+            let mut state = self.state();
+            state.clear_server();
+            state.discovered = None;
+            state.external_version = None;
+            state.process.take()
+        };
+        match process {
+            Some(process) => self.shut_down(process).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Safely self-update a Didactum-managed `oMLX.app` using atomic download-before-stop.
+    ///
+    /// Refuses to overwrite `/Applications/oMLX.app`, PATH installs, or external servers.
+    /// Stages `<base_dir>/.oMLX.app.new` completely before stopping any running server,
+    /// swaps atomically with rollback via `.oMLX.app.old`, and restarts + re-selects the
+    /// previous active model if the server was running.
+    pub async fn update_omlx(
+        &self,
+        installer: &OmlxInstaller,
+        progress: ProgressSink,
+    ) -> Result<OmlxStatus> {
+        let result = self.perform_update_omlx(installer, &progress).await;
+        match &result {
+            Ok(_) => emit(&progress, "done", "oMLX is updated", None),
+            Err(error) => emit_error(&progress, error),
+        }
+        result
+    }
+
+    async fn perform_update_omlx(
+        &self,
+        installer: &OmlxInstaller,
+        progress: &ProgressSink,
+    ) -> Result<OmlxStatus> {
+        if self.external_url().is_some() {
+            return Err(OmlxError::Conflict(
+                "cannot update an external oMLX server; update it on its host".into(),
+            ));
+        }
+        let managed_app = self.inner.config.base_dir.join("oMLX.app");
+        let binary = self.binary().ok_or_else(|| {
+            OmlxError::Conflict("oMLX is not installed inside Didactum's data directory".into())
+        })?;
+        if binary.source != "didactum-app"
+            && !(binary.path.starts_with(&self.inner.config.base_dir) && managed_app.is_dir())
+        {
+            return Err(OmlxError::Conflict(format!(
+                "refusing to overwrite non-managed oMLX ({}); update it from its own installer",
+                binary.source
+            )));
+        }
+
+        // 1. Stage .oMLX.app.new BEFORE stopping any running server.
+        let staged = self.inner.config.base_dir.join(".oMLX.app.new");
+        installer.stage_app_dmg(&staged, true, progress).await?;
+
+        // 2. Record running state and active model.
+        let before = self.status();
+        let was_running = before.running;
+        let prev_model = before.active_model.clone();
+
+        // 3. Stop the running server so the old binary can be swapped cleanly.
+        if let Err(err) = self.stop().await {
+            cleanup_temp_app(&staged);
+            return Err(err);
+        }
+
+        // 4. Atomic swap with rollback, keeping models_dir and base_dir data untouched.
+        let backup = self.inner.config.base_dir.join(".oMLX.app.old");
+        emit(progress, "swapping", "Activating the new oMLX", None);
+        let swap = swap_app_bundle(&staged, &managed_app, &backup);
+        cleanup_temp_app(&staged);
+        cleanup_temp_app(&backup);
+        swap?;
+
+        // 5. Restart if it had been running and re-select the previous model if present.
+        if was_running {
+            self.start().await?;
+            if let Some(model) = prev_model {
+                let current = self.refresh_health().await;
+                let present = current.loaded_models.iter().any(|m| m == &model)
+                    || scan_models_dir(&self.inner.config.models_dir)
+                        .iter()
+                        .any(|m| m.id == model || m.relative == model);
+                if present {
+                    if let Err(err) = self.set_active_model(&model).await {
+                        tracing::warn!(%err, %model, "could not re-select previous model after oMLX update");
+                    }
+                }
+            }
+        }
+
+        Ok(self.refresh_health().await)
+    }
+
+    async fn shut_down(&self, process: ManagedProcess) -> Result<()> {
+        let grace = self.stop_grace;
+        let result = tokio::task::spawn_blocking(move || process.shutdown(grace))
+            .await
+            .map_err(|e| OmlxError::Internal(format!("stop task failed: {e}")))?;
+        scrub_persisted_key(&self.inner.config.base_dir);
+        result
+    }
+
+    /// The offline switch is read at launch, so a running server is restarted.
+    pub async fn set_offline_mode(&self, offline: bool) -> Result<OmlxStatus> {
+        let generation = self.state().generation;
+        let _lifecycle = self.inner.lifecycle.lock().await;
+        let restart = {
+            let mut state = self.state();
+            let changed = state.offline_mode != offline;
+            state.offline_mode = offline;
+            changed && state.process.is_some()
+        };
+        if restart {
+            self.terminate().await?;
+            self.launch(generation).await?;
+        }
+        Ok(self.status())
+    }
+
+    /// Choose the model to serve. A running server loads it now (this can take
+    /// minutes); otherwise the choice is just recorded.
+    pub async fn set_active_model(&self, model_id: &str) -> Result<OmlxStatus> {
+        if model_id.is_empty() || model_id.chars().any(char::is_control) {
+            return Err(OmlxError::InvalidInput("invalid model id".into()));
+        }
+        // An external server is always asked: it may not have been probed yet.
+        let external = self.external_url().is_some();
+        if !external && is_qwen4_model(model_id, &self.inner.config.models_dir) {
+            if let Some(binary) = self.binary() {
+                let path = binary.path;
+                let ver = tokio::task::spawn_blocking(move || detect_omlx_version(&path))
+                    .await
+                    .ok()
+                    .flatten();
+                if ver
+                    .as_deref()
+                    .is_some_and(|v| compare_versions(v, QWEN4_MIN_OMLX_VERSION) == Ordering::Less)
+                {
+                    let hint = QWEN4_MIN_VERSION_HINT.to_string();
+                    self.state().last_error = Some(hint.clone());
+                    return Err(OmlxError::Unavailable(hint));
+                }
+            }
+        }
+        if external && self.state().loaded_models.iter().any(|m| m == model_id) {
+            let mut state = self.state();
+            state.active_model = Some(model_id.to_string());
+            state.last_error = None;
+            drop(state);
+            return Ok(self.status());
+        }
+        let reachable = external || self.status().running;
+        if let Some(server) = self.server().filter(|_| reachable) {
+            let path = format!("/v1/models/{}/load", encode_segment(model_id));
+            let load = || server.call_within(Method::POST, &path, None, MODEL_LOAD_TIMEOUT);
+            let mut answer = load().await?;
+            if answer.0 == 404 {
+                // Added after the server started: rescan and try once more.
+                server.call(Method::POST, "/admin/api/reload", None).await?;
+                answer = load().await?;
+            }
+            let (status, body) = answer;
+            let detail = body["detail"]
+                .as_str()
+                .or(body["error"]["message"].as_str())
+                .unwrap_or("no detail");
+            match status {
+                200 => {}
+                404 => {
+                    return Err(OmlxError::NotFound(format!(
+                        "oMLX has no model named {model_id}"
+                    )))
+                }
+                507 => {
+                    return Err(OmlxError::Unavailable(format!(
+                        "not enough memory to load {model_id}: {detail}"
+                    )))
+                }
+                _ => {
+                    return Err(OmlxError::Unavailable(format!(
+                        "could not load {model_id} (HTTP {status}): {detail}"
+                    )))
+                }
+            }
+        }
+        self.state().active_model = Some(model_id.to_string());
+        Ok(self.refresh_health().await)
+    }
+
+    /// Download a repository into the models folder, reporting progress.
+    ///
+    /// A running online server (or an external one) does the download itself.
+    /// Otherwise, including in offline mode, Didactum fetches it directly:
+    /// offline mode keeps the inference server off the network, while a download
+    /// the user asks for is their consent to this one transfer.
+    pub async fn download_model(&self, repo_id: &str, progress: ProgressSink) -> Result<()> {
+        let result = self.fetch_model(repo_id, &progress).await;
+        match &result {
+            Ok(()) => emit(&progress, "done", format!("{repo_id} is ready"), None),
+            Err(error) => emit_error(&progress, error),
+        }
+        result
+    }
+
+    async fn fetch_model(&self, repo_id: &str, progress: &ProgressSink) -> Result<()> {
+        let (owner, name) = download::split_repo_id(repo_id)?;
+        let _claim = Claim::new(&self.inner.downloads, repo_id)?;
+        let external = self.external_url().is_some();
+        let local = self.inner.config.models_dir.join(owner).join(name);
+        if !external && validate_model_dir(&local).is_ok() && !download_in_progress(&local) {
+            return Ok(());
+        }
+
+        let status = self.status();
+        if external || (status.running && !status.offline_mode) {
+            let server = self
+                .server()
+                .ok_or_else(|| OmlxError::Unavailable("oMLX is not running".into()))?;
+            let poll = Duration::from_secs(1);
+            match download::through_server(&server, repo_id, progress, poll).await? {
+                AdminOutcome::Done => return Ok(()),
+                AdminOutcome::Unsupported(why) if external => {
+                    return Err(OmlxError::Unavailable(format!(
+                        "the external oMLX cannot download models: {why}"
+                    )))
+                }
+                AdminOutcome::Unsupported(why) => {
+                    tracing::warn!(%why, "oMLX cannot download; fetching directly");
+                }
+            }
+        }
+
+        let models_dir = &self.inner.config.models_dir;
+        download::direct(&self.hf_endpoint, repo_id, models_dir, progress).await?;
+        if let Some(server) = self.server().filter(|_| self.status().running) {
+            if let Err(error) = server.call(Method::POST, "/admin/api/reload", None).await {
+                tracing::warn!(%error, "oMLX did not rescan its models");
+            }
+        }
+        Ok(())
+    }
+
+    /// (watchdog pid, omlx pid) of the managed server, for diagnostics.
+    pub fn process_ids(&self) -> Option<(u32, u32)> {
+        self.state().process.as_ref().map(ManagedProcess::pids)
+    }
+
+    /// Close the watchdog pipe without stopping, as the death of this app would.
+    #[doc(hidden)]
+    pub fn close_watchdog_stdin(&self) {
+        if let Some(process) = self.state().process.as_mut() {
+            process.close_stdin();
+        }
+    }
+}
+
+/// Server-side downloads write into the final folder and keep `.incomplete`
+/// files beside it until each one finishes.
+fn download_in_progress(model_dir: &Path) -> bool {
+    std::fs::read_dir(model_dir.join(".cache/huggingface/download"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().ends_with(".incomplete"))
+}
+
+/// One download per repository at a time.
+struct Claim<'a> {
+    set: &'a Mutex<HashSet<String>>,
+    repo_id: String,
+}
+
+impl<'a> Claim<'a> {
+    fn new(set: &'a Mutex<HashSet<String>>, repo_id: &str) -> Result<Self> {
+        let repo_id = repo_id.to_ascii_lowercase();
+        let mut held = set.lock().unwrap_or_else(PoisonError::into_inner);
+        if !held.insert(repo_id.clone()) {
+            return Err(OmlxError::Conflict(format!(
+                "{repo_id} is already downloading"
+            )));
+        }
+        Ok(Self { set, repo_id })
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.set
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.repo_id);
+    }
+}
+
+async fn probe(server: &Server) -> Health {
+    match server
+        .call_within(Method::GET, "/health", None, Duration::from_secs(5))
+        .await
+    {
+        Ok((200, body)) => {
+            let default_model = body["default_model"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let version = body["version"]
+                .as_str()
+                .and_then(extract_semver);
+            Health::Ready {
+                default_model,
+                version,
+            }
+        }
+        Ok((503, body)) if body["status"] == "loading" => Health::Loading,
+        Ok((status, _)) => Health::Down(format!("oMLX health check answered HTTP {status}")),
+        Err(error) => Health::Down(error.to_string()),
+    }
+}
+
+/// Collect loaded models from `/v1/models/status`. If no model is currently
+/// loaded (lazy-load oMLX servers), include non-helper available models.
+fn extract_status_models(value: &serde_json::Value) -> Vec<String> {
+    let entries = value["models"].as_array().into_iter().flatten();
+    let loaded: Vec<String> = entries
+        .clone()
+        .filter(|m| m["loaded"] == true)
+        .filter_map(|m| m["id"].as_str().map(str::to_string))
+        .collect();
+    if !loaded.is_empty() {
+        return loaded;
+    }
+    entries
+        .filter(|m| m["is_helper"] != true)
+        .filter_map(|m| m["id"].as_str().map(str::to_string))
+        .collect()
+}
+
+fn is_qwen4_model(model_id: &str, models_dir: &Path) -> bool {
+    if model_family(model_id) == QWEN4_FAMILY {
+        return true;
+    }
+    scan_models_dir(models_dir).into_iter().any(|m| {
+        (m.id == model_id || m.relative == model_id)
+            && m.model_type
+                .as_deref()
+                .is_some_and(|t| model_family(t) == QWEN4_FAMILY)
+    })
+}
+
+fn models_dir_has_qwen4(models_dir: &Path) -> bool {
+    if scan_models_dir(models_dir).into_iter().any(|m| {
+        model_family(&m.id) == QWEN4_FAMILY
+            || m.model_type
+                .as_deref()
+                .is_some_and(|t| model_family(t) == QWEN4_FAMILY)
+    }) {
+        return true;
+    }
+    // Also check config.json directly (1-2 levels deep) in case weights are still partial.
+    let Ok(entries) = std::fs::read_dir(models_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        if dir_looks_like_qwen4(&path) {
+            return true;
+        }
+        if let Ok(sub) = std::fs::read_dir(&path) {
+            for child in sub.flatten() {
+                if child.path().is_dir() && dir_looks_like_qwen4(&child.path()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn dir_looks_like_qwen4(dir: &Path) -> bool {
+    let name_match = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| !n.starts_with('.') && model_family(n) == QWEN4_FAMILY);
+    if name_match && dir.join("config.json").is_file() {
+        return true;
+    }
+    let Ok(raw) = std::fs::read_to_string(dir.join("config.json")) else {
+        return false;
+    };
+    raw.to_ascii_lowercase().contains("qwen4")
+}
+
+async fn supports_trust_remote_code(binary: &Path) -> bool {
+    let mut cmd = tokio::process::Command::new(binary);
+    cmd.args(["serve", "--help"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(2), cmd.output()).await else {
+        return false;
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    stdout.contains("--trust-remote-code") || stderr.contains("--trust-remote-code")
+}
+
+fn choose_port(host: &str, preferred: u16) -> Result<u16> {
+    let host = match host {
+        "0.0.0.0" | "::" => Ipv4Addr::LOCALHOST.to_string(),
+        host => host.to_string(),
+    };
+    let free = |port: u16| {
+        TcpStream::connect((host.as_str(), port)).is_err()
+            && TcpListener::bind((host.as_str(), port)).is_ok()
+    };
+    if preferred != 0 && free(preferred) {
+        return Ok(preferred);
+    }
+    TcpListener::bind((host.as_str(), 0))
+        .and_then(|listener| listener.local_addr())
+        .map(|address| address.port())
+        .map_err(OmlxError::io("find a free port"))
+}
+
+fn new_api_key() -> String {
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    format!("{KEY_PREFIX}{}", hex::encode(bytes))
+}
+
+/// oMLX saves its settings with whatever key it was given in the environment.
+/// Remove ours so it never stays on disk. Other keys are left alone.
+fn scrub_persisted_key(base_dir: &Path) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let path = base_dir.join("settings.json");
+    let Some(mut settings) = std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+    else {
+        return;
+    };
+    let ours = settings["auth"]["api_key"]
+        .as_str()
+        .is_some_and(|key| key.starts_with(KEY_PREFIX));
+    if !ours {
+        return;
+    }
+    settings["auth"]["api_key"] = serde_json::Value::Null;
+    let temp = base_dir.join(format!(".settings.json.{:08x}", rand::random::<u32>()));
+    let written = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&temp)
+        .and_then(|mut file| file.write_all(format!("{settings:#}").as_bytes()))
+        .and_then(|()| std::fs::rename(&temp, &path));
+    if let Err(error) = written {
+        tracing::warn!(%error, "could not remove the API key from oMLX settings");
+    }
+}
+
+fn encode_segment(segment: &str) -> String {
+    segment
+        .bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+                char::from(byte).to_string()
+            } else {
+                format!("%{byte:02X}")
+            }
+        })
+        .collect()
+}

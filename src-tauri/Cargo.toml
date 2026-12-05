@@ -1,0 +1,48 @@
+[package]
+name = "didactum-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Didactum — Standalone offline macOS AI study studio powered by oMLX & Inkling"
+
+[lints]
+workspace = true
+
+[lib]
+name = "didactum_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "didactum-desktop"
+path = "src/main.rs"
+
+[[bin]]
+name = "didactum_headless"
+path = "src/bin/didactum_headless.rs"
+
+[build-dependencies]
+cc.workspace = true
+tauri-build.workspace = true
+
+[dependencies]
+protocol.workspace = true
+content.workspace = true
+db.workspace = true
+omlx.workspace = true
+tutor.workspace = true
+tauri.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+dirs.workspace = true
+uuid.workspace = true
+base64.workspace = true
+sha2.workspace = true
+hex.workspace = true
+rand.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http.workspace = true
+http-body-util.workspace = true

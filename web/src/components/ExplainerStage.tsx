@@ -1,0 +1,329 @@
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
+import { call, errorText } from '../api';
+import { createExplainerHost, type ExplainerHost } from '../channel';
+import { DIFFICULTY_LABEL, faultSummary } from '../lib/format';
+import { downloadText } from '../lib/files';
+import type { ExplainerDetail, Showing, Subject, Theme } from '../types';
+import { Icon } from './Icons';
+import { OrganizePopover } from './OrganizePopover';
+import { IconButton, KindBadge, MasteryRing, notify } from './ui';
+
+/** Never add allow-same-origin: the explainer is generated code. */
+const SANDBOX = 'allow-scripts allow-forms allow-modals allow-downloads';
+
+export interface StageTarget {
+  idOrSlug: string;
+  version?: number;
+}
+
+export interface ExplainerStageProps {
+  target: StageTarget;
+  theme: Theme;
+  subjects: Subject[];
+  libraryRevision: number;
+  focus: boolean;
+  onToggleFocus: () => void;
+  onClose: () => void;
+  onLoaded: (explainer: ExplainerDetail) => void;
+  onFilter: (subjectId: string, topicId?: string) => void;
+  onLibraryChanged: () => void;
+  onAskTutor: (prompt: string, explainer: ExplainerDetail) => void;
+  onRepair: (prompt: string, explainer: ExplainerDetail) => void;
+  /** The loaded model's family (`Qwen4`), or `Tutor`. */
+  tutorName: string;
+}
+
+export function ExplainerStage(props: ExplainerStageProps) {
+  const [showing, setShowing] = useState<Showing | null>(null);
+  const [detail, setDetail] = useState<ExplainerDetail | null>(null);
+  const [version, setVersion] = useState(props.target.version);
+  const [reload, setReload] = useState(0);
+  const [error, setError] = useState<string | null>(null);
+  const [fault, setFault] = useState<string | null>(null);
+  const [link, setLink] = useState<string | null>(null);
+  const [organizing, setOrganizing] = useState(false);
+  const frame = useRef<HTMLIFrameElement>(null);
+  const host = useRef<ExplainerHost | null>(null);
+  /** One per showing received: the frame must be rebuilt even if the token repeats. */
+  const generation = useRef(0);
+  const latest = useRef(props);
+  latest.current = props;
+
+  const adopt = useCallback((next: ExplainerDetail) => {
+    setDetail(next);
+    latest.current.onLoaded(next);
+  }, []);
+
+  useEffect(() => {
+    let stale = false;
+    setError(null);
+    setFault(null);
+    setLink(null);
+    call<Showing>('open_explainer_showing', {
+      idOrSlug: props.target.idOrSlug,
+      version,
+      theme: latest.current.theme,
+    }).then(
+      (next) => {
+        if (stale) return;
+        generation.current += 1;
+        setShowing(next);
+        adopt(next.explainer);
+      },
+      (reason) => !stale && setError(errorText(reason)),
+    );
+    return () => {
+      stale = true;
+    };
+  }, [props.target.idOrSlug, version, reload, adopt]);
+
+  // Layout effect: the listener must exist before the frame can say hello.
+  useLayoutEffect(() => {
+    if (!showing) return;
+    const explainer = { ...showing.explainer };
+    const created = createExplainerHost({
+      explainer,
+      frameWindow: () => frame.current?.contentWindow,
+      theme: () => latest.current.theme,
+      patchStore: async (explainerId, changes) => {
+        const response = await call<{ store?: Record<string, unknown> }>('explainer_store_patch', { explainerId, changes });
+        // A page that reloads itself must boot with what it just saved.
+        if (response?.store) explainer.store = response.store;
+      },
+      runAction: (explainerId, name, payload) => call('explainer_action', { explainerId, name, payload }),
+      onAction: (name, payload) => {
+        if (name === 'ask_tutor') {
+          const prompt = (payload as { prompt?: unknown }).prompt;
+          if (typeof prompt === 'string' && prompt.trim()) latest.current.onAskTutor(prompt, showing.explainer);
+        } else if (name === 'quiz_submit' || name === 'flashcard_rate') {
+          latest.current.onLibraryChanged();
+        }
+      },
+      onFault: setFault,
+      onOpen: setLink,
+    });
+    host.current = created;
+    window.addEventListener('message', created.handleWindowMessage);
+    return () => {
+      window.removeEventListener('message', created.handleWindowMessage);
+      created.dispose();
+      host.current = null;
+    };
+  }, [showing]);
+
+  useEffect(() => host.current?.setTheme(props.theme), [props.theme]);
+
+  // Library changes refresh the header. Only a new version reloads the frame: anything
+  // else would throw away a half-finished quiz.
+  const seen = useRef(props.libraryRevision);
+  useEffect(() => {
+    if (seen.current === props.libraryRevision || !detail) return;
+    seen.current = props.libraryRevision;
+    call<ExplainerDetail>('get_explainer', { idOrSlug: detail.id }).then(
+      (next) => {
+        const newer = next.currentVersion > detail.currentVersion;
+        adopt(next);
+        if (newer && version === undefined) setReload((n) => n + 1);
+        else if (newer) setVersion(undefined);
+      },
+      (reason) => {
+        if ((reason as { code?: string }).code === 'not_found') latest.current.onClose();
+      },
+    );
+  }, [props.libraryRevision]);
+
+  const togglePin = async () => {
+    if (!detail) return;
+    try {
+      adopt(await call<ExplainerDetail>('organize_explainer', { explainerId: detail.id, pinned: !detail.pinned }));
+      props.onLibraryChanged();
+    } catch (reason) {
+      notify(errorText(reason), 'bad');
+    }
+  };
+
+  const exportHtml = async () => {
+    if (!detail) return;
+    try {
+      const { filename, html } = await call<{ filename: string; html: string }>('export_explainer_html', {
+        explainerId: detail.id,
+      });
+      downloadText(filename, html);
+      notify(`Exported ${filename}`);
+    } catch (reason) {
+      notify(errorText(reason), 'bad');
+    }
+  };
+
+  const shownVersion = version ?? detail?.currentVersion;
+
+  return (
+    <section class="stage" aria-label="Explainer canvas">
+      <header class="stage-head">
+        <div class="crumbs">
+          {detail?.subjectId && (
+            <>
+              <button type="button" onClick={() => props.onFilter(detail.subjectId!)}>
+                {detail.subjectName}
+              </button>
+              <Icon name="chevron" size={12} />
+            </>
+          )}
+          {detail?.topicId && (
+            <>
+              <button type="button" onClick={() => props.onFilter(detail.subjectId!, detail.topicId!)}>
+                {detail.topicName}
+              </button>
+              <Icon name="chevron" size={12} />
+            </>
+          )}
+          <h1 class="ellipsis">{detail?.title ?? 'Opening…'}</h1>
+        </div>
+        <div class="stage-actions">
+          {detail && (
+            <>
+              {detail.versions.length > 1 && (
+                <label class="version" title="Version history">
+                  <Icon name="history" />
+                  <select
+                    aria-label="Version history"
+                    value={shownVersion}
+                    onChange={(e) => {
+                      const chosen = Number(e.currentTarget.value);
+                      setVersion(chosen === detail.currentVersion ? undefined : chosen);
+                    }}
+                  >
+                    {[...detail.versions]
+                      .sort((a, b) => b.version - a.version)
+                      .map((v) => (
+                        <option key={v.version} value={v.version}>
+                          v{v.version}
+                          {v.note ? ` · ${v.note.slice(0, 40)}` : ''}
+                        </option>
+                      ))}
+                  </select>
+                </label>
+              )}
+              <IconButton icon="pin" label={detail.pinned ? 'Unpin' : 'Pin'} pressed={detail.pinned} onClick={() => void togglePin()} />
+              <IconButton icon="download" label="Export offline .html" onClick={() => void exportHtml()} />
+              <IconButton icon="reload" label="Restart explainer" onClick={() => setReload((n) => n + 1)} />
+            </>
+          )}
+          <IconButton
+            icon={props.focus ? 'unfocus' : 'focus'}
+            label={props.focus ? 'Leave Focus Mode' : 'Focus Mode'}
+            pressed={props.focus}
+            onClick={props.onToggleFocus}
+          />
+          <IconButton icon="close" label="Close and browse the library" onClick={props.onClose} />
+        </div>
+      </header>
+
+      {detail && (
+        <div class="stage-meta">
+          <MasteryRing score={detail.masteryScore} size={28} />
+          <KindBadge kind={detail.kind} />
+          <span class="badge">{DIFFICULTY_LABEL[detail.difficulty]}</span>
+          {detail.tags.map((tag) => (
+            <span key={tag} class="tag">
+              #{tag}
+            </span>
+          ))}
+          <span class="organize-anchor">
+            <button type="button" class="button ghost small" aria-expanded={organizing} onClick={() => setOrganizing(!organizing)}>
+              <Icon name="tag" size={13} />
+              Organize
+            </button>
+            {organizing && (
+              <OrganizePopover
+                explainer={detail}
+                subjects={props.subjects}
+                onClose={() => setOrganizing(false)}
+                onSaved={(next) => {
+                  adopt(next);
+                  props.onLibraryChanged();
+                }}
+                onDeleted={() => {
+                  props.onLibraryChanged();
+                  props.onClose();
+                }}
+              />
+            )}
+          </span>
+        </div>
+      )}
+
+      {fault && detail && (
+        <div class="notice glitch" role="alert">
+          <Icon name="alert" />
+          <p class="glitch-text" title={fault}>
+            <strong>Glitch detected</strong>
+            <span class="ellipsis">{faultSummary(fault)}</span>
+          </p>
+          <button
+            type="button"
+            class="button primary small"
+            onClick={() => {
+              setFault(null);
+              props.onRepair(
+                `The explainer "${detail.title}" (version ${detail.currentVersion}) raised this error in the page:\n\n\`\`\`\n${fault.replace(/`/g, "'")}\n\`\`\`\n\nRead it, fix the cause, and save a new version.`,
+                detail,
+              );
+            }}
+          >
+            Auto-Fix with {props.tutorName}
+          </button>
+          <IconButton icon="close" label="Dismiss" onClick={() => setFault(null)} />
+        </div>
+      )}
+
+      {link && (
+        <div class="notice" role="status">
+          <Icon name="link" />
+          <p class="ellipsis">This page links outside Didactum: {link}</p>
+          <button
+            type="button"
+            class="button small"
+            onClick={() =>
+              void navigator.clipboard.writeText(link).then(
+                () => {
+                  notify('Link copied');
+                  setLink(null);
+                },
+                () => notify('The link could not be copied.', 'bad'),
+              )
+            }
+          >
+            Copy link
+          </button>
+          <IconButton icon="close" label="Dismiss" onClick={() => setLink(null)} />
+        </div>
+      )}
+
+      <div class="board">
+        {error ? (
+          <div class="empty">
+            <h2>This explainer would not open</h2>
+            <p>{error}</p>
+            <button type="button" class="button primary" onClick={() => setReload((n) => n + 1)}>
+              Try again
+            </button>
+          </div>
+        ) : showing ? (
+          <iframe
+            key={generation.current}
+            ref={frame}
+            title={showing.explainer.title}
+            sandbox={SANDBOX}
+            src={showing.url}
+            referrerpolicy="no-referrer"
+          />
+        ) : (
+          <div class="board-loading" role="status">
+            Wiping the board…
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}

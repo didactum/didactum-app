@@ -1,0 +1,10 @@
+[brand]
+slug = "didactum"
+display = "Didactum"
+env_prefix = "DIDACTUM"
+reverse_dns = "org.didactum"
+domain_invalid = "didactum.invalid"
+accent_color = "#F7D16C"
+surface_color = "#15251F"
+paper_color = "#F5F1E8"
+wood_color = "#6B4F37"

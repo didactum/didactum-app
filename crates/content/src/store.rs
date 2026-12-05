@@ -1,0 +1,573 @@
+//! Anti-symlink blob store for explainer versions and student attachments.
+//!
+//! Layout:
+//! - `<root>/explainers/<explainer_id>/v<version>/<rel_path>`
+//! - `<root>/attachments/<attachment_id>/<filename>`
+//!
+//! The root is opened once and every later access walks down from that descriptor one
+//! component at a time with `O_NOFOLLOW`, so no symlink inside the store is ever followed.
+
+use std::collections::BTreeSet;
+use std::ffi::{CStr, CString};
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::sync::{PoisonError, RwLock};
+
+use protocol::constants::limits;
+use protocol::validation::is_safe_path;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use crate::error::ContentError;
+use crate::fsat::{self, Kind};
+
+/// Free space that must remain after a write.
+pub const DEFAULT_KEEP_FREE_BYTES: u64 = 256 * 1024 * 1024;
+
+const ID_MAX: usize = 128;
+const NAME_MAX: usize = 255;
+const STAGING_PREFIX: &str = ".tmp-";
+const TRASH_PREFIX: &str = ".trash-";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredFile {
+    pub path: String,
+    pub byte_size: u64,
+    pub sha256: String,
+    pub content_type: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredBlob {
+    pub bytes: Vec<u8>,
+    pub content_type: String,
+    pub sha256: String,
+    pub byte_size: u64,
+}
+
+#[derive(Debug)]
+pub struct BlobStore {
+    root_path: PathBuf,
+    root: OwnedFd,
+    /// Readers share it; swapping or removing a directory takes it exclusively.
+    swap: RwLock<()>,
+    keep_free: u64,
+}
+
+impl BlobStore {
+    /// Opens (creating if needed) a store. The root itself must not be a symlink.
+    pub fn open(root: PathBuf) -> Result<Self, ContentError> {
+        match std::fs::symlink_metadata(&root) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(ContentError::Forbidden("store root is a symlink".into()));
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return Err(ContentError::BadPath("store root is not a directory".into()));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => std::fs::create_dir_all(&root)?,
+            Err(e) => return Err(e.into()),
+        }
+        let fd = fsat::open_root(&root).map_err(|e| map_io(e, "store root"))?;
+        Ok(Self {
+            root_path: root,
+            root: fd,
+            swap: RwLock::new(()),
+            keep_free: DEFAULT_KEEP_FREE_BYTES,
+        })
+    }
+
+    /// Overrides how many bytes must stay free after a write.
+    pub fn with_keep_free(mut self, bytes: u64) -> Self {
+        self.keep_free = bytes;
+        self
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root_path
+    }
+
+    pub fn content_type_for_path(path: &str) -> &'static str {
+        content_type_for_path(path)
+    }
+
+    /// Writes a whole explainer version, all or nothing. An existing copy of the same
+    /// version is replaced, so a retry after a crash cannot wedge on its own leftovers.
+    pub fn write_explainer_files(
+        &self,
+        explainer_id: &str,
+        version: i64,
+        files: &[(String, Vec<u8>)],
+    ) -> Result<Vec<StoredFile>, ContentError> {
+        check_id(explainer_id)?;
+        let version_name = version_dir(version)?;
+        let total = check_file_set(files)?;
+        self.ensure_free(total)?;
+
+        let parent = self.descend(&["explainers", explainer_id], true)?;
+        reject_symlink(parent.as_fd(), &version_name)?;
+
+        let staging = temp_name(STAGING_PREFIX)?;
+        fsat::mkdir_at(parent.as_fd(), &staging).map_err(|e| map_io(e, "staging dir"))?;
+        let written = self
+            .fill_staging(parent.as_fd(), &staging, files)
+            .and_then(|stored| {
+                self.swap_in(parent.as_fd(), &staging, &version_name)?;
+                Ok(stored)
+            });
+        if written.is_err() {
+            let _ = remove_tree(parent.as_fd(), &staging);
+        }
+        written
+    }
+
+    pub fn read_explainer_file(
+        &self,
+        explainer_id: &str,
+        version: i64,
+        rel_path: &str,
+    ) -> Result<StoredBlob, ContentError> {
+        check_id(explainer_id)?;
+        version_dir(version)?;
+        check_rel(rel_path)?;
+
+        let version_name = format!("v{version}");
+        let mut parts = vec!["explainers", explainer_id, version_name.as_str()];
+        parts.extend(rel_path.split('/'));
+        self.read_blob(&parts, rel_path, limits::FILE_BYTES)
+    }
+
+    /// Every file of a version, sorted by path.
+    pub fn list_explainer_files(
+        &self,
+        explainer_id: &str,
+        version: i64,
+    ) -> Result<Vec<StoredFile>, ContentError> {
+        check_id(explainer_id)?;
+        version_dir(version)?;
+        let _guard = self.swap.read().unwrap_or_else(PoisonError::into_inner);
+        let dir = self.descend(&["explainers", explainer_id, &format!("v{version}")], false)?;
+        let mut out = Vec::new();
+        list_into(dir.as_fd(), "", &mut out)?;
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(out)
+    }
+
+    /// Removes every version of an explainer. Removing an unknown one is not an error.
+    pub fn delete_explainer(&self, explainer_id: &str) -> Result<(), ContentError> {
+        check_id(explainer_id)?;
+        let _guard = self.swap.write().unwrap_or_else(PoisonError::into_inner);
+        let parent = match self.descend(&["explainers"], false) {
+            Ok(fd) => fd,
+            Err(ContentError::NotFound(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let name = fsat::cstring(explainer_id)?;
+        match fsat::kind_at(parent.as_fd(), &name) {
+            Ok(Kind::Symlink) => Err(ContentError::Forbidden(format!(
+                "symlink in store: {explainer_id}"
+            ))),
+            Ok(_) => remove_tree(parent.as_fd(), &name).map_err(|e| map_io(e, explainer_id)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(map_io(e, explainer_id)),
+        }
+    }
+
+    pub fn write_attachment(
+        &self,
+        attachment_id: &str,
+        filename: &str,
+        bytes: &[u8],
+    ) -> Result<StoredFile, ContentError> {
+        check_id(attachment_id)?;
+        check_filename(filename)?;
+        let size = bytes.len() as u64;
+        if size > limits::ATTACHMENT_BYTES {
+            return Err(ContentError::TooLarge(format!(
+                "attachment is {size} bytes (limit {})",
+                limits::ATTACHMENT_BYTES
+            )));
+        }
+        self.ensure_free(size)?;
+
+        let dir = self.descend(&["attachments", attachment_id], true)?;
+        let target = fsat::cstring(filename)?;
+        reject_symlink(dir.as_fd(), &target)?;
+
+        let temp = temp_name(STAGING_PREFIX)?;
+        let result = write_new(dir.as_fd(), &temp, bytes)
+            .and_then(|()| fsat::rename_at(dir.as_fd(), &temp, &target))
+            .map_err(|e| map_io(e, filename));
+        if let Err(e) = result {
+            let _ = fsat::unlink_at(dir.as_fd(), &temp, false);
+            return Err(e);
+        }
+        sync_dir(dir)?;
+        Ok(stored_file(filename, bytes))
+    }
+
+    pub fn read_attachment(
+        &self,
+        attachment_id: &str,
+        filename: &str,
+    ) -> Result<StoredBlob, ContentError> {
+        check_id(attachment_id)?;
+        check_filename(filename)?;
+        self.read_blob(
+            &["attachments", attachment_id, filename],
+            filename,
+            limits::ATTACHMENT_BYTES,
+        )
+    }
+
+    fn ensure_free(&self, incoming: u64) -> Result<(), ContentError> {
+        let free = fsat::free_bytes(self.root.as_fd())?;
+        if free < incoming.saturating_add(self.keep_free) {
+            return Err(ContentError::StorageUnavailable(format!(
+                "disk is nearly full: {free} bytes free"
+            )));
+        }
+        Ok(())
+    }
+
+    fn descend(&self, parts: &[&str], create: bool) -> Result<OwnedFd, ContentError> {
+        descend_from(self.root.as_fd(), parts, create)
+    }
+
+    fn read_blob(&self, parts: &[&str], label: &str, limit: u64) -> Result<StoredBlob, ContentError> {
+        let (file_name, dirs) = parts
+            .split_last()
+            .ok_or_else(|| ContentError::BadPath(label.into()))?;
+        // The lock covers only the open: an open descriptor survives a later swap.
+        let file = {
+            let _guard = self.swap.read().unwrap_or_else(PoisonError::into_inner);
+            let dir = self.descend(dirs, false)?;
+            open_regular(dir.as_fd(), &fsat::cstring(file_name)?, label)?
+        };
+        let bytes = read_limited(file, label, limit)?;
+        Ok(StoredBlob {
+            content_type: content_type_for_path(label).to_string(),
+            sha256: sha256_hex(&bytes),
+            byte_size: bytes.len() as u64,
+            bytes,
+        })
+    }
+
+    fn fill_staging(
+        &self,
+        parent: BorrowedFd<'_>,
+        staging: &CStr,
+        files: &[(String, Vec<u8>)],
+    ) -> Result<Vec<StoredFile>, ContentError> {
+        let root = fsat::open_dir_at(parent, staging).map_err(|e| map_io(e, "staging dir"))?;
+        let mut stored = Vec::with_capacity(files.len());
+        for (path, bytes) in files {
+            let mut parts: Vec<&str> = path.split('/').collect();
+            let name = parts.pop().ok_or_else(|| ContentError::BadPath(path.clone()))?;
+            let dir = descend_from(root.as_fd(), &parts, true)?;
+            write_new(dir.as_fd(), &fsat::cstring(name)?, bytes).map_err(|e| map_io(e, path))?;
+            stored.push(stored_file(path, bytes));
+        }
+        sync_dir(root)?;
+        Ok(stored)
+    }
+
+    fn swap_in(
+        &self,
+        parent: BorrowedFd<'_>,
+        staging: &CStr,
+        target: &CStr,
+    ) -> Result<(), ContentError> {
+        let _guard = self.swap.write().unwrap_or_else(PoisonError::into_inner);
+        let trash = temp_name(TRASH_PREFIX)?;
+        let had_previous = match fsat::kind_at(parent, target) {
+            Ok(Kind::Symlink) => {
+                return Err(ContentError::Forbidden("symlink in store".into()));
+            }
+            Ok(_) => {
+                fsat::rename_at(parent, target, &trash).map_err(|e| map_io(e, "old version"))?;
+                true
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(map_io(e, "old version")),
+        };
+        if let Err(e) = fsat::rename_at(parent, staging, target) {
+            if had_previous {
+                let _ = fsat::rename_at(parent, &trash, target);
+            }
+            return Err(map_io(e, "publish version"));
+        }
+        if had_previous {
+            if let Err(e) = remove_tree(parent, &trash) {
+                tracing::warn!(error = %e, "could not remove a replaced explainer version");
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn content_type_for_path(path: &str) -> &'static str {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let ext = match name.rsplit_once('.') {
+        Some((_, ext)) => ext.to_ascii_lowercase(),
+        None => return "application/octet-stream",
+    };
+    match ext.as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "txt" => "text/plain; charset=utf-8",
+        "md" => "text/markdown; charset=utf-8",
+        "csv" => "text/csv; charset=utf-8",
+        "xml" => "application/xml; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "heic" => "image/heic",
+        "ico" => "image/x-icon",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "pdf" => "application/pdf",
+        "wasm" => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
+fn check_id(id: &str) -> Result<(), ContentError> {
+    if id.len() > ID_MAX || id.contains('/') || id.starts_with('.') || !is_safe_path(id) {
+        return Err(ContentError::BadPath(format!("invalid id: {id:?}")));
+    }
+    Ok(())
+}
+
+fn check_rel(path: &str) -> Result<(), ContentError> {
+    let reserved = |seg: &str| {
+        seg.len() > NAME_MAX || seg.starts_with(STAGING_PREFIX) || seg.starts_with(TRASH_PREFIX)
+    };
+    if !is_safe_path(path) || path.split('/').any(reserved) {
+        return Err(ContentError::BadPath(format!("invalid path: {path:?}")));
+    }
+    Ok(())
+}
+
+fn check_filename(name: &str) -> Result<(), ContentError> {
+    if name.contains('/') {
+        return Err(ContentError::BadPath(format!("invalid filename: {name:?}")));
+    }
+    check_rel(name)
+}
+
+fn version_dir(version: i64) -> Result<CString, ContentError> {
+    if version < 1 {
+        return Err(ContentError::BadPath(format!("invalid version: {version}")));
+    }
+    Ok(fsat::cstring(&format!("v{version}"))?)
+}
+
+fn check_file_set(files: &[(String, Vec<u8>)]) -> Result<u64, ContentError> {
+    if files.is_empty() {
+        return Err(ContentError::BadPath("a version needs at least one file".into()));
+    }
+    if files.len() > limits::FILES_PER_EXPLAINER {
+        return Err(ContentError::TooLarge(format!(
+            "{} files (limit {})",
+            files.len(),
+            limits::FILES_PER_EXPLAINER
+        )));
+    }
+    let mut total = 0u64;
+    // Case-folded because the default macOS filesystem treats `A.html` and `a.html` as one.
+    let mut seen = BTreeSet::new();
+    for (path, bytes) in files {
+        check_rel(path)?;
+        let size = bytes.len() as u64;
+        if size > limits::FILE_BYTES {
+            return Err(ContentError::TooLarge(format!("{path} is {size} bytes")));
+        }
+        total = total.saturating_add(size);
+        if !seen.insert(path.to_lowercase()) {
+            return Err(ContentError::BadPath(format!("duplicate path: {path}")));
+        }
+    }
+    for (path, _) in files {
+        let folded = path.to_lowercase();
+        if folded.match_indices('/').any(|(i, _)| seen.contains(&folded[..i])) {
+            return Err(ContentError::BadPath(format!(
+                "{path} is inside another file"
+            )));
+        }
+    }
+    if total > limits::VERSION_BYTES {
+        return Err(ContentError::TooLarge(format!(
+            "version is {total} bytes (limit {})",
+            limits::VERSION_BYTES
+        )));
+    }
+    Ok(total)
+}
+
+fn map_io(err: io::Error, what: &str) -> ContentError {
+    match err.raw_os_error() {
+        Some(libc::ENOENT) => ContentError::NotFound(what.to_string()),
+        Some(libc::ELOOP) => ContentError::Forbidden(format!("symlink in store: {what}")),
+        Some(libc::ENOTDIR | libc::EISDIR | libc::EEXIST | libc::ENAMETOOLONG) => {
+            ContentError::BadPath(what.to_string())
+        }
+        Some(libc::ENOSPC | libc::EDQUOT) => ContentError::StorageUnavailable("disk is full".into()),
+        _ => ContentError::Io(err),
+    }
+}
+
+fn descend_from(
+    start: BorrowedFd<'_>,
+    parts: &[&str],
+    create: bool,
+) -> Result<OwnedFd, ContentError> {
+    let mut current = start.try_clone_to_owned()?;
+    for part in parts {
+        let name = fsat::cstring(part)?;
+        if create {
+            match fsat::mkdir_at(current.as_fd(), &name) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(map_io(e, part)),
+            }
+        }
+        match fsat::kind_at(current.as_fd(), &name).map_err(|e| map_io(e, part))? {
+            Kind::Dir => {}
+            Kind::Symlink => {
+                return Err(ContentError::Forbidden(format!("symlink in store: {part}")));
+            }
+            Kind::File | Kind::Other => return Err(ContentError::NotFound(part.to_string())),
+        }
+        current = fsat::open_dir_at(current.as_fd(), &name).map_err(|e| map_io(e, part))?;
+    }
+    Ok(current)
+}
+
+fn reject_symlink(dir: BorrowedFd<'_>, name: &CStr) -> Result<(), ContentError> {
+    match fsat::kind_at(dir, name) {
+        Ok(Kind::Symlink) => Err(ContentError::Forbidden(format!(
+            "symlink in store: {}",
+            name.to_string_lossy()
+        ))),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(map_io(e, &name.to_string_lossy())),
+    }
+}
+
+fn open_regular(dir: BorrowedFd<'_>, name: &CStr, label: &str) -> Result<File, ContentError> {
+    match fsat::kind_at(dir, name).map_err(|e| map_io(e, label))? {
+        Kind::File => {}
+        Kind::Symlink => {
+            return Err(ContentError::Forbidden(format!("symlink in store: {label}")));
+        }
+        Kind::Dir | Kind::Other => return Err(ContentError::NotFound(label.to_string())),
+    }
+    let file = fsat::open_read_at(dir, name).map_err(|e| map_io(e, label))?;
+    if !file.metadata()?.is_file() {
+        return Err(ContentError::NotFound(label.to_string()));
+    }
+    Ok(file)
+}
+
+fn read_limited(file: File, label: &str, limit: u64) -> Result<Vec<u8>, ContentError> {
+    let size = file.metadata()?.len();
+    let too_large = || ContentError::TooLarge(format!("{label} exceeds {limit} bytes"));
+    if size > limit {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
+fn write_new(dir: BorrowedFd<'_>, name: &CStr, bytes: &[u8]) -> io::Result<()> {
+    let mut file = fsat::create_new_at(dir, name)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+fn sync_dir(dir: OwnedFd) -> Result<(), ContentError> {
+    File::from(dir).sync_all()?;
+    Ok(())
+}
+
+fn temp_name(prefix: &str) -> Result<CString, ContentError> {
+    Ok(fsat::cstring(&format!("{prefix}{}", uuid::Uuid::new_v4().simple()))?)
+}
+
+/// Depth-first removal. Symlinks are unlinked, never followed.
+fn remove_tree(parent: BorrowedFd<'_>, name: &CStr) -> io::Result<()> {
+    if fsat::kind_at(parent, name)? != Kind::Dir {
+        return fsat::unlink_at(parent, name, false);
+    }
+    let dir = fsat::open_dir_at(parent, name)?;
+    for child in fsat::read_dir(dir.as_fd())? {
+        remove_tree(dir.as_fd(), &child)?;
+    }
+    fsat::unlink_at(parent, name, true)
+}
+
+fn list_into(
+    dir: BorrowedFd<'_>,
+    prefix: &str,
+    out: &mut Vec<StoredFile>,
+) -> Result<(), ContentError> {
+    for name in fsat::read_dir(dir)? {
+        let text = name
+            .to_str()
+            .map_err(|_| ContentError::BadPath("non-UTF-8 name in store".into()))?;
+        let path = format!("{prefix}{text}");
+        match fsat::kind_at(dir, &name).map_err(|e| map_io(e, &path))? {
+            Kind::Dir => {
+                let child = fsat::open_dir_at(dir, &name).map_err(|e| map_io(e, &path))?;
+                list_into(child.as_fd(), &format!("{path}/"), out)?;
+            }
+            Kind::Symlink => {
+                return Err(ContentError::Forbidden(format!("symlink in store: {path}")));
+            }
+            // Finder drops these into any folder the user browses.
+            Kind::File if text == ".DS_Store" => {}
+            Kind::File => {
+                let file = open_regular(dir, &name, &path)?;
+                let bytes = read_limited(file, &path, limits::FILE_BYTES)?;
+                out.push(stored_file(&path, &bytes));
+            }
+            Kind::Other => {}
+        }
+    }
+    Ok(())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn stored_file(path: &str, bytes: &[u8]) -> StoredFile {
+    StoredFile {
+        path: path.to_string(),
+        byte_size: bytes.len() as u64,
+        sha256: sha256_hex(bytes),
+        content_type: content_type_for_path(path).to_string(),
+    }
+}

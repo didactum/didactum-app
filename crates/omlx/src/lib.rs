@@ -1,0 +1,25 @@
+//! Everything Didactum needs to run Inkling locally through oMLX: hardware probe,
+//! model catalog, installer, process supervisor and model downloads.
+
+pub mod catalog;
+pub mod discover;
+mod download;
+pub mod error;
+pub mod hardware;
+mod http;
+pub mod installer;
+mod process;
+pub mod supervisor;
+
+pub use catalog::{import_local_model_dir, model_catalog, model_family, model_short_name};
+pub use discover::{
+    discover_running_omlx, env_configured_server, probe_candidates, DiscoveredServer,
+    DiscoveryCandidate,
+};
+pub use error::{OmlxError, Result};
+pub use hardware::{classify_hardware, probe_hardware};
+pub use installer::{
+    compare_versions, detect_omlx_binary, detect_omlx_version, DetectedBinary, OmlxInstaller,
+    ProgressSink,
+};
+pub use supervisor::{OmlxConfig, OmlxSupervisor};

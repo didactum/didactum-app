@@ -1,0 +1,229 @@
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { compileExpression } from '../src/expression.js';
+
+describe('study kit', () => {
+  let reports: any[];
+  let faults: string[];
+  let stored: Record<string, unknown>;
+
+  beforeAll(async () => {
+    await import('../src/kit.js');
+  });
+
+  beforeEach(() => {
+    reports = [];
+    faults = [];
+    stored = {};
+    (window as any).Didactum = {
+      reportProgress: (r: unknown) => {
+        reports.push(r);
+        return Promise.reject(new Error('host gone'));
+      },
+      reportFault: (m: string) => faults.push(m),
+      store: { get: (k: string) => stored[k], set: (k: string, v: unknown) => (stored[k] = v) },
+    };
+  });
+
+  afterEach(() => {
+    document.body.innerHTML = '';
+    delete (window as any).Didactum;
+  });
+
+  const mount = (html: string) => {
+    document.body.innerHTML = html;
+    return document.body.firstElementChild as HTMLElement;
+  };
+  const press = (root: Element, label: string) => {
+    const found = [...root.querySelectorAll('button')].find((b) => b.textContent === label);
+    if (!found) throw new Error(`no button "${label}"`);
+    found.click();
+  };
+  const key = (target: Element, name: string) =>
+    target.dispatchEvent(new KeyboardEvent('keydown', { key: name, bubbles: true, cancelable: true }));
+
+  it('scores a quiz, reports missed concepts once and can retry', () => {
+    const quiz = mount(`<didactum-quiz><script type="application/json">[
+      {"q":"1+1?","options":["2","3"],"answer":0,"concept":"adding"},
+      {"q":"2+2?","options":["5","4"],"answer":"4","concept":"doubling","explanation":"<img src=x>"}
+    ]</script></didactum-quiz>`);
+    press(quiz, '2');
+    expect(reports).toEqual([]);
+    press(quiz, '5');
+    expect(reports).toEqual([
+      { kind: 'quiz_submit', score: 0.5, correctCount: 1, totalCount: 2, missedConcepts: ['doubling'] },
+    ]);
+    expect(quiz.querySelector('img')).toBeNull();
+    press(quiz, 'Try again');
+    expect(quiz.querySelectorAll('button:disabled')).toHaveLength(0);
+  });
+
+  it('rates flashcards by key only after the flip and repeats forgotten cards', () => {
+    const deck = mount(
+      `<didactum-flashcards data-cards='[{"id":"c1","front":"F1","back":"B1","hint":"H"},{"front":"F2","back":"B2"}]'></didactum-flashcards>`,
+    );
+    key(deck, '3');
+    expect(reports).toEqual([]);
+    press(deck, 'Show hint');
+    expect(deck.textContent).toContain('H');
+    key(deck, ' ');
+    expect(deck.textContent).toContain('B1');
+    key(deck, '1');
+    key(document.body, ' ');
+    key(deck, '4');
+    expect(reports).toEqual([
+      { kind: 'flashcard_rate', cardId: 'c1', front: 'F1', rating: 'again' },
+      { kind: 'flashcard_rate', cardId: '1', front: 'F2', rating: 'easy' },
+    ]);
+    expect(deck.textContent).toContain('F1');
+  });
+
+  it('resumes and persists the stepper position', () => {
+    stored.step = 1;
+    const stepper = mount(
+      '<didactum-stepper><section data-title="One">a</section><section data-title="Two">b</section><section data-title="Three">c</section></didactum-stepper>',
+    );
+    const visible = () => [...stepper.querySelectorAll('section')].filter((s) => !s.hidden).map((s) => s.textContent);
+    expect(visible()).toEqual(['b']);
+    press(stepper, 'Next');
+    expect(visible()).toEqual(['c']);
+    expect(stored.step).toBe(2);
+    press(stepper, 'Finish');
+    expect(reports).toEqual([
+      { kind: 'step_complete', step: 2, total: 3 },
+      { kind: 'step_complete', step: 3, total: 3 },
+    ]);
+  });
+
+  it('shows broken data on the page and reports it as a fault', () => {
+    const quiz = mount('<didactum-quiz data-questions="[{oops"></didactum-quiz>');
+    expect(quiz.querySelector('[role="alert"]')).not.toBeNull();
+    expect(faults).toHaveLength(1);
+    expect(faults[0]).toContain('didactum-quiz');
+  });
+
+  it('evaluates formulas without reaching JavaScript', () => {
+    const value = (source: string, x = 2, a = 3) =>
+      compileExpression(source, ['a'])({ x, a });
+    expect(value('-x^2 + 2^-1')).toBe(-3.5);
+    expect(value('2x(x + 1) / a')).toBe(4);
+    expect(value('2^3^2')).toBe(512);
+    expect(value('sqrt(abs(-16)) + log(e) + cos(pi) + exp(0) + sin(0) + tan(0)')).toBe(5);
+    expect(value('Math.pow(x, 3) ** 2 / 2^6')).toBe(1);
+    expect(value('max(x, a) + min(x, a) + floor(2.7) + ceil(2.1) + round(2.5) + log10(100) + log2(8)')).toBe(5 + 2 + 3 + 3 + 2 + 3);
+    for (const source of ['constructor(1)', 'toString', '__proto__', 'alert(1)', 'x;x', 'x[0]', 'y', '(x', '']) {
+      expect(() => compileExpression(source), source).toThrow();
+    }
+  });
+
+  it('plots a formula with a slider that redraws the curve', () => {
+    const plot = mount(
+      `<didactum-plot data-fn="a*sin(x)" data-params='{"a":{"min":0,"max":5,"value":1}}'></didactum-plot>`,
+    );
+    const curve = () => plot.querySelector('.dk-curve')!.getAttribute('d');
+    const before = curve();
+    const slider = plot.querySelector('input')!;
+    slider.value = '4';
+    slider.dispatchEvent(new Event('input'));
+    expect(curve()).not.toBe(before);
+    expect(faults).toEqual([]);
+  });
+
+  // The shapes real models emitted into historical Didactum blobs; every one must render, no fault.
+  describe('tolerates what models actually write', () => {
+    const answered = (quiz: Element) => {
+      press(quiz, '2');
+      return reports[reports.length - 1];
+    };
+
+    it('quiz: bare array, wrapper object, prompt/choices/correctIndex and inline markup', () => {
+      const shapes = [
+        `<didactum-quiz><script type="application/json">[{"q":"1+1?","options":["2","3"],"answer":0}]</script></didactum-quiz>`,
+        `<didactum-quiz><script type="application/json">{"questions":[{"q":"1+1?","options":["2","3"],"answer":0}]}</script></didactum-quiz>`,
+        `<didactum-quiz><script type="application/json">{"items":[{"prompt":"1+1?","choices":["2","3"],"correctIndex":0}]}</script></didactum-quiz>`,
+        `<didactum-quiz><script type="application/json">[{"question":"1+1?","choices":["2","3"],"correct":"2"}]</script></didactum-quiz>`,
+        `<didactum-quiz><question data-answer="0">1+1?<choice>2</choice><choice>3</choice></question></didactum-quiz>`,
+        `<didactum-quiz><question><prompt>1+1?</prompt><choice correct>2</choice><choice>3</choice><explanation>Sum.</explanation></question></didactum-quiz>`,
+      ];
+      for (const html of shapes) {
+        const quiz = mount(html);
+        expect(quiz.querySelector('[role="alert"]'), html).toBeNull();
+        expect(answered(quiz), html).toMatchObject({ kind: 'quiz_submit', score: 1 });
+      }
+      expect(faults).toEqual([]);
+    });
+
+    it('flashcards: bare array, wrapper objects and inline <card>', () => {
+      const shapes = [
+        `<didactum-flashcards><script type="application/json">[{"front":"F","back":"B"}]</script></didactum-flashcards>`,
+        `<didactum-flashcards><script type="application/json">{"cards":[{"front":"F","back":"B"}]}</script></didactum-flashcards>`,
+        `<didactum-flashcards data-cards='{"flashcards":[{"term":"F","definition":"B"}]}'></didactum-flashcards>`,
+        `<didactum-flashcards><card><front>F</front><back>B</back></card></didactum-flashcards>`,
+      ];
+      for (const html of shapes) {
+        const deck = mount(html);
+        expect(deck.querySelector('[role="alert"]'), html).toBeNull();
+        expect(deck.textContent, html).toContain('F');
+        key(deck, ' ');
+        expect(deck.textContent, html).toContain('B');
+      }
+      expect(faults).toEqual([]);
+    });
+
+    it('stepper: <section>, <step title> and a JSON script', () => {
+      const titles = (html: string) => {
+        const stepper = mount(html);
+        expect(stepper.querySelector('[role="alert"]'), html).toBeNull();
+        return stepper.querySelector('.dk-step-title')!.textContent;
+      };
+      expect(titles('<didactum-stepper><section data-title="One">a</section></didactum-stepper>')).toBe('One');
+      expect(titles('<didactum-stepper><step title="Two">b</step><step title="Three">c</step></didactum-stepper>')).toBe('Two');
+      expect(
+        titles('<didactum-stepper><script type="application/json">[{"title":"Four","content":"d"}]</script></didactum-stepper>'),
+      ).toBe('Four');
+      expect(faults).toEqual([]);
+    });
+
+    it('plot: Math./** formulas, string params, flat y window', () => {
+      const plot = mount(
+        `<didactum-plot fn="Math.sin(x) ** 2 + a" params='{"a":{"min":"0","max":"3","value":"1"}}' xmin="-3" xmax="3"></didactum-plot>`,
+      );
+      expect(plot.querySelector('[role="alert"]')).toBeNull();
+      expect(plot.querySelector('.dk-curve')!.getAttribute('d')).not.toContain('NaN');
+      const flat = mount(`<didactum-plot data-fn="1" data-ymin="1" data-ymax="1"></didactum-plot>`);
+      expect(flat.querySelector('.dk-curve')!.getAttribute('d')).not.toContain('NaN');
+      expect(faults).toEqual([]);
+    });
+
+    it('replays the historical failing blob patterns with zero faults', () => {
+      document.body.innerHTML = [
+        `<didactum-quiz><script type="application/json">{"questions":[{"prompt":"Q?","choices":["a","b"],"correctIndex":1,"explanation":"e","concept":"c"}]}</script></didactum-quiz>`,
+        `<didactum-flashcards><script type="application/json">{"cards":[{"front":"f","back":"b","hint":"h"}]}</script></didactum-flashcards>`,
+        `<didactum-quiz><question data-answer="b">Inline?<choice>a</choice><choice>b</choice></question></didactum-quiz>`,
+        `<didactum-stepper><step title="S1">one</step><step title="S2">two</step></didactum-stepper>`,
+        `<didactum-plot fn="Math.cos(x)" xmin="0" xmax="6"></didactum-plot>`,
+      ].join('');
+      for (const el of document.body.children) {
+        expect(el.querySelector('[role="alert"]'), el.outerHTML).toBeNull();
+      }
+      expect(faults).toEqual([]);
+    });
+  });
+
+  it('formats math as elements, never as markup', () => {
+    const span = mount('<span></span>');
+    span.textContent = '\\frac{-b \\pm \\sqrt{\\Delta}}{2a} \\le x_1^{2} <img src=x>';
+    const render = (window as any).DidactumKit.renderMath;
+    render(span);
+    render(span);
+    expect(span.querySelector('.dk-frac .dk-num .dk-rad')!.textContent).toBe('Δ');
+    expect(span.querySelector('sub')!.textContent).toBe('1');
+    expect(span.querySelector('sup')!.textContent).toBe('2');
+    expect(span.textContent).toContain('±');
+    expect(span.textContent).toContain('≤');
+    expect(span.querySelector('img')).toBeNull();
+
+    const spaced = mount('<span data-math="\\left( x \\, \\text{ m/s} \\right."></span>');
+    render(spaced);
+    expect(spaced.textContent).toBe('( x \u2009  m/s ');
+  });
+});

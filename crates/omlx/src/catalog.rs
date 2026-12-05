@@ -1,0 +1,450 @@
+//! RAM-tiered Inkling catalog and the local model folder scanner.
+//!
+//! A model's `id` is its folder name, which is also the model id oMLX serves it
+//! under, so catalog ids can be passed straight to the inference API.
+
+use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
+
+use protocol::{HardwareProfile, ModelCatalogItem};
+
+use crate::error::{OmlxError, Result};
+use crate::hardware::{free_disk_bytes, TIER_BALANCED, TIER_COMPACT, TIER_HIGH, TIER_UNSUPPORTED};
+
+pub const INKLING_FAMILY: &str = "inkling";
+pub const QWEN4_FAMILY: &str = "qwen4";
+
+/// Return the canonical model family (`"qwen4"`, `"inkling"`, or `"mlx"`).
+pub fn model_family(model_id: &str) -> &'static str {
+    let lower = model_id.to_ascii_lowercase();
+    if lower.contains("qwen4") {
+        QWEN4_FAMILY
+    } else if lower.contains("inkling") {
+        INKLING_FAMILY
+    } else {
+        "mlx"
+    }
+}
+
+/// Return a short display name for a model identifier (`"Qwen4"`, `"Inkling"`,
+/// or the clean leaf name for custom MLX models).
+pub fn model_short_name(model_id: &str) -> String {
+    match model_family(model_id) {
+        QWEN4_FAMILY => "Qwen4".to_string(),
+        INKLING_FAMILY => "Inkling".to_string(),
+        _ => {
+            let trimmed = model_id.trim().trim_end_matches('/');
+            let leaf = trimmed.rsplit('/').next().unwrap_or(trimmed).trim();
+            if leaf.is_empty() {
+                trimmed.to_string()
+            } else {
+                leaf.to_string()
+            }
+        }
+    }
+}
+
+/// A downloadable catalog model. Sizes are the published repository sizes (GB).
+#[derive(Debug, Clone, Copy)]
+pub struct CatalogEntry {
+    pub tier: &'static str,
+    pub family: &'static str,
+    pub repo_id: &'static str,
+    pub display_name: &'static str,
+    pub size_gb: f64,
+    pub min_ram_gb: u32,
+    /// Minimum total host RAM (GiB) required before `recommended_for_host` can be true.
+    pub min_recommend_ram_gb: f64,
+}
+
+/// Repository ids and sizes were checked against huggingface.co on 2026-11-29 / 2026-12-05.
+pub const INKLING_CATALOG: [CatalogEntry; 4] = [
+    CatalogEntry {
+        tier: TIER_COMPACT,
+        family: INKLING_FAMILY,
+        repo_id: "mlx-community/Inkling-2-Mini-oQ2.5e-mtp",
+        display_name: "Inkling 2 Mini · Compact (2.5-bit)",
+        size_gb: 11.6,
+        min_ram_gb: 16,
+        min_recommend_ram_gb: 0.0,
+    },
+    CatalogEntry {
+        tier: TIER_BALANCED,
+        family: INKLING_FAMILY,
+        repo_id: "mlx-community/Inkling-2-Mini-oQ4e-mtp",
+        display_name: "Inkling 2 Mini · Balanced (4-bit)",
+        size_gb: 16.9,
+        min_ram_gb: 24,
+        min_recommend_ram_gb: 0.0,
+    },
+    CatalogEntry {
+        tier: TIER_HIGH,
+        family: INKLING_FAMILY,
+        repo_id: "lmstudio-community/Inkling-2-Mini-MLX-6bit",
+        display_name: "Inkling 2 Mini · High precision (6-bit)",
+        size_gb: 17.7,
+        min_ram_gb: 36,
+        min_recommend_ram_gb: 0.0,
+    },
+    CatalogEntry {
+        tier: TIER_HIGH,
+        family: QWEN4_FAMILY,
+        repo_id: "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+        display_name: "Qwen4 35B-A3B · High-Capacity VLM (4-bit)",
+        size_gb: 35.2,
+        min_ram_gb: 48,
+        min_recommend_ram_gb: 47.5,
+    },
+];
+
+/// A complete model folder found under the models directory.
+#[derive(Debug, Clone)]
+pub struct LocalModel {
+    pub id: String,
+    /// `name` or `org/name`, relative to the models directory.
+    pub relative: String,
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub model_type: Option<String>,
+    pub supports_vision: bool,
+}
+
+/// Catalog entries (marked installed when present on disk) followed by any other
+/// local MLX model folders.
+pub fn model_catalog(hw: &HardwareProfile, models_dir: &Path) -> Vec<ModelCatalogItem> {
+    let mut local = scan_models_dir(models_dir);
+    let mut items = Vec::with_capacity(INKLING_CATALOG.len() + local.len());
+
+    for entry in INKLING_CATALOG {
+        let name = entry.repo_id.rsplit('/').next().unwrap_or(entry.repo_id);
+        let found = local
+            .iter()
+            .position(|m| m.id == name && (m.relative == name || m.relative == entry.repo_id))
+            .map(|index| local.remove(index));
+        let recommended =
+            hw.tier == entry.tier && hw.total_ram_gb >= entry.min_recommend_ram_gb;
+        items.push(ModelCatalogItem {
+            id: name.to_string(),
+            display_name: entry.display_name.to_string(),
+            repo_id: entry.repo_id.to_string(),
+            family: entry.family.to_string(),
+            size_gb: entry.size_gb,
+            min_ram_gb: entry.min_ram_gb,
+            supports_vision: true,
+            recommended_for_host: recommended,
+            fit_label: fit_label(
+                hw,
+                entry.size_gb,
+                entry.min_ram_gb,
+                recommended,
+                found.is_some(),
+            ),
+            installed: found.is_some(),
+            local_path: found.map(|m| m.path.display().to_string()),
+        });
+    }
+
+    for model in local {
+        // oMLX serves one model per id; a second folder with the same name is unreachable.
+        if items.iter().any(|item| item.id == model.id) {
+            continue;
+        }
+        let mut item = local_item(&model);
+        item.fit_label = fit_label(hw, item.size_gb, item.min_ram_gb, false, true);
+        items.push(item);
+    }
+    items
+}
+
+fn local_item(model: &LocalModel) -> ModelCatalogItem {
+    let size_gb = (model.size_bytes as f64 / 1e9 * 100.0).round() / 100.0;
+    let min_ram_gb = (model.size_bytes as f64 / (1u64 << 30) as f64 / 0.65).ceil() as u32;
+    let family = match model_family(&model.id) {
+        QWEN4_FAMILY => QWEN4_FAMILY.to_string(),
+        INKLING_FAMILY => INKLING_FAMILY.to_string(),
+        _ => match model
+            .model_type
+            .as_deref()
+            .map(model_family)
+            .filter(|&f| f != "mlx")
+        {
+            Some(f) => f.to_string(),
+            None => model.model_type.clone().unwrap_or_else(|| "mlx".into()),
+        },
+    };
+    ModelCatalogItem {
+        id: model.id.clone(),
+        display_name: model.id.clone(),
+        repo_id: model.relative.clone(),
+        family,
+        size_gb,
+        min_ram_gb,
+        supports_vision: model.supports_vision,
+        recommended_for_host: false,
+        fit_label: "Local model".to_string(),
+        installed: true,
+        local_path: Some(model.path.display().to_string()),
+    }
+}
+
+fn fit_label(
+    hw: &HardwareProfile,
+    size_gb: f64,
+    min_ram_gb: u32,
+    recommended: bool,
+    installed: bool,
+) -> String {
+    if hw.tier == TIER_UNSUPPORTED {
+        return "Needs an Apple Silicon Mac on macOS 15 or later".to_string();
+    }
+    let short_of_ram = hw.total_ram_gb + 0.5 < f64::from(min_ram_gb);
+    let budget_gb = hw.recommended_ram_budget_gb * (1u64 << 30) as f64 / 1e9;
+    let mut label = if recommended && short_of_ram {
+        format!("Best option here, but tight below {min_ram_gb} GB RAM")
+    } else if recommended {
+        "Recommended for your Mac".to_string()
+    } else if short_of_ram {
+        format!("Needs {min_ram_gb} GB RAM")
+    } else if size_gb <= budget_gb {
+        "Fits comfortably".to_string()
+    } else {
+        "Tight fit: close other apps".to_string()
+    };
+    if !installed && hw.free_disk_gb < size_gb {
+        label.push_str(&format!(" · free up {size_gb:.0} GB of disk first"));
+    }
+    label
+}
+
+/// Complete model folders, one or two levels deep (`name/` or `org/name/`),
+/// matching how oMLX discovers them. Hidden folders (partial work) are skipped.
+pub fn scan_models_dir(models_dir: &Path) -> Vec<LocalModel> {
+    let mut found = Vec::new();
+    for entry in visible_dirs(models_dir) {
+        let Some(name) = file_name(&entry) else {
+            continue;
+        };
+        if entry.join("config.json").is_file() {
+            found.extend(inspect_model(&entry, name.clone(), name));
+            continue;
+        }
+        for child in visible_dirs(&entry) {
+            if let Some(leaf) = file_name(&child) {
+                let relative = format!("{name}/{leaf}");
+                found.extend(inspect_model(&child, leaf, relative));
+            }
+        }
+    }
+    found.sort_by(|a, b| a.relative.cmp(&b.relative));
+    let mut seen = HashSet::new();
+    found.retain(|m| seen.insert(m.relative.clone()));
+    found
+}
+
+fn visible_dirs(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir() && file_name(p).is_some_and(|n| !n.starts_with('.')))
+        .collect()
+}
+
+fn file_name(path: &Path) -> Option<String> {
+    path.file_name()?.to_str().map(str::to_string)
+}
+
+fn inspect_model(path: &Path, id: String, relative: String) -> Option<LocalModel> {
+    let size_bytes = validate_model_dir(path).ok()?;
+    let config = read_json(&path.join("config.json"));
+    Some(LocalModel {
+        id,
+        relative,
+        path: path.to_path_buf(),
+        size_bytes,
+        model_type: config
+            .as_ref()
+            .and_then(|c| c.get("model_type")?.as_str().map(str::to_string)),
+        supports_vision: config
+            .as_ref()
+            .is_some_and(|c| c.get("vision_config").is_some()),
+    })
+}
+
+fn read_json(path: &Path) -> Option<serde_json::Value> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+/// Check that `path` is a complete MLX model folder and return its weight bytes.
+/// A half-finished download (missing shards) is rejected.
+pub fn validate_model_dir(path: &Path) -> Result<u64> {
+    let invalid = |why: String| OmlxError::InvalidInput(format!("{}: {why}", path.display()));
+    if !path.is_dir() {
+        return Err(invalid("not a folder".into()));
+    }
+    if read_json(&path.join("config.json")).is_none_or(|c| !c.is_object()) {
+        return Err(invalid("missing or unreadable config.json".into()));
+    }
+
+    let mut shards = Vec::new();
+    let mut size_bytes = 0u64;
+    for entry in std::fs::read_dir(path).map_err(OmlxError::io("read model folder"))? {
+        let entry = entry.map_err(OmlxError::io("read model folder"))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".safetensors") || name.starts_with('.') {
+            continue;
+        }
+        // Follow symlinks: Hugging Face cache snapshots link to blob files.
+        let len = std::fs::metadata(entry.path())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if len == 0 {
+            return Err(invalid(format!("{name} is empty or a broken link")));
+        }
+        size_bytes += len;
+        shards.push(name);
+    }
+    if shards.is_empty() {
+        return Err(invalid("no .safetensors weights".into()));
+    }
+
+    let index = path.join("model.safetensors.index.json");
+    if index.exists() {
+        let weights = read_json(&index)
+            .and_then(|v| v.get("weight_map")?.as_object().cloned())
+            .ok_or_else(|| invalid("unreadable model.safetensors.index.json".into()))?;
+        for shard in weights.values().filter_map(|v| v.as_str()) {
+            if !shards.iter().any(|s| s == shard) {
+                return Err(invalid(format!("missing weight shard {shard}")));
+            }
+        }
+    } else if let Some((total, present)) = numbered_shards(&shards) {
+        if present < total {
+            return Err(invalid(format!("only {present} of {total} weight shards")));
+        }
+    }
+    Ok(size_bytes)
+}
+
+/// For `model-00001-of-00003.safetensors` style names: (declared total, present).
+fn numbered_shards(shards: &[String]) -> Option<(usize, usize)> {
+    let totals: Vec<usize> = shards
+        .iter()
+        .filter_map(|name| {
+            name.strip_suffix(".safetensors")?
+                .rsplit_once("-of-")?
+                .1
+                .parse()
+                .ok()
+        })
+        .collect();
+    Some((*totals.iter().max()?, totals.len()))
+}
+
+/// Validate a model folder the user picked and bring it into `models_dir`.
+///
+/// Files are copied with `std::fs::copy`, which clones on APFS (instant, no extra
+/// space), so the original can be moved or deleted afterwards. The copy appears
+/// atomically: a failed import leaves nothing behind that looks like a model.
+pub fn import_local_model_dir(source_dir: &Path, models_dir: &Path) -> Result<ModelCatalogItem> {
+    let source = source_dir
+        .canonicalize()
+        .map_err(OmlxError::io("open the selected folder"))?;
+    let size_bytes = validate_model_dir(&source)?;
+    std::fs::create_dir_all(models_dir).map_err(OmlxError::io("create models folder"))?;
+    let models_dir = models_dir
+        .canonicalize()
+        .map_err(OmlxError::io("open models folder"))?;
+    if source.starts_with(&models_dir) || models_dir.starts_with(&source) {
+        return Err(OmlxError::Conflict(
+            "that folder overlaps the models folder already in use".into(),
+        ));
+    }
+
+    let name = import_name(&source)?;
+    if scan_models_dir(&models_dir).iter().any(|m| m.id == name) || models_dir.join(&name).exists()
+    {
+        return Err(OmlxError::Conflict(format!(
+            "a model named {name} is already installed"
+        )));
+    }
+
+    if !same_volume(&source, &models_dir) && free_disk_bytes(&models_dir) < size_bytes {
+        return Err(OmlxError::Unavailable(format!(
+            "not enough free disk space to import {name}"
+        )));
+    }
+
+    let staging = models_dir.join(format!(".import-{name}-{:08x}", rand::random::<u32>()));
+    let destination = models_dir.join(&name);
+    let copied = copy_tree(&source, &staging, 0).and_then(|()| {
+        std::fs::rename(&staging, &destination).map_err(OmlxError::io("finish import"))
+    });
+    if let Err(error) = copied {
+        // Best effort: the hidden staging folder is ignored by every scan anyway.
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+
+    inspect_model(&destination, name.clone(), name)
+        .map(|model| local_item(&model))
+        .ok_or_else(|| OmlxError::Internal("imported model failed validation".into()))
+}
+
+/// Folder name for an import. A Hugging Face cache snapshot is named by commit
+/// hash, so take the model name from the enclosing `models--org--name` folder.
+fn import_name(source: &Path) -> Result<String> {
+    let from_cache = source
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(part) => part.to_str(),
+            _ => None,
+        })
+        .find_map(|part| part.strip_prefix("models--")?.rsplit("--").next());
+    let name = from_cache
+        .map(str::to_string)
+        .or_else(|| file_name(source))
+        .unwrap_or_default();
+    let name = name.trim_start_matches('.').to_string();
+    if name.is_empty() {
+        return Err(OmlxError::InvalidInput(
+            "the selected folder has no usable name".into(),
+        ));
+    }
+    Ok(name)
+}
+
+fn same_volume(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev(),
+        _ => false,
+    }
+}
+
+fn copy_tree(source: &Path, destination: &Path, depth: u8) -> Result<()> {
+    std::fs::create_dir_all(destination).map_err(OmlxError::io("create model folder"))?;
+    for entry in std::fs::read_dir(source).map_err(OmlxError::io("read model folder"))? {
+        let entry = entry.map_err(OmlxError::io("read model folder"))?;
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let kind = entry
+            .file_type()
+            .map_err(OmlxError::io("read model file"))?;
+        let target = destination.join(&name);
+        if kind.is_dir() {
+            if depth < 4 {
+                copy_tree(&entry.path(), &target, depth + 1)?;
+            }
+        } else if entry.path().is_file() {
+            // Linked files are copied by content; linked folders are not followed.
+            std::fs::copy(entry.path(), &target)
+                .map_err(OmlxError::io(format!("copy {}", name.to_string_lossy())))?;
+        }
+    }
+    Ok(())
+}

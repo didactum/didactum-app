@@ -1,0 +1,166 @@
+//! The managed `omlx` process: spawned under the parent-death watchdog.
+
+use std::io::BufRead;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+use crate::error::{OmlxError, Result};
+
+const WATCHDOG: &str = include_str!("watchdog.sh");
+
+pub(crate) struct ManagedProcess {
+    watchdog: Option<Child>,
+    /// Closing this pipe is the shutdown signal.
+    stdin: Option<ChildStdin>,
+    watchdog_pid: u32,
+    /// `omlx`'s pid, which is also its process group.
+    child_pid: i32,
+}
+
+impl ManagedProcess {
+    /// `command` carries the program, arguments and environment of `omlx`.
+    pub fn spawn(command: &Command, log: &Path, grace: Duration) -> Result<Self> {
+        let log_file = open_private_log(log)?;
+        let ticks = (grace.as_millis() / 100).max(1);
+
+        let mut shell = Command::new("/bin/sh");
+        shell
+            .arg("-c")
+            .arg(WATCHDOG)
+            .arg("didactum-omlx-watchdog")
+            .arg(log)
+            .arg(ticks.to_string())
+            .arg(command.get_program())
+            .args(command.get_args())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(log_file)
+            // Terminal signals aimed at Didactum must not hit the watchdog first.
+            .process_group(0);
+        for (key, value) in command.get_envs() {
+            match value {
+                Some(value) => shell.env(key, value),
+                None => shell.env_remove(key),
+            };
+        }
+
+        let mut watchdog = shell.spawn().map_err(OmlxError::io("start oMLX"))?;
+        let stdin = watchdog.stdin.take();
+        let mut line = String::new();
+        let read = watchdog
+            .stdout
+            .take()
+            .map(|out| std::io::BufReader::new(out).read_line(&mut line));
+        let child_pid = line.trim().parse::<i32>().ok().filter(|pid| *pid > 1);
+        let (Some(Ok(_)), Some(child_pid)) = (read, child_pid) else {
+            drop(stdin);
+            let _ = watchdog.wait();
+            return Err(OmlxError::Internal(
+                "the oMLX watchdog did not start".into(),
+            ));
+        };
+        Ok(Self {
+            watchdog_pid: watchdog.id(),
+            watchdog: Some(watchdog),
+            stdin,
+            child_pid,
+        })
+    }
+
+    /// (watchdog pid, omlx pid).
+    pub fn pids(&self) -> (u32, u32) {
+        (self.watchdog_pid, self.child_pid.unsigned_abs())
+    }
+
+    pub fn close_stdin(&mut self) {
+        self.stdin = None;
+    }
+
+    /// `Some` once `omlx` and its group are gone.
+    pub fn exited(&mut self) -> Option<ExitStatus> {
+        let status = self.watchdog.as_mut()?.try_wait().ok().flatten()?;
+        if status.signal().is_some() {
+            // The watchdog itself was killed, so nobody else will clean up.
+            kill_group(self.child_pid);
+        }
+        Some(status)
+    }
+
+    /// Terminate and wait until no process of the group remains. Blocks.
+    pub fn shutdown(mut self, grace: Duration) -> Result<()> {
+        self.close_stdin();
+        // The watchdog needs up to `grace` before it escalates; allow for that.
+        let deadline = Instant::now() + grace * 3 + Duration::from_secs(5);
+        while self.exited().is_none() {
+            if Instant::now() >= deadline {
+                kill_group(self.child_pid);
+                if let Some(mut watchdog) = self.watchdog.take() {
+                    watchdog
+                        .kill()
+                        .map_err(OmlxError::io("stop the watchdog"))?;
+                    watchdog
+                        .wait()
+                        .map_err(OmlxError::io("reap the watchdog"))?;
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.watchdog = None;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while group_alive(self.child_pid) {
+            if Instant::now() >= deadline {
+                return Err(OmlxError::Internal(format!(
+                    "oMLX process group {} did not exit",
+                    self.child_pid
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ManagedProcess {
+    fn drop(&mut self) {
+        // Closing the pipe is enough to stop oMLX; reap the watchdog off-thread
+        // so dropping never blocks.
+        self.stdin = None;
+        if let Some(mut watchdog) = self.watchdog.take() {
+            std::thread::spawn(move || watchdog.wait());
+        }
+    }
+}
+
+// Both take a group id this module created for its own child.
+#[allow(unsafe_code)]
+fn kill_group(pgid: i32) {
+    if pgid > 1 {
+        // SAFETY: `kill` has no memory-safety preconditions.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    }
+}
+
+#[allow(unsafe_code)]
+fn group_alive(pgid: i32) -> bool {
+    // SAFETY: signal 0 only tests for existence.
+    pgid > 1 && unsafe { libc::kill(-pgid, 0) } == 0
+}
+
+fn open_private_log(path: &Path) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(OmlxError::io("create log folder"))?;
+    }
+    // Truncated per launch so the log cannot grow without bound.
+    std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(OmlxError::io("open the oMLX log"))
+}

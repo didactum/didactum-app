@@ -1,0 +1,329 @@
+import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import { call, errorText } from '../api';
+import { notify } from '../components/ui';
+import { attachmentProblem, mimeTypeOf, toBase64 } from '../lib/files';
+import { type LiveTurn, newTurn, normalizeTutorEvent, reduceTurn, type TutorEvent, turnActive } from '../lib/stream';
+import type { AttachmentRecord, ChatMessage, Conversation } from '../types';
+
+export interface PendingAttachment {
+  key: string;
+  filename: string;
+  record: AttachmentRecord | null;
+}
+
+const SETTLE_TRIES = 6;
+const SETTLE_WAIT_MS = 300;
+const STOP_GRACE_MS = 2000;
+const ATTACHMENT_ONLY_PROMPT = 'Study the attached material and teach it to me.';
+
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const localMessage = (conversationId: string, role: string, content: string, extra: Partial<ChatMessage> = {}): ChatMessage => ({
+  id: `local-${crypto.randomUUID()}`,
+  conversationId,
+  role,
+  content,
+  reasoning: null,
+  toolCalls: [],
+  attachments: [],
+  createdAt: Math.floor(Date.now() / 1000),
+  ...extra,
+});
+
+/** `tutorName` is only copy (`Qwen4 is still answering`); it never reaches the backend. */
+export function useChat(tutorName = 'Tutor') {
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const [messages, setMessages] = useState<Record<string, ChatMessage[]>>({});
+  const [turns, setTurns] = useState<Record<string, LiveTurn>>({});
+  const [draft, setDraft] = useState('');
+  const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
+  const [focusRequest, setFocusRequest] = useState(0);
+
+  const activeRef = useRef(activeId);
+  const turnsRef = useRef(turns);
+  const creating = useRef<Promise<string> | null>(null);
+  const settling = useRef(new Set<string>());
+  activeRef.current = activeId;
+  const tutorNameRef = useRef(tutorName);
+  tutorNameRef.current = tutorName;
+
+  const patchTurns = useCallback((update: (all: Record<string, LiveTurn>) => Record<string, LiveTurn>) => {
+    turnsRef.current = update(turnsRef.current);
+    setTurns(turnsRef.current);
+  }, []);
+
+  const dropTurn = useCallback(
+    (id: string) =>
+      patchTurns((all) => {
+        const next = { ...all };
+        delete next[id];
+        return next;
+      }),
+    [patchTurns],
+  );
+
+  const refreshConversations = useCallback(async () => {
+    try {
+      setConversations(await call<Conversation[]>('list_conversations'));
+    } catch (error) {
+      notify(errorText(error), 'bad');
+    }
+  }, []);
+
+  useEffect(() => void refreshConversations(), [refreshConversations]);
+
+  const select = useCallback(async (id: string | null) => {
+    creating.current = null;
+    activeRef.current = id;
+    setActiveId(id);
+    setAttachments([]);
+    if (!id) {
+      setFocusRequest((n) => n + 1);
+      return;
+    }
+    // A running turn already holds the newest view of this conversation.
+    if (turnActive(turnsRef.current[id])) return;
+    try {
+      const list = await call<ChatMessage[]>('list_messages', { conversationId: id });
+      setMessages((all) => ({ ...all, [id]: list }));
+    } catch (error) {
+      notify(errorText(error), 'bad');
+    }
+  }, []);
+
+  /** The conversation to write into, created on first use so no empty chats pile up. */
+  const ensureConversation = useCallback((): Promise<string> => {
+    if (activeRef.current) return Promise.resolve(activeRef.current);
+    creating.current ??= call<Conversation>('create_conversation').then(
+      (conversation) => {
+        activeRef.current = conversation.id;
+        setActiveId(conversation.id);
+        setConversations((all) => [conversation, ...all]);
+        setMessages((all) => ({ ...all, [conversation.id]: [] }));
+        return conversation.id;
+      },
+      (error) => {
+        creating.current = null;
+        throw error;
+      },
+    );
+    return creating.current;
+  }, []);
+
+  /** Swaps the streamed turn for what the backend persisted. */
+  const settle = useCallback(
+    async (id: string) => {
+      if (settling.current.has(id)) return;
+      settling.current.add(id);
+      const turn = turnsRef.current[id];
+      try {
+        for (let attempt = 0; attempt < SETTLE_TRIES; attempt++) {
+          if (turnsRef.current[id] && turnActive(turnsRef.current[id])) return;
+          const list = await call<ChatMessage[]>('list_messages', { conversationId: id });
+          // `done` can arrive just before the reply is written.
+          if (list[list.length - 1]?.role === 'assistant' && turnsRef.current[id] && !turnActive(turnsRef.current[id])) {
+            setMessages((all) => ({ ...all, [id]: list }));
+            if (turnsRef.current[id]!.status !== 'error') dropTurn(id);
+            return;
+          }
+          if (turn?.status !== 'done') return;
+          await wait(SETTLE_WAIT_MS);
+        }
+      } catch {
+        // The streamed reply stays on screen.
+      } finally {
+        settling.current.delete(id);
+        void refreshConversations();
+      }
+    },
+    [dropTurn, refreshConversations],
+  );
+
+  const handleEvent = useCallback(
+    (raw: unknown): TutorEvent | null => {
+      const event = normalizeTutorEvent(raw);
+      if (!event) return null;
+      const id = event.conversationId;
+      const current = turnsRef.current[id];
+      const ending = event.type === 'done' || event.type === 'error';
+      // Only new content opens a turn: a late notice after `done` must not look like a reply in progress.
+      const opens = event.type === 'thinking_delta' || event.type === 'text_delta' || event.type === 'tool_started';
+      if (!current && !opens) return event;
+      patchTurns((all) => ({ ...all, [id]: reduceTurn(all[id] ?? newTurn(), event) }));
+      if (ending) void settle(id);
+      return event;
+    },
+    [patchTurns, settle],
+  );
+
+  const send = useCallback(
+    async (
+      text: string,
+      options: { activeExplainerId?: string | null; fromComposer?: boolean; attach?: AttachmentRecord[] } = {},
+    ) => {
+      const ready = options.fromComposer
+        ? attachments.flatMap((a) => (a.record ? [a.record] : []))
+        : (options.attach ?? []);
+      const content = text.trim() || (ready.length ? ATTACHMENT_ONLY_PROMPT : '');
+      if (!content) return;
+
+      let id: string;
+      try {
+        id = await ensureConversation();
+      } catch (error) {
+        notify(errorText(error), 'bad');
+        return;
+      }
+      if (turnActive(turnsRef.current[id])) {
+        setDraft(content);
+        notify(`${tutorNameRef.current} is still answering. Your message is waiting in the composer.`);
+        return;
+      }
+
+      const previous = turnsRef.current[id];
+      const optimistic = localMessage(id, 'user', content, { attachments: ready });
+      setMessages((all) => {
+        const list = [...(all[id] ?? [])];
+        // A reply that was never persisted (stopped or failed) stays in the transcript.
+        if (previous && (previous.text || previous.tools.length)) {
+          list.push(
+            localMessage(id, 'assistant', previous.text, {
+              reasoning: previous.thinking || null,
+              toolCalls: previous.tools,
+            }),
+          );
+        }
+        return { ...all, [id]: [...list, optimistic] };
+      });
+      patchTurns((all) => ({ ...all, [id]: newTurn() }));
+      if (options.fromComposer) {
+        setDraft('');
+        setAttachments([]);
+      }
+
+      try {
+        const { userMessage } = await call<{ userMessage: ChatMessage }>('send_chat_message', {
+          conversationId: id,
+          content,
+          attachmentIds: ready.map((a) => a.id),
+          activeExplainerId: options.activeExplainerId ?? undefined,
+        });
+        setMessages((all) => ({
+          ...all,
+          [id]: (all[id] ?? []).map((m) => (m.id === optimistic.id ? userMessage : m)),
+        }));
+      } catch (error) {
+        patchTurns((all) => ({ ...all, [id]: { ...(all[id] ?? newTurn()), status: 'error', error: errorText(error) } }));
+      }
+    },
+    [attachments, ensureConversation, patchTurns],
+  );
+
+  /** Asks the last question again, with its attachments. */
+  const retry = useCallback(
+    (activeExplainerId?: string | null) => {
+      const id = activeRef.current;
+      const last = id ? [...(messages[id] ?? [])].reverse().find((m) => m.role === 'user') : undefined;
+      if (!id || !last) return;
+      // A message the backend never took would otherwise show twice.
+      if (last.id.startsWith('local-')) {
+        setMessages((all) => ({ ...all, [id]: (all[id] ?? []).filter((m) => m.id !== last.id) }));
+      }
+      void send(last.content, { activeExplainerId, attach: last.attachments });
+    },
+    [messages, send],
+  );
+
+  const stop = useCallback(async () => {
+    const id = activeRef.current;
+    if (!id || !turnActive(turnsRef.current[id])) return;
+    patchTurns((all) => ({ ...all, [id]: { ...all[id]!, status: 'stopping' } }));
+    const finish = () => {
+      if (turnsRef.current[id]?.status !== 'stopping') return;
+      patchTurns((all) => ({ ...all, [id]: { ...all[id]!, status: 'stopped' } }));
+      void settle(id);
+    };
+    try {
+      const { stopped } = await call<{ stopped: boolean }>('stop_chat_generation', { conversationId: id });
+      if (!stopped) finish();
+      else setTimeout(finish, STOP_GRACE_MS);
+    } catch (error) {
+      notify(errorText(error), 'bad');
+    }
+  }, [patchTurns, settle]);
+
+  const remove = useCallback(
+    async (id: string) => {
+      try {
+        if (turnActive(turnsRef.current[id])) await call('stop_chat_generation', { conversationId: id });
+        await call('delete_conversation', { id });
+        dropTurn(id);
+        if (activeRef.current === id) await select(null);
+        await refreshConversations();
+      } catch (error) {
+        notify(errorText(error), 'bad');
+      }
+    },
+    [dropTurn, refreshConversations, select],
+  );
+
+  const addFiles = useCallback(
+    async (files: Iterable<File>) => {
+      for (const file of files) {
+        const problem = attachmentProblem(file);
+        if (problem) {
+          notify(problem, 'bad');
+          continue;
+        }
+        const key = crypto.randomUUID();
+        setAttachments((all) => [...all, { key, filename: file.name, record: null }]);
+        try {
+          const conversationId = await ensureConversation();
+          const record = await call<AttachmentRecord>('upload_attachment', {
+            conversationId,
+            filename: file.name,
+            mimeType: mimeTypeOf(file),
+            dataBase64: await toBase64(file),
+          });
+          setAttachments((all) => all.map((a) => (a.key === key ? { ...a, record } : a)));
+        } catch (error) {
+          setAttachments((all) => all.filter((a) => a.key !== key));
+          notify(`${file.name} could not be read. ${errorText(error)}`, 'bad');
+        }
+      }
+    },
+    [ensureConversation],
+  );
+
+  const removeAttachment = useCallback((key: string) => setAttachments((all) => all.filter((a) => a.key !== key)), []);
+
+  /** Puts a prompt in the composer for the student to read and send. */
+  const prefill = useCallback((text: string) => {
+    setDraft(text);
+    setFocusRequest((n) => n + 1);
+  }, []);
+
+  return {
+    conversations,
+    activeId,
+    messages: activeId ? (messages[activeId] ?? []) : [],
+    turn: activeId ? turns[activeId] : undefined,
+    draft,
+    setDraft,
+    attachments,
+    addFiles,
+    removeAttachment,
+    focusRequest,
+    prefill,
+    select,
+    send,
+    retry,
+    stop,
+    remove,
+    handleEvent,
+    refreshConversations,
+  };
+}
+
+export type Chat = ReturnType<typeof useChat>;

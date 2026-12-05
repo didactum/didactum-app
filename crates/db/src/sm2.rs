@@ -1,0 +1,435 @@
+use protocol::types::{Flashcard, FlashcardRating, QuizAttempt, StudyStats};
+use rusqlite::{params, Connection, OptionalExtension};
+
+use crate::db::{new_id, now_secs, resolve_explainer_id, DidactumDb};
+use crate::error::DbError;
+
+pub const EASE_FLOOR: f64 = 1.3;
+pub const SECONDS_PER_DAY: i64 = 86_400;
+
+/// Input payload for creating a flashcard via [`DidactumDb::add_flashcards`].
+#[derive(Debug, Clone)]
+pub struct NewFlashcard {
+    pub front: String,
+    pub back: String,
+    pub hint: Option<String>,
+}
+
+/// Computed next state for a single SM-2 review step.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sm2Step {
+    pub ease_factor: f64,
+    pub interval_days: i64,
+    pub repetitions: i64,
+    pub lapses: i64,
+    pub due_at: i64,
+}
+
+fn sm2_ease_delta(quality: i32) -> f64 {
+    let d = 5.0 - f64::from(quality);
+    0.1 - d * (0.08 + d * 0.02)
+}
+
+/// Pure classic SM-2 transition with an ease factor floor of `1.3`.
+pub fn compute_sm2(
+    ease_factor: f64,
+    interval_days: i64,
+    repetitions: i64,
+    lapses: i64,
+    rating: FlashcardRating,
+    now: i64,
+) -> Sm2Step {
+    let (next_ease, next_interval, next_reps, next_lapses) = match rating {
+        FlashcardRating::Again => (
+            (ease_factor + sm2_ease_delta(1)).max(EASE_FLOOR),
+            1,
+            0,
+            lapses + 1,
+        ),
+        FlashcardRating::Hard => {
+            let interval = match repetitions {
+                0 => 1,
+                1 => 3,
+                _ => ((interval_days as f64) * 1.2)
+                    .round()
+                    .max((interval_days + 1) as f64) as i64,
+            };
+            (
+                (ease_factor + sm2_ease_delta(3)).max(EASE_FLOOR),
+                interval,
+                repetitions + 1,
+                lapses,
+            )
+        }
+        FlashcardRating::Good => {
+            let interval = match repetitions {
+                0 => 1,
+                1 => 6,
+                _ => ((interval_days as f64) * ease_factor).round().max(1.0) as i64,
+            };
+            (
+                (ease_factor + sm2_ease_delta(4)).max(EASE_FLOOR),
+                interval,
+                repetitions + 1,
+                lapses,
+            )
+        }
+        FlashcardRating::Easy => {
+            let interval = match repetitions {
+                0 => 4,
+                1 => 8,
+                _ => ((interval_days as f64) * ease_factor * 1.3)
+                    .round()
+                    .max((interval_days + 1) as f64) as i64,
+            };
+            (
+                (ease_factor + sm2_ease_delta(5)).max(EASE_FLOOR),
+                interval,
+                repetitions + 1,
+                lapses,
+            )
+        }
+    };
+
+    Sm2Step {
+        ease_factor: next_ease,
+        interval_days: next_interval,
+        repetitions: next_reps,
+        lapses: next_lapses,
+        due_at: now + next_interval * SECONDS_PER_DAY,
+    }
+}
+
+fn card_mastery_score(repetitions: i64, ease_factor: f64, last_reviewed_at: Option<i64>) -> f64 {
+    if last_reviewed_at.is_none() || repetitions <= 0 {
+        return 0.0;
+    }
+    let base = 1.0 - 0.6_f64.powi(repetitions.min(10) as i32);
+    let ease_scale = (ease_factor / 2.5).clamp(0.75, 1.05);
+    (base * ease_scale).clamp(0.0, 1.0)
+}
+
+impl DidactumDb {
+    /// Adds flashcards to an explainer and indexes them in `flashcards_fts`.
+    pub fn add_flashcards(
+        &self,
+        explainer_id_or_slug: &str,
+        cards: Vec<NewFlashcard>,
+    ) -> Result<Vec<Flashcard>, DbError> {
+        let now = now_secs();
+        let inserted_ids = self.write_tx(|tx| {
+            let explainer_id = resolve_explainer_id(tx, explainer_id_or_slug)?;
+            let mut ids = Vec::with_capacity(cards.len());
+            for card in cards {
+                let front = card.front.trim();
+                let back = card.back.trim();
+                if front.is_empty() || back.is_empty() {
+                    return Err(DbError::InvalidInput(
+                        "flashcard front and back cannot be empty".to_string(),
+                    ));
+                }
+                let hint = card
+                    .hint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let id = new_id();
+                tx.execute(
+                    "INSERT INTO flashcards (
+                        id, explainer_id, front, back, hint,
+                        ease_factor, interval_days, repetitions, lapses,
+                        due_at, last_reviewed_at, created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, 2.5, 0, 0, 0, ?6, NULL, ?6, ?6)",
+                    params![id, explainer_id, front, back, hint, now],
+                )?;
+                tx.execute(
+                    "INSERT INTO flashcards_fts (flashcard_id, explainer_id, front, back, hint)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        id,
+                        explainer_id,
+                        front,
+                        back,
+                        hint.as_deref().unwrap_or("")
+                    ],
+                )?;
+                ids.push(id);
+            }
+            Ok(ids)
+        })?;
+
+        self.read(|conn| {
+            let mut out = Vec::with_capacity(inserted_ids.len());
+            for id in inserted_ids {
+                out.push(load_flashcard(conn, &id)?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Lists flashcards due at or before now, optionally filtered to a single explainer.
+    pub fn list_due_flashcards(
+        &self,
+        explainer_id_or_slug: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<Flashcard>, DbError> {
+        let now = now_secs();
+        let cap = limit.unwrap_or(100).clamp(1, 500) as i64;
+        self.read(|conn| {
+            let explainer_id = explainer_id_or_slug
+                .map(|s| resolve_explainer_id(conn, s))
+                .transpose()?;
+            let mut stmt = conn.prepare(
+                "SELECT f.id, f.explainer_id, e.title, f.front, f.back, f.hint,
+                        f.ease_factor, f.interval_days, f.repetitions, f.lapses,
+                        f.due_at, f.last_reviewed_at
+                 FROM flashcards f
+                 JOIN explainers e ON e.id = f.explainer_id
+                 WHERE f.due_at <= ?1
+                   AND (?2 IS NULL OR f.explainer_id = ?2)
+                 ORDER BY f.due_at ASC, f.created_at ASC, f.rowid ASC
+                 LIMIT ?3",
+            )?;
+            let rows = stmt
+                .query_map(params![now, explainer_id, cap], row_to_flashcard)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Applies an SM-2 rating to `flashcard_id` and rolls up parent explainer
+    /// `mastery_score` and `last_studied_at`.
+    pub fn rate_flashcard(
+        &self,
+        flashcard_id: &str,
+        rating: FlashcardRating,
+    ) -> Result<Flashcard, DbError> {
+        let now = now_secs();
+        self.write_tx(|tx| {
+            let (explainer_id, ease, interval, reps, lapses): (String, f64, i64, i64, i64) = tx
+                .query_row(
+                    "SELECT explainer_id, ease_factor, interval_days, repetitions, lapses
+                     FROM flashcards WHERE id = ?1",
+                    params![flashcard_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                )
+                .optional()?
+                .ok_or_else(|| DbError::NotFound(format!("flashcard '{flashcard_id}' not found")))?;
+
+            let step = compute_sm2(ease, interval, reps, lapses, rating, now);
+            tx.execute(
+                "UPDATE flashcards
+                 SET ease_factor = ?1,
+                     interval_days = ?2,
+                     repetitions = ?3,
+                     lapses = ?4,
+                     due_at = ?5,
+                     last_reviewed_at = ?6,
+                     updated_at = ?6
+                 WHERE id = ?7",
+                params![
+                    step.ease_factor,
+                    step.interval_days,
+                    step.repetitions,
+                    step.lapses,
+                    step.due_at,
+                    now,
+                    flashcard_id,
+                ],
+            )?;
+
+            // Roll up parent explainer mastery across all its flashcards.
+            let mut stmt = tx.prepare(
+                "SELECT repetitions, ease_factor, last_reviewed_at
+                 FROM flashcards WHERE explainer_id = ?1",
+            )?;
+            let scores: Vec<f64> = stmt
+                .query_map(params![explainer_id], |row| {
+                    let r: i64 = row.get(0)?;
+                    let e: f64 = row.get(1)?;
+                    let lr: Option<i64> = row.get(2)?;
+                    Ok(card_mastery_score(r, e, lr))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+
+            let avg_mastery = if scores.is_empty() {
+                0.0
+            } else {
+                scores.iter().sum::<f64>() / (scores.len() as f64)
+            };
+
+            tx.execute(
+                "UPDATE explainers
+                 SET mastery_score = ?1, last_studied_at = ?2, updated_at = ?2
+                 WHERE id = ?3",
+                params![avg_mastery, now, explainer_id],
+            )?;
+
+            Ok(())
+        })?;
+
+        self.read(|conn| load_flashcard(conn, flashcard_id))
+    }
+
+    /// Records a quiz attempt and updates the parent explainer's `mastery_score` and `last_studied_at`.
+    pub fn record_quiz_attempt(
+        &self,
+        explainer_id_or_slug: &str,
+        correct_count: i64,
+        total_count: i64,
+        missed_concepts: Vec<String>,
+    ) -> Result<QuizAttempt, DbError> {
+        if total_count <= 0 || correct_count < 0 || correct_count > total_count {
+            return Err(DbError::InvalidInput(
+                "quiz counts must satisfy 0 <= correct_count <= total_count and total_count > 0"
+                    .to_string(),
+            ));
+        }
+        let score = (correct_count as f64 / total_count as f64).clamp(0.0, 1.0);
+        let now = now_secs();
+        let attempt_id = new_id();
+        let missed_json = serde_json::to_string(&missed_concepts)?;
+
+        let explainer_id = self.write_tx(|tx| {
+            let explainer_id = resolve_explainer_id(tx, explainer_id_or_slug)?;
+            let (current_mastery, last_studied): (f64, Option<i64>) = tx.query_row(
+                "SELECT mastery_score, last_studied_at FROM explainers WHERE id = ?1",
+                params![explainer_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+
+            tx.execute(
+                "INSERT INTO quiz_attempts
+                 (id, explainer_id, score, correct_count, total_count, missed_concepts_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    attempt_id,
+                    explainer_id,
+                    score,
+                    correct_count,
+                    total_count,
+                    missed_json,
+                    now,
+                ],
+            )?;
+
+            let updated_mastery = if last_studied.is_none() && current_mastery == 0.0 {
+                score
+            } else {
+                (current_mastery * 0.4 + score * 0.6).clamp(0.0, 1.0)
+            };
+
+            tx.execute(
+                "UPDATE explainers
+                 SET mastery_score = ?1, last_studied_at = ?2, updated_at = ?2
+                 WHERE id = ?3",
+                params![updated_mastery, now, explainer_id],
+            )?;
+            Ok(explainer_id)
+        })?;
+
+        Ok(QuizAttempt {
+            id: attempt_id,
+            explainer_id,
+            score,
+            correct_count,
+            total_count,
+            missed_concepts,
+            created_at: now,
+        })
+    }
+
+    /// Directly logs a mastery score (`0.0..=1.0`, or `0..=100` normalized) on an explainer.
+    pub fn log_mastery(&self, explainer_id_or_slug: &str, score: f64) -> Result<f64, DbError> {
+        if !score.is_finite() || score < 0.0 {
+            return Err(DbError::InvalidInput(
+                "mastery score must be finite and non-negative".to_string(),
+            ));
+        }
+        let normalized = if score > 1.0 {
+            (score / 100.0).clamp(0.0, 1.0)
+        } else {
+            score.clamp(0.0, 1.0)
+        };
+        let now = now_secs();
+
+        self.write_tx(|tx| {
+            let explainer_id = resolve_explainer_id(tx, explainer_id_or_slug)?;
+            tx.execute(
+                "UPDATE explainers
+                 SET mastery_score = ?1, last_studied_at = ?2, updated_at = ?2
+                 WHERE id = ?3",
+                params![normalized, now, explainer_id],
+            )?;
+            Ok(normalized)
+        })
+    }
+
+    /// Returns aggregate knowledge-base study statistics.
+    pub fn get_study_stats(&self) -> Result<StudyStats, DbError> {
+        let now = now_secs();
+        self.read(|conn| {
+            let total_explainers: i64 =
+                conn.query_row("SELECT COUNT(*) FROM explainers", [], |r| r.get(0))?;
+            let total_subjects: i64 =
+                conn.query_row("SELECT COUNT(*) FROM subjects", [], |r| r.get(0))?;
+            let total_flashcards: i64 =
+                conn.query_row("SELECT COUNT(*) FROM flashcards", [], |r| r.get(0))?;
+            let due_flashcards: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM flashcards WHERE due_at <= ?1",
+                params![now],
+                |r| r.get(0),
+            )?;
+            let average_mastery: f64 = conn.query_row(
+                "SELECT COALESCE(AVG(mastery_score), 0.0) FROM explainers",
+                [],
+                |r| r.get(0),
+            )?;
+            let total_quizzes_taken: i64 =
+                conn.query_row("SELECT COUNT(*) FROM quiz_attempts", [], |r| r.get(0))?;
+
+            Ok(StudyStats {
+                total_explainers,
+                total_subjects,
+                total_flashcards,
+                due_flashcards,
+                average_mastery,
+                total_quizzes_taken,
+            })
+        })
+    }
+}
+
+fn row_to_flashcard(row: &rusqlite::Row<'_>) -> rusqlite::Result<Flashcard> {
+    Ok(Flashcard {
+        id: row.get(0)?,
+        explainer_id: row.get(1)?,
+        explainer_title: row.get(2)?,
+        front: row.get(3)?,
+        back: row.get(4)?,
+        hint: row.get(5)?,
+        ease_factor: row.get(6)?,
+        interval_days: row.get(7)?,
+        repetitions: row.get(8)?,
+        lapses: row.get(9)?,
+        due_at: row.get(10)?,
+        last_reviewed_at: row.get(11)?,
+    })
+}
+
+fn load_flashcard(conn: &Connection, id: &str) -> Result<Flashcard, DbError> {
+    conn.query_row(
+        "SELECT f.id, f.explainer_id, e.title, f.front, f.back, f.hint,
+                f.ease_factor, f.interval_days, f.repetitions, f.lapses,
+                f.due_at, f.last_reviewed_at
+         FROM flashcards f
+         JOIN explainers e ON e.id = f.explainer_id
+         WHERE f.id = ?1",
+        params![id],
+        row_to_flashcard,
+    )
+    .optional()?
+    .ok_or_else(|| DbError::NotFound(format!("flashcard '{id}' not found")))
+}

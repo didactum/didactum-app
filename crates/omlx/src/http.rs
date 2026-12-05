@@ -1,0 +1,448 @@
+//! Small HTTP/1.1 client on hyper + rustls (ring). One connection per request:
+//! the callers make a handful of requests, not a stream of them.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use http::{header, Method, StatusCode, Uri};
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Bytes, Incoming};
+use hyper_util::rt::TokioIo;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+use tokio_rustls::rustls::crypto::hash::{Context as HashContext, Hash};
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::rustls::{self, ClientConfig, RootCertStore, SupportedCipherSuite};
+use tokio_rustls::TlsConnector;
+
+use crate::error::{OmlxError, Result};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_REDIRECTS: usize = 10;
+const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
+const USER_AGENT: &str = "didactum";
+
+pub(crate) struct Request<'a> {
+    pub method: Method,
+    pub url: &'a str,
+    pub bearer: Option<&'a str>,
+    pub json: Option<serde_json::Value>,
+    pub range_from: Option<u64>,
+    /// How long to wait for the response headers.
+    pub timeout: Duration,
+    /// Permit plain `http://` to hosts other than loopback (a user's own oMLX).
+    pub allow_remote_http: bool,
+}
+
+impl<'a> Request<'a> {
+    pub fn get(url: &'a str) -> Self {
+        Self {
+            method: Method::GET,
+            url,
+            bearer: None,
+            json: None,
+            range_from: None,
+            timeout: IDLE_TIMEOUT,
+            allow_remote_http: false,
+        }
+    }
+}
+
+pub(crate) type Headers = http::HeaderMap;
+
+/// An oMLX server and the key it expects.
+#[derive(Clone)]
+pub(crate) struct Server {
+    /// Scheme and authority, without `/v1`.
+    pub base_url: String,
+    pub api_key: Option<String>,
+}
+
+impl Server {
+    /// Status and JSON body (`null` when the body is not JSON).
+    pub async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        json: Option<serde_json::Value>,
+    ) -> Result<(u16, serde_json::Value)> {
+        self.call_within(method, path, json, Duration::from_secs(10))
+            .await
+    }
+
+    pub async fn call_within(
+        &self,
+        method: Method,
+        path: &str,
+        json: Option<serde_json::Value>,
+        limit: Duration,
+    ) -> Result<(u16, serde_json::Value)> {
+        let url = format!("{}{path}", self.base_url);
+        let mut request = Request::get(&url);
+        request.method = method;
+        request.bearer = self.api_key.as_deref();
+        request.json = json;
+        request.timeout = limit;
+        request.allow_remote_http = true;
+        let response = send(request).await?;
+        let status = response.status.as_u16();
+        let body = response.json().await.unwrap_or(serde_json::Value::Null);
+        Ok((status, body))
+    }
+}
+
+pub(crate) struct Response {
+    pub status: StatusCode,
+    pub headers: Headers,
+    body: Incoming,
+}
+
+impl Response {
+    /// Next body chunk, or `None` at the end.
+    pub async fn chunk(&mut self) -> Result<Option<Bytes>> {
+        loop {
+            let frame = timeout(IDLE_TIMEOUT, self.body.frame())
+                .await
+                .map_err(|_| OmlxError::Unavailable("the connection stalled".into()))?;
+            match frame {
+                None => return Ok(None),
+                Some(Err(e)) => {
+                    return Err(OmlxError::Unavailable(format!("connection lost: {e}")))
+                }
+                Some(Ok(frame)) => {
+                    if let Ok(data) = frame.into_data() {
+                        return Ok(Some(data));
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn json(mut self) -> Result<serde_json::Value> {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = self.chunk().await? {
+            bytes.extend_from_slice(&chunk);
+            if bytes.len() > MAX_JSON_BYTES {
+                return Err(OmlxError::Unavailable("response too large".into()));
+            }
+        }
+        serde_json::from_slice(&bytes)
+            .map_err(|e| OmlxError::Unavailable(format!("invalid JSON response: {e}")))
+    }
+}
+
+struct Target {
+    secure: bool,
+    host: String,
+    port: u16,
+    authority: String,
+    path_and_query: String,
+}
+
+fn parse(url: &str) -> Result<Target> {
+    let bad = || OmlxError::InvalidInput(format!("unsupported URL: {url}"));
+    let uri: Uri = url.parse().map_err(|_| bad())?;
+    let secure = match uri.scheme_str() {
+        Some("https") => true,
+        Some("http") => false,
+        _ => return Err(bad()),
+    };
+    let authority = uri.authority().ok_or_else(bad)?;
+    if authority.as_str().contains('@') {
+        return Err(bad());
+    }
+    Ok(Target {
+        secure,
+        host: authority.host().trim_matches(['[', ']']).to_string(),
+        port: authority
+            .port_u16()
+            .unwrap_or(if secure { 443 } else { 80 }),
+        authority: authority.as_str().to_string(),
+        path_and_query: uri
+            .path_and_query()
+            .map_or_else(|| "/".to_string(), |p| p.as_str().to_string()),
+    })
+}
+
+fn is_loopback(host: &str) -> bool {
+    host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Resolve a `Location` header against the URL that returned it.
+fn join(base: &str, location: &str) -> Result<String> {
+    if location.starts_with("http://") || location.starts_with("https://") {
+        return Ok(location.to_string());
+    }
+    let base = parse(base)?;
+    let scheme = if base.secure { "https" } else { "http" };
+    if let Some(rest) = location.strip_prefix("//") {
+        return Ok(format!("{scheme}://{rest}"));
+    }
+    let path = if location.starts_with('/') {
+        location.to_string()
+    } else {
+        let path = base.path_and_query.split('?').next().unwrap_or("/");
+        let directory = path.rsplit_once('/').map_or("", |(d, _)| d);
+        format!("{directory}/{location}")
+    };
+    Ok(format!("{scheme}://{}{path}", base.authority))
+}
+
+/// Send a request. GETs follow redirects; credentials are never forwarded to a
+/// different host, and HTTPS never downgrades to HTTP.
+pub(crate) async fn send(request: Request<'_>) -> Result<Response> {
+    let mut url = request.url.to_string();
+    let mut bearer = request.bearer;
+    for _ in 0..=MAX_REDIRECTS {
+        let target = parse(&url)?;
+        if !target.secure && !request.allow_remote_http && !is_loopback(&target.host) {
+            return Err(OmlxError::InvalidInput(format!(
+                "refusing an unencrypted download from {}",
+                target.host
+            )));
+        }
+        let response = timeout(request.timeout, send_once(&request, &target, bearer))
+            .await
+            .map_err(|_| OmlxError::Unavailable(format!("{} timed out", target.authority)))??;
+
+        if response.status.is_redirection() && request.method == Method::GET {
+            let location = response
+                .headers
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| OmlxError::Unavailable("redirect without a location".into()))?;
+            let next = join(&url, location)?;
+            let next_target = parse(&next)?;
+            if target.secure && !next_target.secure {
+                return Err(OmlxError::Unavailable(
+                    "refusing a redirect from HTTPS to HTTP".into(),
+                ));
+            }
+            if next_target.authority != target.authority {
+                bearer = None;
+            }
+            url = next;
+            continue;
+        }
+        return Ok(response);
+    }
+    Err(OmlxError::Unavailable("too many redirects".into()))
+}
+
+async fn send_once(
+    request: &Request<'_>,
+    target: &Target,
+    bearer: Option<&str>,
+) -> Result<Response> {
+    let unreachable = |e: &dyn std::fmt::Display| {
+        OmlxError::Unavailable(format!("cannot reach {}: {e}", target.authority))
+    };
+    let tcp = timeout(
+        CONNECT_TIMEOUT,
+        TcpStream::connect((target.host.as_str(), target.port)),
+    )
+    .await
+    .map_err(|e| unreachable(&e))?
+    .map_err(|e| unreachable(&e))?;
+
+    if !target.secure {
+        return exchange(tcp, request, target, bearer).await;
+    }
+    let name = ServerName::try_from(target.host.clone()).map_err(|e| unreachable(&e))?;
+    let tls = tls_connector()?
+        .connect(name, tcp)
+        .await
+        .map_err(|e| unreachable(&e))?;
+    exchange(tls, request, target, bearer).await
+}
+
+fn tls_connector() -> Result<TlsConnector> {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let config =
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| OmlxError::Internal(format!("TLS setup: {e}")))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    Ok(TlsConnector::from(Arc::new(config)))
+}
+
+async fn exchange<S>(
+    stream: S,
+    request: &Request<'_>,
+    target: &Target,
+    bearer: Option<&str>,
+) -> Result<Response>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let failed = |e: hyper::Error| {
+        OmlxError::Unavailable(format!("request to {} failed: {e}", target.authority))
+    };
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(failed)?;
+    tokio::spawn(async move {
+        // Errors surface through the body or the response future.
+        let _ = connection.await;
+    });
+
+    let mut builder = http::Request::builder()
+        .method(request.method.clone())
+        .uri(&target.path_and_query)
+        .header(header::HOST, &target.authority)
+        .header(header::USER_AGENT, USER_AGENT)
+        .header(header::ACCEPT, "application/json, */*");
+    if let Some(token) = bearer {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    if let Some(from) = request.range_from {
+        builder = builder.header(header::RANGE, format!("bytes={from}-"));
+    }
+    let body = match &request.json {
+        Some(value) => {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Bytes::from(value.to_string())
+        }
+        None => Bytes::new(),
+    };
+    let message = builder
+        .body(Full::new(body))
+        .map_err(|e| OmlxError::InvalidInput(format!("bad request: {e}")))?;
+
+    let (parts, body) = sender
+        .send_request(message)
+        .await
+        .map_err(failed)?
+        .into_parts();
+    Ok(Response {
+        status: parts.status,
+        headers: parts.headers,
+        body,
+    })
+}
+
+/// Streaming SHA-256 using the hash that ships with the TLS provider.
+pub(crate) struct Sha256(Box<dyn HashContext>);
+
+impl Sha256 {
+    pub fn new() -> Result<Self> {
+        match rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256 {
+            SupportedCipherSuite::Tls13(suite) => {
+                let hash: &dyn Hash = suite.common.hash_provider;
+                Ok(Self(hash.start()))
+            }
+            _ => Err(OmlxError::Internal("SHA-256 is unavailable".into())),
+        }
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    pub fn finish(self) -> String {
+        hex::encode(self.0.finish().as_ref())
+    }
+}
+
+/// Download `url` to `destination`, resuming from `destination.part` and checking
+/// size and digest before the final name appears. `progress` receives the bytes
+/// present so far.
+pub(crate) async fn download(
+    url: &str,
+    destination: &Path,
+    size: Option<u64>,
+    sha256: Option<&str>,
+    progress: &(dyn Fn(u64) + Send + Sync),
+) -> Result<()> {
+    let mut part = destination.as_os_str().to_owned();
+    part.push(".part");
+    let part = std::path::PathBuf::from(part);
+    let mut hasher = Sha256::new()?;
+    let mut done = 0u64;
+
+    // Re-hash what an earlier attempt left, so a resumed file is verified whole.
+    let existing = tokio::fs::metadata(&part).await.map(|m| m.len()).ok();
+    if existing.is_some_and(|len| size.is_some_and(|total| len <= total)) {
+        let mut file = tokio::fs::File::open(&part)
+            .await
+            .map_err(OmlxError::io("open partial download"))?;
+        let mut buffer = vec![0u8; 1 << 20];
+        loop {
+            let read = file
+                .read(&mut buffer)
+                .await
+                .map_err(OmlxError::io("read partial download"))?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            done += read as u64;
+        }
+    }
+
+    if size != Some(done) || done == 0 {
+        let mut request = Request::get(url);
+        request.range_from = (done > 0).then_some(done);
+        let mut response = send(request).await?;
+        if done > 0 && response.status == StatusCode::OK {
+            // The server ignored the range: start over.
+            hasher = Sha256::new()?;
+            done = 0;
+        } else if !response.status.is_success() {
+            return Err(OmlxError::Unavailable(format!(
+                "download failed with HTTP {}",
+                response.status.as_u16()
+            )));
+        }
+        let mut file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(done > 0)
+            .truncate(done == 0)
+            .open(&part)
+            .await
+            .map_err(OmlxError::io("create download file"))?;
+        while let Some(chunk) = response.chunk().await? {
+            file.write_all(&chunk)
+                .await
+                .map_err(OmlxError::io("write download"))?;
+            hasher.update(&chunk);
+            done += chunk.len() as u64;
+            progress(done);
+        }
+        file.flush()
+            .await
+            .map_err(OmlxError::io("write download"))?;
+    }
+
+    let size_ok = size.is_none_or(|total| total == done);
+    if !size_ok && size.is_some_and(|total| done < total) {
+        // Keep the partial file: the next attempt resumes it.
+        return Err(OmlxError::Unavailable("download was cut short".into()));
+    }
+    let digest_ok = sha256.is_none_or(|expected| expected.eq_ignore_ascii_case(&hasher.finish()));
+    if !size_ok || !digest_ok {
+        tokio::fs::remove_file(&part)
+            .await
+            .map_err(OmlxError::io("discard bad download"))?;
+        return Err(OmlxError::Integrity(format!(
+            "{} does not match its published {}",
+            destination
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy(),
+            if size_ok { "SHA-256" } else { "size" }
+        )));
+    }
+    tokio::fs::rename(&part, destination)
+        .await
+        .map_err(OmlxError::io("finish download"))
+}

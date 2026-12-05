@@ -1,0 +1,476 @@
+import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import { call, errorText, subscribeEvents } from './api';
+import { askedByClick } from './channel';
+import { ChatPane } from './components/ChatPane';
+import { ConceptGraph } from './components/ConceptGraph';
+import { ExplainerStage, type StageTarget } from './components/ExplainerStage';
+import { Icon } from './components/Icons';
+import { KioskModal } from './components/KioskModal';
+import { LearnerProfileModal } from './components/LearnerProfileModal';
+import { LibraryView } from './components/LibraryView';
+import { type LibraryFilter, NavRail } from './components/NavRail';
+import { OmlxSetupModal } from './components/OmlxSetupModal';
+import { ReviewDeck } from './components/ReviewDeck';
+import { SearchPalette } from './components/SearchPalette';
+import { IconButton, notify, Toasts } from './components/ui';
+import { useChat } from './hooks/useChat';
+import { aiStatus, tutorDisplayName } from './lib/format';
+import { applyTheme, readPref, storedTheme, writePref } from './lib/prefs';
+import type {
+  ExplainerDetail,
+  InstallProgress,
+  KioskStatus,
+  OmlxStatus,
+  SearchHit,
+  Settings,
+  StudyStats,
+  Subject,
+  Theme,
+} from './types';
+
+type Mode = 'studio' | 'review' | 'graph';
+
+const CHAT_MIN = 300;
+const CHAT_MAX = 640;
+const clampChat = (width: number) => Math.min(CHAT_MAX, Math.max(CHAT_MIN, Math.round(width)));
+
+/** Keys that open the WebView inspector. */
+const inspectorKey = (event: KeyboardEvent) =>
+  event.key === 'F12' || (event.metaKey && (event.altKey || event.shiftKey) && event.key.toLowerCase() === 'i');
+
+const typing = (target: EventTarget | null) =>
+  target instanceof HTMLElement && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName));
+
+export function App() {
+  const [status, setStatus] = useState<OmlxStatus | null>(null);
+  const tutorName = tutorDisplayName(status);
+  const chat = useChat(tutorName);
+  const [theme, setTheme] = useState<Theme>(storedTheme);
+  const [subjects, setSubjects] = useState<Subject[]>([]);
+  const [stats, setStats] = useState<StudyStats | null>(null);
+  const [revision, setRevision] = useState(0);
+  const [progress, setProgress] = useState<InstallProgress | null>(null);
+  const [mode, setMode] = useState<Mode>('studio');
+  const [filter, setFilter] = useState<LibraryFilter>({ view: 'all' });
+  const [reviewSubject, setReviewSubject] = useState<string | undefined>();
+  const [target, setTarget] = useState<StageTarget | null>(null);
+  const [explainer, setExplainer] = useState<ExplainerDetail | null>(null);
+  const [focus, setFocus] = useState(false);
+  const [railCollapsed, setRailCollapsed] = useState(() => readPref('rail') === 'collapsed');
+  const [chatWidth, setChatWidth] = useState(() => clampChat(Number(readPref('chatWidth')) || 400));
+  const [searching, setSearching] = useState(false);
+  const [setup, setSetup] = useState<'first' | 'open' | null>(null);
+  const [kiosk, setKiosk] = useState<KioskStatus | null>(null);
+  const [kioskDialog, setKioskDialog] = useState<'unlock' | 'setup' | null>(null);
+  const [profileOpen, setProfileOpen] = useState(false);
+  const locked = kiosk?.active === true;
+  const lockedRef = useRef(locked);
+  lockedRef.current = locked;
+
+  const timer = useRef<ReturnType<typeof setTimeout>>();
+  /** When the app itself last took a click or key. Input inside the explainer frame never lands here. */
+  const ownInput = useRef(-Infinity);
+
+  useEffect(() => {
+    const mark = () => (ownInput.current = performance.now());
+    document.addEventListener('pointerdown', mark, true);
+    document.addEventListener('keydown', mark, true);
+    return () => {
+      document.removeEventListener('pointerdown', mark, true);
+      document.removeEventListener('keydown', mark, true);
+    };
+  }, []);
+
+  const refreshStatus = useCallback(() => {
+    call<OmlxStatus>('omlx_status').then(setStatus, () => {});
+  }, []);
+
+  const loadLibrary = useCallback(() => {
+    Promise.all([call<Subject[]>('list_subjects_tree'), call<StudyStats>('get_study_stats')]).then(
+      ([tree, numbers]) => {
+        setSubjects(tree);
+        setStats(numbers);
+      },
+      (reason) => notify(errorText(reason), 'bad'),
+    );
+  }, []);
+
+  /** Many events arrive per tutor turn; the library is re-read once they pause. */
+  const libraryChanged = useCallback(() => {
+    clearTimeout(timer.current);
+    timer.current = setTimeout(() => {
+      setRevision((n) => n + 1);
+      loadLibrary();
+    }, 150);
+  }, [loadLibrary]);
+
+  const openExplainer = useCallback((idOrSlug: string) => {
+    setMode('studio');
+    setTarget((current) => (current?.idOrSlug === idOrSlug ? current : { idOrSlug }));
+  }, []);
+
+  const closeExplainer = useCallback(() => {
+    setTarget(null);
+    setExplainer(null);
+    setFocus(false);
+  }, []);
+
+  const changeTheme = useCallback((next: Theme) => {
+    setTheme(next);
+    call('update_settings', { theme: next }).catch((reason) => notify(errorText(reason), 'bad'));
+  }, []);
+
+  useEffect(() => applyTheme(theme), [theme]);
+  useEffect(() => writePref('rail', railCollapsed ? 'collapsed' : 'open'), [railCollapsed]);
+  useEffect(() => writePref('chatWidth', String(chatWidth)), [chatWidth]);
+
+  const applyKiosk = useCallback((next: KioskStatus) => {
+    setKiosk(next);
+    // Whatever was open for configuring the lock, or the AI engine, must not outlive the lock.
+    if (next.active) setSetup(null);
+    setKioskDialog((open) => (open === 'unlock' && !next.active ? null : open === 'setup' && next.active ? null : open));
+  }, []);
+
+  /** Locked: ask for the password. Unlocked: offer to lock. */
+  const toggleKiosk = useCallback(() => {
+    if (!kiosk) return;
+    setKioskDialog(kiosk.active ? 'unlock' : 'setup');
+  }, [kiosk]);
+
+  const openSetup = useCallback(() => {
+    if (!lockedRef.current) setSetup('open');
+  }, []);
+
+  useEffect(() => {
+    loadLibrary();
+    Promise.all([
+      call<Settings>('get_settings'),
+      call<OmlxStatus>('omlx_status'),
+      // A reloaded WebView must come back locked, so the lock is read with everything else.
+      call<KioskStatus>('kiosk_status').catch(() => null),
+    ]).then(
+      ([settings, omlx, lock]) => {
+        setStatus(omlx);
+        if (lock) setKiosk(lock);
+        if (settings.theme === 'light' || settings.theme === 'dark') setTheme(settings.theme);
+        const readyInEnvironment = omlx.running && Boolean(omlx.activeModel || omlx.loadedModels.length > 0);
+        if (readyInEnvironment) {
+          if (!settings.onboardingCompleted) {
+            call('update_settings', { onboardingCompleted: true }).catch(() => {});
+          }
+        } else if (!settings.onboardingCompleted && !lock?.active) {
+          setSetup('first');
+        }
+      },
+      (reason) => notify(errorText(reason), 'bad'),
+    );
+  }, []);
+
+  const handlers = useRef({ tutor: chat.handleEvent, menu: (_action: string) => {} });
+  handlers.current.tutor = chat.handleEvent;
+  useEffect(
+    () =>
+      subscribeEvents({
+        tutorEvent: (raw) => {
+          const event = handlers.current.tutor(raw);
+          if (event?.type === 'library_changed' || event?.type === 'explainer_updated') libraryChanged();
+          if (event?.type === 'done') libraryChanged();
+        },
+        installProgress: setProgress,
+        libraryChanged,
+        omlxStatus: setStatus,
+        kioskStatus: applyKiosk,
+        kioskUnlockRequested: () => {
+          if (lockedRef.current) setKioskDialog('unlock');
+        },
+        menu: (event) => handlers.current.menu(event.action),
+        reconnected: () => {
+          libraryChanged();
+          refreshStatus();
+          call<KioskStatus>('kiosk_status').then(applyKiosk, () => {});
+        },
+      }),
+    [libraryChanged, refreshStatus, applyKiosk],
+  );
+
+  // Loading finishes without an event, so poll while it lasts.
+  useEffect(() => {
+    if (!status?.loading) return;
+    const poll = setInterval(refreshStatus, 2000);
+    return () => clearInterval(poll);
+  }, [status?.loading, refreshStatus]);
+
+  const newChat = useCallback(() => {
+    setMode('studio');
+    setFocus(false);
+    void chat.select(null);
+  }, [chat.select]);
+
+  handlers.current.menu = (action) => {
+    if (action === 'kiosk_toggle') toggleKiosk();
+    else if (action === 'new_chat') newChat();
+    else if (action === 'search_library') setSearching((open) => !open);
+    else if (action === 'toggle_sidebar') setRailCollapsed((c) => !c);
+  };
+
+  // While locked there is no inspector and no context menu to escape through.
+  useEffect(() => {
+    if (!locked) return;
+    const block = (event: Event) => event.preventDefault();
+    const blockKey = (event: KeyboardEvent) => inspectorKey(event) && event.preventDefault();
+    document.addEventListener('contextmenu', block);
+    document.addEventListener('keydown', blockKey, true);
+    return () => {
+      document.removeEventListener('contextmenu', block);
+      document.removeEventListener('keydown', blockKey, true);
+    };
+  }, [locked]);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      const command = event.metaKey || event.ctrlKey;
+      const key = event.key.toLowerCase();
+      if (command && event.shiftKey && key === 'l') {
+        event.preventDefault();
+        toggleKiosk();
+      } else if (command && key === 'k') {
+        event.preventDefault();
+        setSearching((open) => !open);
+      } else if (command && key === 'n') {
+        event.preventDefault();
+        newChat();
+      } else if (command && key === '\\') {
+        event.preventDefault();
+        setRailCollapsed((c) => !c);
+      } else if (event.key === '/' && !command && !typing(event.target) && !document.querySelector('dialog[open]')) {
+        event.preventDefault();
+        setSearching(true);
+      } else if (event.key === 'Escape' && !event.defaultPrevented && !document.querySelector('dialog[open]')) {
+        setFocus(false);
+      }
+    };
+    // A file dropped outside the chat must not navigate the window away.
+    const swallow = (event: DragEvent) => event.preventDefault();
+    document.addEventListener('keydown', onKey);
+    window.addEventListener('dragover', swallow);
+    window.addEventListener('drop', swallow);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      window.removeEventListener('dragover', swallow);
+      window.removeEventListener('drop', swallow);
+    };
+  }, [newChat, toggleKiosk]);
+
+  const applyFilter = useCallback(
+    (next: LibraryFilter) => {
+      setFocus(false);
+      if (next.view === 'due') {
+        setReviewSubject(undefined);
+        setMode('review');
+      } else if (next.view === 'graph') {
+        setMode('graph');
+      } else {
+        setMode('studio');
+        closeExplainer();
+      }
+      setFilter(next);
+    },
+    [closeExplainer],
+  );
+
+  const pick = (hit: SearchHit) => {
+    setSearching(false);
+    if (hit.explainerId) return openExplainer(hit.explainerId);
+    if (hit.hitType === 'explainer') return openExplainer(hit.id);
+    if (hit.conversationId) {
+      setMode('studio');
+      setFocus(false);
+      return void chat.select(hit.conversationId);
+    }
+    notify('That file is not attached to a chat any more.');
+  };
+
+  const closeSetup = () => {
+    if (setup === 'first') {
+      call('update_settings', { onboardingCompleted: true }).catch((reason) => notify(errorText(reason), 'bad'));
+    }
+    setSetup(null);
+  };
+
+  const askTutor = (prompt: string, source: ExplainerDetail) => {
+    setFocus(false);
+    // Anything short of a click inside the explainer leaves the prompt waiting in the composer.
+    const clicked = askedByClick(navigator.userActivation?.isActive, performance.now() - ownInput.current);
+    const busy = chat.turn?.status === 'streaming' || chat.turn?.status === 'stopping';
+    if (clicked && !busy && aiStatus(status).state === 'ready') {
+      void chat.send(prompt, { activeExplainerId: source.id });
+    } else {
+      chat.prefill(prompt);
+    }
+  };
+
+  const ready = aiStatus(status).state === 'ready';
+  const focused = focus && mode === 'studio' && target !== null;
+  // `explainer` is whatever loaded last. While another one loads, or when it fails to open, the
+  // chat must not keep pointing the tutor at the previous one.
+  const onStage =
+    target && explainer && (explainer.id === target.idOrSlug || explainer.slug === target.idOrSlug) ? explainer : null;
+
+  return (
+    <div class={`app ${railCollapsed ? 'rail-collapsed' : ''} ${focused ? 'focused' : ''} ${locked ? 'kiosk' : ''}`}>
+      <header class="titlebar" data-tauri-drag-region>
+        <IconButton icon="sidebar" label="Toggle sidebar (⌘\)" onClick={() => setRailCollapsed(!railCollapsed)} />
+        <p class="titlebar-title" data-tauri-drag-region>
+          {mode === 'review' ? 'Review' : mode === 'graph' ? 'Concept graph' : (onStage?.title ?? 'Study Studio')}
+        </p>
+        <button type="button" class="titlebar-search" onClick={() => setSearching(true)}>
+          <Icon name="search" size={13} />
+          <span>Search</span>
+          <kbd>⌘K</kbd>
+        </button>
+        {locked ? (
+          <button type="button" class="kiosk-pill" onClick={toggleKiosk} title="Enter the educator password to leave Kiosk Mode (⌘⇧L)">
+            <Icon name="lock" size={13} />
+            <span>Kiosk Locked · Unlock</span>
+          </button>
+        ) : (
+          kiosk && <IconButton icon="lock" label="Kiosk Mode (⌘⇧L)" onClick={toggleKiosk} />
+        )}
+        <IconButton
+          icon={theme === 'dark' ? 'sun' : 'moon'}
+          label={theme === 'dark' ? 'Switch to Parchment Light' : 'Switch to Chalkboard Dark'}
+          onClick={() => changeTheme(theme === 'dark' ? 'light' : 'dark')}
+        />
+      </header>
+
+      <NavRail
+        collapsed={railCollapsed}
+        filter={filter}
+        libraryActive={mode === 'studio' ? target === null : mode === 'graph' ? filter.view === 'graph' : filter.view === 'due'}
+        dueCount={stats?.dueFlashcards ?? 0}
+        subjects={subjects}
+        conversations={chat.conversations}
+        activeConversationId={chat.activeId}
+        status={status}
+        tutorName={tutorName}
+        kiosk={kiosk}
+        onFilter={applyFilter}
+        onSearch={() => setSearching(true)}
+        onNewChat={newChat}
+        onSelectChat={(id) => {
+          setMode('studio');
+          setFocus(false);
+          void chat.select(id);
+        }}
+        onDeleteChat={(id) => void chat.remove(id)}
+        onOpenSettings={openSetup}
+        onOpenProfile={() => setProfileOpen(true)}
+        onToggleKiosk={toggleKiosk}
+        onLibraryChanged={libraryChanged}
+      />
+
+      <main class="workspace">
+        {mode === 'review' ? (
+          <ReviewDeck
+            subjectSlug={reviewSubject}
+            onExit={() => {
+              setMode('studio');
+              setFilter({ view: 'all' });
+              libraryChanged();
+            }}
+            onOpenExplainer={openExplainer}
+            onRated={libraryChanged}
+          />
+        ) : mode === 'graph' ? (
+          <ConceptGraph revision={revision} onOpen={openExplainer} tutorName={tutorName} />
+        ) : (
+          <div class="studio" style={{ '--chat-width': `${chatWidth}px` }}>
+            <ChatPane
+              chat={chat}
+              aiReady={status === null || ready}
+              tutorName={tutorName}
+              activeExplainer={onStage && { id: onStage.id, title: onStage.title }}
+              onOpenExplainer={openExplainer}
+              onSetupAi={locked ? undefined : openSetup}
+            />
+            <div
+              class="splitter"
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize the tutor chat"
+              aria-valuemin={CHAT_MIN}
+              aria-valuemax={CHAT_MAX}
+              aria-valuenow={chatWidth}
+              tabIndex={0}
+              onKeyDown={(e) => {
+                if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+                e.preventDefault();
+                setChatWidth((w) => clampChat(w + (e.key === 'ArrowLeft' ? -24 : 24)));
+              }}
+              onPointerDown={(e) => e.currentTarget.setPointerCapture(e.pointerId)}
+              onPointerMove={(e) => {
+                const el = e.currentTarget;
+                if (!el.hasPointerCapture(e.pointerId)) return;
+                setChatWidth(clampChat(e.clientX - el.parentElement!.getBoundingClientRect().left));
+              }}
+            />
+            {target ? (
+              <ExplainerStage
+                key={target.idOrSlug}
+                target={target}
+                theme={theme}
+                subjects={subjects}
+                libraryRevision={revision}
+                focus={focused}
+                tutorName={tutorName}
+                onToggleFocus={() => setFocus((f) => !f)}
+                onClose={closeExplainer}
+                onLoaded={setExplainer}
+                onFilter={(subjectId, topicId) => applyFilter({ view: 'all', subjectId, topicId })}
+                onLibraryChanged={libraryChanged}
+                onAskTutor={askTutor}
+                onRepair={(prompt, source) => {
+                  setFocus(false);
+                  void chat.send(prompt, { activeExplainerId: source.id });
+                }}
+              />
+            ) : (
+              <LibraryView
+                filter={filter.view === 'due' || filter.view === 'graph' ? { view: 'all' } : filter}
+                subjects={subjects}
+                revision={revision}
+                onFilter={applyFilter}
+                onOpen={openExplainer}
+                onReview={(subjectSlug) => {
+                  setReviewSubject(subjectSlug);
+                  setMode('review');
+                }}
+                onStartLesson={() => chat.prefill('Teach me ')}
+                tutorName={tutorName}
+              />
+            )}
+          </div>
+        )}
+      </main>
+
+      {searching && <SearchPalette subjects={subjects} onClose={() => setSearching(false)} onPick={pick} />}
+      {setup && !locked && (
+        <OmlxSetupModal
+          firstRun={setup === 'first'}
+          status={status}
+          progress={progress}
+          theme={theme}
+          onStatus={setStatus}
+          onTheme={changeTheme}
+          onClearProgress={() => setProgress(null)}
+          onClose={closeSetup}
+        />
+      )}
+      {profileOpen && <LearnerProfileModal tutorName={tutorName} onClose={() => setProfileOpen(false)} />}
+      {kioskDialog && kiosk && (
+        <KioskModal mode={kioskDialog} status={kiosk} onStatus={applyKiosk} onClose={() => setKioskDialog(null)} />
+      )}
+      <Toasts />
+    </div>
+  );
+}

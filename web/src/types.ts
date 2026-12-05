@@ -1,0 +1,307 @@
+// Mirrors the serde shapes of crates/protocol/src/types.rs and the omlx/db crates.
+// Timestamps are Unix seconds. Mastery scores are 0..1; Topic.masteryPct is 0..100.
+
+export type ExplainerKind = 'lesson' | 'quiz' | 'flashcards' | 'explainer' | 'cheatsheet';
+export type Difficulty = 'introductory' | 'intermediate' | 'advanced';
+export type LinkRelation = 'prerequisite' | 'related' | 'next_step' | 'deep_dive';
+export type SearchScope = 'all' | 'explainers' | 'flashcards' | 'messages' | 'attachments';
+export type FlashcardRating = 'again' | 'hard' | 'good' | 'easy';
+export type Theme = 'dark' | 'light';
+
+export interface Topic {
+  id: string;
+  subjectId: string;
+  slug: string;
+  name: string;
+  sortOrder: number;
+  explainerCount: number;
+  masteryPct: number;
+}
+
+export interface Subject {
+  id: string;
+  slug: string;
+  name: string;
+  color: string;
+  icon: string;
+  sortOrder: number;
+  explainerCount: number;
+  topics: Topic[];
+}
+
+export interface ExplainerSummary {
+  id: string;
+  slug: string;
+  title: string;
+  kind: ExplainerKind;
+  difficulty: Difficulty;
+  summary: string;
+  subjectId: string | null;
+  subjectName: string | null;
+  subjectColor: string | null;
+  topicId: string | null;
+  topicName: string | null;
+  tags: string[];
+  pinned: boolean;
+  masteryScore: number;
+  currentVersion: number;
+  dueCards: number;
+  createdAt: number;
+  updatedAt: number;
+  lastStudiedAt: number | null;
+}
+
+export interface ExplainerVersion {
+  version: number;
+  note: string;
+  createdAt: number;
+}
+
+export interface ExplainerLink {
+  sourceId: string;
+  targetId: string;
+  targetSlug: string;
+  targetTitle: string;
+  targetKind: ExplainerKind;
+  targetMastery: number;
+  relation: LinkRelation;
+}
+
+export interface Flashcard {
+  id: string;
+  explainerId: string;
+  explainerTitle: string | null;
+  front: string;
+  back: string;
+  hint: string | null;
+  easeFactor: number;
+  intervalDays: number;
+  repetitions: number;
+  lapses: number;
+  dueAt: number;
+  lastReviewedAt: number | null;
+}
+
+export interface ExplainerDetail extends ExplainerSummary {
+  state: unknown;
+  stateRevision: number;
+  /** Values are the JSON text the page stored. */
+  store: Record<string, unknown>;
+  versions: ExplainerVersion[];
+  links: ExplainerLink[];
+  flashcards: Flashcard[];
+}
+
+export interface ConceptGraph {
+  nodes: ExplainerSummary[];
+  edges: ExplainerLink[];
+}
+
+/** `q`, `dueOnly` and `pinnedOnly` are required by the backend deserializer. */
+export interface SearchQuery {
+  q: string;
+  scope?: SearchScope;
+  subject?: string;
+  topic?: string;
+  kind?: ExplainerKind;
+  tag?: string;
+  dueOnly: boolean;
+  pinnedOnly: boolean;
+  maxMastery?: number;
+  limit?: number;
+}
+
+export interface SearchHit {
+  hitType: 'explainer' | 'flashcard' | 'message' | 'attachment';
+  id: string;
+  explainerId: string | null;
+  conversationId: string | null;
+  slug: string | null;
+  title: string;
+  snippet: string;
+  subjectName: string | null;
+  topicName: string | null;
+  kind: ExplainerKind | null;
+  tags: string[];
+  masteryScore: number | null;
+  rank: number;
+}
+
+export interface StudyStats {
+  totalExplainers: number;
+  totalSubjects: number;
+  totalFlashcards: number;
+  dueFlashcards: number;
+  averageMastery: number;
+  totalQuizzesTaken: number;
+}
+
+export interface Conversation {
+  id: string;
+  title: string;
+  subjectId: string | null;
+  activeExplainerId: string | null;
+  messageCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ToolCallRecord {
+  id: string;
+  name: string;
+  summary: string;
+  explainerId: string | null;
+  ok: boolean;
+}
+
+export interface AttachmentRecord {
+  id: string;
+  conversationId: string | null;
+  messageId: string | null;
+  filename: string;
+  mimeType: string;
+  byteSize: number;
+  pageCount: number | null;
+  createdAt: number;
+}
+
+export interface ChatMessage {
+  id: string;
+  conversationId: string;
+  role: string;
+  content: string;
+  reasoning: string | null;
+  toolCalls: ToolCallRecord[];
+  attachments: AttachmentRecord[];
+  createdAt: number;
+}
+
+export interface HardwareProfile {
+  arch: string;
+  isAppleSilicon: boolean;
+  macosVersion: string;
+  totalRamGb: number;
+  recommendedRamBudgetGb: number;
+  freeDiskGb: number;
+  tier: string;
+}
+
+export interface ModelCatalogItem {
+  id: string;
+  displayName: string;
+  repoId: string;
+  family: string;
+  sizeGb: number;
+  minRamGb: number;
+  supportsVision: boolean;
+  recommendedForHost: boolean;
+  fitLabel: string;
+  installed: boolean;
+  localPath: string | null;
+}
+
+export interface OmlxStatus {
+  installed: boolean;
+  installSource: string | null;
+  binaryPath: string | null;
+  /** The oMLX build that is serving (`0.8.5`), when it can be read. */
+  omlxVersion: string | null;
+  running: boolean;
+  loading: boolean;
+  offlineMode: boolean;
+  baseUrl: string | null;
+  activeModel: string | null;
+  loadedModels: string[];
+  hardware: HardwareProfile;
+  lastError: string | null;
+}
+
+export interface OmlxUpdateInfo {
+  installedVersion: string | null;
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  releaseUrl: string | null;
+  releaseNotes: string | null;
+  managedByDidactum: boolean;
+}
+
+export interface KioskStatus {
+  active: boolean;
+  hasPassword: boolean;
+  autoEnter: boolean;
+  /** Unix milliseconds until which unlock attempts are refused, when rate limited. */
+  lockedUntilMs: number | null;
+  failedAttempts: number;
+  /** False off macOS: the lock is then only the app's own, not the system's. */
+  supported: boolean;
+}
+
+export interface SetPasswordResult {
+  status: KioskStatus;
+  recoveryCode: string;
+}
+
+export interface EnableKioskResult {
+  status: KioskStatus;
+  /** Present exactly once: when this call created the password. */
+  recoveryCode?: string;
+}
+
+/** The brackets the tutor reads on every turn: you change these, never the tutor. */
+export interface LearnerProfile {
+  configured: boolean;
+  who: string;
+  location: string;
+  useCase: string;
+  level: string;
+  answerLength: string;
+  sources: string;
+  hates: string;
+  risk: string;
+  language: string;
+}
+
+export interface InstallProgress {
+  stage: string;
+  message: string;
+  percent: number | null;
+  bytesDone: number | null;
+  bytesTotal: number | null;
+  done: boolean;
+  error: string | null;
+}
+
+export interface Settings {
+  theme: Theme | string;
+  offlineMode: boolean;
+  activeModel: string | null;
+  onboardingCompleted: boolean;
+  updateUrl?: string | null;
+  telemetryEnabled?: boolean;
+  kioskAllowAirdrop?: boolean;
+  thinkingEnabled?: boolean;
+}
+
+export interface AppInfo {
+  contentOrigin: string;
+  appOrigins: string[];
+  runtimeVersion: string;
+  dataDir: string;
+  theme: Theme | string;
+  studyStats: StudyStats;
+  omlxStatus: OmlxStatus;
+  kioskStatus: KioskStatus;
+  learnerProfile: LearnerProfile;
+}
+
+export interface Showing {
+  token: string;
+  url: string;
+  explainer: ExplainerDetail;
+}
+
+export interface LibraryChanged {
+  explainerId?: string;
+  slug?: string;
+  version?: number;
+}

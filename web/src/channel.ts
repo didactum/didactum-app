@@ -1,0 +1,172 @@
+// The app side of the explainer channel; the page side is runtime/src/sdk.ts.
+//
+// The sandboxed page says `hello` to its parent; the app answers `init` with a MessagePort and
+// everything after that travels over the port. The page is untrusted: the explainer it may act
+// on is fixed here, never read from its messages.
+
+import { BRAND } from './brand.generated';
+import type { Theme } from './types';
+
+const type = (name: string): string => `${BRAND.MSG_PREFIX}${name}`;
+
+const FAULT_CHARS = 300;
+const URL_CHARS = 16_384;
+
+export type StoreChange = [string, string | null];
+
+export interface ChannelExplainer {
+  id: string;
+  state: unknown;
+  stateRevision: number;
+  store: Record<string, unknown>;
+}
+
+export interface ExplainerHostDeps {
+  explainer: ChannelExplainer;
+  frameWindow: () => Window | null | undefined;
+  theme: () => Theme;
+  patchStore: (explainerId: string, changes: StoreChange[]) => Promise<unknown>;
+  runAction: (explainerId: string, name: string, payload: unknown) => Promise<unknown>;
+  onAction?: (name: string, payload: unknown) => void;
+  onFault?: (message: string) => void;
+  onOpen?: (url: string) => void;
+}
+
+export interface ExplainerHost {
+  /** Feed every `message` event of the app window here. */
+  handleWindowMessage: (event: MessageEvent) => void;
+  setTheme: (theme: Theme) => void;
+  dispose: () => void;
+}
+
+/** The database keeps each store value as the JSON text the page sent; the page wants values. */
+export function decodeStore(store: Record<string, unknown> | null | undefined): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(store ?? {})) {
+    let decoded = value;
+    if (typeof value === 'string') {
+      try {
+        decoded = JSON.parse(value);
+      } catch {
+        // Not JSON text: pass it on as the string it is.
+      }
+    }
+    Object.defineProperty(out, key, { value: decoded, enumerable: true, writable: true, configurable: true });
+  }
+  return out;
+}
+
+const isChange = (change: unknown): change is StoreChange =>
+  Array.isArray(change) &&
+  change.length === 2 &&
+  typeof change[0] === 'string' &&
+  (change[1] === null || typeof change[1] === 'string');
+
+/** How long a click keeps counting as user activation. */
+const ACTIVATION_MS = 5000;
+
+/**
+ * Whether a page's request to the tutor may be sent without the student pressing Send. The tutor
+ * can change the library, so page code alone must not make it act: there has to be live user
+ * activation that cannot be the app's own, meaning a click inside the explainer.
+ */
+export const askedByClick = (activationLive: boolean | undefined, msSinceAppInput: number): boolean =>
+  activationLive === true && msSinceAppInput > ACTIVATION_MS;
+
+export function createExplainerHost(deps: ExplainerHostDeps): ExplainerHost {
+  let port: MessagePort | null = null;
+  let doc: unknown;
+  let disposed = false;
+  const send = (target: MessagePort, message: Record<string, unknown>) => {
+    try {
+      target.postMessage(message);
+    } catch {
+      // The page is gone.
+    }
+  };
+
+  const answer = (target: MessagePort, requestId: unknown, work: Promise<unknown>) => {
+    void work.then(
+      (result) => send(target, { type: type('result'), requestId, ok: true, result }),
+      (error: unknown) =>
+        send(target, {
+          type: type('result'),
+          requestId,
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        }),
+    );
+  };
+
+  const runAction = async (envelope: { name?: unknown; payload?: unknown } | undefined): Promise<unknown> => {
+    const name = envelope?.name;
+    if (typeof name !== 'string' || !name) throw new Error('Invalid action');
+    const payload = envelope?.payload ?? {};
+    const response = await deps.runAction(deps.explainer.id, name, payload);
+    deps.onAction?.(name, payload);
+    const wrapped = response as { result?: unknown } | null;
+    return wrapped && typeof wrapped === 'object' && 'result' in wrapped ? wrapped.result : response;
+  };
+
+  const receive = (target: MessagePort, data: any) => {
+    if (disposed || target !== port || !data || typeof data !== 'object') return;
+    switch (data.type) {
+      case type('store'): {
+        const changes: unknown = data.changes;
+        const work =
+          Array.isArray(changes) && changes.every(isChange)
+            ? deps.patchStore(deps.explainer.id, changes)
+            : Promise.reject(new Error('Invalid store change'));
+        answer(target, data.requestId, work.then(() => undefined));
+        break;
+      }
+      case type('action'):
+        answer(target, data.requestId, runAction(data.envelope));
+        break;
+      case type('fault'):
+        deps.onFault?.(String(data.message ?? 'Unknown fault').slice(0, FAULT_CHARS));
+        break;
+      case type('open'):
+        if (typeof data.url === 'string' && data.url.length <= URL_CHARS && /^(https?:|mailto:)/i.test(data.url)) {
+          deps.onOpen?.(data.url);
+        }
+        break;
+    }
+  };
+
+  return {
+    handleWindowMessage(event) {
+      if (disposed) return;
+      const frame = deps.frameWindow();
+      if (!frame || event.source !== frame) return;
+      const data = event.data as { type?: unknown; doc?: unknown; explainerId?: unknown } | null;
+      if (data?.type !== type('hello')) return;
+      if (data.explainerId && data.explainerId !== deps.explainer.id) return;
+      // The page repeats hello until init lands; one port per document.
+      if (port && data.doc === doc) return;
+
+      port?.close();
+      const channel = new MessageChannel();
+      const mine = channel.port1;
+      port = mine;
+      doc = data.doc;
+      mine.onmessage = (message) => receive(mine, message.data);
+
+      const { state, stateRevision, store } = deps.explainer;
+      // The sandboxed page has an opaque origin, which only '*' can address.
+      frame.postMessage(
+        { type: type('init'), theme: deps.theme(), revision: stateRevision, state, store: decodeStore(store) },
+        '*',
+        [channel.port2],
+      );
+    },
+    setTheme(theme) {
+      if (port) send(port, { type: type('theme'), theme });
+    },
+    dispose() {
+      disposed = true;
+      port?.close();
+      port = null;
+    },
+  };
+}

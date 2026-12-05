@@ -1,0 +1,499 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use content::{BlobStore, ContentError, ContentServerHandle, ShowingRegistry};
+use db::DidactumDb;
+use omlx::{OmlxConfig, OmlxSupervisor};
+use protocol::{
+    ApiError, ErrorCode, ExplainerDetail, InstallProgress, KioskStatus, OmlxStatus,
+    TutorStreamEvent,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::sync::broadcast;
+use tutor::CancelToken;
+
+use crate::kiosk::KioskManager;
+pub use crate::kiosk::{EVENT_KIOSK_STATUS, EVENT_KIOSK_UNLOCK_REQUESTED};
+
+pub const EVENT_TUTOR: &str = "didactum:tutor-event";
+pub const EVENT_INSTALL_PROGRESS: &str = "didactum:install-progress";
+pub const EVENT_LIBRARY_CHANGED: &str = "didactum:library-changed";
+pub const EVENT_OMLX_STATUS: &str = "didactum:omlx-status";
+pub const EVENT_AIRDROP_RECEIVED: &str = "didactum:airdrop-received";
+pub const EVENT_APP_UPDATE_READY: &str = "didactum:app-update-ready";
+
+const DEFAULT_APP_ORIGINS: &[&str] = &[
+    "tauri://localhost",
+    "http://tauri.localhost",
+    "http://localhost:1420",
+    "http://127.0.0.1:1420",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryChangedPayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explainer_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<i64>,
+}
+
+/// Unified event envelope broadcast to both Tauri windows and headless SSE subscribers.
+#[derive(Debug, Clone)]
+pub enum AppEvent {
+    TutorEvent(TutorStreamEvent),
+    InstallProgress(InstallProgress),
+    LibraryChanged(LibraryChangedPayload),
+    OmlxStatus(OmlxStatus),
+    KioskStatus(KioskStatus),
+    KioskUnlockRequested,
+    AirDropReceived {
+        id: String,
+        path: String,
+        filename: String,
+        size_bytes: u64,
+        kind: String,
+    },
+    AppUpdateReady {
+        version: String,
+        notes: String,
+    },
+}
+
+impl AppEvent {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::TutorEvent(_) => EVENT_TUTOR,
+            Self::InstallProgress(_) => EVENT_INSTALL_PROGRESS,
+            Self::LibraryChanged(_) => EVENT_LIBRARY_CHANGED,
+            Self::OmlxStatus(_) => EVENT_OMLX_STATUS,
+            Self::KioskStatus(_) => EVENT_KIOSK_STATUS,
+            Self::KioskUnlockRequested => EVENT_KIOSK_UNLOCK_REQUESTED,
+            Self::AirDropReceived { .. } => EVENT_AIRDROP_RECEIVED,
+            Self::AppUpdateReady { .. } => EVENT_APP_UPDATE_READY,
+        }
+    }
+
+    pub fn payload(&self) -> Value {
+        match self {
+            Self::TutorEvent(ev) => serde_json::to_value(ev).unwrap_or_else(|_| json!({})),
+            Self::InstallProgress(p) => serde_json::to_value(p).unwrap_or_else(|_| json!({})),
+            Self::LibraryChanged(p) => serde_json::to_value(p).unwrap_or_else(|_| json!({})),
+            Self::OmlxStatus(s) => serde_json::to_value(s).unwrap_or_else(|_| json!({})),
+            Self::KioskStatus(s) => serde_json::to_value(s).unwrap_or_else(|_| json!({})),
+            Self::KioskUnlockRequested => json!({}),
+            Self::AirDropReceived {
+                id,
+                path,
+                filename,
+                size_bytes,
+                kind,
+            } => json!({
+                "id": id,
+                "path": path,
+                "filename": filename,
+                "sizeBytes": size_bytes,
+                "kind": kind,
+            }),
+            Self::AppUpdateReady { version, notes } => json!({ "version": version, "notes": notes }),
+        }
+    }
+
+    pub fn library_changed(
+        explainer_id: Option<String>,
+        slug: Option<String>,
+        version: Option<i64>,
+    ) -> Self {
+        Self::LibraryChanged(LibraryChangedPayload {
+            explainer_id,
+            slug,
+            version,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub theme: String,
+    pub offline_mode: bool,
+    pub active_model: Option<String>,
+    pub onboarding_completed: bool,
+    /// Where to look for app updates; `None` means no update channel.
+    #[serde(default)]
+    pub update_url: Option<String>,
+    /// The learner's consent to telemetry. Effective only when `offline_mode` is off.
+    #[serde(default = "default_true")]
+    pub telemetry_enabled: bool,
+    #[serde(default = "default_true")]
+    pub kiosk_allow_airdrop: bool,
+    #[serde(default)]
+    pub thinking_enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            theme: "light".to_string(),
+            offline_mode: true,
+            active_model: None,
+            onboarding_completed: false,
+            update_url: None,
+            telemetry_enabled: true,
+            kiosk_allow_airdrop: true,
+            thinking_enabled: false,
+        }
+    }
+}
+
+impl AppSettings {
+    /// Telemetry may leave the machine only with consent AND offline mode off.
+    pub fn telemetry_allowed(&self) -> bool {
+        self.telemetry_enabled && !self.offline_mode
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AppStateConfig {
+    pub data_dir: PathBuf,
+    pub extra_app_origins: Vec<String>,
+    pub external_omlx_url: Option<String>,
+    pub external_omlx_api_key: Option<String>,
+    pub omlx_binary_override: Option<PathBuf>,
+}
+
+impl AppStateConfig {
+    pub fn from_env() -> Self {
+        let data_dir = std::env::var_os("DIDACTUM_DATA_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                dirs::data_dir()
+                    .unwrap_or_else(|| PathBuf::from("."))
+                    .join("didactum")
+            });
+
+        let external_omlx_url = ["DIDACTUM_OMLX_URL", "OMLX_BASE_URL", "OMLX_URL"]
+            .into_iter()
+            .find_map(|k| {
+                std::env::var(k)
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+
+        let external_omlx_api_key = ["DIDACTUM_OMLX_API_KEY", "OMLX_API_KEY"]
+            .into_iter()
+            .find_map(|k| {
+                std::env::var(k)
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+
+        Self {
+            data_dir,
+            extra_app_origins: Vec::new(),
+            external_omlx_url,
+            external_omlx_api_key,
+            omlx_binary_override: None,
+        }
+    }
+}
+
+/// Core shared application state for Tauri desktop commands, `TutorHost`, and headless HTTP E2E server.
+pub struct AppState {
+    pub data_dir: PathBuf,
+    pub omlx_dir: PathBuf,
+    pub models_dir: PathBuf,
+    pub db: DidactumDb,
+    pub blobs: Arc<BlobStore>,
+    pub content_origin: String,
+    pub app_origins: Vec<String>,
+    pub showings: Arc<ShowingRegistry>,
+    content_server: tokio::sync::Mutex<Option<ContentServerHandle>>,
+    pub omlx: OmlxSupervisor,
+    pub kiosk: KioskManager,
+    pub event_tx: broadcast::Sender<AppEvent>,
+    pub active_turns: Mutex<HashMap<String, CancelToken>>,
+    pub vision_cache: Mutex<HashMap<String, Vec<String>>>,
+    showing_tokens: Mutex<HashMap<String, Vec<String>>>,
+}
+
+impl AppState {
+    pub async fn init(config: AppStateConfig) -> Result<Self, ApiError> {
+        std::fs::create_dir_all(&config.data_dir).map_err(|e| {
+            ApiError::internal(format!(
+                "failed to create data directory {}: {e}",
+                config.data_dir.display()
+            ))
+        })?;
+
+        let db_path = config.data_dir.join("didactum.db");
+        let db = DidactumDb::open(&db_path)?;
+
+        let blobs_dir = config.data_dir.join("blobs");
+        let blobs = Arc::new(BlobStore::open(blobs_dir).map_err(content_error_to_api)?);
+
+        let mut app_origins: Vec<String> = DEFAULT_APP_ORIGINS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        for origin in config.extra_app_origins {
+            let trimmed = origin.trim().trim_end_matches('/').to_string();
+            if !trimmed.is_empty() && !app_origins.contains(&trimmed) {
+                app_origins.push(trimmed);
+            }
+        }
+
+        let content_server = ContentServerHandle::spawn(Arc::clone(&blobs), app_origins.clone())
+            .await
+            .map_err(content_error_to_api)?;
+        let content_origin = content_server.origin.clone();
+        let showings = Arc::clone(&content_server.registry);
+
+        let offline_mode = db
+            .get_setting("offline_mode")?
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+
+        let omlx_dir = config.data_dir.join("omlx");
+        let models_dir = config.data_dir.join("models");
+        let mut omlx_cfg = OmlxConfig::new(&omlx_dir, &models_dir);
+        omlx_cfg.offline_mode = offline_mode;
+        // Without an explicit override, `refresh_health` may find an oMLX that was started
+        // after Didactum launched.
+        omlx_cfg.auto_discover =
+            config.external_omlx_url.is_none() && config.omlx_binary_override.is_none();
+        omlx_cfg.external_base_url = config.external_omlx_url;
+        omlx_cfg.external_api_key = config.external_omlx_api_key;
+        omlx_cfg.binary_override = config.omlx_binary_override;
+
+        let mut auto_discovered = false;
+        if omlx_cfg.external_base_url.is_none() && omlx_cfg.binary_override.is_none() {
+            if let Some(found) = omlx::discover_running_omlx().await {
+                tracing::info!(
+                    base_url = %found.base_url,
+                    source = %found.source,
+                    "discovered running local oMLX server"
+                );
+                omlx_cfg.external_base_url = Some(found.base_url);
+                omlx_cfg.external_api_key = found.api_key;
+                omlx_cfg.external_source = Some(found.source);
+                auto_discovered = true;
+            }
+        }
+
+        let omlx = OmlxSupervisor::new(omlx_cfg);
+        if auto_discovered {
+            let _ = omlx.refresh_health().await;
+        }
+        let (event_tx, _) = broadcast::channel(512);
+        let kiosk = KioskManager::new();
+        {
+            let status_tx = event_tx.clone();
+            kiosk.set_status_observer(Arc::new(move |status| {
+                let _ = status_tx.send(AppEvent::KioskStatus(status));
+            }));
+        }
+
+        Ok(Self {
+            data_dir: config.data_dir,
+            omlx_dir,
+            models_dir,
+            db,
+            blobs,
+            content_origin,
+            app_origins,
+            showings,
+            content_server: tokio::sync::Mutex::new(Some(content_server)),
+            omlx,
+            kiosk,
+            event_tx,
+            active_turns: Mutex::new(HashMap::new()),
+            vision_cache: Mutex::new(HashMap::new()),
+            showing_tokens: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn emit(&self, event: AppEvent) {
+        let _ = self.event_tx.send(event);
+    }
+
+    pub fn get_settings(&self) -> Result<AppSettings, ApiError> {
+        let defaults = AppSettings::default();
+        let theme = self
+            .db
+            .get_setting("theme")?
+            .and_then(|v| v.as_str().map(str::to_string))
+            .filter(|t| matches!(t.as_str(), "light" | "dark" | "system"))
+            .unwrap_or(defaults.theme);
+
+        let offline_mode = self
+            .db
+            .get_setting("offline_mode")?
+            .and_then(|v| v.as_bool())
+            .unwrap_or(defaults.offline_mode);
+
+        let stored_model = self
+            .db
+            .get_setting("active_model")?
+            .and_then(|v| v.as_str().map(str::to_string))
+            .filter(|s| !s.trim().is_empty());
+        // A stored choice that the running server no longer serves is stale: the live model wins.
+        let live = self.omlx.status();
+        let live_model = live.running.then_some(live.active_model.clone()).flatten();
+        let active_model = match (stored_model, live_model) {
+            (Some(stored), Some(live_id)) => {
+                if live.loaded_models.iter().any(|m| m.eq_ignore_ascii_case(&stored)) {
+                    Some(stored)
+                } else {
+                    Some(live_id)
+                }
+            }
+            (Some(stored), None) => Some(stored),
+            (None, _) => live.active_model,
+        };
+
+        let onboarding_completed = self
+            .db
+            .get_setting("onboarding_completed")?
+            .and_then(|v| v.as_bool())
+            .unwrap_or(defaults.onboarding_completed);
+
+        let get_bool = |key: &str, default: bool| -> Result<bool, ApiError> {
+            Ok(self
+                .db
+                .get_setting(key)?
+                .and_then(|v| v.as_bool())
+                .unwrap_or(default))
+        };
+        let update_url = self
+            .db
+            .get_setting("update_url")?
+            .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
+            .filter(|s| !s.is_empty());
+
+        Ok(AppSettings {
+            theme,
+            offline_mode,
+            active_model,
+            onboarding_completed,
+            update_url,
+            telemetry_enabled: get_bool("telemetry_enabled", defaults.telemetry_enabled)?,
+            kiosk_allow_airdrop: get_bool("kiosk_allow_airdrop", defaults.kiosk_allow_airdrop)?,
+            thinking_enabled: get_bool("thinking_enabled", defaults.thinking_enabled)?,
+        })
+    }
+
+    pub fn register_showing_token(&self, explainer_id: &str, token: String) {
+        let mut map = self
+            .showing_tokens
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let entry = map.entry(explainer_id.to_string()).or_default();
+        if !entry.contains(&token) {
+            entry.push(token);
+        }
+    }
+
+    /// Updates bootstrap state/store/version for all active showings of an explainer.
+    pub fn refresh_showings_for_explainer(&self, detail: &ExplainerDetail) {
+        let theme = self
+            .get_settings()
+            .map(|s| s.theme)
+            .unwrap_or_else(|_| "light".to_string());
+        let mut map = self
+            .showing_tokens
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(tokens) = map.get_mut(&detail.summary.id) else {
+            return;
+        };
+        tokens.retain(|token| {
+            self.showings.update_bootstrap(
+                token,
+                detail.summary.current_version,
+                &theme,
+                detail.state.clone(),
+                detail.store.clone(),
+            )
+        });
+    }
+
+    pub fn revoke_showings(&self, explainer_id: &str) {
+        self.showings.revoke_explainer(explainer_id);
+        let mut map = self
+            .showing_tokens
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        map.remove(explainer_id);
+    }
+
+    /// Cancels active tutor turns, stops oMLX, and shuts down the loopback content server.
+    pub async fn shutdown(&self) {
+        let tokens: Vec<CancelToken> = {
+            let mut turns = self
+                .active_turns
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            turns.drain().map(|(_, token)| token).collect()
+        };
+        for token in tokens {
+            token.cancel();
+        }
+
+        if let Err(err) = self.omlx.stop().await {
+            tracing::warn!(error = %err, "error stopping oMLX during shutdown");
+        }
+
+        let server = {
+            let mut guard = self.content_server.lock().await;
+            guard.take()
+        };
+        if let Some(mut handle) = server {
+            handle.shutdown().await;
+        }
+    }
+}
+
+pub fn content_error_to_api(err: ContentError) -> ApiError {
+    match err {
+        ContentError::BadPath(msg) => ApiError::bad_request(msg),
+        ContentError::NotFound(msg) => ApiError::not_found(msg),
+        ContentError::Forbidden(msg) => ApiError::new(ErrorCode::Forbidden, msg),
+        ContentError::TooLarge(msg) => ApiError::new(ErrorCode::PayloadTooLarge, msg),
+        ContentError::StorageUnavailable(msg) => ApiError::unavailable(msg),
+        ContentError::Io(e) => ApiError::internal(format!("storage io error: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::AppSettings;
+
+    #[test]
+    fn telemetry_never_leaves_in_offline_mode_and_old_settings_still_load() {
+        // Settings saved before the spine fields existed must still deserialize.
+        let old: AppSettings = serde_json::from_value(serde_json::json!({
+            "theme": "dark", "offlineMode": true, "activeModel": null, "onboardingCompleted": true
+        }))
+        .expect("pre-spine settings deserialize");
+        assert!(old.telemetry_enabled && old.kiosk_allow_airdrop && !old.thinking_enabled);
+        assert_eq!(old.update_url, None);
+
+        assert!(!old.telemetry_allowed(), "consent alone must not send telemetry offline");
+        let online = AppSettings { offline_mode: false, ..old.clone() };
+        assert!(online.telemetry_allowed());
+        let refused = AppSettings { telemetry_enabled: false, ..online };
+        assert!(!refused.telemetry_allowed());
+    }
+}

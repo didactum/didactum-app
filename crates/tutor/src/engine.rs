@@ -1,0 +1,1048 @@
+use protocol::constants::limits;
+use protocol::types::{ChatMessage, ExplainerSummary, ToolCallRecord, TutorStreamEvent};
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
+use tracing::{debug, warn};
+use uuid::Uuid;
+
+use crate::client::{
+    CancelToken, ChatCompletionMessage, InklingClient, StreamDelta, ToolDefinition,
+};
+use crate::error::TutorError;
+use crate::media::{AttachmentKind, ProcessedAttachment};
+use crate::prompt::build_system_prompt_with_profile;
+use crate::tools::{
+    parse_create_explainer_args, parse_create_flashcards_args, parse_create_quiz_args,
+    parse_get_explainer_args, parse_link_concepts_args, parse_log_mastery_args,
+    parse_organize_library_args, parse_patch_explainer_args, parse_save_learner_profile_args,
+    parse_search_library_args, tutor_tool_definitions, TutorHost, TOOL_CREATE_EXPLAINER,
+    TOOL_CREATE_FLASHCARDS, TOOL_CREATE_QUIZ, TOOL_GET_EXPLAINER, TOOL_LINK_CONCEPTS,
+    TOOL_LOG_MASTERY, TOOL_ORGANIZE_LIBRARY, TOOL_PATCH_EXPLAINER, TOOL_SAVE_LEARNER_PROFILE,
+    TOOL_SEARCH_LIBRARY,
+};
+
+const MAX_GET_EXPLAINER_HTML_BYTES: usize = 64 * 1024;
+
+/// Asked once when a reply stops at the token limit with nothing left to run.
+const CONTINUE_NOTE: &str =
+    "Your reply stopped at the token limit. Continue exactly where you stopped, concisely, and finish. Do not repeat what you already wrote.";
+/// Appended to the learner's text when even the continuation hit the limit.
+const TRUNCATED_NOTE: &str =
+    "\n\n_(This answer hit the length limit and was cut short. Ask me to continue and I will pick up from here.)_";
+
+#[derive(Debug, Clone)]
+pub struct TurnRequest {
+    pub conversation_id: String,
+    pub history: Vec<ChatMessage>,
+    pub user_text: String,
+    pub attachments: Vec<ProcessedAttachment>,
+    pub active_explainer: Option<ExplainerSummary>,
+    pub cancel: CancelToken,
+}
+
+#[derive(Debug, Clone)]
+pub struct TurnOutput {
+    pub message_id: String,
+    pub content: String,
+    pub reasoning: Option<String>,
+    pub tool_calls: Vec<ToolCallRecord>,
+    pub turns_used: usize,
+    pub updated_explainer_ids: Vec<String>,
+}
+
+pub struct TutorEngine {
+    client: InklingClient,
+    max_turns: usize,
+    tools: Vec<ToolDefinition>,
+}
+
+impl TutorEngine {
+    pub fn new(client: InklingClient) -> Self {
+        Self {
+            client,
+            max_turns: limits::MAX_TOOL_TURNS,
+            tools: tutor_tool_definitions(),
+        }
+    }
+
+    pub fn with_max_turns(mut self, max_turns: usize) -> Self {
+        self.max_turns = max_turns.max(1);
+        self
+    }
+
+    pub fn client(&self) -> &InklingClient {
+        &self.client
+    }
+
+    pub fn tools(&self) -> &[ToolDefinition] {
+        &self.tools
+    }
+
+    /// Execute one bounded autonomous tutor turn (up to `max_turns` tool-calling rounds),
+    /// streaming `TutorStreamEvent`s as tokens and tool executions progress.
+    pub async fn run_turn(
+        &self,
+        req: TurnRequest,
+        host: &dyn TutorHost,
+        event_tx: &mpsc::UnboundedSender<TutorStreamEvent>,
+    ) -> Result<TurnOutput, TutorError> {
+        let conv_id = req.conversation_id.clone();
+
+        if req.cancel.is_cancelled() {
+            let _ = event_tx.send(TutorStreamEvent::Error {
+                conversation_id: conv_id,
+                message: TutorError::Cancelled.to_string(),
+            });
+            return Err(TutorError::Cancelled);
+        }
+
+        let outline = match host.list_library_outline().await {
+            Ok(o) => o,
+            Err(err) => {
+                let _ = event_tx.send(TutorStreamEvent::Error {
+                    conversation_id: conv_id,
+                    message: err.to_string(),
+                });
+                return Err(err);
+            }
+        };
+
+        // A host without storage (or a failing read) means "no profile": the prompt copes.
+        let profile = match host.get_learner_profile().await {
+            Ok(profile) => profile,
+            Err(err) => {
+                warn!(conversation_id = %conv_id, error = %err, "could not load the learner profile");
+                None
+            }
+        };
+        let system_prompt =
+            build_system_prompt_with_profile(&outline, req.active_explainer.as_ref(), profile.as_ref());
+        let mut messages = Vec::with_capacity(req.history.len() + 4);
+        messages.push(ChatCompletionMessage::system(system_prompt));
+
+        for msg in &req.history {
+            match msg.role.as_str() {
+                "user" if !msg.content.trim().is_empty() => {
+                    messages.push(ChatCompletionMessage::user_text(msg.content.clone()));
+                }
+                "assistant" if !msg.content.trim().is_empty() => {
+                    messages.push(ChatCompletionMessage::assistant(
+                        msg.content.clone(),
+                        Vec::new(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        messages.push(build_user_message(&req.user_text, &req.attachments));
+
+        let mut accumulated_text = String::new();
+        let mut accumulated_reasoning = String::new();
+        let mut all_tool_records = Vec::new();
+        let mut updated_explainer_ids = Vec::new();
+        let mut continued_after_length = false;
+
+        for turn in 0..self.max_turns {
+            if req.cancel.is_cancelled() {
+                let _ = event_tx.send(TutorStreamEvent::Error {
+                    conversation_id: conv_id,
+                    message: TutorError::Cancelled.to_string(),
+                });
+                return Err(TutorError::Cancelled);
+            }
+
+            debug!(conversation_id = %conv_id, turn = turn + 1, "starting Inkling stream turn");
+
+            let conv_for_cb = conv_id.clone();
+            let resp = match self
+                .client
+                .stream_chat_completion(&messages, &self.tools, &req.cancel, |delta| match delta {
+                    StreamDelta::Thinking(chunk) => {
+                        let _ = event_tx.send(TutorStreamEvent::ThinkingDelta {
+                            conversation_id: conv_for_cb.clone(),
+                            delta: chunk,
+                        });
+                    }
+                    StreamDelta::Text(chunk) => {
+                        let _ = event_tx.send(TutorStreamEvent::TextDelta {
+                            conversation_id: conv_for_cb.clone(),
+                            delta: chunk,
+                        });
+                    }
+                })
+                .await
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    let _ = event_tx.send(TutorStreamEvent::Error {
+                        conversation_id: conv_id,
+                        message: err.to_string(),
+                    });
+                    return Err(err);
+                }
+            };
+
+            if !resp.reasoning.is_empty() {
+                if !accumulated_reasoning.is_empty() {
+                    accumulated_reasoning.push('\n');
+                }
+                accumulated_reasoning.push_str(&resp.reasoning);
+            }
+            let turn_content = if !resp.tool_calls.is_empty()
+                && looks_like_leaked_tool_fragment(&resp.content)
+            {
+                debug!(
+                    conversation_id = %conv_id,
+                    turn = turn + 1,
+                    dropped_bytes = resp.content.len(),
+                    "discarded leaked tool-call fragment from assistant turn text"
+                );
+                String::new()
+            } else {
+                resp.content
+            };
+
+            if !turn_content.is_empty() {
+                if !accumulated_text.is_empty()
+                    && !continued_after_length
+                    && !accumulated_text.ends_with('\n')
+                    && !turn_content.starts_with('\n')
+                {
+                    accumulated_text.push_str("\n\n");
+                }
+                accumulated_text.push_str(&turn_content);
+            }
+
+            let truncated = resp.finish_reason.as_deref() == Some("length");
+
+            if resp.tool_calls.is_empty() && truncated && !continued_after_length {
+                // Cut off mid-answer with nothing to run: ask once for the rest, and the
+                // learner sees one continuous reply.
+                continued_after_length = true;
+                messages.push(ChatCompletionMessage::assistant(turn_content, Vec::new()));
+                messages.push(ChatCompletionMessage::user_text(CONTINUE_NOTE.to_string()));
+                continue;
+            }
+
+            if resp.tool_calls.is_empty() {
+                if truncated {
+                    accumulated_text.push_str(TRUNCATED_NOTE);
+                    let _ = event_tx.send(TutorStreamEvent::TextDelta {
+                        conversation_id: conv_id.clone(),
+                        delta: TRUNCATED_NOTE.to_string(),
+                    });
+                }
+                let message_id = Uuid::new_v4().to_string();
+                let _ = event_tx.send(TutorStreamEvent::Done {
+                    conversation_id: conv_id,
+                    message_id: message_id.clone(),
+                });
+                return Ok(TurnOutput {
+                    message_id,
+                    content: accumulated_text,
+                    reasoning: if accumulated_reasoning.is_empty() {
+                        None
+                    } else {
+                        Some(accumulated_reasoning)
+                    },
+                    tool_calls: all_tool_records,
+                    turns_used: turn + 1,
+                    updated_explainer_ids,
+                });
+            }
+
+            messages.push(ChatCompletionMessage::assistant(
+                turn_content,
+                resp.tool_calls.clone(),
+            ));
+
+            for tc in resp.tool_calls {
+                if req.cancel.is_cancelled() {
+                    let _ = event_tx.send(TutorStreamEvent::Error {
+                        conversation_id: conv_id,
+                        message: TutorError::Cancelled.to_string(),
+                    });
+                    return Err(TutorError::Cancelled);
+                }
+
+                let tool_name = tc.function.name.trim().to_string();
+                let _ = event_tx.send(TutorStreamEvent::ToolStarted {
+                    conversation_id: conv_id.clone(),
+                    tool_id: tc.id.clone(),
+                    name: tool_name.clone(),
+                });
+
+                let outcome = match parse_tool_arguments(&tc.function.arguments) {
+                    Ok(args_val) => {
+                        execute_tool(&tc.id, &tool_name, &args_val, host).await
+                    }
+                    Err(parse_err) if truncated => {
+                        warn!(conversation_id = %conv_id, tool = %tool_name, "tool call cut off by the token limit");
+                        let msg = format!(
+                            "Your '{tool_name}' call was cut off by the token limit, so its JSON is incomplete ({parse_err}). Nothing was saved. Retry with the same call but a shorter payload: less prose in the HTML, fewer or smaller sections, compact CSS and JS."
+                        );
+                        tool_error_outcome(&tc.id, &tool_name, &msg)
+                    }
+                    Err(parse_err) => {
+                        warn!(
+                            conversation_id = %conv_id,
+                            tool = %tool_name,
+                            error = %parse_err,
+                            "malformed tool call JSON; returning compact repair guidance"
+                        );
+                        let compact = json!({
+                            "ok": false,
+                            "error": format!(
+                                "Malformed JSON arguments for tool '{tool_name}': {parse_err}. Please retry with a single valid JSON object matching the schema."
+                            )
+                        })
+                        .to_string();
+                        ToolOutcome {
+                            compact_json: compact,
+                            record: ToolCallRecord {
+                                id: tc.id.clone(),
+                                name: tool_name.clone(),
+                                summary: format!("Invalid JSON arguments ({parse_err}); asked model to self-repair"),
+                                explainer_id: None,
+                                ok: false,
+                            },
+                            updated_explainer: None,
+                            library_changed: false,
+                        }
+                    }
+                };
+
+                all_tool_records.push(outcome.record.clone());
+                let _ = event_tx.send(TutorStreamEvent::ToolFinished {
+                    conversation_id: conv_id.clone(),
+                    record: outcome.record,
+                });
+
+                if let Some((explainer_id, slug, version)) = outcome.updated_explainer {
+                    if !updated_explainer_ids.contains(&explainer_id) {
+                        updated_explainer_ids.push(explainer_id.clone());
+                    }
+                    let _ = event_tx.send(TutorStreamEvent::ExplainerUpdated {
+                        conversation_id: conv_id.clone(),
+                        explainer_id,
+                        slug,
+                        version,
+                    });
+                }
+
+                if outcome.library_changed {
+                    let _ = event_tx.send(TutorStreamEvent::LibraryChanged {
+                        conversation_id: conv_id.clone(),
+                    });
+                }
+
+                messages.push(ChatCompletionMessage::tool_result(
+                    tc.id,
+                    tool_name,
+                    outcome.compact_json,
+                ));
+            }
+        }
+
+        let err = TutorError::MaxTurnsExceeded(self.max_turns);
+        let _ = event_tx.send(TutorStreamEvent::Error {
+            conversation_id: conv_id,
+            message: err.to_string(),
+        });
+        Err(err)
+    }
+}
+
+struct ToolOutcome {
+    compact_json: String,
+    record: ToolCallRecord,
+    updated_explainer: Option<(String, String, i64)>,
+    library_changed: bool,
+}
+
+fn build_user_message(user_text: &str, attachments: &[ProcessedAttachment]) -> ChatCompletionMessage {
+    let mut text = user_text.trim().to_string();
+    let mut image_uris = Vec::new();
+
+    for att in attachments {
+        for uri in &att.image_data_uris {
+            image_uris.push(uri.clone());
+        }
+
+        let kind_label = match att.kind {
+            AttachmentKind::Image => "image",
+            AttachmentKind::Pdf => "pdf",
+            AttachmentKind::Text => "text",
+        };
+
+        if let Some(extracted) = &att.extracted_text {
+            if !extracted.trim().is_empty() {
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+                let page_attr = att
+                    .page_count
+                    .map(|p| format!(" pages=\"{p}\""))
+                    .unwrap_or_default();
+                text.push_str(&format!(
+                    "<attachment filename=\"{}\" kind=\"{kind_label}\"{page_attr}>\n{}\n</attachment>",
+                    att.filename,
+                    extracted.trim()
+                ));
+            }
+        } else if att.kind == AttachmentKind::Image {
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(&format!(
+                "[Attached image: {} ({} bytes)]",
+                att.filename, att.byte_size
+            ));
+        }
+    }
+
+    if text.is_empty() && !image_uris.is_empty() {
+        text = "Please analyze the attached study material.".to_string();
+    }
+
+    ChatCompletionMessage::user_multimodal(text, &image_uris)
+}
+
+fn parse_tool_arguments(raw: &str) -> Result<Value, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Value::Object(serde_json::Map::new()));
+    }
+
+    let first_try = serde_json::from_str::<Value>(trimmed);
+    let parsed = match first_try {
+        Ok(val) => val,
+        Err(first_err) => {
+            if let Some(unfenced) = strip_json_code_fence(trimmed) {
+                serde_json::from_str::<Value>(unfenced)
+                    .map_err(|_| first_err.to_string())?
+            } else {
+                return Err(first_err.to_string());
+            }
+        }
+    };
+
+    if !parsed.is_object() {
+        return Err("tool arguments must be a JSON object".to_string());
+    }
+    Ok(parsed)
+}
+
+fn strip_json_code_fence(input: &str) -> Option<&str> {
+    let rest = input.strip_prefix("```")?;
+    let after_lang = rest.find('\n').map(|idx| &rest[idx + 1..])?;
+    let body = after_lang.trim_end().strip_suffix("```")?;
+    Some(body.trim())
+}
+
+async fn execute_tool(
+    tool_id: &str,
+    tool_name: &str,
+    args: &Value,
+    host: &dyn TutorHost,
+) -> ToolOutcome {
+    match tool_name {
+        TOOL_CREATE_EXPLAINER => match parse_create_explainer_args(args) {
+            Ok((req, warnings)) => match host.create_explainer(req).await {
+                Ok(res) => ToolOutcome {
+                    compact_json: json!({
+                        "ok": true,
+                        "explainerId": res.explainer_id,
+                        "slug": res.slug,
+                        "title": res.title,
+                        "version": res.version,
+                        "subject": res.subject_name,
+                        "topic": res.topic_name,
+                        "sanitizerWarnings": warnings,
+                    })
+                    .to_string(),
+                    record: ToolCallRecord {
+                        id: tool_id.to_string(),
+                        name: tool_name.to_string(),
+                        summary: format!("Created explainer \"{}\" (v{})", res.title, res.version),
+                        explainer_id: Some(res.explainer_id.clone()),
+                        ok: true,
+                    },
+                    updated_explainer: Some((res.explainer_id, res.slug, res.version)),
+                    library_changed: true,
+                },
+                Err(err) => tool_error_outcome(tool_id, tool_name, &err.to_string()),
+            },
+            Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
+        },
+        TOOL_PATCH_EXPLAINER => match parse_patch_explainer_args(args) {
+            Ok((req, warnings)) => match host.patch_explainer(req).await {
+                Ok(res) => ToolOutcome {
+                    compact_json: json!({
+                        "ok": true,
+                        "explainerId": res.explainer_id,
+                        "slug": res.slug,
+                        "title": res.title,
+                        "version": res.version,
+                        "sanitizerWarnings": warnings,
+                    })
+                    .to_string(),
+                    record: ToolCallRecord {
+                        id: tool_id.to_string(),
+                        name: tool_name.to_string(),
+                        summary: format!("Updated explainer \"{}\" to v{}", res.title, res.version),
+                        explainer_id: Some(res.explainer_id.clone()),
+                        ok: true,
+                    },
+                    updated_explainer: Some((res.explainer_id, res.slug, res.version)),
+                    library_changed: true,
+                },
+                Err(err) => tool_error_outcome(tool_id, tool_name, &err.to_string()),
+            },
+            Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
+        },
+        TOOL_CREATE_QUIZ => match parse_create_quiz_args(args) {
+            Ok(req) => {
+                let q_count = req.questions.len();
+                match host.create_quiz(req).await {
+                    Ok(res) => ToolOutcome {
+                        compact_json: json!({
+                            "ok": true,
+                            "explainerId": res.explainer_id,
+                            "slug": res.slug,
+                            "title": res.title,
+                            "version": res.version,
+                            "questionCount": q_count,
+                        })
+                        .to_string(),
+                        record: ToolCallRecord {
+                            id: tool_id.to_string(),
+                            name: tool_name.to_string(),
+                            summary: format!(
+                                "Created quiz \"{}\" ({q_count} questions)",
+                                res.title
+                            ),
+                            explainer_id: Some(res.explainer_id.clone()),
+                            ok: true,
+                        },
+                        updated_explainer: Some((res.explainer_id, res.slug, res.version)),
+                        library_changed: true,
+                    },
+                    Err(err) => tool_error_outcome(tool_id, tool_name, &err.to_string()),
+                }
+            }
+            Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
+        },
+        TOOL_CREATE_FLASHCARDS => match parse_create_flashcards_args(args) {
+            Ok(req) => match host.create_flashcards(req).await {
+                Ok(res) => {
+                    let count = res.card_ids.len();
+                    let updated = if res.deck_created {
+                        res.slug.clone().map(|slug| {
+                            (
+                                res.explainer_id.clone(),
+                                slug,
+                                res.version.unwrap_or(1),
+                            )
+                        })
+                    } else {
+                        None
+                    };
+                    ToolOutcome {
+                        compact_json: json!({
+                            "ok": true,
+                            "explainerId": res.explainer_id,
+                            "slug": res.slug,
+                            "version": res.version,
+                            "cardCount": count,
+                            "deckCreated": res.deck_created,
+                        })
+                        .to_string(),
+                        record: ToolCallRecord {
+                            id: tool_id.to_string(),
+                            name: tool_name.to_string(),
+                            summary: format!("Created {count} SM-2 flashcards"),
+                            explainer_id: Some(res.explainer_id),
+                            ok: true,
+                        },
+                        updated_explainer: updated,
+                        library_changed: true,
+                    }
+                }
+                Err(err) => tool_error_outcome(tool_id, tool_name, &err.to_string()),
+            },
+            Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
+        },
+        TOOL_ORGANIZE_LIBRARY => match parse_organize_library_args(args) {
+            Ok(req) => match host.organize_library(req).await {
+                Ok(res) => ToolOutcome {
+                    compact_json: json!({
+                        "ok": true,
+                        "explainerId": res.explainer_id,
+                        "subject": res.subject_name,
+                        "topic": res.topic_name,
+                        "tags": res.tags,
+                        "pinned": res.pinned,
+                    })
+                    .to_string(),
+                    record: ToolCallRecord {
+                        id: tool_id.to_string(),
+                        name: tool_name.to_string(),
+                        summary: format!(
+                            "Organized explainer into {}/{}",
+                            res.subject_name.as_deref().unwrap_or("Unfiled"),
+                            res.topic_name.as_deref().unwrap_or("General")
+                        ),
+                        explainer_id: Some(res.explainer_id),
+                        ok: true,
+                    },
+                    updated_explainer: None,
+                    library_changed: true,
+                },
+                Err(err) => tool_error_outcome(tool_id, tool_name, &err.to_string()),
+            },
+            Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
+        },
+        TOOL_LINK_CONCEPTS => match parse_link_concepts_args(args) {
+            Ok(req) => match host.link_concepts(req).await {
+                Ok(res) => ToolOutcome {
+                    compact_json: json!({
+                        "ok": true,
+                        "sourceId": res.source_id,
+                        "targetId": res.target_id,
+                        "relation": res.relation.as_str(),
+                    })
+                    .to_string(),
+                    record: ToolCallRecord {
+                        id: tool_id.to_string(),
+                        name: tool_name.to_string(),
+                        summary: format!(
+                            "Linked {} --[{}]--> {}",
+                            res.source_id,
+                            res.relation.as_str(),
+                            res.target_id
+                        ),
+                        explainer_id: Some(res.source_id),
+                        ok: true,
+                    },
+                    updated_explainer: None,
+                    library_changed: true,
+                },
+                Err(err) => tool_error_outcome(tool_id, tool_name, &err.to_string()),
+            },
+            Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
+        },
+        TOOL_SEARCH_LIBRARY => match parse_search_library_args(args) {
+            Ok(query) => match host.search_library(query).await {
+                Ok(hits) => {
+                    let count = hits.len();
+                    let compact_hits: Vec<Value> = hits
+                        .into_iter()
+                        .take(15)
+                        .map(|h| {
+                            json!({
+                                "type": h.hit_type,
+                                "id": h.id,
+                                "explainerId": h.explainer_id,
+                                "slug": h.slug,
+                                "title": h.title,
+                                "snippet": h.snippet,
+                                "subject": h.subject_name,
+                                "topic": h.topic_name,
+                                "mastery": h.mastery_score,
+                            })
+                        })
+                        .collect();
+                    ToolOutcome {
+                        compact_json: json!({
+                            "ok": true,
+                            "count": count,
+                            "hits": compact_hits,
+                        })
+                        .to_string(),
+                        record: ToolCallRecord {
+                            id: tool_id.to_string(),
+                            name: tool_name.to_string(),
+                            summary: format!("Found {count} library result(s)"),
+                            explainer_id: None,
+                            ok: true,
+                        },
+                        updated_explainer: None,
+                        library_changed: false,
+                    }
+                }
+                Err(err) => tool_error_outcome(tool_id, tool_name, &err.to_string()),
+            },
+            Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
+        },
+        TOOL_GET_EXPLAINER => match parse_get_explainer_args(args) {
+            Ok(id) => match host.get_explainer(&id).await {
+                Ok(read_res) => {
+                    let html = truncate_utf8(&read_res.html, MAX_GET_EXPLAINER_HTML_BYTES);
+                    let links: Vec<Value> = read_res
+                        .detail
+                        .links
+                        .iter()
+                        .map(|l| {
+                            json!({
+                                "targetId": l.target_id,
+                                "targetTitle": l.target_title,
+                                "relation": l.relation.as_str(),
+                            })
+                        })
+                        .collect();
+                    ToolOutcome {
+                        compact_json: json!({
+                            "ok": true,
+                            "explainerId": read_res.detail.summary.id,
+                            "slug": read_res.detail.summary.slug,
+                            "title": read_res.detail.summary.title,
+                            "kind": read_res.detail.summary.kind.as_str(),
+                            "difficulty": read_res.detail.summary.difficulty.as_str(),
+                            "summary": read_res.detail.summary.summary,
+                            "subject": read_res.detail.summary.subject_name,
+                            "topic": read_res.detail.summary.topic_name,
+                            "tags": read_res.detail.summary.tags,
+                            "version": read_res.detail.summary.current_version,
+                            "mastery": read_res.detail.summary.mastery_score,
+                            "flashcardCount": read_res.detail.flashcards.len(),
+                            "links": links,
+                            "html": html,
+                        })
+                        .to_string(),
+                        record: ToolCallRecord {
+                            id: tool_id.to_string(),
+                            name: tool_name.to_string(),
+                            summary: format!(
+                                "Inspected explainer \"{}\" (v{})",
+                                read_res.detail.summary.title,
+                                read_res.detail.summary.current_version
+                            ),
+                            explainer_id: Some(read_res.detail.summary.id),
+                            ok: true,
+                        },
+                        updated_explainer: None,
+                        library_changed: false,
+                    }
+                }
+                Err(err) => tool_error_outcome(tool_id, tool_name, &err.to_string()),
+            },
+            Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
+        },
+        TOOL_SAVE_LEARNER_PROFILE => match parse_save_learner_profile_args(args) {
+            Ok(req) => match host.save_learner_profile(req).await {
+                Ok(profile) => ToolOutcome {
+                    compact_json: json!({
+                        "ok": true,
+                        "profile": {
+                            "who": profile.who,
+                            "location": profile.location,
+                            "useCase": profile.use_case,
+                            "level": profile.level,
+                            "answerLength": profile.answer_length,
+                            "sources": profile.sources,
+                            "hates": profile.hates,
+                            "risk": profile.risk,
+                            "language": profile.language,
+                        },
+                    })
+                    .to_string(),
+                    record: ToolCallRecord {
+                        id: tool_id.to_string(),
+                        name: tool_name.to_string(),
+                        summary: format!("Saved learner profile ({}, {})", profile.who, profile.location),
+                        explainer_id: None,
+                        ok: true,
+                    },
+                    updated_explainer: None,
+                    library_changed: false,
+                },
+                Err(err) => tool_error_outcome(tool_id, tool_name, &err),
+            },
+            Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
+        },
+        TOOL_LOG_MASTERY => match parse_log_mastery_args(args) {
+            Ok(req) => match host.log_mastery(req).await {
+                Ok(res) => ToolOutcome {
+                    compact_json: json!({
+                        "ok": true,
+                        "explainerId": res.explainer_id,
+                        "masteryScore": res.mastery_score,
+                    })
+                    .to_string(),
+                    record: ToolCallRecord {
+                        id: tool_id.to_string(),
+                        name: tool_name.to_string(),
+                        summary: format!(
+                            "Logged mastery {:.0}%",
+                            res.mastery_score * 100.0
+                        ),
+                        explainer_id: Some(res.explainer_id),
+                        ok: true,
+                    },
+                    updated_explainer: None,
+                    library_changed: true,
+                },
+                Err(err) => tool_error_outcome(tool_id, tool_name, &err.to_string()),
+            },
+            Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
+        },
+        unknown => tool_error_outcome(
+            tool_id,
+            tool_name,
+            &format!("unknown tool '{unknown}'; choose one of the declared Didactum tools"),
+        ),
+    }
+}
+
+fn tool_error_outcome(tool_id: &str, tool_name: &str, error_msg: &str) -> ToolOutcome {
+    ToolOutcome {
+        compact_json: json!({
+            "ok": false,
+            "error": error_msg,
+        })
+        .to_string(),
+        record: ToolCallRecord {
+            id: tool_id.to_string(),
+            name: tool_name.to_string(),
+            summary: format!("Tool error: {error_msg}"),
+            explainer_id: None,
+            ok: false,
+        },
+        updated_explainer: None,
+        library_changed: false,
+    }
+}
+
+fn truncate_utf8(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}<!-- truncated at {} bytes -->", &input[..end], end)
+}
+
+/// Detects leaked raw tool-call JSON / XML fragments that some local reasoning models (such as
+/// Qwen4) emit inside `delta.content` on the same turn as structured `tool_calls`. Only invoked
+/// when `resp.tool_calls` is non-empty, so ordinary final answers teaching JSON or code are
+/// never filtered.
+fn looks_like_leaked_tool_fragment(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return true;
+    }
+    if t.contains("<tool_call")
+        || t.contains("</tool_call")
+        || t.contains("<function=")
+        || t.contains("</function>")
+    {
+        return true;
+    }
+    if t.ends_with("}]") || t.ends_with("\"}") || t.ends_with("}}") || t.ends_with("]}") {
+        return true;
+    }
+    if (t.starts_with('{') || t.starts_with('[')) && t.contains("\":") {
+        return true;
+    }
+    if t.contains("\", \"") && t.contains("\":") {
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use protocol::types::{SearchHit, SearchQuery};
+
+    use super::*;
+    use crate::client::InklingClientConfig;
+    use crate::tools::*;
+
+    /// Answers each request with the next `(content, finish_reason)`; returns the base URL and
+    /// every request body seen.
+    async fn serve(script: Vec<(&'static str, &'static str)>) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        tokio::spawn(async move {
+            for (content, reason) in script {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let body = loop {
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    raw.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&raw).to_string();
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let want: usize = head
+                            .lines()
+                            .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap()))
+                            .unwrap_or(0);
+                        if body.len() >= want {
+                            break body.to_string();
+                        }
+                    }
+                    assert!(n > 0, "client closed early");
+                };
+                log.lock().unwrap().push(body);
+                let event = json!({"choices":[{"delta":{"content": content},"finish_reason": reason}]});
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {event}\n\ndata: [DONE]\n\n"
+                );
+                sock.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        (url, seen)
+    }
+
+    struct Quiet;
+    impl TutorHost for Quiet {
+        fn list_library_outline(&self) -> BoxFuture<'_, Result<LibraryOutline, TutorError>> {
+            Box::pin(async { Ok(LibraryOutline::default()) })
+        }
+        fn create_explainer(&self, _: CreateExplainerRequest) -> BoxFuture<'_, Result<ExplainerWriteResult, TutorError>> { unused() }
+        fn patch_explainer(&self, _: PatchExplainerRequest) -> BoxFuture<'_, Result<ExplainerWriteResult, TutorError>> { unused() }
+        fn create_quiz(&self, _: CreateQuizRequest) -> BoxFuture<'_, Result<ExplainerWriteResult, TutorError>> { unused() }
+        fn create_flashcards(&self, _: CreateFlashcardsRequest) -> BoxFuture<'_, Result<FlashcardsWriteResult, TutorError>> { unused() }
+        fn organize_library(&self, _: OrganizeLibraryRequest) -> BoxFuture<'_, Result<OrganizeLibraryResult, TutorError>> { unused() }
+        fn link_concepts(&self, _: LinkConceptsRequest) -> BoxFuture<'_, Result<LinkConceptsResult, TutorError>> { unused() }
+        fn search_library(&self, _: SearchQuery) -> BoxFuture<'_, Result<Vec<SearchHit>, TutorError>> { unused() }
+        fn get_explainer(&self, _: &str) -> BoxFuture<'_, Result<ExplainerReadResult, TutorError>> { unused() }
+        fn log_mastery(&self, _: LogMasteryRequest) -> BoxFuture<'_, Result<LogMasteryResult, TutorError>> { unused() }
+    }
+    fn unused<T: Send + 'static>() -> BoxFuture<'static, Result<T, TutorError>> {
+        Box::pin(async { Err(TutorError::Host("unused in this test".into())) })
+    }
+
+    async fn run(script: Vec<(&'static str, &'static str)>) -> (TurnOutput, Vec<String>) {
+        let (url, seen) = serve(script).await;
+        let engine = TutorEngine::new(InklingClient::new(InklingClientConfig::new(url, "", "m")));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let out = engine
+            .run_turn(
+                TurnRequest {
+                    conversation_id: "c".into(),
+                    history: Vec::new(),
+                    user_text: "explain".into(),
+                    attachments: Vec::new(),
+                    active_explainer: None,
+                    cancel: CancelToken::new(),
+                },
+                &Quiet,
+                &tx,
+            )
+            .await
+            .unwrap();
+        let bodies = seen.lock().unwrap().clone();
+        (out, bodies)
+    }
+
+    #[tokio::test]
+    async fn a_reply_cut_at_the_token_limit_is_continued_once_then_flagged() {
+        let (out, bodies) = run(vec![("Part one. ", "length"), ("Part two.", "stop")]).await;
+        assert_eq!(out.content, "Part one. Part two.");
+        assert_eq!(out.turns_used, 2);
+        assert!(bodies[1].contains("Continue exactly where you stopped"), "{}", bodies[1]);
+        assert!(bodies[0].contains("[LEARNER PROFILE]"), "profile reaches the system prompt");
+
+        let (out, _) = run(vec![("Part one. ", "length"), ("Part two, still long", "length")]).await;
+        assert!(out.content.starts_with("Part one. Part two, still long"));
+        assert!(out.content.ends_with("and I will pick up from here.)_"), "{}", out.content);
+    }
+
+    #[tokio::test]
+    async fn save_learner_profile_reaches_the_host_and_reports_back_or_asks_for_the_missing_answers() {
+        let ok = execute_tool(
+            "t1",
+            TOOL_SAVE_LEARNER_PROFILE,
+            &json!({"who": "nurse", "location": "Dallas", "use_case": "boards"}),
+            &Quiet,
+        )
+        .await;
+        let v: Value = serde_json::from_str(&ok.compact_json).unwrap();
+        assert_eq!((v["ok"].clone(), v["profile"]["location"].clone()), (json!(true), json!("Dallas")));
+        assert!(ok.record.ok && !ok.library_changed);
+
+        let missing = execute_tool("t2", TOOL_SAVE_LEARNER_PROFILE, &json!({"who": "nurse"}), &Quiet).await;
+        assert!(!missing.record.ok);
+        assert!(missing.compact_json.contains("location"), "{}", missing.compact_json);
+    }
+
+    #[tokio::test]
+    async fn leaked_tool_call_json_fragment_on_tool_turn_is_dropped_before_final_answer() {
+        assert!(looks_like_leaked_tool_fragment(
+            r#"...more water (current) will flow.", "concept": "ohms-law-relationships"}]}]"#
+        ));
+        assert!(looks_like_leaked_tool_fragment(r#"<tool_call>{"name":"create_quiz"}</tool_call>"#));
+        assert!(!looks_like_leaked_tool_fragment("Let me build an interactive Ohm's Law lesson."));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let events = [
+                json!({
+                    "choices": [{
+                        "delta": {
+                            "content": r#"...more water (current) will flow.", "concept": "ohms-law"}]}]"#,
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {
+                                    "name": TOOL_SAVE_LEARNER_PROFILE,
+                                    "arguments": r#"{"who":"student","location":"Chicago","use_case":"physics"}"#
+                                }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                }),
+                json!({
+                    "choices": [{
+                        "delta": { "content": "ANSWER: Voltage pushes current through resistance (I = V / R)." },
+                        "finish_reason": "stop"
+                    }]
+                }),
+            ];
+            for event in events {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {event}\n\ndata: [DONE]\n\n"
+                );
+                sock.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+
+        let engine = TutorEngine::new(InklingClient::new(InklingClientConfig::new(url, "", "qwen4")));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let out = engine
+            .run_turn(
+                TurnRequest {
+                    conversation_id: "c-qwen4".into(),
+                    history: Vec::new(),
+                    user_text: "teach me ohm's law".into(),
+                    attachments: Vec::new(),
+                    active_explainer: None,
+                    cancel: CancelToken::new(),
+                },
+                &Quiet,
+                &tx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.turns_used, 2);
+        assert_eq!(out.content, "ANSWER: Voltage pushes current through resistance (I = V / R).");
+    }
+}

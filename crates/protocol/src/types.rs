@@ -1,0 +1,525 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExplainerKind {
+    Lesson,
+    Quiz,
+    Flashcards,
+    Explainer,
+    Cheatsheet,
+}
+
+impl ExplainerKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Lesson => "lesson",
+            Self::Quiz => "quiz",
+            Self::Flashcards => "flashcards",
+            Self::Explainer => "explainer",
+            Self::Cheatsheet => "cheatsheet",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "lesson" => Some(Self::Lesson),
+            "quiz" => Some(Self::Quiz),
+            "flashcards" | "flashcard" => Some(Self::Flashcards),
+            "explainer" | "interactive" => Some(Self::Explainer),
+            "cheatsheet" | "summary" | "reference" => Some(Self::Cheatsheet),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Difficulty {
+    Introductory,
+    Intermediate,
+    Advanced,
+}
+
+impl Difficulty {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Introductory => "introductory",
+            Self::Intermediate => "intermediate",
+            Self::Advanced => "advanced",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "introductory" | "beginner" | "easy" => Self::Introductory,
+            "advanced" | "hard" => Self::Advanced,
+            _ => Self::Intermediate,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Subject {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    pub color: String,
+    pub icon: String,
+    pub sort_order: i64,
+    pub explainer_count: i64,
+    pub topics: Vec<Topic>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Topic {
+    pub id: String,
+    pub subject_id: String,
+    pub slug: String,
+    pub name: String,
+    pub sort_order: i64,
+    pub explainer_count: i64,
+    pub mastery_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplainerSummary {
+    pub id: String,
+    pub slug: String,
+    pub title: String,
+    pub kind: ExplainerKind,
+    pub difficulty: Difficulty,
+    pub summary: String,
+    pub subject_id: Option<String>,
+    pub subject_name: Option<String>,
+    pub subject_color: Option<String>,
+    pub topic_id: Option<String>,
+    pub topic_name: Option<String>,
+    pub tags: Vec<String>,
+    pub pinned: bool,
+    pub mastery_score: f64,
+    pub current_version: i64,
+    pub due_cards: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub last_studied_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplainerDetail {
+    #[serde(flatten)]
+    pub summary: ExplainerSummary,
+    pub state: Value,
+    pub state_revision: i64,
+    pub store: Value,
+    pub versions: Vec<ExplainerVersion>,
+    pub links: Vec<ExplainerLink>,
+    pub flashcards: Vec<Flashcard>,
+    pub recent_quizzes: Vec<QuizAttempt>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplainerVersion {
+    pub version: i64,
+    pub note: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkRelation {
+    Prerequisite,
+    Related,
+    NextStep,
+    DeepDive,
+}
+
+impl LinkRelation {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Prerequisite => "prerequisite",
+            Self::Related => "related",
+            Self::NextStep => "next_step",
+            Self::DeepDive => "deep_dive",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "prerequisite" | "prereq" => Self::Prerequisite,
+            "next_step" | "next" => Self::NextStep,
+            "deep_dive" | "deeper" => Self::DeepDive,
+            _ => Self::Related,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplainerLink {
+    pub source_id: String,
+    pub target_id: String,
+    pub target_slug: String,
+    pub target_title: String,
+    pub target_kind: ExplainerKind,
+    pub target_mastery: f64,
+    pub relation: LinkRelation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchScope {
+    All,
+    Explainers,
+    Flashcards,
+    Messages,
+    Attachments,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchQuery {
+    pub q: String,
+    pub scope: Option<SearchScope>,
+    pub subject: Option<String>,
+    pub topic: Option<String>,
+    pub kind: Option<ExplainerKind>,
+    pub tag: Option<String>,
+    pub due_only: bool,
+    pub pinned_only: bool,
+    pub max_mastery: Option<f64>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchHit {
+    pub hit_type: String,
+    pub id: String,
+    pub explainer_id: Option<String>,
+    pub conversation_id: Option<String>,
+    pub slug: Option<String>,
+    pub title: String,
+    pub snippet: String,
+    pub subject_name: Option<String>,
+    pub topic_name: Option<String>,
+    pub kind: Option<ExplainerKind>,
+    pub tags: Vec<String>,
+    pub mastery_score: Option<f64>,
+    pub rank: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Flashcard {
+    pub id: String,
+    pub explainer_id: String,
+    pub explainer_title: Option<String>,
+    pub front: String,
+    pub back: String,
+    pub hint: Option<String>,
+    pub ease_factor: f64,
+    pub interval_days: i64,
+    pub repetitions: i64,
+    pub lapses: i64,
+    pub due_at: i64,
+    pub last_reviewed_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlashcardRating {
+    Again = 1,
+    Hard = 2,
+    Good = 3,
+    Easy = 4,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuizAttempt {
+    pub id: String,
+    pub explainer_id: String,
+    pub score: f64,
+    pub correct_count: i64,
+    pub total_count: i64,
+    pub missed_concepts: Vec<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StudyStats {
+    pub total_explainers: i64,
+    pub total_subjects: i64,
+    pub total_flashcards: i64,
+    pub due_flashcards: i64,
+    pub average_mastery: f64,
+    pub total_quizzes_taken: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Conversation {
+    pub id: String,
+    pub title: String,
+    pub subject_id: Option<String>,
+    pub active_explainer_id: Option<String>,
+    pub message_count: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCallRecord {
+    pub id: String,
+    pub name: String,
+    pub summary: String,
+    pub explainer_id: Option<String>,
+    pub ok: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentRecord {
+    pub id: String,
+    pub conversation_id: Option<String>,
+    pub message_id: Option<String>,
+    pub filename: String,
+    pub mime_type: String,
+    pub byte_size: i64,
+    pub sha256: String,
+    pub storage_path: String,
+    pub extracted_text: Option<String>,
+    pub page_count: Option<i64>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMessage {
+    pub id: String,
+    pub conversation_id: String,
+    pub role: String,
+    pub content: String,
+    pub reasoning: Option<String>,
+    pub tool_calls: Vec<ToolCallRecord>,
+    pub attachments: Vec<AttachmentRecord>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HardwareProfile {
+    pub arch: String,
+    pub is_apple_silicon: bool,
+    pub macos_version: String,
+    pub total_ram_gb: f64,
+    pub recommended_ram_budget_gb: f64,
+    pub free_disk_gb: f64,
+    pub tier: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelCatalogItem {
+    pub id: String,
+    pub display_name: String,
+    pub repo_id: String,
+    pub family: String,
+    pub size_gb: f64,
+    pub min_ram_gb: u32,
+    pub supports_vision: bool,
+    pub recommended_for_host: bool,
+    pub fit_label: String,
+    pub installed: bool,
+    pub local_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OmlxStatus {
+    pub installed: bool,
+    pub install_source: Option<String>,
+    pub binary_path: Option<String>,
+    #[serde(default)]
+    pub omlx_version: Option<String>,
+    pub running: bool,
+    pub loading: bool,
+    pub offline_mode: bool,
+    pub base_url: Option<String>,
+    pub active_model: Option<String>,
+    pub loaded_models: Vec<String>,
+    pub hardware: HardwareProfile,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OmlxUpdateInfo {
+    pub installed_version: Option<String>,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    pub release_url: Option<String>,
+    pub release_notes: Option<String>,
+    pub managed_by_didactum: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct KioskStatus {
+    pub active: bool,
+    pub has_password: bool,
+    pub auto_enter: bool,
+    pub locked_until_ms: Option<i64>,
+    pub failed_attempts: u32,
+    pub supported: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LearnerProfile {
+    #[serde(default)]
+    pub configured: bool,
+    #[serde(default = "default_who")]
+    pub who: String,
+    #[serde(default = "default_location")]
+    pub location: String,
+    #[serde(default = "default_use_case")]
+    pub use_case: String,
+    #[serde(default = "default_level")]
+    pub level: String,
+    #[serde(default = "default_answer_length")]
+    pub answer_length: String,
+    #[serde(default = "default_sources")]
+    pub sources: String,
+    #[serde(default = "default_hates")]
+    pub hates: String,
+    #[serde(default = "default_risk")]
+    pub risk: String,
+    #[serde(default = "default_language")]
+    pub language: String,
+}
+
+fn default_who() -> String {
+    "student, late teen, Chicago".to_string()
+}
+fn default_location() -> String {
+    "Chicago, IL".to_string()
+}
+fn default_use_case() -> String {
+    "learning and building deep mastery".to_string()
+}
+fn default_level() -> String {
+    "beginner".to_string()
+}
+fn default_answer_length() -> String {
+    "short, 5 lines max".to_string()
+}
+fn default_sources() -> String {
+    "official sites first".to_string()
+}
+fn default_hates() -> String {
+    "generic answers, old info".to_string()
+}
+fn default_risk() -> String {
+    "medium, tell me the odds".to_string()
+}
+fn default_language() -> String {
+    "English".to_string()
+}
+
+impl Default for LearnerProfile {
+    fn default() -> Self {
+        Self {
+            configured: false,
+            who: default_who(),
+            location: default_location(),
+            use_case: default_use_case(),
+            level: default_level(),
+            answer_length: default_answer_length(),
+            sources: default_sources(),
+            hates: default_hates(),
+            risk: default_risk(),
+            language: default_language(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallProgress {
+    pub stage: String,
+    pub message: String,
+    pub percent: Option<f64>,
+    pub bytes_done: Option<u64>,
+    pub bytes_total: Option<u64>,
+    pub done: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TutorStreamEvent {
+    ThinkingDelta {
+        conversation_id: String,
+        delta: String,
+    },
+    TextDelta {
+        conversation_id: String,
+        delta: String,
+    },
+    ToolStarted {
+        conversation_id: String,
+        tool_id: String,
+        name: String,
+    },
+    ToolFinished {
+        conversation_id: String,
+        record: ToolCallRecord,
+    },
+    ExplainerUpdated {
+        conversation_id: String,
+        explainer_id: String,
+        slug: String,
+        version: i64,
+    },
+    LibraryChanged {
+        conversation_id: String,
+    },
+    Done {
+        conversation_id: String,
+        message_id: String,
+    },
+    Error {
+        conversation_id: String,
+        message: String,
+    },
+}
+
+/// Bootstrap payload injected into sandboxed explainer HTML as `window.__DIDACTUM__`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IframeBootstrap {
+    pub protocol: u32,
+    pub app_origins: Vec<String>,
+    pub explainer_id: String,
+    pub slug: String,
+    pub version: i64,
+    pub theme: String,
+    pub state: Value,
+    pub store: Value,
+    /// BCP 47 language tag the explainer should render in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
+    /// Text direction, `ltr` or `rtl`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
+}

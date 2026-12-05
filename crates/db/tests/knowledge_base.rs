@@ -1,0 +1,636 @@
+use std::time::Instant;
+
+use db::{
+    export_standalone_html, extract_plain_text, parse_search_query, AppendMessageInput,
+    CreateExplainerInput, DbError, DidactumDb, MasteryBand, NewFlashcard, OrganizeExplainerInput,
+    SaveAttachmentInput, EASE_FLOOR,
+};
+use protocol::types::{
+    Difficulty, ExplainerKind, FlashcardRating, LinkRelation, SearchQuery, SearchScope,
+    ToolCallRecord,
+};
+use serde_json::json;
+use tempfile::tempdir;
+
+#[test]
+fn wal_db_taxonomy_explainer_lifecycle_and_fts_sync() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("didactum.sqlite");
+    let db = DidactumDb::open(&db_path).expect("open wal db");
+
+    // Auto-creates subject & topic, extracts HTML text, deduplicates slugs.
+    let e1 = db
+        .create_explainer(CreateExplainerInput {
+            title: "Wave-Particle Duality".to_string(),
+            kind: ExplainerKind::Explainer,
+            difficulty: Difficulty::Intermediate,
+            summary: "Photons exhibit both wave interference and particle quanta.".to_string(),
+            subject: Some("Physics".to_string()),
+            topic: Some("Quantum Mechanics".to_string()),
+            tags: vec!["optics".to_string(), "quanta".to_string()],
+            pinned: true,
+            html_body: "<html><head><style>.h{color:red}</style><script>bad()</script></head>\
+                        <body><h1>Double Slit</h1><p>Interference fringes emerge.</p></body></html>"
+                .to_string(),
+            ..Default::default()
+        })
+        .expect("create e1");
+    assert_eq!(e1.summary.slug, "wave-particle-duality");
+    assert_eq!(e1.summary.current_version, 1);
+    assert_eq!(e1.versions.len(), 1);
+
+    let e2 = db
+        .create_explainer(CreateExplainerInput {
+            title: "Wave-Particle Duality".to_string(),
+            subject: Some("Physics".to_string()),
+            topic: Some("Quantum Mechanics".to_string()),
+            html_body: "<p>Second edition</p>".to_string(),
+            ..Default::default()
+        })
+        .expect("create e2");
+    assert_eq!(e2.summary.slug, "wave-particle-duality-2");
+
+    // Version update refreshes FTS body.
+    let e1_v2 = db
+        .record_explainer_version(
+            &e1.summary.id,
+            "<p>Photoelectric threshold frequency proves photon quanta.</p>",
+            "Added photoelectric section",
+            None,
+            None,
+        )
+        .expect("record version");
+    assert_eq!(e1_v2.summary.current_version, 2);
+    assert_eq!(e1_v2.versions.len(), 2);
+
+    let hits = db
+        .search(&SearchQuery {
+            q: "photoelectric".to_string(),
+            scope: Some(SearchScope::Explainers),
+            ..Default::default()
+        })
+        .expect("search v2 body");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, e1.summary.id);
+    assert!(hits[0].snippet.contains("<mark>"));
+
+    // Subject rename updates explainer_fts immediately; summary still mentions interference,
+    // and v2 body mentions photoelectric. Old subject name no longer matches.
+    let sub_id = e1.summary.subject_id.clone().expect("subject id");
+    db.rename_subject(&sub_id, "Modern Physics")
+        .expect("rename subject");
+    let old_sub = db
+        .search(&SearchQuery {
+            q: "sub:Physics photoelectric".to_string(),
+            scope: Some(SearchScope::Explainers),
+            ..Default::default()
+        })
+        .expect("search old subject");
+    assert!(old_sub.is_empty());
+    let after_rename = db
+        .search(&SearchQuery {
+            q: "sub:\"Modern Physics\" interference".to_string(),
+            scope: Some(SearchScope::Explainers),
+            ..Default::default()
+        })
+        .expect("search renamed subject");
+    assert_eq!(after_rename.len(), 1);
+    let after_rename2 = db
+        .search(&SearchQuery {
+            q: "sub:\"Modern Physics\" photoelectric".to_string(),
+            scope: Some(SearchScope::Explainers),
+            ..Default::default()
+        })
+        .expect("search renamed subject v2");
+    assert_eq!(after_rename2.len(), 1);
+
+    // Organize explainer moves subject/topic/tags/kind and re-syncs FTS.
+    let organized = db
+        .organize_explainer(
+            &e1.summary.slug,
+            OrganizeExplainerInput {
+                subject: Some(Some("Chemistry".to_string())),
+                topic: Some(Some("Spectroscopy".to_string())),
+                kind: Some(ExplainerKind::Lesson),
+                tags: Some(vec!["spectroscopy".to_string()]),
+                ..Default::default()
+            },
+        )
+        .expect("organize");
+    assert_eq!(organized.summary.subject_name.as_deref(), Some("Chemistry"));
+    assert_eq!(organized.summary.kind, ExplainerKind::Lesson);
+
+    let chem_hits = db
+        .search(&SearchQuery {
+            q: "sub:chemistry tag:spectroscopy photoelectric".to_string(),
+            scope: Some(SearchScope::Explainers),
+            ..Default::default()
+        })
+        .expect("search after organize");
+    assert_eq!(chem_hits.len(), 1);
+
+    // State optimistic concurrency & store patch.
+    let rev1 = db
+        .update_explainer_state(&e1.summary.id, json!({"step": 2}), Some(0))
+        .expect("update state rev 0->1");
+    assert_eq!(rev1, 1);
+    let conflict = db.update_explainer_state(&e1.summary.id, json!({"step": 3}), Some(0));
+    assert!(matches!(conflict, Err(DbError::Conflict(_))));
+
+    let store = db
+        .patch_explainer_store(
+            &e1.summary.id,
+            &[
+                ("score".into(), Some("95".into())),
+                ("temp".into(), Some("x".into())),
+            ],
+        )
+        .expect("patch store set");
+    assert_eq!(store["score"], "95");
+    let store2 = db
+        .patch_explainer_store(&e1.summary.id, &[("temp".into(), None)])
+        .expect("patch store delete");
+    assert!(store2.get("temp").is_none());
+
+    // Delete explainer removes its FTS rows too.
+    db.delete_explainer(&e1.summary.id).expect("delete e1");
+    let gone = db
+        .search(&SearchQuery {
+            q: "photoelectric".to_string(),
+            scope: Some(SearchScope::Explainers),
+            ..Default::default()
+        })
+        .expect("search after delete");
+    assert!(gone.is_empty());
+
+    // Tree reflects remaining explainers; rename/delete topic & subject keep FTS synchronized.
+    let tree = db.list_subjects_tree().expect("subjects tree");
+    let modern = tree.iter().find(|s| s.name == "Modern Physics").unwrap();
+    assert_eq!(modern.explainer_count, 1);
+    let qm_topic_id = modern.topics[0].id.clone();
+    db.rename_topic(&qm_topic_id, "Wave Optics")
+        .expect("rename topic");
+    let topic_listed = db
+        .list_explainers(&SearchQuery {
+            q: "topic:\"Wave Optics\"".to_string(),
+            ..Default::default()
+        })
+        .expect("list_explainers by topic facet");
+    assert_eq!(topic_listed.len(), 1);
+    db.delete_topic(&qm_topic_id).expect("delete topic");
+    db.delete_subject(&modern.id).expect("delete subject");
+    let after_sub_del = db
+        .search(&SearchQuery {
+            q: "sub:\"Modern Physics\" second".to_string(),
+            scope: Some(SearchScope::Explainers),
+            ..Default::default()
+        })
+        .expect("search after subject delete");
+    assert!(after_sub_del.is_empty());
+}
+
+#[test]
+fn faceted_search_parser_and_punctuation_escaping() {
+    let db = DidactumDb::open_in_memory().expect("in-memory db");
+
+    let cpp = db
+        .create_explainer(CreateExplainerInput {
+            title: "C++ Move Semantics & Templates".to_string(),
+            kind: ExplainerKind::Cheatsheet,
+            summary: "Rvalue references and O(n^2) vs O(n log n) sorting.".to_string(),
+            subject: Some("Computer Science".to_string()),
+            topic: Some("Algorithms".to_string()),
+            tags: vec!["cpp".to_string(), "complexity".to_string()],
+            pinned: true,
+            html_body: "<p>Avoid O(n^2) loops in C++ hot paths; use \"std::move\".</p>".to_string(),
+            ..Default::default()
+        })
+        .expect("create cpp");
+
+    // Add a due flashcard so `due:today` matches.
+    db.add_flashcards(
+        &cpp.summary.id,
+        vec![NewFlashcard {
+            front: "Complexity of std::sort in C++?".to_string(),
+            back: "O(n log n) worst-case via Introsort.".to_string(),
+            hint: Some("Avoids O(n^2) quicksort pivot worst case".to_string()),
+        }],
+    )
+    .expect("add flashcard");
+
+    // Create a second explainer with high mastery to test `mastery:low`.
+    let mastered = db
+        .create_explainer(CreateExplainerInput {
+            title: "Mastered C++ Basics".to_string(),
+            kind: ExplainerKind::Lesson,
+            subject: Some("Computer Science".to_string()),
+            topic: Some("Algorithms".to_string()),
+            tags: vec!["cpp".to_string()],
+            html_body: "<p>C++ fundamentals</p>".to_string(),
+            ..Default::default()
+        })
+        .expect("create mastered");
+    db.log_mastery(&mastered.summary.id, 0.9).expect("log mastery");
+
+    // Verify parser extracts all facets cleanly.
+    let q = SearchQuery {
+        q: "sub:\"Computer Science\" kind:cheatsheet tag:cpp due:today mastery:low is:pinned C++ O(n^2)"
+            .to_string(),
+        ..Default::default()
+    };
+    let parsed = parse_search_query(&q);
+    assert_eq!(parsed.subject.as_deref(), Some("Computer Science"));
+    assert_eq!(parsed.kind, Some(ExplainerKind::Cheatsheet));
+    assert_eq!(parsed.tag.as_deref(), Some("cpp"));
+    assert!(parsed.due_only);
+    assert!(parsed.pinned_only);
+    assert_eq!(parsed.mastery_band, Some(MasteryBand::Low));
+    assert_eq!(parsed.text_tokens, vec!["C++", "O(n^2)"]);
+
+    // Execute full faceted + punctuation search without FTS5 syntax errors.
+    let hits_all = db.search(&q).expect("faceted punctuation search all");
+    assert!(hits_all.iter().any(|h| h.hit_type == "explainer" && h.id == cpp.summary.id));
+    assert!(hits_all.iter().any(|h| h.hit_type == "flashcard"));
+
+    let mut q_exp = q.clone();
+    q_exp.scope = Some(SearchScope::Explainers);
+    let hits = db.search(&q_exp).expect("faceted punctuation search explainers");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, cpp.summary.id);
+    assert!(hits[0].snippet.contains("<mark>"));
+
+    // Hostile punctuation-only / operator-heavy queries must NEVER throw FTS5 syntax errors.
+    for hostile in [
+        "+++ --- *** ???",
+        "\"unclosed quote C++",
+        "AND OR NOT NEAR \"\" () ^foo",
+        "O(n^2) \"std::move\" --fast",
+    ] {
+        let res = db.search(&SearchQuery {
+            q: hostile.to_string(),
+            ..Default::default()
+        });
+        assert!(res.is_ok(), "hostile query failed: {hostile} -> {res:?}");
+    }
+}
+
+#[test]
+fn benchmark_1000_explainers_fts5_under_50ms() {
+    let dir = tempdir().expect("tempdir");
+    let db = DidactumDb::open(&dir.path().join("bench.sqlite")).expect("open bench db");
+
+    db.upsert_subject("Algorithms", None, None, None)
+        .expect("subject");
+    db.upsert_subject("Physics", None, None, None)
+        .expect("subject");
+
+    for i in 0..1000 {
+        let is_target = i == 776;
+        let subject = if i % 2 == 0 { "Algorithms" } else { "Physics" };
+        let title = if is_target {
+            "Eigenvalue Spectral Clustering Guide".to_string()
+        } else {
+            format!("Concept Module {i} on Stochastic Dynamics")
+        };
+        let body = if is_target {
+            "<p>Principal component eigenvalue decomposition converges rapidly.</p>".to_string()
+        } else {
+            format!("<p>Lesson body number {i} discussing differential operators and entropy.</p>")
+        };
+        db.create_explainer(CreateExplainerInput {
+            title,
+            kind: ExplainerKind::Explainer,
+            summary: format!("Summary note {i}"),
+            subject: Some(subject.to_string()),
+            tags: vec![if is_target { "spectral" } else { "general" }.to_string()],
+            html_body: body,
+            ..Default::default()
+        })
+        .expect("seed explainer");
+    }
+
+    let start = Instant::now();
+    let hits = db
+        .search(&SearchQuery {
+            q: "sub:algorithms eigenvalue".to_string(),
+            scope: Some(SearchScope::Explainers),
+            ..Default::default()
+        })
+        .expect("fts5 benchmark query");
+    let elapsed = start.elapsed();
+    let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
+    eprintln!("[bench] 1000-explainer FTS5 faceted query took {elapsed_ms:.2} ms");
+
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].title.contains("Eigenvalue"));
+    assert!(
+        elapsed_ms < 50.0,
+        "1,000-explainer FTS5 query exceeded 50ms budget: {elapsed_ms:.2}ms"
+    );
+}
+
+#[test]
+fn sm2_progression_ease_floor_and_mastery_rollup() {
+    let db = DidactumDb::open_in_memory().expect("in-memory db");
+    let exp = db
+        .create_explainer(CreateExplainerInput {
+            title: "Spaced Repetition Theory".to_string(),
+            subject: Some("Cognitive Science".to_string()),
+            topic: Some("Memory".to_string()),
+            html_body: "<p>Active recall strengthens synapses.</p>".to_string(),
+            ..Default::default()
+        })
+        .expect("create exp");
+
+    let cards = db
+        .add_flashcards(
+            &exp.summary.id,
+            vec![
+                NewFlashcard {
+                    front: "Card A".to_string(),
+                    back: "Answer A".to_string(),
+                    hint: None,
+                },
+                NewFlashcard {
+                    front: "Card B".to_string(),
+                    back: "Answer B".to_string(),
+                    hint: Some("Hint B".to_string()),
+                },
+            ],
+        )
+        .expect("add cards");
+    assert_eq!(cards.len(), 2);
+
+    let due = db
+        .list_due_flashcards(Some(&exp.summary.id), None)
+        .expect("due cards");
+    assert_eq!(due.len(), 2);
+
+    // Repeated Again drives ease down to floor 1.3 and never below.
+    let mut card_a = cards[0].clone();
+    for expected_lapses in 1..=5 {
+        card_a = db
+            .rate_flashcard(&card_a.id, FlashcardRating::Again)
+            .expect("rate Again");
+        assert_eq!(card_a.repetitions, 0);
+        assert_eq!(card_a.lapses, expected_lapses);
+        assert!(card_a.ease_factor >= EASE_FLOOR);
+    }
+    assert!((card_a.ease_factor - EASE_FLOOR).abs() < 1e-9);
+
+    // Progress Card B across Hard -> Good -> Easy.
+    let hard = db
+        .rate_flashcard(&cards[1].id, FlashcardRating::Hard)
+        .expect("rate Hard");
+    assert_eq!(hard.repetitions, 1);
+    assert_eq!(hard.interval_days, 1);
+    assert!(hard.ease_factor < 2.5);
+
+    let good = db
+        .rate_flashcard(&cards[1].id, FlashcardRating::Good)
+        .expect("rate Good");
+    assert_eq!(good.repetitions, 2);
+    assert_eq!(good.interval_days, 6);
+
+    let easy = db
+        .rate_flashcard(&cards[1].id, FlashcardRating::Easy)
+        .expect("rate Easy");
+    assert_eq!(easy.repetitions, 3);
+    assert!(easy.interval_days > good.interval_days);
+    assert!(easy.ease_factor > good.ease_factor);
+
+    // Parent explainer mastery_score & last_studied_at rolled up; due cards now 0.
+    let refreshed = db.get_explainer(&exp.summary.id).expect("get exp");
+    assert!(refreshed.summary.mastery_score > 0.0);
+    assert!(refreshed.summary.last_studied_at.is_some());
+    assert_eq!(refreshed.summary.due_cards, 0);
+
+    // Topic mastery_pct populated in tree.
+    let tree = db.list_subjects_tree().expect("tree");
+    assert!(tree[0].topics[0].mastery_pct > 0.0);
+
+    // Quiz attempt updates stats and recent_quizzes.
+    let attempt = db
+        .record_quiz_attempt(&exp.summary.id, 4, 5, vec!["Forgetting curve".into()])
+        .expect("quiz attempt");
+    assert!((attempt.score - 0.8).abs() < 1e-9);
+
+    let stats = db.get_study_stats().expect("stats");
+    assert_eq!(stats.total_explainers, 1);
+    assert_eq!(stats.total_flashcards, 2);
+    assert_eq!(stats.due_flashcards, 0);
+    assert_eq!(stats.total_quizzes_taken, 1);
+}
+
+#[test]
+fn prerequisite_dag_cycle_guard_and_related_edges() {
+    let db = DidactumDb::open_in_memory().expect("in-memory db");
+    let a = db
+        .create_explainer(CreateExplainerInput {
+            title: "Node A".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let b = db
+        .create_explainer(CreateExplainerInput {
+            title: "Node B".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let c = db
+        .create_explainer(CreateExplainerInput {
+            title: "Node C".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Valid chain A -> B -> C and diamond A -> C.
+    db.link_explainers(&a.summary.id, &b.summary.id, LinkRelation::Prerequisite)
+        .expect("A -> B");
+    db.link_explainers(&b.summary.id, &c.summary.id, LinkRelation::Prerequisite)
+        .expect("B -> C");
+    db.link_explainers(&a.summary.id, &c.summary.id, LinkRelation::Prerequisite)
+        .expect("A -> C diamond allowed");
+
+    // Cycle C -> A must be rejected with CycleDetected.
+    let cycle_err = db.link_explainers(&c.summary.id, &a.summary.id, LinkRelation::Prerequisite);
+    assert!(matches!(cycle_err, Err(DbError::CycleDetected(_))));
+
+    // Self-loop rejected.
+    let self_err = db.link_explainers(&a.summary.id, &a.summary.id, LinkRelation::Prerequisite);
+    assert!(matches!(self_err, Err(DbError::InvalidInput(_))));
+
+    // Related edges permit mutual/cyclic references.
+    db.link_explainers(&c.summary.id, &a.summary.id, LinkRelation::Related)
+        .expect("C related A");
+    db.link_explainers(&a.summary.id, &c.summary.id, LinkRelation::Related)
+        .expect("A related C");
+
+    let graph = db.list_concept_graph(None).expect("graph");
+    assert_eq!(graph.nodes.len(), 3);
+    assert_eq!(graph.edges.len(), 5);
+}
+
+#[test]
+fn transitive_prerequisite_cycle_without_diamond_is_rejected() {
+    let db = DidactumDb::open_in_memory().expect("in-memory db");
+    let a = db
+        .create_explainer(CreateExplainerInput {
+            title: "Hop 1".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let b = db
+        .create_explainer(CreateExplainerInput {
+            title: "Hop 2".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let c = db
+        .create_explainer(CreateExplainerInput {
+            title: "Hop 3".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Pure chain A -> B -> C (no direct A -> C edge), so detecting C -> A requires multi-hop BFS.
+    db.link_explainers(&a.summary.id, &b.summary.id, LinkRelation::Prerequisite)
+        .expect("A -> B");
+    db.link_explainers(&b.summary.id, &c.summary.id, LinkRelation::Prerequisite)
+        .expect("B -> C");
+    let err = db.link_explainers(&c.summary.id, &a.summary.id, LinkRelation::Prerequisite);
+    assert!(
+        matches!(err, Err(DbError::CycleDetected(_))),
+        "expected transitive CycleDetected for C -> A via A -> B -> C, got {err:?}"
+    );
+}
+
+#[test]
+fn conversations_messages_attachments_settings_and_fts_cleanup() {
+    let db = DidactumDb::open_in_memory().expect("in-memory db");
+    let conv = db
+        .create_conversation("Thermodynamics Tutoring", None, None)
+        .expect("create conv");
+
+    let att = db
+        .save_attachment(SaveAttachmentInput {
+            conversation_id: Some(conv.id.clone()),
+            message_id: None,
+            filename: "carnot-notes.pdf".to_string(),
+            mime_type: "application/pdf".to_string(),
+            byte_size: 2048,
+            sha256: "deadbeef".to_string(),
+            storage_path: "blobs/carnot-notes.pdf".to_string(),
+            extracted_text: Some("Adiabatic expansion and isothermal compression.".to_string()),
+            page_count: Some(3),
+        })
+        .expect("save attachment");
+
+    let msg = db
+        .append_message(AppendMessageInput {
+            conversation_id: conv.id.clone(),
+            role: "user".to_string(),
+            content: "Explain Carnot efficiency limits.".to_string(),
+            reasoning: None,
+            tool_calls: vec![ToolCallRecord {
+                id: "tc1".into(),
+                name: "search_knowledge".into(),
+                summary: "Searched thermodynamics".into(),
+                explainer_id: None,
+                ok: true,
+            }],
+            attachment_ids: vec![att.id.clone()],
+        })
+        .expect("append message");
+    assert_eq!(msg.attachments.len(), 1);
+    assert_eq!(msg.attachments[0].message_id.as_deref(), Some(msg.id.as_str()));
+
+    let msg_hits = db
+        .search(&SearchQuery {
+            q: "Carnot".to_string(),
+            scope: Some(SearchScope::Messages),
+            ..Default::default()
+        })
+        .expect("search messages");
+    assert_eq!(msg_hits.len(), 1);
+
+    let att_hits = db
+        .search(&SearchQuery {
+            q: "adiabatic".to_string(),
+            scope: Some(SearchScope::Attachments),
+            ..Default::default()
+        })
+        .expect("search attachments");
+    assert_eq!(att_hits.len(), 1);
+    assert_eq!(att_hits[0].id, att.id);
+
+    // Settings roundtrip.
+    db.set_setting("theme", &json!("forest")).expect("set setting");
+    assert_eq!(db.get_setting("theme").unwrap(), Some(json!("forest")));
+
+    // Delete conversation cleans up messages_fts & attachments_fts.
+    db.delete_conversation(&conv.id).expect("delete conv");
+    assert!(db
+        .search(&SearchQuery {
+            q: "Carnot".to_string(),
+            scope: Some(SearchScope::Messages),
+            ..Default::default()
+        })
+        .unwrap()
+        .is_empty());
+    assert!(db
+        .search(&SearchQuery {
+            q: "adiabatic".to_string(),
+            scope: Some(SearchScope::Attachments),
+            ..Default::default()
+        })
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn html_plain_text_and_offline_standalone_export_have_zero_external_urls() {
+    let text = extract_plain_text(
+        "<html><head><style>.x{display:none}</style><script>const u='https://evil.test'</script></head>\
+         <body><!-- hidden --><h2>Euler&apos;s Identity</h2><p>e^(i&pi;)</p><p>a &amp; b</p></body></html>",
+    );
+    assert!(!text.contains("evil.test"));
+    assert!(!text.contains("display:none"));
+    assert!(text.contains("Euler's Identity"));
+    assert!(text.contains("a & b"));
+
+    let db = DidactumDb::open_in_memory().expect("in-memory db");
+    let detail = db
+        .create_explainer(CreateExplainerInput {
+            title: "Euler's Identity </script><script>alert(1)".to_string(),
+            summary: "Beautiful math".to_string(),
+            html_body: "<!DOCTYPE html><html><head><title>Euler</title></head><body><h1>Euler</h1></body></html>".to_string(),
+            state: Some(json!({"theta": 1.25})),
+            store: Some(json!({"completed": "true"})),
+            ..Default::default()
+        })
+        .expect("create explainer");
+
+    let raw_html = "<!DOCTYPE html><html><head><title>Euler</title></head><body><main>Euler</main></body></html>";
+    let exported = export_standalone_html(
+        &detail,
+        raw_html,
+        "body { font-family: sans-serif; }</style>",
+        "window.__KIT_READY__ = true;</script>",
+    );
+
+    // Zero external URLs or external script/link tags.
+    let lower = exported.to_ascii_lowercase();
+    assert!(!lower.contains("http://"), "exported HTML leaked http://");
+    assert!(!lower.contains("https://"), "exported HTML leaked https://");
+    assert!(!lower.contains("<script src="), "exported HTML has external script src");
+    assert!(!lower.contains("<link "), "exported HTML has external link tag");
+
+    // Inlined kit + localStorage shim + XSS-safe escaped JSON/tags.
+    assert!(exported.contains("window.__DIDACTUM__"));
+    assert!(exported.contains("localStorage"));
+    assert!(exported.contains("window.__KIT_READY__ = true;"));
+    assert!(exported.contains("font-family: sans-serif;"));
+    assert!(!exported.contains("</script><script>alert(1)"));
+    assert!(exported.contains("\\u003c/script>"));
+}

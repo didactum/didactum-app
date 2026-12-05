@@ -1,0 +1,146 @@
+use std::path::Path;
+
+use omlx::{
+    classify_hardware, import_local_model_dir, model_catalog, model_family, model_short_name,
+    OmlxError,
+};
+
+const GIB: u64 = 1 << 30;
+
+#[test]
+fn each_ram_tier_recommends_exactly_its_inkling_variant() {
+    let empty = tempfile::tempdir().unwrap();
+    for (ram, expected) in [
+        (16, vec!["mlx-community/Inkling-2-Mini-oQ2.5e-mtp"]),
+        (24, vec!["mlx-community/Inkling-2-Mini-oQ4e-mtp"]),
+        (32, vec!["mlx-community/Inkling-2-Mini-oQ4e-mtp"]),
+        (36, vec!["lmstudio-community/Inkling-2-Mini-MLX-6bit"]),
+        (
+            48,
+            vec![
+                "lmstudio-community/Inkling-2-Mini-MLX-6bit",
+                "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+            ],
+        ),
+        (
+            64,
+            vec![
+                "lmstudio-community/Inkling-2-Mini-MLX-6bit",
+                "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+            ],
+        ),
+    ] {
+        let hw = classify_hardware("arm64", "26.1", ram * GIB, Some(0), 500 * GIB);
+        let catalog = model_catalog(&hw, empty.path());
+        let recommended: Vec<String> = catalog
+            .iter()
+            .filter(|m| m.recommended_for_host)
+            .map(|m| m.repo_id.clone())
+            .collect();
+        assert_eq!(recommended, expected, "{ram} GB");
+        assert_eq!(
+            hw.recommended_ram_budget_gb,
+            (ram as f64 * 6.5).round() / 10.0
+        );
+        let qwen4 = catalog
+            .iter()
+            .find(|m| m.repo_id == "mlx-community/Qwen4-35B-A3B-oQ4e-mtp")
+            .expect("Qwen4 must be in catalog");
+        assert_eq!(qwen4.family, "qwen4");
+        assert_eq!(qwen4.size_gb, 35.2);
+        assert_eq!(qwen4.min_ram_gb, 48);
+        assert_eq!(qwen4.recommended_for_host, ram >= 48);
+    }
+
+    // A wired limit below the share caps the budget.
+    let capped = classify_hardware("arm64", "26.1", 64 * GIB, Some(20 * 1024), 0);
+    assert_eq!(capped.recommended_ram_budget_gb, 20.0);
+    // Nothing is recommended where oMLX cannot run.
+    let intel = classify_hardware("x86_64", "15.2", 64 * GIB, None, 0);
+    assert!(model_catalog(&intel, empty.path())
+        .iter()
+        .all(|m| !m.recommended_for_host));
+}
+
+#[test]
+fn model_identity_helpers_and_local_qwen4_detection() {
+    assert_eq!(model_family("mlx-community/Qwen4-35B-A3B-oQ4e-mtp"), "qwen4");
+    assert_eq!(model_family("Qwen4-35B-A3B-oQ4e-mtp"), "qwen4");
+    assert_eq!(model_family("mlx-community/Inkling-2-Mini-oQ4e-mtp"), "inkling");
+    assert_eq!(model_family("my-org/Llama-3.2-8B-4bit"), "mlx");
+
+    assert_eq!(model_short_name("Qwen4-35B-A3B-oQ4e-mtp"), "Qwen4");
+    assert_eq!(model_short_name("mlx-community/Qwen4-35B-A3B-oQ4e-mtp"), "Qwen4");
+    assert_eq!(model_short_name("Inkling-2-Mini-oQ4e-mtp"), "Inkling");
+    assert_eq!(model_short_name("my-org/Llama-3.2-8B-4bit"), "Llama-3.2-8B-4bit");
+
+    let root = tempfile::tempdir().unwrap();
+    let models = root.path().join("models");
+    let custom_qwen = models.join("Custom-Qwen4-9B");
+    write_model(&custom_qwen, &BOTH);
+    let hw = classify_hardware("arm64", "26.1", 64 * GIB, None, 500 * GIB);
+    let item = model_catalog(&hw, &models)
+        .into_iter()
+        .find(|m| m.id == "Custom-Qwen4-9B")
+        .unwrap();
+    assert_eq!(item.family, "qwen4");
+}
+
+fn write_model(dir: &Path, shards: &[&str]) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("config.json"), r#"{"model_type":"inkling2_loop"}"#).unwrap();
+    let map = r#"{"weight_map":{"a":"model-00001-of-00002.safetensors","b":"model-00002-of-00002.safetensors"}}"#;
+    std::fs::write(dir.join("model.safetensors.index.json"), map).unwrap();
+    for shard in shards {
+        std::fs::write(dir.join(shard), b"weights").unwrap();
+    }
+}
+
+const BOTH: [&str; 2] = [
+    "model-00001-of-00002.safetensors",
+    "model-00002-of-00002.safetensors",
+];
+
+#[test]
+fn local_folders_are_validated_imported_and_marked_installed() {
+    let root = tempfile::tempdir().unwrap();
+    let models = root.path().join("models");
+    let hw = classify_hardware("arm64", "26.1", 24 * GIB, None, 500 * GIB);
+
+    // A half-downloaded folder is neither importable nor "installed".
+    let partial = root.path().join("partial");
+    write_model(&partial, &BOTH[..1]);
+    assert!(matches!(
+        import_local_model_dir(&partial, &models),
+        Err(OmlxError::InvalidInput(_))
+    ));
+    write_model(
+        &models.join("mlx-community/Inkling-2-Mini-oQ4e-mtp"),
+        &BOTH[..1],
+    );
+    assert!(!model_catalog(&hw, &models).iter().any(|m| m.installed));
+
+    write_model(&models.join("mlx-community/Inkling-2-Mini-oQ4e-mtp"), &BOTH);
+    let source = root.path().join("My-Finetune");
+    write_model(&source, &BOTH);
+    assert_eq!(
+        import_local_model_dir(&source, &models).unwrap().id,
+        "My-Finetune"
+    );
+    // The import is independent of the source.
+    std::fs::remove_dir_all(&source).unwrap();
+
+    let installed: Vec<String> = model_catalog(&hw, &models)
+        .into_iter()
+        .filter(|m| m.installed)
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(installed, ["Inkling-2-Mini-oQ4e-mtp", "My-Finetune"]);
+
+    // A second import never overwrites an installed model.
+    write_model(&source, &BOTH);
+    assert!(matches!(
+        import_local_model_dir(&source, &models),
+        Err(OmlxError::Conflict(_))
+    ));
+}

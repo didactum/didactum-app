@@ -1,0 +1,870 @@
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use http::{header, Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Bytes;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::TokioExecutor;
+use protocol::constants::omlx_defaults;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use tokio::sync::Notify;
+
+use crate::error::TutorError;
+
+/// Cooperative cancellation token that immediately interrupts in-flight HTTP requests
+/// and SSE streams.
+#[derive(Debug, Clone, Default)]
+pub struct CancelToken {
+    flag: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+
+    pub async fn cancelled(&self) {
+        loop {
+            if self.is_cancelled() {
+                return;
+            }
+            let notified = self.notify.notified();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct InklingClientConfig {
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub max_tokens: u32,
+    pub temperature: f32,
+    pub affinity_key: Option<String>,
+}
+
+impl InklingClientConfig {
+    pub fn new(
+        base_url: impl Into<String>,
+        api_key: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Self {
+        Self {
+            base_url: base_url.into(),
+            api_key: api_key.into(),
+            model: model.into(),
+            max_tokens: omlx_defaults::DEFAULT_MAX_TOKENS,
+            temperature: omlx_defaults::DEFAULT_TEMPERATURE,
+            affinity_key: None,
+        }
+    }
+
+    pub fn with_affinity_key(mut self, key: impl Into<String>) -> Self {
+        let trimmed = key.into();
+        if !trimmed.trim().is_empty() {
+            self.affinity_key = Some(trimmed);
+        }
+        self
+    }
+
+    pub fn completions_url(&self) -> String {
+        let base = self.base_url.trim_end_matches('/');
+        if base.ends_with("/v1") {
+            format!("{base}/chat/completions")
+        } else {
+            format!("{base}/v1/chat/completions")
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum MessageContent {
+    Text(String),
+    Parts(Vec<ContentPart>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ContentPart {
+    Text { text: String },
+    ImageUrl { image_url: ImageUrlPart },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImageUrlPart {
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FunctionCall {
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssistantToolCall {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub function: FunctionCall,
+}
+
+impl AssistantToolCall {
+    pub fn function_call(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        arguments: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            kind: "function".to_string(),
+            function: FunctionCall {
+                name: name.into(),
+                arguments: arguments.into(),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatCompletionMessage {
+    pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<MessageContent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<AssistantToolCall>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl ChatCompletionMessage {
+    pub fn system(text: impl Into<String>) -> Self {
+        Self {
+            role: "system".to_string(),
+            content: Some(MessageContent::Text(text.into())),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    pub fn user_text(text: impl Into<String>) -> Self {
+        Self {
+            role: "user".to_string(),
+            content: Some(MessageContent::Text(text.into())),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    pub fn user_multimodal(text: impl Into<String>, image_data_uris: &[String]) -> Self {
+        if image_data_uris.is_empty() {
+            return Self::user_text(text);
+        }
+        let mut parts = Vec::with_capacity(image_data_uris.len() + 1);
+        parts.push(ContentPart::Text { text: text.into() });
+        for uri in image_data_uris {
+            parts.push(ContentPart::ImageUrl {
+                image_url: ImageUrlPart { url: uri.clone() },
+            });
+        }
+        Self {
+            role: "user".to_string(),
+            content: Some(MessageContent::Parts(parts)),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    pub fn assistant(content: String, tool_calls: Vec<AssistantToolCall>) -> Self {
+        Self {
+            role: "assistant".to_string(),
+            content: if content.is_empty() && !tool_calls.is_empty() {
+                None
+            } else {
+                Some(MessageContent::Text(content))
+            },
+            tool_calls: if tool_calls.is_empty() {
+                None
+            } else {
+                Some(tool_calls)
+            },
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    pub fn tool_result(
+        tool_call_id: impl Into<String>,
+        name: impl Into<String>,
+        compact_json: impl Into<String>,
+    ) -> Self {
+        Self {
+            role: "tool".to_string(),
+            content: Some(MessageContent::Text(compact_json.into())),
+            tool_calls: None,
+            tool_call_id: Some(tool_call_id.into()),
+            name: Some(name.into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub function: ToolFunctionDef,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolFunctionDef {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+}
+
+impl ToolDefinition {
+    pub fn function(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        parameters: Value,
+    ) -> Self {
+        Self {
+            kind: "function".to_string(),
+            function: ToolFunctionDef {
+                name: name.into(),
+                description: description.into(),
+                parameters: canonicalize_json(&parameters),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamDelta {
+    Thinking(String),
+    Text(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct CompletionResponse {
+    pub content: String,
+    pub reasoning: String,
+    pub tool_calls: Vec<AssistantToolCall>,
+    pub finish_reason: Option<String>,
+}
+
+/// Recursively sort all JSON object keys to guarantee deterministic serialization
+/// for maximum oMLX SSD KV prefix cache hits.
+pub fn canonicalize_json(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut sorted: BTreeMap<&str, Value> = BTreeMap::new();
+            for (k, v) in map {
+                sorted.insert(k.as_str(), canonicalize_json(v));
+            }
+            let mut out = Map::with_capacity(sorted.len());
+            for (k, v) in sorted {
+                out.insert(k.to_string(), v);
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json).collect()),
+        _ => value.clone(),
+    }
+}
+
+/// Serialize a `serde_json::Value` with deterministic lexicographically sorted object keys.
+pub fn to_canonical_json_string(value: &Value) -> Result<String, TutorError> {
+    fn write_value(v: &Value, out: &mut String) -> Result<(), TutorError> {
+        match v {
+            Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort_unstable();
+                out.push('{');
+                for (idx, k) in keys.into_iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&serde_json::to_string(k)?);
+                    out.push(':');
+                    write_value(&map[k], out)?;
+                }
+                out.push('}');
+            }
+            Value::Array(items) => {
+                out.push('[');
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    write_value(item, out)?;
+                }
+                out.push(']');
+            }
+            _ => out.push_str(&serde_json::to_string(v)?),
+        }
+        Ok(())
+    }
+
+    let mut out = String::new();
+    write_value(value, &mut out)?;
+    Ok(out)
+}
+
+#[derive(Clone)]
+pub struct InklingClient {
+    config: InklingClientConfig,
+    http: Client<HttpConnector, Full<Bytes>>,
+}
+
+impl InklingClient {
+    pub fn new(config: InklingClientConfig) -> Self {
+        let mut connector = HttpConnector::new();
+        connector.set_nodelay(true);
+        let http = Client::builder(TokioExecutor::new()).build(connector);
+        Self { config, http }
+    }
+
+    pub fn config(&self) -> &InklingClientConfig {
+        &self.config
+    }
+
+    /// Build the canonical request body sent to `/v1/chat/completions`.
+    pub fn build_request_body(
+        &self,
+        messages: &[ChatCompletionMessage],
+        tools: &[ToolDefinition],
+    ) -> Result<String, TutorError> {
+        let mut payload = serde_json::json!({
+            "max_tokens": self.config.max_tokens,
+            "messages": messages,
+            "model": self.config.model,
+            "stream": true,
+            "temperature": self.config.temperature,
+        });
+
+        if !tools.is_empty() {
+            let mut sorted_tools = tools.to_vec();
+            sorted_tools.sort_by(|a, b| a.function.name.cmp(&b.function.name));
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("tool_choice".to_string(), Value::String("auto".to_string()));
+                obj.insert("tools".to_string(), serde_json::to_value(sorted_tools)?);
+            }
+        }
+
+        to_canonical_json_string(&payload)
+    }
+
+    /// Stream an OpenAI-compatible SSE chat completion from oMLX / Inkling.
+    pub async fn stream_chat_completion<F>(
+        &self,
+        messages: &[ChatCompletionMessage],
+        tools: &[ToolDefinition],
+        cancel: &CancelToken,
+        mut on_delta: F,
+    ) -> Result<CompletionResponse, TutorError>
+    where
+        F: FnMut(StreamDelta),
+    {
+        if cancel.is_cancelled() {
+            return Err(TutorError::Cancelled);
+        }
+
+        let body_json = self.build_request_body(messages, tools)?;
+        let url = self.config.completions_url();
+        let api_key = if self.config.api_key.is_empty() {
+            "didactum-local"
+        } else {
+            self.config.api_key.as_str()
+        };
+
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri(&url)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "text/event-stream")
+            .header(header::AUTHORIZATION, format!("Bearer {api_key}"))
+            .header("x-omlx-priority", "interactive");
+        if let Some(ref affinity) = self.config.affinity_key {
+            builder = builder.header("x-affinity-key", affinity.as_str());
+        }
+        let req = builder
+            .body(Full::new(Bytes::from(body_json)))
+            .map_err(|e| TutorError::Http(format!("failed to build request: {e}")))?;
+
+        let response = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(TutorError::Cancelled),
+            res = self.http.request(req) => {
+                res.map_err(|e| TutorError::Http(format!("request to {url} failed: {e}")))?
+            }
+        };
+
+        let status = response.status();
+        let mut body = response.into_body();
+
+        if status != StatusCode::OK {
+            let mut err_buf = Vec::new();
+            while let Some(frame_res) = body.frame().await {
+                if let Ok(frame) = frame_res {
+                    if let Some(chunk) = frame.data_ref() {
+                        let remain = 8192usize.saturating_sub(err_buf.len());
+                        if remain == 0 {
+                            break;
+                        }
+                        let take = remain.min(chunk.len());
+                        err_buf.extend_from_slice(&chunk[..take]);
+                    }
+                }
+            }
+            let detail = String::from_utf8_lossy(&err_buf);
+            return Err(TutorError::Http(format!(
+                "oMLX returned HTTP {}: {}",
+                status.as_u16(),
+                detail.trim()
+            )));
+        }
+
+        let mut acc = SseAccumulator::default();
+        let mut line_buf = Vec::<u8>::with_capacity(4096);
+
+        loop {
+            let next_frame = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(TutorError::Cancelled),
+                frame = body.frame() => frame,
+            };
+
+            let Some(frame_res) = next_frame else {
+                break;
+            };
+
+            let frame =
+                frame_res.map_err(|e| TutorError::Http(format!("SSE stream read error: {e}")))?;
+
+            if let Some(chunk) = frame.data_ref() {
+                line_buf.extend_from_slice(chunk);
+
+                while let Some(nl_pos) = line_buf.iter().position(|&b| b == b'\n') {
+                    let mut raw_line = line_buf.drain(..=nl_pos).collect::<Vec<u8>>();
+                    if raw_line.last() == Some(&b'\n') {
+                        raw_line.pop();
+                    }
+                    if raw_line.last() == Some(&b'\r') {
+                        raw_line.pop();
+                    }
+                    let line = String::from_utf8_lossy(&raw_line);
+                    if acc.feed_sse_line(&line, &mut on_delta)? {
+                        acc.flush(&mut on_delta);
+                        return Ok(acc.finish());
+                    }
+                }
+            }
+        }
+
+        if !line_buf.is_empty() {
+            if line_buf.last() == Some(&b'\r') {
+                line_buf.pop();
+            }
+            let line = String::from_utf8_lossy(&line_buf);
+            let _ = acc.feed_sse_line(&line, &mut on_delta)?;
+        }
+
+        acc.flush(&mut on_delta);
+        Ok(acc.finish())
+    }
+}
+
+#[derive(Default)]
+struct ToolCallBuilder {
+    id: String,
+    kind: String,
+    name: String,
+    arguments: String,
+}
+
+/// Splits inline `<think>...</think>` out of `delta.content` as the stream arrives.
+///
+/// A standalone oMLX that does not separate `reasoning_content` streams the model's thinking in
+/// the answer text, in chunks that can cut a tag in half (`<thi` + `nk>`). Whatever could still
+/// become a tag is held back until the next chunk settles it, so raw tags never reach the learner.
+#[derive(Default)]
+struct ThinkSplitter {
+    inside: bool,
+    held: String,
+}
+
+impl ThinkSplitter {
+    const OPEN: &'static str = "<think>";
+    const CLOSE: &'static str = "</think>";
+
+    /// Feed one content chunk; returns `(is_thinking, text)` pieces in stream order.
+    fn push(&mut self, chunk: &str) -> Vec<(bool, String)> {
+        let mut buf = std::mem::take(&mut self.held);
+        buf.push_str(chunk);
+        let mut out = Vec::new();
+        loop {
+            // Outside, a stray `</think>` (the opening tag lived in the prompt template) is
+            // swallowed rather than shown.
+            let tags: &[&str] = if self.inside {
+                &[Self::CLOSE]
+            } else {
+                &[Self::OPEN, Self::CLOSE]
+            };
+            let found = tags
+                .iter()
+                .filter_map(|tag| buf.find(tag).map(|at| (at, *tag)))
+                .min_by_key(|(at, _)| *at);
+            if let Some((at, tag)) = found {
+                if at > 0 {
+                    out.push((self.inside, buf[..at].to_string()));
+                }
+                if tag == Self::OPEN {
+                    self.inside = true;
+                } else if self.inside {
+                    self.inside = false;
+                }
+                buf.drain(..at + tag.len());
+                continue;
+            }
+            let keep = tags
+                .iter()
+                .map(|tag| partial_tag_suffix(&buf, tag))
+                .max()
+                .unwrap_or(0);
+            let emit = buf.len() - keep;
+            if emit > 0 {
+                out.push((self.inside, buf[..emit].to_string()));
+            }
+            self.held = buf[emit..].to_string();
+            return out;
+        }
+    }
+
+    /// The stream ended: whatever was held back was never a tag.
+    fn finish(&mut self) -> Option<(bool, String)> {
+        (!self.held.is_empty()).then(|| (self.inside, std::mem::take(&mut self.held)))
+    }
+}
+
+/// Length of the longest suffix of `buf` that is a proper prefix of `tag`.
+fn partial_tag_suffix(buf: &str, tag: &str) -> usize {
+    (1..tag.len())
+        .rev()
+        .find(|&n| n <= buf.len() && buf.is_char_boundary(buf.len() - n) && buf.ends_with(&tag[..n]))
+        .unwrap_or(0)
+}
+
+#[derive(Default)]
+struct SseAccumulator {
+    content: String,
+    reasoning: String,
+    tool_calls: BTreeMap<usize, ToolCallBuilder>,
+    last_tool_index: usize,
+    finish_reason: Option<String>,
+    think: ThinkSplitter,
+}
+
+impl SseAccumulator {
+    /// Process a single SSE line. Returns `Ok(true)` on `[DONE]`.
+    fn feed_sse_line<F>(&mut self, line: &str, on_delta: &mut F) -> Result<bool, TutorError>
+    where
+        F: FnMut(StreamDelta),
+    {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(':') {
+            return Ok(false);
+        }
+
+        let Some(rest) = line.strip_prefix("data:") else {
+            // Ignore `event:`, `id:`, `retry:` lines.
+            return Ok(false);
+        };
+        let payload = rest.strip_prefix(' ').unwrap_or(rest).trim();
+        if payload.is_empty() {
+            return Ok(false);
+        }
+        if payload == "[DONE]" {
+            return Ok(true);
+        }
+
+        let chunk: SseChunk = serde_json::from_str(payload)
+            .map_err(|e| TutorError::Protocol(format!("malformed SSE JSON chunk: {e}: {payload}")))?;
+
+        let Some(choice) = chunk.choices.into_iter().next() else {
+            return Ok(false);
+        };
+
+        if let Some(reason) = choice.finish_reason {
+            if !reason.is_empty() {
+                self.finish_reason = Some(reason);
+            }
+        }
+
+        let Some(delta) = choice.delta else {
+            return Ok(false);
+        };
+
+        let reasoning_piece = delta
+            .reasoning_content
+            .filter(|s| !s.is_empty())
+            .or_else(|| delta.reasoning.filter(|s| !s.is_empty()));
+
+        if let Some(thinking) = reasoning_piece {
+            self.reasoning.push_str(&thinking);
+            on_delta(StreamDelta::Thinking(thinking));
+        }
+
+        if let Some(text) = delta.content {
+            for (thinking, piece) in self.think.push(&text) {
+                self.emit(thinking, piece, on_delta);
+            }
+        }
+
+        if let Some(tc_deltas) = delta.tool_calls {
+            for tc in tc_deltas {
+                let idx = tc.index.unwrap_or(self.last_tool_index);
+                self.last_tool_index = idx;
+                let entry = self.tool_calls.entry(idx).or_default();
+
+                if let Some(id) = tc.id {
+                    if !id.is_empty() {
+                        entry.id = id;
+                    }
+                }
+                if let Some(kind) = tc.kind {
+                    if !kind.is_empty() {
+                        entry.kind = kind;
+                    }
+                }
+                if let Some(func) = tc.function {
+                    if let Some(name) = func.name {
+                        if !name.is_empty() {
+                            entry.name.push_str(&name);
+                        }
+                    }
+                    if let Some(args) = func.arguments {
+                        entry.arguments.push_str(&args);
+                    }
+                }
+            }
+        }
+
+        Ok(false)
+    }
+
+    fn emit<F>(&mut self, thinking: bool, piece: String, on_delta: &mut F)
+    where
+        F: FnMut(StreamDelta),
+    {
+        if thinking {
+            self.reasoning.push_str(&piece);
+            on_delta(StreamDelta::Thinking(piece));
+        } else {
+            self.content.push_str(&piece);
+            on_delta(StreamDelta::Text(piece));
+        }
+    }
+
+    /// Release any text held back while it might have been half a `<think>` tag.
+    fn flush<F>(&mut self, on_delta: &mut F)
+    where
+        F: FnMut(StreamDelta),
+    {
+        if let Some((thinking, piece)) = self.think.finish() {
+            self.emit(thinking, piece, on_delta);
+        }
+    }
+
+    fn finish(self) -> CompletionResponse {
+        let tool_calls = self
+            .tool_calls
+            .into_iter()
+            .filter(|(_, tc)| !tc.name.is_empty() || !tc.arguments.is_empty())
+            .map(|(idx, tc)| AssistantToolCall {
+                id: if tc.id.is_empty() {
+                    format!("call_{idx}")
+                } else {
+                    tc.id
+                },
+                kind: if tc.kind.is_empty() {
+                    "function".to_string()
+                } else {
+                    tc.kind
+                },
+                function: FunctionCall {
+                    name: tc.name,
+                    arguments: tc.arguments,
+                },
+            })
+            .collect();
+
+        CompletionResponse {
+            content: self.content,
+            reasoning: self.reasoning,
+            tool_calls,
+            finish_reason: self.finish_reason,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SseChunk {
+    #[serde(default)]
+    choices: Vec<SseChoice>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SseChoice {
+    delta: Option<SseDelta>,
+    finish_reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SseDelta {
+    content: Option<String>,
+    reasoning_content: Option<String>,
+    reasoning: Option<String>,
+    tool_calls: Option<Vec<SseToolCallDelta>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SseToolCallDelta {
+    index: Option<usize>,
+    id: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    function: Option<SseFunctionDelta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SseFunctionDelta {
+    name: Option<String>,
+    arguments: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_json_sorts_nested_keys_deterministically() {
+        let a = serde_json::json!({
+            "z": 1,
+            "a": { "d": true, "b": [ { "y": 2, "x": 1 } ] },
+            "m": "ok"
+        });
+        let b = serde_json::json!({
+            "m": "ok",
+            "a": { "b": [ { "x": 1, "y": 2 } ], "d": true },
+            "z": 1
+        });
+        let sa = to_canonical_json_string(&a).unwrap();
+        let sb = to_canonical_json_string(&b).unwrap();
+        assert_eq!(sa, sb);
+        assert_eq!(sa, r#"{"a":{"b":[{"x":1,"y":2}],"d":true},"m":"ok","z":1}"#);
+    }
+
+    #[test]
+    fn sse_accumulator_handles_keepalives_empty_deltas_and_multi_chunk_tool_calls() {
+        let lines = [
+            ": keepalive",
+            "",
+            r#"data: {"choices":[{"delta":{},"finish_reason":null}]}"#,
+            r#"data: {"choices":[{"delta":{"reasoning_content":"Plan step 1. "},"finish_reason":null}]}"#,
+            r#"data: {"choices":[{"delta":{"reasoning":"Plan step 2."},"finish_reason":null}]}"#,
+            r#"data: {"choices":[{"delta":{"content":"Creating explainer..."},"finish_reason":null}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"create_explainer","arguments":"{\"title\":"}}]},"finish_reason":null}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"Waves\"}"}}]},"finish_reason":"tool_calls"}]}"#,
+            "data: [DONE]",
+        ];
+
+        let mut acc = SseAccumulator::default();
+        let mut deltas = Vec::new();
+        let mut done = false;
+        for line in lines {
+            if acc.feed_sse_line(line, &mut |d| deltas.push(d)).unwrap() {
+                done = true;
+                break;
+            }
+        }
+        assert!(done);
+        let resp = acc.finish();
+        assert_eq!(resp.reasoning, "Plan step 1. Plan step 2.");
+        assert_eq!(resp.content, "Creating explainer...");
+        assert_eq!(resp.finish_reason.as_deref(), Some("tool_calls"));
+        assert_eq!(resp.tool_calls.len(), 1);
+        assert_eq!(resp.tool_calls[0].id, "call_1");
+        assert_eq!(resp.tool_calls[0].function.name, "create_explainer");
+        assert_eq!(resp.tool_calls[0].function.arguments, r#"{"title":"Waves"}"#);
+        assert_eq!(
+            deltas,
+            vec![
+                StreamDelta::Thinking("Plan step 1. ".to_string()),
+                StreamDelta::Thinking("Plan step 2.".to_string()),
+                StreamDelta::Text("Creating explainer...".to_string()),
+            ]
+        );
+    }
+
+    /// Streams `chunks` through the accumulator as `delta.content` and returns (deltas, response).
+    fn stream_content(chunks: &[&str]) -> (Vec<StreamDelta>, CompletionResponse) {
+        let mut acc = SseAccumulator::default();
+        let mut deltas = Vec::new();
+        for chunk in chunks {
+            let line = format!(
+                "data: {}",
+                serde_json::json!({"choices":[{"delta":{"content": chunk},"finish_reason":null}]})
+            );
+            acc.feed_sse_line(&line, &mut |d| deltas.push(d)).unwrap();
+        }
+        acc.flush(&mut |d| deltas.push(d));
+        (deltas, acc.finish())
+    }
+
+    #[test]
+    fn inline_think_tags_stream_as_thinking_and_never_leak_into_text() {
+        // Tags cut at every awkward place, plus a stray close tag and a "<" that is just text.
+        let (deltas, resp) = stream_content(&[
+            "<thi", "nk>plan: 2 < 3, ", "so go</th", "ink>The answ", "er is 4. a <", "b",
+        ]);
+        assert_eq!(resp.reasoning, "plan: 2 < 3, so go");
+        assert_eq!(resp.content, "The answer is 4. a <b");
+        assert!(deltas.iter().all(|d| match d {
+            StreamDelta::Thinking(t) | StreamDelta::Text(t) => !t.contains("think>") && !t.contains("<thi"),
+        }));
+
+        // The template put `<think>` in the prompt: only the close tag arrives.
+        let (_, resp) = stream_content(&["reasoning...</think>Answer."]);
+        assert_eq!(resp.content, "reasoning...Answer.");
+        assert!(!resp.content.contains("think>"));
+
+        // A multibyte char right before a held-back "<" must not split.
+        let (_, resp) = stream_content(&["日本<", "think>x</think>語"]);
+        assert_eq!((resp.content.as_str(), resp.reasoning.as_str()), ("日本語", "x"));
+    }
+}

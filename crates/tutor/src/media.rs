@@ -1,0 +1,637 @@
+use base64::Engine as _;
+use protocol::constants::limits;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::error::TutorError;
+
+pub const DEFAULT_IMAGE_MAX_DIM: u32 = 2048;
+pub const DEFAULT_PDF_MAX_PAGES: u32 = 40;
+pub const DEFAULT_PDF_MAX_OCR_PAGES: u32 = 6;
+pub const MAX_EXTRACTED_TEXT_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentKind {
+    Image,
+    Pdf,
+    Text,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessedAttachment {
+    pub filename: String,
+    pub mime_type: String,
+    pub kind: AttachmentKind,
+    pub sha256: String,
+    pub byte_size: usize,
+    pub extracted_text: Option<String>,
+    pub page_count: Option<i64>,
+    pub image_data_uris: Vec<String>,
+    #[serde(skip)]
+    pub normalized_bytes: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PdfExtraction {
+    pub page_count: i64,
+    pub text: String,
+    #[serde(default)]
+    pub rendered_pages_b64: Vec<String>,
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod macos_ffi {
+    use std::ffi::{c_char, c_void, CStr};
+
+    use super::{PdfExtraction, TutorError};
+
+    extern "C" {
+        fn didactum_normalize_image_to_jpeg(
+            data: *const u8,
+            len: usize,
+            max_dim: u32,
+            out_ptr: *mut *mut u8,
+            out_len: *mut usize,
+        ) -> i32;
+
+        fn didactum_extract_pdf(
+            data: *const u8,
+            len: usize,
+            max_pages: u32,
+            max_ocr_pages: u32,
+            out_json_utf8: *mut *mut c_char,
+        ) -> i32;
+
+        fn didactum_free_buf(ptr: *mut c_void);
+    }
+
+    pub fn normalize_image_to_jpeg(bytes: &[u8], max_dim: u32) -> Result<Vec<u8>, TutorError> {
+        if bytes.is_empty() {
+            return Err(TutorError::Media("empty image payload".to_string()));
+        }
+
+        let mut out_ptr: *mut u8 = std::ptr::null_mut();
+        let mut out_len: usize = 0;
+
+        // SAFETY: `bytes` is a valid non-empty slice for the duration of the call;
+        // `out_ptr` and `out_len` are valid writable pointers; native allocates via `malloc`
+        // and we free via `didactum_free_buf`.
+        let rc = unsafe {
+            didactum_normalize_image_to_jpeg(
+                bytes.as_ptr(),
+                bytes.len(),
+                max_dim,
+                &mut out_ptr,
+                &mut out_len,
+            )
+        };
+
+        if rc != 0 || out_ptr.is_null() || out_len == 0 {
+            if !out_ptr.is_null() {
+                // SAFETY: `out_ptr` was allocated by `didactum_normalize_image_to_jpeg`.
+                unsafe { didactum_free_buf(out_ptr.cast()) };
+            }
+            return Err(TutorError::Media(format!(
+                "macOS ImageIO JPEG normalization failed (rc={rc})"
+            )));
+        }
+
+        // SAFETY: `out_ptr` points to `out_len` initialized bytes from `malloc`.
+        let jpeg = unsafe { std::slice::from_raw_parts(out_ptr, out_len) }.to_vec();
+        // SAFETY: freeing buffer allocated by `didactum_normalize_image_to_jpeg`.
+        unsafe { didactum_free_buf(out_ptr.cast()) };
+
+        Ok(jpeg)
+    }
+
+    pub fn extract_pdf(
+        bytes: &[u8],
+        max_pages: u32,
+        max_ocr_pages: u32,
+    ) -> Result<PdfExtraction, TutorError> {
+        if bytes.is_empty() {
+            return Err(TutorError::Media("empty PDF payload".to_string()));
+        }
+
+        let mut out_json: *mut c_char = std::ptr::null_mut();
+        // SAFETY: `bytes` is a valid slice; `out_json` receives a NUL-terminated UTF-8 buffer
+        // allocated via `malloc`, which we free via `didactum_free_buf`.
+        let rc = unsafe {
+            didactum_extract_pdf(
+                bytes.as_ptr(),
+                bytes.len(),
+                max_pages,
+                max_ocr_pages,
+                &mut out_json,
+            )
+        };
+
+        if rc != 0 || out_json.is_null() {
+            if !out_json.is_null() {
+                // SAFETY: `out_json` was allocated by `didactum_extract_pdf`.
+                unsafe { didactum_free_buf(out_json.cast()) };
+            }
+            return Err(TutorError::Media(format!(
+                "macOS PDFKit extraction failed (rc={rc})"
+            )));
+        }
+
+        // SAFETY: `out_json` is a valid NUL-terminated C string from `didactum_extract_pdf`.
+        let json_str = unsafe { CStr::from_ptr(out_json) }
+            .to_str()
+            .map_err(|e| TutorError::Media(format!("PDF extraction UTF-8 error: {e}")))?
+            .to_owned();
+        // SAFETY: freeing buffer allocated by `didactum_extract_pdf`.
+        unsafe { didactum_free_buf(out_json.cast()) };
+
+        serde_json::from_str::<PdfExtraction>(&json_str)
+            .map_err(|e| TutorError::Media(format!("PDF extraction JSON parse error: {e}")))
+    }
+}
+
+/// Normalize an image (HEIC/HEIF/PNG/TIFF/WebP/JPEG) to an EXIF-oriented RGB JPEG
+/// bounded to `max_dim` pixels on the longer side.
+pub fn normalize_image_to_jpeg(bytes: &[u8], max_dim: u32) -> Result<Vec<u8>, TutorError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_ffi::normalize_image_to_jpeg(bytes, max_dim)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = max_dim;
+        if bytes.is_empty() {
+            return Err(TutorError::Media("empty image payload".to_string()));
+        }
+        Ok(bytes.to_vec())
+    }
+}
+
+/// Extract text and page count from a PDF document, running Vision OCR and JPEG
+/// rasterization on pages with sparse native text (up to `max_ocr_pages`).
+pub fn extract_pdf(
+    bytes: &[u8],
+    max_pages: u32,
+    max_ocr_pages: u32,
+) -> Result<PdfExtraction, TutorError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_ffi::extract_pdf(bytes, max_pages, max_ocr_pages)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (max_pages, max_ocr_pages);
+        if !bytes.starts_with(b"%PDF-") {
+            return Err(TutorError::Media("invalid PDF header".to_string()));
+        }
+        Ok(PdfExtraction {
+            page_count: 0,
+            text: String::new(),
+            rendered_pages_b64: Vec::new(),
+        })
+    }
+}
+
+/// Process a user-uploaded attachment (image, PDF, or text/markdown/code/CSV/JSON)
+/// into normalized media and extracted text ready for Inkling multimodal prompts.
+pub fn process_attachment(
+    filename: &str,
+    mime_type: &str,
+    bytes: &[u8],
+) -> Result<ProcessedAttachment, TutorError> {
+    if bytes.is_empty() {
+        return Err(TutorError::InvalidInput(format!(
+            "attachment '{filename}' is empty"
+        )));
+    }
+    if (bytes.len() as u64) > limits::ATTACHMENT_BYTES {
+        return Err(TutorError::InvalidInput(format!(
+            "attachment '{filename}' exceeds {} byte limit",
+            limits::ATTACHMENT_BYTES
+        )));
+    }
+
+    let sha256 = hex::encode(Sha256::digest(bytes));
+    let kind = detect_attachment_kind(filename, mime_type, bytes)?;
+
+    match kind {
+        AttachmentKind::Image => {
+            #[cfg(target_os = "macos")]
+            let (out_mime, normalized) = (
+                "image/jpeg".to_string(),
+                normalize_image_to_jpeg(bytes, DEFAULT_IMAGE_MAX_DIM)?,
+            );
+            #[cfg(not(target_os = "macos"))]
+            let (out_mime, normalized) = (
+                if mime_type.trim().is_empty() {
+                    "application/octet-stream".to_string()
+                } else {
+                    mime_type.trim().to_ascii_lowercase()
+                },
+                bytes.to_vec(),
+            );
+
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&normalized);
+            let data_uri = format!("data:{out_mime};base64,{b64}");
+
+            Ok(ProcessedAttachment {
+                filename: filename.to_string(),
+                mime_type: out_mime,
+                kind: AttachmentKind::Image,
+                sha256,
+                byte_size: bytes.len(),
+                extracted_text: None,
+                page_count: None,
+                image_data_uris: vec![data_uri],
+                normalized_bytes: Some(normalized),
+            })
+        }
+        AttachmentKind::Pdf => {
+            let extracted = extract_pdf(bytes, DEFAULT_PDF_MAX_PAGES, DEFAULT_PDF_MAX_OCR_PAGES)?;
+            let text = if extracted.text.trim().is_empty() {
+                None
+            } else {
+                Some(truncate_utf8_with_notice(
+                    extracted.text.trim(),
+                    MAX_EXTRACTED_TEXT_BYTES,
+                ))
+            };
+            let image_data_uris = extracted
+                .rendered_pages_b64
+                .into_iter()
+                .map(|b64| format!("data:image/jpeg;base64,{b64}"))
+                .collect();
+
+            Ok(ProcessedAttachment {
+                filename: filename.to_string(),
+                mime_type: "application/pdf".to_string(),
+                kind: AttachmentKind::Pdf,
+                sha256,
+                byte_size: bytes.len(),
+                extracted_text: text,
+                page_count: if extracted.page_count > 0 {
+                    Some(extracted.page_count)
+                } else {
+                    None
+                },
+                image_data_uris,
+                normalized_bytes: None,
+            })
+        }
+        AttachmentKind::Text => {
+            if bytes.contains(&0u8) {
+                return Err(TutorError::Media(format!(
+                    "attachment '{filename}' contains NUL bytes and cannot be decoded as text"
+                )));
+            }
+            let decoded = String::from_utf8_lossy(bytes);
+            let normalized_mime = if mime_type.trim().is_empty() {
+                infer_text_mime(filename).to_string()
+            } else {
+                mime_type.trim().to_ascii_lowercase()
+            };
+            let text = truncate_utf8_with_notice(decoded.as_ref(), MAX_EXTRACTED_TEXT_BYTES);
+
+            Ok(ProcessedAttachment {
+                filename: filename.to_string(),
+                mime_type: normalized_mime,
+                kind: AttachmentKind::Text,
+                sha256,
+                byte_size: bytes.len(),
+                extracted_text: Some(text),
+                page_count: None,
+                image_data_uris: Vec::new(),
+                normalized_bytes: None,
+            })
+        }
+    }
+}
+
+fn detect_attachment_kind(
+    filename: &str,
+    mime_type: &str,
+    bytes: &[u8],
+) -> Result<AttachmentKind, TutorError> {
+    let mime = mime_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let ext = filename
+        .rsplit('.')
+        .next()
+        .filter(|_| filename.contains('.'))
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if mime == "application/pdf" || ext == "pdf" || bytes.starts_with(b"%PDF-") {
+        return Ok(AttachmentKind::Pdf);
+    }
+
+    if mime.starts_with("image/")
+        || matches!(
+            ext.as_str(),
+            "png" | "jpg" | "jpeg" | "heic" | "heif" | "webp" | "tif" | "tiff" | "gif" | "bmp"
+        )
+    {
+        return Ok(AttachmentKind::Image);
+    }
+
+    if mime.starts_with("text/")
+        || matches!(
+            mime.as_str(),
+            "application/json"
+                | "application/xml"
+                | "application/javascript"
+                | "application/typescript"
+                | "application/x-yaml"
+                | "application/toml"
+                | "application/sql"
+        )
+        || matches!(
+            ext.as_str(),
+            "txt"
+                | "md"
+                | "markdown"
+                | "csv"
+                | "tsv"
+                | "json"
+                | "jsonl"
+                | "yaml"
+                | "yml"
+                | "toml"
+                | "xml"
+                | "html"
+                | "htm"
+                | "css"
+                | "js"
+                | "mjs"
+                | "cjs"
+                | "ts"
+                | "tsx"
+                | "jsx"
+                | "rs"
+                | "py"
+                | "rb"
+                | "go"
+                | "java"
+                | "kt"
+                | "swift"
+                | "c"
+                | "h"
+                | "cc"
+                | "cpp"
+                | "hpp"
+                | "m"
+                | "mm"
+                | "sh"
+                | "bash"
+                | "zsh"
+                | "sql"
+                | "tex"
+                | "r"
+                | "jl"
+                | "log"
+        )
+    {
+        return Ok(AttachmentKind::Text);
+    }
+
+    // Fallback: sniff clean UTF-8 without NUL bytes for generic octet-stream text files.
+    if !bytes.contains(&0u8) && std::str::from_utf8(bytes).is_ok() {
+        return Ok(AttachmentKind::Text);
+    }
+
+    Err(TutorError::InvalidInput(format!(
+        "unsupported attachment type for '{filename}' (mime='{mime_type}')"
+    )))
+}
+
+fn infer_text_mime(filename: &str) -> &'static str {
+    let ext = filename
+        .rsplit('.')
+        .next()
+        .filter(|_| filename.contains('.'))
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "md" | "markdown" => "text/markdown",
+        "csv" => "text/csv",
+        "json" | "jsonl" => "application/json",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "xml" => "application/xml",
+        _ => "text/plain",
+    }
+}
+
+fn truncate_utf8_with_notice(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n\n[truncated at {} bytes]", &input[..end], end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn adler32(data: &[u8]) -> u32 {
+        let mut a: u32 = 1;
+        let mut b: u32 = 0;
+        for &byte in data {
+            a = (a + u32::from(byte)) % 65521;
+            b = (b + a) % 65521;
+        }
+        (b << 16) | a
+    }
+
+    fn push_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(chunk_type);
+        out.extend_from_slice(data);
+        let crc = crc32(&out[start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+
+    /// Build a valid 2x2 RGBA PNG with uncompressed zlib/DEFLATE block (zero external deps).
+    fn make_valid_png_2x2() -> Vec<u8> {
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&2u32.to_be_bytes()); // width
+        ihdr.extend_from_slice(&2u32.to_be_bytes()); // height
+        ihdr.push(8); // bit depth
+        ihdr.push(6); // RGBA
+        ihdr.push(0); // compression
+        ihdr.push(0); // filter
+        ihdr.push(0); // interlace
+        push_png_chunk(&mut png, b"IHDR", &ihdr);
+
+        // 2 scanlines: filter=0 + 2 RGBA pixels each = 18 bytes raw.
+        let raw: Vec<u8> = vec![
+            0, 21, 37, 31, 255, 247, 209, 108, 128, // row 0 (forest + translucent gold)
+            0, 245, 241, 232, 255, 107, 79, 55, 255, // row 1 (paper + wood)
+        ];
+        let mut zlib = Vec::new();
+        zlib.push(0x78);
+        zlib.push(0x01);
+        zlib.push(0x01); // final stored block
+        let len = raw.len() as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(&raw);
+        zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+        push_png_chunk(&mut png, b"IDAT", &zlib);
+
+        push_png_chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    /// Build a minimal standards-compliant 1-page PDF containing `text`.
+    fn make_minimal_pdf(text: &str) -> Vec<u8> {
+        let escaped = text
+            .replace('\\', "\\\\")
+            .replace('(', "\\(")
+            .replace(')', "\\)");
+        let stream_body = format!("BT /F1 18 Tf 72 720 Td ({escaped}) Tj ET\n");
+
+        let objects = [
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_string(),
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>\nendobj\n".to_string(),
+            format!(
+                "4 0 obj\n<< /Length {} >>\nstream\n{}endstream\nendobj\n",
+                stream_body.len(),
+                stream_body
+            ),
+            "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_string(),
+        ];
+
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = vec![0usize];
+        for obj in &objects {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(obj.as_bytes());
+        }
+
+        let xref_offset = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        for off in offsets.iter().skip(1) {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+                objects.len() + 1,
+                xref_offset
+            )
+            .as_bytes(),
+        );
+        pdf
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_imageio_png_normalizes_to_valid_jpeg() {
+        let png = make_valid_png_2x2();
+        let processed = process_attachment("diagram.png", "image/png", &png)
+            .expect("macOS ImageIO should normalize PNG to JPEG");
+
+        assert_eq!(processed.kind, AttachmentKind::Image);
+        assert_eq!(processed.mime_type, "image/jpeg");
+        assert_eq!(processed.image_data_uris.len(), 1);
+        assert!(processed.image_data_uris[0].starts_with("data:image/jpeg;base64,"));
+
+        let jpeg = processed
+            .normalized_bytes
+            .as_ref()
+            .expect("normalized JPEG bytes present");
+        assert!(jpeg.len() > 16);
+        assert_eq!(&jpeg[..3], &[0xFF, 0xD8, 0xFF], "valid JPEG SOI + marker");
+        assert_eq!(
+            &jpeg[jpeg.len() - 2..],
+            &[0xFF, 0xD9],
+            "valid JPEG EOI marker"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_pdfkit_extracts_single_page_pdf_text() {
+        let phrase = "Didactum offline quantum wave mechanics chapter one notes for active study";
+        let pdf = make_minimal_pdf(phrase);
+        let processed = process_attachment("lecture.pdf", "application/pdf", &pdf)
+            .expect("macOS PDFKit should extract minimal 1-page PDF");
+
+        assert_eq!(processed.kind, AttachmentKind::Pdf);
+        assert_eq!(processed.page_count, Some(1));
+        let extracted = processed
+            .extracted_text
+            .as_deref()
+            .expect("extracted PDF text present");
+        assert!(
+            extracted.contains("Didactum") && extracted.contains("quantum wave mechanics"),
+            "unexpected PDF text: {extracted:?}"
+        );
+        // Native text has >= 40 chars so OCR rasterization is skipped.
+        assert!(processed.image_data_uris.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_pdfkit_sparse_page_triggers_rasterization_for_vlm() {
+        // Short text (< 40 chars) triggers 150 DPI rasterization + Vision OCR + JPEG data URI.
+        let pdf = make_minimal_pdf("Short");
+        let processed = process_attachment("scan.pdf", "application/pdf", &pdf)
+            .expect("macOS PDFKit + Vision path should succeed");
+
+        assert_eq!(processed.page_count, Some(1));
+        assert_eq!(processed.image_data_uris.len(), 1);
+        assert!(processed.image_data_uris[0].starts_with("data:image/jpeg;base64,"));
+        let b64 = processed.image_data_uris[0]
+            .strip_prefix("data:image/jpeg;base64,")
+            .unwrap();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .expect("valid base64");
+        assert_eq!(&decoded[..3], &[0xFF, 0xD8, 0xFF]);
+    }
+
+    #[test]
+    fn text_and_code_attachments_decode_cleanly() {
+        let md = b"# Euler's Identity\n\n$e^{i\\pi} + 1 = 0$\n";
+        let processed =
+            process_attachment("notes.md", "text/markdown", md).expect("markdown attachment");
+        assert_eq!(processed.kind, AttachmentKind::Text);
+        assert_eq!(processed.page_count, None);
+        assert!(processed.image_data_uris.is_empty());
+        assert_eq!(
+            processed.extracted_text.as_deref(),
+            Some("# Euler's Identity\n\n$e^{i\\pi} + 1 = 0$\n")
+        );
+        assert_eq!(processed.sha256.len(), 64);
+    }
+}

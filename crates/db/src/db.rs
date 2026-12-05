@@ -1,0 +1,314 @@
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use protocol::validation::slugify;
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+
+use crate::error::DbError;
+
+const INIT_SQL: &str = include_str!("../migrations/001_init.sql");
+
+/// Thread-safe handle to Didactum's local SQLite + FTS5 knowledge database.
+///
+/// File-backed instances maintain a WAL-mode writer connection and a separate
+/// read-only connection; in-memory instances share a single connection behind
+/// both handles so all reads observe uncommitted/committed writes consistently.
+#[derive(Clone)]
+pub struct DidactumDb {
+    writer: Arc<Mutex<Connection>>,
+    reader: Arc<Mutex<Connection>>,
+}
+
+impl std::fmt::Debug for DidactumDb {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DidactumDb").finish_non_exhaustive()
+    }
+}
+
+impl DidactumDb {
+    /// Opens (or creates) a WAL-mode SQLite database at `path` with a dedicated
+    /// read-only connection and applies the initial migration if needed.
+    pub fn open(path: &Path) -> Result<Self, DbError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+
+        let writer = Connection::open(path)?;
+        configure_writer(&writer)?;
+        apply_migrations(&writer)?;
+
+        let reader = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )?;
+        configure_reader(&reader)?;
+
+        Ok(Self {
+            writer: Arc::new(Mutex::new(writer)),
+            reader: Arc::new(Mutex::new(reader)),
+        })
+    }
+
+    /// Opens an isolated in-memory SQLite database with the full schema and FTS5 tables.
+    pub fn open_in_memory() -> Result<Self, DbError> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;\n\
+             PRAGMA busy_timeout = 5000;",
+        )?;
+        apply_migrations(&conn)?;
+
+        let shared = Arc::new(Mutex::new(conn));
+        Ok(Self {
+            writer: Arc::clone(&shared),
+            reader: shared,
+        })
+    }
+
+    pub(crate) fn read<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, DbError>,
+    ) -> Result<T, DbError> {
+        let conn = self
+            .reader
+            .lock()
+            .map_err(|_| DbError::Conflict("database reader lock poisoned".to_string()))?;
+        f(&conn)
+    }
+
+    pub(crate) fn write_tx<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, DbError>,
+    ) -> Result<T, DbError> {
+        let mut conn = self
+            .writer
+            .lock()
+            .map_err(|_| DbError::Conflict("database writer lock poisoned".to_string()))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = f(&tx)?;
+        tx.commit()?;
+        Ok(result)
+    }
+}
+
+fn configure_writer(conn: &Connection) -> Result<(), DbError> {
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;\n\
+         PRAGMA synchronous = NORMAL;\n\
+         PRAGMA foreign_keys = ON;\n\
+         PRAGMA busy_timeout = 5000;",
+    )?;
+    Ok(())
+}
+
+fn configure_reader(conn: &Connection) -> Result<(), DbError> {
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;\n\
+         PRAGMA busy_timeout = 5000;\n\
+         PRAGMA query_only = ON;",
+    )?;
+    Ok(())
+}
+
+fn apply_migrations(conn: &Connection) -> Result<(), DbError> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version < 1 {
+        conn.execute_batch(INIT_SQL)?;
+        conn.execute_batch("PRAGMA user_version = 1;")?;
+    }
+    Ok(())
+}
+
+pub(crate) fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub(crate) fn new_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+pub(crate) fn resolve_subject_id(conn: &Connection, id_or_name: &str) -> Result<Option<String>, DbError> {
+    let trimmed = id_or_name.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let candidate_slug = slugify(trimmed);
+    conn.query_row(
+        "SELECT id FROM subjects
+         WHERE id = ?1 OR slug = ?2 OR slug = ?3 OR lower(name) = lower(?1)
+         LIMIT 1",
+        params![trimmed, trimmed.to_ascii_lowercase(), candidate_slug],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(DbError::from)
+}
+
+pub(crate) fn resolve_or_create_subject(
+    conn: &Connection,
+    name_or_id: &str,
+    color: Option<&str>,
+    icon: Option<&str>,
+    sort_order: Option<i64>,
+    now: i64,
+) -> Result<String, DbError> {
+    let trimmed = name_or_id.trim();
+    if trimmed.is_empty() {
+        return Err(DbError::InvalidInput("subject name cannot be empty".to_string()));
+    }
+    if let Some(existing_id) = resolve_subject_id(conn, trimmed)? {
+        return Ok(existing_id);
+    }
+    let id = new_id();
+    let slug = slugify(trimmed);
+    conn.execute(
+        "INSERT INTO subjects (id, slug, name, color, icon, sort_order, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+        params![
+            id,
+            slug,
+            trimmed,
+            color.unwrap_or("#F7D16C"),
+            icon.unwrap_or("book"),
+            sort_order.unwrap_or(0),
+            now,
+        ],
+    )?;
+    Ok(id)
+}
+
+pub(crate) fn resolve_topic_id(
+    conn: &Connection,
+    subject_id: &str,
+    id_or_name: &str,
+) -> Result<Option<String>, DbError> {
+    let trimmed = id_or_name.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let candidate_slug = slugify(trimmed);
+    conn.query_row(
+        "SELECT id FROM topics
+         WHERE subject_id = ?1
+           AND (id = ?2 OR slug = ?3 OR slug = ?4 OR lower(name) = lower(?2))
+         LIMIT 1",
+        params![
+            subject_id,
+            trimmed,
+            trimmed.to_ascii_lowercase(),
+            candidate_slug
+        ],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(DbError::from)
+}
+
+pub(crate) fn resolve_or_create_topic(
+    conn: &Connection,
+    subject_id: &str,
+    name_or_id: &str,
+    sort_order: Option<i64>,
+    now: i64,
+) -> Result<String, DbError> {
+    let trimmed = name_or_id.trim();
+    if trimmed.is_empty() {
+        return Err(DbError::InvalidInput("topic name cannot be empty".to_string()));
+    }
+    if let Some(existing_id) = resolve_topic_id(conn, subject_id, trimmed)? {
+        return Ok(existing_id);
+    }
+    let id = new_id();
+    let slug = slugify(trimmed);
+    conn.execute(
+        "INSERT INTO topics (id, subject_id, slug, name, sort_order, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+        params![id, subject_id, slug, trimmed, sort_order.unwrap_or(0), now],
+    )?;
+    Ok(id)
+}
+
+pub(crate) fn resolve_explainer_id(conn: &Connection, id_or_slug: &str) -> Result<String, DbError> {
+    let trimmed = id_or_slug.trim();
+    conn.query_row(
+        "SELECT id FROM explainers WHERE id = ?1 OR slug = ?1 LIMIT 1",
+        params![trimmed],
+        |row| row.get(0),
+    )
+    .optional()?
+    .ok_or_else(|| DbError::NotFound(format!("explainer '{id_or_slug}' not found")))
+}
+
+struct ExplainerFtsRow {
+    title: String,
+    summary: String,
+    tags_json: String,
+    subject_name: Option<String>,
+    topic_name: Option<String>,
+    body: String,
+}
+
+/// Rebuilds the `explainer_fts` row for `explainer_id` inside the active transaction.
+pub(crate) fn sync_explainer_fts(conn: &Connection, explainer_id: &str) -> Result<(), DbError> {
+    conn.execute(
+        "DELETE FROM explainer_fts WHERE explainer_id = ?1",
+        params![explainer_id],
+    )?;
+
+    let row = conn
+        .query_row(
+            "SELECT e.title, e.summary, e.tags_json, s.name, t.name, e.body_text
+             FROM explainers e
+             LEFT JOIN subjects s ON s.id = e.subject_id
+             LEFT JOIN topics t ON t.id = e.topic_id
+             WHERE e.id = ?1",
+            params![explainer_id],
+            |r| {
+                Ok(ExplainerFtsRow {
+                    title: r.get(0)?,
+                    summary: r.get(1)?,
+                    tags_json: r.get(2)?,
+                    subject_name: r.get(3)?,
+                    topic_name: r.get(4)?,
+                    body: r.get(5)?,
+                })
+            },
+        )
+        .optional()?;
+
+    let Some(row) = row else {
+        return Ok(());
+    };
+
+    let tags_vec: Vec<String> = serde_json::from_str(&row.tags_json).unwrap_or_default();
+    let tags_joined = tags_vec.join(" ");
+
+    conn.execute(
+        "INSERT INTO explainer_fts
+         (explainer_id, title, summary, tags, subject_name, topic_name, body)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            explainer_id,
+            row.title,
+            row.summary,
+            tags_joined,
+            row.subject_name.unwrap_or_default(),
+            row.topic_name.unwrap_or_default(),
+            row.body,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn sync_explainer_fts_many(conn: &Connection, ids: &[String]) -> Result<(), DbError> {
+    for id in ids {
+        sync_explainer_fts(conn, id)?;
+    }
+    Ok(())
+}

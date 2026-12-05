@@ -1,0 +1,32 @@
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+
+fn main() {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let web_dist = manifest_dir.join("../web/dist");
+    let profile = env::var("PROFILE").unwrap_or_else(|_| "debug".to_string());
+    if !web_dist.join("index.html").is_file() {
+        if profile == "release" {
+            panic!("Missing web/dist/index.html for release build. Run `node scripts/build-assets.mjs` first.");
+        }
+        let _ = fs::create_dir_all(&web_dist);
+        let _ = fs::write(
+            web_dist.join("index.html"),
+            "<!doctype html><html><body>Didactum debug placeholder</body></html>",
+        );
+    }
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rerun-if-changed=native/macos_kiosk.m");
+        cc::Build::new()
+            .file("native/macos_kiosk.m")
+            .flag("-fobjc-arc")
+            .flag("-Wall")
+            .flag("-Wextra")
+            .compile("didactum_macos_kiosk");
+        println!("cargo:rustc-link-lib=framework=AppKit");
+        println!("cargo:rustc-link-lib=framework=Foundation");
+    }
+
+    tauri_build::build()
+}

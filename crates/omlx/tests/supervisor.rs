@@ -1,0 +1,480 @@
+//! The supervisor driving a mock `omlx` through the real watchdog.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use common::{recorder, script, Route, Server};
+use omlx::{OmlxConfig, OmlxError, OmlxInstaller, OmlxSupervisor};
+use serde_json::{json, Value};
+
+/// Accepts only the command line Didactum sends. Like real oMLX it saves its
+/// settings, environment key included. `/health` says loading until
+/// `<base>/ready` exists. It also leaves a child that ignores SIGTERM.
+const MOCK_OMLX: &str = r#"#!/usr/bin/env python3
+import http.server, json, os, socketserver, subprocess, sys, threading
+
+# Never outlive a broken test run by long.
+expiry = threading.Timer(90, os._exit, [3])
+expiry.daemon = True
+expiry.start()
+
+argv = sys.argv[1:]
+if argv[:2] != ["serve", "--headless"] or argv[2::2] != [
+        "--host", "--port", "--base-path", "--model-dir", "--memory-guard"]:
+    sys.exit("unknown command line: %r" % argv)
+flags = dict(zip(argv[2::2], argv[3::2]))
+base = flags["--base-path"]
+key = os.environ["OMLX_API_KEY"]
+with open(os.path.join(base, "settings.json"), "w") as f:
+    json.dump({"version": 1, "auth": {"api_key": key}}, f)
+stubborn = subprocess.Popen(["/bin/sh", "-c", "trap '' TERM; exec /bin/sleep 120"])
+names = ["OMLX_API_KEY", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"]
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def reply(self, status, body):
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path == "/health":
+            ready = os.path.exists(os.path.join(base, "ready"))
+            self.reply(200 if ready else 503, {"status": "healthy" if ready else "loading"})
+        elif self.headers.get("Authorization") != "Bearer " + key:
+            self.reply(401, {})
+        elif self.path == "/v1/models/status":
+            self.reply(200, {"models": [{"id": "tiny", "loaded": True}]})
+        else:
+            self.reply(404, {})
+
+class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    daemon_threads = True
+
+server = Server((flags["--host"], int(flags["--port"])), Handler)
+with open(os.path.join(base, "mock.tmp"), "w") as f:
+    json.dump({"pid": os.getpid(), "stubborn": stubborn.pid, "args": argv,
+               "env": {n: os.environ.get(n) for n in names}}, f)
+os.rename(os.path.join(base, "mock.tmp"), os.path.join(base, "mock.json"))
+server.serve_forever()
+"#;
+
+fn supervisor(root: &Path) -> OmlxSupervisor {
+    let binary = root.join("mock-omlx");
+    if !binary.exists() {
+        script(&binary, MOCK_OMLX);
+    }
+    let mut config = OmlxConfig::new(root.join("base"), root.join("models"));
+    config.port = 0;
+    config.binary_override = Some(binary);
+    OmlxSupervisor::new(config).with_timeouts(Duration::from_secs(30), Duration::from_millis(500))
+}
+
+fn mock_report(root: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(root.join("base/mock.json")).unwrap()).unwrap()
+}
+
+/// Watchdog, mock omlx and the mock's own child.
+fn tree(supervisor: &OmlxSupervisor, root: &Path) -> [u32; 3] {
+    let (watchdog, omlx) = supervisor.process_ids().unwrap();
+    let report = mock_report(root);
+    assert_eq!(report["pid"], omlx);
+    [watchdog, omlx, report["stubborn"].as_u64().unwrap() as u32]
+}
+
+#[allow(unsafe_code)]
+fn alive(pid: u32) -> bool {
+    // SAFETY: signal 0 only tests for existence.
+    unsafe { libc::kill(pid as i32, 0) == 0 }
+}
+
+fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !condition() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn persisted_settings(root: &Path) -> String {
+    std::fs::read_to_string(root.join("base/settings.json")).unwrap()
+}
+
+#[tokio::test]
+async fn runs_the_server_from_loading_to_stopped_without_leftovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let supervisor = supervisor(root);
+
+    let status = supervisor.start().await.unwrap();
+    assert!(status.running && status.loading, "{status:?}");
+    // 503 "loading" is preloading, not a failure.
+    let status = supervisor.refresh_health().await;
+    assert!(
+        status.running && status.loading && status.last_error.is_none(),
+        "{status:?}"
+    );
+
+    std::fs::write(root.join("base/ready"), "").unwrap();
+    let status = supervisor.refresh_health().await;
+    assert!(status.running && !status.loading, "{status:?}");
+    // Needs the right bearer key, so this also proves the key was accepted.
+    assert_eq!(status.loaded_models, ["tiny"]);
+
+    let key = supervisor.api_key().unwrap();
+    let report = mock_report(root);
+    assert!(key.len() > 40);
+    assert_eq!(report["env"]["OMLX_API_KEY"], key.as_str());
+    assert_eq!(report["env"]["HF_HUB_OFFLINE"], "1");
+    assert_eq!(report["env"]["TRANSFORMERS_OFFLINE"], "1");
+    assert!(!report["args"].to_string().contains(&key));
+    assert!(!persisted_settings(root).contains(&key), "key left on disk");
+    let first = tree(&supervisor, root);
+
+    // Going online restarts with a new key and without the offline switches.
+    std::fs::remove_file(root.join("base/mock.json")).unwrap();
+    supervisor.set_offline_mode(false).await.unwrap();
+    wait_until("restarted mock", || root.join("base/mock.json").exists());
+    assert!(
+        first.iter().all(|&pid| !alive(pid)),
+        "restart left {first:?}"
+    );
+    let report = mock_report(root);
+    assert_eq!(report["env"]["HF_HUB_OFFLINE"], Value::Null);
+    assert_eq!(report["env"]["TRANSFORMERS_OFFLINE"], Value::Null);
+    assert_ne!(report["env"]["OMLX_API_KEY"], key.as_str());
+
+    let second = tree(&supervisor, root);
+    assert!(second.iter().all(|&pid| alive(pid)));
+    supervisor.stop().await.unwrap();
+    // No polling: when stop returns, everything is already gone.
+    assert!(
+        second.iter().all(|&pid| !alive(pid)),
+        "orphans of {second:?}"
+    );
+    let status = supervisor.status();
+    assert!(!status.running && status.base_url.is_none() && supervisor.api_key().is_none());
+    assert!(
+        !persisted_settings(root).contains("didactum-"),
+        "key left on disk"
+    );
+}
+
+#[tokio::test]
+async fn closing_the_watchdog_pipe_takes_the_whole_tree_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let supervisor = supervisor(root);
+    supervisor.start().await.unwrap();
+    let pids = tree(&supervisor, root);
+    assert!(pids.iter().all(|&pid| alive(pid)));
+
+    supervisor.close_watchdog_stdin();
+
+    wait_until("the tree to exit", || {
+        supervisor.status(); // reaps the watchdog
+        pids.iter().all(|&pid| !alive(pid))
+    });
+    let status = supervisor.status();
+    assert!(!status.running && status.last_error.is_some(), "{status:?}");
+}
+
+#[tokio::test]
+async fn stop_cancels_a_start_that_is_still_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    // Never opens its port, like an oMLX stuck while importing.
+    script(
+        &dir.path().join("mock-omlx"),
+        "#!/bin/sh\nexec /bin/sleep 60\n",
+    );
+    let supervisor = supervisor(dir.path());
+    let starting = tokio::spawn({
+        let supervisor = supervisor.clone();
+        async move { supervisor.start().await }
+    });
+    while supervisor.process_ids().is_none() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (watchdog, omlx) = supervisor.process_ids().unwrap();
+
+    let stopped = tokio::time::timeout(Duration::from_secs(15), supervisor.stop()).await;
+
+    stopped
+        .expect("stop waited for the start to time out")
+        .unwrap();
+    assert!(!alive(watchdog) && !alive(omlx));
+    assert!(starting.await.unwrap().is_err());
+    let status = supervisor.status();
+    assert!(!status.running && status.last_error.is_none(), "{status:?}");
+}
+
+/// The real scar: the app is SIGKILLed and runs no cleanup of its own. This test
+/// re-runs itself as that app.
+#[tokio::test]
+async fn sigkill_of_the_app_leaves_no_orphans() {
+    const APP_ROOT: &str = "OMLX_TEST_APP_ROOT";
+    if let Some(root) = std::env::var_os(APP_ROOT).map(PathBuf::from) {
+        let supervisor = supervisor(&root);
+        supervisor.start().await.unwrap();
+        let pids = serde_json::to_string(&tree(&supervisor, &root)).unwrap();
+        std::fs::write(root.join("pids.tmp"), pids).unwrap();
+        std::fs::rename(root.join("pids.tmp"), root.join("pids.json")).unwrap();
+        // Bounded, in case the parent test dies before killing us.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "sigkill_of_the_app_leaves_no_orphans"])
+        .env(APP_ROOT, dir.path())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let report = dir.path().join("pids.json");
+    wait_until("the app to start oMLX", || report.exists());
+    let pids: [u32; 3] = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
+    assert!(pids.iter().all(|&pid| alive(pid)));
+
+    app.kill().unwrap(); // SIGKILL
+    app.wait().unwrap();
+
+    wait_until("the orphans to exit", || {
+        pids.iter().all(|&pid| !alive(pid))
+    });
+}
+
+fn write_plist(app_dir: &Path, version: &str) {
+    let contents = app_dir.join("Contents");
+    std::fs::create_dir_all(&contents).unwrap();
+    std::fs::write(
+        contents.join("Info.plist"),
+        format!(
+            "<plist version=\"1.0\"><dict><key>CFBundleShortVersionString</key><string>{version}</string></dict></plist>"
+        ),
+    )
+    .unwrap();
+}
+
+const UPDATE_MOCK_OMLX: &str = r#"#!/usr/bin/env python3
+import http.server, json, os, socketserver, sys, threading
+
+expiry = threading.Timer(60, os._exit, [3])
+expiry.daemon = True
+expiry.start()
+
+argv = sys.argv[1:]
+if argv[:2] == ["serve", "--help"]:
+    print("usage: omlx serve [--trust-remote-code]")
+    sys.exit(0)
+if argv[:2] != ["serve", "--headless"]:
+    sys.exit("unexpected args: %r" % argv)
+flags = dict(zip(argv[2::2], [argv[i + 1] if i + 1 < len(argv) else "" for i in range(2, len(argv), 2)]))
+base = flags["--base-path"]
+key = os.environ["OMLX_API_KEY"]
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def reply(self, status, body):
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+    def do_GET(self):
+        if self.path == "/health":
+            self.reply(200, {"status": "healthy"})
+        elif self.headers.get("Authorization") != "Bearer " + key:
+            self.reply(401, {})
+        elif self.path == "/v1/models/status":
+            self.reply(200, {"models": [{"id": "tiny", "loaded": True}]})
+        else:
+            self.reply(404, {})
+    def do_POST(self):
+        if self.headers.get("Authorization") != "Bearer " + key:
+            self.reply(401, {})
+        elif self.path == "/v1/models/tiny/load":
+            self.reply(200, {"status": "ok"})
+        else:
+            self.reply(404, {})
+
+class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    daemon_threads = True
+
+flags_list = argv[2:]
+host = flags_list[flags_list.index("--host") + 1]
+port = int(flags_list[flags_list.index("--port") + 1])
+srv = Server((host, port), Handler)
+srv.serve_forever()
+"#;
+
+#[tokio::test]
+async fn update_omlx_stages_before_stopping_and_preserves_old_on_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let base = root.join("base");
+    let models = root.join("models");
+    std::fs::create_dir_all(&models).unwrap();
+    std::fs::write(models.join("marker.txt"), "keep-me").unwrap();
+
+    // Install v0.8.4 inside base_dir/oMLX.app.
+    let app_dir = base.join("oMLX.app");
+    let cli = app_dir.join("Contents/MacOS/omlx-cli");
+    std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+    script(&cli, UPDATE_MOCK_OMLX);
+    write_plist(&app_dir, "0.8.4");
+
+    let mut config = OmlxConfig::new(&base, &models);
+    config.port = 0;
+    let supervisor = OmlxSupervisor::new(config)
+        .with_timeouts(Duration::from_secs(30), Duration::from_millis(500));
+
+    let status = supervisor.start().await.unwrap();
+    assert_eq!(status.omlx_version.as_deref(), Some("0.8.4"));
+    assert_eq!(status.active_model.as_deref(), Some("tiny"));
+    let (_, old_omlx_pid) = supervisor.process_ids().unwrap();
+
+    // 1. Download failure leaves old server running and v0.8.4 untouched.
+    let server = Server::start().await;
+    let mut failing = OmlxInstaller::new(&base);
+    failing.release_url = format!("{}/missing", server.url);
+    let (progress, _) = recorder();
+    assert!(supervisor.update_omlx(&failing, progress).await.is_err());
+    assert!(alive(old_omlx_pid), "old server must stay running on failure");
+    assert_eq!(supervisor.status().omlx_version.as_deref(), Some("0.8.4"));
+
+    // 2. Valid update stages .oMLX.app.new WHILE old server is still alive, then swaps & restarts.
+    let dmg_bytes = b"fake-dmg-0.8.5";
+    server.json(
+        "/release",
+        json!({
+            "tag_name": "v0.8.5",
+            "assets": [{
+                "name": "oMLX-0.8.5-macos26-27.dmg",
+                "size": dmg_bytes.len(),
+                "browser_download_url": format!("{}/dmg", server.url),
+            }]
+        }),
+    );
+    server.put("/dmg", Route::Body(dmg_bytes.to_vec()));
+
+    // Stub hdiutil that verifies old_omlx_pid is STILL alive during staging!
+    let hdiutil = root.join("hdiutil");
+    let xattr = root.join("xattr");
+    let pid_check = format!(
+        r#"#!/bin/sh
+here=$(dirname "$0")
+case "$1" in
+attach)
+    kill -0 {old_omlx_pid} || {{ echo "old server stopped too early!" >&2; exit 98; }}
+    mkdir -p "$here/mnt/oMLX.app/Contents/MacOS"
+    cp "{cli_src}" "$here/mnt/oMLX.app/Contents/MacOS/omlx-cli"
+    chmod 755 "$here/mnt/oMLX.app/Contents/MacOS/omlx-cli"
+    printf '<plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>0.8.5</string></dict></plist>' > "$here/mnt/oMLX.app/Contents/Info.plist"
+    cat <<EOF
+<plist version="1.0"><dict><key>system-entities</key><array>
+<dict><key>dev-entry</key><string>/dev/disk5s1</string><key>mount-point</key><string>$here/mnt</string></dict>
+</array></dict></plist>
+EOF
+    ;;
+detach) ;;
+*) exit 64 ;;
+esac
+"#,
+        cli_src = cli.display()
+    );
+    script(&hdiutil, &pid_check);
+    script(&xattr, "#!/bin/sh\nexit 0\n");
+
+    let mut inst = OmlxInstaller::new(&base);
+    inst.release_url = format!("{}/release", server.url);
+    inst.hdiutil_cmd = hdiutil;
+    inst.xattr_cmd = xattr;
+    inst.macos_version = "27.2".into();
+
+    let (progress, events) = recorder();
+    let updated = supervisor.update_omlx(&inst, progress).await.unwrap();
+    assert!(updated.running);
+    assert_eq!(updated.omlx_version.as_deref(), Some("0.8.5"));
+    assert_eq!(updated.active_model.as_deref(), Some("tiny"));
+    assert!(!alive(old_omlx_pid), "old server must be stopped after swap");
+    assert!(!base.join(".oMLX.app.new").exists());
+    assert!(!base.join(".oMLX.app.old").exists());
+    assert_eq!(std::fs::read_to_string(models.join("marker.txt")).unwrap(), "keep-me");
+    assert!(events.lock().unwrap().last().unwrap().done);
+
+    supervisor.stop().await.unwrap();
+
+    // 3. Refuses to update an external server.
+    let mut ext_cfg = OmlxConfig::new(&base, &models);
+    ext_cfg.external_base_url = Some(server.url.clone());
+    let ext_sup = OmlxSupervisor::new(ext_cfg);
+    let (progress, _) = recorder();
+    assert!(matches!(
+        ext_sup.update_omlx(&inst, progress).await,
+        Err(OmlxError::Conflict(_))
+    ));
+}
+
+#[tokio::test]
+async fn qwen4_requires_omlx_080_and_sets_trust_remote_code_when_supported() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let base = root.join("base");
+    let models = root.join("models");
+    let qwen_dir = models.join("mlx-community/Qwen4-35B-A3B-oQ4e-mtp");
+    std::fs::create_dir_all(&qwen_dir).unwrap();
+    std::fs::write(qwen_dir.join("config.json"), r#"{"model_type":"qwen4"}"#).unwrap();
+
+    // Older oMLX (< 0.8.0) gives helpful version hint when activating Qwen4.
+    let cli = base.join("oMLX.app/Contents/MacOS/omlx-cli");
+    std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+    script(&cli, "#!/bin/sh\nexit 0\n");
+    write_plist(&base.join("oMLX.app"), "0.7.9");
+
+    let sup = OmlxSupervisor::new(OmlxConfig::new(&base, &models));
+    let err = sup.set_active_model("Qwen4-35B-A3B-oQ4e-mtp").await.unwrap_err();
+    assert!(err.to_string().contains("0.8.0"), "{err}");
+
+    // Newer oMLX (>= 0.8.0) launches with OMLX_TRUST_REMOTE_CODE=1, --trust-remote-code, and HF_HUB_OFFLINE=1.
+    write_plist(&base.join("oMLX.app"), "0.8.5");
+    script(
+        &cli,
+        r#"#!/usr/bin/env python3
+import http.server, json, os, socketserver, sys, threading
+threading.Timer(30, os._exit, [3]).daemon = True
+argv = sys.argv[1:]
+if argv[:2] == ["serve", "--help"]:
+    print("--trust-remote-code")
+    sys.exit(0)
+host = argv[argv.index("--host") + 1]
+port = int(argv[argv.index("--port") + 1])
+base = argv[argv.index("--base-path") + 1]
+with open(os.path.join(base, "launch.json"), "w") as f:
+    json.dump({"args": argv, "trust_env": os.environ.get("OMLX_TRUST_REMOTE_CODE"), "offline": os.environ.get("HF_HUB_OFFLINE")}, f)
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = json.dumps({"status": "healthy"} if self.path == "/health" else {"models": [{"id": "Qwen4-35B-A3B-oQ4e-mtp", "loaded": True}]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+class S(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    daemon_threads = True
+S((host, port), H).serve_forever()
+"#,
+    );
+    let mut cfg = OmlxConfig::new(&base, &models);
+    cfg.port = 0;
+    let sup = OmlxSupervisor::new(cfg)
+        .with_timeouts(Duration::from_secs(30), Duration::from_millis(500));
+    let status = sup.start().await.unwrap();
+    assert_eq!(status.active_model.as_deref(), Some("Qwen4-35B-A3B-oQ4e-mtp"));
+    let launch: Value = serde_json::from_slice(&std::fs::read(base.join("launch.json")).unwrap()).unwrap();
+    assert_eq!(launch["trust_env"], "1");
+    assert_eq!(launch["offline"], "1");
+    assert!(launch["args"].as_array().unwrap().iter().any(|v| v == "--trust-remote-code"));
+    sup.stop().await.unwrap();
+}

@@ -1,0 +1,15 @@
+{
+  "name": "didactum-app",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "build:assets": "node scripts/build-assets.mjs",
+    "check:hygiene": "node scripts/check-hygiene.mjs",
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "node scripts/build-assets.mjs && tauri build --bundles app"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.5.0"
+  }
+}

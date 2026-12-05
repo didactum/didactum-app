@@ -1,0 +1,1263 @@
+use std::future::Future;
+use std::pin::Pin;
+
+use protocol::constants::limits;
+use protocol::types::{
+    Difficulty, ExplainerDetail, ExplainerKind, ExplainerSummary, LearnerProfile, LinkRelation,
+    SearchHit, SearchQuery, SearchScope, StudyStats, Subject,
+};
+use protocol::validation::{is_slug, slugify};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::client::ToolDefinition;
+use crate::error::TutorError;
+use crate::sanitizer::{sanitize_explainer_html, SanitizeReport};
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryOutline {
+    pub subjects: Vec<Subject>,
+    pub recent_explainers: Vec<ExplainerSummary>,
+    pub stats: Option<StudyStats>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateExplainerRequest {
+    pub title: String,
+    pub slug: String,
+    pub kind: ExplainerKind,
+    pub difficulty: Difficulty,
+    pub summary: String,
+    pub subject_name: Option<String>,
+    pub topic_name: Option<String>,
+    pub tags: Vec<String>,
+    pub html: String,
+    pub version_note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PatchExplainerRequest {
+    pub explainer_id: String,
+    pub title: Option<String>,
+    pub summary: Option<String>,
+    pub difficulty: Option<Difficulty>,
+    pub tags: Option<Vec<String>>,
+    pub html: String,
+    pub version_note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuizQuestionInput {
+    pub prompt: String,
+    pub choices: Vec<String>,
+    pub correct_index: usize,
+    pub explanation: String,
+    #[serde(default)]
+    pub concept: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateQuizRequest {
+    pub title: String,
+    pub slug: String,
+    pub summary: String,
+    pub difficulty: Difficulty,
+    pub subject_name: Option<String>,
+    pub topic_name: Option<String>,
+    pub tags: Vec<String>,
+    pub questions: Vec<QuizQuestionInput>,
+    pub html: String,
+    pub source_explainer_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlashcardInput {
+    pub front: String,
+    pub back: String,
+    #[serde(default)]
+    pub hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateFlashcardsRequest {
+    pub explainer_id: Option<String>,
+    pub title: Option<String>,
+    pub slug: Option<String>,
+    pub subject_name: Option<String>,
+    pub topic_name: Option<String>,
+    pub tags: Vec<String>,
+    pub cards: Vec<FlashcardInput>,
+    pub deck_html: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrganizeLibraryRequest {
+    pub explainer_id: String,
+    pub subject_name: Option<String>,
+    pub topic_name: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub pinned: Option<bool>,
+    pub subject_color: Option<String>,
+    pub subject_icon: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkConceptsRequest {
+    pub source_id: String,
+    pub target_id: String,
+    pub relation: LinkRelation,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogMasteryRequest {
+    pub explainer_id: String,
+    pub mastery_score: f64,
+    pub notes: Option<String>,
+    pub missed_concepts: Vec<String>,
+}
+
+/// What `save_learner_profile` carries: the three SETUP answers plus any bracket the learner
+/// changed. Unset brackets keep their current value.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveLearnerProfileRequest {
+    pub who: Option<String>,
+    pub location: Option<String>,
+    pub use_case: Option<String>,
+    pub level: Option<String>,
+    pub answer_length: Option<String>,
+    pub sources: Option<String>,
+    pub hates: Option<String>,
+    pub risk: Option<String>,
+    pub language: Option<String>,
+}
+
+impl SaveLearnerProfileRequest {
+    /// Layer this request over `base` and mark the result configured.
+    pub fn apply_to(self, base: LearnerProfile) -> LearnerProfile {
+        LearnerProfile {
+            configured: true,
+            who: self.who.unwrap_or(base.who),
+            location: self.location.unwrap_or(base.location),
+            use_case: self.use_case.unwrap_or(base.use_case),
+            level: self.level.unwrap_or(base.level),
+            answer_length: self.answer_length.unwrap_or(base.answer_length),
+            sources: self.sources.unwrap_or(base.sources),
+            hates: self.hates.unwrap_or(base.hates),
+            risk: self.risk.unwrap_or(base.risk),
+            language: self.language.unwrap_or(base.language),
+        }
+    }
+
+    /// The profile this request alone describes (defaults for everything it leaves out).
+    pub fn into_profile(self) -> LearnerProfile {
+        self.apply_to(LearnerProfile::default())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplainerWriteResult {
+    pub explainer_id: String,
+    pub slug: String,
+    pub title: String,
+    pub version: i64,
+    pub subject_name: Option<String>,
+    pub topic_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlashcardsWriteResult {
+    pub explainer_id: String,
+    pub slug: Option<String>,
+    pub version: Option<i64>,
+    pub card_ids: Vec<String>,
+    pub deck_created: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrganizeLibraryResult {
+    pub explainer_id: String,
+    pub subject_id: Option<String>,
+    pub subject_name: Option<String>,
+    pub topic_id: Option<String>,
+    pub topic_name: Option<String>,
+    pub tags: Vec<String>,
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkConceptsResult {
+    pub source_id: String,
+    pub target_id: String,
+    pub relation: LinkRelation,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplainerReadResult {
+    pub detail: ExplainerDetail,
+    pub html: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogMasteryResult {
+    pub explainer_id: String,
+    pub mastery_score: f64,
+}
+
+/// Decoupled host boundary allowing `crates/tutor` to operate independently of
+/// SQLite (`crates/db`) and the content sandbox (`crates/content`).
+pub trait TutorHost: Send + Sync {
+    fn list_library_outline(&self) -> BoxFuture<'_, Result<LibraryOutline, TutorError>>;
+
+    fn create_explainer(
+        &self,
+        req: CreateExplainerRequest,
+    ) -> BoxFuture<'_, Result<ExplainerWriteResult, TutorError>>;
+
+    fn patch_explainer(
+        &self,
+        req: PatchExplainerRequest,
+    ) -> BoxFuture<'_, Result<ExplainerWriteResult, TutorError>>;
+
+    fn create_quiz(
+        &self,
+        req: CreateQuizRequest,
+    ) -> BoxFuture<'_, Result<ExplainerWriteResult, TutorError>>;
+
+    fn create_flashcards(
+        &self,
+        req: CreateFlashcardsRequest,
+    ) -> BoxFuture<'_, Result<FlashcardsWriteResult, TutorError>>;
+
+    fn organize_library(
+        &self,
+        req: OrganizeLibraryRequest,
+    ) -> BoxFuture<'_, Result<OrganizeLibraryResult, TutorError>>;
+
+    fn link_concepts(
+        &self,
+        req: LinkConceptsRequest,
+    ) -> BoxFuture<'_, Result<LinkConceptsResult, TutorError>>;
+
+    fn search_library(
+        &self,
+        query: SearchQuery,
+    ) -> BoxFuture<'_, Result<Vec<SearchHit>, TutorError>>;
+
+    fn get_explainer(
+        &self,
+        explainer_id: &str,
+    ) -> BoxFuture<'_, Result<ExplainerReadResult, TutorError>>;
+
+    fn log_mastery(
+        &self,
+        req: LogMasteryRequest,
+    ) -> BoxFuture<'_, Result<LogMasteryResult, TutorError>>;
+
+    /// The learner's saved profile, injected into every turn's system prompt. Hosts that persist
+    /// it override this; the default says "none saved", which the prompt handles.
+    fn get_learner_profile(&self) -> BoxFuture<'_, Result<Option<LearnerProfile>, String>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Persist the profile and return what was saved. The default does not persist: it echoes
+    /// the profile the request describes, so a host that has not wired storage still compiles
+    /// and the model still gets an honest `ok`.
+    fn save_learner_profile(
+        &self,
+        req: SaveLearnerProfileRequest,
+    ) -> BoxFuture<'_, Result<LearnerProfile, String>> {
+        Box::pin(async move { Ok(req.into_profile()) })
+    }
+}
+
+pub const TOOL_CREATE_EXPLAINER: &str = "create_explainer";
+pub const TOOL_CREATE_FLASHCARDS: &str = "create_flashcards";
+pub const TOOL_CREATE_QUIZ: &str = "create_quiz";
+pub const TOOL_GET_EXPLAINER: &str = "get_explainer";
+pub const TOOL_LINK_CONCEPTS: &str = "link_concepts";
+pub const TOOL_LOG_MASTERY: &str = "log_mastery";
+pub const TOOL_ORGANIZE_LIBRARY: &str = "organize_library";
+pub const TOOL_PATCH_EXPLAINER: &str = "patch_explainer";
+pub const TOOL_SAVE_LEARNER_PROFILE: &str = "save_learner_profile";
+pub const TOOL_SEARCH_LIBRARY: &str = "search_library";
+
+/// Return all 10 Didactum tutor tool definitions in deterministic alphabetical order
+/// with canonical sorted JSON schema keys for maximum oMLX SSD KV prefix cache hits.
+pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
+    let mut defs = vec![
+        ToolDefinition::function(
+            TOOL_CREATE_EXPLAINER,
+            "Create a new self-contained offline interactive HTML explainer, lesson, or cheatsheet in the Didactum library.",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["title", "summary", "html"],
+                "properties": {
+                    "difficulty": {
+                        "type": "string",
+                        "enum": ["introductory", "intermediate", "advanced"],
+                        "description": "Pedagogical depth level."
+                    },
+                    "html": {
+                        "type": "string",
+                        "description": "Complete self-contained offline HTML document (no external CDNs, links, scripts, or iframes). May use inline <style>, <script>, <svg>, <canvas>, and <didactum-quiz>/<didactum-flashcards>/<didactum-stepper>/<didactum-plot>."
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["lesson", "explainer", "cheatsheet", "quiz", "flashcards"],
+                        "description": "Artifact kind; defaults to explainer."
+                    },
+                    "slug": {
+                        "type": "string",
+                        "description": "Optional URL-safe lowercase slug; auto-generated from title if omitted."
+                    },
+                    "subject": {
+                        "type": "string",
+                        "description": "Subject name from the existing Subject -> Topic library tree (or a new broad discipline)."
+                    },
+                    "summary": {
+                        "type": "string",
+                        "description": "Concise 1-2 sentence summary of what the learner will master."
+                    },
+                    "tags": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Up to 20 short topical tags."
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Clear, descriptive explainer title."
+                    },
+                    "topic": {
+                        "type": "string",
+                        "description": "Topic name nested under the subject."
+                    },
+                    "version_note": {
+                        "type": "string",
+                        "description": "Short changelog note for version 1."
+                    }
+                }
+            }),
+        ),
+        ToolDefinition::function(
+            TOOL_CREATE_FLASHCARDS,
+            "Persist SM-2 spaced-repetition flashcards to the library, optionally compiling an interactive offline <didactum-flashcards> study deck.",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["cards"],
+                "properties": {
+                    "cards": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["front", "back"],
+                            "properties": {
+                                "back": { "type": "string", "description": "Concise answer or explanation." },
+                                "front": { "type": "string", "description": "Active-recall prompt or question." },
+                                "hint": { "type": "string", "description": "Optional subtle nudge before revealing the answer." }
+                            }
+                        },
+                        "description": "List of SM-2 flashcards to create."
+                    },
+                    "create_deck_explainer": {
+                        "type": "boolean",
+                        "description": "When true (or when explainer_id is omitted), also compile an offline <didactum-flashcards> deck explainer."
+                    },
+                    "explainer_id": {
+                        "type": "string",
+                        "description": "Existing explainer ID to attach these flashcards to."
+                    },
+                    "slug": {
+                        "type": "string",
+                        "description": "Optional slug if creating a standalone flashcard deck."
+                    },
+                    "subject": {
+                        "type": "string",
+                        "description": "Subject name for a new flashcard deck."
+                    },
+                    "tags": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Title for a standalone flashcard deck."
+                    },
+                    "topic": {
+                        "type": "string",
+                        "description": "Topic name for a new flashcard deck."
+                    }
+                }
+            }),
+        ),
+        ToolDefinition::function(
+            TOOL_CREATE_QUIZ,
+            "Compile and save an interactive offline mastery quiz using <didactum-quiz> with explanations and concept tags.",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["title", "questions"],
+                "properties": {
+                    "difficulty": {
+                        "type": "string",
+                        "enum": ["introductory", "intermediate", "advanced"]
+                    },
+                    "questions": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["prompt", "choices", "correct_index", "explanation"],
+                            "properties": {
+                                "choices": {
+                                    "type": "array",
+                                    "minItems": 2,
+                                    "items": { "type": "string" },
+                                    "description": "Multiple-choice options."
+                                },
+                                "concept": {
+                                    "type": "string",
+                                    "description": "Short concept label tested by this question."
+                                },
+                                "correct_index": {
+                                    "type": "integer",
+                                    "minimum": 0,
+                                    "description": "0-based index of the correct choice."
+                                },
+                                "explanation": {
+                                    "type": "string",
+                                    "description": "Clear explanation shown after answering."
+                                },
+                                "prompt": {
+                                    "type": "string",
+                                    "description": "Question stem."
+                                }
+                            }
+                        }
+                    },
+                    "slug": { "type": "string" },
+                    "source_explainer_id": {
+                        "type": "string",
+                        "description": "Optional source explainer ID this quiz assesses."
+                    },
+                    "subject": { "type": "string" },
+                    "summary": { "type": "string" },
+                    "tags": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                    },
+                    "title": { "type": "string" },
+                    "topic": { "type": "string" }
+                }
+            }),
+        ),
+        ToolDefinition::function(
+            TOOL_GET_EXPLAINER,
+            "Inspect an existing explainer's metadata, links, flashcards, and HTML before patching or building on it.",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["explainer_id"],
+                "properties": {
+                    "explainer_id": {
+                        "type": "string",
+                        "description": "Explainer ID or slug to inspect."
+                    }
+                }
+            }),
+        ),
+        ToolDefinition::function(
+            TOOL_LINK_CONCEPTS,
+            "Create a directed pedagogical relationship between two explainers in the knowledge graph.",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["source_id", "target_id", "relation"],
+                "properties": {
+                    "relation": {
+                        "type": "string",
+                        "enum": ["prerequisite", "related", "next_step", "deep_dive"],
+                        "description": "Pedagogical edge type from source_id to target_id."
+                    },
+                    "source_id": { "type": "string" },
+                    "target_id": { "type": "string" }
+                }
+            }),
+        ),
+        ToolDefinition::function(
+            TOOL_LOG_MASTERY,
+            "Record updated learner mastery (0.0 to 1.0) and missed concepts for an explainer.",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["explainer_id", "mastery_score"],
+                "properties": {
+                    "explainer_id": { "type": "string" },
+                    "mastery_score": {
+                        "type": "number",
+                        "minimum": 0.0,
+                        "maximum": 1.0,
+                        "description": "Mastery score between 0.0 (unfamiliar) and 1.0 (mastered)."
+                    },
+                    "missed_concepts": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                    },
+                    "notes": { "type": "string" }
+                }
+            }),
+        ),
+        ToolDefinition::function(
+            TOOL_ORGANIZE_LIBRARY,
+            "Assign or update an explainer's Subject -> Topic placement, tags, or pinned status.",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["explainer_id"],
+                "properties": {
+                    "explainer_id": { "type": "string" },
+                    "pinned": { "type": "boolean" },
+                    "subject": { "type": "string" },
+                    "subject_color": { "type": "string" },
+                    "subject_icon": { "type": "string" },
+                    "tags": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                    },
+                    "topic": { "type": "string" }
+                }
+            }),
+        ),
+        ToolDefinition::function(
+            TOOL_PATCH_EXPLAINER,
+            "Publish a new version of an existing explainer with updated offline HTML and optional metadata.",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["explainer_id", "html", "version_note"],
+                "properties": {
+                    "difficulty": {
+                        "type": "string",
+                        "enum": ["introductory", "intermediate", "advanced"]
+                    },
+                    "explainer_id": { "type": "string" },
+                    "html": {
+                        "type": "string",
+                        "description": "Complete updated self-contained offline HTML document."
+                    },
+                    "summary": { "type": "string" },
+                    "tags": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                    },
+                    "title": { "type": "string" },
+                    "version_note": {
+                        "type": "string",
+                        "description": "Short summary of what changed in this version."
+                    }
+                }
+            }),
+        ),
+        ToolDefinition::function(
+            TOOL_SAVE_LEARNER_PROFILE,
+            "Save the learner's profile (who they are, where they live, what they will use answers for, plus optional preferences) so every later answer is personal. Call once after the SETUP questions are answered, and again only when the learner changes a setting.",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["who", "location", "use_case"],
+                "properties": {
+                    "answer_length": { "type": "string", "description": "Chat answer length, e.g. \"short, 5 lines max\"." },
+                    "hates": { "type": "string", "description": "What the learner dislikes in answers." },
+                    "language": { "type": "string", "description": "Language to answer in." },
+                    "level": { "type": "string", "description": "e.g. beginner, intermediate, advanced." },
+                    "location": { "type": "string", "description": "City and region where the learner lives." },
+                    "risk": { "type": "string", "description": "Risk appetite, e.g. \"medium, tell me the odds\"." },
+                    "sources": { "type": "string", "description": "Preferred sources, e.g. \"official sites first\"." },
+                    "use_case": { "type": "string", "description": "What the learner will use the answers for." },
+                    "who": { "type": "string", "description": "Who the learner is, e.g. \"nursing student, 20, Dallas\"." }
+                }
+            }),
+        ),
+        ToolDefinition::function(
+            TOOL_SEARCH_LIBRARY,
+            "Search the local Didactum library across explainers, flashcards, past messages, and ingested attachments.",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["query"],
+                "properties": {
+                    "due_only": { "type": "boolean" },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["lesson", "quiz", "flashcards", "explainer", "cheatsheet"]
+                    },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50 },
+                    "max_mastery": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "pinned_only": { "type": "boolean" },
+                    "query": { "type": "string", "description": "Full-text search query." },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["all", "explainers", "flashcards", "messages", "attachments"]
+                    },
+                    "subject": { "type": "string" },
+                    "tag": { "type": "string" },
+                    "topic": { "type": "string" }
+                }
+            }),
+        ),
+    ];
+
+    defs.sort_by(|a, b| a.function.name.cmp(&b.function.name));
+    defs
+}
+
+/// Page chrome shared by the generated quiz and flashcard pages. Only `var(--dk-*)` colours,
+/// each with the Chalkboard Dark value as fallback, so the page follows the learner's theme
+/// (kit.css defines both). The interactive parts are the Study Kit elements: `kit.js` renders
+/// them in the app and in standalone exports alike, so no script is inlined here.
+const KIT_PAGE_CSS: &str = r#"
+  :root { color-scheme: dark light; }
+  .dk-page { max-width: 46rem; margin: 0 auto; }
+  .dk-hero {
+    position: relative;
+    overflow: hidden;
+    margin-bottom: 1.4rem;
+    padding: 1.5rem 1.6rem;
+    border: 1px solid var(--dk-line, #3a4f46);
+    border-radius: 18px;
+    background: linear-gradient(135deg, var(--dk-surface, #1d312a), var(--dk-bg, #15251f));
+    color: var(--dk-fg, #f5f1e8);
+  }
+  .dk-hero::after {
+    content: '';
+    position: absolute;
+    right: -12%;
+    bottom: -70%;
+    width: 55%;
+    aspect-ratio: 1;
+    border-radius: 50%;
+    background: radial-gradient(closest-side, var(--dk-accent, #f7d16c), transparent);
+    opacity: 0.16;
+    pointer-events: none;
+  }
+  .dk-badge {
+    display: inline-block;
+    margin-bottom: 0.6rem;
+    padding: 0.15rem 0.7rem;
+    border: 1px solid var(--dk-accent, #f7d16c);
+    border-radius: 99px;
+    color: var(--dk-accent, #f7d16c);
+    font-size: 0.75rem;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+  .dk-hero h1 { margin: 0 0 0.3rem; font-size: 1.7rem; color: var(--dk-fg, #f5f1e8); }
+  .dk-hero p { margin: 0; color: var(--dk-muted, #bcc7bd); }
+  .dk-tip { margin: 1rem 0 0; text-align: center; color: var(--dk-muted, #bcc7bd); font-size: 0.9rem; }
+"#;
+
+fn kit_page(title: &str, body: &str) -> String {
+    let esc_title = escape_html(title);
+    format!(
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"color-scheme\" content=\"dark light\">\n<title>{esc_title}</title>\n<style>{KIT_PAGE_CSS}</style>\n</head>\n<body>\n<main class=\"dk-page\">\n{body}\n</main>\n</body>\n</html>\n"
+    )
+}
+
+fn json_script(items: Vec<Value>) -> String {
+    let raw = serde_json::to_string(&Value::Array(items)).unwrap_or_else(|_| "[]".to_string());
+    format!(
+        "<script type=\"application/json\">{}</script>",
+        escape_script_json(&raw)
+    )
+}
+
+/// Compile a self-contained offline HTML quiz: one `<didactum-quiz>` holding the canonical bare
+/// JSON array `[{ q, options, answer, explanation, concept }]` that `kit.js` renders.
+pub fn compile_quiz_html(
+    title: &str,
+    summary: &str,
+    difficulty: Difficulty,
+    questions: &[QuizQuestionInput],
+) -> String {
+    let items = questions
+        .iter()
+        .map(|q| {
+            json!({
+                "q": q.prompt,
+                "options": q.choices,
+                "answer": q.correct_index,
+                "explanation": q.explanation,
+                "concept": q.concept.clone().unwrap_or_default(),
+            })
+        })
+        .collect();
+    let esc_title = escape_html(title);
+    let esc_summary = escape_html(summary);
+    let esc_diff = escape_html(difficulty.as_str());
+    let body = format!(
+        "<header class=\"dk-hero\">\n<span class=\"dk-badge\">Quiz · {esc_diff}</span>\n<h1>{esc_title}</h1>\n<p>{esc_summary}</p>\n</header>\n<didactum-quiz data-title=\"{esc_title}\" data-difficulty=\"{esc_diff}\">\n{}\n</didactum-quiz>",
+        json_script(items)
+    );
+    kit_page(title, &body)
+}
+
+/// Compile a self-contained offline HTML flashcard deck: one `<didactum-flashcards>` holding the
+/// canonical bare JSON array `[{ front, back, hint? }]` that `kit.js` renders.
+pub fn compile_flashcards_html(title: &str, cards: &[FlashcardInput]) -> String {
+    let items = cards
+        .iter()
+        .map(|c| {
+            let mut card = json!({ "front": c.front, "back": c.back });
+            if let Some(hint) = c.hint.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
+                card["hint"] = Value::String(hint.to_string());
+            }
+            card
+        })
+        .collect();
+    let esc_title = escape_html(title);
+    let body = format!(
+        "<header class=\"dk-hero\">\n<span class=\"dk-badge\">Flashcards · {} cards</span>\n<h1>{esc_title}</h1>\n<p>Flip each card, then rate how well you knew it.</p>\n</header>\n<didactum-flashcards data-title=\"{esc_title}\">\n{}\n</didactum-flashcards>\n<p class=\"dk-tip\">Space flips the card · 1 Again · 2 Hard · 3 Good · 4 Easy</p>",
+        cards.len(),
+        json_script(items)
+    );
+    kit_page(title, &body)
+}
+
+pub fn escape_html(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+pub fn escape_script_json(raw_json: &str) -> String {
+    raw_json
+        .replace('<', "\\u003c")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+/// Study Kit markup that cannot render is refused BEFORE anything is saved, so the model sees
+/// the exact fix on its next turn instead of the learner seeing an error box.
+fn reject_unrenderable(report: &SanitizeReport) -> Result<(), String> {
+    if report.errors.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "Nothing was saved: {} Study Kit element(s) cannot render. {} Apply the fix and call the tool again with the complete HTML.",
+        report.errors.len(),
+        report.errors.join(" ")
+    ))
+}
+
+/// Parse and normalize a `create_explainer` tool invocation payload.
+pub fn parse_create_explainer_args(args: &Value) -> Result<(CreateExplainerRequest, Vec<String>), String> {
+    let title = required_str(args, "title", limits::TITLE_MAX)?;
+    let summary = required_str(args, "summary", limits::SUMMARY_MAX)?;
+    let raw_html = required_nonempty_str(args, "html")?;
+    let slug = normalize_slug(optional_str(args, "slug"), &title);
+    let kind = optional_str(args, "kind")
+        .and_then(ExplainerKind::parse)
+        .unwrap_or(ExplainerKind::Explainer);
+    let difficulty = optional_str(args, "difficulty")
+        .map(Difficulty::parse)
+        .unwrap_or(Difficulty::Intermediate);
+    let subject_name = optional_trimmed(args, "subject");
+    let topic_name = optional_trimmed(args, "topic");
+    let tags = parse_tags(args.get("tags"));
+    let version_note = optional_trimmed(args, "version_note")
+        .unwrap_or_else(|| "Initial explainer".to_string());
+
+    let sanitized = sanitize_explainer_html(raw_html);
+    reject_unrenderable(&sanitized)?;
+    Ok((
+        CreateExplainerRequest {
+            title,
+            slug,
+            kind,
+            difficulty,
+            summary,
+            subject_name,
+            topic_name,
+            tags,
+            html: sanitized.html,
+            version_note,
+        },
+        sanitized.warnings,
+    ))
+}
+
+/// Parse and normalize a `patch_explainer` tool invocation payload.
+pub fn parse_patch_explainer_args(args: &Value) -> Result<(PatchExplainerRequest, Vec<String>), String> {
+    let explainer_id = required_nonempty_str(args, "explainer_id")?.trim().to_string();
+    let raw_html = required_nonempty_str(args, "html")?;
+    let version_note = required_str(args, "version_note", 240)?;
+    let title = optional_trimmed(args, "title").map(|s| truncate_chars(&s, limits::TITLE_MAX));
+    let summary = optional_trimmed(args, "summary").map(|s| truncate_chars(&s, limits::SUMMARY_MAX));
+    let difficulty = optional_str(args, "difficulty").map(Difficulty::parse);
+    let tags = args.get("tags").map(|v| parse_tags(Some(v)));
+
+    let sanitized = sanitize_explainer_html(raw_html);
+    reject_unrenderable(&sanitized)?;
+    Ok((
+        PatchExplainerRequest {
+            explainer_id,
+            title,
+            summary,
+            difficulty,
+            tags,
+            html: sanitized.html,
+            version_note,
+        },
+        sanitized.warnings,
+    ))
+}
+
+/// Parse a `create_quiz` tool invocation payload and compile its offline HTML.
+pub fn parse_create_quiz_args(args: &Value) -> Result<CreateQuizRequest, String> {
+    let title = required_str(args, "title", limits::TITLE_MAX)?;
+    let slug = normalize_slug(optional_str(args, "slug"), &title);
+    let summary = optional_trimmed(args, "summary")
+        .map(|s| truncate_chars(&s, limits::SUMMARY_MAX))
+        .unwrap_or_else(|| format!("Interactive quiz on {title}"));
+    let difficulty = optional_str(args, "difficulty")
+        .map(Difficulty::parse)
+        .unwrap_or(Difficulty::Intermediate);
+    let subject_name = optional_trimmed(args, "subject");
+    let topic_name = optional_trimmed(args, "topic");
+    let tags = parse_tags(args.get("tags"));
+    let source_explainer_id = optional_trimmed(args, "source_explainer_id");
+
+    let questions_val = args
+        .get("questions")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "missing required array field 'questions'".to_string())?;
+    if questions_val.is_empty() {
+        return Err("'questions' must contain at least one question".to_string());
+    }
+
+    let mut questions = Vec::with_capacity(questions_val.len());
+    for (idx, qv) in questions_val.iter().enumerate() {
+        let prompt = required_nonempty_str(qv, "prompt")
+            .map_err(|e| format!("questions[{idx}]: {e}"))?
+            .trim()
+            .to_string();
+        let choices_arr = qv
+            .get("choices")
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("questions[{idx}]: missing 'choices' array"))?;
+        let choices: Vec<String> = choices_arr
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if choices.len() < 2 {
+            return Err(format!("questions[{idx}]: 'choices' must have at least 2 options"));
+        }
+        let correct_index = qv
+            .get("correct_index")
+            .or_else(|| qv.get("correctIndex"))
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("questions[{idx}]: missing integer 'correct_index'"))?
+            as usize;
+        if correct_index >= choices.len() {
+            return Err(format!(
+                "questions[{idx}]: 'correct_index' ({correct_index}) out of bounds for {} choices",
+                choices.len()
+            ));
+        }
+        let explanation = required_nonempty_str(qv, "explanation")
+            .map_err(|e| format!("questions[{idx}]: {e}"))?
+            .trim()
+            .to_string();
+        let concept = optional_trimmed(qv, "concept");
+
+        questions.push(QuizQuestionInput {
+            prompt,
+            choices,
+            correct_index,
+            explanation,
+            concept,
+        });
+    }
+
+    let compiled_html = compile_quiz_html(&title, &summary, difficulty, &questions);
+    let sanitized = sanitize_explainer_html(&compiled_html);
+    reject_unrenderable(&sanitized)?;
+
+    Ok(CreateQuizRequest {
+        title,
+        slug,
+        summary,
+        difficulty,
+        subject_name,
+        topic_name,
+        tags,
+        questions,
+        html: sanitized.html,
+        source_explainer_id,
+    })
+}
+
+/// Parse a `create_flashcards` tool invocation payload and optionally compile an offline deck.
+pub fn parse_create_flashcards_args(args: &Value) -> Result<CreateFlashcardsRequest, String> {
+    let cards_val = args
+        .get("cards")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "missing required array field 'cards'".to_string())?;
+    if cards_val.is_empty() {
+        return Err("'cards' must contain at least one flashcard".to_string());
+    }
+
+    let mut cards = Vec::with_capacity(cards_val.len());
+    for (idx, cv) in cards_val.iter().enumerate() {
+        let front = required_nonempty_str(cv, "front")
+            .map_err(|e| format!("cards[{idx}]: {e}"))?
+            .trim()
+            .to_string();
+        let back = required_nonempty_str(cv, "back")
+            .map_err(|e| format!("cards[{idx}]: {e}"))?
+            .trim()
+            .to_string();
+        let hint = optional_trimmed(cv, "hint");
+        cards.push(FlashcardInput { front, back, hint });
+    }
+
+    let explainer_id = optional_trimmed(args, "explainer_id");
+    let title = optional_trimmed(args, "title").map(|s| truncate_chars(&s, limits::TITLE_MAX));
+    let create_deck = args
+        .get("create_deck_explainer")
+        .and_then(Value::as_bool)
+        .unwrap_or(explainer_id.is_none());
+
+    let deck_title = title
+        .clone()
+        .unwrap_or_else(|| "Flashcards Study Deck".to_string());
+    let slug = if create_deck {
+        Some(normalize_slug(optional_str(args, "slug"), &deck_title))
+    } else {
+        optional_str(args, "slug").map(|s| normalize_slug(Some(s), &deck_title))
+    };
+    let deck_html = if create_deck {
+        let sanitized = sanitize_explainer_html(&compile_flashcards_html(&deck_title, &cards));
+        reject_unrenderable(&sanitized)?;
+        Some(sanitized.html)
+    } else {
+        None
+    };
+
+    Ok(CreateFlashcardsRequest {
+        explainer_id,
+        title: if create_deck { Some(deck_title) } else { title },
+        slug,
+        subject_name: optional_trimmed(args, "subject"),
+        topic_name: optional_trimmed(args, "topic"),
+        tags: parse_tags(args.get("tags")),
+        cards,
+        deck_html,
+    })
+}
+
+/// Parse a `save_learner_profile` payload. The three SETUP answers are required.
+pub fn parse_save_learner_profile_args(args: &Value) -> Result<SaveLearnerProfileRequest, String> {
+    const MAX: usize = 200;
+    let required = |key: &str| required_str(args, key, MAX).map(Some);
+    let optional = |key: &str| Ok::<_, String>(optional_trimmed(args, key).map(|s| truncate_chars(&s, MAX)));
+    Ok(SaveLearnerProfileRequest {
+        who: required("who")?,
+        location: required("location")?,
+        use_case: required("use_case")?,
+        level: optional("level")?,
+        answer_length: optional("answer_length")?,
+        sources: optional("sources")?,
+        hates: optional("hates")?,
+        risk: optional("risk")?,
+        language: optional("language")?,
+    })
+}
+
+pub fn parse_organize_library_args(args: &Value) -> Result<OrganizeLibraryRequest, String> {
+    let explainer_id = required_nonempty_str(args, "explainer_id")?.trim().to_string();
+    Ok(OrganizeLibraryRequest {
+        explainer_id,
+        subject_name: optional_trimmed(args, "subject"),
+        topic_name: optional_trimmed(args, "topic"),
+        tags: args.get("tags").map(|v| parse_tags(Some(v))),
+        pinned: args.get("pinned").and_then(Value::as_bool),
+        subject_color: optional_trimmed(args, "subject_color"),
+        subject_icon: optional_trimmed(args, "subject_icon"),
+    })
+}
+
+pub fn parse_link_concepts_args(args: &Value) -> Result<LinkConceptsRequest, String> {
+    let source_id = required_nonempty_str(args, "source_id")?.trim().to_string();
+    let target_id = required_nonempty_str(args, "target_id")?.trim().to_string();
+    if source_id == target_id {
+        return Err("source_id and target_id must be distinct".to_string());
+    }
+    let rel_str = required_nonempty_str(args, "relation")?;
+    Ok(LinkConceptsRequest {
+        source_id,
+        target_id,
+        relation: LinkRelation::parse(rel_str),
+    })
+}
+
+pub fn parse_search_library_args(args: &Value) -> Result<SearchQuery, String> {
+    let q = required_nonempty_str(args, "query")?.trim().to_string();
+    let scope = optional_str(args, "scope").and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+        "all" => Some(SearchScope::All),
+        "explainers" => Some(SearchScope::Explainers),
+        "flashcards" => Some(SearchScope::Flashcards),
+        "messages" => Some(SearchScope::Messages),
+        "attachments" => Some(SearchScope::Attachments),
+        _ => None,
+    });
+    let kind = optional_str(args, "kind").and_then(ExplainerKind::parse);
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).clamp(1, 50));
+
+    Ok(SearchQuery {
+        q,
+        scope,
+        subject: optional_trimmed(args, "subject"),
+        topic: optional_trimmed(args, "topic"),
+        kind,
+        tag: optional_trimmed(args, "tag"),
+        due_only: args.get("due_only").and_then(Value::as_bool).unwrap_or(false),
+        pinned_only: args
+            .get("pinned_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        max_mastery: args.get("max_mastery").and_then(Value::as_f64),
+        limit,
+    })
+}
+
+pub fn parse_get_explainer_args(args: &Value) -> Result<String, String> {
+    Ok(required_nonempty_str(args, "explainer_id")?.trim().to_string())
+}
+
+pub fn parse_log_mastery_args(args: &Value) -> Result<LogMasteryRequest, String> {
+    let explainer_id = required_nonempty_str(args, "explainer_id")?.trim().to_string();
+    let score = args
+        .get("mastery_score")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| "missing required number field 'mastery_score'".to_string())?;
+    if !score.is_finite() {
+        return Err("'mastery_score' must be finite".to_string());
+    }
+    let missed_concepts = args
+        .get("missed_concepts")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .take(20)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(LogMasteryRequest {
+        explainer_id,
+        mastery_score: score.clamp(0.0, 1.0),
+        notes: optional_trimmed(args, "notes"),
+        missed_concepts,
+    })
+}
+
+fn required_nonempty_str<'a>(obj: &'a Value, key: &str) -> Result<&'a str, String> {
+    let val = obj
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("missing required string field '{key}'"))?;
+    if val.trim().is_empty() {
+        return Err(format!("field '{key}' must not be empty"));
+    }
+    Ok(val)
+}
+
+fn required_str(obj: &Value, key: &str, max_chars: usize) -> Result<String, String> {
+    let raw = required_nonempty_str(obj, key)?.trim();
+    Ok(truncate_chars(raw, max_chars))
+}
+
+fn optional_str<'a>(obj: &'a Value, key: &str) -> Option<&'a str> {
+    obj.get(key).and_then(Value::as_str)
+}
+
+fn optional_trimmed(obj: &Value, key: &str) -> Option<String> {
+    optional_str(obj, key)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn parse_tags(val: Option<&Value>) -> Vec<String> {
+    let Some(arr) = val.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut tags = Vec::new();
+    for item in arr {
+        if let Some(s) = item.as_str() {
+            let clean = truncate_chars(s.trim(), limits::TAG_MAX);
+            if !clean.is_empty() && !tags.contains(&clean) {
+                tags.push(clean);
+            }
+            if tags.len() >= limits::TAGS_PER_EXPLAINER {
+                break;
+            }
+        }
+    }
+    tags
+}
+
+fn normalize_slug(provided: Option<&str>, fallback_title: &str) -> String {
+    if let Some(candidate) = provided.map(str::trim) {
+        if is_slug(candidate) {
+            return candidate.to_string();
+        }
+        if !candidate.is_empty() {
+            return slugify(candidate);
+        }
+    }
+    slugify(fallback_title)
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ten_tool_schemas_are_sorted_and_complete() {
+        let defs = tutor_tool_definitions();
+        assert_eq!(defs.len(), 10);
+        let names: Vec<&str> = defs.iter().map(|d| d.function.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "create_explainer",
+                "create_flashcards",
+                "create_quiz",
+                "get_explainer",
+                "link_concepts",
+                "log_mastery",
+                "organize_library",
+                "patch_explainer",
+                "save_learner_profile",
+                "search_library",
+            ]
+        );
+    }
+
+    #[test]
+    fn quiz_and_flashcard_compilers_produce_clean_offline_html() {
+        let quiz_html = compile_quiz_html(
+            "Eigenvalues <Check>",
+            "Verify geometric intuition.",
+            Difficulty::Intermediate,
+            &[QuizQuestionInput {
+                prompt: "What stays invariant for an eigenvector?".to_string(),
+                choices: vec!["Its span/direction".to_string(), "Its norm".to_string()],
+                correct_index: 0,
+                explanation: "A*v = lambda*v scales v along its span.".to_string(),
+                concept: Some("eigenvectors".to_string()),
+            }],
+        );
+        let q_report = sanitize_explainer_html(&quiz_html);
+        assert_eq!(q_report.total_stripped(), 0);
+        assert!(!q_report.wrapped_fragment);
+        assert!(q_report.errors.is_empty(), "{:?}", q_report.errors);
+        assert!(q_report.html.contains("<didactum-quiz"));
+        // One canonical bare array; the kit owns the element, so no inline re-definition.
+        assert!(q_report.html.contains(
+            r#"[{"answer":0,"concept":"eigenvectors","explanation":"A*v = lambda*v scales v along its span.","options":["Its span/direction","Its norm"],"q":"What stays invariant for an eigenvector?"}]"#
+        ));
+        assert!(!quiz_html.contains("customElements.define"));
+        assert_eq!(q_report.html, quiz_html.trim(), "compiler output is already canonical");
+
+        let deck_html = compile_flashcards_html(
+            "Linear Algebra Core",
+            &[FlashcardInput {
+                front: "det(A) == 0 means?".to_string(),
+                back: "A is singular (non-invertible).".to_string(),
+                hint: Some("Think about volume scaling.".to_string()),
+            }],
+        );
+        let f_report = sanitize_explainer_html(&deck_html);
+        assert_eq!(f_report.total_stripped(), 0);
+        assert!(!f_report.wrapped_fragment);
+        assert!(f_report.errors.is_empty(), "{:?}", f_report.errors);
+        assert!(f_report.html.contains(
+            r#"[{"back":"A is singular (non-invertible).","front":"det(A) == 0 means?","hint":"Think about volume scaling."}]"#
+        ));
+        assert!(!deck_html.contains("customElements.define"));
+        assert_eq!(f_report.html, deck_html.trim());
+    }
+
+    #[test]
+    fn broken_study_kit_markup_is_refused_before_saving_with_the_fix() {
+        let args = json!({
+            "title": "Waves", "summary": "s", "version_note": "v",
+            "html": "<!doctype html><html><body><didactum-quiz><script type=\"application/json\">[{oops</script></didactum-quiz></body></html>",
+        });
+        let err = parse_create_explainer_args(&args).unwrap_err();
+        assert!(err.contains("Nothing was saved") && err.contains("unparseable") && err.contains("Fix:"), "{err}");
+        let patch = json!({ "explainer_id": "x", "version_note": "v", "html": args["html"] });
+        assert!(parse_patch_explainer_args(&patch).is_err());
+
+        // The same blob, repaired by the normalizer instead of refused.
+        let wrapped = json!({
+            "title": "Waves", "summary": "s",
+            "html": "<section><didactum-quiz><script type=\"application/json\">{\"questions\":[{\"prompt\":\"Q?\",\"choices\":[\"a\",\"b\"],\"correctIndex\":1}]}</script></didactum-quiz></section>",
+        });
+        let (req, warnings) = parse_create_explainer_args(&wrapped).unwrap();
+        assert!(req.html.contains(r#"[{"answer":1,"concept":"","explanation":"","options":["a","b"],"q":"Q?"}]"#));
+        assert!(!warnings.is_empty());
+    }
+
+    #[test]
+    fn save_learner_profile_requires_the_setup_answers_and_layers_over_defaults() {
+        assert!(parse_save_learner_profile_args(&json!({ "who": "nurse" })).is_err());
+        let req = parse_save_learner_profile_args(
+            &json!({ "who": "nurse", "location": "Dallas", "use_case": "boards", "level": "advanced" }),
+        )
+        .unwrap();
+        let profile = req.into_profile();
+        assert!(profile.configured);
+        assert_eq!((profile.who.as_str(), profile.location.as_str(), profile.level.as_str()), ("nurse", "Dallas", "advanced"));
+        assert_eq!(profile.language, "English");
+    }
+}

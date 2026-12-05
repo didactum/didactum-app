@@ -1,0 +1,47 @@
+/** What the content server injects as `window.__DIDACTUM__`. */
+export interface IframeBootstrap {
+  protocol: number;
+  appOrigins: string[];
+  explainerId: string;
+  slug: string;
+  version: number;
+  theme: string;
+  state: unknown;
+  store: Record<string, unknown>;
+  /** BCP 47 language tag, when the app set one. */
+  locale?: string;
+  dir?: 'ltr' | 'rtl';
+}
+
+export type ProgressReport =
+  | { kind: 'quiz_submit'; score: number; correctCount: number; totalCount: number; missedConcepts: string[] }
+  | { kind: 'flashcard_rate'; cardId: string; front: string; rating: 'again' | 'hard' | 'good' | 'easy' }
+  | { kind: 'step_complete'; step: number; total: number };
+
+export interface ActionResult {
+  ok: true;
+  id: string;
+  result?: unknown;
+}
+
+export interface StoreApi {
+  get: (key: string) => any;
+  set: (key: string, value: unknown) => void;
+  delete: (key: string) => void;
+  all: () => Record<string, any>;
+}
+
+export interface DidactumSdk {
+  readonly id: string;
+  readonly slug: string;
+  readonly version: number;
+  readonly theme: string;
+  readonly revision: number;
+  readonly state: any;
+  readonly store: StoreApi;
+  onState: (cb: (state: any) => void) => () => void;
+  action: (type: string, payload?: unknown) => Promise<ActionResult>;
+  reportProgress: (report: ProgressReport) => Promise<ActionResult>;
+  askTutor: (prompt: string, context?: Record<string, unknown>) => Promise<ActionResult>;
+  reportFault: (message: string) => void;
+}

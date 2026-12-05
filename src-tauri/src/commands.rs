@@ -1,0 +1,1978 @@
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::{Arc, PoisonError};
+
+use base64::Engine as _;
+use db::{AppendMessageInput, DbError, OrganizeExplainerInput, SaveAttachmentInput};
+use omlx::{OmlxInstaller, ProgressSink};
+use protocol::{
+    ApiError, Difficulty, ExplainerKind, FlashcardRating, ModelCatalogItem, SearchQuery,
+    SearchScope, TutorStreamEvent,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tauri::State;
+use tutor::{
+    AttachmentKind, CancelToken, InklingClient, InklingClientConfig, ProcessedAttachment,
+    TurnRequest, TutorEngine,
+};
+
+use crate::state::{content_error_to_api, AppEvent, AppState};
+use crate::tutor_host::{load_learner_profile, store_learner_profile, AppTutorHost};
+
+const DEFAULT_CONVERSATION_TITLE: &str = "New Study Session";
+
+/// Lenient camelCase search query deserialization so optional booleans/fields default cleanly.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct SearchQueryInput {
+    q: String,
+    scope: Option<SearchScope>,
+    subject: Option<String>,
+    topic: Option<String>,
+    kind: Option<ExplainerKind>,
+    tag: Option<String>,
+    due_only: bool,
+    pinned_only: bool,
+    max_mastery: Option<f64>,
+    limit: Option<usize>,
+}
+
+impl From<SearchQueryInput> for SearchQuery {
+    fn from(v: SearchQueryInput) -> Self {
+        Self {
+            q: v.q,
+            scope: v.scope,
+            subject: v.subject,
+            topic: v.topic,
+            kind: v.kind,
+            tag: v.tag,
+            due_only: v.due_only,
+            pinned_only: v.pinned_only,
+            max_mastery: v.max_mastery,
+            limit: v.limit,
+        }
+    }
+}
+
+/// Canonical command dispatcher shared by both Tauri IPC and the headless HTTP E2E server.
+pub async fn dispatch_command(
+    state: &Arc<AppState>,
+    cmd: &str,
+    args: Value,
+) -> Result<Value, ApiError> {
+    let args = if args.is_null() { json!({}) } else { args };
+
+    match cmd {
+        "get_app_info" => cmd_get_app_info(state).await,
+        "get_settings" => cmd_get_settings(state),
+        "update_settings" => cmd_update_settings(state, args).await,
+
+        "omlx_status" => cmd_omlx_status(state).await,
+        "omlx_models" => cmd_omlx_models(state),
+        "omlx_install" => cmd_omlx_install(state, args).await,
+        "omlx_start" => cmd_omlx_start(state).await,
+        "omlx_stop" => cmd_omlx_stop(state).await,
+        "omlx_download_model" => cmd_omlx_download_model(state, args).await,
+        "omlx_import_local_model" => cmd_omlx_import_local_model(state, args).await,
+        "omlx_set_offline_mode" => cmd_omlx_set_offline_mode(state, args).await,
+        "omlx_set_active_model" => cmd_omlx_set_active_model(state, args).await,
+        "omlx_check_update" => cmd_omlx_check_update(state).await,
+        "omlx_update" => cmd_omlx_update(state).await,
+
+        "kiosk_status" => cmd_kiosk_status(state),
+        "kiosk_set_password" => cmd_kiosk_set_password(state, args),
+        "kiosk_set_auto_enter" => cmd_kiosk_set_auto_enter(state, args),
+        "kiosk_enable" => cmd_kiosk_enable(state, args),
+        "kiosk_disable" => cmd_kiosk_disable(state, args),
+
+        "get_learner_profile" => cmd_get_learner_profile(state),
+        "update_learner_profile" => cmd_update_learner_profile(state, args),
+
+        "list_subjects_tree" => cmd_list_subjects_tree(state),
+        "upsert_subject" => cmd_upsert_subject(state, args),
+        "upsert_topic" => cmd_upsert_topic(state, args),
+        "delete_subject" => cmd_delete_subject(state, args),
+        "delete_topic" => cmd_delete_topic(state, args),
+
+        "list_explainers" => cmd_list_explainers(state, args),
+        "get_explainer" => cmd_get_explainer(state, args),
+        "open_explainer_showing" => cmd_open_explainer_showing(state, args),
+        "organize_explainer" => cmd_organize_explainer(state, args),
+        "delete_explainer" => cmd_delete_explainer(state, args),
+        "list_concept_graph" => cmd_list_concept_graph(state, args),
+        "export_explainer_html" => cmd_export_explainer_html(state, args),
+        "search_library" => cmd_search_library(state, args),
+        "explainer_store_patch" => cmd_explainer_store_patch(state, args),
+        "explainer_action" => cmd_explainer_action(state, args),
+
+        "list_due_flashcards" => cmd_list_due_flashcards(state, args),
+        "rate_flashcard" => cmd_rate_flashcard(state, args),
+        "get_study_stats" => cmd_get_study_stats(state),
+
+        "list_conversations" => cmd_list_conversations(state),
+        "create_conversation" => cmd_create_conversation(state, args),
+        "delete_conversation" => cmd_delete_conversation(state, args),
+        "list_messages" => cmd_list_messages(state, args),
+        "upload_attachment" => cmd_upload_attachment(state, args).await,
+        "send_chat_message" => cmd_send_chat_message(state, args).await,
+        "stop_chat_generation" => cmd_stop_chat_generation(state, args),
+
+        unknown => Err(ApiError::not_found(format!("unknown command '{unknown}'"))),
+    }
+}
+
+/* ---------------- app & settings ---------------- */
+
+async fn cmd_get_app_info(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    let settings = state.get_settings()?;
+    let study_stats = state.db.get_study_stats()?;
+    let omlx_status = state.omlx.refresh_health().await;
+    Ok(json!({
+        "contentOrigin": state.content_origin,
+        "appOrigins": state.app_origins,
+        "runtimeVersion": content::runtime_version(),
+        "dataDir": state.data_dir.display().to_string(),
+        "theme": settings.theme,
+        "studyStats": study_stats,
+        "omlxStatus": omlx_status,
+        "kioskStatus": state.kiosk.status(&state.db)?,
+        "learnerProfile": load_learner_profile(&state.db),
+    }))
+}
+
+fn cmd_get_settings(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    let settings = state.get_settings()?;
+    to_json(settings)
+}
+
+async fn cmd_update_settings(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let obj = args
+        .as_object()
+        .ok_or_else(|| ApiError::bad_request("update_settings expects a JSON object"))?;
+
+    if let Some(theme_val) = obj.get("theme") {
+        let theme = theme_val
+            .as_str()
+            .map(str::trim)
+            .filter(|t| matches!(*t, "light" | "dark" | "system"))
+            .ok_or_else(|| {
+                ApiError::bad_request("theme must be one of 'light', 'dark', or 'system'")
+            })?;
+        state.db.set_setting("theme", &Value::String(theme.to_string()))?;
+    }
+
+    if let Some(offline_val) = obj.get("offlineMode") {
+        let offline = offline_val
+            .as_bool()
+            .ok_or_else(|| ApiError::bad_request("offlineMode must be a boolean"))?;
+        let status = state.omlx.set_offline_mode(offline).await?;
+        state.db.set_setting("offline_mode", &Value::Bool(offline))?;
+        state.emit(AppEvent::OmlxStatus(status));
+    }
+
+    if let Some(model_val) = obj.get("activeModel") {
+        if model_val.is_null() {
+            state.db.set_setting("active_model", &Value::Null)?;
+        } else if let Some(model) = model_val.as_str() {
+            let trimmed = model.trim();
+            if trimmed.is_empty() {
+                state.db.set_setting("active_model", &Value::Null)?;
+            } else {
+                state
+                    .db
+                    .set_setting("active_model", &Value::String(trimmed.to_string()))?;
+            }
+        } else {
+            return Err(ApiError::bad_request(
+                "activeModel must be a string or null",
+            ));
+        }
+    }
+
+    for (key, column) in [
+        ("telemetryEnabled", "telemetry_enabled"),
+        ("kioskAllowAirdrop", "kiosk_allow_airdrop"),
+        ("thinkingEnabled", "thinking_enabled"),
+    ] {
+        if let Some(val) = obj.get(key) {
+            let flag = val
+                .as_bool()
+                .ok_or_else(|| ApiError::bad_request(format!("{key} must be a boolean")))?;
+            state.db.set_setting(column, &Value::Bool(flag))?;
+        }
+    }
+
+    if let Some(url_val) = obj.get("updateUrl") {
+        match url_val {
+            Value::Null => state.db.set_setting("update_url", &Value::Null)?,
+            Value::String(url) => {
+                let trimmed = url.trim();
+                let stored = if trimmed.is_empty() {
+                    Value::Null
+                } else {
+                    Value::String(trimmed.to_string())
+                };
+                state.db.set_setting("update_url", &stored)?;
+            }
+            _ => return Err(ApiError::bad_request("updateUrl must be a string or null")),
+        }
+    }
+
+    if let Some(onboard_val) = obj.get("onboardingCompleted") {
+        let done = onboard_val
+            .as_bool()
+            .ok_or_else(|| ApiError::bad_request("onboardingCompleted must be a boolean"))?;
+        state
+            .db
+            .set_setting("onboarding_completed", &Value::Bool(done))?;
+    }
+
+    to_json(state.get_settings()?)
+}
+
+/* ---------------- oMLX ---------------- */
+
+fn make_progress_sink(state: &Arc<AppState>) -> ProgressSink {
+    let tx = state.event_tx.clone();
+    Arc::new(move |progress| {
+        let _ = tx.send(AppEvent::InstallProgress(progress));
+    })
+}
+
+async fn cmd_omlx_status(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    let status = state.omlx.refresh_health().await;
+    to_json(status)
+}
+
+fn cmd_omlx_models(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    let status = state.omlx.status();
+    let mut models = omlx::model_catalog(&status.hardware, &state.models_dir);
+
+    // Reflect models already loaded and served by a connected/running oMLX server
+    // so Didactum never asks the user to re-download weights already available locally.
+    for loaded_id in &status.loaded_models {
+        if let Some(existing) = models.iter_mut().find(|m| {
+            m.id.eq_ignore_ascii_case(loaded_id)
+                || m.repo_id
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|leaf| leaf.eq_ignore_ascii_case(loaded_id))
+        }) {
+            existing.id = loaded_id.clone();
+            existing.installed = true;
+            existing.fit_label = "Loaded & ready on oMLX".to_string();
+        } else {
+            let family = omlx::model_family(loaded_id);
+            let is_known = family != "mlx";
+            models.insert(
+                0,
+                protocol::ModelCatalogItem {
+                    id: loaded_id.clone(),
+                    display_name: loaded_id.clone(),
+                    repo_id: loaded_id.clone(),
+                    family: family.to_string(),
+                    size_gb: 0.0,
+                    min_ram_gb: 0,
+                    supports_vision: true,
+                    recommended_for_host: is_known,
+                    fit_label: "Loaded & ready on oMLX".to_string(),
+                    installed: true,
+                    local_path: None,
+                },
+            );
+        }
+    }
+
+    to_json(models)
+}
+
+async fn cmd_omlx_install(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let method = args
+        .get("method")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let installer = OmlxInstaller::new(&state.omlx_dir);
+    let sink = make_progress_sink(state);
+
+    match method {
+        None => {
+            installer.install(sink).await?;
+        }
+        Some("dmg") => {
+            installer.install_dmg(sink).await?;
+        }
+        Some("uv") => {
+            installer.install_via_uv(sink).await?;
+        }
+        Some(other) => {
+            return Err(ApiError::bad_request(format!(
+                "invalid install method '{other}'; expected 'dmg' or 'uv'"
+            )));
+        }
+    }
+
+    let status = state.omlx.refresh_health().await;
+    state.emit(AppEvent::OmlxStatus(status.clone()));
+    to_json(status)
+}
+
+async fn cmd_omlx_start(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    let status = state.omlx.start().await?;
+    state.emit(AppEvent::OmlxStatus(status.clone()));
+    to_json(status)
+}
+
+async fn cmd_omlx_stop(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    state.omlx.stop().await?;
+    let status = state.omlx.status();
+    state.emit(AppEvent::OmlxStatus(status.clone()));
+    to_json(status)
+}
+
+async fn cmd_omlx_download_model(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let repo_id = req_str(&args, "repoId")?;
+    let sink = make_progress_sink(state);
+    state.omlx.download_model(repo_id, sink).await?;
+
+    let status = state.omlx.status();
+    let catalog = omlx::model_catalog(&status.hardware, &state.models_dir);
+    let leaf = repo_id.rsplit('/').next().unwrap_or(repo_id);
+
+    let item = catalog
+        .into_iter()
+        .find(|m| m.repo_id.eq_ignore_ascii_case(repo_id) || m.id.eq_ignore_ascii_case(leaf))
+        .unwrap_or_else(|| ModelCatalogItem {
+            id: leaf.to_string(),
+            display_name: leaf.to_string(),
+            repo_id: repo_id.to_string(),
+            family: "mlx".to_string(),
+            size_gb: 0.0,
+            min_ram_gb: 16,
+            supports_vision: true,
+            recommended_for_host: false,
+            fit_label: "Installed".to_string(),
+            installed: true,
+            local_path: None,
+        });
+
+    to_json(item)
+}
+
+async fn cmd_omlx_import_local_model(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let path_str = req_str(&args, "path")?.to_string();
+    let models_dir = state.models_dir.clone();
+    let item = tokio::task::spawn_blocking(move || {
+        omlx::import_local_model_dir(Path::new(&path_str), &models_dir)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("import task failed: {e}")))??;
+
+    to_json(item)
+}
+
+async fn cmd_omlx_set_offline_mode(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let offline = args
+        .get("offline")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| ApiError::bad_request("missing boolean field 'offline'"))?;
+
+    let status = state.omlx.set_offline_mode(offline).await?;
+    state.db.set_setting("offline_mode", &Value::Bool(offline))?;
+    state.emit(AppEvent::OmlxStatus(status.clone()));
+    to_json(status)
+}
+
+async fn cmd_omlx_set_active_model(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let model_id = req_str(&args, "modelId")?;
+    let status = state.omlx.set_active_model(model_id).await?;
+    state
+        .db
+        .set_setting("active_model", &Value::String(model_id.to_string()))?;
+    state.emit(AppEvent::OmlxStatus(status.clone()));
+    to_json(status)
+}
+
+const OFFLINE_UPDATE_HINT: &str = "Turn off Strict Offline Mode to check GitHub for oMLX updates.";
+
+async fn cmd_omlx_check_update(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    let status = state.omlx.status();
+    if status.offline_mode {
+        return Err(ApiError::bad_request(OFFLINE_UPDATE_HINT));
+    }
+    // Only an oMLX that lives inside Didactum's own data directory can be replaced by Didactum.
+    let managed_by_didactum = status.binary_path.as_deref().is_some_and(|p| {
+        Path::new(p).starts_with(&state.omlx_dir)
+    });
+    let installer = OmlxInstaller::new(&state.omlx_dir);
+    let info = installer
+        .check_update(status.omlx_version.as_deref(), managed_by_didactum)
+        .await?;
+    to_json(info)
+}
+
+async fn cmd_omlx_update(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    if state.omlx.status().offline_mode {
+        return Err(ApiError::bad_request(
+            "Turn off Strict Offline Mode to update oMLX.",
+        ));
+    }
+    let installer = OmlxInstaller::new(&state.omlx_dir);
+    let status = state
+        .omlx
+        .update_omlx(&installer, make_progress_sink(state))
+        .await?;
+    state.emit(AppEvent::OmlxStatus(status.clone()));
+    to_json(status)
+}
+
+/* ---------------- kiosk ---------------- */
+
+fn opt_secret<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+fn cmd_kiosk_status(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    to_json(state.kiosk.status(&state.db)?)
+}
+
+fn cmd_kiosk_set_password(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let new_password = req_str(&args, "newPassword")?;
+    let result = state
+        .kiosk
+        .set_password(&state.db, opt_secret(&args, "currentPassword"), new_password)?;
+    to_json(result)
+}
+
+fn cmd_kiosk_set_auto_enter(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let auto_enter = args
+        .get("autoEnter")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| ApiError::bad_request("missing boolean field 'autoEnter'"))?;
+    let password = args.get("password").and_then(Value::as_str).unwrap_or("");
+    to_json(state.kiosk.set_auto_enter(&state.db, password, auto_enter)?)
+}
+
+fn cmd_kiosk_enable(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let auto_enter = args.get("autoEnter").and_then(Value::as_bool);
+    let result = state
+        .kiosk
+        .enable(&state.db, opt_secret(&args, "password"), auto_enter)?;
+    to_json(result)
+}
+
+fn cmd_kiosk_disable(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let secret = opt_secret(&args, "secret")
+        .or_else(|| opt_secret(&args, "password"))
+        .unwrap_or("");
+    to_json(state.kiosk.disable(&state.db, secret)?)
+}
+
+/* ---------------- learner profile ---------------- */
+
+fn cmd_get_learner_profile(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    to_json(load_learner_profile(&state.db))
+}
+
+fn cmd_update_learner_profile(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let obj = args
+        .as_object()
+        .ok_or_else(|| ApiError::bad_request("update_learner_profile expects a JSON object"))?;
+    let mut profile = load_learner_profile(&state.db);
+
+    for (key, slot) in [
+        ("who", &mut profile.who),
+        ("location", &mut profile.location),
+        ("useCase", &mut profile.use_case),
+        ("level", &mut profile.level),
+        ("answerLength", &mut profile.answer_length),
+        ("sources", &mut profile.sources),
+        ("hates", &mut profile.hates),
+        ("risk", &mut profile.risk),
+        ("language", &mut profile.language),
+    ] {
+        match obj.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(text)) => *slot = text.clone(),
+            Some(_) => {
+                return Err(ApiError::bad_request(format!("{key} must be a string")));
+            }
+        }
+    }
+
+    profile.configured = match obj.get("configured") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return Err(ApiError::bad_request("configured must be a boolean")),
+    };
+
+    to_json(store_learner_profile(&state.db, profile)?)
+}
+
+/* ---------------- taxonomy ---------------- */
+
+fn cmd_list_subjects_tree(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    to_json(state.db.list_subjects_tree()?)
+}
+
+fn cmd_upsert_subject(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let name = req_str(&args, "name")?;
+    let color = opt_str(&args, "color");
+    let icon = opt_str(&args, "icon");
+    let sort_order = args.get("sortOrder").and_then(Value::as_i64);
+    let subject = state.db.upsert_subject(name, color, icon, sort_order)?;
+    state.emit(AppEvent::library_changed(None, None, None));
+    to_json(subject)
+}
+
+fn cmd_upsert_topic(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let subject_id = req_str(&args, "subjectId")?;
+    let name = req_str(&args, "name")?;
+    let sort_order = args.get("sortOrder").and_then(Value::as_i64);
+    let topic = state.db.upsert_topic(subject_id, name, sort_order)?;
+    state.emit(AppEvent::library_changed(None, None, None));
+    to_json(topic)
+}
+
+fn cmd_delete_subject(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let id = req_str(&args, "id")?;
+    state.db.delete_subject(id)?;
+    state.emit(AppEvent::library_changed(None, None, None));
+    Ok(json!({ "ok": true }))
+}
+
+fn cmd_delete_topic(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let id = req_str(&args, "id")?;
+    state.db.delete_topic(id)?;
+    state.emit(AppEvent::library_changed(None, None, None));
+    Ok(json!({ "ok": true }))
+}
+
+/* ---------------- explainers & knowledge graph ---------------- */
+
+fn parse_search_query_arg(val: Option<&Value>) -> Result<SearchQuery, ApiError> {
+    let Some(v) = val.filter(|v| !v.is_null()) else {
+        return Ok(SearchQuery::default());
+    };
+    let parsed: SearchQueryInput = serde_json::from_value(v.clone())
+        .map_err(|e| ApiError::bad_request(format!("invalid search query: {e}")))?;
+    Ok(parsed.into())
+}
+
+fn cmd_list_explainers(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let query = parse_search_query_arg(args.get("query"))?;
+    let list = state.db.list_explainers(&query)?;
+    to_json(list)
+}
+
+fn cmd_get_explainer(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let id_or_slug = req_str(&args, "idOrSlug")?;
+    let detail = state.db.get_explainer(id_or_slug)?;
+    to_json(detail)
+}
+
+fn cmd_open_explainer_showing(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let id_or_slug = req_str(&args, "idOrSlug")?;
+    let detail = state.db.get_explainer(id_or_slug)?;
+    let version = args
+        .get("version")
+        .and_then(Value::as_i64)
+        .unwrap_or(detail.summary.current_version);
+
+    // Ensure the requested version's HTML exists in the blob store before issuing a showing.
+    state
+        .blobs
+        .read_explainer_file(&detail.summary.id, version, "index.html")
+        .map_err(content_error_to_api)?;
+
+    let theme = opt_str(&args, "theme")
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            state
+                .get_settings()
+                .map(|s| s.theme)
+                .unwrap_or_else(|_| "light".to_string())
+        });
+
+    let showing = state.showings.issue(
+        &detail.summary.id,
+        &detail.summary.slug,
+        version,
+        theme,
+        detail.state.clone(),
+        detail.store.clone(),
+    );
+    state.register_showing_token(&detail.summary.id, showing.token.clone());
+
+    let url = format!(
+        "{}/s/{}/v/{}/",
+        state.content_origin, showing.token, showing.version
+    );
+
+    Ok(json!({
+        "token": showing.token,
+        "url": url,
+        "explainer": detail,
+    }))
+}
+
+fn cmd_organize_explainer(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let explainer_id = req_str(&args, "explainerId")?;
+    let obj = args
+        .as_object()
+        .ok_or_else(|| ApiError::bad_request("organize_explainer expects a JSON object"))?;
+
+    let subject = obj.get("subject").map(|v| {
+        v.as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    });
+    let topic = obj.get("topic").map(|v| {
+        v.as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    });
+    let kind = match obj.get("kind").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| ApiError::bad_request("kind must be a string"))?;
+            Some(
+                ExplainerKind::parse(s)
+                    .ok_or_else(|| ApiError::bad_request(format!("invalid explainer kind '{s}'")))?,
+            )
+        }
+        None => None,
+    };
+    let difficulty = match obj.get("difficulty").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| ApiError::bad_request("difficulty must be a string"))?;
+            Some(Difficulty::parse(s))
+        }
+        None => None,
+    };
+    let tags = match obj.get("tags").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let arr = v
+                .as_array()
+                .ok_or_else(|| ApiError::bad_request("tags must be an array of strings"))?;
+            Some(
+                arr.iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect(),
+            )
+        }
+        None => None,
+    };
+    let pinned = obj.get("pinned").and_then(Value::as_bool);
+    let title = opt_str(&args, "title").map(str::to_string);
+    let summary = opt_str(&args, "summary").map(str::to_string);
+
+    let detail = state.db.organize_explainer(
+        explainer_id,
+        OrganizeExplainerInput {
+            subject,
+            topic,
+            kind,
+            difficulty,
+            tags,
+            pinned,
+            title,
+            summary,
+        },
+    )?;
+
+    state.emit(AppEvent::library_changed(
+        Some(detail.summary.id.clone()),
+        Some(detail.summary.slug.clone()),
+        Some(detail.summary.current_version),
+    ));
+    to_json(detail)
+}
+
+fn cmd_delete_explainer(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let explainer_id = req_str(&args, "explainerId")?;
+    let detail = state.db.get_explainer(explainer_id)?;
+    let canonical_id = detail.summary.id;
+
+    state.revoke_showings(&canonical_id);
+    state.db.delete_explainer(&canonical_id)?;
+    state
+        .blobs
+        .delete_explainer(&canonical_id)
+        .map_err(content_error_to_api)?;
+
+    state.emit(AppEvent::library_changed(
+        Some(canonical_id),
+        Some(detail.summary.slug),
+        None,
+    ));
+    Ok(json!({ "ok": true }))
+}
+
+fn cmd_list_concept_graph(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let subject = opt_str(&args, "subject");
+    let graph = state.db.list_concept_graph(subject)?;
+    to_json(graph)
+}
+
+fn cmd_export_explainer_html(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let explainer_id = req_str(&args, "explainerId")?;
+    let detail = state.db.get_explainer(explainer_id)?;
+    let blob = state
+        .blobs
+        .read_explainer_file(
+            &detail.summary.id,
+            detail.summary.current_version,
+            "index.html",
+        )
+        .map_err(content_error_to_api)?;
+    let raw_html = String::from_utf8_lossy(&blob.bytes);
+    let kit_css = std::str::from_utf8(content::embedded_kit_css()).unwrap_or("");
+    let kit_js = std::str::from_utf8(content::embedded_kit_js()).unwrap_or("");
+
+    let html = db::export_standalone_html(&detail, &raw_html, kit_css, kit_js);
+    let filename = format!("{}.html", detail.summary.slug);
+    Ok(json!({
+        "filename": filename,
+        "html": html,
+    }))
+}
+
+fn cmd_search_library(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let query = if let Some(q_val) = args.get("query") {
+        parse_search_query_arg(Some(q_val))?
+    } else {
+        parse_search_query_arg(Some(&args))?
+    };
+    let hits = state.db.search(&query)?;
+    to_json(hits)
+}
+
+fn cmd_explainer_store_patch(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let explainer_id = req_str(&args, "explainerId")?;
+    let changes_val = args
+        .get("changes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ApiError::bad_request("missing array field 'changes'"))?;
+
+    let mut changes: Vec<(String, Option<String>)> = Vec::with_capacity(changes_val.len());
+    for entry in changes_val {
+        let pair = entry
+            .as_array()
+            .filter(|a| a.len() == 2)
+            .ok_or_else(|| ApiError::bad_request("each change must be a [key, value] tuple"))?;
+        let key = pair[0]
+            .as_str()
+            .ok_or_else(|| ApiError::bad_request("change key must be a string"))?
+            .to_string();
+        let val = if pair[1].is_null() {
+            None
+        } else if let Some(s) = pair[1].as_str() {
+            Some(s.to_string())
+        } else {
+            Some(pair[1].to_string())
+        };
+        changes.push((key, val));
+    }
+
+    let store = state.db.patch_explainer_store(explainer_id, &changes)?;
+    if let Ok(detail) = state.db.get_explainer(explainer_id) {
+        state.refresh_showings_for_explainer(&detail);
+    }
+
+    Ok(json!({
+        "ok": true,
+        "store": store,
+    }))
+}
+
+fn cmd_explainer_action(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let explainer_id = req_str(&args, "explainerId")?;
+    let name = req_str(&args, "name")?;
+    let payload = args.get("payload").cloned().unwrap_or_else(|| json!({}));
+
+    match name {
+        "quiz_submit" => {
+            let correct_count = payload
+                .get("correctCount")
+                .or_else(|| payload.get("correct_count"))
+                .and_then(Value::as_i64)
+                .ok_or_else(|| ApiError::bad_request("quiz_submit requires integer 'correctCount'"))?;
+            let total_count = payload
+                .get("totalCount")
+                .or_else(|| payload.get("total_count"))
+                .and_then(Value::as_i64)
+                .ok_or_else(|| ApiError::bad_request("quiz_submit requires integer 'totalCount'"))?;
+            let missed_concepts: Vec<String> = payload
+                .get("missedConcepts")
+                .or_else(|| payload.get("missed_concepts"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::trim))
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let attempt = state.db.record_quiz_attempt(
+                explainer_id,
+                correct_count,
+                total_count,
+                missed_concepts,
+            )?;
+            let detail = state.db.get_explainer(&attempt.explainer_id)?;
+            state.emit(AppEvent::library_changed(
+                Some(detail.summary.id.clone()),
+                Some(detail.summary.slug.clone()),
+                Some(detail.summary.current_version),
+            ));
+
+            Ok(json!({
+                "ok": true,
+                "result": {
+                    "attempt": attempt,
+                    "masteryScore": detail.summary.mastery_score,
+                },
+            }))
+        }
+        "flashcard_rate" => {
+            let rating = parse_rating(
+                payload
+                    .get("rating")
+                    .ok_or_else(|| ApiError::bad_request("flashcard_rate requires 'rating'"))?,
+            )?;
+            let card_id = payload
+                .get("cardId")
+                .or_else(|| payload.get("card_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            if let Some(cid) = card_id {
+                match state.db.rate_flashcard(cid, rating) {
+                    Ok(card) => {
+                        let stats = state.db.get_study_stats()?;
+                        state.emit(AppEvent::library_changed(
+                            Some(card.explainer_id.clone()),
+                            None,
+                            None,
+                        ));
+                        return Ok(json!({
+                            "ok": true,
+                            "result": {
+                                "card": card,
+                                "stats": stats,
+                            },
+                        }));
+                    }
+                    Err(DbError::NotFound(_)) => {
+                        // Fall through: inline deck card without a DB row updates last_studied_at.
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+
+            let detail = state.db.get_explainer(explainer_id)?;
+            state
+                .db
+                .log_mastery(&detail.summary.id, detail.summary.mastery_score)?;
+            state.emit(AppEvent::library_changed(
+                Some(detail.summary.id.clone()),
+                Some(detail.summary.slug),
+                Some(detail.summary.current_version),
+            ));
+
+            Ok(json!({
+                "ok": true,
+                "result": {
+                    "recorded": true,
+                    "rating": rating,
+                },
+            }))
+        }
+        "step_complete" => {
+            let mut changes = vec![("step_progress".to_string(), Some(payload.to_string()))];
+            if let Some(step) = payload.get("step").and_then(Value::as_i64) {
+                changes.push(("last_completed_step".to_string(), Some(step.to_string())));
+            }
+            let store = state.db.patch_explainer_store(explainer_id, &changes)?;
+            if let Ok(detail) = state.db.get_explainer(explainer_id) {
+                state.refresh_showings_for_explainer(&detail);
+            }
+            Ok(json!({
+                "ok": true,
+                "result": {
+                    "ok": true,
+                    "store": store,
+                },
+            }))
+        }
+        "ask_tutor" => {
+            let prompt = payload
+                .get("prompt")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            Ok(json!({
+                "ok": true,
+                "result": {
+                    "ok": true,
+                    "forwarded": true,
+                    "prompt": prompt,
+                },
+            }))
+        }
+        other => Err(ApiError::bad_request(format!(
+            "unknown explainer action '{other}'"
+        ))),
+    }
+}
+
+/* ---------------- flashcards & stats ---------------- */
+
+fn cmd_list_due_flashcards(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let subject_slug = opt_str(&args, "subjectSlug");
+    let explainer_id = opt_str(&args, "explainerId");
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
+
+    if let Some(sub) = subject_slug {
+        let matching_explainers = state.db.list_explainers(&SearchQuery {
+            subject: Some(sub.to_string()),
+            due_only: true,
+            limit: Some(500),
+            ..Default::default()
+        })?;
+        let allowed_ids: HashSet<String> =
+            matching_explainers.into_iter().map(|e| e.id).collect();
+        let cap = limit.unwrap_or(100).clamp(1, 500);
+        let all_due = state.db.list_due_flashcards(None, Some(500))?;
+        let filtered: Vec<_> = all_due
+            .into_iter()
+            .filter(|c| allowed_ids.contains(&c.explainer_id))
+            .take(cap)
+            .collect();
+        return to_json(filtered);
+    }
+
+    let cards = state.db.list_due_flashcards(explainer_id, limit)?;
+    to_json(cards)
+}
+
+fn cmd_rate_flashcard(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let card_id = req_str(&args, "cardId")?;
+    let rating_val = args
+        .get("rating")
+        .ok_or_else(|| ApiError::bad_request("missing field 'rating'"))?;
+    let rating = parse_rating(rating_val)?;
+    let card = state.db.rate_flashcard(card_id, rating)?;
+    let stats = state.db.get_study_stats()?;
+    state.emit(AppEvent::library_changed(
+        Some(card.explainer_id.clone()),
+        None,
+        None,
+    ));
+    Ok(json!({
+        "card": card,
+        "stats": stats,
+    }))
+}
+
+fn cmd_get_study_stats(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    to_json(state.db.get_study_stats()?)
+}
+
+/* ---------------- conversations & tutor chat ---------------- */
+
+fn cmd_list_conversations(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    to_json(state.db.list_conversations(None)?)
+}
+
+fn cmd_create_conversation(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let title = opt_str(&args, "title").unwrap_or(DEFAULT_CONVERSATION_TITLE);
+    let subject_id = opt_str(&args, "subjectId");
+    let active_explainer_id = opt_str(&args, "activeExplainerId");
+    let conv = state
+        .db
+        .create_conversation(title, subject_id, active_explainer_id)?;
+    to_json(conv)
+}
+
+fn cmd_delete_conversation(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let id = req_str(&args, "id")?;
+    let cancelled = {
+        let mut turns = state
+            .active_turns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        turns.remove(id)
+    };
+    if let Some(token) = cancelled {
+        token.cancel();
+    }
+    state.db.delete_conversation(id)?;
+    Ok(json!({ "ok": true }))
+}
+
+fn cmd_list_messages(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let conversation_id = req_str(&args, "conversationId")?;
+    to_json(state.db.list_messages(conversation_id)?)
+}
+
+async fn cmd_upload_attachment(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let conversation_id = opt_str(&args, "conversationId").map(str::to_string);
+    let raw_filename = req_str(&args, "filename")?;
+    let mime_type = opt_str(&args, "mimeType")
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    let data_base64 = req_str(&args, "dataBase64")?;
+
+    let safe_filename = sanitize_filename(raw_filename)?;
+    let raw_bytes = decode_base64_payload(data_base64)?;
+
+    let blob_id = uuid::Uuid::new_v4().to_string();
+    let blobs = Arc::clone(&state.blobs);
+    let blob_id_clone = blob_id.clone();
+    let fname_for_blob = safe_filename.clone();
+    let bytes_for_blob = raw_bytes.clone();
+
+    tokio::task::spawn_blocking(move || {
+        blobs.write_attachment(&blob_id_clone, &fname_for_blob, &bytes_for_blob)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("attachment write task failed: {e}")))?
+    .map_err(content_error_to_api)?;
+
+    let fname_for_proc = safe_filename.clone();
+    let mime_for_proc = mime_type.clone();
+    let processed = tokio::task::spawn_blocking(move || {
+        tutor::process_attachment(&fname_for_proc, &mime_for_proc, &raw_bytes)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("attachment processing task failed: {e}")))?
+    .map_err(|e| ApiError::bad_request(e.to_string()))?;
+
+    let storage_path = format!("attachments/{blob_id}/{safe_filename}");
+    let record = state.db.save_attachment(SaveAttachmentInput {
+        conversation_id,
+        message_id: None,
+        filename: safe_filename,
+        mime_type: processed.mime_type,
+        byte_size: processed.byte_size as i64,
+        sha256: processed.sha256,
+        storage_path,
+        extracted_text: processed.extracted_text,
+        page_count: processed.page_count,
+    })?;
+
+    if !processed.image_data_uris.is_empty() {
+        let mut cache = state
+            .vision_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        cache.insert(record.id.clone(), processed.image_data_uris);
+    }
+
+    to_json(record)
+}
+
+async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let conversation_id = req_str(&args, "conversationId")?.to_string();
+    let content = args
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let attachment_ids: Vec<String> = args
+        .get("attachmentIds")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let active_explainer_id = opt_str(&args, "activeExplainerId").map(str::to_string);
+
+    if content.trim().is_empty() && attachment_ids.is_empty() {
+        return Err(ApiError::bad_request(
+            "message content and attachmentIds cannot both be empty",
+        ));
+    }
+
+    let conv = state.db.get_conversation(&conversation_id)?;
+    let base_url = state.omlx.base_url().ok_or_else(|| {
+        ApiError::unavailable(
+            "oMLX is not running. Start oMLX or configure DIDACTUM_OMLX_URL before chatting.",
+        )
+    })?;
+    let api_key = state.omlx.api_key().unwrap_or_default();
+    let model = resolve_active_model(state)?;
+
+    let history = state.db.list_messages(&conversation_id)?;
+
+    if let Some(ref eid) = active_explainer_id {
+        let _ = state
+            .db
+            .update_conversation(&conversation_id, None, None, Some(Some(eid.as_str())));
+    }
+
+    let user_message = state.db.append_message(AppendMessageInput {
+        conversation_id: conversation_id.clone(),
+        role: "user".to_string(),
+        content: content.clone(),
+        reasoning: None,
+        tool_calls: Vec::new(),
+        attachment_ids,
+    })?;
+
+    let processed_attachments = build_processed_attachments(state, &user_message.attachments);
+    let effective_explainer_id = active_explainer_id.or_else(|| conv.active_explainer_id.clone());
+    let active_explainer = effective_explainer_id
+        .as_deref()
+        .and_then(|id| state.db.get_explainer(id).ok())
+        .map(|d| d.summary);
+
+    let cancel = CancelToken::new();
+    {
+        let mut turns = state
+            .active_turns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(prev) = turns.insert(conversation_id.clone(), cancel.clone()) {
+            prev.cancel();
+        }
+    }
+
+    let is_first_turn = history.is_empty();
+    let original_title = conv.title.clone();
+    let bg_state = Arc::clone(state);
+    let bg_conv_id = conversation_id.clone();
+    let user_prompt_for_title = content.clone();
+
+    tokio::spawn(async move {
+        let client_cfg = InklingClientConfig::new(base_url, api_key, model)
+            .with_affinity_key(format!("didactum-{bg_conv_id}"));
+        let client = InklingClient::new(client_cfg);
+        let engine = TutorEngine::new(client);
+        let host = AppTutorHost::new(Arc::clone(&bg_state));
+
+        let (turn_tx, mut turn_rx) = tokio::sync::mpsc::unbounded_channel::<TutorStreamEvent>();
+        let fwd_state = Arc::clone(&bg_state);
+        let fwd_handle = tokio::spawn(async move {
+            while let Some(ev) = turn_rx.recv().await {
+                // Hold Done until the assistant reply is durably written to SQLite.
+                if matches!(ev, TutorStreamEvent::Done { .. }) {
+                    continue;
+                }
+                fwd_state.emit(AppEvent::TutorEvent(ev));
+            }
+        });
+
+        let req = TurnRequest {
+            conversation_id: bg_conv_id.clone(),
+            history,
+            user_text: content,
+            attachments: processed_attachments,
+            active_explainer,
+            cancel: cancel.clone(),
+        };
+
+        let result = engine.run_turn(req, &host, &turn_tx).await;
+        drop(turn_tx);
+        let _ = fwd_handle.await;
+
+        match result {
+            Ok(output) => {
+                match bg_state.db.append_message(AppendMessageInput {
+                    conversation_id: bg_conv_id.clone(),
+                    role: "assistant".to_string(),
+                    content: output.content,
+                    reasoning: output.reasoning,
+                    tool_calls: output.tool_calls,
+                    attachment_ids: Vec::new(),
+                }) {
+                    Ok(saved) => {
+                        let new_title = if is_first_turn
+                            && (original_title == DEFAULT_CONVERSATION_TITLE
+                                || original_title == "New Conversation")
+                        {
+                            derive_conversation_title(&user_prompt_for_title)
+                        } else {
+                            None
+                        };
+                        let last_explainer = output.updated_explainer_ids.last().map(String::as_str);
+                        if new_title.is_some() || last_explainer.is_some() {
+                            let _ = bg_state.db.update_conversation(
+                                &bg_conv_id,
+                                new_title.as_deref(),
+                                None,
+                                last_explainer.map(Some),
+                            );
+                        }
+                        bg_state.emit(AppEvent::TutorEvent(TutorStreamEvent::Done {
+                            conversation_id: bg_conv_id.clone(),
+                            message_id: saved.id,
+                        }));
+                    }
+                    Err(err) => {
+                        bg_state.emit(AppEvent::TutorEvent(TutorStreamEvent::Error {
+                            conversation_id: bg_conv_id.clone(),
+                            message: format!("failed to persist assistant response: {err}"),
+                        }));
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::debug!(conversation_id = %bg_conv_id, error = %err, "tutor turn ended with error");
+            }
+        }
+
+        if !cancel.is_cancelled() {
+            let mut turns = bg_state
+                .active_turns
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            turns.remove(&bg_conv_id);
+        }
+    });
+
+    Ok(json!({
+        "userMessage": user_message,
+    }))
+}
+
+fn cmd_stop_chat_generation(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let conversation_id = req_str(&args, "conversationId")?;
+    let token = {
+        let mut turns = state
+            .active_turns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        turns.remove(conversation_id)
+    };
+    let stopped = if let Some(tok) = token {
+        tok.cancel();
+        true
+    } else {
+        false
+    };
+    Ok(json!({ "stopped": stopped }))
+}
+
+/* ---------------- helpers ---------------- */
+
+fn to_json<T: serde::Serialize>(val: T) -> Result<Value, ApiError> {
+    serde_json::to_value(val).map_err(|e| ApiError::internal(format!("serialization error: {e}")))
+}
+
+fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, ApiError> {
+    let val = args
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::bad_request(format!("missing required string field '{key}'")))?;
+    Ok(val)
+}
+
+fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_rating(val: &Value) -> Result<FlashcardRating, ApiError> {
+    if let Some(n) = val.as_i64() {
+        return match n {
+            1 => Ok(FlashcardRating::Again),
+            2 => Ok(FlashcardRating::Hard),
+            3 => Ok(FlashcardRating::Good),
+            4 => Ok(FlashcardRating::Easy),
+            _ => Err(ApiError::bad_request(format!(
+                "invalid flashcard rating {n}; expected 1..=4 or again/hard/good/easy"
+            ))),
+        };
+    }
+    if let Some(s) = val.as_str() {
+        return match s.trim().to_ascii_lowercase().as_str() {
+            "again" | "1" => Ok(FlashcardRating::Again),
+            "hard" | "2" => Ok(FlashcardRating::Hard),
+            "good" | "3" => Ok(FlashcardRating::Good),
+            "easy" | "4" => Ok(FlashcardRating::Easy),
+            other => Err(ApiError::bad_request(format!(
+                "invalid flashcard rating '{other}'"
+            ))),
+        };
+    }
+    Err(ApiError::bad_request(
+        "rating must be 'again', 'hard', 'good', 'easy', or 1..=4",
+    ))
+}
+
+fn sanitize_filename(raw: &str) -> Result<String, ApiError> {
+    let base = Path::new(raw)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(raw)
+        .trim();
+    let cleaned: String = base
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | '\0'))
+        .collect();
+    let cleaned = cleaned.trim_start_matches('.').trim().to_string();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return Err(ApiError::bad_request(format!("invalid filename '{raw}'")));
+    }
+    Ok(cleaned)
+}
+
+fn decode_base64_payload(input: &str) -> Result<Vec<u8>, ApiError> {
+    let trimmed = input.trim();
+    let raw_b64 = if let Some(idx) = trimmed.find(";base64,") {
+        &trimmed[idx + ";base64,".len()..]
+    } else {
+        trimmed
+    };
+    let compact: String = raw_b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(compact.as_bytes())
+        .map_err(|e| ApiError::bad_request(format!("invalid base64 payload: {e}")))
+}
+
+/// The model a turn runs on: what oMLX serves right now, then the stored choice. Never a
+/// made-up id: a model name oMLX does not serve fails every request with a confusing 404.
+fn resolve_active_model(state: &Arc<AppState>) -> Result<String, ApiError> {
+    let status = state.omlx.status();
+    if let Some(model) = status.active_model.filter(|s| !s.trim().is_empty()) {
+        return Ok(model);
+    }
+    if let Some(loaded) = status.loaded_models.iter().find(|m| !m.trim().is_empty()) {
+        return Ok(loaded.clone());
+    }
+    if let Ok(settings) = state.get_settings() {
+        if let Some(model) = settings.active_model.filter(|s| !s.trim().is_empty()) {
+            return Ok(model);
+        }
+    }
+    Err(ApiError::unavailable("No local model is loaded in oMLX yet."))
+}
+
+fn build_processed_attachments(
+    state: &Arc<AppState>,
+    records: &[protocol::AttachmentRecord],
+) -> Vec<ProcessedAttachment> {
+    let cache = state
+        .vision_cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+
+    records
+        .iter()
+        .map(|rec| {
+            let kind = if rec.mime_type == "application/pdf"
+                || rec.filename.to_ascii_lowercase().ends_with(".pdf")
+            {
+                AttachmentKind::Pdf
+            } else if rec.mime_type.starts_with("image/") {
+                AttachmentKind::Image
+            } else {
+                AttachmentKind::Text
+            };
+
+            let mut image_data_uris = cache.get(&rec.id).cloned().unwrap_or_default();
+            // Recover vision pages from disk after an app restart if not in memory cache.
+            if image_data_uris.is_empty() && matches!(kind, AttachmentKind::Image | AttachmentKind::Pdf) {
+                if let Some(rest) = rec.storage_path.strip_prefix("attachments/") {
+                    if let Some((blob_id, fname)) = rest.split_once('/') {
+                        if let Ok(blob) = state.blobs.read_attachment(blob_id, fname) {
+                            if let Ok(reproc) =
+                                tutor::process_attachment(&rec.filename, &rec.mime_type, &blob.bytes)
+                            {
+                                image_data_uris = reproc.image_data_uris;
+                            }
+                        }
+                    }
+                }
+            }
+
+            ProcessedAttachment {
+                filename: rec.filename.clone(),
+                mime_type: rec.mime_type.clone(),
+                kind,
+                sha256: rec.sha256.clone(),
+                byte_size: rec.byte_size.max(0) as usize,
+                extracted_text: rec.extracted_text.clone(),
+                page_count: rec.page_count,
+                image_data_uris,
+                normalized_bytes: None,
+            }
+        })
+        .collect()
+}
+
+fn derive_conversation_title(user_text: &str) -> Option<String> {
+    let first_line = user_text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?;
+    let collapsed: String = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let truncated: String = collapsed.chars().take(60).collect();
+    if collapsed.chars().count() > 60 {
+        Some(format!("{truncated}…"))
+    } else {
+        Some(truncated)
+    }
+}
+
+/* ---------------- Tauri IPC command wrappers ---------------- */
+
+#[tauri::command]
+pub async fn didactum_invoke(
+    state: State<'_, Arc<AppState>>,
+    cmd: String,
+    args: Option<Value>,
+) -> Result<Value, ApiError> {
+    dispatch_command(&state, &cmd, args.unwrap_or_else(|| json!({}))).await
+}
+
+#[tauri::command]
+pub async fn get_app_info(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "get_app_info", json!({})).await
+}
+
+#[tauri::command]
+pub async fn get_settings(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "get_settings", json!({})).await
+}
+
+#[tauri::command]
+pub async fn update_settings(
+    state: State<'_, Arc<AppState>>,
+    theme: Option<String>,
+    offline_mode: Option<bool>,
+    active_model: Option<Value>,
+    onboarding_completed: Option<bool>,
+) -> Result<Value, ApiError> {
+    let mut map = serde_json::Map::new();
+    if let Some(v) = theme {
+        map.insert("theme".to_string(), Value::String(v));
+    }
+    if let Some(v) = offline_mode {
+        map.insert("offlineMode".to_string(), Value::Bool(v));
+    }
+    if let Some(v) = active_model {
+        map.insert("activeModel".to_string(), v);
+    }
+    if let Some(v) = onboarding_completed {
+        map.insert("onboardingCompleted".to_string(), Value::Bool(v));
+    }
+    dispatch_command(&state, "update_settings", Value::Object(map)).await
+}
+
+#[tauri::command]
+pub async fn omlx_status(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "omlx_status", json!({})).await
+}
+
+#[tauri::command]
+pub async fn omlx_models(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "omlx_models", json!({})).await
+}
+
+#[tauri::command]
+pub async fn omlx_install(
+    state: State<'_, Arc<AppState>>,
+    method: Option<String>,
+) -> Result<Value, ApiError> {
+    dispatch_command(&state, "omlx_install", json!({ "method": method })).await
+}
+
+#[tauri::command]
+pub async fn omlx_start(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "omlx_start", json!({})).await
+}
+
+#[tauri::command]
+pub async fn omlx_stop(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "omlx_stop", json!({})).await
+}
+
+#[tauri::command]
+pub async fn omlx_download_model(
+    state: State<'_, Arc<AppState>>,
+    repo_id: String,
+) -> Result<Value, ApiError> {
+    dispatch_command(&state, "omlx_download_model", json!({ "repoId": repo_id })).await
+}
+
+#[tauri::command]
+pub async fn omlx_import_local_model(
+    state: State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<Value, ApiError> {
+    dispatch_command(&state, "omlx_import_local_model", json!({ "path": path })).await
+}
+
+#[tauri::command]
+pub async fn omlx_set_offline_mode(
+    state: State<'_, Arc<AppState>>,
+    offline: bool,
+) -> Result<Value, ApiError> {
+    dispatch_command(&state, "omlx_set_offline_mode", json!({ "offline": offline })).await
+}
+
+#[tauri::command]
+pub async fn omlx_set_active_model(
+    state: State<'_, Arc<AppState>>,
+    model_id: String,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "omlx_set_active_model",
+        json!({ "modelId": model_id }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn omlx_check_update(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "omlx_check_update", json!({})).await
+}
+
+#[tauri::command]
+pub async fn omlx_update(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "omlx_update", json!({})).await
+}
+
+#[tauri::command]
+pub async fn kiosk_status(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "kiosk_status", json!({})).await
+}
+
+#[tauri::command]
+pub async fn kiosk_set_password(
+    state: State<'_, Arc<AppState>>,
+    current_password: Option<String>,
+    new_password: String,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "kiosk_set_password",
+        json!({ "currentPassword": current_password, "newPassword": new_password }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn kiosk_set_auto_enter(
+    state: State<'_, Arc<AppState>>,
+    password: String,
+    auto_enter: bool,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "kiosk_set_auto_enter",
+        json!({ "password": password, "autoEnter": auto_enter }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn kiosk_enable(
+    state: State<'_, Arc<AppState>>,
+    password: Option<String>,
+    auto_enter: Option<bool>,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "kiosk_enable",
+        json!({ "password": password, "autoEnter": auto_enter }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn kiosk_disable(
+    state: State<'_, Arc<AppState>>,
+    secret: Option<String>,
+    password: Option<String>,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "kiosk_disable",
+        json!({ "secret": secret, "password": password }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn get_learner_profile(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "get_learner_profile", json!({})).await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn update_learner_profile(
+    state: State<'_, Arc<AppState>>,
+    who: Option<String>,
+    location: Option<String>,
+    use_case: Option<String>,
+    level: Option<String>,
+    answer_length: Option<String>,
+    sources: Option<String>,
+    hates: Option<String>,
+    risk: Option<String>,
+    language: Option<String>,
+    configured: Option<bool>,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "update_learner_profile",
+        json!({
+            "who": who,
+            "location": location,
+            "useCase": use_case,
+            "level": level,
+            "answerLength": answer_length,
+            "sources": sources,
+            "hates": hates,
+            "risk": risk,
+            "language": language,
+            "configured": configured,
+        }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn list_subjects_tree(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "list_subjects_tree", json!({})).await
+}
+
+#[tauri::command]
+pub async fn upsert_subject(
+    state: State<'_, Arc<AppState>>,
+    name: String,
+    color: Option<String>,
+    icon: Option<String>,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "upsert_subject",
+        json!({ "name": name, "color": color, "icon": icon }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn upsert_topic(
+    state: State<'_, Arc<AppState>>,
+    subject_id: String,
+    name: String,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "upsert_topic",
+        json!({ "subjectId": subject_id, "name": name }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn delete_subject(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<Value, ApiError> {
+    dispatch_command(&state, "delete_subject", json!({ "id": id })).await
+}
+
+#[tauri::command]
+pub async fn delete_topic(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<Value, ApiError> {
+    dispatch_command(&state, "delete_topic", json!({ "id": id })).await
+}
+
+#[tauri::command]
+pub async fn list_explainers(
+    state: State<'_, Arc<AppState>>,
+    query: Option<Value>,
+) -> Result<Value, ApiError> {
+    dispatch_command(&state, "list_explainers", json!({ "query": query })).await
+}
+
+#[tauri::command]
+pub async fn get_explainer(
+    state: State<'_, Arc<AppState>>,
+    id_or_slug: String,
+) -> Result<Value, ApiError> {
+    dispatch_command(&state, "get_explainer", json!({ "idOrSlug": id_or_slug })).await
+}
+
+#[tauri::command]
+pub async fn open_explainer_showing(
+    state: State<'_, Arc<AppState>>,
+    id_or_slug: String,
+    version: Option<i64>,
+    theme: Option<String>,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "open_explainer_showing",
+        json!({ "idOrSlug": id_or_slug, "version": version, "theme": theme }),
+    )
+    .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn organize_explainer(
+    state: State<'_, Arc<AppState>>,
+    explainer_id: String,
+    subject: Option<Value>,
+    topic: Option<Value>,
+    kind: Option<String>,
+    difficulty: Option<String>,
+    tags: Option<Vec<String>>,
+    pinned: Option<bool>,
+) -> Result<Value, ApiError> {
+    let mut map = serde_json::Map::new();
+    map.insert("explainerId".to_string(), Value::String(explainer_id));
+    if let Some(v) = subject {
+        map.insert("subject".to_string(), v);
+    }
+    if let Some(v) = topic {
+        map.insert("topic".to_string(), v);
+    }
+    if let Some(v) = kind {
+        map.insert("kind".to_string(), Value::String(v));
+    }
+    if let Some(v) = difficulty {
+        map.insert("difficulty".to_string(), Value::String(v));
+    }
+    if let Some(v) = tags {
+        map.insert("tags".to_string(), json!(v));
+    }
+    if let Some(v) = pinned {
+        map.insert("pinned".to_string(), Value::Bool(v));
+    }
+    dispatch_command(&state, "organize_explainer", Value::Object(map)).await
+}
+
+#[tauri::command]
+pub async fn delete_explainer(
+    state: State<'_, Arc<AppState>>,
+    explainer_id: String,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "delete_explainer",
+        json!({ "explainerId": explainer_id }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn list_concept_graph(
+    state: State<'_, Arc<AppState>>,
+    subject: Option<String>,
+) -> Result<Value, ApiError> {
+    dispatch_command(&state, "list_concept_graph", json!({ "subject": subject })).await
+}
+
+#[tauri::command]
+pub async fn export_explainer_html(
+    state: State<'_, Arc<AppState>>,
+    explainer_id: String,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "export_explainer_html",
+        json!({ "explainerId": explainer_id }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn search_library(
+    state: State<'_, Arc<AppState>>,
+    query: Value,
+) -> Result<Value, ApiError> {
+    dispatch_command(&state, "search_library", json!({ "query": query })).await
+}
+
+#[tauri::command]
+pub async fn explainer_store_patch(
+    state: State<'_, Arc<AppState>>,
+    explainer_id: String,
+    changes: Value,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "explainer_store_patch",
+        json!({ "explainerId": explainer_id, "changes": changes }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn explainer_action(
+    state: State<'_, Arc<AppState>>,
+    explainer_id: String,
+    name: String,
+    payload: Value,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "explainer_action",
+        json!({ "explainerId": explainer_id, "name": name, "payload": payload }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn list_due_flashcards(
+    state: State<'_, Arc<AppState>>,
+    subject_slug: Option<String>,
+    limit: Option<usize>,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "list_due_flashcards",
+        json!({ "subjectSlug": subject_slug, "limit": limit }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn rate_flashcard(
+    state: State<'_, Arc<AppState>>,
+    card_id: String,
+    rating: Value,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "rate_flashcard",
+        json!({ "cardId": card_id, "rating": rating }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn get_study_stats(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "get_study_stats", json!({})).await
+}
+
+#[tauri::command]
+pub async fn list_conversations(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "list_conversations", json!({})).await
+}
+
+#[tauri::command]
+pub async fn create_conversation(
+    state: State<'_, Arc<AppState>>,
+    title: Option<String>,
+    subject_id: Option<String>,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "create_conversation",
+        json!({ "title": title, "subjectId": subject_id }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn delete_conversation(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<Value, ApiError> {
+    dispatch_command(&state, "delete_conversation", json!({ "id": id })).await
+}
+
+#[tauri::command]
+pub async fn list_messages(
+    state: State<'_, Arc<AppState>>,
+    conversation_id: String,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "list_messages",
+        json!({ "conversationId": conversation_id }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn upload_attachment(
+    state: State<'_, Arc<AppState>>,
+    conversation_id: Option<String>,
+    filename: String,
+    mime_type: String,
+    data_base64: String,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "upload_attachment",
+        json!({
+            "conversationId": conversation_id,
+            "filename": filename,
+            "mimeType": mime_type,
+            "dataBase64": data_base64,
+        }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn send_chat_message(
+    state: State<'_, Arc<AppState>>,
+    conversation_id: String,
+    content: String,
+    attachment_ids: Option<Vec<String>>,
+    active_explainer_id: Option<String>,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "send_chat_message",
+        json!({
+            "conversationId": conversation_id,
+            "content": content,
+            "attachmentIds": attachment_ids,
+            "activeExplainerId": active_explainer_id,
+        }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn stop_chat_generation(
+    state: State<'_, Arc<AppState>>,
+    conversation_id: String,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "stop_chat_generation",
+        json!({ "conversationId": conversation_id }),
+    )
+    .await
+}

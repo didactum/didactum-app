@@ -1,0 +1,316 @@
+#!/usr/bin/env node
+import { execFileSync } from 'node:child_process';
+import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
+import { dirname, join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { gunzipSync } from 'node:zlib';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const ROOT = resolve(__dirname, '..');
+
+// Upstream banned tokens stored base64-encoded so the scanner itself holds zero literal traces.
+const UPSTREAM_BANNED_B64 = [
+  'aXRjYW4uZG8=',
+  'YWFyeWFuLWthcG9vcg==',
+  'Y29udmV4LmRldg==',
+  'Y29udmV4LWxvY2FsLWJhY2tlbmQ=',
+  'Y29udmV4cmVhY3RjbGllbnQ=',
+  'Y29udmV4ZXJyb3I=',
+  'QGl0Lw==',
+  'd2luZG93Lkl0',
+  'd2luZG93Ll9fSVRfXw==',
+  'eC1pdC1zaXRl',
+  'eC1pdC1kb29y',
+  'eC1pdC1zaGEyNTY=',
+  'eC1pdC1vZmZzZXQ=',
+  'eC1pdC10b2tlbg==',
+  'eC1pdC1ub25jZQ==',
+  'eC1pdC1tYWM=',
+  'aXQtYnJpZGdl',
+  'ZGV2Lml0',
+  'aXRfc2Vzc2lvbl8=',
+  'aXQtbWFjaGluZQ==',
+  'aXQtYnJvd3Nlcg==',
+  'aXQtY29udGVudA==',
+  'aXQtc2lnbm91dA==',
+  'aXQtdXBsb2Fk',
+  'aXQtZG93bmxvYWQ=',
+  'aXQtY29udHJvbA==',
+  'aXQtcHVzaA==',
+  'aXQuaW52YWxpZA==',
+  'SVRfSE9NRQ==',
+  'SVRfUE9SVA==',
+  'SVRfRE9PUl9LRVk=',
+  'SVRfSEFSTkVTUw==',
+  'SVRfU0VTU0lPTg==',
+  'SVRfVEVMRU1FVFJZ',
+  'SVRfQkFDS0VORF8=',
+  'aXQtc291bmQtcGllY2Vz',
+  'aXQtb3V0Ym94',
+  'ZGF0YS1pdC1iaW5k',
+  'ZGF0YS1pdC1zaG93',
+  'ZGF0YS1pdC1mdWxsc2NyZWVu',
+  'aXQ6aGVsbG8=',
+  'aXQ6cG9ydA==',
+  'aXQ6YWN0aW9u',
+  'aXQ6c3RvcmU=',
+  'aXQ6c3RhdGU=',
+  'aXQ6Y2hhbmdlZA==',
+  'aXQ6cHJvZ3Jlc3M=',
+  'aXQ6ZmF1bHQ=',
+  'aXQ6bWVzc2FnZQ==',
+  'VEhJUkRfUEFSVFlfTk9USUNFUw==',
+  'ZmlzaC1icmlkZ2U=',
+  'ZGV2LmZpc2g=',
+  'ZmlzaC5pbnZhbGlk',
+];
+
+const UPSTREAM_BANNED = UPSTREAM_BANNED_B64.map((b) =>
+  Buffer.from(b, 'base64').toString('utf8'),
+);
+
+const decode = (list) => list.map((b) => Buffer.from(b, 'base64').toString('utf8'));
+
+// Legacy product names and files that must not come back (encoded for the same reason).
+const LEGACY_BANNED = decode([
+  'YXJ0ZWV0',
+  'dGVldHJh',
+  'cGljdHVyZS1jbG9jaw==',
+  'c291bmQtd29ya2xldA==',
+]);
+
+// Explainers and the app work offline: no CDN may be referenced by anything that ships.
+const CDN_BANNED = decode([
+  'Y2RuLmpzZGVsaXZyLm5ldA==',
+  'dW5wa2cuY29t',
+  'Zm9udHMuZ29vZ2xlYXBpcy5jb20=',
+]);
+
+// Public-repo leak classes: private networks, personal paths and mail, fleet hosts, secrets.
+// Tokens are encoded and regexes assembled at runtime so this file never matches itself.
+const esc = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const [USERS_DIR, ...REST] = decode([
+  'L1VzZXJzLw==', 'b2Rpbg==', 'dGhvcg==', 'ZnJleWE=',
+  'QGdtYWlsLmNvbQ==', 'QGljbG91ZC5jb20=', 'QG1lLmNvbQ==', 'QHlhaG9vLmNvbQ==',
+  'Z2hwXw==', 'Z2l0aHViX3BhdF8=', 'QUtJQQ==', 'c2stYW50LQ==', 'c2stcHJvai0=', 'UFJJVkFURSBLRVk=',
+]);
+const HOSTS = REST.slice(0, 3);
+const [GMAIL, ICLOUD, ME, YAHOO, GHP, GHPAT, AKIA, SKANT, SKPROJ, PRIVKEY] = REST.slice(3);
+const OCTET = '(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)';
+const LEAK_RULES = [
+  // RFC 1918 + CGNAT. Loopback, 0.0.0.0 and localhost are not in these ranges, so they pass.
+  ['private IP', new RegExp(
+    `(?<![\\d.])(?:10\\.${OCTET}\\.${OCTET}\\.${OCTET}|192\\.168\\.${OCTET}\\.${OCTET}` +
+      `|172\\.(?:1[6-9]|2\\d|3[01])\\.${OCTET}\\.${OCTET}` +
+      `|100\\.(?:6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.${OCTET}\\.${OCTET})(?![\\d]|\\.\\d)`)],
+  ['personal path', new RegExp(`${esc(USERS_DIR)}[A-Za-z0-9._-]+`)],
+  ['internal hostname', new RegExp(`\\b(?:${HOSTS.join('|')})\\b`, 'i')],
+  ['personal email', new RegExp(`[A-Za-z0-9._%+-]+(?:${[GMAIL, ICLOUD, ME, YAHOO].map(esc).join('|')})\\b`, 'i')],
+  ['secret', new RegExp(
+    `${GHP}[A-Za-z0-9]{20,}|${GHPAT}[A-Za-z0-9_]{20,}|${AKIA}[0-9A-Z]{16}` +
+      `|${esc(SKANT)}[A-Za-z0-9_-]{10,}|${esc(SKPROJ)}[A-Za-z0-9_-]{10,}` +
+      `|BEGIN (?:OPENSSH |RSA |EC )?${PRIVKEY}`)],
+];
+
+function scanLeaks(label, text) {
+  const findings = [];
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    for (const [kind, re] of LEAK_RULES) {
+      const m = re.exec(lines[i]);
+      if (m) findings.push(`${label}:${i + 1} ${kind} '${m[0]}'`);
+    }
+  }
+  return findings;
+}
+
+/**
+ * Every commit a push could publish: all refs except local `archive/*` backups, which are never
+ * pushed. Scans messages, identities and the lines each commit adds.
+ */
+function scanHistory(scanAll) {
+  let log;
+  try {
+    log = execFileSync(
+      'git',
+      ['log', '--exclude=refs/heads/archive/*', '--all', '-p', '--no-color', '--no-ext-diff',
+        '--format=@@commit %H%n%an <%ae>%n%cn <%ce>%n%B'],
+      { cwd: ROOT, encoding: 'utf8', maxBuffer: 1 << 30, stdio: ['ignore', 'pipe', 'ignore'] },
+    );
+  } catch {
+    return { commits: 0, violations: [] }; // not a git checkout (e.g. a source tarball)
+  }
+  const violations = [];
+  let commits = 0;
+  for (const chunk of log.split(/^@@commit /m).slice(1)) {
+    commits++;
+    const sha = chunk.slice(0, 12);
+    const kept = chunk
+      .split('\n')
+      .filter((l) => !/^(diff --git|index |--- |\+\+\+ |@@ |-|Binary files )/.test(l))
+      .map((l) => (l.startsWith('+') ? l.slice(1) : l))
+      .join('\n');
+    const label = `history(${sha})`;
+    scanAll(label, kept, violations);
+  }
+  return { commits, violations };
+}
+
+const SKIP_DIRS = new Set(['.git', 'target', 'node_modules', '.pasture', 'gen']);
+
+/** The part of a file that can ship. Tests may name a CDN to prove it gets stripped. */
+function shippedText(relPath, text) {
+  if (/(^|\/)tests?\/|\.test\.[tj]sx?$/.test(relPath)) return '';
+  return relPath.endsWith('.rs') ? text.split('#[cfg(test)]')[0] : text;
+}
+
+function isBinaryExt(relPath) {
+  return /\.(png|jpg|jpeg|gif|webp|avif|ico|woff|woff2|ttf|gz|wasm|sqlite|db)$/i.test(relPath);
+}
+
+function walkRepo(dir, files = []) {
+  for (const name of readdirSync(dir).sort()) {
+    if (SKIP_DIRS.has(name)) continue;
+    const full = join(dir, name);
+    // Never follow links: a linked node_modules would lead outside the workspace.
+    const st = lstatSync(full);
+    if (st.isDirectory()) {
+      walkRepo(full, files);
+    } else if (st.isFile()) {
+      files.push(full);
+    }
+  }
+  return files;
+}
+
+function extractPrintableStrings(buf, minLen = 4) {
+  const chunks = [];
+  let start = -1;
+  for (let i = 0; i < buf.length; i++) {
+    const b = buf[i];
+    const ok = (b >= 0x20 && b <= 0x7e) || b === 0x09;
+    if (ok) {
+      if (start === -1) start = i;
+    } else if (start !== -1) {
+      if (i - start >= minLen) {
+        chunks.push(buf.subarray(start, i).toString('latin1'));
+      }
+      start = -1;
+    }
+  }
+  if (start !== -1 && buf.length - start >= minLen) {
+    chunks.push(buf.subarray(start).toString('latin1'));
+  }
+  return chunks.join('\n');
+}
+
+/** With `wholeStart`, a hit must not continue a word, so a short token cannot fire mid-word. */
+function scanText(label, text, patterns, { wholeStart = false } = {}) {
+  const findings = [];
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const hay = line.toLowerCase();
+    for (const pat of patterns) {
+      const needle = pat.toLowerCase();
+      let at = hay.indexOf(needle);
+      while (wholeStart && at > 0 && /[a-z0-9]/.test(hay[at - 1])) at = hay.indexOf(needle, at + 1);
+      if (at !== -1) {
+        findings.push(`${label}:${i + 1} matched banned token '${pat}'`);
+      }
+    }
+  }
+  return findings;
+}
+
+function main() {
+  const argv = process.argv.slice(2);
+  let binaryPath = null;
+  const forbidBrands = [];
+  const noHistory = argv.includes('--no-history');
+
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--binary' && argv[i + 1]) {
+      binaryPath = resolve(argv[++i]);
+    } else if (argv[i] === '--forbid-brand' && argv[i + 1]) {
+      forbidBrands.push(argv[++i]);
+    }
+  }
+
+  const files = walkRepo(ROOT);
+  const violations = [];
+
+  if (files.length === 0) {
+    console.error('[hygiene] ERROR: scanned 0 files');
+    process.exit(1);
+  }
+
+  const scanAll = (label, text, into = violations) => {
+    into.push(...scanText(label, text, UPSTREAM_BANNED, { wholeStart: true }));
+    into.push(...scanText(label, text, LEGACY_BANNED));
+    into.push(...scanText(label, text, forbidBrands));
+    into.push(...scanLeaks(label, text));
+  };
+
+  for (const full of files) {
+    const rel = relative(ROOT, full).replace(/\\/g, '/');
+
+    // Ban source maps anywhere in assets/
+    if (rel.startsWith('assets/') && rel.endsWith('.map')) {
+      violations.push(`${rel}: source map forbidden in assets/`);
+    }
+
+    // Decompress & scan pre-gzipped embedded assets under assets/ so compressed bundles cannot hide leaks
+    if (rel.startsWith('assets/') && rel.endsWith('.gz')) {
+      const gunzipped = gunzipSync(readFileSync(full)).toString('utf8');
+      scanAll(`${rel}[gunzip]`, gunzipped);
+      violations.push(...scanText(`${rel}[gunzip]`, gunzipped, CDN_BANNED));
+      continue;
+    }
+
+    if (isBinaryExt(rel)) continue;
+    const text = readFileSync(full, 'utf8');
+    scanAll(rel, text);
+    violations.push(...scanText(rel, shippedText(rel, text), CDN_BANNED));
+
+    // Anti-hollow checks in production Rust sources
+    if (/^crates\/[^/]+\/src\/.+\.rs$/.test(rel)) {
+      if (text.includes('#![allow(dead_code)]')) {
+        violations.push(`${rel}: #![allow(dead_code)] forbidden in production crate`);
+      }
+    }
+  }
+
+  // Optional compiled binary scan
+  if (binaryPath) {
+    if (!existsSync(binaryPath)) {
+      violations.push(`binary not found: ${binaryPath}`);
+    } else {
+      const binBuf = readFileSync(binaryPath);
+      const binStrings = extractPrintableStrings(binBuf, 4);
+      scanAll(`binary(${binaryPath})`, binStrings);
+    }
+  }
+
+  const history = noHistory ? { commits: 0, violations: [] } : scanHistory(scanAll);
+  violations.push(...history.violations);
+
+  if (violations.length > 0) {
+    console.error(`[hygiene] FAILED (${violations.length} violation(s)):`);
+    for (const v of violations.slice(0, 50)) {
+      console.error(`  - ${v}`);
+    }
+    if (violations.length > 50) {
+      console.error(`  ... and ${violations.length - 50} more`);
+    }
+    process.exit(1);
+  }
+
+  console.log(
+    `[hygiene] PASS: scanned ${files.length} files, ${history.commits} commits${
+      forbidBrands.length ? `, forbidden=[${forbidBrands.join(',')}]` : ''
+    }${binaryPath ? ', binary=clean' : ''}`,
+  );
+}
+
+main();

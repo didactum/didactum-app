@@ -1,0 +1,83 @@
+// One icon set, drawn on a 24px grid with a single stroke weight.
+
+const PATHS = {
+  search: 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14Zm5 12 4 4',
+  plus: 'M12 5v14M5 12h14',
+  library: 'M5 4h4v16H5zM9 4h4v16H9zM14.5 4.8l3.9-1 3.6 15.4-3.9 1z',
+  due: 'M12 8v5l3 2M12 4a9 9 0 1 0 0 18 9 9 0 0 0 0-18ZM9 2h6',
+  lesson: 'M3 5h6a3 3 0 0 1 3 3v12a3 3 0 0 0-3-2H3zM21 5h-6a3 3 0 0 0-3 3v12a3 3 0 0 1 3-2h6z',
+  quiz: 'M9.2 9a3 3 0 1 1 4.2 2.8c-.9.4-1.4 1.1-1.4 2V15M12 18.6v.1M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Z',
+  flashcards: 'M7 8h13a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1ZM3 15V5a1 1 0 0 1 1-1h13',
+  explainer: 'M3 12c3 0 3-6 6-6s3 12 6 12 3-6 6-6',
+  cheatsheet: 'M6 3h9l4 4v14H6zM15 3v4h4M9 12h7M9 16h7M9 8h3',
+  weak: 'M4 4v16h16M7 9l4 4 3-3 5 6M19 12v4h-4',
+  pin: 'M9 3h6l-1 6 3 3v2H7v-2l3-3zM12 14v7',
+  graph: 'M6 7a2.5 2.5 0 1 0 0-.1zM18 9a2.5 2.5 0 1 0 0-.1zM11 19a2.5 2.5 0 1 0 0-.1zM8.4 7.3l7.2 1.2M7 9.3l3 7.4M16.5 11l-4 6',
+  chat: 'M4 5h16v11H10l-5 4v-4H4z',
+  chevron: 'm9 6 6 6-6 6',
+  down: 'm6 9 6 6 6-6',
+  close: 'M6 6l12 12M18 6 6 18',
+  trash: 'M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5',
+  sun: 'M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8ZM12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4',
+  moon: 'M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z',
+  sidebar: 'M3 5h18v14H3zM9 5v14',
+  focus: 'M8 3H3v5M16 3h5v5M8 21H3v-5M16 21h5v-5',
+  unfocus: 'M3 8h5V3M21 8h-5V3M3 16h5v5M21 16h-5v5',
+  download: 'M12 3v12M7 11l5 5 5-5M4 20h16',
+  tag: 'M3 12V4h8l10 10-8 8zM7.5 8.5v.1',
+  attach: 'M20 11.5 12.2 19.3a5 5 0 0 1-7-7l8.5-8.5a3.3 3.3 0 0 1 4.7 4.7l-8.5 8.5a1.7 1.7 0 0 1-2.4-2.4L15 7.1',
+  send: 'M12 20V5M6 11l6-6 6 6',
+  stop: 'M7 7h10v10H7z',
+  check: 'm5 12 5 5 9-10',
+  alert: 'M12 3 2 21h20zM12 10v5M12 18v.1',
+  spark: 'M12 3l1.8 5.4L19 10l-5.2 1.6L12 17l-1.8-5.4L5 10l5.2-1.6zM19 16v5M16.5 18.5h5',
+  tool: 'M14 6a4 4 0 0 0-5 5l-6 6 3 3 6-6a4 4 0 0 0 5-5l-3 3-3-3z',
+  cpu: 'M7 7h10v10H7zM10 10h4v4h-4zM9 3v4M15 3v4M9 17v4M15 17v4M3 9h4M3 15h4M17 9h4M17 15h4',
+  file: 'M6 3h9l4 4v14H6zM15 3v4h4',
+  history: 'M4 5v5h5M4.5 10A8 8 0 1 1 4 13M12 8v5l3 2',
+  link: 'M10 14a4 4 0 0 0 6 0l3-3a4 4 0 0 0-6-6l-1 1M14 10a4 4 0 0 0-6 0l-3 3a4 4 0 0 0 6 6l1-1',
+  reload: 'M20 5v5h-5M19.5 10A8 8 0 1 0 20 13',
+  lock: 'M7 11V8a5 5 0 0 1 10 0v3M5 11h14v10H5zM12 15v2.5',
+  user: 'M12 4a4 4 0 1 0 0 8 4 4 0 0 0 0-8ZM4 21a8 8 0 0 1 16 0',
+  copy: 'M9 9h11v11H9zM5 15V4h11',
+} as const;
+
+export type IconName = keyof typeof PATHS;
+
+export function Icon({ name, size = 16, class: className }: { name: IconName; size?: number; class?: string }) {
+  return (
+    <svg
+      class={className ? `icon ${className}` : 'icon'}
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill={name === 'stop' ? 'currentColor' : 'none'}
+      stroke="currentColor"
+      stroke-width="1.7"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      aria-hidden="true"
+    >
+      <path d={PATHS[name]} />
+    </svg>
+  );
+}
+
+/** The Didactum mark: a wood-framed chalkboard with a chalk D and its ledge. */
+export function BrandMark({ size = 26 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 32 32" aria-hidden="true">
+      <rect x="1" y="2" width="30" height="25" rx="4" fill="#6B4F37" />
+      <rect x="3.5" y="4.5" width="25" height="20" rx="2" fill="#15251F" />
+      <path
+        d="M12 9.5v10M12 9.7c6.2-.6 9.4 1.6 9.3 4.9-.1 3.4-3.2 5.4-9.1 4.9"
+        fill="none"
+        stroke="#F7D16C"
+        stroke-width="2.3"
+        stroke-linecap="round"
+      />
+      <rect x="4" y="27" width="24" height="2.4" rx="1.2" fill="#6B4F37" />
+      <rect x="19" y="25.6" width="6" height="1.6" rx="0.8" fill="#F5F1E8" />
+    </svg>
+  );
+}

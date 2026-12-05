@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="512" height="512" role="img" aria-label="Didactum">
+  <rect width="24" height="24" rx="5.5" fill="#15251F"/>
+  <rect x="0.75" y="0.75" width="22.5" height="22.5" rx="4.75" fill="none" stroke="#F7D16C" stroke-opacity="0.34" stroke-width="0.9"/>
+  <rect x="2.5" y="20.4" width="19" height="1.8" rx="0.9" fill="#6B4F37"/>
+  <text x="12" y="16.2" text-anchor="middle" fill="#F7D16C" font-family="system-ui,-apple-system,sans-serif" font-weight="800" font-size="13.5">D</text>
+</svg>
