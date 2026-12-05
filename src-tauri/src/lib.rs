@@ -1,5 +1,6 @@
 pub mod agy;
 pub mod airdrop;
+pub mod claude_cli;
 pub mod commands;
 pub mod headless;
 pub mod kiosk;
@@ -399,6 +400,8 @@ pub fn run() {
             commands::omlx_update,
             commands::agy_status,
             commands::agy_refresh_models,
+            commands::claude_status,
+            commands::engines_status,
             commands::set_inference_selection,
             commands::app_update_status,
             commands::app_update_check,
