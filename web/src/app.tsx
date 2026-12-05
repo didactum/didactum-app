@@ -4,6 +4,7 @@ import { askedByClick } from './channel';
 import { AirDropToast } from './components/AirDropToast';
 import { ChatPane } from './components/ChatPane';
 import { ConceptGraph } from './components/ConceptGraph';
+import { EnginePicker } from './components/EnginePicker';
 import { ExplainerStage, type StageTarget } from './components/ExplainerStage';
 import { Icon } from './components/Icons';
 import { KioskModal } from './components/KioskModal';
@@ -23,6 +24,7 @@ import { applyTheme, readPref, storedTheme, writePref } from './lib/prefs';
 import { installErrorReporting } from './lib/telemetry';
 import { turnActive } from './lib/stream';
 import type {
+  AgyStatus,
   AirDropArrival,
   ExplainerDetail,
   InstallProgress,
@@ -104,7 +106,14 @@ function Studio(props: StudioProps) {
   const locale = useLocale();
   const rtl = isRtl(locale);
   const [status, setStatus] = useState<OmlxStatus | null>(null);
-  const tutorName = tutorDisplayName(status);
+  const [agy, setAgy] = useState<AgyStatus | null>(null);
+  const offlineMode = status?.offlineMode ?? agy?.offlineMode ?? true;
+  const agyActive = Boolean(agy?.installed && agy.engineProvider === 'agy');
+  const activeAgyModel = agy?.models.find((m) => m.id === (agy.agyModel ?? agy.defaultModel));
+  const tutorName =
+    agyActive && !offlineMode
+      ? activeAgyModel?.label.replace(/\s*\((low|medium|high|xhigh|max)\)\s*$/i, '').trim() || 'agy'
+      : tutorDisplayName(status);
   const chat = useChat(tutorName);
   const [theme, setTheme] = useState<Theme>(storedTheme);
   const [thinking, setThinking] = useState(false);
@@ -239,8 +248,9 @@ function Studio(props: StudioProps) {
       // A reloaded WebView must come back locked, so the lock is read with everything else.
       call<KioskStatus>('kiosk_status').catch(() => null),
       call<LearnerProfile>('get_learner_profile').catch(() => null),
+      call<AgyStatus>('agy_status').catch(() => null),
     ]).then(
-      ([settings, omlx, lock, profile]) => {
+      ([settings, omlx, lock, profile, agyInfo]) => {
         if (profile) {
           profileRef.current = profile;
           const stored = matchLocale(profile.language) ?? 'en';
@@ -250,11 +260,14 @@ function Studio(props: StudioProps) {
           else setLocale(stored);
         }
         setStatus(omlx);
+        if (agyInfo) setAgy(agyInfo);
         if (lock) setKiosk(lock);
         setAllowAirdrop(settings.kioskAllowAirdrop !== false);
         if (settings.theme === 'light' || settings.theme === 'dark') setTheme(settings.theme);
         setThinking(settings.thinkingEnabled === true);
-        const readyInEnvironment = omlx.running && Boolean(omlx.activeModel || omlx.loadedModels.length > 0);
+        const agyReady = Boolean(agyInfo?.installed && agyInfo.engineProvider === 'agy' && !omlx.offlineMode);
+        const readyInEnvironment =
+          agyReady || (omlx.running && Boolean(omlx.activeModel || omlx.loadedModels.length > 0));
         if (readyInEnvironment) {
           if (!settings.onboardingCompleted) {
             call('update_settings', { onboardingCompleted: true }).catch(() => {});
@@ -279,7 +292,10 @@ function Studio(props: StudioProps) {
         },
         installProgress: setProgress,
         libraryChanged,
-        omlxStatus: setStatus,
+        omlxStatus: (next) => {
+          setStatus(next);
+          setAgy((prev) => (prev ? { ...prev, offlineMode: next.offlineMode } : prev));
+        },
         kioskStatus: applyKiosk,
         kioskUnlockRequested: () => {
           if (lockedRef.current) setKioskDialog('unlock');
@@ -296,6 +312,7 @@ function Studio(props: StudioProps) {
         reconnected: () => {
           libraryChanged();
           refreshStatus();
+          call<AgyStatus>('agy_status').then(setAgy, () => {});
           call<KioskStatus>('kiosk_status').then(applyKiosk, () => {});
         },
       }),
@@ -421,7 +438,8 @@ function Studio(props: StudioProps) {
     // Anything short of a click inside the explainer leaves the prompt waiting in the composer.
     const clicked = askedByClick(navigator.userActivation?.isActive, performance.now() - ownInput.current);
     const busy = chat.turn?.status === 'streaming' || chat.turn?.status === 'stopping';
-    if (clicked && !busy && aiStatus(status).state === 'ready') {
+    const engineReady = agyActive ? !offlineMode : aiStatus(status).state === 'ready';
+    if (clicked && !busy && engineReady) {
       void chat.send(prompt, { activeExplainerId: source.id });
     } else {
       chat.prefill(prompt);
@@ -441,7 +459,7 @@ function Studio(props: StudioProps) {
     });
   };
 
-  const ready = aiStatus(status).state === 'ready';
+  const ready = agyActive ? !offlineMode : aiStatus(status).state === 'ready';
   const focused = focus && mode === 'studio' && target !== null;
   // `explainer` is whatever loaded last. While another one loads, or when it fails to open, the
   // chat must not keep pointing the tutor at the previous one.
@@ -456,6 +474,7 @@ function Studio(props: StudioProps) {
           {mode === 'review' ? t('app.review') : mode === 'graph' ? t('app.conceptGraph') : (onStage?.title ?? t('app.studio'))}
         </p>
         <ProfileSwitcher profiles={props.profiles} locked={locked} onChange={props.onProfiles} />
+        <EnginePicker agy={agy} omlx={status} offlineMode={offlineMode} onChange={setAgy} />
         <button type="button" class="titlebar-search" onClick={() => setSearching(true)}>
           <Icon name="search" size={13} />
           <span>{t('app.search')}</span>
@@ -529,6 +548,8 @@ function Studio(props: StudioProps) {
               onSetupAi={locked ? undefined : openSetup}
               thinking={thinking}
               onThinking={changeThinking}
+              agyActive={agyActive}
+              agyOfflineBlocked={agyActive && offlineMode}
             />
             <div
               class="splitter"

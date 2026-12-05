@@ -1,3 +1,4 @@
+pub mod agy;
 pub mod airdrop;
 pub mod commands;
 pub mod headless;
@@ -396,6 +397,9 @@ pub fn run() {
             commands::omlx_set_active_model,
             commands::omlx_check_update,
             commands::omlx_update,
+            commands::agy_status,
+            commands::agy_refresh_models,
+            commands::set_inference_selection,
             commands::app_update_status,
             commands::app_update_check,
             commands::app_update_stage,

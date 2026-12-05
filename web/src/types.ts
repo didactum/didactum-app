@@ -7,6 +7,8 @@ export type LinkRelation = 'prerequisite' | 'related' | 'next_step' | 'deep_dive
 export type SearchScope = 'all' | 'explainers' | 'flashcards' | 'messages' | 'attachments';
 export type FlashcardRating = 'again' | 'hard' | 'good' | 'easy';
 export type Theme = 'dark' | 'light';
+export type EngineProvider = 'omlx' | 'agy';
+export type AgyEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
 export interface Topic {
   id: string;
@@ -315,6 +317,24 @@ export interface InstallProgress {
   error: string | null;
 }
 
+export interface AgyModel {
+  id: string;
+  label: string;
+}
+
+export interface AgyStatus {
+  installed: boolean;
+  binaryPath: string | null;
+  models: AgyModel[];
+  defaultModel: string | null;
+  efforts: AgyEffort[];
+  error: string | null;
+  engineProvider: EngineProvider;
+  agyModel: string | null;
+  agyEffort: AgyEffort;
+  offlineMode: boolean;
+}
+
 export interface Settings {
   theme: Theme | string;
   offlineMode: boolean;
@@ -324,6 +344,9 @@ export interface Settings {
   telemetryEnabled?: boolean;
   kioskAllowAirdrop?: boolean;
   thinkingEnabled?: boolean;
+  engineProvider?: EngineProvider;
+  agyModel?: string | null;
+  agyEffort?: AgyEffort;
 }
 
 /** A study file that just landed in Downloads (AirDrop) or was opened with Didactum. */

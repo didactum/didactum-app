@@ -468,6 +468,25 @@ export const en = {
   'omlx.privacy': 'Privacy',
   'omlx.diagnostics': 'Share anonymous hardware & performance diagnostics — never prompts or personal files',
   'omlx.diagnosticsHint': 'Chip, memory, model speed and error kinds help us tune Didactum for every Mac. Nothing is sent in Strict Offline Mode.',
+
+  'engine.title': 'Tutor Engine',
+  'engine.local': 'Local (oMLX)',
+  'engine.localShort': 'Local',
+  'engine.agy': 'agy',
+  'engine.model': 'Model',
+  'engine.modelSearch': 'Filter models…',
+  'engine.noModels': 'No agy models available.',
+  'engine.refresh': 'Refresh models',
+  'engine.effort': 'Reasoning Effort',
+  'engine.effort.low': 'Low',
+  'engine.effort.medium': 'Medium',
+  'engine.effort.high': 'High',
+  'engine.effort.xhigh': 'XHigh',
+  'engine.effort.max': 'Max',
+  'engine.offlineBlocked': 'Strict Offline Mode is on. Turn it off in Local AI settings to use agy.',
+  'engine.kioskSafe': 'Kiosk-safe · Host tools & shell blocked',
+  'engine.pickerLabel': 'Choose tutor engine, model and effort',
+  'engine.familyOther': 'Other',
 } as const;
 
 export type MessageKey = keyof typeof en;

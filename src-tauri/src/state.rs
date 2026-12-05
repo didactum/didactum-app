@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast;
 use tutor::CancelToken;
 
+use crate::agy::{AgyManager, DEFAULT_EFFORT, PROVIDER_AGY, PROVIDER_OMLX};
 use crate::airdrop::{AirDropConfig, AirDropInbox};
 use crate::kiosk::KioskManager;
 use crate::profiles::{ActiveProfile, ProfileManager};
@@ -164,10 +165,27 @@ pub struct AppSettings {
     pub kiosk_allow_airdrop: bool,
     #[serde(default)]
     pub thinking_enabled: bool,
+    /// Selected tutor engine provider: `"omlx"` (local default) or `"agy"`.
+    #[serde(default = "default_engine_provider")]
+    pub engine_provider: String,
+    /// Selected `agy` CLI model id when using `agy`.
+    #[serde(default)]
+    pub agy_model: Option<String>,
+    /// Selected `agy` CLI reasoning effort (`low | medium | high | xhigh | max`).
+    #[serde(default = "default_agy_effort")]
+    pub agy_effort: String,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_engine_provider() -> String {
+    PROVIDER_OMLX.to_string()
+}
+
+fn default_agy_effort() -> String {
+    DEFAULT_EFFORT.to_string()
 }
 
 impl Default for AppSettings {
@@ -181,6 +199,9 @@ impl Default for AppSettings {
             telemetry_enabled: true,
             kiosk_allow_airdrop: true,
             thinking_enabled: false,
+            engine_provider: default_engine_provider(),
+            agy_model: None,
+            agy_effort: default_agy_effort(),
         }
     }
 }
@@ -258,6 +279,7 @@ pub struct AppState {
     pub showings: Arc<ShowingRegistry>,
     content_server: tokio::sync::Mutex<Option<ContentServerHandle>>,
     pub omlx: OmlxSupervisor,
+    pub agy: AgyManager,
     pub kiosk: KioskManager,
     pub updater: Updater,
     pub telemetry: Telemetry,
@@ -403,6 +425,7 @@ impl AppState {
             showings,
             content_server: tokio::sync::Mutex::new(Some(content_server)),
             omlx,
+            agy: AgyManager::new(),
             kiosk,
             updater: Updater::default(),
             telemetry,
@@ -670,6 +693,23 @@ impl AppState {
             .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
             .filter(|s| !s.is_empty());
 
+        let engine_provider = self
+            .get_setting("engine_provider")?
+            .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
+            .filter(|p| matches!(p.as_str(), PROVIDER_OMLX | PROVIDER_AGY))
+            .unwrap_or(defaults.engine_provider);
+
+        let agy_model = self
+            .get_setting("agy_model")?
+            .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
+            .filter(|s| !s.is_empty() && crate::agy::is_valid_model_id(s));
+
+        let agy_effort = self
+            .get_setting("agy_effort")?
+            .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
+            .filter(|e| crate::agy::is_valid_effort(e))
+            .unwrap_or(defaults.agy_effort);
+
         Ok(AppSettings {
             theme,
             offline_mode,
@@ -679,6 +719,9 @@ impl AppState {
             telemetry_enabled: get_bool("telemetry_enabled", defaults.telemetry_enabled)?,
             kiosk_allow_airdrop: get_bool("kiosk_allow_airdrop", defaults.kiosk_allow_airdrop)?,
             thinking_enabled: get_bool("thinking_enabled", defaults.thinking_enabled)?,
+            engine_provider,
+            agy_model,
+            agy_effort,
         })
     }
 
@@ -790,6 +833,9 @@ mod settings_tests {
         .expect("pre-spine settings deserialize");
         assert!(old.telemetry_enabled && old.kiosk_allow_airdrop && !old.thinking_enabled);
         assert_eq!(old.update_url, None);
+        assert_eq!(old.engine_provider, "omlx");
+        assert_eq!(old.agy_model, None);
+        assert_eq!(old.agy_effort, "medium");
 
         assert!(!old.telemetry_allowed(), "consent alone must not send telemetry offline");
         let online = AppSettings { offline_mode: false, ..old.clone() };

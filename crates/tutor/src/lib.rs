@@ -13,7 +13,9 @@ pub use client::{
     InklingClient, InklingClientConfig, MessageContent, PromptTokensDetails, StreamDelta,
     StreamTiming, StreamUsage, ToolDefinition, ToolFunctionDef,
 };
-pub use engine::{TurnOutput, TurnRequest, TutorEngine};
+pub use engine::{
+    run_external_turn, ExplainerTagFilter, ExternalTurnResult, TurnOutput, TurnRequest, TutorEngine,
+};
 pub use error::TutorError;
 pub use docx::{extract_docx_text, MAX_DOCX_INFLATED_BYTES};
 pub use media::{

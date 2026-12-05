@@ -7,8 +7,8 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::client::{
-    http_status_of, CancelToken, ChatCompletionMessage, InklingClient, StreamDelta,
-    ToolDefinition,
+    http_status_of, CancelToken, ChatCompletionMessage, InklingClient, MessageContent, StreamDelta,
+    StreamTiming, StreamUsage, ToolDefinition,
 };
 use crate::error::TutorError;
 use crate::media::{AttachmentKind, ProcessedAttachment};
@@ -886,6 +886,322 @@ fn looks_like_leaked_tool_fragment(text: &str) -> bool {
     false
 }
 
+/// Result returned by an external text-streaming engine (such as contained `agy`) to
+/// [`run_external_turn`].
+#[derive(Debug, Clone, Default)]
+pub struct ExternalTurnResult {
+    pub usage: Option<StreamUsage>,
+    pub timing: StreamTiming,
+}
+
+const EXTERNAL_EXPLAINER_PROTOCOL_NOTE: &str = "\n\n## Text-Only Kiosk Mode Output Protocol\n\
+You are running inside Didactum's Kiosk-safe text-only tutor runtime with NO host tools. \
+NEVER call any host, shell, file, browser, or MCP tools.\n\
+Answer directly in clear Markdown. Whenever you want to create and file an interactive lesson \
+or explainer in the learner's library, include a JSON object inside `<explainer_json>...</explainer_json>` \
+tags matching the `create_explainer` schema (`title`, `kind`, `difficulty`, `summary`, `subject`, `topic`, `tags`, `html`). \
+Do not wrap `<explainer_json>` inside a code fence; Didactum will extract and render it on the canvas automatically.";
+
+const EXPLAINER_OPEN_TAG: &str = "<explainer_json>";
+const EXPLAINER_CLOSE_TAG: &str = "</explainer_json>";
+
+/// Streaming filter that passes visible tutor prose straight through while capturing
+/// `<explainer_json>...</explainer_json>` blocks without leaking raw JSON into chat bubbles.
+#[derive(Debug, Default)]
+pub struct ExplainerTagFilter {
+    pending: String,
+    in_block: bool,
+    current_block: String,
+    blocks: Vec<String>,
+    visible: String,
+}
+
+impl ExplainerTagFilter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feeds the next streamed text chunk and invokes `emit` with any newly confirmed visible text.
+    pub fn push(&mut self, chunk: &str, mut emit: impl FnMut(String)) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.pending.push_str(chunk);
+
+        loop {
+            if !self.in_block {
+                if let Some(idx) = self.pending.find(EXPLAINER_OPEN_TAG) {
+                    if idx > 0 {
+                        let visible_part = self.pending[..idx].to_string();
+                        self.visible.push_str(&visible_part);
+                        emit(visible_part);
+                    }
+                    self.pending.drain(..idx + EXPLAINER_OPEN_TAG.len());
+                    self.in_block = true;
+                    self.current_block.clear();
+                    continue;
+                }
+                let keep = trailing_tag_prefix_len(&self.pending, EXPLAINER_OPEN_TAG);
+                let flush_len = self.pending.len().saturating_sub(keep);
+                if flush_len > 0 {
+                    let visible_part = self.pending[..flush_len].to_string();
+                    self.pending.drain(..flush_len);
+                    self.visible.push_str(&visible_part);
+                    emit(visible_part);
+                }
+                break;
+            } else {
+                if let Some(idx) = self.pending.find(EXPLAINER_CLOSE_TAG) {
+                    self.current_block.push_str(&self.pending[..idx]);
+                    let completed = std::mem::take(&mut self.current_block);
+                    if !completed.trim().is_empty() {
+                        self.blocks.push(completed);
+                    }
+                    self.pending.drain(..idx + EXPLAINER_CLOSE_TAG.len());
+                    self.in_block = false;
+                    continue;
+                }
+                let keep = trailing_tag_prefix_len(&self.pending, EXPLAINER_CLOSE_TAG);
+                let consume_len = self.pending.len().saturating_sub(keep);
+                if consume_len > 0 {
+                    self.current_block.push_str(&self.pending[..consume_len]);
+                    self.pending.drain(..consume_len);
+                }
+                break;
+            }
+        }
+    }
+
+    /// Flushes any trailing buffered visible text once the stream completes.
+    pub fn finish(mut self, mut emit: impl FnMut(String)) -> (String, Vec<String>) {
+        if !self.in_block && !self.pending.is_empty() {
+            let tail = std::mem::take(&mut self.pending);
+            self.visible.push_str(&tail);
+            emit(tail);
+        }
+        (self.visible, self.blocks)
+    }
+}
+
+fn trailing_tag_prefix_len(text: &str, tag: &str) -> usize {
+    let max_check = text.len().min(tag.len().saturating_sub(1));
+    for len in (1..=max_check).rev() {
+        let start = text.len() - len;
+        if text.is_char_boundary(start) && tag.starts_with(&text[start..]) {
+            return len;
+        }
+    }
+    0
+}
+
+fn build_external_prompt(
+    system_prompt: &str,
+    history: &[ChatMessage],
+    user_text: &str,
+    attachments: &[ProcessedAttachment],
+) -> String {
+    let mut out = String::with_capacity(system_prompt.len() + 2048);
+    out.push_str(system_prompt);
+    out.push_str(EXTERNAL_EXPLAINER_PROTOCOL_NOTE);
+
+    let history_items: Vec<&ChatMessage> = history
+        .iter()
+        .filter(|m| matches!(m.role.as_str(), "user" | "assistant") && !m.content.trim().is_empty())
+        .collect();
+
+    if !history_items.is_empty() {
+        out.push_str("\n\n## Conversation History\n");
+        for msg in history_items {
+            let role_label = if msg.role == "user" { "Learner" } else { "Tutor" };
+            out.push_str(role_label);
+            out.push_str(": ");
+            out.push_str(msg.content.trim());
+            out.push_str("\n\n");
+        }
+    }
+
+    let user_msg = build_user_message(user_text, attachments);
+    let user_body = match user_msg.content {
+        Some(MessageContent::Text(t)) => t,
+        Some(MessageContent::Parts(parts)) => parts
+            .into_iter()
+            .filter_map(|p| match p {
+                crate::client::ContentPart::Text { text } => Some(text),
+                crate::client::ContentPart::ImageUrl { .. } => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        None => String::new(),
+    };
+
+    out.push_str("\n\n## Current Learner Message\n");
+    out.push_str(user_body.trim());
+    out
+}
+
+/// Executes a tutor turn through an external text-streaming generator (such as Kiosk-safe `agy`),
+/// reusing Didactum's syllabus outline, learner profile, locale, streaming `TutorStreamEvent`s,
+/// `<explainer_json>` extraction + canonical syllabus snapping, and inference telemetry.
+pub async fn run_external_turn<F, Fut>(
+    req: TurnRequest,
+    host: &dyn TutorHost,
+    event_tx: &mpsc::UnboundedSender<TutorStreamEvent>,
+    generate: F,
+) -> Result<TurnOutput, TutorError>
+where
+    F: FnOnce(String, Box<dyn FnMut(String) + Send>) -> Fut,
+    Fut: std::future::Future<Output = Result<ExternalTurnResult, TutorError>>,
+{
+    let conv_id = req.conversation_id.clone();
+
+    if req.cancel.is_cancelled() {
+        let _ = event_tx.send(TutorStreamEvent::Error {
+            conversation_id: conv_id,
+            message: TutorError::Cancelled.to_string(),
+        });
+        return Err(TutorError::Cancelled);
+    }
+
+    let outline = match host.list_library_outline().await {
+        Ok(o) => o,
+        Err(err) => {
+            let _ = event_tx.send(TutorStreamEvent::Error {
+                conversation_id: conv_id,
+                message: err.to_string(),
+            });
+            return Err(err);
+        }
+    };
+
+    let profile = match host.get_learner_profile().await {
+        Ok(profile) => profile,
+        Err(err) => {
+            warn!(conversation_id = %conv_id, error = %err, "could not load the learner profile");
+            None
+        }
+    };
+    let locale = resolve_locale(profile.as_ref().map_or("", |p| p.language.as_str()));
+    let system_prompt =
+        build_system_prompt_with_profile(&outline, req.active_explainer.as_ref(), profile.as_ref());
+    let prompt = build_external_prompt(&system_prompt, &req.history, &req.user_text, &req.attachments);
+
+    let filter = std::sync::Arc::new(std::sync::Mutex::new(ExplainerTagFilter::new()));
+    let filter_cb = std::sync::Arc::clone(&filter);
+    let tx_cb = event_tx.clone();
+    let conv_cb = conv_id.clone();
+
+    let on_delta: Box<dyn FnMut(String) + Send> = Box::new(move |chunk: String| {
+        if let Ok(mut guard) = filter_cb.lock() {
+            guard.push(&chunk, |visible| {
+                let _ = tx_cb.send(TutorStreamEvent::TextDelta {
+                    conversation_id: conv_cb.clone(),
+                    delta: visible,
+                });
+            });
+        }
+    });
+
+    let ext_result = match generate(prompt, on_delta).await {
+        Ok(res) => res,
+        Err(err) => {
+            if !matches!(err, TutorError::Cancelled) {
+                host.record_turn_fault(TurnFault::Stream { http_status: None }, 0);
+            }
+            let _ = event_tx.send(TutorStreamEvent::Error {
+                conversation_id: conv_id,
+                message: err.to_string(),
+            });
+            return Err(err);
+        }
+    };
+
+    let (visible_text, explainer_blocks) = {
+        let taken = match filter.lock() {
+            Ok(mut guard) => std::mem::take(&mut *guard),
+            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+        };
+        let tx_flush = event_tx.clone();
+        let conv_flush = conv_id.clone();
+        taken.finish(|tail| {
+            let _ = tx_flush.send(TutorStreamEvent::TextDelta {
+                conversation_id: conv_flush.clone(),
+                delta: tail,
+            });
+        })
+    };
+
+    let mut all_tool_records = Vec::new();
+    let mut updated_explainer_ids = Vec::new();
+
+    for (idx, raw_block) in explainer_blocks.iter().enumerate() {
+        let tool_id = format!("ext-explainer-{}", idx + 1);
+        let _ = event_tx.send(TutorStreamEvent::ToolStarted {
+            conversation_id: conv_id.clone(),
+            tool_id: tool_id.clone(),
+            name: TOOL_CREATE_EXPLAINER.to_string(),
+        });
+
+        let outcome = match parse_tool_arguments(raw_block) {
+            Ok(args_val) => {
+                execute_tool(&tool_id, TOOL_CREATE_EXPLAINER, &args_val, host, locale).await
+            }
+            Err(parse_err) => {
+                host.record_turn_fault(TurnFault::MalformedToolJson, 0);
+                tool_error_outcome(
+                    &tool_id,
+                    TOOL_CREATE_EXPLAINER,
+                    &format!("Malformed explainer JSON: {parse_err}"),
+                )
+            }
+        };
+
+        all_tool_records.push(outcome.record.clone());
+        let _ = event_tx.send(TutorStreamEvent::ToolFinished {
+            conversation_id: conv_id.clone(),
+            record: outcome.record,
+        });
+
+        if let Some((explainer_id, slug, version)) = outcome.updated_explainer {
+            if !updated_explainer_ids.contains(&explainer_id) {
+                updated_explainer_ids.push(explainer_id.clone());
+            }
+            let _ = event_tx.send(TutorStreamEvent::ExplainerUpdated {
+                conversation_id: conv_id.clone(),
+                explainer_id,
+                slug,
+                version,
+            });
+        }
+        if outcome.library_changed {
+            let _ = event_tx.send(TutorStreamEvent::LibraryChanged {
+                conversation_id: conv_id.clone(),
+            });
+        }
+    }
+
+    host.record_inference(InferenceSample {
+        usage: ext_result.usage,
+        timing: ext_result.timing,
+        finish_reason: Some("stop".to_string()),
+        tool_calls: all_tool_records.len(),
+    });
+
+    let message_id = Uuid::new_v4().to_string();
+    let _ = event_tx.send(TutorStreamEvent::Done {
+        conversation_id: conv_id,
+        message_id: message_id.clone(),
+    });
+
+    Ok(TurnOutput {
+        message_id,
+        content: visible_text.trim().to_string(),
+        reasoning: None,
+        tool_calls: all_tool_records,
+        turns_used: 1,
+        updated_explainer_ids,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
@@ -1077,5 +1393,25 @@ mod tests {
             .unwrap();
         assert_eq!(out.turns_used, 2);
         assert_eq!(out.content, "ANSWER: Voltage pushes current through resistance (I = V / R).");
+    }
+
+    #[test]
+    fn explainer_tag_filter_handles_chunked_boundaries_without_leaking_json() {
+        let mut filter = ExplainerTagFilter::new();
+        let mut streamed = String::new();
+        let chunks = [
+            "Here is your lesson! ",
+            "<explainer",
+            "_json>{\"title\":\"Waves\",\"html\":\"<p>Hi</p>\"}",
+            "</explainer_",
+            "json> Hope that helps!",
+        ];
+        for c in chunks {
+            filter.push(c, |v| streamed.push_str(&v));
+        }
+        let (visible, blocks) = filter.finish(|tail| streamed.push_str(&tail));
+        assert_eq!(visible, "Here is your lesson!  Hope that helps!");
+        assert_eq!(streamed, visible);
+        assert_eq!(blocks, vec![r#"{"title":"Waves","html":"<p>Hi</p>"}"#]);
     }
 }

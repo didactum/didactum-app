@@ -5,8 +5,11 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { BRAND } from './brand.generated';
 import type {
+  AgyEffort,
+  AgyStatus,
   AirDropArrival,
   AppUpdateReady,
+  EngineProvider,
   InstallProgress,
   KioskStatus,
   LibraryChanged,
@@ -62,6 +65,16 @@ export async function call<T>(cmd: string, args: Record<string, unknown> = {}): 
 
 export const errorText = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
+
+export const getAgyStatus = (): Promise<AgyStatus> => call<AgyStatus>('agy_status');
+
+export const refreshAgyModels = (): Promise<AgyStatus> => call<AgyStatus>('agy_refresh_models');
+
+export const setInferenceSelection = (selection: {
+  provider: EngineProvider;
+  agyModel?: string;
+  agyEffort?: AgyEffort;
+}): Promise<AgyStatus> => call<AgyStatus>('set_inference_selection', selection);
 
 export const EVENTS = {
   tutor: `${BRAND.MSG_PREFIX}tutor-event`,
