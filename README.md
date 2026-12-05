@@ -4,6 +4,32 @@
 Mac, turns what you are studying into interactive explainers, and files everything into a
 searchable library. No account, no cloud, no data leaving the machine.
 
+## Download & Install (macOS Apple Silicon)
+
+1. **Zero-Quarantine 1-Line Install (Recommended — no Gatekeeper warning):**
+
+   ```bash
+   curl -fsSL https://github.com/didactum/didactum-app/releases/latest/download/install.sh | sh
+   ```
+
+   Downloads `Didactum.app.tar.gz` without macOS quarantine flags, verifies its SHA-256 checksum and
+   code signature, installs to `/Applications/Didactum.app` (or `~/Applications`), and opens
+   Didactum.
+
+2. **Installer DMG (Direct Download):**
+
+   Download [**Didactum-Installer.dmg**](https://github.com/didactum/didactum-app/releases/latest/download/Didactum-Installer.dmg),
+   open the disk image, and double-click **`Install Didactum.command`** (automatically copies to
+   `/Applications`, clears download quarantine, and opens Didactum) — or drag `Didactum.app` to
+   Applications.
+
+3. **All Releases & Checksums:**
+
+   Browse all versions, release notes, and SHA-256 manifests on
+   [**GitHub Releases**](https://github.com/didactum/didactum-app/releases). Once installed,
+   Didactum updates itself silently in the background from GitHub Releases (or from a local/LAN
+   distribution folder).
+
 ## What it does
 
 - **Local inference.** Didactum installs and supervises [oMLX](https://github.com/jundot/omlx) and
@@ -12,19 +38,26 @@ searchable library. No account, no cloud, no data leaving the machine.
 - **Study Kit explainers.** Ask a question or drop in a PDF, image, slide deck, Markdown or code,
   and the tutor builds a sandboxed interactive explainer: lessons, quizzes, flashcards, step-by-step
   walkthroughs and plots, with offline math rendering.
-- **A library that organizes itself.** Every explainer is categorized, linked to its prerequisites
-  and indexed for full-text search (`⌘K`, with facets such as `sub:`, `kind:`, `tag:`, `due:today`,
-  `mastery:low`). Flashcards are scheduled with SM-2 spaced repetition.
+- **Syllabus-driven library.** Import a syllabus and every explainer files under canonical subjects
+  and topics, linked to its prerequisites and indexed for full-text search (`⌘K`, with facets such
+  as `sub:`, `kind:`, `tag:`, `due:today`, `mastery:low`). Flashcards are scheduled with SM-2
+  spaced repetition.
+- **12 languages, including Arabic RTL.** The studio, menus, and tutor speak twelve languages with
+  full right-to-left layout support for Arabic.
+- **Multi-learner profiles.** Several learners can share one Mac — including in Kiosk Mode — each
+  with their own library, conversations, mastery history, and learner profile (level, goals,
+  preferred language, answer length).
 - **Kiosk Mode.** A password-locked, full-screen mode for classrooms and younger learners. In
   classroom mode AirDrop prompts may appear over the lock; exam mode allows nothing but Didactum.
 - **AirDrop in and out.** Photos (HEIC, PNG, JPEG), PDFs and Word documents saved to Downloads
   appear in a queue at once, even mid-answer, ready to study. "Share Didactum (AirDrop)" sends
   the app itself to a nearby Mac, without any of the sender's chats or library.
-- **A tutor that knows the learner.** A short profile (level, goals, preferred language, answer
-  length) shapes every answer; the tutor can answer in the learner's language.
+- **Silent, transparent self-updates.** New releases stage quietly in the background and swap in
+  on quit, system sleep, or idle time (including in Kiosk Mode) with automatic rollback if a build
+  fails to boot.
+- **Opt-in PII-free diagnostics.** Anonymous hardware, inference, and crash reports are off until
+  enabled and only sent when Strict Offline Mode is off.
 - **Portable.** Any explainer exports as a single self-contained `.html` file.
-
-On the way: right-to-left layouts and an opt-in update channel.
 
 ## Requirements
 
