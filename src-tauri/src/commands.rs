@@ -2139,6 +2139,9 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
             binary_path: claude_status.binary_path.map(std::path::PathBuf::from),
         }
     } else {
+        if state.omlx.base_url().is_none() {
+            let _ = state.omlx.heal_if_crashed().await;
+        }
         let base_url = state.omlx.base_url().ok_or_else(|| {
             ApiError::unavailable(
                 "oMLX is not running. Start oMLX or configure DIDACTUM_OMLX_URL before chatting.",
