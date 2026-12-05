@@ -3,6 +3,7 @@ pub mod airdrop;
 pub mod commands;
 pub mod headless;
 pub mod kiosk;
+pub mod mcp_control;
 pub mod menu;
 pub mod profiles;
 pub mod state;
@@ -379,6 +380,25 @@ pub fn run() {
                 }
             }
 
+            // Optional loopback MCP control server — strictly opt-in via DIDACTUM_MCP=1 or
+            // DIDACTUM_CONTROL_PORT. Never enabled in normal user launches.
+            let mcp_slot: Arc<tokio::sync::Mutex<Option<mcp_control::McpControlServer>>> =
+                Arc::new(tokio::sync::Mutex::new(None));
+            if let Some(mcp_cfg) =
+                mcp_control::McpControlConfig::from_env(mcp_control::ControlMode::Desktop)
+            {
+                let mcp_state = Arc::clone(&state);
+                let mcp_handle = app.handle().clone();
+                let server = tauri::async_runtime::block_on(mcp_control::McpControlServer::spawn(
+                    mcp_state,
+                    mcp_cfg,
+                    Some(mcp_handle),
+                ))
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+                *mcp_slot.blocking_lock() = Some(server);
+            }
+            app.manage(mcp_slot);
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -469,6 +489,15 @@ pub fn run() {
                     return;
                 }
                 if !shut_down_for_run.swap(true, Ordering::SeqCst) {
+                    if let Some(mcp_slot) = app_handle
+                        .try_state::<Arc<tokio::sync::Mutex<Option<mcp_control::McpControlServer>>>>()
+                    {
+                        tauri::async_runtime::block_on(async {
+                            if let Some(server) = mcp_slot.lock().await.take() {
+                                server.shutdown().await;
+                            }
+                        });
+                    }
                     tauri::async_runtime::block_on(finish(&state));
                 }
             }
@@ -486,6 +515,15 @@ pub fn run() {
             }
         }
         RunEvent::Exit if !shut_down_for_run.swap(true, Ordering::SeqCst) => {
+            if let Some(mcp_slot) = app_handle
+                .try_state::<Arc<tokio::sync::Mutex<Option<mcp_control::McpControlServer>>>>()
+            {
+                tauri::async_runtime::block_on(async {
+                    if let Some(server) = mcp_slot.lock().await.take() {
+                        server.shutdown().await;
+                    }
+                });
+            }
             if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
                 tauri::async_runtime::block_on(finish(&state));
             }
