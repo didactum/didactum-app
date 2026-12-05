@@ -19,6 +19,38 @@ const ATTACHMENT_ONLY_PROMPT = 'Study the attached material and teach it to me.'
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** Streamed text not yet rendered, per conversation. */
+interface PendingDeltas {
+  thinking: string;
+  text: string;
+}
+
+/** Runs `flush` on the next animation frame (a microtask without one); returns a canceller. */
+function scheduleFrame(flush: () => void): () => void {
+  if (typeof requestAnimationFrame === 'function') {
+    const handle = requestAnimationFrame(flush);
+    return () => cancelAnimationFrame(handle);
+  }
+  let live = true;
+  queueMicrotask(() => live && flush());
+  return () => {
+    live = false;
+  };
+}
+
+/** `reduceTurn` over the buffered deltas, as if each had arrived alone. */
+function withDeltas(all: Record<string, LiveTurn>, pending: Map<string, PendingDeltas>): Record<string, LiveTurn> {
+  const next = { ...all };
+  for (const [conversationId, { thinking, text }] of pending) {
+    let turn = next[conversationId] ?? newTurn();
+    if (thinking) turn = reduceTurn(turn, { conversationId, type: 'thinking_delta', delta: thinking });
+    if (text) turn = reduceTurn(turn, { conversationId, type: 'text_delta', delta: text });
+    next[conversationId] = turn;
+  }
+  pending.clear();
+  return next;
+}
+
 const localMessage = (conversationId: string, role: string, content: string, extra: Partial<ChatMessage> = {}): ChatMessage => ({
   id: `local-${crypto.randomUUID()}`,
   conversationId,
@@ -48,11 +80,30 @@ export function useChat(tutorName = t('ai.tutor')) {
   activeRef.current = activeId;
   const tutorNameRef = useRef(tutorName);
   tutorNameRef.current = tutorName;
+  // Deltas arrive 60-150+ times a second; they render once per frame, never one by one.
+  const pendingDeltas = useRef(new Map<string, PendingDeltas>());
+  const cancelFrame = useRef<(() => void) | null>(null);
 
+  /** Every change to the turns lands buffered deltas first, so nothing renders out of order. */
   const patchTurns = useCallback((update: (all: Record<string, LiveTurn>) => Record<string, LiveTurn>) => {
-    turnsRef.current = update(turnsRef.current);
+    cancelFrame.current?.();
+    cancelFrame.current = null;
+    const current = pendingDeltas.current.size ? withDeltas(turnsRef.current, pendingDeltas.current) : turnsRef.current;
+    turnsRef.current = update(current);
     setTurns(turnsRef.current);
   }, []);
+
+  const flushDeltas = useCallback(() => {
+    if (pendingDeltas.current.size) patchTurns((all) => all);
+  }, [patchTurns]);
+
+  useEffect(
+    () => () => {
+      cancelFrame.current?.();
+      cancelFrame.current = null;
+    },
+    [],
+  );
 
   const dropTurn = useCallback(
     (id: string) =>
@@ -146,16 +197,29 @@ export function useChat(tutorName = t('ai.tutor')) {
       const event = normalizeTutorEvent(raw);
       if (!event) return null;
       const id = event.conversationId;
+      if (event.type === 'thinking_delta' || event.type === 'text_delta') {
+        const pending = pendingDeltas.current.get(id) ?? { thinking: '', text: '' };
+        if (event.type === 'thinking_delta') pending.thinking += event.delta;
+        else pending.text += event.delta;
+        pendingDeltas.current.set(id, pending);
+        cancelFrame.current ??= scheduleFrame(() => {
+          cancelFrame.current = null;
+          flushDeltas();
+        });
+        return event;
+      }
+      // Structural events see every character that came before them.
+      flushDeltas();
       const current = turnsRef.current[id];
       const ending = event.type === 'done' || event.type === 'error';
       // Only new content opens a turn: a late notice after `done` must not look like a reply in progress.
-      const opens = event.type === 'thinking_delta' || event.type === 'text_delta' || event.type === 'tool_started';
+      const opens = event.type === 'tool_started';
       if (!current && !opens) return event;
       patchTurns((all) => ({ ...all, [id]: reduceTurn(all[id] ?? newTurn(), event) }));
       if (ending) void settle(id);
       return event;
     },
-    [patchTurns, settle],
+    [flushDeltas, patchTurns, settle],
   );
 
   const send = useCallback(
