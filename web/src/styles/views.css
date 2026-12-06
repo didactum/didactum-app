@@ -1183,3 +1183,14 @@ dialog::backdrop {
   border-color: var(--panel);
   box-shadow: 0 0 0 2px var(--ink);
 }
+
+/* ---- Review depth: next interval under each rating ---- */
+.rate-next {
+  font-weight: 500;
+  font-size: 12px;
+  opacity: 0.75;
+}
+
+.deck-meta {
+  flex-wrap: wrap;
+}

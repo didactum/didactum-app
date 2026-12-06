@@ -2,7 +2,8 @@
 // model output cannot inject markup. Links are shown, not followed: the app is offline.
 
 import type { ComponentChildren } from 'preact';
-import { useLayoutEffect, useRef } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
+import { t } from '../i18n';
 // The study kit's formatter: chat, cards and explainers typeset formulas the same way.
 import { mathNodes } from '../../../runtime/src/math';
 
@@ -14,6 +15,28 @@ function Formula({ source }: { source: string }) {
   const ref = useRef<HTMLSpanElement>(null);
   useLayoutEffect(() => ref.current!.replaceChildren(mathNodes(source)), [source]);
   return <span ref={ref} class="dk-math" dir="ltr" role="math" aria-label={source} />;
+}
+
+/** Copies `text`; it shows only while its block is hovered or holds focus (see `.copy-btn`). */
+export function CopyButton({ text, class: className = '' }: { text: string; class?: string }) {
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = setTimeout(() => setCopied(false), 1400);
+    return () => clearTimeout(timer);
+  }, [copied]);
+  const label = copied ? t('chat.copied') : t('chat.copy');
+  return (
+    <button
+      type="button"
+      class={`copy-btn ${className}`}
+      aria-label={label}
+      title={label}
+      onClick={() => void navigator.clipboard?.writeText(text).then(() => setCopied(true), () => {})}
+    >
+      {label}
+    </button>
+  );
 }
 
 function inline(text: string): ComponentChildren[] {
@@ -50,7 +73,7 @@ const TABLE = /^\s*\|.*\|\s*$/;
 const startsBlock = (line: string) =>
   [FENCE, HEADING, BULLET, NUMBERED, QUOTE, TABLE].some((pattern) => pattern.test(line));
 
-export function Markdown({ text }: { text: string }) {
+export function Markdown({ text, copyable = false }: { text: string; copyable?: boolean }) {
   const lines = text.split(/\r?\n/);
   const blocks: ComponentChildren[] = [];
   let i = 0;
@@ -69,9 +92,11 @@ export function Markdown({ text }: { text: string }) {
       const body: string[] = [];
       for (i++; i < lines.length && !FENCE.test(lines[i]!); i++) body.push(lines[i]!);
       i++;
+      const code = body.join('\n');
       blocks.push(
         <pre dir="ltr">
-          <code>{body.join('\n')}</code>
+          <code>{code}</code>
+          {copyable && <CopyButton text={code} />}
         </pre>,
       );
     } else if (HEADING.test(line)) {

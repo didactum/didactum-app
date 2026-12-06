@@ -2895,3 +2895,85 @@ button.studio-row:hover:not(:disabled) {
   border-color: color-mix(in srgb, var(--good) 50%, var(--line));
   background: color-mix(in srgb, var(--good) 12%, transparent);
 }
+
+/* ---- Chat depth: copy on hover, jump to latest, inline context controls ---- */
+.msg-tutor,
+.md pre {
+  position: relative;
+}
+
+.copy-btn {
+  position: absolute;
+  top: 4px;
+  inset-inline-end: 4px;
+  padding: 2px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-small);
+  background: var(--card);
+  color: var(--ink-muted);
+  font-size: 11px;
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+
+.msg-tutor:hover > .copy-btn,
+.msg-tutor:focus-within > .copy-btn,
+.md pre:hover > .copy-btn,
+.md pre:focus-within > .copy-btn {
+  opacity: 1;
+}
+
+.copy-btn:hover {
+  color: var(--ink);
+}
+
+.jump-latest {
+  position: sticky;
+  bottom: 8px;
+  display: block;
+  margin: 0 auto -4px;
+  width: 30px;
+  height: 30px;
+  border: 1px solid var(--line-strong);
+  border-radius: 50%;
+  background: var(--card);
+  color: var(--ink);
+  box-shadow: var(--shadow, 0 2px 8px rgb(0 0 0 / 0.15));
+}
+
+.context-clear {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--ink-muted);
+}
+
+.context-clear:hover {
+  color: var(--ink);
+  background: var(--panel);
+}
+
+.composer-context.interim {
+  font-style: italic;
+}
+
+.review-pill,
+.link-chip {
+  cursor: pointer;
+}
+
+.link-chip {
+  padding: 1px 7px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: transparent;
+  font-family: inherit;
+}
+
+.link-chip:hover {
+  color: var(--ink);
+  border-color: var(--line-strong);
+}

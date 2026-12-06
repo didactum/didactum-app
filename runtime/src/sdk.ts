@@ -251,12 +251,15 @@ export class BrowserRuntime implements DidactumSdk {
       if (data.type === type('init')) {
         const port = event.ports?.[0];
         if (port && !this._port) this._connect(port, data);
-      } else if (data.type === type('who')) {
-        this._postParent({ type: type('here'), nonce: data.nonce, doc: this._doc });
       }
     };
     window.addEventListener('message', onMessage);
     this._cleanup.push(() => window.removeEventListener('message', onMessage));
+    // The frame swallows keys: offer app shortcuts to the host, which keeps the allowlist.
+    addEventListener('keydown', (e) => {
+      const mod = e.metaKey || e.ctrlKey;
+      if (!e.defaultPrevented && (mod || e.key === 'Escape')) this._send({ type: type('key'), key: e.key, mod, shift: e.shiftKey });
+    });
   }
 
   private _connect(port: MessagePort, init: Record<string, unknown>): void {
@@ -306,19 +309,10 @@ export class BrowserRuntime implements DidactumSdk {
       case type('result'):
         this._answer(data);
         break;
-      case type('who'):
-        this._send({ type: type('here'), nonce: data.nonce, doc: this._doc });
-        break;
       case type('deck_cmd'):
         if (typeof data.action === 'string') {
           window.dispatchEvent(new CustomEvent(type('deck_cmd'), { detail: data.action }));
         }
-        break;
-      case type('gone'):
-        this._port?.close();
-        this._port = null;
-        this._doc = generateId('doc');
-        this._startHello();
         break;
     }
   }

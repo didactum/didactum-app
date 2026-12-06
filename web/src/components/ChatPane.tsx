@@ -3,17 +3,38 @@ import { recordCastTranscript } from '../api';
 import type { Chat } from '../hooks/useChat';
 import { useVoiceInput } from '../hooks/useVoiceInput';
 import { ACCEPT } from '../lib/files';
-import { Markdown } from '../lib/markdown';
+import { CopyButton, Markdown } from '../lib/markdown';
 import { type LiveTurn, type ToolActivity, turnActive } from '../lib/stream';
 import { type MessageKey, t, tn, useLocale } from '../i18n';
 import type { AttachmentRecord, ChatMessage } from '../types';
 import { Icon } from './Icons';
+import { notify } from './ui';
 
-const STARTERS: { key: MessageKey; attach?: boolean }[] = [
-  { key: 'chat.starterAttach', attach: true },
-  { key: 'chat.starterFourier' },
-  { key: 'chat.starterWeak' },
-];
+interface Starter {
+  key: MessageKey;
+  /** What is sent when it differs from the label. */
+  prompt?: MessageKey;
+  attach?: boolean;
+  castDeckMode?: boolean;
+}
+
+/** What is worth offering depends on what the learner is looking at. */
+export function startersFor(context: { explainer: boolean; cast: boolean; library: boolean }): Starter[] {
+  if (context.explainer) {
+    return [{ key: 'chat.starterQuiz' }, { key: 'chat.starterCards' }, { key: 'chat.starterSimplify' }];
+  }
+  if (context.cast) {
+    return [
+      { key: 'chat.starterScreen', prompt: 'cast.askPrompt' },
+      { key: 'chat.starterSlides', prompt: 'cast.deckPrompt', castDeckMode: true },
+    ];
+  }
+  return [
+    { key: 'chat.starterAttach', attach: true },
+    { key: 'chat.starterFourier' },
+    ...(context.library ? [{ key: 'chat.starterWeak' } as Starter] : []),
+  ];
+}
 
 const TOOLS = new Set([
   'create_explainer',
@@ -104,7 +125,8 @@ function Message({ message, onOpen, tutorName }: { message: ChatMessage; onOpen:
       {message.toolCalls.map((t) => (
         <ToolPill key={t.id} tool={{ ...t, running: false }} onOpen={onOpen} />
       ))}
-      <Markdown text={message.content} />
+      <Markdown text={message.content} copyable />
+      {message.content && <CopyButton text={message.content} class="msg-copy" />}
     </article>
   );
 }
@@ -117,7 +139,7 @@ function Live({ turn, onOpen, tutorName }: { turn: LiveTurn; onOpen: (id: string
       {turn.tools.map((t) => (
         <ToolPill key={t.id} tool={t} onOpen={onOpen} />
       ))}
-      {turn.text && <Markdown text={turn.text} />}
+      {turn.text && <Markdown text={turn.text} copyable />}
       {active && !turn.text && !turn.thinking && !turn.tools.some((t) => t.running) && (
         <p class="waiting">
           <span />
@@ -148,9 +170,17 @@ export function ChatPane(props: {
   agyOfflineBlocked?: boolean;
   /** True when the LAN Cast receiver is running so dictated questions also feed Sight. */
   castActive?: boolean;
+  /** The screen the tutor sees through Cast, when one is connected. */
+  castDevice?: string | null;
+  /** Nothing in the library yet: "weakest topics" would be an empty promise. */
+  libraryEmpty?: boolean;
 }) {
   const { chat } = props;
   const locale = useLocale();
+  // "Ask without this lesson" lasts for one question; opening another lesson links it again.
+  const [unlinked, setUnlinked] = useState<string | null>(null);
+  const [away, setAway] = useState(false);
+  const activeExplainer = props.activeExplainer && props.activeExplainer.id !== unlinked ? props.activeExplainer : null;
   const [dragging, setDragging] = useState(false);
   const scroller = useRef<HTMLDivElement>(null);
   const picker = useRef<HTMLInputElement>(null);
@@ -179,6 +209,7 @@ export function ChatPane(props: {
         }
       }
     },
+    onError: () => notify(t('chat.micDenied'), 'bad'),
   });
 
   // Follow the stream unless the student has scrolled up to read.
@@ -188,6 +219,7 @@ export function ChatPane(props: {
   });
   useEffect(() => {
     pinned.current = true;
+    setAway(false);
   }, [chat.activeId]);
   useEffect(() => {
     if (chat.focusRequest) input.current?.focus();
@@ -202,7 +234,24 @@ export function ChatPane(props: {
   const submit = () => {
     if (!canSend) return;
     pinned.current = true;
-    void chat.send(chat.draft, { activeExplainerId: props.activeExplainer?.id, fromComposer: true });
+    void chat.send(chat.draft, { activeExplainerId: activeExplainer?.id, fromComposer: true });
+    setUnlinked(null);
+  };
+
+  const jumpToLatest = () => {
+    const el = scroller.current;
+    if (!el) return;
+    pinned.current = true;
+    setAway(false);
+    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+  };
+
+  const lastAsked = () => [...chat.messages].reverse().find((m) => m.role === 'user')?.content;
+  const startWith = (starter: Starter) => {
+    if (starter.attach) return picker.current?.click();
+    const prompt = t(starter.prompt ?? starter.key);
+    if (props.aiReady && !busy) void chat.send(prompt, { activeExplainerId: activeExplainer?.id, castDeckMode: starter.castDeckMode });
+    else chat.prefill(prompt);
   };
 
   const empty = chat.messages.length === 0 && !chat.turn;
@@ -229,6 +278,7 @@ export function ChatPane(props: {
         onScroll={(e) => {
           const el = e.currentTarget;
           pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
+          setAway(!pinned.current);
         }}
       >
         {empty ? (
@@ -236,12 +286,9 @@ export function ChatPane(props: {
             <h1>{t('chat.emptyTitle')}</h1>
             <p>{t('chat.emptyBody')}</p>
             <ul>
-              {STARTERS.map((starter) => (
+              {startersFor({ explainer: activeExplainer !== null, cast: props.castActive === true, library: !props.libraryEmpty }).map((starter) => (
                 <li key={starter.key}>
-                  <button
-                    type="button"
-                    onClick={() => (starter.attach ? picker.current?.click() : chat.prefill(t(starter.key)))}
-                  >
+                  <button type="button" onClick={() => startWith(starter)}>
                     <Icon name={starter.attach ? 'attach' : 'spark'} />
                     <span>{t(starter.key)}</span>
                   </button>
@@ -259,12 +306,17 @@ export function ChatPane(props: {
               <div class="notice bad" role="alert">
                 <Icon name="alert" />
                 <p>{t('chat.failed', { tutor: props.tutorName, error: chat.turn.error ?? '' })}</p>
-                <button type="button" class="button" onClick={() => chat.retry(props.activeExplainer?.id)}>
+                <button type="button" class="button" onClick={() => chat.retry(activeExplainer?.id)}>
                   {t('common.tryAgain')}
                 </button>
               </div>
             )}
           </div>
+        )}
+        {away && !empty && (
+          <button type="button" class="jump-latest" aria-label={t('chat.jumpLatest')} title={t('chat.jumpLatest')} onClick={jumpToLatest}>
+            ↓
+          </button>
         )}
       </div>
 
@@ -296,10 +348,37 @@ export function ChatPane(props: {
               ))}
             </div>
           )}
-          {props.activeExplainer && (
+          {activeExplainer ? (
             <p class="composer-context">
               <Icon name="link" size={12} />
-              <span class="ellipsis">{t('chat.asking', { title: props.activeExplainer.title })}</span>
+              <span class="ellipsis">{t('chat.asking', { title: activeExplainer.title })}</span>
+              <button
+                type="button"
+                class="context-clear"
+                aria-label={t('chat.unlink', { title: activeExplainer.title })}
+                title={t('chat.unlink', { title: activeExplainer.title })}
+                onClick={() => {
+                  setUnlinked(activeExplainer.id);
+                  input.current?.focus();
+                }}
+              >
+                <Icon name="close" size={11} />
+              </button>
+            </p>
+          ) : (
+            props.castActive &&
+            props.castDevice &&
+            !props.activeExplainer && (
+              <p class="composer-context">
+                <Icon name="cast" size={12} />
+                <span class="ellipsis">{t('chat.watching', { device: props.castDevice })}</span>
+              </p>
+            )
+          )}
+          {voice.listening && voice.interim && (
+            <p class="composer-context interim" aria-live="polite" dir="auto">
+              <Icon name="mic" size={12} />
+              <span>{voice.interim}</span>
             </p>
           )}
           <textarea
@@ -314,6 +393,16 @@ export function ChatPane(props: {
               if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
                 e.preventDefault();
                 submit();
+              } else if (e.key === 'Escape' && busy) {
+                // Stops the answer, and is not also taken as "leave focus mode".
+                e.preventDefault();
+                void chat.stop();
+              } else if (e.key === 'ArrowUp' && !chat.draft && !e.isComposing && !e.shiftKey && !e.metaKey && !e.altKey) {
+                const last = lastAsked();
+                if (last) {
+                  e.preventDefault();
+                  chat.setDraft(last);
+                }
               }
             }}
             onPaste={(e) => {

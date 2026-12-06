@@ -1,17 +1,22 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText, subscribeEvents } from '../api';
-import { createExplainerHost, type ExplainerHost } from '../channel';
-import { t } from '../i18n';
+import { createExplainerHost, type ExplainerHost, type Shortcut } from '../channel';
+import { t, tn } from '../i18n';
 import { difficultyLabel, faultSummary } from '../lib/format';
 import { downloadText } from '../lib/files';
 import { reportExplainer } from '../lib/telemetry';
-import type { ExplainerDetail, Showing, Subject, Theme } from '../types';
+import type { ExplainerDetail, ExplainerLink, Showing, Subject, Theme } from '../types';
 import { Icon } from './Icons';
 import { OrganizePopover } from './OrganizePopover';
 import { StageCraftingOverlay, type StageCraftingState } from './StageCraftingOverlay';
 import { IconButton, KindBadge, MasteryRing, notify } from './ui';
 
 /** Never add allow-same-origin: the explainer is generated code. */
+const linkLabel = (link: ExplainerLink) =>
+  t(link.relation === 'prerequisite' ? 'stage.linkPrereq' : link.relation === 'next_step' ? 'stage.linkNext' : 'stage.linkRelated', {
+    title: link.targetTitle,
+  });
+
 const SANDBOX = 'allow-scripts allow-forms allow-modals allow-downloads';
 
 export interface StageTarget {
@@ -33,6 +38,12 @@ export interface ExplainerStageProps {
   onLibraryChanged: () => void;
   onAskTutor: (prompt: string, explainer: ExplainerDetail) => void;
   onRepair: (prompt: string, explainer: ExplainerDetail) => void;
+  /** Step to a linked concept. */
+  onOpenLink: (idOrSlug: string) => void;
+  /** Review just this lesson's due cards. */
+  onReview: (explainerId: string) => void;
+  /** An app shortcut typed inside the lesson, where the app itself never sees the key. */
+  onShortcut: (shortcut: Shortcut) => void;
   /** The loaded model's family (`Qwen4`), or `Tutor`. */
   tutorName: string;
   /** Live crafting state while the tutor builds or patches on the board. */
@@ -125,6 +136,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
         reportExplainer(kind, { fault: message });
       },
       onOpen: setLink,
+      onShortcut: (shortcut) => latest.current.onShortcut(shortcut),
       onDeckState: (deckState) => {
         void call('cast_update_deck_state', { deckState }).catch(() => {});
       },
@@ -271,6 +283,16 @@ export function ExplainerStage(props: ExplainerStageProps) {
             <span key={tag} class="tag">
               #{tag}
             </span>
+          ))}
+          {detail.dueCards > 0 && (
+            <button type="button" class="badge due review-pill" onClick={() => props.onReview(detail.id)}>
+              {t('library.review', { cards: tn('count.card', detail.dueCards) })}
+            </button>
+          )}
+          {detail.links.map((link) => (
+            <button key={`${link.targetId}-${link.relation}`} type="button" class="tag link-chip" dir="auto" onClick={() => props.onOpenLink(link.targetId)}>
+              {linkLabel(link)}
+            </button>
           ))}
           <span class="organize-anchor">
             <button type="button" class="button ghost small" aria-expanded={organizing} onClick={() => setOrganizing(!organizing)}>
