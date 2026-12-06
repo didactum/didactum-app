@@ -234,6 +234,35 @@
   .status-msg.ok {
     color: var(--good);
   }
+  .https-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: rgba(247, 209, 108, 0.12);
+    border: 1px solid rgba(247, 209, 108, 0.42);
+    font-size: 12.5px;
+    color: var(--ink);
+    flex-wrap: wrap;
+  }
+  .https-banner a {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 11px;
+    border-radius: 8px;
+    background: var(--accent);
+    color: var(--on-accent);
+    font-weight: 700;
+    font-size: 12.5px;
+    text-decoration: none;
+    white-space: nowrap;
+  }
+  .https-banner a:hover {
+    opacity: 0.92;
+  }
   .hidden { display: none !important; }
 </style>
 </head>
@@ -267,12 +296,18 @@
       </label>
     </div>
 
+    <div id="https-banner" class="https-banner hidden">
+      <span>Live screen &amp; camera require a local encrypted link (accept self-signed cert once).</span>
+      <a id="https-upgrade-link" href="#">Enable Live Screen &amp; Camera (HTTPS)</a>
+    </div>
+
     <div class="actions">
       <button id="btn-screen" class="primary" type="button">Share Screen</button>
       <button id="btn-camera" type="button">Document Cam</button>
       <button id="btn-photo" type="button">Send Photo</button>
     </div>
 
+    <input id="camera-input" class="hidden" type="file" accept="image/*" capture="environment">
     <input id="file-input" class="hidden" type="file" accept="image/*" multiple>
     <div id="dropzone" class="dropzone" tabindex="0" role="button">
       Tap to pick photos / slides, drop images here, or paste from clipboard
@@ -317,6 +352,9 @@
   var btnNext = document.getElementById('btn-next');
   var btnPause = document.getElementById('btn-pause');
   var btnStop = document.getElementById('btn-stop');
+  var httpsBanner = document.getElementById('https-banner');
+  var httpsUpgradeLink = document.getElementById('https-upgrade-link');
+  var cameraInput = document.getElementById('camera-input');
   var fileInput = document.getElementById('file-input');
   var dropzone = document.getElementById('dropzone');
   var video = document.getElementById('video');
@@ -329,17 +367,33 @@
   var canvas = document.getElementById('canvas');
   var ctx = canvas.getContext('2d');
 
+  // Lightweight 32x18 luma diff canvas for adaptive 15 fps (motion) / 1 fps (static) cadence.
+  var DIFF_W = 32;
+  var DIFF_H = 18;
+  var diffCanvas = document.createElement('canvas');
+  diffCanvas.width = DIFF_W;
+  diffCanvas.height = DIFF_H;
+  var diffCtx = diffCanvas.getContext('2d', { willReadFrequently: true });
+  var currLuma = new Uint8Array(DIFF_W * DIFF_H);
+  var prevLuma = null;
+
   var MAX_DIM = 1280;
-  var FRAME_INTERVAL_MS = 350;
+  var ACTIVE_INTERVAL_MS = 66;   // ~15 fps during motion/scrolling
+  var IDLE_INTERVAL_MS = 1000;   // 1 fps keepalive when static
+  var MOTION_HOLD_MS = 1200;     // hold active cadence briefly after motion stops
   var stream = null;
   var facingMode = 'environment';
   var mode = 'idle'; // idle | screen | camera | photo
   var paused = false;
   var sending = false;
   var timer = null;
+  var vfcHandle = null;
+  var lastSentAt = 0;
+  var lastMotionAt = 0;
   var framesSent = 0;
   var slides = [];
   var slideIndex = 0;
+  var activeStillUrl = null;
 
   function detectDeviceName() {
     var ua = navigator.userAgent || '';
@@ -389,8 +443,37 @@
     return pin;
   }
 
-  function stopStreamOnly() {
+  function buildHttpsUpgradeUrl() {
+    var pin = getPin();
+    var search = pin ? ('?pin=' + encodeURIComponent(pin)) : window.location.search;
+    return 'https:' + '//' + window.location.host + window.location.pathname + search;
+  }
+
+  function refreshHttpsUpgradeLink() {
+    if (!httpsUpgradeLink) return;
+    httpsUpgradeLink.setAttribute('href', buildHttpsUpgradeUrl());
+  }
+
+  function revokeActiveStillUrl() {
+    if (activeStillUrl) {
+      URL.revokeObjectURL(activeStillUrl);
+      activeStillUrl = null;
+    }
+  }
+
+  function cancelFramePump() {
     if (timer) { clearTimeout(timer); timer = null; }
+    if (vfcHandle !== null && typeof video.cancelVideoFrameCallback === 'function') {
+      try { video.cancelVideoFrameCallback(vfcHandle); } catch (_) {}
+      vfcHandle = null;
+    }
+  }
+
+  function stopStreamOnly() {
+    cancelFramePump();
+    prevLuma = null;
+    lastSentAt = 0;
+    lastMotionAt = 0;
     if (stream) {
       stream.getTracks().forEach(function (t) { t.stop(); });
       stream = null;
@@ -402,6 +485,8 @@
   async function disconnect(notifyServer) {
     stopStreamOnly();
     still.classList.remove('show');
+    still.removeAttribute('src');
+    revokeActiveStillUrl();
     placeholder.classList.remove('hidden');
     mode = 'idle';
     paused = false;
@@ -460,32 +545,110 @@
     });
   }
 
+  function detectVideoMotion() {
+    if (!diffCtx || video.readyState < 2 || video.videoWidth <= 0) return false;
+    diffCtx.drawImage(video, 0, 0, DIFF_W, DIFF_H);
+    var pixels = diffCtx.getImageData(0, 0, DIFF_W, DIFF_H).data;
+    var n = DIFF_W * DIFF_H;
+    for (var i = 0; i < n; i++) {
+      var off = i * 4;
+      currLuma[i] = (pixels[off] * 77 + pixels[off + 1] * 150 + pixels[off + 2] * 29) >> 8;
+    }
+    if (!prevLuma) {
+      return true;
+    }
+    var sumDiff = 0;
+    var changedPixels = 0;
+    for (var j = 0; j < n; j++) {
+      var d = Math.abs(currLuma[j] - prevLuma[j]);
+      sumDiff += d;
+      if (d > 12) changedPixels += 1;
+    }
+    return (sumDiff / n) >= 2.5 || changedPixels >= 8;
+  }
+
+  function commitPrevLuma() {
+    if (!prevLuma) {
+      prevLuma = new Uint8Array(DIFF_W * DIFF_H);
+    }
+    prevLuma.set(currLuma);
+  }
+
+  function scheduleNextFrame() {
+    if (!stream || (mode !== 'screen' && mode !== 'camera')) return;
+    cancelFramePump();
+    var now = performance.now();
+    var inMotion = (now - lastMotionAt) < MOTION_HOLD_MS;
+    var targetInterval = inMotion ? ACTIVE_INTERVAL_MS : IDLE_INTERVAL_MS;
+    var wait = Math.max(16, targetInterval - (now - lastSentAt));
+
+    if (typeof video.requestVideoFrameCallback === 'function') {
+      vfcHandle = video.requestVideoFrameCallback(function () {
+        vfcHandle = null;
+        if (timer) { clearTimeout(timer); timer = null; }
+        void pumpVideoFrame();
+      });
+      // Backup keepalive timer if the browser pauses rVFC on a completely static screen.
+      timer = setTimeout(function () {
+        timer = null;
+        if (vfcHandle !== null && typeof video.cancelVideoFrameCallback === 'function') {
+          try { video.cancelVideoFrameCallback(vfcHandle); } catch (_) {}
+          vfcHandle = null;
+        }
+        void pumpVideoFrame();
+      }, IDLE_INTERVAL_MS);
+    } else {
+      timer = setTimeout(function () {
+        timer = null;
+        void pumpVideoFrame();
+      }, wait);
+    }
+  }
+
   async function pumpVideoFrame() {
     if (!stream || (mode !== 'screen' && mode !== 'camera')) return;
     if (!paused && !sending && video.readyState >= 2 && video.videoWidth > 0) {
-      sending = true;
-      try {
-        var blob = await drawScaled(video, video.videoWidth, video.videoHeight);
-        if (blob) {
-          var ok = await sendBlob(blob);
-          if (!ok) {
-            await disconnect(false);
-            sending = false;
-            return;
-          }
-        }
-      } catch (e) {
-        setStatus('Connection lost: ' + (e && e.message ? e.message : String(e)), 'err');
+      var now = performance.now();
+      var motion = detectVideoMotion();
+      if (motion) {
+        lastMotionAt = now;
       }
-      sending = false;
+      var inMotion = (now - lastMotionAt) < MOTION_HOLD_MS;
+      var targetInterval = inMotion ? ACTIVE_INTERVAL_MS : IDLE_INTERVAL_MS;
+      var shouldSend = lastSentAt === 0 || (now - lastSentAt) >= targetInterval;
+
+      if (shouldSend) {
+        sending = true;
+        try {
+          var blob = await drawScaled(video, video.videoWidth, video.videoHeight);
+          if (blob) {
+            var ok = await sendBlob(blob);
+            if (!ok) {
+              sending = false;
+              await disconnect(false);
+              return;
+            }
+            lastSentAt = performance.now();
+            commitPrevLuma();
+          }
+        } catch (e) {
+          setStatus('Connection lost: ' + (e && e.message ? e.message : String(e)), 'err');
+        }
+        sending = false;
+      }
     }
     if (stream) {
-      timer = setTimeout(pumpVideoFrame, FRAME_INTERVAL_MS);
+      scheduleNextFrame();
     }
   }
 
   async function startScreenShare() {
     if (!requirePin()) return;
+    if (!window.isSecureContext && window.location.protocol === 'http:') {
+      setStatus('Live Screen Share requires HTTPS — tap "Enable Live Screen & Camera (HTTPS)" above.', 'err');
+      if (httpsBanner) httpsBanner.classList.remove('hidden');
+      return;
+    }
     if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
       setStatus('Screen share is not supported in this browser — use Document Cam or Send Photo instead.', 'err');
       return;
@@ -493,7 +656,7 @@
     await disconnect(false);
     try {
       stream = await navigator.mediaDevices.getDisplayMedia({
-        video: { frameRate: { ideal: 5, max: 10 }, width: { ideal: 1280 } },
+        video: { frameRate: { ideal: 15, max: 30 }, width: { ideal: 1280 } },
         audio: false
       });
       var track = stream.getVideoTracks()[0];
@@ -504,7 +667,7 @@
       mode = 'screen';
       paused = false;
       setLive(true, 'Sharing Screen');
-      setStatus('Casting screen to Didactum.', 'ok');
+      setStatus('Casting screen to Didactum (adaptive 15 fps / 1 fps).', 'ok');
       updateControls();
       void pumpVideoFrame();
     } catch (e) {
@@ -515,13 +678,14 @@
   async function startCamera() {
     if (!requirePin()) return;
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      setStatus('Camera access is unavailable here — use Send Photo instead.', 'err');
+      // Plain HTTP / mobile fallback: rear camera photo capture works with zero cert prompt!
+      cameraInput.click();
       return;
     }
     await disconnect(false);
     try {
       stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: facingMode }, width: { ideal: 1280 } },
+        video: { facingMode: { ideal: facingMode }, frameRate: { ideal: 15, max: 30 }, width: { ideal: 1280 } },
         audio: false
       });
       video.srcObject = stream;
@@ -530,7 +694,7 @@
       mode = 'camera';
       paused = false;
       setLive(true, 'Document Cam');
-      setStatus('Streaming camera to Didactum.', 'ok');
+      setStatus('Streaming camera to Didactum (adaptive 15 fps / 1 fps).', 'ok');
       updateControls();
       void pumpVideoFrame();
     } catch (e) {
@@ -552,6 +716,8 @@
       if (!blob) throw new Error('Could not encode image');
       var ok = await sendBlob(blob);
       if (ok) {
+        revokeActiveStillUrl();
+        activeStillUrl = url;
         still.src = url;
         still.classList.add('show');
         placeholder.classList.add('hidden');
@@ -584,8 +750,20 @@
   var urlPin = (params.get('pin') || '').replace(/\D/g, '').slice(0, 6);
   if (urlPin) pinEl.value = urlPin;
   deviceEl.value = detectDeviceName();
+  refreshHttpsUpgradeLink();
+  pinEl.addEventListener('input', refreshHttpsUpgradeLink);
 
-  if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+  if (!window.isSecureContext && window.location.protocol === 'http:') {
+    if (httpsBanner) httpsBanner.classList.remove('hidden');
+    fetch('/api/cast/info')
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (info) {
+        if (info && info.httpsAvailable === false && httpsBanner) {
+          httpsBanner.classList.add('hidden');
+        }
+      })
+      .catch(function () {});
+  } else if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
     btnScreen.disabled = true;
     btnScreen.title = 'Not supported on this mobile browser — use Document Cam or Send Photo';
   }
@@ -593,6 +771,10 @@
   btnScreen.addEventListener('click', function () { void startScreenShare(); });
   btnCamera.addEventListener('click', function () { void startCamera(); });
   btnPhoto.addEventListener('click', function () { fileInput.click(); });
+  cameraInput.addEventListener('change', function () {
+    void handleFiles(cameraInput.files);
+    cameraInput.value = '';
+  });
   dropzone.addEventListener('click', function () { fileInput.click(); });
   dropzone.addEventListener('keydown', function (e) {
     if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fileInput.click(); }

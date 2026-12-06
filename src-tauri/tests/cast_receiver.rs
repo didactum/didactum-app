@@ -1,15 +1,25 @@
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use didactum_desktop_lib::cast::{
-    render_qr_svg, CastReceiver, ENV_CAST_BIND, ENV_CAST_NO_DISCOVERY, MAX_CAST_SNAPSHOTS,
+    compute_frame_signature, frames_visually_changed, hamming_distance, render_qr_svg,
+    tile_max_delta, CastReceiver, CHANGE_THRESHOLD_BITS, ENV_CAST_BIND, ENV_CAST_NO_DISCOVERY,
+    MAX_CAST_SNAPSHOTS, TILE_CHANGE_THRESHOLD,
 };
 use didactum_desktop_lib::commands::dispatch_command;
 use didactum_desktop_lib::state::{AppState, AppStateConfig};
+use http_body_util::{BodyExt, Empty};
+use hyper::body::Bytes;
+use hyper_util::rt::TokioIo;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::time::timeout;
+use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
+use tokio_rustls::rustls::{self, ClientConfig, RootCertStore};
+use tokio_rustls::TlsConnector;
 
 static TEST_ENV_INIT: Once = Once::new();
 
@@ -247,7 +257,7 @@ async fn web_cast_pin_auth_self_contained_html_airplay_and_dial_work() {
     // DIAL: GET /ssdp/device-desc.xml returns valid UPnP/DIAL XML + Application-URL header.
     let (code, head, body) = http_request(port, "GET", "/ssdp/device-desc.xml", &[], &[]).await;
     assert_eq!(code, 200);
-    assert!(head.contains("Application-URL: http://127.0.0.1:"));
+    assert!(head.to_ascii_lowercase().contains("application-url: http://127.0.0.1:"));
     let desc_xml = String::from_utf8(body).expect("UTF-8 XML");
     assert!(desc_xml.contains("urn:schemas-upnp-org:device-1-0"));
     assert!(desc_xml.contains("<friendlyName>Didactum</friendlyName>"));
@@ -414,5 +424,551 @@ async fn tauri_dispatch_commands_and_kiosk_exam_permission_work() {
     assert_eq!(stopped["running"], false);
 
     state.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn make_study_page_png(width: u32, height: u32, with_corner_stroke: bool) -> Vec<u8> {
+    let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.push(8); // bit depth
+    ihdr.push(6); // RGBA
+    ihdr.push(0);
+    ihdr.push(0);
+    ihdr.push(0);
+    push_png_chunk(&mut png, b"IHDR", &ihdr);
+
+    let mut raw = Vec::with_capacity((height as usize) * (1 + (width as usize) * 4));
+    for y in 0..height {
+        raw.push(0); // filter type 0
+        for x in 0..width {
+            // Warm paper background with structured printed headings/lines + subtle diagram shading.
+            let mut r = 246u8;
+            let mut g = 244u8;
+            let mut b = 238u8;
+
+            // Header bar and simulated text lines across upper two-thirds.
+            let is_heading = (16..28).contains(&y) && (20..180).contains(&x);
+            let is_text_line = (48..164).contains(&y)
+                && (y % 20) < 5
+                && (24..220).contains(&x)
+                && ((x / 12 + y / 20) % 5 != 0);
+            let is_diagram_box = (80..150).contains(&y)
+                && (150..228).contains(&x)
+                && (!(84..=145).contains(&y) || !(154..=223).contains(&x) || (x + y) % 19 == 0);
+            if is_heading || is_text_line || is_diagram_box {
+                r = 34;
+                g = 42;
+                b = 52;
+            }
+
+            // Localized Apple Pencil handwriting mark strictly in the bottom-right 1/16 tile.
+            if with_corner_stroke && (196..250).contains(&y) && (196..250).contains(&x) {
+                let dx = x - 196;
+                let dy = y - 196;
+                let on_stroke = dx.abs_diff(dy) <= 6
+                    || dx.abs_diff(53u32.saturating_sub(dy)) <= 6
+                    || (20..34).contains(&dy);
+                if on_stroke {
+                    r = 14;
+                    g = 18;
+                    b = 28;
+                }
+            }
+
+            raw.extend_from_slice(&[r, g, b, 255]);
+        }
+    }
+
+    // Store raw scanlines across valid <=65535-byte uncompressed DEFLATE blocks.
+    let mut zlib = Vec::with_capacity(raw.len() + 64);
+    zlib.push(0x78);
+    zlib.push(0x01);
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        let chunk_len = (raw.len() - offset).min(60_000);
+        let is_final = offset + chunk_len >= raw.len();
+        zlib.push(if is_final { 0x01 } else { 0x00 });
+        let len_u16 = chunk_len as u16;
+        zlib.extend_from_slice(&len_u16.to_le_bytes());
+        zlib.extend_from_slice(&(!len_u16).to_le_bytes());
+        zlib.extend_from_slice(&raw[offset..offset + chunk_len]);
+        offset += chunk_len;
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+    push_png_chunk(&mut png, b"IDAT", &zlib);
+    push_png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+#[cfg(target_os = "macos")]
+fn encode_png_to_jpeg_quality(png: &[u8], quality: u8, dir: &std::path::Path, tag: &str) -> Vec<u8> {
+    let src = dir.join(format!("{tag}.png"));
+    let dst = dir.join(format!("{tag}-q{quality}.jpg"));
+    std::fs::write(&src, png).expect("write temp png");
+    let status = std::process::Command::new("/usr/bin/sips")
+        .args([
+            "-s",
+            "format",
+            "jpeg",
+            "-s",
+            "formatOptions",
+            &quality.to_string(),
+        ])
+        .arg(&src)
+        .arg("--out")
+        .arg(&dst)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("run sips");
+    assert!(status.success(), "sips jpeg encode q={quality} failed");
+    std::fs::read(&dst).expect("read encoded jpeg")
+}
+
+async fn read_one_http_response<S: AsyncReadExt + Unpin>(
+    stream: &mut S,
+    buf: &mut Vec<u8>,
+) -> (u16, String, Vec<u8>) {
+    let mut tmp = [0u8; 4096];
+    let split = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        let n = timeout(Duration::from_secs(5), stream.read(&mut tmp))
+            .await
+            .expect("header read timeout")
+            .expect("header read io");
+        assert!(n > 0, "unexpected EOF waiting for HTTP response headers");
+        buf.extend_from_slice(&tmp[..n]);
+    };
+    let head = String::from_utf8_lossy(&buf[..split]).into_owned();
+    let status_code = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .expect("HTTP status code");
+    let content_len = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    buf.drain(..split + 4);
+    while buf.len() < content_len {
+        let n = timeout(Duration::from_secs(5), stream.read(&mut tmp))
+            .await
+            .expect("body read timeout")
+            .expect("body read io");
+        assert!(n > 0, "unexpected EOF waiting for HTTP response body");
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    let body = buf.drain(..content_len).collect();
+    (status_code, head, body)
+}
+
+#[tokio::test]
+async fn dual_http_and_tls_peek_succeed_on_exact_same_port_with_keepalive() {
+    init_test_env();
+    let dir = temp_dir("dual-tls-peek");
+    let tls_dir = dir.join("cast_tls");
+    let (tx, _rx) = tokio::sync::broadcast::channel(64);
+    let receiver = Arc::new(CastReceiver::with_tls_dir(
+        dir.join("cast_snapshots"),
+        tls_dir.clone(),
+        tx,
+    ));
+
+    let status = receiver.start(None).await.expect("start cast receiver");
+    let port = status.port.expect("bound port");
+    let pin = status.pin.clone().expect("6-digit pin");
+    assert!(
+        status.url.as_deref().is_some_and(|u| u.starts_with(&format!("http://127.0.0.1:{port}/cast"))),
+        "plain HTTP url exposed: {:?}",
+        status.url
+    );
+    assert!(
+        status.https_url.as_deref().is_some_and(|u| u.starts_with(&format!("https://127.0.0.1:{port}/cast"))),
+        "HTTPS url exposed on exact same port: {:?}",
+        status.https_url
+    );
+    let cert_der = receiver
+        .tls_cert_der()
+        .expect("self-signed ECDSA P-256 cert DER minted");
+    assert!(tls_dir.join("cert.der").is_file());
+    assert!(tls_dir.join("key.der").is_file());
+
+    // 1. Plain HTTP with HTTP/1.1 Keep-Alive (two sequential requests on ONE TcpStream).
+    {
+        let mut plain = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect plain HTTP");
+        let mut buf = Vec::new();
+
+        let req1 = format!(
+            "GET /api/cast/info HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\n\r\n"
+        );
+        plain.write_all(req1.as_bytes()).await.expect("write req1");
+        let (code1, _, body1) = read_one_http_response(&mut plain, &mut buf).await;
+        assert_eq!(code1, 200);
+        let info: serde_json::Value = serde_json::from_slice(&body1).expect("info json");
+        assert_eq!(info["httpsAvailable"], true);
+
+        let req2 = format!(
+            "GET /cast HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\n\r\n"
+        );
+        plain.write_all(req2.as_bytes()).await.expect("write req2");
+        let (code2, _, body2) = read_one_http_response(&mut plain, &mut buf).await;
+        assert_eq!(code2, 200);
+        let html = String::from_utf8(body2).expect("html utf8");
+        assert!(html.contains("Enable Live Screen &amp; Camera (HTTPS)"));
+        assert!(html.contains("capture=\"environment\""));
+    }
+
+    // 2. Real TLS handshake (0x16 peek) on the EXACT SAME bound port, verifying SAN IP:127.0.0.1
+    //    and sending two sequential HTTPS Keep-Alive requests (GET info + POST frame).
+    {
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(cert_der.clone()))
+            .expect("add self-signed cert to root store");
+        let client_cfg = ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("tls versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(client_cfg));
+
+        let tcp = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect TLS on same port");
+        let server_name = ServerName::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST).into());
+        let mut tls = timeout(Duration::from_secs(5), connector.connect(server_name, tcp))
+            .await
+            .expect("TLS handshake timeout")
+            .expect("TLS handshake must succeed on same port");
+
+        let mut buf = Vec::new();
+        let req1 = format!(
+            "GET /api/cast/info HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\n\r\n"
+        );
+        tls.write_all(req1.as_bytes()).await.expect("write tls req1");
+        tls.flush().await.expect("flush tls req1");
+        let (code1, _, body1) = read_one_http_response(&mut tls, &mut buf).await;
+        assert_eq!(code1, 200);
+        let info: serde_json::Value = serde_json::from_slice(&body1).expect("tls info json");
+        assert_eq!(info["running"], true);
+
+        let frame = make_slide_jpeg(23);
+        let req2 = format!(
+            "POST /api/cast/frame HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Content-Type: image/jpeg\r\n\
+             X-Cast-Pin: {pin}\r\n\
+             X-Cast-Device: HTTPS iPad\r\n\
+             Content-Length: {}\r\n\
+             Connection: keep-alive\r\n\r\n",
+            frame.len()
+        );
+        tls.write_all(req2.as_bytes()).await.expect("write tls req2 head");
+        tls.write_all(&frame).await.expect("write tls req2 body");
+        tls.flush().await.expect("flush tls req2");
+        let (code2, _, body2) = read_one_http_response(&mut tls, &mut buf).await;
+        assert_eq!(code2, 200);
+        let frame_json: serde_json::Value = serde_json::from_slice(&body2).expect("frame json");
+        assert_eq!(frame_json["ok"], true);
+        assert_eq!(frame_json["frameSeq"], 1);
+    }
+
+    // 3. Restart on the same IP must reuse the persisted cert without re-minting.
+    receiver.stop().await;
+    receiver.start(None).await.expect("restart cast receiver");
+    assert_eq!(
+        receiver.tls_cert_der().as_deref(),
+        Some(cert_der.as_slice()),
+        "persisted TLS cert should be reused when LAN IP has not changed"
+    );
+
+    receiver.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+async fn read_mjpeg_part(
+    body: &mut hyper::body::Incoming,
+    buf: &mut Vec<u8>,
+) -> (String, Vec<u8>) {
+    let boundary = b"--didactumframe\r\n";
+    let read_more = async |body: &mut hyper::body::Incoming, buf: &mut Vec<u8>| {
+        let frame = timeout(Duration::from_secs(5), body.frame())
+            .await
+            .expect("mjpeg frame timeout")
+            .expect("unexpected EOF on MJPEG body stream")
+            .expect("mjpeg body read error");
+        if let Ok(data) = frame.into_data() {
+            buf.extend_from_slice(&data);
+        }
+    };
+
+    let part_start = loop {
+        if let Some(pos) = buf.windows(boundary.len()).position(|w| w == boundary) {
+            break pos + boundary.len();
+        }
+        read_more(body, buf).await;
+    };
+    buf.drain(..part_start);
+
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        read_more(body, buf).await;
+    };
+    let part_headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let content_len = part_headers
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .expect("MJPEG part Content-Length");
+    buf.drain(..header_end + 4);
+
+    while buf.len() < content_len + 2 {
+        read_more(body, buf).await;
+    }
+    let payload: Vec<u8> = buf.drain(..content_len).collect();
+    assert_eq!(&buf[..2], b"\r\n", "MJPEG part trailing CRLF");
+    buf.drain(..2);
+    (part_headers, payload)
+}
+
+#[tokio::test]
+async fn loopback_mjpeg_streams_live_frames_and_rejects_invalid_token_or_host() {
+    init_test_env();
+    let dir = temp_dir("loopback-mjpeg");
+    let (tx, _rx) = tokio::sync::broadcast::channel(64);
+    let receiver = Arc::new(CastReceiver::new(dir.join("cast_snapshots"), tx));
+    receiver.set_timing(Duration::from_secs(15), Duration::from_millis(0));
+
+    let status = receiver.start(None).await.expect("start cast receiver");
+    let lan_port = status.port.expect("lan port");
+    let loopback_base = status.loopback_base_url.expect("loopback base url");
+    let stream_token = status.stream_token.expect("256-bit stream token");
+    assert_eq!(stream_token.len(), 64, "256-bit hex capability token");
+    let loopback_port: u16 = loopback_base
+        .strip_prefix("http://127.0.0.1:")
+        .expect("loopback URL prefix")
+        .parse()
+        .expect("loopback port");
+    assert_ne!(loopback_port, lan_port, "dedicated loopback listener must be separate from LAN port");
+
+    // 1. Invalid token is rejected with 401 Unauthorized.
+    let (code, _, _) = http_request(
+        loopback_port,
+        "GET",
+        "/loopback/not-the-valid-token/stream.mjpeg",
+        &[],
+        &[],
+    )
+    .await;
+    assert_eq!(code, 401);
+
+    // 2. Non-loopback Host header (DNS rebinding attempt) is rejected with 403 Forbidden even with valid token.
+    {
+        let mut s = TcpStream::connect(("127.0.0.1", loopback_port))
+            .await
+            .expect("connect loopback");
+        let req = format!(
+            "GET /loopback/{stream_token}/stream.mjpeg HTTP/1.1\r\nHost: evil.example:{loopback_port}\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).await.expect("write rebind req");
+        let mut buf = Vec::new();
+        let (rebind_code, _, _) = read_one_http_response(&mut s, &mut buf).await;
+        assert_eq!(rebind_code, 403);
+    }
+
+    // 3. Valid capability token streams live MJPEG multipart frames zero-copy.
+    let tcp = TcpStream::connect(("127.0.0.1", loopback_port))
+        .await
+        .expect("connect mjpeg");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+        .await
+        .expect("mjpeg http1 handshake");
+    let conn_task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mjpeg_req = http::Request::builder()
+        .method("GET")
+        .uri(format!("/loopback/{stream_token}/stream.mjpeg"))
+        .header("host", format!("127.0.0.1:{loopback_port}"))
+        .body(Empty::<Bytes>::new())
+        .expect("build mjpeg req");
+    let resp = timeout(Duration::from_secs(5), sender.send_request(mjpeg_req))
+        .await
+        .expect("mjpeg response timeout")
+        .expect("mjpeg response");
+    assert_eq!(resp.status(), 200);
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        ct.to_ascii_lowercase()
+            .contains("multipart/x-mixed-replace; boundary=didactumframe"),
+        "missing MJPEG boundary header: {ct}"
+    );
+    let mut mjpeg_body = resp.into_body();
+    let mut mjpeg_buf = Vec::new();
+
+    let frame1 = make_slide_jpeg(11);
+    receiver
+        .ingest_frame("Student iPad", Some("image/jpeg"), frame1.clone())
+        .expect("ingest frame 1");
+    let (h1, p1) = read_mjpeg_part(&mut mjpeg_body, &mut mjpeg_buf).await;
+    assert!(h1.to_ascii_lowercase().contains("content-type: image/"));
+    assert_eq!(p1, frame1, "MJPEG part 1 must deliver exact frame 1 bytes");
+
+    let frame2 = make_slide_jpeg(77);
+    receiver
+        .ingest_frame("Student iPad", Some("image/jpeg"), frame2.clone())
+        .expect("ingest frame 2");
+    let (_h2, p2) = read_mjpeg_part(&mut mjpeg_body, &mut mjpeg_buf).await;
+    assert_eq!(p2, frame2, "MJPEG part 2 must deliver exact frame 2 bytes");
+    drop(mjpeg_body);
+    drop(sender);
+    conn_task.abort();
+
+    // 4. Snapshot thumbnail endpoint serves persisted snapshot on valid token and rejects bad token.
+    let snaps = receiver.list_snapshots();
+    assert!(!snaps.is_empty());
+    let snap_id = &snaps[0].id;
+
+    let (bad_snap_code, _, _) = http_request(
+        loopback_port,
+        "GET",
+        &format!("/loopback/badtoken/snap/{snap_id}"),
+        &[],
+        &[],
+    )
+    .await;
+    assert_eq!(bad_snap_code, 401);
+
+    let (snap_code, snap_head, snap_body) = http_request(
+        loopback_port,
+        "GET",
+        &format!("/loopback/{stream_token}/snap/{snap_id}"),
+        &[],
+        &[],
+    )
+    .await;
+    assert_eq!(snap_code, 200);
+    assert!(
+        snap_head
+            .to_ascii_lowercase()
+            .contains("cache-control: private, max-age=3600"),
+        "unexpected snapshot cache header: {snap_head}"
+    );
+    assert_eq!(snap_body, frame1);
+
+    receiver.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn spatial_dhash_and_tile_sad_ignore_jpeg_recompression_and_catch_corner_stroke() {
+    init_test_env();
+    let dir = temp_dir("spatial-dhash");
+    let base_png = make_study_page_png(256, 256, false);
+    let stroke_png = make_study_page_png(256, 256, true);
+
+    #[cfg(target_os = "macos")]
+    let (img_q85, img_q60, img_stroke) = (
+        encode_png_to_jpeg_quality(&base_png, 85, &dir, "page"),
+        encode_png_to_jpeg_quality(&base_png, 60, &dir, "page"),
+        encode_png_to_jpeg_quality(&stroke_png, 85, &dir, "page-stroke"),
+    );
+    #[cfg(not(target_os = "macos"))]
+    let (img_q85, img_q60, img_stroke) = (base_png.clone(), base_png.clone(), stroke_png.clone());
+
+    #[cfg(target_os = "macos")]
+    assert_ne!(
+        img_q85, img_q60,
+        "JPEG q=85 and q=60 encodings must differ at the byte level"
+    );
+
+    let sig_q85 = compute_frame_signature(&img_q85);
+    let sig_q60 = compute_frame_signature(&img_q60);
+    let sig_stroke = compute_frame_signature(&img_stroke);
+
+    let luma_q85 = sig_q85.luma.expect("q=85 16x16 luma grid");
+    let luma_q60 = sig_q60.luma.expect("q=60 16x16 luma grid");
+    let luma_stroke = sig_stroke.luma.expect("stroke 16x16 luma grid");
+
+    let recompress_bits = hamming_distance(sig_q85.dhash, sig_q60.dhash);
+    let recompress_tile = tile_max_delta(&luma_q85, &luma_q60);
+    let (recompress_changed, _, _) = frames_visually_changed(&sig_q85, &sig_q60);
+    assert!(
+        recompress_bits < CHANGE_THRESHOLD_BITS,
+        "JPEG q=85 vs q=60 dHash distance ({recompress_bits}) must stay below CHANGE_THRESHOLD_BITS ({CHANGE_THRESHOLD_BITS})"
+    );
+    assert!(
+        recompress_tile < TILE_CHANGE_THRESHOLD,
+        "JPEG q=85 vs q=60 tile delta ({recompress_tile}) must stay below TILE_CHANGE_THRESHOLD ({TILE_CHANGE_THRESHOLD})"
+    );
+    assert!(!recompress_changed, "JPEG recompression must not register as a visual change");
+
+    let stroke_bits = hamming_distance(sig_q85.dhash, sig_stroke.dhash);
+    let stroke_tile = tile_max_delta(&luma_q85, &luma_stroke);
+    let (stroke_changed, _, _) = frames_visually_changed(&sig_q85, &sig_stroke);
+    assert!(
+        stroke_changed,
+        "localized corner stroke must trigger capture (dhash_bits={stroke_bits}, tile_delta={stroke_tile})"
+    );
+    assert!(
+        stroke_tile >= TILE_CHANGE_THRESHOLD || stroke_bits >= CHANGE_THRESHOLD_BITS,
+        "localized corner stroke must exceed spatial or 4x4 tile threshold (bits={stroke_bits}, tile={stroke_tile})"
+    );
+
+    // End-to-end verification through CastReceiver::ingest_frame.
+    let (tx, _rx) = tokio::sync::broadcast::channel(32);
+    let receiver = Arc::new(CastReceiver::new(dir.join("cast_snapshots"), tx));
+    receiver.set_timing(Duration::from_secs(60), Duration::from_millis(0));
+
+    let ev1 = receiver
+        .ingest_frame("Teacher iPad", Some("image/jpeg"), img_q85)
+        .expect("ingest q85");
+    assert!(ev1.captured_new_snapshot);
+    assert_eq!(ev1.captured_count, 1);
+
+    let ev2 = receiver
+        .ingest_frame("Teacher iPad", Some("image/jpeg"), img_q60)
+        .expect("ingest q60");
+    assert!(
+        !ev2.captured_new_snapshot,
+        "re-encoded q=60 frame of same page must be deduplicated"
+    );
+    assert_eq!(ev2.captured_count, 1);
+
+    let ev3 = receiver
+        .ingest_frame("Teacher iPad", Some("image/jpeg"), img_stroke)
+        .expect("ingest corner stroke");
+    assert!(
+        ev3.captured_new_snapshot,
+        "localized corner handwriting stroke must trigger crisp snapshot capture"
+    );
+    assert_eq!(ev3.captured_count, 2);
+
     let _ = std::fs::remove_dir_all(&dir);
 }

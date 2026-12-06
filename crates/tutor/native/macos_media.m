@@ -393,6 +393,83 @@ int32_t didactum_ocr_image(const uint8_t *data, size_t len, char **out_utf8) {
     }
 }
 
+/// Hardware-accelerated 16x16 grayscale luma grid via ImageIO DCT thumbnail scaling (<0.5ms).
+int32_t didactum_frame_luma_grid(
+    const uint8_t *data,
+    size_t len,
+    uint8_t out_16x16[256]
+) {
+    if (data == NULL || len == 0 || out_16x16 == NULL) {
+        return -1;
+    }
+
+    @autoreleasepool {
+        NSData *inputData = [NSData dataWithBytesNoCopy:(void *)data length:len freeWhenDone:NO];
+        if (inputData == nil) {
+            return -1;
+        }
+
+        CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)inputData, NULL);
+        if (source == NULL || CGImageSourceGetCount(source) == 0) {
+            if (source != NULL) {
+                CFRelease(source);
+            }
+            return -2;
+        }
+
+        NSDictionary *thumbOpts = @{
+            (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+            (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
+            (__bridge NSString *)kCGImageSourceShouldCacheImmediately: @YES,
+            (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(16),
+        };
+
+        CGImageRef thumb = CGImageSourceCreateThumbnailAtIndex(
+            source,
+            0,
+            (__bridge CFDictionaryRef)thumbOpts
+        );
+        CFRelease(source);
+        if (thumb == NULL) {
+            return -3;
+        }
+
+        CGColorSpaceRef graySpace = CGColorSpaceCreateWithName(kCGColorSpaceGenericGrayGamma2_2);
+        if (graySpace == NULL) {
+            graySpace = CGColorSpaceCreateDeviceGray();
+        }
+        if (graySpace == NULL) {
+            CGImageRelease(thumb);
+            return -4;
+        }
+
+        CGContextRef ctx = CGBitmapContextCreate(
+            out_16x16,
+            16,
+            16,
+            8,
+            16,
+            graySpace,
+            (CGBitmapInfo)kCGImageAlphaNone
+        );
+        CGColorSpaceRelease(graySpace);
+        if (ctx == NULL) {
+            CGImageRelease(thumb);
+            return -5;
+        }
+
+        // Composite onto opaque white so transparent diagrams map deterministically to luma.
+        CGContextSetGrayFillColor(ctx, 1.0, 1.0);
+        CGContextFillRect(ctx, CGRectMake(0, 0, 16.0, 16.0));
+        CGContextSetInterpolationQuality(ctx, kCGInterpolationMedium);
+        CGContextDrawImage(ctx, CGRectMake(0, 0, 16.0, 16.0), thumb);
+
+        CGContextRelease(ctx);
+        CGImageRelease(thumb);
+        return 0;
+    }
+}
+
 void didactum_free_buf(void *ptr) {
     if (ptr != NULL) {
         free(ptr);

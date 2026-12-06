@@ -5,16 +5,13 @@ import {
   clearCastSnapshots,
   dismissCastSight,
   errorText,
-  getCastLatestFrame,
   getCastSightStatus,
-  getCastSnapshot,
   listCastSnapshots,
   setCastSightPaused,
   subscribeEvents,
 } from '../api';
 import { type MessageKey, t, useLocale } from '../i18n';
 import type {
-  CastFramePayload,
   CastSightState,
   CastSnapshot,
   CastStatus,
@@ -51,51 +48,41 @@ function verdictLabel(verdict: SightVerdict): string {
 export function CastStage(props: CastStageProps) {
   useLocale();
   const { status, frameTick } = props;
-  const [liveFrame, setLiveFrame] = useState<CastFramePayload | null>(null);
   const [snapshots, setSnapshots] = useState<CastSnapshot[]>([]);
-  const [thumbs, setThumbs] = useState<Record<string, string>>({});
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [capturing, setCapturing] = useState(false);
   const [copied, setCopied] = useState(false);
   const [sight, setSight] = useState<CastSightState | null>(null);
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
-  const fetchedIds = useRef(new Set<string>());
+  const imgRef = useRef<HTMLImageElement | null>(null);
 
-  const refreshLive = useCallback(() => {
-    getCastLatestFrame().then(
-      (frame) => {
-        if (frame) setLiveFrame(frame);
-      },
-      () => {},
-    );
-  }, []);
+  const loopbackBaseUrl = status.loopbackBaseUrl;
+  const streamToken = status.streamToken;
+  const liveMjpegUrl =
+    loopbackBaseUrl && streamToken
+      ? `${loopbackBaseUrl}/loopback/${encodeURIComponent(streamToken)}/stream.mjpeg`
+      : null;
+
+  const snapshotUrl = useCallback(
+    (id: string): string | null =>
+      loopbackBaseUrl && streamToken
+        ? `${loopbackBaseUrl}/loopback/${encodeURIComponent(streamToken)}/snap/${encodeURIComponent(id)}`
+        : null,
+    [loopbackBaseUrl, streamToken],
+  );
 
   const refreshSnapshots = useCallback(() => {
     listCastSnapshots().then(
       (list) => {
         setSnapshots(list);
-        for (const snap of list) {
-          if (fetchedIds.current.has(snap.id)) continue;
-          fetchedIds.current.add(snap.id);
-          getCastSnapshot(snap.id).then(
-            ({ snapshot, dataBase64 }) => {
-              const uri = `data:${snapshot.mimeType};base64,${dataBase64}`;
-              setThumbs((prev) => ({ ...prev, [snapshot.id]: uri }));
-            },
-            () => {
-              fetchedIds.current.delete(snap.id);
-            },
-          );
-        }
       },
       () => {},
     );
   }, []);
 
   useEffect(() => {
-    refreshLive();
     refreshSnapshots();
-  }, [frameTick, status.snapshotCount, refreshLive, refreshSnapshots]);
+  }, [status.snapshotCount, status.frameSeq, refreshSnapshots]);
 
   // Self-subscribe to live Proactive Teacher Sight updates + initial load.
   useEffect(() => {
@@ -182,8 +169,6 @@ export function CastStage(props: CastStageProps) {
     try {
       await clearCastSnapshots();
       setSnapshots([]);
-      setThumbs({});
-      fetchedIds.current.clear();
       setSelectedId(null);
     } catch (error) {
       notify(errorText(error), 'bad');
@@ -228,13 +213,32 @@ export function CastStage(props: CastStageProps) {
   };
 
   const selectedSnap = selectedId ? snapshots.find((s) => s.id === selectedId) ?? null : null;
-  const activeSrc = selectedSnap
-    ? thumbs[selectedSnap.id] ?? null
-    : liveFrame
-      ? `data:${liveFrame.mimeType};base64,${liveFrame.dataBase64}`
-      : null;
+  const selectedSnapSrc = selectedSnap ? snapshotUrl(selectedSnap.id) : null;
+  const hasLiveFrame = status.frameSeq > 0 || frameTick > 0;
+  const showLiveMjpeg = Boolean(!selectedSnap && hasLiveFrame && liveMjpegUrl);
 
-  const deviceLabel = status.connectedDevice ?? liveFrame?.deviceName ?? null;
+  // CRITICAL WebKit cleanup: explicitly clear `img.src = ''` on unmount or when switching
+  // away from the live MJPEG stream so WebKit immediately closes the multipart HTTP socket
+  // instead of pinning one of its 6 per-origin connections.
+  useEffect(() => {
+    const img = imgRef.current;
+    if (!showLiveMjpeg || !liveMjpegUrl) {
+      if (img) {
+        img.src = '';
+      }
+      return;
+    }
+    if (img && img.getAttribute('src') !== liveMjpegUrl) {
+      img.src = liveMjpegUrl;
+    }
+    return () => {
+      if (img) {
+        img.src = '';
+      }
+    };
+  }, [showLiveMjpeg, liveMjpegUrl]);
+
+  const deviceLabel = status.connectedDevice ?? snapshots[snapshots.length - 1]?.deviceName ?? null;
   const sightLabel = status.sightEnabled
     ? t('cast.watchingEvery', { seconds: status.captureIntervalSecs })
     : t('cast.sightPaused');
@@ -277,7 +281,7 @@ export function CastStage(props: CastStageProps) {
     }
   })();
 
-  const hasScreen = Boolean(activeSrc || snapshots.length > 0);
+  const hasScreen = Boolean(hasLiveFrame || snapshots.length > 0);
 
   return (
     <section class="cast-stage" aria-label={t('cast.receive')}>
@@ -313,7 +317,7 @@ export function CastStage(props: CastStageProps) {
           <button
             type="button"
             class="button small"
-            disabled={!liveFrame || capturing}
+            disabled={!hasLiveFrame || capturing}
             onClick={() => void handleCapture()}
           >
             {t('cast.captureNow')}
@@ -326,17 +330,30 @@ export function CastStage(props: CastStageProps) {
       </header>
 
       <div class="cast-viewport">
-        {activeSrc ? (
+        {selectedSnap && selectedSnapSrc ? (
           <div class="cast-frame-wrap">
-            <img class="cast-frame-img" src={activeSrc} alt={deviceLabel ?? t('cast.receive')} />
-            {selectedSnap && (
-              <div class="cast-overlay-bar">
-                <span>{t('cast.viewingSnapshot', { seq: selectedSnap.seq })}</span>
-                <button type="button" class="button small" onClick={() => setSelectedId(null)}>
-                  {t('cast.backToLive')}
-                </button>
-              </div>
-            )}
+            <img
+              key={selectedSnap.id}
+              class="cast-frame-img"
+              src={selectedSnapSrc}
+              alt={deviceLabel ?? t('cast.receive')}
+            />
+            <div class="cast-overlay-bar">
+              <span>{t('cast.viewingSnapshot', { seq: selectedSnap.seq })}</span>
+              <button type="button" class="button small" onClick={() => setSelectedId(null)}>
+                {t('cast.backToLive')}
+              </button>
+            </div>
+          </div>
+        ) : showLiveMjpeg && liveMjpegUrl ? (
+          <div class="cast-frame-wrap">
+            <img
+              key="live-mjpeg"
+              ref={imgRef}
+              class="cast-frame-img"
+              src={liveMjpegUrl}
+              alt={deviceLabel ?? t('cast.receive')}
+            />
           </div>
         ) : (
           <div class="cast-pair-card">
@@ -507,23 +524,26 @@ export function CastStage(props: CastStageProps) {
         </div>
         {snapshots.length > 0 && (
           <div class="cast-strip" role="list">
-            {snapshots.map((snap) => (
-              <button
-                key={snap.id}
-                type="button"
-                role="listitem"
-                class={`cast-thumb ${selectedId === snap.id ? 'selected' : ''}`}
-                onClick={() => setSelectedId((cur) => (cur === snap.id ? null : snap.id))}
-                title={`#${snap.seq} · ${snap.deviceName}`}
-              >
-                {thumbs[snap.id] ? (
-                  <img src={thumbs[snap.id]} alt={`#${snap.seq}`} />
-                ) : (
-                  <span class="cast-thumb-loading">#{snap.seq}</span>
-                )}
-                <span class="cast-thumb-badge">#{snap.seq}</span>
-              </button>
-            ))}
+            {snapshots.map((snap) => {
+              const thumbSrc = snapshotUrl(snap.id);
+              return (
+                <button
+                  key={snap.id}
+                  type="button"
+                  role="listitem"
+                  class={`cast-thumb ${selectedId === snap.id ? 'selected' : ''}`}
+                  onClick={() => setSelectedId((cur) => (cur === snap.id ? null : snap.id))}
+                  title={`#${snap.seq} · ${snap.deviceName}`}
+                >
+                  {thumbSrc ? (
+                    <img src={thumbSrc} alt={`#${snap.seq}`} loading="lazy" />
+                  ) : (
+                    <span class="cast-thumb-loading">#{snap.seq}</span>
+                  )}
+                  <span class="cast-thumb-badge">#{snap.seq}</span>
+                </button>
+              );
+            })}
           </div>
         )}
       </footer>
