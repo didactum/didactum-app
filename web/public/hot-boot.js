@@ -1,10 +1,11 @@
-// Seamless zero-restart hot-update bootloader for Tauri WebView.
-// Runs before the compiled-in module entry while preserving tauri://localhost origin & IPC.
+// Seamless zero-restart hot-update bootloader for Tauri WebView and headless browser mode.
+// Runs before the compiled-in module entry while preserving app origin & IPC.
 (() => {
-  if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return;
+  if (typeof window === 'undefined') return;
 
-  const ORIGIN = 'didactum-hot://localhost';
-  const TIMEOUT_MS = 300;
+  const isTauri = '__TAURI_INTERNALS__' in window;
+  const ORIGIN = isTauri ? 'didactum-hot://localhost' : '/__hot';
+  const TIMEOUT_MS = 2000;
   const safePath = (p) =>
     typeof p === 'string' &&
     p.length > 0 &&
@@ -15,9 +16,17 @@
 
   const notifyBootFailed = (reason) => {
     try {
-      const internals = window.__TAURI_INTERNALS__;
-      if (internals && typeof internals.invoke === 'function') {
-        void Promise.resolve(internals.invoke('app_hot_boot_failed', { reason })).catch(() => {});
+      if (isTauri) {
+        const internals = window.__TAURI_INTERNALS__;
+        if (internals && typeof internals.invoke === 'function') {
+          void Promise.resolve(internals.invoke('app_hot_boot_failed', { reason })).catch(() => {});
+        }
+      } else {
+        void fetch('/api/cmd/app_hot_boot_failed', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ reason }),
+        }).catch(() => {});
       }
     } catch {
       // Best-effort rollback signal.

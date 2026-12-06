@@ -17,7 +17,7 @@ declare global {
 const isHotBundle =
   typeof import.meta !== 'undefined' &&
   typeof import.meta.url === 'string' &&
-  import.meta.url.startsWith('didactum-hot:');
+  (import.meta.url.startsWith('didactum-hot:') || import.meta.url.includes('/__hot/web/'));
 
 async function boot() {
   if (!isHotBundle && typeof window !== 'undefined' && window.__DIDACTUM_HOT_READY__) {

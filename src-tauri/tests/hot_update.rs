@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use didactum_desktop_lib::commands::dispatch_command;
+use didactum_desktop_lib::headless::HeadlessServer;
 use didactum_desktop_lib::hot_update::{HotBundleManager, HotStartupOutcome};
 use didactum_desktop_lib::state::{AppEvent, AppState, AppStateConfig};
 use didactum_desktop_lib::updater::{self, StagedOutcome, Tools, Updater};
@@ -728,10 +729,21 @@ async fn automatic_rollback_triggers_when_hot_bundle_fails_to_confirm_boot_ok() 
     assert_eq!(first.status, 200);
     assert!(first.rolled_back_version.is_none());
 
-    // Boot attempt #2 (reload/restart without boot_ok): AUTOMATIC ROLLBACK!
+    // Boot attempt #2 (e.g. duplicate manifest fetch or single slow wake):
+    // MUST NOT false-positive rollback! (pending_boot.attempts becomes 2).
     let second = state.serve_hot_protocol("/manifest.json");
-    assert_eq!(second.status, 404);
-    assert_eq!(second.rolled_back_version.as_deref(), Some("99.3.0"));
+    assert_eq!(
+        second.status, 200,
+        "a single duplicate manifest fetch must NOT trigger false-positive rollback"
+    );
+    assert!(second.rolled_back_version.is_none());
+    assert!(state.hot_updates.active_pointer().is_some());
+
+    // Boot attempt #3 (attempts == 2 >= MAX_UNCONFIRMED_BOOT_ATTEMPTS without boot_ok):
+    // AUTOMATIC ROLLBACK!
+    let third = state.serve_hot_protocol("/manifest.json");
+    assert_eq!(third.status, 404);
+    assert_eq!(third.rolled_back_version.as_deref(), Some("99.3.0"));
     assert!(
         state.hot_updates.active_pointer().is_none(),
         "active.json must be cleared on rollback"
@@ -820,4 +832,345 @@ async fn newer_native_binary_automatically_supersedes_and_prunes_older_hot_bundl
         "superseded older hot bundle directory should be pruned automatically"
     );
     assert_eq!(manager.serve_protocol_request("/manifest.json", &slot).status, 404);
+}
+
+#[tokio::test]
+async fn startup_sync_tolerates_two_unconfirmed_attempts_before_auto_rollback() {
+    let tmp = TempDir::new("startup-attempts-2");
+    let data_dir = tmp.path().join("data");
+    let manager = HotBundleManager::new(&data_dir);
+    let slot = content::new_runtime_override_slot();
+
+    let (bundle_bytes, bundle_sha) = build_hot_bundle_tar_gz(
+        tmp.path(),
+        "99.4.0",
+        "0.2.0",
+        b"/* HOT-RT-99-4 */",
+        b"/* HOT-KJS-99-4 */",
+        b"/* HOT-KCSS-99-4 */",
+        b"console.log('99.4.0');",
+        b"body{}",
+    );
+    let dist = tmp.path().join("dist");
+    std::fs::create_dir_all(&dist).unwrap();
+    std::fs::write(dist.join("hot-bundle.tar.gz"), &bundle_bytes).unwrap();
+    let manifest = updater::Manifest::parse(json!({
+        "version": "99.4.0",
+        "sha256": "d".repeat(64),
+        "url": "Didactum.app.tar.gz",
+        "hotUrl": "hot-bundle.tar.gz",
+        "hotSha256": bundle_sha,
+        "hotSize": bundle_bytes.len(),
+        "minNativeVersion": "0.2.0"
+    }))
+    .unwrap();
+    let source = updater::resolve_source(None, Some(&dist.display().to_string()), None)
+        .unwrap()
+        .unwrap();
+
+    let staged = manager.stage(&source, &manifest, true).await.unwrap();
+    manager.activate_staged(&staged, &slot).unwrap();
+
+    // Attempt 1 (attempts 0 -> 1): survives!
+    assert!(matches!(
+        manager.startup_sync("0.2.0", &slot),
+        HotStartupOutcome::Loaded { ref version, .. } if version == "99.4.0"
+    ));
+    assert!(manager.active_pointer().is_some());
+
+    // Attempt 2 (attempts 1 -> 2): survives (mutation-proof against `attempts >= 1`)!
+    assert!(matches!(
+        manager.startup_sync("0.2.0", &slot),
+        HotStartupOutcome::Loaded { ref version, .. } if version == "99.4.0"
+    ));
+    assert!(manager.active_pointer().is_some());
+
+    // Attempt 3 (attempts == 2 >= 2): rolls back cleanly!
+    assert_eq!(
+        manager.startup_sync("0.2.0", &slot),
+        HotStartupOutcome::RolledBack {
+            version: "99.4.0".into(),
+            reason: "unconfirmed_boot".into(),
+        }
+    );
+    assert!(manager.active_pointer().is_none());
+    assert!(content::read_runtime_override(&slot).is_none());
+}
+
+#[tokio::test]
+async fn headless_mirrors_hot_bundle_under_slash_hot_with_containment_and_rollback() {
+    let tmp = TempDir::new("headless-parity");
+    let data_dir = tmp.path().join("data");
+    let web_dist = tmp.path().join("web_dist");
+    std::fs::create_dir_all(&web_dist).unwrap();
+    std::fs::write(web_dist.join("index.html"), "<!doctype html><html></html>").unwrap();
+
+    let cfg = AppStateConfig {
+        data_dir: data_dir.clone(),
+        extra_app_origins: Vec::new(),
+        external_omlx_url: Some("http://127.0.0.1:1".into()),
+        external_omlx_api_key: None,
+        omlx_binary_override: None,
+    };
+    let server = HeadlessServer::spawn("127.0.0.1:0", web_dist, cfg)
+        .await
+        .expect("spawn headless");
+
+    // No hot bundle active yet -> fast 404.
+    let (st_before, _) = http_get(server.url(), "/__hot/manifest.json").await;
+    assert_eq!(st_before, 404);
+
+    let (bundle_bytes, bundle_sha) = build_hot_bundle_tar_gz(
+        tmp.path(),
+        "99.5.0",
+        "0.2.0",
+        b"/* HEADLESS-HOT-RT */",
+        b"/* HEADLESS-HOT-KJS */",
+        b"/* HEADLESS-HOT-KCSS */",
+        b"console.log('HEADLESS_HOT_WEB_ENTRY');",
+        b":root { --headless-hot: 1; }",
+    );
+    let dist = tmp.path().join("dist");
+    std::fs::create_dir_all(&dist).unwrap();
+    std::fs::write(dist.join("hot-bundle.tar.gz"), &bundle_bytes).unwrap();
+    std::fs::write(
+        dist.join("latest.json"),
+        serde_json::to_vec(&json!({
+            "version": "99.5.0",
+            "sha256": "e".repeat(64),
+            "url": "Didactum.app.tar.gz",
+            "hotUrl": "hot-bundle.tar.gz",
+            "hotSha256": bundle_sha,
+            "hotSize": bundle_bytes.len(),
+            "minNativeVersion": "0.2.0"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    dispatch_command(
+        server.state(),
+        "app_update_set_source",
+        json!({ "source": dist.display().to_string() }),
+    )
+    .await
+    .unwrap();
+    dispatch_command(server.state(), "app_update_stage", json!({}))
+        .await
+        .unwrap();
+    dispatch_command(server.state(), "app_update_apply", json!({}))
+        .await
+        .unwrap();
+
+    // First and second manifest fetches BOTH return 200 (threshold >= 2).
+    let (st1, body1) = http_get(server.url(), "/__hot/manifest.json").await;
+    assert_eq!(st1, 200);
+    let parsed: serde_json::Value = serde_json::from_str(&body1).unwrap();
+    assert_eq!(parsed["entryJs"], "assets/index-hot.js");
+
+    let (st2, _) = http_get(server.url(), "/__hot/manifest.json").await;
+    assert_eq!(st2, 200);
+
+    let (st_js, body_js) = http_get(server.url(), "/__hot/web/assets/index-hot.js").await;
+    assert_eq!(st_js, 200);
+    assert!(body_js.contains("HEADLESS_HOT_WEB_ENTRY"));
+
+    // Traversal attempts MUST be rejected identically to didactum-hot://.
+    let (st_trav1, _) = http_get(server.url(), "/__hot/web/../../active.json").await;
+    assert_eq!(st_trav1, 400);
+    let (st_trav2, _) = http_get(server.url(), "/__hot/web/%2e%2e/manifest.json").await;
+    assert_eq!(st_trav2, 400);
+
+    // Explicit boot failure rolls back cleanly and `/__hot/manifest.json` returns 404 again.
+    let rolled = dispatch_command(
+        server.state(),
+        "app_hot_boot_failed",
+        json!({ "reason": "headless_test_rollback" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rolled["rolledBack"], true);
+
+    let (st_after, _) = http_get(server.url(), "/__hot/manifest.json").await;
+    assert_eq!(st_after, 404);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn hot_bundle_extracts_verifies_and_rolls_back_skills_and_cast_web_html() {
+    let tmp = TempDir::new("skills-and-cast");
+    let data_dir = tmp.path().join("data");
+    let state = init_test_state(&data_dir).await;
+
+    assert!(state.hot_updates.active_skills_dir().is_none());
+    assert!(state.hot_updates.active_cast_web_html().is_none());
+    let compiled_cast_html = state.cast.cast_web_html();
+    assert!(!compiled_cast_html.contains("HOT_CAST_SENDER_V99"));
+
+    // Build a hot bundle that includes skills/*.md and cast/cast_web.html.
+    let stage = tmp.path().join("skills-cast-src");
+    std::fs::create_dir_all(stage.join("web/assets")).unwrap();
+    std::fs::create_dir_all(stage.join("runtime")).unwrap();
+    std::fs::create_dir_all(stage.join("skills")).unwrap();
+    std::fs::create_dir_all(stage.join("cast")).unwrap();
+
+    let entry_js = b"console.log('hot-skills-cast');";
+    let entry_css = b":root{}";
+    let rt_js = b"/* RT */";
+    let kit_js = b"/* KJS */";
+    let kit_css = b"/* KCSS */";
+    let skill_md = b"# Lab Coach Skill\nGuide learners through experiments.\n";
+    let cast_html = b"<!doctype html><html><body>HOT_CAST_SENDER_V99</body></html>";
+
+    std::fs::write(stage.join("web/assets/index-hot.js"), entry_js).unwrap();
+    std::fs::write(stage.join("web/assets/index-hot.css"), entry_css).unwrap();
+    std::fs::write(stage.join("runtime/runtime.js"), rt_js).unwrap();
+    std::fs::write(stage.join("runtime/kit.js"), kit_js).unwrap();
+    std::fs::write(stage.join("runtime/kit.css"), kit_css).unwrap();
+    std::fs::write(stage.join("skills/lab-coach.md"), skill_md).unwrap();
+    std::fs::write(stage.join("cast/cast_web.html"), cast_html).unwrap();
+
+    let files = json!({
+        "web/assets/index-hot.js": sha256_hex(entry_js),
+        "web/assets/index-hot.css": sha256_hex(entry_css),
+        "runtime/runtime.js": sha256_hex(rt_js),
+        "runtime/kit.js": sha256_hex(kit_js),
+        "runtime/kit.css": sha256_hex(kit_css),
+        "skills/lab-coach.md": sha256_hex(skill_md),
+        "cast/cast_web.html": sha256_hex(cast_html),
+    });
+    let manifest_json = json!({
+        "version": "99.6.0",
+        "buildSha": "feedface1234",
+        "minNativeVersion": "0.2.0",
+        "entryJs": "assets/index-hot.js",
+        "entryCss": "assets/index-hot.css",
+        "skills": ["skills/lab-coach.md"],
+        "castWebHtml": "cast/cast_web.html",
+        "files": files,
+    });
+    std::fs::write(
+        stage.join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest_json).unwrap(),
+    )
+    .unwrap();
+
+    let dist = tmp.path().join("dist");
+    std::fs::create_dir_all(&dist).unwrap();
+    let archive_path = dist.join("hot-bundle.tar.gz");
+    let status = std::process::Command::new("/usr/bin/tar")
+        .env("COPYFILE_DISABLE", "1")
+        .args(["-czf"])
+        .arg(&archive_path)
+        .arg("-C")
+        .arg(&stage)
+        .args(["manifest.json", "web", "runtime", "skills", "cast"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let bundle_bytes = std::fs::read(&archive_path).unwrap();
+    let bundle_sha = sha256_hex(&bundle_bytes);
+    std::fs::write(
+        dist.join("latest.json"),
+        serde_json::to_vec(&json!({
+            "version": "99.6.0",
+            "sha256": "f".repeat(64),
+            "url": "Didactum.app.tar.gz",
+            "hotUrl": "hot-bundle.tar.gz",
+            "hotSha256": bundle_sha,
+            "hotSize": bundle_bytes.len(),
+            "minNativeVersion": "0.2.0"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    dispatch_command(
+        &state,
+        "app_update_set_source",
+        json!({ "source": dist.display().to_string() }),
+    )
+    .await
+    .unwrap();
+    dispatch_command(&state, "app_update_stage", json!({}))
+        .await
+        .unwrap();
+    dispatch_command(&state, "app_update_apply", json!({}))
+        .await
+        .unwrap();
+
+    // Verify skills directory & Cast web sender HTML are immediately live!
+    let skills_dir = state
+        .hot_updates
+        .active_skills_dir()
+        .expect("expected active skills dir");
+    let loaded_skill = std::fs::read_to_string(skills_dir.join("lab-coach.md")).unwrap();
+    assert!(loaded_skill.contains("Lab Coach Skill"));
+
+    let hot_cast_html = state
+        .hot_updates
+        .active_cast_web_html()
+        .expect("expected active cast_web.html");
+    assert!(hot_cast_html.contains("HOT_CAST_SENDER_V99"));
+    assert!(
+        state.cast.cast_web_html().contains("HOT_CAST_SENDER_V99"),
+        "CastReceiver must immediately serve hot-swapped cast_web.html"
+    );
+
+    // Tampered cast/cast_web.html hash inside a new bundle MUST be rejected during staging.
+    let bad_dist = tmp.path().join("bad-dist");
+    std::fs::create_dir_all(&bad_dist).unwrap();
+    std::fs::write(stage.join("cast/cast_web.html"), b"<html>TAMPERED</html>").unwrap();
+    let bad_archive = bad_dist.join("hot-bundle.tar.gz");
+    let bad_status = std::process::Command::new("/usr/bin/tar")
+        .env("COPYFILE_DISABLE", "1")
+        .args(["-czf"])
+        .arg(&bad_archive)
+        .arg("-C")
+        .arg(&stage)
+        .args(["manifest.json", "web", "runtime", "skills", "cast"])
+        .status()
+        .unwrap();
+    assert!(bad_status.success());
+    let bad_bytes = std::fs::read(&bad_archive).unwrap();
+    let bad_sha = sha256_hex(&bad_bytes);
+    let bad_manifest = updater::Manifest::parse(json!({
+        "version": "99.6.0",
+        "sha256": "f".repeat(64),
+        "url": "Didactum.app.tar.gz",
+        "hotUrl": "hot-bundle.tar.gz",
+        "hotSha256": bad_sha,
+        "hotSize": bad_bytes.len(),
+        "minNativeVersion": "0.2.0"
+    }))
+    .unwrap();
+    let bad_source = updater::resolve_source(None, Some(&bad_dist.display().to_string()), None)
+        .unwrap()
+        .unwrap();
+    let err = state
+        .hot_updates
+        .stage(&bad_source, &bad_manifest, true)
+        .await
+        .unwrap_err();
+    assert!(
+        err.message.contains("cast/cast_web.html") && err.message.contains("SHA-256"),
+        "expected SHA-256 rejection for tampered cast_web.html, got: {}",
+        err.message
+    );
+
+    // Rollback MUST cleanly restore compiled-in cast_web.html and clear skills override.
+    dispatch_command(
+        &state,
+        "app_hot_boot_failed",
+        json!({ "reason": "rollback_skills_and_cast" }),
+    )
+    .await
+    .unwrap();
+    assert!(state.hot_updates.active_skills_dir().is_none());
+    assert!(state.hot_updates.active_cast_web_html().is_none());
+    assert_eq!(state.cast.cast_web_html(), compiled_cast_html);
+
+    state.shutdown().await;
 }

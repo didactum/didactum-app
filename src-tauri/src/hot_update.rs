@@ -26,6 +26,10 @@ pub const MAX_HOT_ARCHIVE_BYTES: u64 = 32 * 1024 * 1024;
 pub const MAX_HOT_UNPACKED_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum number of entries allowed inside a hot bundle tar archive.
 pub const MAX_HOT_ENTRIES: usize = 1024;
+/// Unconfirmed boot attempts tolerated before automatic rollback purges a live hot bundle.
+/// Requiring `>= 2` prevents a single slow wake or duplicate `manifest.json` fetch from
+/// falsely rolling back a healthy live update.
+pub const MAX_UNCONFIRMED_BOOT_ATTEMPTS: u32 = 2;
 
 const HOT_BUNDLES_DIR: &str = "hot-bundles";
 const STAGED_DIR: &str = "staged";
@@ -43,6 +47,10 @@ pub struct HotBundleManifest {
     pub entry_js: String,
     #[serde(default)]
     pub entry_css: Option<String>,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub cast_web_html: Option<String>,
     #[serde(default)]
     pub files: BTreeMap<String, String>,
 }
@@ -164,6 +172,58 @@ impl HotBundleManager {
         self.active_pointer().map(|p| p.version)
     }
 
+    /// Returns the canonical `skills/` directory inside the currently active verified hot bundle,
+    /// if present and containing at least one Markdown (`*.md`) skill file.
+    pub fn active_skills_dir(&self) -> Option<PathBuf> {
+        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let pointer = self.read_active_pointer_locked()?;
+        let bundle_root = self.bundle_dir_for(&pointer.bundle_dir).canonicalize().ok()?;
+        let skills_dir = bundle_root.join("skills");
+        let meta = std::fs::symlink_metadata(&skills_dir).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return None;
+        }
+        let canonical_skills = skills_dir.canonicalize().ok()?;
+        if !canonical_skills.starts_with(&bundle_root) {
+            return None;
+        }
+        let has_md = std::fs::read_dir(&canonical_skills)
+            .ok()?
+            .filter_map(Result::ok)
+            .any(|entry| {
+                let path = entry.path();
+                let Ok(m) = std::fs::symlink_metadata(&path) else {
+                    return false;
+                };
+                !m.file_type().is_symlink()
+                    && m.is_file()
+                    && path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+            });
+        has_md.then_some(canonical_skills)
+    }
+
+    /// Returns the hot-swapped `cast/cast_web.html` sender page from the currently active verified
+    /// hot bundle, if present and non-empty.
+    pub fn active_cast_web_html(&self) -> Option<String> {
+        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let pointer = self.read_active_pointer_locked()?;
+        let bundle_root = self.bundle_dir_for(&pointer.bundle_dir).canonicalize().ok()?;
+        let cast_path = bundle_root.join("cast").join("cast_web.html");
+        let meta = std::fs::symlink_metadata(&cast_path).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return None;
+        }
+        let canonical_cast = cast_path.canonicalize().ok()?;
+        if !canonical_cast.starts_with(&bundle_root) {
+            return None;
+        }
+        let html = std::fs::read_to_string(&canonical_cast).ok()?;
+        (!html.trim().is_empty()).then_some(html)
+    }
+
     /// Runs both startup guards (Native-Wins Guard and Automatic Rollback Guard) and, if an
     /// active verified hot bundle survives, loads its Study Kit runtime override immediately.
     pub fn startup_sync(
@@ -204,10 +264,10 @@ impl HotBundleManager {
             };
         }
 
-        // Automatic Rollback Guard: if `pending_boot` was already attempted once and never
-        // confirmed via `app_hot_boot_ok`, deactivate and roll back to compiled-in assets.
+        // Automatic Rollback Guard: if `pending_boot` reached `MAX_UNCONFIRMED_BOOT_ATTEMPTS`
+        // without confirmation via `app_hot_boot_ok`, deactivate and roll back to compiled-in assets.
         if let Some(mut pending) = self.read_pending_boot_locked() {
-            if pending.attempts >= 1 {
+            if pending.attempts >= MAX_UNCONFIRMED_BOOT_ATTEMPTS {
                 let version = pointer.version.clone();
                 let bad_dir = self.bundle_dir_for(&pointer.bundle_dir);
                 self.clear_active_locked();
@@ -483,13 +543,16 @@ impl HotBundleManager {
         }
     }
 
-    /// Serves a `didactum-hot://localhost/...` request strictly from the active verified hot bundle.
+    /// Serves a hot-bundle asset request (`/manifest.json` or `/web/<path>`) strictly from the
+    /// active verified hot bundle. Shared by both Tauri's `didactum-hot://` custom protocol and
+    /// `didactum_headless`'s `/__hot/*` mirror.
     ///
     /// Enforces:
-    /// - Automatic rollback guard on `/manifest.json` if `pending_boot` was never confirmed.
+    /// - Automatic rollback guard on `/manifest.json` after `MAX_UNCONFIRMED_BOOT_ATTEMPTS`
+    ///   unconfirmed fetches.
     /// - Canonical path containment under `<active_dir>/web` with zero traversal or symlinks.
     /// - 404 whenever no active hot bundle exists.
-    pub fn serve_protocol_request(
+    pub fn serve_request(
         &self,
         uri_path: &str,
         runtime_slot: &RuntimeAssetsSlot,
@@ -503,7 +566,7 @@ impl HotBundleManager {
             };
             // Automatic rollback guard on repeated unconfirmed WebView boot/reload.
             if let Some(mut pending) = self.read_pending_boot_locked() {
-                if pending.attempts >= 1 {
+                if pending.attempts >= MAX_UNCONFIRMED_BOOT_ATTEMPTS {
                     let rolled_version = pointer.version.clone();
                     let bad_dir = self.bundle_dir_for(&pointer.bundle_dir);
                     self.clear_active_locked();
@@ -568,6 +631,15 @@ impl HotBundleManager {
         }
 
         not_found(None)
+    }
+
+    /// Alias for [`Self::serve_request`] used by Tauri's `didactum-hot://` URI scheme handler.
+    pub fn serve_protocol_request(
+        &self,
+        uri_path: &str,
+        runtime_slot: &RuntimeAssetsSlot,
+    ) -> HotProtocolResponse {
+        self.serve_request(uri_path, runtime_slot)
     }
 
     fn bundle_dir_for(&self, dir_name: &str) -> PathBuf {
@@ -1134,6 +1206,102 @@ fn validate_extracted_bundle(
         if !meta.is_file() || meta.len() == 0 {
             return Err(integrity(format!("hot bundle has empty or invalid {required}")));
         }
+    }
+
+    // Validate optional hot-swappable skills (`skills/*.md`).
+    for skill in &manifest.skills {
+        let safe_rel = validate_relative_subpath(skill).ok_or_else(|| {
+            integrity(format!("hot bundle manifest has unsafe skill path '{skill}'"))
+        })?;
+        let mut comps = safe_rel.components();
+        let is_skill_md = matches!(comps.next(), Some(Component::Normal(p)) if p == "skills")
+            && comps.next().is_some()
+            && comps.next().is_none()
+            && safe_rel
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("md"));
+        if !is_skill_md {
+            return Err(integrity(format!(
+                "hot bundle skill '{skill}' must be a Markdown file under skills/"
+            )));
+        }
+        let full = dir.join(&safe_rel);
+        let meta = std::fs::symlink_metadata(&full)
+            .map_err(|_| integrity(format!("hot bundle is missing skill '{skill}'")))?;
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
+            return Err(integrity(format!(
+                "hot bundle skill '{skill}' is empty or invalid"
+            )));
+        }
+        if !manifest.files.contains_key(skill) {
+            return Err(integrity(format!(
+                "hot bundle skill '{skill}' is missing from manifest.files SHA-256 map"
+            )));
+        }
+    }
+
+    // Validate optional hot-swappable Cast web sender (`cast/cast_web.html`).
+    if let Some(cast_rel) = manifest
+        .cast_web_html
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let safe_rel = validate_relative_subpath(cast_rel).ok_or_else(|| {
+            integrity(format!(
+                "hot bundle manifest has unsafe castWebHtml path '{cast_rel}'"
+            ))
+        })?;
+        if safe_rel != Path::new("cast/cast_web.html") {
+            return Err(integrity(format!(
+                "hot bundle castWebHtml must be 'cast/cast_web.html', got '{cast_rel}'"
+            )));
+        }
+        let full = dir.join(&safe_rel);
+        let meta = std::fs::symlink_metadata(&full)
+            .map_err(|_| integrity(format!("hot bundle is missing '{cast_rel}'")))?;
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
+            return Err(integrity(format!(
+                "hot bundle '{cast_rel}' is empty or invalid"
+            )));
+        }
+        std::fs::read_to_string(&full)
+            .map_err(|_| integrity(format!("hot bundle '{cast_rel}' is not valid UTF-8")))?;
+        if !manifest.files.contains_key(cast_rel) {
+            return Err(integrity(format!(
+                "hot bundle '{cast_rel}' is missing from manifest.files SHA-256 map"
+            )));
+        }
+    }
+
+    // Ensure any extracted `skills/*.md` or `cast/cast_web.html` on disk is SHA-256 verified.
+    let skills_dir = dir.join("skills");
+    if skills_dir.is_dir() {
+        let entries = std::fs::read_dir(&skills_dir).map_err(|e| {
+            ApiError::internal(format!("cannot inspect {}: {e}", skills_dir.display()))
+        })?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+            {
+                let key = format!("skills/{}", entry.file_name().to_string_lossy());
+                if !manifest.files.contains_key(&key) {
+                    return Err(integrity(format!(
+                        "hot bundle skill '{key}' must be SHA-256 verified in manifest.files"
+                    )));
+                }
+            }
+        }
+    }
+    let cast_file = dir.join("cast").join("cast_web.html");
+    if cast_file.exists() && !manifest.files.contains_key("cast/cast_web.html") {
+        return Err(integrity(
+            "hot bundle 'cast/cast_web.html' must be SHA-256 verified in manifest.files".into(),
+        ));
     }
 
     // Verify per-file checksums if declared in `manifest.files`.
