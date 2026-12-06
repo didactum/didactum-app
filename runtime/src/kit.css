@@ -46,14 +46,23 @@
 }
 
 :where(*, *::before, *::after) { box-sizing: border-box; }
+:where(html) { display: flex; min-height: 100%; background: var(--dk-bg); }
 :where(body) {
-  margin: 0 auto;
-  max-width: 46rem;
-  padding: clamp(1rem, 4vw, 2.5rem);
+  width: 100%;
+  max-width: min(64rem, 100%);
+  margin: auto;
+  padding: clamp(1.25rem, 3.5vw, 2.75rem);
   background: var(--dk-bg);
   color: var(--dk-fg);
-  font: 1rem/1.65 -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  font: 1.04rem/1.65 -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   overflow-wrap: break-word;
+}
+:where(body):has(> didactum-deck):not(:has(> :not(didactum-deck, script, style, link))) {
+  max-width: none;
+  padding: 0;
+  margin: 0;
+  height: 100dvh;
+  overflow: hidden;
 }
 :where(h1, h2, h3) { line-height: 1.25; font-family: 'Iowan Old Style', Palatino, Georgia, serif; text-wrap: balance; }
 :where(h1, h2) { color: var(--dk-accent); }
@@ -119,7 +128,7 @@
 }
 
 /* Own surface and ink: inside a custom explainer card they never go white-on-white. */
-didactum-quiz, didactum-flashcards, didactum-stepper, didactum-plot {
+didactum-quiz, didactum-flashcards, didactum-stepper, didactum-plot, didactum-perspectives, .dk-lab, .dk-player {
   display: block;
   margin: 1.5rem 0;
   padding: 1rem;
@@ -129,7 +138,7 @@ didactum-quiz, didactum-flashcards, didactum-stepper, didactum-plot {
   border-radius: 14px;
 }
 :where(didactum-stepper > step, didactum-stepper > article) { display: block; }
-didactum-quiz [hidden], didactum-stepper [hidden] { display: none !important; }
+didactum-quiz [hidden], didactum-stepper [hidden], didactum-perspectives [hidden] { display: none !important; }
 
 .dk-question {
   margin-bottom: 1rem;
@@ -205,7 +214,28 @@ didactum-deck {
   background: var(--dk-bg);
   color: var(--dk-fg);
 }
-didactum-deck:fullscreen { width: 100vw; height: 100vh; max-height: none; margin: 0; border-radius: 0; aspect-ratio: auto; }
+:where(body, main, body > section, body > article) > didactum-deck,
+:where(body, main, body > section, body > article) > :is(.dk-wide, .dk-lab, .dk-player) {
+  width: min(94vw, 76rem);
+  margin-inline: calc((100% - min(94vw, 76rem)) / 2);
+}
+:where(body):has(> didactum-deck):not(:has(> :not(didactum-deck, script, style, link))) > didactum-deck {
+  width: 100%;
+  height: 100dvh;
+  max-height: none;
+  margin: 0;
+  border-radius: 0;
+  aspect-ratio: auto;
+}
+didactum-deck:fullscreen, didactum-deck.is-expanded {
+  width: 100vw;
+  height: 100dvh;
+  max-height: none;
+  margin: 0;
+  border-radius: 0;
+  aspect-ratio: auto;
+}
+didactum-deck.is-expanded { position: fixed; inset: 0; z-index: 9999; }
 didactum-deck:focus { outline: none; }
 didactum-deck[theme='parchment'], didactum-deck[theme='editorial'] {
   --dk-bg: #f5f1e8; --dk-surface: #fffdf7; --dk-fg: #15251f; --dk-muted: #44524b; --dk-accent: #5f4530;
@@ -223,9 +253,9 @@ didactum-slide {
   display: grid;
   align-content: center;
   gap: 28px;
-  padding: 64px 96px;
+  padding: 56px 88px;
   overflow: hidden;
-  font-size: 30px;
+  font-size: 32px;
   line-height: 1.4;
 }
 .dk-stage didactum-slide:not(.is-active), didactum-slide [data-notes] { display: none; }
@@ -236,16 +266,16 @@ didactum-slide :where(p, ul, ol, figure) { margin: 0; }
 didactum-slide li + li { margin-top: 0.4em; }
 didactum-slide header { grid-column: 1 / -1; }
 .dk-eyebrow { margin: 0 0 12px; color: var(--dk-accent); font-size: 18px; font-weight: 700; letter-spacing: 0.14em; text-transform: uppercase; }
-.dk-visual { display: grid; place-items: center; min-height: 0; }
-.dk-visual svg { width: 100%; height: auto; max-height: 470px; }
+.dk-visual { width: 100%; height: 100%; display: grid; place-items: center; min-height: 0; }
+.dk-visual svg { width: 100%; height: 100%; max-height: 490px; }
 didactum-slide[data-layout='hero'] { justify-items: center; text-align: center; }
-didactum-slide[data-layout='hero'] :where(h1, h2) { font-size: 88px; }
+didactum-slide[data-layout='hero'] :where(h1, h2) { font-size: 92px; max-width: 18ch; }
 didactum-slide:is([data-layout='split'], [data-layout='compare']) { grid-template-columns: 1fr 1fr; align-items: center; column-gap: 64px; }
 didactum-slide[data-layout='compare'] .dk-body { display: contents; }
 didactum-slide[data-layout='diagram'] .dk-visual svg { max-height: 430px; }
 didactum-slide[data-layout='diagram'] .dk-body { font-size: 24px; color: var(--dk-muted); }
 didactum-slide[data-layout='summary'] li::marker { content: '\2713  '; color: var(--dk-good); }
-didactum-slide :where(didactum-quiz, didactum-flashcards, didactum-stepper, didactum-plot) { margin: 0; max-height: 470px; overflow: auto; font-size: 20px; }
+didactum-slide :where(didactum-quiz, didactum-flashcards, didactum-stepper, didactum-plot, didactum-perspectives) { margin: 0; max-height: 470px; overflow: auto; font-size: 20px; }
 .dk-stage [data-build] { transition: opacity 0.4s, transform 0.4s, visibility 0.4s; }
 .dk-stage [data-build]:not(.dk-in) { visibility: hidden; opacity: 0; transform: translateY(14px); }
 .dk-bar { position: absolute; bottom: 0; left: 0; z-index: 3; height: 2px; background: var(--dk-accent); transition: width 0.3s; }
@@ -261,6 +291,40 @@ didactum-deck:hover .dk-hud, .dk-hud:focus-within { opacity: 1; }
 .dk-mini { display: block; position: relative; width: 192px; margin-bottom: 0.3rem; overflow: hidden; border-radius: 6px; background: var(--dk-bg); pointer-events: none; }
 .dk-mini > * { height: 720px; transform-origin: 0 0; animation: none; }
 .dk-ph { min-height: 160px; border-radius: 14px; background: var(--dk-surface); }
+
+/* Perspectives multi-lens switcher & interactive lab/player primitives */
+.dk-persp-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  width: fit-content;
+  max-width: 100%;
+  margin-bottom: 1rem;
+  padding: 0.25rem;
+  border: 1px solid var(--dk-line);
+  border-radius: 99px;
+  background: var(--dk-bg);
+}
+.dk-persp-tab {
+  min-height: 2.1rem;
+  padding: 0.3rem 0.9rem;
+  border: 0;
+  border-radius: 99px;
+  background: transparent;
+  color: var(--dk-muted);
+  font-size: 0.92rem;
+  transition: background 0.15s, color 0.15s;
+}
+.dk-persp-tab:hover { color: var(--dk-fg); }
+.dk-persp-tab[aria-selected='true'] { background: var(--dk-accent); color: var(--dk-on-accent); }
+didactum-perspectives > [role='tabpanel']:not([hidden]) { animation: dk-fade 0.22s ease-out; }
+@keyframes dk-fade { from { opacity: 0; transform: translateY(4px); } }
+
+.dk-canvas { display: block; width: 100%; touch-action: none; border-radius: 10px; background: var(--dk-bg); }
+.dk-player-bar, .dk-hud-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; margin-top: 0.75rem; }
+.dk-player-bar input[type='range'] { flex: 1 1 8rem; accent-color: var(--dk-accent); }
+.dk-player-bar button { min-height: 2.1rem; padding: 0.25rem 0.7rem; font-size: 0.9rem; }
+.dk-caption { margin: 0.6rem 0 0; min-height: 1.5em; color: var(--dk-muted); font-size: 0.95rem; text-align: center; }
 
 @media (max-width: 30rem) { .dk-row .dk-button { flex: 1 1 40%; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }

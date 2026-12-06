@@ -582,7 +582,7 @@ class Plot extends KitElement {
 
 const NEXT = ['ArrowRight', 'ArrowDown', ' ', 'PageDown'];
 const PREV = ['ArrowLeft', 'ArrowUp', 'PageUp'];
-const WIDGETS = 'didactum-quiz,didactum-flashcards,didactum-stepper,didactum-plot';
+const WIDGETS = 'didactum-quiz,didactum-flashcards,didactum-stepper,didactum-plot,didactum-perspectives';
 // Clicks and Space on these belong to them, never to the deck.
 const OWN = `a,button,input,select,textarea,label,summary,[contenteditable],${WIDGETS}`;
 
@@ -594,6 +594,7 @@ class Deck extends KitElement {
   private onHash: (() => void) | null = null;
   private onCmd: ((action: string) => void) | null = null;
   private reportTimer: ReturnType<typeof setTimeout> | null = null;
+  private cleanFit: (() => void) | null = null;
   private onDocKey = (event: KeyboardEvent) => {
     const target = event.target as Element;
     const idle = target === document.body || target === document.documentElement;
@@ -624,6 +625,8 @@ class Deck extends KitElement {
       clearTimeout(this.reportTimer);
       this.reportTimer = null;
     }
+    this.cleanFit?.();
+    this.cleanFit = null;
     if (this.owner()) sdk()?.reportDeckState?.(null);
   }
 
@@ -641,6 +644,16 @@ class Deck extends KitElement {
 
     const stage = h('div', { class: 'dk-stage' });
     stage.append(...slides);
+    // Keep the W x H reference stage centered at exact W x H on every viewport.
+    const fit = () => {
+      const w = this.clientWidth;
+      const v = this.clientHeight;
+      if (!w || !v) return;
+      const scale = Math.min(w / W, v / H);
+      this.style.setProperty('--stage-scale', String(scale));
+      stage.style.width = `${W}px`;
+      stage.style.transform = `translate(${(w - W * scale) / 2}px,${(v - H * scale) / 2}px) scale(${scale})`;
+    };
     const count = h('span', { 'aria-live': 'polite' });
     const bar = h('div', { class: 'dk-bar' });
     const notes = h('div', { class: 'dk-notes' });
@@ -652,11 +665,28 @@ class Deck extends KitElement {
       node.title = label;
       return node;
     };
+    const expand = () => {
+      this.classList.toggle('is-expanded');
+      fit();
+    };
     const full = () => {
+      if (this.classList.contains('is-expanded')) {
+        expand();
+        return;
+      }
+      if (document.fullscreenElement) {
+        document.exitFullscreen?.()?.catch?.(() => {});
+        return;
+      }
+      if (typeof this.requestFullscreen !== 'function') {
+        expand();
+        return;
+      }
       try {
-        (document.fullscreenElement ? document.exitFullscreen() : this.requestFullscreen())?.catch?.(() => {});
+        const p = this.requestFullscreen();
+        if (p && typeof p.catch === 'function') p.catch(expand);
       } catch {
-        // Fullscreen is not allowed in this frame.
+        expand();
       }
     };
     const askSlide = () => {
@@ -795,7 +825,14 @@ class Deck extends KitElement {
       if (forward || PREV.includes(key)) act = event.repeat ? () => {} : forward ? next : prev;
       else if (key === 'Home') act = () => show(0, 0);
       else if (key === 'End') act = () => show(n - 1, steps[n - 1]);
-      else if (key === 'Escape' && !(grid.hidden && notes.hidden)) act = () => (grid.hidden = notes.hidden = true);
+      else if (key === 'Escape' && (!grid.hidden || !notes.hidden || this.classList.contains('is-expanded')))
+        act = () => {
+          if (!grid.hidden || !notes.hidden) grid.hidden = notes.hidden = true;
+          else {
+            this.classList.remove('is-expanded');
+            fit();
+          }
+        };
       else if (/^[gG]$/.test(key)) act = () => overview(grid.hidden);
       else if (/^[nN]$/.test(key)) act = () => (notes.hidden = !notes.hidden);
       else if (/^[fF]$/.test(key)) act = full;
@@ -825,26 +862,364 @@ class Deck extends KitElement {
       if (Math.abs(dx) > 40) (dx < 0 ? next : prev)();
     });
 
-    // Scale the W x H reference stage to fit; wider viewports get more logical width.
-    const fit = () => {
-      const w = this.clientWidth;
-      const v = this.clientHeight;
-      if (!w || !v) return;
-      const scale = Math.min(w / W, v / H);
-      const width = Math.max(W, w / scale);
-      this.style.setProperty('--stage-scale', String(scale));
-      stage.style.width = `${width}px`;
-      stage.style.transform = `translate(${(w - width * scale) / 2}px,${(v - H * scale) / 2}px) scale(${scale})`;
-    };
     stage.style.height = `${H}px`;
-    if (typeof ResizeObserver === 'function') new ResizeObserver(fit).observe(this);
-    else window.addEventListener('resize', fit);
+    if (typeof ResizeObserver === 'function') {
+      const ro = new ResizeObserver(fit);
+      ro.observe(this);
+      this.cleanFit = () => ro.disconnect();
+    } else {
+      window.addEventListener('resize', fit);
+      this.cleanFit = () => window.removeEventListener('resize', fit);
+    }
     fit();
 
     const saved = sdk()?.store?.get('deck');
     at = -1;
     show(...((this.owner() && parse(location.hash)) || [Number.isInteger(saved) ? saved : 0, 0]));
   }
+}
+
+/* ---- perspectives ---- */
+
+let perspSeq = 0;
+
+class Perspectives extends KitElement {
+  protected build(): void {
+    const panels = Array.from(
+      this.querySelectorAll<HTMLElement>(':scope > section, :scope > [data-label], :scope > [data-title], :scope > article'),
+    );
+    if (!panels.length) throw new Error('needs <section> children');
+    const uid = `dkp-${++perspSeq}`;
+    const position = Array.from(document.querySelectorAll(this.localName)).indexOf(this);
+    const key = position > 0 ? `persp-${position + 1}` : 'persp';
+    const saved = sdk()?.store?.get(key);
+    let current = Number.isInteger(saved) ? Math.min(Math.max(saved, 0), panels.length - 1) : 0;
+
+    const tabs = panels.map((panel, index) => {
+      const label =
+        panel.dataset.label || panel.dataset.title || panel.getAttribute('title') || kitText('step', { n: index + 1 });
+      const tabId = `${uid}-t${index}`;
+      const panelId = panel.id || `${uid}-p${index}`;
+      panel.id = panelId;
+      panel.setAttribute('role', 'tabpanel');
+      panel.setAttribute('aria-labelledby', tabId);
+      const tab = button(label, 'dk-persp-tab', () => show(index, false));
+      tab.id = tabId;
+      tab.setAttribute('role', 'tab');
+      tab.setAttribute('aria-controls', panelId);
+      return tab;
+    });
+
+    const show = (index: number, focusTab: boolean) => {
+      const next = Math.min(Math.max(index, 0), panels.length - 1);
+      const changed = next !== current;
+      current = next;
+      tabs.forEach((tab, i) => {
+        const on = i === current;
+        tab.setAttribute('aria-selected', String(on));
+        tab.tabIndex = on ? 0 : -1;
+      });
+      panels.forEach((panel, i) => (panel.hidden = i !== current));
+      if (changed) {
+        sdk()?.store?.set(key, current);
+        window.dispatchEvent(new Event('resize'));
+      }
+      if (focusTab) tabs[current].focus();
+    };
+
+    const bar = h('div', { class: 'dk-persp-tabs', role: 'tablist' }, ...tabs);
+    bar.addEventListener('keydown', (event) => {
+      let next = -1;
+      if (event.key === 'ArrowRight') next = (current + 1) % panels.length;
+      else if (event.key === 'ArrowLeft') next = (current - 1 + panels.length) % panels.length;
+      else if (event.key === 'Home') next = 0;
+      else if (event.key === 'End') next = panels.length - 1;
+      if (next < 0) return;
+      event.preventDefault();
+      show(next, true);
+    });
+
+    this.prepend(bar);
+    show(current, false);
+  }
+}
+
+/* ---- animate ---- */
+
+interface AnimateState {
+  t: number;
+  dt: number;
+  w: number;
+  h: number;
+  progress: number;
+  colors: Record<string, string>;
+  playing: boolean;
+}
+
+interface AnimateOptions {
+  duration?: number;
+  loop?: boolean;
+  autoplay?: boolean;
+  reducedMotionT?: number;
+  player?: HTMLElement | string;
+  captions?: { at: number; text: string }[];
+}
+
+interface AnimateHandle {
+  play(): void;
+  pause(): void;
+  seek(t: number): void;
+  setSpeed(s: number): void;
+  destroy(): void;
+}
+
+const TOKEN_FALLBACK: Record<string, string> = {
+  bg: '#15251f',
+  surface: '#1d312a',
+  fg: '#f5f1e8',
+  muted: '#bcc7bd',
+  accent: '#f7d16c',
+  good: '#9bd9a4',
+  bad: '#f7b3a2',
+  line: '#3a4f46',
+};
+const SPEEDS = [0.5, 1, 2];
+
+function animate(
+  canvas: HTMLCanvasElement,
+  draw: (ctx: CanvasRenderingContext2D, state: AnimateState) => void,
+  opts: AnimateOptions = {},
+): AnimateHandle {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return { play() {}, pause() {}, seek() {}, setSpeed() {}, destroy() {} };
+
+  const duration = opts.duration && opts.duration > 0 ? opts.duration : 0;
+  const loop = opts.loop ?? true;
+  const autoplay = opts.autoplay ?? true;
+  const reduced = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+  const captions = opts.captions?.length ? [...opts.captions].sort((a, b) => a.at - b.at) : [];
+
+  const initW = Number(canvas.getAttribute('width')) || canvas.width || 600;
+  const initH = Number(canvas.getAttribute('height')) || canvas.height || 360;
+  let cw = initW;
+  let ch = initH;
+  let t = reduced ? (opts.reducedMotionT ?? (duration ? duration * 0.65 : 0)) : 0;
+  let speed = 1;
+  let playing = false;
+  let destroyed = false;
+  let raf = 0;
+  let last: number | null = null;
+  let lastCaption = '';
+
+  const readColors = (): Record<string, string> => {
+    const cs = getComputedStyle(canvas);
+    const out: Record<string, string> = {};
+    for (const k of Object.keys(TOKEN_FALLBACK)) {
+      out[k] = cs.getPropertyValue(`--dk-${k}`).trim() || TOKEN_FALLBACK[k];
+    }
+    return out;
+  };
+
+  const size = () => {
+    const dpr = Math.min(window.devicePixelRatio || 1, 3);
+    const rect = canvas.getBoundingClientRect();
+    cw = Math.max(1, Math.round(rect.width || canvas.clientWidth || initW));
+    ch = Math.max(1, Math.round(rect.height || canvas.clientHeight || initH));
+    const bw = Math.round(cw * dpr);
+    const bh = Math.round(ch * dpr);
+    if (canvas.width !== bw || canvas.height !== bh) {
+      canvas.width = bw;
+      canvas.height = bh;
+    }
+    ctx.setTransform?.(dpr, 0, 0, dpr, 0, 0);
+  };
+
+  const host =
+    typeof opts.player === 'string'
+      ? document.querySelector<HTMLElement>(opts.player)
+      : (opts.player ?? canvas.closest<HTMLElement>('.dk-player'));
+  const cleanups: (() => void)[] = [];
+  let playBtn: HTMLButtonElement | null = null;
+  let scrubber: HTMLInputElement | null = null;
+  let speedBtn: HTMLButtonElement | null = null;
+  let captionEl: HTMLElement | null = null;
+
+  const syncUi = () => {
+    if (playBtn) {
+      playBtn.textContent = playing ? '⏸' : '▶';
+      playBtn.setAttribute('aria-label', playing ? 'Pause' : 'Play');
+    }
+    if (scrubber) scrubber.value = String(t);
+    if (speedBtn) speedBtn.textContent = `${speed}×`;
+    if (captionEl && captions.length) {
+      let next = '';
+      for (const c of captions) {
+        if (c.at <= t) next = c.text;
+        else break;
+      }
+      if (next !== lastCaption) {
+        lastCaption = next;
+        captionEl.textContent = next;
+      }
+    }
+  };
+
+  const render = (dt: number) => {
+    if (destroyed) return;
+    const progress = duration > 0 ? Math.min(1, Math.max(0, t / duration)) : 0;
+    draw(ctx, { t, dt, w: cw, h: ch, progress, colors: readColors(), playing });
+    syncUi();
+  };
+
+  const tick = (now: number) => {
+    raf = 0;
+    if (!playing || destroyed) return;
+    const rawDt = last === null ? 0 : Math.min(Math.max((now - last) / 1000, 0), 0.1);
+    last = now;
+    const dt = rawDt * speed;
+    t += dt;
+    if (duration > 0 && t >= duration) {
+      if (loop) t %= duration;
+      else {
+        t = duration;
+        playing = false;
+      }
+    }
+    render(dt);
+    if (playing && !destroyed) raf = requestAnimationFrame(tick);
+  };
+
+  const play = () => {
+    if (destroyed || playing) return;
+    if (duration > 0 && !loop && t >= duration) t = 0;
+    playing = true;
+    last = null;
+    syncUi();
+    raf = requestAnimationFrame(tick);
+  };
+
+  const pause = () => {
+    playing = false;
+    if (raf) {
+      cancelAnimationFrame(raf);
+      raf = 0;
+    }
+    last = null;
+    syncUi();
+  };
+
+  const seek = (target: number) => {
+    if (destroyed) return;
+    t = duration > 0 ? Math.min(Math.max(target, 0), duration) : Math.max(target, 0);
+    last = null;
+    render(0);
+  };
+
+  const setSpeed = (s: number) => {
+    if (destroyed) return;
+    speed = Number.isFinite(s) && s > 0 ? s : 1;
+    syncUi();
+  };
+
+  if (host) {
+    captionEl = host.querySelector<HTMLElement>('.dk-caption');
+    if (!captionEl && captions.length) {
+      captionEl = h('p', { class: 'dk-caption', 'aria-live': 'polite' });
+      host.append(captionEl);
+      const el = captionEl;
+      cleanups.push(() => el.remove());
+    }
+    const onToggle = () => (playing ? pause() : play());
+    const onScrub = () => seek(Number(scrubber!.value));
+    const onSpeed = () => setSpeed(SPEEDS[(SPEEDS.indexOf(speed) + 1) % SPEEDS.length]);
+    let bar = host.querySelector<HTMLElement>('.dk-player-bar');
+    if (!bar) {
+      bar = h('div', { class: 'dk-player-bar' });
+      playBtn = button('▶', 'dk-button dk-quiet', onToggle);
+      bar.append(playBtn);
+      if (duration > 0) {
+        scrubber = h('input', {
+          type: 'range',
+          min: '0',
+          max: String(duration),
+          step: String(Math.max(duration / 200, 0.01)),
+          'aria-label': 'Timeline',
+        }) as HTMLInputElement;
+        scrubber.value = String(t);
+        scrubber.addEventListener('input', onScrub);
+        bar.append(scrubber);
+      }
+      speedBtn = button('1×', 'dk-button dk-quiet', onSpeed);
+      speedBtn.setAttribute('aria-label', 'Playback speed');
+      bar.append(speedBtn);
+      host.append(bar);
+      const el = bar;
+      cleanups.push(() => el.remove());
+    } else {
+      playBtn = bar.querySelector<HTMLButtonElement>('[data-action="play"], button');
+      scrubber = bar.querySelector<HTMLInputElement>('input[type="range"]');
+      speedBtn = bar.querySelector<HTMLButtonElement>('[data-action="speed"]');
+      if (playBtn) {
+        const el = playBtn;
+        el.addEventListener('click', onToggle);
+        cleanups.push(() => el.removeEventListener('click', onToggle));
+      }
+      if (scrubber) {
+        const el = scrubber;
+        el.addEventListener('input', onScrub);
+        cleanups.push(() => el.removeEventListener('input', onScrub));
+      }
+      if (speedBtn) {
+        const el = speedBtn;
+        el.addEventListener('click', onSpeed);
+        cleanups.push(() => el.removeEventListener('click', onSpeed));
+      }
+    }
+  }
+
+  const onVis = () => {
+    if (document.hidden && playing) pause();
+  };
+  document.addEventListener('visibilitychange', onVis);
+  cleanups.push(() => document.removeEventListener('visibilitychange', onVis));
+
+  const onResize = () => {
+    size();
+    render(0);
+  };
+  if (typeof ResizeObserver === 'function') {
+    const ro = new ResizeObserver(onResize);
+    ro.observe(canvas);
+    cleanups.push(() => ro.disconnect());
+  } else {
+    window.addEventListener('resize', onResize);
+    cleanups.push(() => window.removeEventListener('resize', onResize));
+  }
+
+  if (typeof MutationObserver === 'function') {
+    const mo = new MutationObserver(() => render(0));
+    mo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+    cleanups.push(() => mo.disconnect());
+  }
+
+  size();
+  if (!reduced && autoplay && !document.hidden) {
+    playing = true;
+    render(0);
+    raf = requestAnimationFrame(tick);
+  } else {
+    render(0);
+  }
+
+  const destroy = () => {
+    if (destroyed) return;
+    destroyed = true;
+    pause();
+    for (const fn of cleanups) fn();
+    cleanups.length = 0;
+  };
+
+  return { play, pause, seek, setSpeed, destroy };
 }
 
 /* ---- registration ---- */
@@ -855,12 +1230,13 @@ for (const [name, element] of [
   ['didactum-stepper', Stepper],
   ['didactum-plot', Plot],
   ['didactum-deck', Deck],
+  ['didactum-perspectives', Perspectives],
 ] as const) {
   if (!customElements.get(name)) customElements.define(name, element);
 }
 
 Object.defineProperty(window, 'DidactumKit', {
-  value: Object.freeze({ renderMath }),
+  value: Object.freeze({ renderMath, animate }),
   configurable: true,
 });
 

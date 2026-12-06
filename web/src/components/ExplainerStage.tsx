@@ -8,6 +8,7 @@ import { reportExplainer } from '../lib/telemetry';
 import type { ExplainerDetail, Showing, Subject, Theme } from '../types';
 import { Icon } from './Icons';
 import { OrganizePopover } from './OrganizePopover';
+import { StageCraftingOverlay, type StageCraftingState } from './StageCraftingOverlay';
 import { IconButton, KindBadge, MasteryRing, notify } from './ui';
 
 /** Never add allow-same-origin: the explainer is generated code. */
@@ -34,6 +35,8 @@ export interface ExplainerStageProps {
   onRepair: (prompt: string, explainer: ExplainerDetail) => void;
   /** The loaded model's family (`Qwen4`), or `Tutor`. */
   tutorName: string;
+  /** Live crafting state while the tutor builds or patches on the board. */
+  crafting?: StageCraftingState | null;
 }
 
 export function ExplainerStage(props: ExplainerStageProps) {
@@ -45,6 +48,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
   const [fault, setFault] = useState<string | null>(null);
   const [link, setLink] = useState<string | null>(null);
   const [organizing, setOrganizing] = useState(false);
+  const [frameReady, setFrameReady] = useState(false);
   const frame = useRef<HTMLIFrameElement>(null);
   const host = useRef<ExplainerHost | null>(null);
   /** One per showing received: the frame must be rebuilt even if the token repeats. */
@@ -80,6 +84,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
       (next) => {
         if (stale) return;
         generation.current += 1;
+        setFrameReady(false);
         setShowing(next);
         adopt(next.explainer);
       },
@@ -351,15 +356,26 @@ export function ExplainerStage(props: ExplainerStageProps) {
           <iframe
             key={generation.current}
             ref={frame}
+            class={frameReady ? 'is-ready' : undefined}
             title={showing.explainer.title}
             sandbox={SANDBOX}
+            allow="fullscreen"
+            allowFullScreen
             src={showing.url}
             referrerpolicy="no-referrer"
+            onLoad={() => setFrameReady(true)}
           />
         ) : (
           <div class="board-loading" role="status">
             {t('stage.loading')}
           </div>
+        )}
+        {props.crafting && (
+          <StageCraftingOverlay
+            mode="pill"
+            crafting={props.crafting}
+            tutorName={props.tutorName}
+          />
         )}
       </div>
     </section>
