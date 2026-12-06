@@ -695,6 +695,127 @@ pub async fn kill_and_reap(child: &mut tokio::process::Child) {
     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
 }
 
+/* ---------------- Shared contained-CLI stream runner pieces ---------------- */
+
+/// Drains the child's stderr to a trimmed string on a background task.
+pub fn spawn_stderr_collector(stderr: Option<ChildStderr>) -> JoinHandle<String> {
+    tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr {
+            let _ = pipe.read_to_end(&mut buf).await;
+        }
+        String::from_utf8_lossy(&buf).trim().to_string()
+    })
+}
+
+/// Why a stream read ended before the CLI closed stdout.
+pub enum StreamBreak {
+    Cancelled,
+    Read(String),
+}
+
+/// Next stdout line, or `Ok(None)` at EOF. On cancel or a read error the child is killed and
+/// reaped and stderr collection is stopped, so callers just map the [`StreamBreak`].
+pub async fn next_stream_line(
+    lines: &mut Lines<BufReader<ChildStdout>>,
+    cancel: &CancelToken,
+    child: &mut Child,
+    stderr_task: &JoinHandle<String>,
+) -> Result<Option<String>, StreamBreak> {
+    let next = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            kill_and_reap(child).await;
+            stderr_task.abort();
+            return Err(StreamBreak::Cancelled);
+        }
+        line = lines.next_line() => line,
+    };
+    next.map_err(|e| StreamBreak::Read(e.to_string())).inspect_err(|_| stderr_task.abort())
+}
+
+/// Text, reasoning and latency bookkeeping for one streamed turn.
+pub struct StreamAccumulator {
+    started: Instant,
+    pub text: String,
+    pub reasoning: String,
+    ttft_ms: Option<u64>,
+    first_visible_ms: Option<u64>,
+}
+
+impl StreamAccumulator {
+    pub fn new(started: Instant) -> Self {
+        Self {
+            started,
+            text: String::new(),
+            reasoning: String::new(),
+            ttft_ms: None,
+            first_visible_ms: None,
+        }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    pub fn push_thinking(&mut self, delta: &str) {
+        let elapsed = self.elapsed_ms();
+        self.ttft_ms.get_or_insert(elapsed);
+        self.reasoning.push_str(delta);
+    }
+
+    pub fn push_text(&mut self, delta: &str) {
+        let elapsed = self.elapsed_ms();
+        self.ttft_ms.get_or_insert(elapsed);
+        if self.first_visible_ms.is_none() && !delta.trim().is_empty() {
+            self.first_visible_ms = Some(elapsed);
+        }
+        self.text.push_str(delta);
+    }
+
+    /// A CLI that sent no deltas still returns its final answer: adopt it as the visible text.
+    pub fn adopt_final_text(&mut self, response: Option<String>) -> Option<String> {
+        let resp = response.filter(|s| !s.is_empty())?;
+        if !self.text.is_empty() {
+            return None;
+        }
+        let elapsed = self.elapsed_ms();
+        self.ttft_ms.get_or_insert(elapsed);
+        self.first_visible_ms.get_or_insert(elapsed);
+        self.text.push_str(&resp);
+        Some(resp)
+    }
+
+    /// `(text, reasoning, timing)`.
+    pub fn finish(self) -> (String, Option<String>, StreamTiming) {
+        let timing = StreamTiming {
+            ttft_ms: self.ttft_ms,
+            first_visible_ms: self.first_visible_ms,
+            total_ms: self.elapsed_ms(),
+        };
+        let reasoning = (!self.reasoning.is_empty()).then_some(self.reasoning);
+        (self.text, reasoning, timing)
+    }
+}
+
+/// Failure detail for a non-zero exit with no usable result, and whether it looks like the
+/// sandbox refused to launch the CLI at all (a spawn failure, retried after re-probing).
+pub fn exit_failure(
+    exit_status: std::process::ExitStatus,
+    stderr_text: &str,
+    saw_any_event: bool,
+    produced_text: bool,
+) -> (String, bool) {
+    let detail = if stderr_text.is_empty() {
+        format!("exited with status {exit_status}")
+    } else {
+        stderr_text.to_string()
+    };
+    let spawn_failed =
+        !saw_any_event && !produced_text && looks_like_sandbox_spawn_failure(exit_status, stderr_text);
+    (detail, spawn_failed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -874,125 +995,4 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(child.try_wait().expect("try_wait").is_some());
     }
-}
-
-/* ---------------- Shared contained-CLI stream runner pieces ---------------- */
-
-/// Drains the child's stderr to a trimmed string on a background task.
-pub fn spawn_stderr_collector(stderr: Option<ChildStderr>) -> JoinHandle<String> {
-    tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stderr {
-            let _ = pipe.read_to_end(&mut buf).await;
-        }
-        String::from_utf8_lossy(&buf).trim().to_string()
-    })
-}
-
-/// Why a stream read ended before the CLI closed stdout.
-pub enum StreamBreak {
-    Cancelled,
-    Read(String),
-}
-
-/// Next stdout line, or `Ok(None)` at EOF. On cancel or a read error the child is killed and
-/// reaped and stderr collection is stopped, so callers just map the [`StreamBreak`].
-pub async fn next_stream_line(
-    lines: &mut Lines<BufReader<ChildStdout>>,
-    cancel: &CancelToken,
-    child: &mut Child,
-    stderr_task: &JoinHandle<String>,
-) -> Result<Option<String>, StreamBreak> {
-    let next = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => {
-            kill_and_reap(child).await;
-            stderr_task.abort();
-            return Err(StreamBreak::Cancelled);
-        }
-        line = lines.next_line() => line,
-    };
-    next.map_err(|e| StreamBreak::Read(e.to_string())).inspect_err(|_| stderr_task.abort())
-}
-
-/// Text, reasoning and latency bookkeeping for one streamed turn.
-pub struct StreamAccumulator {
-    started: Instant,
-    pub text: String,
-    pub reasoning: String,
-    ttft_ms: Option<u64>,
-    first_visible_ms: Option<u64>,
-}
-
-impl StreamAccumulator {
-    pub fn new(started: Instant) -> Self {
-        Self {
-            started,
-            text: String::new(),
-            reasoning: String::new(),
-            ttft_ms: None,
-            first_visible_ms: None,
-        }
-    }
-
-    fn elapsed_ms(&self) -> u64 {
-        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
-    }
-
-    pub fn push_thinking(&mut self, delta: &str) {
-        let elapsed = self.elapsed_ms();
-        self.ttft_ms.get_or_insert(elapsed);
-        self.reasoning.push_str(delta);
-    }
-
-    pub fn push_text(&mut self, delta: &str) {
-        let elapsed = self.elapsed_ms();
-        self.ttft_ms.get_or_insert(elapsed);
-        if self.first_visible_ms.is_none() && !delta.trim().is_empty() {
-            self.first_visible_ms = Some(elapsed);
-        }
-        self.text.push_str(delta);
-    }
-
-    /// A CLI that sent no deltas still returns its final answer: adopt it as the visible text.
-    pub fn adopt_final_text(&mut self, response: Option<String>) -> Option<String> {
-        let resp = response.filter(|s| !s.is_empty())?;
-        if !self.text.is_empty() {
-            return None;
-        }
-        let elapsed = self.elapsed_ms();
-        self.ttft_ms.get_or_insert(elapsed);
-        self.first_visible_ms.get_or_insert(elapsed);
-        self.text.push_str(&resp);
-        Some(resp)
-    }
-
-    /// `(text, reasoning, timing)`.
-    pub fn finish(self) -> (String, Option<String>, StreamTiming) {
-        let timing = StreamTiming {
-            ttft_ms: self.ttft_ms,
-            first_visible_ms: self.first_visible_ms,
-            total_ms: self.elapsed_ms(),
-        };
-        let reasoning = (!self.reasoning.is_empty()).then_some(self.reasoning);
-        (self.text, reasoning, timing)
-    }
-}
-
-/// Failure detail for a non-zero exit with no usable result, and whether it looks like the
-/// sandbox refused to launch the CLI at all (a spawn failure, retried after re-probing).
-pub fn exit_failure(
-    exit_status: std::process::ExitStatus,
-    stderr_text: &str,
-    saw_any_event: bool,
-    produced_text: bool,
-) -> (String, bool) {
-    let detail = if stderr_text.is_empty() {
-        format!("exited with status {exit_status}")
-    } else {
-        stderr_text.to_string()
-    };
-    let spawn_failed =
-        !saw_any_event && !produced_text && looks_like_sandbox_spawn_failure(exit_status, stderr_text);
-    (detail, spawn_failed)
 }

@@ -428,8 +428,8 @@ fn enable_does_not_mark_active_when_platform_hook_fails() {
     assert!(!kiosk.is_active());
     // The never-delivered password and recovery code must not be stranded in the database.
     assert!(!kiosk.status(&db).expect("status").has_password);
-    assert!(db.get_setting(SETTING_PASSWORD_HASH).unwrap().map_or(true, |v| v.is_null()));
-    assert!(db.get_setting(SETTING_RECOVERY_HASH).unwrap().map_or(true, |v| v.is_null()));
+    assert!(db.get_setting(SETTING_PASSWORD_HASH).unwrap().is_none_or(|v| v.is_null()));
+    assert!(db.get_setting(SETTING_RECOVERY_HASH).unwrap().is_none_or(|v| v.is_null()));
 }
 
 #[test]
