@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
-import { call, errorText, subscribeEvents, updateCastDeckState } from '../api';
+import { call, errorText, subscribeEvents } from '../api';
 import { createExplainerHost, type ExplainerHost } from '../channel';
 import { t } from '../i18n';
 import { difficultyLabel, faultSummary } from '../lib/format';
@@ -121,7 +121,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
       },
       onOpen: setLink,
       onDeckState: (deckState) => {
-        void updateCastDeckState(deckState).catch(() => {});
+        void call('cast_update_deck_state', { deckState }).catch(() => {});
       },
       onReady: () => {
         if (rendered) return;
@@ -143,7 +143,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
       window.removeEventListener('message', created.handleWindowMessage);
       created.dispose();
       host.current = null;
-      void updateCastDeckState(null).catch(() => {});
+      void call('cast_update_deck_state', { deckState: null }).catch(() => {});
     };
   }, [showing]);
 

@@ -3149,15 +3149,13 @@ fn enforce_airplay_trust(
                     b"airplay restricted to local network peers".as_slice(),
                 ));
             }
-            if pin.is_some() || token.is_some() {
-                if !receiver.verify_pin_or_token(pin, token) {
-                    return Some(lan_response(
-                        StatusCode::UNAUTHORIZED,
-                        "text/plain",
-                        &[],
-                        b"invalid pin or trust token".as_slice(),
-                    ));
-                }
+            if (pin.is_some() || token.is_some()) && !receiver.verify_pin_or_token(pin, token) {
+                return Some(lan_response(
+                    StatusCode::UNAUTHORIZED,
+                    "text/plain",
+                    &[],
+                    b"invalid pin or trust token".as_slice(),
+                ));
             }
             None
         }
