@@ -132,10 +132,11 @@ export function fromAgyStatus(agy: AgyStatus): Engines {
 
 /** `engines_status`: `{ provider, offlineMode, omlx, agy, claude, agyModel, agyEffort, claudeModel, claudeEffort }`. */
 export function fromEnginesStatus(raw: Record<string, unknown>): Engines {
+  const rawAgy = raw.agy && typeof raw.agy === 'object' ? raw.agy : 'installed' in raw ? raw : null;
   return {
     provider: provider(raw.provider ?? raw.engineProvider),
     offlineMode: raw.offlineMode !== false,
-    agy: cliEngine(raw.agy, raw.agyModel, raw.agyEffort),
+    agy: cliEngine(rawAgy, raw.agyModel, raw.agyEffort),
     claude: cliEngine(raw.claude, raw.claudeModel, raw.claudeEffort),
   };
 }

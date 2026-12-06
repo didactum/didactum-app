@@ -2232,3 +2232,110 @@ async fn tutor_host_organize_library_full_lifecycle_emits_events_and_cleans_blob
 
     state.shutdown().await;
 }
+
+#[tokio::test]
+async fn set_inference_selection_to_omlx_preserves_nested_agy_status() {
+    use std::os::unix::fs::PermissionsExt;
+    use didactum_desktop_lib::agy::{ENV_AGY_BIN, ENV_NO_SEATBELT};
+
+    let dir = TestDir::new("agy-omlx-roundtrip");
+    let mock_agy = dir.path().join("mock-agy");
+    std::fs::write(
+        &mock_agy,
+        r#"#!/bin/sh
+if [ "$1" = "models" ]; then
+  printf "gemini-4-neon-high\tGemini 4 Neon (High)\n"
+  exit 0
+fi
+exit 0
+"#,
+    )
+    .expect("write mock agy");
+    let mut perms = std::fs::metadata(&mock_agy).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&mock_agy, perms).unwrap();
+
+    struct RestoreEnv {
+        prev_bin: Option<String>,
+        prev_no_sb: Option<String>,
+    }
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            match &self.prev_bin {
+                Some(v) => std::env::set_var(ENV_AGY_BIN, v),
+                None => std::env::remove_var(ENV_AGY_BIN),
+            }
+            match &self.prev_no_sb {
+                Some(v) => std::env::set_var(ENV_NO_SEATBELT, v),
+                None => std::env::remove_var(ENV_NO_SEATBELT),
+            }
+        }
+    }
+    let _env_guard = RestoreEnv {
+        prev_bin: std::env::var(ENV_AGY_BIN).ok(),
+        prev_no_sb: std::env::var(ENV_NO_SEATBELT).ok(),
+    };
+    std::env::set_var(ENV_AGY_BIN, &mock_agy);
+    std::env::set_var(ENV_NO_SEATBELT, "1");
+
+    let state = Arc::new(
+        AppState::init(AppStateConfig {
+            data_dir: dir.path().to_path_buf(),
+            extra_app_origins: Vec::new(),
+            external_omlx_url: None,
+            external_omlx_api_key: None,
+            omlx_binary_override: Some(dir.path().join("no-omlx")),
+        })
+        .await
+        .expect("init AppState"),
+    );
+
+    // Turn off Strict Offline Mode and select agy first.
+    dispatch_command(&state, "update_settings", json!({ "offlineMode": false }))
+        .await
+        .expect("disable offline mode");
+    let on_agy = dispatch_command(
+        &state,
+        "set_inference_selection",
+        json!({ "provider": "agy", "agyModel": "gemini-4-neon-high", "agyEffort": "high" }),
+    )
+    .await
+    .expect("select agy");
+    assert_eq!(on_agy["provider"], "agy");
+    assert_eq!(on_agy["agy"]["installed"], true);
+    assert!(!on_agy["agy"]["models"].as_array().unwrap().is_empty());
+
+    // Switch to local oMLX (with optional omlxModel) — payload MUST keep nested `agy` intact.
+    let on_omlx = dispatch_command(
+        &state,
+        "set_inference_selection",
+        json!({ "provider": "omlx", "omlxModel": "gemma-4-12B-it-MLX-4bit" }),
+    )
+    .await
+    .expect("switch to omlx");
+    assert_eq!(on_omlx["provider"], "omlx");
+    assert_eq!(on_omlx["engineProvider"], "omlx");
+    assert_eq!(on_omlx["installed"], true);
+    assert_eq!(on_omlx["agy"]["installed"], true);
+    let agy_models = on_omlx["agy"]["models"]
+        .as_array()
+        .expect("nested agy.models must be an array");
+    assert!(!agy_models.is_empty(), "nested agy.models must stay populated");
+    assert_eq!(
+        state.get_settings().unwrap().active_model.as_deref(),
+        Some("gemma-4-12B-it-MLX-4bit")
+    );
+
+    // Switch right back to agy cleanly.
+    let back_to_agy = dispatch_command(
+        &state,
+        "set_inference_selection",
+        json!({ "provider": "agy" }),
+    )
+    .await
+    .expect("switch back to agy");
+    assert_eq!(back_to_agy["provider"], "agy");
+    assert_eq!(back_to_agy["agy"]["installed"], true);
+
+    state.shutdown().await;
+}

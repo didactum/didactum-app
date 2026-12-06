@@ -874,6 +874,7 @@ function Studio(props: StudioProps) {
             kioskAvailable={kiosk !== null}
             collapsed={railCollapsed}
             onEngines={setEngines}
+            onOmlx={setStatus}
             onTheme={changeTheme}
             onLanguage={changeLanguage}
             onSwitchLearner={() => setLearnersOpen(true)}

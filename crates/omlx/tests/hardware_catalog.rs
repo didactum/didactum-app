@@ -11,8 +11,8 @@ const GIB: u64 = 1 << 30;
 fn every_ram_bracket_recommends_exactly_one_model() {
     let empty = tempfile::tempdir().unwrap();
     for (ram, expected) in [
-        (16, vec!["mlx-community/Inkling-2-Mini-oQ2.5e-mtp"]),
-        (18, vec!["mlx-community/Inkling-2-Mini-oQ2.5e-mtp"]),
+        (16, vec!["lmstudio-community/gemma-4-12B-it-MLX-4bit"]),
+        (18, vec!["lmstudio-community/gemma-4-12B-it-MLX-4bit"]),
         (24, vec!["mlx-community/Inkling-2-Mini-oQ4e-mtp"]),
         (32, vec!["mlx-community/Inkling-2-Mini-oQ4e-mtp"]),
         (36, vec!["lmstudio-community/Inkling-2-Mini-MLX-6bit"]),
@@ -22,6 +22,7 @@ fn every_ram_bracket_recommends_exactly_one_model() {
     ] {
         let hw = classify_hardware("arm64", "26.1", ram * GIB, Some(0), 500 * GIB);
         let catalog = model_catalog(&hw, empty.path());
+        assert_eq!(catalog.len(), 6, "catalog must expose all 6 models");
         let recommended: Vec<String> = catalog
             .iter()
             .filter(|m| m.recommended_for_host)
@@ -32,6 +33,26 @@ fn every_ram_bracket_recommends_exactly_one_model() {
             hw.recommended_ram_budget_gb,
             (ram as f64 * 6.5).round() / 10.0
         );
+        let gemma4 = catalog
+            .iter()
+            .find(|m| m.repo_id == "lmstudio-community/gemma-4-12B-it-MLX-4bit")
+            .expect("Gemma 4 12B must be in catalog");
+        assert_eq!(gemma4.family, "gemma4");
+        assert_eq!(gemma4.size_gb, 6.77);
+        assert_eq!(gemma4.min_ram_gb, 16);
+        assert!(gemma4.supports_vision);
+        assert_eq!(gemma4.recommended_for_host, ram < 24);
+
+        let qwen35 = catalog
+            .iter()
+            .find(|m| m.repo_id == "mlx-community/Qwen3.5-9B-MLX-4bit")
+            .expect("Qwen 3.5 9B must be in catalog");
+        assert_eq!(qwen35.family, "qwen");
+        assert_eq!(qwen35.size_gb, 5.98);
+        assert_eq!(qwen35.min_ram_gb, 16);
+        assert!(qwen35.supports_vision);
+        assert!(!qwen35.recommended_for_host);
+
         let qwen4 = catalog
             .iter()
             .find(|m| m.repo_id == "mlx-community/Qwen4-35B-A3B-oQ4e-mtp")
@@ -54,11 +75,19 @@ fn every_ram_bracket_recommends_exactly_one_model() {
 
 #[test]
 fn model_identity_helpers_and_local_qwen4_detection() {
+    assert_eq!(model_family("lmstudio-community/gemma-4-12B-it-MLX-4bit"), "gemma4");
+    assert_eq!(model_family("gemma4_unified"), "gemma4");
+    assert_eq!(model_family("mlx-community/Qwen3.5-9B-MLX-4bit"), "qwen");
     assert_eq!(model_family("mlx-community/Qwen4-35B-A3B-oQ4e-mtp"), "qwen4");
     assert_eq!(model_family("Qwen4-35B-A3B-oQ4e-mtp"), "qwen4");
     assert_eq!(model_family("mlx-community/Inkling-2-Mini-oQ4e-mtp"), "inkling");
     assert_eq!(model_family("my-org/Llama-3.2-8B-4bit"), "mlx");
 
+    assert_eq!(model_short_name("lmstudio-community/gemma-4-12B-it-MLX-4bit"), "Gemma 4");
+    assert_eq!(model_short_name("gemma-4-12B-it-MLX-4bit"), "Gemma 4");
+    assert_eq!(model_short_name("mlx-community/Qwen3.5-9B-MLX-4bit"), "Qwen 3.5");
+    assert_eq!(model_short_name("Qwen3_5-9B"), "Qwen 3.5");
+    assert_eq!(model_short_name("Qwen-2.5-7B"), "Qwen");
     assert_eq!(model_short_name("Qwen4-35B-A3B-oQ4e-mtp"), "Qwen4");
     assert_eq!(model_short_name("mlx-community/Qwen4-35B-A3B-oQ4e-mtp"), "Qwen4");
     assert_eq!(model_short_name("Inkling-2-Mini-oQ4e-mtp"), "Inkling");
@@ -68,12 +97,14 @@ fn model_identity_helpers_and_local_qwen4_detection() {
     let models = root.path().join("models");
     let custom_qwen = models.join("Custom-Qwen4-9B");
     write_model(&custom_qwen, &BOTH);
+    let custom_gemma = models.join("Custom-Gemma-4-12B");
+    write_model(&custom_gemma, &BOTH);
     let hw = classify_hardware("arm64", "26.1", 64 * GIB, None, 500 * GIB);
-    let item = model_catalog(&hw, &models)
-        .into_iter()
-        .find(|m| m.id == "Custom-Qwen4-9B")
-        .unwrap();
+    let catalog = model_catalog(&hw, &models);
+    let item = catalog.iter().find(|m| m.id == "Custom-Qwen4-9B").unwrap();
     assert_eq!(item.family, "qwen4");
+    let gemma_item = catalog.iter().find(|m| m.id == "Custom-Gemma-4-12B").unwrap();
+    assert_eq!(gemma_item.family, "gemma4");
 }
 
 fn write_model(dir: &Path, shards: &[&str]) {

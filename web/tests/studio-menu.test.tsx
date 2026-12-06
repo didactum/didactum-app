@@ -381,10 +381,198 @@ describe('the Studio menu', () => {
     call.mockResolvedValue({ state: 'up_to_date', currentVersion: '0.1.2' });
     await openMenu();
     const row = action('ai-tutor')!;
-    expect(row.tagName).toBe('DIV');
-    expect(row.textContent).toContain('Ready · Inkling');
+    expect(row.tagName).toBe('BUTTON');
+    expect(row.textContent).toContain('Inkling');
     expect(menu()!.querySelector('.studio-providers, .studio-efforts, select[aria-labelledby]')).toBeNull();
     expect(menu()!.textContent).not.toMatch(/\bagy\b|Claude/);
+
+    // When oMLX is not installed either, the AI Tutor row stays a static indicator.
+    render(null, root);
+    await openMenu({ omlx: omlx({ installed: false, running: false, activeModel: null, loadedModels: [] }) });
+    const staticRow = action('ai-tutor')!;
+    expect(staticRow.tagName).toBe('DIV');
+    expect(staticRow.textContent).toContain('Setup Local AI');
+  });
+
+  it('never locks out agy after switching to Local and allows swapping local models then returning to agy', async () => {
+    const installedCatalog = [
+      {
+        id: 'gemma-4-12B-it-MLX-4bit',
+        displayName: 'Gemma 4 12B · Compact (4-bit)',
+        repoId: 'lmstudio-community/gemma-4-12B-it-MLX-4bit',
+        family: 'gemma4',
+        sizeGb: 6.77,
+        minRamGb: 16,
+        supportsVision: true,
+        recommendedForHost: true,
+        fitLabel: 'Recommended for your Mac',
+        installed: true,
+        localPath: '/models/gemma-4-12B-it-MLX-4bit',
+      },
+      {
+        id: 'Qwen3.5-9B-MLX-4bit',
+        displayName: 'Qwen 3.5 9B · Compact (4-bit)',
+        repoId: 'mlx-community/Qwen3.5-9B-MLX-4bit',
+        family: 'qwen',
+        sizeGb: 5.98,
+        minRamGb: 16,
+        supportsVision: true,
+        recommendedForHost: false,
+        fitLabel: 'Fits comfortably',
+        installed: true,
+        localPath: '/models/Qwen3.5-9B-MLX-4bit',
+      },
+      {
+        id: 'Inkling-2-Mini-oQ2.5e-mtp',
+        displayName: 'Inkling 2 Mini · Compact (2.5-bit)',
+        repoId: 'mlx-community/Inkling-2-Mini-oQ2.5e-mtp',
+        family: 'inkling',
+        sizeGb: 11.6,
+        minRamGb: 16,
+        supportsVision: true,
+        recommendedForHost: false,
+        fitLabel: 'Fits comfortably',
+        installed: true,
+        localPath: '/models/Inkling-2-Mini-oQ2.5e-mtp',
+      },
+    ];
+
+    let currentEngines: Engines = fromAgyStatus(agyStatus());
+    let currentOmlx: OmlxStatus = omlx({
+      activeModel: 'gemma-4-12B-it-MLX-4bit',
+      loadedModels: ['gemma-4-12B-it-MLX-4bit'],
+    });
+    const onOmlx = vi.fn((next: OmlxStatus) => {
+      currentOmlx = next;
+    });
+    const onEngines = vi.fn((next: Engines) => {
+      currentEngines = next;
+    });
+
+    call.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'app_update_status') return { state: 'up_to_date', currentVersion: '0.4.1' };
+      if (cmd === 'omlx_models') return installedCatalog;
+      if (cmd === 'omlx_set_active_model') {
+        const modelId = String(args?.modelId ?? '');
+        return omlx({ activeModel: modelId, loadedModels: [modelId] });
+      }
+      if (cmd === 'set_inference_selection') {
+        const nextProvider = String(args?.provider ?? 'omlx');
+        return {
+          ...agyStatus({ engineProvider: nextProvider as 'omlx' | 'agy' }),
+          provider: nextProvider,
+          agy: {
+            installed: true,
+            binaryPath: '/opt/homebrew/bin/agy',
+            models: agyStatus().models,
+            defaultModel: 'gemini-4-neon-medium',
+            efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+            error: null,
+          },
+          claude: { installed: false, binaryPath: null, models: [], defaultModel: null, efforts: [], error: null },
+          claudeModel: null,
+          claudeEffort: 'medium',
+        };
+      }
+      return null;
+    });
+
+    const rerender = async () => {
+      await act(() =>
+        void render(
+          <StudioMenu
+            {...props({
+              engines: currentEngines,
+              omlx: currentOmlx,
+              onEngines,
+              onOmlx,
+            })}
+          />,
+          root,
+        ),
+      );
+      await flush();
+    };
+
+    await rerender();
+    await click(trigger());
+    await openTutor();
+    expect(providerButtons()).toEqual(['Local', 'agy']);
+
+    // 1. Switch from agy -> Local.
+    await click(button(/^Local$/, root.querySelector('.studio-providers')!));
+    expect(currentEngines.provider).toBe('omlx');
+    expect(currentEngines.agy?.installed).toBe(true);
+    await rerender();
+
+    // 2. agy button MUST remain visible & clickable, AND installed local models appear in <select>.
+    expect(providerButtons()).toEqual(['Local', 'agy']);
+    const agyBtn = buttons(root.querySelector('.studio-providers')!).find((b) => b.textContent === 'agy')!;
+    expect(agyBtn.disabled).toBe(false);
+    const localSelect = menu()!.querySelector<HTMLSelectElement>('select[aria-labelledby="studio-local-model-label"]')!;
+    expect(localSelect).not.toBeNull();
+    expect([...localSelect.options].map((o) => o.textContent)).toEqual([
+      'Gemma 4 12B · Compact (4-bit)',
+      'Qwen 3.5 9B · Compact (4-bit)',
+      'Inkling 2 Mini · Compact (2.5-bit)',
+    ]);
+
+    // 3. Swap local model to Qwen 3.5 9B.
+    localSelect.value = 'Qwen3.5-9B-MLX-4bit';
+    await act(() => void localSelect.dispatchEvent(new Event('change', { bubbles: true })));
+    await flush();
+    expect(call).toHaveBeenCalledWith('omlx_set_active_model', { modelId: 'Qwen3.5-9B-MLX-4bit' });
+    expect(onOmlx).toHaveBeenCalledWith(expect.objectContaining({ activeModel: 'Qwen3.5-9B-MLX-4bit' }));
+    await rerender();
+
+    // 4. Click agy right afterward -> switches cleanly back to agy!
+    await click(button(/^agy$/, root.querySelector('.studio-providers')!));
+    expect(call).toHaveBeenCalledWith(
+      'set_inference_selection',
+      expect.objectContaining({ provider: 'agy' }),
+    );
+    expect(currentEngines.provider).toBe('agy');
+    expect(currentEngines.agy?.installed).toBe(true);
+  });
+
+  it('keeps agy clickable even when an older backend omits the nested agy key on switch to Local', async () => {
+    let currentEngines: Engines = fromAgyStatus(agyStatus());
+    const onEngines = vi.fn((next: Engines) => {
+      currentEngines = next;
+    });
+
+    call.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'app_update_status') return { state: 'up_to_date', currentVersion: '0.4.1' };
+      if (cmd === 'set_inference_selection') {
+        const nextProvider = String(args?.provider ?? 'omlx');
+        // Exact buggy legacy shape: top-level installed/models + provider + claude, NO nested `agy` key.
+        return {
+          ...agyStatus({ engineProvider: nextProvider as 'omlx' | 'agy' }),
+          provider: nextProvider,
+          claude: { installed: false, binaryPath: null, models: [], defaultModel: null, efforts: [], error: null },
+          claudeModel: null,
+          claudeEffort: 'medium',
+        };
+      }
+      return null;
+    });
+
+    const rerender = async () => {
+      await act(() => void render(<StudioMenu {...props({ engines: currentEngines, onEngines })} />, root));
+      await flush();
+    };
+
+    await rerender();
+    await click(trigger());
+    await openTutor();
+    await click(button(/^Local$/, root.querySelector('.studio-providers')!));
+    expect(currentEngines.provider).toBe('omlx');
+    expect(currentEngines.agy?.installed).toBe(true);
+    await rerender();
+
+    expect(providerButtons()).toEqual(['Local', 'agy']);
+    await click(button(/^agy$/, root.querySelector('.studio-providers')!));
+    expect(currentEngines.provider).toBe('agy');
   });
 
   it('offers installed CLIs with a clean model list and only the efforts the model supports', async () => {
@@ -572,6 +760,22 @@ describe('engines', () => {
     expect(tutorName({ ...agyOnly, offlineMode: true }, omlx())).toBe('Inkling');
     expect(tutorName(fromAgyStatus(notInstalled()), omlx())).toBe('Inkling');
     expect(tutorName(normalizeEngines(unifiedStatus())!, omlx())).toBe('Claude Sonnet');
+  });
+
+  it('preserves agy when a unified reply omits the nested agy key (legacy flat shape)', () => {
+    const buggyReply = {
+      ...agyStatus({ engineProvider: 'omlx', offlineMode: false }),
+      provider: 'omlx',
+      claude: { installed: false, binaryPath: null, models: [], defaultModel: null, efforts: [], error: null },
+      claudeModel: null,
+      claudeEffort: 'medium',
+    };
+    const parsed = normalizeEngines(buggyReply);
+    expect(parsed).not.toBeNull();
+    expect(parsed!.provider).toBe('omlx');
+    expect(parsed!.agy?.installed).toBe(true);
+    expect(parsed!.agy?.models.length).toBeGreaterThan(0);
+    expect(parsed!.claude?.installed).toBe(false);
   });
 
   it('asks the backend that exists: agy_status today, engines_status once settings carry Claude', async () => {

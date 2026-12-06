@@ -48,10 +48,15 @@ export interface ModelGroup<T> {
   models: T[];
 }
 
-const FAMILY_LABEL: Record<string, string> = { qwen4: 'Qwen4', inkling: 'Inkling' };
-const FAMILY_ORDER = ['qwen4', 'inkling'];
+const FAMILY_LABEL: Record<string, string> = {
+  gemma4: 'Gemma 4',
+  qwen: 'Qwen',
+  qwen4: 'Qwen4',
+  inkling: 'Inkling',
+};
+const FAMILY_ORDER = ['gemma4', 'qwen', 'qwen4', 'inkling'];
 
-/** Catalog models grouped by family: Qwen4 first, then Inkling, then anything else. */
+/** Catalog models grouped by family: Gemma 4, Qwen, Qwen4, Inkling, then anything else. */
 export function groupModelsByFamily<T extends { family: string }>(models: T[]): ModelGroup<T>[] {
   const by = new Map<string, T[]>();
   for (const model of models) {
@@ -70,11 +75,14 @@ export const versionLabel = (version: string | null | undefined): string =>
 
 export type AiState = 'setup' | 'loading' | 'ready' | 'offline' | 'stopped' | 'unknown';
 
-/** `Qwen4-35B-A3B-oQ4e-mtp` -> `Qwen4`, `Inkling-2-Mini-oQ4e-mtp` -> `Inkling`, else the leaf name. */
+/** `gemma-4-12B-it-MLX-4bit` -> `Gemma 4`, `Qwen3.5-9B-MLX-4bit` -> `Qwen 3.5`, `Qwen4-35B-A3B-oQ4e-mtp` -> `Qwen4`, `Inkling-2-Mini-oQ4e-mtp` -> `Inkling`, else the leaf name. */
 export function modelShortName(id?: string | null): string {
   const raw = (id ?? '').trim().replace(/\/+$/, '');
   if (!raw) return '';
+  if (/gemma-?4/i.test(raw)) return 'Gemma 4';
   if (/qwen-?4/i.test(raw)) return 'Qwen4';
+  if (/qwen-?3[._-]?5/i.test(raw)) return 'Qwen 3.5';
+  if (/qwen/i.test(raw)) return 'Qwen';
   if (/inkling/i.test(raw)) return 'Inkling';
   const leaf = raw.split('/').pop()?.trim();
   return leaf || raw;

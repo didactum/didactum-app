@@ -681,6 +681,7 @@ async fn cmd_set_inference_selection(state: &Arc<AppState>, args: Value) -> Resu
     let agy_effort = opt_str(&args, "agyEffort").or_else(|| opt_str(&args, "agy_effort"));
     let claude_model = opt_str(&args, "claudeModel").or_else(|| opt_str(&args, "claude_model"));
     let claude_effort = opt_str(&args, "claudeEffort").or_else(|| opt_str(&args, "claude_effort"));
+    let omlx_model = opt_str(&args, "omlxModel").or_else(|| opt_str(&args, "omlx_model"));
 
     if let Some(model) = agy_model {
         if !crate::agy::is_valid_model_id(model) {
@@ -745,6 +746,14 @@ async fn cmd_set_inference_selection(state: &Arc<AppState>, args: Value) -> Resu
         }
     }
 
+    if provider == crate::agy::PROVIDER_OMLX {
+        if let Some(model_id) = omlx_model {
+            let status = state.omlx.set_active_model(model_id).await?;
+            state.set_setting("active_model", &Value::String(model_id.to_string()))?;
+            state.emit(AppEvent::OmlxStatus(status));
+        }
+    }
+
     state.set_setting("engine_provider", &Value::String(provider.to_string()))?;
 
     if let Some(model) = agy_model {
@@ -777,7 +786,7 @@ async fn cmd_set_inference_selection(state: &Arc<AppState>, args: Value) -> Resu
 
     let updated = state.get_settings()?;
     // Keep backwards-compatible AgyStatus fields at top level while also returning unified
-    // Claude selection fields for callers that inspect all providers.
+    // provider fields (`provider`, `agy`, `claude`) so callers never drop `agy` on switch.
     let mut payload = agy_status_payload(&agy_status, &updated);
     if let Some(map) = payload.as_object_mut() {
         let selected_claude = updated
@@ -785,6 +794,7 @@ async fn cmd_set_inference_selection(state: &Arc<AppState>, args: Value) -> Resu
             .clone()
             .or_else(|| claude_status.default_model.clone());
         map.insert("provider".to_string(), json!(updated.engine_provider));
+        map.insert("agy".to_string(), json!(agy_status));
         map.insert("claude".to_string(), json!(claude_status));
         map.insert("claudeModel".to_string(), json!(selected_claude));
         map.insert("claudeEffort".to_string(), json!(updated.claude_effort));

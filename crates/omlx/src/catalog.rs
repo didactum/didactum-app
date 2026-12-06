@@ -17,14 +17,20 @@ const BRACKET_24: f64 = 23.5;
 const BRACKET_36: f64 = 35.5;
 const BRACKET_48: f64 = 47.5;
 
+pub const GEMMA4_FAMILY: &str = "gemma4";
+pub const QWEN_FAMILY: &str = "qwen";
 pub const INKLING_FAMILY: &str = "inkling";
 pub const QWEN4_FAMILY: &str = "qwen4";
 
-/// Return the canonical model family (`"qwen4"`, `"inkling"`, or `"mlx"`).
+/// Return the canonical model family (`"gemma4"`, `"qwen4"`, `"qwen"`, `"inkling"`, or `"mlx"`).
 pub fn model_family(model_id: &str) -> &'static str {
     let lower = model_id.to_ascii_lowercase();
-    if lower.contains("qwen4") {
+    if lower.contains("gemma4") || lower.contains("gemma-4") {
+        GEMMA4_FAMILY
+    } else if lower.contains("qwen4") || lower.contains("qwen-4") {
         QWEN4_FAMILY
+    } else if lower.contains("qwen") {
+        QWEN_FAMILY
     } else if lower.contains("inkling") {
         INKLING_FAMILY
     } else {
@@ -32,11 +38,23 @@ pub fn model_family(model_id: &str) -> &'static str {
     }
 }
 
-/// Return a short display name for a model identifier (`"Qwen4"`, `"Inkling"`,
-/// or the clean leaf name for custom MLX models).
+/// Return a short display name for a model identifier (`"Gemma 4"`, `"Qwen4"`, `"Qwen 3.5"`,
+/// `"Qwen"`, `"Inkling"`, or the clean leaf name for custom MLX models).
 pub fn model_short_name(model_id: &str) -> String {
     match model_family(model_id) {
+        GEMMA4_FAMILY => "Gemma 4".to_string(),
         QWEN4_FAMILY => "Qwen4".to_string(),
+        QWEN_FAMILY => {
+            let lower = model_id.to_ascii_lowercase();
+            if lower.contains("qwen3.5")
+                || lower.contains("qwen3_5")
+                || lower.contains("qwen-3.5")
+            {
+                "Qwen 3.5".to_string()
+            } else {
+                "Qwen".to_string()
+            }
+        }
         INKLING_FAMILY => "Inkling".to_string(),
         _ => {
             let trimmed = model_id.trim().trim_end_matches('/');
@@ -65,8 +83,28 @@ pub struct CatalogEntry {
     pub max_recommend_ram_gb: f64,
 }
 
-/// Repository ids and sizes were checked against huggingface.co on 2026-11-29 / 2026-12-05.
-pub const INKLING_CATALOG: [CatalogEntry; 4] = [
+/// Repository ids and sizes were checked against huggingface.co on 2026-11-29 / 2026-12-06.
+pub const INKLING_CATALOG: [CatalogEntry; 6] = [
+    CatalogEntry {
+        tier: TIER_COMPACT,
+        family: GEMMA4_FAMILY,
+        repo_id: "lmstudio-community/gemma-4-12B-it-MLX-4bit",
+        display_name: "Gemma 4 12B · Compact (4-bit)",
+        size_gb: 6.77,
+        min_ram_gb: 16,
+        min_recommend_ram_gb: 0.0,
+        max_recommend_ram_gb: BRACKET_24,
+    },
+    CatalogEntry {
+        tier: TIER_COMPACT,
+        family: QWEN_FAMILY,
+        repo_id: "mlx-community/Qwen3.5-9B-MLX-4bit",
+        display_name: "Qwen 3.5 9B · Compact (4-bit)",
+        size_gb: 5.98,
+        min_ram_gb: 16,
+        min_recommend_ram_gb: 0.0,
+        max_recommend_ram_gb: 0.0,
+    },
     CatalogEntry {
         tier: TIER_COMPACT,
         family: INKLING_FAMILY,
@@ -75,7 +113,7 @@ pub const INKLING_CATALOG: [CatalogEntry; 4] = [
         size_gb: 11.6,
         min_ram_gb: 16,
         min_recommend_ram_gb: 0.0,
-        max_recommend_ram_gb: BRACKET_24,
+        max_recommend_ram_gb: 0.0,
     },
     CatalogEntry {
         tier: TIER_BALANCED,
@@ -134,6 +172,7 @@ pub fn model_catalog(hw: &HardwareProfile, models_dir: &Path) -> Vec<ModelCatalo
             .position(|m| m.id == name && (m.relative == name || m.relative == entry.repo_id))
             .map(|index| local.remove(index));
         let recommended = hw.tier != TIER_UNSUPPORTED
+            && entry.max_recommend_ram_gb > entry.min_recommend_ram_gb
             && hw.total_ram_gb >= entry.min_recommend_ram_gb
             && hw.total_ram_gb < entry.max_recommend_ram_gb;
         items.push(ModelCatalogItem {
@@ -173,8 +212,7 @@ fn local_item(model: &LocalModel) -> ModelCatalogItem {
     let size_gb = (model.size_bytes as f64 / 1e9 * 100.0).round() / 100.0;
     let min_ram_gb = (model.size_bytes as f64 / (1u64 << 30) as f64 / 0.65).ceil() as u32;
     let family = match model_family(&model.id) {
-        QWEN4_FAMILY => QWEN4_FAMILY.to_string(),
-        INKLING_FAMILY => INKLING_FAMILY.to_string(),
+        f @ (GEMMA4_FAMILY | QWEN_FAMILY | QWEN4_FAMILY | INKLING_FAMILY) => f.to_string(),
         _ => match model
             .model_type
             .as_deref()
