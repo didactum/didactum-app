@@ -155,8 +155,11 @@ impl TutorHost for MockHost {
         req: OrganizeLibraryRequest,
     ) -> BoxFuture<'_, Result<OrganizeLibraryResult, TutorError>> {
         Box::pin(async move {
-            Ok(OrganizeLibraryResult {
-                explainer_id: req.explainer_id,
+            Ok(OrganizeLibraryResult::UpdateItem {
+                explainer_id: req.explainer_id.unwrap_or_else(|| "exp_1".to_string()),
+                title: req.title.unwrap_or_else(|| "Sample".to_string()),
+                kind: req.kind.unwrap_or(ExplainerKind::Explainer),
+                difficulty: req.difficulty.unwrap_or(Difficulty::Intermediate),
                 subject_id: Some("subj_phys".to_string()),
                 subject_name: req.subject_name,
                 topic_id: Some("top_waves".to_string()),

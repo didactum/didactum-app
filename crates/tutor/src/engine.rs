@@ -1,6 +1,6 @@
 use protocol::constants::limits;
 use protocol::locale::{resolve_locale, Locale};
-use protocol::types::{ChatMessage, ExplainerSummary, ToolCallRecord, TutorStreamEvent};
+use protocol::types::{ChatMessage, ExplainerKind, ExplainerSummary, ToolCallRecord, TutorStreamEvent};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
@@ -18,10 +18,11 @@ use crate::tools::{
     parse_create_quiz_args, parse_create_slideshow_args_tallied, parse_get_explainer_args,
     parse_link_concepts_args, parse_log_mastery_args, parse_organize_library_args,
     parse_patch_explainer_args_tallied, parse_save_learner_profile_args, parse_search_library_args,
-    resolve_slide_patch, slide_patch_target, tutor_tool_definitions, InferenceSample, SanitizerTally,
-    TurnFault, TutorHost, TOOL_CREATE_EXPLAINER, TOOL_CREATE_FLASHCARDS, TOOL_CREATE_QUIZ,
-    TOOL_CREATE_SLIDESHOW, TOOL_GET_EXPLAINER, TOOL_LINK_CONCEPTS, TOOL_LOAD_SKILL, TOOL_LOG_MASTERY,
-    TOOL_ORGANIZE_LIBRARY, TOOL_PATCH_EXPLAINER, TOOL_SAVE_LEARNER_PROFILE, TOOL_SEARCH_LIBRARY,
+    resolve_slide_patch, slide_patch_target, tutor_tool_definitions, InferenceSample,
+    OrganizeLibraryResult, SanitizerTally, TurnFault, TutorHost, TOOL_CREATE_EXPLAINER,
+    TOOL_CREATE_FLASHCARDS, TOOL_CREATE_QUIZ, TOOL_CREATE_SLIDESHOW, TOOL_GET_EXPLAINER,
+    TOOL_LINK_CONCEPTS, TOOL_LOAD_SKILL, TOOL_LOG_MASTERY, TOOL_ORGANIZE_LIBRARY,
+    TOOL_PATCH_EXPLAINER, TOOL_SAVE_LEARNER_PROFILE, TOOL_SEARCH_LIBRARY,
 };
 
 const MAX_GET_EXPLAINER_HTML_BYTES: usize = 64 * 1024;
@@ -686,33 +687,37 @@ async fn execute_tool(
             Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
         },
         TOOL_ORGANIZE_LIBRARY => match parse_organize_library_args(args) {
-            Ok(req) => match host.organize_library(req).await {
-                Ok(res) => ToolOutcome {
-                    compact_json: json!({
-                        "ok": true,
-                        "explainerId": res.explainer_id,
-                        "subject": res.subject_name,
-                        "topic": res.topic_name,
-                        "tags": res.tags,
-                        "pinned": res.pinned,
-                    })
-                    .to_string(),
-                    record: ToolCallRecord {
-                        id: tool_id.to_string(),
-                        name: tool_name.to_string(),
-                        summary: format!(
-                            "Organized explainer into {}/{}",
-                            res.subject_name.as_deref().unwrap_or("Unfiled"),
-                            res.topic_name.as_deref().unwrap_or("General")
-                        ),
-                        explainer_id: Some(res.explainer_id),
-                        ok: true,
-                    },
-                    updated_explainer: None,
-                    library_changed: true,
-                },
-                Err(err) => tool_error_outcome(tool_id, tool_name, &err.to_string()),
-            },
+            Ok(req) => {
+                let requested_kind = req.kind;
+                let requested_title = req.title.clone();
+                match host.organize_library(req).await {
+                    Ok(res) => {
+                        let (summary, explainer_id, library_changed) =
+                            summarize_organize_library_result(
+                                &res,
+                                requested_kind,
+                                requested_title.as_deref(),
+                            );
+                        let mut payload = serde_json::to_value(&res).unwrap_or_else(|_| json!({}));
+                        if let Some(obj) = payload.as_object_mut() {
+                            obj.insert("ok".to_string(), Value::Bool(true));
+                        }
+                        ToolOutcome {
+                            compact_json: payload.to_string(),
+                            record: ToolCallRecord {
+                                id: tool_id.to_string(),
+                                name: tool_name.to_string(),
+                                summary,
+                                explainer_id,
+                                ok: true,
+                            },
+                            updated_explainer: None,
+                            library_changed,
+                        }
+                    }
+                    Err(err) => tool_error_outcome(tool_id, tool_name, &err.to_string()),
+                }
+            }
             Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
         },
         TOOL_LINK_CONCEPTS => match parse_link_concepts_args(args) {
@@ -903,6 +908,100 @@ async fn execute_tool(
             tool_id,
             tool_name,
             &format!("unknown tool '{unknown}'; choose one of the declared Didactum tools"),
+        ),
+    }
+}
+
+fn plural<'a>(count: usize, singular: &'a str, plural: &'a str) -> &'a str {
+    if count == 1 {
+        singular
+    } else {
+        plural
+    }
+}
+
+fn summarize_organize_library_result(
+    res: &OrganizeLibraryResult,
+    requested_kind: Option<ExplainerKind>,
+    requested_title: Option<&str>,
+) -> (String, Option<String>, bool) {
+    match res {
+        OrganizeLibraryResult::List { subjects, items } => (
+            format!(
+                "Listed {} {} and {} {}",
+                subjects.len(),
+                plural(subjects.len(), "subject", "subjects"),
+                items.len(),
+                plural(items.len(), "item", "items")
+            ),
+            None,
+            false,
+        ),
+        OrganizeLibraryResult::UpdateItem {
+            explainer_id,
+            title,
+            kind,
+            subject_name,
+            topic_name,
+            ..
+        } => {
+            let summary = if requested_kind.is_some() {
+                format!("Reclassified '{}' as {}", title, kind.as_str())
+            } else if requested_title.is_some() {
+                format!("Renamed '{}' ({}/{})", title, subject_name.as_deref().unwrap_or("Unfiled"), topic_name.as_deref().unwrap_or("General"))
+            } else {
+                format!(
+                    "Organized '{}' into {}/{}",
+                    title,
+                    subject_name.as_deref().unwrap_or("Unfiled"),
+                    topic_name.as_deref().unwrap_or("General")
+                )
+            };
+            (summary, Some(explainer_id.clone()), true)
+        }
+        OrganizeLibraryResult::DeleteItem {
+            deleted_id,
+            deleted_title,
+        } => (
+            format!("Deleted '{deleted_title}'"),
+            Some(deleted_id.clone()),
+            true,
+        ),
+        OrganizeLibraryResult::CreateSubject {
+            subject_name,
+            topic_name,
+            ..
+        } => {
+            let summary = match topic_name {
+                Some(topic) => format!("Created subject '{subject_name}' / '{topic}'"),
+                None => format!("Created subject '{subject_name}'"),
+            };
+            (summary, None, true)
+        }
+        OrganizeLibraryResult::RenameSubject { old_name, name, .. } => (
+            format!("Renamed subject '{old_name}' -> '{name}'"),
+            None,
+            true,
+        ),
+        OrganizeLibraryResult::DeleteSubject { name, .. } => {
+            (format!("Deleted subject '{name}'"), None, true)
+        }
+        OrganizeLibraryResult::RenameTopic {
+            subject_name,
+            old_name,
+            name,
+            ..
+        } => (
+            format!("Renamed topic '{old_name}' -> '{name}' in '{subject_name}'"),
+            None,
+            true,
+        ),
+        OrganizeLibraryResult::DeleteTopic {
+            subject_name, name, ..
+        } => (
+            format!("Deleted topic '{name}' from '{subject_name}'"),
+            None,
+            true,
         ),
     }
 }
@@ -1620,5 +1719,117 @@ mod tests {
         }
         assert_eq!(thinking, "6 times 7 is 42.");
         assert_eq!(text, "The answer is 42.");
+    }
+
+    #[tokio::test]
+    async fn organize_library_tool_formats_summaries_and_flags_library_changed_per_action() {
+        struct OrgHost;
+        impl TutorHost for OrgHost {
+            fn list_library_outline(&self) -> BoxFuture<'_, Result<LibraryOutline, TutorError>> {
+                Box::pin(async { Ok(LibraryOutline::default()) })
+            }
+            fn create_explainer(&self, _: CreateExplainerRequest) -> BoxFuture<'_, Result<ExplainerWriteResult, TutorError>> { unused() }
+            fn patch_explainer(&self, _: PatchExplainerRequest) -> BoxFuture<'_, Result<ExplainerWriteResult, TutorError>> { unused() }
+            fn create_quiz(&self, _: CreateQuizRequest) -> BoxFuture<'_, Result<ExplainerWriteResult, TutorError>> { unused() }
+            fn create_flashcards(&self, _: CreateFlashcardsRequest) -> BoxFuture<'_, Result<FlashcardsWriteResult, TutorError>> { unused() }
+            fn organize_library(&self, req: OrganizeLibraryRequest) -> BoxFuture<'_, Result<OrganizeLibraryResult, TutorError>> {
+                Box::pin(async move {
+                    Ok(match req.action {
+                        OrganizeLibraryAction::List => OrganizeLibraryResult::List {
+                            subjects: vec![LibrarySubjectEntry {
+                                id: "s1".into(),
+                                slug: "chemistry".into(),
+                                name: "Chemistry".into(),
+                                color: "#fff".into(),
+                                icon: "flask".into(),
+                                item_count: 1,
+                                topics: vec![],
+                            }],
+                            items: vec![LibraryItemEntry {
+                                id: "e1".into(),
+                                slug: "stoichiometry".into(),
+                                title: "Stoichiometry".into(),
+                                kind: ExplainerKind::Explainer,
+                                difficulty: protocol::types::Difficulty::Intermediate,
+                                subject_name: Some("Chemistry".into()),
+                                topic_name: None,
+                                tags: vec![],
+                                pinned: false,
+                                mastery_score: 0.5,
+                            }],
+                        },
+                        OrganizeLibraryAction::UpdateItem => OrganizeLibraryResult::UpdateItem {
+                            explainer_id: req.explainer_id.unwrap(),
+                            title: req.title.unwrap_or_else(|| "Stoichiometry".into()),
+                            kind: req.kind.unwrap_or(ExplainerKind::Explainer),
+                            difficulty: req.difficulty.unwrap_or(protocol::types::Difficulty::Intermediate),
+                            subject_id: Some("s1".into()),
+                            subject_name: req.subject_name,
+                            topic_id: None,
+                            topic_name: req.topic_name,
+                            tags: req.tags.unwrap_or_default(),
+                            pinned: req.pinned.unwrap_or(false),
+                        },
+                        OrganizeLibraryAction::DeleteItem => OrganizeLibraryResult::DeleteItem {
+                            deleted_id: req.explainer_id.unwrap(),
+                            deleted_title: "Old Draft".into(),
+                        },
+                        OrganizeLibraryAction::CreateSubject => OrganizeLibraryResult::CreateSubject {
+                            subject_id: "s2".into(),
+                            subject_name: req.subject_name.unwrap(),
+                            topic_id: req.topic_name.as_ref().map(|_| "t2".into()),
+                            topic_name: req.topic_name,
+                        },
+                        OrganizeLibraryAction::RenameSubject => OrganizeLibraryResult::RenameSubject {
+                            subject_id: "s1".into(),
+                            old_name: req.subject_name.unwrap(),
+                            name: req.new_name.unwrap(),
+                        },
+                        OrganizeLibraryAction::DeleteSubject => OrganizeLibraryResult::DeleteSubject {
+                            subject_id: "s1".into(),
+                            name: req.subject_name.unwrap(),
+                            deleted: true,
+                        },
+                        OrganizeLibraryAction::RenameTopic => OrganizeLibraryResult::RenameTopic {
+                            topic_id: "t1".into(),
+                            subject_id: "s1".into(),
+                            subject_name: req.subject_name.unwrap_or_else(|| "Chemistry".into()),
+                            old_name: req.topic_name.unwrap(),
+                            name: req.new_name.unwrap(),
+                        },
+                        OrganizeLibraryAction::DeleteTopic => OrganizeLibraryResult::DeleteTopic {
+                            topic_id: "t1".into(),
+                            subject_id: "s1".into(),
+                            subject_name: req.subject_name.unwrap_or_else(|| "Chemistry".into()),
+                            name: req.topic_name.unwrap(),
+                            deleted: true,
+                        },
+                    })
+                })
+            }
+            fn link_concepts(&self, _: LinkConceptsRequest) -> BoxFuture<'_, Result<LinkConceptsResult, TutorError>> { unused() }
+            fn search_library(&self, _: SearchQuery) -> BoxFuture<'_, Result<Vec<SearchHit>, TutorError>> { unused() }
+            fn get_explainer(&self, _: &str) -> BoxFuture<'_, Result<ExplainerReadResult, TutorError>> { unused() }
+            fn log_mastery(&self, _: LogMasteryRequest) -> BoxFuture<'_, Result<LogMasteryResult, TutorError>> { unused() }
+        }
+
+        let locale = protocol::locale::DEFAULT_LOCALE;
+        let listed = execute_tool("t1", TOOL_ORGANIZE_LIBRARY, &json!({"action": "list"}), &OrgHost, locale).await;
+        assert_eq!(listed.record.summary, "Listed 1 subject and 1 item");
+        assert!(!listed.library_changed);
+        let listed_json: Value = serde_json::from_str(&listed.compact_json).unwrap();
+        assert_eq!((listed_json["ok"].clone(), listed_json["action"].clone()), (json!(true), json!("list")));
+
+        let reclass = execute_tool("t2", TOOL_ORGANIZE_LIBRARY, &json!({"action": "update_item", "explainer_id": "e1", "kind": "lesson"}), &OrgHost, locale).await;
+        assert_eq!(reclass.record.summary, "Reclassified 'Stoichiometry' as lesson");
+        assert!(reclass.library_changed);
+
+        let deleted = execute_tool("t3", TOOL_ORGANIZE_LIBRARY, &json!({"action": "delete_item", "explainer_id": "e1"}), &OrgHost, locale).await;
+        assert_eq!(deleted.record.summary, "Deleted 'Old Draft'");
+        assert!(deleted.library_changed);
+
+        let renamed_sub = execute_tool("t4", TOOL_ORGANIZE_LIBRARY, &json!({"action": "rename_subject", "subject": "Chem", "new_name": "Chemistry"}), &OrgHost, locale).await;
+        assert_eq!(renamed_sub.record.summary, "Renamed subject 'Chem' -> 'Chemistry'");
+        assert!(renamed_sub.library_changed);
     }
 }

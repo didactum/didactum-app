@@ -1901,3 +1901,334 @@ mod silent_updates {
         state.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn tutor_host_organize_library_full_lifecycle_emits_events_and_cleans_blobs() {
+    use didactum_desktop_lib::tutor_host::AppTutorHost;
+    use protocol::{Difficulty, ExplainerKind};
+    use tutor::tools::{parse_organize_library_args, OrganizeLibraryResult};
+    use tutor::{CreateExplainerRequest, TutorHost};
+
+    let dir = TestDir::new("org-lib-mgmt");
+    let state = Arc::new(
+        AppState::init(AppStateConfig {
+            data_dir: dir.path().to_path_buf(),
+            extra_app_origins: Vec::new(),
+            external_omlx_url: None,
+            external_omlx_api_key: None,
+            omlx_binary_override: None,
+        })
+        .await
+        .expect("init AppState"),
+    );
+
+    let host = AppTutorHost::new(Arc::clone(&state));
+    let mut events_rx = state.event_tx.subscribe();
+
+    let drain_library_changed = |rx: &mut tokio::sync::broadcast::Receiver<AppEvent>| -> usize {
+        let mut count = 0;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, AppEvent::LibraryChanged(_)) {
+                count += 1;
+            }
+        }
+        count
+    };
+
+    // Seed an initial Explainer item (writes both SQLite row and index.html blob on disk).
+    let created = host
+        .create_explainer(CreateExplainerRequest {
+            title: "Initial Draft".to_string(),
+            slug: "initial-draft".to_string(),
+            kind: ExplainerKind::Explainer,
+            difficulty: Difficulty::Introductory,
+            summary: "Draft notes.".to_string(),
+            subject_name: None,
+            topic_name: None,
+            tags: vec!["draft".to_string()],
+            html: "<!doctype html><html><body><h1>Draft</h1></body></html>".to_string(),
+            version_note: "v1".to_string(),
+        })
+        .await
+        .expect("seed explainer");
+    assert_eq!(drain_library_changed(&mut events_rx), 1);
+    assert!(state
+        .blobs()
+        .read_explainer_file(&created.explainer_id, 1, "index.html")
+        .is_ok());
+
+    // 1. create_subject (with nested topic, custom color & icon)
+    let create_sub_req = parse_organize_library_args(&json!({
+        "action": "create_subject",
+        "subject": "Astro",
+        "topic": "Planets",
+        "subject_color": "#55aaee",
+        "subject_icon": "sparkles"
+    }))
+    .unwrap();
+    let create_sub_res = host.organize_library(create_sub_req).await.expect("create_subject");
+    let (subject_id, topic_id) = match create_sub_res {
+        OrganizeLibraryResult::CreateSubject {
+            subject_id,
+            subject_name,
+            topic_id,
+            topic_name,
+        } => {
+            assert_eq!(subject_name, "Astro");
+            assert_eq!(topic_name.as_deref(), Some("Planets"));
+            (subject_id, topic_id.expect("topic_id"))
+        }
+        other => panic!("unexpected result: {other:?}"),
+    };
+    assert_eq!(drain_library_changed(&mut events_rx), 1, "create_subject must emit library_changed");
+
+    // 2. list (read-only — must NOT emit library_changed)
+    let list_res = host
+        .organize_library(parse_organize_library_args(&json!({ "action": "list" })).unwrap())
+        .await
+        .expect("list");
+    match list_res {
+        OrganizeLibraryResult::List { subjects, items } => {
+            let astro = subjects.iter().find(|s| s.id == subject_id).expect("Astro in subjects");
+            assert_eq!(astro.topics.len(), 1);
+            assert_eq!(astro.topics[0].id, topic_id);
+            let draft = items.iter().find(|i| i.id == created.explainer_id).expect("item in list");
+            assert_eq!(draft.kind, ExplainerKind::Explainer);
+        }
+        other => panic!("unexpected result: {other:?}"),
+    }
+    assert_eq!(drain_library_changed(&mut events_rx), 0, "list must not emit library_changed");
+
+    // 3. update_item: reclassify Explainer -> Lesson, rename title, move to Astro/Planets, pin & tag
+    let update_req = parse_organize_library_args(&json!({
+        "action": "update_item",
+        "explainer_id": created.explainer_id,
+        "title": "Exoplanet Orbits",
+        "summary": "Keplerian orbits interactive lesson.",
+        "kind": "lesson",
+        "difficulty": "advanced",
+        "subject": "Astro",
+        "topic": "Planets",
+        "tags": ["orbits", "astro"],
+        "pinned": true
+    }))
+    .unwrap();
+    let update_res = host.organize_library(update_req).await.expect("update_item");
+    match update_res {
+        OrganizeLibraryResult::UpdateItem {
+            explainer_id,
+            title,
+            kind,
+            difficulty,
+            subject_name,
+            topic_name,
+            tags,
+            pinned,
+            ..
+        } => {
+            assert_eq!(explainer_id, created.explainer_id);
+            assert_eq!(title, "Exoplanet Orbits");
+            assert_eq!(kind, ExplainerKind::Lesson);
+            assert_eq!(difficulty, Difficulty::Advanced);
+            assert_eq!(subject_name.as_deref(), Some("Astro"));
+            assert_eq!(topic_name.as_deref(), Some("Planets"));
+            assert_eq!(tags, vec!["orbits", "astro"]);
+            assert!(pinned);
+        }
+        other => panic!("unexpected result: {other:?}"),
+    }
+    assert_eq!(drain_library_changed(&mut events_rx), 1, "update_item must emit library_changed");
+
+    // Verify list filter by kind=lesson finds the reclassified item, and empty-query search_library works too.
+    let lessons = host
+        .organize_library(
+            parse_organize_library_args(&json!({ "action": "list", "kind": "lesson", "subject": "Astro" }))
+                .unwrap(),
+        )
+        .await
+        .expect("filtered list");
+    match lessons {
+        OrganizeLibraryResult::List { items, .. } => {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].title, "Exoplanet Orbits");
+        }
+        other => panic!("unexpected result: {other:?}"),
+    }
+    let filtered_hits = host
+        .search_library(
+            tutor::tools::parse_search_library_args(&json!({ "query": "", "subject": "Astro", "pinned_only": true }))
+                .unwrap(),
+        )
+        .await
+        .expect("empty-query search_library");
+    assert_eq!(filtered_hits.len(), 1);
+    assert_eq!(filtered_hits[0].title, "Exoplanet Orbits");
+
+    // 4. rename_subject (case-insensitive match)
+    let rename_sub_res = host
+        .organize_library(
+            parse_organize_library_args(&json!({
+                "action": "rename_subject",
+                "subject": "astro",
+                "new_name": "Astrophysics"
+            }))
+            .unwrap(),
+        )
+        .await
+        .expect("rename_subject");
+    match rename_sub_res {
+        OrganizeLibraryResult::RenameSubject {
+            subject_id: sid,
+            old_name,
+            name,
+        } => {
+            assert_eq!(sid, subject_id);
+            assert_eq!(old_name, "Astro");
+            assert_eq!(name, "Astrophysics");
+        }
+        other => panic!("unexpected result: {other:?}"),
+    }
+    assert_eq!(drain_library_changed(&mut events_rx), 1, "rename_subject must emit library_changed");
+
+    // 5. rename_topic (by name under renamed subject)
+    let rename_top_res = host
+        .organize_library(
+            parse_organize_library_args(&json!({
+                "action": "rename_topic",
+                "subject": "Astrophysics",
+                "topic": "planets",
+                "new_name": "Exoplanets"
+            }))
+            .unwrap(),
+        )
+        .await
+        .expect("rename_topic");
+    match rename_top_res {
+        OrganizeLibraryResult::RenameTopic {
+            topic_id: tid,
+            subject_name,
+            old_name,
+            name,
+            ..
+        } => {
+            assert_eq!(tid, topic_id);
+            assert_eq!(subject_name, "Astrophysics");
+            assert_eq!(old_name, "Planets");
+            assert_eq!(name, "Exoplanets");
+        }
+        other => panic!("unexpected result: {other:?}"),
+    }
+    assert_eq!(drain_library_changed(&mut events_rx), 1, "rename_topic must emit library_changed");
+
+    // Verify unfiling (empty string subject) clears subject & topic on update_item.
+    let unfile_res = host
+        .organize_library(
+            parse_organize_library_args(&json!({
+                "action": "update_item",
+                "explainer_id": created.explainer_id,
+                "subject": ""
+            }))
+            .unwrap(),
+        )
+        .await
+        .expect("unfile item");
+    match unfile_res {
+        OrganizeLibraryResult::UpdateItem {
+            subject_id,
+            subject_name,
+            topic_id,
+            topic_name,
+            ..
+        } => {
+            assert!(subject_id.is_none() && subject_name.is_none());
+            assert!(topic_id.is_none() && topic_name.is_none());
+        }
+        other => panic!("unexpected result: {other:?}"),
+    }
+    assert_eq!(drain_library_changed(&mut events_rx), 1);
+
+    // 6. delete_item: removes BOTH DB row AND blob files from disk!
+    let del_item_res = host
+        .organize_library(
+            parse_organize_library_args(&json!({
+                "action": "delete_item",
+                "explainer_id": created.explainer_id
+            }))
+            .unwrap(),
+        )
+        .await
+        .expect("delete_item");
+    match del_item_res {
+        OrganizeLibraryResult::DeleteItem {
+            deleted_id,
+            deleted_title,
+        } => {
+            assert_eq!(deleted_id, created.explainer_id);
+            assert_eq!(deleted_title, "Exoplanet Orbits");
+        }
+        other => panic!("unexpected result: {other:?}"),
+    }
+    assert_eq!(drain_library_changed(&mut events_rx), 1, "delete_item must emit library_changed");
+    assert!(state.db().get_explainer(&created.explainer_id).is_err(), "DB row must be deleted");
+    assert!(
+        state.blobs().read_explainer_file(&created.explainer_id, 1, "index.html").is_err(),
+        "blob dir must be removed"
+    );
+
+    // 7. delete_topic (resolved uniquely across tree without subject hint)
+    let del_top_res = host
+        .organize_library(
+            parse_organize_library_args(&json!({
+                "action": "delete_topic",
+                "topic": "Exoplanets"
+            }))
+            .unwrap(),
+        )
+        .await
+        .expect("delete_topic");
+    match del_top_res {
+        OrganizeLibraryResult::DeleteTopic {
+            topic_id: tid,
+            name,
+            deleted,
+            ..
+        } => {
+            assert_eq!(tid, topic_id);
+            assert_eq!(name, "Exoplanets");
+            assert!(deleted);
+        }
+        other => panic!("unexpected result: {other:?}"),
+    }
+    assert_eq!(drain_library_changed(&mut events_rx), 1, "delete_topic must emit library_changed");
+
+    // 8. delete_subject (resolved by id)
+    let del_sub_res = host
+        .organize_library(
+            parse_organize_library_args(&json!({
+                "action": "delete_subject",
+                "subject": subject_id
+            }))
+            .unwrap(),
+        )
+        .await
+        .expect("delete_subject");
+    match del_sub_res {
+        OrganizeLibraryResult::DeleteSubject {
+            subject_id: sid,
+            name,
+            deleted,
+        } => {
+            assert_eq!(sid, subject_id);
+            assert_eq!(name, "Astrophysics");
+            assert!(deleted);
+        }
+        other => panic!("unexpected result: {other:?}"),
+    }
+    assert_eq!(drain_library_changed(&mut events_rx), 1, "delete_subject must emit library_changed");
+
+    // Final tree has neither Astrophysics nor Exoplanets.
+    let remaining = state.db().list_subjects_tree().unwrap();
+    assert!(!remaining.iter().any(|s| s.id == subject_id));
+
+    state.shutdown().await;
+}

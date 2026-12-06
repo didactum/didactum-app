@@ -5,10 +5,14 @@ use db::{
     OrganizeExplainerInput, Syllabus,
 };
 use protocol::{
-    ApiError, ExplainerKind, LearnerProfile, LinkRelation, SearchHit, SearchQuery, Subject,
+    ApiError, ExplainerKind, LearnerProfile, LinkRelation, SearchHit, SearchQuery, Subject, Topic,
 };
 use protocol::locale::resolve_locale;
+use protocol::validation::slugify;
 use serde_json::Value;
+use tutor::tools::{
+    LibraryItemEntry, LibrarySubjectEntry, LibraryTopicEntry, OrganizeLibraryAction,
+};
 use tutor::{
     compile_flashcards_html, compile_quiz_html, sanitize_explainer_html, BoxFuture,
     CreateExplainerRequest, CreateFlashcardsRequest, CreateQuizRequest, ExplainerReadResult,
@@ -187,6 +191,163 @@ pub fn resolve_canonical_category(
         syllabus.name,
         subject_choices(Some(syllabus), library)
     ))
+}
+
+fn resolve_subject<'a>(tree: &'a [Subject], query: &str) -> Result<&'a Subject, TutorError> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Err(TutorError::Rejected("subject cannot be empty".to_string()));
+    }
+    let slug = slugify(trimmed);
+    if let Some(sub) = tree.iter().find(|s| s.id == trimmed) {
+        return Ok(sub);
+    }
+    if let Some(sub) = tree
+        .iter()
+        .find(|s| s.name.eq_ignore_ascii_case(trimmed) || s.slug == trimmed || s.slug == slug)
+    {
+        return Ok(sub);
+    }
+    let available: Vec<&str> = tree.iter().map(|s| s.name.as_str()).collect();
+    let hint = if available.is_empty() {
+        "the library currently has no subjects".to_string()
+    } else {
+        format!("available subjects: [{}]", available.join(", "))
+    };
+    Err(TutorError::Rejected(format!(
+        "Subject '{trimmed}' not found ({hint})."
+    )))
+}
+
+fn resolve_topic<'a>(
+    tree: &'a [Subject],
+    subject_hint: Option<&str>,
+    topic_query: &str,
+) -> Result<(&'a Subject, &'a Topic), TutorError> {
+    let trimmed = topic_query.trim();
+    if trimmed.is_empty() {
+        return Err(TutorError::Rejected("topic cannot be empty".to_string()));
+    }
+    let slug = slugify(trimmed);
+
+    if let Some(sub_q) = subject_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        let sub = resolve_subject(tree, sub_q)?;
+        if let Some(topic) = sub.topics.iter().find(|t| t.id == trimmed) {
+            return Ok((sub, topic));
+        }
+        if let Some(topic) = sub
+            .topics
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(trimmed) || t.slug == trimmed || t.slug == slug)
+        {
+            return Ok((sub, topic));
+        }
+        let available: Vec<&str> = sub.topics.iter().map(|t| t.name.as_str()).collect();
+        let hint = if available.is_empty() {
+            format!("subject '{}' has no topics", sub.name)
+        } else {
+            format!("topics in '{}': [{}]", sub.name, available.join(", "))
+        };
+        return Err(TutorError::Rejected(format!(
+            "Topic '{trimmed}' not found in '{}' ({hint}).",
+            sub.name
+        )));
+    }
+
+    // Exact ID match across all subjects (UUIDs are globally unique).
+    for sub in tree {
+        if let Some(topic) = sub.topics.iter().find(|t| t.id == trimmed) {
+            return Ok((sub, topic));
+        }
+    }
+
+    let matches: Vec<(&Subject, &Topic)> = tree
+        .iter()
+        .flat_map(|sub| {
+            sub.topics
+                .iter()
+                .filter(|t| {
+                    t.name.eq_ignore_ascii_case(trimmed) || t.slug == trimmed || t.slug == slug
+                })
+                .map(move |t| (sub, t))
+        })
+        .collect();
+
+    match matches.as_slice() {
+        [only] => Ok(*only),
+        [] => Err(TutorError::Rejected(format!(
+            "Topic '{trimmed}' not found in the library. Call organize_library with action='list' to inspect existing subjects and topics."
+        ))),
+        many => {
+            let subs: Vec<&str> = many.iter().map(|(s, _)| s.name.as_str()).collect();
+            Err(TutorError::Rejected(format!(
+                "Topic '{trimmed}' exists in multiple subjects ([{}]); pass 'subject' to disambiguate.",
+                subs.join(", ")
+            )))
+        }
+    }
+}
+
+/// If `raw_subject` / `raw_topic` matches an existing library subject/topic by ID, slug, or name,
+/// replace it with the canonical library name so `canonical_category` and `organize_explainer`
+/// accept IDs and slugs seamlessly.
+fn resolve_existing_library_names(
+    tree: &[Subject],
+    raw_subject: Option<String>,
+    raw_topic: Option<String>,
+) -> (Option<String>, Option<String>) {
+    let matched_sub = raw_subject.as_deref().and_then(|q| {
+        let trimmed = q.trim();
+        let slug = slugify(trimmed);
+        tree.iter().find(|s| {
+            s.id == trimmed
+                || s.slug == trimmed
+                || s.slug == slug
+                || s.name.eq_ignore_ascii_case(trimmed)
+        })
+    });
+    let mut resolved_subject = matched_sub.map(|s| s.name.clone()).or(raw_subject);
+
+    let resolved_topic = match raw_topic {
+        None => None,
+        Some(tq) => {
+            let trimmed = tq.trim();
+            let slug = slugify(trimmed);
+            if let Some(sub) = matched_sub {
+                sub.topics
+                    .iter()
+                    .find(|t| {
+                        t.id == trimmed
+                            || t.slug == trimmed
+                            || t.slug == slug
+                            || t.name.eq_ignore_ascii_case(trimmed)
+                    })
+                    .map(|t| t.name.clone())
+                    .or(Some(tq))
+            } else if let Some((sub, topic)) = tree
+                .iter()
+                .find_map(|s| s.topics.iter().find(|t| t.id == trimmed).map(|t| (s, t)))
+            {
+                if resolved_subject.is_none() {
+                    resolved_subject = Some(sub.name.clone());
+                }
+                Some(topic.name.clone())
+            } else {
+                Some(tq)
+            }
+        }
+    };
+
+    (resolved_subject, resolved_topic)
+}
+
+fn map_db_err(err: db::DbError) -> TutorError {
+    match err {
+        db::DbError::NotFound(msg) | db::DbError::Conflict(msg) | db::DbError::InvalidInput(msg) => {
+            TutorError::Rejected(msg)
+        }
+        other => TutorError::Host(other.to_string()),
+    }
 }
 
 fn syllabus_outline(syllabus: &Syllabus) -> SyllabusOutline {
@@ -619,51 +780,370 @@ impl TutorHost for AppTutorHost {
         req: OrganizeLibraryRequest,
     ) -> BoxFuture<'_, Result<OrganizeLibraryResult, TutorError>> {
         Box::pin(async move {
-            let (subject, topic) = self.canonical_category(req.subject_name, req.topic_name)?;
-            if let Some(ref sub) = subject {
-                if req.subject_color.is_some() || req.subject_icon.is_some() {
+            match req.action {
+                OrganizeLibraryAction::List => {
+                    let tree = self
+                        .profile
+                        .db
+                        .list_subjects_tree()
+                        .map_err(map_db_err)?;
+                    let explainers = self
+                        .profile
+                        .db
+                        .list_explainers(&SearchQuery {
+                            subject: req.subject_name,
+                            topic: req.topic_name,
+                            kind: req.kind,
+                            limit: Some(100),
+                            ..Default::default()
+                        })
+                        .map_err(map_db_err)?;
+
+                    let subjects = tree
+                        .into_iter()
+                        .map(|s| LibrarySubjectEntry {
+                            id: s.id,
+                            slug: s.slug,
+                            name: s.name,
+                            color: s.color,
+                            icon: s.icon,
+                            item_count: s.explainer_count,
+                            topics: s
+                                .topics
+                                .into_iter()
+                                .map(|t| LibraryTopicEntry {
+                                    id: t.id,
+                                    slug: t.slug,
+                                    name: t.name,
+                                    item_count: t.explainer_count,
+                                })
+                                .collect(),
+                        })
+                        .collect();
+
+                    let items = explainers
+                        .into_iter()
+                        .map(|e| LibraryItemEntry {
+                            id: e.id,
+                            slug: e.slug,
+                            title: e.title,
+                            kind: e.kind,
+                            difficulty: e.difficulty,
+                            subject_name: e.subject_name,
+                            topic_name: e.topic_name,
+                            tags: e.tags,
+                            pinned: e.pinned,
+                            mastery_score: e.mastery_score,
+                        })
+                        .collect();
+
+                    Ok(OrganizeLibraryResult::List { subjects, items })
+                }
+                OrganizeLibraryAction::UpdateItem => {
+                    let explainer_id = req.explainer_id.as_deref().ok_or_else(|| {
+                        TutorError::Rejected(
+                            "missing required field 'explainer_id' for action 'update_item'"
+                                .to_string(),
+                        )
+                    })?;
+
+                    let clear_subject = matches!(req.subject_name.as_deref(), Some(""));
+                    let clear_topic = matches!(req.topic_name.as_deref(), Some(""));
+                    let raw_subject = req.subject_name.filter(|s| !s.is_empty());
+                    let raw_topic = req.topic_name.filter(|s| !s.is_empty());
+
+                    let (subject, topic) = if raw_subject.is_some() || raw_topic.is_some() {
+                        let tree = self
+                            .profile
+                            .db
+                            .list_subjects_tree()
+                            .map_err(map_db_err)?;
+                        let (res_sub, res_top) =
+                            resolve_existing_library_names(&tree, raw_subject, raw_topic);
+                        self.canonical_category(res_sub, res_top)?
+                    } else {
+                        (None, None)
+                    };
+
+                    if let Some(ref sub) = subject {
+                        if req.subject_color.is_some() || req.subject_icon.is_some() {
+                            self.profile
+                                .db
+                                .upsert_subject(
+                                    sub,
+                                    req.subject_color.as_deref(),
+                                    req.subject_icon.as_deref(),
+                                    None,
+                                )
+                                .map_err(map_db_err)?;
+                        }
+                    }
+
+                    let subject_input = if clear_subject {
+                        Some(None)
+                    } else {
+                        subject.map(Some)
+                    };
+                    let topic_input = if clear_topic {
+                        Some(None)
+                    } else {
+                        topic.map(Some)
+                    };
+
+                    let detail = self
+                        .profile
+                        .db
+                        .organize_explainer(
+                            explainer_id,
+                            OrganizeExplainerInput {
+                                subject: subject_input,
+                                topic: topic_input,
+                                kind: req.kind,
+                                difficulty: req.difficulty,
+                                tags: req.tags,
+                                pinned: req.pinned,
+                                title: req.title,
+                                summary: req.summary,
+                            },
+                        )
+                        .map_err(map_db_err)?;
+
+                    self.state.emit(AppEvent::library_changed(
+                        Some(detail.summary.id.clone()),
+                        Some(detail.summary.slug.clone()),
+                        Some(detail.summary.current_version),
+                    ));
+
+                    Ok(OrganizeLibraryResult::UpdateItem {
+                        explainer_id: detail.summary.id,
+                        title: detail.summary.title,
+                        kind: detail.summary.kind,
+                        difficulty: detail.summary.difficulty,
+                        subject_id: detail.summary.subject_id,
+                        subject_name: detail.summary.subject_name,
+                        topic_id: detail.summary.topic_id,
+                        topic_name: detail.summary.topic_name,
+                        tags: detail.summary.tags,
+                        pinned: detail.summary.pinned,
+                    })
+                }
+                OrganizeLibraryAction::DeleteItem => {
+                    let explainer_id = req.explainer_id.as_deref().ok_or_else(|| {
+                        TutorError::Rejected(
+                            "missing required field 'explainer_id' for action 'delete_item'"
+                                .to_string(),
+                        )
+                    })?;
+
+                    let detail = self
+                        .profile
+                        .db
+                        .get_explainer(explainer_id)
+                        .map_err(map_db_err)?;
+                    let deleted_id = detail.summary.id;
+                    let deleted_title = detail.summary.title;
+
+                    self.state.revoke_showings(&deleted_id);
                     self.profile
                         .db
+                        .delete_explainer(&deleted_id)
+                        .map_err(map_db_err)?;
+                    let _ = self.profile.blobs.delete_explainer(&deleted_id);
+
+                    self.state.emit(AppEvent::library_changed(None, None, None));
+
+                    Ok(OrganizeLibraryResult::DeleteItem {
+                        deleted_id,
+                        deleted_title,
+                    })
+                }
+                OrganizeLibraryAction::CreateSubject => {
+                    let subject_name = req.subject_name.as_deref().ok_or_else(|| {
+                        TutorError::Rejected(
+                            "missing required field 'subject' for action 'create_subject'"
+                                .to_string(),
+                        )
+                    })?;
+
+                    let sub = self
+                        .profile
+                        .db
                         .upsert_subject(
-                            sub,
+                            subject_name,
                             req.subject_color.as_deref(),
                             req.subject_icon.as_deref(),
                             None,
                         )
-                        .map_err(|e| TutorError::Host(e.to_string()))?;
+                        .map_err(map_db_err)?;
+
+                    let (topic_id, topic_name) = match req
+                        .topic_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(top_name) => {
+                            let top = self
+                                .profile
+                                .db
+                                .upsert_topic(&sub.id, top_name, None)
+                                .map_err(map_db_err)?;
+                            (Some(top.id), Some(top.name))
+                        }
+                        None => (None, None),
+                    };
+
+                    self.state.emit(AppEvent::library_changed(None, None, None));
+
+                    Ok(OrganizeLibraryResult::CreateSubject {
+                        subject_id: sub.id,
+                        subject_name: sub.name,
+                        topic_id,
+                        topic_name,
+                    })
+                }
+                OrganizeLibraryAction::RenameSubject => {
+                    let subject_query = req.subject_name.as_deref().ok_or_else(|| {
+                        TutorError::Rejected(
+                            "missing required field 'subject' for action 'rename_subject'"
+                                .to_string(),
+                        )
+                    })?;
+                    let new_name = req.new_name.as_deref().ok_or_else(|| {
+                        TutorError::Rejected(
+                            "missing required field 'new_name' for action 'rename_subject'"
+                                .to_string(),
+                        )
+                    })?;
+
+                    let tree = self
+                        .profile
+                        .db
+                        .list_subjects_tree()
+                        .map_err(map_db_err)?;
+                    let sub = resolve_subject(&tree, subject_query)?;
+                    let old_name = sub.name.clone();
+                    let updated = self
+                        .profile
+                        .db
+                        .rename_subject(&sub.id, new_name)
+                        .map_err(map_db_err)?;
+
+                    self.state.emit(AppEvent::library_changed(None, None, None));
+
+                    Ok(OrganizeLibraryResult::RenameSubject {
+                        subject_id: updated.id,
+                        old_name,
+                        name: updated.name,
+                    })
+                }
+                OrganizeLibraryAction::DeleteSubject => {
+                    let subject_query = req.subject_name.as_deref().ok_or_else(|| {
+                        TutorError::Rejected(
+                            "missing required field 'subject' for action 'delete_subject'"
+                                .to_string(),
+                        )
+                    })?;
+
+                    let tree = self
+                        .profile
+                        .db
+                        .list_subjects_tree()
+                        .map_err(map_db_err)?;
+                    let sub = resolve_subject(&tree, subject_query)?;
+                    let subject_id = sub.id.clone();
+                    let name = sub.name.clone();
+
+                    self.profile
+                        .db
+                        .delete_subject(&subject_id)
+                        .map_err(map_db_err)?;
+
+                    self.state.emit(AppEvent::library_changed(None, None, None));
+
+                    Ok(OrganizeLibraryResult::DeleteSubject {
+                        subject_id,
+                        name,
+                        deleted: true,
+                    })
+                }
+                OrganizeLibraryAction::RenameTopic => {
+                    let topic_query = req.topic_name.as_deref().ok_or_else(|| {
+                        TutorError::Rejected(
+                            "missing required field 'topic' for action 'rename_topic'"
+                                .to_string(),
+                        )
+                    })?;
+                    let new_name = req.new_name.as_deref().ok_or_else(|| {
+                        TutorError::Rejected(
+                            "missing required field 'new_name' for action 'rename_topic'"
+                                .to_string(),
+                        )
+                    })?;
+
+                    let tree = self
+                        .profile
+                        .db
+                        .list_subjects_tree()
+                        .map_err(map_db_err)?;
+                    let (sub, topic) =
+                        resolve_topic(&tree, req.subject_name.as_deref(), topic_query)?;
+                    let subject_id = sub.id.clone();
+                    let subject_name = sub.name.clone();
+                    let old_name = topic.name.clone();
+
+                    let updated = self
+                        .profile
+                        .db
+                        .rename_topic(&topic.id, new_name)
+                        .map_err(map_db_err)?;
+
+                    self.state.emit(AppEvent::library_changed(None, None, None));
+
+                    Ok(OrganizeLibraryResult::RenameTopic {
+                        topic_id: updated.id,
+                        subject_id,
+                        subject_name,
+                        old_name,
+                        name: updated.name,
+                    })
+                }
+                OrganizeLibraryAction::DeleteTopic => {
+                    let topic_query = req.topic_name.as_deref().ok_or_else(|| {
+                        TutorError::Rejected(
+                            "missing required field 'topic' for action 'delete_topic'"
+                                .to_string(),
+                        )
+                    })?;
+
+                    let tree = self
+                        .profile
+                        .db
+                        .list_subjects_tree()
+                        .map_err(map_db_err)?;
+                    let (sub, topic) =
+                        resolve_topic(&tree, req.subject_name.as_deref(), topic_query)?;
+                    let topic_id = topic.id.clone();
+                    let subject_id = sub.id.clone();
+                    let subject_name = sub.name.clone();
+                    let name = topic.name.clone();
+
+                    self.profile
+                        .db
+                        .delete_topic(&topic_id)
+                        .map_err(map_db_err)?;
+
+                    self.state.emit(AppEvent::library_changed(None, None, None));
+
+                    Ok(OrganizeLibraryResult::DeleteTopic {
+                        topic_id,
+                        subject_id,
+                        subject_name,
+                        name,
+                        deleted: true,
+                    })
                 }
             }
-
-            let detail = self
-                .profile
-                .db
-                .organize_explainer(
-                    &req.explainer_id,
-                    OrganizeExplainerInput {
-                        subject: subject.map(Some),
-                        topic: topic.map(Some),
-                        tags: req.tags,
-                        pinned: req.pinned,
-                        ..Default::default()
-                    },
-                )
-                .map_err(|e| TutorError::Host(e.to_string()))?;
-
-            self.state.emit(AppEvent::library_changed(
-                Some(detail.summary.id.clone()),
-                Some(detail.summary.slug.clone()),
-                Some(detail.summary.current_version),
-            ));
-
-            Ok(OrganizeLibraryResult {
-                explainer_id: detail.summary.id,
-                subject_id: detail.summary.subject_id,
-                subject_name: detail.summary.subject_name,
-                topic_id: detail.summary.topic_id,
-                topic_name: detail.summary.topic_name,
-                tags: detail.summary.tags,
-                pinned: detail.summary.pinned,
-            })
         })
     }
 

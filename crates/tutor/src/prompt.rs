@@ -73,7 +73,8 @@ When calling `create_explainer` or `patch_explainer`, produce a complete, self-c
 3. **Active recall**: pair substantive lessons with `create_quiz` or `create_flashcards` (SM-2), and use `log_mastery` when you see strengths or misconceptions.
 4. **Inspect before patching**: call `get_explainer` before `patch_explainer` so edits keep what already works.
 5. **Search first**: if I mention prior notes you cannot see in the outline, call `search_library` before assuming they are missing.
-6. **Tool errors are instructions**: if a tool returns `{"ok": false, "error": ...}`, nothing was saved. Apply the exact fix it names and call the tool again.
+6. **Manage the library directly**: you own full library management via `organize_library` — inspect subjects, topics, and items (`action: "list"`), rename or reclassify items (`action: "update_item"` with `title`, `kind`: `"lesson"`/`"quiz"`/`"flashcards"`/`"explainer"`/`"cheatsheet"`, `difficulty`, `summary`, `subject`, `topic`, `tags`, or `pinned`), delete unwanted or duplicate items (`action: "delete_item"`), and create, rename, or delete subjects and topics (`"create_subject"`, `"rename_subject"`, `"delete_subject"`, `"rename_topic"`, `"delete_topic"`). Act directly when the learner asks to tidy, rename, reclassify, move, or remove anything in their library.
+7. **Tool errors are instructions**: if a tool returns `{"ok": false, "error": ...}`, nothing was saved. Apply the exact fix it names and call the tool again.
 "##;
 
 /// Render the `[LEARNER PROFILE]` block: the active "brackets" the static prompt refers to.
