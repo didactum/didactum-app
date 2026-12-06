@@ -566,4 +566,6 @@ export const hi: Messages = {
   'cast.askMomentPrompt': 'मेरी कास्ट स्क्रीन पर चरण #{seq} ({observation}) पर वापस जाएँ और इसे समझाएँ।',
   'cast.voiceHeard': 'सुना गया',
   'cast.momentTimeline': 'क्षण ({count})',
+  'cast.resetPaired': 'पेयर किए गए डिवाइस रीसेट करें',
+  'cast.pairedReset': 'पेयर किए गए कास्ट डिवाइस साफ़ हो गए',
 };

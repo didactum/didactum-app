@@ -4,12 +4,14 @@ use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use didactum_desktop_lib::cast::{
-    compute_frame_signature, frames_visually_changed, hamming_distance, render_qr_svg,
-    tile_max_delta, CastReceiver, CHANGE_THRESHOLD_BITS, ENV_CAST_BIND, ENV_CAST_NO_DISCOVERY,
-    MAX_CAST_SNAPSHOTS, TILE_CHANGE_THRESHOLD,
+    build_bonjour_registration_specs, compute_frame_signature, frames_visually_changed,
+    hamming_distance, is_local_lan_peer, render_qr_svg, select_diverse_snapshots, tile_max_delta,
+    AirPlayTrustPolicy, CastReceiver, CastSnapshot, DeckState, AIRPLAY_HONEST_FEATURES_MASK,
+    AIRPLAY_SCREEN_MIRRORING_BIT, CHANGE_THRESHOLD_BITS, DEFAULT_DECK_MAX_SNAPSHOTS, ENV_CAST_BIND,
+    ENV_CAST_NO_DISCOVERY, MAX_CAST_SNAPSHOTS, TILE_CHANGE_THRESHOLD,
 };
-use didactum_desktop_lib::commands::dispatch_command;
-use didactum_desktop_lib::state::{AppState, AppStateConfig};
+use didactum_desktop_lib::commands::{dispatch_command, prepare_cast_deck_context};
+use didactum_desktop_lib::state::{AppEvent, AppState, AppStateConfig};
 use http_body_util::{BodyExt, Empty};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
@@ -137,11 +139,15 @@ async fn http_request(
     stream.flush().await.expect("flush");
 
     let mut resp = Vec::new();
-    stream.read_to_end(&mut resp).await.expect("read response");
-    let split = resp
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .expect("HTTP response header separator");
+    let mut tmp = [0u8; 4096];
+    let split = loop {
+        if let Some(pos) = resp.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        let n = stream.read(&mut tmp).await.expect("read response headers");
+        assert!(n > 0, "unexpected EOF waiting for HTTP response headers");
+        resp.extend_from_slice(&tmp[..n]);
+    };
     let head = String::from_utf8_lossy(&resp[..split]).into_owned();
     let status_code = head
         .lines()
@@ -149,7 +155,32 @@ async fn http_request(
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse::<u16>().ok())
         .expect("HTTP status code");
-    (status_code, head, resp[split + 4..].to_vec())
+    let content_len = head.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim()
+            .eq_ignore_ascii_case("content-length")
+            .then(|| v.trim().parse::<usize>().ok())
+            .flatten()
+    });
+    let mut body = resp[split + 4..].to_vec();
+    if let Some(expected) = content_len {
+        while body.len() < expected {
+            let n = stream.read(&mut tmp).await.expect("read response body");
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        body.truncate(expected);
+    } else {
+        while let Ok(n) = stream.read(&mut tmp).await {
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+    }
+    (status_code, head, body)
 }
 
 #[tokio::test]
@@ -701,6 +732,7 @@ async fn dual_http_and_tls_peek_succeed_on_exact_same_port_with_keepalive() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+
 async fn read_mjpeg_part(
     body: &mut hyper::body::Incoming,
     buf: &mut Vec<u8>,
@@ -887,6 +919,281 @@ async fn loopback_mjpeg_streams_live_frames_and_rejects_invalid_token_or_host() 
 }
 
 #[tokio::test]
+async fn trusted_device_token_survives_stop_start_authenticates_without_pin_and_reset_revokes_it() {
+    init_test_env();
+    let dir = temp_dir("trusted-devices");
+    let snap_dir = dir.join("cast_snapshots");
+    let tls_dir = dir.join("cast_tls");
+    let (tx, _rx) = tokio::sync::broadcast::channel(64);
+
+    let receiver = Arc::new(CastReceiver::with_tls_dir(
+        snap_dir.clone(),
+        tls_dir.clone(),
+        tx.clone(),
+    ));
+    let status = receiver.start(None).await.expect("start cast receiver");
+    let port = status.port.expect("port");
+    let pin = status.pin.clone().expect("pin");
+    assert_eq!(status.trusted_device_count, 0);
+
+    // 1. Pair with the 6-digit PIN via POST /api/cast/verify -> returns persisted trustToken.
+    let verify_body = json!({ "pin": pin, "deviceName": "Physics iPad" }).to_string();
+    let (code, _, body) = http_request(
+        port,
+        "POST",
+        "/api/cast/verify",
+        &[("Content-Type", "application/json")],
+        verify_body.as_bytes(),
+    )
+    .await;
+    assert_eq!(code, 200);
+    let verified: serde_json::Value = serde_json::from_slice(&body).expect("verify json");
+    assert_eq!(verified["ok"], true);
+    assert_eq!(verified["trusted"], true);
+    let trust_token = verified["trustToken"]
+        .as_str()
+        .expect("trustToken returned")
+        .to_string();
+    assert_eq!(trust_token.len(), 64, "256-bit hex trust token");
+
+    let trusted_path = dir.join("cast_trusted_devices.json");
+    assert!(trusted_path.is_file(), "cast_trusted_devices.json must be persisted");
+    let persisted_raw = std::fs::read_to_string(&trusted_path).expect("read trusted json");
+    assert!(
+        !persisted_raw.contains(&trust_token),
+        "raw trust token must never be written plaintext to disk; only its SHA-256 hash"
+    );
+    assert!(persisted_raw.contains("Physics iPad"));
+    assert_eq!(receiver.status().trusted_device_count, 1);
+
+    // 2. Stop receiver and spin up a brand-new CastReceiver instance (simulating app restart / sleep).
+    receiver.stop().await;
+    let receiver2 = Arc::new(CastReceiver::with_tls_dir(
+        snap_dir.clone(),
+        tls_dir.clone(),
+        tx.clone(),
+    ));
+    let status2 = receiver2.start(None).await.expect("restart receiver");
+    let port2 = status2.port.expect("port2");
+    assert_eq!(status2.trusted_device_count, 1, "trusted device survives restart");
+
+    // 3. Reconnect with ONLY X-Cast-Token (ZERO PIN!) on /api/cast/verify and /api/cast/frame.
+    let (re_code, _, re_body) = http_request(
+        port2,
+        "POST",
+        "/api/cast/verify",
+        &[("X-Cast-Token", &trust_token)],
+        b"{}",
+    )
+    .await;
+    assert_eq!(re_code, 200, "trust token must authenticate without PIN after restart");
+    let re_json: serde_json::Value = serde_json::from_slice(&re_body).expect("re-verify json");
+    assert_eq!(re_json["trusted"], true);
+    assert_eq!(re_json["deviceName"], "Physics iPad");
+
+    let frame = make_slide_jpeg(55);
+    let (frame_code, _, _) = http_request(
+        port2,
+        "POST",
+        "/api/cast/frame",
+        &[
+            ("Content-Type", "image/jpeg"),
+            ("X-Cast-Token", &trust_token),
+            ("X-Cast-Device", "Physics iPad"),
+        ],
+        &frame,
+    )
+    .await;
+    assert_eq!(frame_code, 200, "trusted device posts frames without PIN");
+
+    // 4. Reset Paired Devices revokes the token immediately and deletes the file.
+    let reset_status = receiver2
+        .reset_trusted_devices()
+        .expect("reset trusted devices");
+    assert_eq!(reset_status.trusted_device_count, 0);
+    assert!(!trusted_path.exists(), "reset must remove cast_trusted_devices.json");
+
+    let (revoked_verify, _, _) = http_request(
+        port2,
+        "POST",
+        "/api/cast/verify",
+        &[("X-Cast-Token", &trust_token)],
+        b"{}",
+    )
+    .await;
+    assert_eq!(revoked_verify, 401, "revoked trust token must fail /api/cast/verify");
+
+    let (revoked_frame, _, _) = http_request(
+        port2,
+        "POST",
+        "/api/cast/frame",
+        &[
+            ("Content-Type", "image/jpeg"),
+            ("X-Cast-Token", &trust_token),
+        ],
+        &frame,
+    )
+    .await;
+    assert_eq!(revoked_frame, 401, "revoked trust token must fail /api/cast/frame");
+
+    receiver2.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn lan_ip_drift_auto_heals_urls_qr_tls_cert_and_emits_cast_status() {
+    init_test_env();
+    let dir = temp_dir("lan-ip-drift");
+    let (tx, mut rx) = tokio::sync::broadcast::channel(64);
+    let receiver = Arc::new(CastReceiver::with_tls_dir(
+        dir.join("cast_snapshots"),
+        dir.join("cast_tls"),
+        tx,
+    ));
+
+    let initial = receiver.start(None).await.expect("start cast");
+    let port = initial.port.expect("port");
+    let pin = initial.pin.clone().expect("pin");
+    let initial_qr = initial.qr_svg.clone().expect("initial qr");
+    let initial_cert = receiver.tls_cert_der().expect("initial tls cert");
+    assert_eq!(initial.lan_ip.as_deref(), Some("127.0.0.1"));
+
+    // Drain startup event.
+    while rx.try_recv().is_ok() {}
+
+    // No-op when IP has not drifted.
+    assert!(!receiver
+        .apply_lan_ip_change("127.0.0.1".to_string())
+        .await
+        .expect("same ip no-op"));
+
+    // Simulate network/Wi-Fi switch to a new IP (using loopback 127.0.0.2 to keep tests hermetic).
+    assert!(receiver
+        .apply_lan_ip_change("127.0.0.2".to_string())
+        .await
+        .expect("apply ip change"));
+
+    let updated = receiver.status();
+    assert_eq!(updated.lan_ip.as_deref(), Some("127.0.0.2"));
+    assert_eq!(
+        updated.url.as_deref(),
+        Some(format!("http://127.0.0.2:{port}/cast?pin={pin}").as_str())
+    );
+    assert_eq!(
+        updated.https_url.as_deref(),
+        Some(format!("https://127.0.0.2:{port}/cast?pin={pin}").as_str())
+    );
+    assert_ne!(updated.qr_svg.as_deref(), Some(initial_qr.as_str()));
+    assert_ne!(
+        receiver.tls_cert_der().as_deref(),
+        Some(initial_cert.as_slice()),
+        "TLS cert must be re-minted with updated SAN IP"
+    );
+
+    let ev = timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("status event timeout")
+        .expect("status event");
+    match ev {
+        AppEvent::CastStatus(st) => {
+            assert_eq!(st.lan_ip.as_deref(), Some("127.0.0.2"));
+        }
+        other => panic!("expected AppEvent::CastStatus, got {other:?}"),
+    }
+
+    receiver.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn honest_airplay_omits_screen_mirroring_bit_and_enforces_lan_trust_policy() {
+    init_test_env();
+    assert_eq!(
+        AIRPLAY_HONEST_FEATURES_MASK & AIRPLAY_SCREEN_MIRRORING_BIT,
+        0,
+        "Screen Mirroring bit (0x80) must never be set in honest AirPlay features"
+    );
+    assert!(is_local_lan_peer(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    assert!(!is_local_lan_peer(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+
+    let specs = build_bonjour_registration_specs(45678, "AA:BB:CC:DD:EE:FF", AirPlayTrustPolicy::LanPeers);
+    let airplay_spec = specs
+        .iter()
+        .find(|s| s.iter().any(|a| a == "_airplay._tcp"))
+        .expect("_airplay._tcp advertised when enabled");
+    let features_arg = airplay_spec
+        .iter()
+        .find(|a| a.starts_with("features="))
+        .expect("features TXT record");
+    assert_eq!(features_arg, "features=0x22");
+
+    let disabled_specs =
+        build_bonjour_registration_specs(45678, "AA:BB:CC:DD:EE:FF", AirPlayTrustPolicy::Disabled);
+    assert!(
+        !disabled_specs.iter().any(|s| s.iter().any(|a| a == "_airplay._tcp")),
+        "_airplay._tcp must not be advertised when AirPlay policy is Disabled"
+    );
+
+    let dir = temp_dir("honest-airplay");
+    let (tx, _rx) = tokio::sync::broadcast::channel(32);
+    let receiver = Arc::new(CastReceiver::new(dir.join("cast_snapshots"), tx));
+    receiver.set_timing(Duration::from_secs(15), Duration::from_millis(0));
+
+    let status = receiver.start(None).await.expect("start cast");
+    let port = status.port.expect("port");
+    let pin = status.pin.clone().expect("pin");
+
+    // GET /server-info exposes honest features integer (34 = 0x22), never 0x5A7FFFF7.
+    let (code, _, body) = http_request(port, "GET", "/server-info", &[], &[]).await;
+    assert_eq!(code, 200);
+    let plist = String::from_utf8(body).expect("plist utf8");
+    assert!(plist.contains("<key>features</key><integer>34</integer>"));
+    assert!(!plist.contains("1520435191"));
+
+    // PairedOnly policy blocks unauthenticated PUT /photo with 401 and allows valid PIN.
+    receiver
+        .set_airplay_policy(AirPlayTrustPolicy::PairedOnly)
+        .await;
+    let img = make_slide_jpeg(88);
+    let (unauth_code, _, _) = http_request(
+        port,
+        "PUT",
+        "/photo",
+        &[("Content-Type", "image/jpeg")],
+        &img,
+    )
+    .await;
+    assert_eq!(unauth_code, 401);
+
+    let (auth_code, _, _) = http_request(
+        port,
+        "PUT",
+        "/photo",
+        &[("Content-Type", "image/jpeg"), ("X-Cast-Pin", &pin)],
+        &img,
+    )
+    .await;
+    assert_eq!(auth_code, 200);
+
+    // Disabled policy rejects PUT /photo with 403 even with a valid PIN.
+    receiver
+        .set_airplay_policy(AirPlayTrustPolicy::Disabled)
+        .await;
+    let (disabled_code, _, _) = http_request(
+        port,
+        "PUT",
+        "/photo",
+        &[("Content-Type", "image/jpeg"), ("X-Cast-Pin", &pin)],
+        &img,
+    )
+    .await;
+    assert_eq!(disabled_code, 403);
+
+    receiver.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn spatial_dhash_and_tile_sad_ignore_jpeg_recompression_and_catch_corner_stroke() {
     init_test_env();
     let dir = temp_dir("spatial-dhash");
@@ -970,5 +1277,358 @@ async fn spatial_dhash_and_tile_sad_ignore_jpeg_recompression_and_catch_corner_s
     );
     assert_eq!(ev3.captured_count, 2);
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn select_diverse_snapshots_and_prepare_cast_deck_context_capture_full_12_slide_session() {
+    init_test_env();
+    // 1. 16-frame mock cast session (12 distinct slides + 4 near-duplicates) yields 10..=12
+    //    maximally distinct keyframes in chronological order (NOT capped at 2!).
+    let mut mock_snaps = Vec::new();
+    let distinct_hashes: [u64; 12] = [
+        0x0000_0000_0000_0000,
+        0xFFFF_FFFF_FFFF_FFFF,
+        0xAAAA_AAAA_AAAA_AAAA,
+        0x5555_5555_5555_5555,
+        0xF0F0_F0F0_F0F0_F0F0,
+        0x0F0F_0F0F_0F0F_0F0F,
+        0xFF00_FF00_FF00_FF00,
+        0x00FF_00FF_00FF_00FF,
+        0xFFFF_0000_FFFF_0000,
+        0x0000_FFFF_0000_FFFF,
+        0xCCCC_3333_CCCC_3333,
+        0x3333_CCCC_3333_CCCC,
+    ];
+    let topics = [
+        "Kinematics displacement velocity vectors",
+        "Newtons second law force mass acceleration",
+        "Work energy theorem kinetic potential",
+        "Conservation of linear momentum collisions",
+        "Rotational inertia torque angular momentum",
+        "Simple harmonic oscillation pendulum frequency",
+        "Universal gravitation Kepler orbital periods",
+        "Thermodynamics first law enthalpy entropy",
+        "Electrostatics Coulomb field Gauss surface",
+        "Circuits Ohm Kirchhoff resistance capacitance",
+        "Magnetism Lorentz force Faraday induction",
+        "Optics Snell refraction diffraction interference",
+    ];
+    let mut seq = 0u64;
+    for i in 0..12 {
+        seq += 1;
+        mock_snaps.push(CastSnapshot {
+            id: format!("slide-{seq}"),
+            seq,
+            captured_at: 1_700_000_000 + (seq as i64) * 60,
+            device_name: "Lecture iPad".to_string(),
+            mime_type: "image/jpeg".to_string(),
+            size_bytes: 2048,
+            change_score: 28,
+            tile_max_delta: 0,
+            path: format!("/tmp/mock-{seq}.jpg"),
+            width: Some(1280),
+            height: Some(720),
+            dhash: distinct_hashes[i],
+            ocr_text: Some(topics[i].to_string()),
+        });
+        // Inject 4 near-duplicate frames after slides 1, 4, 7, 10 (1-bit dHash jitter + same OCR).
+        if matches!(i, 0 | 3 | 6 | 9) {
+            seq += 1;
+            mock_snaps.push(CastSnapshot {
+                id: format!("dup-{seq}"),
+                seq,
+                captured_at: 1_700_000_000 + (seq as i64) * 60,
+                device_name: "Lecture iPad".to_string(),
+                mime_type: "image/jpeg".to_string(),
+                size_bytes: 2048,
+                change_score: 1,
+                tile_max_delta: 0,
+                path: format!("/tmp/mock-{seq}.jpg"),
+                width: Some(1280),
+                height: Some(720),
+                dhash: distinct_hashes[i] ^ 0x1,
+                ocr_text: Some(topics[i].to_string()),
+            });
+        }
+    }
+    assert_eq!(mock_snaps.len(), 16, "16-frame mock cast session");
+
+    let diverse = select_diverse_snapshots(&mock_snaps, DEFAULT_DECK_MAX_SNAPSHOTS);
+    assert!(
+        (10..=12).contains(&diverse.len()),
+        "expected 10..=12 distinct keyframes from 16-frame session, got {}",
+        diverse.len()
+    );
+    assert_eq!(diverse.len(), 12, "all 12 distinct slides selected, all 4 near-duplicates dropped");
+    assert!(
+        diverse.iter().all(|s| !s.id.starts_with("dup-")),
+        "near-duplicate frames must be excluded"
+    );
+    assert!(
+        diverse.windows(2).all(|w| w[0].seq < w[1].seq),
+        "selected keyframes must stay in chronological order"
+    );
+
+    // OCR-only diversity: identical visual template (same dHash) with distinct OCR text stays distinct.
+    let template_snaps: Vec<CastSnapshot> = (0..12)
+        .map(|i| CastSnapshot {
+            id: format!("ocr-slide-{i}"),
+            seq: (i + 1) as u64,
+            captured_at: 1_700_000_000 + i as i64,
+            device_name: "Lecture iPad".to_string(),
+            mime_type: "image/jpeg".to_string(),
+            size_bytes: 1024,
+            change_score: 10,
+            tile_max_delta: 0,
+            path: format!("/tmp/ocr-{i}.jpg"),
+            width: Some(1280),
+            height: Some(720),
+            dhash: 0x1234_5678_9ABC_DEF0,
+            ocr_text: Some(topics[i].to_string()),
+        })
+        .collect();
+    let ocr_diverse = select_diverse_snapshots(&template_snaps, DEFAULT_DECK_MAX_SNAPSHOTS);
+    assert_eq!(ocr_diverse.len(), 12, "OCR diversity distinguishes same-template slides");
+
+    // 2. End-to-end prepare_cast_deck_context on real AppState with 16 ingested frames + SensoryTimeline.
+    let dir = temp_dir("deck-context");
+    let state = Arc::new(
+        AppState::init(AppStateConfig {
+            data_dir: dir.clone(),
+            extra_app_origins: Vec::new(),
+            external_omlx_url: None,
+            external_omlx_api_key: None,
+            omlx_binary_override: None,
+        })
+        .await
+        .expect("init AppState"),
+    );
+    state
+        .cast
+        .set_timing(Duration::from_secs(60), Duration::from_millis(0));
+    for idx in 0u8..16u8 {
+        let img = make_slide_jpeg(idx.wrapping_mul(13).wrapping_add(5));
+        state
+            .cast
+            .ingest_frame("Lecture iPad", Some("image/jpeg"), img)
+            .expect("ingest cast slide");
+    }
+    for (idx, snap) in state.cast.list_snapshots().iter().enumerate() {
+        state.cast.update_snapshot_ocr(
+            &snap.id,
+            format!("Lecture topic {} formula section alpha{}", idx + 1, idx * 17),
+        );
+    }
+    state
+        .cast_sight
+        .record_voice_observation("Professor emphasized conservation of energy on slide 3.");
+
+    let (ctx, attachments) = prepare_cast_deck_context(&state, DEFAULT_DECK_MAX_SNAPSHOTS, None)
+        .await
+        .expect("prepare_cast_deck_context");
+    assert!(
+        (10..=12).contains(&ctx.selected_count),
+        "expected 10..=12 selected keyframes, got {}",
+        ctx.selected_count
+    );
+    assert_eq!(attachments.len(), ctx.selected_count);
+    assert!(ctx.prompt.contains("conservation of energy"));
+
+    // Verify the assembled prompt explicitly triggers BOTH `slide-to-lesson` and `slideshow`!
+    let matched_ids: Vec<&str> = tutor::match_skills(&ctx.prompt)
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+    assert!(
+        matched_ids.contains(&"slide-to-lesson"),
+        "deck prompt must trigger slide-to-lesson, got: {matched_ids:?}"
+    );
+    assert!(
+        matched_ids.contains(&"slideshow"),
+        "deck prompt must trigger slideshow, got: {matched_ids:?}"
+    );
+
+    // Command dispatch endpoint works too.
+    let rpc = dispatch_command(&state, "cast_prepare_deck_context", json!({ "maxCount": 12 }))
+        .await
+        .expect("cast_prepare_deck_context RPC");
+    assert_eq!(rpc["selectedCount"].as_u64(), Some(ctx.selected_count as u64));
+
+    state.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+async fn read_sse_event(
+    body: &mut hyper::body::Incoming,
+    buf: &mut Vec<u8>,
+) -> String {
+    loop {
+        if let Some(pos) = buf.windows(2).position(|w| w == b"\n\n") {
+            let chunk: Vec<u8> = buf.drain(..pos + 2).collect();
+            return String::from_utf8_lossy(&chunk).into_owned();
+        }
+        let frame = timeout(Duration::from_secs(5), body.frame())
+            .await
+            .expect("sse frame timeout")
+            .expect("unexpected EOF on SSE stream")
+            .expect("sse body read error");
+        if let Ok(data) = frame.into_data() {
+            buf.extend_from_slice(&data);
+        }
+    }
+}
+
+#[tokio::test]
+async fn remote_clicker_advances_deck_and_streams_teleprompter_notes_over_cast_events_sse() {
+    init_test_env();
+    let dir = temp_dir("wireless-clicker");
+    let (tx, mut app_rx) = tokio::sync::broadcast::channel(64);
+    let receiver = Arc::new(CastReceiver::new(dir.join("cast_snapshots"), tx));
+
+    let status = receiver.start(None).await.expect("start cast");
+    let port = status.port.expect("port");
+    let pin = status.pin.clone().expect("pin");
+
+    // Pair device to obtain a trust token (clicker works with trust token too!).
+    let pair_body = json!({ "pin": pin, "deviceName": "Presenter Phone" }).to_string();
+    let (pair_code, _, pair_resp) = http_request(
+        port,
+        "POST",
+        "/api/cast/verify",
+        &[("Content-Type", "application/json")],
+        pair_body.as_bytes(),
+    )
+    .await;
+    assert_eq!(pair_code, 200);
+    let trust_token = serde_json::from_slice::<serde_json::Value>(&pair_resp)
+        .expect("pair json")["trustToken"]
+        .as_str()
+        .expect("trustToken")
+        .to_string();
+
+    // Unauthenticated requests to /api/cast/events and /api/cast/remote are rejected with 401.
+    let (unauth_ev, _, _) = http_request(port, "GET", "/api/cast/events", &[], &[]).await;
+    assert_eq!(unauth_ev, 401);
+    let (unauth_rem, _, _) = http_request(
+        port,
+        "POST",
+        "/api/cast/remote",
+        &[("Content-Type", "application/json")],
+        br#"{"action":"next"}"#,
+    )
+    .await;
+    assert_eq!(unauth_rem, 401);
+
+    // Seed initial open `<didactum-deck>` state on slide 1.
+    receiver.update_deck_state(Some(DeckState {
+        slide_index: 0,
+        slide_count: 4,
+        build_step: 0,
+        build_count: 1,
+        title: "Why Orbits Work".to_string(),
+        notes: "Start with Newton's cannonball analogy.".to_string(),
+    }));
+
+    // Connect to GET /api/cast/events?token=<trust_token> SSE stream.
+    let tcp = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect sse");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+        .await
+        .expect("sse http1 handshake");
+    let conn_task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let sse_req = http::Request::builder()
+        .method("GET")
+        .uri(format!("/api/cast/events?token={trust_token}"))
+        .header("host", format!("127.0.0.1:{port}"))
+        .body(Empty::<Bytes>::new())
+        .expect("build sse req");
+    let resp = timeout(Duration::from_secs(5), sender.send_request(sse_req))
+        .await
+        .expect("sse response timeout")
+        .expect("sse response");
+    assert_eq!(resp.status(), 200);
+    assert!(resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .contains("text/event-stream"));
+    let mut sse_body = resp.into_body();
+    let mut sse_buf = Vec::new();
+
+    // 1. Initial SSE event pushes slide 1 state & speaker notes immediately.
+    let first_ev = read_sse_event(&mut sse_body, &mut sse_buf).await;
+    assert!(first_ev.contains("event: deck"));
+    assert!(first_ev.contains("Why Orbits Work"));
+    assert!(first_ev.contains("Newton's cannonball analogy"));
+
+    // Drain prior events before issuing remote click.
+    while app_rx.try_recv().is_ok() {}
+
+    // 2. Invalid action rejected with 400.
+    let (bad_action, _, _) = http_request(
+        port,
+        "POST",
+        "/api/cast/remote",
+        &[
+            ("Content-Type", "application/json"),
+            ("X-Cast-Token", &trust_token),
+        ],
+        br#"{"action":"explode"}"#,
+    )
+    .await;
+    assert_eq!(bad_action, 400);
+
+    // 3. Valid remote clicker POST /api/cast/remote {"action":"next"} emits AppEvent::DeckCommand.
+    let (rem_code, _, rem_body) = http_request(
+        port,
+        "POST",
+        "/api/cast/remote",
+        &[
+            ("Content-Type", "application/json"),
+            ("X-Cast-Token", &trust_token),
+        ],
+        br#"{"action":"next"}"#,
+    )
+    .await;
+    assert_eq!(rem_code, 200);
+    let rem_json: serde_json::Value = serde_json::from_slice(&rem_body).expect("rem json");
+    assert_eq!(rem_json["ok"], true);
+    assert_eq!(rem_json["action"], "next");
+
+    let deck_cmd_ev = timeout(Duration::from_secs(2), app_rx.recv())
+        .await
+        .expect("deck command event timeout")
+        .expect("deck command event");
+    match deck_cmd_ev {
+        AppEvent::DeckCommand(cmd) => {
+            assert_eq!(cmd.action, "next");
+            // Simulate ExplainerStage advancing `<didactum-deck>` and pushing slide 2 state back.
+            receiver.update_deck_state(Some(DeckState {
+                slide_index: 1,
+                slide_count: 4,
+                build_step: 0,
+                build_count: 2,
+                title: "Two Hohmann Burns".to_string(),
+                notes: "Highlight prograde delta-v at periapsis and apoapsis.".to_string(),
+            }));
+        }
+        other => panic!("expected AppEvent::DeckCommand, got {other:?}"),
+    }
+
+    // 4. SSE stream immediately delivers slide 2 updated teleprompter notes!
+    let second_ev = read_sse_event(&mut sse_body, &mut sse_buf).await;
+    assert!(second_ev.contains("event: deck"));
+    assert!(second_ev.contains("Two Hohmann Burns"));
+    assert!(second_ev.contains("prograde delta-v at periapsis and apoapsis"));
+
+    drop(sse_body);
+    drop(sender);
+    conn_task.abort();
+    receiver.stop().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

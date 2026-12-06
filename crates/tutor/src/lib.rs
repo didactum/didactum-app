@@ -26,16 +26,21 @@ pub use media::{
     ProcessedAttachment, DOCX_MIME,
 };
 pub use prompt::{
-    build_system_prompt, build_system_prompt_for_turn, build_system_prompt_with_profile,
-    DIDACTUM_STATIC_SYSTEM_PROMPT,
+    build_system_prompt, build_system_prompt_for_turn, build_system_prompt_for_turn_with_registry,
+    build_system_prompt_with_profile, DIDACTUM_STATIC_SYSTEM_PROMPT,
 };
 pub use sanitizer::{
     normalize_and_validate_study_kit, replace_slide, sanitize_explainer_html, sanitize_fragment,
     CleanFragment, SanitizeReport, StudyKitValidation, DECK_THEMES, SLIDE_LAYOUTS,
 };
-pub use skills::{all_skills, find_skill, match_skills, AgentSkill, BUILTIN_SKILLS};
+pub use skills::{
+    all_skills, find_skill, match_skills, parse_skill_markdown, AgentSkill, SkillRegistry,
+    SkillSpec, BUILTIN_SKILLS, MAX_HOT_SKILLS, MAX_HOT_SKILL_FILE_BYTES,
+    MAX_HOT_SKILL_INSTRUCTIONS_CHARS,
+};
 pub use tools::{
     compile_flashcards_html, compile_quiz_html, compile_slideshow_html, execute_load_skill,
+    execute_load_skill_with_registry,
     parse_create_slideshow_args, resolve_slide_patch, slide_patch_target, tutor_tool_definitions,
     BoxFuture, CreateExplainerRequest, CreateFlashcardsRequest, CreateQuizRequest, ExplainerReadResult,
     ExplainerWriteResult, FlashcardInput, FlashcardsWriteResult, InferenceSample, LibraryOutline,

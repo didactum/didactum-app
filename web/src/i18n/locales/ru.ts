@@ -568,4 +568,6 @@ export const ru: Messages = {
   'cast.askMomentPrompt': 'Вернись к шагу #{seq} ({observation}) на моём экране и разбери его со мной.',
   'cast.voiceHeard': 'Услышано',
   'cast.momentTimeline': 'Моменты ({count})',
+  'cast.resetPaired': 'Сбросить устройства',
+  'cast.pairedReset': 'Сопряжённые устройства сброшены',
 };

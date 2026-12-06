@@ -136,6 +136,8 @@ fn write_synthetic_snapshot_with_tile(
         path: path.display().to_string(),
         width: Some(32),
         height: Some(32),
+        dhash: 0,
+        ocr_text: None,
     }
 }
 

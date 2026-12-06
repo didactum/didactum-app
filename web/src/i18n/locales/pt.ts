@@ -566,4 +566,6 @@ export const pt: Messages = {
   'cast.askMomentPrompt': 'Volte ao passo #{seq} ({observation}) na minha tela transmitida e explique passo a passo.',
   'cast.voiceHeard': 'Ouvido',
   'cast.momentTimeline': 'Momentos ({count})',
+  'cast.resetPaired': 'Redefinir dispositivos',
+  'cast.pairedReset': 'Dispositivos pareados removidos',
 };

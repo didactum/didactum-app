@@ -616,6 +616,18 @@ pub fn should_skip_vlm_semantic(
         && ocr_jaccard(prev, curr) > SEMANTIC_SKIP_MIN_OCR_JACCARD
 }
 
+/// Compact serializable entry exported from [`SensoryTimeline`] (visual beats + spoken utterances)
+/// for full-session Cast-to-Interactive-Deck synthesis.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SensoryObservation {
+    /// `"visual"` (Teacher Sight frame beat) or `"voice"` (spoken think-aloud utterance).
+    pub source: String,
+    pub seq: u64,
+    pub captured_at: i64,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CastSightState {
@@ -1011,6 +1023,47 @@ impl CastSightEngine {
             self.voice_trigger.notify_one();
         }
         utt
+    }
+
+    /// Convenience helper recording a final voice observation into the unified [`SensoryTimeline`].
+    pub fn record_voice_observation(&self, text: &str) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let now = now_millis();
+        let _ = self.record_utterance("voice", trimmed, true, now, now);
+    }
+
+    /// Exports the unified visual + voice observations from [`SensoryTimeline`] in chronological
+    /// order for full-session Cast-to-Interactive-Deck synthesis.
+    pub fn sensory_observations(&self) -> Vec<SensoryObservation> {
+        let timeline = self
+            .sensory
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut observations: Vec<SensoryObservation> = timeline
+            .beats()
+            .iter()
+            .map(|beat| SensoryObservation {
+                source: "visual".to_string(),
+                seq: beat.seq,
+                captured_at: beat.captured_at,
+                text: beat.observation.clone(),
+            })
+            .collect();
+        for utt in timeline.utterances() {
+            if !utt.text.trim().is_empty() {
+                observations.push(SensoryObservation {
+                    source: "voice".to_string(),
+                    seq: utt.seq,
+                    captured_at: utt.ended_at_ms / 1000,
+                    text: utt.text.clone(),
+                });
+            }
+        }
+        observations.sort_by_key(|o| (o.captured_at, o.seq));
+        observations
     }
 
     /// Returns cached Tier-0 ANE OCR text for a snapshot, if previously extracted.

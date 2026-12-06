@@ -282,6 +282,83 @@
   .https-banner a:hover {
     opacity: 0.92;
   }
+  .https-banner a:hover {
+    opacity: 0.92;
+  }
+  .trust-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    background: rgba(110, 231, 183, 0.12);
+    border: 1px solid rgba(110, 231, 183, 0.35);
+    color: var(--good);
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .clicker-card {
+    border-color: rgba(247, 209, 108, 0.38);
+    background: linear-gradient(180deg, rgba(247, 209, 108, 0.08), var(--panel));
+  }
+  .clicker-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .clicker-title {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 700;
+    color: var(--ink);
+  }
+  .clicker-counter {
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--accent);
+    font-variant-numeric: tabular-nums;
+  }
+  .clicker-controls {
+    display: grid;
+    grid-template-columns: 1fr 1.35fr;
+    gap: 10px;
+  }
+  .clicker-btn {
+    min-height: 64px;
+    font-size: 17px;
+    font-weight: 700;
+    border-radius: 12px;
+  }
+  .clicker-secondary {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  .teleprompter {
+    background: #0d1713;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 14px;
+    min-height: 92px;
+    max-height: 220px;
+    overflow-y: auto;
+  }
+  .teleprompter-label {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--muted);
+    margin: 0 0 6px;
+  }
+  .teleprompter-text {
+    margin: 0;
+    font-size: 16px;
+    line-height: 1.55;
+    color: var(--ink);
+    white-space: pre-wrap;
+  }
   .hidden { display: none !important; }
 </style>
 </head>
@@ -303,8 +380,31 @@
     <span class="pill" id="live-pill"><span class="dot"></span><span id="live-label">Ready</span></span>
   </header>
 
+  <section id="clicker-card" class="card clicker-card hidden" aria-label="Presenter Clicker and Speaker Notes">
+    <div class="clicker-head">
+      <h2 id="clicker-title" class="clicker-title">Presenter Clicker</h2>
+      <span id="clicker-counter" class="clicker-counter">Slide 1 / 1</span>
+    </div>
+    <div class="clicker-controls">
+      <button id="btn-remote-prev" class="clicker-btn" type="button">← Prev</button>
+      <button id="btn-remote-next" class="clicker-btn primary" type="button">Next →</button>
+    </div>
+    <div class="clicker-secondary">
+      <button id="btn-remote-overview" type="button">Overview (G)</button>
+      <button id="btn-remote-notes" type="button">Toggle Notes (N)</button>
+    </div>
+    <div class="teleprompter" aria-live="polite">
+      <p class="teleprompter-label">Speaker Notes Teleprompter</p>
+      <p id="teleprompter-notes" class="teleprompter-text">No speaker notes on this slide.</p>
+    </div>
+  </section>
+
   <section class="card">
-    <div class="row">
+    <div id="trust-row" class="bar hidden">
+      <span class="trust-badge">Trusted device · Auto-connected</span>
+      <button id="btn-forget-trust" type="button">Change PIN</button>
+    </div>
+    <div id="pin-row" class="row">
       <label>
         <span>6-digit PIN</span>
         <input id="pin" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000000">
@@ -377,6 +477,17 @@
   var voiceTranscriptEl = document.getElementById('voice-transcript');
   var httpsBanner = document.getElementById('https-banner');
   var httpsUpgradeLink = document.getElementById('https-upgrade-link');
+  var trustRow = document.getElementById('trust-row');
+  var pinRow = document.getElementById('pin-row');
+  var btnForgetTrust = document.getElementById('btn-forget-trust');
+  var clickerCard = document.getElementById('clicker-card');
+  var clickerTitle = document.getElementById('clicker-title');
+  var clickerCounter = document.getElementById('clicker-counter');
+  var teleprompterNotes = document.getElementById('teleprompter-notes');
+  var btnRemotePrev = document.getElementById('btn-remote-prev');
+  var btnRemoteNext = document.getElementById('btn-remote-next');
+  var btnRemoteOverview = document.getElementById('btn-remote-overview');
+  var btnRemoteNotes = document.getElementById('btn-remote-notes');
   var cameraInput = document.getElementById('camera-input');
   var fileInput = document.getElementById('file-input');
   var dropzone = document.getElementById('dropzone');
@@ -424,20 +535,14 @@
 
   async function sendTranscript(text, isFinal) {
     var clean = (text || '').trim();
-    if (!clean) return;
-    var pin = getPin();
-    if (pin.length !== 6) return;
+    if (!clean || !hasAuth()) return;
     var now = Date.now();
     var started = utteranceStartedAt || now;
     if (isFinal) utteranceStartedAt = 0;
     try {
       await fetch('/api/cast/transcript', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Cast-Pin': pin,
-          'X-Cast-Device': (deviceEl.value || detectDeviceName()).trim().slice(0, 48)
-        },
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           text: clean,
           isFinal: Boolean(isFinal),
@@ -563,18 +668,179 @@
       (multi ? ' · Slide ' + (slideIndex + 1) + '/' + slides.length : '');
   }
 
+  var TRUST_TOKEN_KEY = 'didactum.cast.trustToken';
+  var TRUST_DEVICE_KEY = 'didactum.cast.deviceName';
+  var trustToken = '';
+  var sessionToken = '';
+  var eventSource = null;
+  var activeDeck = null;
+
+  function readSaved(key) {
+    try { return window.localStorage ? (localStorage.getItem(key) || '') : ''; } catch (_) { return ''; }
+  }
+  function writeSaved(key, val) {
+    try {
+      if (!window.localStorage) return;
+      if (val) localStorage.setItem(key, val);
+      else localStorage.removeItem(key);
+    } catch (_) {}
+  }
+
+  function updateTrustUi() {
+    var paired = Boolean(trustToken);
+    if (trustRow) trustRow.classList.toggle('hidden', !paired);
+    if (pinRow) pinRow.classList.toggle('hidden', paired);
+  }
+
+  function clearTrust() {
+    trustToken = '';
+    sessionToken = '';
+    writeSaved(TRUST_TOKEN_KEY, '');
+    if (eventSource) {
+      try { eventSource.close(); } catch (_) {}
+      eventSource = null;
+    }
+    updateTrustUi();
+  }
+
+  function authHeaders(extra) {
+    var headers = Object.assign({}, extra || {});
+    var tok = trustToken || sessionToken;
+    if (tok) headers['X-Cast-Token'] = tok;
+    var pin = getPin();
+    if (pin.length === 6) headers['X-Cast-Pin'] = pin;
+    headers['X-Cast-Device'] = (deviceEl.value || detectDeviceName()).trim().slice(0, 48);
+    return headers;
+  }
+
+  function hasAuth() {
+    return Boolean(trustToken || sessionToken || getPin().length === 6);
+  }
+
+  function requireAuth() {
+    if (hasAuth()) return true;
+    setStatus('Enter the 6-digit PIN shown in Didactum.', 'err');
+    if (pinRow) pinRow.classList.remove('hidden');
+    pinEl.focus();
+    return false;
+  }
+
+  function renderClicker(deck) {
+    activeDeck = deck;
+    if (!clickerCard) return;
+    if (!deck || !deck.slideCount) {
+      clickerCard.classList.add('hidden');
+      return;
+    }
+    clickerCard.classList.remove('hidden');
+    clickerTitle.textContent = deck.title || 'Presentation Deck';
+    var counter = 'Slide ' + (deck.slideIndex + 1) + ' / ' + deck.slideCount;
+    if (deck.buildCount > 0) {
+      counter += ' · Build ' + deck.buildStep + '/' + deck.buildCount;
+    }
+    clickerCounter.textContent = counter;
+    teleprompterNotes.textContent = (deck.notes && deck.notes.trim())
+      ? deck.notes
+      : 'No speaker notes on this slide.';
+  }
+
+  function connectCastEvents() {
+    if (!hasAuth() || typeof EventSource !== 'function') return;
+    if (eventSource) {
+      try { eventSource.close(); } catch (_) {}
+      eventSource = null;
+    }
+    var tok = trustToken || sessionToken;
+    var qs = tok
+      ? ('?token=' + encodeURIComponent(tok))
+      : ('?pin=' + encodeURIComponent(getPin()));
+    try {
+      var es = new EventSource('/api/cast/events' + qs);
+      eventSource = es;
+      es.addEventListener('deck', function (ev) {
+        try {
+          renderClicker(JSON.parse(ev.data));
+        } catch (_) {}
+      });
+    } catch (_) {}
+  }
+
+  async function verifyAndPair() {
+    var device = (deviceEl.value || detectDeviceName()).trim().slice(0, 48);
+    if (trustToken) {
+      try {
+        var r = await fetch('/api/cast/verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Cast-Token': trustToken, 'X-Cast-Device': device },
+          body: JSON.stringify({ trustToken: trustToken, deviceName: device })
+        });
+        if (r.ok) {
+          var data = await r.json();
+          sessionToken = data.sessionToken || '';
+          if (data.deviceName && !deviceEl.value) deviceEl.value = data.deviceName;
+          updateTrustUi();
+          setStatus('Trusted device reconnected automatically.', 'ok');
+          connectCastEvents();
+          return true;
+        }
+        if (r.status === 401) {
+          clearTrust();
+          setStatus('Device pairing was reset in Didactum. Enter the 6-digit PIN.', 'err');
+        }
+      } catch (_) {}
+    }
+    var pin = getPin();
+    if (pin.length !== 6) return false;
+    try {
+      var resp = await fetch('/api/cast/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Cast-Pin': pin, 'X-Cast-Device': device },
+        body: JSON.stringify({ pin: pin, deviceName: device })
+      });
+      if (!resp.ok) return false;
+      var paired = await resp.json();
+      sessionToken = paired.sessionToken || '';
+      if (paired.trustToken) {
+        trustToken = paired.trustToken;
+        writeSaved(TRUST_TOKEN_KEY, trustToken);
+        writeSaved(TRUST_DEVICE_KEY, device);
+      }
+      updateTrustUi();
+      setStatus('Paired and remembered for automatic reconnect.', 'ok');
+      connectCastEvents();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  async function sendRemoteAction(action) {
+    if (!requireAuth()) return;
+    try {
+      var resp = await fetch('/api/cast/remote', {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ action: action })
+      });
+      if (resp.status === 401) {
+        clearTrust();
+        setStatus('Wrong PIN or pairing reset. Enter the 6-digit code in Didactum.', 'err');
+      }
+    } catch (_) {
+      setStatus('Could not reach Didactum clicker endpoint.', 'err');
+    }
+  }
+
   function getPin() {
     return (pinEl.value || '').replace(/\D/g, '').slice(0, 6);
   }
 
   function requirePin() {
-    var pin = getPin();
-    if (pin.length !== 6) {
-      setStatus('Enter the 6-digit PIN shown in Didactum.', 'err');
-      pinEl.focus();
-      return null;
-    }
-    return pin;
+    if (hasAuth()) return trustToken || sessionToken || getPin();
+    setStatus('Enter the 6-digit PIN shown in Didactum.', 'err');
+    if (pinRow) pinRow.classList.remove('hidden');
+    pinEl.focus();
+    return null;
   }
 
   function buildHttpsUpgradeUrl() {
@@ -628,12 +894,11 @@
     setLive(false, 'Ready');
     updateControls();
     if (notifyServer) {
-      var pin = getPin();
-      if (pin.length === 6) {
+      if (hasAuth()) {
         try {
           await fetch('/api/cast/disconnect', {
             method: 'POST',
-            headers: { 'X-Cast-Pin': pin, 'X-Cast-Device': deviceEl.value || detectDeviceName() }
+            headers: authHeaders()
           });
         } catch (_) {}
       }
@@ -642,25 +907,23 @@
   }
 
   async function sendBlob(blob) {
-    var pin = requirePin();
-    if (!pin) return false;
-    var device = (deviceEl.value || detectDeviceName()).trim().slice(0, 48);
+    if (!requirePin()) return false;
     var resp = await fetch('/api/cast/frame', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'image/jpeg',
-        'X-Cast-Pin': pin,
-        'X-Cast-Device': device
-      },
+      headers: authHeaders({ 'Content-Type': 'image/jpeg' }),
       body: blob
     });
     if (resp.status === 401) {
-      setStatus('Wrong PIN. Check the 6-digit code in Didactum.', 'err');
+      clearTrust();
+      setStatus('Wrong PIN or pairing reset. Check the 6-digit code in Didactum.', 'err');
       return false;
     }
     if (!resp.ok) {
       setStatus('Send failed (' + resp.status + ').', 'err');
       return false;
+    }
+    if (!trustToken && getPin().length === 6) {
+      void verifyAndPair();
     }
     framesSent += 1;
     updateControls();
@@ -880,13 +1143,35 @@
     await sendImageFile(slides[0]);
   }
 
-  // Initialize from ?pin= query parameter.
+  // Initialize from ?pin= query parameter and persisted localStorage trust token.
   var params = new URLSearchParams(window.location.search);
   var urlPin = (params.get('pin') || '').replace(/\D/g, '').slice(0, 6);
   if (urlPin) pinEl.value = urlPin;
-  deviceEl.value = detectDeviceName();
+  trustToken = readSaved(TRUST_TOKEN_KEY);
+  deviceEl.value = readSaved(TRUST_DEVICE_KEY) || detectDeviceName();
+  updateTrustUi();
   refreshHttpsUpgradeLink();
-  pinEl.addEventListener('input', refreshHttpsUpgradeLink);
+  pinEl.addEventListener('input', function () {
+    refreshHttpsUpgradeLink();
+    if (getPin().length === 6) void verifyAndPair();
+  });
+  deviceEl.addEventListener('change', function () {
+    writeSaved(TRUST_DEVICE_KEY, (deviceEl.value || '').trim().slice(0, 48));
+  });
+  if (btnForgetTrust) {
+    btnForgetTrust.addEventListener('click', function () {
+      clearTrust();
+      setStatus('Enter a 6-digit PIN to pair again.', '');
+      pinEl.focus();
+    });
+  }
+  if (btnRemotePrev) btnRemotePrev.addEventListener('click', function () { void sendRemoteAction('prev'); });
+  if (btnRemoteNext) btnRemoteNext.addEventListener('click', function () { void sendRemoteAction('next'); });
+  if (btnRemoteOverview) btnRemoteOverview.addEventListener('click', function () { void sendRemoteAction('overview'); });
+  if (btnRemoteNotes) btnRemoteNotes.addEventListener('click', function () { void sendRemoteAction('notes'); });
+  if (trustToken || urlPin.length === 6) {
+    void verifyAndPair();
+  }
 
   if (!window.isSecureContext && window.location.protocol === 'http:') {
     if (httpsBanner) httpsBanner.classList.remove('hidden');

@@ -566,4 +566,6 @@ export const fr: Messages = {
   'cast.askMomentPrompt': 'Revenez à l’étape #{seq} ({observation}) sur mon écran et expliquez-la-moi.',
   'cast.voiceHeard': 'Entendu',
   'cast.momentTimeline': 'Moments ({count})',
+  'cast.resetPaired': 'Réinitialiser les appareils',
+  'cast.pairedReset': 'Appareils appairés effacés',
 };

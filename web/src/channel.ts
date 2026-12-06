@@ -14,6 +14,17 @@ const URL_CHARS = 16_384;
 
 export type StoreChange = [string, string | null];
 
+export interface DeckState {
+  slideIndex: number;
+  slideCount: number;
+  buildStep: number;
+  buildCount: number;
+  title: string;
+  notes: string;
+}
+
+export type DeckCommandAction = 'next' | 'prev' | 'overview' | 'notes';
+
 export interface ChannelExplainer {
   id: string;
   state: unknown;
@@ -30,6 +41,8 @@ export interface ExplainerHostDeps {
   onAction?: (name: string, payload: unknown) => void;
   onFault?: (message: string) => void;
   onOpen?: (url: string) => void;
+  /** Compact live slideshow state pushed whenever the open `<didactum-deck>` changes slide/build. */
+  onDeckState?: (state: DeckState | null) => void;
   /** The page said hello and got its port: it is up. Once per document. */
   onReady?: () => void;
 }
@@ -38,6 +51,8 @@ export interface ExplainerHost {
   /** Feed every `message` event of the app window here. */
   handleWindowMessage: (event: MessageEvent) => void;
   setTheme: (theme: Theme) => void;
+  /** Forward a remote presenter clicker action into the sandboxed `<didactum-deck>`. */
+  sendDeckCommand: (action: DeckCommandAction) => void;
   dispose: () => void;
 }
 
@@ -133,6 +148,27 @@ export function createExplainerHost(deps: ExplainerHostDeps): ExplainerHost {
           deps.onOpen?.(data.url);
         }
         break;
+      case type('deck_state'): {
+        const raw = data.state;
+        if (raw === null) {
+          deps.onDeckState?.(null);
+        } else if (raw && typeof raw === 'object') {
+          const s = raw as Record<string, unknown>;
+          const slideCount = Number(s.slideCount);
+          const slideIndex = Number(s.slideIndex);
+          if (Number.isInteger(slideCount) && slideCount > 0 && Number.isInteger(slideIndex) && slideIndex >= 0) {
+            deps.onDeckState?.({
+              slideIndex: Math.min(slideIndex, slideCount - 1),
+              slideCount,
+              buildStep: Math.max(0, Number(s.buildStep) || 0),
+              buildCount: Math.max(0, Number(s.buildCount) || 0),
+              title: String(s.title ?? '').slice(0, 200),
+              notes: String(s.notes ?? '').slice(0, 4000),
+            });
+          }
+        }
+        break;
+      }
     }
   };
 
@@ -165,6 +201,9 @@ export function createExplainerHost(deps: ExplainerHostDeps): ExplainerHost {
     },
     setTheme(theme) {
       if (port) send(port, { type: type('theme'), theme });
+    },
+    sendDeckCommand(action) {
+      if (port) send(port, { type: type('deck_cmd'), action });
     },
     dispose() {
       disposed = true;

@@ -467,6 +467,8 @@ export interface LibraryChanged {
   version?: number;
 }
 
+export type AirPlayTrustPolicy = 'lan_peers' | 'paired_only' | 'disabled';
+
 export interface CastStatus {
   running: boolean;
   port: number | null;
@@ -488,6 +490,8 @@ export interface CastStatus {
   snapshotCount: number;
   airplayReady: boolean;
   dialReady: boolean;
+  trustedDeviceCount?: number;
+  airplayPolicy?: AirPlayTrustPolicy;
 }
 
 export interface CastFrameEvent {

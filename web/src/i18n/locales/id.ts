@@ -566,4 +566,6 @@ export const id: Messages = {
   'cast.askMomentPrompt': 'Lihat kembali langkah #{seq} ({observation}) di layar cast saya dan jelaskan langkah demi langkah.',
   'cast.voiceHeard': 'Terdengar',
   'cast.momentTimeline': 'Momen ({count})',
+  'cast.resetPaired': 'Atur ulang perangkat',
+  'cast.pairedReset': 'Perangkat cast terpasang dihapus',
 };

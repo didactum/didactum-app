@@ -31,6 +31,17 @@ export interface StoreApi {
   all: () => Record<string, any>;
 }
 
+export interface DeckState {
+  slideIndex: number;
+  slideCount: number;
+  buildStep: number;
+  buildCount: number;
+  title: string;
+  notes: string;
+}
+
+export type DeckCommandAction = 'next' | 'prev' | 'overview' | 'notes';
+
 export interface DidactumSdk {
   readonly id: string;
   readonly slug: string;
@@ -44,4 +55,5 @@ export interface DidactumSdk {
   reportProgress: (report: ProgressReport) => Promise<ActionResult>;
   askTutor: (prompt: string, context?: Record<string, unknown>) => Promise<ActionResult>;
   reportFault: (message: string) => void;
+  reportDeckState?: (state: DeckState | null) => void;
 }

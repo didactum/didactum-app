@@ -4,10 +4,12 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { BRAND } from './brand.generated';
+import type { DeckCommandAction, DeckState } from './channel';
 import type {
   AgyEffort,
   AgyStatus,
   AirDropArrival,
+  AirPlayTrustPolicy,
   AppUpdateReady,
   AudioUtterance,
   CastFrameEvent,
@@ -121,6 +123,27 @@ export const captureCastNow = (): Promise<CastSnapshot> => call<CastSnapshot>('c
 
 export const clearCastSnapshots = (): Promise<CastStatus> => call<CastStatus>('cast_clear_snapshots');
 
+export const prepareCastDeckContext = (maxCount?: number, instruction?: string): Promise<unknown> =>
+  call('cast_prepare_deck_context', {
+    ...(maxCount !== undefined ? { maxCount } : {}),
+    ...(instruction ? { instruction } : {}),
+  });
+
+export const buildCastDeck = (conversationId?: string, instruction?: string): Promise<unknown> =>
+  call('cast_build_deck', {
+    ...(conversationId ? { conversationId } : {}),
+    ...(instruction ? { instruction } : {}),
+  });
+
+export const resetCastTrustedDevices = (): Promise<CastStatus> =>
+  call<CastStatus>('cast_reset_trusted_devices');
+
+export const setCastAirPlayPolicy = (policy: AirPlayTrustPolicy): Promise<CastStatus> =>
+  call<CastStatus>('cast_set_airplay_policy', { policy });
+
+export const updateCastDeckState = (deckState: DeckState | null): Promise<{ ok: boolean }> =>
+  call<{ ok: boolean }>('cast_update_deck_state', { deckState });
+
 export const getCastSightStatus = (): Promise<CastSightState> =>
   call<CastSightState>('cast_sight_status');
 
@@ -164,6 +187,7 @@ export const EVENTS = {
   castStatus: `${BRAND.MSG_PREFIX}cast-status`,
   castFrame: `${BRAND.MSG_PREFIX}cast-frame`,
   castSightUpdate: `${BRAND.MSG_PREFIX}cast-sight-update`,
+  deckCommand: `${BRAND.MSG_PREFIX}deck-command`,
 } as const;
 
 /** A native menu pick (`{ action: 'kiosk_toggle' }`) forwarded by the desktop shell. */
@@ -198,6 +222,8 @@ export interface EventHandlers {
   castFrame?: (frame: CastFrameEvent) => void;
   /** Proactive Teacher Sight status or feedback updated. */
   castSightUpdate?: (state: CastSightState) => void;
+  /** Remote presenter clicker command targeting the currently open `<didactum-deck>`. */
+  deckCommand?: (cmd: { action: DeckCommandAction }) => void;
   /** The stream dropped and came back, so events may have been missed. */
   reconnected?: () => void;
 }
@@ -221,6 +247,7 @@ export function subscribeEvents(handlers: EventHandlers): () => void {
     [EVENTS.castStatus, handlers.castStatus],
     [EVENTS.castFrame, handlers.castFrame],
     [EVENTS.castSightUpdate, handlers.castSightUpdate],
+    [EVENTS.deckCommand, handlers.deckCommand],
   ];
 
   if (isTauri()) {

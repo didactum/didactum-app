@@ -5,6 +5,7 @@ import { PROTOCOL } from './protocol.generated.js';
 import { installStoragePolyfill } from './storage.js';
 import type {
   ActionResult,
+  DeckState,
   DidactumSdk,
   IframeBootstrap,
   ProgressReport,
@@ -67,6 +68,8 @@ export class BrowserRuntime implements DidactumSdk {
   private _unsent = new Map<string, string | null>();
   private _actions = new Map<string, PendingAction>();
   private _faults: string[] = [];
+  private _deck: DeckState | null = null;
+  private _deckDirty = false;
   private _listeners = new Set<(state: any) => void>();
   private _bindings: BindingController | null = null;
   private _cleanup: (() => void)[] = [];
@@ -186,6 +189,11 @@ export class BrowserRuntime implements DidactumSdk {
     }
   }
 
+  reportDeckState(state: DeckState | null): void {
+    this._deck = state;
+    this._deckDirty = !this._send({ type: type('deck_state'), state });
+  }
+
   destroy(): void {
     this._stopHello();
     if (this._storeTimer) clearTimeout(this._storeTimer);
@@ -259,6 +267,9 @@ export class BrowserRuntime implements DidactumSdk {
     this._update(init);
 
     for (const message of this._faults.splice(0)) this._send({ type: type('fault'), message });
+    if (this._deckDirty) {
+      this._deckDirty = !this._send({ type: type('deck_state'), state: this._deck });
+    }
     for (const [requestId, changes] of this._inflight) this._sendStore(requestId, changes);
     this._flushStore();
     for (const pending of this._actions.values()) {
@@ -297,6 +308,11 @@ export class BrowserRuntime implements DidactumSdk {
         break;
       case type('who'):
         this._send({ type: type('here'), nonce: data.nonce, doc: this._doc });
+        break;
+      case type('deck_cmd'):
+        if (typeof data.action === 'string') {
+          window.dispatchEvent(new CustomEvent(type('deck_cmd'), { detail: data.action }));
+        }
         break;
       case type('gone'):
         this._port?.close();

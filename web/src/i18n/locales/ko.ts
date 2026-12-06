@@ -566,4 +566,6 @@ export const ko: Messages = {
   'cast.askMomentPrompt': '캐스트 화면의 #{seq}단계({observation})를 다시 보고 차근차근 설명해 주세요.',
   'cast.voiceHeard': '들린 말',
   'cast.momentTimeline': '순간 ({count})',
+  'cast.resetPaired': '페어링된 기기 재설정',
+  'cast.pairedReset': '페어링된 캐스트 기기가 초기화되었습니다',
 };

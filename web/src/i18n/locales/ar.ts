@@ -568,4 +568,6 @@ export const ar: Messages = {
   'cast.askMomentPrompt': 'عد إلى الخطوة #{seq} ({observation}) على شاشتي واشرحها لي خطوة بخطوة.',
   'cast.voiceHeard': 'سُمع',
   'cast.momentTimeline': 'اللحظات ({count})',
+  'cast.resetPaired': 'إعادة ضبط الأجهزة المقترنة',
+  'cast.pairedReset': 'تم مسح الأجهزة المقترنة',
 };
