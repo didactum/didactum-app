@@ -15,7 +15,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -62,6 +62,16 @@ pub const TILE_CHANGE_THRESHOLD: u8 = 18;
 pub const DEFAULT_SETTLE_DELAY_MS: u64 = 1_800;
 pub const DEFAULT_MAX_SETTLE_WAIT_MS: u64 = 4_000;
 pub const MAJOR_SCENE_JUMP_BITS: u32 = 20;
+/// Poll interval for detecting primary LAN IP changes (Wi-Fi switch / wake from sleep).
+pub const LAN_IP_POLL_INTERVAL: Duration = Duration::from_secs(5);
+/// Honest AirPlay capability bitmask: Photo (0x02) + Slideshow (0x20) = 0x22.
+/// Screen Mirroring (0x80) is intentionally omitted so iPad Control Center never hits a 404.
+pub const AIRPLAY_HONEST_FEATURES_MASK: u64 = 0x22;
+/// Screen Mirroring capability bit in AirPlay features bitmask (must remain 0).
+pub const AIRPLAY_SCREEN_MIRRORING_BIT: u64 = 0x80;
+/// Maximum persisted paired devices stored in `cast_trusted_devices.json`.
+pub const MAX_TRUSTED_DEVICES: usize = 32;
+const TRUSTED_DEVICES_FILENAME: &str = "cast_trusted_devices.json";
 
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -73,6 +83,31 @@ const SSDP_MULTICAST_ADDR: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
 const SSDP_PORT: u16 = 1900;
 
 const CAST_WEB_HTML: &str = include_str!("cast_web.html");
+
+/// Explicit trust policy gating AirPlay Photo/Slideshow HTTP endpoints.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AirPlayTrustPolicy {
+    /// Allow AirPlay Photo/Slideshow from local-network / loopback peers (still checks PIN if provided).
+    #[default]
+    LanPeers,
+    /// Require a valid Cast PIN or persisted device trust token on AirPlay endpoints.
+    PairedOnly,
+    /// Disable AirPlay ingestion (Web Cast only).
+    Disabled,
+}
+
+/// Persisted paired device record saved in `<data_dir>/cast_trusted_devices.json`.
+/// Only the SHA-256 hash of the 256-bit trust token is stored on disk.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrustedCastDevice {
+    pub id: String,
+    pub device_name: String,
+    pub token_hash: String,
+    pub paired_at: i64,
+    pub last_seen_at: i64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -97,6 +132,8 @@ pub struct CastStatus {
     pub snapshot_count: usize,
     pub airplay_ready: bool,
     pub dial_ready: bool,
+    pub trusted_device_count: usize,
+    pub airplay_policy: AirPlayTrustPolicy,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,12 +215,68 @@ struct LiveFrame {
 }
 
 #[derive(Debug)]
+struct DiscoveryRuntime {
+    ssdp_shutdown_tx: Option<watch::Sender<bool>>,
+    ssdp_task: Option<JoinHandle<()>>,
+    dnssd_children: Vec<Child>,
+    no_discovery: bool,
+    bound_port: u16,
+    device_uuid: String,
+    mac_address: String,
+}
+
+impl DiscoveryRuntime {
+    async fn stop_all(&mut self) {
+        if let Some(tx) = self.ssdp_shutdown_tx.take() {
+            let _ = tx.send(true);
+        }
+        if let Some(ssdp) = self.ssdp_task.take() {
+            ssdp.abort();
+            let _ = ssdp.await;
+        }
+        for mut child in self.dnssd_children.drain(..) {
+            let _ = child.start_kill();
+            let _ = timeout(Duration::from_secs(1), child.wait()).await;
+        }
+    }
+
+    async fn start_or_restart(&mut self, lan_ip: &str, airplay_policy: AirPlayTrustPolicy) -> (bool, bool) {
+        self.stop_all().await;
+        if self.no_discovery {
+            return (airplay_policy != AirPlayTrustPolicy::Disabled, true);
+        }
+        #[cfg(target_os = "macos")]
+        let airplay_ready = {
+            self.dnssd_children =
+                spawn_macos_bonjour(self.bound_port, &self.mac_address, airplay_policy);
+            airplay_policy != AirPlayTrustPolicy::Disabled && !self.dnssd_children.is_empty()
+        };
+        #[cfg(not(target_os = "macos"))]
+        let airplay_ready = {
+            let _ = &self.mac_address;
+            airplay_policy != AirPlayTrustPolicy::Disabled
+        };
+        let (ssdp_tx, ssdp_rx) = watch::channel(false);
+        let ssdp = spawn_ssdp_responder(
+            lan_ip.to_string(),
+            self.bound_port,
+            self.device_uuid.clone(),
+            ssdp_rx,
+        );
+        let dial_ready = ssdp.is_some();
+        self.ssdp_shutdown_tx = Some(ssdp_tx);
+        self.ssdp_task = ssdp;
+        (airplay_ready, dial_ready)
+    }
+}
+
+#[derive(Debug)]
 struct RunningRuntime {
     shutdown_tx: watch::Sender<bool>,
     http_task: JoinHandle<()>,
     loopback_task: JoinHandle<()>,
-    ssdp_task: Option<JoinHandle<()>>,
-    dnssd_children: Vec<Child>,
+    lan_ip_monitor_task: Option<JoinHandle<()>>,
+    discovery: Arc<tokio::sync::Mutex<DiscoveryRuntime>>,
 }
 
 struct CastInner {
@@ -220,10 +313,13 @@ struct CastInner {
     settle_timer: Option<JoinHandle<()>>,
     snapshots_dir: PathBuf,
     tls_dir: PathBuf,
+    trusted_devices_path: PathBuf,
+    trusted_devices: Vec<TrustedCastDevice>,
     tls_cert_der: Option<Vec<u8>>,
     snapshots: VecDeque<CastSnapshot>,
     airplay_ready: bool,
     dial_ready: bool,
+    airplay_policy: AirPlayTrustPolicy,
 }
 
 impl CastInner {
@@ -262,6 +358,8 @@ impl CastInner {
             snapshot_count: self.snapshots.len(),
             airplay_ready: self.airplay_ready,
             dial_ready: self.dial_ready,
+            trusted_device_count: self.trusted_devices.len(),
+            airplay_policy: self.airplay_policy,
         }
     }
 }
@@ -283,6 +381,7 @@ fn initial_settle_timing() -> (Duration, Duration) {
 pub struct CastReceiver {
     inner: Arc<Mutex<CastInner>>,
     runtime: tokio::sync::Mutex<Option<RunningRuntime>>,
+    tls_acceptor: Arc<RwLock<Option<TlsAcceptor>>>,
     event_tx: broadcast::Sender<AppEvent>,
     latest_settled_tx: watch::Sender<Option<CastSnapshot>>,
     _latest_settled_keepalive: watch::Receiver<Option<CastSnapshot>>,
@@ -320,6 +419,11 @@ impl CastReceiver {
         let (latest_settled_tx, latest_settled_rx) = watch::channel(None);
         let (live_frame_tx, live_frame_rx) = watch::channel(None);
         let (transcript_tx, _) = broadcast::channel(64);
+        let trusted_devices_path = tls_dir
+            .parent()
+            .unwrap_or(tls_dir.as_path())
+            .join(TRUSTED_DEVICES_FILENAME);
+        let trusted_devices = load_trusted_devices(&trusted_devices_path);
         Self {
             inner: Arc::new(Mutex::new(CastInner {
                 running: false,
@@ -355,12 +459,16 @@ impl CastReceiver {
                 settle_timer: None,
                 snapshots_dir,
                 tls_dir,
+                trusted_devices_path,
+                trusted_devices,
                 tls_cert_der: None,
                 snapshots: VecDeque::with_capacity(MAX_CAST_SNAPSHOTS),
                 airplay_ready: false,
                 dial_ready: false,
+                airplay_policy: AirPlayTrustPolicy::default(),
             })),
             runtime: tokio::sync::Mutex::new(None),
+            tls_acceptor: Arc::new(RwLock::new(None)),
             event_tx,
             latest_settled_tx,
             _latest_settled_keepalive: latest_settled_rx,
@@ -537,12 +645,13 @@ impl CastReceiver {
             return Ok(self.status());
         }
 
-        let (device_uuid, mac_address, tls_dir) = {
+        let (device_uuid, mac_address, tls_dir, airplay_policy) = {
             let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             (
                 guard.device_uuid.clone(),
                 guard.mac_address.clone(),
                 guard.tls_dir.clone(),
+                guard.airplay_policy,
             )
         };
 
@@ -551,6 +660,7 @@ impl CastReceiver {
             .local_addr()
             .map_err(|e| ApiError::internal(format!("failed to read cast listener address: {e}")))?;
         let bound_port = local_addr.port();
+        let bound_unspecified = local_addr.ip().is_unspecified();
 
         let lan_ip = match local_addr.ip() {
             IpAddr::V4(v4) if !v4.is_unspecified() => v4.to_string(),
@@ -587,7 +697,7 @@ impl CastReceiver {
         .map_err(|e| format!("TLS cert task join error: {e}"))
         .and_then(|res| res);
 
-        let (tls_acceptor, tls_cert_der) = match tls_identity {
+        let (tls_acceptor_val, tls_cert_der) = match tls_identity {
             Ok((cert_der, key_der)) => match build_tls_acceptor(&cert_der, &key_der) {
                 Ok(acceptor) => (Some(acceptor), Some(cert_der)),
                 Err(err) => {
@@ -601,10 +711,18 @@ impl CastReceiver {
             }
         };
 
-        let cast_url = format!("http://{lan_ip}:{bound_port}/cast?pin={pin}");
-        let https_url = tls_acceptor
+        let https_url = tls_acceptor_val
             .as_ref()
             .map(|_| format!("https://{lan_ip}:{bound_port}/cast?pin={pin}"));
+        {
+            let mut slot = self
+                .tls_acceptor
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            *slot = tls_acceptor_val;
+        }
+
+        let cast_url = format!("http://{lan_ip}:{bound_port}/cast?pin={pin}");
         let qr_svg = render_qr_svg(&cast_url);
 
         let no_discovery = std::env::var(ENV_CAST_NO_DISCOVERY)
@@ -616,7 +734,7 @@ impl CastReceiver {
         let receiver_for_http = Arc::clone(self);
         let http_shutdown = shutdown_rx.clone();
         let http_task = tokio::spawn(async move {
-            run_http_server(listener, tls_acceptor, receiver_for_http, http_shutdown).await;
+            run_http_server(listener, receiver_for_http, http_shutdown).await;
         });
 
         let receiver_for_loopback = Arc::clone(self);
@@ -631,31 +749,18 @@ impl CastReceiver {
             .await;
         });
 
-        let mut dnssd_children = Vec::new();
-        let mut airplay_ready = true;
-        let mut dial_ready = true;
-        let ssdp_task = if no_discovery {
-            None
-        } else {
-            #[cfg(target_os = "macos")]
-            {
-                dnssd_children = spawn_macos_bonjour(bound_port, &mac_address);
-                airplay_ready = !dnssd_children.is_empty();
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                let _ = &mac_address;
-            }
-            let ssdp = spawn_ssdp_responder(
-                lan_ip.clone(),
-                bound_port,
-                device_uuid,
-                shutdown_rx.clone(),
-            );
-            if ssdp.is_none() {
-                dial_ready = false;
-            }
-            ssdp
+        let discovery = Arc::new(tokio::sync::Mutex::new(DiscoveryRuntime {
+            ssdp_shutdown_tx: None,
+            ssdp_task: None,
+            dnssd_children: Vec::new(),
+            no_discovery,
+            bound_port,
+            device_uuid,
+            mac_address,
+        }));
+        let (airplay_ready, dial_ready) = {
+            let mut disc = discovery.lock().await;
+            disc.start_or_restart(&lan_ip, airplay_policy).await
         };
 
         let status = {
@@ -677,16 +782,155 @@ impl CastReceiver {
             guard.status()
         };
 
+        let lan_ip_monitor_task = if bound_unspecified {
+            let rx_mon = Arc::clone(self);
+            let mut mon_shutdown = shutdown_rx.clone();
+            Some(tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = mon_shutdown.changed() => {
+                            if *mon_shutdown.borrow() {
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep(LAN_IP_POLL_INTERVAL) => {
+                            let detected = tokio::task::spawn_blocking(detect_lan_ipv4)
+                                .await
+                                .unwrap_or(Ipv4Addr::LOCALHOST)
+                                .to_string();
+                            let current = rx_mon
+                                .inner
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .lan_ip
+                                .clone();
+                            if current.as_deref() != Some(detected.as_str()) {
+                                if let Err(err) = rx_mon.apply_lan_ip_change(detected).await {
+                                    tracing::warn!(error = %err, "failed to auto-heal Cast LAN IP drift");
+                                }
+                            }
+                        }
+                    }
+                }
+            }))
+        } else {
+            None
+        };
+
         *rt_guard = Some(RunningRuntime {
             shutdown_tx,
             http_task,
             loopback_task,
-            ssdp_task,
-            dnssd_children,
+            lan_ip_monitor_task,
+            discovery,
         });
 
         let _ = self.event_tx.send(AppEvent::CastStatus(status.clone()));
         Ok(status)
+    }
+
+    /// Recomputes Cast URLs, QR SVG, TLS cert SAN (if TLS active), restarts Bonjour/SSDP ads,
+    /// and emits `AppEvent::CastStatus` whenever the host's primary LAN IP changes (e.g., wake
+    /// from sleep or Wi-Fi network switch). Returns `Ok(true)` if the IP changed.
+    pub async fn apply_lan_ip_change(&self, new_ip: String) -> Result<bool, ApiError> {
+        let trimmed = new_ip.trim().to_string();
+        if trimmed.parse::<IpAddr>().is_err() {
+            return Err(ApiError::bad_request(format!("invalid LAN IP '{trimmed}'")));
+        }
+
+        let (bound_port, pin, tls_dir, tls_was_active, airplay_policy) = {
+            let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if !guard.running {
+                return Ok(false);
+            }
+            if guard.lan_ip.as_deref() == Some(trimmed.as_str()) {
+                return Ok(false);
+            }
+            let Some(port) = guard.port else {
+                return Ok(false);
+            };
+            let Some(pin) = guard.pin.clone() else {
+                return Ok(false);
+            };
+            (
+                port,
+                pin,
+                guard.tls_dir.clone(),
+                guard.https_url.is_some(),
+                guard.airplay_policy,
+            )
+        };
+
+        let (next_acceptor, next_cert_der) = if tls_was_active {
+            let dir_for_mint = tls_dir.clone();
+            let ip_for_mint = trimmed.clone();
+            let minted = tokio::task::spawn_blocking(move || {
+                ensure_tls_identity(&dir_for_mint, &ip_for_mint)
+            })
+            .await
+            .map_err(|e| format!("TLS cert task join error: {e}"))
+            .and_then(|res| res);
+            match minted {
+                Ok((cert_der, key_der)) => match build_tls_acceptor(&cert_der, &key_der) {
+                    Ok(acceptor) => (Some(acceptor), Some(cert_der)),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to rebuild rustls TLS acceptor after LAN IP change");
+                        (None, None)
+                    }
+                },
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to re-mint TLS cert after LAN IP change");
+                    (None, None)
+                }
+            }
+        } else {
+            (None, None)
+        };
+
+        let cast_url = format!("http://{trimmed}:{bound_port}/cast?pin={pin}");
+        let https_url = next_acceptor
+            .as_ref()
+            .map(|_| format!("https://{trimmed}:{bound_port}/cast?pin={pin}"));
+        let qr_svg = render_qr_svg(&cast_url);
+
+        if tls_was_active {
+            let mut slot = self
+                .tls_acceptor
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            *slot = next_acceptor;
+        }
+
+        let discovery_arc = {
+            let rt_guard = self.runtime.lock().await;
+            rt_guard.as_ref().map(|rt| Arc::clone(&rt.discovery))
+        };
+        let (airplay_ready, dial_ready) = if let Some(disc) = discovery_arc {
+            let mut d = disc.lock().await;
+            d.start_or_restart(&trimmed, airplay_policy).await
+        } else {
+            return Ok(false);
+        };
+
+        let status = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if !guard.running {
+                return Ok(false);
+            }
+            guard.lan_ip = Some(trimmed);
+            guard.url = Some(cast_url);
+            guard.https_url = https_url;
+            guard.qr_svg = Some(qr_svg);
+            if tls_was_active {
+                guard.tls_cert_der = next_cert_der;
+            }
+            guard.airplay_ready = airplay_ready;
+            guard.dial_ready = dial_ready;
+            guard.status()
+        };
+
+        let _ = self.event_tx.send(AppEvent::CastStatus(status));
+        Ok(true)
     }
 
     /// Stops the LAN Cast Receiver, terminating HTTP/TLS, loopback, SSDP, and Bonjour cleanly.
@@ -697,18 +941,23 @@ impl CastReceiver {
         };
         if let Some(rt) = runtime {
             let _ = rt.shutdown_tx.send(true);
+            if let Some(mon) = rt.lan_ip_monitor_task {
+                mon.abort();
+                let _ = mon.await;
+            }
             rt.http_task.abort();
             let _ = rt.http_task.await;
             rt.loopback_task.abort();
             let _ = rt.loopback_task.await;
-            if let Some(ssdp) = rt.ssdp_task {
-                ssdp.abort();
-                let _ = ssdp.await;
-            }
-            for mut child in rt.dnssd_children {
-                let _ = child.start_kill();
-                let _ = timeout(Duration::from_secs(1), child.wait()).await;
-            }
+            let mut disc = rt.discovery.lock().await;
+            disc.stop_all().await;
+        }
+        {
+            let mut slot = self
+                .tls_acceptor
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            *slot = None;
         }
 
         let status = {
@@ -958,6 +1207,134 @@ impl CastReceiver {
         Some((device_name, total, loaded))
     }
 
+    /// Returns all currently persisted trusted paired devices.
+    pub fn trusted_devices(&self) -> Vec<TrustedCastDevice> {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .trusted_devices
+            .clone()
+    }
+
+    /// Returns the path of the persisted `cast_trusted_devices.json` registry.
+    pub fn trusted_devices_path(&self) -> PathBuf {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .trusted_devices_path
+            .clone()
+    }
+
+    /// Sets the explicit AirPlay LAN trust policy and updates discovery if running.
+    pub async fn set_airplay_policy(&self, policy: AirPlayTrustPolicy) -> CastStatus {
+        let lan_ip = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.airplay_policy = policy;
+            guard.running.then(|| guard.lan_ip.clone()).flatten()
+        };
+        if let Some(ip) = lan_ip {
+            let discovery_arc = {
+                let rt_guard = self.runtime.lock().await;
+                rt_guard.as_ref().map(|rt| Arc::clone(&rt.discovery))
+            };
+            if let Some(disc) = discovery_arc {
+                let (airplay_ready, dial_ready) = {
+                    let mut d = disc.lock().await;
+                    d.start_or_restart(&ip, policy).await
+                };
+                let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.airplay_ready = airplay_ready;
+                guard.dial_ready = dial_ready;
+            }
+        }
+        let status = self.status();
+        let _ = self.event_tx.send(AppEvent::CastStatus(status.clone()));
+        status
+    }
+
+    /// Pairs a device after PIN verification, mints a 256-bit trust token, and persists its
+    /// SHA-256 hash to `<data_dir>/cast_trusted_devices.json` so returning devices reconnect
+    /// automatically with zero PIN re-entry.
+    pub fn pair_trusted_device(&self, device_name: &str) -> Result<(TrustedCastDevice, String), ApiError> {
+        let clean_name = sanitize_device_name(device_name);
+        let raw_token = {
+            let mut rng = rand::thread_rng();
+            let bytes: [u8; 32] = rng.gen();
+            hex::encode(bytes)
+        };
+        let token_hash = hash_trust_token(&raw_token);
+        let now = now_secs();
+        let record = TrustedCastDevice {
+            id: uuid::Uuid::new_v4().to_string(),
+            device_name: clean_name,
+            token_hash,
+            paired_at: now,
+            last_seen_at: now,
+        };
+        let (path, snapshot_list, status) = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.trusted_devices.push(record.clone());
+            if guard.trusted_devices.len() > MAX_TRUSTED_DEVICES {
+                guard
+                    .trusted_devices
+                    .sort_by_key(|d| std::cmp::Reverse(d.last_seen_at));
+                guard.trusted_devices.truncate(MAX_TRUSTED_DEVICES);
+            }
+            (
+                guard.trusted_devices_path.clone(),
+                guard.trusted_devices.clone(),
+                guard.status(),
+            )
+        };
+        persist_trusted_devices(&path, &snapshot_list)?;
+        let _ = self.event_tx.send(AppEvent::CastStatus(status));
+        Ok((record, raw_token))
+    }
+
+    /// Revokes every paired device, deletes `cast_trusted_devices.json`, and emits `CastStatus`.
+    pub fn reset_trusted_devices(&self) -> Result<CastStatus, ApiError> {
+        let (path, status) = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.trusted_devices.clear();
+            guard.connected_device = None;
+            (guard.trusted_devices_path.clone(), guard.status())
+        };
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(ApiError::internal(format!(
+                    "failed to remove trusted cast devices file {}: {err}",
+                    path.display()
+                )));
+            }
+        }
+        let _ = self.event_tx.send(AppEvent::CastStatus(status.clone()));
+        Ok(status)
+    }
+
+    fn verify_trust_token_locked(&self, supplied: &str) -> Option<TrustedCastDevice> {
+        let clean = supplied.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        let candidate_hash = hash_trust_token(clean);
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if !guard.running {
+            return None;
+        }
+        let now = now_secs();
+        let mut matched: Option<TrustedCastDevice> = None;
+        for device in &mut guard.trusted_devices {
+            if constant_time_eq(candidate_hash.as_bytes(), device.token_hash.as_bytes()) {
+                device.last_seen_at = now;
+                matched = Some(device.clone());
+                break;
+            }
+        }
+        matched
+    }
+
     fn verify_pin_or_token(&self, pin: Option<&str>, token: Option<&str>) -> bool {
         let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if !guard.running {
@@ -973,6 +1350,19 @@ impl CastReceiver {
             let clean = supplied.trim();
             if !clean.is_empty() && constant_time_eq(clean.as_bytes(), expected.as_bytes()) {
                 return true;
+            }
+        }
+        if let Some(supplied) = token {
+            let clean = supplied.trim();
+            if !clean.is_empty() {
+                let candidate_hash = hash_trust_token(clean);
+                if guard
+                    .trusted_devices
+                    .iter()
+                    .any(|d| constant_time_eq(candidate_hash.as_bytes(), d.token_hash.as_bytes()))
+                {
+                    return true;
+                }
             }
         }
         false
@@ -1661,7 +2051,6 @@ async fn collect_limited_body(body: Incoming) -> Result<Vec<u8>, StatusCode> {
 
 async fn run_http_server(
     listener: TcpListener,
-    tls_acceptor: Option<TlsAcceptor>,
     receiver: Arc<CastReceiver>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -1676,11 +2065,11 @@ async fn run_http_server(
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
             accepted = listener.accept() => {
                 match accepted {
-                    Ok((stream, _peer)) => {
+                    Ok((stream, peer)) => {
                         let rx = Arc::clone(&receiver);
-                        let acceptor = tls_acceptor.clone();
+                        let conn_shutdown = shutdown_rx.clone();
                         connections.spawn(async move {
-                            serve_lan_connection(stream, acceptor, rx).await;
+                            serve_lan_connection(stream, peer.ip(), rx, conn_shutdown).await;
                         });
                     }
                     Err(err) => {
@@ -1696,8 +2085,9 @@ async fn run_http_server(
 
 async fn serve_lan_connection(
     stream: TcpStream,
-    tls_acceptor: Option<TlsAcceptor>,
+    peer_ip: IpAddr,
     receiver: Arc<CastReceiver>,
+    shutdown_rx: watch::Receiver<bool>,
 ) {
     let _ = stream.set_nodelay(true);
 
@@ -1719,7 +2109,14 @@ async fn serve_lan_connection(
         .header_read_timeout(HTTP_READ_TIMEOUT);
 
     if first[0] == 0x16 {
-        let Some(acceptor) = tls_acceptor else {
+        let acceptor = {
+            receiver
+                .tls_acceptor
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        };
+        let Some(acceptor) = acceptor else {
             return;
         };
         let tls_stream = match timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
@@ -1735,7 +2132,8 @@ async fn serve_lan_connection(
         };
         let service = service_fn(move |req| {
             let rx = Arc::clone(&receiver);
-            async move { Ok::<_, Infallible>(handle_lan_request(req, rx).await) }
+            let sd = shutdown_rx.clone();
+            async move { Ok::<_, Infallible>(handle_lan_request(req, peer_ip, rx, sd).await) }
         });
         if let Err(err) = builder
             .serve_connection(TokioIo::new(tls_stream), service)
@@ -1746,7 +2144,8 @@ async fn serve_lan_connection(
     } else {
         let service = service_fn(move |req| {
             let rx = Arc::clone(&receiver);
-            async move { Ok::<_, Infallible>(handle_lan_request(req, rx).await) }
+            let sd = shutdown_rx.clone();
+            async move { Ok::<_, Infallible>(handle_lan_request(req, peer_ip, rx, sd).await) }
         });
         if let Err(err) = builder
             .serve_connection(TokioIo::new(stream), service)
@@ -1759,7 +2158,9 @@ async fn serve_lan_connection(
 
 async fn handle_lan_request(
     req: Request<Incoming>,
+    peer_ip: IpAddr,
     receiver: Arc<CastReceiver>,
+    _shutdown_rx: watch::Receiver<bool>,
 ) -> Response<CastBody> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
@@ -1792,6 +2193,8 @@ async fn handle_lan_request(
         }
         (Method::POST, "/api/cast/verify") => {
             let header_pin = header_str(&req, "x-cast-pin").map(str::to_string);
+            let header_token = header_str(&req, "x-cast-token").map(str::to_string);
+            let header_device = header_str(&req, "x-cast-device").map(str::to_string);
             let body_bytes = match collect_limited_body(req.into_body()).await {
                 Ok(b) => b,
                 Err(code) => {
@@ -1803,20 +2206,68 @@ async fn handle_lan_request(
                     );
                 }
             };
-            let body_pin_owned = serde_json::from_slice::<serde_json::Value>(&body_bytes)
-                .ok()
+            let parsed_body = serde_json::from_slice::<serde_json::Value>(&body_bytes).ok();
+            let body_pin_owned = parsed_body
+                .as_ref()
                 .and_then(|v| v.get("pin").and_then(|p| p.as_str()).map(str::to_string));
+            let body_token_owned = parsed_body.as_ref().and_then(|v| {
+                v.get("trustToken")
+                    .or_else(|| v.get("token"))
+                    .and_then(|p| p.as_str())
+                    .map(str::to_string)
+            });
+            let body_device_owned = parsed_body.as_ref().and_then(|v| {
+                v.get("deviceName")
+                    .or_else(|| v.get("device"))
+                    .and_then(|p| p.as_str())
+                    .map(str::to_string)
+            });
+
+            let supplied_token = header_token.as_deref().or(body_token_owned.as_deref());
+            if let Some(tok) = supplied_token {
+                if let Some(trusted) = receiver.verify_trust_token_locked(tok) {
+                    let session_token = receiver.status().session_token;
+                    let body = json!({
+                        "ok": true,
+                        "trusted": true,
+                        "deviceId": trusted.id,
+                        "deviceName": trusted.device_name,
+                        "sessionToken": session_token,
+                    })
+                    .to_string();
+                    return lan_response(StatusCode::OK, "application/json", &[], body);
+                }
+            }
+
             let supplied_pin = header_pin.as_deref().or(body_pin_owned.as_deref());
             if receiver.verify_pin_or_token(supplied_pin, None) {
-                let token = receiver.status().session_token;
-                let body = json!({ "ok": true, "sessionToken": token }).to_string();
+                let device_name = header_device
+                    .or(body_device_owned)
+                    .unwrap_or_else(|| "Web Device".to_string());
+                let session_token = receiver.status().session_token;
+                let (device_id, trust_token) = match receiver.pair_trusted_device(&device_name) {
+                    Ok((rec, tok)) => (Some(rec.id), Some(tok)),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to persist trusted cast device");
+                        (None, None)
+                    }
+                };
+                let body = json!({
+                    "ok": true,
+                    "trusted": trust_token.is_some(),
+                    "deviceId": device_id,
+                    "deviceName": sanitize_device_name(&device_name),
+                    "sessionToken": session_token,
+                    "trustToken": trust_token,
+                })
+                .to_string();
                 lan_response(StatusCode::OK, "application/json", &[], body)
             } else {
                 lan_response(
                     StatusCode::UNAUTHORIZED,
                     "application/json",
                     &[],
-                    br#"{"error":"invalid pin"}"#.as_slice(),
+                    br#"{"error":"invalid pin or trust token"}"#.as_slice(),
                 )
             }
         }
@@ -1982,7 +2433,7 @@ async fn handle_lan_request(
             )
         }
 
-        // ---- Protocol 2: AirPlay HTTP Receiver ----
+        // ---- Protocol 2: Honest AirPlay Photo/Slideshow HTTP Receiver ----
         (Method::GET, "/server-info") => {
             let mac = receiver
                 .inner
@@ -1996,7 +2447,7 @@ async fn handle_lan_request(
                  <plist version=\"1.0\">\n\
                  <dict>\n\
                    <key>deviceid</key><string>{mac}</string>\n\
-                   <key>features</key><integer>1520435191</integer>\n\
+                   <key>features</key><integer>{AIRPLAY_HONEST_FEATURES_MASK}</integer>\n\
                    <key>macAddress</key><string>{mac}</string>\n\
                    <key>model</key><string>AppleTV3,2</string>\n\
                    <key>protovers</key><string>1.0</string>\n\
@@ -2008,15 +2459,8 @@ async fn handle_lan_request(
             lan_response(StatusCode::OK, "text/x-apple-plist+xml", &[], plist)
         }
         (Method::PUT, "/photo") => {
-            if let Some(pin) = header_str(&req, "x-cast-pin") {
-                if !receiver.verify_pin_or_token(Some(pin), None) {
-                    return lan_response(
-                        StatusCode::UNAUTHORIZED,
-                        "text/plain",
-                        &[],
-                        b"invalid pin".as_slice(),
-                    );
-                }
+            if let Some(resp) = enforce_airplay_trust(&req, peer_ip, &receiver) {
+                return resp;
             }
             let device = header_str(&req, "x-cast-device")
                 .or_else(|| header_str(&req, "x-apple-device-id"))
@@ -2050,6 +2494,9 @@ async fn handle_lan_request(
             }
         }
         (Method::POST, "/play") => {
+            if let Some(resp) = enforce_airplay_trust(&req, peer_ip, &receiver) {
+                return resp;
+            }
             let device = header_str(&req, "user-agent")
                 .map(|ua| {
                     if ua.contains("iPad") {
@@ -2364,33 +2811,172 @@ async fn pump_mjpeg_frames(
 
 /* ---------------- Bonjour (macOS) & SSDP (DIAL) Discovery ---------------- */
 
-#[cfg(target_os = "macos")]
-fn spawn_macos_bonjour(port: u16, mac_address: &str) -> Vec<Child> {
+fn hash_trust_token(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+fn load_trusted_devices(path: &Path) -> Vec<TrustedCastDevice> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    serde_json::from_slice::<Vec<TrustedCastDevice>>(&bytes)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|d| !d.token_hash.trim().is_empty())
+        .take(MAX_TRUSTED_DEVICES)
+        .collect()
+}
+
+fn persist_trusted_devices(path: &Path, devices: &[TrustedCastDevice]) -> Result<(), ApiError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            ApiError::internal(format!(
+                "failed to create directory for trusted cast devices {}: {e}",
+                parent.display()
+            ))
+        })?;
+    }
+    let payload = serde_json::to_vec_pretty(devices)
+        .map_err(|e| ApiError::internal(format!("failed to serialize trusted devices: {e}")))?;
+    let tmp = path.with_file_name(format!(
+        ".{}.tmp-{}",
+        TRUSTED_DEVICES_FILENAME,
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::write(&tmp, payload).map_err(|e| {
+        ApiError::internal(format!(
+            "failed to write trusted cast devices temp file {}: {e}",
+            tmp.display()
+        ))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(ApiError::internal(format!(
+            "failed to commit trusted cast devices {}: {err}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Checks whether a peer IP address belongs to the local network (loopback, RFC 1918 private,
+/// link-local, or IPv6 ULA/link-local) for enforcing the AirPlay LAN trust policy.
+pub fn is_local_lan_peer(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.is_loopback() || v4.is_private() || v4.is_link_local();
+            }
+            let first = v6.segments()[0];
+            v6.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn enforce_airplay_trust(
+    req: &Request<Incoming>,
+    peer_ip: IpAddr,
+    receiver: &CastReceiver,
+) -> Option<Response<CastBody>> {
+    let policy = receiver
+        .inner
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .airplay_policy;
+    let pin = header_str(req, "x-cast-pin");
+    let token = header_str(req, "x-cast-token");
+    match policy {
+        AirPlayTrustPolicy::Disabled => Some(lan_response(
+            StatusCode::FORBIDDEN,
+            "text/plain",
+            &[],
+            b"airplay disabled by trust policy".as_slice(),
+        )),
+        AirPlayTrustPolicy::PairedOnly => {
+            if receiver.verify_pin_or_token(pin, token) {
+                None
+            } else {
+                Some(lan_response(
+                    StatusCode::UNAUTHORIZED,
+                    "text/plain",
+                    &[],
+                    b"airplay requires paired device or pin".as_slice(),
+                ))
+            }
+        }
+        AirPlayTrustPolicy::LanPeers => {
+            if !is_local_lan_peer(peer_ip) {
+                return Some(lan_response(
+                    StatusCode::FORBIDDEN,
+                    "text/plain",
+                    &[],
+                    b"airplay restricted to local network peers".as_slice(),
+                ));
+            }
+            if pin.is_some() || token.is_some() {
+                if !receiver.verify_pin_or_token(pin, token) {
+                    return Some(lan_response(
+                        StatusCode::UNAUTHORIZED,
+                        "text/plain",
+                        &[],
+                        b"invalid pin or trust token".as_slice(),
+                    ));
+                }
+            }
+            None
+        }
+    }
+}
+
+/// Builds the macOS `dns-sd` registration argument lists for honest AirPlay Photo/Slideshow
+/// (never advertising the unsupported Screen Mirroring bit) and `_didactum-cast._tcp`.
+pub fn build_bonjour_registration_specs(
+    port: u16,
+    mac_address: &str,
+    airplay_policy: AirPlayTrustPolicy,
+) -> Vec<Vec<String>> {
     let port_str = port.to_string();
-    let specs: Vec<Vec<String>> = vec![
-        vec![
+    let mut specs = Vec::new();
+    if airplay_policy != AirPlayTrustPolicy::Disabled {
+        specs.push(vec![
             "-R".into(),
             "Didactum".into(),
             "_airplay._tcp".into(),
             "local".into(),
             port_str.clone(),
             format!("deviceid={mac_address}"),
-            "features=0x5A7FFFF7,0x1E".into(),
+            format!("features=0x{AIRPLAY_HONEST_FEATURES_MASK:X}"),
             "flags=0x4".into(),
             "model=AppleTV3,2".into(),
             "srcvers=220.68".into(),
             "vv=2".into(),
-        ],
-        vec![
-            "-R".into(),
-            "Didactum".into(),
-            "_didactum-cast._tcp".into(),
-            "local".into(),
-            port_str,
-            "path=/cast".into(),
-            "version=1".into(),
-        ],
-    ];
+        ]);
+    }
+    specs.push(vec![
+        "-R".into(),
+        "Didactum".into(),
+        "_didactum-cast._tcp".into(),
+        "local".into(),
+        port_str,
+        "path=/cast".into(),
+        "version=1".into(),
+    ]);
+    specs
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_macos_bonjour(
+    port: u16,
+    mac_address: &str,
+    airplay_policy: AirPlayTrustPolicy,
+) -> Vec<Child> {
+    let specs = build_bonjour_registration_specs(port, mac_address, airplay_policy);
 
     let mut children = Vec::new();
     for args in specs {

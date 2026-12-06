@@ -8,6 +8,7 @@ import type {
   AgyEffort,
   AgyStatus,
   AirDropArrival,
+  AirPlayTrustPolicy,
   AppUpdateReady,
   AudioUtterance,
   CastFrameEvent,
@@ -120,6 +121,12 @@ export const getCastSnapshot = (id: string): Promise<CastSnapshotData> =>
 export const captureCastNow = (): Promise<CastSnapshot> => call<CastSnapshot>('cast_capture_now');
 
 export const clearCastSnapshots = (): Promise<CastStatus> => call<CastStatus>('cast_clear_snapshots');
+
+export const resetCastTrustedDevices = (): Promise<CastStatus> =>
+  call<CastStatus>('cast_reset_trusted_devices');
+
+export const setCastAirPlayPolicy = (policy: AirPlayTrustPolicy): Promise<CastStatus> =>
+  call<CastStatus>('cast_set_airplay_policy', { policy });
 
 export const getCastSightStatus = (): Promise<CastSightState> =>
   call<CastSightState>('cast_sight_status');

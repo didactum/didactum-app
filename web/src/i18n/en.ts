@@ -567,6 +567,8 @@ export const en = {
   'cast.askMomentPrompt': 'Look back at step #{seq} ({observation}) on my cast screen and walk me through it.',
   'cast.voiceHeard': 'Heard',
   'cast.momentTimeline': 'Moments ({count})',
+  'cast.resetPaired': 'Reset Paired Devices',
+  'cast.pairedReset': 'Paired cast devices cleared',
 } as const;
 
 export type MessageKey = keyof typeof en;

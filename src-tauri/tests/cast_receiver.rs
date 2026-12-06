@@ -4,12 +4,14 @@ use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use didactum_desktop_lib::cast::{
-    compute_frame_signature, frames_visually_changed, hamming_distance, render_qr_svg,
-    tile_max_delta, CastReceiver, CHANGE_THRESHOLD_BITS, ENV_CAST_BIND, ENV_CAST_NO_DISCOVERY,
-    MAX_CAST_SNAPSHOTS, TILE_CHANGE_THRESHOLD,
+    build_bonjour_registration_specs, compute_frame_signature, frames_visually_changed,
+    hamming_distance, is_local_lan_peer, render_qr_svg, tile_max_delta, AirPlayTrustPolicy,
+    CastReceiver, AIRPLAY_HONEST_FEATURES_MASK, AIRPLAY_SCREEN_MIRRORING_BIT,
+    CHANGE_THRESHOLD_BITS, ENV_CAST_BIND, ENV_CAST_NO_DISCOVERY, MAX_CAST_SNAPSHOTS,
+    TILE_CHANGE_THRESHOLD,
 };
 use didactum_desktop_lib::commands::dispatch_command;
-use didactum_desktop_lib::state::{AppState, AppStateConfig};
+use didactum_desktop_lib::state::{AppEvent, AppState, AppStateConfig};
 use http_body_util::{BodyExt, Empty};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
@@ -701,6 +703,7 @@ async fn dual_http_and_tls_peek_succeed_on_exact_same_port_with_keepalive() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+
 async fn read_mjpeg_part(
     body: &mut hyper::body::Incoming,
     buf: &mut Vec<u8>,
@@ -881,6 +884,281 @@ async fn loopback_mjpeg_streams_live_frames_and_rejects_invalid_token_or_host() 
         "unexpected snapshot cache header: {snap_head}"
     );
     assert_eq!(snap_body, frame1);
+
+    receiver.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn trusted_device_token_survives_stop_start_authenticates_without_pin_and_reset_revokes_it() {
+    init_test_env();
+    let dir = temp_dir("trusted-devices");
+    let snap_dir = dir.join("cast_snapshots");
+    let tls_dir = dir.join("cast_tls");
+    let (tx, _rx) = tokio::sync::broadcast::channel(64);
+
+    let receiver = Arc::new(CastReceiver::with_tls_dir(
+        snap_dir.clone(),
+        tls_dir.clone(),
+        tx.clone(),
+    ));
+    let status = receiver.start(None).await.expect("start cast receiver");
+    let port = status.port.expect("port");
+    let pin = status.pin.clone().expect("pin");
+    assert_eq!(status.trusted_device_count, 0);
+
+    // 1. Pair with the 6-digit PIN via POST /api/cast/verify -> returns persisted trustToken.
+    let verify_body = json!({ "pin": pin, "deviceName": "Physics iPad" }).to_string();
+    let (code, _, body) = http_request(
+        port,
+        "POST",
+        "/api/cast/verify",
+        &[("Content-Type", "application/json")],
+        verify_body.as_bytes(),
+    )
+    .await;
+    assert_eq!(code, 200);
+    let verified: serde_json::Value = serde_json::from_slice(&body).expect("verify json");
+    assert_eq!(verified["ok"], true);
+    assert_eq!(verified["trusted"], true);
+    let trust_token = verified["trustToken"]
+        .as_str()
+        .expect("trustToken returned")
+        .to_string();
+    assert_eq!(trust_token.len(), 64, "256-bit hex trust token");
+
+    let trusted_path = dir.join("cast_trusted_devices.json");
+    assert!(trusted_path.is_file(), "cast_trusted_devices.json must be persisted");
+    let persisted_raw = std::fs::read_to_string(&trusted_path).expect("read trusted json");
+    assert!(
+        !persisted_raw.contains(&trust_token),
+        "raw trust token must never be written plaintext to disk; only its SHA-256 hash"
+    );
+    assert!(persisted_raw.contains("Physics iPad"));
+    assert_eq!(receiver.status().trusted_device_count, 1);
+
+    // 2. Stop receiver and spin up a brand-new CastReceiver instance (simulating app restart / sleep).
+    receiver.stop().await;
+    let receiver2 = Arc::new(CastReceiver::with_tls_dir(
+        snap_dir.clone(),
+        tls_dir.clone(),
+        tx.clone(),
+    ));
+    let status2 = receiver2.start(None).await.expect("restart receiver");
+    let port2 = status2.port.expect("port2");
+    assert_eq!(status2.trusted_device_count, 1, "trusted device survives restart");
+
+    // 3. Reconnect with ONLY X-Cast-Token (ZERO PIN!) on /api/cast/verify and /api/cast/frame.
+    let (re_code, _, re_body) = http_request(
+        port2,
+        "POST",
+        "/api/cast/verify",
+        &[("X-Cast-Token", &trust_token)],
+        b"{}",
+    )
+    .await;
+    assert_eq!(re_code, 200, "trust token must authenticate without PIN after restart");
+    let re_json: serde_json::Value = serde_json::from_slice(&re_body).expect("re-verify json");
+    assert_eq!(re_json["trusted"], true);
+    assert_eq!(re_json["deviceName"], "Physics iPad");
+
+    let frame = make_slide_jpeg(55);
+    let (frame_code, _, _) = http_request(
+        port2,
+        "POST",
+        "/api/cast/frame",
+        &[
+            ("Content-Type", "image/jpeg"),
+            ("X-Cast-Token", &trust_token),
+            ("X-Cast-Device", "Physics iPad"),
+        ],
+        &frame,
+    )
+    .await;
+    assert_eq!(frame_code, 200, "trusted device posts frames without PIN");
+
+    // 4. Reset Paired Devices revokes the token immediately and deletes the file.
+    let reset_status = receiver2
+        .reset_trusted_devices()
+        .expect("reset trusted devices");
+    assert_eq!(reset_status.trusted_device_count, 0);
+    assert!(!trusted_path.exists(), "reset must remove cast_trusted_devices.json");
+
+    let (revoked_verify, _, _) = http_request(
+        port2,
+        "POST",
+        "/api/cast/verify",
+        &[("X-Cast-Token", &trust_token)],
+        b"{}",
+    )
+    .await;
+    assert_eq!(revoked_verify, 401, "revoked trust token must fail /api/cast/verify");
+
+    let (revoked_frame, _, _) = http_request(
+        port2,
+        "POST",
+        "/api/cast/frame",
+        &[
+            ("Content-Type", "image/jpeg"),
+            ("X-Cast-Token", &trust_token),
+        ],
+        &frame,
+    )
+    .await;
+    assert_eq!(revoked_frame, 401, "revoked trust token must fail /api/cast/frame");
+
+    receiver2.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn lan_ip_drift_auto_heals_urls_qr_tls_cert_and_emits_cast_status() {
+    init_test_env();
+    let dir = temp_dir("lan-ip-drift");
+    let (tx, mut rx) = tokio::sync::broadcast::channel(64);
+    let receiver = Arc::new(CastReceiver::with_tls_dir(
+        dir.join("cast_snapshots"),
+        dir.join("cast_tls"),
+        tx,
+    ));
+
+    let initial = receiver.start(None).await.expect("start cast");
+    let port = initial.port.expect("port");
+    let pin = initial.pin.clone().expect("pin");
+    let initial_qr = initial.qr_svg.clone().expect("initial qr");
+    let initial_cert = receiver.tls_cert_der().expect("initial tls cert");
+    assert_eq!(initial.lan_ip.as_deref(), Some("127.0.0.1"));
+
+    // Drain startup event.
+    while rx.try_recv().is_ok() {}
+
+    // No-op when IP has not drifted.
+    assert!(!receiver
+        .apply_lan_ip_change("127.0.0.1".to_string())
+        .await
+        .expect("same ip no-op"));
+
+    // Simulate network/Wi-Fi switch to a new IP (using loopback 127.0.0.2 to keep tests hermetic).
+    assert!(receiver
+        .apply_lan_ip_change("127.0.0.2".to_string())
+        .await
+        .expect("apply ip change"));
+
+    let updated = receiver.status();
+    assert_eq!(updated.lan_ip.as_deref(), Some("127.0.0.2"));
+    assert_eq!(
+        updated.url.as_deref(),
+        Some(format!("http://127.0.0.2:{port}/cast?pin={pin}").as_str())
+    );
+    assert_eq!(
+        updated.https_url.as_deref(),
+        Some(format!("https://127.0.0.2:{port}/cast?pin={pin}").as_str())
+    );
+    assert_ne!(updated.qr_svg.as_deref(), Some(initial_qr.as_str()));
+    assert_ne!(
+        receiver.tls_cert_der().as_deref(),
+        Some(initial_cert.as_slice()),
+        "TLS cert must be re-minted with updated SAN IP"
+    );
+
+    let ev = timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("status event timeout")
+        .expect("status event");
+    match ev {
+        AppEvent::CastStatus(st) => {
+            assert_eq!(st.lan_ip.as_deref(), Some("127.0.0.2"));
+        }
+        other => panic!("expected AppEvent::CastStatus, got {other:?}"),
+    }
+
+    receiver.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn honest_airplay_omits_screen_mirroring_bit_and_enforces_lan_trust_policy() {
+    init_test_env();
+    assert_eq!(
+        AIRPLAY_HONEST_FEATURES_MASK & AIRPLAY_SCREEN_MIRRORING_BIT,
+        0,
+        "Screen Mirroring bit (0x80) must never be set in honest AirPlay features"
+    );
+    assert!(is_local_lan_peer(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    assert!(!is_local_lan_peer(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+
+    let specs = build_bonjour_registration_specs(45678, "AA:BB:CC:DD:EE:FF", AirPlayTrustPolicy::LanPeers);
+    let airplay_spec = specs
+        .iter()
+        .find(|s| s.iter().any(|a| a == "_airplay._tcp"))
+        .expect("_airplay._tcp advertised when enabled");
+    let features_arg = airplay_spec
+        .iter()
+        .find(|a| a.starts_with("features="))
+        .expect("features TXT record");
+    assert_eq!(features_arg, "features=0x22");
+
+    let disabled_specs =
+        build_bonjour_registration_specs(45678, "AA:BB:CC:DD:EE:FF", AirPlayTrustPolicy::Disabled);
+    assert!(
+        !disabled_specs.iter().any(|s| s.iter().any(|a| a == "_airplay._tcp")),
+        "_airplay._tcp must not be advertised when AirPlay policy is Disabled"
+    );
+
+    let dir = temp_dir("honest-airplay");
+    let (tx, _rx) = tokio::sync::broadcast::channel(32);
+    let receiver = Arc::new(CastReceiver::new(dir.join("cast_snapshots"), tx));
+    receiver.set_timing(Duration::from_secs(15), Duration::from_millis(0));
+
+    let status = receiver.start(None).await.expect("start cast");
+    let port = status.port.expect("port");
+    let pin = status.pin.clone().expect("pin");
+
+    // GET /server-info exposes honest features integer (34 = 0x22), never 0x5A7FFFF7.
+    let (code, _, body) = http_request(port, "GET", "/server-info", &[], &[]).await;
+    assert_eq!(code, 200);
+    let plist = String::from_utf8(body).expect("plist utf8");
+    assert!(plist.contains("<key>features</key><integer>34</integer>"));
+    assert!(!plist.contains("1520435191"));
+
+    // PairedOnly policy blocks unauthenticated PUT /photo with 401 and allows valid PIN.
+    receiver
+        .set_airplay_policy(AirPlayTrustPolicy::PairedOnly)
+        .await;
+    let img = make_slide_jpeg(88);
+    let (unauth_code, _, _) = http_request(
+        port,
+        "PUT",
+        "/photo",
+        &[("Content-Type", "image/jpeg")],
+        &img,
+    )
+    .await;
+    assert_eq!(unauth_code, 401);
+
+    let (auth_code, _, _) = http_request(
+        port,
+        "PUT",
+        "/photo",
+        &[("Content-Type", "image/jpeg"), ("X-Cast-Pin", &pin)],
+        &img,
+    )
+    .await;
+    assert_eq!(auth_code, 200);
+
+    // Disabled policy rejects PUT /photo with 403 even with a valid PIN.
+    receiver
+        .set_airplay_policy(AirPlayTrustPolicy::Disabled)
+        .await;
+    let (disabled_code, _, _) = http_request(
+        port,
+        "PUT",
+        "/photo",
+        &[("Content-Type", "image/jpeg"), ("X-Cast-Pin", &pin)],
+        &img,
+    )
+    .await;
+    assert_eq!(disabled_code, 403);
 
     receiver.stop().await;
     let _ = std::fs::remove_dir_all(&dir);

@@ -566,4 +566,6 @@ export const de: Messages = {
   'cast.askMomentPrompt': 'Schau zurück zu Schritt #{seq} ({observation}) auf meinem Bildschirm und erkläre ihn mir.',
   'cast.voiceHeard': 'Gehört',
   'cast.momentTimeline': 'Momente ({count})',
+  'cast.resetPaired': 'Gekoppelte Geräte zurücksetzen',
+  'cast.pairedReset': 'Gekoppelte Geräte wurden entfernt',
 };

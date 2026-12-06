@@ -566,4 +566,6 @@ export const ja: Messages = {
   'cast.askMomentPrompt': 'キャスト画面のステップ#{seq}（{observation}）を振り返って詳しく教えてください。',
   'cast.voiceHeard': '音声メモ',
   'cast.momentTimeline': 'モーメント ({count})',
+  'cast.resetPaired': 'ペアリング済み端末をリセット',
+  'cast.pairedReset': 'ペアリング済み端末を解除しました',
 };

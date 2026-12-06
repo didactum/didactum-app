@@ -535,6 +535,8 @@ pub fn run() {
             commands::cast_get_snapshot,
             commands::cast_capture_now,
             commands::cast_clear_snapshots,
+            commands::cast_reset_trusted_devices,
+            commands::cast_set_airplay_policy,
             commands::cast_sight_status,
             commands::cast_sight_pause,
             commands::cast_sight_analyze_now,

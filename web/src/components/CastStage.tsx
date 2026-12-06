@@ -8,6 +8,7 @@ import {
   getCastSightStatus,
   listCastSnapshots,
   recordCastTranscript,
+  resetCastTrustedDevices,
   setCastSightPaused,
   subscribeEvents,
 } from '../api';
@@ -315,6 +316,15 @@ export function CastStage(props: CastStageProps) {
     }
   };
 
+  const handleResetPairedDevices = async () => {
+    try {
+      await resetCastTrustedDevices();
+      notify(t('cast.pairedReset'));
+    } catch (error) {
+      notify(errorText(error), 'bad');
+    }
+  };
+
   const selectedSnap = selectedId ? snapshots.find((s) => s.id === selectedId) ?? null : null;
   const selectedSnapSrc = selectedSnap ? snapshotUrl(selectedSnap.id) : null;
   const hasLiveFrame = status.frameSeq > 0 || frameTick > 0;
@@ -425,6 +435,16 @@ export function CastStage(props: CastStageProps) {
           </div>
         </div>
         <div class="cast-head-right">
+          {(status.trustedDeviceCount ?? 0) > 0 && (
+            <button
+              type="button"
+              class="button small ghost"
+              onClick={() => void handleResetPairedDevices()}
+              title={t('cast.resetPaired')}
+            >
+              {t('cast.resetPaired')} ({status.trustedDeviceCount})
+            </button>
+          )}
           <button
             type="button"
             class="button small"

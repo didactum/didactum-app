@@ -566,4 +566,6 @@ export const es: Messages = {
   'cast.askMomentPrompt': 'Vuelve al paso #{seq} ({observation}) en mi pantalla y explícame qué ocurre.',
   'cast.voiceHeard': 'Escuchado',
   'cast.momentTimeline': 'Momentos ({count})',
+  'cast.resetPaired': 'Restablecer dispositivos',
+  'cast.pairedReset': 'Dispositivos vinculados borrados',
 };

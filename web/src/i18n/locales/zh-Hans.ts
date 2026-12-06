@@ -566,4 +566,6 @@ export const zhHans: Messages = {
   'cast.askMomentPrompt': '回到我投屏画面的第 #{seq} 步（{observation}），一步步帮我讲解一下。',
   'cast.voiceHeard': '听到',
   'cast.momentTimeline': '关键时刻 ({count})',
+  'cast.resetPaired': '重置已配对设备',
+  'cast.pairedReset': '已清除配对的投屏设备',
 };

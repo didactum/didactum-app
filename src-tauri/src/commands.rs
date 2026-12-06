@@ -176,6 +176,8 @@ pub async fn dispatch_command(
         "cast_get_snapshot" => cmd_cast_get_snapshot(state, args),
         "cast_capture_now" => cmd_cast_capture_now(state),
         "cast_clear_snapshots" => cmd_cast_clear_snapshots(state),
+        "cast_reset_trusted_devices" => cmd_cast_reset_trusted_devices(state),
+        "cast_set_airplay_policy" => cmd_cast_set_airplay_policy(state, args).await,
         "cast_sight_status" => cmd_cast_sight_status(state),
         "cast_sight_pause" => cmd_cast_sight_pause(state, args),
         "cast_sight_analyze_now" => cmd_cast_sight_analyze_now(state).await,
@@ -2816,6 +2818,30 @@ fn cmd_cast_clear_snapshots(state: &Arc<AppState>) -> Result<Value, ApiError> {
     to_json(status)
 }
 
+fn cmd_cast_reset_trusted_devices(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    let status = state.cast.reset_trusted_devices()?;
+    to_json(status)
+}
+
+async fn cmd_cast_set_airplay_policy(
+    state: &Arc<AppState>,
+    args: Value,
+) -> Result<Value, ApiError> {
+    let raw = req_str(&args, "policy")?;
+    let policy = match raw.trim().to_ascii_lowercase().as_str() {
+        "lan_peers" | "lan" => crate::cast::AirPlayTrustPolicy::LanPeers,
+        "paired_only" | "paired" => crate::cast::AirPlayTrustPolicy::PairedOnly,
+        "disabled" | "off" => crate::cast::AirPlayTrustPolicy::Disabled,
+        other => {
+            return Err(ApiError::bad_request(format!(
+                "invalid AirPlay policy '{other}'; expected 'lan_peers', 'paired_only', or 'disabled'"
+            )));
+        }
+    };
+    let status = state.cast.set_airplay_policy(policy).await;
+    to_json(status)
+}
+
 fn cmd_cast_sight_status(state: &Arc<AppState>) -> Result<Value, ApiError> {
     to_json(state.cast_sight.status())
 }
@@ -4036,6 +4062,19 @@ pub async fn cast_capture_now(state: State<'_, Arc<AppState>>) -> Result<Value, 
 #[tauri::command]
 pub async fn cast_clear_snapshots(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
     dispatch_command(&state, "cast_clear_snapshots", json!({})).await
+}
+
+#[tauri::command]
+pub async fn cast_reset_trusted_devices(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "cast_reset_trusted_devices", json!({})).await
+}
+
+#[tauri::command]
+pub async fn cast_set_airplay_policy(
+    state: State<'_, Arc<AppState>>,
+    policy: String,
+) -> Result<Value, ApiError> {
+    dispatch_command(&state, "cast_set_airplay_policy", json!({ "policy": policy })).await
 }
 
 #[tauri::command]
