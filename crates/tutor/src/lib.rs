@@ -5,6 +5,7 @@ pub mod error;
 pub mod media;
 pub mod prompt;
 pub mod sanitizer;
+pub mod skills;
 pub mod tools;
 
 pub use client::{
@@ -23,15 +24,22 @@ pub use media::{
     extract_pdf, is_docx, normalize_image_to_jpeg, ocr_image_text, process_attachment, AttachmentKind,
     PdfExtraction, ProcessedAttachment, DOCX_MIME,
 };
-pub use prompt::{build_system_prompt, build_system_prompt_with_profile, DIDACTUM_STATIC_SYSTEM_PROMPT};
-pub use sanitizer::{
-    normalize_and_validate_study_kit, sanitize_explainer_html, SanitizeReport, StudyKitValidation,
+pub use prompt::{
+    build_system_prompt, build_system_prompt_for_turn, build_system_prompt_with_profile,
+    DIDACTUM_STATIC_SYSTEM_PROMPT,
 };
+pub use sanitizer::{
+    normalize_and_validate_study_kit, replace_slide, sanitize_explainer_html, sanitize_fragment,
+    CleanFragment, SanitizeReport, StudyKitValidation, DECK_THEMES, SLIDE_LAYOUTS,
+};
+pub use skills::{all_skills, find_skill, match_skills, AgentSkill, BUILTIN_SKILLS};
 pub use tools::{
-    compile_flashcards_html, compile_quiz_html, tutor_tool_definitions, BoxFuture,
-    CreateExplainerRequest, CreateFlashcardsRequest, CreateQuizRequest, ExplainerReadResult,
+    compile_flashcards_html, compile_quiz_html, compile_slideshow_html, execute_load_skill,
+    parse_create_slideshow_args, resolve_slide_patch, slide_patch_target, tutor_tool_definitions,
+    BoxFuture, CreateExplainerRequest, CreateFlashcardsRequest, CreateQuizRequest, ExplainerReadResult,
     ExplainerWriteResult, FlashcardInput, FlashcardsWriteResult, InferenceSample, LibraryOutline,
     LinkConceptsRequest, LinkConceptsResult, LogMasteryRequest, LogMasteryResult,
     OrganizeLibraryRequest, OrganizeLibraryResult, PatchExplainerRequest, QuizQuestionInput,
-    SanitizerTally, SaveLearnerProfileRequest, SyllabusOutline, SyllabusOutlineSubject, TurnFault, TutorHost,
+    SanitizerTally, SaveLearnerProfileRequest, SlideInput, SlideshowBuild, SyllabusOutline,
+    SyllabusOutlineSubject, TurnFault, TutorHost, SLIDESHOW_TAG, TOOL_CREATE_SLIDESHOW, TOOL_LOAD_SKILL,
 };

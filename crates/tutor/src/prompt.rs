@@ -1,6 +1,7 @@
 use protocol::locale::{resolve_locale, Locale};
 use protocol::types::{ExplainerSummary, LearnerProfile};
 
+use crate::skills::{match_skills, push_active_skills, push_skill_index};
 use crate::tools::{LibraryOutline, SyllabusOutline};
 
 /// Static core kept byte-identical across turns and sessions so oMLX's SSD KV prefix cache
@@ -177,9 +178,23 @@ pub fn build_system_prompt(
     build_system_prompt_with_profile(outline, active_explainer, None)
 }
 
-/// Build the full system prompt: invariant core first (for KV prefix caching), then the
-/// `[LEARNER PROFILE]` brackets, the `[ACTIVE SYLLABUS]` directory, then a deterministic
-/// snapshot of the current Subject -> Topic library tree and active explainer context.
+/// The system prompt for one turn: [`build_system_prompt_with_profile`], then the full guide of
+/// each skill the learner's message activates (progressive disclosure), last of all, so every
+/// byte before it is shared with turns that activate nothing.
+pub fn build_system_prompt_for_turn(
+    outline: &LibraryOutline,
+    active_explainer: Option<&ExplainerSummary>,
+    profile: Option<&LearnerProfile>,
+    user_text: &str,
+) -> String {
+    let mut prompt = build_system_prompt_with_profile(outline, active_explainer, profile);
+    push_active_skills(&mut prompt, &match_skills(user_text));
+    prompt
+}
+
+/// Build the full system prompt: invariant core first (for KV prefix caching), then the constant
+/// `[SKILLS]` index, the `[LEARNER PROFILE]` brackets, the `[ACTIVE SYLLABUS]` directory, then a
+/// deterministic snapshot of the current Subject -> Topic library tree and active explainer context.
 pub fn build_system_prompt_with_profile(
     outline: &LibraryOutline,
     active_explainer: Option<&ExplainerSummary>,
@@ -187,6 +202,7 @@ pub fn build_system_prompt_with_profile(
 ) -> String {
     let mut prompt = String::with_capacity(DIDACTUM_STATIC_SYSTEM_PROMPT.len() + 2048);
     prompt.push_str(DIDACTUM_STATIC_SYSTEM_PROMPT);
+    push_skill_index(&mut prompt);
     push_learner_profile(&mut prompt, profile);
     push_syllabus(&mut prompt, outline.syllabus.as_ref());
     prompt.push_str("\n## Current Library Context\n");
@@ -332,6 +348,22 @@ mod tests {
         let prompt = build_system_prompt_with_profile(&LibraryOutline::default(), None, Some(&legacy));
         assert!(prompt.contains("<html lang=\"ja\" dir=\"ltr\">"));
         assert!(!prompt.contains("<bdi"));
+    }
+
+    #[test]
+    fn skills_are_indexed_after_the_cached_prefix_and_attached_last_only_when_matched() {
+        let outline = LibraryOutline::default();
+        let plain = build_system_prompt_with_profile(&outline, None, None);
+        let quiet = build_system_prompt_for_turn(&outline, None, None, "What is entropy?");
+        assert_eq!(quiet, plain, "an unmatched message adds nothing");
+        let index = &plain[DIDACTUM_STATIC_SYSTEM_PROMPT.len()..];
+        assert!(index.starts_with("\n[SKILLS]"));
+        assert!(index.find("[SKILLS]") < index.find("[LEARNER PROFILE]"));
+        assert!(!plain.contains("[ACTIVE SKILL"));
+
+        let deck = build_system_prompt_for_turn(&outline, None, None, "Build a slideshow on Hohmann transfers");
+        assert!(deck.starts_with(&plain), "the whole unmatched prompt stays a shared prefix");
+        assert!(deck[plain.len()..].starts_with("\n[ACTIVE SKILL: slideshow]\nSLIDESHOW CRAFT"));
     }
 
     #[test]

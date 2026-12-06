@@ -12,17 +12,16 @@ use crate::client::{
 };
 use crate::error::TutorError;
 use crate::media::{AttachmentKind, ProcessedAttachment};
-use crate::prompt::build_system_prompt_with_profile;
+use crate::prompt::build_system_prompt_for_turn;
 use crate::tools::{
-    parse_create_explainer_args_tallied, parse_create_flashcards_args, parse_create_quiz_args,
-    parse_get_explainer_args, parse_link_concepts_args, parse_log_mastery_args,
-    parse_organize_library_args, parse_patch_explainer_args_tallied, parse_save_learner_profile_args,
-    parse_search_library_args, tutor_tool_definitions, InferenceSample, SanitizerTally, TurnFault,
-    TutorHost,
-    TOOL_CREATE_EXPLAINER,
-    TOOL_CREATE_FLASHCARDS, TOOL_CREATE_QUIZ, TOOL_GET_EXPLAINER, TOOL_LINK_CONCEPTS,
-    TOOL_LOG_MASTERY, TOOL_ORGANIZE_LIBRARY, TOOL_PATCH_EXPLAINER, TOOL_SAVE_LEARNER_PROFILE,
-    TOOL_SEARCH_LIBRARY,
+    execute_load_skill, parse_create_explainer_args_tallied, parse_create_flashcards_args,
+    parse_create_quiz_args, parse_create_slideshow_args_tallied, parse_get_explainer_args,
+    parse_link_concepts_args, parse_log_mastery_args, parse_organize_library_args,
+    parse_patch_explainer_args_tallied, parse_save_learner_profile_args, parse_search_library_args,
+    resolve_slide_patch, slide_patch_target, tutor_tool_definitions, InferenceSample, SanitizerTally,
+    TurnFault, TutorHost, TOOL_CREATE_EXPLAINER, TOOL_CREATE_FLASHCARDS, TOOL_CREATE_QUIZ,
+    TOOL_CREATE_SLIDESHOW, TOOL_GET_EXPLAINER, TOOL_LINK_CONCEPTS, TOOL_LOAD_SKILL, TOOL_LOG_MASTERY,
+    TOOL_ORGANIZE_LIBRARY, TOOL_PATCH_EXPLAINER, TOOL_SAVE_LEARNER_PROFILE, TOOL_SEARCH_LIBRARY,
 };
 
 const MAX_GET_EXPLAINER_HTML_BYTES: usize = 64 * 1024;
@@ -121,8 +120,13 @@ impl TutorEngine {
         };
         // Quizzes and decks the tools compile speak the learner's language.
         let locale = resolve_locale(profile.as_ref().map_or("", |p| p.language.as_str()));
-        let system_prompt =
-            build_system_prompt_with_profile(&outline, req.active_explainer.as_ref(), profile.as_ref());
+        // Skills the learner's message calls for join the end of the prompt: no extra round trip.
+        let system_prompt = build_system_prompt_for_turn(
+            &outline,
+            req.active_explainer.as_ref(),
+            profile.as_ref(),
+            &req.user_text,
+        );
         let mut messages = Vec::with_capacity(req.history.len() + 4);
         messages.push(ChatCompletionMessage::system(system_prompt));
 
@@ -508,30 +512,100 @@ async fn execute_tool(
             },
             Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
         },
-        TOOL_PATCH_EXPLAINER => match tallied(host, |t| parse_patch_explainer_args_tallied(args, t)) {
-            Ok((req, warnings)) => match host.patch_explainer(req).await {
-                Ok(res) => ToolOutcome {
-                    compact_json: json!({
-                        "ok": true,
-                        "explainerId": res.explainer_id,
-                        "slug": res.slug,
-                        "title": res.title,
-                        "version": res.version,
-                        "sanitizerWarnings": warnings,
-                    })
-                    .to_string(),
+        TOOL_PATCH_EXPLAINER => {
+            // A slide-level patch splices one <didactum-slide> into the saved deck first.
+            let spliced;
+            let args = match slide_patch_target(args) {
+                Some(id) => match host.get_explainer(&id).await {
+                    Ok(current) => match resolve_slide_patch(args, &current.html) {
+                        Ok(resolved) => {
+                            spliced = resolved;
+                            &spliced
+                        }
+                        Err(msg) => return tool_error_outcome(tool_id, tool_name, &msg),
+                    },
+                    Err(err) => return tool_error_outcome(tool_id, tool_name, &err.to_string()),
+                },
+                None => args,
+            };
+            match tallied(host, |t| parse_patch_explainer_args_tallied(args, t)) {
+                Ok((req, warnings)) => match host.patch_explainer(req).await {
+                    Ok(res) => ToolOutcome {
+                        compact_json: json!({
+                            "ok": true,
+                            "explainerId": res.explainer_id,
+                            "slug": res.slug,
+                            "title": res.title,
+                            "version": res.version,
+                            "sanitizerWarnings": warnings,
+                        })
+                        .to_string(),
+                        record: ToolCallRecord {
+                            id: tool_id.to_string(),
+                            name: tool_name.to_string(),
+                            summary: format!("Updated explainer \"{}\" to v{}", res.title, res.version),
+                            explainer_id: Some(res.explainer_id.clone()),
+                            ok: true,
+                        },
+                        updated_explainer: Some((res.explainer_id, res.slug, res.version)),
+                        library_changed: true,
+                    },
+                    Err(err) => tool_error_outcome(tool_id, tool_name, &err.to_string()),
+                },
+                Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
+            }
+        }
+        TOOL_CREATE_SLIDESHOW => match tallied(host, |t| parse_create_slideshow_args_tallied(args, locale, t)) {
+            Ok(build) => match host.create_explainer(build.request).await {
+                Ok(res) => {
+                    let count = build.slide_ids.len();
+                    ToolOutcome {
+                        compact_json: json!({
+                            "ok": true,
+                            "explainerId": res.explainer_id,
+                            "slug": res.slug,
+                            "title": res.title,
+                            "version": res.version,
+                            "subject": res.subject_name,
+                            "topic": res.topic_name,
+                            "slideIds": build.slide_ids,
+                            "sanitizerWarnings": build.warnings,
+                        })
+                        .to_string(),
+                        record: ToolCallRecord {
+                            id: tool_id.to_string(),
+                            name: tool_name.to_string(),
+                            summary: format!("Created slideshow \"{}\" ({count} slides)", res.title),
+                            explainer_id: Some(res.explainer_id.clone()),
+                            ok: true,
+                        },
+                        updated_explainer: Some((res.explainer_id, res.slug, res.version)),
+                        library_changed: true,
+                    }
+                }
+                Err(err) => tool_error_outcome(tool_id, tool_name, &err.to_string()),
+            },
+            Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
+        },
+        TOOL_LOAD_SKILL => match execute_load_skill(args) {
+            Ok(result) => {
+                let summary = match result.get("skill").and_then(Value::as_str) {
+                    Some(id) => format!("Loaded skill \"{id}\""),
+                    None => "Listed skills".to_string(),
+                };
+                ToolOutcome {
+                    compact_json: result.to_string(),
                     record: ToolCallRecord {
                         id: tool_id.to_string(),
                         name: tool_name.to_string(),
-                        summary: format!("Updated explainer \"{}\" to v{}", res.title, res.version),
-                        explainer_id: Some(res.explainer_id.clone()),
+                        summary,
+                        explainer_id: None,
                         ok: true,
                     },
-                    updated_explainer: Some((res.explainer_id, res.slug, res.version)),
-                    library_changed: true,
-                },
-                Err(err) => tool_error_outcome(tool_id, tool_name, &err.to_string()),
-            },
+                    updated_explainer: None,
+                    library_changed: false,
+                }
+            }
             Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
         },
         TOOL_CREATE_QUIZ => match parse_create_quiz_args(args, locale) {
@@ -1137,8 +1211,12 @@ where
         }
     };
     let locale = resolve_locale(profile.as_ref().map_or("", |p| p.language.as_str()));
-    let system_prompt =
-        build_system_prompt_with_profile(&outline, req.active_explainer.as_ref(), profile.as_ref());
+    let system_prompt = build_system_prompt_for_turn(
+        &outline,
+        req.active_explainer.as_ref(),
+        profile.as_ref(),
+        &req.user_text,
+    );
     let (system_part, user_part) =
         build_external_prompt_parts(&system_prompt, &req.history, &req.user_text, &req.attachments);
 

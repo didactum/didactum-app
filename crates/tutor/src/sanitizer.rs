@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use protocol::validation::slugify;
+
 use crate::tools::escape_script_json;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,7 +36,8 @@ impl SanitizeReport {
 /// - Strips external CSS `@import url(http...)` / `@import "http..."` inside `<style>`
 /// - Strips all `<iframe>` tags
 /// - Preserves inline `<script>`, `<style>`, `<svg>`, `<canvas>`, and Didactum Study Kit elements
-///   (`<didactum-quiz>`, `<didactum-flashcards>`, `<didactum-stepper>`, `<didactum-plot>`)
+///   (`<didactum-quiz>`, `<didactum-flashcards>`, `<didactum-stepper>`, `<didactum-plot>`,
+///   `<didactum-deck>` with its `<didactum-slide>`s)
 /// - Wraps HTML fragments in a valid `<!doctype html>` document
 pub fn sanitize_explainer_html(html: &str) -> SanitizeReport {
     let mut report = SanitizeReport {
@@ -595,7 +598,7 @@ pub fn normalize_and_validate_study_kit(html: &str) -> StudyKitValidation {
                 i = raw_end;
                 continue;
             }
-            if KIT_ELEMENTS.contains(&lower.as_str()) {
+            if KIT_ELEMENTS.contains(&lower.as_str()) || lower == DECK {
                 let (inner, element_end) = if self_closing {
                     ("", tag_end)
                 } else {
@@ -613,6 +616,12 @@ pub fn normalize_and_validate_study_kit(html: &str) -> StudyKitValidation {
                 };
                 let attrs = parse_attrs(attrs_str);
                 let mut notes = Vec::new();
+                if lower == DECK {
+                    out.push_str(&rewrite_deck(attrs, inner, &mut notes, &mut result.errors));
+                    result.warnings.extend(notes);
+                    i = element_end;
+                    continue;
+                }
                 match rewrite_kit_element(&lower, attrs, inner, &mut notes) {
                     Ok(element) => out.push_str(&element),
                     Err(message) => {
@@ -1290,6 +1299,356 @@ fn rewrite_plot(attrs: Vec<Attr>, inner: &str, notes: &mut Vec<String>) -> Resul
         return Err(fail(format!("formula \"{formula}\" has unbalanced parentheses")));
     }
     Ok(format!("<didactum-plot{}>{inner}</didactum-plot>", emit_attrs(&out)))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Slideshow decks: <didactum-deck> + <didactum-slide>
+// ---------------------------------------------------------------------------------------------
+
+const DECK: &str = "didactum-deck";
+const SLIDE: &str = "didactum-slide";
+/// The slide layouts kit.css styles.
+pub const SLIDE_LAYOUTS: [&str; 6] = ["hero", "split", "diagram", "compare", "quiz", "summary"];
+/// The deck palettes kit.css ships.
+pub const DECK_THEMES: [&str; 3] = ["parchment", "chalk", "editorial"];
+const DECK_FIX: &str = "Fix: <didactum-deck ratio=\"16:9\" theme=\"chalk\"><didactum-slide data-slide-id=\"intro\" data-title=\"Intro\" data-layout=\"hero\"><h1>Title</h1></didactum-slide>...</didactum-deck> with one unique data-slide-id per slide.";
+
+/// A kebab-case id that works in a URL fragment and an attribute selector.
+pub fn is_slide_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+/// A stable slide id from what a model wrote (or from a title): kebab-case, `None` when there
+/// is nothing usable in it. Non-Latin text still gets a stable id (`u-<hash>`).
+pub fn slide_id_from(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if is_slide_id(raw) {
+        return Some(raw.to_string());
+    }
+    if !raw.chars().any(char::is_alphanumeric) {
+        return None;
+    }
+    let mut id = slugify(raw);
+    id.truncate(64);
+    while id.ends_with('-') {
+        id.pop();
+    }
+    Some(id).filter(|id| is_slide_id(id))
+}
+
+fn is_ratio(raw: &str) -> bool {
+    raw.split_once(':')
+        .is_some_and(|(w, h)| [w, h].iter().all(|n| n.trim().parse::<u16>().is_ok_and(|v| v > 0)))
+}
+
+/// Visit every start tag outside comments and `<script>`/`<style>` text:
+/// `visit(tag_start, tag_end, lowercase_name, attrs)`.
+fn for_each_start_tag(html: &str, mut visit: impl FnMut(usize, usize, &str, &str)) {
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] != b'<' {
+            i = html[i..].find('<').map_or(len, |off| i + off);
+            continue;
+        }
+        if html[i..].starts_with("<!--") {
+            i = html[i + 4..].find("-->").map_or(len, |off| i + 4 + off + 3);
+            continue;
+        }
+        let tag_end = find_tag_end(html, i);
+        if let Some((name, attrs, self_closing)) = parse_start_tag(&html[i..tag_end]) {
+            let lower = name.to_ascii_lowercase();
+            visit(i, tag_end, &lower, attrs);
+            if !self_closing && (lower == "script" || lower == "style") {
+                i = find_closing_raw_tag(html, tag_end, &lower);
+                continue;
+            }
+        }
+        i = tag_end;
+    }
+}
+
+/// Canonicalize a deck: supported `theme`/`ratio` only, every slide with a unique stable
+/// `data-slide-id` and a known `data-layout`, and every Study Kit element inside normalized too.
+/// Slide tags that need no repair are kept byte for byte.
+fn rewrite_deck(mut attrs: Vec<Attr>, inner: &str, notes: &mut Vec<String>, errors: &mut Vec<String>) -> String {
+    attrs.retain(|a| {
+        let name = a.name.to_ascii_lowercase();
+        let value = a.value.as_deref().unwrap_or("").trim();
+        let keep = match name.as_str() {
+            "theme" => DECK_THEMES.contains(&value),
+            "ratio" => is_ratio(value),
+            _ => true,
+        };
+        if !keep {
+            notes.push(format!("didactum-deck: dropped unsupported {name}=\"{value}\""));
+        }
+        keep
+    });
+
+    let nested = normalize_and_validate_study_kit(inner);
+    notes.extend(nested.warnings);
+    errors.extend(nested.errors);
+    let inner = nested.html;
+
+    let mut out = String::with_capacity(inner.len() + 64);
+    let mut ids: Vec<String> = Vec::new();
+    let mut last = 0usize;
+    let mut nested_deck = false;
+    for_each_start_tag(&inner, |start, end, name, attrs_str| {
+        if name == DECK {
+            nested_deck = true;
+        }
+        if name != SLIDE {
+            return;
+        }
+        let number = ids.len() + 1;
+        let mut slide = parse_attrs(attrs_str);
+        let mut changed = false;
+
+        let given = attr_value(&slide, &["data-slide-id"]).unwrap_or("").trim().to_string();
+        let mut id = slide_id_from(&given).unwrap_or_default();
+        if id.is_empty() || (ids.contains(&id) && id != given) {
+            id = format!("slide-{number}");
+        }
+        if ids.contains(&id) {
+            errors.push(format!(
+                "<didactum-deck> has two slides with data-slide-id=\"{id}\"; every slide needs its own stable id. {DECK_FIX}"
+            ));
+        }
+        if id != given {
+            notes.push(format!("didactum-slide {number}: set data-slide-id=\"{id}\""));
+            match slide.iter_mut().find(|a| a.name.eq_ignore_ascii_case("data-slide-id")) {
+                Some(attr) => attr.value = Some(id.clone()),
+                None => slide.insert(0, Attr { name: "data-slide-id".to_string(), value: Some(id.clone()) }),
+            }
+            changed = true;
+        }
+        if let Some(layout) = attr_value(&slide, &["data-layout"]).map(str::trim) {
+            if !SLIDE_LAYOUTS.contains(&layout) {
+                notes.push(format!(
+                    "didactum-slide \"{id}\": dropped unknown data-layout=\"{layout}\" (use {})",
+                    SLIDE_LAYOUTS.join(", ")
+                ));
+                slide = without(slide, &["data-layout"]);
+                changed = true;
+            }
+        }
+        ids.push(id);
+        if changed {
+            out.push_str(&inner[last..start]);
+            out.push_str(&format!("<{SLIDE}{}>", emit_attrs(&slide)));
+            last = end;
+        }
+    });
+    out.push_str(&inner[last..]);
+
+    if nested_deck {
+        errors.push(format!("<didactum-deck> cannot contain another <didactum-deck>. {DECK_FIX}"));
+    }
+    if ids.is_empty() {
+        errors.push(format!("<didactum-deck> has no <didactum-slide> children. {DECK_FIX}"));
+    }
+    format!("<{DECK}{}>{out}</{DECK}>", emit_attrs(&attrs))
+}
+
+/// Replace the `<didactum-slide>` whose `data-slide-id` is `slide_id` with `replacement` (one
+/// complete `<didactum-slide>` element), leaving every other byte of `document` untouched. The
+/// slide keeps its id: a replacement without one gets it, one with a different id is refused.
+pub fn replace_slide(document: &str, slide_id: &str, replacement: &str) -> Result<String, String> {
+    let wanted = slide_id.trim();
+    let fix = format!(
+        "slide_html must be one complete <didactum-slide data-slide-id=\"{wanted}\" ...>...</didactum-slide> element."
+    );
+    let new_slide = replacement.trim();
+    let open_end = if new_slide.starts_with('<') { find_tag_end(new_slide, 0) } else { 0 };
+    let Some((name, attrs_str, _)) = parse_start_tag(&new_slide[..open_end]) else {
+        return Err(fix);
+    };
+    let closes_at_end = find_closing_raw_tag_positions(new_slide, open_end, SLIDE)
+        .is_some_and(|(_, end)| end == new_slide.len());
+    if !name.eq_ignore_ascii_case(SLIDE) || !closes_at_end {
+        return Err(fix);
+    }
+    let new_slide = match attr_value(&parse_attrs(attrs_str), &["data-slide-id"]).map(str::trim) {
+        Some(id) if id == wanted => new_slide.to_string(),
+        Some(other) => {
+            return Err(format!(
+                "slide_html carries data-slide-id=\"{other}\" but slide_id is \"{wanted}\": keep slide ids stable."
+            ))
+        }
+        None => format!("<{SLIDE} data-slide-id=\"{wanted}\"{}", &new_slide[1 + SLIDE.len()..]),
+    };
+
+    let mut ids = Vec::new();
+    let mut found = None;
+    for_each_start_tag(document, |start, end, name, attrs_str| {
+        if name != SLIDE {
+            return;
+        }
+        let id = attr_value(&parse_attrs(attrs_str), &["data-slide-id"]).unwrap_or("").trim().to_string();
+        if id == wanted && found.is_none() {
+            found = Some((start, end));
+        }
+        ids.push(id);
+    });
+    let Some((start, open_end)) = found else {
+        return Err(format!(
+            "No slide has data-slide-id=\"{wanted}\". The deck's slides are: {}. Call get_explainer to read the current deck.",
+            if ids.is_empty() { "(none)".to_string() } else { ids.join(", ") }
+        ));
+    };
+    let (_, close_end) = find_closing_raw_tag_positions(document, open_end, SLIDE)
+        .ok_or_else(|| format!("The slide \"{wanted}\" is never closed in the saved deck; resend the whole deck as html."))?;
+    Ok(format!("{}{new_slide}{}", &document[..start], &document[close_end..]))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Strict fragments: model-supplied slide bodies and inline SVG diagrams
+// ---------------------------------------------------------------------------------------------
+
+/// What [`sanitize_fragment`] kept, and how many elements and attributes it removed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CleanFragment {
+    pub html: String,
+    pub stripped: usize,
+}
+
+/// Elements removed together with everything inside them. `<style>` goes too: inside inline
+/// SVG it would restyle the whole page.
+const DROP_WITH_CONTENT: [&str; 8] =
+    ["script", "style", "iframe", "object", "embed", "foreignobject", "template", "noscript"];
+/// Tags removed while their content stays.
+const DROP_TAG: [&str; 11] =
+    ["link", "meta", "base", "html", "head", "body", "form", "frame", "frameset", DECK, SLIDE];
+const URL_ATTRS: [&str; 10] =
+    ["href", "xlink:href", "src", "srcset", "action", "formaction", "poster", "data", "background", "ping"];
+
+/// Decode `&#NN;` / `&#xHH;` references (the `;` is optional, as in browsers).
+fn decode_numeric_refs(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(at) = rest.find("&#") {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 2..];
+        let (hex, digits_from) = match after.as_bytes().first() {
+            Some(b'x' | b'X') => (true, 1),
+            _ => (false, 0),
+        };
+        let digits: String = after[digits_from..]
+            .chars()
+            .take_while(|c| if hex { c.is_ascii_hexdigit() } else { c.is_ascii_digit() })
+            .collect();
+        let decoded = u32::from_str_radix(&digits, if hex { 16 } else { 10 }).ok().and_then(char::from_u32);
+        match decoded {
+            Some(c) if !digits.is_empty() => {
+                out.push(c);
+                let mut consumed = digits_from + digits.len();
+                if after[consumed..].starts_with(';') {
+                    consumed += 1;
+                }
+                rest = &after[consumed..];
+            }
+            _ => {
+                out.push_str("&#");
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A URL attribute stays only when it cannot reach the network or run code: a `#fragment`, a
+/// relative path, or an inline `data:image/...`.
+fn is_unsafe_attr(name: &str, value: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    if name.starts_with("on") {
+        return true;
+    }
+    // Judge what the browser will see: entities decoded, then the blanks it ignores removed.
+    let decoded: String = decode_numeric_refs(&decode_entities(value))
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if URL_ATTRS.contains(&name.as_str()) {
+        let scheme = decoded.split(['/', '#', '?']).next().unwrap_or("");
+        return decoded.starts_with("//") || (scheme.contains(':') && !decoded.starts_with("data:image/"));
+    }
+    name == "style" && ["//", "javascript:", "expression(", "@import"].iter().any(|bad| decoded.contains(bad))
+}
+
+/// Sanitize an HTML or SVG fragment a model supplied for one slide: drops scripts, styles,
+/// frames, `<foreignObject>`, event handlers and every URL that could reach the network, and keeps
+/// clean markup (`viewBox`, `data-build`, `data-slide-id`, `class`, `fill`...) as written.
+pub fn sanitize_fragment(fragment: &str) -> CleanFragment {
+    let html = fragment.trim();
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut stripped = 0usize;
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] != b'<' {
+            let next = html[i..].find('<').map_or(len, |off| i + off);
+            out.push_str(&html[i..next]);
+            i = next;
+            continue;
+        }
+        if html[i..].starts_with("<!--") {
+            i = html[i + 4..].find("-->").map_or(len, |off| i + 4 + off + 3);
+            continue;
+        }
+        if i + 1 < len && matches!(bytes[i + 1], b'!' | b'?') {
+            i = find_tag_end(html, i);
+            continue;
+        }
+        let tag_end = find_tag_end(html, i);
+        let tag = &html[i..tag_end];
+        if let Some(inner) = tag.strip_prefix("</").and_then(|t| t.strip_suffix('>')) {
+            let name = inner.trim().to_ascii_lowercase();
+            if !(DROP_TAG.contains(&name.as_str()) || DROP_WITH_CONTENT.contains(&name.as_str())) {
+                out.push_str(tag);
+            }
+            i = tag_end;
+            continue;
+        }
+        let Some((name, attrs_str, self_closing)) = parse_start_tag(tag) else {
+            // A bare `<` in text (`a < b`).
+            out.push_str("&lt;");
+            i += 1;
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if DROP_WITH_CONTENT.contains(&lower.as_str()) {
+            stripped += 1;
+            i = if self_closing {
+                tag_end
+            } else {
+                find_closing_raw_tag_optional(html, tag_end, &lower).unwrap_or(len)
+            };
+            continue;
+        }
+        if DROP_TAG.contains(&lower.as_str()) {
+            stripped += 1;
+            i = tag_end;
+            continue;
+        }
+        let attrs = parse_attrs(attrs_str);
+        let before = attrs.len();
+        let kept: Vec<Attr> = attrs
+            .into_iter()
+            .filter(|a| !is_unsafe_attr(&a.name, a.value.as_deref().unwrap_or("")))
+            .collect();
+        stripped += before - kept.len();
+        out.push_str(&format!("<{name}{}{}>", emit_attrs(&kept), if self_closing { " /" } else { "" }));
+        i = tag_end;
+    }
+    CleanFragment { html: out, stripped }
 }
 
 #[cfg(test)]
