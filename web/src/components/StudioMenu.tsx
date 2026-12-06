@@ -21,15 +21,16 @@ import {
   type Selection,
 } from '../lib/engines';
 import { modelShortName } from '../lib/format';
-import type { AgyEffort, CastStatus, ModelCatalogItem, OmlxStatus, ProfilesState, Theme } from '../types';
+import type { AgyEffort, CastStatus, InstallProgress, ModelCatalogItem, OmlxStatus, ProfilesState, Theme } from '../types';
 import { Icon, type IconName } from './Icons';
 import { profileColor } from './ProfileSwitcher';
-import { notify } from './ui';
+import { notify, Progress } from './ui';
 
 export interface StudioMenuProps {
   profiles: ProfilesState | null;
   engines: Engines | null;
   omlx: OmlxStatus | null;
+  progress?: InstallProgress | null;
   theme: Theme;
   /** Kiosk Mode is on: everything here still works; only Settings & Updates waits for the educator. */
   locked: boolean;
@@ -46,11 +47,10 @@ export interface StudioMenuProps {
   onToggleKiosk: () => void;
   /** Absent when sharing is not allowed (exam Kiosk Mode). */
   onShare?: () => void;
-  /** Optional LAN Cast receiver state and controls (hidden in exam Kiosk Mode). */
+  /** Optional LAN Cast state and open handler (hidden in exam Kiosk Mode). */
   cast?: CastStatus | null;
   onToggleCast?: () => void;
   onOpenCastStage?: () => void;
-  onCastSight?: (enabled: boolean, intervalSecs?: number) => void;
   onOpenSettings: () => void;
 }
 
@@ -104,10 +104,18 @@ function Row(props: {
   );
 }
 
+const gigabytes = (value: number) => (value >= 100 ? `${Math.round(value)} GB` : `${value.toFixed(1)} GB`);
+
+function downloadOptionLabel(model: ModelCatalogItem): string {
+  const base = model.displayName || modelShortName(model.id) || model.id;
+  return model.sizeGb > 0 ? `${base} · ${gigabytes(model.sizeGb)}` : base;
+}
+
 /** Provider, model and effort. Only CLIs installed on this Mac appear; Kiosk Mode never hides them. */
 function TutorPanel(props: {
   engines: Engines | null;
   omlx: OmlxStatus | null;
+  progress?: InstallProgress | null;
   onEngines: (next: Engines) => void;
   onOmlx?: (next: OmlxStatus) => void;
 }) {
@@ -115,6 +123,7 @@ function TutorPanel(props: {
   const [busy, setBusy] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [localModels, setLocalModels] = useState<ModelCatalogItem[]>([]);
+  const [downloadingModel, setDownloadingModel] = useState<ModelCatalogItem | null>(null);
   const providers = installedProviders(engines);
   const cli = activeCli(engines);
   const offline = engines?.offlineMode ?? omlx?.offlineMode ?? false;
@@ -124,7 +133,7 @@ function TutorPanel(props: {
     call<ModelCatalogItem[]>('omlx_models')
       .then((items) => {
         if (cancelled || !Array.isArray(items)) return;
-        setLocalModels(items.filter((m) => Boolean(m && m.installed)));
+        setLocalModels(items.filter((m): m is ModelCatalogItem => Boolean(m && typeof m.id === 'string')));
       })
       .catch(() => {});
     return () => {
@@ -146,13 +155,43 @@ function TutorPanel(props: {
 
   const chooseLocalModel = async (modelId: string) => {
     if (busy || !modelId) return;
+    const picked = localModels.find((m) => m.id === modelId);
+    const needsDownload = Boolean(picked && !picked.installed);
     setBusy(true);
+    if (needsDownload && picked) setDownloadingModel(picked);
     try {
-      const nextStatus = await call<OmlxStatus>('omlx_set_active_model', { modelId });
+      let targetId = modelId;
+      if (needsDownload && picked) {
+        const downloaded = await call<ModelCatalogItem | null>('omlx_download_model', { repoId: picked.repoId });
+        targetId = downloaded?.id || picked.id;
+        const refreshed = await call<ModelCatalogItem[]>('omlx_models').catch(() => null);
+        if (Array.isArray(refreshed) && refreshed.length > 0) {
+          setLocalModels(refreshed.filter((m): m is ModelCatalogItem => Boolean(m && typeof m.id === 'string')));
+        } else {
+          setLocalModels((prev) =>
+            prev.map((m) => (m.id === picked.id || m.id === targetId ? { ...m, id: targetId, installed: true } : m)),
+          );
+        }
+      }
+      const nextStatus = await call<OmlxStatus>('omlx_set_active_model', { modelId: targetId });
       if (nextStatus) props.onOmlx?.(nextStatus);
       if (engines && engines.provider !== 'omlx') {
         props.onEngines(await applySelection(engines, { provider: 'omlx' }));
       }
+    } catch (error) {
+      notify(errorText(error), 'bad');
+    } finally {
+      setDownloadingModel(null);
+      setBusy(false);
+    }
+  };
+
+  const startLocalEngine = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const nextStatus = await call<OmlxStatus>('omlx_start');
+      if (nextStatus) props.onOmlx?.(nextStatus);
     } catch (error) {
       notify(errorText(error), 'bad');
     } finally {
@@ -188,14 +227,22 @@ function TutorPanel(props: {
       ),
     ),
   );
-  const localOptions: { id: string; label: string }[] =
+  const readyLocalOptions: { id: string; label: string }[] =
     localModels.length > 0
-      ? localModels.map((m) => ({ id: m.id, label: m.displayName || modelShortName(m.id) || m.id }))
+      ? localModels
+          .filter((m) => m.installed)
+          .map((m) => ({ id: m.id, label: m.displayName || modelShortName(m.id) || m.id }))
       : fallbackLocalIds.map((id) => ({ id, label: modelShortName(id) || id }));
+  const downloadableLocalOptions: { id: string; label: string }[] = localModels
+    .filter((m) => !m.installed)
+    .map((m) => ({ id: m.id, label: downloadOptionLabel(m) }));
+  const hasLocalOptions = readyLocalOptions.length > 0 || downloadableLocalOptions.length > 0;
   const currentLocal = omlx?.activeModel || omlx?.loadedModels[0] || '';
-  const selectedLocalModel = localOptions.some((m) => m.id === currentLocal)
-    ? currentLocal
-    : (localOptions[0]?.id ?? '');
+  const selectedLocalModel = downloadingModel
+    ? downloadingModel.id
+    : readyLocalOptions.some((m) => m.id === currentLocal)
+      ? currentLocal
+      : (readyLocalOptions[0]?.id ?? '');
 
   return (
     <div class="studio-tutor" id="studio-tutor-panel">
@@ -218,7 +265,7 @@ function TutorPanel(props: {
 
       {offline && providers.length > 0 && <p class="studio-note">{t('studio.offlineHint')}</p>}
 
-      {(!cli || offline) && localOptions.length > 0 && (
+      {(!cli || offline) && hasLocalOptions && (
         <div class="studio-field">
           <span class="studio-field-label" id="studio-local-model-label">
             {t('engine.model')}
@@ -230,14 +277,78 @@ function TutorPanel(props: {
               disabled={busy}
               onChange={(e) => void chooseLocalModel(e.currentTarget.value)}
             >
-              {localOptions.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.label}
+              {selectedLocalModel === '' && (
+                <option value="" disabled>
+                  {t('omlx.download')}
                 </option>
-              ))}
+              )}
+              {readyLocalOptions.length > 0 && downloadableLocalOptions.length > 0 ? (
+                <>
+                  <optgroup label={t('omlx.modelReady')}>
+                    {readyLocalOptions.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                  <optgroup label="Download to use">
+                    {downloadableLocalOptions.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                </>
+              ) : readyLocalOptions.length > 0 ? (
+                readyLocalOptions.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label}
+                  </option>
+                ))
+              ) : (
+                <optgroup label="Download to use">
+                  {downloadableLocalOptions.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
             </select>
             <Icon name="down" size={13} />
           </span>
+        </div>
+      )}
+
+      {(!cli || offline) && downloadingModel && (
+        <div class="install-progress" data-testid="studio-model-progress">
+          <Progress
+            value={props.progress && !props.progress.error ? props.progress.percent : null}
+            label={t('omlx.downloadingModel', { name: downloadingModel.displayName })}
+          />
+          <p class="studio-note">
+            {props.progress && !props.progress.error && props.progress.message
+              ? props.progress.message
+              : t('omlx.downloadingModel', { name: downloadingModel.displayName })}
+            {props.progress && !props.progress.error && props.progress.percent !== null
+              ? ` · ${Math.round(props.progress.percent)}%`
+              : ''}
+          </p>
+        </div>
+      )}
+
+      {(!cli || offline) && omlx?.installed && !omlx.running && !omlx.loading && (
+        <div class="studio-field" data-testid="studio-local-start">
+          <span class="studio-note">{t('ai.stopped')}</span>
+          <button
+            type="button"
+            class="button small primary"
+            data-action="start-omlx"
+            disabled={busy}
+            onClick={() => void startLocalEngine()}
+          >
+            {t('omlx.startEngine')}
+          </button>
         </div>
       )}
 
@@ -330,7 +441,6 @@ export function StudioMenu(props: StudioMenuProps) {
   const locale = useLocale();
   const [open, setOpen] = useState(false);
   const [tutorOpen, setTutorOpen] = useState(false);
-  const [castCopied, setCastCopied] = useState(false);
   const [place, setPlace] = useState<Record<string, string>>({});
   const wrap = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -497,6 +607,7 @@ export function StudioMenu(props: StudioMenuProps) {
                   <TutorPanel
                     engines={props.engines}
                     omlx={props.omlx}
+                    progress={props.progress}
                     onEngines={props.onEngines}
                     onOmlx={props.onOmlx}
                   />
@@ -564,120 +675,23 @@ export function StudioMenu(props: StudioMenuProps) {
                 <kbd dir="ltr">⌘⇧L</kbd>
               </Row>
             )}
-            {props.onToggleCast && (
-              <>
-                <button
-                  type="button"
-                  class="studio-row"
-                  data-action="receive-cast"
-                  aria-expanded={props.cast?.running === true}
-                  aria-controls={props.cast?.running ? 'studio-cast-card' : undefined}
-                  onClick={props.onToggleCast}
-                >
-                  <Icon name="airdrop" />
-                  <span class="ellipsis">{t('cast.receive')}</span>
-                  {props.cast?.running && (
-                    <span class="studio-row-value ai-ready">
-                      <span class="ai-light" />
-                      <span class="ellipsis">
-                        {props.cast.connectedDevice ?? t('cast.ready')}
-                      </span>
-                    </span>
-                  )}
-                </button>
+            {(props.onToggleCast || props.onOpenCastStage) && (
+              <Row
+                icon="airdrop"
+                action="receive-cast"
+                label="Cast"
+                onClick={then(() => {
+                  if (props.cast?.running) (props.onOpenCastStage ?? props.onToggleCast)?.();
+                  else (props.onToggleCast ?? props.onOpenCastStage)?.();
+                })}
+              >
                 {props.cast?.running && (
-                  <div class="studio-cast-card" id="studio-cast-card">
-                    <div class="studio-cast-top">
-                      {props.cast.qrSvg && (
-                        <div
-                          class="studio-cast-qr"
-                          // Safe: deterministic local SVG generated by src-tauri/src/cast.rs.
-                          dangerouslySetInnerHTML={{ __html: props.cast.qrSvg }}
-                        />
-                      )}
-                      <div class="studio-cast-meta">
-                        {props.cast.pin && (
-                          <div class="studio-cast-pin">
-                            <span>{t('cast.pin')}</span>
-                            <strong dir="ltr">{props.cast.pin}</strong>
-                          </div>
-                        )}
-                        <span class="studio-cast-proto">{t('cast.protocols')}</span>
-                        {props.cast.url && (
-                          <button
-                            type="button"
-                            class="studio-cast-url"
-                            title={props.cast.url}
-                            onClick={() => {
-                              if (!props.cast?.url) return;
-                              navigator.clipboard
-                                .writeText(props.cast.url)
-                                .then(() => {
-                                  setCastCopied(true);
-                                  notify(t('cast.urlCopied'));
-                                  setTimeout(() => setCastCopied(false), 1600);
-                                })
-                                .catch(() => notify(t('stage.copyFailed'), 'bad'));
-                            }}
-                          >
-                            <span dir="ltr" class="ellipsis">
-                              {props.cast.url.replace(/^http:\/\//, '')}
-                            </span>
-                            <Icon name={castCopied ? 'check' : 'copy'} size={12} />
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    {props.onCastSight && (
-                      <div class="studio-cast-sight">
-                        <button
-                          type="button"
-                          class={`studio-chip ${props.cast.sightEnabled ? 'active' : ''}`}
-                          aria-pressed={props.cast.sightEnabled}
-                          onClick={() => props.onCastSight?.(!props.cast!.sightEnabled)}
-                        >
-                          <Icon name="spark" size={12} />
-                          <span class="ellipsis">{t('cast.teacherSight')}</span>
-                        </button>
-                        <div class="segmented studio-cast-intervals" role="group" aria-label={t('cast.intervalLabel')}>
-                          {[10, 15, 30].map((sec) => (
-                            <button
-                              key={sec}
-                              type="button"
-                              aria-pressed={props.cast!.captureIntervalSecs === sec}
-                              onClick={() => props.onCastSight?.(props.cast!.sightEnabled, sec)}
-                            >
-                              {sec}s
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    <div class="studio-cast-actions">
-                      {props.onOpenCastStage && (
-                        <button
-                          type="button"
-                          class="button small primary"
-                          data-action="open-cast-stage"
-                          onClick={then(props.onOpenCastStage)}
-                        >
-                          {t('cast.openStage')}
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        class="button small ghost"
-                        data-action="stop-cast"
-                        onClick={props.onToggleCast}
-                      >
-                        {t('cast.stop')}
-                      </button>
-                    </div>
-                  </div>
+                  <span class="studio-row-value ai-ready">
+                    <span class="ai-light" />
+                    <span class="ellipsis">{props.cast.connectedDevice ?? t('cast.ready')}</span>
+                  </span>
                 )}
-              </>
+              </Row>
             )}
             {props.onShare && (
               <Row icon="airdrop" action="share" label={t('nav.share')} title={t('nav.shareTitle')} onClick={then(props.onShare)} />

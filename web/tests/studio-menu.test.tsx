@@ -19,15 +19,34 @@ import {
   selectionArgs,
   tutorName,
 } from '../src/lib/engines';
-import type { AgyStatus, KioskStatus, OmlxStatus, ProfilesState } from '../src/types';
+import type { AgyStatus, CastStatus, KioskStatus, ModelCatalogItem, OmlxStatus, ProfilesState } from '../src/types';
 
 const call = vi.hoisted(() => vi.fn());
+const subscribers = vi.hoisted(() => [] as Array<Record<string, ((payload: unknown) => void) | undefined>>);
 vi.mock('../src/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/api')>()),
   call,
-  subscribeEvents: () => () => {},
+  subscribeEvents: (handlers: Record<string, ((payload: unknown) => void) | undefined>) => {
+    subscribers.push(handlers);
+    return () => {
+      const idx = subscribers.indexOf(handlers);
+      if (idx >= 0) subscribers.splice(idx, 1);
+    };
+  },
   refreshAgyModels: () => call('agy_refresh_models'),
+  getCastStatus: () => call('cast_status'),
+  startCast: (port?: number) => call('cast_start', port !== undefined ? { port } : {}),
+  stopCast: () => call('cast_stop'),
+  listCastSnapshots: () => call('cast_list_snapshots'),
+  getCastSightStatus: () => call('cast_sight_status'),
 }));
+
+const emitEvent = async (name: string, payload?: unknown) => {
+  await act(async () => {
+    for (const sub of [...subscribers]) sub[name]?.(payload);
+  });
+  await flush(2);
+};
 
 /* ---- fixtures ---- */
 
@@ -141,6 +160,7 @@ beforeEach(() => {
   root = document.createElement('div');
   document.body.append(root);
   call.mockReset();
+  subscribers.length = 0;
 });
 
 afterEach(() => {
@@ -282,6 +302,115 @@ describe('the learning-first shell', () => {
     expect(commands()).toContain('engines_status');
     expect(commands()).not.toContain('agy_status');
     expect(trigger().querySelector('.studio-anchor-engine')!.textContent).toBe('Claude Sonnet');
+  });
+
+  it('resets castFrameTick on sender disconnect and passes castDeckMode when building a Cast deck', async () => {
+    const runningCast: CastStatus = {
+      running: true,
+      port: 8787,
+      lanIp: '127.0.0.1',
+      url: 'http://127.0.0.1:8787',
+      httpsUrl: null,
+      loopbackBaseUrl: 'http://127.0.0.1:8787',
+      streamToken: 'tok-1',
+      pin: '1234',
+      sessionToken: 'sess-1',
+      qrSvg: null,
+      connectedDevice: 'iPad Pro',
+      lastFrameAt: 100,
+      frameSeq: 1,
+      width: 1280,
+      height: 720,
+      sightEnabled: true,
+      captureIntervalSecs: 15,
+      snapshotCount: 1,
+      airplayReady: true,
+      dialReady: false,
+      displayName: 'Didactum',
+    };
+
+    backend();
+    const baseImpl = call.getMockImplementation()!;
+    call.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'cast_status') return runningCast;
+      if (cmd === 'cast_list_snapshots') return [];
+      if (cmd === 'cast_sight_status') {
+        return {
+          status: 'caught_up',
+          enabled: true,
+          lastAnalyzedSeq: 1,
+          latestSettledSeq: 1,
+          lagFrames: 0,
+          lastAnalyzedAt: 100,
+          lastLatencyMs: 250,
+          currentFeedback: {
+            snapshotId: 'snap-1',
+            seq: 1,
+            capturedAt: 100,
+            analyzedAt: 100,
+            deviceName: 'iPad Pro',
+            verdict: 'on_track',
+            headline: 'Slide 1',
+            feedback: 'Looking good',
+            observation: 'Slide overview',
+            suggestedPrompt: null,
+            topic: 'Physics',
+          },
+          timeline: [],
+          error: null,
+        };
+      }
+      if (cmd === 'create_conversation') {
+        return { id: 'conv-cast', title: 'Cast', subjectId: null, activeExplainerId: null, messageCount: 0, createdAt: 1, updatedAt: 1 };
+      }
+      if (cmd === 'send_chat_message') {
+        return {
+          userMessage: {
+            id: 'msg-1',
+            conversationId: 'conv-cast',
+            role: 'user',
+            content: String(args?.content ?? ''),
+            reasoning: null,
+            toolCalls: [],
+            attachments: [],
+            createdAt: 1,
+          },
+        };
+      }
+      return baseImpl(cmd, args);
+    });
+
+    await act(() => void render(<App />, root));
+    await flush(8);
+
+    // Open Cast directly from the single clean Cast row in StudioMenu (no #studio-cast-card).
+    await click(trigger());
+    expect(menu()!.querySelector('#studio-cast-card')).toBeNull();
+    await click(action('receive-cast'));
+    await flush(4);
+
+    // Live frame arrives -> CastStage renders live view.
+    await emitEvent('castFrame', { deviceName: 'iPad Pro', frameSeq: 2 });
+    const stage = root.querySelector('section.cast-stage')!;
+    expect(stage).not.toBeNull();
+    expect(stage.classList.contains('live')).toBe(true);
+
+    // Build Deck explicitly passes castDeckMode: true so non-English prompts trigger deck synthesis.
+    const buildDeckBtn = button(/Build Deck/i, stage);
+    expect(buildDeckBtn).toBeTruthy();
+    await click(buildDeckBtn);
+    await flush(4);
+    expect(call).toHaveBeenCalledWith(
+      'send_chat_message',
+      expect.objectContaining({ castDeckMode: true }),
+    );
+
+    // Sender disconnects (connectedDevice: null, frameSeq: 0) -> castFrameTick resets to 0 immediately.
+    await emitEvent('castStatus', { ...runningCast, connectedDevice: null, frameSeq: 0 });
+    await flush(4);
+    const updatedStage = root.querySelector('section.cast-stage')!;
+    expect(updatedStage.classList.contains('waiting')).toBe(true);
+    expect(updatedStage.classList.contains('live')).toBe(false);
   });
 });
 
@@ -698,6 +827,198 @@ describe('the Studio menu', () => {
     expect(escape.defaultPrevented).toBe(true);
     expect(menu()).toBeNull();
     expect(document.activeElement).toBe(trigger());
+  });
+
+  it('shows installed and benchmarked downloadable models in one dropdown and downloads + auto-switches on select', async () => {
+    const mixedCatalog: ModelCatalogItem[] = [
+      {
+        id: 'Inkling-2-Mini-oQ4e-mtp',
+        displayName: 'Inkling 2 Mini · Balanced (4-bit)',
+        repoId: 'mlx-community/Inkling-2-Mini-oQ4e-mtp',
+        family: 'inkling',
+        sizeGb: 16.9,
+        minRamGb: 24,
+        supportsVision: true,
+        recommendedForHost: true,
+        fitLabel: 'Loaded & ready on oMLX',
+        installed: true,
+        localPath: '/models/Inkling-2-Mini-oQ4e-mtp',
+      },
+      {
+        id: 'gemma-4-12B-it-MLX-4bit',
+        displayName: 'Gemma 4 12B · Compact (4-bit)',
+        repoId: 'lmstudio-community/gemma-4-12B-it-MLX-4bit',
+        family: 'gemma4',
+        sizeGb: 6.77,
+        minRamGb: 16,
+        supportsVision: true,
+        recommendedForHost: false,
+        fitLabel: 'Fits comfortably',
+        installed: false,
+        localPath: null,
+      },
+      {
+        id: 'Qwen3.5-9B-MLX-4bit',
+        displayName: 'Qwen 3.5 9B · Compact (4-bit)',
+        repoId: 'mlx-community/Qwen3.5-9B-MLX-4bit',
+        family: 'qwen',
+        sizeGb: 5.98,
+        minRamGb: 16,
+        supportsVision: true,
+        recommendedForHost: false,
+        fitLabel: 'Fits comfortably',
+        installed: false,
+        localPath: null,
+      },
+      {
+        id: 'Inkling-2-Mini-oQ2.5e-mtp',
+        displayName: 'Inkling 2 Mini · Compact (2.5-bit)',
+        repoId: 'mlx-community/Inkling-2-Mini-oQ2.5e-mtp',
+        family: 'inkling',
+        sizeGb: 11.6,
+        minRamGb: 16,
+        supportsVision: true,
+        recommendedForHost: false,
+        fitLabel: 'Fits comfortably',
+        installed: false,
+        localPath: null,
+      },
+    ];
+
+    let resolveDownload!: (value: ModelCatalogItem) => void;
+    let downloadedGemma = false;
+    const onOmlx = vi.fn();
+    call.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'app_update_status') return { state: 'up_to_date', currentVersion: '0.4.2' };
+      if (cmd === 'omlx_models') {
+        return mixedCatalog.map((m) =>
+          downloadedGemma && m.id === 'gemma-4-12B-it-MLX-4bit' ? { ...m, installed: true } : m,
+        );
+      }
+      if (cmd === 'omlx_download_model') {
+        return new Promise<ModelCatalogItem>((resolve) => {
+          resolveDownload = (item) => {
+            downloadedGemma = true;
+            resolve(item);
+          };
+        });
+      }
+      if (cmd === 'omlx_set_active_model') {
+        const modelId = String(args?.modelId ?? '');
+        return omlx({ activeModel: modelId, loadedModels: [modelId] });
+      }
+      return null;
+    });
+
+    const liveProgress = {
+      stage: 'downloading',
+      message: 'Downloading Gemma 4 12B',
+      percent: 42,
+      bytesDone: 42,
+      bytesTotal: 100,
+      done: false,
+      error: null,
+    };
+
+    await openMenu({
+      engines: fromAgyStatus(notInstalled()),
+      omlx: omlx({ activeModel: 'Inkling-2-Mini-oQ4e-mtp', loadedModels: ['Inkling-2-Mini-oQ4e-mtp'] }),
+      progress: liveProgress,
+      onOmlx,
+    });
+    await openTutor();
+
+    const localSelect = menu()!.querySelector<HTMLSelectElement>('select[aria-labelledby="studio-local-model-label"]')!;
+    expect(localSelect).not.toBeNull();
+    const groups = [...localSelect.querySelectorAll('optgroup')];
+    expect(groups.map((g) => g.label)).toEqual(['Ready', 'Download to use']);
+    const optionTexts = [...localSelect.options].map((o) => o.textContent);
+    expect(optionTexts).toEqual([
+      'Inkling 2 Mini · Balanced (4-bit)',
+      'Gemma 4 12B · Compact (4-bit) · 6.8 GB',
+      'Qwen 3.5 9B · Compact (4-bit) · 6.0 GB',
+      'Inkling 2 Mini · Compact (2.5-bit) · 11.6 GB',
+    ]);
+
+    // Selecting an uninstalled model starts omlx_download_model and renders inline progress.
+    localSelect.value = 'gemma-4-12B-it-MLX-4bit';
+    await act(() => void localSelect.dispatchEvent(new Event('change', { bubbles: true })));
+    await flush(2);
+    expect(call).toHaveBeenCalledWith('omlx_download_model', {
+      repoId: 'lmstudio-community/gemma-4-12B-it-MLX-4bit',
+    });
+    const prog = menu()!.querySelector('[data-testid="studio-model-progress"]');
+    expect(prog).not.toBeNull();
+    expect(prog!.textContent).toContain('42%');
+
+    // Completing the download automatically activates the downloaded model.
+    await act(async () => {
+      resolveDownload({ ...mixedCatalog[1]!, installed: true });
+    });
+    await flush(6);
+    expect(call).toHaveBeenCalledWith('omlx_set_active_model', { modelId: 'gemma-4-12B-it-MLX-4bit' });
+    expect(onOmlx).toHaveBeenCalledWith(expect.objectContaining({ activeModel: 'gemma-4-12B-it-MLX-4bit' }));
+  });
+
+  it('offers a 1-click Start button when local oMLX is installed but stopped', async () => {
+    const onOmlx = vi.fn();
+    call.mockImplementation(async (cmd: string) => {
+      if (cmd === 'app_update_status') return { state: 'up_to_date', currentVersion: '0.4.2' };
+      if (cmd === 'omlx_models') return [];
+      if (cmd === 'omlx_start') return omlx({ running: true, loading: false });
+      return null;
+    });
+    await openMenu({
+      engines: fromAgyStatus(notInstalled()),
+      omlx: omlx({ installed: true, running: false, loading: false }),
+      onOmlx,
+    });
+    await openTutor();
+    const startBtn = action('start-omlx');
+    expect(startBtn).not.toBeNull();
+    await click(startBtn);
+    expect(call).toHaveBeenCalledWith('omlx_start');
+    expect(onOmlx).toHaveBeenCalledWith(expect.objectContaining({ running: true }));
+  });
+
+  it('never renders cramped #studio-cast-card and opens Cast cleanly via the single row', async () => {
+    call.mockResolvedValue({ state: 'up_to_date', currentVersion: '0.4.2' });
+    const onToggleCast = vi.fn();
+    const onOpenCastStage = vi.fn();
+    const activeCast: CastStatus = {
+      running: true,
+      port: 8787,
+      lanIp: '127.0.0.1',
+      url: 'http://127.0.0.1:8787',
+      httpsUrl: null,
+      loopbackBaseUrl: 'http://127.0.0.1:8787',
+      streamToken: 'tok',
+      pin: '4321',
+      sessionToken: 'sess',
+      qrSvg: '<svg></svg>',
+      connectedDevice: 'iPad Pro',
+      lastFrameAt: 100,
+      frameSeq: 1,
+      width: 1280,
+      height: 720,
+      sightEnabled: true,
+      captureIntervalSecs: 15,
+      snapshotCount: 1,
+      airplayReady: true,
+      dialReady: false,
+    };
+
+    await openMenu({ cast: activeCast, onToggleCast, onOpenCastStage });
+    expect(menu()!.querySelector('#studio-cast-card')).toBeNull();
+    const castRow = action('receive-cast')!;
+    expect(castRow).not.toBeNull();
+    expect(castRow.textContent).toContain('Cast');
+    expect(castRow.textContent).toContain('iPad Pro');
+
+    await click(castRow);
+    expect(onOpenCastStage).toHaveBeenCalledTimes(1);
+    expect(onToggleCast).not.toHaveBeenCalled();
+    expect(menu()).toBeNull();
   });
 
   it('collapses to a single avatar, and reads right to left in Arabic', async () => {

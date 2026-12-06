@@ -1,7 +1,7 @@
 // First-run setup and the learner-first Settings drawer. Nothing here is required to study:
 // the library, search and review all work without a model.
 
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
 import { t } from '../i18n';
 import {
@@ -47,6 +47,8 @@ export function OmlxSetupModal(props: {
   const [appUpdate, setAppUpdate] = useState<AppUpdateStatus | null>(null);
   const [updateSource, setUpdateSource] = useState('');
   const [diagnostics, setDiagnostics] = useState(true);
+  const cancellingRef = useRef(false);
+  const activeOpRef = useRef(0);
 
   const effectiveOffline = status?.offlineMode ?? props.engines?.offlineMode ?? false;
   const effectiveEngines = props.engines ? { ...props.engines, offlineMode: effectiveOffline } : null;
@@ -75,25 +77,47 @@ export function OmlxSetupModal(props: {
   }, []);
 
   const run = async (key: string, work: () => Promise<unknown>) => {
+    const op = ++activeOpRef.current;
+    if (key === 'start') cancellingRef.current = false;
     setBusy(key);
     setError(null);
     props.onClearProgress();
     try {
       await work();
     } catch (reason) {
-      setError(errorText(reason));
+      if (!(key === 'start' && cancellingRef.current)) {
+        setError(errorText(reason));
+      }
     } finally {
-      setBusy(null);
-      await refresh();
+      if (activeOpRef.current === op) {
+        setBusy(null);
+        await refresh();
+      }
     }
   };
 
   const command = (key: string, cmd: string, args: Record<string, unknown> = {}) =>
     run(key, async () => props.onStatus(await call<OmlxStatus>(cmd, args)));
 
+  const cancelStart = () => {
+    cancellingRef.current = true;
+    void command('stop', 'omlx_stop');
+  };
+
   const useLocalModel = (modelId: string) =>
     run('model', async () => {
       props.onStatus(await call<OmlxStatus>('omlx_set_active_model', { modelId }));
+      if (props.engines && props.engines.provider !== 'omlx') {
+        const next = await applySelection(props.engines, { provider: 'omlx' });
+        props.onEngines?.(next);
+      }
+    });
+
+  const downloadAndUseModel = (model: ModelCatalogItem) =>
+    run(`get:${model.repoId}`, async () => {
+      const downloaded = await call<ModelCatalogItem | null>('omlx_download_model', { repoId: model.repoId });
+      const targetId = downloaded?.id || model.id;
+      props.onStatus(await call<OmlxStatus>('omlx_set_active_model', { modelId: targetId }));
       if (props.engines && props.engines.provider !== 'omlx') {
         const next = await applySelection(props.engines, { provider: 'omlx' });
         props.onEngines?.(next);
@@ -114,7 +138,11 @@ export function OmlxSetupModal(props: {
   const installing = busy === 'install' || busy === 'uv';
   const managedExternally = isManagedExternally(status);
   const updating = busy === 'update';
-  const servedModels = (models ?? []).filter((m) => m.installed);
+  const activeLocalId = servedModel(status);
+  const installedModels = (models ?? [])
+    .filter((m) => m.installed)
+    .sort((a, b) => Number(b.id === activeLocalId) - Number(a.id === activeLocalId));
+  const downloadableModels = (models ?? []).filter((m) => !m.installed);
 
   const headerSubtitle = (() => {
     if (props.firstRun) {
@@ -179,7 +207,7 @@ export function OmlxSetupModal(props: {
               type="button"
               class={`button small ${model.recommendedForHost ? 'primary' : ''}`}
               disabled={busy !== null}
-              onClick={() => void run(`get:${model.repoId}`, () => call('omlx_download_model', { repoId: model.repoId }))}
+              onClick={() => void downloadAndUseModel(model)}
             >
               <Icon name="download" size={13} />
               {t('omlx.download')}
@@ -264,25 +292,29 @@ export function OmlxSetupModal(props: {
             </>
           )}
 
-          {managedExternally ? (
-            models === null ? (
-              <p class="rail-hint">{t('omlx.checkingModels')}</p>
-            ) : servedModels.length > 0 ? (
-              <ul class="models">{servedModels.map(renderModelCard)}</ul>
-            ) : (
+          {models === null ? (
+            <p class="rail-hint">{t(managedExternally ? 'omlx.checkingModels' : 'omlx.readingCatalog')}</p>
+          ) : installedModels.length === 0 && downloadableModels.length === 0 ? (
+            managedExternally ? (
               <p class="rail-hint">
                 {status?.activeModel ? t('omlx.serving', { model: status.activeModel }) : t('omlx.waiting')}
               </p>
-            )
-          ) : models === null ? (
-            <p class="rail-hint">{t('omlx.readingCatalog')}</p>
+            ) : null
           ) : (
-            groupModelsByFamily(models).map((group) => (
-              <div class="model-group" key={group.family}>
-                <h4>{group.label}</h4>
-                <ul class="models">{group.models.map(renderModelCard)}</ul>
-              </div>
-            ))
+            <>
+              {installedModels.length > 0 && (
+                <div class="model-group" data-group="installed">
+                  <h4>{t('omlx.modelReady')}</h4>
+                  <ul class="models">{installedModels.map(renderModelCard)}</ul>
+                </div>
+              )}
+              {groupModelsByFamily(downloadableModels).map((group) => (
+                <div class="model-group" key={group.family} data-group={group.family}>
+                  <h4>{group.label}</h4>
+                  <ul class="models">{group.models.map(renderModelCard)}</ul>
+                </div>
+              ))}
+            </>
           )}
 
           {(status?.installed || managedExternally) && (
@@ -317,7 +349,7 @@ export function OmlxSetupModal(props: {
                   type="button"
                   class="button small primary"
                   disabled={busy !== null && busy !== 'start'}
-                  onClick={() => (busy === 'start' ? void command('stop', 'omlx_stop') : void command('start', 'omlx_start'))}
+                  onClick={() => (busy === 'start' ? cancelStart() : void command('start', 'omlx_start'))}
                 >
                   {busy === 'start' ? t('omlx.cancelStart') : t('omlx.startEngine')}
                 </button>
