@@ -720,7 +720,7 @@ function copyTreeCollectingHashes(srcDir, destDir, relPrefix, filesMap) {
   }
 }
 
-/** Packages `hot-bundle.tar.gz` containing `manifest.json`, `web/`, and `runtime/`. */
+/** Packages `hot-bundle.tar.gz` containing `manifest.json`, `web/`, `runtime/`, and optional `skills/*.md` + `cast/cast_web.html`. */
 export function packageHotBundle(
   outDir,
   {
@@ -729,6 +729,8 @@ export function packageHotBundle(
     minNativeVersion,
     webDistDir = join(ROOT, 'web', 'dist'),
     assetsDir = join(ROOT, 'assets'),
+    skillsDir = join(ROOT, 'skills'),
+    castWebHtmlPath = join(ROOT, 'src-tauri', 'src', 'cast_web.html'),
   },
 ) {
   const indexPath = join(webDistDir, 'index.html');
@@ -748,6 +750,7 @@ export function packageHotBundle(
   const hotBundlePath = join(outDir, HOT_BUNDLE_NAME);
   try {
     const files = {};
+    const tarEntries = ['manifest.json', 'web', 'runtime'];
     copyTreeCollectingHashes(webDistDir, join(stageDir, 'web'), 'web', files);
     const runtimeDest = join(stageDir, 'runtime');
     mkdirSync(runtimeDest, { recursive: true });
@@ -757,17 +760,56 @@ export function packageHotBundle(
       files[`runtime/${name}`] = sha256File(dst);
     }
 
+    const skills = [];
+    if (skillsDir && existsSync(skillsDir) && lstatSync(skillsDir).isDirectory()) {
+      const mdFiles = readdirSync(skillsDir)
+        .sort()
+        .filter((name) => {
+          if (name.startsWith('.') || !name.toLowerCase().endsWith('.md')) return false;
+          const st = lstatSync(join(skillsDir, name));
+          return !st.isSymbolicLink() && st.isFile() && st.size > 0;
+        });
+      if (mdFiles.length > 0) {
+        const skillsDest = join(stageDir, 'skills');
+        mkdirSync(skillsDest, { recursive: true });
+        for (const name of mdFiles) {
+          const dst = join(skillsDest, name);
+          copyFileSync(join(skillsDir, name), dst);
+          const rel = `skills/${name}`;
+          files[rel] = sha256File(dst);
+          skills.push(rel);
+        }
+        tarEntries.push('skills');
+      }
+    }
+
+    let castWebHtml = null;
+    if (castWebHtmlPath && existsSync(castWebHtmlPath)) {
+      const st = lstatSync(castWebHtmlPath);
+      if (!st.isSymbolicLink() && st.isFile() && st.size > 0) {
+        const castDest = join(stageDir, 'cast');
+        mkdirSync(castDest, { recursive: true });
+        const dst = join(castDest, 'cast_web.html');
+        copyFileSync(castWebHtmlPath, dst);
+        castWebHtml = 'cast/cast_web.html';
+        files[castWebHtml] = sha256File(dst);
+        tarEntries.push('cast');
+      }
+    }
+
     const hotManifest = {
       version,
       buildSha: sha,
       minNativeVersion,
       entryJs,
       entryCss,
+      ...(skills.length > 0 ? { skills } : {}),
+      ...(castWebHtml ? { castWebHtml } : {}),
       files,
     };
     writeFileSync(join(stageDir, 'manifest.json'), `${JSON.stringify(hotManifest, null, 2)}\n`);
     rmSync(hotBundlePath, { force: true });
-    run('tar', ['-czf', hotBundlePath, '-C', stageDir, 'manifest.json', 'web', 'runtime'], {
+    run('tar', ['-czf', hotBundlePath, '-C', stageDir, ...tarEntries], {
       env: { ...process.env, COPYFILE_DISABLE: '1' },
     });
   } finally {

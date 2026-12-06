@@ -450,6 +450,23 @@ async fn route_request(req: ParsedRequest, ctx: &Arc<ServerContext>) -> HttpResp
         )));
     }
 
+    if let Some(hot_subpath) = req
+        .path
+        .strip_prefix("/__hot")
+        .filter(|p| p.starts_with('/'))
+    {
+        if req.method != "GET" && req.method != "HEAD" {
+            return text_response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed");
+        }
+        let resp = ctx.state.serve_hot_protocol(hot_subpath);
+        let status =
+            StatusCode::from_u16(resp.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        return HttpResponse::new(status, resp.body)
+            .header("Content-Type", resp.content_type)
+            .header("Cache-Control", "no-store")
+            .header("X-Content-Type-Options", "nosniff");
+    }
+
     if req.method != "GET" && req.method != "HEAD" {
         return text_response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed");
     }

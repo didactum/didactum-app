@@ -236,6 +236,7 @@ pub struct CastReceiver {
     event_tx: broadcast::Sender<AppEvent>,
     latest_settled_tx: watch::Sender<Option<CastSnapshot>>,
     _latest_settled_keepalive: watch::Receiver<Option<CastSnapshot>>,
+    hot_updates: Mutex<Option<Arc<crate::hot_update::HotBundleManager>>>,
 }
 
 impl CastReceiver {
@@ -291,7 +292,30 @@ impl CastReceiver {
             event_tx,
             latest_settled_tx,
             _latest_settled_keepalive: latest_settled_rx,
+            hot_updates: Mutex::new(None),
         }
+    }
+
+    /// Wires the live hot-update manager so `GET /` and `GET /cast` serve any active hot-swapped
+    /// `cast/cast_web.html` immediately with zero restart, falling back to compiled-in HTML.
+    pub fn set_hot_updates(&self, hot_updates: Arc<crate::hot_update::HotBundleManager>) {
+        *self
+            .hot_updates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(hot_updates);
+    }
+
+    /// Returns the active Cast web sender HTML (hot-swapped override when active, else compiled-in).
+    pub fn cast_web_html(&self) -> String {
+        let hot = self
+            .hot_updates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(html) = hot.and_then(|mgr| mgr.active_cast_web_html()) {
+            return html;
+        }
+        CAST_WEB_HTML.to_string()
     }
 
     pub fn status(&self) -> CastStatus {
@@ -1268,12 +1292,13 @@ async fn handle_http_connection(
     match (req.method.as_str(), path) {
         // ---- Protocol 1: Universal Zero-Install Web Cast ----
         ("GET", "/" | "/cast") => {
+            let html = receiver.cast_web_html();
             write_http_response(
                 &mut stream,
                 "200 OK",
                 "text/html; charset=utf-8",
                 &[("Cache-Control", "no-store")],
-                CAST_WEB_HTML.as_bytes(),
+                html.as_bytes(),
             )
             .await
         }

@@ -10,8 +10,9 @@
 // desktop Didactum.app instance instead.
 
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -261,7 +262,7 @@ async function spawnHeadless(headlessBin, dataDir) {
     }
   });
 
-  await new Promise((resolveReady, rejectReady) => {
+  const readyInfo = await new Promise((resolveReady, rejectReady) => {
     const timer = setTimeout(() => {
       rejectReady(
         new Error(
@@ -274,7 +275,11 @@ async function spawnHeadless(headlessBin, dataDir) {
     rl.on('line', (line) => {
       if (line.startsWith('DIDACTUM_READY ')) {
         clearTimeout(timer);
-        resolveReady();
+        try {
+          resolveReady(JSON.parse(line.slice('DIDACTUM_READY '.length)));
+        } catch {
+          resolveReady({ url: null, contentOrigin: null });
+        }
       }
     });
 
@@ -300,7 +305,83 @@ async function spawnHeadless(headlessBin, dataDir) {
     );
   }
 
-  return { proc, controlFile };
+  return { proc, controlFile, url: readyInfo.url, contentOrigin: readyInfo.contentOrigin };
+}
+
+function sha256Hex(bufOrStr) {
+  return createHash('sha256').update(bufOrStr).digest('hex');
+}
+
+function synthesizeLocalHotUpdateDist({ version, kitMarker, webMarker }) {
+  const distDir = mkdtempSync(join(tmpdir(), 'didactum-mcp-hot-dist-'));
+  const stageDir = join(distDir, 'stage');
+  mkdirSync(join(stageDir, 'web', 'assets'), { recursive: true });
+  mkdirSync(join(stageDir, 'runtime'), { recursive: true });
+  mkdirSync(join(stageDir, 'skills'), { recursive: true });
+  mkdirSync(join(stageDir, 'cast'), { recursive: true });
+
+  const entryJs = 'assets/index-hot-mcp.js';
+  const entryCss = 'assets/index-hot-mcp.css';
+  const entryJsBody = `console.log(${JSON.stringify(webMarker)});\n`;
+  const entryCssBody = ':root { --mcp-hot-e2e: 1; }\n';
+  const runtimeJsBody = '/* MCP_HOT_RUNTIME */\nwindow.__DIDACTUM_HOT_RT = true;\n';
+  const kitJsBody = `/* ${kitMarker} */\nwindow.__DIDACTUM_HOT_KIT = ${JSON.stringify(kitMarker)};\n`;
+  const kitCssBody = '/* MCP_HOT_KIT_CSS */ body { --hot-kit: 1; }\n';
+  const skillBody = '# Live Hot Skill\nVerify hot skill extraction end to end.\n';
+  const castHtmlBody = '<!doctype html><html><body>MCP_HOT_CAST_SENDER</body></html>\n';
+
+  writeFileSync(join(stageDir, 'web', entryJs), entryJsBody);
+  writeFileSync(join(stageDir, 'web', entryCss), entryCssBody);
+  writeFileSync(join(stageDir, 'runtime', 'runtime.js'), runtimeJsBody);
+  writeFileSync(join(stageDir, 'runtime', 'kit.js'), kitJsBody);
+  writeFileSync(join(stageDir, 'runtime', 'kit.css'), kitCssBody);
+  writeFileSync(join(stageDir, 'skills', 'live-check.md'), skillBody);
+  writeFileSync(join(stageDir, 'cast', 'cast_web.html'), castHtmlBody);
+
+  const hotManifest = {
+    version,
+    buildSha: 'mcpverify0001',
+    minNativeVersion: '0.1.0',
+    entryJs,
+    entryCss,
+    skills: ['skills/live-check.md'],
+    castWebHtml: 'cast/cast_web.html',
+    files: {
+      [`web/${entryJs}`]: sha256Hex(entryJsBody),
+      [`web/${entryCss}`]: sha256Hex(entryCssBody),
+      'runtime/runtime.js': sha256Hex(runtimeJsBody),
+      'runtime/kit.js': sha256Hex(kitJsBody),
+      'runtime/kit.css': sha256Hex(kitCssBody),
+      'skills/live-check.md': sha256Hex(skillBody),
+      'cast/cast_web.html': sha256Hex(castHtmlBody),
+    },
+  };
+  writeFileSync(join(stageDir, 'manifest.json'), `${JSON.stringify(hotManifest, null, 2)}\n`);
+
+  const bundlePath = join(distDir, 'hot-bundle.tar.gz');
+  execFileSync(
+    'tar',
+    ['-czf', bundlePath, '-C', stageDir, 'manifest.json', 'web', 'runtime', 'skills', 'cast'],
+    { env: { ...process.env, COPYFILE_DISABLE: '1' } },
+  );
+  const bundleBuf = readFileSync(bundlePath);
+  const hotSha256 = sha256Hex(bundleBuf);
+
+  const latestJson = {
+    version,
+    buildSha: 'mcpverify0001',
+    sha256: '0'.repeat(64),
+    size: 10_000_000,
+    url: 'Didactum.app.tar.gz',
+    hotUrl: 'hot-bundle.tar.gz',
+    hotSha256,
+    hotSize: bundleBuf.length,
+    minNativeVersion: '0.1.0',
+    notes: 'Live MCP zero-restart hot-swap verification',
+  };
+  writeFileSync(join(distDir, 'latest.json'), `${JSON.stringify(latestJson, null, 2)}\n`);
+  rmSync(stageDir, { recursive: true, force: true });
+  return { distDir, entryJs };
 }
 
 async function main() {
@@ -496,6 +577,150 @@ async function main() {
         assert.match(ui.text, /501/);
       }
     });
+
+    if (!opts.attach) {
+      await step('live zero-restart hot-swap + same-PID + automatic rollback end-to-end', async () => {
+        const beforeSettings = await client.callTool('didactum_settings');
+        assert.equal(beforeSettings.isError, false, beforeSettings.text);
+        const origUpdateUrl = beforeSettings.data.updateUrl ?? null;
+
+        const beforeState = await client.callTool('didactum_state');
+        assert.equal(beforeState.isError, false, beforeState.text);
+        const pidBefore = beforeState.data.pid;
+        assert.ok(typeof pidBefore === 'number' && pidBefore > 0, 'expected valid OS PID');
+
+        const beforeInfo = await client.callTool('didactum_command', {
+          name: 'get_app_info',
+          args: {},
+        });
+        assert.equal(beforeInfo.isError, false, beforeInfo.text);
+        const contentOrigin = beforeInfo.data.contentOrigin;
+        const compiledRuntimeVersion = beforeInfo.data.runtimeVersion;
+        assert.ok(contentOrigin, 'expected contentOrigin from get_app_info');
+        assert.ok(compiledRuntimeVersion, 'expected compiled runtimeVersion');
+
+        const kitMarker = 'MCP_LIVE_HOT_KIT_MARKER_99_0_1';
+        const webMarker = 'MCP_LIVE_HOT_WEB_MARKER_99_0_1';
+        const { distDir, entryJs } = synthesizeLocalHotUpdateDist({
+          version: '99.0.1',
+          kitMarker,
+          webMarker,
+        });
+
+        try {
+          // Point updateUrl at the synthesized local folder (zero external network!).
+          const setSource = await client.callTool('didactum_settings', {
+            updateSource: distDir,
+          });
+          assert.equal(setSource.isError, false, setSource.text);
+          assert.equal(setSource.data.updateUrl, distDir);
+
+          // Stage live hot bundle -> assert liveReady === true.
+          const staged = await client.callTool('didactum_command', {
+            name: 'app_update_stage',
+            args: {},
+          });
+          assert.equal(staged.isError, false, staged.text);
+          assert.equal(staged.data.state, 'ready');
+          assert.equal(staged.data.mode, 'live');
+          assert.equal(staged.data.liveReady, true);
+          assert.equal(staged.data.latestVersion, '99.0.1');
+
+          // Apply live hot bundle -> assert liveApplied === true, relaunching === false, SAME OS PID!
+          const applied = await client.callTool('didactum_command', {
+            name: 'app_update_apply',
+            args: {},
+          });
+          assert.equal(applied.isError, false, applied.text);
+          assert.equal(applied.data.liveApplied, true);
+          assert.equal(applied.data.relaunching, false);
+          assert.equal(applied.data.version, '99.0.1');
+          const hotRuntimeVersion = applied.data.runtimeVersion;
+          assert.ok(
+            typeof hotRuntimeVersion === 'string' && hotRuntimeVersion.startsWith('hot-99.0.1-'),
+            `expected hot runtimeVersion, got ${hotRuntimeVersion}`,
+          );
+
+          const afterApplyState = await client.callTool('didactum_state');
+          assert.equal(afterApplyState.isError, false, afterApplyState.text);
+          assert.equal(
+            afterApplyState.data.pid,
+            pidBefore,
+            'live hot update must preserve the exact same OS PID',
+          );
+
+          // ContentServer MUST immediately serve the new hot kit.js marker!
+          const hotKitRes = await fetch(`${contentOrigin}/__didactum/kit.${hotRuntimeVersion}.js`);
+          assert.equal(hotKitRes.status, 200, `expected 200 for hot kit.js, got ${hotKitRes.status}`);
+          const hotKitBody = await hotKitRes.text();
+          assert.ok(
+            hotKitBody.includes(kitMarker),
+            'ContentServer did not serve the hot-swapped kit.js marker',
+          );
+
+          // Headless /__hot mirror MUST serve manifest + web asset & survive a duplicate manifest fetch.
+          if (headless?.url) {
+            const m1 = await fetch(`${headless.url}/__hot/manifest.json`);
+            assert.equal(m1.status, 200);
+            const m1Json = await m1.json();
+            assert.equal(m1Json.entryJs, entryJs);
+
+            const m2 = await fetch(`${headless.url}/__hot/manifest.json`);
+            assert.equal(m2.status, 200, 'duplicate manifest fetch must not trigger false rollback');
+
+            const webRes = await fetch(`${headless.url}/__hot/web/${entryJs}`);
+            assert.equal(webRes.status, 200);
+            const webBody = await webRes.text();
+            assert.ok(webBody.includes(webMarker), 'headless /__hot/web did not serve hot entryJs');
+          }
+
+          // Trigger automatic rollback via app_hot_boot_failed -> compiled-in runtime MUST be restored!
+          const rollback = await client.callTool('didactum_command', {
+            name: 'app_hot_boot_failed',
+            args: { reason: 'mcp_e2e_rollback_verification' },
+          });
+          assert.equal(rollback.isError, false, rollback.text);
+          assert.equal(rollback.data.rolledBack, true);
+          assert.equal(rollback.data.version, '99.0.1');
+
+          const afterRollbackInfo = await client.callTool('didactum_command', {
+            name: 'get_app_info',
+            args: {},
+          });
+          assert.equal(afterRollbackInfo.isError, false, afterRollbackInfo.text);
+          assert.equal(
+            afterRollbackInfo.data.runtimeVersion,
+            compiledRuntimeVersion,
+            'rollback must restore compiled-in runtimeVersion',
+          );
+
+          const restoredKitRes = await fetch(
+            `${contentOrigin}/__didactum/kit.${compiledRuntimeVersion}.js`,
+          );
+          assert.equal(restoredKitRes.status, 200);
+          const restoredKitBody = await restoredKitRes.text();
+          assert.equal(
+            restoredKitBody.includes(kitMarker),
+            false,
+            'compiled-in kit.js must not contain hot marker after rollback',
+          );
+
+          if (headless?.url) {
+            const afterHotManifest = await fetch(`${headless.url}/__hot/manifest.json`);
+            assert.equal(afterHotManifest.status, 404, '/__hot/manifest.json must 404 after rollback');
+          }
+
+          const afterRollbackState = await client.callTool('didactum_state');
+          assert.equal(afterRollbackState.data.pid, pidBefore, 'rollback must keep same OS PID');
+        } finally {
+          const restore = await client.callTool('didactum_settings', {
+            updateSource: origUpdateUrl,
+          });
+          assert.equal(restore.isError, false, restore.text);
+          rmSync(distDir, { recursive: true, force: true });
+        }
+      });
+    }
 
     if (opts.liveCli) {
       await step('--live-cli sends real tutor turns via every detected CLI engine', async () => {

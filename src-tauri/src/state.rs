@@ -509,6 +509,7 @@ impl AppState {
             .profile_dir(&profiles.active().id)
             .join("cast_snapshots");
         let cast = Arc::new(CastReceiver::new(cast_dir, event_tx.clone()));
+        cast.set_hot_updates(Arc::clone(&hot_updates));
         let cast_sight = Arc::new(CastSightEngine::new(Arc::clone(&cast), event_tx.clone()));
 
         Ok(Self {
@@ -668,7 +669,7 @@ impl AppState {
     pub fn serve_hot_protocol(&self, uri_path: &str) -> HotProtocolResponse {
         let resp = self
             .hot_updates
-            .serve_protocol_request(uri_path, &self.runtime_override);
+            .serve_request(uri_path, &self.runtime_override);
         if let Some(version) = &resp.rolled_back_version {
             tracing::warn!(
                 version = %version,

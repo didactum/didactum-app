@@ -349,20 +349,35 @@ function Studio(props: StudioProps) {
     isStreaming: turnActive(chat.turn),
     conversationId: chat.activeId,
     activeExplainerId: target?.idOrSlug ?? null,
+    mode,
+    filter,
+    castStageOpen,
+    focus,
+    draft: chat.draft,
   });
 
-  // Restore active conversation & explainer after a live hot reload or silent native relaunch.
+  // Restore full study session state after a live hot reload or silent native relaunch.
   useEffect(() => {
     const hotState = consumeHotReloadState();
-    if (hotState?.conversationId) void chat.select(hotState.conversationId);
-    if (hotState?.activeExplainerId) openExplainer(hotState.activeExplainerId);
+    if (hotState) {
+      if (hotState.conversationId) void chat.select(hotState.conversationId);
+      setFilter(hotState.filter);
+      if (hotState.activeExplainerId) {
+        openExplainer(hotState.activeExplainerId);
+        if (hotState.focus) setFocus(true);
+      } else if (hotState.castStageOpen) {
+        setCastStageOpen(true);
+      }
+      if (hotState.mode !== 'studio') setMode(hotState.mode);
+      if (hotState.draft) chat.setDraft(hotState.draft);
+    }
     call<{ conversationId: string | null }>('app_update_resume').then(
       ({ conversationId }) => {
         if (conversationId && !hotState?.conversationId) void chat.select(conversationId);
       },
       () => {},
     );
-  }, [chat.select, openExplainer]);
+  }, [chat.select, chat.setDraft, openExplainer]);
 
   const newChat = useCallback(() => {
     setMode('studio');
