@@ -54,7 +54,7 @@ pub const ENV_CAST_NO_DISCOVERY: &str = "DIDACTUM_CAST_NO_DISCOVERY";
 pub const ENV_CAST_SETTLE_MS: &str = "DIDACTUM_CAST_SETTLE_MS";
 pub const ENV_AIRPLAY_BRIDGE_BIN: &str = "DIDACTUM_AIRPLAY_BRIDGE_BIN";
 
-pub const MAX_CAST_BODY_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_CAST_BODY_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_CAST_SNAPSHOTS: usize = 24;
 /// Default cap of maximally distinct keyframes selected for Cast-to-Interactive-Deck.
 pub const DEFAULT_DECK_MAX_SNAPSHOTS: usize = 12;
@@ -814,6 +814,61 @@ impl CastReceiver {
         let _ = self.event_tx.send(AppEvent::CastStatus(status));
     }
 
+    /// Shared helper to restart discovery (`dns-sd` + SSDP) and optionally the AirPlay sidecar
+    /// when display name, AirPlay policy, or primary LAN IP changes while running.
+    async fn restart_discovery_and_airplay(
+        &self,
+        ip: &str,
+        policy: AirPlayTrustPolicy,
+        display_name: &str,
+        mac_address: &str,
+        bin_override: Option<&Path>,
+        restart_sidecar: bool,
+    ) -> Option<(bool, bool)> {
+        let rt_handles = {
+            let rt_guard = self.runtime.lock().await;
+            rt_guard.as_ref().map(|rt| {
+                (
+                    Arc::clone(&rt.discovery),
+                    Arc::clone(&rt.airplay_sidecar),
+                    rt.airplay_socket_path.clone(),
+                    rt.no_discovery,
+                )
+            })
+        };
+        let (disc, sidecar_arc, sock_path, no_discovery) = rt_handles?;
+        let advertise_airplay = if restart_sidecar {
+            restart_airplay_sidecar(
+                &sidecar_arc,
+                bin_override,
+                display_name,
+                sock_path.as_deref(),
+                mac_address,
+                policy,
+                no_discovery,
+            )
+            .await
+        } else {
+            let mut sc = sidecar_arc.lock().await;
+            let sidecar_alive = if let Some(child) = sc.as_mut() {
+                if child.try_wait().ok().flatten().is_some() {
+                    *sc = None;
+                    false
+                } else {
+                    true
+                }
+            } else {
+                false
+            };
+            !sidecar_alive
+        };
+        let mut d = disc.lock().await;
+        Some(
+            d.start_or_restart(ip, policy, display_name, advertise_airplay)
+                .await,
+        )
+    }
+
     /// Updates the advertised display name (e.g. `"Didactum Sephira"`, max 48 chars, fallback
     /// `"Didactum"`). Updates `/api/cast/info`, DIAL `<friendlyName>`, and if currently running,
     /// cleanly restarts `didactum-airplay-bridge` (if active) and Bonjour with the new name.
@@ -838,33 +893,17 @@ impl CastReceiver {
         };
 
         if let Some((ip, airplay_policy, mac_address, bin_override)) = restart_params {
-            let rt_handles = {
-                let rt_guard = self.runtime.lock().await;
-                rt_guard.as_ref().map(|rt| {
-                    (
-                        Arc::clone(&rt.discovery),
-                        Arc::clone(&rt.airplay_sidecar),
-                        rt.airplay_socket_path.clone(),
-                        rt.no_discovery,
-                    )
-                })
-            };
-            if let Some((disc, sidecar_arc, sock_path, no_discovery)) = rt_handles {
-                let advertise_airplay = restart_airplay_sidecar(
-                    &sidecar_arc,
-                    bin_override.as_deref(),
-                    &sanitized,
-                    sock_path.as_deref(),
-                    &mac_address,
+            if let Some((airplay_ready, dial_ready)) = self
+                .restart_discovery_and_airplay(
+                    &ip,
                     airplay_policy,
-                    no_discovery,
+                    &sanitized,
+                    &mac_address,
+                    bin_override.as_deref(),
+                    true,
                 )
-                .await;
-                let (airplay_ready, dial_ready) = {
-                    let mut d = disc.lock().await;
-                    d.start_or_restart(&ip, airplay_policy, &sanitized, advertise_airplay)
-                        .await
-                };
+                .await
+            {
                 let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
                 guard.airplay_ready = airplay_ready;
                 guard.dial_ready = dial_ready;
@@ -1130,7 +1169,7 @@ impl CastReceiver {
             return Err(ApiError::bad_request(format!("invalid LAN IP '{trimmed}'")));
         }
 
-        let (bound_port, pin, tls_dir, tls_was_active, airplay_policy, display_name) = {
+        let (bound_port, pin, tls_dir, tls_was_active, airplay_policy, display_name, mac_address) = {
             let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             if !guard.running {
                 return Ok(false);
@@ -1151,6 +1190,7 @@ impl CastReceiver {
                 guard.https_url.is_some(),
                 guard.airplay_policy,
                 guard.display_name.clone(),
+                guard.mac_address.clone(),
             )
         };
 
@@ -1194,30 +1234,17 @@ impl CastReceiver {
             *slot = next_acceptor;
         }
 
-        let rt_handles = {
-            let rt_guard = self.runtime.lock().await;
-            rt_guard
-                .as_ref()
-                .map(|rt| (Arc::clone(&rt.discovery), Arc::clone(&rt.airplay_sidecar)))
-        };
-        let (airplay_ready, dial_ready) = if let Some((disc, sidecar_arc)) = rt_handles {
-            let sidecar_alive = {
-                let mut sc = sidecar_arc.lock().await;
-                if let Some(child) = sc.as_mut() {
-                    if child.try_wait().ok().flatten().is_some() {
-                        *sc = None;
-                        false
-                    } else {
-                        true
-                    }
-                } else {
-                    false
-                }
-            };
-            let mut d = disc.lock().await;
-            d.start_or_restart(&trimmed, airplay_policy, &display_name, !sidecar_alive)
-                .await
-        } else {
+        let Some((airplay_ready, dial_ready)) = self
+            .restart_discovery_and_airplay(
+                &trimmed,
+                airplay_policy,
+                &display_name,
+                &mac_address,
+                None,
+                false,
+            )
+            .await
+        else {
             return Ok(false);
         };
 
@@ -1577,7 +1604,10 @@ impl CastReceiver {
     ) -> Option<CastSightSelection> {
         let (device_name, total, selected, live_fallback) = {
             let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            if !guard.sight_enabled {
+            if !guard.sight_enabled || guard.connected_device.is_none() {
+                return None;
+            }
+            if !guard.running && guard.last_frame.is_none() {
                 return None;
             }
             if guard.snapshots.is_empty() {
@@ -1589,21 +1619,7 @@ impl CastReceiver {
                     .connected_device
                     .clone()
                     .unwrap_or_else(|| frame.device_name.clone());
-                let snap = CastSnapshot {
-                    id: format!("live-{}", frame.frame_seq),
-                    seq: frame.frame_seq,
-                    captured_at: frame.captured_at,
-                    device_name: frame.device_name.clone(),
-                    mime_type: frame.mime_type.clone(),
-                    size_bytes: frame.bytes.len(),
-                    change_score: 64,
-                    tile_max_delta: 255,
-                    path: String::new(),
-                    width: frame.width,
-                    height: frame.height,
-                    dhash: frame.signature.dhash,
-                    ocr_text: None,
-                };
+                let snap = build_live_frame_snapshot(&frame);
                 (device, 1, Vec::new(), Some((snap, frame.bytes.as_ref().clone())))
             } else {
                 let total = guard.snapshots.len();
@@ -1645,22 +1661,11 @@ impl CastReceiver {
         if loaded.is_empty() {
             // Disk snapshot evicted/missing: fall back to live in-memory frame if present.
             let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.connected_device.is_none() {
+                return None;
+            }
             let frame = guard.last_frame.clone()?;
-            let snap = CastSnapshot {
-                id: format!("live-{}", frame.frame_seq),
-                seq: frame.frame_seq,
-                captured_at: frame.captured_at,
-                device_name: frame.device_name.clone(),
-                mime_type: frame.mime_type.clone(),
-                size_bytes: frame.bytes.len(),
-                change_score: 64,
-                tile_max_delta: 255,
-                path: String::new(),
-                width: frame.width,
-                height: frame.height,
-                dhash: frame.signature.dhash,
-                ocr_text: None,
-            };
+            let snap = build_live_frame_snapshot(&frame);
             return Some((device_name, 1, vec![(snap, frame.bytes.as_ref().clone())]));
         }
         Some((device_name, total, loaded))
@@ -1733,33 +1738,17 @@ impl CastReceiver {
                 .flatten()
         };
         if let Some((ip, display_name, mac_address, bin_override)) = restart_info {
-            let rt_handles = {
-                let rt_guard = self.runtime.lock().await;
-                rt_guard.as_ref().map(|rt| {
-                    (
-                        Arc::clone(&rt.discovery),
-                        Arc::clone(&rt.airplay_sidecar),
-                        rt.airplay_socket_path.clone(),
-                        rt.no_discovery,
-                    )
-                })
-            };
-            if let Some((disc, sidecar_arc, sock_path, no_discovery)) = rt_handles {
-                let advertise_airplay = restart_airplay_sidecar(
-                    &sidecar_arc,
-                    bin_override.as_deref(),
-                    &display_name,
-                    sock_path.as_deref(),
-                    &mac_address,
+            if let Some((airplay_ready, dial_ready)) = self
+                .restart_discovery_and_airplay(
+                    &ip,
                     policy,
-                    no_discovery,
+                    &display_name,
+                    &mac_address,
+                    bin_override.as_deref(),
+                    true,
                 )
-                .await;
-                let (airplay_ready, dial_ready) = {
-                    let mut d = disc.lock().await;
-                    d.start_or_restart(&ip, policy, &display_name, advertise_airplay)
-                        .await
-                };
+                .await
+            {
                 let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
                 guard.airplay_ready = airplay_ready;
                 guard.dial_ready = dial_ready;
@@ -1886,13 +1875,24 @@ impl CastReceiver {
         false
     }
 
-    fn mark_disconnected(&self) {
+    /// Resets live sender state cleanly when a casting device disconnects (AirPlay Bye/EOF,
+    /// browser Stop Casting, WebRTC DataChannel stop, or DIAL DELETE), clearing the active frame
+    /// buffer and emitting an updated `CastStatus` so the receiver UI returns to Ready immediately.
+    pub fn handle_sender_disconnected(&self) {
         let status = {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             guard.connected_device = None;
+            guard.last_frame = None;
+            guard.frame_seq = 0; // clear live sequence on sender disconnect
+            guard.reset_settle_state();
             guard.status()
         };
+        self.live_frame_tx.send_replace(None);
         let _ = self.event_tx.send(AppEvent::CastStatus(status));
+    }
+
+    fn mark_disconnected(&self) {
+        self.handle_sender_disconnected();
     }
 
     fn mark_connected(&self, device_name: String) {
@@ -1950,7 +1950,7 @@ impl CastReceiver {
         if bytes.len() > MAX_CAST_BODY_BYTES {
             return Err(ApiError::new(
                 protocol::ErrorCode::PayloadTooLarge,
-                "frame exceeds 2 MB cap",
+                "frame exceeds 4 MB cap",
             ));
         }
         let mime_type = detect_image_mime(&bytes, content_type)
@@ -2135,6 +2135,24 @@ impl CastReceiver {
             let _ = self.event_tx.send(AppEvent::CastStatus(st));
         }
         Ok(frame_event)
+    }
+}
+
+fn build_live_frame_snapshot(frame: &LiveFrame) -> CastSnapshot {
+    CastSnapshot {
+        id: format!("live-{}", frame.frame_seq),
+        seq: frame.frame_seq,
+        captured_at: frame.captured_at,
+        device_name: frame.device_name.clone(),
+        mime_type: frame.mime_type.clone(),
+        size_bytes: frame.bytes.len(),
+        change_score: 64,
+        tile_max_delta: 255,
+        path: String::new(),
+        width: frame.width,
+        height: frame.height,
+        dhash: frame.signature.dhash,
+        ocr_text: None,
     }
 }
 
@@ -3005,7 +3023,7 @@ async fn handle_lan_request(
                         StatusCode::PAYLOAD_TOO_LARGE,
                         "application/json",
                         &[],
-                        br#"{"error":"payload exceeds 2 MB limit"}"#.as_slice(),
+                        br#"{"error":"payload exceeds 4 MB limit"}"#.as_slice(),
                     );
                 }
                 Err(code) => {
@@ -3195,7 +3213,14 @@ async fn handle_lan_request(
                     br#"{"error":"invalid or missing cast PIN"}"#.as_slice(),
                 );
             }
-            receiver.mark_disconnected();
+            let webrtc_session = {
+                let mut slot = receiver.active_webrtc.lock().await;
+                slot.take()
+            };
+            if let Some(mut session) = webrtc_session {
+                session.stop().await;
+            }
+            receiver.handle_sender_disconnected();
             lan_response(
                 StatusCode::OK,
                 "application/json",
@@ -3245,7 +3270,7 @@ async fn handle_lan_request(
                         StatusCode::PAYLOAD_TOO_LARGE,
                         "text/plain",
                         &[],
-                        b"payload exceeds 2 MB limit".as_slice(),
+                        b"payload exceeds 4 MB limit".as_slice(),
                     );
                 }
                 Err(code) => {
@@ -3495,6 +3520,38 @@ async fn handle_loopback_request(
 
     if !receiver.verify_stream_token(token) {
         return loopback_error(StatusCode::UNAUTHORIZED, "invalid stream token");
+    }
+
+    if tail == "frame.jpg" {
+        let latest = {
+            let guard = receiver.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.last_frame.clone()
+        };
+        return match latest {
+            Some(frame) => {
+                let payload = Bytes::from_owner(ArcBytes(Arc::clone(&frame.bytes)));
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", frame.mime_type.as_str())
+                    .header("cache-control", "no-store, no-cache, must-revalidate")
+                    .header("pragma", "no-cache")
+                    .header("x-frame-seq", frame.frame_seq.to_string())
+                    .header("x-content-type-options", "nosniff")
+                    .header("access-control-allow-origin", "*")
+                    .body(CastBody::from_bytes(payload))
+                    .unwrap_or_else(|_| {
+                        loopback_error(StatusCode::INTERNAL_SERVER_ERROR, "frame error")
+                    })
+            }
+            None => Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .header("content-type", "text/plain; charset=utf-8")
+                .header("cache-control", "no-store")
+                .header("x-content-type-options", "nosniff")
+                .header("access-control-allow-origin", "*")
+                .body(CastBody::from_bytes(b"no frame available".as_slice()))
+                .unwrap_or_else(|_| loopback_error(StatusCode::NOT_FOUND, "no frame available")),
+        };
     }
 
     if tail == "stream.mjpeg" {
@@ -4930,7 +4987,7 @@ mod tests {
         ]
     }
 
-    async fn raw_http_get(port: u16, path: &str) -> (u16, String) {
+    async fn raw_http_get_bytes(port: u16, path: &str) -> (u16, Vec<u8>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut stream = TcpStream::connect(("127.0.0.1", port))
             .await
@@ -4943,18 +5000,23 @@ mod tests {
         let _ = timeout(Duration::from_secs(3), stream.read_to_end(&mut resp))
             .await
             .expect("read timeout");
-        let text = String::from_utf8_lossy(&resp).into_owned();
-        let code = text
+        let sep = resp
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("http header separator");
+        let head = String::from_utf8_lossy(&resp[..sep]);
+        let code = head
             .lines()
             .next()
             .and_then(|l| l.split_whitespace().nth(1))
             .and_then(|s| s.parse::<u16>().ok())
             .expect("status code");
-        let body = text
-            .split_once("\r\n\r\n")
-            .map(|(_, b)| b.to_string())
-            .unwrap_or_default();
-        (code, body)
+        (code, resp[sep + 4..].to_vec())
+    }
+
+    async fn raw_http_get(port: u16, path: &str) -> (u16, String) {
+        let (code, body) = raw_http_get_bytes(port, path).await;
+        (code, String::from_utf8_lossy(&body).into_owned())
     }
 
     #[tokio::test]
@@ -5524,6 +5586,74 @@ mod tests {
             "stop() must SIGTERM sidecar BEFORE stopping airplay-ingest.sock, got:\n{final_log}"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn loopback_frame_jpg_serves_latest_frame_and_sender_disconnect_resets_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "didactum-cast-frame-jpg-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, mut rx) = broadcast::channel(64);
+        let receiver = Arc::new(CastReceiver::with_tls_dir(
+            dir.join("cast_snapshots"),
+            dir.join("cast_tls"),
+            tx,
+        ));
+
+        let st = receiver.start(Some(0)).await.expect("start cast");
+        let loopback_port: u16 = st
+            .loopback_base_url
+            .as_deref()
+            .and_then(|u| u.strip_prefix("http://127.0.0.1:"))
+            .and_then(|p| p.parse().ok())
+            .expect("loopback port");
+        let token = st.stream_token.clone().expect("stream token");
+
+        // Before any frame arrives, frame.jpg returns 404 and sight_snapshots_for_turn returns None.
+        let (code_empty, _) = raw_http_get(loopback_port, &format!("/loopback/{token}/frame.jpg")).await;
+        assert_eq!(code_empty, 404);
+        assert!(receiver.sight_snapshots_for_turn(false).is_none());
+
+        // Ingest a frame -> frame.jpg returns 200 with exact JPEG bytes and sight_snapshots_for_turn returns Some.
+        let jpeg = minimal_jpeg();
+        receiver.ingest_decoded_frame("Sephira iPad", jpeg.clone(), Some(640), Some(480));
+        let (code_ok, body_ok) =
+            raw_http_get_bytes(loopback_port, &format!("/loopback/{token}/frame.jpg?seq=1")).await;
+        assert_eq!(code_ok, 200);
+        assert_eq!(body_ok, jpeg);
+        assert!(receiver.sight_snapshots_for_turn(false).is_some());
+
+        // Sender disconnects -> connected_device, last_frame, frame_seq all reset, live_frame_tx cleared,
+        // frame.jpg returns 404, sight_snapshots_for_turn returns None, and CastStatus event emitted.
+        while rx.try_recv().is_ok() {}
+        receiver.handle_sender_disconnected();
+
+        let after = receiver.status();
+        assert!(after.running, "receiver stays running waiting for next sender");
+        assert_eq!(after.connected_device, None);
+        assert_eq!(after.frame_seq, 0);
+        assert_eq!(after.last_frame_at, None);
+        assert!(!receiver.has_live_frame());
+        assert!(receiver.latest_frame().is_none());
+        assert!(receiver.sight_snapshots_for_turn(false).is_none());
+
+        let (code_after, _) =
+            raw_http_get(loopback_port, &format!("/loopback/{token}/frame.jpg?seq=2")).await;
+        assert_eq!(code_after, 404);
+
+        let emitted = rx.try_recv().expect("must emit CastStatus on sender disconnect");
+        match emitted {
+            AppEvent::CastStatus(ev) => {
+                assert_eq!(ev.connected_device, None);
+                assert_eq!(ev.frame_seq, 0);
+            }
+            other => panic!("expected CastStatus event, got {other:?}"),
+        }
+
+        receiver.stop().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -114,7 +114,7 @@ pub async fn dispatch_command(
         "profiles_create" => cmd_profiles_create(state, args).await,
         "profiles_switch" => cmd_profiles_switch(state, args).await,
         "profiles_rename" => cmd_profiles_rename(state, args).await,
-        "profiles_delete" => cmd_profiles_delete(state, args),
+        "profiles_delete" => cmd_profiles_delete(state, args).await,
 
         "get_learner_profile" => cmd_get_learner_profile(state),
         "update_learner_profile" => cmd_update_learner_profile(state, args).await,
@@ -188,6 +188,10 @@ pub async fn dispatch_command(
         "cast_sight_clear" => cmd_cast_sight_clear(state),
         "cast_sight_transcript" => cmd_cast_sight_transcript(state, args),
         "cast_speech_status" => cmd_cast_speech_status(),
+        "cast_discover_peers" => cmd_cast_discover_peers(state).await,
+        "cast_send_status" => cmd_cast_send_status(state),
+        "cast_send_start" => cmd_cast_send_start(state, args).await,
+        "cast_send_stop" => cmd_cast_send_stop(state).await,
 
         "telemetry_record_explainer" => cmd_telemetry_record_explainer(state, &args),
         "telemetry_report_frontend_error" => cmd_telemetry_report_frontend_error(state, &args),
@@ -219,6 +223,7 @@ fn is_status_poll(cmd: &str) -> bool {
             | "cast_list_snapshots"
             | "cast_sight_status"
             | "cast_speech_status"
+            | "cast_send_status"
             | "telemetry_record_explainer"
     )
 }
@@ -1374,14 +1379,22 @@ async fn cmd_profiles_rename(state: &Arc<AppState>, args: Value) -> Result<Value
 }
 
 /// Deleting erases a learner's work, so in Kiosk Mode it waits for the educator to unlock.
-fn cmd_profiles_delete(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+async fn cmd_profiles_delete(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     if state.kiosk.is_active() {
         return Err(ApiError::new(
             ErrorCode::Forbidden,
             "Unlock Kiosk Mode to delete a learner.",
         ));
     }
-    to_json(state.delete_profile(req_str(&args, "id")?)?)
+    let prev_active = state.active_profile_id();
+    let profiles = state.delete_profile(req_str(&args, "id")?)?;
+    if profiles.active_profile_id != prev_active {
+        state
+            .cast
+            .set_display_name(&active_cast_display_name(state))
+            .await;
+    }
+    to_json(profiles)
 }
 
 fn cmd_kiosk_status(state: &Arc<AppState>) -> Result<Value, ApiError> {
@@ -2362,7 +2375,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
             handled_cast_deck = true;
         }
     }
-    if !handled_cast_deck {
+    if !handled_cast_deck && state.cast.status().running {
         if let Some((device_name, total_snapshots, sight_snaps)) =
             state.cast.sight_snapshots_for_turn(wants_multi_slide(&content))
         {
@@ -2995,6 +3008,43 @@ fn cmd_cast_speech_status() -> Result<Value, ApiError> {
     }))
 }
 
+async fn cmd_cast_discover_peers(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    let local = state.cast.status();
+    let local_port = local.running.then_some(local.port).flatten();
+    let local_ip = local.running.then_some(local.lan_ip).flatten();
+    let peers = crate::cast_sender::discover_peers(local_port, local_ip).await;
+    to_json(peers)
+}
+
+fn cmd_cast_send_status(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    to_json(state.cast_sender.status())
+}
+
+async fn cmd_cast_send_start(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    if state.kiosk.is_active() && !state.kiosk.allow_airdrop() {
+        return Err(ApiError::new(
+            ErrorCode::Forbidden,
+            "Screen casting is turned off for this Kiosk session.",
+        ));
+    }
+    let url = req_str(&args, "url")?;
+    let target_name = opt_str(&args, "targetName")
+        .or_else(|| opt_str(&args, "target_name"))
+        .map(str::to_string);
+    let pin = opt_str(&args, "pin").map(str::to_string);
+    let source = opt_str(&args, "source").map(str::to_string);
+    let status = state
+        .cast_sender
+        .start(url, target_name, pin, source)
+        .await?;
+    to_json(status)
+}
+
+async fn cmd_cast_send_stop(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    let status = state.cast_sender.stop().await;
+    to_json(status)
+}
+
 fn wants_multi_slide(prompt: &str) -> bool {
     let lower = prompt.to_ascii_lowercase();
     [
@@ -3256,14 +3306,13 @@ async fn build_cast_sight_attachments(
         snaps
             .into_iter()
             .zip(cached_ocr.into_iter().chain(std::iter::repeat(None)))
-            .map(|((snap, raw_bytes), cached)| {
-                let (out_mime, jpeg_bytes) = if snap.mime_type == "image/jpeg" {
-                    ("image/jpeg".to_string(), raw_bytes)
-                } else {
-                    match tutor::normalize_image_to_jpeg(&raw_bytes, 1280) {
-                        Ok(norm) => ("image/jpeg".to_string(), norm),
-                        Err(_) => (snap.mime_type.clone(), raw_bytes),
-                    }
+            .filter_map(|((snap, raw_bytes), cached)| {
+                if raw_bytes.is_empty() {
+                    return None;
+                }
+                let jpeg_bytes = match tutor::normalize_image_to_jpeg(&raw_bytes, 1280) {
+                    Ok(norm) if !norm.is_empty() => norm,
+                    Ok(_) | Err(_) => return None,
                 };
                 // Always attach verbatim Tier-0 ANE OCR (reusing cached OCR when available) so
                 // oMLX VLMs, CLI models (`agy`/`claude`), and Deck generation all see crisp text.
@@ -3276,10 +3325,10 @@ async fn build_cast_sight_attachments(
                 let sha256 = hex::encode(Sha256::digest(&jpeg_bytes));
                 let byte_size = jpeg_bytes.len();
                 let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes);
-                let data_uri = format!("data:{out_mime};base64,{b64}");
-                ProcessedAttachment {
+                let data_uri = format!("data:image/jpeg;base64,{b64}");
+                Some(ProcessedAttachment {
                     filename: format!("cast-snapshot-{}.jpg", snap.seq),
-                    mime_type: out_mime,
+                    mime_type: "image/jpeg".to_string(),
                     kind: AttachmentKind::Image,
                     sha256,
                     byte_size,
@@ -3287,7 +3336,7 @@ async fn build_cast_sight_attachments(
                     page_count: None,
                     image_data_uris: vec![data_uri],
                     normalized_bytes: None,
-                }
+                })
             })
             .collect()
     })
@@ -3380,11 +3429,30 @@ fn decode_base64_payload(input: &str) -> Result<Vec<u8>, ApiError> {
 /// made-up id: a model name oMLX does not serve fails every request with a confusing 404.
 fn resolve_active_model(state: &Arc<AppState>) -> Result<String, ApiError> {
     let status = state.omlx.status();
+    let loaded_first = status
+        .loaded_models
+        .iter()
+        .find(|m| !m.trim().is_empty())
+        .cloned();
     if let Some(model) = status.active_model.filter(|s| !s.trim().is_empty()) {
+        // For external oMLX servers, if `active_model` is stale (not in `loaded_models`),
+        // prefer the actually served loaded model so turns never HTTP 404.
+        if status.running
+            && status.binary_path.is_none()
+            && !status.loaded_models.is_empty()
+            && !status
+                .loaded_models
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(&model))
+        {
+            if let Some(loaded) = loaded_first {
+                return Ok(loaded);
+            }
+        }
         return Ok(model);
     }
-    if let Some(loaded) = status.loaded_models.iter().find(|m| !m.trim().is_empty()) {
-        return Ok(loaded.clone());
+    if let Some(loaded) = loaded_first {
+        return Ok(loaded);
     }
     if let Ok(settings) = state.get_settings() {
         if let Some(model) = settings.active_model.filter(|s| !s.trim().is_empty()) {
@@ -3616,6 +3684,7 @@ pub async fn engines_status(state: State<'_, Arc<AppState>>) -> Result<Value, Ap
 pub async fn set_inference_selection(
     state: State<'_, Arc<AppState>>,
     provider: String,
+    omlx_model: Option<String>,
     agy_model: Option<String>,
     agy_effort: Option<String>,
     claude_model: Option<String>,
@@ -3626,6 +3695,7 @@ pub async fn set_inference_selection(
         "set_inference_selection",
         json!({
             "provider": provider,
+            "omlxModel": omlx_model,
             "agyModel": agy_model,
             "agyEffort": agy_effort,
             "claudeModel": claude_model,
@@ -4493,6 +4563,42 @@ pub async fn cast_speech_status(state: State<'_, Arc<AppState>>) -> Result<Value
     dispatch_command(&state, "cast_speech_status", json!({})).await
 }
 
+#[tauri::command]
+pub async fn cast_discover_peers(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "cast_discover_peers", json!({})).await
+}
+
+#[tauri::command]
+pub async fn cast_send_status(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "cast_send_status", json!({})).await
+}
+
+#[tauri::command]
+pub async fn cast_send_start(
+    state: State<'_, Arc<AppState>>,
+    url: String,
+    target_name: Option<String>,
+    pin: Option<String>,
+    source: Option<String>,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "cast_send_start",
+        json!({
+            "url": url,
+            "targetName": target_name,
+            "pin": pin,
+            "source": source,
+        }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn cast_send_stop(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "cast_send_stop", json!({})).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4507,5 +4613,37 @@ mod tests {
         );
         assert_eq!(cast_display_name_for_profile("default"), "Didactum");
         assert_eq!(cast_display_name_for_profile("   "), "Didactum");
+    }
+
+    #[tokio::test]
+    async fn build_cast_sight_attachments_skips_empty_and_corrupt_payloads() {
+        let snap = |seq: u64| crate::cast::CastSnapshot {
+            id: format!("s-{seq}"),
+            seq,
+            captured_at: 1,
+            device_name: "Test".to_string(),
+            mime_type: "image/jpeg".to_string(),
+            size_bytes: 0,
+            change_score: 0,
+            tile_max_delta: 0,
+            path: String::new(),
+            width: None,
+            height: None,
+            dhash: 0,
+            ocr_text: None,
+        };
+
+        let out = build_cast_sight_attachments(
+            vec![
+                (snap(1), Vec::new()),
+                (snap(2), b"not-a-valid-image".to_vec()),
+            ],
+            vec![None, None],
+        )
+        .await;
+        assert!(
+            out.is_empty(),
+            "empty and undecodable bytes must be skipped rather than emitting corrupt data URIs"
+        );
     }
 }

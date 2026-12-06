@@ -22,6 +22,7 @@ use tutor::CancelToken;
 use crate::agy::{AgyManager, DEFAULT_EFFORT, PROVIDER_AGY, PROVIDER_OMLX};
 use crate::airdrop::{AirDropConfig, AirDropInbox};
 use crate::cast::{CastFrameEvent, CastReceiver, CastStatus, DeckCommandEvent};
+use crate::cast_sender::{CastSendStatus, CastSender};
 use crate::cast_sight::{CastSightEngine, CastSightState};
 use crate::claude_cli::{ClaudeCliManager, DEFAULT_CLAUDE_MODEL, PROVIDER_CLAUDE};
 use crate::hot_update::{HotBundleManager, HotProtocolResponse, HotStartupOutcome};
@@ -30,6 +31,7 @@ use crate::profiles::{ActiveProfile, ProfileManager};
 use crate::telemetry::Telemetry;
 use crate::updater::{Tools as UpdaterTools, Updater};
 pub use crate::cast::{EVENT_CAST_FRAME, EVENT_CAST_STATUS, EVENT_DECK_COMMAND};
+pub use crate::cast_sender::EVENT_CAST_SEND_STATUS;
 pub use crate::cast_sight::EVENT_CAST_SIGHT_UPDATE;
 pub use crate::kiosk::{EVENT_KIOSK_STATUS, EVENT_KIOSK_UNLOCK_REQUESTED};
 
@@ -99,6 +101,8 @@ pub enum AppEvent {
     LanguageChanged(protocol::locale::Locale),
     /// LAN Cast receiver state changed (started, stopped, connected device, sight config).
     CastStatus(CastStatus),
+    /// LAN Cast sender state changed (sending, target, frame count, PIN prompt).
+    CastSendStatus(CastSendStatus),
     /// A new live frame arrived on the LAN Cast receiver.
     CastFrame(CastFrameEvent),
     /// Proactive Teacher Sight status or coaching feedback updated.
@@ -123,6 +127,7 @@ impl AppEvent {
             Self::ProfileSwitched(_) => EVENT_PROFILE_SWITCHED,
             Self::LanguageChanged(_) => EVENT_LANGUAGE_CHANGED,
             Self::CastStatus(_) => EVENT_CAST_STATUS,
+            Self::CastSendStatus(_) => EVENT_CAST_SEND_STATUS,
             Self::CastFrame(_) => EVENT_CAST_FRAME,
             Self::CastSightUpdate(_) => EVENT_CAST_SIGHT_UPDATE,
             Self::DeckCommand(_) => EVENT_DECK_COMMAND,
@@ -162,6 +167,7 @@ impl AppEvent {
             Self::ProfileSwitched(profile) => json!({ "profile": profile }),
             Self::LanguageChanged(locale) => json!({ "locale": locale.code, "dir": locale.dir() }),
             Self::CastStatus(s) => serde_json::to_value(s).unwrap_or_else(|_| json!({})),
+            Self::CastSendStatus(s) => serde_json::to_value(s).unwrap_or_else(|_| json!({})),
             Self::CastFrame(f) => serde_json::to_value(f).unwrap_or_else(|_| json!({})),
             Self::CastSightUpdate(s) => serde_json::to_value(s).unwrap_or_else(|_| json!({})),
             Self::DeckCommand(c) => serde_json::to_value(c).unwrap_or_else(|_| json!({})),
@@ -351,6 +357,8 @@ pub struct AppState {
     airdrop_watcher: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Opt-in LAN screencast / AirPlay / DIAL receiver + periodic Teacher-Sight snapshots.
     pub cast: Arc<CastReceiver>,
+    /// Opt-in LAN Cast sender for streaming this Mac's screen to another Didactum Mac.
+    pub cast_sender: Arc<CastSender>,
     /// Single-flight latest-frame-wins Proactive Teacher Sight engine.
     pub cast_sight: Arc<CastSightEngine>,
     /// When a learner last did something in Didactum (ms since the epoch).
@@ -522,6 +530,7 @@ impl AppState {
             event_tx.clone(),
         ));
         cast.set_hot_updates(Arc::clone(&hot_updates));
+        let cast_sender = Arc::new(CastSender::new(event_tx.clone()));
         let cast_sight = Arc::new(CastSightEngine::new(Arc::clone(&cast), event_tx.clone()));
 
         Ok(Self {
@@ -551,6 +560,7 @@ impl AppState {
             airdrop: Arc::new(AirDropInbox::default()),
             airdrop_watcher: Mutex::new(None),
             cast,
+            cast_sender,
             cast_sight,
             last_activity_ms: AtomicI64::new(now_ms()),
             system_idle_probe: OnceLock::new(),
@@ -960,6 +970,7 @@ impl AppState {
         {
             watcher.abort();
         }
+        self.cast_sender.stop().await;
         self.cast_sight.stop().await;
         self.cast.stop().await;
         let tokens: Vec<CancelToken> = {

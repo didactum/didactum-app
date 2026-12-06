@@ -14,6 +14,8 @@ import type {
   AudioUtterance,
   CastFrameEvent,
   CastFramePayload,
+  CastPeer,
+  CastSendStatus,
   CastSightState,
   CastSnapshot,
   CastSnapshotData,
@@ -91,6 +93,7 @@ export const getEnginesStatus = (): Promise<EnginesStatus> =>
 
 export const setInferenceSelection = (selection: {
   provider: EngineProvider;
+  omlxModel?: string;
   agyModel?: string;
   agyEffort?: AgyEffort;
   claudeModel?: string;
@@ -170,6 +173,22 @@ export const recordCastTranscript = (input: {
 export const getCastSpeechStatus = (): Promise<{ available: boolean }> =>
   call<{ available: boolean }>('cast_speech_status');
 
+export const discoverCastPeers = (): Promise<CastPeer[]> =>
+  call<CastPeer[]>('cast_discover_peers');
+
+export const getCastSendStatus = (): Promise<CastSendStatus> =>
+  call<CastSendStatus>('cast_send_status');
+
+export const startCastSend = (input: {
+  url: string;
+  targetName?: string;
+  pin?: string;
+  source?: string;
+}): Promise<CastSendStatus> => call<CastSendStatus>('cast_send_start', input);
+
+export const stopCastSend = (): Promise<CastSendStatus> =>
+  call<CastSendStatus>('cast_send_stop');
+
 export const EVENTS = {
   tutor: `${BRAND.MSG_PREFIX}tutor-event`,
   install: `${BRAND.MSG_PREFIX}install-progress`,
@@ -185,6 +204,7 @@ export const EVENTS = {
   profileSwitched: `${BRAND.MSG_PREFIX}profile-switched`,
   languageChanged: `${BRAND.MSG_PREFIX}language-changed`,
   castStatus: `${BRAND.MSG_PREFIX}cast-status`,
+  castSendStatus: `${BRAND.MSG_PREFIX}cast-send-status`,
   castFrame: `${BRAND.MSG_PREFIX}cast-frame`,
   castSightUpdate: `${BRAND.MSG_PREFIX}cast-sight-update`,
   deckCommand: `${BRAND.MSG_PREFIX}deck-command`,
@@ -218,6 +238,8 @@ export interface EventHandlers {
   profileSwitched?: (event: { profile: ProfileSummary }) => void;
   /** LAN Cast receiver state changed. */
   castStatus?: (status: CastStatus) => void;
+  /** LAN Cast sender state changed. */
+  castSendStatus?: (status: CastSendStatus) => void;
   /** A new live frame arrived on the LAN Cast receiver. */
   castFrame?: (frame: CastFrameEvent) => void;
   /** Proactive Teacher Sight status or feedback updated. */
@@ -245,6 +267,7 @@ export function subscribeEvents(handlers: EventHandlers): () => void {
     [EVENTS.profileSwitched, handlers.profileSwitched],
     [EVENTS.languageChanged, handlers.languageChanged],
     [EVENTS.castStatus, handlers.castStatus],
+    [EVENTS.castSendStatus, handlers.castSendStatus],
     [EVENTS.castFrame, handlers.castFrame],
     [EVENTS.castSightUpdate, handlers.castSightUpdate],
     [EVENTS.deckCommand, handlers.deckCommand],

@@ -776,8 +776,16 @@ button.tool-pill:hover {
 
 .composer-bar {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
+  gap: 6px 8px;
+}
+
+.composer-bar > .button {
+  flex-shrink: 0;
+  white-space: nowrap;
+  margin-inline-start: auto;
 }
 
 .chips {
@@ -1364,15 +1372,34 @@ button.tool-pill:hover {
   display: none;
 }
 
-.composer-tools {
+.composer-tools,
+.composer-actions {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px 8px;
+  min-width: 0;
 }
 
-.reasoning-toggle button {
+.composer-tools .button,
+.composer-actions .button {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.reasoning-toggle,
+.thinking-toggle {
+  flex-wrap: nowrap;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.reasoning-toggle button,
+.thinking-toggle button {
   padding: 2px 9px;
   font-size: 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 /* ---- Studio menu: one calm anchor for everything that is not learning ---- */
@@ -1868,20 +1895,42 @@ button.studio-row:hover:not(:disabled) {
 .cast-head {
   flex: none;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px 10px;
   padding: 10px 16px;
   border-bottom: 1px solid var(--line);
   background: var(--panel);
 }
 
-.cast-head-left,
+.cast-head-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
 .cast-head-right {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex: none;
   min-width: 0;
+}
+
+.cast-mode-toggle {
+  flex-wrap: nowrap;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.cast-mode-toggle button {
+  padding: 3px 10px;
+  font-size: 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .cast-pill {
@@ -1952,6 +2001,10 @@ button.studio-row:hover:not(:disabled) {
 
 .cast-viewport.live {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr); /* prevent intrinsic crop */
+  min-width: 0;
+  min-height: 0;
   place-items: center;
   padding: 10px 12px;
   overflow: hidden;
@@ -1961,7 +2014,11 @@ button.studio-row:hover:not(:disabled) {
   position: relative;
   width: 100%;
   height: 100%;
+  min-width: 0;
+  min-height: 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   place-items: center;
   border-radius: var(--radius);
   overflow: hidden;
@@ -1969,9 +2026,15 @@ button.studio-row:hover:not(:disabled) {
   border: 1px solid var(--line);
 }
 
-.cast-frame-img {
+.cast-frame-img,
+.cast-frame-canvas {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
   width: 100%;
   height: 100%;
+  min-width: 0;
+  min-height: 0;
   object-fit: contain;
 }
 
@@ -2203,6 +2266,228 @@ button.studio-row:hover:not(:disabled) {
   color: var(--ink);
 }
 
+/* ---------------- Send Cast Panel (Unified Receive + Send) ---------------- */
+
+.cast-send-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  margin: auto;
+  width: min(100%, 460px);
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 24px 22px;
+  border-radius: 16px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  text-align: start;
+}
+
+.cast-send-head {
+  display: grid;
+  gap: 4px;
+  text-align: center;
+}
+
+.cast-send-head h2 {
+  margin: 0;
+  font-size: 19px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+}
+
+.cast-send-head p {
+  margin: 0;
+  font-size: 13px;
+  color: var(--ink-muted);
+  line-height: 1.45;
+}
+
+.cast-send-section {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  min-width: 0;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--card);
+  border: 1px solid var(--line);
+}
+
+.cast-send-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cast-send-section-label {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.cast-peer-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  min-width: 0;
+}
+
+.cast-peer-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  padding: 9px 11px;
+  border-radius: var(--radius-small);
+  background: var(--canvas);
+  border: 1px solid var(--line);
+  color: var(--ink);
+  cursor: pointer;
+  text-align: start;
+}
+
+.cast-peer-item:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+.cast-peer-item:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.cast-peer-meta {
+  display: grid;
+  min-width: 0;
+  gap: 1px;
+}
+
+.cast-peer-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.cast-peer-host {
+  font-size: 11.5px;
+  font-family: var(--mono);
+  color: var(--ink-muted);
+}
+
+.cast-peer-empty {
+  margin: 2px 0 0;
+  font-size: 12.5px;
+  color: var(--ink-muted);
+}
+
+.cast-send-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cast-send-input {
+  flex: 1 1 170px;
+  min-width: 0;
+  padding: 7px 10px;
+  border-radius: var(--radius-small);
+  border: 1px solid var(--line);
+  background: var(--canvas);
+  color: var(--ink);
+  font-size: 13px;
+}
+
+.cast-send-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.cast-send-pin-input {
+  flex: 1 1 130px;
+  min-width: 0;
+  padding: 7px 10px;
+  border-radius: var(--radius-small);
+  border: 1px solid var(--accent);
+  background: var(--canvas);
+  color: var(--ink);
+  font: 700 16px/1.2 var(--mono);
+  letter-spacing: 0.22em;
+  text-align: center;
+}
+
+.cast-send-error {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--bad);
+  line-height: 1.4;
+}
+
+.cast-send-live-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: center;
+  gap: 12px;
+  margin: auto;
+  width: min(100%, 440px);
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 28px 24px;
+  border-radius: 16px;
+  background: color-mix(in srgb, var(--good) 8%, var(--panel));
+  border: 1px solid color-mix(in srgb, var(--good) 40%, var(--line));
+  text-align: center;
+}
+
+.cast-send-live-head {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.cast-send-live-head h2 {
+  margin: 0;
+  font-size: 19px;
+  font-weight: 700;
+  color: var(--ink);
+  overflow-wrap: break-word;
+}
+
+.cast-send-live-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--good);
+  box-shadow: 0 0 0 5px color-mix(in srgb, var(--good) 22%, transparent);
+  animation: cast-sight-pulse 1.5s ease-in-out infinite;
+  flex: none;
+}
+
+.cast-send-live-meta {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--good);
+}
+
+.cast-send-live-hint {
+  margin: 0;
+  font-size: 13px;
+  color: var(--ink-muted);
+  line-height: 1.45;
+}
+
 /* ---------------- Proactive Teacher Sight Coach Card ---------------- */
 
 .cast-sight-card {
@@ -2300,8 +2585,41 @@ button.studio-row:hover:not(:disabled) {
 
 .cast-sight-controls {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
+}
+
+.cast-sight-controls .button {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.cast-sight-intervals {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--radius-small);
+  border: 1px solid var(--line);
+  background: var(--panel);
+}
+
+.cast-sight-intervals button {
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.cast-sight-intervals button[aria-pressed='true'] {
+  background: var(--card);
+  color: var(--ink);
 }
 
 .cast-sight-body {

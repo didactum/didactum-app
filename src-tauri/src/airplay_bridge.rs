@@ -311,10 +311,12 @@ mod unix_server {
             }
         };
 
+        let mut server_shutting_down = false;
         loop {
             let msg = tokio::select! {
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
+                        server_shutting_down = true;
                         break;
                     }
                     continue;
@@ -341,6 +343,10 @@ mod unix_server {
                 }
                 BridgeMessage::Bye => break,
             }
+        }
+
+        if !server_shutting_down && !*shutdown_rx.borrow() {
+            receiver.handle_sender_disconnected();
         }
     }
 }
@@ -506,6 +512,79 @@ mod tests {
             "airplay-ingest.sock must be removed on Drop"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn airplay_bye_and_eof_clear_connected_device_and_live_frame() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::UnixStream;
+
+        use crate::cast::CastReceiver;
+
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let dir = PathBuf::from(format!("/tmp/didactum-ab-disc-{short_id}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (tx, _rx) = tokio::sync::broadcast::channel(16);
+        let receiver = Arc::new(CastReceiver::with_tls_dir(
+            dir.join("snaps"),
+            dir.join("tls"),
+            tx,
+        ));
+
+        let server = AirPlayBridgeServer::start(&dir, Arc::clone(&receiver))
+            .await
+            .expect("start AirPlayBridgeServer");
+        let sock_path = server.socket_path().to_path_buf();
+
+        let minimal_jpeg = vec![
+            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x01, 0xE0, 0x02, 0x80, 0x01, 0x01, 0x11,
+            0x00, 0xFF, 0xD9,
+        ];
+
+        // 1. Explicit Bye disconnects cleanly.
+        receiver.ingest_decoded_frame("AirPlay Screen", minimal_jpeg.clone(), Some(640), Some(480));
+        assert_eq!(receiver.status().connected_device.as_deref(), Some("AirPlay Screen"));
+        assert_eq!(receiver.status().frame_seq, 1);
+
+        let mut client = UnixStream::connect(&sock_path).await.expect("connect");
+        client.write_all(&encode_hello("AirPlay Screen")).await.unwrap();
+        client.write_all(&encode_bye()).await.unwrap();
+        client.flush().await.unwrap();
+        drop(client);
+
+        for _ in 0..50 {
+            if receiver.status().connected_device.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let after_bye = receiver.status();
+        assert_eq!(after_bye.connected_device, None, "Bye must clear connected_device");
+        assert_eq!(after_bye.frame_seq, 0, "Bye must reset frame_seq");
+        assert!(!receiver.has_live_frame(), "Bye must clear live frame");
+
+        // 2. Abrupt EOF (sender killed / dropped) also disconnects cleanly.
+        receiver.ingest_decoded_frame("AirPlay iPad", minimal_jpeg, Some(640), Some(480));
+        assert_eq!(receiver.status().connected_device.as_deref(), Some("AirPlay iPad"));
+        let client2 = UnixStream::connect(&sock_path).await.expect("connect2");
+        drop(client2);
+
+        for _ in 0..50 {
+            if receiver.status().connected_device.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let after_eof = receiver.status();
+        assert_eq!(after_eof.connected_device, None, "EOF must clear connected_device");
+        assert_eq!(after_eof.frame_seq, 0, "EOF must reset frame_seq");
+
+        server.stop().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

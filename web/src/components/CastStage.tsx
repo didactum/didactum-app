@@ -1,12 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import {
   analyzeCastSightNow,
+  call,
+  errorText,
   getCastSightStatus,
   listCastSnapshots,
+  setCastSightPaused,
   subscribeEvents,
 } from '../api';
 import { type MessageKey, t, tn, useLocale } from '../i18n';
 import type {
+  CastPeer,
+  CastSendStatus,
   CastSightState,
   CastSnapshot,
   CastStatus,
@@ -25,7 +30,10 @@ export interface CastStageProps {
   onToggleSight?: (enabled: boolean, intervalSecs?: number) => void;
   onAskAboutScreen: (prompt?: string) => void;
   onBuildDeck: () => void;
+  initialMode?: 'receive' | 'send';
 }
+
+const SIGHT_INTERVALS = [10, 15, 30] as const;
 
 function formatFreshnessAge(analyzedAtSec: number, nowSec: number): string {
   const diff = Math.max(0, nowSec - analyzedAtSec);
@@ -42,6 +50,7 @@ function verdictLabel(verdict: SightVerdict): string {
 export function CastStage(props: CastStageProps) {
   useLocale();
   const { status, frameTick, onStop } = props;
+  const [mode, setMode] = useState<'receive' | 'send'>(props.initialMode ?? 'receive');
   const [snapshots, setSnapshots] = useState<CastSnapshot[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedBeat, setSelectedBeat] = useState<SightBeat | null>(null);
@@ -50,17 +59,40 @@ export function CastStage(props: CastStageProps) {
   const [stopping, setStopping] = useState(false);
   const [sight, setSight] = useState<CastSightState | null>(null);
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
-  const imgRef = useRef<HTMLImageElement | null>(null);
+
+  // Unified Send Cast state.
+  const [sendStatus, setSendStatus] = useState<CastSendStatus | null>(null);
+  const [peers, setPeers] = useState<CastPeer[]>([]);
+  const [scanningPeers, setScanningPeers] = useState(false);
+  const [manualAddress, setManualAddress] = useState('');
+  const [pinInput, setPinInput] = useState('');
+  const [pendingTarget, setPendingTarget] = useState<{ url: string; name?: string } | null>(null);
+  const [sendBusy, setSendBusy] = useState(false);
+  const [sendError, setSendError] = useState<string | null>(null);
+
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const fetchAbortRef = useRef<AbortController | null>(null);
+  const inFlightRef = useRef(false);
+  const pendingFetchRef = useRef(false);
+  const reqSeqRef = useRef(0);
   const stoppingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const targetName = status.displayName?.trim() || 'Didactum';
   const shortUrl = status.url ? status.url.replace(/^https?:\/\//, '') : null;
 
   const loopbackBaseUrl = status.loopbackBaseUrl;
   const streamToken = status.streamToken;
-  const liveMjpegUrl =
+  const liveFrameBaseUrl =
     loopbackBaseUrl && streamToken
-      ? `${loopbackBaseUrl}/loopback/${encodeURIComponent(streamToken)}/stream.mjpeg`
+      ? `${loopbackBaseUrl}/loopback/${encodeURIComponent(streamToken)}/frame.jpg`
       : null;
 
   const snapshotUrl = useCallback(
@@ -71,10 +103,23 @@ export function CastStage(props: CastStageProps) {
     [loopbackBaseUrl, streamToken],
   );
 
+  const clearCanvas = useCallback(() => {
+    fetchAbortRef.current?.abort();
+    fetchAbortRef.current = null;
+    inFlightRef.current = false;
+    pendingFetchRef.current = false;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+    }
+  }, []);
+
   const refreshSnapshots = useCallback(() => {
     listCastSnapshots().then(
       (list) => {
-        setSnapshots(list);
+        if (mountedRef.current) setSnapshots(list);
       },
       () => {},
     );
@@ -84,7 +129,7 @@ export function CastStage(props: CastStageProps) {
     refreshSnapshots();
   }, [status.snapshotCount, status.frameSeq, refreshSnapshots]);
 
-  // Self-subscribe to live Proactive Teacher Sight updates + initial load.
+  // Self-subscribe to live Proactive Teacher Sight updates + Send Cast status.
   useEffect(() => {
     let active = true;
     getCastSightStatus().then(
@@ -93,14 +138,40 @@ export function CastStage(props: CastStageProps) {
       },
       () => {},
     );
+    call<CastSendStatus>('cast_send_status').then(
+      (st) => {
+        if (active && st && typeof st.sending === 'boolean') {
+          setSendStatus(st);
+          if (st.sending) setMode('send');
+        }
+      },
+      () => {},
+    );
     const unsub = subscribeEvents({
       castSightUpdate: (next) => {
         if (active) setSight(next);
+      },
+      castSendStatus: (next) => {
+        if (!active) return;
+        setSendStatus(next);
+        if (next.sending) {
+          setMode('send');
+          setSendError(null);
+          setPinInput('');
+        } else if (next.needsPin && next.targetUrl) {
+          setPendingTarget({ url: next.targetUrl, name: next.targetName ?? undefined });
+        }
       },
       reconnected: () => {
         getCastSightStatus().then(
           (st) => {
             if (active) setSight(st);
+          },
+          () => {},
+        );
+        call<CastSendStatus>('cast_send_status').then(
+          (st) => {
+            if (active && st && typeof st.sending === 'boolean') setSendStatus(st);
           },
           () => {},
         );
@@ -113,13 +184,16 @@ export function CastStage(props: CastStageProps) {
   }, []);
 
   // When the learner returns to Didactum from another device, sync immediately and catch up
-  // any lagging frame right away.
+  // any lagging frame right away. Guarded against unmount.
   useEffect(() => {
+    let active = true;
     const syncOnReturn = () => {
+      if (!active) return;
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       setNowSec(Math.floor(Date.now() / 1000));
       getCastSightStatus().then(
         (st) => {
+          if (!active) return;
           setSight(st);
           if (
             st.enabled &&
@@ -127,7 +201,12 @@ export function CastStage(props: CastStageProps) {
             st.status !== 'analyzing' &&
             st.lagFrames > 0
           ) {
-            void analyzeCastSightNow().then(setSight, () => {});
+            void analyzeCastSightNow().then(
+              (updated) => {
+                if (active) setSight(updated);
+              },
+              () => {},
+            );
           }
         },
         () => {},
@@ -136,6 +215,7 @@ export function CastStage(props: CastStageProps) {
     window.addEventListener('focus', syncOnReturn);
     document.addEventListener('visibilitychange', syncOnReturn);
     return () => {
+      active = false;
       window.removeEventListener('focus', syncOnReturn);
       document.removeEventListener('visibilitychange', syncOnReturn);
     };
@@ -151,22 +231,219 @@ export function CastStage(props: CastStageProps) {
     return () => window.clearInterval(timer);
   }, [sight?.lastAnalyzedAt]);
 
-  const handleStop = useCallback(async () => {
+  // Auto-scan nearby Didactum Macs whenever the user opens Send mode while idle.
+  const scanPeers = useCallback(async () => {
+    setScanningPeers(true);
+    try {
+      const found = await call<CastPeer[]>('cast_discover_peers');
+      if (mountedRef.current) {
+        setPeers(Array.isArray(found) ? found : []);
+      }
+    } catch {
+      if (mountedRef.current) setPeers([]);
+    } finally {
+      if (mountedRef.current) setScanningPeers(false);
+    }
+  }, []);
+
+  const isSending = Boolean(sendStatus?.sending);
+
+  useEffect(() => {
+    if (mode === 'send' && !isSending) {
+      void scanPeers();
+    }
+  }, [mode, isSending, scanPeers]);
+
+  // If a sender disconnects cleanly, clear any selected snapshot and live canvas immediately.
+  useEffect(() => {
+    if (!status.connectedDevice) {
+      setSelectedId(null);
+      setSelectedBeat(null);
+      clearCanvas();
+    } else if (!isSending) {
+      setMode('receive');
+    }
+  }, [status.connectedDevice, isSending, clearCanvas]);
+
+  const selectedSnap = selectedId ? snapshots.find((s) => s.id === selectedId) ?? null : null;
+  const selectedSnapSrc = selectedSnap ? snapshotUrl(selectedSnap.id) : null;
+  // Gate live display strictly on active connectedDevice so sender-stop immediately clears view.
+  const hasLiveFrame = Boolean(status.connectedDevice && (status.frameSeq > 0 || frameTick > 0));
+  const showLiveCanvas = Boolean(
+    mode === 'receive' && !selectedSnap && hasLiveFrame && liveFrameBaseUrl && !stopping,
+  );
+
+  // Flicker-free latest-frame-wins live <canvas> renderer driven by frame.jpg?seq=N + 500ms poll.
+  const drawLatestFrame = useCallback(() => {
+    if (!showLiveCanvas || !liveFrameBaseUrl) return;
+    if (inFlightRef.current) {
+      pendingFetchRef.current = true;
+      return;
+    }
+    inFlightRef.current = true;
+    pendingFetchRef.current = false;
+    const seq = ++reqSeqRef.current;
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    fetchAbortRef.current = ctrl;
+
+    const url = `${liveFrameBaseUrl}?seq=${seq}`;
+    fetch(url, { cache: 'no-store', signal: ctrl?.signal })
+      .then(async (res) => {
+        if (!res.ok || !mountedRef.current) return;
+        const blob = await res.blob();
+        if (!mountedRef.current || ctrl?.signal.aborted) return;
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+
+        if (typeof createImageBitmap === 'function') {
+          const bmp = await createImageBitmap(blob);
+          if (!mountedRef.current || ctrl?.signal.aborted) {
+            bmp.close?.();
+            return;
+          }
+          if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+            canvas.width = bmp.width;
+            canvas.height = bmp.height;
+          }
+          ctx.drawImage(bmp, 0, 0);
+          bmp.close?.();
+        } else if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+          const objUrl = URL.createObjectURL(blob);
+          try {
+            await new Promise<void>((resolve, reject) => {
+              const img = new Image();
+              img.onload = () => {
+                if (mountedRef.current && !ctrl?.signal.aborted && canvasRef.current) {
+                  const target = canvasRef.current;
+                  const c = target.getContext('2d');
+                  if (c) {
+                    if (target.width !== img.naturalWidth || target.height !== img.naturalHeight) {
+                      target.width = img.naturalWidth || 1280;
+                      target.height = img.naturalHeight || 720;
+                    }
+                    c.drawImage(img, 0, 0);
+                  }
+                }
+                resolve();
+              };
+              img.onerror = () => reject(new Error('image decode failed'));
+              img.src = objUrl;
+            });
+          } finally {
+            URL.revokeObjectURL(objUrl);
+          }
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        inFlightRef.current = false;
+        if (pendingFetchRef.current && mountedRef.current && !ctrl?.signal.aborted) {
+          pendingFetchRef.current = false;
+          drawLatestFrame();
+        }
+      });
+  }, [showLiveCanvas, liveFrameBaseUrl]);
+
+  useEffect(() => {
+    if (!showLiveCanvas || !liveFrameBaseUrl) {
+      clearCanvas();
+      return;
+    }
+    drawLatestFrame();
+    const poll = window.setInterval(drawLatestFrame, 500);
+    return () => {
+      window.clearInterval(poll);
+      fetchAbortRef.current?.abort();
+      fetchAbortRef.current = null;
+    };
+  }, [showLiveCanvas, liveFrameBaseUrl, status.frameSeq, frameTick, drawLatestFrame, clearCanvas]);
+
+  // Always clean up canvas & abort fetches on unmount.
+  useEffect(() => () => clearCanvas(), [clearCanvas]);
+
+  const handleStopReceive = useCallback(async () => {
     if (stoppingRef.current) return;
     stoppingRef.current = true;
     setStopping(true);
-    // CRITICAL WebKit cleanup: sever the live MJPEG stream before backend teardown so no
-    // multipart HTTP socket lingers.
-    if (imgRef.current) {
-      imgRef.current.src = '';
-    }
+    clearCanvas();
     try {
       await onStop();
     } catch {
       stoppingRef.current = false;
       setStopping(false);
     }
-  }, [onStop]);
+  }, [onStop, clearCanvas]);
+
+  const handleStopSend = useCallback(async () => {
+    if (stoppingRef.current) return;
+    stoppingRef.current = true;
+    setStopping(true);
+    try {
+      const next = await call<CastSendStatus>('cast_send_stop');
+      if (mountedRef.current) {
+        setSendStatus(next && typeof next.sending === 'boolean' ? next : null);
+        setPendingTarget(null);
+        setPinInput('');
+        setSendError(null);
+      }
+    } catch (err) {
+      if (mountedRef.current) setSendError(errorText(err));
+    } finally {
+      stoppingRef.current = false;
+      if (mountedRef.current) setStopping(false);
+    }
+  }, []);
+
+  const handleCloseStage = useCallback(async () => {
+    if (stoppingRef.current) return;
+    stoppingRef.current = true;
+    setStopping(true);
+    clearCanvas();
+    try {
+      if (isSending) {
+        await call<CastSendStatus>('cast_send_stop').catch(() => {});
+      }
+      await onStop();
+    } catch {
+      stoppingRef.current = false;
+      setStopping(false);
+    }
+  }, [isSending, onStop, clearCanvas]);
+
+  const handleStartSend = useCallback(
+    async (targetUrl: string, name?: string, explicitPin?: string) => {
+      const cleanUrl = targetUrl.trim();
+      if (!cleanUrl || sendBusy) return;
+      setSendBusy(true);
+      setSendError(null);
+      try {
+        const res = await call<CastSendStatus>('cast_send_start', {
+          url: cleanUrl,
+          targetName: name,
+          pin: explicitPin?.trim() || undefined,
+        });
+        if (!mountedRef.current) return;
+        setSendStatus(res);
+        if (res.needsPin) {
+          setPendingTarget({ url: cleanUrl, name: res.targetName ?? name });
+          setSendError(res.error);
+        } else if (res.sending) {
+          setPendingTarget(null);
+          setPinInput('');
+          setSendError(null);
+        } else if (res.error) {
+          setSendError(res.error);
+        }
+      } catch (err) {
+        if (mountedRef.current) setSendError(errorText(err));
+      } finally {
+        if (mountedRef.current) setSendBusy(false);
+      }
+    },
+    [sendBusy],
+  );
 
   const handleSelectMoment = (beat: SightBeat) => {
     const matched =
@@ -204,34 +481,24 @@ export function CastStage(props: CastStageProps) {
     }
   };
 
-  const selectedSnap = selectedId ? snapshots.find((s) => s.id === selectedId) ?? null : null;
-  const selectedSnapSrc = selectedSnap ? snapshotUrl(selectedSnap.id) : null;
-  const hasLiveFrame = status.frameSeq > 0 || frameTick > 0;
-  const showLiveMjpeg = Boolean(!selectedSnap && hasLiveFrame && liveMjpegUrl && !stopping);
+  const handleToggleSightPause = async () => {
+    const nextPaused = sightStatus !== 'paused';
+    try {
+      const updated = await setCastSightPaused(nextPaused);
+      if (mountedRef.current) setSight(updated);
+    } catch {}
+  };
 
-  // CRITICAL WebKit cleanup: explicitly clear `img.src = ''` on unmount or when switching
-  // away from the live MJPEG stream so WebKit immediately closes the multipart HTTP socket
-  // instead of pinning one of its 6 per-origin connections.
-  useEffect(() => {
-    const img = imgRef.current;
-    if (!showLiveMjpeg || !liveMjpegUrl) {
-      if (img) {
-        img.src = '';
-      }
-      return;
-    }
-    if (img && img.getAttribute('src') !== liveMjpegUrl) {
-      img.src = liveMjpegUrl;
-    }
-    return () => {
-      if (img) {
-        img.src = '';
-      }
-    };
-  }, [showLiveMjpeg, liveMjpegUrl]);
+  const handleCheckNow = async () => {
+    try {
+      const updated = await analyzeCastSightNow();
+      if (mountedRef.current) setSight(updated);
+    } catch {}
+  };
 
-  const deviceLabel = status.connectedDevice ?? snapshots[snapshots.length - 1]?.deviceName ?? null;
-  const hasScreen = Boolean(hasLiveFrame || selectedSnap);
+  const deviceLabel = status.connectedDevice ?? null;
+  const hasScreen = Boolean(mode === 'receive' && (hasLiveFrame || selectedSnap));
+  const showModeToggle = !hasScreen && !isSending;
 
   const feedback = sight?.currentFeedback ?? null;
   const timeline = sight?.timeline ?? [];
@@ -240,6 +507,7 @@ export function CastStage(props: CastStageProps) {
   const sightStatus = sight?.status ?? (status.sightEnabled ? 'watching' : 'idle');
   const isAnalyzing = sightStatus === 'analyzing';
   const showCoachCard =
+    mode === 'receive' &&
     hasScreen &&
     (status.sightEnabled ||
       feedback !== null ||
@@ -280,41 +548,201 @@ export function CastStage(props: CastStageProps) {
   })();
 
   const hasQrOrPin = Boolean(status.qrSvg || status.pin);
+  const needsPin = Boolean(sendStatus?.needsPin && pendingTarget);
+  const activeSendTarget = sendStatus?.targetName ?? sendStatus?.targetUrl ?? 'Didactum';
+  const pillLive = hasScreen || isSending;
+  const pillTitle = isSending ? t('cast.castingTo', { target: activeSendTarget }) : targetName;
 
   return (
-    <section class={`cast-stage ${hasScreen ? 'live' : 'waiting'}`} aria-label={t('cast.receive')}>
+    <section
+      class={`cast-stage ${hasScreen ? 'live' : 'waiting'}`}
+      aria-label={t('cast.receive')}
+    >
       <header class="cast-head">
         <div class="cast-head-left">
-          <span class={`cast-pill ${hasScreen ? 'live' : ''}`}>
+          <span class={`cast-pill ${pillLive ? 'live' : ''}`}>
             <span class="cast-dot" />
-            <span class="cast-target-name ellipsis">{targetName}</span>
+            <span class="cast-target-name ellipsis">{pillTitle}</span>
             {hasScreen && deviceLabel && deviceLabel !== targetName && (
               <span class="cast-device-sep ellipsis">· {deviceLabel}</span>
             )}
           </span>
+          {showModeToggle && (
+            <span class="segmented cast-mode-toggle" role="group" aria-label={t('cast.modeLabel')}>
+              <button
+                type="button"
+                aria-pressed={mode === 'receive'}
+                onClick={() => setMode('receive')}
+              >
+                {t('cast.modeReceive')}
+              </button>
+              <button
+                type="button"
+                aria-pressed={mode === 'send'}
+                onClick={() => setMode('send')}
+              >
+                {t('cast.modeSend')}
+              </button>
+            </span>
+          )}
         </div>
         <div class="cast-head-right">
-          <button
-            type="button"
-            class="button small cast-stop-btn"
-            data-action="stop-casting"
-            disabled={stopping}
-            onClick={() => void handleStop()}
-          >
-            <Icon name="stop" size={12} />
-            <span>{stopping ? t('cast.stopping') : t('cast.stopCasting')}</span>
-          </button>
+          {(mode === 'receive' || isSending) && (
+            <button
+              type="button"
+              class="button small cast-stop-btn"
+              data-action="stop-casting"
+              disabled={stopping}
+              onClick={() => void (isSending ? handleStopSend() : handleStopReceive())}
+            >
+              <Icon name="stop" size={12} />
+              <span>{stopping ? t('cast.stopping') : t('cast.stopCasting')}</span>
+            </button>
+          )}
           <IconButton
             icon="close"
             label={t('cast.closeStage')}
             disabled={stopping}
-            onClick={() => void handleStop()}
+            onClick={() => void handleCloseStage()}
           />
         </div>
       </header>
 
       <div class={`cast-viewport ${hasScreen ? 'live' : 'waiting'}`}>
-        {selectedSnap && selectedSnapSrc ? (
+        {mode === 'send' ? (
+          isSending ? (
+            <div class="cast-send-live-card" data-testid="cast-send-live">
+              <div class="cast-send-live-head">
+                <span class="cast-send-live-dot" aria-hidden="true" />
+                <h2>{t('cast.castingTo', { target: activeSendTarget })}</h2>
+              </div>
+              {sendStatus && sendStatus.frameSeq > 0 && (
+                <p class="cast-send-live-meta">
+                  {t('cast.sendingFrames', { seq: sendStatus.frameSeq })}
+                </p>
+              )}
+              <p class="cast-send-live-hint">{t('cast.sendActiveHint')}</p>
+            </div>
+          ) : (
+            <div class="cast-send-card" data-testid="cast-send-panel">
+              <div class="cast-send-head">
+                <h2>{t('cast.sendTitle')}</h2>
+                <p>{t('cast.sendSubtitle')}</p>
+              </div>
+
+              <div class="cast-send-section">
+                <div class="cast-send-section-head">
+                  <span class="cast-send-section-label">{t('cast.nearbyDevices')}</span>
+                  <button
+                    type="button"
+                    class="button small ghost"
+                    disabled={scanningPeers}
+                    onClick={() => void scanPeers()}
+                  >
+                    <Icon name="reload" size={12} />
+                    <span>{t('cast.refreshPeers')}</span>
+                  </button>
+                </div>
+
+                {scanningPeers && peers.length === 0 ? (
+                  <p class="cast-peer-empty">{t('cast.scanning')}</p>
+                ) : peers.length > 0 ? (
+                  <div class="cast-peer-list" role="list">
+                    {peers.map((peer) => (
+                      <button
+                        key={peer.url}
+                        type="button"
+                        role="listitem"
+                        class="cast-peer-item"
+                        disabled={sendBusy}
+                        onClick={() => void handleStartSend(peer.url, peer.name)}
+                      >
+                        <span class="cast-peer-meta">
+                          <span class="cast-peer-name ellipsis">{peer.name}</span>
+                          <span class="cast-peer-host ellipsis" dir="ltr">
+                            {peer.host}:{peer.port}
+                          </span>
+                        </span>
+                        <Icon name="cast" size={14} />
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <p class="cast-peer-empty">{t('cast.noPeers')}</p>
+                )}
+              </div>
+
+              <div class="cast-send-section">
+                <span class="cast-send-section-label">{t('cast.manualAddress')}</span>
+                <form
+                  class="cast-send-form"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleStartSend(manualAddress);
+                  }}
+                >
+                  <input
+                    type="text"
+                    class="cast-send-input"
+                    dir="ltr"
+                    value={manualAddress}
+                    placeholder={t('cast.addressPlaceholder')}
+                    onInput={(e) => setManualAddress(e.currentTarget.value)}
+                  />
+                  <button
+                    type="submit"
+                    class="button small primary"
+                    disabled={sendBusy || !manualAddress.trim()}
+                  >
+                    {sendBusy ? t('cast.connecting') : t('cast.startSending')}
+                  </button>
+                </form>
+
+                {needsPin && pendingTarget && (
+                  <form
+                    class="cast-send-form"
+                    data-testid="cast-send-pin-form"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void handleStartSend(pendingTarget.url, pendingTarget.name, pinInput);
+                    }}
+                  >
+                    <label class="cast-send-section-label" for="cast-send-pin">
+                      {t('cast.pinRequired')}
+                    </label>
+                    <input
+                      id="cast-send-pin"
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={6}
+                      class="cast-send-pin-input"
+                      dir="ltr"
+                      value={pinInput}
+                      placeholder={t('cast.pinPlaceholder')}
+                      onInput={(e) => {
+                        const digits = e.currentTarget.value.replace(/\D/g, '').slice(0, 6);
+                        setPinInput(digits);
+                      }}
+                    />
+                    <button
+                      type="submit"
+                      class="button small primary"
+                      disabled={sendBusy || pinInput.length !== 6}
+                    >
+                      {sendBusy ? t('cast.connecting') : t('cast.startSending')}
+                    </button>
+                  </form>
+                )}
+
+                {(sendError || sendStatus?.error) && (
+                  <p class="cast-send-error" role="alert">
+                    {sendError || sendStatus?.error}
+                  </p>
+                )}
+              </div>
+            </div>
+          )
+        ) : selectedSnap && selectedSnapSrc ? (
           <div class="cast-frame-wrap">
             <img
               key={selectedSnap.id}
@@ -346,14 +774,15 @@ export function CastStage(props: CastStageProps) {
               </div>
             </div>
           </div>
-        ) : hasLiveFrame && liveMjpegUrl ? (
+        ) : hasLiveFrame && liveFrameBaseUrl ? (
           <div class="cast-frame-wrap">
-            <img
-              key="live-mjpeg"
-              ref={imgRef}
-              class="cast-frame-img"
-              src={showLiveMjpeg ? liveMjpegUrl : ''}
-              alt={deviceLabel ?? targetName}
+            <canvas
+              key="live-canvas"
+              ref={canvasRef}
+              class="cast-frame-canvas"
+              role="img"
+              aria-label={deviceLabel ?? targetName}
+              data-live-frame-url={liveFrameBaseUrl}
             />
           </div>
         ) : (
@@ -435,6 +864,37 @@ export function CastStage(props: CastStageProps) {
               <span class="cast-sight-dot" />
               <span>{statusBadgeText}</span>
             </span>
+            <div class="cast-sight-controls">
+              <button
+                type="button"
+                class="button small ghost"
+                onClick={() => void handleToggleSightPause()}
+              >
+                {sightStatus === 'paused' ? t('cast.sightResume') : t('cast.sightPause')}
+              </button>
+              <button
+                type="button"
+                class="button small ghost"
+                disabled={isAnalyzing}
+                onClick={() => void handleCheckNow()}
+              >
+                {t('cast.sightCheckNow')}
+              </button>
+              {props.onToggleSight && (
+                <span class="cast-sight-intervals" role="group" aria-label={t('cast.intervalLabel')}>
+                  {SIGHT_INTERVALS.map((secs) => (
+                    <button
+                      key={secs}
+                      type="button"
+                      aria-pressed={status.captureIntervalSecs === secs}
+                      onClick={() => props.onToggleSight?.(true, secs)}
+                    >
+                      {secs}s
+                    </button>
+                  ))}
+                </span>
+              )}
+            </div>
           </div>
 
           {feedback && (

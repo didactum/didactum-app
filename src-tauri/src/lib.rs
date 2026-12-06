@@ -2,6 +2,7 @@ pub mod agy;
 pub mod airdrop;
 pub mod airplay_bridge;
 pub mod cast;
+pub mod cast_sender;
 pub mod cast_sight;
 pub mod cast_webrtc;
 pub mod claude_cli;
@@ -235,6 +236,7 @@ async fn finish(state: &Arc<AppState>) {
     let quitting_with_update = !state.updater_relaunching.load(Ordering::SeqCst)
         && state.updater.ready().is_some();
     if quitting_with_update {
+        state.cast_sender.stop().await;
         state.cast_sight.stop().await;
         state.cast.stop().await;
         if let Ok(exe) = std::env::current_exe().and_then(|p| p.canonicalize()) {
@@ -550,6 +552,10 @@ pub fn run() {
             commands::cast_sight_clear,
             commands::cast_sight_transcript,
             commands::cast_speech_status,
+            commands::cast_discover_peers,
+            commands::cast_send_status,
+            commands::cast_send_start,
+            commands::cast_send_stop,
             commands::telemetry_record_explainer,
             commands::telemetry_report_frontend_error,
         ])
