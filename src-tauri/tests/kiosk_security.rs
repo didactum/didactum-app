@@ -426,6 +426,28 @@ fn enable_does_not_mark_active_when_platform_hook_fails() {
     assert_eq!(err.code, ErrorCode::Internal);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(!kiosk.is_active());
+    // The never-delivered password and recovery code must not be stranded in the database.
+    assert!(!kiosk.status(&db).expect("status").has_password);
+    assert!(db.get_setting(SETTING_PASSWORD_HASH).unwrap().map_or(true, |v| v.is_null()));
+    assert!(db.get_setting(SETTING_RECOVERY_HASH).unwrap().map_or(true, |v| v.is_null()));
+}
+
+#[test]
+fn disable_detailed_reports_whether_the_recovery_code_unlocked() {
+    let db = DidactumDb::open_in_memory().expect("open in-memory db");
+    let (_now, kiosk) = fast_kiosk(1_700_000_000_000);
+    let made = kiosk.set_password(&db, None, "study-pass").expect("set password");
+
+    kiosk.enable(&db, Some("study-pass"), None).expect("enable");
+    let (_, via_password) = kiosk.disable_detailed(&db, "study-pass").expect("unlock by password");
+    assert!(!via_password);
+
+    kiosk.enable(&db, Some("study-pass"), None).expect("enable again");
+    let (status, via_code) = kiosk
+        .disable_detailed(&db, &made.recovery_code)
+        .expect("unlock by recovery code");
+    assert!(via_code);
+    assert!(!status.active);
 }
 
 #[cfg(target_os = "macos")]

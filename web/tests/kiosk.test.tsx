@@ -7,6 +7,8 @@ import { cooldownSeconds, KioskModal } from '../src/components/KioskModal';
 import type { KioskStatus } from '../src/types';
 
 const call = vi.hoisted(() => vi.fn());
+const notify = vi.hoisted(() => vi.fn());
+vi.mock('../src/components/ui', async (original) => ({ ...(await original<object>()), notify }));
 vi.mock('../src/api', () => ({
   call,
   errorText: (e: unknown) => (e instanceof Error ? e.message : String(e)),
@@ -73,6 +75,23 @@ describe('unlocking', () => {
     expect(onClose).toHaveBeenCalled();
   });
 
+  it('unlocking with the recovery code announces it; a plain password does not', async () => {
+    notify.mockClear();
+    call.mockResolvedValueOnce({ ...status(), usedRecoveryCode: true });
+    render(<KioskModal mode="unlock" status={status({ active: true })} onStatus={() => {}} onClose={() => {}} />, root);
+    await type(input('input[type=password]'), 'DIDACTUM-ABCD-EFGH-JKLM');
+    await click(buttonNamed(/^Unlock$/));
+    await flush();
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining('Recovery code accepted'));
+
+    notify.mockClear();
+    call.mockResolvedValueOnce(status());
+    await type(input('input[type=password]'), 'chalk-board');
+    await click(buttonNamed(/^Unlock$/));
+    await flush();
+    expect(notify).not.toHaveBeenCalled();
+  });
+
   it('a wrong password stays locked, clears the field and shows the rate-limit countdown', async () => {
     const onStatus = vi.fn();
     const onClose = vi.fn();
@@ -132,5 +151,23 @@ describe('turning Kiosk Mode on', () => {
     expect(call).toHaveBeenCalledWith('kiosk_enable', { password: 'chalk-board' });
     expect(onStatus).toHaveBeenLastCalledWith(locked);
     expect(onClose).toHaveBeenCalled();
+  });
+
+  it('a failed Continue shows its error on the recovery screen and blocks a double click', async () => {
+    call.mockImplementation(async (cmd: string) => {
+      if (cmd === 'kiosk_set_password') return { status: status(), recoveryCode: 'DIDACTUM-AB23-CD45-EF67' };
+      throw new Error('failed to enter macOS kiosk lock');
+    });
+    render(<KioskModal mode="setup" status={status({ hasPassword: false })} onStatus={() => {}} onClose={() => {}} />, root);
+    const [pw, again] = [...root.querySelectorAll<HTMLInputElement>('input[type=password]')];
+    await type(pw!, 'chalk-board');
+    await type(again!, 'chalk-board');
+    await click(buttonNamed(/Create password/));
+    await flush();
+    await click(input('input[type=checkbox]'));
+    await click(buttonNamed(/Continue into Kiosk/));
+    await flush();
+    expect(root.querySelector('[role=alert]')!.textContent).toContain('failed to enter macOS kiosk lock');
+    expect(call.mock.calls.filter(([cmd]) => cmd === 'kiosk_enable')).toHaveLength(1);
   });
 });

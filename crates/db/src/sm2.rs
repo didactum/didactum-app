@@ -1,3 +1,4 @@
+use protocol::validation::slugify;
 use protocol::types::{Flashcard, FlashcardRating, QuizAttempt, StudyStats};
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -13,6 +14,15 @@ pub struct NewFlashcard {
     pub front: String,
     pub back: String,
     pub hint: Option<String>,
+}
+
+/// Scope of a due-card review: any combination narrows the deck (all must match).
+/// Subject and topic accept an id, a name or a slug; the explainer an id or a slug.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DueScope<'a> {
+    pub explainer: Option<&'a str>,
+    pub subject: Option<&'a str>,
+    pub topic: Option<&'a str>,
 }
 
 /// Computed next state for a single SM-2 review step.
@@ -174,25 +184,53 @@ impl DidactumDb {
         explainer_id_or_slug: Option<&str>,
         limit: Option<usize>,
     ) -> Result<Vec<Flashcard>, DbError> {
+        self.list_due_flashcards_scoped(
+            DueScope {
+                explainer: explainer_id_or_slug,
+                ..DueScope::default()
+            },
+            limit,
+        )
+    }
+
+    /// Lists flashcards due at or before now within a subject, topic and/or explainer, filtered
+    /// in SQL so the cap applies to the scoped deck rather than to the whole library.
+    pub fn list_due_flashcards_scoped(
+        &self,
+        scope: DueScope<'_>,
+        limit: Option<usize>,
+    ) -> Result<Vec<Flashcard>, DbError> {
         let now = now_secs();
         let cap = limit.unwrap_or(100).clamp(1, 500) as i64;
+        let clean = |v: Option<&str>| v.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let subject = clean(scope.subject);
+        let topic = clean(scope.topic);
         self.read(|conn| {
-            let explainer_id = explainer_id_or_slug
-                .map(|s| resolve_explainer_id(conn, s))
+            let explainer_id = clean(scope.explainer)
+                .map(|s| resolve_explainer_id(conn, &s))
                 .transpose()?;
+            let subject_slug = subject.as_deref().map(slugify);
+            let topic_slug = topic.as_deref().map(slugify);
             let mut stmt = conn.prepare(
                 "SELECT f.id, f.explainer_id, e.title, f.front, f.back, f.hint,
                         f.ease_factor, f.interval_days, f.repetitions, f.lapses,
                         f.due_at, f.last_reviewed_at
                  FROM flashcards f
                  JOIN explainers e ON e.id = f.explainer_id
+                 LEFT JOIN subjects s ON s.id = e.subject_id
+                 LEFT JOIN topics t ON t.id = e.topic_id
                  WHERE f.due_at <= ?1
                    AND (?2 IS NULL OR f.explainer_id = ?2)
+                   AND (?3 IS NULL OR s.id = ?3 OR lower(s.name) = lower(?3) OR s.slug = ?4)
+                   AND (?5 IS NULL OR t.id = ?5 OR lower(t.name) = lower(?5) OR t.slug = ?6)
                  ORDER BY f.due_at ASC, f.created_at ASC, f.rowid ASC
-                 LIMIT ?3",
+                 LIMIT ?7",
             )?;
             let rows = stmt
-                .query_map(params![now, explainer_id, cap], row_to_flashcard)?
+                .query_map(
+                    params![now, explainer_id, subject, subject_slug, topic, topic_slug, cap],
+                    row_to_flashcard,
+                )?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         })

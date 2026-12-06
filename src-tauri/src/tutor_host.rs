@@ -545,6 +545,23 @@ impl TutorHost for AppTutorHost {
                     .map_err(|e| TutorError::Host(e.to_string()))?;
             }
 
+            // Durable bytes first: a blob failure must leave `current_version` pointing at a
+            // version whose HTML exists. A same-version retry replaces any orphaned directory.
+            let current = self
+                .profile
+                .db
+                .get_explainer(&req.explainer_id)
+                .map_err(|e| TutorError::Host(e.to_string()))?;
+            let next_version = current.summary.current_version + 1;
+            self.profile
+                .blobs
+                .write_explainer_files(
+                    &current.summary.id,
+                    next_version,
+                    &[("index.html".to_string(), req.html.clone().into_bytes())],
+                )
+                .map_err(|e| TutorError::Host(format!("failed to persist patched HTML: {e}")))?;
+
             let detail = self
                 .profile
                 .db
@@ -556,15 +573,7 @@ impl TutorHost for AppTutorHost {
                     req.summary.as_deref(),
                 )
                 .map_err(|e| TutorError::Host(e.to_string()))?;
-
-            self.profile
-                .blobs
-                .write_explainer_files(
-                    &detail.summary.id,
-                    detail.summary.current_version,
-                    &[("index.html".to_string(), req.html.into_bytes())],
-                )
-                .map_err(|e| TutorError::Host(format!("failed to persist patched HTML: {e}")))?;
+            debug_assert_eq!(detail.summary.current_version, next_version);
 
             self.state.refresh_showings_for_explainer(&detail);
             self.state.emit(AppEvent::library_changed(

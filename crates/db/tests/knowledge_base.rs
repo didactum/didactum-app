@@ -736,3 +736,49 @@ fn cjk_and_arabic_search_match_substrings_across_scopes() {
         .collect();
     assert_eq!(all, vec![msg.id]);
 }
+
+#[test]
+fn due_flashcards_filter_by_subject_topic_and_explainer_in_sql() {
+    use db::DueScope;
+
+    let db = DidactumDb::open_in_memory().expect("in-memory db");
+    let mut ids = Vec::new();
+    for (title, subject, topic) in [
+        ("Memory Basics", "Cognitive Science", "Memory"),
+        ("Attention", "Cognitive Science", "Attention"),
+        ("Cells", "Biology", "Cell Biology"),
+    ] {
+        let exp = db
+            .create_explainer(CreateExplainerInput {
+                title: title.to_string(),
+                subject: Some(subject.to_string()),
+                topic: Some(topic.to_string()),
+                html_body: format!("<p>{title}</p>"),
+                ..Default::default()
+            })
+            .expect("create explainer");
+        db.add_flashcards(
+            &exp.summary.id,
+            vec![NewFlashcard {
+                front: format!("{title} front"),
+                back: "back".to_string(),
+                hint: None,
+            }],
+        )
+        .expect("add card");
+        ids.push(exp.summary.id);
+    }
+    let due = |scope: DueScope<'_>| db.list_due_flashcards_scoped(scope, None).expect("due");
+
+    assert_eq!(due(DueScope::default()).len(), 3);
+    assert_eq!(due(DueScope { subject: Some("cognitive-science"), ..Default::default() }).len(), 2);
+    assert_eq!(due(DueScope { subject: Some("Biology"), ..Default::default() }).len(), 1);
+    let memory = due(DueScope { topic: Some("memory"), ..Default::default() });
+    assert_eq!(memory.len(), 1);
+    assert_eq!(memory[0].explainer_id, ids[0]);
+    let one = due(DueScope { explainer: Some(&ids[2]), ..Default::default() });
+    assert_eq!(one.len(), 1);
+    assert_eq!(one[0].explainer_id, ids[2]);
+    // Filters combine: a topic outside the subject yields an empty deck.
+    assert!(due(DueScope { subject: Some("Biology"), topic: Some("Memory"), ..Default::default() }).is_empty());
+}

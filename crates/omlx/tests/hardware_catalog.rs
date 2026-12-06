@@ -92,6 +92,16 @@ fn model_identity_helpers_and_local_qwen4_detection() {
     assert_eq!(model_short_name("mlx-community/Qwen4-35B-A3B-oQ4e-mtp"), "Qwen4");
     assert_eq!(model_short_name("Inkling-2-Mini-oQ4e-mtp"), "Inkling");
     assert_eq!(model_short_name("my-org/Llama-3.2-8B-4bit"), "Llama-3.2-8B-4bit");
+    // Same spellings, same answers as `modelShortName` in web/src/lib/format.ts.
+    assert_eq!(model_short_name("Qwen3-5-9B"), "Qwen 3.5");
+    assert_eq!(model_short_name("Qwen-3_5-9B"), "Qwen 3.5");
+    assert_eq!(model_short_name("qwen-3.5-9b"), "Qwen 3.5");
+    assert_eq!(model_short_name("Qwen35-9B"), "Qwen 3.5");
+    assert_eq!(model_short_name("Gemma4-12B"), "Gemma 4");
+    assert_eq!(model_short_name("GEMMA-4-12B"), "Gemma 4");
+    assert_eq!(model_short_name("qwen-4B"), "Qwen4");
+    assert_eq!(model_short_name("Qwen-2.5-7B"), "Qwen");
+    assert_eq!(model_short_name("gemma-3-4b"), "gemma-3-4b");
 
     let root = tempfile::tempdir().unwrap();
     let models = root.path().join("models");

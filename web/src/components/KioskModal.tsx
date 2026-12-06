@@ -41,11 +41,9 @@ function Unlock(props: { status: KioskStatus; onStatus: (s: KioskStatus) => void
     setBusy(true);
     setError(null);
     try {
-      const next = await call<KioskStatus>('kiosk_disable', { secret });
+      const next = await call<KioskStatus & { usedRecoveryCode?: boolean }>('kiosk_disable', { secret });
       props.onStatus(next);
-      if (!next.hasPassword && props.status.hasPassword) {
-        notify(t('kiosk.recoveryAccepted'));
-      }
+      if (next.usedRecoveryCode) notify(t('kiosk.recoveryAccepted'));
       props.onClose();
     } catch (reason) {
       setError(errorText(reason));
@@ -113,7 +111,14 @@ function Unlock(props: { status: KioskStatus; onStatus: (s: KioskStatus) => void
 
 /* ---- recovery code ---- */
 
-function Recovery(props: { code: string; confirmLabel: string; onConfirm: () => void; onLater?: () => void }) {
+function Recovery(props: {
+  code: string;
+  confirmLabel: string;
+  busy: boolean;
+  error: string | null;
+  onConfirm: () => void;
+  onLater?: () => void;
+}) {
   const [saved, setSaved] = useState(false);
   return (
     <div class="panel-body">
@@ -148,13 +153,19 @@ function Recovery(props: { code: string; confirmLabel: string; onConfirm: () => 
         <input type="checkbox" checked={saved} onChange={(e) => setSaved(e.currentTarget.checked)} />
         <span>{t('kiosk.savedCheck')}</span>
       </label>
+      {props.error && (
+        <p class="notice bad" role="alert">
+          <Icon name="alert" />
+          <span>{props.error}</span>
+        </p>
+      )}
       <div class="panel-actions">
         {props.onLater && (
           <button type="button" class="button ghost" onClick={props.onLater}>
             {t('kiosk.notNow')}
           </button>
         )}
-        <button type="button" class="button primary" disabled={!saved} onClick={props.onConfirm}>
+        <button type="button" class="button primary" disabled={!saved || props.busy} onClick={props.onConfirm}>
           {props.confirmLabel}
         </button>
       </div>
@@ -271,6 +282,8 @@ function Setup(props: {
       <Recovery
         code={step.code}
         confirmLabel={t(step.enter ? 'kiosk.continue' : 'kiosk.done')}
+        busy={busy}
+        error={error}
         onLater={step.enter ? props.onClose : undefined}
         onConfirm={() => (step.enter ? void enter(step.password, step.autoEnter || undefined) : props.onClose())}
       />

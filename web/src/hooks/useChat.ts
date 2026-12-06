@@ -82,6 +82,8 @@ export function useChat(tutorName = t('ai.tutor')) {
   tutorNameRef.current = tutorName;
   // Deltas arrive 60-150+ times a second; they render once per frame, never one by one.
   const pendingDeltas = useRef(new Map<string, PendingDeltas>());
+  /** Conversations whose turn was dropped (done, stopped, deleted): a late delta must not reopen one. */
+  const closedTurns = useRef(new Set<string>());
   const cancelFrame = useRef<(() => void) | null>(null);
 
   /** Every change to the turns lands buffered deltas first, so nothing renders out of order. */
@@ -106,12 +108,15 @@ export function useChat(tutorName = t('ai.tutor')) {
   );
 
   const dropTurn = useCallback(
-    (id: string) =>
+    (id: string) => {
+      closedTurns.current.add(id);
+      pendingDeltas.current.delete(id);
       patchTurns((all) => {
         const next = { ...all };
         delete next[id];
         return next;
-      }),
+      });
+    },
     [patchTurns],
   );
 
@@ -214,7 +219,7 @@ export function useChat(tutorName = t('ai.tutor')) {
       const id = event.conversationId;
       if (event.type === 'thinking_delta' || event.type === 'text_delta') {
         const current = turnsRef.current[id];
-        if (current && !turnActive(current)) return event;
+        if (current ? !turnActive(current) : closedTurns.current.has(id)) return event;
         const pending = pendingDeltas.current.get(id) ?? { thinking: '', text: '' };
         if (event.type === 'thinking_delta') pending.thinking += event.delta;
         else pending.text += event.delta;
@@ -232,6 +237,7 @@ export function useChat(tutorName = t('ai.tutor')) {
       // Only new content opens a turn: a late notice after `done` must not look like a reply in progress.
       const opens = event.type === 'tool_started';
       if (!current && !opens) return event;
+      if (opens) closedTurns.current.delete(id);
       patchTurns((all) => ({ ...all, [id]: reduceTurn(all[id] ?? newTurn(), event) }));
       if (ending) void settle(id);
       return event;
@@ -283,6 +289,7 @@ export function useChat(tutorName = t('ai.tutor')) {
         }
         return { ...all, [id]: [...list, optimistic] };
       });
+      closedTurns.current.delete(id);
       patchTurns((all) => ({ ...all, [id]: newTurn() }));
       if (options.fromComposer) {
         setDraft('');

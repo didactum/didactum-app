@@ -22,12 +22,33 @@ pub const QWEN_FAMILY: &str = "qwen";
 pub const INKLING_FAMILY: &str = "inkling";
 pub const QWEN4_FAMILY: &str = "qwen4";
 
+/// True when `lower` holds `base`, an optional `-`, then `tail` (`gemma4`/`gemma-4`).
+/// The one matcher rule, mirrored by `web/src/lib/format.ts` as `/base-?tail/i`.
+fn has_versioned(lower: &str, base: &str, tail: &str) -> bool {
+    lower.match_indices(base).any(|(at, _)| {
+        let rest = &lower[at + base.len()..];
+        rest.strip_prefix('-').unwrap_or(rest).starts_with(tail)
+    })
+}
+
+/// `qwen3.5` in any spelling the web matches with `/qwen-?3[._-]?5/i`.
+fn is_qwen_3_5(lower: &str) -> bool {
+    lower.match_indices("qwen").any(|(at, _)| {
+        let rest = &lower[at + 4..];
+        let rest = rest.strip_prefix('-').unwrap_or(rest);
+        rest.strip_prefix('3').is_some_and(|r| {
+            let r = r.strip_prefix(['.', '_', '-']).unwrap_or(r);
+            r.starts_with('5')
+        })
+    })
+}
+
 /// Return the canonical model family (`"gemma4"`, `"qwen4"`, `"qwen"`, `"inkling"`, or `"mlx"`).
 pub fn model_family(model_id: &str) -> &'static str {
     let lower = model_id.to_ascii_lowercase();
-    if lower.contains("gemma4") || lower.contains("gemma-4") {
+    if has_versioned(&lower, "gemma", "4") {
         GEMMA4_FAMILY
-    } else if lower.contains("qwen4") || lower.contains("qwen-4") {
+    } else if has_versioned(&lower, "qwen", "4") {
         QWEN4_FAMILY
     } else if lower.contains("qwen") {
         QWEN_FAMILY
@@ -44,17 +65,8 @@ pub fn model_short_name(model_id: &str) -> String {
     match model_family(model_id) {
         GEMMA4_FAMILY => "Gemma 4".to_string(),
         QWEN4_FAMILY => "Qwen4".to_string(),
-        QWEN_FAMILY => {
-            let lower = model_id.to_ascii_lowercase();
-            if lower.contains("qwen3.5")
-                || lower.contains("qwen3_5")
-                || lower.contains("qwen-3.5")
-            {
-                "Qwen 3.5".to_string()
-            } else {
-                "Qwen".to_string()
-            }
-        }
+        QWEN_FAMILY if is_qwen_3_5(&model_id.to_ascii_lowercase()) => "Qwen 3.5".to_string(),
+        QWEN_FAMILY => "Qwen".to_string(),
         INKLING_FAMILY => "Inkling".to_string(),
         _ => {
             let trimmed = model_id.trim().trim_end_matches('/');

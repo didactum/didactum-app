@@ -3,9 +3,14 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::future::Future;
+use std::time::{Duration, Instant};
 
-use tokio::process::Command;
+use tokio::io::{AsyncReadExt, BufReader, Lines};
+use tokio::process::{Child, ChildStderr, ChildStdout, Command};
+use tokio::task::JoinHandle;
+use tutor::{CancelToken, StreamTiming};
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 pub const VALID_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
@@ -360,6 +365,77 @@ pub fn resolve_exec_target(binary: &Path) -> ResolvedExec {
         raw_path: binary.to_path_buf(),
         exec_path: current,
         extra_env,
+    }
+}
+
+/// What the discovery cache needs to know about a probed CLI.
+pub trait DiscoveredCli: Clone {
+    fn installed(&self) -> bool;
+    fn binary_path(&self) -> Option<&str>;
+}
+
+/// Self-healing in-memory cache of one CLI's discovery result (shared by `agy` and `claude`).
+///
+/// - Cached as `installed: false`: re-probes after `absent_ttl`, so a post-launch install is
+///   found without restarting Didactum.
+/// - Cached as `installed: true`: validates the binary and its unwrapped exec target on every
+///   read ([`is_cached_binary_alive`]) and re-probes when an upgrade removed or swapped it.
+pub struct CliDiscoveryCache<T> {
+    cache: Mutex<Option<(T, Instant)>>,
+    absent_ttl: Duration,
+    label: &'static str,
+}
+
+impl<T: DiscoveredCli> CliDiscoveryCache<T> {
+    pub fn with_absent_ttl(label: &'static str, absent_ttl: Duration) -> Self {
+        Self {
+            cache: Mutex::new(None),
+            absent_ttl,
+            label,
+        }
+    }
+
+    pub async fn invalidate(&self) {
+        *self.cache.lock().await = None;
+    }
+
+    pub async fn status<F, Fut>(&self, discover: F) -> T
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = T>,
+    {
+        {
+            let mut guard = self.cache.lock().await;
+            if let Some((cached, discovered_at)) = guard.as_ref() {
+                if !cached.installed() {
+                    if discovered_at.elapsed() < self.absent_ttl {
+                        return cached.clone();
+                    }
+                    // Absent TTL expired: drop the stale miss and re-probe.
+                    *guard = None;
+                } else if is_cached_binary_alive(cached.binary_path()) {
+                    return cached.clone();
+                } else {
+                    tracing::info!(
+                        binary_path = ?cached.binary_path(),
+                        "cached {} binary missing or unexecutable; re-probing",
+                        self.label
+                    );
+                    *guard = None;
+                }
+            }
+        }
+        self.refresh(discover).await
+    }
+
+    pub async fn refresh<F, Fut>(&self, discover: F) -> T
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = T>,
+    {
+        let discovered = discover().await;
+        *self.cache.lock().await = Some((discovered.clone(), Instant::now()));
+        discovered
     }
 }
 
@@ -798,4 +874,125 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(child.try_wait().expect("try_wait").is_some());
     }
+}
+
+/* ---------------- Shared contained-CLI stream runner pieces ---------------- */
+
+/// Drains the child's stderr to a trimmed string on a background task.
+pub fn spawn_stderr_collector(stderr: Option<ChildStderr>) -> JoinHandle<String> {
+    tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr {
+            let _ = pipe.read_to_end(&mut buf).await;
+        }
+        String::from_utf8_lossy(&buf).trim().to_string()
+    })
+}
+
+/// Why a stream read ended before the CLI closed stdout.
+pub enum StreamBreak {
+    Cancelled,
+    Read(String),
+}
+
+/// Next stdout line, or `Ok(None)` at EOF. On cancel or a read error the child is killed and
+/// reaped and stderr collection is stopped, so callers just map the [`StreamBreak`].
+pub async fn next_stream_line(
+    lines: &mut Lines<BufReader<ChildStdout>>,
+    cancel: &CancelToken,
+    child: &mut Child,
+    stderr_task: &JoinHandle<String>,
+) -> Result<Option<String>, StreamBreak> {
+    let next = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            kill_and_reap(child).await;
+            stderr_task.abort();
+            return Err(StreamBreak::Cancelled);
+        }
+        line = lines.next_line() => line,
+    };
+    next.map_err(|e| StreamBreak::Read(e.to_string())).inspect_err(|_| stderr_task.abort())
+}
+
+/// Text, reasoning and latency bookkeeping for one streamed turn.
+pub struct StreamAccumulator {
+    started: Instant,
+    pub text: String,
+    pub reasoning: String,
+    ttft_ms: Option<u64>,
+    first_visible_ms: Option<u64>,
+}
+
+impl StreamAccumulator {
+    pub fn new(started: Instant) -> Self {
+        Self {
+            started,
+            text: String::new(),
+            reasoning: String::new(),
+            ttft_ms: None,
+            first_visible_ms: None,
+        }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    pub fn push_thinking(&mut self, delta: &str) {
+        let elapsed = self.elapsed_ms();
+        self.ttft_ms.get_or_insert(elapsed);
+        self.reasoning.push_str(delta);
+    }
+
+    pub fn push_text(&mut self, delta: &str) {
+        let elapsed = self.elapsed_ms();
+        self.ttft_ms.get_or_insert(elapsed);
+        if self.first_visible_ms.is_none() && !delta.trim().is_empty() {
+            self.first_visible_ms = Some(elapsed);
+        }
+        self.text.push_str(delta);
+    }
+
+    /// A CLI that sent no deltas still returns its final answer: adopt it as the visible text.
+    pub fn adopt_final_text(&mut self, response: Option<String>) -> Option<String> {
+        let resp = response.filter(|s| !s.is_empty())?;
+        if !self.text.is_empty() {
+            return None;
+        }
+        let elapsed = self.elapsed_ms();
+        self.ttft_ms.get_or_insert(elapsed);
+        self.first_visible_ms.get_or_insert(elapsed);
+        self.text.push_str(&resp);
+        Some(resp)
+    }
+
+    /// `(text, reasoning, timing)`.
+    pub fn finish(self) -> (String, Option<String>, StreamTiming) {
+        let timing = StreamTiming {
+            ttft_ms: self.ttft_ms,
+            first_visible_ms: self.first_visible_ms,
+            total_ms: self.elapsed_ms(),
+        };
+        let reasoning = (!self.reasoning.is_empty()).then_some(self.reasoning);
+        (self.text, reasoning, timing)
+    }
+}
+
+/// Failure detail for a non-zero exit with no usable result, and whether it looks like the
+/// sandbox refused to launch the CLI at all (a spawn failure, retried after re-probing).
+pub fn exit_failure(
+    exit_status: std::process::ExitStatus,
+    stderr_text: &str,
+    saw_any_event: bool,
+    produced_text: bool,
+) -> (String, bool) {
+    let detail = if stderr_text.is_empty() {
+        format!("exited with status {exit_status}")
+    } else {
+        stderr_text.to_string()
+    };
+    let spawn_failed =
+        !saw_any_event && !produced_text && looks_like_sandbox_spawn_failure(exit_status, stderr_text);
+    (detail, spawn_failed)
 }
