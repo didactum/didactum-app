@@ -300,7 +300,7 @@ function buildAppIfNeeded(opts) {
   }
 
   if (!opts.skipBuild) {
-    const mcpBinSrc = join(rootDir, 'target', 'release', 'didactum_mcp');
+    const mcpBinSrc = join(ROOT, 'target', 'release', 'didactum_mcp');
     const mcpBinDest = join(appPath, 'Contents', 'MacOS', 'didactum_mcp');
     if (existsSync(mcpBinSrc)) {
       copyFileSync(mcpBinSrc, mcpBinDest);
