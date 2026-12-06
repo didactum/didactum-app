@@ -536,6 +536,7 @@ fn initial_settle_timing() -> (Duration, Duration) {
 pub struct CastReceiver {
     inner: Arc<Mutex<CastInner>>,
     runtime: tokio::sync::Mutex<Option<RunningRuntime>>,
+    active_webrtc: tokio::sync::Mutex<Option<crate::cast_webrtc::WebRtcCastSession>>,
     tls_acceptor: Arc<RwLock<Option<TlsAcceptor>>>,
     event_tx: broadcast::Sender<AppEvent>,
     latest_settled_tx: watch::Sender<Option<CastSnapshot>>,
@@ -627,6 +628,7 @@ impl CastReceiver {
                 airplay_policy: AirPlayTrustPolicy::default(),
             })),
             runtime: tokio::sync::Mutex::new(None),
+            active_webrtc: tokio::sync::Mutex::new(None),
             tls_acceptor: Arc::new(RwLock::new(None)),
             event_tx,
             latest_settled_tx,
@@ -1175,7 +1177,74 @@ impl CastReceiver {
     /// Stops the LAN Cast Receiver, notifying active SSE clients before cutting sockets, aborting
     /// every active HTTP/SSE/MJPEG task, sending graceful `SIGTERM` to `dns-sd` children, and
     /// resetting all live session state cleanly.
+    /// Accepts a WebRTC LAN SDP offer from a Chromebook or desktop browser (`docs/cast/index.html`
+    /// or `POST /api/cast/webrtc/offer`), starts a pure-Rust `str0m` H.264 receiver wired directly
+    /// into Apple `VideoToolbox` -> [`CastReceiver::ingest_decoded_frame`], and returns the SDP
+    /// answer string. Stopping the CastReceiver cleanly sends `{"type":"stop"}` over the
+    /// DataChannel and tears down the UDP session.
+    pub async fn accept_webrtc_offer(
+        self: &Arc<Self>,
+        offer_sdp: &str,
+        device_name: &str,
+    ) -> Result<String, ApiError> {
+        let local_ip: IpAddr = {
+            let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if !guard.running {
+                return Err(ApiError::conflict("cast receiver is not running"));
+            }
+            guard
+                .lan_ip
+                .as_deref()
+                .and_then(|s| s.parse::<IpAddr>().ok())
+                .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        };
+
+        let clean_name = sanitize_device_name(device_name);
+        let receiver_for_frames = Arc::clone(self);
+        let name_for_frames = clean_name.clone();
+        let decoder = crate::video_decode::H264Decoder::new(move |jpeg, w, h| {
+            receiver_for_frames.ingest_decoded_frame(&name_for_frames, jpeg, Some(w), Some(h));
+        })
+        .map_err(|e| ApiError::internal(format!("failed to initialize H.264 decoder: {e}")))?;
+        let decoder = Arc::new(Mutex::new(decoder));
+
+        let on_annexb: crate::cast_webrtc::AnnexBCallback = Arc::new(move |annexb: &[u8]| {
+            if let Ok(mut dec) = decoder.lock() {
+                let _ = dec.push_annexb(annexb);
+            }
+        });
+        let receiver_for_stop = Arc::clone(self);
+        let on_remote_stop: crate::cast_webrtc::RemoteStopCallback = Arc::new(move || {
+            receiver_for_stop.mark_disconnected();
+        });
+
+        let (session, answer_sdp) = crate::cast_webrtc::WebRtcCastSession::accept_offer(
+            offer_sdp,
+            local_ip,
+            on_annexb,
+            on_remote_stop,
+        )
+        .map_err(ApiError::bad_request)?;
+
+        let prev = {
+            let mut slot = self.active_webrtc.lock().await;
+            slot.replace(session)
+        };
+        if let Some(mut old) = prev {
+            old.stop().await;
+        }
+        Ok(answer_sdp)
+    }
+
     pub async fn stop(&self) -> CastStatus {
+        // Notify & close any active WebRTC LAN session (sends `{"type":"stop"}` over DataChannel).
+        let webrtc_session = {
+            let mut slot = self.active_webrtc.lock().await;
+            slot.take()
+        };
+        if let Some(mut session) = webrtc_session {
+            session.stop().await;
+        }
         let runtime = {
             let mut rt_guard = self.runtime.lock().await;
             rt_guard.take()
@@ -2940,6 +3009,65 @@ async fn handle_lan_request(
                         "text": ev.text,
                     })
                     .to_string();
+                    lan_response(StatusCode::OK, "application/json", &[], body)
+                }
+                Err(err) => {
+                    let body = json!({ "error": err.message }).to_string();
+                    lan_response(StatusCode::BAD_REQUEST, "application/json", &[], body)
+                }
+            }
+        }
+        (Method::POST, "/api/cast/webrtc/offer") => {
+            let query_pin = query.as_deref().and_then(|q| query_param(q, "pin"));
+            let pin = header_str(&req, "x-cast-pin")
+                .map(str::to_string)
+                .or(query_pin);
+            let token = header_str(&req, "x-cast-token").map(str::to_string);
+            if !receiver.verify_pin_or_token(pin.as_deref(), token.as_deref()) {
+                return lan_response(
+                    StatusCode::UNAUTHORIZED,
+                    "application/json",
+                    &[],
+                    br#"{"error":"invalid or missing cast PIN"}"#.as_slice(),
+                );
+            }
+            let body_bytes = match collect_limited_body(req.into_body()).await {
+                Ok(b) => b,
+                Err(status) => {
+                    return lan_response(
+                        status,
+                        "application/json",
+                        &[],
+                        br#"{"error":"request body too large or unreadable"}"#.as_slice(),
+                    );
+                }
+            };
+            let parsed: serde_json::Value = match serde_json::from_slice(&body_bytes) {
+                Ok(v) => v,
+                Err(_) => {
+                    return lan_response(
+                        StatusCode::BAD_REQUEST,
+                        "application/json",
+                        &[],
+                        br#"{"error":"expected JSON body with sdp"}"#.as_slice(),
+                    );
+                }
+            };
+            let Some(offer_sdp) = parsed.get("sdp").and_then(serde_json::Value::as_str) else {
+                return lan_response(
+                    StatusCode::BAD_REQUEST,
+                    "application/json",
+                    &[],
+                    br#"{"error":"missing sdp field"}"#.as_slice(),
+                );
+            };
+            let device_name = parsed
+                .get("deviceName")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("Chromebook");
+            match receiver.accept_webrtc_offer(offer_sdp, device_name).await {
+                Ok(answer_sdp) => {
+                    let body = json!({ "type": "answer", "sdp": answer_sdp }).to_string();
                     lan_response(StatusCode::OK, "application/json", &[], body)
                 }
                 Err(err) => {
@@ -4923,6 +5051,69 @@ mod tests {
         assert_eq!(st.snapshot_count, 1);
         assert!(receiver.latest_frame().is_some());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn accept_webrtc_offer_and_stop_teardown_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "didactum-cast-webrtc-wire-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = broadcast::channel(16);
+        let receiver = Arc::new(CastReceiver::with_tls_dir(
+            dir.join("cast_snapshots"),
+            dir.join("cast_tls"),
+            tx,
+        ));
+        let st = receiver.start(Some(0)).await.unwrap();
+        assert!(st.running);
+
+        // Build a genuine str0m client SDP offer with H.264 video + control DataChannel.
+        let mut cfg = str0m::Rtc::builder().clear_codecs();
+        cfg.codec_config().add_h264(
+            str0m::media::Pt::new_with_value(102),
+            None,
+            true,
+            crate::cast_webrtc::H264_CONSTRAINED_BASELINE_PROFILE_ID,
+        );
+        let mut client = cfg.build(Instant::now());
+        client.add_local_candidate(
+            str0m::Candidate::host(
+                "127.0.0.1:49152".parse().unwrap(),
+                str0m::net::Protocol::Udp,
+            )
+            .unwrap(),
+        );
+        let mut change = client.sdp_api();
+        change.add_media(
+            str0m::media::MediaKind::Video,
+            str0m::media::Direction::SendOnly,
+            None,
+            None,
+            None,
+        );
+        change.add_channel(crate::cast_webrtc::CONTROL_CHANNEL_LABEL.to_string());
+        let (offer, _pending) = change.apply().unwrap();
+
+        let answer_sdp = receiver
+            .accept_webrtc_offer(&offer.to_sdp_string(), "Sephira Chromebook")
+            .await
+            .expect("accept_webrtc_offer must return valid SDP answer");
+        assert!(answer_sdp.contains("m=video"), "answer must include video m-line");
+        assert!(answer_sdp.contains("H264"), "answer must negotiate H.264");
+        assert!(
+            receiver.active_webrtc.lock().await.is_some(),
+            "active WebRTC session must be tracked"
+        );
+
+        let stopped = receiver.stop().await;
+        assert!(!stopped.running);
+        assert!(
+            receiver.active_webrtc.lock().await.is_none(),
+            "stop() must tear down and clear active WebRTC session"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
