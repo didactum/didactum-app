@@ -84,16 +84,14 @@ fn push_learner_profile(prompt: &mut String, profile: Option<&LearnerProfile>) {
         return;
     };
     prompt.push_str(&format!(
-        "configured={}\nwho: {}\nwhere I live: {}\nwhat I'll use answers for: {}\nlevel: {}\nanswer length (chat only): {}\nsources: {}\nI hate: {}\nrisk: {}\nlanguage: {}\n",
+        "configured={}\nwho: {}\nwhere I live: {}\nwhat I'll use answers for: {}\nlevel: {}\nanswer length (chat only): {}\nI dislike: {}\nlanguage: {}\n",
         profile.configured,
         profile.who,
         profile.location,
         profile.use_case,
         profile.level,
         profile.answer_length,
-        profile.sources,
         profile.hates,
-        profile.risk,
         language_label(&profile.language),
     ));
     push_language_directive(prompt, resolve_locale(&profile.language));
@@ -288,6 +286,8 @@ mod tests {
         let with = build_system_prompt_with_profile(&LibraryOutline::default(), None, Some(&profile));
         assert!(with.starts_with(DIDACTUM_STATIC_SYSTEM_PROMPT));
         assert!(with.contains("[LEARNER PROFILE]\nconfigured=true\nwho: nurse, Dallas"));
+        assert!(!with.contains("tell me the odds"), "legacy risk/odds prompt residue must not be injected");
+        assert!(!with.contains("official sites first"), "legacy sources prompt residue must not be injected");
 
         // So must the syllabus: it follows the profile, ahead of the per-turn library snapshot.
         let outline = LibraryOutline {
