@@ -1,0 +1,58 @@
+# Didactum
+
+> Didactum turns a Mac into a single-purpose, offline-first learning studio powered by your local LLM. Instead of handing over answers to copy, Didactum builds interactive visual lessons, quizzes, flashcards, and a prerequisite concept graph — with LAN Cast, Teacher Sight, AirDrop ingestion, and password-locked Kiosk Mode.
+
+This file is the quick-reference map for AI coding agents and contributors working on `didactum/didactum-app`. For human contributor guidelines, see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Key Links
+
+- Repository: https://github.com/didactum/didactum-app
+- Releases & macOS Installer: https://github.com/didactum/didactum-app/releases/latest
+- Contributor Guide: [CONTRIBUTING.md](CONTRIBUTING.md)
+- Main README: [README.md](README.md)
+- Didactum Web & Open Lessons: https://didactum.org/llms.txt
+
+## Fast Verification Commands
+
+- Full CI gate: `scripts/dev.sh gate`
+- Web UI typecheck & tests: `npm --prefix web run typecheck && npm --prefix web test`
+- Study Kit runtime tests & gzip budget check: `npm --prefix runtime test`
+- Rust lint (zero warnings): `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`
+- Rust workspace tests: `CARGO_BUILD_JOBS=2 cargo test --workspace`
+- AirPlay sidecar tests: `CARGO_BUILD_JOBS=2 cargo test --manifest-path crates/airplay-bridge/Cargo.toml`
+- Hygiene scan (secrets, paths, CDNs, private IPs): `node scripts/check-hygiene.mjs`
+- Release build (macOS `.app`, `.dmg`, `hot-bundle.tar.gz`, `latest.json`): `CARGO_BUILD_JOBS=2 node scripts/distribute-local.mjs --dist`
+- Live MCP end-to-end verification (10 checks): `node scripts/verify-live-mcp.mjs`
+
+## Repository Architecture
+
+- `crates/protocol/`: Shared API types, `ExplainerKind`, `LinkRelation`, brand constants, and the strict offline CSP.
+- `crates/content/`: Content-addressed local blob store and loopback HTTP content server with Study Kit bootstrap injection.
+- `crates/db/`: SQLite knowledge base, FTS5 full-text search, SM-2 spaced repetition scheduler, syllabus manager, concept prerequisite graph, and single-file HTML export.
+- `crates/omlx/`: Apple Silicon hardware probe, benchmarked local model catalog (Gemma 4, Qwen, Inkling), oMLX installer, lifecycle supervisor, and model downloader/swapper.
+- `crates/tutor/`: Native macOS ingestion (PDFKit, Apple Vision ANE OCR, ImageIO HEIC/PNG/JPEG normalization, DOCX), OpenAI-compatible SSE streaming client (`client.rs`), tutor tool schemas/executors (`tools.rs`), HTML sanitizer (`sanitizer.rs`), and layered skills (`skills.rs`).
+- `crates/airplay-bridge/`: Standalone excluded Cargo workspace housing the AirPlay screen-mirroring sidecar (H.264 AVCC-to-Annex-B bridge over Unix domain socket).
+- `runtime/`: Sandboxed Study Kit JS/CSS (`didactum-deck`, quizzes, flashcards, plots, offline KaTeX). Total gzipped size must stay `<= 22,250 B`.
+- `src-tauri/`: Tauri v2 shell (`lib.rs`), command dispatcher (`commands.rs`), dual-stack LAN Cast receiver (`cast.rs`), Mac-to-Mac Cast sender (`cast_sender.rs`), Teacher Sight (`cast_sight.rs`), VideoToolbox H.264 decoder (`native/macos_video.m`, `video_decode.rs`), Kiosk Mode (`kiosk.rs`), live hot-updater (`updater.rs`), headless test server (`headless.rs`), and stdio MCP server (`bin/didactum_mcp.rs`).
+- `web/`: Preact Study Studio UI (`src/app.tsx`, `src/components/`, `src/hooks/`, `src/styles/`, `src/i18n/`), plus Vitest test suite (`tests/`).
+
+## Adding a New Local Inference Engine (Ollama, llama.cpp, LM Studio, vLLM)
+
+Didactum's tutor engine (`crates/tutor/src/engine.rs` + `crates/tutor/src/client.rs`) already speaks standard OpenAI-compatible `/v1/chat/completions` streaming SSE with tool calling and automatic vision-to-OCR fallback for text-only endpoints:
+
+1. Model discovery & lifecycle live in `crates/omlx/` (and provider selection in `src-tauri/src/commands.rs` + `src-tauri/src/state.rs`).
+2. External/CLI providers are exposed through `get_engines_status` / `set_inference_selection` (`web/src/lib/engines.ts` + `web/src/components/StudioMenu.tsx`).
+3. New backends should respect `offlineMode` (block non-loopback network fetches when Strict Offline Mode is enabled) and integrate with the shared endpoint vision capability cache (`crates/tutor/src/engine.rs`).
+
+## Key Invariants to Preserve
+
+- **Zero external URLs in explainers or Study Kit:** Strict offline CSP blocks external network loads inside sandboxed lessons.
+- **Study Kit gzip ceiling:** Keep `runtime.js + kit.js + kit.css <= 22,250 B` gzip (`npm --prefix runtime test` enforces this).
+- **Hygiene gate:** Never commit personal paths, private RFC1918 IP literals, internal hostnames, secrets, or CDN links (`node scripts/check-hygiene.mjs`).
+- **Scoped CSS:** Never add unscoped generic descendant selectors like `.waiting span` or `.active div` (`web/tests/cast-stage.test.tsx` checks all stylesheets).
+- **Kiosk security:** Commands that open System Settings, modify app settings, or apply updates must stay forbidden while Kiosk Mode is active.
+- **Test coverage:** Bug fixes should include a focused regression test in the existing crate or `web/tests/` file; never loosen or delete existing tests to pass CI.
+
+## Pull Request Style
+
+Keep PRs focused and easy to read. Drive-by fixes, hardware test reports (e.g., MacBook Neo / 8–16 GB Macs), new inference backends, and AI-assisted PRs are all welcome — no prior issue approval required. Include a short plain-English summary and the tests you ran.

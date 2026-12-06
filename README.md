@@ -33,11 +33,18 @@ searchable library. No account, no cloud, no data leaving the machine.
 ## What it does
 
 - **Local inference.** Didactum installs and supervises [oMLX](https://github.com/jundot/omlx) and
-  serves an MLX model sized to your Mac's memory (Qwen4 and Inkling families). Strict Offline Mode
-  is on by default: nothing is fetched behind the learner's back.
+  serves benchmarked MLX models sized to your Mac's memory (Gemma 4 12B, Qwen, and Inkling
+  families) — pick a model in the Studio menu and Didactum handles downloading and swapping
+  automatically. Strict Offline Mode keeps everything on-device.
 - **Study Kit explainers.** Ask a question or drop in a PDF, image, slide deck, Markdown or code,
   and the tutor builds a sandboxed interactive explainer: lessons, quizzes, flashcards, step-by-step
   walkthroughs and plots, with offline math rendering.
+- **Cast & Teacher Sight.** Receive AirPlay or browser screen casts from an iPad, iPhone,
+  Chromebook, or another Mac — or cast your Mac to another Didactum Mac on LAN. Teacher Sight
+  watches the board (with automatic Apple Vision ANE OCR fallback for text-only models) and guides
+  without handing over answers.
+- **First-run & on-demand Quick Tour.** New learners get a concise 4-step walkthrough on launch,
+  replayable anytime from the Studio menu.
 - **Syllabus-driven library.** Import a syllabus and every explainer files under canonical subjects
   and topics, linked to its prerequisites and indexed for full-text search (`⌘K`, with facets such
   as `sub:`, `kind:`, `tag:`, `due:today`, `mastery:low`). Flashcards are scheduled with SM-2
@@ -47,17 +54,26 @@ searchable library. No account, no cloud, no data leaving the machine.
 - **Multi-learner profiles.** Several learners can share one Mac — including in Kiosk Mode — each
   with their own library, conversations, mastery history, and learner profile (level, goals,
   preferred language, answer length).
-- **Kiosk Mode.** A password-locked, full-screen mode for classrooms and younger learners. In
-  classroom mode AirDrop prompts may appear over the lock; exam mode allows nothing but Didactum.
+- **Kiosk Mode.** A password-locked, full-screen mode that turns a student's Mac into a
+  single-purpose learning studio. In classroom mode AirDrop prompts may appear over the lock; exam
+  mode allows nothing but Didactum.
 - **AirDrop in and out.** Photos (HEIC, PNG, JPEG), PDFs and Word documents saved to Downloads
   appear in a queue at once, even mid-answer, ready to study. "Share Didactum (AirDrop)" sends
   the app itself to a nearby Mac, without any of the sender's chats or library.
-- **Silent, transparent self-updates.** New releases stage quietly in the background and swap in
-  on quit, system sleep, or idle time (including in Kiosk Mode) with automatic rollback if a build
-  fails to boot.
+- **Silent, transparent self-updates.** Live web updates hot-swap in place with zero restart;
+  native updates stage quietly in the background with automatic rollback if a build fails to boot.
 - **Opt-in PII-free diagnostics.** Anonymous hardware, inference, and crash reports are off until
   enabled and only sent when Strict Offline Mode is off.
 - **Portable.** Any explainer exports as a single self-contained `.html` file.
+
+## Community Requests & Contributing
+
+We'd love your help — PRs (including AI-assisted PRs) are warmly welcomed! See
+[**CONTRIBUTING.md**](CONTRIBUTING.md) and [**llms.txt**](llms.txt).
+
+- **Hardware testing:** Reports on **MacBook Neo** and 8–16 GB Apple Silicon Macs.
+- **More local inference engines:** Support for Ollama, `llama.cpp`, LM Studio, MLX-LM, vLLM, and
+  custom OpenAI-compatible servers alongside oMLX.
 
 ## Requirements
 
