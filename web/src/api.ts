@@ -9,6 +9,7 @@ import type {
   AgyStatus,
   AirDropArrival,
   AppUpdateReady,
+  AudioUtterance,
   CastFrameEvent,
   CastFramePayload,
   CastSightState,
@@ -134,6 +135,17 @@ export const dismissCastSight = (): Promise<CastSightState> =>
 
 export const clearCastSight = (): Promise<CastSightState> =>
   call<CastSightState>('cast_sight_clear');
+
+export const recordCastTranscript = (input: {
+  text: string;
+  source?: string;
+  isFinal?: boolean;
+  startedAtMs?: number;
+  endedAtMs?: number;
+}): Promise<AudioUtterance> => call<AudioUtterance>('cast_sight_transcript', input);
+
+export const getCastSpeechStatus = (): Promise<{ available: boolean }> =>
+  call<{ available: boolean }>('cast_speech_status');
 
 export const EVENTS = {
   tutor: `${BRAND.MSG_PREFIX}tutor-event`,
