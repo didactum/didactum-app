@@ -366,7 +366,7 @@ fn cmd_omlx_models(state: &Arc<AppState>) -> Result<Value, ApiError> {
             let supports_vision = state
                 .omlx
                 .base_url()
-                .map(|u| !tutor::is_known_text_only_endpoint(&u, &loaded_id))
+                .map(|u| !tutor::is_known_text_only_endpoint(&u, loaded_id))
                 .unwrap_or(true);
             models.insert(
                 0,
