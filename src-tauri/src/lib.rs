@@ -3,6 +3,7 @@ pub mod airdrop;
 pub mod airplay_bridge;
 pub mod cast;
 pub mod cast_sight;
+pub mod cast_webrtc;
 pub mod claude_cli;
 pub mod cli_sandbox;
 pub mod commands;
