@@ -549,3 +549,207 @@ async fn a_crash_hands_the_observer_the_last_30_log_lines() {
     assert!(lines.iter().any(|l| l == "boot step 39"));
     assert_eq!(supervisor.recent_logs(), *lines);
 }
+
+const SWAP_MOCK_OMLX: &str = r#"#!/usr/bin/env python3
+import http.server, json, os, socketserver, sys, threading
+
+t = threading.Timer(30, os._exit, [3])
+t.daemon = True
+t.start()
+
+argv = sys.argv[1:]
+if argv[:2] == ["serve", "--help"]:
+    print("usage: omlx serve")
+    sys.exit(0)
+host = argv[argv.index("--host") + 1]
+port = int(argv[argv.index("--port") + 1])
+base = argv[argv.index("--base-path") + 1]
+key = os.environ["OMLX_API_KEY"]
+state = {"loaded": ["model-a"]}
+log_path = os.path.join(base, "requests.jsonl")
+
+def record(method, path):
+    with open(log_path, "a") as f:
+        f.write(json.dumps({"method": method, "path": path}) + "\n")
+
+class H(http.server.BaseHTTPRequestHandler):
+    def reply(self, status, body):
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+    def do_GET(self):
+        if self.path == "/health":
+            self.reply(200, {"status": "healthy"})
+        elif self.headers.get("Authorization") != "Bearer " + key:
+            self.reply(401, {})
+        elif self.path == "/v1/models/status":
+            self.reply(200, {"models": [{"id": m, "loaded": True} for m in state["loaded"]]})
+        else:
+            self.reply(404, {})
+    def do_POST(self):
+        if self.headers.get("Authorization") != "Bearer " + key:
+            self.reply(401, {})
+            return
+        record("POST", self.path)
+        if self.path.startswith("/v1/models/") and self.path.endswith("/unload"):
+            mid = self.path[len("/v1/models/"):-len("/unload")]
+            state["loaded"] = [m for m in state["loaded"] if m != mid]
+            self.reply(200, {"status": "unloaded", "model": mid})
+        elif self.path.startswith("/v1/models/") and self.path.endswith("/load"):
+            mid = self.path[len("/v1/models/"):-len("/load")]
+            if mid not in state["loaded"]:
+                state["loaded"].append(mid)
+            self.reply(200, {"status": "loaded", "model": mid})
+        else:
+            self.reply(404, {})
+
+class S(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    daemon_threads = True
+
+S((host, port), H).serve_forever()
+"#;
+
+#[tokio::test]
+async fn set_active_model_auto_starts_and_unloads_previous_model_before_loading_new_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let base = root.join("base");
+    let models = root.join("models");
+    let binary = root.join("swap-mock-omlx");
+    script(&binary, SWAP_MOCK_OMLX);
+
+    let mut config = OmlxConfig::new(&base, &models);
+    config.port = 0;
+    config.binary_override = Some(binary);
+    let sup = OmlxSupervisor::new(config)
+        .with_timeouts(Duration::from_secs(30), Duration::from_millis(500));
+
+    // Auto-start: calling set_active_model while stopped launches managed oMLX and loads model-a.
+    assert!(!sup.status().running);
+    let status = sup.set_active_model("model-a").await.unwrap();
+    assert!(status.running);
+    assert_eq!(status.active_model.as_deref(), Some("model-a"));
+    assert_eq!(status.loaded_models, ["model-a"]);
+
+    // Switching from model-a -> model-b MUST unload model-a BEFORE loading model-b.
+    let status = sup.set_active_model("model-b").await.unwrap();
+    assert_eq!(status.active_model.as_deref(), Some("model-b"));
+    assert_eq!(status.loaded_models, ["model-b"]);
+
+    let reqs: Vec<String> = std::fs::read_to_string(base.join("requests.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap()["path"].as_str().unwrap().to_string())
+        .collect();
+    let unload_pos = reqs
+        .iter()
+        .position(|p| p == "/v1/models/model-a/unload")
+        .expect("must unload model-a before loading model-b");
+    let load_b_pos = reqs
+        .iter()
+        .position(|p| p == "/v1/models/model-b/load")
+        .expect("must load model-b");
+    assert!(
+        unload_pos < load_b_pos,
+        "unload ({unload_pos}) must happen before load ({load_b_pos}): {reqs:?}"
+    );
+
+    sup.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn set_active_model_retries_once_after_507_oom_by_unloading_previous_model() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let unloaded_a = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let events_srv = std::sync::Arc::clone(&events);
+    let unloaded_srv = std::sync::Arc::clone(&unloaded_a);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let ev = std::sync::Arc::clone(&events_srv);
+            let unloaded = std::sync::Arc::clone(&unloaded_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let first = head.lines().next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                let (code, reason, body) = match (method, path) {
+                    ("GET", "/health") => (200, "OK", r#"{"status":"healthy"}"#.to_string()),
+                    ("GET", "/v1/models/status") => {
+                        let loaded = if unloaded.load(std::sync::atomic::Ordering::SeqCst) {
+                            "model-b"
+                        } else {
+                            "model-a"
+                        };
+                        (
+                            200,
+                            "OK",
+                            format!(r#"{{"models":[{{"id":"{loaded}","loaded":true}}]}}"#),
+                        )
+                    }
+                    ("POST", "/v1/models/model-a/unload") => {
+                        ev.lock().unwrap().push("unload:model-a".to_string());
+                        unloaded.store(true, std::sync::atomic::Ordering::SeqCst);
+                        (200, "OK", r#"{"status":"unloaded"}"#.to_string())
+                    }
+                    ("POST", "/v1/models/model-b/load") => {
+                        if !unloaded.load(std::sync::atomic::Ordering::SeqCst) {
+                            ev.lock().unwrap().push("load:model-b:507".to_string());
+                            (
+                                507,
+                                "Insufficient Storage",
+                                r#"{"detail":"not enough memory while model-a is loaded"}"#
+                                    .to_string(),
+                            )
+                        } else {
+                            ev.lock().unwrap().push("load:model-b:200".to_string());
+                            (200, "OK", r#"{"status":"loaded"}"#.to_string())
+                        }
+                    }
+                    _ => (404, "Not Found", r#"{}"#.to_string()),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = OmlxConfig::new(root.path().join("base"), root.path().join("models"));
+    cfg.external_base_url = Some(base_url);
+    let sup = OmlxSupervisor::new(cfg);
+
+    // Seed initial active/loaded model as model-a.
+    let initial = sup.refresh_health().await;
+    assert_eq!(initial.active_model.as_deref(), Some("model-a"));
+
+    // Switching to model-b hits 507 first, unloads model-a, and succeeds on retry.
+    let switched = sup.set_active_model("model-b").await.unwrap();
+    assert_eq!(switched.active_model.as_deref(), Some("model-b"));
+    assert_eq!(switched.loaded_models, ["model-b"]);
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec!["load:model-b:507", "unload:model-a", "load:model-b:200"]
+    );
+}

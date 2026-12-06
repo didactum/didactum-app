@@ -16,7 +16,8 @@ use protocol::{HardwareProfile, OmlxStatus};
 use rand::RngCore;
 
 use crate::catalog::{
-    model_family, scan_models_dir, validate_model_dir, INKLING_FAMILY, QWEN4_FAMILY,
+    model_family, scan_models_dir, validate_model_dir, GEMMA4_FAMILY, INKLING_FAMILY, QWEN4_FAMILY,
+    QWEN_FAMILY,
 };
 use crate::discover::{
     self, discover_running_omlx, probe_candidates, DiscoveredServer, DiscoveryCandidate,
@@ -982,7 +983,12 @@ impl OmlxSupervisor {
                         state
                             .loaded_models
                             .iter()
-                            .find(|m| matches!(model_family(m), QWEN4_FAMILY | INKLING_FAMILY))
+                            .find(|m| {
+                                matches!(
+                                    model_family(m),
+                                    GEMMA4_FAMILY | QWEN4_FAMILY | QWEN_FAMILY | INKLING_FAMILY
+                                )
+                            })
                             .cloned()
                     })
                     .or_else(|| state.loaded_models.first().cloned());
@@ -1209,8 +1215,35 @@ impl OmlxSupervisor {
         Ok(self.status())
     }
 
-    /// Choose the model to serve. A running server loads it now (this can take
-    /// minutes); otherwise the choice is just recorded.
+    async fn best_effort_unload(server: &Server, model_id: &str) {
+        let path = format!("/v1/models/{}/unload", encode_segment(model_id));
+        match server
+            .call_within(Method::POST, &path, None, Duration::from_secs(30))
+            .await
+        {
+            Ok((200 | 404, _)) => {}
+            Ok((status, body)) => {
+                tracing::warn!(
+                    model = model_id,
+                    status,
+                    body = %body,
+                    "oMLX unload before model swap returned non-success status"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    model = model_id,
+                    %error,
+                    "oMLX unload before model swap failed"
+                );
+            }
+        }
+    }
+
+    /// Choose the model to serve. Auto-starts a stopped managed server when
+    /// installed, unloads previously loaded models to avoid HTTP 507 OOM on
+    /// constrained Macs, and loads `model_id`. When no binary is installed,
+    /// the choice is simply recorded.
     pub async fn set_active_model(&self, model_id: &str) -> Result<OmlxStatus> {
         if model_id.is_empty() || model_id.chars().any(char::is_control) {
             return Err(OmlxError::InvalidInput("invalid model id".into()));
@@ -1244,8 +1277,47 @@ impl OmlxSupervisor {
             drop(state);
             return Ok(self.status());
         }
+        // Auto-start managed oMLX if installed and currently stopped.
+        if !external && !self.status().running && self.binary().is_some() {
+            self.state().active_model = Some(model_id.to_string());
+            self.start().await?;
+        }
         let reachable = external || self.status().running;
         if let Some(server) = self.server().filter(|_| reachable) {
+            let (prev_active, to_unload) = {
+                let state = self.state();
+                let prev = state
+                    .active_model
+                    .clone()
+                    .filter(|m| !m.is_empty() && m != model_id)
+                    .or_else(|| {
+                        state
+                            .loaded_models
+                            .iter()
+                            .find(|m| !m.is_empty() && m.as_str() != model_id)
+                            .cloned()
+                    });
+                let mut others: Vec<String> = state
+                    .loaded_models
+                    .iter()
+                    .filter(|m| !m.is_empty() && m.as_str() != model_id)
+                    .cloned()
+                    .collect();
+                if let Some(prev_id) = &prev {
+                    if !others.iter().any(|m| m == prev_id) {
+                        others.push(prev_id.clone());
+                    }
+                }
+                (prev, others)
+            };
+
+            // Swap out previously loaded models on managed oMLX before loading the new one.
+            if !external {
+                for other in &to_unload {
+                    Self::best_effort_unload(&server, other).await;
+                }
+            }
+
             let path = format!("/v1/models/{}/load", encode_segment(model_id));
             let load = || server.call_within(Method::POST, &path, None, MODEL_LOAD_TIMEOUT);
             let mut answer = load().await?;
@@ -1253,6 +1325,13 @@ impl OmlxSupervisor {
                 // Added after the server started: rescan and try once more.
                 server.call(Method::POST, "/admin/api/reload", None).await?;
                 answer = load().await?;
+            }
+            // HTTP 507 OOM auto-swap retry (even on external servers).
+            if answer.0 == 507 {
+                if let Some(prev_id) = prev_active.as_deref() {
+                    Self::best_effort_unload(&server, prev_id).await;
+                    answer = load().await?;
+                }
             }
             let (status, body) = answer;
             let detail = body["detail"]
