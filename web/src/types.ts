@@ -456,3 +456,61 @@ export interface LibraryChanged {
   slug?: string;
   version?: number;
 }
+
+export interface CastStatus {
+  running: boolean;
+  port: number | null;
+  lanIp: string | null;
+  url: string | null;
+  pin: string | null;
+  sessionToken: string | null;
+  qrSvg: string | null;
+  connectedDevice: string | null;
+  lastFrameAt: number | null;
+  frameSeq: number;
+  width: number | null;
+  height: number | null;
+  sightEnabled: boolean;
+  captureIntervalSecs: number;
+  snapshotCount: number;
+  airplayReady: boolean;
+  dialReady: boolean;
+}
+
+export interface CastFrameEvent {
+  deviceName: string;
+  width: number | null;
+  height: number | null;
+  frameSeq: number;
+  capturedCount: number;
+  capturedNewSnapshot: boolean;
+  capturedAt: number;
+}
+
+export interface CastSnapshot {
+  id: string;
+  seq: number;
+  capturedAt: number;
+  deviceName: string;
+  mimeType: string;
+  sizeBytes: number;
+  changeScore: number;
+  path: string;
+  width?: number;
+  height?: number;
+}
+
+export interface CastFramePayload {
+  deviceName: string;
+  mimeType: string;
+  dataBase64: string;
+  frameSeq: number;
+  capturedAt: number;
+  width: number | null;
+  height: number | null;
+}
+
+export interface CastSnapshotData {
+  snapshot: CastSnapshot;
+  dataBase64: string;
+}

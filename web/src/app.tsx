@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
-import { call, errorText, subscribeEvents } from './api';
+import { call, errorText, getCastStatus, setCastSight, startCast, stopCast, subscribeEvents } from './api';
 import { askedByClick } from './channel';
 import { AirDropToast } from './components/AirDropToast';
+import { CastStage } from './components/CastStage';
 import { ChatPane } from './components/ChatPane';
 import { ConceptGraph } from './components/ConceptGraph';
 import { ExplainerStage, type StageTarget } from './components/ExplainerStage';
@@ -25,6 +26,7 @@ import { installErrorReporting } from './lib/telemetry';
 import { turnActive } from './lib/stream';
 import type {
   AirDropArrival,
+  CastStatus,
   ExplainerDetail,
   InstallProgress,
   KioskStatus,
@@ -133,6 +135,9 @@ function Studio(props: StudioProps) {
   const [learnersOpen, setLearnersOpen] = useState(false);
   const [arrivals, setArrivals] = useState<AirDropArrival[]>([]);
   const [allowAirdrop, setAllowAirdrop] = useState(true);
+  const [cast, setCast] = useState<CastStatus | null>(null);
+  const [castStageOpen, setCastStageOpen] = useState(false);
+  const [castFrameTick, setCastFrameTick] = useState(0);
   const locked = kiosk?.active === true;
   const { onKiosk } = props;
   useEffect(() => {
@@ -194,6 +199,7 @@ function Studio(props: StudioProps) {
 
   const openExplainer = useCallback((idOrSlug: string) => {
     setMode('studio');
+    setCastStageOpen(false);
     setTarget((current) => (current?.idOrSlug === idOrSlug ? current : { idOrSlug }));
   }, []);
 
@@ -245,8 +251,10 @@ function Studio(props: StudioProps) {
       // A reloaded WebView must come back locked, so the lock is read with everything else.
       call<KioskStatus>('kiosk_status').catch(() => null),
       call<LearnerProfile>('get_learner_profile').catch(() => null),
+      getCastStatus().catch(() => null),
     ]).then(
-      async ([settings, omlx, lock, profile]) => {
+      async ([settings, omlx, lock, profile, initialCast]) => {
+        if (initialCast) setCast(initialCast);
         if (profile) {
           profileRef.current = profile;
           const stored = matchLocale(profile.language) ?? 'en';
@@ -303,6 +311,15 @@ function Studio(props: StudioProps) {
         airdropReceived: (arrival) =>
           setArrivals((all) => (all.some((a) => a.id === arrival.id) ? all : [...all, arrival])),
         airdropWarning: ({ message }) => notify(message, 'bad'),
+        castStatus: (next) => {
+          setCast(next);
+          if (!next.running) setCastStageOpen(false);
+        },
+        castFrame: () => {
+          setCastFrameTick((n) => n + 1);
+          setMode('studio');
+          setCastStageOpen(true);
+        },
         languageChanged: ({ locale: next }) => {
           const matched = matchLocale(next);
           if (matched) setLocale(matched);
@@ -313,6 +330,7 @@ function Studio(props: StudioProps) {
           refreshStatus();
           fetchEngines().then((found) => found && setEngines(found), () => {});
           call<KioskStatus>('kiosk_status').then(applyKiosk, () => {});
+          getCastStatus().then((st) => st && setCast(st), () => {});
         },
       }),
     [libraryChanged, refreshStatus, applyKiosk],
@@ -450,6 +468,49 @@ function Studio(props: StudioProps) {
     call('share_app_via_airdrop').catch((reason) => notify(errorText(reason), 'bad'));
   };
 
+  const toggleCast = useCallback(() => {
+    if (cast?.running) {
+      stopCast().then(
+        (next) => {
+          setCast(next);
+          setCastStageOpen(false);
+        },
+        (reason) => notify(errorText(reason), 'bad'),
+      );
+    } else {
+      startCast().then(
+        (next) => {
+          setCast(next);
+          setMode('studio');
+          setTarget(null);
+          setExplainer(null);
+          setCastStageOpen(true);
+        },
+        (reason) => notify(errorText(reason), 'bad'),
+      );
+    }
+  }, [cast?.running]);
+
+  const updateCastSight = useCallback((enabled: boolean, intervalSecs?: number) => {
+    setCastSight(enabled, intervalSecs).then(
+      (next) => setCast(next),
+      (reason) => notify(errorText(reason), 'bad'),
+    );
+  }, []);
+
+  const sendOrPrefill = useCallback(
+    (prompt: string) => {
+      const busy = chat.turn?.status === 'streaming' || chat.turn?.status === 'stopping';
+      const engineReady = cliActive ? !offlineMode : aiStatus(status).state === 'ready';
+      if (!busy && engineReady) {
+        void chat.send(prompt);
+      } else {
+        chat.prefill(prompt);
+      }
+    },
+    [chat, cliActive, offlineMode, status],
+  );
+
   const changeAllowAirdrop = (allow: boolean) => {
     setAllowAirdrop(allow);
     call('update_settings', { kioskAllowAirdrop: allow }).catch((reason) => {
@@ -514,6 +575,19 @@ function Studio(props: StudioProps) {
             onSwitchLearner={() => setLearnersOpen(true)}
             onLearningProfile={() => setProfileOpen(true)}
             onToggleKiosk={toggleKiosk}
+            cast={cast}
+            onToggleCast={!locked || allowAirdrop ? toggleCast : undefined}
+            onOpenCastStage={
+              cast?.running
+                ? () => {
+                    setMode('studio');
+                    setTarget(null);
+                    setExplainer(null);
+                    setCastStageOpen(true);
+                  }
+                : undefined
+            }
+            onCastSight={!locked || allowAirdrop ? updateCastSight : undefined}
             onShare={!locked || allowAirdrop ? shareApp : undefined}
             onOpenSettings={openSetup}
           />
@@ -591,6 +665,23 @@ function Studio(props: StudioProps) {
                 onRepair={(prompt, source) => {
                   setFocus(false);
                   void chat.send(prompt, { activeExplainerId: source.id });
+                }}
+              />
+            ) : castStageOpen && cast?.running ? (
+              <CastStage
+                status={cast}
+                frameTick={castFrameTick}
+                tutorName={tutorName}
+                onClose={() => setCastStageOpen(false)}
+                onStop={toggleCast}
+                onToggleSight={updateCastSight}
+                onAskAboutScreen={() => {
+                  setFocus(false);
+                  sendOrPrefill(t('cast.askPrompt'));
+                }}
+                onBuildDeck={() => {
+                  setFocus(false);
+                  sendOrPrefill(t('cast.deckPrompt'));
                 }}
               />
             ) : (

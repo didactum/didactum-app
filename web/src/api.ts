@@ -9,6 +9,11 @@ import type {
   AgyStatus,
   AirDropArrival,
   AppUpdateReady,
+  CastFrameEvent,
+  CastFramePayload,
+  CastSnapshot,
+  CastSnapshotData,
+  CastStatus,
   ClaudeCliStatus,
   EngineProvider,
   EnginesStatus,
@@ -87,6 +92,32 @@ export const setInferenceSelection = (selection: {
   claudeEffort?: ReasoningEffort;
 }): Promise<AgyStatus> => call<AgyStatus>('set_inference_selection', selection);
 
+export const getCastStatus = (): Promise<CastStatus> => call<CastStatus>('cast_status');
+
+export const startCast = (port?: number): Promise<CastStatus> =>
+  call<CastStatus>('cast_start', port !== undefined ? { port } : {});
+
+export const stopCast = (): Promise<CastStatus> => call<CastStatus>('cast_stop');
+
+export const setCastSight = (enabled: boolean, captureIntervalSecs?: number): Promise<CastStatus> =>
+  call<CastStatus>('cast_set_sight_enabled', {
+    enabled,
+    ...(captureIntervalSecs !== undefined ? { captureIntervalSecs } : {}),
+  });
+
+export const getCastLatestFrame = (): Promise<CastFramePayload | null> =>
+  call<CastFramePayload | null>('cast_latest_frame');
+
+export const listCastSnapshots = (): Promise<CastSnapshot[]> =>
+  call<CastSnapshot[]>('cast_list_snapshots');
+
+export const getCastSnapshot = (id: string): Promise<CastSnapshotData> =>
+  call<CastSnapshotData>('cast_get_snapshot', { id });
+
+export const captureCastNow = (): Promise<CastSnapshot> => call<CastSnapshot>('cast_capture_now');
+
+export const clearCastSnapshots = (): Promise<CastStatus> => call<CastStatus>('cast_clear_snapshots');
+
 export const EVENTS = {
   tutor: `${BRAND.MSG_PREFIX}tutor-event`,
   install: `${BRAND.MSG_PREFIX}install-progress`,
@@ -100,6 +131,8 @@ export const EVENTS = {
   appUpdateReady: `${BRAND.MSG_PREFIX}app-update-ready`,
   profileSwitched: `${BRAND.MSG_PREFIX}profile-switched`,
   languageChanged: `${BRAND.MSG_PREFIX}language-changed`,
+  castStatus: `${BRAND.MSG_PREFIX}cast-status`,
+  castFrame: `${BRAND.MSG_PREFIX}cast-frame`,
 } as const;
 
 /** A native menu pick (`{ action: 'kiosk_toggle' }`) forwarded by the desktop shell. */
@@ -126,6 +159,10 @@ export interface EventHandlers {
   appUpdateReady?: (update: AppUpdateReady) => void;
   /** Another learner is active: everything learner-specific must be reloaded. */
   profileSwitched?: (event: { profile: ProfileSummary }) => void;
+  /** LAN Cast receiver state changed. */
+  castStatus?: (status: CastStatus) => void;
+  /** A new live frame arrived on the LAN Cast receiver. */
+  castFrame?: (frame: CastFrameEvent) => void;
   /** The stream dropped and came back, so events may have been missed. */
   reconnected?: () => void;
 }
@@ -145,6 +182,8 @@ export function subscribeEvents(handlers: EventHandlers): () => void {
     [EVENTS.appUpdateReady, handlers.appUpdateReady],
     [EVENTS.profileSwitched, handlers.profileSwitched],
     [EVENTS.languageChanged, handlers.languageChanged],
+    [EVENTS.castStatus, handlers.castStatus],
+    [EVENTS.castFrame, handlers.castFrame],
   ];
 
   if (isTauri()) {

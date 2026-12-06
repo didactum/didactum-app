@@ -18,11 +18,13 @@ use tutor::CancelToken;
 
 use crate::agy::{AgyManager, DEFAULT_EFFORT, PROVIDER_AGY, PROVIDER_OMLX};
 use crate::airdrop::{AirDropConfig, AirDropInbox};
+use crate::cast::{CastFrameEvent, CastReceiver, CastStatus};
 use crate::claude_cli::{ClaudeCliManager, DEFAULT_CLAUDE_MODEL, PROVIDER_CLAUDE};
 use crate::kiosk::KioskManager;
 use crate::profiles::{ActiveProfile, ProfileManager};
 use crate::telemetry::Telemetry;
 use crate::updater::Updater;
+pub use crate::cast::{EVENT_CAST_FRAME, EVENT_CAST_STATUS};
 pub use crate::kiosk::{EVENT_KIOSK_STATUS, EVENT_KIOSK_UNLOCK_REQUESTED};
 
 pub const EVENT_TUTOR: &str = "didactum:tutor-event";
@@ -82,6 +84,10 @@ pub enum AppEvent {
     ProfileSwitched(ProfileSummary),
     /// The learner's language changed (from Settings or from the tutor).
     LanguageChanged(protocol::locale::Locale),
+    /// LAN Cast receiver state changed (started, stopped, connected device, sight config).
+    CastStatus(CastStatus),
+    /// A new live frame arrived on the LAN Cast receiver.
+    CastFrame(CastFrameEvent),
 }
 
 impl AppEvent {
@@ -98,6 +104,8 @@ impl AppEvent {
             Self::AppUpdateReady { .. } => EVENT_APP_UPDATE_READY,
             Self::ProfileSwitched(_) => EVENT_PROFILE_SWITCHED,
             Self::LanguageChanged(_) => EVENT_LANGUAGE_CHANGED,
+            Self::CastStatus(_) => EVENT_CAST_STATUS,
+            Self::CastFrame(_) => EVENT_CAST_FRAME,
         }
     }
 
@@ -128,12 +136,17 @@ impl AppEvent {
             Self::AppUpdateReady { version, notes } => json!({ "version": version, "notes": notes }),
             Self::ProfileSwitched(profile) => json!({ "profile": profile }),
             Self::LanguageChanged(locale) => json!({ "locale": locale.code, "dir": locale.dir() }),
+            Self::CastStatus(s) => serde_json::to_value(s).unwrap_or_else(|_| json!({})),
+            Self::CastFrame(f) => serde_json::to_value(f).unwrap_or_else(|_| json!({})),
         }
     }
 
     /// Something a learner did, even when it reached Didactum from outside (an AirDrop).
     pub fn is_learner_activity(&self) -> bool {
-        matches!(self, Self::AirDropReceived { .. } | Self::ProfileSwitched(_))
+        matches!(
+            self,
+            Self::AirDropReceived { .. } | Self::ProfileSwitched(_) | Self::CastFrame(_)
+        )
     }
 
     pub fn library_changed(
@@ -304,6 +317,8 @@ pub struct AppState {
     /// Files announced to the UI; touched only by the AirDrop watcher and `ingest_airdrop_file`.
     pub airdrop: Arc<AirDropInbox>,
     airdrop_watcher: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Opt-in LAN screencast / AirPlay / DIAL receiver + periodic Teacher-Sight snapshots.
+    pub cast: Arc<CastReceiver>,
     /// When a learner last did something in Didactum (ms since the epoch).
     last_activity_ms: AtomicI64,
     /// Seconds since anyone touched the keyboard or mouse, from the OS (the macOS shim).
@@ -426,6 +441,11 @@ impl AppState {
 
         showings.set_locale(&crate::tutor_host::load_learner_profile(&profiles.active().db).language);
 
+        let cast_dir = profiles
+            .profile_dir(&profiles.active().id)
+            .join("cast_snapshots");
+        let cast = Arc::new(CastReceiver::new(cast_dir, event_tx.clone()));
+
         Ok(Self {
             data_dir: config.data_dir,
             omlx_dir,
@@ -450,6 +470,7 @@ impl AppState {
             showing_tokens: Mutex::new(HashMap::new()),
             airdrop: Arc::new(AirDropInbox::default()),
             airdrop_watcher: Mutex::new(None),
+            cast,
             last_activity_ms: AtomicI64::new(now_ms()),
             system_idle_probe: OnceLock::new(),
             sleep_notify: tokio::sync::Notify::new(),
@@ -645,6 +666,11 @@ impl AppState {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+        self.cast.switch_snapshots_dir(
+            self.profiles
+                .profile_dir(&summary.id)
+                .join("cast_snapshots"),
+        );
         // The language is the learner's own: pages, the menu bar and the UI follow the new one.
         self.set_learner_language(&crate::tutor_host::load_learner_profile(&self.db()).language);
         Ok(summary)
@@ -808,6 +834,7 @@ impl AppState {
         {
             watcher.abort();
         }
+        self.cast.stop().await;
         let tokens: Vec<CancelToken> = {
             let mut turns = self
                 .active_turns

@@ -1,0 +1,644 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Didactum Cast</title>
+<style>
+  :root {
+    --bg: #15251f;
+    --panel: #1d3129;
+    --card: #243b32;
+    --line: rgba(245, 241, 232, 0.14);
+    --ink: #f5f1e8;
+    --muted: rgba(245, 241, 232, 0.7);
+    --accent: #f7d16c;
+    --on-accent: #15251f;
+    --good: #6ee7b7;
+    --bad: #fca5a5;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100dvh;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--ink);
+    display: flex;
+    justify-content: center;
+    padding: max(16px, env(safe-area-inset-top)) 16px max(24px, env(safe-area-inset-bottom));
+  }
+  .shell {
+    width: min(560px, 100%);
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .brand h1 {
+    margin: 0;
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+  .brand p {
+    margin: 2px 0 0;
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    font-size: 12px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .pill.live {
+    color: var(--good);
+    border-color: rgba(110, 231, 183, 0.4);
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--muted);
+  }
+  .pill.live .dot {
+    background: var(--good);
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .row {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+  }
+  @media (max-width: 440px) {
+    .row { grid-template-columns: 1fr; }
+  }
+  label {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  input[type="text"] {
+    width: 100%;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+    background: var(--card);
+    color: var(--ink);
+    font-size: 16px;
+    font-weight: 600;
+    outline: none;
+  }
+  input[type="text"]:focus {
+    border-color: var(--accent);
+  }
+  #pin {
+    letter-spacing: 0.24em;
+    font-variant-numeric: tabular-nums;
+    text-align: center;
+  }
+  .actions {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+  @media (max-width: 440px) {
+    .actions { grid-template-columns: 1fr; }
+  }
+  button {
+    appearance: none;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 11px 12px;
+    background: var(--card);
+    color: var(--ink);
+    font-size: 13.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: opacity 120ms ease, border-color 120ms ease, transform 80ms ease;
+  }
+  button:hover:not(:disabled) {
+    border-color: var(--accent);
+  }
+  button:active:not(:disabled) {
+    transform: translateY(1px);
+  }
+  button:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+  button.primary {
+    background: var(--accent);
+    color: var(--on-accent);
+    border-color: var(--accent);
+  }
+  button.danger {
+    border-color: rgba(252, 165, 165, 0.4);
+    color: var(--bad);
+  }
+  .dropzone {
+    border: 1.5px dashed var(--line);
+    border-radius: 12px;
+    padding: 18px 14px;
+    text-align: center;
+    font-size: 13px;
+    color: var(--muted);
+    background: rgba(0, 0, 0, 0.12);
+    cursor: pointer;
+  }
+  .dropzone.drag {
+    border-color: var(--accent);
+    color: var(--ink);
+    background: rgba(247, 209, 108, 0.1);
+  }
+  .preview-wrap {
+    position: relative;
+    border-radius: 12px;
+    overflow: hidden;
+    background: #0d1713;
+    border: 1px solid var(--line);
+    aspect-ratio: 16 / 10;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .preview-wrap video,
+  .preview-wrap img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: none;
+  }
+  .preview-wrap video.show,
+  .preview-wrap img.show {
+    display: block;
+  }
+  .placeholder {
+    font-size: 13px;
+    color: var(--muted);
+    padding: 16px;
+    text-align: center;
+  }
+  .bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .bar-group {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .meta {
+    font-size: 12px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .status-msg {
+    min-height: 18px;
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+  .status-msg.err {
+    color: var(--bad);
+  }
+  .status-msg.ok {
+    color: var(--good);
+  }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<main class="shell">
+  <header>
+    <div class="brand">
+      <svg width="30" height="30" viewBox="0 0 32 32" aria-hidden="true">
+        <rect x="1" y="2" width="30" height="25" rx="4" fill="#6B4F37"/>
+        <rect x="3.5" y="4.5" width="25" height="20" rx="2" fill="#15251F"/>
+        <path d="M12 9.5v10M12 9.7c6.2-.6 9.4 1.6 9.3 4.9-.1 3.4-3.2 5.4-9.1 4.9" fill="none" stroke="#F7D16C" stroke-width="2.3" stroke-linecap="round"/>
+        <rect x="4" y="27" width="24" height="2.4" rx="1.2" fill="#6B4F37"/>
+      </svg>
+      <div>
+        <h1>Didactum Cast</h1>
+        <p>Local Wi-Fi screen, camera &amp; slide cast</p>
+      </div>
+    </div>
+    <span class="pill" id="live-pill"><span class="dot"></span><span id="live-label">Ready</span></span>
+  </header>
+
+  <section class="card">
+    <div class="row">
+      <label>
+        <span>6-digit PIN</span>
+        <input id="pin" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000000">
+      </label>
+      <label>
+        <span>Device name</span>
+        <input id="device" type="text" maxlength="48" placeholder="My Device">
+      </label>
+    </div>
+
+    <div class="actions">
+      <button id="btn-screen" class="primary" type="button">Share Screen</button>
+      <button id="btn-camera" type="button">Document Cam</button>
+      <button id="btn-photo" type="button">Send Photo</button>
+    </div>
+
+    <input id="file-input" class="hidden" type="file" accept="image/*" multiple>
+    <div id="dropzone" class="dropzone" tabindex="0" role="button">
+      Tap to pick photos / slides, drop images here, or paste from clipboard
+    </div>
+
+    <div id="status" class="status-msg" role="status" aria-live="polite"></div>
+  </section>
+
+  <section class="card">
+    <div class="preview-wrap">
+      <video id="video" playsinline muted autoplay></video>
+      <img id="still" alt="Current cast preview">
+      <div id="placeholder" class="placeholder">Choose Screen Share, Document Cam, or a Photo to begin casting to Didactum.</div>
+    </div>
+
+    <div class="bar">
+      <div class="bar-group">
+        <button id="btn-flip" class="hidden" type="button">Flip Camera</button>
+        <button id="btn-prev" class="hidden" type="button">Prev Slide</button>
+        <button id="btn-next" class="hidden" type="button">Next Slide</button>
+        <button id="btn-pause" class="hidden" type="button">Pause</button>
+      </div>
+      <div class="bar-group">
+        <span id="meta" class="meta">0 frames sent</span>
+        <button id="btn-stop" class="danger hidden" type="button">Disconnect</button>
+      </div>
+    </div>
+  </section>
+</main>
+
+<canvas id="canvas" class="hidden"></canvas>
+
+<script>
+(function () {
+  var pinEl = document.getElementById('pin');
+  var deviceEl = document.getElementById('device');
+  var btnScreen = document.getElementById('btn-screen');
+  var btnCamera = document.getElementById('btn-camera');
+  var btnPhoto = document.getElementById('btn-photo');
+  var btnFlip = document.getElementById('btn-flip');
+  var btnPrev = document.getElementById('btn-prev');
+  var btnNext = document.getElementById('btn-next');
+  var btnPause = document.getElementById('btn-pause');
+  var btnStop = document.getElementById('btn-stop');
+  var fileInput = document.getElementById('file-input');
+  var dropzone = document.getElementById('dropzone');
+  var video = document.getElementById('video');
+  var still = document.getElementById('still');
+  var placeholder = document.getElementById('placeholder');
+  var statusEl = document.getElementById('status');
+  var metaEl = document.getElementById('meta');
+  var livePill = document.getElementById('live-pill');
+  var liveLabel = document.getElementById('live-label');
+  var canvas = document.getElementById('canvas');
+  var ctx = canvas.getContext('2d');
+
+  var MAX_DIM = 1280;
+  var FRAME_INTERVAL_MS = 350;
+  var stream = null;
+  var facingMode = 'environment';
+  var mode = 'idle'; // idle | screen | camera | photo
+  var paused = false;
+  var sending = false;
+  var timer = null;
+  var framesSent = 0;
+  var slides = [];
+  var slideIndex = 0;
+
+  function detectDeviceName() {
+    var ua = navigator.userAgent || '';
+    if (/iPad/i.test(ua)) return 'iPad';
+    if (/iPhone/i.test(ua)) return 'iPhone';
+    if (/CrOS/i.test(ua)) return 'Chromebook';
+    if (/Android/i.test(ua)) return 'Android';
+    if (/Macintosh/i.test(ua)) return 'Mac';
+    if (/Windows/i.test(ua)) return 'Windows PC';
+    return 'Web Device';
+  }
+
+  function setStatus(msg, cls) {
+    statusEl.textContent = msg || '';
+    statusEl.className = 'status-msg' + (cls ? ' ' + cls : '');
+  }
+
+  function setLive(active, label) {
+    livePill.className = active ? 'pill live' : 'pill';
+    liveLabel.textContent = label || (active ? 'Casting' : 'Ready');
+  }
+
+  function updateControls() {
+    var active = mode !== 'idle';
+    btnStop.classList.toggle('hidden', !active);
+    btnPause.classList.toggle('hidden', mode !== 'screen' && mode !== 'camera');
+    btnFlip.classList.toggle('hidden', mode !== 'camera');
+    var multi = mode === 'photo' && slides.length > 1;
+    btnPrev.classList.toggle('hidden', !multi);
+    btnNext.classList.toggle('hidden', !multi);
+    btnPause.textContent = paused ? 'Resume' : 'Pause';
+    metaEl.textContent = framesSent + (framesSent === 1 ? ' frame sent' : ' frames sent') +
+      (multi ? ' · Slide ' + (slideIndex + 1) + '/' + slides.length : '');
+  }
+
+  function getPin() {
+    return (pinEl.value || '').replace(/\D/g, '').slice(0, 6);
+  }
+
+  function requirePin() {
+    var pin = getPin();
+    if (pin.length !== 6) {
+      setStatus('Enter the 6-digit PIN shown in Didactum.', 'err');
+      pinEl.focus();
+      return null;
+    }
+    return pin;
+  }
+
+  function stopStreamOnly() {
+    if (timer) { clearTimeout(timer); timer = null; }
+    if (stream) {
+      stream.getTracks().forEach(function (t) { t.stop(); });
+      stream = null;
+    }
+    video.srcObject = null;
+    video.classList.remove('show');
+  }
+
+  async function disconnect(notifyServer) {
+    stopStreamOnly();
+    still.classList.remove('show');
+    placeholder.classList.remove('hidden');
+    mode = 'idle';
+    paused = false;
+    setLive(false, 'Ready');
+    updateControls();
+    if (notifyServer) {
+      var pin = getPin();
+      if (pin.length === 6) {
+        try {
+          await fetch('/api/cast/disconnect', {
+            method: 'POST',
+            headers: { 'X-Cast-Pin': pin, 'X-Cast-Device': deviceEl.value || detectDeviceName() }
+          });
+        } catch (_) {}
+      }
+      setStatus('Disconnected.', '');
+    }
+  }
+
+  async function sendBlob(blob) {
+    var pin = requirePin();
+    if (!pin) return false;
+    var device = (deviceEl.value || detectDeviceName()).trim().slice(0, 48);
+    var resp = await fetch('/api/cast/frame', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'image/jpeg',
+        'X-Cast-Pin': pin,
+        'X-Cast-Device': device
+      },
+      body: blob
+    });
+    if (resp.status === 401) {
+      setStatus('Wrong PIN. Check the 6-digit code in Didactum.', 'err');
+      return false;
+    }
+    if (!resp.ok) {
+      setStatus('Send failed (' + resp.status + ').', 'err');
+      return false;
+    }
+    framesSent += 1;
+    updateControls();
+    return true;
+  }
+
+  function drawScaled(source, sw, sh) {
+    if (!sw || !sh) return null;
+    var scale = Math.min(1, MAX_DIM / Math.max(sw, sh));
+    var w = Math.max(1, Math.round(sw * scale));
+    var h = Math.max(1, Math.round(sh * scale));
+    canvas.width = w;
+    canvas.height = h;
+    ctx.drawImage(source, 0, 0, w, h);
+    return new Promise(function (resolve) {
+      canvas.toBlob(function (blob) { resolve(blob); }, 'image/jpeg', 0.72);
+    });
+  }
+
+  async function pumpVideoFrame() {
+    if (!stream || (mode !== 'screen' && mode !== 'camera')) return;
+    if (!paused && !sending && video.readyState >= 2 && video.videoWidth > 0) {
+      sending = true;
+      try {
+        var blob = await drawScaled(video, video.videoWidth, video.videoHeight);
+        if (blob) {
+          var ok = await sendBlob(blob);
+          if (!ok) {
+            await disconnect(false);
+            sending = false;
+            return;
+          }
+        }
+      } catch (e) {
+        setStatus('Connection lost: ' + (e && e.message ? e.message : String(e)), 'err');
+      }
+      sending = false;
+    }
+    if (stream) {
+      timer = setTimeout(pumpVideoFrame, FRAME_INTERVAL_MS);
+    }
+  }
+
+  async function startScreenShare() {
+    if (!requirePin()) return;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+      setStatus('Screen share is not supported in this browser — use Document Cam or Send Photo instead.', 'err');
+      return;
+    }
+    await disconnect(false);
+    try {
+      stream = await navigator.mediaDevices.getDisplayMedia({
+        video: { frameRate: { ideal: 5, max: 10 }, width: { ideal: 1280 } },
+        audio: false
+      });
+      var track = stream.getVideoTracks()[0];
+      if (track) track.onended = function () { void disconnect(true); };
+      video.srcObject = stream;
+      video.classList.add('show');
+      placeholder.classList.add('hidden');
+      mode = 'screen';
+      paused = false;
+      setLive(true, 'Sharing Screen');
+      setStatus('Casting screen to Didactum.', 'ok');
+      updateControls();
+      void pumpVideoFrame();
+    } catch (e) {
+      setStatus('Screen share cancelled.', '');
+    }
+  }
+
+  async function startCamera() {
+    if (!requirePin()) return;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setStatus('Camera access is unavailable here — use Send Photo instead.', 'err');
+      return;
+    }
+    await disconnect(false);
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: facingMode }, width: { ideal: 1280 } },
+        audio: false
+      });
+      video.srcObject = stream;
+      video.classList.add('show');
+      placeholder.classList.add('hidden');
+      mode = 'camera';
+      paused = false;
+      setLive(true, 'Document Cam');
+      setStatus('Streaming camera to Didactum.', 'ok');
+      updateControls();
+      void pumpVideoFrame();
+    } catch (e) {
+      setStatus('Could not access camera: ' + (e && e.message ? e.message : String(e)), 'err');
+    }
+  }
+
+  async function sendImageFile(file) {
+    if (!requirePin()) return;
+    var url = URL.createObjectURL(file);
+    try {
+      var img = new Image();
+      await new Promise(function (resolve, reject) {
+        img.onload = resolve;
+        img.onerror = reject;
+        img.src = url;
+      });
+      var blob = await drawScaled(img, img.naturalWidth, img.naturalHeight);
+      if (!blob) throw new Error('Could not encode image');
+      var ok = await sendBlob(blob);
+      if (ok) {
+        still.src = url;
+        still.classList.add('show');
+        placeholder.classList.add('hidden');
+        mode = 'photo';
+        setLive(true, 'Photo Cast');
+        setStatus('Sent ' + (file.name || 'image') + ' to Didactum.', 'ok');
+        updateControls();
+      } else {
+        URL.revokeObjectURL(url);
+      }
+    } catch (e) {
+      URL.revokeObjectURL(url);
+      setStatus('Could not read image.', 'err');
+    }
+  }
+
+  async function handleFiles(fileList) {
+    var imgs = Array.prototype.filter.call(fileList || [], function (f) {
+      return f && f.type && f.type.indexOf('image/') === 0;
+    });
+    if (!imgs.length) return;
+    stopStreamOnly();
+    slides = imgs;
+    slideIndex = 0;
+    await sendImageFile(slides[0]);
+  }
+
+  // Initialize from ?pin= query parameter.
+  var params = new URLSearchParams(window.location.search);
+  var urlPin = (params.get('pin') || '').replace(/\D/g, '').slice(0, 6);
+  if (urlPin) pinEl.value = urlPin;
+  deviceEl.value = detectDeviceName();
+
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+    btnScreen.disabled = true;
+    btnScreen.title = 'Not supported on this mobile browser — use Document Cam or Send Photo';
+  }
+
+  btnScreen.addEventListener('click', function () { void startScreenShare(); });
+  btnCamera.addEventListener('click', function () { void startCamera(); });
+  btnPhoto.addEventListener('click', function () { fileInput.click(); });
+  dropzone.addEventListener('click', function () { fileInput.click(); });
+  dropzone.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fileInput.click(); }
+  });
+  fileInput.addEventListener('change', function () {
+    void handleFiles(fileInput.files);
+    fileInput.value = '';
+  });
+  dropzone.addEventListener('dragover', function (e) { e.preventDefault(); dropzone.classList.add('drag'); });
+  dropzone.addEventListener('dragleave', function () { dropzone.classList.remove('drag'); });
+  dropzone.addEventListener('drop', function (e) {
+    e.preventDefault();
+    dropzone.classList.remove('drag');
+    if (e.dataTransfer && e.dataTransfer.files) void handleFiles(e.dataTransfer.files);
+  });
+  window.addEventListener('paste', function (e) {
+    var items = e.clipboardData && e.clipboardData.files;
+    if (items && items.length) void handleFiles(items);
+  });
+  btnFlip.addEventListener('click', function () {
+    facingMode = facingMode === 'environment' ? 'user' : 'environment';
+    void startCamera();
+  });
+  btnPrev.addEventListener('click', function () {
+    if (!slides.length) return;
+    slideIndex = (slideIndex - 1 + slides.length) % slides.length;
+    void sendImageFile(slides[slideIndex]);
+  });
+  btnNext.addEventListener('click', function () {
+    if (!slides.length) return;
+    slideIndex = (slideIndex + 1) % slides.length;
+    void sendImageFile(slides[slideIndex]);
+  });
+  btnPause.addEventListener('click', function () {
+    paused = !paused;
+    setLive(!paused, paused ? 'Paused' : (mode === 'camera' ? 'Document Cam' : 'Sharing Screen'));
+    updateControls();
+  });
+  btnStop.addEventListener('click', function () { void disconnect(true); });
+  window.addEventListener('beforeunload', function () {
+    var pin = getPin();
+    if (mode !== 'idle' && pin.length === 6 && navigator.sendBeacon) {
+      navigator.sendBeacon('/api/cast/disconnect?pin=' + encodeURIComponent(pin));
+    }
+  });
+})();
+</script>
+</body>
+</html>

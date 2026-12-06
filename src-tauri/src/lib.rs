@@ -1,5 +1,6 @@
 pub mod agy;
 pub mod airdrop;
+pub mod cast;
 pub mod claude_cli;
 pub mod cli_sandbox;
 pub mod commands;
@@ -224,6 +225,7 @@ async fn finish(state: &Arc<AppState>) {
     let quitting_with_update = !state.updater_relaunching.load(Ordering::SeqCst)
         && state.updater.ready().is_some();
     if quitting_with_update {
+        state.cast.stop().await;
         if let Ok(exe) = std::env::current_exe().and_then(|p| p.canonicalize()) {
             match commands::apply_staged_update(state, updater::Trigger::Quit, &exe).await {
                 Ok(applied) => {
@@ -490,6 +492,15 @@ pub fn run() {
             commands::share_app_via_airdrop,
             commands::send_chat_message,
             commands::stop_chat_generation,
+            commands::cast_status,
+            commands::cast_start,
+            commands::cast_stop,
+            commands::cast_set_sight_enabled,
+            commands::cast_latest_frame,
+            commands::cast_list_snapshots,
+            commands::cast_get_snapshot,
+            commands::cast_capture_now,
+            commands::cast_clear_snapshots,
             commands::telemetry_record_explainer,
             commands::telemetry_report_frontend_error,
         ])
