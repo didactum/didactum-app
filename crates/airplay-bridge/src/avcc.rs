@@ -74,15 +74,14 @@ pub fn avcc_config_to_annexb(avcc: &[u8]) -> Option<(usize, Vec<u8>)> {
 /// Converts a sequence of big-endian `nal_len_size`-byte length-prefixed AVCC NAL units
 /// into an Annex-B byte stream (`00 00 00 01` + NALU).
 ///
-/// Data that already starts with a 4-byte (`00 00 00 01`) or 3-byte (`00 00 01`) Annex-B
-/// start code is passed through unchanged. Truncated trailing NALs are stopped safely without
-/// panicking while preserving any valid preceding NALs.
+/// Strict AVCC framing is attempted first so a 4-byte length prefix for a 256..=511 byte NAL
+/// (`00 00 01 XX`) is NEVER misclassified as a 3-byte Annex-B start code. Only when strict AVCC
+/// parsing does not consume the payload cleanly does an already-Annex-B buffer pass through
+/// unchanged. Truncated trailing NALs are stopped safely without panicking while preserving any
+/// valid preceding NALs.
 pub fn avcc_payload_to_annexb(payload: &[u8], nal_len_size: usize) -> Vec<u8> {
     if payload.is_empty() {
         return Vec::new();
-    }
-    if payload.starts_with(&ANNEXB_START_CODE_4) || payload.starts_with(&ANNEXB_START_CODE_3) {
-        return payload.to_vec();
     }
     if !(1..=4).contains(&nal_len_size) {
         return Vec::new();
@@ -90,7 +89,12 @@ pub fn avcc_payload_to_annexb(payload: &[u8], nal_len_size: usize) -> Vec<u8> {
 
     let mut out = Vec::with_capacity(payload.len() + 16);
     let mut pos = 0usize;
-    while pos + nal_len_size <= payload.len() {
+    let mut exact_avcc = true;
+    while pos < payload.len() {
+        if pos + nal_len_size > payload.len() {
+            exact_avcc = false;
+            break;
+        }
         let mut nal_len = 0usize;
         for &b in &payload[pos..pos + nal_len_size] {
             nal_len = (nal_len << 8) | usize::from(b);
@@ -101,12 +105,21 @@ pub fn avcc_payload_to_annexb(payload: &[u8], nal_len_size: usize) -> Vec<u8> {
             continue;
         }
         if pos.checked_add(nal_len).is_none_or(|end| end > payload.len()) {
+            exact_avcc = false;
             break;
         }
 
         out.extend_from_slice(&ANNEXB_START_CODE_4);
         out.extend_from_slice(&payload[pos..pos + nal_len]);
         pos += nal_len;
+    }
+
+    if exact_avcc && !out.is_empty() {
+        return out;
+    }
+
+    if payload.starts_with(&ANNEXB_START_CODE_4) || payload.starts_with(&ANNEXB_START_CODE_3) {
+        return payload.to_vec();
     }
 
     out
@@ -300,5 +313,31 @@ mod tests {
         // Non-IDR P-frame (type 1) — should NOT prepend SPS/PPS.
         let p_frame = vec![0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x22];
         assert_eq!(prepend_sps_pps_if_idr(p_frame.clone(), &sps_pps), p_frame);
+    }
+
+    #[test]
+    fn avcc_payload_does_not_misclassify_256_to_511_byte_nals_as_annexb() {
+        // Any 4-byte AVCC NAL length in 256..=511 begins with `00 00 01 XX`, which shares a
+        // 3-byte prefix with Annex-B (`00 00 01`). Small static-screen P-frames hit this range
+        // constantly on AirPlay mirroring and MUST be converted cleanly to 4-byte Annex-B.
+        for nal_len in [256usize, 300, 511] {
+            let mut nal = vec![0x41u8; nal_len];
+            nal[1] = 0x9A;
+            nal[nal_len - 1] = 0x80;
+
+            let mut avcc = Vec::with_capacity(4 + nal_len);
+            avcc.extend_from_slice(&(nal_len as u32).to_be_bytes());
+            avcc.extend_from_slice(&nal);
+            assert!(
+                avcc.starts_with(&[0x00, 0x00, 0x01]),
+                "precondition: length {nal_len} must start with 00 00 01"
+            );
+
+            let annexb = avcc_payload_to_annexb(&avcc, 4);
+            let mut expected = Vec::with_capacity(4 + nal_len);
+            expected.extend_from_slice(&ANNEXB_START_CODE_4);
+            expected.extend_from_slice(&nal);
+            assert_eq!(annexb, expected, "failed for AVCC NAL length {nal_len}");
+        }
     }
 }

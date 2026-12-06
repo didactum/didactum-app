@@ -354,13 +354,19 @@ export function CastStage(props: CastStageProps) {
       return;
     }
     drawLatestFrame();
-    const poll = window.setInterval(drawLatestFrame, 500);
+    const poll = window.setInterval(drawLatestFrame, 250);
     return () => {
       window.clearInterval(poll);
       fetchAbortRef.current?.abort();
       fetchAbortRef.current = null;
     };
-  }, [showLiveCanvas, liveFrameBaseUrl, status.frameSeq, frameTick, drawLatestFrame, clearCanvas]);
+  }, [showLiveCanvas, liveFrameBaseUrl, drawLatestFrame, clearCanvas]);
+
+  // Trigger a latest-frame-wins redraw on incoming frame ticks WITHOUT aborting an in-flight fetch.
+  useEffect(() => {
+    if (!showLiveCanvas || !liveFrameBaseUrl) return;
+    drawLatestFrame();
+  }, [showLiveCanvas, liveFrameBaseUrl, status.frameSeq, frameTick, drawLatestFrame]);
 
   // Always clean up canvas & abort fetches on unmount.
   useEffect(() => () => clearCanvas(), [clearCanvas]);
@@ -569,7 +575,7 @@ export function CastStage(props: CastStageProps) {
 
   return (
     <section
-      class={`cast-stage ${hasScreen ? 'live' : 'waiting'}`}
+      class={`cast-stage ${hasScreen ? 'live' : 'cast-idle'}`}
       aria-label={t('cast.receive')}
     >
       <header class="cast-head">
@@ -626,7 +632,7 @@ export function CastStage(props: CastStageProps) {
         </div>
       </header>
 
-      <div class={`cast-viewport ${hasScreen ? 'live' : 'waiting'}`}>
+      <div class={`cast-viewport ${hasScreen ? 'live' : 'cast-idle'}`}>
         {mode === 'send' ? (
           isSending ? (
             <div class="cast-send-live-card" data-testid="cast-send-live">

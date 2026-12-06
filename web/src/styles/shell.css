@@ -691,13 +691,13 @@ button.tool-pill:hover {
   background: var(--accent-soft);
 }
 
-.waiting {
+.chat-waiting {
   display: flex;
   gap: 5px;
   padding: 6px 0;
 }
 
-.waiting span {
+.chat-waiting span {
   width: 6px;
   height: 6px;
   border-radius: 50%;
@@ -705,11 +705,11 @@ button.tool-pill:hover {
   animation: breathe 0.7s ease-in-out infinite alternate;
 }
 
-.waiting span:nth-child(2) {
+.chat-waiting span:nth-child(2) {
   animation-delay: 0.2s;
 }
 
-.waiting span:nth-child(3) {
+.chat-waiting span:nth-child(3) {
   animation-delay: 0.4s;
 }
 
@@ -2193,6 +2193,7 @@ button.studio-row:hover:not(:disabled) {
   gap: 5px;
   font-size: 12px;
   font-weight: 600;
+  white-space: nowrap;
   color: var(--accent);
 }
 
@@ -2217,6 +2218,7 @@ button.studio-row:hover:not(:disabled) {
   color: var(--ink-muted);
   font-size: 12px;
   font-weight: 550;
+  white-space: nowrap;
   cursor: pointer;
 }
 

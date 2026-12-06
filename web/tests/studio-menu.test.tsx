@@ -409,7 +409,7 @@ describe('the learning-first shell', () => {
     await emitEvent('castStatus', { ...runningCast, connectedDevice: null, frameSeq: 0 });
     await flush(4);
     const updatedStage = root.querySelector('section.cast-stage')!;
-    expect(updatedStage.classList.contains('waiting')).toBe(true);
+    expect(updatedStage.classList.contains('cast-idle')).toBe(true);
     expect(updatedStage.classList.contains('live')).toBe(false);
   });
 });

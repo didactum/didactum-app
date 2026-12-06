@@ -141,7 +141,7 @@ function Live({ turn, onOpen, tutorName }: { turn: LiveTurn; onOpen: (id: string
       ))}
       {turn.text && <Markdown text={turn.text} copyable />}
       {active && !turn.text && !turn.thinking && !turn.tools.some((t) => t.running) && (
-        <p class="waiting">
+        <p class="chat-waiting">
           <span />
           <span />
           <span />

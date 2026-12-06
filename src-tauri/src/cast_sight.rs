@@ -1975,6 +1975,49 @@ impl SightAnalyzer for AppSightAnalyzer {
     }
 }
 
+static OMLX_TEXT_ONLY_SIGHT_ENDPOINTS: std::sync::OnceLock<Mutex<HashSet<(String, String)>>> =
+    std::sync::OnceLock::new();
+
+fn text_only_sight_endpoints() -> &'static Mutex<HashSet<(String, String)>> {
+    OMLX_TEXT_ONLY_SIGHT_ENDPOINTS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn is_known_text_only_sight_endpoint(base_url: &str, model: &str) -> bool {
+    text_only_sight_endpoints()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&(base_url.to_string(), model.to_string()))
+}
+
+fn mark_text_only_sight_endpoint(base_url: &str, model: &str) {
+    let mut set = text_only_sight_endpoints()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if set.len() >= 16 {
+        set.clear();
+    }
+    set.insert((base_url.to_string(), model.to_string()));
+}
+
+fn has_non_visual_sight_context(req: &SightAnalysisRequest) -> bool {
+    req.ocr_text.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || req
+            .recent_utterances
+            .iter()
+            .any(|u| !u.text.trim().is_empty())
+}
+
+fn text_only_no_ocr_fallback_output() -> SightAnalysisOutput {
+    SightAnalysisOutput {
+        verdict: SightVerdict::Observing,
+        headline: "Watching screen via on-device OCR".to_string(),
+        feedback: "This local AI is running in text-only cluster mode, so Teacher Sight reads visible text and your voice questions. Show text or equations on screen, or switch to a vision model for image-only diagrams.".to_string(),
+        observation: "Screen visible without readable OCR text while using text-only local AI.".to_string(),
+        suggested_prompt: None,
+        topic: None,
+    }
+}
+
 async fn analyze_via_omlx(
     base_url: String,
     api_key: String,
@@ -1982,45 +2025,82 @@ async fn analyze_via_omlx(
     req: SightAnalysisRequest,
     cancel: CancelToken,
 ) -> Result<SightAnalysisOutput, SightAnalyzeError> {
-    let raw_bytes = req.image_bytes.clone();
-    let mime = req.snapshot.mime_type.clone();
-    let data_uri = tokio::task::spawn_blocking(move || {
-        let (out_mime, bytes) =
-            if mime == "image/jpeg" && raw_bytes.len() <= SIGHT_IMAGE_RECOMPRESS_THRESHOLD {
-                ("image/jpeg".to_string(), raw_bytes)
-            } else {
-                match tutor::normalize_image_to_jpeg(&raw_bytes, SIGHT_IMAGE_MAX_DIM) {
-                    Ok(norm) => ("image/jpeg".to_string(), norm),
-                    Err(_) => (mime, raw_bytes),
-                }
-            };
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-        format!("data:{out_mime};base64,{b64}")
-    })
-    .await
-    .map_err(|e| SightAnalyzeError::Failed(format!("image prep failed: {e}")))?;
-
     if cancel.is_cancelled() {
         return Err(SightAnalyzeError::Cancelled);
     }
 
     let system = build_sight_system_prompt(&req.language);
     let user = build_sight_user_prompt(&req, req.ocr_text.as_deref());
-    let messages = vec![
-        ChatCompletionMessage::system(system),
-        ChatCompletionMessage::user_multimodal(user, &[data_uri]),
-    ];
 
-    let mut cfg = InklingClientConfig::new(base_url, api_key, model)
+    let mut cfg = InklingClientConfig::new(base_url.clone(), api_key, model.clone())
         .with_thinking(false)
         .with_priority("background")
         .with_affinity_key("didactum-cast-sight");
     cfg.max_tokens = SIGHT_MAX_TOKENS;
     cfg.temperature = SIGHT_TEMPERATURE;
-
     let client = InklingClient::new(cfg);
+
+    let known_text_only = is_known_text_only_sight_endpoint(&base_url, &model);
+    if !known_text_only {
+        let raw_bytes = req.image_bytes.clone();
+        let mime = req.snapshot.mime_type.clone();
+        let data_uri = tokio::task::spawn_blocking(move || {
+            let (out_mime, bytes) =
+                if mime == "image/jpeg" && raw_bytes.len() <= SIGHT_IMAGE_RECOMPRESS_THRESHOLD {
+                    ("image/jpeg".to_string(), raw_bytes)
+                } else {
+                    match tutor::normalize_image_to_jpeg(&raw_bytes, SIGHT_IMAGE_MAX_DIM) {
+                        Ok(norm) => ("image/jpeg".to_string(), norm),
+                        Err(_) => (mime, raw_bytes),
+                    }
+                };
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            format!("data:{out_mime};base64,{b64}")
+        })
+        .await
+        .map_err(|e| SightAnalyzeError::Failed(format!("image prep failed: {e}")))?;
+
+        if cancel.is_cancelled() {
+            return Err(SightAnalyzeError::Cancelled);
+        }
+
+        let multimodal_messages = vec![
+            ChatCompletionMessage::system(system.clone()),
+            ChatCompletionMessage::user_multimodal(user.clone(), &[data_uri]),
+        ];
+
+        match client
+            .stream_chat_completion(&multimodal_messages, &[], &cancel, |_| {})
+            .await
+        {
+            Ok(resp) => return parse_sight_analysis_output(&resp.content),
+            Err(TutorError::Cancelled) => return Err(SightAnalyzeError::Cancelled),
+            Err(err) if tutor::is_image_rejection_http_400(&err) => {
+                tracing::warn!(
+                    model = %model,
+                    error = %err,
+                    "oMLX rejected Cast Sight image with HTTP 400; switching Sight to OCR text-only fallback"
+                );
+                mark_text_only_sight_endpoint(&base_url, &model);
+            }
+            Err(other) => return Err(SightAnalyzeError::Failed(other.to_string())),
+        }
+    }
+
+    if !has_non_visual_sight_context(&req) {
+        return Ok(text_only_no_ocr_fallback_output());
+    }
+
+    if cancel.is_cancelled() {
+        return Err(SightAnalyzeError::Cancelled);
+    }
+
+    let text_only_messages = vec![
+        ChatCompletionMessage::system(system),
+        ChatCompletionMessage::user_text(user),
+    ];
     let resp = client
-        .stream_chat_completion(&messages, &[], &cancel, |_| {})
+        .stream_chat_completion(&text_only_messages, &[], &cancel, |_| {})
         .await
         .map_err(|err| match err {
             TutorError::Cancelled => SightAnalyzeError::Cancelled,
@@ -2105,4 +2185,111 @@ fn now_millis() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod omlx_fallback_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn analyze_via_omlx_recovers_from_cluster_text_only_http_400_and_caches_endpoint() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let total_hits = Arc::new(AtomicUsize::new(0));
+        let hits_for_srv = Arc::clone(&total_hits);
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_for_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 32 * 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                let is_multimodal = req_text.contains("\"image_url\"");
+                if is_multimodal {
+                    let body = r#"{"error":{"message":"Image, video and audio input are not supported while this model runs on a cluster. The cluster serves its text model only.","type":"invalid_request_error","param":"messages","code":null}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"verdict\\\":\\\"on_track\\\",\\\"headline\\\":\\\"Great setup\\\",\\\"feedback\\\":\\\"Your quadratic setup looks clean.\\\",\\\"observation\\\":\\\"Solving x^2 - 4 = 0.\\\",\\\"suggestedPrompt\\\":\\\"What are both roots?\\\",\\\"topic\\\":\\\"Algebra\\\"}\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let base_url = format!("http://{addr}");
+        let model = format!("qwen4-cluster-test-{}", addr.port());
+        let make_req = |ocr: Option<&str>| SightAnalysisRequest {
+            snapshot: CastSnapshot {
+                id: "snap-1".into(),
+                seq: 1,
+                captured_at: 1_700_000_000,
+                device_name: "AirPlay Screen".into(),
+                mime_type: "image/jpeg".into(),
+                width: Some(498),
+                height: Some(1080),
+                size_bytes: 4,
+                dhash: 0,
+                change_score: 40,
+                tile_max_delta: 80,
+                ocr_text: None,
+                path: "/tmp/unused.jpg".into(),
+            },
+            image_bytes: vec![0xFF, 0xD8, 0xFF, 0xD9],
+            ocr_text: ocr.map(str::to_string),
+            timeline: Vec::new(),
+            recent_utterances: Vec::new(),
+            language: "English".into(),
+        };
+
+        // Call 1: multimodal -> 400 -> automatic text-only retry using ANE OCR -> succeeds!
+        let out1 = analyze_via_omlx(
+            base_url.clone(),
+            String::new(),
+            model.clone(),
+            make_req(Some("Solve x^2 - 4 = 0")),
+            CancelToken::new(),
+        )
+        .await
+        .expect("cluster HTTP 400 must recover via OCR text-only fallback");
+        assert_eq!(out1.verdict, SightVerdict::OnTrack);
+        assert_eq!(out1.headline, "Great setup");
+        assert_eq!(total_hits.load(Ordering::SeqCst), 2);
+
+        // Call 2: endpoint is now cached text-only -> skips multimodal (only 1 hit!).
+        let out2 = analyze_via_omlx(
+            base_url.clone(),
+            String::new(),
+            model.clone(),
+            make_req(Some("x = 2 or x = -2")),
+            CancelToken::new(),
+        )
+        .await
+        .expect("cached text-only sight call must succeed directly");
+        assert_eq!(out2.verdict, SightVerdict::OnTrack);
+        assert_eq!(total_hits.load(Ordering::SeqCst), 3);
+
+        // Call 3: text-only endpoint with empty OCR returns a non-error Observing fallback (0 extra hits).
+        let out3 = analyze_via_omlx(base_url, String::new(), model, make_req(None), CancelToken::new())
+            .await
+            .expect("empty OCR on text-only model must not pause Sight on error");
+        assert_eq!(out3.verdict, SightVerdict::Observing);
+        assert_eq!(total_hits.load(Ordering::SeqCst), 3);
+
+        srv.abort();
+    }
 }

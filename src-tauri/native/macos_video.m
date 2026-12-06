@@ -40,6 +40,7 @@ static uint64_t didactum_monotonic_ns(void) {
     NSData *_pps;
     BOOL _paramsChanged;
     BOOL _decodeFailed;
+    uint32_t _consecutiveDecodeFailures;
     int64_t _frameIndex;
 
     CMVideoFormatDescriptionRef _formatDesc;
@@ -105,6 +106,7 @@ static void didactum_vt_decompression_callback(
         _pps = nil;
         _paramsChanged = NO;
         _decodeFailed = NO;
+        _consecutiveDecodeFailures = 0;
         _frameIndex = 0;
         _formatDesc = NULL;
         _session = NULL;
@@ -469,11 +471,20 @@ static BOOL didactum_find_start_code(
         CFRelease(sampleBuf);
 
         if (decodeStatus != noErr || _decodeFailed) {
-            // Resolution/orientation switch or decode fault (e.g. -12909/-12911): tear down
-            // cleanly so the session recreates on the next parameter set / keyframe.
             _decodeFailed = NO;
-            [self teardownSession];
-            _paramsChanged = YES;
+            _consecutiveDecodeFailures += 1;
+            BOOL fatalSessionErr =
+                (decodeStatus == kVTInvalidSessionErr) ||
+                (decodeStatus == kVTVideoDecoderMalfunctionErr);
+            // Keep the live hardware DPB intact across isolated transient P-frame errors;
+            // only tear down and recreate on fatal session errors or sustained failure.
+            if (fatalSessionErr || _consecutiveDecodeFailures >= 5) {
+                _consecutiveDecodeFailures = 0;
+                [self teardownSession];
+                _paramsChanged = YES;
+            }
+        } else {
+            _consecutiveDecodeFailures = 0;
         }
 
         return (int32_t)decodeStatus;

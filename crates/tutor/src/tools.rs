@@ -2041,12 +2041,11 @@ pub fn parse_search_library_args(args: &Value) -> Result<SearchQuery, String> {
         || pinned_only
         || max_mastery.is_some();
 
-    if q.is_empty() && !has_filter {
-        return Err(
-            "field 'query' must not be empty unless filtering by subject, topic, kind, tag, pinned_only, due_only, or max_mastery"
-                .to_string(),
-        );
-    }
+    let limit = if q.is_empty() && !has_filter {
+        Some(limit.unwrap_or(20))
+    } else {
+        limit
+    };
 
     Ok(SearchQuery {
         q,
@@ -2593,7 +2592,7 @@ mod tests {
     }
 
     #[test]
-    fn search_library_allows_empty_query_with_any_filter_and_rejects_unfiltered_blank() {
+    fn search_library_allows_empty_query_with_or_without_filters() {
         for filtered in [
             json!({"query": "", "subject": "Physics"}),
             json!({"query": "", "topic": "Waves"}),
@@ -2608,9 +2607,18 @@ mod tests {
             assert_eq!(parsed.q, "");
         }
 
-        assert!(parse_search_library_args(&json!({"query": ""})).is_err());
-        assert!(parse_search_library_args(&json!({"query": "   "})).is_err());
-        assert!(parse_search_library_args(&json!({})).is_err());
+        // Unfiltered blank queries cleanly list recent library items (bounded to 20 by default)
+        // instead of throwing a tool error when a model calls search_library({}).
+        for unfiltered in [json!({"query": ""}), json!({"query": "   "}), json!({})] {
+            let parsed =
+                parse_search_library_args(&unfiltered).expect("unfiltered blank query must pass");
+            assert_eq!(parsed.q, "");
+            assert_eq!(parsed.limit, Some(20));
+        }
+        assert_eq!(
+            parse_search_library_args(&json!({"limit": 5})).unwrap().limit,
+            Some(5)
+        );
         assert_eq!(
             parse_search_library_args(&json!({"query": "eigenvalues"})).unwrap().q,
             "eigenvalues"
