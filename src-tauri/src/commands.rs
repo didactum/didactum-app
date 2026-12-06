@@ -111,13 +111,13 @@ pub async fn dispatch_command(
         "kiosk_disable" => cmd_kiosk_disable(state, args),
 
         "profiles_list" => to_json(state.list_profiles()),
-        "profiles_create" => cmd_profiles_create(state, args),
-        "profiles_switch" => cmd_profiles_switch(state, args),
-        "profiles_rename" => cmd_profiles_rename(state, args),
+        "profiles_create" => cmd_profiles_create(state, args).await,
+        "profiles_switch" => cmd_profiles_switch(state, args).await,
+        "profiles_rename" => cmd_profiles_rename(state, args).await,
         "profiles_delete" => cmd_profiles_delete(state, args),
 
         "get_learner_profile" => cmd_get_learner_profile(state),
-        "update_learner_profile" => cmd_update_learner_profile(state, args),
+        "update_learner_profile" => cmd_update_learner_profile(state, args).await,
 
         "list_subjects_tree" => cmd_list_subjects_tree(state),
         "upsert_subject" => cmd_upsert_subject(state, args),
@@ -233,6 +233,7 @@ async fn cmd_get_app_info(state: &Arc<AppState>) -> Result<Value, ApiError> {
     Ok(json!({
         "contentOrigin": state.content_origin,
         "appOrigins": state.app_origins,
+        "activeVersion": state.updater.status().current_version,
         "runtimeVersion": content::active_runtime_version(runtime_override.as_ref()),
         "dataDir": state.data_dir.display().to_string(),
         "theme": settings.theme,
@@ -1301,27 +1302,64 @@ fn profiles_reply(
     Ok(reply)
 }
 
-fn cmd_profiles_create(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+fn cast_display_name_for_profile(profile_name: &str) -> String {
+    let trimmed = profile_name.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case(crate::profiles::DEFAULT_PROFILE_NAME)
+        || trimmed.eq_ignore_ascii_case("default")
+    {
+        crate::cast::DEFAULT_CAST_DISPLAY_NAME.to_string()
+    } else {
+        format!("Didactum {trimmed}")
+    }
+}
+
+fn active_cast_display_name(state: &Arc<AppState>) -> String {
+    let profiles_state = state.list_profiles();
+    let active_name = profiles_state
+        .profiles
+        .iter()
+        .find(|p| p.id == profiles_state.active_profile_id)
+        .map(|p| p.name.as_str())
+        .unwrap_or("");
+    cast_display_name_for_profile(active_name)
+}
+
+async fn cmd_profiles_create(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let name = req_str(&args, "name")?;
     let color = opt_str(&args, "color").unwrap_or(crate::profiles::DEFAULT_PROFILE_COLOR);
     let mut profile = state.profiles.create(name, color)?;
     if args.get("switchTo").and_then(Value::as_bool).unwrap_or(false) {
         profile = state.switch_profile(&profile.id)?;
+        state
+            .cast
+            .set_display_name(&cast_display_name_for_profile(&profile.name))
+            .await;
     }
     profiles_reply(state, &profile)
 }
 
-fn cmd_profiles_switch(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+async fn cmd_profiles_switch(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let profile = state.switch_profile(req_str(&args, "id")?)?;
+    state
+        .cast
+        .set_display_name(&cast_display_name_for_profile(&profile.name))
+        .await;
     profiles_reply(state, &profile)
 }
 
-fn cmd_profiles_rename(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+async fn cmd_profiles_rename(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     // A blank name is a mistake to report, not a field left out.
     let raw = |key: &str| args.get(key).and_then(Value::as_str);
     let profile = state
         .profiles
         .rename(req_str(&args, "id")?, raw("name"), raw("color"))?;
+    if profile.id == state.active_profile_id() {
+        state
+            .cast
+            .set_display_name(&cast_display_name_for_profile(&profile.name))
+            .await;
+    }
     profiles_reply(state, &profile)
 }
 
@@ -1378,7 +1416,7 @@ fn cmd_get_learner_profile(state: &Arc<AppState>) -> Result<Value, ApiError> {
     to_json(load_learner_profile(&state.db()))
 }
 
-fn cmd_update_learner_profile(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+async fn cmd_update_learner_profile(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let obj = args
         .as_object()
         .ok_or_else(|| ApiError::bad_request("update_learner_profile expects a JSON object"))?;
@@ -1412,6 +1450,10 @@ fn cmd_update_learner_profile(state: &Arc<AppState>, args: Value) -> Result<Valu
 
     let saved = store_learner_profile(&state.db(), profile)?;
     state.set_learner_language(&saved.language);
+    state
+        .cast
+        .set_display_name(&active_cast_display_name(state))
+        .await;
     to_json(saved)
 }
 
@@ -2782,6 +2824,10 @@ async fn cmd_cast_start(state: &Arc<AppState>, args: Value) -> Result<Value, Api
             Some(p)
         }
     };
+    state
+        .cast
+        .set_display_name(&active_cast_display_name(state))
+        .await;
     let status = state.cast.start(port).await?;
     let analyzer = Arc::new(crate::cast_sight::AppSightAnalyzer::new(Arc::downgrade(state)));
     state.cast_sight.start(analyzer).await;
@@ -4435,4 +4481,21 @@ pub async fn cast_sight_transcript(
 #[tauri::command]
 pub async fn cast_speech_status(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
     dispatch_command(&state, "cast_speech_status", json!({})).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cast_display_name_formats_active_profile_and_falls_back_on_default_or_empty() {
+        assert_eq!(cast_display_name_for_profile("Sephira"), "Didactum Sephira");
+        assert_eq!(cast_display_name_for_profile("  Leo  "), "Didactum Leo");
+        assert_eq!(
+            cast_display_name_for_profile(crate::profiles::DEFAULT_PROFILE_NAME),
+            "Didactum"
+        );
+        assert_eq!(cast_display_name_for_profile("default"), "Didactum");
+        assert_eq!(cast_display_name_for_profile("   "), "Didactum");
+    }
 }

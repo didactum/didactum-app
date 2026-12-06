@@ -1,0 +1,492 @@
+#import <CoreFoundation/CoreFoundation.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <CoreImage/CoreImage.h>
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
+#import <Foundation/Foundation.h>
+#import <ImageIO/ImageIO.h>
+#import <VideoToolbox/VideoToolbox.h>
+
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+typedef void (*DidactumJpegFrameCallback)(
+    void *ctx,
+    const uint8_t *jpeg,
+    size_t len,
+    uint32_t width,
+    uint32_t height
+);
+
+static const double kDidactumMaxDecodeFps = 15.0;
+static const float kDidactumDefaultJpegQuality = 0.80f;
+
+static uint64_t didactum_monotonic_ns(void) {
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
+@interface DidactumH264DecoderObj : NSObject {
+@public
+    DidactumJpegFrameCallback _callback;
+    void *_callbackCtx;
+    uint64_t _minIntervalNs;
+    uint64_t _lastEmitNs;
+    float _jpegQuality;
+
+    NSData *_sps;
+    NSData *_pps;
+    BOOL _paramsChanged;
+
+    CMVideoFormatDescriptionRef _formatDesc;
+    VTDecompressionSessionRef _session;
+    CIContext *_ciContext;
+}
+
+- (instancetype)initWithCallback:(DidactumJpegFrameCallback)cb
+                             ctx:(void *)ctx
+                          maxFps:(double)maxFps
+                     jpegQuality:(float)jpegQuality;
+- (int32_t)pushAnnexB:(const uint8_t *)data length:(size_t)len;
+- (void)teardownSession;
+- (void)handleDecodedPixelBuffer:(CVImageBufferRef)imageBuffer
+                          status:(OSStatus)status
+                       infoFlags:(VTDecodeInfoFlags)infoFlags;
+@end
+
+static void didactum_vt_decompression_callback(
+    void *decompressionOutputRefCon,
+    void *sourceFrameRefCon,
+    OSStatus status,
+    VTDecodeInfoFlags infoFlags,
+    CVImageBufferRef imageBuffer,
+    CMTime presentationTimeStamp,
+    CMTime presentationDuration
+) {
+    (void)sourceFrameRefCon;
+    (void)presentationTimeStamp;
+    (void)presentationDuration;
+    if (decompressionOutputRefCon == NULL) {
+        return;
+    }
+    DidactumH264DecoderObj *decoder = (__bridge DidactumH264DecoderObj *)decompressionOutputRefCon;
+    [decoder handleDecodedPixelBuffer:imageBuffer status:status infoFlags:infoFlags];
+}
+
+@implementation DidactumH264DecoderObj
+
+- (instancetype)initWithCallback:(DidactumJpegFrameCallback)cb
+                             ctx:(void *)ctx
+                          maxFps:(double)maxFps
+                     jpegQuality:(float)jpegQuality {
+    self = [super init];
+    if (self != nil) {
+        _callback = cb;
+        _callbackCtx = ctx;
+
+        double clampedFps = maxFps;
+        if (!(clampedFps > 0.0) || clampedFps > kDidactumMaxDecodeFps) {
+            clampedFps = kDidactumMaxDecodeFps;
+        }
+        _minIntervalNs = (uint64_t)(1000000000.0 / clampedFps);
+        _lastEmitNs = 0;
+
+        if (!(jpegQuality > 0.05f && jpegQuality <= 1.0f)) {
+            _jpegQuality = kDidactumDefaultJpegQuality;
+        } else {
+            _jpegQuality = jpegQuality;
+        }
+
+        _sps = nil;
+        _pps = nil;
+        _paramsChanged = NO;
+        _formatDesc = NULL;
+        _session = NULL;
+        _ciContext = nil;
+    }
+    return self;
+}
+
+- (void)teardownSession {
+    if (_session != NULL) {
+        VTDecompressionSessionWaitForAsynchronousFrames(_session);
+        VTDecompressionSessionInvalidate(_session);
+        CFRelease(_session);
+        _session = NULL;
+    }
+    if (_formatDesc != NULL) {
+        CFRelease(_formatDesc);
+        _formatDesc = NULL;
+    }
+}
+
+- (void)dealloc {
+    [self teardownSession];
+    _ciContext = nil;
+    _sps = nil;
+    _pps = nil;
+}
+
+- (BOOL)ensureSessionReady {
+    if (!_paramsChanged && _session != NULL && _formatDesc != NULL) {
+        return YES;
+    }
+    if (_sps == nil || _sps.length == 0 || _pps == nil || _pps.length == 0) {
+        return NO;
+    }
+
+    [self teardownSession];
+
+    const uint8_t *paramPtrs[2] = {
+        (const uint8_t *)_sps.bytes,
+        (const uint8_t *)_pps.bytes,
+    };
+    size_t paramSizes[2] = {
+        (size_t)_sps.length,
+        (size_t)_pps.length,
+    };
+
+    CMVideoFormatDescriptionRef fmt = NULL;
+    OSStatus fmtStatus = CMVideoFormatDescriptionCreateFromH264ParameterSets(
+        kCFAllocatorDefault,
+        2,
+        paramPtrs,
+        paramSizes,
+        4,
+        &fmt
+    );
+    if (fmtStatus != noErr || fmt == NULL) {
+        if (fmt != NULL) {
+            CFRelease(fmt);
+        }
+        return NO;
+    }
+
+    NSDictionary *destAttrs = @{
+        (NSString *)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+        (NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{},
+    };
+
+    VTDecompressionOutputCallbackRecord cbRecord;
+    cbRecord.decompressionOutputCallback = didactum_vt_decompression_callback;
+    cbRecord.decompressionOutputRefCon = (__bridge void *)self;
+
+    VTDecompressionSessionRef session = NULL;
+    OSStatus sessStatus = VTDecompressionSessionCreate(
+        kCFAllocatorDefault,
+        fmt,
+        NULL,
+        (__bridge CFDictionaryRef)destAttrs,
+        &cbRecord,
+        &session
+    );
+    if (sessStatus != noErr || session == NULL) {
+        CFRelease(fmt);
+        if (session != NULL) {
+            CFRelease(session);
+        }
+        return NO;
+    }
+
+    VTSessionSetProperty(session, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
+
+    _formatDesc = fmt;
+    _session = session;
+    _paramsChanged = NO;
+    return YES;
+}
+
+- (void)handleDecodedPixelBuffer:(CVImageBufferRef)imageBuffer
+                          status:(OSStatus)status
+                       infoFlags:(VTDecodeInfoFlags)infoFlags {
+    if (status != noErr || imageBuffer == NULL || _callback == NULL) {
+        return;
+    }
+    if ((infoFlags & kVTDecodeInfo_FrameDropped) != 0) {
+        return;
+    }
+
+    uint64_t nowNs = didactum_monotonic_ns();
+    if (_lastEmitNs != 0 && nowNs >= _lastEmitNs && (nowNs - _lastEmitNs) < _minIntervalNs) {
+        // Keep hardware DPB intact while capping JPEG conversion + callback rate <= 15fps.
+        return;
+    }
+
+    @autoreleasepool {
+        size_t width = CVPixelBufferGetWidth(imageBuffer);
+        size_t height = CVPixelBufferGetHeight(imageBuffer);
+        if (width == 0 || height == 0 || width > UINT32_MAX || height > UINT32_MAX) {
+            return;
+        }
+
+        if (_ciContext == nil) {
+            _ciContext = [CIContext contextWithOptions:@{
+                kCIContextUseSoftwareRenderer : @NO,
+            }];
+            if (_ciContext == nil) {
+                _ciContext = [CIContext context];
+            }
+        }
+        if (_ciContext == nil) {
+            return;
+        }
+
+        CIImage *ciImage = [CIImage imageWithCVPixelBuffer:imageBuffer];
+        if (ciImage == nil) {
+            return;
+        }
+
+        CGRect rect = CGRectMake(0.0, 0.0, (CGFloat)width, (CGFloat)height);
+        CGImageRef cgImage = [_ciContext createCGImage:ciImage fromRect:rect];
+        if (cgImage == NULL) {
+            return;
+        }
+
+        NSMutableData *jpegData = [NSMutableData data];
+        CGImageDestinationRef dest = CGImageDestinationCreateWithData(
+            (__bridge CFMutableDataRef)jpegData,
+            CFSTR("public.jpeg"),
+            1,
+            NULL
+        );
+        if (dest == NULL) {
+            CGImageRelease(cgImage);
+            return;
+        }
+
+        NSDictionary *props = @{
+            (NSString *)kCGImageDestinationLossyCompressionQuality : @(_jpegQuality),
+        };
+        CGImageDestinationAddImage(dest, cgImage, (__bridge CFDictionaryRef)props);
+        BOOL finalized = CGImageDestinationFinalize(dest);
+        CFRelease(dest);
+        CGImageRelease(cgImage);
+
+        if (finalized && jpegData.length > 0) {
+            _lastEmitNs = nowNs;
+            _callback(
+                _callbackCtx,
+                (const uint8_t *)jpegData.bytes,
+                (size_t)jpegData.length,
+                (uint32_t)width,
+                (uint32_t)height
+            );
+        }
+    }
+}
+
+static BOOL didactum_find_start_code(
+    const uint8_t *data,
+    size_t len,
+    size_t from,
+    size_t *outPos,
+    size_t *outPrefixLen
+) {
+    if (len < 3 || from >= len) {
+        return NO;
+    }
+    for (size_t i = from; i + 2 < len; i++) {
+        if (data[i] == 0x00 && data[i + 1] == 0x00) {
+            if (data[i + 2] == 0x01) {
+                *outPos = i;
+                *outPrefixLen = 3;
+                return YES;
+            }
+            if (i + 3 < len && data[i + 2] == 0x00 && data[i + 3] == 0x01) {
+                *outPos = i;
+                *outPrefixLen = 4;
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+- (int32_t)pushAnnexB:(const uint8_t *)data length:(size_t)len {
+    if (data == NULL || len < 4) {
+        return 0;
+    }
+
+    @autoreleasepool {
+        NSMutableData *avccSlices = nil;
+        size_t pos = 0;
+        size_t startPos = 0;
+        size_t prefixLen = 0;
+
+        if (!didactum_find_start_code(data, len, 0, &startPos, &prefixLen)) {
+            return 0;
+        }
+        pos = startPos + prefixLen;
+
+        while (pos < len) {
+            size_t nextPos = len;
+            size_t nextPrefix = 0;
+            BOOL hasNext = didactum_find_start_code(data, len, pos, &nextPos, &nextPrefix);
+            size_t nalEnd = hasNext ? nextPos : len;
+
+            // Trim trailing zero padding before next start code only if empty guard holds.
+            while (nalEnd > pos && data[nalEnd - 1] == 0x00) {
+                nalEnd--;
+            }
+
+            if (nalEnd > pos) {
+                const uint8_t *nalBytes = data + pos;
+                size_t nalLen = nalEnd - pos;
+                uint8_t nalType = nalBytes[0] & 0x1F;
+
+                if (nalType == 7) {
+                    NSData *candidate = [NSData dataWithBytes:nalBytes length:nalLen];
+                    if (_sps == nil || ![_sps isEqualToData:candidate]) {
+                        _sps = candidate;
+                        _paramsChanged = YES;
+                    }
+                } else if (nalType == 8) {
+                    NSData *candidate = [NSData dataWithBytes:nalBytes length:nalLen];
+                    if (_pps == nil || ![_pps isEqualToData:candidate]) {
+                        _pps = candidate;
+                        _paramsChanged = YES;
+                    }
+                } else if (nalType == 1 || nalType == 5) {
+                    if (nalLen <= UINT32_MAX) {
+                        if (avccSlices == nil) {
+                            avccSlices = [NSMutableData dataWithCapacity:nalLen + 4];
+                        }
+                        uint32_t beLen = CFSwapInt32HostToBig((uint32_t)nalLen);
+                        [avccSlices appendBytes:&beLen length:4];
+                        [avccSlices appendBytes:nalBytes length:nalLen];
+                    }
+                }
+            }
+
+            if (!hasNext) {
+                break;
+            }
+            pos = nextPos + nextPrefix;
+        }
+
+        if (_paramsChanged && _sps != nil && _pps != nil) {
+            [self ensureSessionReady];
+        }
+
+        if (avccSlices == nil || avccSlices.length == 0) {
+            return 0;
+        }
+
+        if (![self ensureSessionReady]) {
+            return 0;
+        }
+
+        size_t avccLen = (size_t)avccSlices.length;
+        CMBlockBufferRef blockBuf = NULL;
+        OSStatus blockStatus = CMBlockBufferCreateWithMemoryBlock(
+            kCFAllocatorDefault,
+            NULL,
+            avccLen,
+            kCFAllocatorDefault,
+            NULL,
+            0,
+            avccLen,
+            0,
+            &blockBuf
+        );
+        if (blockStatus != noErr || blockBuf == NULL) {
+            if (blockBuf != NULL) {
+                CFRelease(blockBuf);
+            }
+            return (int32_t)blockStatus;
+        }
+
+        OSStatus copyStatus = CMBlockBufferReplaceDataBytes(
+            avccSlices.bytes,
+            blockBuf,
+            0,
+            avccLen
+        );
+        if (copyStatus != noErr) {
+            CFRelease(blockBuf);
+            return (int32_t)copyStatus;
+        }
+
+        size_t sampleSize = avccLen;
+        CMSampleBufferRef sampleBuf = NULL;
+        OSStatus sampleStatus = CMSampleBufferCreateReady(
+            kCFAllocatorDefault,
+            blockBuf,
+            _formatDesc,
+            1,
+            0,
+            NULL,
+            1,
+            &sampleSize,
+            &sampleBuf
+        );
+        CFRelease(blockBuf);
+        if (sampleStatus != noErr || sampleBuf == NULL) {
+            if (sampleBuf != NULL) {
+                CFRelease(sampleBuf);
+            }
+            return (int32_t)sampleStatus;
+        }
+
+        VTDecodeInfoFlags infoFlags = 0;
+        // Synchronous decode (`decodeFlags = 0`): invokes the output callback on this thread
+        // before returning, eliminating use-after-free races on teardown.
+        OSStatus decodeStatus = VTDecompressionSessionDecodeFrame(
+            _session,
+            sampleBuf,
+            0,
+            NULL,
+            &infoFlags
+        );
+        CFRelease(sampleBuf);
+
+        return (int32_t)decodeStatus;
+    }
+}
+
+@end
+
+void *didactum_h264_decoder_create(
+    DidactumJpegFrameCallback cb,
+    void *ctx,
+    double max_fps,
+    float jpeg_quality
+) {
+    @autoreleasepool {
+        DidactumH264DecoderObj *obj = [[DidactumH264DecoderObj alloc]
+            initWithCallback:cb
+                         ctx:ctx
+                      maxFps:max_fps
+                 jpegQuality:jpeg_quality];
+        if (obj == nil) {
+            return NULL;
+        }
+        return (__bridge_retained void *)obj;
+    }
+}
+
+int32_t didactum_h264_decoder_push_annexb(
+    void *decoder_ptr,
+    const uint8_t *data,
+    size_t len
+) {
+    if (decoder_ptr == NULL || data == NULL || len == 0) {
+        return 0;
+    }
+    DidactumH264DecoderObj *obj = (__bridge DidactumH264DecoderObj *)decoder_ptr;
+    return [obj pushAnnexB:data length:len];
+}
+
+void didactum_h264_decoder_destroy(void *decoder_ptr) {
+    if (decoder_ptr == NULL) {
+        return;
+    }
+    @autoreleasepool {
+        DidactumH264DecoderObj *obj = (__bridge_transfer DidactumH264DecoderObj *)decoder_ptr;
+        [obj teardownSession];
+        obj->_callback = NULL;
+        obj->_callbackCtx = NULL;
+        obj = nil;
+    }
+}

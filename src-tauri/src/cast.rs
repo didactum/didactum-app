@@ -15,6 +15,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -36,7 +37,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::process::Child;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at};
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio_rustls::rustls::{self, ServerConfig};
 use tokio_rustls::TlsAcceptor;
@@ -72,6 +73,10 @@ pub const LAN_IP_POLL_INTERVAL: Duration = Duration::from_secs(5);
 pub const AIRPLAY_HONEST_FEATURES_MASK: u64 = 0x22;
 /// Screen Mirroring capability bit in AirPlay features bitmask (must remain 0).
 pub const AIRPLAY_SCREEN_MIRRORING_BIT: u64 = 0x80;
+/// Default display name advertised over Bonjour, DIAL, and `/api/cast/info`.
+pub const DEFAULT_CAST_DISPLAY_NAME: &str = "Didactum";
+/// Fixed default LAN Cast port so Chromebook bookmarks stay stable across restarts.
+pub const DEFAULT_CAST_PORT: u16 = 7788;
 /// Maximum persisted paired devices stored in `cast_trusted_devices.json`.
 pub const MAX_TRUSTED_DEVICES: usize = 32;
 const TRUSTED_DEVICES_FILENAME: &str = "cast_trusted_devices.json";
@@ -79,6 +84,8 @@ const TRUSTED_DEVICES_FILENAME: &str = "cast_trusted_devices.json";
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const PEEK_TIMEOUT: Duration = Duration::from_secs(5);
+const STOP_SSE_FLUSH_TIMEOUT: Duration = Duration::from_millis(50);
+const DNSSD_SIGTERM_GRACE: Duration = Duration::from_millis(150);
 const TLS_CERT_VALIDITY_DAYS: &str = "397";
 const TLS_CERT_RENEW_AFTER: Duration = Duration::from_secs(300 * 24 * 60 * 60);
 const MJPEG_BOUNDARY: &str = "didactumframe";
@@ -137,6 +144,7 @@ pub struct TrustedCastDevice {
 #[serde(rename_all = "camelCase")]
 pub struct CastStatus {
     pub running: bool,
+    pub display_name: String,
     pub port: Option<u16>,
     pub lan_ip: Option<String>,
     pub url: Option<String>,
@@ -264,26 +272,33 @@ impl DiscoveryRuntime {
             ssdp.abort();
             let _ = ssdp.await;
         }
-        for mut child in self.dnssd_children.drain(..) {
-            let _ = child.start_kill();
-            let _ = timeout(Duration::from_secs(1), child.wait()).await;
-        }
+        let children: Vec<Child> = self.dnssd_children.drain(..).collect();
+        terminate_children_gracefully(children, DNSSD_SIGTERM_GRACE).await;
     }
 
-    async fn start_or_restart(&mut self, lan_ip: &str, airplay_policy: AirPlayTrustPolicy) -> (bool, bool) {
+    async fn start_or_restart(
+        &mut self,
+        lan_ip: &str,
+        airplay_policy: AirPlayTrustPolicy,
+        display_name: &str,
+    ) -> (bool, bool) {
         self.stop_all().await;
         if self.no_discovery {
             return (airplay_policy != AirPlayTrustPolicy::Disabled, true);
         }
         #[cfg(target_os = "macos")]
         let airplay_ready = {
-            self.dnssd_children =
-                spawn_macos_bonjour(self.bound_port, &self.mac_address, airplay_policy);
+            self.dnssd_children = spawn_macos_bonjour(
+                display_name,
+                self.bound_port,
+                &self.mac_address,
+                airplay_policy,
+            );
             airplay_policy != AirPlayTrustPolicy::Disabled && !self.dnssd_children.is_empty()
         };
         #[cfg(not(target_os = "macos"))]
         let airplay_ready = {
-            let _ = &self.mac_address;
+            let _ = (&self.mac_address, display_name);
             airplay_policy != AirPlayTrustPolicy::Disabled
         };
         let (ssdp_tx, ssdp_rx) = watch::channel(false);
@@ -300,17 +315,126 @@ impl DiscoveryRuntime {
     }
 }
 
+/// Sends `SIGTERM` to every child process (by exact PID) and waits up to `grace` for them to exit
+/// cleanly (letting macOS `mDNSResponder` emit `TTL=0` goodbye packets) before falling back to
+/// `SIGKILL`.
+async fn terminate_children_gracefully(mut children: Vec<Child>, grace: Duration) {
+    if children.is_empty() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        for child in &children {
+            if let Some(pid) = child.id() {
+                let _ = tokio::process::Command::new("/bin/kill")
+                    .args(["-TERM", &pid.to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .await;
+            }
+        }
+        let deadline = tokio::time::Instant::now() + grace;
+        for child in &mut children {
+            if timeout_at(deadline, child.wait()).await.is_err() {
+                let _ = child.kill().await;
+                let _ = timeout(Duration::from_millis(500), child.wait()).await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = grace;
+        for mut child in children {
+            let _ = child.start_kill();
+            let _ = timeout(Duration::from_secs(1), child.wait()).await;
+        }
+    }
+}
+
+/// Tracks every spawned per-connection HTTP/TLS/loopback task and every SSE/MJPEG streaming pump
+/// so `CastReceiver::stop()` can abort and reap 100% of them with zero surviving tasks.
+#[derive(Default)]
+struct ConnectionTaskRegistry {
+    tasks: Mutex<JoinSet<()>>,
+}
+
+impl std::fmt::Debug for ConnectionTaskRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let len = self
+            .tasks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        f.debug_struct("ConnectionTaskRegistry")
+            .field("active_tasks", &len)
+            .finish()
+    }
+}
+
+impl ConnectionTaskRegistry {
+    fn new() -> Self {
+        Self {
+            tasks: Mutex::new(JoinSet::new()),
+        }
+    }
+
+    fn spawn<F>(&self, fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let mut set = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
+        while set.try_join_next().is_some() {}
+        set.spawn(fut);
+    }
+
+    async fn abort_all_and_drain(&self) {
+        loop {
+            let mut set = {
+                let mut guard = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
+                if guard.is_empty() {
+                    break;
+                }
+                std::mem::take(&mut *guard)
+            };
+            set.abort_all();
+            while set.join_next().await.is_some() {}
+        }
+    }
+}
+
+struct SseClientGuard(Arc<AtomicUsize>);
+
+impl SseClientGuard {
+    fn new(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for SseClientGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 #[derive(Debug)]
 struct RunningRuntime {
+    sse_stop_tx: watch::Sender<bool>,
     shutdown_tx: watch::Sender<bool>,
     http_task: JoinHandle<()>,
     loopback_task: JoinHandle<()>,
     lan_ip_monitor_task: Option<JoinHandle<()>>,
+    active_tasks: Arc<ConnectionTaskRegistry>,
+    active_sse_clients: Arc<AtomicUsize>,
     discovery: Arc<tokio::sync::Mutex<DiscoveryRuntime>>,
+    airplay_bridge: Option<crate::airplay_bridge::AirPlayBridgeServer>,
 }
 
 struct CastInner {
     running: bool,
+    display_name: String,
     port: Option<u16>,
     lan_ip: Option<String>,
     url: Option<String>,
@@ -369,6 +493,7 @@ impl CastInner {
     fn status(&self) -> CastStatus {
         CastStatus {
             running: self.running,
+            display_name: self.display_name.clone(),
             port: self.port,
             lan_ip: self.lan_ip.clone(),
             url: self.url.clone(),
@@ -460,6 +585,7 @@ impl CastReceiver {
         Self {
             inner: Arc::new(Mutex::new(CastInner {
                 running: false,
+                display_name: DEFAULT_CAST_DISPLAY_NAME.to_string(),
                 port: None,
                 lan_ip: None,
                 url: None,
@@ -672,6 +798,46 @@ impl CastReceiver {
         let _ = self.event_tx.send(AppEvent::CastStatus(status));
     }
 
+    /// Updates the advertised display name (e.g. `"Didactum Sephira"`, max 48 chars, fallback
+    /// `"Didactum"`). Updates `/api/cast/info`, DIAL `<friendlyName>`, and if currently running,
+    /// cleanly re-registers Bonjour with the new name.
+    pub async fn set_display_name(&self, name: &str) -> CastStatus {
+        let sanitized = sanitize_display_name(name);
+        let restart_params = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let changed = guard.display_name != sanitized;
+            guard.display_name = sanitized.clone();
+            if changed && guard.running {
+                guard
+                    .lan_ip
+                    .clone()
+                    .map(|ip| (ip, guard.airplay_policy))
+            } else {
+                None
+            }
+        };
+
+        if let Some((ip, airplay_policy)) = restart_params {
+            let discovery_arc = {
+                let rt_guard = self.runtime.lock().await;
+                rt_guard.as_ref().map(|rt| Arc::clone(&rt.discovery))
+            };
+            if let Some(disc) = discovery_arc {
+                let (airplay_ready, dial_ready) = {
+                    let mut d = disc.lock().await;
+                    d.start_or_restart(&ip, airplay_policy, &sanitized).await
+                };
+                let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.airplay_ready = airplay_ready;
+                guard.dial_ready = dial_ready;
+            }
+        }
+
+        let status = self.status();
+        let _ = self.event_tx.send(AppEvent::CastStatus(status.clone()));
+        status
+    }
+
     /// Starts the LAN Cast Receiver (Dual HTTP/TLS-Peek Web Cast + AirPlay HTTP + Bonjour +
     /// DIAL/SSDP + dedicated loopback MJPEG/thumbnail server). Idempotent when already running.
     pub async fn start(self: &Arc<Self>, port: Option<u16>) -> Result<CastStatus, ApiError> {
@@ -680,13 +846,14 @@ impl CastReceiver {
             return Ok(self.status());
         }
 
-        let (device_uuid, mac_address, tls_dir, airplay_policy) = {
+        let (device_uuid, mac_address, tls_dir, airplay_policy, display_name) = {
             let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             (
                 guard.device_uuid.clone(),
                 guard.mac_address.clone(),
                 guard.tls_dir.clone(),
                 guard.airplay_policy,
+                guard.display_name.clone(),
             )
         };
 
@@ -764,22 +931,38 @@ impl CastReceiver {
             .ok()
             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
 
+        let (sse_stop_tx, sse_stop_rx) = watch::channel(false);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let active_tasks = Arc::new(ConnectionTaskRegistry::new());
+        let active_sse_clients = Arc::new(AtomicUsize::new(0));
 
         let receiver_for_http = Arc::clone(self);
         let http_shutdown = shutdown_rx.clone();
+        let http_sse_stop = sse_stop_rx.clone();
+        let http_tasks = Arc::clone(&active_tasks);
+        let http_sse_clients = Arc::clone(&active_sse_clients);
         let http_task = tokio::spawn(async move {
-            run_http_server(listener, receiver_for_http, http_shutdown).await;
+            run_http_server(
+                listener,
+                receiver_for_http,
+                http_shutdown,
+                http_sse_stop,
+                http_tasks,
+                http_sse_clients,
+            )
+            .await;
         });
 
         let receiver_for_loopback = Arc::clone(self);
         let loopback_shutdown = shutdown_rx.clone();
+        let loopback_tasks = Arc::clone(&active_tasks);
         let loopback_task = tokio::spawn(async move {
             run_loopback_server(
                 loopback_listener,
                 loopback_port,
                 receiver_for_loopback,
                 loopback_shutdown,
+                loopback_tasks,
             )
             .await;
         });
@@ -795,7 +978,22 @@ impl CastReceiver {
         }));
         let (airplay_ready, dial_ready) = {
             let mut disc = discovery.lock().await;
-            disc.start_or_restart(&lan_ip, airplay_policy).await
+            disc.start_or_restart(&lan_ip, airplay_policy, &display_name)
+                .await
+        };
+
+        let airplay_bridge = if let Some(data_dir) = tls_dir.parent() {
+            match crate::airplay_bridge::AirPlayBridgeServer::start(data_dir, Arc::clone(self))
+                .await
+            {
+                Ok(server) => Some(server),
+                Err(err) => {
+                    tracing::debug!(error = %err, "local AirPlay ingest socket not started");
+                    None
+                }
+            }
+        } else {
+            None
         };
 
         let status = {
@@ -853,11 +1051,15 @@ impl CastReceiver {
         };
 
         *rt_guard = Some(RunningRuntime {
+            sse_stop_tx,
             shutdown_tx,
             http_task,
             loopback_task,
             lan_ip_monitor_task,
+            active_tasks,
+            active_sse_clients,
             discovery,
+            airplay_bridge,
         });
 
         let _ = self.event_tx.send(AppEvent::CastStatus(status.clone()));
@@ -873,7 +1075,7 @@ impl CastReceiver {
             return Err(ApiError::bad_request(format!("invalid LAN IP '{trimmed}'")));
         }
 
-        let (bound_port, pin, tls_dir, tls_was_active, airplay_policy) = {
+        let (bound_port, pin, tls_dir, tls_was_active, airplay_policy, display_name) = {
             let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             if !guard.running {
                 return Ok(false);
@@ -893,6 +1095,7 @@ impl CastReceiver {
                 guard.tls_dir.clone(),
                 guard.https_url.is_some(),
                 guard.airplay_policy,
+                guard.display_name.clone(),
             )
         };
 
@@ -942,7 +1145,8 @@ impl CastReceiver {
         };
         let (airplay_ready, dial_ready) = if let Some(disc) = discovery_arc {
             let mut d = disc.lock().await;
-            d.start_or_restart(&trimmed, airplay_policy).await
+            d.start_or_restart(&trimmed, airplay_policy, &display_name)
+                .await
         } else {
             return Ok(false);
         };
@@ -968,13 +1172,25 @@ impl CastReceiver {
         Ok(true)
     }
 
-    /// Stops the LAN Cast Receiver, terminating HTTP/TLS, loopback, SSDP, and Bonjour cleanly.
+    /// Stops the LAN Cast Receiver, notifying active SSE clients before cutting sockets, aborting
+    /// every active HTTP/SSE/MJPEG task, sending graceful `SIGTERM` to `dns-sd` children, and
+    /// resetting all live session state cleanly.
     pub async fn stop(&self) -> CastStatus {
         let runtime = {
             let mut rt_guard = self.runtime.lock().await;
             rt_guard.take()
         };
         if let Some(rt) = runtime {
+            // (a) Broadcast `"stop"` on SSE `/api/cast/events` BEFORE cutting sockets, and wait
+            // up to 50ms for flush so Chromebook/browser senders call `track.stop()` immediately.
+            let had_sse_clients = rt.active_sse_clients.load(Ordering::SeqCst) > 0;
+            let _ = rt.sse_stop_tx.send(true);
+            if had_sse_clients {
+                tokio::time::sleep(STOP_SSE_FLUSH_TIMEOUT).await;
+            }
+
+            // (b) Cut listeners and abort EVERY spawned HTTP/TLS/loopback/SSE/MJPEG task so zero
+            // tasks survive `stop()`.
             let _ = rt.shutdown_tx.send(true);
             if let Some(mon) = rt.lan_ip_monitor_task {
                 mon.abort();
@@ -984,6 +1200,14 @@ impl CastReceiver {
             let _ = rt.http_task.await;
             rt.loopback_task.abort();
             let _ = rt.loopback_task.await;
+            rt.active_tasks.abort_all_and_drain().await;
+
+            // Stop local AirPlay ingest bridge socket if active.
+            if let Some(bridge) = rt.airplay_bridge {
+                bridge.stop().await;
+            }
+
+            // (c) Graceful `dns-sd` goodbye (`SIGTERM` + 150ms grace before `SIGKILL`).
             let mut disc = rt.discovery.lock().await;
             disc.stop_all().await;
         }
@@ -995,6 +1219,7 @@ impl CastReceiver {
             *slot = None;
         }
 
+        // (d) Total session state reset on `stop()`.
         let status = {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             guard.running = false;
@@ -1009,6 +1234,10 @@ impl CastReceiver {
             guard.session_token = None;
             guard.qr_svg = None;
             guard.connected_device = None;
+            guard.last_frame = None;
+            guard.frame_seq = 0;
+            guard.last_capture_at = None;
+            guard.last_capture_sig = None;
             guard.airplay_ready = false;
             guard.dial_ready = false;
             guard.reset_settle_state();
@@ -1339,12 +1568,15 @@ impl CastReceiver {
 
     /// Sets the explicit AirPlay LAN trust policy and updates discovery if running.
     pub async fn set_airplay_policy(&self, policy: AirPlayTrustPolicy) -> CastStatus {
-        let lan_ip = {
+        let restart_info = {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             guard.airplay_policy = policy;
-            guard.running.then(|| guard.lan_ip.clone()).flatten()
+            guard
+                .running
+                .then(|| guard.lan_ip.clone().map(|ip| (ip, guard.display_name.clone())))
+                .flatten()
         };
-        if let Some(ip) = lan_ip {
+        if let Some((ip, display_name)) = restart_info {
             let discovery_arc = {
                 let rt_guard = self.runtime.lock().await;
                 rt_guard.as_ref().map(|rt| Arc::clone(&rt.discovery))
@@ -1352,7 +1584,7 @@ impl CastReceiver {
             if let Some(disc) = discovery_arc {
                 let (airplay_ready, dial_ready) = {
                     let mut d = disc.lock().await;
-                    d.start_or_restart(&ip, policy).await
+                    d.start_or_restart(&ip, policy, &display_name).await
                 };
                 let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
                 guard.airplay_ready = airplay_ready;
@@ -1498,6 +1730,26 @@ impl CastReceiver {
         let _ = self.event_tx.send(AppEvent::CastStatus(status));
     }
 
+    /// Ingests a hardware-decoded JPEG frame (e.g. from `VideoToolbox` via WebRTC or the local
+    /// AirPlay bridge) straight into the `<0.5ms` dHash + MJPEG + Teacher Sight pipeline.
+    pub fn ingest_decoded_frame(
+        &self,
+        device_name: &str,
+        jpeg_bytes: Vec<u8>,
+        width: Option<u32>,
+        height: Option<u32>,
+    ) {
+        if let Err(err) = self.ingest_frame_inner(
+            device_name,
+            Some("image/jpeg"),
+            jpeg_bytes,
+            width.filter(|&w| w > 0),
+            height.filter(|&h| h > 0),
+        ) {
+            tracing::debug!(error = %err, "dropped decoded cast frame");
+        }
+    }
+
     /// Ingests an incoming image frame from Web Cast or AirPlay, updating live memory state
     /// immediately and capturing a keyframe snapshot when first-frame, change-detected, or
     /// periodic capture conditions trigger.
@@ -1506,6 +1758,17 @@ impl CastReceiver {
         device_name: &str,
         content_type: Option<&str>,
         bytes: Vec<u8>,
+    ) -> Result<CastFrameEvent, ApiError> {
+        self.ingest_frame_inner(device_name, content_type, bytes, None, None)
+    }
+
+    fn ingest_frame_inner(
+        &self,
+        device_name: &str,
+        content_type: Option<&str>,
+        bytes: Vec<u8>,
+        width_override: Option<u32>,
+        height_override: Option<u32>,
     ) -> Result<CastFrameEvent, ApiError> {
         if bytes.is_empty() {
             return Err(ApiError::bad_request("empty frame payload"));
@@ -1518,7 +1781,9 @@ impl CastReceiver {
         }
         let mime_type = detect_image_mime(&bytes, content_type)
             .ok_or_else(|| ApiError::bad_request("unsupported image payload; expected JPEG or PNG"))?;
-        let (width, height) = parse_image_dimensions(&bytes);
+        let (parsed_w, parsed_h) = parse_image_dimensions(&bytes);
+        let width = width_override.or(parsed_w);
+        let height = height_override.or(parsed_h);
         let signature = compute_frame_signature(&bytes);
         let clean_device = sanitize_device_name(device_name);
         let now_unix = now_secs();
@@ -2013,13 +2278,22 @@ fn build_tls_acceptor(cert_der: &[u8], key_der: &[u8]) -> Result<TlsAcceptor, St
 }
 
 async fn bind_lan_listener(port: Option<u16>, tls_dir: &Path) -> Result<TcpListener, ApiError> {
+    let env_bind = std::env::var(ENV_CAST_BIND).ok();
+    bind_lan_listener_with_env(port, env_bind.as_deref(), tls_dir).await
+}
+
+async fn bind_lan_listener_with_env(
+    port: Option<u16>,
+    bind_env: Option<&str>,
+    tls_dir: &Path,
+) -> Result<TcpListener, ApiError> {
     if let Some(explicit_port) = port {
         let addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, explicit_port));
         return TcpListener::bind(addr).await.map_err(|e| {
             ApiError::unavailable(format!("Could not start the Cast receiver on {addr}: {e}"))
         });
     }
-    if let Ok(raw) = std::env::var(ENV_CAST_BIND) {
+    if let Some(raw) = bind_env {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             let addr = trimmed.parse::<SocketAddr>().map_err(|e| {
@@ -2031,20 +2305,17 @@ async fn bind_lan_listener(port: Option<u16>, tls_dir: &Path) -> Result<TcpListe
         }
     }
 
-    // Reuse persisted port across restarts so browser TLS trust for `https://<lan-ip>:<port>` persists.
+    // Try fixed default port 7788 first so Chromebook bookmarks & TLS trust stay stable across restarts.
     let port_file = tls_dir.join("port.txt");
-    if let Ok(saved) = std::fs::read_to_string(&port_file) {
-        if let Ok(saved_port) = saved.trim().parse::<u16>() {
-            if saved_port >= 1024 {
-                if let Ok(listener) =
-                    TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, saved_port))).await
-                {
-                    return Ok(listener);
-                }
-            }
-        }
+    if let Ok(listener) =
+        TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, DEFAULT_CAST_PORT))).await
+    {
+        let _ = std::fs::create_dir_all(tls_dir);
+        let _ = std::fs::write(&port_file, format!("{DEFAULT_CAST_PORT}\n"));
+        return Ok(listener);
     }
 
+    // Port 7788 is already in use: fall back cleanly to an ephemeral port on 0.0.0.0:0.
     let addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
     let listener = TcpListener::bind(addr).await.map_err(|e| {
         ApiError::unavailable(format!("Could not start the Cast receiver on {addr}: {e}"))
@@ -2171,8 +2442,10 @@ async fn run_http_server(
     listener: TcpListener,
     receiver: Arc<CastReceiver>,
     mut shutdown_rx: watch::Receiver<bool>,
+    sse_stop_rx: watch::Receiver<bool>,
+    active_tasks: Arc<ConnectionTaskRegistry>,
+    active_sse_clients: Arc<AtomicUsize>,
 ) {
-    let mut connections = JoinSet::new();
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -2180,14 +2453,28 @@ async fn run_http_server(
                     break;
                 }
             }
-            Some(_) = connections.join_next(), if !connections.is_empty() => {}
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, peer)) => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
                         let rx = Arc::clone(&receiver);
                         let conn_shutdown = shutdown_rx.clone();
-                        connections.spawn(async move {
-                            serve_lan_connection(stream, peer.ip(), rx, conn_shutdown).await;
+                        let conn_sse_stop = sse_stop_rx.clone();
+                        let conn_tasks = Arc::clone(&active_tasks);
+                        let conn_sse_clients = Arc::clone(&active_sse_clients);
+                        active_tasks.spawn(async move {
+                            serve_lan_connection(
+                                stream,
+                                peer.ip(),
+                                rx,
+                                conn_shutdown,
+                                conn_sse_stop,
+                                conn_tasks,
+                                conn_sse_clients,
+                            )
+                            .await;
                         });
                     }
                     Err(err) => {
@@ -2198,25 +2485,30 @@ async fn run_http_server(
             }
         }
     }
-    connections.shutdown().await;
 }
 
 async fn serve_lan_connection(
     stream: TcpStream,
     peer_ip: IpAddr,
     receiver: Arc<CastReceiver>,
-    shutdown_rx: watch::Receiver<bool>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    sse_stop_rx: watch::Receiver<bool>,
+    active_tasks: Arc<ConnectionTaskRegistry>,
+    active_sse_clients: Arc<AtomicUsize>,
 ) {
     let _ = stream.set_nodelay(true);
 
     // Byte-0 TLS-Peek Multiplexing: `0x16` is the TLS Handshake record (ClientHello);
     // everything else is served as plain HTTP/1.1 on the exact same port.
     let mut first = [0u8; 1];
-    let peeked = match timeout(PEEK_TIMEOUT, stream.peek(&mut first)).await {
-        Ok(Ok(n)) => n,
-        _ => return,
+    let peeked = tokio::select! {
+        _ = shutdown_rx.changed() => return,
+        res = timeout(PEEK_TIMEOUT, stream.peek(&mut first)) => match res {
+            Ok(Ok(n)) => n,
+            _ => return,
+        },
     };
-    if peeked == 0 {
+    if peeked == 0 || *shutdown_rx.borrow() {
         return;
     }
 
@@ -2237,39 +2529,76 @@ async fn serve_lan_connection(
         let Some(acceptor) = acceptor else {
             return;
         };
-        let tls_stream = match timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
-            Ok(Ok(s)) => s,
-            Ok(Err(err)) => {
-                tracing::debug!(error = %err, "cast TLS handshake failed");
-                return;
-            }
-            Err(_) => {
-                tracing::debug!("cast TLS handshake timed out");
-                return;
-            }
+        let tls_stream = tokio::select! {
+            _ = shutdown_rx.changed() => return,
+            res = timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)) => match res {
+                Ok(Ok(s)) => s,
+                Ok(Err(err)) => {
+                    tracing::debug!(error = %err, "cast TLS handshake failed");
+                    return;
+                }
+                Err(_) => {
+                    tracing::debug!("cast TLS handshake timed out");
+                    return;
+                }
+            },
         };
+        let service_shutdown = shutdown_rx.clone();
         let service = service_fn(move |req| {
             let rx = Arc::clone(&receiver);
-            let sd = shutdown_rx.clone();
-            async move { Ok::<_, Infallible>(handle_lan_request(req, peer_ip, rx, sd).await) }
+            let sd = service_shutdown.clone();
+            let sse_sd = sse_stop_rx.clone();
+            let tasks = Arc::clone(&active_tasks);
+            let sse_clients = Arc::clone(&active_sse_clients);
+            async move {
+                Ok::<_, Infallible>(
+                    handle_lan_request(req, peer_ip, rx, sd, sse_sd, tasks, sse_clients).await,
+                )
+            }
         });
-        if let Err(err) = builder
-            .serve_connection(TokioIo::new(tls_stream), service)
-            .await
-        {
-            tracing::debug!(error = %err, "cast HTTPS connection ended");
+        let conn = builder.serve_connection(TokioIo::new(tls_stream), service);
+        tokio::select! {
+            res = conn => {
+                if let Err(err) = res {
+                    tracing::debug!(error = %err, "cast HTTPS connection ended");
+                }
+            }
+            _ = async {
+                while !*shutdown_rx.borrow() {
+                    if shutdown_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            } => {}
         }
     } else {
+        let service_shutdown = shutdown_rx.clone();
         let service = service_fn(move |req| {
             let rx = Arc::clone(&receiver);
-            let sd = shutdown_rx.clone();
-            async move { Ok::<_, Infallible>(handle_lan_request(req, peer_ip, rx, sd).await) }
+            let sd = service_shutdown.clone();
+            let sse_sd = sse_stop_rx.clone();
+            let tasks = Arc::clone(&active_tasks);
+            let sse_clients = Arc::clone(&active_sse_clients);
+            async move {
+                Ok::<_, Infallible>(
+                    handle_lan_request(req, peer_ip, rx, sd, sse_sd, tasks, sse_clients).await,
+                )
+            }
         });
-        if let Err(err) = builder
-            .serve_connection(TokioIo::new(stream), service)
-            .await
-        {
-            tracing::debug!(error = %err, "cast HTTP connection ended");
+        let conn = builder.serve_connection(TokioIo::new(stream), service);
+        tokio::select! {
+            res = conn => {
+                if let Err(err) = res {
+                    tracing::debug!(error = %err, "cast HTTP connection ended");
+                }
+            }
+            _ = async {
+                while !*shutdown_rx.borrow() {
+                    if shutdown_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            } => {}
         }
     }
 }
@@ -2279,6 +2608,9 @@ async fn handle_lan_request(
     peer_ip: IpAddr,
     receiver: Arc<CastReceiver>,
     shutdown_rx: watch::Receiver<bool>,
+    sse_stop_rx: watch::Receiver<bool>,
+    active_tasks: Arc<ConnectionTaskRegistry>,
+    active_sse_clients: Arc<AtomicUsize>,
 ) -> Response<CastBody> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
@@ -2299,7 +2631,8 @@ async fn handle_lan_request(
         (Method::GET, "/api/cast/info") => {
             let st = receiver.status();
             let body = json!({
-                "name": "Didactum",
+                "name": st.display_name,
+                "displayName": st.display_name,
                 "requiresPin": true,
                 "running": st.running,
                 "httpsAvailable": st.https_url.is_some(),
@@ -2328,8 +2661,17 @@ async fn handle_lan_request(
                 );
             }
             let (tx, rx) = mpsc::channel::<Bytes>(16);
-            let deck_rx = receiver.subscribe_deck_state();
-            tokio::spawn(pump_cast_sse_events(tx, deck_rx, shutdown_rx));
+            if !*shutdown_rx.borrow() {
+                let deck_rx = receiver.subscribe_deck_state();
+                let sse_guard = SseClientGuard::new(active_sse_clients);
+                active_tasks.spawn(pump_cast_sse_events(
+                    tx,
+                    deck_rx,
+                    sse_stop_rx,
+                    shutdown_rx,
+                    sse_guard,
+                ));
+            }
             Response::builder()
                 .status(StatusCode::OK)
                 .header("content-type", "text/event-stream; charset=utf-8")
@@ -2720,14 +3062,16 @@ async fn handle_lan_request(
 
         // ---- Protocol 3: Chromecast / DIAL Discovery ----
         (Method::GET, "/ssdp/device-desc.xml") => {
-            let (lan_ip, port, uuid) = {
+            let (lan_ip, port, uuid, display_name) = {
                 let guard = receiver.inner.lock().unwrap_or_else(PoisonError::into_inner);
                 (
                     guard.lan_ip.clone().unwrap_or_else(|| "127.0.0.1".to_string()),
                     guard.port.unwrap_or(0),
                     guard.device_uuid.clone(),
+                    guard.display_name.clone(),
                 )
             };
+            let friendly_name = xml_escape(&display_name);
             let app_url = format!("http://{lan_ip}:{port}/apps/");
             let xml = format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -2735,7 +3079,7 @@ async fn handle_lan_request(
                    <specVersion><major>1</major><minor>0</minor></specVersion>\n\
                    <device>\n\
                      <deviceType>urn:dial-multiscreen-org:device:dial:1</deviceType>\n\
-                     <friendlyName>Didactum</friendlyName>\n\
+                     <friendlyName>{friendly_name}</friendlyName>\n\
                      <manufacturer>Didactum</manufacturer>\n\
                      <modelName>Didactum Study Receiver</modelName>\n\
                      <UDN>uuid:{uuid}</UDN>\n\
@@ -2807,8 +3151,8 @@ async fn run_loopback_server(
     loopback_port: u16,
     receiver: Arc<CastReceiver>,
     mut shutdown_rx: watch::Receiver<bool>,
+    active_tasks: Arc<ConnectionTaskRegistry>,
 ) {
-    let mut connections = JoinSet::new();
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -2816,36 +3160,50 @@ async fn run_loopback_server(
                     break;
                 }
             }
-            Some(_) = connections.join_next(), if !connections.is_empty() => {}
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, peer)) => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
                         if !peer.ip().is_loopback() {
                             continue;
                         }
                         let _ = stream.set_nodelay(true);
                         let rx = Arc::clone(&receiver);
-                        let conn_shutdown = shutdown_rx.clone();
-                        connections.spawn(async move {
+                        let mut conn_shutdown = shutdown_rx.clone();
+                        let conn_tasks = Arc::clone(&active_tasks);
+                        active_tasks.spawn(async move {
                             let mut builder = http1::Builder::new();
                             builder
                                 .keep_alive(true)
                                 .timer(TokioTimer::new())
                                 .header_read_timeout(HTTP_READ_TIMEOUT);
+                            let service_shutdown = conn_shutdown.clone();
                             let service = service_fn(move |req| {
                                 let rx = Arc::clone(&rx);
-                                let sd = conn_shutdown.clone();
+                                let sd = service_shutdown.clone();
+                                let tasks = Arc::clone(&conn_tasks);
                                 async move {
                                     Ok::<_, Infallible>(
-                                        handle_loopback_request(req, loopback_port, rx, sd).await,
+                                        handle_loopback_request(req, loopback_port, rx, sd, tasks).await,
                                     )
                                 }
                             });
-                            if let Err(err) = builder
-                                .serve_connection(TokioIo::new(stream), service)
-                                .await
-                            {
-                                tracing::debug!(error = %err, "cast loopback connection ended");
+                            let conn = builder.serve_connection(TokioIo::new(stream), service);
+                            tokio::select! {
+                                res = conn => {
+                                    if let Err(err) = res {
+                                        tracing::debug!(error = %err, "cast loopback connection ended");
+                                    }
+                                }
+                                _ = async {
+                                    while !*conn_shutdown.borrow() {
+                                        if conn_shutdown.changed().await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                } => {}
                             }
                         });
                     }
@@ -2857,7 +3215,6 @@ async fn run_loopback_server(
             }
         }
     }
-    connections.shutdown().await;
 }
 
 fn is_valid_loopback_host(host: Option<&str>, loopback_port: u16) -> bool {
@@ -2885,6 +3242,7 @@ async fn handle_loopback_request(
     loopback_port: u16,
     receiver: Arc<CastReceiver>,
     shutdown_rx: watch::Receiver<bool>,
+    active_tasks: Arc<ConnectionTaskRegistry>,
 ) -> Response<CastBody> {
     if !is_valid_loopback_host(header_str(&req, "host"), loopback_port) {
         return loopback_error(StatusCode::FORBIDDEN, "forbidden host");
@@ -2908,8 +3266,10 @@ async fn handle_loopback_request(
 
     if tail == "stream.mjpeg" {
         let (tx, rx) = mpsc::channel::<Bytes>(6);
-        let live_rx = receiver.subscribe_live_frame();
-        tokio::spawn(pump_mjpeg_frames(tx, live_rx, shutdown_rx));
+        if !*shutdown_rx.borrow() {
+            let live_rx = receiver.subscribe_live_frame();
+            active_tasks.spawn(pump_mjpeg_frames(tx, live_rx, shutdown_rx));
+        }
         let content_type = format!("multipart/x-mixed-replace; boundary={MJPEG_BOUNDARY}");
         return Response::builder()
             .status(StatusCode::OK)
@@ -2959,12 +3319,21 @@ async fn send_chunk_or_stop(
 async fn pump_cast_sse_events(
     tx: mpsc::Sender<Bytes>,
     mut deck_rx: watch::Receiver<Option<DeckState>>,
+    mut sse_stop_rx: watch::Receiver<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
+    _sse_guard: SseClientGuard,
 ) {
+    const SSE_STOP_EVENT: Bytes = Bytes::from_static(b"event: stop\ndata: {\"reason\":\"stopped\"}\n\n");
+
     let format_deck_event = |state: &Option<DeckState>| -> Bytes {
         let data = serde_json::to_string(state).unwrap_or_else(|_| "null".to_string());
         Bytes::from(format!("event: deck\ndata: {data}\n\n"))
     };
+
+    if *sse_stop_rx.borrow() {
+        let _ = timeout(STOP_SSE_FLUSH_TIMEOUT, tx.send(SSE_STOP_EVENT)).await;
+        return;
+    }
 
     // Immediately push current live deck state upon SSE connect.
     let initial = deck_rx.borrow_and_update().clone();
@@ -2974,6 +3343,13 @@ async fn pump_cast_sse_events(
 
     loop {
         tokio::select! {
+            biased;
+            res = sse_stop_rx.changed() => {
+                if res.is_err() || *sse_stop_rx.borrow() {
+                    let _ = timeout(STOP_SSE_FLUSH_TIMEOUT, tx.send(SSE_STOP_EVENT)).await;
+                    break;
+                }
+            }
             _ = tx.closed() => break,
             res = shutdown_rx.changed() => {
                 if res.is_err() || *shutdown_rx.borrow() {
@@ -3171,18 +3547,37 @@ fn enforce_airplay_trust(
 }
 
 /// Builds the macOS `dns-sd` registration argument lists for honest AirPlay Photo/Slideshow
-/// (never advertising the unsupported Screen Mirroring bit) and `_didactum-cast._tcp`.
+/// (never advertising the unsupported Screen Mirroring bit) and `_didactum-cast._tcp` using the
+/// default `"Didactum"` display name.
 pub fn build_bonjour_registration_specs(
     port: u16,
     mac_address: &str,
     airplay_policy: AirPlayTrustPolicy,
 ) -> Vec<Vec<String>> {
+    build_bonjour_registration_specs_for_display_name(
+        DEFAULT_CAST_DISPLAY_NAME,
+        port,
+        mac_address,
+        airplay_policy,
+    )
+}
+
+/// Builds the macOS `dns-sd` registration argument lists advertising `display_name` (sanitized,
+/// max 48 chars, fallback `"Didactum"`) on `_airplay._tcp` and `_didactum-cast._tcp`, while
+/// keeping `AIRPLAY_HONEST_FEATURES_MASK = 0x22` intact.
+pub fn build_bonjour_registration_specs_for_display_name(
+    display_name: &str,
+    port: u16,
+    mac_address: &str,
+    airplay_policy: AirPlayTrustPolicy,
+) -> Vec<Vec<String>> {
+    let advertised = sanitize_display_name(display_name);
     let port_str = port.to_string();
     let mut specs = Vec::new();
     if airplay_policy != AirPlayTrustPolicy::Disabled {
         specs.push(vec![
             "-R".into(),
-            "Didactum".into(),
+            advertised.clone(),
             "_airplay._tcp".into(),
             "local".into(),
             port_str.clone(),
@@ -3196,7 +3591,7 @@ pub fn build_bonjour_registration_specs(
     }
     specs.push(vec![
         "-R".into(),
-        "Didactum".into(),
+        advertised,
         "_didactum-cast._tcp".into(),
         "local".into(),
         port_str,
@@ -3208,11 +3603,17 @@ pub fn build_bonjour_registration_specs(
 
 #[cfg(target_os = "macos")]
 fn spawn_macos_bonjour(
+    display_name: &str,
     port: u16,
     mac_address: &str,
     airplay_policy: AirPlayTrustPolicy,
 ) -> Vec<Child> {
-    let specs = build_bonjour_registration_specs(port, mac_address, airplay_policy);
+    let specs = build_bonjour_registration_specs_for_display_name(
+        display_name,
+        port,
+        mac_address,
+        airplay_policy,
+    );
 
     let mut children = Vec::new();
     for args in specs {
@@ -3340,6 +3741,37 @@ fn now_millis() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
         .unwrap_or(0)
+}
+
+/// Sanitizes a Cast display name (`<= 48` chars, strips control characters, falls back to
+/// `"Didactum"` when blank).
+pub fn sanitize_display_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(48)
+        .collect();
+    if cleaned.is_empty() {
+        DEFAULT_CAST_DISPLAY_NAME.to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn xml_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn sanitize_device_name(raw: &str) -> String {
@@ -4129,5 +4561,368 @@ mod tests {
             0x00, 0xFF, 0xD9,
         ];
         assert_eq!(parse_image_dimensions(&jpeg), (Some(640), Some(480)));
+    }
+
+    fn minimal_jpeg() -> Vec<u8> {
+        vec![
+            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x01, 0xE0, 0x02, 0x80, 0x01, 0x01, 0x11,
+            0x00, 0xFF, 0xD9,
+        ]
+    }
+
+    async fn raw_http_get(port: u16, path: &str) -> (u16, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.expect("write");
+        let mut resp = Vec::new();
+        let _ = timeout(Duration::from_secs(3), stream.read_to_end(&mut resp))
+            .await
+            .expect("read timeout");
+        let text = String::from_utf8_lossy(&resp).into_owned();
+        let code = text
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .expect("status code");
+        let body = text
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b.to_string())
+            .unwrap_or_default();
+        (code, body)
+    }
+
+    #[tokio::test]
+    async fn stop_broadcasts_sse_stop_event_aborts_open_streams_and_resets_all_state() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!(
+            "didactum-cast-teardown-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = broadcast::channel(64);
+        let receiver = Arc::new(CastReceiver::with_tls_dir(
+            dir.join("cast_snapshots"),
+            dir.join("cast_tls"),
+            tx,
+        ));
+
+        let status = receiver.start(Some(0)).await.expect("start cast");
+        let port = status.port.expect("port");
+        let pin = status.pin.clone().expect("pin");
+        let loopback_port: u16 = status
+            .loopback_base_url
+            .as_deref()
+            .and_then(|u| u.strip_prefix("http://127.0.0.1:"))
+            .and_then(|p| p.parse().ok())
+            .expect("loopback port");
+        let stream_token = status.stream_token.clone().expect("stream token");
+
+        // Ingest a frame so last_frame, last_frame_at, frame_seq, width, height, connected_device are set.
+        receiver.ingest_decoded_frame("Chromebook 1", minimal_jpeg(), Some(640), Some(480));
+        let pre_stop = receiver.status();
+        assert_eq!(pre_stop.frame_seq, 1);
+        assert!(pre_stop.last_frame_at.is_some());
+        assert_eq!(pre_stop.width, Some(640));
+        assert_eq!(pre_stop.height, Some(480));
+        assert_eq!(pre_stop.connected_device.as_deref(), Some("Chromebook 1"));
+        assert!(receiver.has_live_frame());
+        assert!(receiver.latest_frame().is_some());
+
+        // 1. Open active SSE client on /api/cast/events.
+        let mut sse_stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect sse");
+        let sse_req = format!(
+            "GET /api/cast/events?pin={pin} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+        );
+        sse_stream.write_all(sse_req.as_bytes()).await.unwrap();
+        let mut sse_buf = Vec::new();
+        let mut tmp = [0u8; 2048];
+        // Wait until initial `event: deck` arrives so the SSE stream is registered and live.
+        timeout(Duration::from_secs(3), async {
+            while !String::from_utf8_lossy(&sse_buf).contains("event: deck") {
+                let n = sse_stream.read(&mut tmp).await.expect("read initial sse");
+                assert!(n > 0, "unexpected EOF before initial deck event");
+                sse_buf.extend_from_slice(&tmp[..n]);
+            }
+        })
+        .await
+        .expect("initial SSE deck event");
+
+        // 2. Open active MJPEG client on loopback server.
+        let mut mjpeg_stream = TcpStream::connect(("127.0.0.1", loopback_port))
+            .await
+            .expect("connect mjpeg");
+        let mjpeg_req = format!(
+            "GET /loopback/{stream_token}/stream.mjpeg HTTP/1.1\r\nHost: 127.0.0.1:{loopback_port}\r\n\r\n"
+        );
+        mjpeg_stream.write_all(mjpeg_req.as_bytes()).await.unwrap();
+        let mut mjpeg_buf = Vec::new();
+        timeout(Duration::from_secs(3), async {
+            while !String::from_utf8_lossy(&mjpeg_buf).contains("--didactumframe") {
+                let n = mjpeg_stream.read(&mut tmp).await.expect("read initial mjpeg");
+                assert!(n > 0, "unexpected EOF before initial mjpeg part");
+                mjpeg_buf.extend_from_slice(&tmp[..n]);
+            }
+        })
+        .await
+        .expect("initial MJPEG frame");
+
+        // 3. Open an idle HTTP/1.1 Keep-Alive client.
+        let mut keepalive_stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect keepalive");
+        let ka_req = format!(
+            "GET /api/cast/info HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\n\r\n"
+        );
+        keepalive_stream.write_all(ka_req.as_bytes()).await.unwrap();
+        let n = timeout(Duration::from_secs(2), keepalive_stream.read(&mut tmp))
+            .await
+            .expect("keepalive info")
+            .expect("keepalive read");
+        assert!(n > 0);
+
+        // Now stop the receiver: SSE client MUST receive `event: stop` BEFORE disconnect,
+        // and MJPEG + keep-alive connections MUST terminate promptly without hanging.
+        let stopped = receiver.stop().await;
+
+        // Read the remainder of the SSE stream to EOF.
+        timeout(Duration::from_secs(2), sse_stream.read_to_end(&mut sse_buf))
+            .await
+            .expect("SSE stream must close promptly on stop()")
+            .expect("read sse to EOF");
+        let sse_text = String::from_utf8_lossy(&sse_buf);
+        assert!(
+            sse_text.contains("event: stop"),
+            "SSE client must receive `event: stop` before socket close, got:\n{sse_text}"
+        );
+        assert!(
+            sse_text.contains("\"reason\":\"stopped\""),
+            "SSE stop event must carry reason=stopped, got:\n{sse_text}"
+        );
+
+        // MJPEG stream must reach EOF promptly.
+        let mut mjpeg_rest = Vec::new();
+        timeout(
+            Duration::from_secs(2),
+            mjpeg_stream.read_to_end(&mut mjpeg_rest),
+        )
+        .await
+        .expect("MJPEG stream must close promptly on stop()")
+        .expect("mjpeg EOF");
+
+        // Idle keep-alive connection must reach EOF promptly.
+        let mut ka_rest = Vec::new();
+        timeout(
+            Duration::from_secs(2),
+            keepalive_stream.read_to_end(&mut ka_rest),
+        )
+        .await
+        .expect("keep-alive connection must close promptly on stop()")
+        .expect("keepalive EOF");
+
+        // Total state reset assertions.
+        assert!(!stopped.running);
+        assert_eq!(stopped.frame_seq, 0);
+        assert_eq!(stopped.last_frame_at, None);
+        assert_eq!(stopped.width, None);
+        assert_eq!(stopped.height, None);
+        assert_eq!(stopped.connected_device, None);
+        assert!(!receiver.has_live_frame());
+        assert!(receiver.latest_frame().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dynamic_display_name_updates_status_info_dial_and_bonjour_specs() {
+        let dir = std::env::temp_dir().join(format!(
+            "didactum-cast-name-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = broadcast::channel(64);
+        let receiver = Arc::new(CastReceiver::with_tls_dir(
+            dir.join("cast_snapshots"),
+            dir.join("cast_tls"),
+            tx,
+        ));
+
+        assert_eq!(receiver.status().display_name, "Didactum");
+        assert_eq!(sanitize_display_name("   \n\t "), "Didactum");
+        let long = "Didactum ".to_string() + &"A".repeat(80);
+        assert_eq!(sanitize_display_name(&long).chars().count(), 48);
+
+        let started = receiver.start(Some(0)).await.expect("start");
+        let port = started.port.expect("port");
+        assert_eq!(started.display_name, "Didactum");
+
+        let updated = receiver.set_display_name("Didactum Sephira").await;
+        assert_eq!(updated.display_name, "Didactum Sephira");
+
+        // /api/cast/info exposes updated displayName.
+        let (code, body) = raw_http_get(port, "/api/cast/info").await;
+        assert_eq!(code, 200);
+        let info: serde_json::Value = serde_json::from_str(&body).expect("info json");
+        assert_eq!(info["displayName"], "Didactum Sephira");
+        assert_eq!(info["name"], "Didactum Sephira");
+
+        // DIAL /ssdp/device-desc.xml exposes updated <friendlyName> (and XML-escapes special chars).
+        let (desc_code, desc_xml) = raw_http_get(port, "/ssdp/device-desc.xml").await;
+        assert_eq!(desc_code, 200);
+        assert!(desc_xml.contains("<friendlyName>Didactum Sephira</friendlyName>"));
+
+        receiver.set_display_name("Didactum A&B <Lab>").await;
+        let (_, escaped_xml) = raw_http_get(port, "/ssdp/device-desc.xml").await;
+        assert!(escaped_xml.contains("<friendlyName>Didactum A&amp;B &lt;Lab&gt;</friendlyName>"));
+
+        // Bonjour specs advertise the dynamic display name while keeping honest features=0x22.
+        let specs = build_bonjour_registration_specs_for_display_name(
+            "Didactum Sephira",
+            DEFAULT_CAST_PORT,
+            "AA:BB:CC:DD:EE:FF",
+            AirPlayTrustPolicy::LanPeers,
+        );
+        assert_eq!(specs.len(), 2);
+        let airplay = specs
+            .iter()
+            .find(|s| s.iter().any(|a| a == "_airplay._tcp"))
+            .expect("_airplay._tcp");
+        assert_eq!(airplay[1], "Didactum Sephira");
+        assert!(airplay.iter().any(|a| a == "features=0x22"));
+        let didactum = specs
+            .iter()
+            .find(|s| s.iter().any(|a| a == "_didactum-cast._tcp"))
+            .expect("_didactum-cast._tcp");
+        assert_eq!(didactum[1], "Didactum Sephira");
+
+        receiver.stop().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn default_port_binds_7788_and_falls_back_to_ephemeral_when_in_use() {
+        let dir = std::env::temp_dir().join(format!(
+            "didactum-cast-port-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let tls_dir = dir.join("cast_tls");
+        std::fs::create_dir_all(&tls_dir).unwrap();
+
+        // Occupy 7788 (if available) to verify fallback to ephemeral 0.0.0.0:0.
+        let blocker = TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, DEFAULT_CAST_PORT)))
+            .await
+            .ok();
+        let fallback = bind_lan_listener_with_env(None, None, &tls_dir)
+            .await
+            .expect("ephemeral fallback bind");
+        let fallback_port = fallback.local_addr().unwrap().port();
+        assert_ne!(fallback_port, 0);
+        if blocker.is_some() {
+            assert_ne!(
+                fallback_port, DEFAULT_CAST_PORT,
+                "must fall back to ephemeral port when 7788 is already bound"
+            );
+            drop(fallback);
+            drop(blocker);
+
+            // Now that 7788 is free, default bind picks 7788 deterministically.
+            let primary = bind_lan_listener_with_env(None, None, &tls_dir)
+                .await
+                .expect("primary default port bind");
+            assert_eq!(primary.local_addr().unwrap().port(), DEFAULT_CAST_PORT);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn graceful_child_termination_sends_sigterm_before_sigkill() {
+        let dir = std::env::temp_dir().join(format!(
+            "didactum-cast-term-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("got-sigterm.txt");
+        let ready = dir.join("ready.txt");
+
+        // Child 1 traps SIGTERM, writes marker, and exits cleanly.
+        let script = format!(
+            "trap 'echo term > \"{}\"; exit 0' TERM; echo ok > \"{}\"; while true; do sleep 0.05; done",
+            marker.display(),
+            ready.display()
+        );
+        let child_polite = tokio::process::Command::new("/bin/sh")
+            .args(["-c", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn polite child");
+
+        // Wait briefly for trap to install.
+        for _ in 0..40 {
+            if ready.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(ready.exists(), "polite child trap failed to arm");
+
+        // Child 2 ignores SIGTERM to test the 150ms fallback to SIGKILL.
+        let child_stubborn = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "trap '' TERM; sleep 10"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn stubborn child");
+
+        let started = Instant::now();
+        terminate_children_gracefully(vec![child_polite, child_stubborn], DNSSD_SIGTERM_GRACE).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "SIGKILL fallback must terminate stubborn child quickly"
+        );
+        assert!(
+            marker.exists(),
+            "polite child must receive SIGTERM before SIGKILL"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ingest_decoded_frame_feeds_dhash_mjpeg_and_snapshots() {
+        let dir = std::env::temp_dir().join(format!(
+            "didactum-cast-decoded-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = broadcast::channel(16);
+        let receiver = CastReceiver::with_tls_dir(
+            dir.join("cast_snapshots"),
+            dir.join("cast_tls"),
+            tx,
+        );
+
+        receiver.ingest_decoded_frame("AirPlay Mirroring", minimal_jpeg(), Some(1280), Some(720));
+        let st = receiver.status();
+        assert_eq!(st.frame_seq, 1);
+        assert_eq!(st.width, Some(1280));
+        assert_eq!(st.height, Some(720));
+        assert_eq!(st.connected_device.as_deref(), Some("AirPlay Mirroring"));
+        assert_eq!(st.snapshot_count, 1);
+        assert!(receiver.latest_frame().is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

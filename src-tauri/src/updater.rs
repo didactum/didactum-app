@@ -1037,7 +1037,7 @@ pub fn write_boot_ok(data_dir: &Path) {
 pub struct UpdateStatus {
     /// `idle`, `up_to_date`, `available`, `staging`, `ready`, `blocked` or `error`.
     pub state: &'static str,
-    pub current_version: &'static str,
+    pub current_version: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latest_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1187,11 +1187,17 @@ impl Updater {
     }
 
     pub fn status(&self) -> UpdateStatus {
+        self.status_for_native_version(current_version())
+    }
+
+    /// Computes updater status relative to `native_version`, reporting any strictly newer
+    /// active verified hot bundle as `current_version`.
+    pub fn status_for_native_version(&self, native_version: &str) -> UpdateStatus {
         let guard = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
         let (phase, source) = &*guard;
         let mut status = UpdateStatus {
             state: "idle",
-            current_version: current_version(),
+            current_version: self.effective_running_version(native_version),
             latest_version: None,
             notes: None,
             source: source.as_ref().map(|s| s.manifest.to_string()),
@@ -1205,7 +1211,7 @@ impl Updater {
             status.latest_version = Some(manifest.version.clone());
             status.notes = Some(manifest.notes.clone()).filter(|n| !n.is_empty());
             let is_live = self.hot_manager.is_some()
-                && manifest.supports_live_hot_update(current_version());
+                && manifest.supports_live_hot_update(native_version);
             status.mode = Some(if is_live { "live" } else { "native" });
             status.live_ready = Some(false);
         };
@@ -1757,5 +1763,47 @@ mod tests {
         let pid = wait_for(&pid_file).trim().to_string();
         let alive = std::process::Command::new("/bin/kill").args(["-0", &pid]).status().unwrap().success();
         assert!(!alive, "the hung build must be stopped");
+    }
+
+    #[test]
+    fn status_reports_active_hot_bundle_version_over_older_native_binary() {
+        let root = TestDir::new();
+        let hot = Arc::new(HotBundleManager::new(&root.0));
+        let updater = Updater::with_hot_manager(stub_tools(&root.0, true), Arc::clone(&hot));
+        let runtime_slot = content::new_runtime_override_slot();
+
+        // Without an active hot bundle, status reports the native binary version.
+        assert_eq!(updater.status_for_native_version("0.3.0").current_version, "0.3.0");
+        assert_eq!(updater.status().current_version, current_version());
+
+        let activate_version = |ver: &str| {
+            let dir_name = format!("{ver}-deadbeef");
+            let bundle_dir = hot.staged_root().join(&dir_name);
+            std::fs::create_dir_all(bundle_dir.join("runtime")).unwrap();
+            std::fs::write(bundle_dir.join("runtime/runtime.js"), b"// runtime").unwrap();
+            std::fs::write(bundle_dir.join("runtime/kit.js"), b"// kit").unwrap();
+            std::fs::write(bundle_dir.join("runtime/kit.css"), b"/* kit */").unwrap();
+            let staged = StagedHotBundle {
+                version: ver.to_string(),
+                build_sha: Some("deadbeef".to_string()),
+                min_native_version: "0.3.0".to_string(),
+                notes: "Hot fix".to_string(),
+                bundle_dir_name: dir_name,
+                bundle_dir,
+                entry_js: "assets/index.js".to_string(),
+                entry_css: None,
+            };
+            hot.activate_staged(&staged, &runtime_slot).unwrap();
+        };
+
+        // Verified 0.3.1 hot bundle active on a 0.3.0 native binary reports "0.3.1".
+        activate_version("0.3.1");
+        assert_eq!(updater.status_for_native_version("0.3.0").current_version, "0.3.1");
+        // Strictly newer native binary still wins over an older hot bundle.
+        assert_eq!(updater.status_for_native_version("0.4.0").current_version, "0.4.0");
+
+        // Verified hot bundle strictly newer than compile-time current_version() surfaces on status().
+        activate_version("99.0.0");
+        assert_eq!(updater.status().current_version, "99.0.0");
     }
 }

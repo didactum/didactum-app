@@ -1,5 +1,6 @@
 pub mod agy;
 pub mod airdrop;
+pub mod airplay_bridge;
 pub mod cast;
 pub mod cast_sight;
 pub mod claude_cli;
@@ -15,6 +16,7 @@ pub mod state;
 pub mod telemetry;
 pub mod tutor_host;
 pub mod updater;
+pub mod video_decode;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
