@@ -501,23 +501,17 @@ async function main() {
     }
     console.log('[e2e] Autonomous tutor streamed reasoning, executed tools, and categorized under Physics');
 
-    // 5. Open the created explainer in the sandboxed OOPIF iframe (if not auto-opened, click tool pill)
-    await cdp.eval(`
-      if (!document.querySelector('iframe')) {
-        const pill = [...document.querySelectorAll('button.tool-pill')].find(b => b.textContent.includes('de Broglie'));
-        if (pill) pill.click();
-      }
-    `, sessionId);
-
-    const iframeMeta = await waitFor('sandboxed explainer iframe', () => cdp.eval(`(() => {
+    // 5. Assert the created explainer mounts in the sandboxed OOPIF AUTOMATICALLY without clicking the chat card!
+    const iframeMeta = await waitFor('auto-mounted sandboxed explainer iframe (zero click)', () => cdp.eval(`(() => {
       const f = document.querySelector('iframe');
       if (!f || !f.src) return null;
-      return { src: f.src, sandbox: f.getAttribute('sandbox') || '' };
+      return { src: f.src, sandbox: f.getAttribute('sandbox') || '', title: f.title || '' };
     })()`, sessionId));
 
     assert.ok(iframeMeta.src.startsWith(readyInfo.contentOrigin), `iframe must load on contentOrigin (${readyInfo.contentOrigin}), got ${iframeMeta.src}`);
     assert.ok(!iframeMeta.sandbox.includes('allow-same-origin'), `sandbox must NEVER include allow-same-origin: ${iframeMeta.sandbox}`);
-    console.log('[e2e] Sandboxed OOPIF mounted:', iframeMeta);
+    assert.ok(iframeMeta.title.includes('de Broglie'), `auto-mounted iframe must show the created lesson, got "${iframeMeta.title}"`);
+    console.log('[e2e] Sandboxed OOPIF auto-mounted without clicking chat card:', iframeMeta);
 
     // Inspect the sandboxed OOPIF target directly via CDP & interact with <didactum-quiz>
     const iframeTarget = await waitFor('OOPIF iframe target', async () => {
@@ -667,6 +661,38 @@ async function main() {
     assert.ok(!/<script[^>]+src=["']https?:/i.test(expData.html), 'Export must have ZERO external script URLs');
     assert.ok(!/<link[^>]+href=["']https?:/i.test(expData.html), 'Export must have ZERO external stylesheet URLs');
     console.log('[e2e] Standalone offline .html export verified (', expData.html.length, 'bytes, zero external URLs)');
+
+    // 9b. Adding a new subject in the left rail appears immediately + Ctrl+R performs a live refresh without blanking.
+    await cdp.eval(`(() => {
+      window.__e2eNoFullReload = 'alive';
+      document.querySelector('button[aria-label="Add subject"]').click();
+    })()`, sessionId);
+    await waitFor('Add subject input', () => cdp.eval(`Boolean(document.querySelector('input[aria-label="New subject name"]'))`, sessionId));
+    await cdp.eval(`(() => {
+      const inp = document.querySelector('input[aria-label="New subject name"]');
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(inp, 'Astrophysics');
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`, sessionId);
+    await new Promise((r) => setTimeout(r, 50));
+    await cdp.eval(`(() => {
+      const inp = document.querySelector('input[aria-label="New subject name"]');
+      inp.form.requestSubmit();
+    })()`, sessionId);
+    await waitFor('Astrophysics subject immediately visible in left rail', () => cdp.eval(`
+      document.querySelector('.rail')?.textContent?.includes('Astrophysics')
+    `, sessionId));
+
+    const ctrlRefresh = await cdp.eval(`(() => {
+      const ev = new KeyboardEvent('keydown', { key: 'r', ctrlKey: true, cancelable: true, bubbles: true });
+      document.dispatchEvent(ev);
+      return { prevented: ev.defaultPrevented, sentinel: window.__e2eNoFullReload };
+    })()`, sessionId);
+    assert.equal(ctrlRefresh.prevented, true, 'Ctrl+R must call event.preventDefault()');
+    assert.equal(ctrlRefresh.sentinel, 'alive', 'Ctrl+R must live-refresh without reloading/blanking the page');
+    await waitFor('Astrophysics still rendered after Ctrl+R live refresh', () => cdp.eval(`
+      document.querySelector('.rail')?.textContent?.includes('Astrophysics')
+    `, sessionId));
+    console.log('[e2e] Immediate subject auto-refresh + Kiosk-safe Ctrl+R live refresh verified');
 
     // 10. A second learner on the same Mac: their own empty studio, then back to the first one's.
     const railChats = `document.querySelectorAll('.rail-section.chats .rail-row').length`;

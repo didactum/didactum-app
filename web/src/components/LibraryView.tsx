@@ -85,6 +85,7 @@ export function LibraryView(props: {
   onOpen: (id: string) => void;
   onReview: (subjectSlug?: string) => void;
   onStartLesson: () => void;
+  onLibraryChanged?: () => void;
   tutorName: string;
 }) {
   const { filter } = props;
@@ -111,7 +112,7 @@ export function LibraryView(props: {
     return () => {
       stale = true;
     };
-  }, [filter.view, filter.subjectId, filter.topicId, kind, props.revision, retry]);
+  }, [filter.view, filter.subjectId, filter.topicId, kind, props.revision, props.subjects, retry]);
 
   const subject = props.subjects.find((s) => s.id === filter.subjectId);
   // Weakest: things the student has touched or can be tested on, lowest first.
@@ -155,7 +156,13 @@ export function LibraryView(props: {
             )}
           </div>
         </div>
-        {syllabusOpen && <SyllabusModal tutorName={props.tutorName} onClose={() => setSyllabusOpen(false)} />}
+        {syllabusOpen && (
+          <SyllabusModal
+            tutorName={props.tutorName}
+            onClose={() => setSyllabusOpen(false)}
+            onLibraryChanged={props.onLibraryChanged}
+          />
+        )}
         <div class="filter-bar">
           {!fixedKind && (
             <div class="segmented" role="group" aria-label={t('library.kind')}>

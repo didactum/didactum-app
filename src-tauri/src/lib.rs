@@ -350,7 +350,7 @@ pub fn run() {
                         }
                         handle.exit(0);
                     }
-                    "new_chat" | "search_library" | "toggle_sidebar" | "kiosk_toggle" => {
+                    "new_chat" | "search_library" | "toggle_sidebar" | "refresh_view" | "kiosk_toggle" => {
                         let _ = handle.emit("didactum:menu", json!({ "action": id }));
                     }
                     _ => {}

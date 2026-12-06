@@ -32,6 +32,7 @@ import type {
   InstallProgress,
   KioskStatus,
   LearnerProfile,
+  LibraryChanged,
   OmlxStatus,
   ProfilesState,
   SearchHit,
@@ -39,6 +40,7 @@ import type {
   StudyStats,
   Subject,
   Theme,
+  Topic,
 } from './types';
 
 type Mode = 'studio' | 'review' | 'graph';
@@ -46,6 +48,24 @@ type Mode = 'studio' | 'review' | 'graph';
 const CHAT_MIN = 300;
 const CHAT_MAX = 640;
 const clampChat = (width: number) => Math.min(CHAT_MAX, Math.max(CHAT_MIN, Math.round(width)));
+
+const byOrderThenName = <T extends { sortOrder: number; name: string }>(a: T, b: T) =>
+  a.sortOrder - b.sortOrder || a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+
+function mergeSubject(list: Subject[], next: Subject): Subject[] {
+  const idx = list.findIndex((s) => s.id === next.id);
+  const merged = idx >= 0 ? list.map((s, i) => (i === idx ? next : s)) : [...list, next];
+  return [...merged].sort(byOrderThenName);
+}
+
+function mergeTopic(list: Subject[], subjectId: string, next: Topic): Subject[] {
+  return list.map((s) => {
+    if (s.id !== subjectId) return s;
+    const idx = s.topics.findIndex((topic) => topic.id === next.id);
+    const topics = idx >= 0 ? s.topics.map((topic, i) => (i === idx ? next : topic)) : [...s.topics, next];
+    return { ...s, topics: [...topics].sort(byOrderThenName) };
+  });
+}
 
 /** Keys that open the WebView inspector. */
 const inspectorKey = (event: KeyboardEvent) =>
@@ -117,8 +137,10 @@ function Studio(props: StudioProps) {
   const [theme, setTheme] = useState<Theme>(storedTheme);
   const [thinking, setThinking] = useState(false);
   const [subjects, setSubjects] = useState<Subject[]>([]);
+  const [libraryReady, setLibraryReady] = useState(false);
   const [stats, setStats] = useState<StudyStats | null>(null);
   const [revision, setRevision] = useState(0);
+  const [refreshNonce, setRefreshNonce] = useState(0);
   const [progress, setProgress] = useState<InstallProgress | null>(null);
   const [mode, setMode] = useState<Mode>('studio');
   const [filter, setFilter] = useState<LibraryFilter>({ view: 'all' });
@@ -146,6 +168,18 @@ function Studio(props: StudioProps) {
   }, [kiosk, onKiosk]);
   const lockedRef = useRef(locked);
   lockedRef.current = locked;
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
+  const targetRef = useRef(target);
+  targetRef.current = target;
+  const explainerRef = useRef(explainer);
+  explainerRef.current = explainer;
+  const castStageOpenRef = useRef(castStageOpen);
+  castStageOpenRef.current = castStageOpen;
+  const activeTurnRef = useRef(false);
+  activeTurnRef.current = turnActive(chat.turn);
+  const currentToolRef = useRef<string | null>(null);
+  const turnPrimaryOpenedRef = useRef(false);
   /** The stored profile: a language change must not mark an unanswered profile configured. */
   const profileRef = useRef<LearnerProfile | null>(null);
 
@@ -162,6 +196,7 @@ function Studio(props: StudioProps) {
   }, []);
 
   const timer = useRef<ReturnType<typeof setTimeout>>();
+  const pendingLibraryReload = useRef(false);
   /** When the app itself last took a click or key. Input inside the explainer frame never lands here. */
   const ownInput = useRef(-Infinity);
 
@@ -184,31 +219,108 @@ function Studio(props: StudioProps) {
       ([tree, numbers]) => {
         setSubjects(tree);
         setStats(numbers);
+        setLibraryReady(true);
       },
       (reason) => notify(errorText(reason), 'bad'),
     );
   }, []);
 
-  /** Many events arrive per tutor turn; the library is re-read once they pause. */
-  const libraryChanged = useCallback(() => {
+  /** Immediate library + category tree refresh (zero debounce). */
+  const reloadLibraryNow = useCallback(() => {
     clearTimeout(timer.current);
-    timer.current = setTimeout(() => {
-      setRevision((n) => n + 1);
-      loadLibrary();
-    }, 150);
+    timer.current = undefined;
+    pendingLibraryReload.current = false;
+    setRevision((n) => n + 1);
+    loadLibrary();
   }, [loadLibrary]);
 
-  const openExplainer = useCallback((idOrSlug: string) => {
+  /** Leading + trailing coalesce: first event refreshes immediately, rapid bursts fold into one trailing read. */
+  const scheduleLibraryReload = useCallback(() => {
+    if (!timer.current) {
+      setRevision((n) => n + 1);
+      loadLibrary();
+      timer.current = setTimeout(() => {
+        timer.current = undefined;
+        if (pendingLibraryReload.current) {
+          pendingLibraryReload.current = false;
+          setRevision((n) => n + 1);
+          loadLibrary();
+        }
+      }, 120);
+    } else {
+      pendingLibraryReload.current = true;
+    }
+  }, [loadLibrary]);
+
+  useEffect(() => () => clearTimeout(timer.current), []);
+
+  const openExplainer = useCallback((idOrSlug: string, version?: number) => {
     setMode('studio');
+    modeRef.current = 'studio';
     setCastStageOpen(false);
-    setTarget((current) => (current?.idOrSlug === idOrSlug ? current : { idOrSlug }));
+    castStageOpenRef.current = false;
+    setTarget((current) => {
+      if (current && current.idOrSlug === idOrSlug && current.version === version) return current;
+      const next: StageTarget = version === undefined ? { idOrSlug } : { idOrSlug, version };
+      targetRef.current = next;
+      return next;
+    });
   }, []);
 
+  const autoOpenExplainer = useCallback(
+    (idOrSlug: string, version?: number, slug?: string, fromTurn = false) => {
+      if (!fromTurn && modeRef.current === 'review' && !activeTurnRef.current) return;
+      const currentTarget = targetRef.current;
+      const loaded = explainerRef.current;
+      const matchesCurrent =
+        currentTarget !== null &&
+        (currentTarget.idOrSlug === idOrSlug ||
+          (slug !== undefined && currentTarget.idOrSlug === slug) ||
+          (loaded !== null && (loaded.id === idOrSlug || (slug !== undefined && loaded.slug === slug))));
+      if (matchesCurrent) {
+        const shownVersion = currentTarget.version ?? loaded?.currentVersion;
+        if (version === undefined || (shownVersion !== undefined && version <= shownVersion)) {
+          return;
+        }
+        openExplainer(currentTarget.idOrSlug, version);
+        return;
+      }
+      openExplainer(idOrSlug, version);
+    },
+    [openExplainer],
+  );
+
   const closeExplainer = useCallback(() => {
+    targetRef.current = null;
+    explainerRef.current = null;
     setTarget(null);
     setExplainer(null);
     setFocus(false);
   }, []);
+
+  const handleExplainerLoaded = useCallback((next: ExplainerDetail) => {
+    explainerRef.current = next;
+    setExplainer(next);
+  }, []);
+
+  const handleSubjectUpserted = useCallback((created: Subject) => {
+    setSubjects((prev) => mergeSubject(prev, created));
+  }, []);
+
+  const handleTopicUpserted = useCallback((subjectId: string, created: Topic) => {
+    setSubjects((prev) => mergeTopic(prev, subjectId, created));
+  }, []);
+
+  /** Fast, Kiosk-safe full live refresh of the active view (Ctrl+R / Cmd+R / View -> Refresh View). */
+  const refreshView = useCallback(() => {
+    reloadLibraryNow();
+    setRefreshNonce((n) => n + 1);
+    void chat.refresh();
+    refreshStatus();
+    fetchEngines().then((found) => found && setEngines(found), () => {});
+    getCastStatus().then((st) => st && setCast(st), () => {});
+    if (castStageOpenRef.current) setCastFrameTick((n) => n + 1);
+  }, [chat.refresh, refreshStatus, reloadLibraryNow]);
 
   const changeTheme = useCallback((next: Theme) => {
     setTheme(next);
@@ -295,11 +407,41 @@ function Studio(props: StudioProps) {
       subscribeEvents({
         tutorEvent: (raw) => {
           const event = handlers.current.tutor(raw);
-          if (event?.type === 'library_changed' || event?.type === 'explainer_updated') libraryChanged();
-          if (event?.type === 'done') libraryChanged();
+          if (!event) return;
+          if (event.type === 'tool_started') {
+            currentToolRef.current = event.name;
+          } else if (event.type === 'explainer_updated') {
+            scheduleLibraryReload();
+            const idOrSlug = event.explainerId || event.slug;
+            if (idOrSlug) {
+              const companionDeck = currentToolRef.current === 'create_flashcards' && turnPrimaryOpenedRef.current;
+              if (!companionDeck) {
+                autoOpenExplainer(idOrSlug, event.version, event.slug, true);
+                if (currentToolRef.current !== 'create_flashcards') turnPrimaryOpenedRef.current = true;
+              }
+            }
+          } else if (event.type === 'library_changed') {
+            scheduleLibraryReload();
+          } else if (event.type === 'done' || event.type === 'error') {
+            currentToolRef.current = null;
+            turnPrimaryOpenedRef.current = false;
+            scheduleLibraryReload();
+          }
         },
         installProgress: setProgress,
-        libraryChanged,
+        libraryChanged: (payload?: LibraryChanged) => {
+          scheduleLibraryReload();
+          const idOrSlug = payload?.explainerId || payload?.slug;
+          if (idOrSlug && typeof payload?.version === 'number') {
+            const companionDeck = currentToolRef.current === 'create_flashcards' && turnPrimaryOpenedRef.current;
+            if (!companionDeck) {
+              autoOpenExplainer(idOrSlug, payload.version, payload.slug, activeTurnRef.current);
+              if (activeTurnRef.current && currentToolRef.current && currentToolRef.current !== 'create_flashcards') {
+                turnPrimaryOpenedRef.current = true;
+              }
+            }
+          }
+        },
         omlxStatus: (next) => {
           setStatus(next);
           setEngines((prev) => (prev ? { ...prev, offlineMode: next.offlineMode } : prev));
@@ -327,14 +469,14 @@ function Studio(props: StudioProps) {
           call<LearnerProfile>('get_learner_profile').then((p) => (profileRef.current = p), () => {});
         },
         reconnected: () => {
-          libraryChanged();
+          scheduleLibraryReload();
           refreshStatus();
           fetchEngines().then((found) => found && setEngines(found), () => {});
           call<KioskStatus>('kiosk_status').then(applyKiosk, () => {});
           getCastStatus().then((st) => st && setCast(st), () => {});
         },
       }),
-    [libraryChanged, refreshStatus, applyKiosk],
+    [autoOpenExplainer, scheduleLibraryReload, refreshStatus, applyKiosk],
   );
 
   // Loading finishes without an event, so poll while it lasts.
@@ -390,6 +532,7 @@ function Studio(props: StudioProps) {
     else if (action === 'new_chat') newChat();
     else if (action === 'search_library') setSearching((open) => !open);
     else if (action === 'toggle_sidebar') setRailCollapsed((c) => !c);
+    else if (action === 'refresh_view') refreshView();
   };
 
   // While locked there is no inspector and no context menu to escape through.
@@ -412,6 +555,9 @@ function Studio(props: StudioProps) {
       if (command && event.shiftKey && key === 'l') {
         event.preventDefault();
         toggleKiosk();
+      } else if (command && !event.altKey && !event.shiftKey && key === 'r') {
+        event.preventDefault();
+        refreshView();
       } else if (command && key === 'k') {
         event.preventDefault();
         setSearching((open) => !open);
@@ -438,7 +584,7 @@ function Studio(props: StudioProps) {
       window.removeEventListener('dragover', swallow);
       window.removeEventListener('drop', swallow);
     };
-  }, [newChat, toggleKiosk]);
+  }, [newChat, refreshView, toggleKiosk]);
 
   const applyFilter = useCallback(
     (next: LibraryFilter) => {
@@ -585,7 +731,10 @@ function Studio(props: StudioProps) {
           void chat.select(id);
         }}
         onDeleteChat={(id) => void chat.remove(id)}
-        onLibraryChanged={libraryChanged}
+        onLibraryChanged={reloadLibraryNow}
+        libraryReady={libraryReady}
+        onSubjectUpserted={handleSubjectUpserted}
+        onTopicUpserted={handleTopicUpserted}
         footer={
           <StudioMenu
             profiles={props.profiles}
@@ -627,10 +776,10 @@ function Studio(props: StudioProps) {
             onExit={() => {
               setMode('studio');
               setFilter({ view: 'all' });
-              libraryChanged();
+              reloadLibraryNow();
             }}
             onOpenExplainer={openExplainer}
-            onRated={libraryChanged}
+            onRated={reloadLibraryNow}
           />
         ) : mode === 'graph' ? (
           <ConceptGraph revision={revision} onOpen={openExplainer} tutorName={tutorName} />
@@ -680,13 +829,14 @@ function Studio(props: StudioProps) {
                 theme={theme}
                 subjects={subjects}
                 libraryRevision={revision}
+                refreshNonce={refreshNonce}
                 focus={focused}
                 tutorName={tutorName}
                 onToggleFocus={() => setFocus((f) => !f)}
                 onClose={closeExplainer}
-                onLoaded={setExplainer}
+                onLoaded={handleExplainerLoaded}
                 onFilter={(subjectId, topicId) => applyFilter({ view: 'all', subjectId, topicId })}
-                onLibraryChanged={libraryChanged}
+                onLibraryChanged={reloadLibraryNow}
                 onAskTutor={askTutor}
                 onRepair={(prompt, source) => {
                   setFocus(false);
@@ -722,6 +872,7 @@ function Studio(props: StudioProps) {
                   setMode('review');
                 }}
                 onStartLesson={() => chat.prefill(t('app.teachMe'))}
+                onLibraryChanged={reloadLibraryNow}
                 tutorName={tutorName}
               />
             )}

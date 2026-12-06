@@ -123,6 +123,21 @@ export function useChat(tutorName = t('ai.tutor')) {
     }
   }, []);
 
+  /** Reloads the conversation list and, when idle, the active conversation's persisted messages. */
+  const refresh = useCallback(async () => {
+    const id = activeRef.current;
+    const tasks: Promise<unknown>[] = [refreshConversations()];
+    if (id && !turnActive(turnsRef.current[id])) {
+      tasks.push(
+        call<ChatMessage[]>('list_messages', { conversationId: id }).then(
+          (list) => setMessages((all) => ({ ...all, [id]: list })),
+          (error) => notify(errorText(error), 'bad'),
+        ),
+      );
+    }
+    await Promise.all(tasks);
+  }, [refreshConversations]);
+
   useEffect(() => void refreshConversations(), [refreshConversations]);
 
   const select = useCallback(async (id: string | null) => {
@@ -395,6 +410,7 @@ export function useChat(tutorName = t('ai.tutor')) {
     stop,
     remove,
     handleEvent,
+    refresh,
     refreshConversations,
   };
 }

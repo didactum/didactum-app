@@ -1450,7 +1450,9 @@ fn cmd_syllabus_list(state: &Arc<AppState>) -> Result<Value, ApiError> {
 }
 
 fn cmd_syllabus_set_active(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
-    to_json(state.db().set_active_syllabus(opt_str(&args, "id"))?)
+    let active = state.db().set_active_syllabus(opt_str(&args, "id"))?;
+    state.emit(AppEvent::library_changed(None, None, None));
+    to_json(active)
 }
 
 /// Parses an outline offline and stores it (active unless `activate: false`).
@@ -1477,7 +1479,9 @@ fn cmd_syllabus_import_text(state: &Arc<AppState>, args: Value) -> Result<Value,
         return Err(ApiError::bad_request("the syllabus is longer than 256 KB: paste its outline only"));
     }
     let activate = args.get("activate").and_then(Value::as_bool).unwrap_or(true);
-    import_syllabus_text(&state.db(), text, opt_str(&args, "name"), activate)
+    let imported = import_syllabus_text(&state.db(), text, opt_str(&args, "name"), activate)?;
+    state.emit(AppEvent::library_changed(None, None, None));
+    Ok(imported)
 }
 
 /// Reads a PDF, Word document, text/Markdown file or photo (on-device OCR) and imports it.
@@ -1508,19 +1512,20 @@ async fn cmd_syllabus_import_file(state: &Arc<AppState>, args: Value) -> Result<
     }
     let stem = filename.rsplit_once('.').map_or(filename.as_str(), |(stem, _)| stem);
     let name = opt_str(&args, "name").unwrap_or(stem);
-    import_syllabus_text(&db, &text, Some(name), activate)
+    let imported = import_syllabus_text(&db, &text, Some(name), activate)?;
+    state.emit(AppEvent::library_changed(None, None, None));
+    Ok(imported)
 }
 
 fn cmd_syllabus_delete(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     state.db().delete_syllabus(req_str(&args, "id")?)?;
+    state.emit(AppEvent::library_changed(None, None, None));
     Ok(json!({ "ok": true }))
 }
 
 fn cmd_reclassify_uncategorized(state: &Arc<AppState>) -> Result<Value, ApiError> {
     let report = state.db().reclassify_uncategorized_explainers()?;
-    if !report.moved.is_empty() {
-        state.emit(AppEvent::library_changed(None, None, None));
-    }
+    state.emit(AppEvent::library_changed(None, None, None));
     to_json(report)
 }
 

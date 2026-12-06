@@ -26,16 +26,17 @@ pub struct MenuText {
     pub view: &'static str,
     pub search_library: &'static str,
     pub toggle_sidebar: &'static str,
+    pub refresh_view: &'static str,
     pub kiosk_mode: &'static str,
 }
 
 impl MenuText {
-    pub fn all(&self) -> [&'static str; 19] {
+    pub fn all(&self) -> [&'static str; 20] {
         [
             self.about, self.hide, self.hide_others, self.show_all, self.quit, self.file,
             self.new_chat, self.close_window, self.edit, self.undo, self.redo, self.cut,
             self.copy, self.paste, self.select_all, self.view, self.search_library,
-            self.toggle_sidebar, self.kiosk_mode,
+            self.toggle_sidebar, self.refresh_view, self.kiosk_mode,
         ]
     }
 }
@@ -44,31 +45,31 @@ macro_rules! text {
     ($about:expr, $hide:expr, $hide_others:expr, $show_all:expr, $quit:expr, $file:expr,
      $new_chat:expr, $close_window:expr, $edit:expr, $undo:expr, $redo:expr, $cut:expr,
      $copy:expr, $paste:expr, $select_all:expr, $view:expr, $search_library:expr,
-     $toggle_sidebar:expr, $kiosk_mode:expr) => {
+     $toggle_sidebar:expr, $refresh_view:expr, $kiosk_mode:expr) => {
         MenuText {
             about: $about, hide: $hide, hide_others: $hide_others, show_all: $show_all,
             quit: $quit, file: $file, new_chat: $new_chat, close_window: $close_window,
             edit: $edit, undo: $undo, redo: $redo, cut: $cut, copy: $copy, paste: $paste,
             select_all: $select_all, view: $view, search_library: $search_library,
-            toggle_sidebar: $toggle_sidebar, kiosk_mode: $kiosk_mode,
+            toggle_sidebar: $toggle_sidebar, refresh_view: $refresh_view, kiosk_mode: $kiosk_mode,
         }
     };
 }
 
 pub fn menu_text(locale: Locale) -> MenuText {
     match locale.code {
-        "es" => text!("Acerca de {app}", "Ocultar {app}", "Ocultar otros", "Mostrar todo", "Salir de {app}", "Archivo", "Nuevo chat", "Cerrar ventana", "Edición", "Deshacer", "Rehacer", "Cortar", "Copiar", "Pegar", "Seleccionar todo", "Visualización", "Buscar en la biblioteca", "Mostrar u ocultar la barra lateral", "Modo quiosco"),
-        "zh-Hans" => text!("关于 {app}", "隐藏 {app}", "隐藏其他", "全部显示", "退出 {app}", "文件", "新建对话", "关闭窗口", "编辑", "撤销", "重做", "剪切", "拷贝", "粘贴", "全选", "显示", "搜索资料库", "显示或隐藏边栏", "展台模式"),
-        "hi" => text!("{app} के बारे में", "{app} छिपाएँ", "अन्य छिपाएँ", "सभी दिखाएँ", "{app} बंद करें", "फ़ाइल", "नई चैट", "विंडो बंद करें", "संपादन", "पूर्ववत करें", "फिर से करें", "काटें", "कॉपी करें", "पेस्ट करें", "सभी चुनें", "दृश्य", "लाइब्रेरी में खोजें", "साइडबार दिखाएँ/छिपाएँ", "कियोस्क मोड"),
-        "ar" => text!("حول {app}", "إخفاء {app}", "إخفاء الآخرين", "إظهار الكل", "إنهاء {app}", "ملف", "دردشة جديدة", "إغلاق النافذة", "تحرير", "تراجع", "إعادة", "قص", "نسخ", "لصق", "تحديد الكل", "عرض", "البحث في المكتبة", "إظهار الشريط الجانبي أو إخفاؤه", "وضع الكشك"),
-        "fr" => text!("À propos de {app}", "Masquer {app}", "Masquer les autres", "Tout afficher", "Quitter {app}", "Fichier", "Nouvelle discussion", "Fermer la fenêtre", "Édition", "Annuler", "Rétablir", "Couper", "Copier", "Coller", "Tout sélectionner", "Présentation", "Rechercher dans la bibliothèque", "Afficher/masquer la barre latérale", "Mode kiosque"),
-        "pt" => text!("Sobre o {app}", "Ocultar {app}", "Ocultar outros", "Mostrar tudo", "Encerrar {app}", "Arquivo", "Novo chat", "Fechar janela", "Editar", "Desfazer", "Refazer", "Recortar", "Copiar", "Colar", "Selecionar tudo", "Visualizar", "Buscar na biblioteca", "Mostrar/ocultar barra lateral", "Modo quiosque"),
-        "de" => text!("Über {app}", "{app} ausblenden", "Andere ausblenden", "Alle einblenden", "{app} beenden", "Ablage", "Neuer Chat", "Fenster schließen", "Bearbeiten", "Widerrufen", "Wiederholen", "Ausschneiden", "Kopieren", "Einsetzen", "Alles auswählen", "Darstellung", "Bibliothek durchsuchen", "Seitenleiste ein-/ausblenden", "Kioskmodus"),
-        "ja" => text!("{app} について", "{app} を非表示", "ほかを非表示", "すべてを表示", "{app} を終了", "ファイル", "新規チャット", "ウインドウを閉じる", "編集", "取り消す", "やり直す", "カット", "コピー", "ペースト", "すべてを選択", "表示", "ライブラリを検索", "サイドバーの表示/非表示", "キオスクモード"),
-        "ko" => text!("{app} 정보", "{app} 가리기", "기타 가리기", "모두 보기", "{app} 종료", "파일", "새로운 채팅", "윈도우 닫기", "편집", "실행 취소", "실행 복귀", "오려두기", "복사하기", "붙여넣기", "전체 선택", "보기", "라이브러리 검색", "사이드바 보기/가리기", "키오스크 모드"),
-        "ru" => text!("О программе {app}", "Скрыть {app}", "Скрыть остальные", "Показать все", "Завершить {app}", "Файл", "Новый чат", "Закрыть окно", "Правка", "Отменить", "Повторить", "Вырезать", "Скопировать", "Вставить", "Выбрать все", "Вид", "Поиск в библиотеке", "Показать/скрыть боковую панель", "Режим киоска"),
-        "id" => text!("Tentang {app}", "Sembunyikan {app}", "Sembunyikan Lainnya", "Tampilkan Semua", "Keluar dari {app}", "File", "Obrolan Baru", "Tutup Jendela", "Edit", "Urungkan", "Ulangi", "Potong", "Salin", "Tempel", "Pilih Semua", "Tampilan", "Cari di Pustaka", "Tampilkan/Sembunyikan Bar Samping", "Mode Kios"),
-        _ => text!("About {app}", "Hide {app}", "Hide Others", "Show All", "Quit {app}", "File", "New Chat", "Close Window", "Edit", "Undo", "Redo", "Cut", "Copy", "Paste", "Select All", "View", "Search Library", "Toggle Sidebar", "Kiosk Mode"),
+        "es" => text!("Acerca de {app}", "Ocultar {app}", "Ocultar otros", "Mostrar todo", "Salir de {app}", "Archivo", "Nuevo chat", "Cerrar ventana", "Edición", "Deshacer", "Rehacer", "Cortar", "Copiar", "Pegar", "Seleccionar todo", "Visualización", "Buscar en la biblioteca", "Mostrar u ocultar la barra lateral", "Actualizar vista", "Modo quiosco"),
+        "zh-Hans" => text!("关于 {app}", "隐藏 {app}", "隐藏其他", "全部显示", "退出 {app}", "文件", "新建对话", "关闭窗口", "编辑", "撤销", "重做", "剪切", "拷贝", "粘贴", "全选", "显示", "搜索资料库", "显示或隐藏边栏", "刷新视图", "展台模式"),
+        "hi" => text!("{app} के बारे में", "{app} छिपाएँ", "अन्य छिपाएँ", "सभी दिखाएँ", "{app} बंद करें", "फ़ाइल", "नई चैट", "विंडो बंद करें", "संपादन", "पूर्ववत करें", "फिर से करें", "काटें", "कॉपी करें", "पेस्ट करें", "सभी चुनें", "दृश्य", "लाइब्रेरी में खोजें", "साइडबार दिखाएँ/छिपाएँ", "दृश्य रीफ़्रेश करें", "कियोस्क मोड"),
+        "ar" => text!("حول {app}", "إخفاء {app}", "إخفاء الآخرين", "إظهار الكل", "إنهاء {app}", "ملف", "دردشة جديدة", "إغلاق النافذة", "تحرير", "تراجع", "إعادة", "قص", "نسخ", "لصق", "تحديد الكل", "عرض", "البحث في المكتبة", "إظهار الشريط الجانبي أو إخفاؤه", "تحديث العرض", "وضع الكشك"),
+        "fr" => text!("À propos de {app}", "Masquer {app}", "Masquer les autres", "Tout afficher", "Quitter {app}", "Fichier", "Nouvelle discussion", "Fermer la fenêtre", "Édition", "Annuler", "Rétablir", "Couper", "Copier", "Coller", "Tout sélectionner", "Présentation", "Rechercher dans la bibliothèque", "Afficher/masquer la barre latérale", "Actualiser la vue", "Mode kiosque"),
+        "pt" => text!("Sobre o {app}", "Ocultar {app}", "Ocultar outros", "Mostrar tudo", "Encerrar {app}", "Arquivo", "Novo chat", "Fechar janela", "Editar", "Desfazer", "Refazer", "Recortar", "Copiar", "Colar", "Selecionar tudo", "Visualizar", "Buscar na biblioteca", "Mostrar/ocultar barra lateral", "Atualizar visualização", "Modo quiosque"),
+        "de" => text!("Über {app}", "{app} ausblenden", "Andere ausblenden", "Alle einblenden", "{app} beenden", "Ablage", "Neuer Chat", "Fenster schließen", "Bearbeiten", "Widerrufen", "Wiederholen", "Ausschneiden", "Kopieren", "Einsetzen", "Alles auswählen", "Darstellung", "Bibliothek durchsuchen", "Seitenleiste ein-/ausblenden", "Ansicht aktualisieren", "Kioskmodus"),
+        "ja" => text!("{app} について", "{app} を非表示", "ほかを非表示", "すべてを表示", "{app} を終了", "ファイル", "新規チャット", "ウインドウを閉じる", "編集", "取り消す", "やり直す", "カット", "コピー", "ペースト", "すべてを選択", "表示", "ライブラリを検索", "サイドバーの表示/非表示", "表示を更新", "キオスクモード"),
+        "ko" => text!("{app} 정보", "{app} 가리기", "기타 가리기", "모두 보기", "{app} 종료", "파일", "새로운 채팅", "윈도우 닫기", "편집", "실행 취소", "실행 복귀", "오려두기", "복사하기", "붙여넣기", "전체 선택", "보기", "라이브러리 검색", "사이드바 보기/가리기", "보기 새로고침", "키오스크 모드"),
+        "ru" => text!("О программе {app}", "Скрыть {app}", "Скрыть остальные", "Показать все", "Завершить {app}", "Файл", "Новый чат", "Закрыть окно", "Правка", "Отменить", "Повторить", "Вырезать", "Скопировать", "Вставить", "Выбрать все", "Вид", "Поиск в библиотеке", "Показать/скрыть боковую панель", "Обновить вид", "Режим киоска"),
+        "id" => text!("Tentang {app}", "Sembunyikan {app}", "Sembunyikan Lainnya", "Tampilkan Semua", "Keluar dari {app}", "File", "Obrolan Baru", "Tutup Jendela", "Edit", "Urungkan", "Ulangi", "Potong", "Salin", "Tempel", "Pilih Semua", "Tampilan", "Cari di Pustaka", "Tampilkan/Sembunyikan Bar Samping", "Segarkan Tampilan", "Mode Kios"),
+        _ => text!("About {app}", "Hide {app}", "Hide Others", "Show All", "Quit {app}", "File", "New Chat", "Close Window", "Edit", "Undo", "Redo", "Cut", "Copy", "Paste", "Select All", "View", "Search Library", "Toggle Sidebar", "Refresh View", "Kiosk Mode"),
     }
 }
 
@@ -116,12 +117,16 @@ pub fn install<R: Runtime>(app: &AppHandle<R>, locale: Locale) -> tauri::Result<
     let toggle_sidebar = MenuItemBuilder::with_id("toggle_sidebar", t.toggle_sidebar)
         .accelerator("CmdOrCtrl+\\")
         .build(app)?;
+    let refresh_view = MenuItemBuilder::with_id("refresh_view", t.refresh_view)
+        .accelerator("CmdOrCtrl+R")
+        .build(app)?;
     let kiosk_toggle = MenuItemBuilder::with_id("kiosk_toggle", t.kiosk_mode)
         .accelerator("CmdOrCtrl+Shift+L")
         .build(app)?;
     let view_menu = SubmenuBuilder::new(app, t.view)
         .item(&search_library)
         .item(&toggle_sidebar)
+        .item(&refresh_view)
         .separator()
         .item(&kiosk_toggle)
         .build()?;

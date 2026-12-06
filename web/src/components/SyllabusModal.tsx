@@ -15,7 +15,7 @@ const counts = (subjects: number, units: number) =>
 
 export const SYLLABUS_ACCEPT = '.pdf,.docx,.txt,.md,.markdown,.png,.jpg,.jpeg,.heic,.heif,.webp,.tif,.tiff';
 
-export function SyllabusModal(props: { tutorName: string; onClose: () => void }) {
+export function SyllabusModal(props: { tutorName: string; onClose: () => void; onLibraryChanged?: () => void }) {
   const [list, setList] = useState<SyllabusList | null>(null);
   const [active, setActive] = useState<Syllabus | null>(null);
   const [pasted, setPasted] = useState('');
@@ -43,6 +43,7 @@ export function SyllabusModal(props: { tutorName: string; onClose: () => void })
     setError(null);
     try {
       await work();
+      props.onLibraryChanged?.();
       await refresh();
     } catch (reason) {
       setError(errorText(reason));
