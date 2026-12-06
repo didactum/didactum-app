@@ -393,6 +393,7 @@ function Studio(props: StudioProps) {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
     loadLibrary();
     Promise.all([
       call<Settings>('get_settings'),
@@ -403,6 +404,7 @@ function Studio(props: StudioProps) {
       getCastStatus().catch(() => null),
     ]).then(
       async ([settings, omlx, lock, profile, initialCast]) => {
+        if (cancelled) return;
         if (initialCast) applyCastStatus(initialCast);
         if (profile) {
           profileRef.current = profile;
@@ -420,6 +422,7 @@ function Studio(props: StudioProps) {
         // Settings say which engine API the backend speaks; only then is it asked.
         detectUnified(settings);
         const found = await fetchEngines().catch(() => null);
+        if (cancelled) return;
         if (found) setEngines(found);
         const cliReady = activeCli(found) !== null && !omlx.offlineMode;
         const readyInEnvironment =
@@ -432,8 +435,13 @@ function Studio(props: StudioProps) {
           setSetup('first');
         }
       },
-      (reason) => notify(errorText(reason), 'bad'),
+      (reason) => {
+        if (!cancelled) notify(errorText(reason), 'bad');
+      },
     );
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const handlers = useRef({ tutor: chat.handleEvent, menu: (_action: string) => {} });

@@ -1595,6 +1595,7 @@ async fn run_sight_worker(
                 });
             }
             Err(SightAnalyzeError::Failed(msg)) => {
+                tracing::warn!(seq = snap.seq, error = %msg, "Teacher Sight analysis failed");
                 ctx.last_attempted_seq.fetch_max(snap.seq, Ordering::SeqCst);
                 // A failed voice-triggered analysis must not re-fire until a newer utterance.
                 last_analyzed_voice_seq = last_analyzed_voice_seq.max(current_voice_seq); // failed-analysis guard
@@ -1757,13 +1758,23 @@ pub fn parse_sight_analysis_output(raw: &str) -> Result<SightAnalysisOutput, Sig
 
 fn strip_think_blocks(raw: &str) -> String {
     let mut out = raw.to_string();
-    while let Some(start) = out.find("<think>") {
-        if let Some(end_rel) = out[start + 7..].find("</think>") {
-            let end = start + 7 + end_rel + 8;
-            out.replace_range(start..end, " ");
-        } else {
-            out.truncate(start);
-            break;
+    for (open, close) in [
+        ("<think>", "</think>"),
+        ("<thought>", "</thought>"),
+        ("<|thought|>", "<|/thought|>"),
+    ] {
+        while let Some(start) = out.find(open) {
+            if let Some(end_rel) = out[start + open.len()..].find(close) {
+                let end = start + open.len() + end_rel + close.len();
+                out.replace_range(start..end, " ");
+            } else {
+                out.truncate(start);
+                break;
+            }
+        }
+        // Strip any stray closing tag whose opening tag lived in the prompt template.
+        if let Some(end_idx) = out.find(close) {
+            out = out[end_idx + close.len()..].to_string();
         }
     }
     out
@@ -1915,57 +1926,67 @@ impl SightAnalyzer for AppSightAnalyzer {
                 ));
             }
 
-            // Online mode: prefer local oMLX when running + VLM loaded (sub-1.5s direct vision),
-            // or run the selected Kiosk-safe CLI (`claude` / `agy`) at `low` effort.
-            if settings.engine_provider == crate::agy::PROVIDER_OMLX || omlx_ready {
+            // Online mode: respect the learner's explicitly selected engine_provider instead of
+            // letting a background oMLX server hijack Claude/agy selections.
+            if settings.engine_provider == crate::agy::PROVIDER_OMLX {
                 if let (Some(base_url), Some(model)) = (omlx_base_url, omlx_model) {
                     let api_key = state.omlx.api_key().unwrap_or_default();
                     return analyze_via_omlx(base_url, api_key, model, req, cancel).await;
                 }
-                if settings.engine_provider == crate::agy::PROVIDER_OMLX {
-                    return Err(SightAnalyzeError::OfflineUnavailable(
-                        "Start local AI (oMLX) or switch Tutor Engine to enable Teacher Sight."
-                            .to_string(),
-                    ));
-                }
+                return Err(SightAnalyzeError::OfflineUnavailable(
+                    "Start local AI (oMLX) or switch Tutor Engine to enable Teacher Sight."
+                        .to_string(),
+                ));
             }
 
             if settings.engine_provider == crate::claude_cli::PROVIDER_CLAUDE {
                 let claude_status = state.claude.status().await;
-                if !claude_status.installed {
-                    return Err(SightAnalyzeError::OfflineUnavailable(
-                        "Claude Code CLI is not installed and local oMLX is not running."
-                            .to_string(),
-                    ));
+                if claude_status.installed {
+                    let model = settings
+                        .claude_model
+                        .clone()
+                        .or(claude_status.default_model)
+                        .unwrap_or_else(|| crate::claude_cli::DEFAULT_CLAUDE_MODEL.to_string());
+                    let binary_path = claude_status.binary_path.map(PathBuf::from);
+                    return analyze_via_claude(model, binary_path, req, cancel).await;
                 }
-                let model = settings
-                    .claude_model
-                    .clone()
-                    .or(claude_status.default_model)
-                    .unwrap_or_else(|| crate::claude_cli::DEFAULT_CLAUDE_MODEL.to_string());
-                let binary_path = claude_status.binary_path.map(PathBuf::from);
-                return analyze_via_claude(model, binary_path, req, cancel).await;
+                if omlx_ready {
+                    if let (Some(base_url), Some(model)) = (omlx_base_url, omlx_model) {
+                        let api_key = state.omlx.api_key().unwrap_or_default();
+                        return analyze_via_omlx(base_url, api_key, model, req, cancel).await;
+                    }
+                }
+                return Err(SightAnalyzeError::OfflineUnavailable(
+                    "Claude Code CLI is not installed and local oMLX is not running."
+                        .to_string(),
+                ));
             }
 
             if settings.engine_provider == crate::agy::PROVIDER_AGY {
                 let agy_status = state.agy.status().await;
-                if !agy_status.installed {
-                    return Err(SightAnalyzeError::OfflineUnavailable(
-                        "The agy CLI is not installed and local oMLX is not running.".to_string(),
-                    ));
+                if agy_status.installed {
+                    let available_raw_ids = agy_status.available_raw_model_ids();
+                    if let Some(model) = settings.agy_model.clone().or(agy_status.default_model) {
+                        let binary_path = agy_status.binary_path.map(PathBuf::from);
+                        return analyze_via_agy(model, binary_path, available_raw_ids, req, cancel)
+                            .await;
+                    }
                 }
-                let available_raw_ids = agy_status.available_raw_model_ids();
-                let model = settings
-                    .agy_model
-                    .clone()
-                    .or(agy_status.default_model)
-                    .ok_or_else(|| {
-                        SightAnalyzeError::OfflineUnavailable(
-                            "No agy model is available for Teacher Sight.".to_string(),
-                        )
-                    })?;
-                let binary_path = agy_status.binary_path.map(PathBuf::from);
-                return analyze_via_agy(model, binary_path, available_raw_ids, req, cancel).await;
+                if omlx_ready {
+                    if let (Some(base_url), Some(model)) = (omlx_base_url, omlx_model) {
+                        let api_key = state.omlx.api_key().unwrap_or_default();
+                        return analyze_via_omlx(base_url, api_key, model, req, cancel).await;
+                    }
+                }
+                return Err(SightAnalyzeError::OfflineUnavailable(
+                    "The agy CLI is not installed and local oMLX is not running.".to_string(),
+                ));
+            }
+
+            // Unspecified/fallback provider: use local oMLX if ready.
+            if let (Some(base_url), Some(model)) = (omlx_base_url, omlx_model) {
+                let api_key = state.omlx.api_key().unwrap_or_default();
+                return analyze_via_omlx(base_url, api_key, model, req, cancel).await;
             }
 
             Err(SightAnalyzeError::OfflineUnavailable(
@@ -1973,30 +1994,6 @@ impl SightAnalyzer for AppSightAnalyzer {
             ))
         })
     }
-}
-
-static OMLX_TEXT_ONLY_SIGHT_ENDPOINTS: std::sync::OnceLock<Mutex<HashSet<(String, String)>>> =
-    std::sync::OnceLock::new();
-
-fn text_only_sight_endpoints() -> &'static Mutex<HashSet<(String, String)>> {
-    OMLX_TEXT_ONLY_SIGHT_ENDPOINTS.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-fn is_known_text_only_sight_endpoint(base_url: &str, model: &str) -> bool {
-    text_only_sight_endpoints()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .contains(&(base_url.to_string(), model.to_string()))
-}
-
-fn mark_text_only_sight_endpoint(base_url: &str, model: &str) {
-    let mut set = text_only_sight_endpoints()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    if set.len() >= 16 {
-        set.clear();
-    }
-    set.insert((base_url.to_string(), model.to_string()));
 }
 
 fn has_non_visual_sight_context(req: &SightAnalysisRequest) -> bool {
@@ -2011,8 +2008,8 @@ fn text_only_no_ocr_fallback_output() -> SightAnalysisOutput {
     SightAnalysisOutput {
         verdict: SightVerdict::Observing,
         headline: "Watching screen via on-device OCR".to_string(),
-        feedback: "This local AI is running in text-only cluster mode, so Teacher Sight reads visible text and your voice questions. Show text or equations on screen, or switch to a vision model for image-only diagrams.".to_string(),
-        observation: "Screen visible without readable OCR text while using text-only local AI.".to_string(),
+        feedback: "Teacher Sight is currently reading visible text and your voice questions. Show text or equations on screen, or switch to a local vision model for image-only diagrams.".to_string(),
+        observation: "Screen visible without readable OCR text while using text-only AI.".to_string(),
         suggested_prompt: None,
         topic: None,
     }
@@ -2040,7 +2037,7 @@ async fn analyze_via_omlx(
     cfg.temperature = SIGHT_TEMPERATURE;
     let client = InklingClient::new(cfg);
 
-    let known_text_only = is_known_text_only_sight_endpoint(&base_url, &model);
+    let known_text_only = tutor::is_known_text_only_endpoint(&base_url, &model);
     if !known_text_only {
         let raw_bytes = req.image_bytes.clone();
         let mime = req.snapshot.mime_type.clone();
@@ -2081,7 +2078,7 @@ async fn analyze_via_omlx(
                     error = %err,
                     "oMLX rejected Cast Sight image with HTTP 400; switching Sight to OCR text-only fallback"
                 );
-                mark_text_only_sight_endpoint(&base_url, &model);
+                tutor::mark_text_only_endpoint(&base_url, &model);
             }
             Err(other) => return Err(SightAnalyzeError::Failed(other.to_string())),
         }
@@ -2119,6 +2116,9 @@ async fn analyze_via_claude(
     if cancel.is_cancelled() {
         return Err(SightAnalyzeError::Cancelled);
     }
+    if !has_non_visual_sight_context(&req) {
+        return Ok(text_only_no_ocr_fallback_output());
+    }
     let system = build_sight_system_prompt(&req.language);
     let user = build_sight_user_prompt(&req, req.ocr_text.as_deref());
     let chat_req = crate::claude_cli::ClaudeChatRequest {
@@ -2150,6 +2150,9 @@ async fn analyze_via_agy(
 ) -> Result<SightAnalysisOutput, SightAnalyzeError> {
     if cancel.is_cancelled() {
         return Err(SightAnalyzeError::Cancelled);
+    }
+    if !has_non_visual_sight_context(&req) {
+        return Ok(text_only_no_ocr_fallback_output());
     }
     let system = build_sight_system_prompt(&req.language);
     let user = build_sight_user_prompt(&req, req.ocr_text.as_deref());

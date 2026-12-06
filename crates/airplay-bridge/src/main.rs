@@ -266,7 +266,12 @@ impl VideoSession for BridgeVideoSession {
                     self.sps_pps_pending = false;
                 }
             }
-            PacketKind::HvcC | PacketKind::Plist | PacketKind::Other(_) => {}
+            PacketKind::HvcC => {
+                eprintln!(
+                    "didactum-airplay-bridge: received HEVC (HvcC) video config; only H.264 is currently decoded"
+                );
+            }
+            PacketKind::Plist | PacketKind::Other(_) => {}
         }
     }
 
@@ -297,20 +302,28 @@ async fn connect_with_retry(socket_path: &PathBuf) -> Option<UnixStream> {
 }
 
 async fn run_socket_writer(socket_path: PathBuf, mut rx: mpsc::Receiver<BridgeCmd>) {
-    let Some(mut stream) = connect_with_retry(&socket_path).await else {
-        return;
-    };
-
-    let hello = encode_hello(HELLO_DEVICE_LABEL);
-    if stream.write_all(&hello).await.is_err() {
-        return;
-    }
+    // Defer connecting to airplay-ingest.sock until the first actual video frame arrives so a
+    // speculative SETUP without a TCP stream never preempts an active mirroring session.
+    let mut stream: Option<UnixStream> = None;
 
     while let Some(cmd) = rx.recv().await {
         match cmd {
             BridgeCmd::Frame(annexb) => {
-                if let Some(wire) = encode_wire_frame(&annexb) {
-                    if stream.write_all(&wire).await.is_err() {
+                let Some(wire) = encode_wire_frame(&annexb) else {
+                    continue;
+                };
+                if stream.is_none() {
+                    let Some(mut conn) = connect_with_retry(&socket_path).await else {
+                        return;
+                    };
+                    let hello = encode_hello(HELLO_DEVICE_LABEL);
+                    if conn.write_all(&hello).await.is_err() {
+                        return;
+                    }
+                    stream = Some(conn);
+                }
+                if let Some(conn) = stream.as_mut() {
+                    if conn.write_all(&wire).await.is_err() {
                         return;
                     }
                 }
@@ -321,10 +334,12 @@ async fn run_socket_writer(socket_path: PathBuf, mut rx: mpsc::Receiver<BridgeCm
         }
     }
 
-    let bye = encode_bye();
-    let _ = stream.write_all(&bye).await;
-    let _ = stream.flush().await;
-    let _ = stream.shutdown().await;
+    if let Some(mut conn) = stream {
+        let bye = encode_bye();
+        let _ = conn.write_all(&bye).await;
+        let _ = conn.flush().await;
+        let _ = conn.shutdown().await;
+    }
 }
 
 fn build_server(

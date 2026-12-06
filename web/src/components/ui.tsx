@@ -25,9 +25,20 @@ export function notify(message: string, tone: Toast['tone'] = 'note'): void {
 export function Toasts() {
   const [toasts, setToasts] = useState<Toast[]>([]);
   useEffect(() => {
-    publish = (toast) => {
+    const timers = new Set<ReturnType<typeof setTimeout>>();
+    const handler = (toast: Toast) => {
       setToasts((all) => [...all.filter((t) => t.message !== toast.message).slice(-3), toast]);
-      setTimeout(() => setToasts((all) => all.filter((t) => t.id !== toast.id)), toast.tone === 'bad' ? 8000 : 4000);
+      const id = setTimeout(() => {
+        timers.delete(id);
+        setToasts((all) => all.filter((t) => t.id !== toast.id));
+      }, toast.tone === 'bad' ? 8000 : 4000);
+      timers.add(id);
+    };
+    publish = handler;
+    return () => {
+      if (publish === handler) publish = () => {};
+      for (const id of timers) clearTimeout(id);
+      timers.clear();
     };
   }, []);
   return (

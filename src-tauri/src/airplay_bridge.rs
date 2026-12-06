@@ -187,7 +187,7 @@ mod unix_server {
         read_bridge_message, socket_path_for, BridgeMessage, DEFAULT_BRIDGE_DEVICE_NAME,
     };
     use crate::cast::CastReceiver;
-    use crate::video_decode::H264Decoder;
+    use crate::video_decode::DedicatedH264Decoder;
 
     /// Local Unix domain socket server (`<data_dir>/airplay-ingest.sock`, mode `0600`) accepting
     /// length-prefixed Annex-B H.264 frames and decoding them into [`CastReceiver`].
@@ -306,7 +306,7 @@ mod unix_server {
         let cb_receiver = Arc::clone(&receiver);
         let cb_active = active_client_rx.clone();
 
-        let mut decoder = match H264Decoder::new(move |jpeg, width, height| {
+        let decoder = match DedicatedH264Decoder::spawn("airplay", move |jpeg, width, height| {
             if *cb_active.borrow() != client_id {
                 return;
             }
@@ -358,9 +358,7 @@ mod unix_server {
                     *device_name.lock().unwrap_or_else(PoisonError::into_inner) = next;
                 }
                 BridgeMessage::H264AnnexB(annexb) => {
-                    if let Err(err) = decoder.push_annexb(&annexb) {
-                        tracing::debug!(error = %err, "airplay bridge H.264 frame decode error");
-                    }
+                    decoder.try_push_annexb(annexb);
                 }
                 BridgeMessage::Bye => break,
             }

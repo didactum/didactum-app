@@ -1383,7 +1383,10 @@ pub fn execute_load_skill_with_registry(
     args: &Value,
     registry: &SkillRegistry,
 ) -> Result<Value, String> {
-    let wanted = required_nonempty_str(args, "skill_id")?.trim();
+    let wanted = optional_str_alias(args, &["skill_id", "skillId", "skill", "id", "name"])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("list");
     if wanted.eq_ignore_ascii_case("list") {
         let skills: Vec<Value> = registry
             .all()
@@ -1402,20 +1405,25 @@ pub fn execute_load_skill_with_registry(
 /// The explainer a slide-level `patch_explainer` call targets: `Some` when it sends `slide_id`
 /// instead of a whole `html` document, so the host must read the saved deck first.
 pub fn slide_patch_target(args: &Value) -> Option<String> {
-    let wants_slide = optional_trimmed(args, "slide_id").is_some() && optional_trimmed(args, "html").is_none();
-    wants_slide.then(|| optional_trimmed(args, "explainer_id")).flatten()
+    let wants_slide = optional_trimmed_alias(args, &["slide_id", "slideId"]).is_some()
+        && optional_trimmed(args, "html").is_none();
+    wants_slide
+        .then(|| optional_trimmed_alias(args, &["explainer_id", "explainerId", "id"]))
+        .flatten()
 }
 
 /// Turn a slide-level `patch_explainer` call into an ordinary one: splice `slide_html` into the
 /// saved deck `current_html` in place of `slide_id`, every other byte untouched.
 pub fn resolve_slide_patch(args: &Value, current_html: &str) -> Result<Value, String> {
-    let slide_id = required_nonempty_str(args, "slide_id")?;
-    let slide_html = required_nonempty_str(args, "slide_html")?;
+    let slide_id = required_nonempty_alias(args, &["slide_id", "slideId"])?;
+    let slide_html = required_nonempty_alias(args, &["slide_html", "slideHtml"])?;
     let html = replace_slide(current_html, slide_id, slide_html)?;
     let mut resolved = args.clone();
     if let Some(map) = resolved.as_object_mut() {
         map.remove("slide_id");
+        map.remove("slideId");
         map.remove("slide_html");
+        map.remove("slideHtml");
         map.insert("html".to_string(), Value::String(html));
     }
     Ok(resolved)
@@ -1619,15 +1627,22 @@ pub fn parse_patch_explainer_args_tallied(
     args: &Value,
     tally: &mut Option<SanitizerTally>,
 ) -> Result<(PatchExplainerRequest, Vec<String>), String> {
-    let explainer_id = required_nonempty_str(args, "explainer_id")?.trim().to_string();
+    let explainer_id = required_nonempty_alias(args, &["explainer_id", "explainerId", "id"])?
+        .trim()
+        .to_string();
     let raw_html = required_nonempty_str(args, "html").map_err(|e| {
         format!("{e} (or, for a slideshow, send slide_id + slide_html to replace one slide)")
     })?;
-    let version_note = required_str(args, "version_note", 240)?;
+    let version_note = optional_trimmed_alias(args, &["version_note", "versionNote", "note"])
+        .map(|s| truncate_chars(&s, 240))
+        .unwrap_or_else(|| "Updated explainer".to_string());
     let title = optional_trimmed(args, "title").map(|s| truncate_chars(&s, limits::TITLE_MAX));
     let summary = optional_trimmed(args, "summary").map(|s| truncate_chars(&s, limits::SUMMARY_MAX));
     let difficulty = optional_str(args, "difficulty").map(Difficulty::parse);
-    let tags = args.get("tags").map(|v| parse_tags(Some(v)));
+    let tags = args
+        .get("tags")
+        .filter(|v| !v.is_null())
+        .map(|v| parse_tags(Some(v)));
 
     let sanitized = sanitize_model_html(raw_html, ExplainerKind::Explainer, tally)?;
     Ok((
@@ -1654,10 +1669,11 @@ pub fn parse_create_quiz_args(args: &Value, locale: Locale) -> Result<CreateQuiz
     let difficulty = optional_str(args, "difficulty")
         .map(Difficulty::parse)
         .unwrap_or(Difficulty::Intermediate);
-    let subject_name = optional_trimmed(args, "subject");
-    let topic_name = optional_trimmed(args, "topic");
+    let subject_name = optional_trimmed_alias(args, &["subject", "subject_name", "subjectName"]);
+    let topic_name = optional_trimmed_alias(args, &["topic", "topic_name", "topicName"]);
     let tags = parse_tags(args.get("tags"));
-    let source_explainer_id = optional_trimmed(args, "source_explainer_id");
+    let source_explainer_id =
+        optional_trimmed_alias(args, &["source_explainer_id", "sourceExplainerId"]);
 
     let questions_val = args
         .get("questions")
@@ -1669,12 +1685,13 @@ pub fn parse_create_quiz_args(args: &Value, locale: Locale) -> Result<CreateQuiz
 
     let mut questions = Vec::with_capacity(questions_val.len());
     for (idx, qv) in questions_val.iter().enumerate() {
-        let prompt = required_nonempty_str(qv, "prompt")
+        let prompt = required_nonempty_alias(qv, &["prompt", "q", "question"])
             .map_err(|e| format!("questions[{idx}]: {e}"))?
             .trim()
             .to_string();
         let choices_arr = qv
             .get("choices")
+            .or_else(|| qv.get("options"))
             .and_then(Value::as_array)
             .ok_or_else(|| format!("questions[{idx}]: missing 'choices' array"))?;
         let choices: Vec<String> = choices_arr
@@ -1685,22 +1702,21 @@ pub fn parse_create_quiz_args(args: &Value, locale: Locale) -> Result<CreateQuiz
         if choices.len() < 2 {
             return Err(format!("questions[{idx}]: 'choices' must have at least 2 options"));
         }
-        let correct_index = qv
-            .get("correct_index")
-            .or_else(|| qv.get("correctIndex"))
-            .and_then(Value::as_u64)
-            .ok_or_else(|| format!("questions[{idx}]: missing integer 'correct_index'"))?
-            as usize;
+        let correct_index = parse_choice_index(
+            qv.get("correct_index")
+                .or_else(|| qv.get("correctIndex"))
+                .or_else(|| qv.get("answer")),
+            &choices,
+        )
+        .ok_or_else(|| format!("questions[{idx}]: missing integer 'correct_index'"))?;
         if correct_index >= choices.len() {
             return Err(format!(
                 "questions[{idx}]: 'correct_index' ({correct_index}) out of bounds for {} choices",
                 choices.len()
             ));
         }
-        let explanation = required_nonempty_str(qv, "explanation")
-            .map_err(|e| format!("questions[{idx}]: {e}"))?
-            .trim()
-            .to_string();
+        let explanation = optional_trimmed_alias(qv, &["explanation", "why", "rationale"])
+            .unwrap_or_default();
         let concept = optional_trimmed(qv, "concept");
 
         questions.push(QuizQuestionInput {
@@ -1742,11 +1758,11 @@ pub fn parse_create_flashcards_args(args: &Value, locale: Locale) -> Result<Crea
 
     let mut cards = Vec::with_capacity(cards_val.len());
     for (idx, cv) in cards_val.iter().enumerate() {
-        let front = required_nonempty_str(cv, "front")
+        let front = required_nonempty_alias(cv, &["front", "question", "q", "term"])
             .map_err(|e| format!("cards[{idx}]: {e}"))?
             .trim()
             .to_string();
-        let back = required_nonempty_str(cv, "back")
+        let back = required_nonempty_alias(cv, &["back", "answer", "a", "definition"])
             .map_err(|e| format!("cards[{idx}]: {e}"))?
             .trim()
             .to_string();
@@ -1754,12 +1770,13 @@ pub fn parse_create_flashcards_args(args: &Value, locale: Locale) -> Result<Crea
         cards.push(FlashcardInput { front, back, hint });
     }
 
-    let explainer_id = optional_trimmed(args, "explainer_id");
+    let explainer_id = optional_trimmed_alias(args, &["explainer_id", "explainerId", "id"]);
     let title = optional_trimmed(args, "title").map(|s| truncate_chars(&s, limits::TITLE_MAX));
-    let create_deck = args
-        .get("create_deck_explainer")
-        .and_then(Value::as_bool)
-        .unwrap_or(explainer_id.is_none());
+    let create_deck = parse_bool_lenient(
+        args.get("create_deck_explainer")
+            .or_else(|| args.get("createDeckExplainer")),
+    )
+    .unwrap_or(explainer_id.is_none());
 
     let deck_title = title
         .clone()
@@ -1992,21 +2009,27 @@ pub fn parse_organize_library_args(args: &Value) -> Result<OrganizeLibraryReques
 }
 
 pub fn parse_link_concepts_args(args: &Value) -> Result<LinkConceptsRequest, String> {
-    let source_id = required_nonempty_str(args, "source_id")?.trim().to_string();
-    let target_id = required_nonempty_str(args, "target_id")?.trim().to_string();
+    let source_id = required_nonempty_alias(args, &["source_id", "sourceId", "from"])?
+        .trim()
+        .to_string();
+    let target_id = required_nonempty_alias(args, &["target_id", "targetId", "to"])?
+        .trim()
+        .to_string();
     if source_id == target_id {
         return Err("source_id and target_id must be distinct".to_string());
     }
-    let rel_str = required_nonempty_str(args, "relation")?;
+    let relation = optional_trimmed(args, "relation")
+        .map(|s| LinkRelation::parse(&s))
+        .unwrap_or(LinkRelation::Related);
     Ok(LinkConceptsRequest {
         source_id,
         target_id,
-        relation: LinkRelation::parse(rel_str),
+        relation,
     })
 }
 
 pub fn parse_search_library_args(args: &Value) -> Result<SearchQuery, String> {
-    let q = optional_str(args, "query")
+    let q = optional_str_alias(args, &["query", "q", "search", "keyword"])
         .map(str::trim)
         .unwrap_or("")
         .to_string();
@@ -2018,20 +2041,21 @@ pub fn parse_search_library_args(args: &Value) -> Result<SearchQuery, String> {
         "attachments" => Some(SearchScope::Attachments),
         _ => None,
     });
-    let subject = optional_trimmed(args, "subject");
-    let topic = optional_trimmed(args, "topic");
+    let subject = optional_trimmed_alias(args, &["subject", "subject_name", "subjectName"]);
+    let topic = optional_trimmed_alias(args, &["topic", "topic_name", "topicName"]);
     let kind = optional_str(args, "kind").and_then(ExplainerKind::parse);
     let tag = optional_trimmed(args, "tag");
-    let due_only = args.get("due_only").and_then(Value::as_bool).unwrap_or(false);
-    let pinned_only = args
-        .get("pinned_only")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let max_mastery = args.get("max_mastery").and_then(Value::as_f64);
-    let limit = args
-        .get("limit")
-        .and_then(Value::as_u64)
-        .map(|n| (n as usize).clamp(1, 50));
+    let due_only =
+        parse_bool_lenient(args.get("due_only").or_else(|| args.get("dueOnly"))).unwrap_or(false);
+    let pinned_only = parse_bool_lenient(
+        args.get("pinned_only").or_else(|| args.get("pinnedOnly")),
+    )
+    .unwrap_or(false);
+    let max_mastery = parse_f64_lenient(
+        args.get("max_mastery").or_else(|| args.get("maxMastery")),
+    )
+    .map(normalize_mastery_score);
+    let limit = parse_u64_lenient(args.get("limit")).map(|n| (n as usize).clamp(1, 50));
 
     let has_filter = subject.is_some()
         || topic.is_some()
@@ -2062,20 +2086,28 @@ pub fn parse_search_library_args(args: &Value) -> Result<SearchQuery, String> {
 }
 
 pub fn parse_get_explainer_args(args: &Value) -> Result<String, String> {
-    Ok(required_nonempty_str(args, "explainer_id")?.trim().to_string())
+    Ok(required_nonempty_alias(args, &["explainer_id", "explainerId", "id", "slug", "id_or_slug"])?
+        .trim()
+        .to_string())
 }
 
 pub fn parse_log_mastery_args(args: &Value) -> Result<LogMasteryRequest, String> {
-    let explainer_id = required_nonempty_str(args, "explainer_id")?.trim().to_string();
-    let score = args
-        .get("mastery_score")
-        .and_then(Value::as_f64)
-        .ok_or_else(|| "missing required number field 'mastery_score'".to_string())?;
+    let explainer_id = required_nonempty_alias(args, &["explainer_id", "explainerId", "id"])?
+        .trim()
+        .to_string();
+    let score = parse_f64_lenient(
+        args.get("mastery_score")
+            .or_else(|| args.get("masteryScore"))
+            .or_else(|| args.get("score"))
+            .or_else(|| args.get("mastery")),
+    )
+    .ok_or_else(|| "missing required number field 'mastery_score'".to_string())?;
     if !score.is_finite() {
         return Err("'mastery_score' must be finite".to_string());
     }
     let missed_concepts = args
         .get("missed_concepts")
+        .or_else(|| args.get("missedConcepts"))
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
@@ -2088,7 +2120,7 @@ pub fn parse_log_mastery_args(args: &Value) -> Result<LogMasteryRequest, String>
 
     Ok(LogMasteryRequest {
         explainer_id,
-        mastery_score: score.clamp(0.0, 1.0),
+        mastery_score: normalize_mastery_score(score),
         notes: optional_trimmed(args, "notes"),
         missed_concepts,
     })
@@ -2105,6 +2137,17 @@ fn required_nonempty_str<'a>(obj: &'a Value, key: &str) -> Result<&'a str, Strin
     Ok(val)
 }
 
+fn required_nonempty_alias<'a>(obj: &'a Value, keys: &[&str]) -> Result<&'a str, String> {
+    for &key in keys {
+        if let Some(val) = obj.get(key).and_then(Value::as_str) {
+            if !val.trim().is_empty() {
+                return Ok(val);
+            }
+        }
+    }
+    required_nonempty_str(obj, keys[0])
+}
+
 fn required_str(obj: &Value, key: &str, max_chars: usize) -> Result<String, String> {
     let raw = required_nonempty_str(obj, key)?.trim();
     Ok(truncate_chars(raw, max_chars))
@@ -2114,6 +2157,11 @@ fn optional_str<'a>(obj: &'a Value, key: &str) -> Option<&'a str> {
     obj.get(key).and_then(Value::as_str)
 }
 
+fn optional_str_alias<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|&k| obj.get(k).and_then(Value::as_str).filter(|s| !s.trim().is_empty()))
+}
+
 fn optional_trimmed(obj: &Value, key: &str) -> Option<String> {
     optional_str(obj, key)
         .map(str::trim)
@@ -2121,21 +2169,110 @@ fn optional_trimmed(obj: &Value, key: &str) -> Option<String> {
         .map(ToString::to_string)
 }
 
-fn parse_tags(val: Option<&Value>) -> Vec<String> {
-    let Some(arr) = val.and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    let mut tags = Vec::new();
-    for item in arr {
-        if let Some(s) = item.as_str() {
-            let clean = truncate_chars(s.trim(), limits::TAG_MAX);
-            if !clean.is_empty() && !tags.contains(&clean) {
-                tags.push(clean);
-            }
-            if tags.len() >= limits::TAGS_PER_EXPLAINER {
-                break;
+fn optional_trimmed_alias(obj: &Value, keys: &[&str]) -> Option<String> {
+    optional_str_alias(obj, keys).map(|s| s.trim().to_string())
+}
+
+fn parse_bool_lenient(val: Option<&Value>) -> Option<bool> {
+    match val? {
+        Value::Bool(b) => Some(*b),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Some(true),
+            "false" | "0" | "no" => Some(false),
+            _ => None,
+        },
+        Value::Number(n) => n.as_u64().and_then(|v| match v {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }),
+        _ => None,
+    }
+}
+
+fn parse_u64_lenient(val: Option<&Value>) -> Option<u64> {
+    match val? {
+        Value::Number(n) => n
+            .as_u64()
+            .or_else(|| n.as_f64().filter(|f| f.is_finite() && *f >= 0.0 && f.fract() == 0.0).map(|f| f as u64)),
+        Value::String(s) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+fn parse_f64_lenient(val: Option<&Value>) -> Option<f64> {
+    match val? {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if let Some(pct) = trimmed.strip_suffix('%') {
+                pct.trim().parse::<f64>().ok().map(|v| v / 100.0)
+            } else {
+                trimmed.parse::<f64>().ok()
             }
         }
+        _ => None,
+    }
+}
+
+/// Normalizes mastery scores so percentage inputs like `75` become `0.75` instead of silently
+/// clamping to `1.0` (100% mastered).
+fn normalize_mastery_score(score: f64) -> f64 {
+    if score > 1.0 && score <= 100.0 {
+        (score / 100.0).clamp(0.0, 1.0)
+    } else {
+        score.clamp(0.0, 1.0)
+    }
+}
+
+fn parse_choice_index(val: Option<&Value>, choices: &[String]) -> Option<usize> {
+    let v = val?;
+    if let Some(n) = parse_u64_lenient(Some(v)) {
+        return Some(n as usize);
+    }
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        if trimmed.len() == 1 {
+            let ch = trimmed.as_bytes()[0].to_ascii_uppercase();
+            if ch.is_ascii_uppercase() {
+                return Some((ch - b'A') as usize);
+            }
+        }
+        if let Some(pos) = choices.iter().position(|c| c.eq_ignore_ascii_case(trimmed)) {
+            return Some(pos);
+        }
+    }
+    None
+}
+
+fn parse_tags(val: Option<&Value>) -> Vec<String> {
+    let mut tags = Vec::new();
+    match val {
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    let clean = truncate_chars(s.trim(), limits::TAG_MAX);
+                    if !clean.is_empty() && !tags.contains(&clean) {
+                        tags.push(clean);
+                    }
+                    if tags.len() >= limits::TAGS_PER_EXPLAINER {
+                        break;
+                    }
+                }
+            }
+        }
+        Some(Value::String(raw)) => {
+            for part in raw.split([',', ';']) {
+                let clean = truncate_chars(part.trim(), limits::TAG_MAX);
+                if !clean.is_empty() && !tags.contains(&clean) {
+                    tags.push(clean);
+                }
+                if tags.len() >= limits::TAGS_PER_EXPLAINER {
+                    break;
+                }
+            }
+        }
+        _ => {}
     }
     tags
 }
@@ -2623,5 +2760,58 @@ mod tests {
             parse_search_library_args(&json!({"query": "eigenvalues"})).unwrap().q,
             "eigenvalues"
         );
+        // Common LLM aliases ("q", "search", camelCase/stringified filters) must work seamlessly.
+        let alias_search = parse_search_library_args(&json!({
+            "q": "fourier",
+            "pinnedOnly": "true",
+            "maxMastery": "60%",
+            "limit": "10"
+        }))
+        .unwrap();
+        assert_eq!(alias_search.q, "fourier");
+        assert!(alias_search.pinned_only);
+        assert_eq!(alias_search.max_mastery, Some(0.6));
+        assert_eq!(alias_search.limit, Some(10));
+    }
+
+    #[test]
+    fn tool_parsers_handle_llm_aliases_null_tags_and_percentage_mastery() {
+        // 1. patch_explainer with "tags": null MUST NOT wipe existing tags (stays None) and defaults version_note.
+        let (patch, _) = parse_patch_explainer_args(&json!({
+            "id": "exp-1",
+            "html": "<!doctype html><html><body><h1>Updated</h1></body></html>",
+            "tags": null
+        }))
+        .expect("patch with id alias, null tags, and omitted version_note must parse");
+        assert_eq!(patch.explainer_id, "exp-1");
+        assert_eq!(patch.tags, None);
+        assert_eq!(patch.version_note, "Updated explainer");
+
+        // 2. create_quiz accepts q/options/answer letter and omitted explanation.
+        let quiz = parse_create_quiz_args(
+            &json!({
+                "title": "Quick Check",
+                "questions": [{
+                    "q": "What is 2 + 2?",
+                    "options": ["3", "4", "5"],
+                    "answer": "B"
+                }]
+            }),
+            protocol::locale::DEFAULT_LOCALE,
+        )
+        .expect("create_quiz with q/options/answer letter must parse");
+        assert_eq!(quiz.questions[0].correct_index, 1);
+
+        // 3. log_mastery normalizes 0..100 percentages instead of clamping 75 to 1.0 (100%).
+        let m1 = parse_log_mastery_args(&json!({"id": "exp-1", "score": 75})).unwrap();
+        assert!((m1.mastery_score - 0.75).abs() < 1e-6);
+        let m2 = parse_log_mastery_args(&json!({"explainerId": "exp-1", "masteryScore": "80%"})).unwrap();
+        assert!((m2.mastery_score - 0.80).abs() < 1e-6);
+
+        // 4. load_skill lists on empty {} and matches underscore aliases ("visual_explainer").
+        let listed = execute_load_skill(&json!({})).unwrap();
+        assert_eq!(listed["ok"], json!(true));
+        let skill = execute_load_skill(&json!({"skill": "visual_explainer"})).unwrap();
+        assert_eq!(skill["ok"], json!(true));
     }
 }

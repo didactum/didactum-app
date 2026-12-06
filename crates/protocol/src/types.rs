@@ -23,12 +23,12 @@ impl ExplainerKind {
     }
 
     pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
+        match s.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
             "lesson" => Some(Self::Lesson),
             "quiz" => Some(Self::Quiz),
-            "flashcards" | "flashcard" => Some(Self::Flashcards),
-            "explainer" | "interactive" => Some(Self::Explainer),
-            "cheatsheet" | "summary" | "reference" => Some(Self::Cheatsheet),
+            "flashcards" | "flashcard" | "cards" | "deck" => Some(Self::Flashcards),
+            "explainer" | "interactive" | "slideshow" => Some(Self::Explainer),
+            "cheatsheet" | "cheat_sheet" | "summary" | "reference" => Some(Self::Cheatsheet),
             _ => None,
         }
     }
@@ -151,10 +151,15 @@ impl LinkRelation {
     }
 
     pub fn parse(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
+        match s
+            .trim()
+            .to_ascii_lowercase()
+            .replace(['-', ' '], "_")
+            .as_str()
+        {
             "prerequisite" | "prereq" => Self::Prerequisite,
-            "next_step" | "next" => Self::NextStep,
-            "deep_dive" | "deeper" => Self::DeepDive,
+            "next_step" | "nextstep" | "next" => Self::NextStep,
+            "deep_dive" | "deepdive" | "deeper" => Self::DeepDive,
             _ => Self::Related,
         }
     }

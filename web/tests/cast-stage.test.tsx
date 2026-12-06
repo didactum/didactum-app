@@ -899,4 +899,29 @@ describe('CastStage unified Receive + Send UI', () => {
     await settle();
     expect(callCount).toBe(2);
   });
+
+  it('static CSS guard: forbids unscoped generic state classes with descendant element selectors across stylesheets', async () => {
+    const [tokensCss, shellCss, viewsCss] = await Promise.all([
+      import('../src/styles/tokens.css?raw').then((m) => m.default),
+      import('../src/styles/shell.css?raw').then((m) => m.default),
+      import('../src/styles/views.css?raw').then((m) => m.default),
+    ]);
+    const genericClasses = ['waiting', 'live', 'active', 'open', 'loading', 'paused', 'error'];
+    const violations: string[] = [];
+
+    for (const [file, css] of [
+      ['tokens.css', tokensCss],
+      ['shell.css', shellCss],
+      ['views.css', viewsCss],
+    ] as const) {
+      const stripped = css.replace(/\/\*[\s\S]*?\*\//g, '');
+      for (const cls of genericClasses) {
+        const re = new RegExp(`(^|[,}\\n])\\s*\\.${cls}\\s+(span|button|div|p|h[1-6]|svg|a|input)\\b`, 'g');
+        if (re.test(stripped)) {
+          violations.push(`${file}: unscoped '.${cls} <element>' selector`);
+        }
+      }
+    }
+    expect(violations).toEqual([]);
+  });
 });

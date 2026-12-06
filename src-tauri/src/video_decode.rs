@@ -112,6 +112,8 @@ mod ffi {
             len: usize,
         ) -> i32;
 
+        pub fn didactum_h264_decoder_flush_pending(decoder_ptr: *mut c_void);
+
         pub fn didactum_h264_decoder_destroy(decoder_ptr: *mut c_void);
     }
 }
@@ -247,6 +249,103 @@ impl H264Decoder {
         {
             let _ = data;
             Ok(())
+        }
+    }
+
+    /// Emits any trailing throttled frame once the 15 fps pacing window has elapsed.
+    pub fn flush_pending(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: `self.native` is valid for the lifetime of `self`, and `&mut self`
+            // guarantees exclusive single-threaded access during the flush callback.
+            #[allow(unsafe_code)]
+            unsafe {
+                ffi::didactum_h264_decoder_flush_pending(self.native);
+            }
+        }
+    }
+}
+
+/// Offloads synchronous VideoToolbox + CoreImage + JPEG decoding onto a dedicated OS thread
+/// with an automatic 70ms trailing-edge flush tick so Tokio async worker threads are never
+/// blocked and resting iOS 60 Hz burst frames are always emitted.
+pub struct DedicatedH264Decoder {
+    tx: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DedicatedH264Decoder {
+    pub fn spawn<F>(label: &'static str, on_frame: F) -> Result<Self, String>
+    where
+        F: FnMut(Vec<u8>, u32, u32) + Send + 'static,
+    {
+        let mut decoder = H264Decoder::new(on_frame)?;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
+        let worker = std::thread::Builder::new()
+            .name(format!("didactum-{label}-decode"))
+            .spawn(move || {
+                let mut err_count: u64 = 0;
+                loop {
+                    match rx.recv_timeout(std::time::Duration::from_millis(70)) {
+                        Ok(annexb) => {
+                            if let Err(err) = decoder.push_annexb(&annexb) {
+                                err_count = err_count.saturating_add(1);
+                                if err_count == 1 || err_count.is_multiple_of(20) {
+                                    tracing::warn!(
+                                        decoder = label,
+                                        errors = err_count,
+                                        error = %err,
+                                        "H.264 frame decode error"
+                                    );
+                                }
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            decoder.flush_pending();
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            decoder.flush_pending();
+                            break;
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("failed to spawn H.264 decode thread: {e}"))?;
+
+        Ok(Self {
+            tx: Some(tx),
+            worker: Some(worker),
+        })
+    }
+
+    pub fn push_annexb(&self, data: Vec<u8>) {
+        if data.is_empty() {
+            return;
+        }
+        if let Some(tx) = self.tx.as_ref() {
+            // Bounded send: blocks only if 64 frames (~4s at 15fps) are queued; never drops
+            // reference P-frames silently under normal load.
+            let _ = tx.send(data);
+        }
+    }
+
+    pub fn try_push_annexb(&self, data: Vec<u8>) {
+        if data.is_empty() {
+            return;
+        }
+        if let Some(tx) = self.tx.as_ref() {
+            if tx.try_send(data).is_err() {
+                tracing::debug!("H.264 decode queue full; dropped frame");
+            }
+        }
+    }
+}
+
+impl Drop for DedicatedH264Decoder {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
         }
     }
 }

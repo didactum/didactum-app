@@ -243,7 +243,7 @@ button.card:hover {
 .rating-bar {
   display: grid;
   grid-auto-flow: column;
-  grid-auto-columns: 1fr;
+  grid-auto-columns: minmax(0, 1fr);
   gap: 8px;
 }
 
@@ -619,6 +619,12 @@ dialog::backdrop {
   border-bottom: 1px solid var(--line);
 }
 
+.drawer-head > div {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .drawer-head h2 {
   font-size: 22px;
 }
@@ -652,7 +658,7 @@ dialog::backdrop {
 
 .hardware {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 10px 14px;
   padding: 12px 14px;
   border-radius: var(--radius);
@@ -739,6 +745,8 @@ dialog::backdrop {
 
 .import label {
   flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
   display: grid;
   gap: 4px;
   font-size: 12px;
@@ -760,6 +768,8 @@ dialog::backdrop {
 .engine span,
 .toggle span {
   display: grid;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .engine small,
@@ -788,6 +798,7 @@ dialog::backdrop {
 
 .panel-body {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
   padding: 20px;
 }
@@ -796,6 +807,12 @@ dialog::backdrop {
   display: flex;
   gap: 13px;
   align-items: flex-start;
+}
+
+.panel-head > div {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .panel-head h2 {
@@ -885,6 +902,7 @@ dialog::backdrop {
 
 .disclosure-body {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
   padding: 2px 12px 12px;
 }
@@ -961,9 +979,10 @@ dialog::backdrop {
 
 .version-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px 12px;
 }
 
 .glitch-text {
@@ -1038,6 +1057,7 @@ dialog::backdrop {
 
 .syllabus-choices {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
   list-style: none;
 }
@@ -1045,12 +1065,16 @@ dialog::backdrop {
 .syllabus-choices li {
   display: flex;
   align-items: center;
+  min-width: 0;
   gap: 6px;
 }
 
 .syllabus-choice {
   flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 2px;
   padding: 9px 12px;
   border: 1px solid var(--line);
@@ -1072,6 +1096,7 @@ dialog::backdrop {
 
 .syllabus-subjects {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 4px;
 }
 
@@ -1104,6 +1129,7 @@ dialog::backdrop {
 
 .syllabus-report {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 4px;
   font-size: 13px;
   list-style: none;
@@ -1120,6 +1146,7 @@ dialog::backdrop {
 
 .profile-list {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 4px;
   list-style: none;
   margin: 0;
@@ -1129,6 +1156,7 @@ dialog::backdrop {
 .profile-row {
   display: flex;
   align-items: center;
+  min-width: 0;
   gap: 6px;
 }
 

@@ -117,13 +117,19 @@ export function useChat(_tutorName = t('ai.tutor')) {
     if (pendingDeltas.current.size) patchTurns((all) => all);
   }, [patchTurns]);
 
-  useEffect(
-    () => () => {
+  const mountedRef = useRef(true);
+  const stopTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
       cancelFrame.current?.();
       cancelFrame.current = null;
-    },
-    [],
-  );
+      for (const timer of stopTimersRef.current) clearTimeout(timer);
+      stopTimersRef.current.clear();
+    };
+  }, []);
 
   const dropTurn = useCallback(
     (id: string) => {
@@ -235,8 +241,10 @@ export function useChat(_tutorName = t('ai.tutor')) {
       const turn = turnsRef.current[id];
       try {
         for (let attempt = 0; attempt < SETTLE_TRIES; attempt++) {
+          if (!mountedRef.current) return;
           if (turnsRef.current[id] && turnActive(turnsRef.current[id])) return;
           const list = await call<ChatMessage[]>('list_messages', { conversationId: id });
+          if (!mountedRef.current) return;
           // `done` can arrive just before the reply is written.
           if (list[list.length - 1]?.role === 'assistant' && turnsRef.current[id] && !turnActive(turnsRef.current[id])) {
             setMessages((all) => ({ ...all, [id]: list }));
@@ -250,7 +258,7 @@ export function useChat(_tutorName = t('ai.tutor')) {
         // The streamed reply stays on screen.
       } finally {
         settling.current.delete(id);
-        void refreshConversations();
+        if (mountedRef.current) void refreshConversations();
       }
     },
     [dropTurn, refreshConversations],
@@ -393,18 +401,32 @@ export function useChat(_tutorName = t('ai.tutor')) {
 
   const stop = useCallback(async () => {
     const id = activeRef.current;
+    const prevStatus = id ? turnsRef.current[id]?.status : undefined;
     if (!id || !turnActive(turnsRef.current[id])) return;
     patchTurns((all) => ({ ...all, [id]: { ...all[id]!, status: 'stopping' } }));
     const finish = () => {
-      if (turnsRef.current[id]?.status !== 'stopping') return;
+      if (!mountedRef.current || turnsRef.current[id]?.status !== 'stopping') return;
       patchTurns((all) => ({ ...all, [id]: { ...all[id]!, status: 'stopped' } }));
       if (!flushQueued(id)) void settle(id);
     };
     try {
       const { stopped } = await call<{ stopped: boolean }>('stop_chat_generation', { conversationId: id });
+      if (!mountedRef.current) return;
       if (!stopped) finish();
-      else setTimeout(finish, STOP_GRACE_MS);
+      else {
+        const timer = setTimeout(() => {
+          stopTimersRef.current.delete(timer);
+          finish();
+        }, STOP_GRACE_MS);
+        stopTimersRef.current.add(timer);
+      }
     } catch (error) {
+      if (mountedRef.current && turnsRef.current[id]?.status === 'stopping') {
+        patchTurns((all) => ({
+          ...all,
+          [id]: { ...all[id]!, status: prevStatus && prevStatus !== 'stopping' ? prevStatus : 'streaming' },
+        }));
+      }
       notify(errorText(error), 'bad');
     }
   }, [flushQueued, patchTurns, settle]);

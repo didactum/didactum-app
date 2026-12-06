@@ -36,13 +36,14 @@ static uint64_t didactum_monotonic_ns(void) {
     uint64_t _lastEmitNs;
     float _jpegQuality;
 
-    NSData *_sps;
-    NSData *_pps;
+    NSMutableArray<NSData *> *_spsList;
+    NSMutableArray<NSData *> *_ppsList;
     BOOL _paramsChanged;
     BOOL _decodeFailed;
     uint32_t _consecutiveDecodeFailures;
     int64_t _frameIndex;
 
+    CVPixelBufferRef _pendingBuffer;
     CMVideoFormatDescriptionRef _formatDesc;
     VTDecompressionSessionRef _session;
     CIContext *_ciContext;
@@ -53,6 +54,7 @@ static uint64_t didactum_monotonic_ns(void) {
                           maxFps:(double)maxFps
                      jpegQuality:(float)jpegQuality;
 - (int32_t)pushAnnexB:(const uint8_t *)data length:(size_t)len;
+- (void)flushPending;
 - (void)teardownSession;
 - (void)handleDecodedPixelBuffer:(CVImageBufferRef)imageBuffer
                           status:(OSStatus)status
@@ -102,12 +104,13 @@ static void didactum_vt_decompression_callback(
             _jpegQuality = jpegQuality;
         }
 
-        _sps = nil;
-        _pps = nil;
+        _spsList = [NSMutableArray array];
+        _ppsList = [NSMutableArray array];
         _paramsChanged = NO;
         _decodeFailed = NO;
         _consecutiveDecodeFailures = 0;
         _frameIndex = 0;
+        _pendingBuffer = NULL;
         _formatDesc = NULL;
         _session = NULL;
         _ciContext = nil;
@@ -115,7 +118,15 @@ static void didactum_vt_decompression_callback(
     return self;
 }
 
+- (void)clearPendingBuffer {
+    if (_pendingBuffer != NULL) {
+        CVPixelBufferRelease(_pendingBuffer);
+        _pendingBuffer = NULL;
+    }
+}
+
 - (void)teardownSession {
+    [self clearPendingBuffer];
     if (_session != NULL) {
         VTDecompressionSessionWaitForAsynchronousFrames(_session);
         VTDecompressionSessionInvalidate(_session);
@@ -131,33 +142,43 @@ static void didactum_vt_decompression_callback(
 - (void)dealloc {
     [self teardownSession];
     _ciContext = nil;
-    _sps = nil;
-    _pps = nil;
+    _spsList = nil;
+    _ppsList = nil;
 }
 
 - (BOOL)ensureSessionReady {
     if (!_paramsChanged && _session != NULL && _formatDesc != NULL) {
         return YES;
     }
-    if (_sps == nil || _sps.length == 0 || _pps == nil || _pps.length == 0) {
+    if (_spsList.count == 0 || _ppsList.count == 0) {
         return NO;
     }
 
     [self teardownSession];
 
-    const uint8_t *paramPtrs[2] = {
-        (const uint8_t *)_sps.bytes,
-        (const uint8_t *)_pps.bytes,
-    };
-    size_t paramSizes[2] = {
-        (size_t)_sps.length,
-        (size_t)_pps.length,
-    };
+    NSUInteger spsCount = MIN(_spsList.count, (NSUInteger)8);
+    NSUInteger ppsCount = MIN(_ppsList.count, (NSUInteger)8);
+    size_t totalParams = (size_t)(spsCount + ppsCount);
+    const uint8_t *paramPtrs[16];
+    size_t paramSizes[16];
+    size_t idx = 0;
+    for (NSUInteger i = 0; i < spsCount; i++) {
+        NSData *d = _spsList[i];
+        paramPtrs[idx] = (const uint8_t *)d.bytes;
+        paramSizes[idx] = (size_t)d.length;
+        idx++;
+    }
+    for (NSUInteger i = 0; i < ppsCount; i++) {
+        NSData *d = _ppsList[i];
+        paramPtrs[idx] = (const uint8_t *)d.bytes;
+        paramSizes[idx] = (size_t)d.length;
+        idx++;
+    }
 
     CMVideoFormatDescriptionRef fmt = NULL;
     OSStatus fmtStatus = CMVideoFormatDescriptionCreateFromH264ParameterSets(
         kCFAllocatorDefault,
-        2,
+        totalParams,
         paramPtrs,
         paramSizes,
         4,
@@ -204,26 +225,10 @@ static void didactum_vt_decompression_callback(
     return YES;
 }
 
-- (void)handleDecodedPixelBuffer:(CVImageBufferRef)imageBuffer
-                          status:(OSStatus)status
-                       infoFlags:(VTDecodeInfoFlags)infoFlags {
-    if (status != noErr) {
-        _decodeFailed = YES;
-        return;
-    }
+- (void)emitPixelBuffer:(CVImageBufferRef)imageBuffer nowNs:(uint64_t)nowNs {
     if (imageBuffer == NULL || _callback == NULL) {
         return;
     }
-    if ((infoFlags & kVTDecodeInfo_FrameDropped) != 0) {
-        return;
-    }
-
-    uint64_t nowNs = didactum_monotonic_ns();
-    if (_lastEmitNs != 0 && nowNs >= _lastEmitNs && (nowNs - _lastEmitNs) < _minIntervalNs) {
-        // Keep hardware DPB intact while capping JPEG conversion + callback rate <= 15fps.
-        return;
-    }
-
     @autoreleasepool {
         size_t width = CVPixelBufferGetWidth(imageBuffer);
         size_t height = CVPixelBufferGetHeight(imageBuffer);
@@ -304,6 +309,50 @@ static void didactum_vt_decompression_callback(
     }
 }
 
+- (void)flushPending {
+    if (_pendingBuffer == NULL || _callback == NULL) {
+        return;
+    }
+    uint64_t nowNs = didactum_monotonic_ns();
+    if (_lastEmitNs != 0 && nowNs >= _lastEmitNs && (nowNs - _lastEmitNs) < _minIntervalNs) {
+        return;
+    }
+    CVPixelBufferRef buf = _pendingBuffer;
+    _pendingBuffer = NULL;
+    [self emitPixelBuffer:buf nowNs:nowNs];
+    CVPixelBufferRelease(buf);
+}
+
+- (void)handleDecodedPixelBuffer:(CVImageBufferRef)imageBuffer
+                          status:(OSStatus)status
+                       infoFlags:(VTDecodeInfoFlags)infoFlags {
+    if (status != noErr) {
+        _decodeFailed = YES;
+        return;
+    }
+    if (imageBuffer == NULL || _callback == NULL) {
+        return;
+    }
+    if ((infoFlags & kVTDecodeInfo_FrameDropped) != 0) {
+        return;
+    }
+
+    uint64_t nowNs = didactum_monotonic_ns();
+    if (_lastEmitNs != 0 && nowNs >= _lastEmitNs && (nowNs - _lastEmitNs) < _minIntervalNs) {
+        // Retain the latest throttled frame for trailing-edge flush so resting iOS 60 Hz burst
+        // frames are NEVER permanently dropped.
+        CVPixelBufferRetain(imageBuffer);
+        if (_pendingBuffer != NULL) {
+            CVPixelBufferRelease(_pendingBuffer);
+        }
+        _pendingBuffer = imageBuffer;
+        return;
+    }
+
+    [self clearPendingBuffer];
+    [self emitPixelBuffer:imageBuffer nowNs:nowNs];
+}
+
 static BOOL didactum_find_start_code(
     const uint8_t *data,
     size_t len,
@@ -360,14 +409,20 @@ static BOOL didactum_find_start_code(
 
                 if (nalType == 7) {
                     NSData *candidate = [NSData dataWithBytes:nalBytes length:nalLen];
-                    if (_sps == nil || ![_sps isEqualToData:candidate]) {
-                        _sps = candidate;
+                    if (![_spsList containsObject:candidate]) {
+                        if (_spsList.count >= 8) {
+                            [_spsList removeAllObjects];
+                        }
+                        [_spsList addObject:candidate];
                         _paramsChanged = YES;
                     }
                 } else if (nalType == 8) {
                     NSData *candidate = [NSData dataWithBytes:nalBytes length:nalLen];
-                    if (_pps == nil || ![_pps isEqualToData:candidate]) {
-                        _pps = candidate;
+                    if (![_ppsList containsObject:candidate]) {
+                        if (_ppsList.count >= 8) {
+                            [_ppsList removeAllObjects];
+                        }
+                        [_ppsList addObject:candidate];
                         _paramsChanged = YES;
                     }
                 } else if (nalType == 1 || nalType == 5) {
@@ -388,7 +443,7 @@ static BOOL didactum_find_start_code(
             pos = nextPos + nextPrefix;
         }
 
-        if (_paramsChanged && _sps != nil && _pps != nil) {
+        if (_paramsChanged && _spsList.count > 0 && _ppsList.count > 0) {
             [self ensureSessionReady];
         }
 
@@ -397,7 +452,7 @@ static BOOL didactum_find_start_code(
         }
 
         if (![self ensureSessionReady]) {
-            return 0;
+            return (int32_t)kVTVideoDecoderBadDataErr;
         }
 
         size_t avccLen = (size_t)avccSlices.length;
@@ -522,6 +577,14 @@ int32_t didactum_h264_decoder_push_annexb(
     }
     DidactumH264DecoderObj *obj = (__bridge DidactumH264DecoderObj *)decoder_ptr;
     return [obj pushAnnexB:data length:len];
+}
+
+void didactum_h264_decoder_flush_pending(void *decoder_ptr) {
+    if (decoder_ptr == NULL) {
+        return;
+    }
+    DidactumH264DecoderObj *obj = (__bridge DidactumH264DecoderObj *)decoder_ptr;
+    [obj flushPending];
 }
 
 void didactum_h264_decoder_destroy(void *decoder_ptr) {

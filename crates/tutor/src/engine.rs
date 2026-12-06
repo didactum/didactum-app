@@ -150,12 +150,24 @@ impl TutorEngine {
 
         messages.push(build_user_message(&req.user_text, &req.attachments));
 
+        // If this (base_url, model) endpoint already told us it runs text-only (e.g. a cluster
+        // text head), strip image_url parts up-front so we never waste a multi-MB upload + HTTP
+        // 400 round-trip on subsequent turns.
+        let endpoint_base_url = self.client.config().base_url.clone();
+        let endpoint_model = self.client.config().model.clone();
+        let mut retried_text_only_after_vision_400 = false;
+        if is_known_text_only_endpoint(&endpoint_base_url, &endpoint_model)
+            && messages_contain_image_url(&messages)
+        {
+            strip_image_urls_from_messages(&mut messages);
+            retried_text_only_after_vision_400 = true;
+        }
+
         let mut accumulated_text = String::new();
         let mut accumulated_reasoning = String::new();
         let mut all_tool_records = Vec::new();
         let mut updated_explainer_ids = Vec::new();
         let mut continued_after_length = false;
-        let mut retried_text_only_after_vision_400 = false;
 
         for turn in 0..self.max_turns {
             if req.cancel.is_cancelled() {
@@ -210,6 +222,9 @@ impl TutorEngine {
                         && is_image_rejection_http_400(&err) =>
                 {
                     retried_text_only_after_vision_400 = true;
+                    if is_text_only_model_rejection(&err) {
+                        mark_text_only_endpoint(&endpoint_base_url, &endpoint_model);
+                    }
                     let stripped = strip_image_urls_from_messages(&mut messages);
                     warn!(
                         conversation_id = %conv_id,
@@ -473,10 +488,60 @@ struct ToolOutcome {
     library_changed: bool,
 }
 
-/// Returns `true` when oMLX rejected a request with HTTP 400 due to an undecodable image payload
-/// or a model/cluster endpoint that does not support vision/multimodal inputs.
+static TEXT_ONLY_ENDPOINTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(String, String)>>> =
+    std::sync::OnceLock::new();
+
+fn text_only_endpoints_store() -> &'static std::sync::Mutex<std::collections::HashSet<(String, String)>> {
+    TEXT_ONLY_ENDPOINTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+pub fn is_known_text_only_endpoint(base_url: &str, model: &str) -> bool {
+    text_only_endpoints_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&(base_url.to_string(), model.to_string()))
+}
+
+pub fn mark_text_only_endpoint(base_url: &str, model: &str) {
+    let mut guard = text_only_endpoints_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= 16 {
+        guard.clear();
+    }
+    guard.insert((base_url.to_string(), model.to_string()));
+}
+
+pub fn clear_text_only_endpoints() {
+    text_only_endpoints_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+/// Returns `true` when the rejection specifically indicates the endpoint/model is text-only
+/// (as opposed to one corrupt image attachment), making it safe to cache across turns.
+fn is_text_only_model_rejection(err: &TutorError) -> bool {
+    let TutorError::Http(message) = err else {
+        return false;
+    };
+    let lower = message.to_ascii_lowercase();
+    [
+        "image, video and audio input are not supported",
+        "text model only",
+        "does not support image",
+        "not a vlm",
+        "vision is not supported",
+        "multimodal input is not supported",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Returns `true` when oMLX rejected a request with HTTP 400/422 due to an undecodable image
+/// payload or a model/cluster endpoint that does not support vision/multimodal inputs.
 pub fn is_image_rejection_http_400(err: &TutorError) -> bool {
-    if http_status_of(err) != Some(400) {
+    if !matches!(http_status_of(err), Some(400 | 422)) {
         return false;
     }
     let TutorError::Http(message) = err else {
@@ -489,6 +554,9 @@ pub fn is_image_rejection_http_400(err: &TutorError) -> bool {
         "image, video and audio input are not supported",
         "text model only",
         "does not support image",
+        "image input",
+        "not a vlm",
+        "unsupported content",
         "multimodal",
         "vision",
     ]
@@ -508,15 +576,24 @@ fn is_protocol_artifact_bracket(tag: &str) -> bool {
             || lower.contains("sanitized to satisfy protocol"))
 }
 
+const MODEL_CONTROL_TOKENS: &[&str] = &["<|im_end|>", "<|endoftext|>", "<end_of_turn>"];
+
 /// Strips leaked model/protocol placeholder lines such as
-/// `[System: Empty message content sanitised to satisfy protocol]` from assistant text while
+/// `[System: Empty message content sanitised to satisfy protocol]` and stray EOS/chat-template
+/// control tokens (`<|im_end|>`, `<|endoftext|>`, `<end_of_turn>`) from assistant text while
 /// leaving genuine bracketed learner/tutor prose intact.
 pub fn strip_protocol_artifacts(text: &str) -> String {
-    if !text.contains('[') {
-        return text.to_string();
+    let mut cleaned_tokens = text.to_string();
+    for tok in MODEL_CONTROL_TOKENS {
+        if cleaned_tokens.contains(tok) {
+            cleaned_tokens = cleaned_tokens.replace(tok, "");
+        }
     }
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
+    if !cleaned_tokens.contains('[') {
+        return cleaned_tokens;
+    }
+    let mut out = String::with_capacity(cleaned_tokens.len());
+    let mut rest = cleaned_tokens.as_str();
     let mut stripped_any = false;
     while let Some(open) = rest.find('[') {
         out.push_str(&rest[..open]);

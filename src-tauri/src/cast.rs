@@ -561,6 +561,7 @@ pub struct CastReceiver {
     transcript_tx: broadcast::Sender<CastTranscriptEvent>,
     deck_state_tx: watch::Sender<Option<DeckState>>,
     _deck_state_keepalive: watch::Receiver<Option<DeckState>>,
+    tokio_handle: Mutex<Option<tokio::runtime::Handle>>,
 }
 
 impl CastReceiver {
@@ -655,6 +656,7 @@ impl CastReceiver {
             transcript_tx,
             deck_state_tx,
             _deck_state_keepalive: deck_state_rx,
+            tokio_handle: Mutex::new(tokio::runtime::Handle::try_current().ok()),
         }
     }
 
@@ -1047,13 +1049,20 @@ impl CastReceiver {
             .await;
         });
 
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            *self
+                .tokio_handle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(rt);
+        }
+
         let airplay_bridge = if let Some(data_dir) = tls_dir.parent() {
             match crate::airplay_bridge::AirPlayBridgeServer::start(data_dir, Arc::clone(self))
                 .await
             {
                 Ok(server) => Some(server),
                 Err(err) => {
-                    tracing::debug!(error = %err, "local AirPlay ingest socket not started");
+                    tracing::warn!(error = %err, "local AirPlay ingest socket not started");
                     None
                 }
             }
@@ -1301,19 +1310,20 @@ impl CastReceiver {
         let receiver_for_frames = Arc::clone(self);
         let name_for_frames = clean_name.clone();
         let gen_for_frames = Arc::clone(&self.webrtc_generation);
-        let decoder = crate::video_decode::H264Decoder::new(move |jpeg, w, h| {
-            if gen_for_frames.load(Ordering::SeqCst) != my_gen {
-                return;
-            }
-            receiver_for_frames.ingest_decoded_frame(&name_for_frames, jpeg, Some(w), Some(h));
-        })
+        let decoder = crate::video_decode::DedicatedH264Decoder::spawn(
+            "webrtc",
+            move |jpeg, w, h| {
+                if gen_for_frames.load(Ordering::SeqCst) != my_gen {
+                    return;
+                }
+                receiver_for_frames.ingest_decoded_frame(&name_for_frames, jpeg, Some(w), Some(h));
+            },
+        )
         .map_err(|e| ApiError::internal(format!("failed to initialize H.264 decoder: {e}")))?;
-        let decoder = Arc::new(Mutex::new(decoder));
+        let decoder = Arc::new(decoder);
 
         let on_annexb: crate::cast_webrtc::AnnexBCallback = Arc::new(move |annexb: &[u8]| {
-            if let Ok(mut dec) = decoder.lock() {
-                let _ = dec.push_annexb(annexb);
-            }
+            decoder.try_push_annexb(annexb.to_vec());
         });
         let receiver_for_stop = Arc::clone(self);
         let gen_for_stop = Arc::clone(&self.webrtc_generation);
@@ -2096,7 +2106,13 @@ impl CastReceiver {
             }
 
             if let Some((expected_gen, delay)) = schedule_timer {
-                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                let rt_opt = tokio::runtime::Handle::try_current().ok().or_else(|| {
+                    self.tokio_handle
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone()
+                });
+                if let Some(rt) = rt_opt {
                     let inner_arc = Arc::clone(&self.inner);
                     let settled_tx = self.latest_settled_tx.clone();
                     let ev_tx = self.event_tx.clone();
@@ -3926,11 +3942,23 @@ fn spawn_airplay_bridge_sidecar(
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
     {
-        Ok(child) => {
+        Ok(mut child) => {
+            if let Some(stderr) = child.stderr.take() {
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncBufReadExt, BufReader};
+                    let mut lines = BufReader::new(stderr).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() {
+                            tracing::warn!(sidecar = "didactum-airplay-bridge", "{trimmed}");
+                        }
+                    }
+                });
+            }
             tracing::info!(
                 bin = %bin.display(),
                 name = %advertised,

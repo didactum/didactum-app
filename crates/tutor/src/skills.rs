@@ -191,7 +191,11 @@ impl SkillRegistry {
 
     pub fn find(&self, id: &str) -> Option<&SkillSpec> {
         let wanted = id.trim();
-        self.skills.iter().find(|s| s.id.eq_ignore_ascii_case(wanted))
+        let wanted_slug = slugify_skill_id(wanted);
+        self.skills.iter().find(|s| {
+            s.id.eq_ignore_ascii_case(wanted)
+                || (!wanted_slug.is_empty() && slugify_skill_id(&s.id) == wanted_slug)
+        })
     }
 
     pub fn match_message(&self, message: &str) -> Vec<&SkillSpec> {

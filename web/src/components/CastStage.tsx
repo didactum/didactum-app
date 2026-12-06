@@ -77,6 +77,9 @@ export function CastStage(props: CastStageProps) {
   const inFlightRef = useRef(false);
   const pendingFetchRef = useRef(false);
   const reqSeqRef = useRef(0);
+  const peerScanSeqRef = useRef(0);
+  const snapRefreshSeqRef = useRef(0);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const stoppingRef = useRef(false);
   const mountedRef = useRef(true);
 
@@ -84,6 +87,10 @@ export function CastStage(props: CastStageProps) {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (copiedTimerRef.current !== null) {
+        clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -119,9 +126,10 @@ export function CastStage(props: CastStageProps) {
   }, []);
 
   const refreshSnapshots = useCallback(() => {
+    const seq = ++snapRefreshSeqRef.current;
     listCastSnapshots().then(
       (list) => {
-        if (mountedRef.current) setSnapshots(list);
+        if (mountedRef.current && seq === snapRefreshSeqRef.current) setSnapshots(list);
       },
       () => {},
     );
@@ -235,16 +243,17 @@ export function CastStage(props: CastStageProps) {
 
   // Auto-scan nearby Didactum Macs whenever the user opens Send mode while idle.
   const scanPeers = useCallback(async () => {
+    const seq = ++peerScanSeqRef.current;
     setScanningPeers(true);
     try {
       const found = await call<CastPeer[]>('cast_discover_peers');
-      if (mountedRef.current) {
+      if (mountedRef.current && seq === peerScanSeqRef.current) {
         setPeers(Array.isArray(found) ? found : []);
       }
     } catch {
-      if (mountedRef.current) setPeers([]);
+      if (mountedRef.current && seq === peerScanSeqRef.current) setPeers([]);
     } finally {
-      if (mountedRef.current) setScanningPeers(false);
+      if (mountedRef.current && seq === peerScanSeqRef.current) setScanningPeers(false);
     }
   }, []);
 
@@ -291,9 +300,9 @@ export function CastStage(props: CastStageProps) {
     const url = `${liveFrameBaseUrl}?seq=${seq}`;
     fetch(url, { cache: 'no-store', signal: ctrl?.signal })
       .then(async (res) => {
-        if (!res.ok || !mountedRef.current) return;
+        if (!res.ok || !mountedRef.current || seq !== reqSeqRef.current) return;
         const blob = await res.blob();
-        if (!mountedRef.current || ctrl?.signal.aborted) return;
+        if (!mountedRef.current || ctrl?.signal.aborted || seq !== reqSeqRef.current) return;
         const canvas = canvasRef.current;
         if (!canvas) return;
         const ctx = canvas.getContext('2d');
@@ -301,7 +310,7 @@ export function CastStage(props: CastStageProps) {
 
         if (typeof createImageBitmap === 'function') {
           const bmp = await createImageBitmap(blob);
-          if (!mountedRef.current || ctrl?.signal.aborted) {
+          if (!mountedRef.current || ctrl?.signal.aborted || seq !== reqSeqRef.current) {
             bmp.close?.();
             return;
           }
@@ -317,7 +326,7 @@ export function CastStage(props: CastStageProps) {
             await new Promise<void>((resolve, reject) => {
               const img = new Image();
               img.onload = () => {
-                if (mountedRef.current && !ctrl?.signal.aborted && canvasRef.current) {
+                if (mountedRef.current && !ctrl?.signal.aborted && seq === reqSeqRef.current && canvasRef.current) {
                   const target = canvasRef.current;
                   const c = target.getContext('2d');
                   if (c) {
@@ -340,6 +349,7 @@ export function CastStage(props: CastStageProps) {
       })
       .catch(() => {})
       .finally(() => {
+        if (seq !== reqSeqRef.current) return;
         inFlightRef.current = false;
         if (pendingFetchRef.current && mountedRef.current && !ctrl?.signal.aborted) {
           pendingFetchRef.current = false;
@@ -359,6 +369,8 @@ export function CastStage(props: CastStageProps) {
       window.clearInterval(poll);
       fetchAbortRef.current?.abort();
       fetchAbortRef.current = null;
+      inFlightRef.current = false;
+      pendingFetchRef.current = false;
     };
   }, [showLiveCanvas, liveFrameBaseUrl, drawLatestFrame, clearCanvas]);
 
@@ -491,7 +503,11 @@ export function CastStage(props: CastStageProps) {
       await navigator.clipboard.writeText(status.url);
       setCopied(true);
       notify(t('cast.urlCopied'));
-      setTimeout(() => setCopied(false), 1800);
+      if (copiedTimerRef.current !== null) clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = setTimeout(() => {
+        copiedTimerRef.current = null;
+        if (mountedRef.current) setCopied(false);
+      }, 1800);
     } catch {
       notify(t('stage.copyFailed'), 'bad');
     }
