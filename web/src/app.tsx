@@ -1023,9 +1023,11 @@ function Studio(props: StudioProps) {
         <OmlxSetupModal
           firstRun={setup === 'first'}
           status={status}
+          engines={engines}
           progress={progress}
           theme={theme}
           onStatus={setStatus}
+          onEngines={setEngines}
           onTheme={changeTheme}
           onClearProgress={() => setProgress(null)}
           onClose={closeSetup}
