@@ -9,25 +9,37 @@
 //! periodic + change-detected keyframe snapshots (ring buffer of 24 JPEGs/PNGs on disk) so the
 //! AI Teacher has live visual sight into whatever is being cast.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
+use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
+use http::header::{HeaderName, HeaderValue};
+use http::{Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::{Body, Bytes, Frame, Incoming};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use protocol::ApiError;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::process::Child;
-use tokio::sync::{broadcast, watch};
-use tokio::task::JoinHandle;
+use tokio::sync::{broadcast, mpsc, watch};
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use tokio_rustls::rustls::{self, ServerConfig};
+use tokio_rustls::TlsAcceptor;
 
 use crate::kiosk::constant_time_eq;
 use crate::state::AppEvent;
@@ -45,13 +57,18 @@ pub const DEFAULT_CAPTURE_INTERVAL_SECS: u64 = 15;
 pub const MIN_CAPTURE_INTERVAL_SECS: u64 = 5;
 pub const MAX_CAPTURE_INTERVAL_SECS: u64 = 120;
 pub const DEFAULT_MIN_CHANGE_COOLDOWN_SECS: u64 = 2;
-pub const CHANGE_THRESHOLD_BITS: u32 = 8;
+pub const CHANGE_THRESHOLD_BITS: u32 = 7;
+pub const TILE_CHANGE_THRESHOLD: u8 = 18;
 pub const DEFAULT_SETTLE_DELAY_MS: u64 = 1_800;
 pub const DEFAULT_MAX_SETTLE_WAIT_MS: u64 = 4_000;
 pub const MAJOR_SCENE_JUMP_BITS: u32 = 20;
 
-const MAX_HTTP_HEAD_BYTES: usize = 32 * 1024;
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const PEEK_TIMEOUT: Duration = Duration::from_secs(5);
+const TLS_CERT_VALIDITY_DAYS: &str = "397";
+const TLS_CERT_RENEW_AFTER: Duration = Duration::from_secs(300 * 24 * 60 * 60);
+const MJPEG_BOUNDARY: &str = "didactumframe";
 const SSDP_MULTICAST_ADDR: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
 const SSDP_PORT: u16 = 1900;
 
@@ -64,6 +81,9 @@ pub struct CastStatus {
     pub port: Option<u16>,
     pub lan_ip: Option<String>,
     pub url: Option<String>,
+    pub https_url: Option<String>,
+    pub loopback_base_url: Option<String>,
+    pub stream_token: Option<String>,
     pub pin: Option<String>,
     pub session_token: Option<String>,
     pub qr_svg: Option<String>,
@@ -124,22 +144,31 @@ pub struct CastFramePayload {
 /// `(device_name, total_captured_count, selected_snapshot_bytes)`.
 pub type CastSightSelection = (String, usize, Vec<(CastSnapshot, Vec<u8>)>);
 
+/// Visual fingerprint of a decoded frame: spatial 9×8 horizontal-gradient dHash plus the
+/// 16×16 8-bit grayscale luma grid used for 4×4 tile SAD localized-change detection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameSignature {
+    pub dhash: u64,
+    pub luma: Option<[u8; 256]>,
+}
+
 #[derive(Debug, Clone)]
 struct LiveFrame {
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
     mime_type: String,
     device_name: String,
     width: Option<u32>,
     height: Option<u32>,
     frame_seq: u64,
     captured_at: i64,
-    dhash: u64,
+    signature: FrameSignature,
 }
 
 #[derive(Debug)]
 struct RunningRuntime {
     shutdown_tx: watch::Sender<bool>,
     http_task: JoinHandle<()>,
+    loopback_task: JoinHandle<()>,
     ssdp_task: Option<JoinHandle<()>>,
     dnssd_children: Vec<Child>,
 }
@@ -149,31 +178,36 @@ struct CastInner {
     port: Option<u16>,
     lan_ip: Option<String>,
     url: Option<String>,
+    https_url: Option<String>,
+    loopback_base_url: Option<String>,
+    stream_token: Option<String>,
     pin: Option<String>,
     session_token: Option<String>,
     qr_svg: Option<String>,
     device_uuid: String,
     mac_address: String,
     connected_device: Option<String>,
-    last_frame: Option<LiveFrame>,
+    last_frame: Option<Arc<LiveFrame>>,
     frame_seq: u64,
     snapshot_seq: u64,
     sight_enabled: bool,
     capture_interval: Duration,
     min_change_cooldown: Duration,
     last_capture_at: Option<Instant>,
-    last_capture_hash: Option<u64>,
+    last_capture_sig: Option<FrameSignature>,
     last_frame_snapshot: Option<(u64, CastSnapshot)>,
     settle_delay: Duration,
     max_settle_wait: Duration,
-    last_settled_hash: Option<u64>,
+    last_settled_sig: Option<FrameSignature>,
     pending_settle_seq: Option<u64>,
-    pending_candidate_hash: Option<u64>,
+    pending_candidate_sig: Option<FrameSignature>,
     first_pending_change_at: Option<Instant>,
     last_change_at: Option<Instant>,
     settle_generation: u64,
     settle_timer: Option<JoinHandle<()>>,
     snapshots_dir: PathBuf,
+    tls_dir: PathBuf,
+    tls_cert_der: Option<Vec<u8>>,
     snapshots: VecDeque<CastSnapshot>,
     airplay_ready: bool,
     dial_ready: bool,
@@ -186,9 +220,9 @@ impl CastInner {
         }
         self.settle_generation = self.settle_generation.wrapping_add(1);
         self.last_frame_snapshot = None;
-        self.last_settled_hash = None;
+        self.last_settled_sig = None;
         self.pending_settle_seq = None;
-        self.pending_candidate_hash = None;
+        self.pending_candidate_sig = None;
         self.first_pending_change_at = None;
         self.last_change_at = None;
     }
@@ -199,6 +233,9 @@ impl CastInner {
             port: self.port,
             lan_ip: self.lan_ip.clone(),
             url: self.url.clone(),
+            https_url: self.https_url.clone(),
+            loopback_base_url: self.loopback_base_url.clone(),
+            stream_token: self.stream_token.clone(),
             pin: self.pin.clone(),
             session_token: self.session_token.clone(),
             qr_svg: self.qr_svg.clone(),
@@ -237,10 +274,24 @@ pub struct CastReceiver {
     latest_settled_tx: watch::Sender<Option<CastSnapshot>>,
     _latest_settled_keepalive: watch::Receiver<Option<CastSnapshot>>,
     hot_updates: Mutex<Option<Arc<crate::hot_update::HotBundleManager>>>,
+    live_frame_tx: watch::Sender<Option<Arc<LiveFrame>>>,
+    _live_frame_keepalive: watch::Receiver<Option<Arc<LiveFrame>>>,
 }
 
 impl CastReceiver {
     pub fn new(snapshots_dir: PathBuf, event_tx: broadcast::Sender<AppEvent>) -> Self {
+        let tls_dir = snapshots_dir
+            .parent()
+            .unwrap_or(snapshots_dir.as_path())
+            .join("cast_tls");
+        Self::with_tls_dir(snapshots_dir, tls_dir, event_tx)
+    }
+
+    pub fn with_tls_dir(
+        snapshots_dir: PathBuf,
+        tls_dir: PathBuf,
+        event_tx: broadcast::Sender<AppEvent>,
+    ) -> Self {
         let mut rng = rand::thread_rng();
         let mac = format!(
             "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
@@ -253,12 +304,16 @@ impl CastReceiver {
         );
         let (settle_delay, max_settle_wait) = initial_settle_timing();
         let (latest_settled_tx, latest_settled_rx) = watch::channel(None);
+        let (live_frame_tx, live_frame_rx) = watch::channel(None);
         Self {
             inner: Arc::new(Mutex::new(CastInner {
                 running: false,
                 port: None,
                 lan_ip: None,
                 url: None,
+                https_url: None,
+                loopback_base_url: None,
+                stream_token: None,
                 pin: None,
                 session_token: None,
                 qr_svg: None,
@@ -272,18 +327,20 @@ impl CastReceiver {
                 capture_interval: Duration::from_secs(DEFAULT_CAPTURE_INTERVAL_SECS),
                 min_change_cooldown: Duration::from_secs(DEFAULT_MIN_CHANGE_COOLDOWN_SECS),
                 last_capture_at: None,
-                last_capture_hash: None,
+                last_capture_sig: None,
                 last_frame_snapshot: None,
                 settle_delay,
                 max_settle_wait,
-                last_settled_hash: None,
+                last_settled_sig: None,
                 pending_settle_seq: None,
-                pending_candidate_hash: None,
+                pending_candidate_sig: None,
                 first_pending_change_at: None,
                 last_change_at: None,
                 settle_generation: 0,
                 settle_timer: None,
                 snapshots_dir,
+                tls_dir,
+                tls_cert_der: None,
                 snapshots: VecDeque::with_capacity(MAX_CAST_SNAPSHOTS),
                 airplay_ready: false,
                 dial_ready: false,
@@ -293,6 +350,8 @@ impl CastReceiver {
             latest_settled_tx,
             _latest_settled_keepalive: latest_settled_rx,
             hot_updates: Mutex::new(None),
+            live_frame_tx,
+            _live_frame_keepalive: live_frame_rx,
         }
     }
 
@@ -316,6 +375,31 @@ impl CastReceiver {
             return html;
         }
         CAST_WEB_HTML.to_string()
+    }
+
+    /// Returns the active self-signed X.509 certificate in DER format, when TLS is active.
+    pub fn tls_cert_der(&self) -> Option<Vec<u8>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .tls_cert_der
+            .clone()
+    }
+
+    fn subscribe_live_frame(&self) -> watch::Receiver<Option<Arc<LiveFrame>>> {
+        self.live_frame_tx.subscribe()
+    }
+
+    fn verify_stream_token(&self, supplied: &str) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if !guard.running {
+            return false;
+        }
+        let Some(expected) = guard.stream_token.as_deref() else {
+            return false;
+        };
+        let clean = supplied.trim();
+        !clean.is_empty() && constant_time_eq(clean.as_bytes(), expected.as_bytes())
     }
 
     pub fn status(&self) -> CastStatus {
@@ -375,29 +459,34 @@ impl CastReceiver {
             guard.snapshots_dir = next_dir;
             guard.last_frame = None;
             guard.last_capture_at = None;
-            guard.last_capture_hash = None;
+            guard.last_capture_sig = None;
             guard.connected_device = None;
             guard.reset_settle_state();
             guard.status()
         };
+        self.live_frame_tx.send_replace(None);
         self.latest_settled_tx.send_replace(None);
         let _ = self.event_tx.send(AppEvent::CastStatus(status));
     }
 
-    /// Starts the LAN Cast Receiver (Web Cast + AirPlay HTTP + Bonjour + DIAL/SSDP).
-    /// Idempotent when already running.
+    /// Starts the LAN Cast Receiver (Dual HTTP/TLS-Peek Web Cast + AirPlay HTTP + Bonjour +
+    /// DIAL/SSDP + dedicated loopback MJPEG/thumbnail server). Idempotent when already running.
     pub async fn start(self: &Arc<Self>, port: Option<u16>) -> Result<CastStatus, ApiError> {
         let mut rt_guard = self.runtime.lock().await;
         if rt_guard.is_some() {
             return Ok(self.status());
         }
 
-        let bind_addr = resolve_bind_addr(port)?;
-        let listener = TcpListener::bind(bind_addr).await.map_err(|e| {
-            ApiError::unavailable(format!(
-                "Could not start the Cast receiver on {bind_addr}: {e}"
-            ))
-        })?;
+        let (device_uuid, mac_address, tls_dir) = {
+            let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            (
+                guard.device_uuid.clone(),
+                guard.mac_address.clone(),
+                guard.tls_dir.clone(),
+            )
+        };
+
+        let listener = bind_lan_listener(port, &tls_dir).await?;
         let local_addr = listener
             .local_addr()
             .map_err(|e| ApiError::internal(format!("failed to read cast listener address: {e}")))?;
@@ -408,30 +497,78 @@ impl CastReceiver {
             _ => detect_lan_ipv4().to_string(),
         };
 
-        let (pin, session_token) = {
+        let loopback_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .map_err(|e| {
+                ApiError::unavailable(format!(
+                    "Could not start the Cast loopback preview server: {e}"
+                ))
+            })?;
+        let loopback_port = loopback_listener
+            .local_addr()
+            .map_err(|e| ApiError::internal(format!("failed to read loopback port: {e}")))?
+            .port();
+        let loopback_base_url = format!("http://127.0.0.1:{loopback_port}");
+
+        let (pin, session_token, stream_token) = {
             let mut rng = rand::thread_rng();
             let pin = format!("{:06}", rng.gen_range(0u32..1_000_000));
             let token_bytes: [u8; 8] = rng.gen();
-            (pin, hex::encode(token_bytes))
+            let stream_bytes: [u8; 32] = rng.gen();
+            (pin, hex::encode(token_bytes), hex::encode(stream_bytes))
         };
+
+        let tls_dir_for_mint = tls_dir.clone();
+        let lan_ip_for_mint = lan_ip.clone();
+        let tls_identity = tokio::task::spawn_blocking(move || {
+            ensure_tls_identity(&tls_dir_for_mint, &lan_ip_for_mint)
+        })
+        .await
+        .map_err(|e| format!("TLS cert task join error: {e}"))
+        .and_then(|res| res);
+
+        let (tls_acceptor, tls_cert_der) = match tls_identity {
+            Ok((cert_der, key_der)) => match build_tls_acceptor(&cert_der, &key_der) {
+                Ok(acceptor) => (Some(acceptor), Some(cert_der)),
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to configure rustls TLS acceptor for Cast");
+                    (None, None)
+                }
+            },
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to mint self-signed TLS certificate for Cast");
+                (None, None)
+            }
+        };
+
         let cast_url = format!("http://{lan_ip}:{bound_port}/cast?pin={pin}");
+        let https_url = tls_acceptor
+            .as_ref()
+            .map(|_| format!("https://{lan_ip}:{bound_port}/cast?pin={pin}"));
         let qr_svg = render_qr_svg(&cast_url);
 
         let no_discovery = std::env::var(ENV_CAST_NO_DISCOVERY)
             .ok()
             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
 
-        let (device_uuid, mac_address) = {
-            let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            (guard.device_uuid.clone(), guard.mac_address.clone())
-        };
-
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let receiver_for_http = Arc::clone(self);
         let http_shutdown = shutdown_rx.clone();
         let http_task = tokio::spawn(async move {
-            run_http_server(listener, receiver_for_http, http_shutdown).await;
+            run_http_server(listener, tls_acceptor, receiver_for_http, http_shutdown).await;
+        });
+
+        let receiver_for_loopback = Arc::clone(self);
+        let loopback_shutdown = shutdown_rx.clone();
+        let loopback_task = tokio::spawn(async move {
+            run_loopback_server(
+                loopback_listener,
+                loopback_port,
+                receiver_for_loopback,
+                loopback_shutdown,
+            )
+            .await;
         });
 
         let mut dnssd_children = Vec::new();
@@ -468,6 +605,10 @@ impl CastReceiver {
             guard.port = Some(bound_port);
             guard.lan_ip = Some(lan_ip);
             guard.url = Some(cast_url);
+            guard.https_url = https_url;
+            guard.loopback_base_url = Some(loopback_base_url);
+            guard.stream_token = Some(stream_token);
+            guard.tls_cert_der = tls_cert_der;
             guard.pin = Some(pin);
             guard.session_token = Some(session_token);
             guard.qr_svg = Some(qr_svg);
@@ -479,6 +620,7 @@ impl CastReceiver {
         *rt_guard = Some(RunningRuntime {
             shutdown_tx,
             http_task,
+            loopback_task,
             ssdp_task,
             dnssd_children,
         });
@@ -487,7 +629,7 @@ impl CastReceiver {
         Ok(status)
     }
 
-    /// Stops the LAN Cast Receiver, terminating HTTP, SSDP, and Bonjour child processes cleanly.
+    /// Stops the LAN Cast Receiver, terminating HTTP/TLS, loopback, SSDP, and Bonjour cleanly.
     pub async fn stop(&self) -> CastStatus {
         let runtime = {
             let mut rt_guard = self.runtime.lock().await;
@@ -497,6 +639,8 @@ impl CastReceiver {
             let _ = rt.shutdown_tx.send(true);
             rt.http_task.abort();
             let _ = rt.http_task.await;
+            rt.loopback_task.abort();
+            let _ = rt.loopback_task.await;
             if let Some(ssdp) = rt.ssdp_task {
                 ssdp.abort();
                 let _ = ssdp.await;
@@ -513,6 +657,10 @@ impl CastReceiver {
             guard.port = None;
             guard.lan_ip = None;
             guard.url = None;
+            guard.https_url = None;
+            guard.loopback_base_url = None;
+            guard.stream_token = None;
+            guard.tls_cert_der = None;
             guard.pin = None;
             guard.session_token = None;
             guard.qr_svg = None;
@@ -522,6 +670,7 @@ impl CastReceiver {
             guard.reset_settle_state();
             guard.status()
         };
+        self.live_frame_tx.send_replace(None);
         self.latest_settled_tx.send_replace(None);
         let _ = self.event_tx.send(AppEvent::CastStatus(status.clone()));
         status
@@ -556,7 +705,7 @@ impl CastReceiver {
         guard.last_frame.as_ref().map(|f| CastFramePayload {
             device_name: f.device_name.clone(),
             mime_type: f.mime_type.clone(),
-            data_base64: base64::engine::general_purpose::STANDARD.encode(&f.bytes),
+            data_base64: base64::engine::general_purpose::STANDARD.encode(f.bytes.as_slice()),
             frame_seq: f.frame_seq,
             captured_at: f.captured_at,
             width: f.width,
@@ -600,12 +749,14 @@ impl CastReceiver {
                 .clone()
                 .ok_or_else(|| ApiError::bad_request("No cast frame has arrived yet."))?;
             let score = guard
-                .last_capture_hash
-                .map(|prev| hamming_distance(prev, frame.dhash))
+                .last_capture_sig
+                .as_ref()
+                .map(|prev| frames_visually_changed(prev, &frame.signature).1)
                 .unwrap_or(64);
             let settled_score = guard
-                .last_settled_hash
-                .map(|prev| hamming_distance(prev, frame.dhash))
+                .last_settled_sig
+                .as_ref()
+                .map(|prev| frames_visually_changed(prev, &frame.signature).1)
                 .unwrap_or(64);
             let snap = persist_snapshot_locked(&mut guard, &frame, score, Instant::now())?;
             if let Some(handle) = guard.settle_timer.take() {
@@ -613,9 +764,9 @@ impl CastReceiver {
             }
             guard.settle_generation = guard.settle_generation.wrapping_add(1);
             guard.last_frame_snapshot = Some((frame.frame_seq, snap.clone()));
-            guard.last_settled_hash = Some(frame.dhash);
+            guard.last_settled_sig = Some(frame.signature);
             guard.pending_settle_seq = None;
-            guard.pending_candidate_hash = None;
+            guard.pending_candidate_sig = None;
             guard.first_pending_change_at = None;
             guard.last_change_at = None;
             let mut settled = snap.clone();
@@ -643,7 +794,7 @@ impl CastReceiver {
                 }
             }
             guard.last_capture_at = None;
-            guard.last_capture_hash = None;
+            guard.last_capture_sig = None;
             guard.reset_settle_state();
             guard.status()
         };
@@ -760,40 +911,43 @@ impl CastReceiver {
         let mime_type = detect_image_mime(&bytes, content_type)
             .ok_or_else(|| ApiError::bad_request("unsupported image payload; expected JPEG or PNG"))?;
         let (width, height) = parse_image_dimensions(&bytes);
-        let dhash = compute_perceptual_dhash(&bytes);
+        let signature = compute_frame_signature(&bytes);
         let clean_device = sanitize_device_name(device_name);
         let now_unix = now_secs();
         let now_inst = Instant::now();
+        let shared_bytes = Arc::new(bytes);
 
-        let (frame_event, status_update, settled_now) = {
+        let (frame_arc, frame_event, status_update, settled_now) = {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             let prev_device = guard.connected_device.clone();
             guard.frame_seq = guard.frame_seq.saturating_add(1);
             let frame_seq = guard.frame_seq;
             guard.connected_device = Some(clean_device.clone());
 
-            let frame = LiveFrame {
-                bytes,
+            let frame = Arc::new(LiveFrame {
+                bytes: shared_bytes,
                 mime_type: mime_type.to_string(),
                 device_name: clean_device.clone(),
                 width,
                 height,
                 frame_seq,
                 captured_at: now_unix,
-                dhash,
-            };
+                signature,
+            });
 
-            let (should_capture, change_score) = match (guard.last_capture_at, guard.last_capture_hash) {
-                (None, _) => (true, 64),
-                (Some(last_at), Some(last_hash)) => {
-                    let elapsed = now_inst.saturating_duration_since(last_at);
-                    let dist = hamming_distance(last_hash, dhash);
-                    let changed = dist >= CHANGE_THRESHOLD_BITS && elapsed >= guard.min_change_cooldown;
-                    let periodic = elapsed >= guard.capture_interval;
-                    (changed || periodic, dist)
-                }
-                (Some(_), None) => (true, 64),
-            };
+            let (should_capture, change_score) =
+                match (guard.last_capture_at, guard.last_capture_sig.as_ref()) {
+                    (None, _) => (true, 64),
+                    (Some(last_at), Some(last_sig)) => {
+                        let elapsed = now_inst.saturating_duration_since(last_at);
+                        let (visually_changed, score, _) =
+                            frames_visually_changed(last_sig, &signature);
+                        let changed = visually_changed && elapsed >= guard.min_change_cooldown;
+                        let periodic = elapsed >= guard.capture_interval;
+                        (changed || periodic, score)
+                    }
+                    (Some(_), None) => (true, 64),
+                };
 
             let mut captured_new = false;
             guard.last_frame_snapshot = None;
@@ -809,7 +963,7 @@ impl CastReceiver {
                 }
             }
 
-            guard.last_frame = Some(frame);
+            guard.last_frame = Some(Arc::clone(&frame));
 
             // Visual Settle Detector: debounce rapid motion/scrolling/drawing into crisp settled
             // keyframes delivered over `latest_settled_tx` (single-flight latest-frame-wins).
@@ -818,13 +972,16 @@ impl CastReceiver {
             let mut schedule_timer: Option<(u64, Duration)> = None;
 
             if guard.pending_settle_seq.is_some() {
-                let ref_hash = guard.pending_candidate_hash.or(guard.last_settled_hash);
-                let motion = ref_hash
-                    .map(|h| hamming_distance(h, dhash) >= CHANGE_THRESHOLD_BITS)
+                let ref_sig = guard
+                    .pending_candidate_sig
+                    .as_ref()
+                    .or(guard.last_settled_sig.as_ref());
+                let motion = ref_sig
+                    .map(|prev| frames_visually_changed(prev, &signature).0)
                     .unwrap_or(true);
                 if motion {
                     guard.pending_settle_seq = Some(frame_seq);
-                    guard.pending_candidate_hash = Some(dhash);
+                    guard.pending_candidate_sig = Some(signature);
                     guard.last_change_at = Some(now_inst);
                     let max_wait_hit = guard
                         .first_pending_change_at
@@ -852,12 +1009,13 @@ impl CastReceiver {
                 }
             } else {
                 let changed_from_settled = guard
-                    .last_settled_hash
-                    .map(|h| hamming_distance(h, dhash) >= CHANGE_THRESHOLD_BITS)
+                    .last_settled_sig
+                    .as_ref()
+                    .map(|prev| frames_visually_changed(prev, &signature).0)
                     .unwrap_or(true);
                 if changed_from_settled {
                     guard.pending_settle_seq = Some(frame_seq);
-                    guard.pending_candidate_hash = Some(dhash);
+                    guard.pending_candidate_sig = Some(signature);
                     guard.first_pending_change_at = Some(now_inst);
                     guard.last_change_at = Some(now_inst);
                     if guard.settle_delay.is_zero() {
@@ -918,9 +1076,10 @@ impl CastReceiver {
                 captured_new_snapshot: captured_new || settled_persisted_new,
                 captured_at: now_unix,
             };
-            (ev, status, settled_now)
+            (frame, ev, status, settled_now)
         };
 
+        self.live_frame_tx.send_replace(Some(frame_arc));
         if let Some(settled) = settled_now {
             self.latest_settled_tx.send_replace(Some(settled));
         }
@@ -941,8 +1100,9 @@ fn promote_settled_locked(
 ) -> Option<(CastSnapshot, bool)> {
     let frame = guard.last_frame.clone()?;
     let settled_change_score = guard
-        .last_settled_hash
-        .map(|prev| hamming_distance(prev, frame.dhash))
+        .last_settled_sig
+        .as_ref()
+        .map(|prev| frames_visually_changed(prev, &frame.signature).1)
         .unwrap_or(64);
 
     let (mut snap, newly_persisted) = match guard.last_frame_snapshot.as_ref() {
@@ -959,9 +1119,9 @@ fn promote_settled_locked(
         },
     };
     snap.change_score = settled_change_score;
-    guard.last_settled_hash = Some(frame.dhash);
+    guard.last_settled_sig = Some(frame.signature);
     guard.pending_settle_seq = None;
-    guard.pending_candidate_hash = None;
+    guard.pending_candidate_sig = None;
     guard.first_pending_change_at = None;
     guard.last_change_at = None;
     guard.settle_generation = guard.settle_generation.wrapping_add(1);
@@ -994,7 +1154,7 @@ fn persist_snapshot_locked(
     };
     let filename = format!("cast-{seq:05}-{id}.{ext}");
     let full_path = guard.snapshots_dir.join(filename);
-    std::fs::write(&full_path, &frame.bytes)
+    std::fs::write(&full_path, frame.bytes.as_slice())
         .map_err(|e| ApiError::internal(format!("failed to write cast snapshot: {e}")))?;
 
     let snap = CastSnapshot {
@@ -1017,17 +1177,380 @@ fn persist_snapshot_locked(
         }
     }
     guard.last_capture_at = Some(now_inst);
-    guard.last_capture_hash = Some(frame.dhash);
+    guard.last_capture_sig = Some(frame.signature);
     Ok(snap)
 }
 
-/* ---------------- HTTP Server (Web Cast + AirPlay + DIAL) ---------------- */
+/* ---------------- TLS Identity Minting & Persisted Port ---------------- */
+
+#[cfg(target_os = "macos")]
+const OPENSSL_BIN: &str = "/usr/bin/openssl";
+#[cfg(not(target_os = "macos"))]
+const OPENSSL_BIN: &str = "openssl";
+
+fn ensure_tls_identity(tls_dir: &Path, lan_ip: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let parsed_ip: IpAddr = lan_ip
+        .trim()
+        .parse()
+        .map_err(|e| format!("invalid LAN IP '{lan_ip}' for TLS SAN: {e}"))?;
+    let ip_str = parsed_ip.to_string();
+
+    let cert_path = tls_dir.join("cert.der");
+    let key_path = tls_dir.join("key.der");
+    let san_path = tls_dir.join("san_ip.txt");
+
+    if let (Ok(saved_ip), Ok(cert_der), Ok(key_der)) = (
+        std::fs::read_to_string(&san_path),
+        std::fs::read(&cert_path),
+        std::fs::read(&key_path),
+    ) {
+        let fresh = std::fs::metadata(&cert_path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
+            .is_some_and(|age| age < TLS_CERT_RENEW_AFTER);
+        if fresh
+            && saved_ip.trim() == ip_str
+            && !cert_der.is_empty()
+            && !key_der.is_empty()
+            && build_tls_acceptor(&cert_der, &key_der).is_ok()
+        {
+            return Ok((cert_der, key_der));
+        }
+    }
+
+    std::fs::create_dir_all(tls_dir)
+        .map_err(|e| format!("failed to create cast_tls dir {}: {e}", tls_dir.display()))?;
+
+    let nonce = uuid::Uuid::new_v4().to_string();
+    let cfg_path = tls_dir.join(format!("openssl-{nonce}.cnf"));
+    let ec_tmp = tls_dir.join(format!("ec-{nonce}.tmp"));
+    let key_tmp = tls_dir.join(format!("key-{nonce}.der.tmp"));
+    let cert_tmp = tls_dir.join(format!("cert-{nonce}.der.tmp"));
+
+    let cfg_body = format!(
+        "[req]\n\
+         distinguished_name = dn\n\
+         x509_extensions = v3_req\n\
+         prompt = no\n\
+         \n\
+         [dn]\n\
+         CN = Didactum Cast\n\
+         \n\
+         [v3_req]\n\
+         basicConstraints = critical, CA:FALSE\n\
+         keyUsage = critical, digitalSignature, keyEncipherment\n\
+         extendedKeyUsage = serverAuth\n\
+         subjectAltName = IP:{ip_str},DNS:localhost\n"
+    );
+
+    let cleanup = || {
+        let _ = std::fs::remove_file(&cfg_path);
+        let _ = std::fs::remove_file(&ec_tmp);
+        let _ = std::fs::remove_file(&key_tmp);
+        let _ = std::fs::remove_file(&cert_tmp);
+    };
+
+    if let Err(e) = std::fs::write(&cfg_path, cfg_body) {
+        cleanup();
+        return Err(format!("failed to write openssl config: {e}"));
+    }
+
+    let run_openssl = |args: &[&str]| -> Result<(), String> {
+        let output = std::process::Command::new(OPENSSL_BIN)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| format!("failed to execute {OPENSSL_BIN}: {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!(
+                "{OPENSSL_BIN} failed ({}): {}",
+                output.status,
+                stderr.trim()
+            ));
+        }
+        Ok(())
+    };
+
+    let cfg_s = cfg_path.to_string_lossy().into_owned();
+    let ec_s = ec_tmp.to_string_lossy().into_owned();
+    let key_s = key_tmp.to_string_lossy().into_owned();
+    let cert_s = cert_tmp.to_string_lossy().into_owned();
+
+    if let Err(e) = run_openssl(&[
+        "ecparam",
+        "-name",
+        "prime256v1",
+        "-genkey",
+        "-noout",
+        "-out",
+        &ec_s,
+    ]) {
+        cleanup();
+        return Err(e);
+    }
+
+    if let Err(e) = run_openssl(&[
+        "pkcs8",
+        "-topk8",
+        "-nocrypt",
+        "-in",
+        &ec_s,
+        "-outform",
+        "DER",
+        "-out",
+        &key_s,
+    ]) {
+        cleanup();
+        return Err(e);
+    }
+
+    if let Err(e) = run_openssl(&[
+        "req",
+        "-new",
+        "-x509",
+        "-key",
+        &ec_s,
+        "-sha256",
+        "-days",
+        TLS_CERT_VALIDITY_DAYS,
+        "-config",
+        &cfg_s,
+        "-extensions",
+        "v3_req",
+        "-outform",
+        "DER",
+        "-out",
+        &cert_s,
+    ]) {
+        cleanup();
+        return Err(e);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&key_tmp, std::fs::Permissions::from_mode(0o600));
+    }
+
+    let cert_der = match std::fs::read(&cert_tmp) {
+        Ok(b) if !b.is_empty() => b,
+        Ok(_) => {
+            cleanup();
+            return Err("minted TLS certificate is empty".to_string());
+        }
+        Err(e) => {
+            cleanup();
+            return Err(format!("failed to read minted TLS cert: {e}"));
+        }
+    };
+    let key_der = match std::fs::read(&key_tmp) {
+        Ok(b) if !b.is_empty() => b,
+        Ok(_) => {
+            cleanup();
+            return Err("minted TLS private key is empty".to_string());
+        }
+        Err(e) => {
+            cleanup();
+            return Err(format!("failed to read minted TLS key: {e}"));
+        }
+    };
+
+    if let Err(e) = std::fs::rename(&key_tmp, &key_path) {
+        cleanup();
+        return Err(format!("failed to persist TLS key: {e}"));
+    }
+    if let Err(e) = std::fs::rename(&cert_tmp, &cert_path) {
+        cleanup();
+        return Err(format!("failed to persist TLS cert: {e}"));
+    }
+    let _ = std::fs::write(&san_path, format!("{ip_str}\n"));
+    let _ = std::fs::remove_file(&cfg_path);
+    let _ = std::fs::remove_file(&ec_tmp);
+
+    Ok((cert_der, key_der))
+}
+
+fn build_tls_acceptor(cert_der: &[u8], key_der: &[u8]) -> Result<TlsAcceptor, String> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("rustls protocol versions error: {e}"))?
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(cert_der.to_vec())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der.to_vec())),
+        )
+        .map_err(|e| format!("rustls cert/key config error: {e}"))?;
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
+async fn bind_lan_listener(port: Option<u16>, tls_dir: &Path) -> Result<TcpListener, ApiError> {
+    if let Some(explicit_port) = port {
+        let addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, explicit_port));
+        return TcpListener::bind(addr).await.map_err(|e| {
+            ApiError::unavailable(format!("Could not start the Cast receiver on {addr}: {e}"))
+        });
+    }
+    if let Ok(raw) = std::env::var(ENV_CAST_BIND) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let addr = trimmed.parse::<SocketAddr>().map_err(|e| {
+                ApiError::bad_request(format!("invalid {ENV_CAST_BIND} '{trimmed}': {e}"))
+            })?;
+            return TcpListener::bind(addr).await.map_err(|e| {
+                ApiError::unavailable(format!("Could not start the Cast receiver on {addr}: {e}"))
+            });
+        }
+    }
+
+    // Reuse persisted port across restarts so browser TLS trust for `https://<lan-ip>:<port>` persists.
+    let port_file = tls_dir.join("port.txt");
+    if let Ok(saved) = std::fs::read_to_string(&port_file) {
+        if let Ok(saved_port) = saved.trim().parse::<u16>() {
+            if saved_port >= 1024 {
+                if let Ok(listener) =
+                    TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, saved_port))).await
+                {
+                    return Ok(listener);
+                }
+            }
+        }
+    }
+
+    let addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
+    let listener = TcpListener::bind(addr).await.map_err(|e| {
+        ApiError::unavailable(format!("Could not start the Cast receiver on {addr}: {e}"))
+    })?;
+    if let Ok(local) = listener.local_addr() {
+        let _ = std::fs::create_dir_all(tls_dir);
+        let _ = std::fs::write(&port_file, format!("{}\n", local.port()));
+    }
+    Ok(listener)
+}
+
+/* ---------------- Zero-Copy Body & HTTP/TLS-Peek Server (hyper HTTP/1.1) ---------------- */
+
+struct ArcBytes(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for ArcBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+enum CastBody {
+    Full(Full<Bytes>),
+    Stream(mpsc::Receiver<Bytes>),
+}
+
+impl CastBody {
+    fn from_bytes(bytes: impl Into<Bytes>) -> Self {
+        Self::Full(Full::new(bytes.into()))
+    }
+}
+
+impl Body for CastBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.as_mut().get_mut() {
+            CastBody::Full(full) => Pin::new(full).poll_frame(cx),
+            CastBody::Stream(rx) => match rx.poll_recv(cx) {
+                Poll::Ready(Some(bytes)) => Poll::Ready(Some(Ok(Frame::data(bytes)))),
+                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            },
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            CastBody::Full(full) => full.is_end_stream(),
+            CastBody::Stream(_) => false,
+        }
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        match self {
+            CastBody::Full(full) => full.size_hint(),
+            CastBody::Stream(_) => hyper::body::SizeHint::default(),
+        }
+    }
+}
+
+fn lan_response(
+    status: StatusCode,
+    content_type: &str,
+    extra_headers: &[(&str, &str)],
+    body: impl Into<Bytes>,
+) -> Response<CastBody> {
+    let mut builder = Response::builder()
+        .status(status)
+        .header("content-type", content_type)
+        .header("access-control-allow-origin", "*")
+        .header(
+            "access-control-allow-headers",
+            "Content-Type, X-Cast-Pin, X-Cast-Token, X-Cast-Device",
+        )
+        .header(
+            "access-control-allow-methods",
+            "GET, POST, PUT, DELETE, OPTIONS",
+        );
+    for (k, v) in extra_headers {
+        if let (Ok(name), Ok(val)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            builder = builder.header(name, val);
+        }
+    }
+    builder
+        .body(CastBody::from_bytes(body))
+        .unwrap_or_else(|_| Response::new(CastBody::from_bytes(Bytes::new())))
+}
+
+fn header_str<'a>(req: &'a Request<Incoming>, name: &str) -> Option<&'a str> {
+    req.headers()
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+}
+
+async fn collect_limited_body(body: Incoming) -> Result<Vec<u8>, StatusCode> {
+    match timeout(
+        HTTP_READ_TIMEOUT,
+        Limited::new(body, MAX_CAST_BODY_BYTES).collect(),
+    )
+    .await
+    {
+        Ok(Ok(collected)) => Ok(collected.to_bytes().to_vec()),
+        Ok(Err(err)) => {
+            if err.downcast_ref::<http_body_util::LengthLimitError>().is_some() {
+                Err(StatusCode::PAYLOAD_TOO_LARGE)
+            } else {
+                Err(StatusCode::BAD_REQUEST)
+            }
+        }
+        Err(_) => Err(StatusCode::REQUEST_TIMEOUT),
+    }
+}
 
 async fn run_http_server(
     listener: TcpListener,
+    tls_acceptor: Option<TlsAcceptor>,
     receiver: Arc<CastReceiver>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    let mut connections = JoinSet::new();
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -1035,14 +1558,14 @@ async fn run_http_server(
                     break;
                 }
             }
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _peer)) => {
                         let rx = Arc::clone(&receiver);
-                        tokio::spawn(async move {
-                            if let Err(err) = handle_http_connection(stream, rx).await {
-                                tracing::debug!(error = %err, "cast HTTP connection ended");
-                            }
+                        let acceptor = tls_acceptor.clone();
+                        connections.spawn(async move {
+                            serve_lan_connection(stream, acceptor, rx).await;
                         });
                     }
                     Err(err) => {
@@ -1053,306 +1576,170 @@ async fn run_http_server(
             }
         }
     }
+    connections.shutdown().await;
 }
 
-struct ParsedHttpRequest {
-    method: String,
-    target: String,
-    headers: HashMap<String, String>,
-    body: Vec<u8>,
-}
-
-enum HttpParseError {
-    Eof,
-    BadRequest(&'static str),
-    TooLarge,
-    Io(std::io::Error),
-}
-
-async fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, HttpParseError> {
-    let mut buf = Vec::with_capacity(4096);
-    let mut tmp = [0u8; 4096];
-
-    let head_end = loop {
-        if let Some(pos) = find_header_end(&buf) {
-            break pos;
-        }
-        if buf.len() >= MAX_HTTP_HEAD_BYTES {
-            return Err(HttpParseError::BadRequest("HTTP headers too large"));
-        }
-        let n = timeout(HTTP_READ_TIMEOUT, stream.read(&mut tmp))
-            .await
-            .map_err(|_| HttpParseError::BadRequest("header read timed out"))?
-            .map_err(HttpParseError::Io)?;
-        if n == 0 {
-            return Err(HttpParseError::Eof);
-        }
-        buf.extend_from_slice(&tmp[..n]);
-    };
-
-    let head_str = std::str::from_utf8(&buf[..head_end])
-        .map_err(|_| HttpParseError::BadRequest("invalid UTF-8 in HTTP headers"))?;
-    let mut lines = head_str.split("\r\n");
-    let request_line = lines
-        .next()
-        .ok_or(HttpParseError::BadRequest("missing request line"))?;
-    let mut parts = request_line.split_whitespace();
-    let method = parts
-        .next()
-        .ok_or(HttpParseError::BadRequest("missing HTTP method"))?
-        .to_ascii_uppercase();
-    let target = parts
-        .next()
-        .ok_or(HttpParseError::BadRequest("missing HTTP target"))?
-        .to_string();
-
-    let mut headers = HashMap::new();
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-        }
-    }
-
-    if headers
-        .get("expect")
-        .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
-    {
-        let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
-    }
-
-    let mut body = buf[head_end + 4..].to_vec();
-
-    let is_chunked = headers
-        .get("transfer-encoding")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
-
-    if is_chunked {
-        body = read_chunked_body(stream, body).await?;
-    } else if let Some(len_str) = headers.get("content-length") {
-        let content_length: usize = len_str
-            .parse()
-            .map_err(|_| HttpParseError::BadRequest("invalid Content-Length"))?;
-        if content_length > MAX_CAST_BODY_BYTES {
-            return Err(HttpParseError::TooLarge);
-        }
-        while body.len() < content_length {
-            let remaining = content_length - body.len();
-            let to_read = remaining.min(tmp.len());
-            let n = timeout(HTTP_READ_TIMEOUT, stream.read(&mut tmp[..to_read]))
-                .await
-                .map_err(|_| HttpParseError::BadRequest("body read timed out"))?
-                .map_err(HttpParseError::Io)?;
-            if n == 0 {
-                return Err(HttpParseError::BadRequest("unexpected EOF while reading body"));
-            }
-            body.extend_from_slice(&tmp[..n]);
-        }
-        body.truncate(content_length);
-    }
-
-    Ok(ParsedHttpRequest {
-        method,
-        target,
-        headers,
-        body,
-    })
-}
-
-async fn read_chunked_body(
-    stream: &mut TcpStream,
-    mut pending: Vec<u8>,
-) -> Result<Vec<u8>, HttpParseError> {
-    let mut out = Vec::new();
-    let mut tmp = [0u8; 4096];
-
-    loop {
-        // Read until CRLF for chunk size line.
-        let line_end = loop {
-            if let Some(pos) = pending.windows(2).position(|w| w == b"\r\n") {
-                break pos;
-            }
-            if pending.len() > 1024 {
-                return Err(HttpParseError::BadRequest("invalid chunk header"));
-            }
-            let n = timeout(HTTP_READ_TIMEOUT, stream.read(&mut tmp))
-                .await
-                .map_err(|_| HttpParseError::BadRequest("chunked read timed out"))?
-                .map_err(HttpParseError::Io)?;
-            if n == 0 {
-                return Err(HttpParseError::BadRequest("unexpected EOF in chunked body"));
-            }
-            pending.extend_from_slice(&tmp[..n]);
-        };
-
-        let size_line = std::str::from_utf8(&pending[..line_end])
-            .map_err(|_| HttpParseError::BadRequest("non-UTF8 chunk size"))?;
-        let hex_part = size_line.split(';').next().unwrap_or("").trim();
-        let chunk_size = usize::from_str_radix(hex_part, 16)
-            .map_err(|_| HttpParseError::BadRequest("bad chunk size"))?;
-        pending.drain(..line_end + 2);
-
-        if chunk_size == 0 {
-            break;
-        }
-        if out.len().saturating_add(chunk_size) > MAX_CAST_BODY_BYTES {
-            return Err(HttpParseError::TooLarge);
-        }
-        let needed = chunk_size + 2; // chunk bytes + trailing CRLF
-        while pending.len() < needed {
-            let n = timeout(HTTP_READ_TIMEOUT, stream.read(&mut tmp))
-                .await
-                .map_err(|_| HttpParseError::BadRequest("chunk data read timed out"))?
-                .map_err(HttpParseError::Io)?;
-            if n == 0 {
-                return Err(HttpParseError::BadRequest("unexpected EOF in chunk data"));
-            }
-            pending.extend_from_slice(&tmp[..n]);
-        }
-        out.extend_from_slice(&pending[..chunk_size]);
-        pending.drain(..needed);
-    }
-
-    Ok(out)
-}
-
-fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
-async fn write_http_response(
-    stream: &mut TcpStream,
-    status: &str,
-    content_type: &str,
-    extra_headers: &[(&str, &str)],
-    body: &[u8],
-) -> std::io::Result<()> {
-    let mut head = format!(
-        "HTTP/1.1 {status}\r\n\
-         Content-Type: {content_type}\r\n\
-         Content-Length: {}\r\n\
-         Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Allow-Headers: Content-Type, X-Cast-Pin, X-Cast-Token, X-Cast-Device\r\n\
-         Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n\
-         Connection: close\r\n",
-        body.len()
-    );
-    for (k, v) in extra_headers {
-        head.push_str(&format!("{k}: {v}\r\n"));
-    }
-    head.push_str("\r\n");
-    stream.write_all(head.as_bytes()).await?;
-    if !body.is_empty() {
-        stream.write_all(body).await?;
-    }
-    stream.flush().await
-}
-
-async fn handle_http_connection(
-    mut stream: TcpStream,
+async fn serve_lan_connection(
+    stream: TcpStream,
+    tls_acceptor: Option<TlsAcceptor>,
     receiver: Arc<CastReceiver>,
-) -> std::io::Result<()> {
-    let req = match read_http_request(&mut stream).await {
-        Ok(r) => r,
-        Err(HttpParseError::Eof) => return Ok(()),
-        Err(HttpParseError::TooLarge) => {
-            let body = br#"{"error":"payload exceeds 2 MB limit"}"#;
-            return write_http_response(
-                &mut stream,
-                "413 Payload Too Large",
-                "application/json",
-                &[],
-                body,
-            )
-            .await;
-        }
-        Err(HttpParseError::BadRequest(msg)) => {
-            let body = json!({ "error": msg }).to_string();
-            return write_http_response(
-                &mut stream,
-                "400 Bad Request",
-                "application/json",
-                &[],
-                body.as_bytes(),
-            )
-            .await;
-        }
-        Err(HttpParseError::Io(e)) => return Err(e),
+) {
+    let _ = stream.set_nodelay(true);
+
+    // Byte-0 TLS-Peek Multiplexing: `0x16` is the TLS Handshake record (ClientHello);
+    // everything else is served as plain HTTP/1.1 on the exact same port.
+    let mut first = [0u8; 1];
+    let peeked = match timeout(PEEK_TIMEOUT, stream.peek(&mut first)).await {
+        Ok(Ok(n)) => n,
+        _ => return,
     };
-
-    let (path, query) = req
-        .target
-        .split_once('?')
-        .map(|(p, q)| (p, Some(q)))
-        .unwrap_or((req.target.as_str(), None));
-
-    if req.method == "OPTIONS" {
-        return write_http_response(&mut stream, "204 No Content", "text/plain", &[], &[]).await;
+    if peeked == 0 {
+        return;
     }
 
-    match (req.method.as_str(), path) {
-        // ---- Protocol 1: Universal Zero-Install Web Cast ----
-        ("GET", "/" | "/cast") => {
-            let html = receiver.cast_web_html();
-            write_http_response(
-                &mut stream,
-                "200 OK",
-                "text/html; charset=utf-8",
-                &[("Cache-Control", "no-store")],
-                html.as_bytes(),
-            )
+    let mut builder = http1::Builder::new();
+    builder
+        .keep_alive(true)
+        .timer(TokioTimer::new())
+        .header_read_timeout(HTTP_READ_TIMEOUT);
+
+    if first[0] == 0x16 {
+        let Some(acceptor) = tls_acceptor else {
+            return;
+        };
+        let tls_stream = match timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(err)) => {
+                tracing::debug!(error = %err, "cast TLS handshake failed");
+                return;
+            }
+            Err(_) => {
+                tracing::debug!("cast TLS handshake timed out");
+                return;
+            }
+        };
+        let service = service_fn(move |req| {
+            let rx = Arc::clone(&receiver);
+            async move { Ok::<_, Infallible>(handle_lan_request(req, rx).await) }
+        });
+        if let Err(err) = builder
+            .serve_connection(TokioIo::new(tls_stream), service)
             .await
+        {
+            tracing::debug!(error = %err, "cast HTTPS connection ended");
         }
-        ("GET", "/api/cast/info") => {
+    } else {
+        let service = service_fn(move |req| {
+            let rx = Arc::clone(&receiver);
+            async move { Ok::<_, Infallible>(handle_lan_request(req, rx).await) }
+        });
+        if let Err(err) = builder
+            .serve_connection(TokioIo::new(stream), service)
+            .await
+        {
+            tracing::debug!(error = %err, "cast HTTP connection ended");
+        }
+    }
+}
+
+async fn handle_lan_request(
+    req: Request<Incoming>,
+    receiver: Arc<CastReceiver>,
+) -> Response<CastBody> {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let query = req.uri().query().map(str::to_string);
+
+    if method == Method::OPTIONS {
+        return lan_response(StatusCode::NO_CONTENT, "text/plain", &[], Bytes::new());
+    }
+
+    match (method, path.as_str()) {
+        // ---- Protocol 1: Universal Zero-Install Web Cast ----
+        (Method::GET, "/" | "/cast") => lan_response(
+            StatusCode::OK,
+            "text/html; charset=utf-8",
+            &[("Cache-Control", "no-store")],
+            receiver.cast_web_html(),
+        ),
+        (Method::GET, "/api/cast/info") => {
             let st = receiver.status();
             let body = json!({
                 "name": "Didactum",
                 "requiresPin": true,
                 "running": st.running,
+                "httpsAvailable": st.https_url.is_some(),
                 "connectedDevice": st.connected_device,
                 "snapshotCount": st.snapshot_count,
             })
             .to_string();
-            write_http_response(&mut stream, "200 OK", "application/json", &[], body.as_bytes())
-                .await
+            lan_response(StatusCode::OK, "application/json", &[], body)
         }
-        ("POST", "/api/cast/verify") => {
-            let header_pin = req.headers.get("x-cast-pin").map(String::as_str);
-            let body_pin_owned = serde_json::from_slice::<serde_json::Value>(&req.body)
+        (Method::POST, "/api/cast/verify") => {
+            let header_pin = header_str(&req, "x-cast-pin").map(str::to_string);
+            let body_bytes = match collect_limited_body(req.into_body()).await {
+                Ok(b) => b,
+                Err(code) => {
+                    return lan_response(
+                        code,
+                        "application/json",
+                        &[],
+                        br#"{"error":"invalid request body"}"#.as_slice(),
+                    );
+                }
+            };
+            let body_pin_owned = serde_json::from_slice::<serde_json::Value>(&body_bytes)
                 .ok()
                 .and_then(|v| v.get("pin").and_then(|p| p.as_str()).map(str::to_string));
-            let supplied_pin = header_pin.or(body_pin_owned.as_deref());
+            let supplied_pin = header_pin.as_deref().or(body_pin_owned.as_deref());
             if receiver.verify_pin_or_token(supplied_pin, None) {
                 let token = receiver.status().session_token;
                 let body = json!({ "ok": true, "sessionToken": token }).to_string();
-                write_http_response(&mut stream, "200 OK", "application/json", &[], body.as_bytes())
-                    .await
+                lan_response(StatusCode::OK, "application/json", &[], body)
             } else {
-                let body = br#"{"error":"invalid pin"}"#;
-                write_http_response(&mut stream, "401 Unauthorized", "application/json", &[], body)
-                    .await
-            }
-        }
-        ("POST", "/api/cast/frame") => {
-            let pin = req.headers.get("x-cast-pin").map(String::as_str);
-            let token = req.headers.get("x-cast-token").map(String::as_str);
-            if !receiver.verify_pin_or_token(pin, token) {
-                let body = br#"{"error":"invalid or missing cast PIN"}"#;
-                return write_http_response(
-                    &mut stream,
-                    "401 Unauthorized",
+                lan_response(
+                    StatusCode::UNAUTHORIZED,
                     "application/json",
                     &[],
-                    body,
+                    br#"{"error":"invalid pin"}"#.as_slice(),
                 )
-                .await;
             }
-            let device = req
-                .headers
-                .get("x-cast-device")
-                .map(String::as_str)
-                .unwrap_or("Web Device");
-            let ct = req.headers.get("content-type").map(String::as_str);
-            match receiver.ingest_frame(device, ct, req.body) {
+        }
+        (Method::POST, "/api/cast/frame") => {
+            let pin = header_str(&req, "x-cast-pin").map(str::to_string);
+            let token = header_str(&req, "x-cast-token").map(str::to_string);
+            if !receiver.verify_pin_or_token(pin.as_deref(), token.as_deref()) {
+                return lan_response(
+                    StatusCode::UNAUTHORIZED,
+                    "application/json",
+                    &[],
+                    br#"{"error":"invalid or missing cast PIN"}"#.as_slice(),
+                );
+            }
+            let device = header_str(&req, "x-cast-device")
+                .unwrap_or("Web Device")
+                .to_string();
+            let ct = header_str(&req, "content-type").map(str::to_string);
+            let body_bytes = match collect_limited_body(req.into_body()).await {
+                Ok(b) => b,
+                Err(StatusCode::PAYLOAD_TOO_LARGE) => {
+                    return lan_response(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "application/json",
+                        &[],
+                        br#"{"error":"payload exceeds 2 MB limit"}"#.as_slice(),
+                    );
+                }
+                Err(code) => {
+                    return lan_response(
+                        code,
+                        "application/json",
+                        &[],
+                        br#"{"error":"failed to read frame body"}"#.as_slice(),
+                    );
+                }
+            };
+            match receiver.ingest_frame(&device, ct.as_deref(), body_bytes) {
                 Ok(ev) => {
                     let body = json!({
                         "ok": true,
@@ -1361,65 +1748,44 @@ async fn handle_http_connection(
                         "snapshotCount": ev.captured_count,
                     })
                     .to_string();
-                    write_http_response(
-                        &mut stream,
-                        "200 OK",
-                        "application/json",
-                        &[],
-                        body.as_bytes(),
-                    )
-                    .await
+                    lan_response(StatusCode::OK, "application/json", &[], body)
                 }
                 Err(err) => {
                     let status = if matches!(err.code, protocol::ErrorCode::PayloadTooLarge) {
-                        "413 Payload Too Large"
+                        StatusCode::PAYLOAD_TOO_LARGE
                     } else {
-                        "400 Bad Request"
+                        StatusCode::BAD_REQUEST
                     };
                     let body = json!({ "error": err.message }).to_string();
-                    write_http_response(
-                        &mut stream,
-                        status,
-                        "application/json",
-                        &[],
-                        body.as_bytes(),
-                    )
-                    .await
+                    lan_response(status, "application/json", &[], body)
                 }
             }
         }
-        ("POST", "/api/cast/disconnect") => {
-            let query_pin = query.and_then(|q| query_param(q, "pin"));
-            let pin = req
-                .headers
-                .get("x-cast-pin")
-                .map(String::as_str)
-                .or(query_pin.as_deref());
-            let token = req.headers.get("x-cast-token").map(String::as_str);
-            if !receiver.verify_pin_or_token(pin, token) {
-                let body = br#"{"error":"invalid or missing cast PIN"}"#;
-                return write_http_response(
-                    &mut stream,
-                    "401 Unauthorized",
+        (Method::POST, "/api/cast/disconnect") => {
+            let query_pin = query.as_deref().and_then(|q| query_param(q, "pin"));
+            let pin = header_str(&req, "x-cast-pin")
+                .map(str::to_string)
+                .or(query_pin);
+            let token = header_str(&req, "x-cast-token").map(str::to_string);
+            if !receiver.verify_pin_or_token(pin.as_deref(), token.as_deref()) {
+                return lan_response(
+                    StatusCode::UNAUTHORIZED,
                     "application/json",
                     &[],
-                    body,
-                )
-                .await;
+                    br#"{"error":"invalid or missing cast PIN"}"#.as_slice(),
+                );
             }
             receiver.mark_disconnected();
-            write_http_response(
-                &mut stream,
-                "200 OK",
+            lan_response(
+                StatusCode::OK,
                 "application/json",
                 &[],
-                br#"{"ok":true}"#,
+                br#"{"ok":true}"#.as_slice(),
             )
-            .await
         }
 
         // ---- Protocol 2: AirPlay HTTP Receiver ----
-        ("GET", "/server-info") => {
+        (Method::GET, "/server-info") => {
             let mac = receiver
                 .inner
                 .lock()
@@ -1441,54 +1807,52 @@ async fn handle_http_connection(
                  </dict>\n\
                  </plist>\n"
             );
-            write_http_response(
-                &mut stream,
-                "200 OK",
-                "text/x-apple-plist+xml",
-                &[],
-                plist.as_bytes(),
-            )
-            .await
+            lan_response(StatusCode::OK, "text/x-apple-plist+xml", &[], plist)
         }
-        ("PUT", "/photo") => {
-            // If an explicit X-Cast-Pin header is attached, validate it; native AirPlay clients
-            // push directly over the opt-in LAN receiver without custom headers.
-            if let Some(pin) = req.headers.get("x-cast-pin") {
-                if !receiver.verify_pin_or_token(Some(pin.as_str()), None) {
-                    return write_http_response(
-                        &mut stream,
-                        "401 Unauthorized",
+        (Method::PUT, "/photo") => {
+            if let Some(pin) = header_str(&req, "x-cast-pin") {
+                if !receiver.verify_pin_or_token(Some(pin), None) {
+                    return lan_response(
+                        StatusCode::UNAUTHORIZED,
                         "text/plain",
                         &[],
-                        b"invalid pin",
-                    )
-                    .await;
+                        b"invalid pin".as_slice(),
+                    );
                 }
             }
-            let device = req
-                .headers
-                .get("x-cast-device")
-                .or_else(|| req.headers.get("x-apple-device-id"))
+            let device = header_str(&req, "x-cast-device")
+                .or_else(|| header_str(&req, "x-apple-device-id"))
                 .map(|s| format!("AirPlay ({})", sanitize_device_name(s)))
                 .unwrap_or_else(|| "AirPlay Device".to_string());
-            let ct = req.headers.get("content-type").map(String::as_str);
-            match receiver.ingest_frame(&device, ct, req.body) {
-                Ok(_) => write_http_response(&mut stream, "200 OK", "text/plain", &[], &[]).await,
+            let ct = header_str(&req, "content-type").map(str::to_string);
+            let body_bytes = match collect_limited_body(req.into_body()).await {
+                Ok(b) => b,
+                Err(StatusCode::PAYLOAD_TOO_LARGE) => {
+                    return lan_response(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "text/plain",
+                        &[],
+                        b"payload exceeds 2 MB limit".as_slice(),
+                    );
+                }
+                Err(code) => {
+                    return lan_response(code, "text/plain", &[], b"bad request".as_slice());
+                }
+            };
+            match receiver.ingest_frame(&device, ct.as_deref(), body_bytes) {
+                Ok(_) => lan_response(StatusCode::OK, "text/plain", &[], Bytes::new()),
                 Err(err) => {
                     let status = if matches!(err.code, protocol::ErrorCode::PayloadTooLarge) {
-                        "413 Payload Too Large"
+                        StatusCode::PAYLOAD_TOO_LARGE
                     } else {
-                        "400 Bad Request"
+                        StatusCode::BAD_REQUEST
                     };
-                    write_http_response(&mut stream, status, "text/plain", &[], err.message.as_bytes())
-                        .await
+                    lan_response(status, "text/plain", &[], err.message)
                 }
             }
         }
-        ("POST", "/play") => {
-            let device = req
-                .headers
-                .get("user-agent")
+        (Method::POST, "/play") => {
+            let device = header_str(&req, "user-agent")
                 .map(|ua| {
                     if ua.contains("iPad") {
                         "AirPlay iPad".to_string()
@@ -1500,19 +1864,21 @@ async fn handle_http_connection(
                 })
                 .unwrap_or_else(|| "AirPlay Device".to_string());
             receiver.mark_connected(device);
-            write_http_response(&mut stream, "200 OK", "text/plain", &[], &[]).await
+            lan_response(StatusCode::OK, "text/plain", &[], Bytes::new())
         }
-        ("POST", "/stop") => {
+        (Method::POST, "/stop") => {
             receiver.mark_disconnected();
-            write_http_response(&mut stream, "200 OK", "text/plain", &[], &[]).await
+            lan_response(StatusCode::OK, "text/plain", &[], Bytes::new())
         }
-        ("GET" | "POST", "/scrub") => {
-            let body = b"duration: 0.000000\nposition: 0.000000\n";
-            write_http_response(&mut stream, "200 OK", "text/parameters", &[], body).await
-        }
+        (Method::GET | Method::POST, "/scrub") => lan_response(
+            StatusCode::OK,
+            "text/parameters",
+            &[],
+            b"duration: 0.000000\nposition: 0.000000\n".as_slice(),
+        ),
 
         // ---- Protocol 3: Chromecast / DIAL Discovery ----
-        ("GET", "/ssdp/device-desc.xml") => {
+        (Method::GET, "/ssdp/device-desc.xml") => {
             let (lan_ip, port, uuid) = {
                 let guard = receiver.inner.lock().unwrap_or_else(PoisonError::into_inner);
                 (
@@ -1536,16 +1902,14 @@ async fn handle_http_connection(
                    </device>\n\
                  </root>\n"
             );
-            write_http_response(
-                &mut stream,
-                "200 OK",
+            lan_response(
+                StatusCode::OK,
                 "application/xml; charset=utf-8",
                 &[("Application-URL", &app_url)],
-                xml.as_bytes(),
+                xml,
             )
-            .await
         }
-        ("GET", "/apps/Didactum") => {
+        (Method::GET, "/apps/Didactum") => {
             let (lan_ip, port) = {
                 let guard = receiver.inner.lock().unwrap_or_else(PoisonError::into_inner);
                 (
@@ -1564,16 +1928,9 @@ async fn handle_http_connection(
                    </additionalData>\n\
                  </service>\n"
             );
-            write_http_response(
-                &mut stream,
-                "200 OK",
-                "application/xml; charset=utf-8",
-                &[],
-                xml.as_bytes(),
-            )
-            .await
+            lan_response(StatusCode::OK, "application/xml; charset=utf-8", &[], xml)
         }
-        ("POST", "/apps/Didactum") => {
+        (Method::POST, "/apps/Didactum") => {
             let (lan_ip, port) = {
                 let guard = receiver.inner.lock().unwrap_or_else(PoisonError::into_inner);
                 (
@@ -1582,21 +1939,227 @@ async fn handle_http_connection(
                 )
             };
             let loc = format!("http://{lan_ip}:{port}/apps/Didactum/run");
-            write_http_response(
-                &mut stream,
-                "201 Created",
+            lan_response(
+                StatusCode::CREATED,
                 "text/plain",
                 &[("LOCATION", &loc)],
-                &[],
+                Bytes::new(),
             )
-            .await
         }
-        ("DELETE", "/apps/Didactum/run") => {
+        (Method::DELETE, "/apps/Didactum/run") => {
             receiver.mark_disconnected();
-            write_http_response(&mut stream, "200 OK", "text/plain", &[], &[]).await
+            lan_response(StatusCode::OK, "text/plain", &[], Bytes::new())
         }
-        _ => {
-            write_http_response(&mut stream, "404 Not Found", "text/plain", &[], b"not found").await
+        _ => lan_response(
+            StatusCode::NOT_FOUND,
+            "text/plain",
+            &[],
+            b"not found".as_slice(),
+        ),
+    }
+}
+
+/* ---------------- Dedicated Loopback-Only MJPEG & Snapshot Server ---------------- */
+
+async fn run_loopback_server(
+    listener: TcpListener,
+    loopback_port: u16,
+    receiver: Arc<CastReceiver>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, peer)) => {
+                        if !peer.ip().is_loopback() {
+                            continue;
+                        }
+                        let _ = stream.set_nodelay(true);
+                        let rx = Arc::clone(&receiver);
+                        let conn_shutdown = shutdown_rx.clone();
+                        connections.spawn(async move {
+                            let mut builder = http1::Builder::new();
+                            builder
+                                .keep_alive(true)
+                                .timer(TokioTimer::new())
+                                .header_read_timeout(HTTP_READ_TIMEOUT);
+                            let service = service_fn(move |req| {
+                                let rx = Arc::clone(&rx);
+                                let sd = conn_shutdown.clone();
+                                async move {
+                                    Ok::<_, Infallible>(
+                                        handle_loopback_request(req, loopback_port, rx, sd).await,
+                                    )
+                                }
+                            });
+                            if let Err(err) = builder
+                                .serve_connection(TokioIo::new(stream), service)
+                                .await
+                            {
+                                tracing::debug!(error = %err, "cast loopback connection ended");
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %err, "cast loopback accept error");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+            }
+        }
+    }
+    connections.shutdown().await;
+}
+
+fn is_valid_loopback_host(host: Option<&str>, loopback_port: u16) -> bool {
+    let Some(raw) = host else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    let ip_host = format!("127.0.0.1:{loopback_port}");
+    let local_host = format!("localhost:{loopback_port}");
+    trimmed.eq_ignore_ascii_case(&ip_host) || trimmed.eq_ignore_ascii_case(&local_host)
+}
+
+fn loopback_error(status: StatusCode, msg: &'static str) -> Response<CastBody> {
+    Response::builder()
+        .status(status)
+        .header("content-type", "text/plain; charset=utf-8")
+        .header("cache-control", "no-store")
+        .header("x-content-type-options", "nosniff")
+        .body(CastBody::from_bytes(msg.as_bytes()))
+        .unwrap_or_else(|_| Response::new(CastBody::from_bytes(Bytes::new())))
+}
+
+async fn handle_loopback_request(
+    req: Request<Incoming>,
+    loopback_port: u16,
+    receiver: Arc<CastReceiver>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Response<CastBody> {
+    if !is_valid_loopback_host(header_str(&req, "host"), loopback_port) {
+        return loopback_error(StatusCode::FORBIDDEN, "forbidden host");
+    }
+
+    if *req.method() != Method::GET {
+        return loopback_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    }
+
+    let path = req.uri().path();
+    let Some(rest) = path.strip_prefix("/loopback/") else {
+        return loopback_error(StatusCode::NOT_FOUND, "not found");
+    };
+    let Some((token, tail)) = rest.split_once('/') else {
+        return loopback_error(StatusCode::UNAUTHORIZED, "missing stream token");
+    };
+
+    if !receiver.verify_stream_token(token) {
+        return loopback_error(StatusCode::UNAUTHORIZED, "invalid stream token");
+    }
+
+    if tail == "stream.mjpeg" {
+        let (tx, rx) = mpsc::channel::<Bytes>(6);
+        let live_rx = receiver.subscribe_live_frame();
+        tokio::spawn(pump_mjpeg_frames(tx, live_rx, shutdown_rx));
+        let content_type = format!("multipart/x-mixed-replace; boundary={MJPEG_BOUNDARY}");
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", content_type)
+            .header("cache-control", "no-store, no-cache, must-revalidate")
+            .header("pragma", "no-cache")
+            .header("x-content-type-options", "nosniff")
+            .body(CastBody::Stream(rx))
+            .unwrap_or_else(|_| loopback_error(StatusCode::INTERNAL_SERVER_ERROR, "stream error"));
+    }
+
+    if let Some(snap_id) = tail.strip_prefix("snap/") {
+        if snap_id.is_empty() || snap_id.contains('/') || snap_id.contains("..") {
+            return loopback_error(StatusCode::BAD_REQUEST, "invalid snapshot id");
+        }
+        return match receiver.get_snapshot(snap_id) {
+            Ok((snap, bytes)) => Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", snap.mime_type)
+                .header("cache-control", "private, max-age=3600")
+                .header("x-content-type-options", "nosniff")
+                .body(CastBody::from_bytes(bytes))
+                .unwrap_or_else(|_| {
+                    loopback_error(StatusCode::INTERNAL_SERVER_ERROR, "snapshot error")
+                }),
+            Err(_) => loopback_error(StatusCode::NOT_FOUND, "snapshot not found"),
+        };
+    }
+
+    loopback_error(StatusCode::NOT_FOUND, "not found")
+}
+
+async fn send_chunk_or_stop(
+    tx: &mpsc::Sender<Bytes>,
+    chunk: Bytes,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    tokio::select! {
+        res = tx.send(chunk) => res.is_ok(),
+        res = shutdown_rx.changed() => {
+            let _ = res;
+            false
+        }
+    }
+}
+
+async fn pump_mjpeg_frames(
+    tx: mpsc::Sender<Bytes>,
+    mut live_rx: watch::Receiver<Option<Arc<LiveFrame>>>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut last_sent_seq: u64 = 0;
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        let current = live_rx.borrow_and_update().clone();
+        if let Some(frame) = current {
+            if frame.frame_seq != last_sent_seq {
+                last_sent_seq = frame.frame_seq;
+                let header = Bytes::from(format!(
+                    "--{MJPEG_BOUNDARY}\r\nContent-Type: {}\r\nContent-Length: {}\r\n\r\n",
+                    frame.mime_type,
+                    frame.bytes.len()
+                ));
+                let payload = Bytes::from_owner(ArcBytes(Arc::clone(&frame.bytes)));
+                let trailer = Bytes::from_static(b"\r\n");
+
+                if !send_chunk_or_stop(&tx, header, &mut shutdown_rx).await
+                    || !send_chunk_or_stop(&tx, payload, &mut shutdown_rx).await
+                    || !send_chunk_or_stop(&tx, trailer, &mut shutdown_rx).await
+                {
+                    break;
+                }
+            }
+        }
+
+        tokio::select! {
+            _ = tx.closed() => break,
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            res = live_rx.changed() => {
+                if res.is_err() {
+                    break;
+                }
+            }
         }
     }
 }
@@ -1707,21 +2270,6 @@ fn spawn_ssdp_responder(
 }
 
 /* ---------------- Networking & Helpers ---------------- */
-
-fn resolve_bind_addr(port: Option<u16>) -> Result<SocketAddr, ApiError> {
-    if let Some(explicit_port) = port {
-        return Ok(SocketAddr::from((Ipv4Addr::UNSPECIFIED, explicit_port)));
-    }
-    if let Ok(raw) = std::env::var(ENV_CAST_BIND) {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return trimmed.parse::<SocketAddr>().map_err(|e| {
-                ApiError::bad_request(format!("invalid {ENV_CAST_BIND} '{trimmed}': {e}"))
-            });
-        }
-    }
-    Ok(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
-}
 
 fn detect_lan_ipv4() -> Ipv4Addr {
     // Zero-packet routing-table probe to discover primary outbound IPv4 interface.
@@ -1866,114 +2414,116 @@ pub fn parse_image_dimensions(bytes: &[u8]) -> (Option<u32>, Option<u32>) {
     (None, None)
 }
 
-/// Computes a fast (<0.1ms) 64-bit structural perceptual difference hash (dHash) over the image's
-/// encoded payload bytes. Identical frames yield distance 0; minor localized jitter changes only a
-/// couple of buckets (<8 bits); distinct slides/frames flip ~20–35 bits (>=8 bits).
-pub fn compute_perceptual_dhash(bytes: &[u8]) -> u64 {
+/// Computes a spatial visual fingerprint of an encoded JPEG/PNG/HEIC/WebP frame:
+/// - Decodes a 16×16 8-bit grayscale luma grid via hardware macOS ImageIO DCT scaling (<0.5ms)
+///   with a pure-Rust fallback off macOS.
+/// - Derives a true spatial 9×8 horizontal-gradient 64-bit `dhash` resistant to JPEG recompression.
+/// - Retains the 16×16 luma grid for 4×4 tile SAD localized-edit detection (e.g. small corner handwriting).
+pub fn compute_frame_signature(bytes: &[u8]) -> FrameSignature {
     if bytes.is_empty() {
-        return 0;
+        return FrameSignature {
+            dhash: 0,
+            luma: None,
+        };
     }
-    let payload = extract_image_payload(bytes);
-    if payload.len() < 128 {
-        // Tiny/solid frames have very few entropy bytes; use a deterministic 64-bit content
-        // digest so distinct tiny/solid test images still separate cleanly while identical ones
-        // have Hamming distance 0.
-        let digest = Sha256::digest(bytes);
-        return u64::from_be_bytes([
-            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
-        ]);
+    if let Some(luma) = tutor::frame_luma_grid(bytes) {
+        let dhash = spatial_dhash_from_luma(&luma);
+        return FrameSignature {
+            dhash,
+            luma: Some(luma),
+        };
     }
+    // Fallback for undecodable synthetic payloads: deterministic 64-bit digest.
+    let digest = Sha256::digest(bytes);
+    let dhash = u64::from_be_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ]);
+    FrameSignature { dhash, luma: None }
+}
 
-    const BUCKETS: usize = 65;
-    let mut energies = [0u64; BUCKETS];
-    let len = payload.len();
-    for (idx, slot) in energies.iter_mut().enumerate() {
-        let start = (idx * len) / BUCKETS;
-        let end = (((idx + 1) * len) / BUCKETS).max(start + 1).min(len);
-        let slice = &payload[start..end];
-        let mut sum: u64 = 0;
-        let mut grad: u64 = 0;
-        let mut prev = u64::from(slice[0]);
-        for &b in slice {
-            let v = u64::from(b);
-            sum += v;
-            grad += v.abs_diff(prev);
-            prev = v;
+/// Computes a true spatial 9×8 horizontal-gradient 64-bit perceptual difference hash (dHash)
+/// from a 16×16 8-bit grayscale luma grid using exact integer area-box resampling.
+pub fn spatial_dhash_from_luma(luma: &[u8; 256]) -> u64 {
+    let mut grid = [[0u32; 9]; 8];
+    for (r, row) in grid.iter_mut().enumerate() {
+        let y0 = r * 2;
+        let y1 = y0 + 1;
+        for (c, cell) in row.iter_mut().enumerate() {
+            // Map 16 source columns evenly into 9 target columns in 144-unit space (16 * 9).
+            let span_start = c * 16;
+            let span_end = (c + 1) * 16;
+            let mut weighted_sum = 0u32;
+            let x_first = span_start / 9;
+            let x_last = (span_end - 1) / 9;
+            for x in x_first..=x_last {
+                let px_start = x * 9;
+                let px_end = px_start + 9;
+                let overlap = px_end.min(span_end).saturating_sub(px_start.max(span_start)) as u32;
+                let two_row_luma = u32::from(luma[y0 * 16 + x]) + u32::from(luma[y1 * 16 + x]);
+                weighted_sum += two_row_luma * overlap;
+            }
+            // Total weight per cell is 2 rows * 16 units = 32; keep scaled sum for full precision.
+            *cell = weighted_sum;
         }
-        let count = slice.len() as u64;
-        *slot = (sum * 16) / count + (grad * 8) / count;
     }
 
-    let mut hash: u64 = 0;
-    let mut transitions = 0u32;
-    for i in 0..64 {
-        if energies[i] < energies[i + 1] {
-            hash |= 1u64 << i;
-            transitions += 1;
-        } else if energies[i] > energies[i + 1] {
-            transitions += 1;
+    let mut hash = 0u64;
+    for (r, row) in grid.iter().enumerate() {
+        for c in 0..8 {
+            if row[c] < row[c + 1] {
+                hash |= 1u64 << (r * 8 + c);
+            }
         }
-    }
-
-    // Flat/uniform images (all buckets equal, e.g. solid color) would collide at hash=0.
-    // Fall back to a deterministic 64-bit digest so solid red vs solid blue still triggers capture.
-    if transitions < 8 {
-        let digest = Sha256::digest(bytes);
-        return u64::from_be_bytes([
-            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
-        ]);
     }
     hash
 }
 
-fn extract_image_payload(bytes: &[u8]) -> &[u8] {
-    // For JPEG, skip metadata headers and focus on entropy-coded scan data after SOS (FF DA).
-    if bytes.len() > 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
-        let mut i = 2usize;
-        while i + 1 < bytes.len() {
-            while i < bytes.len() && bytes[i] != 0xFF {
-                i += 1;
-            }
-            while i < bytes.len() && bytes[i] == 0xFF {
-                i += 1;
-            }
-            if i >= bytes.len() {
-                break;
-            }
-            let marker = bytes[i];
-            i += 1;
-            if marker == 0xDA && i + 2 <= bytes.len() {
-                let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
-                let scan_start = i.saturating_add(seg_len);
-                if scan_start < bytes.len() {
-                    let scan_end = if bytes.len() >= 2 && bytes[bytes.len() - 2] == 0xFF && bytes[bytes.len() - 1] == 0xD9 {
-                        bytes.len() - 2
-                    } else {
-                        bytes.len()
-                    };
-                    if scan_end > scan_start {
-                        return &bytes[scan_start..scan_end];
-                    }
+/// Computes the maximum mean absolute difference across the 4×4 tiles (each 4×4 pixels = 16 samples)
+/// of two 16×16 luma grids. Detects localized corner edits (e.g., Apple Pencil handwriting) while
+/// ignoring low-amplitude JPEG recompression noise.
+pub fn tile_max_delta(a: &[u8; 256], b: &[u8; 256]) -> u8 {
+    let mut max_mean = 0u8;
+    for ty in 0..4 {
+        for tx in 0..4 {
+            let mut sad = 0u32;
+            for dy in 0..4 {
+                let row_off = (ty * 4 + dy) * 16 + tx * 4;
+                for dx in 0..4 {
+                    sad += u32::from(a[row_off + dx].abs_diff(b[row_off + dx]));
                 }
-                break;
             }
-            if marker == 0xD9 {
-                break;
+            let mean = ((sad + 8) / 16).min(255) as u8;
+            if mean > max_mean {
+                max_mean = mean;
             }
-            if marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
-                continue;
-            }
-            if i + 2 > bytes.len() {
-                break;
-            }
-            let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
-            if seg_len < 2 || i + seg_len > bytes.len() {
-                break;
-            }
-            i += seg_len;
         }
     }
-    bytes
+    max_mean
+}
+
+/// Evaluates whether two frames are visually different using BOTH spatial dHash Hamming distance
+/// (`>= CHANGE_THRESHOLD_BITS`) AND 4×4 tile max mean absolute difference (`>= TILE_CHANGE_THRESHOLD`).
+///
+/// Returns `(changed, effective_change_score, tile_max_delta)`.
+pub fn frames_visually_changed(prev: &FrameSignature, curr: &FrameSignature) -> (bool, u32, u8) {
+    let bits = hamming_distance(prev.dhash, curr.dhash);
+    let tile_delta = match (prev.luma, curr.luma) {
+        (Some(a), Some(b)) => tile_max_delta(&a, &b),
+        _ => 0,
+    };
+    let changed = bits >= CHANGE_THRESHOLD_BITS || tile_delta >= TILE_CHANGE_THRESHOLD;
+    let effective_score = if tile_delta >= TILE_CHANGE_THRESHOLD {
+        bits.max(CHANGE_THRESHOLD_BITS)
+    } else {
+        bits
+    };
+    (changed, effective_score, tile_delta)
+}
+
+/// Computes a fast (<0.5ms) 64-bit spatial perceptual difference hash (dHash) via hardware
+/// ImageIO luma downsampling (with pure-Rust fallback off macOS).
+pub fn compute_perceptual_dhash(bytes: &[u8]) -> u64 {
+    compute_frame_signature(bytes).dhash
 }
 
 pub fn hamming_distance(a: u64, b: u64) -> u32 {

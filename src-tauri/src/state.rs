@@ -508,7 +508,12 @@ impl AppState {
         let cast_dir = profiles
             .profile_dir(&profiles.active().id)
             .join("cast_snapshots");
-        let cast = Arc::new(CastReceiver::new(cast_dir, event_tx.clone()));
+        let cast_tls_dir = config.data_dir.join("cast_tls");
+        let cast = Arc::new(CastReceiver::with_tls_dir(
+            cast_dir,
+            cast_tls_dir,
+            event_tx.clone(),
+        ));
         cast.set_hot_updates(Arc::clone(&hot_updates));
         let cast_sight = Arc::new(CastSightEngine::new(Arc::clone(&cast), event_tx.clone()));
 

@@ -22,7 +22,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self' didactum-hot:; style-src 'self' 'unsafe-inline' didactum-hot:; img-src 'self' data: blob: didactum-hot:; font-src 'self' data: didactum-hot:; frame-src http://127.0.0.1:*; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:* didactum-hot:"
+      "csp": "default-src 'self'; script-src 'self' didactum-hot:; style-src 'self' 'unsafe-inline' didactum-hot:; img-src 'self' data: blob: http://127.0.0.1:* didactum-hot:; font-src 'self' data: didactum-hot:; frame-src http://127.0.0.1:*; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:* didactum-hot:"
     }
   },
   "bundle": {

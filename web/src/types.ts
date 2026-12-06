@@ -472,6 +472,9 @@ export interface CastStatus {
   port: number | null;
   lanIp: string | null;
   url: string | null;
+  httpsUrl: string | null;
+  loopbackBaseUrl: string | null;
+  streamToken: string | null;
   pin: string | null;
   sessionToken: string | null;
   qrSvg: string | null;
