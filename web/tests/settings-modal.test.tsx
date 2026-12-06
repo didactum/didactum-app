@@ -555,11 +555,15 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
     expect(text).toContain('Qwen 3.5 9B · Compact (4-bit)');
     expect(text).toContain('Qwen4 35B-A3B · High-Capacity VLM (4-bit)');
 
-    // Clicking Download downloads the model AND automatically activates it + switches provider to omlx.
+    // Clicking "Use" on an uninstalled model implicitly downloads it AND automatically activates it + switches provider to omlx.
     const gemmaCard = cards.find((c) => c.textContent?.includes('Gemma 4 12B'))!;
-    const downloadBtn = gemmaCard.querySelector<HTMLButtonElement>('.model-actions button')!;
-    expect(downloadBtn.textContent).toContain('Download');
-    await act(() => void downloadBtn.click());
+    const useBtn = gemmaCard.querySelector<HTMLButtonElement>('.model-actions button')!;
+    expect(useBtn.textContent?.trim()).toBe('Use');
+    expect(mainViewTextExcludingDetails(root)).not.toMatch(/\bDownload\b/);
+    // Since a model is already installed, unselected cards stay calm (no Recommended badge or primary button).
+    expect(gemmaCard.textContent).not.toContain('Recommended');
+    expect(useBtn.classList.contains('primary')).toBe(false);
+    await act(() => void useBtn.click());
     await flush(6);
 
     expect(call).toHaveBeenCalledWith('omlx_download_model', {
@@ -639,5 +643,50 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
     await flush(4);
     expect(root.querySelector('[role="alert"]')).toBeNull();
     expect(engineBtn().disabled).toBe(false);
+  });
+
+  it('implicitly stages an available app update when clicking Check in Settings', async () => {
+    const status = baseStatus();
+    mockBackend({ status });
+    const baseImpl = call.getMockImplementation()!;
+    call.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'app_update_check') {
+        return { state: 'available', currentVersion: '0.4.3', latestVersion: '0.4.4' };
+      }
+      if (cmd === 'app_update_stage') {
+        return { state: 'ready', currentVersion: '0.4.3', latestVersion: '0.4.4', mode: 'hot', liveReady: true };
+      }
+      return baseImpl(cmd, args);
+    });
+
+    await act(() => {
+      render(
+        <OmlxSetupModal
+          firstRun={false}
+          status={status}
+          engines={localEngines()}
+          progress={null}
+          theme="dark"
+          onStatus={() => {}}
+          onEngines={() => {}}
+          onTheme={() => {}}
+          onClearProgress={() => {}}
+          onClose={() => {}}
+        />,
+        root,
+      );
+    });
+    await flush();
+
+    const checkBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find(
+      (b) => b.textContent?.trim() === 'Check',
+    )!;
+    expect(checkBtn).toBeTruthy();
+    await act(() => void checkBtn.click());
+    await flush(6);
+
+    expect(call).toHaveBeenCalledWith('app_update_check');
+    expect(call).toHaveBeenCalledWith('app_update_stage');
+    expect(mainViewTextExcludingDetails(root)).toContain('Didactum 0.4.4 · Update ready');
   });
 });

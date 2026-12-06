@@ -113,18 +113,8 @@ export function OmlxSetupModal(props: {
     void command('stop', 'omlx_stop');
   };
 
-  const useLocalModel = (modelId: string) =>
-    run('model', () =>
-      activateLocalModel({
-        modelId,
-        engines: props.engines,
-        onOmlx: props.onStatus,
-        onEngines: props.onEngines,
-      }),
-    );
-
-  const downloadAndUseModel = (model: ModelCatalogItem) =>
-    run(`get:${model.repoId}`, () =>
+  const selectLocalModel = (model: ModelCatalogItem) =>
+    run(model.installed ? `model:${model.id}` : `get:${model.repoId}`, () =>
       activateLocalModel({
         modelId: model.id,
         model,
@@ -198,11 +188,14 @@ export function OmlxSetupModal(props: {
     const isTrulyInUse = localActive && isSelectedLocal;
     const isReadyNotActive = !localActive && isLoadedInOmlx;
     const downloading = busy === `get:${model.repoId}`;
+    const highlightPrimary = model.installed || (model.recommendedForHost && installedModels.length === 0);
     return (
       <li key={model.id} class={isTrulyInUse ? 'active' : ''}>
         <div class="model-name">
           <strong>{model.displayName}</strong>
-          {model.recommendedForHost && !model.installed && <span class="badge due">{t('omlx.recommended')}</span>}
+          {model.recommendedForHost && installedModels.length === 0 && (
+            <span class="badge due">{t('omlx.recommended')}</span>
+          )}
           {isReadyNotActive && <span class="badge">{t('omlx.modelReady')}</span>}
         </div>
         {(model.sizeGb > 0 || model.supportsVision) && (
@@ -212,17 +205,7 @@ export function OmlxSetupModal(props: {
           </p>
         )}
         <div class="model-actions">
-          {!model.installed ? (
-            <button
-              type="button"
-              class={`button small ${model.recommendedForHost ? 'primary' : ''}`}
-              disabled={busy !== null}
-              onClick={() => void downloadAndUseModel(model)}
-            >
-              <Icon name="download" size={13} />
-              {t('omlx.download')}
-            </button>
-          ) : isTrulyInUse ? (
+          {isTrulyInUse ? (
             <span class="found">
               <Icon name="check" />
               {t('omlx.inUse')}
@@ -230,9 +213,9 @@ export function OmlxSetupModal(props: {
           ) : (
             <button
               type="button"
-              class="button small primary"
+              class={`button small ${highlightPrimary ? 'primary' : ''}`}
               disabled={busy !== null}
-              onClick={() => void useLocalModel(model.id)}
+              onClick={() => void selectLocalModel(model)}
             >
               {t('omlx.useModel')}
             </button>
@@ -433,7 +416,16 @@ export function OmlxSetupModal(props: {
                 type="button"
                 class="button small"
                 disabled={busy !== null}
-                onClick={() => void run('app-check', async () => setAppUpdate(await call<AppUpdateStatus>('app_update_check')))}
+                onClick={() =>
+                  void run('app-check', async () => {
+                    const checked = await call<AppUpdateStatus>('app_update_check');
+                    if (mountedRef.current) setAppUpdate(checked);
+                    if (checked.state === 'available') {
+                      const staged = await call<AppUpdateStatus>('app_update_stage');
+                      if (mountedRef.current) setAppUpdate(staged);
+                    }
+                  })
+                }
               >
                 {busy === 'app-check' ? t('common.checking') : t('omlx.checkShort')}
               </button>

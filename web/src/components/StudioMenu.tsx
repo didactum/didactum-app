@@ -285,7 +285,7 @@ function TutorPanel(props: {
             >
               {selectedLocalModel === '' && (
                 <option value="" disabled>
-                  {t('omlx.download')}
+                  {t('engine.model')}
                 </option>
               )}
               {readyLocalOptions.length > 0 && downloadableLocalOptions.length > 0 ? (
@@ -297,7 +297,7 @@ function TutorPanel(props: {
                       </option>
                     ))}
                   </optgroup>
-                  <optgroup label="Download to use">
+                  <optgroup label="Available">
                     {downloadableLocalOptions.map((m) => (
                       <option key={m.id} value={m.id}>
                         {m.label}
@@ -312,13 +312,11 @@ function TutorPanel(props: {
                   </option>
                 ))
               ) : (
-                <optgroup label="Download to use">
-                  {downloadableLocalOptions.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.label}
-                    </option>
-                  ))}
-                </optgroup>
+                downloadableLocalOptions.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label}
+                  </option>
+                ))
               )}
             </select>
             <Icon name="down" size={13} />
