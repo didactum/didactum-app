@@ -5,6 +5,7 @@ pub mod claude_cli;
 pub mod cli_sandbox;
 pub mod commands;
 pub mod headless;
+pub mod hot_update;
 pub mod kiosk;
 pub mod mcp_control;
 pub mod menu;
@@ -222,6 +223,11 @@ fn relaunch_into(handle: &tauri::AppHandle, state: &Arc<AppState>, applied: &com
 /// relaunch; the next launch confirms it or the boot check rolls it back). Otherwise,
 /// or if that fails, a plain shutdown.
 async fn finish(state: &Arc<AppState>) {
+    if state.updater.ready_live().is_some() {
+        if let Err(error) = commands::apply_live_hot_update(state, updater::Trigger::Quit) {
+            tracing::warn!(%error, "live hot update not activated on quit");
+        }
+    }
     let quitting_with_update = !state.updater_relaunching.load(Ordering::SeqCst)
         && state.updater.ready().is_some();
     if quitting_with_update {
@@ -250,6 +256,30 @@ pub fn run() {
     let shut_down_for_run = Arc::clone(&shut_down);
 
     let app = tauri::Builder::default()
+        .register_uri_scheme_protocol("didactum-hot", |ctx, request| {
+            let resp = match ctx.app_handle().try_state::<Arc<AppState>>() {
+                Some(state) => state.serve_hot_protocol(request.uri().path()),
+                None => hot_update::HotProtocolResponse {
+                    status: 404,
+                    content_type: "text/plain; charset=utf-8",
+                    body: b"404 Not Found\n".to_vec(),
+                    rolled_back_version: None,
+                },
+            };
+            http::Response::builder()
+                .status(resp.status)
+                .header("Content-Type", resp.content_type)
+                .header("Cache-Control", "no-store")
+                .header("Access-Control-Allow-Origin", "*")
+                .header("X-Content-Type-Options", "nosniff")
+                .body(resp.body)
+                .unwrap_or_else(|_| {
+                    http::Response::builder()
+                        .status(500)
+                        .body(Vec::new())
+                        .expect("500 fallback response")
+                })
+        })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if let Some(state) = window.app_handle().try_state::<Arc<AppState>>() {
@@ -445,6 +475,8 @@ pub fn run() {
             commands::app_update_apply,
             commands::app_update_set_source,
             commands::app_update_resume,
+            commands::app_hot_boot_ok,
+            commands::app_hot_boot_failed,
             commands::kiosk_status,
             commands::kiosk_set_password,
             commands::kiosk_set_auto_enter,

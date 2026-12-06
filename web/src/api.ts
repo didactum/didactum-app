@@ -17,6 +17,7 @@ import type {
   ClaudeCliStatus,
   EngineProvider,
   EnginesStatus,
+  HotUpdateApplied,
   InstallProgress,
   KioskStatus,
   LibraryChanged,
@@ -129,6 +130,7 @@ export const EVENTS = {
   airdropReceived: `${BRAND.MSG_PREFIX}airdrop-received`,
   airdropWarning: `${BRAND.MSG_PREFIX}airdrop-warning`,
   appUpdateReady: `${BRAND.MSG_PREFIX}app-update-ready`,
+  hotUpdateApplied: `${BRAND.MSG_PREFIX}hot-update-applied`,
   profileSwitched: `${BRAND.MSG_PREFIX}profile-switched`,
   languageChanged: `${BRAND.MSG_PREFIX}language-changed`,
   castStatus: `${BRAND.MSG_PREFIX}cast-status`,
@@ -157,6 +159,8 @@ export interface EventHandlers {
   /** The learner's language changed, from Settings or from the tutor. */
   languageChanged?: (change: { locale: string; dir: 'ltr' | 'rtl' }) => void;
   appUpdateReady?: (update: AppUpdateReady) => void;
+  /** A live hot bundle was activated in-place; refresh WebView once idle. */
+  hotUpdateApplied?: (update: HotUpdateApplied) => void;
   /** Another learner is active: everything learner-specific must be reloaded. */
   profileSwitched?: (event: { profile: ProfileSummary }) => void;
   /** LAN Cast receiver state changed. */
@@ -180,6 +184,7 @@ export function subscribeEvents(handlers: EventHandlers): () => void {
     [EVENTS.airdropReceived, handlers.airdropReceived],
     [EVENTS.airdropWarning, handlers.airdropWarning],
     [EVENTS.appUpdateReady, handlers.appUpdateReady],
+    [EVENTS.hotUpdateApplied, handlers.hotUpdateApplied],
     [EVENTS.profileSwitched, handlers.profileSwitched],
     [EVENTS.languageChanged, handlers.languageChanged],
     [EVENTS.castStatus, handlers.castStatus],

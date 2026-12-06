@@ -406,10 +406,20 @@ export interface AppUpdateStatus {
   sourceOrigin?: 'env' | 'settings' | 'default';
   blocked?: 'no_source' | 'offline_mode' | 'dev_build' | 'read_only_volume' | 'needs_user_applications_fallback' | 'kiosk_active';
   message?: string;
+  mode?: 'live' | 'native';
+  liveReady?: boolean;
 }
 
 export interface AppUpdateReady {
   version: string;
+  notes: string;
+  mode?: 'live' | 'native';
+  liveReady?: boolean;
+}
+
+export interface HotUpdateApplied {
+  version: string;
+  buildSha?: string | null;
   notes: string;
 }
 

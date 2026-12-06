@@ -120,6 +120,7 @@ pub const ERROR_CATEGORIES: &[&str] = &[
     "kiosk_error",
     "dependency_healed",
     "dependency_incident",
+    "hot_update_rollback",
 ];
 const FINISH_REASONS: &[&str] = &["stop", "length", "tool_calls", "cancelled", "error"];
 pub const KIT_FAULT_KINDS: &[&str] = &[

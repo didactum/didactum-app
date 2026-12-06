@@ -36,6 +36,7 @@ import { fileURLToPath } from 'node:url';
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const DIST_DIR = join(ROOT, 'dist');
 const ARCHIVE_NAME = 'Didactum.app.tar.gz';
+const HOT_BUNDLE_NAME = 'hot-bundle.tar.gz';
 const DMG_NAME = 'Didactum-Installer.dmg';
 const INSTALL_SCRIPT_NAME = 'install.sh';
 const DMG_INSTALL_COMMAND = 'Install Didactum.command';
@@ -67,6 +68,8 @@ Options:
   --base-url <url>        Default download base URL baked into dist/${INSTALL_SCRIPT_NAME}
                           (default: DIDACTUM_DIST_URL or ${DEFAULT_RELEASE_BASE_URL})
   --notes <text>          Release notes shown in the app's update banner
+  --min-native <ver>      Minimum native binary version compatible with ${HOT_BUNDLE_NAME}
+                          (default: current major.minor.0, e.g. 0.2.0)
   --skip-build            Reuse existing target/release/bundle/macos/Didactum.app
   --sign-adhoc            Bottom-up ad-hoc codesign (default: true; disable with --no-sign-adhoc)
   --developer-id <id>     Sign with a Developer ID identity (hardened runtime + timestamp)
@@ -89,6 +92,7 @@ export function parseArgs(argv) {
     out: DIST_DIR,
     baseUrl: (process.env.DIDACTUM_DIST_URL || DEFAULT_RELEASE_BASE_URL).replace(/\/+$/, ''),
     notes: '',
+    minNative: null,
     skipBuild: false,
     signAdhoc: true,
     developerId: null,
@@ -121,6 +125,18 @@ export function parseArgs(argv) {
       opts.notes = text;
     } else if (arg.startsWith('--notes=')) {
       opts.notes = arg.slice('--notes='.length);
+    } else if (arg === '--min-native') {
+      const ver = argv[++i];
+      if (!ver || !/^\d+\.\d+(?:\.\d+)?/.test(ver.trim())) {
+        throw new Error(`Invalid --min-native version: ${ver ?? ''}`);
+      }
+      opts.minNative = ver.trim();
+    } else if (arg.startsWith('--min-native=')) {
+      const ver = arg.slice('--min-native='.length).trim();
+      if (!ver || !/^\d+\.\d+(?:\.\d+)?/.test(ver)) {
+        throw new Error(`Invalid --min-native version: ${ver}`);
+      }
+      opts.minNative = ver;
     } else if (arg === '--serve') {
       opts.serve = true;
     } else if (arg === '--airdrop') {
@@ -494,6 +510,7 @@ function serveDistribution(dist, opts) {
   const archiveSize = dist.manifest.size;
   const files = new Map([
     [`/${ARCHIVE_NAME}`, { path: archivePath, type: 'application/gzip' }],
+    [`/${HOT_BUNDLE_NAME}`, { path: dist.hotBundlePath, type: 'application/gzip' }],
     [`/${DMG_NAME}`, { path: dist.dmgPath, type: 'application/x-apple-diskimage' }],
     [`/${MANIFEST_NAME}`, { path: dist.manifestPath, type: 'application/json', fresh: true }],
   ]);
@@ -663,6 +680,107 @@ function appVersion() {
   return conf.version;
 }
 
+/** Default compatible native floor for live hot bundles: `major.minor.0` (e.g. `0.2.3` -> `0.2.0`). */
+export function defaultMinNativeVersion(version) {
+  const match = /^v?(\d+)\.(\d+)/i.exec(String(version).trim());
+  if (!match) return String(version).trim();
+  return `${match[1]}.${match[2]}.0`;
+}
+
+/** Extracts the compiled module entry JS and stylesheet paths from Vite's `web/dist/index.html`. */
+export function parseWebDistEntries(indexHtml) {
+  const jsMatch = /<script\b[^>]*\btype=["']module["'][^>]*\bsrc=["']([^"']+)["'][^>]*>/i.exec(indexHtml)
+    ?? /<script\b[^>]*\bsrc=["']([^"']+)["'][^>]*\btype=["']module["'][^>]*>/i.exec(indexHtml);
+  if (!jsMatch) {
+    throw new Error('Could not find <script type="module" src="..."> entry in web/dist/index.html');
+  }
+  const entryJs = jsMatch[1].replace(/^\/+/, '');
+
+  const cssMatch = /<link\b[^>]*\brel=["']stylesheet["'][^>]*\bhref=["']([^"']+)["'][^>]*>/i.exec(indexHtml)
+    ?? /<link\b[^>]*\bhref=["']([^"']+)["'][^>]*\brel=["']stylesheet["'][^>]*>/i.exec(indexHtml);
+  const entryCss = cssMatch ? cssMatch[1].replace(/^\/+/, '') : null;
+
+  return { entryJs, entryCss };
+}
+
+function copyTreeCollectingHashes(srcDir, destDir, relPrefix, filesMap) {
+  mkdirSync(destDir, { recursive: true });
+  for (const name of readdirSync(srcDir).sort()) {
+    if (name.startsWith('.') || name.endsWith('.map')) continue;
+    const src = join(srcDir, name);
+    const dst = join(destDir, name);
+    const st = lstatSync(src);
+    if (st.isSymbolicLink()) continue;
+    if (st.isDirectory()) {
+      copyTreeCollectingHashes(src, dst, `${relPrefix}/${name}`, filesMap);
+    } else if (st.isFile()) {
+      copyFileSync(src, dst);
+      filesMap[`${relPrefix}/${name}`] = sha256File(dst);
+    }
+  }
+}
+
+/** Packages `hot-bundle.tar.gz` containing `manifest.json`, `web/`, and `runtime/`. */
+export function packageHotBundle(
+  outDir,
+  {
+    version,
+    buildSha: sha,
+    minNativeVersion,
+    webDistDir = join(ROOT, 'web', 'dist'),
+    assetsDir = join(ROOT, 'assets'),
+  },
+) {
+  const indexPath = join(webDistDir, 'index.html');
+  if (!existsSync(indexPath)) {
+    throw new Error(`Missing ${indexPath}. Run \`node scripts/build-assets.mjs\` first.`);
+  }
+  const runtimeFiles = ['runtime.js', 'kit.js', 'kit.css'];
+  for (const name of runtimeFiles) {
+    const p = join(assetsDir, name);
+    if (!existsSync(p)) {
+      throw new Error(`Missing ${p}. Run \`node scripts/build-assets.mjs\` first.`);
+    }
+  }
+
+  const { entryJs, entryCss } = parseWebDistEntries(readFileSync(indexPath, 'utf8'));
+  const stageDir = mkdtempSync(join(tmpdir(), 'didactum-hot-'));
+  const hotBundlePath = join(outDir, HOT_BUNDLE_NAME);
+  try {
+    const files = {};
+    copyTreeCollectingHashes(webDistDir, join(stageDir, 'web'), 'web', files);
+    const runtimeDest = join(stageDir, 'runtime');
+    mkdirSync(runtimeDest, { recursive: true });
+    for (const name of runtimeFiles) {
+      const dst = join(runtimeDest, name);
+      copyFileSync(join(assetsDir, name), dst);
+      files[`runtime/${name}`] = sha256File(dst);
+    }
+
+    const hotManifest = {
+      version,
+      buildSha: sha,
+      minNativeVersion,
+      entryJs,
+      entryCss,
+      files,
+    };
+    writeFileSync(join(stageDir, 'manifest.json'), `${JSON.stringify(hotManifest, null, 2)}\n`);
+    rmSync(hotBundlePath, { force: true });
+    run('tar', ['-czf', hotBundlePath, '-C', stageDir, 'manifest.json', 'web', 'runtime'], {
+      env: { ...process.env, COPYFILE_DISABLE: '1' },
+    });
+  } finally {
+    rmSync(stageDir, { recursive: true, force: true });
+  }
+
+  return {
+    hotBundlePath,
+    hotSha256: sha256File(hotBundlePath),
+    hotSize: statSync(hotBundlePath).size,
+  };
+}
+
 function buildSha() {
   try {
     return execFileSync('git', ['rev-parse', '--short=12', 'HEAD'], { cwd: ROOT, encoding: 'utf8' }).trim();
@@ -681,9 +799,19 @@ function produceDist(appPath, opts) {
   const manifestPath = join(outDir, MANIFEST_NAME);
   rmSync(manifestPath, { force: true });
 
+  const version = appVersion();
+  const sha = buildSha();
+  const minNativeVersion = opts.minNative || defaultMinNativeVersion(version);
+
   console.log(`[distribute] Creating ${archivePath}...`);
   run('tar', ['-czf', archivePath, '-C', dirname(appPath), APP_NAME], {
     env: { ...process.env, COPYFILE_DISABLE: '1' },
+  });
+  console.log(`[distribute] Creating ${join(outDir, HOT_BUNDLE_NAME)} (minNativeVersion=${minNativeVersion})...`);
+  const { hotBundlePath, hotSha256, hotSize } = packageHotBundle(outDir, {
+    version,
+    buildSha: sha,
+    minNativeVersion,
   });
   console.log(`[distribute] Creating ${join(outDir, DMG_NAME)}...`);
   const dmgPath = packageDmg(appPath, outDir);
@@ -701,11 +829,15 @@ function produceDist(appPath, opts) {
   chmodSync(installScriptPath, 0o755);
 
   const manifest = {
-    version: appVersion(),
-    buildSha: buildSha(),
+    version,
+    buildSha: sha,
     sha256: archiveSha256,
     size: statSync(archivePath).size,
     url: ARCHIVE_NAME,
+    hotUrl: HOT_BUNDLE_NAME,
+    hotSha256,
+    hotSize,
+    minNativeVersion,
     dmgUrl: DMG_NAME,
     dmgSha256: sha256File(dmgPath),
     minMacos: '14.0',
@@ -715,8 +847,10 @@ function produceDist(appPath, opts) {
   const temp = `${manifestPath}.tmp`;
   writeFileSync(temp, `${JSON.stringify(manifest, null, 2)}\n`);
   renameSync(temp, manifestPath);
-  console.log(`[distribute] Distribution folder ready: ${outDir} (Didactum ${manifest.version}, ${manifest.buildSha})`);
-  return { archivePath, dmgPath, installScriptPath, manifestPath, manifest };
+  console.log(
+    `[distribute] Distribution folder ready: ${outDir} (Didactum ${manifest.version}, ${manifest.buildSha}, hot=${hotSize}B)`,
+  );
+  return { archivePath, hotBundlePath, dmgPath, installScriptPath, manifestPath, manifest };
 }
 
 function main() {
