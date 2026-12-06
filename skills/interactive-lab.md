@@ -39,21 +39,22 @@ Build vivid, tactile experiences that respond the instant the learner hits Play,
 DidactumKit.animate(document.getElementById('stage'), (ctx, { t, dt, w, h, progress, colors }) => {
   ctx.fillStyle = colors.bg; ctx.fillRect(0, 0, w, h);
   ctx.strokeStyle = colors.accent; ctx.lineWidth = 3;
-  // Animate smoothly from progress (0..1) or t (seconds); use colors.fg/good/bad
+  // Animate from progress (0..1) or t; use colors.fg/good/bad
 }, { duration: 12, loop: true, captions: [
-  { at: 0, text: 'Watch how the system begins at rest.' },
-  { at: 4, text: 'Energy transfers cleanly across the boundary.' },
-  { at: 8, text: 'Equilibrium settles with total conserved.' }
+  { at: 0, text: 'System begins at rest.' },
+  { at: 4, text: 'Energy transfers across the boundary.' },
+  { at: 8, text: 'Equilibrium settles, total conserved.' }
 ]});
 </script>
 ```
-- Under `prefers-reduced-motion`, render a crisp, meaningful settled still frame (e.g. `progress = 0.65`) instead of looping motion.
+- Under `prefers-reduced-motion`, render a settled still frame (`progress = 0.65`) instead of looping.
 
 2. Pointer/Drag Physics Lab & Micro-Game (`.dk-lab` + `.dk-hud-bar`)
-- Wrap the stage in `<section class="dk-wide dk-lab">` with a `<div class="dk-hud-bar">` for live numeric readouts, score/streak pills, and a Reset control.
-- Set `touch-action: none` on the `<canvas>` and wire `pointerdown` / `pointermove` / `pointerup` with `setPointerCapture` for fluid mouse, trackpad, and touch dragging.
-- Read theme tokens via `getComputedStyle(document.documentElement)` so canvas ink stays crisp in Chalkboard and Parchment.
-- Optional audio micro-feedback: trigger a soft Web Audio `AudioContext` oscillator chime ONLY inside a user click/pointer handler (never on load) with a Mute toggle.
+- Wrap in `<section class="dk-wide dk-lab">` with `<div class="dk-hud-bar">` for live readouts, score/streak pills, and Reset.
+- Set `touch-action: none` on `<canvas>`; wire `pointerdown/move/up` with `setPointerCapture` for mouse, trackpad, and touch dragging.
+- Read `--dk-*` tokens via `getComputedStyle(document.documentElement)` for Chalkboard/Parchment contrast.
+- Optional audio: soft `AudioContext` chime ONLY inside a user click/pointer handler (never on load) with a Mute toggle.
+- Zero overflow: use `minmax(0, 1fr)` grids (no bare `1fr` or oversized `px` widths), `min-width: 0; overflow-wrap: break-word` on cards, `>= 10%` `viewBox` margins (`text-anchor="middle"`, spaced labels) in `<svg>`, and `ctx.measureText` + padded bounds in `<canvas>`.
 
 3. Multi-Lens Wrapper (`<didactum-perspectives>`)
 ```html

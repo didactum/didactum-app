@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { compileExpression } from '../src/expression.js';
 
@@ -664,5 +666,41 @@ describe('study kit', () => {
     const spaced = mount('<span data-math="\\left( x \\, \\text{ m/s} \\right."></span>');
     render(spaced);
     expect(spaced.textContent).toBe('( x \u2009  m/s ');
+  });
+
+  describe('kit.css layout and overflow contracts', () => {
+    const css = readFileSync(resolve(__dirname, '../src/kit.css'), 'utf8');
+
+    it('uses block flow on html without display:flex and never uses negative margin-inline calc', () => {
+      const htmlRule = css.match(/:where\(html\)\s*\{[^}]*\}/)?.[0] ?? '';
+      expect(htmlRule).toContain('overflow-x: clip');
+      expect(htmlRule).not.toMatch(/display\s*:\s*flex/);
+      expect(css).not.toMatch(/\bhtml\s*\{[^}]*display\s*:\s*flex/);
+      expect(css).not.toContain('margin-inline: calc((100% - var(--dk-w)) / 2)');
+      expect(css).toContain(':where(body:has(> :is(didactum-deck, .dk-wide, .dk-lab, .dk-player)))');
+      expect(css).toContain(':where(body, main) > :is(didactum-deck, .dk-wide, .dk-lab, .dk-player)');
+    });
+
+    it('uses minmax(0, 1fr) in split/compare slides and allows vertical scroll on didactum-slide', () => {
+      const slideRule = css.match(/didactum-slide\s*\{[^}]*\}/)?.[0] ?? '';
+      expect(slideRule).toContain('overflow-y: auto');
+      expect(slideRule).toContain('overflow-x: hidden');
+      expect(slideRule).not.toMatch(/\boverflow\s*:\s*hidden/);
+
+      const splitRule =
+        css.match(/didactum-slide:is\(\[data-layout='split'\],\s*\[data-layout='compare'\]\)\s*\{[^}]*\}/)?.[0] ?? '';
+      expect(splitRule).toContain('minmax(0, 1fr) minmax(0, 1fr)');
+      expect(splitRule).not.toMatch(/grid-template-columns\s*:\s*1fr\s+1fr/);
+    });
+
+    it('hardens study kit cards, tables, slide children, and perspective tabs against overflow', () => {
+      expect(css).toMatch(
+        /didactum-slide\s*>\s*\*,\s*\.dk-body,\s*\.dk-visual\s*\{[^}]*min-width:\s*0[^}]*max-width:\s*100%[^}]*overflow-wrap:\s*break-word/,
+      );
+      expect(css).toMatch(
+        /:where\(table\)\s*\{[^}]*display:\s*block[^}]*overflow-x:\s*auto/,
+      );
+      expect(css).toMatch(/\.dk-persp-tab\s*\{[^}]*max-width:\s*100%[^}]*white-space:\s*normal/);
+    });
   });
 });
