@@ -508,6 +508,7 @@ export interface CastSnapshot {
   mimeType: string;
   sizeBytes: number;
   changeScore: number;
+  tileMaxDelta?: number;
   path: string;
   width?: number;
   height?: number;
@@ -555,9 +556,20 @@ export interface SightFeedback {
 
 export interface SightBeat {
   seq: number;
+  snapshotId?: string | null;
   capturedAt: number;
   observation: string;
   verdict: SightVerdict;
+}
+
+export interface AudioUtterance {
+  seq: number;
+  source: string;
+  startedAtMs: number;
+  endedAtMs: number;
+  isFinal: boolean;
+  text: string;
+  linkedSnapshotId: string | null;
 }
 
 export interface CastSightState {
@@ -570,5 +582,9 @@ export interface CastSightState {
   lastLatencyMs: number | null;
   currentFeedback: SightFeedback | null;
   timeline: SightBeat[];
+  recentUtterances?: AudioUtterance[];
+  lastOcrText?: string | null;
+  vlmCalls?: number;
+  vlmSkippedSemantic?: number;
   error: string | null;
 }

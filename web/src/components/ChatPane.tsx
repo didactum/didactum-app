@@ -1,9 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
+import { recordCastTranscript } from '../api';
 import type { Chat } from '../hooks/useChat';
+import { useVoiceInput } from '../hooks/useVoiceInput';
 import { ACCEPT } from '../lib/files';
 import { Markdown } from '../lib/markdown';
 import { type LiveTurn, type ToolActivity, turnActive } from '../lib/stream';
-import { type MessageKey, t, tn } from '../i18n';
+import { type MessageKey, t, tn, useLocale } from '../i18n';
 import type { AttachmentRecord, ChatMessage } from '../types';
 import { Icon } from './Icons';
 
@@ -18,11 +20,14 @@ const TOOLS = new Set([
   'patch_explainer',
   'create_quiz',
   'create_flashcards',
+  'create_slideshow',
   'organize_library',
   'link_concepts',
   'search_library',
   'get_explainer',
   'log_mastery',
+  'load_skill',
+  'save_learner_profile',
 ]);
 
 const runningLabel = (name: string): string =>
@@ -141,16 +146,40 @@ export function ChatPane(props: {
   agyActive?: boolean;
   /** True when `agy` is selected while Strict Offline Mode is enabled. */
   agyOfflineBlocked?: boolean;
+  /** True when the LAN Cast receiver is running so dictated questions also feed Sight. */
+  castActive?: boolean;
 }) {
   const { chat } = props;
+  const locale = useLocale();
   const [dragging, setDragging] = useState(false);
   const scroller = useRef<HTMLDivElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
+  const draftRef = useRef(chat.draft);
+  draftRef.current = chat.draft;
   const pinned = useRef(true);
   const busy = turnActive(chat.turn);
   const uploading = chat.attachments.some((a) => !a.record);
   const canSend = !busy && !uploading && (chat.draft.trim() !== '' || chat.attachments.length > 0);
+
+  const voice = useVoiceInput({
+    lang: locale,
+    onTranscript: (text, isFinal, startedAtMs, endedAtMs) => {
+      if (isFinal) {
+        const cur = draftRef.current.trim();
+        chat.setDraft(cur ? `${cur} ${text}` : text);
+        if (props.castActive) {
+          void recordCastTranscript({
+            text,
+            source: 'local_mic',
+            isFinal: true,
+            startedAtMs,
+            endedAtMs,
+          }).catch(() => {});
+        }
+      }
+    },
+  });
 
   // Follow the stream unless the student has scrolled up to read.
   useLayoutEffect(() => {
@@ -310,6 +339,17 @@ export function ChatPane(props: {
               <button type="button" class="button ghost" onClick={() => picker.current?.click()}>
                 <Icon name="attach" />
                 {t('chat.attach')}
+              </button>
+              <button
+                type="button"
+                class={`button ghost ${voice.listening ? 'mic-active' : ''}`}
+                aria-pressed={voice.listening}
+                disabled={!voice.supported}
+                title={voice.supported ? (voice.listening ? t('chat.micStop') : t('chat.mic')) : t('chat.micUnavailable')}
+                onClick={voice.toggle}
+              >
+                <Icon name="mic" size={15} />
+                {voice.listening ? t('chat.micStop') : t('chat.mic')}
               </button>
               {!props.agyActive && (
                 <span class="segmented reasoning-toggle" role="group" aria-label={t('chat.reasoning')}>

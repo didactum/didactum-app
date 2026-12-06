@@ -121,11 +121,24 @@ pub struct CastSnapshot {
     pub mime_type: String,
     pub size_bytes: usize,
     pub change_score: u32,
+    #[serde(default)]
+    pub tile_max_delta: u8,
     pub path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CastTranscriptEvent {
+    pub device_name: String,
+    pub source: String,
+    pub text: String,
+    pub is_final: bool,
+    pub started_at_ms: i64,
+    pub ended_at_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -276,6 +289,7 @@ pub struct CastReceiver {
     hot_updates: Mutex<Option<Arc<crate::hot_update::HotBundleManager>>>,
     live_frame_tx: watch::Sender<Option<Arc<LiveFrame>>>,
     _live_frame_keepalive: watch::Receiver<Option<Arc<LiveFrame>>>,
+    transcript_tx: broadcast::Sender<CastTranscriptEvent>,
 }
 
 impl CastReceiver {
@@ -305,6 +319,7 @@ impl CastReceiver {
         let (settle_delay, max_settle_wait) = initial_settle_timing();
         let (latest_settled_tx, latest_settled_rx) = watch::channel(None);
         let (live_frame_tx, live_frame_rx) = watch::channel(None);
+        let (transcript_tx, _) = broadcast::channel(64);
         Self {
             inner: Arc::new(Mutex::new(CastInner {
                 running: false,
@@ -352,6 +367,7 @@ impl CastReceiver {
             hot_updates: Mutex::new(None),
             live_frame_tx,
             _live_frame_keepalive: live_frame_rx,
+            transcript_tx,
         }
     }
 
@@ -437,6 +453,50 @@ impl CastReceiver {
     /// Publishes an explicit settled snapshot notification on the watch channel.
     pub fn publish_settled_snapshot(&self, snap: CastSnapshot) {
         self.latest_settled_tx.send_replace(Some(snap));
+    }
+
+    /// Subscribes to live spoken think-aloud transcripts sent via `POST /api/cast/transcript`.
+    pub fn subscribe_transcript(&self) -> broadcast::Receiver<CastTranscriptEvent> {
+        self.transcript_tx.subscribe()
+    }
+
+    /// Ingests a spoken think-aloud transcript from a sender device (or local mic bridge).
+    pub fn ingest_transcript(
+        &self,
+        device_name: &str,
+        source: &str,
+        text: &str,
+        is_final: bool,
+        started_at_ms: i64,
+        ended_at_ms: i64,
+    ) -> Result<CastTranscriptEvent, ApiError> {
+        let cleaned: String = text
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control() || *c == ' ')
+            .take(2000)
+            .collect();
+        if cleaned.is_empty() {
+            return Err(ApiError::bad_request("empty transcript text"));
+        }
+        let now = now_millis();
+        let start = if started_at_ms > 0 { started_at_ms } else { now };
+        let end = if ended_at_ms >= start { ended_at_ms } else { now.max(start) };
+        let src = if source.trim().is_empty() {
+            "cast_sender".to_string()
+        } else {
+            source.trim().chars().take(32).collect()
+        };
+        let ev = CastTranscriptEvent {
+            device_name: sanitize_device_name(device_name),
+            source: src,
+            text: cleaned,
+            is_final,
+            started_at_ms: start,
+            ended_at_ms: end,
+        };
+        let _ = self.transcript_tx.send(ev.clone());
+        Ok(ev)
     }
 
     /// Whether at least one live frame has been received in the current session.
@@ -748,17 +808,17 @@ impl CastReceiver {
                 .last_frame
                 .clone()
                 .ok_or_else(|| ApiError::bad_request("No cast frame has arrived yet."))?;
-            let score = guard
+            let (_, score, tile_delta) = guard
                 .last_capture_sig
                 .as_ref()
-                .map(|prev| frames_visually_changed(prev, &frame.signature).1)
-                .unwrap_or(64);
-            let settled_score = guard
+                .map(|prev| frames_visually_changed(prev, &frame.signature))
+                .unwrap_or((true, 64, 255));
+            let (_, settled_score, settled_tile_delta) = guard
                 .last_settled_sig
                 .as_ref()
-                .map(|prev| frames_visually_changed(prev, &frame.signature).1)
-                .unwrap_or(64);
-            let snap = persist_snapshot_locked(&mut guard, &frame, score, Instant::now())?;
+                .map(|prev| frames_visually_changed(prev, &frame.signature))
+                .unwrap_or((true, 64, 255));
+            let snap = persist_snapshot_locked(&mut guard, &frame, score, tile_delta, Instant::now())?;
             if let Some(handle) = guard.settle_timer.take() {
                 handle.abort();
             }
@@ -771,6 +831,7 @@ impl CastReceiver {
             guard.last_change_at = None;
             let mut settled = snap.clone();
             settled.change_score = settled_score;
+            settled.tile_max_delta = settled_tile_delta;
             (snap, settled, guard.status())
         };
         self.latest_settled_tx.send_replace(Some(settled));
@@ -810,33 +871,62 @@ impl CastReceiver {
         &self,
         multi_slide: bool,
     ) -> Option<CastSightSelection> {
-        let (device_name, total, selected) = {
+        let (device_name, total, selected, live_fallback) = {
             let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            if !guard.sight_enabled || guard.snapshots.is_empty() {
+            if !guard.sight_enabled {
                 return None;
             }
-            let total = guard.snapshots.len();
-            let latest = guard.snapshots.back()?.clone();
-            let device = guard
-                .connected_device
-                .clone()
-                .unwrap_or_else(|| latest.device_name.clone());
-            let mut picked = vec![latest.clone()];
-            if multi_slide && guard.snapshots.len() >= 2 {
-                // Pick the most recent earlier snapshot with a meaningful visual difference.
-                if let Some(prev) = guard
-                    .snapshots
-                    .iter()
-                    .rev()
-                    .skip(1)
-                    .find(|s| s.change_score >= CHANGE_THRESHOLD_BITS)
-                    .or_else(|| guard.snapshots.iter().rev().nth(1))
-                {
-                    picked.insert(0, prev.clone());
+            if guard.snapshots.is_empty() {
+                // t=0 fallback: if a live frame already arrived (before the first disk snapshot
+                // or right after clearing snapshots), serve it immediately so "Ask Tutor about
+                // this screen" works instantaneously the second casting starts.
+                let frame = guard.last_frame.clone()?;
+                let device = guard
+                    .connected_device
+                    .clone()
+                    .unwrap_or_else(|| frame.device_name.clone());
+                let snap = CastSnapshot {
+                    id: format!("live-{}", frame.frame_seq),
+                    seq: frame.frame_seq,
+                    captured_at: frame.captured_at,
+                    device_name: frame.device_name.clone(),
+                    mime_type: frame.mime_type.clone(),
+                    size_bytes: frame.bytes.len(),
+                    change_score: 64,
+                    tile_max_delta: 255,
+                    path: String::new(),
+                    width: frame.width,
+                    height: frame.height,
+                };
+                (device, 1, Vec::new(), Some((snap, frame.bytes.as_ref().clone())))
+            } else {
+                let total = guard.snapshots.len();
+                let latest = guard.snapshots.back()?.clone();
+                let device = guard
+                    .connected_device
+                    .clone()
+                    .unwrap_or_else(|| latest.device_name.clone());
+                let mut picked = vec![latest.clone()];
+                if multi_slide && guard.snapshots.len() >= 2 {
+                    // Pick the most recent earlier snapshot with a meaningful visual difference.
+                    if let Some(prev) = guard
+                        .snapshots
+                        .iter()
+                        .rev()
+                        .skip(1)
+                        .find(|s| s.change_score >= CHANGE_THRESHOLD_BITS)
+                        .or_else(|| guard.snapshots.iter().rev().nth(1))
+                    {
+                        picked.insert(0, prev.clone());
+                    }
                 }
+                (device, total, picked, None)
             }
-            (device, total, picked)
         };
+
+        if let Some(live_pair) = live_fallback {
+            return Some((device_name, total, vec![live_pair]));
+        }
 
         let mut loaded = Vec::with_capacity(selected.len());
         for snap in selected {
@@ -847,7 +937,23 @@ impl CastReceiver {
             }
         }
         if loaded.is_empty() {
-            return None;
+            // Disk snapshot evicted/missing: fall back to live in-memory frame if present.
+            let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let frame = guard.last_frame.clone()?;
+            let snap = CastSnapshot {
+                id: format!("live-{}", frame.frame_seq),
+                seq: frame.frame_seq,
+                captured_at: frame.captured_at,
+                device_name: frame.device_name.clone(),
+                mime_type: frame.mime_type.clone(),
+                size_bytes: frame.bytes.len(),
+                change_score: 64,
+                tile_max_delta: 255,
+                path: String::new(),
+                width: frame.width,
+                height: frame.height,
+            };
+            return Some((device_name, 1, vec![(snap, frame.bytes.as_ref().clone())]));
         }
         Some((device_name, total, loaded))
     }
@@ -935,24 +1041,24 @@ impl CastReceiver {
                 signature,
             });
 
-            let (should_capture, change_score) =
+            let (should_capture, change_score, tile_delta) =
                 match (guard.last_capture_at, guard.last_capture_sig.as_ref()) {
-                    (None, _) => (true, 64),
+                    (None, _) => (true, 64, 255),
                     (Some(last_at), Some(last_sig)) => {
                         let elapsed = now_inst.saturating_duration_since(last_at);
-                        let (visually_changed, score, _) =
+                        let (visually_changed, score, tile_delta) =
                             frames_visually_changed(last_sig, &signature);
                         let changed = visually_changed && elapsed >= guard.min_change_cooldown;
                         let periodic = elapsed >= guard.capture_interval;
-                        (changed || periodic, score)
+                        (changed || periodic, score, tile_delta)
                     }
-                    (Some(_), None) => (true, 64),
+                    (Some(_), None) => (true, 64, 255),
                 };
 
             let mut captured_new = false;
             guard.last_frame_snapshot = None;
             if should_capture {
-                match persist_snapshot_locked(&mut guard, &frame, change_score, now_inst) {
+                match persist_snapshot_locked(&mut guard, &frame, change_score, tile_delta, now_inst) {
                     Ok(snap) => {
                         guard.last_frame_snapshot = Some((frame_seq, snap));
                         captured_new = true;
@@ -1099,15 +1205,21 @@ fn promote_settled_locked(
     now_inst: Instant,
 ) -> Option<(CastSnapshot, bool)> {
     let frame = guard.last_frame.clone()?;
-    let settled_change_score = guard
+    let (_, settled_change_score, settled_tile_delta) = guard
         .last_settled_sig
         .as_ref()
-        .map(|prev| frames_visually_changed(prev, &frame.signature).1)
-        .unwrap_or(64);
+        .map(|prev| frames_visually_changed(prev, &frame.signature))
+        .unwrap_or((true, 64, 255));
 
     let (mut snap, newly_persisted) = match guard.last_frame_snapshot.as_ref() {
         Some((seq, existing)) if *seq == frame.frame_seq => (existing.clone(), false),
-        _ => match persist_snapshot_locked(guard, &frame, settled_change_score, now_inst) {
+        _ => match persist_snapshot_locked(
+            guard,
+            &frame,
+            settled_change_score,
+            settled_tile_delta,
+            now_inst,
+        ) {
             Ok(created) => {
                 guard.last_frame_snapshot = Some((frame.frame_seq, created.clone()));
                 (created, true)
@@ -1119,6 +1231,7 @@ fn promote_settled_locked(
         },
     };
     snap.change_score = settled_change_score;
+    snap.tile_max_delta = settled_tile_delta;
     guard.last_settled_sig = Some(frame.signature);
     guard.pending_settle_seq = None;
     guard.pending_candidate_sig = None;
@@ -1135,6 +1248,7 @@ fn persist_snapshot_locked(
     guard: &mut CastInner,
     frame: &LiveFrame,
     change_score: u32,
+    tile_max_delta: u8,
     now_inst: Instant,
 ) -> Result<CastSnapshot, ApiError> {
     std::fs::create_dir_all(&guard.snapshots_dir).map_err(|e| {
@@ -1165,6 +1279,7 @@ fn persist_snapshot_locked(
         mime_type: frame.mime_type.clone(),
         size_bytes: frame.bytes.len(),
         change_score,
+        tile_max_delta,
         path: full_path.display().to_string(),
         width: frame.width,
         height: frame.height,
@@ -1761,6 +1876,89 @@ async fn handle_lan_request(
                 }
             }
         }
+        (Method::POST, "/api/cast/transcript") => {
+            let pin = header_str(&req, "x-cast-pin").map(str::to_string);
+            let token = header_str(&req, "x-cast-token").map(str::to_string);
+            if !receiver.verify_pin_or_token(pin.as_deref(), token.as_deref()) {
+                return lan_response(
+                    StatusCode::UNAUTHORIZED,
+                    "application/json",
+                    &[],
+                    br#"{"error":"invalid or missing cast PIN"}"#.as_slice(),
+                );
+            }
+            let device = header_str(&req, "x-cast-device")
+                .unwrap_or("Web Device")
+                .to_string();
+            let body_bytes = match collect_limited_body(req.into_body()).await {
+                Ok(b) if b.len() <= 16 * 1024 => b,
+                Ok(_) => {
+                    return lan_response(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "application/json",
+                        &[],
+                        br#"{"error":"transcript payload exceeds 16 KB limit"}"#.as_slice(),
+                    );
+                }
+                Err(code) => {
+                    return lan_response(
+                        code,
+                        "application/json",
+                        &[],
+                        br#"{"error":"failed to read transcript body"}"#.as_slice(),
+                    );
+                }
+            };
+            let parsed = match serde_json::from_slice::<serde_json::Value>(&body_bytes) {
+                Ok(v) => v,
+                Err(_) => {
+                    return lan_response(
+                        StatusCode::BAD_REQUEST,
+                        "application/json",
+                        &[],
+                        br#"{"error":"invalid JSON transcript payload"}"#.as_slice(),
+                    );
+                }
+            };
+            let text = parsed
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let is_final = parsed
+                .get("isFinal")
+                .or_else(|| parsed.get("is_final"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let started_at_ms = parsed
+                .get("startedAtMs")
+                .or_else(|| parsed.get("started_at_ms"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let ended_at_ms = parsed
+                .get("endedAtMs")
+                .or_else(|| parsed.get("ended_at_ms"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let source = parsed
+                .get("source")
+                .and_then(|v| v.as_str())
+                .unwrap_or("cast_sender");
+            match receiver.ingest_transcript(&device, source, text, is_final, started_at_ms, ended_at_ms) {
+                Ok(ev) => {
+                    let body = json!({
+                        "ok": true,
+                        "isFinal": ev.is_final,
+                        "text": ev.text,
+                    })
+                    .to_string();
+                    lan_response(StatusCode::OK, "application/json", &[], body)
+                }
+                Err(err) => {
+                    let body = json!({ "error": err.message }).to_string();
+                    lan_response(StatusCode::BAD_REQUEST, "application/json", &[], body)
+                }
+            }
+        }
         (Method::POST, "/api/cast/disconnect") => {
             let query_pin = query.as_deref().and_then(|q| query_param(q, "pin"));
             let pin = header_str(&req, "x-cast-pin")
@@ -2312,6 +2510,13 @@ fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
         .unwrap_or(0)
 }
 

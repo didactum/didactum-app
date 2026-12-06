@@ -12,6 +12,7 @@
 //! - Maintains a compact rolling timeline of the last 8 factual observations (~150 tokens).
 //! - Honors Strict Offline Mode (never spawns cloud CLIs when offline; uses local oMLX seamlessly).
 
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -26,13 +27,29 @@ use tokio::sync::{broadcast, watch, Notify};
 use tokio::task::JoinHandle;
 use tutor::{CancelToken, ChatCompletionMessage, InklingClient, InklingClientConfig, TutorError};
 
-use crate::cast::{CastReceiver, CastSnapshot, MAJOR_SCENE_JUMP_BITS};
+use crate::cast::{CastReceiver, CastSnapshot, CastTranscriptEvent, MAJOR_SCENE_JUMP_BITS};
 use crate::state::{AppEvent, AppState};
 
 pub const EVENT_CAST_SIGHT_UPDATE: &str = "didactum:cast-sight-update";
 pub const MAX_TIMELINE_BEATS: usize = 8;
+pub const MAX_AUDIO_UTTERANCES: usize = 16;
 pub const SIGHT_MAX_TOKENS: u32 = 220;
 pub const SIGHT_TEMPERATURE: f32 = 0.2;
+
+pub const SEMANTIC_SKIP_MAX_CHANGE_SCORE: u32 = 12;
+pub const SEMANTIC_SKIP_MAX_TILE_DELTA: u8 = 18;
+pub const SEMANTIC_SKIP_MIN_OCR_JACCARD: f32 = 0.95;
+
+pub const DEFAULT_VAD_SILENCE_MS: i64 = 650;
+pub const DEFAULT_VAD_ENERGY_THRESHOLD: f32 = 0.015;
+pub const DEFAULT_VAD_ZCR_MIN: f32 = 0.01;
+pub const DEFAULT_VAD_ZCR_MAX: f32 = 0.48;
+
+pub const AUDIO_SOURCE_CAST_SENDER: &str = "cast_sender";
+pub const AUDIO_SOURCE_LOCAL_MIC: &str = "local_mic";
+
+const MAX_OCR_CACHE_ENTRIES: usize = 32;
+const MAX_AUDIO_GATE_SECS: usize = 30;
 
 const PREEMPT_GRACE: Duration = Duration::from_millis(120);
 const YIELD_POLL_INTERVAL: Duration = Duration::from_millis(150);
@@ -96,9 +113,507 @@ pub struct SightFeedback {
 #[serde(rename_all = "camelCase")]
 pub struct SightBeat {
     pub seq: u64,
+    #[serde(default)]
+    pub snapshot_id: Option<String>,
     pub captured_at: i64,
     pub observation: String,
     pub verdict: SightVerdict,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioUtterance {
+    pub seq: u64,
+    pub source: String,
+    pub started_at_ms: i64,
+    pub ended_at_ms: i64,
+    pub is_final: bool,
+    pub text: String,
+    pub linked_snapshot_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioChunk {
+    pub sample_rate_hz: u32,
+    pub timestamp_ms: i64,
+    /// Mono PCM audio samples normalized in `[-1.0, 1.0]`.
+    pub samples: Vec<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AudioGateEvent {
+    Silence,
+    SpeechActive {
+        started_at_ms: i64,
+        energy: f32,
+        zcr: f32,
+    },
+    UtteranceComplete {
+        started_at_ms: i64,
+        ended_at_ms: i64,
+        sample_rate_hz: u32,
+        samples: Vec<f32>,
+    },
+}
+
+/// Lightweight 650ms energy + Zero-Crossing Rate (ZCR) Voice Activity Detector (VAD)
+/// that segments continuous mono PCM chunks into bounded spoken utterances.
+#[derive(Debug, Clone)]
+pub struct AudioGate {
+    silence_hang_ms: i64,
+    energy_threshold: f32,
+    zcr_min: f32,
+    zcr_max: f32,
+    in_speech: bool,
+    speech_started_ms: i64,
+    last_speech_ms: i64,
+    sample_rate_hz: u32,
+    buffer: Vec<f32>,
+}
+
+impl Default for AudioGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AudioGate {
+    pub fn new() -> Self {
+        Self::with_config(
+            DEFAULT_VAD_SILENCE_MS,
+            DEFAULT_VAD_ENERGY_THRESHOLD,
+            DEFAULT_VAD_ZCR_MIN,
+            DEFAULT_VAD_ZCR_MAX,
+        )
+    }
+
+    pub fn with_config(
+        silence_hang_ms: i64,
+        energy_threshold: f32,
+        zcr_min: f32,
+        zcr_max: f32,
+    ) -> Self {
+        Self {
+            silence_hang_ms: silence_hang_ms.max(1),
+            energy_threshold: energy_threshold.max(0.0),
+            zcr_min: zcr_min.clamp(0.0, 1.0),
+            zcr_max: zcr_max.clamp(0.0, 1.0),
+            in_speech: false,
+            speech_started_ms: 0,
+            last_speech_ms: 0,
+            sample_rate_hz: 16_000,
+            buffer: Vec::new(),
+        }
+    }
+
+    pub fn compute_rms_energy(samples: &[f32]) -> f32 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        let sum_sq: f64 = samples
+            .iter()
+            .map(|&s| {
+                let v = f64::from(s);
+                v * v
+            })
+            .sum();
+        (sum_sq / (samples.len() as f64)).sqrt() as f32
+    }
+
+    pub fn compute_zcr(samples: &[f32]) -> f32 {
+        if samples.len() < 2 {
+            return 0.0;
+        }
+        let crossings = samples
+            .windows(2)
+            .filter(|w| (w[0] >= 0.0 && w[1] < 0.0) || (w[0] < 0.0 && w[1] >= 0.0))
+            .count();
+        crossings as f32 / (samples.len() - 1) as f32
+    }
+
+    pub fn is_speech_frame(&self, samples: &[f32]) -> (bool, f32, f32) {
+        let energy = Self::compute_rms_energy(samples);
+        let zcr = Self::compute_zcr(samples);
+        let is_speech = energy >= self.energy_threshold && zcr >= self.zcr_min && zcr <= self.zcr_max;
+        (is_speech, energy, zcr)
+    }
+
+    pub fn in_speech(&self) -> bool {
+        self.in_speech
+    }
+
+    pub fn push(&mut self, chunk: &AudioChunk) -> AudioGateEvent {
+        let (is_speech, energy, zcr) = self.is_speech_frame(&chunk.samples);
+        let sample_rate = chunk.sample_rate_hz.max(1);
+        let dur_ms = ((chunk.samples.len() as i64) * 1000) / i64::from(sample_rate);
+        let chunk_end_ms = chunk.timestamp_ms.saturating_add(dur_ms);
+        let max_samples = (sample_rate as usize)
+            .saturating_mul(MAX_AUDIO_GATE_SECS)
+            .max(16_000);
+
+        if is_speech {
+            if !self.in_speech {
+                self.in_speech = true;
+                self.speech_started_ms = chunk.timestamp_ms;
+                self.sample_rate_hz = sample_rate;
+                self.buffer.clear();
+            }
+            let remain = max_samples.saturating_sub(self.buffer.len());
+            if remain > 0 {
+                let take = remain.min(chunk.samples.len());
+                self.buffer.extend_from_slice(&chunk.samples[..take]);
+            }
+            self.last_speech_ms = chunk_end_ms;
+            return AudioGateEvent::SpeechActive {
+                started_at_ms: self.speech_started_ms,
+                energy,
+                zcr,
+            };
+        }
+
+        if self.in_speech {
+            let silence_ms = chunk_end_ms.saturating_sub(self.last_speech_ms);
+            if silence_ms >= self.silence_hang_ms {
+                let started_at_ms = self.speech_started_ms;
+                let ended_at_ms = self.last_speech_ms;
+                let sample_rate_hz = self.sample_rate_hz;
+                let samples = std::mem::take(&mut self.buffer);
+                self.in_speech = false;
+                return AudioGateEvent::UtteranceComplete {
+                    started_at_ms,
+                    ended_at_ms,
+                    sample_rate_hz,
+                    samples,
+                };
+            }
+            let remain = max_samples.saturating_sub(self.buffer.len());
+            if remain > 0 {
+                let take = remain.min(chunk.samples.len());
+                self.buffer.extend_from_slice(&chunk.samples[..take]);
+            }
+            return AudioGateEvent::SpeechActive {
+                started_at_ms: self.speech_started_ms,
+                energy,
+                zcr,
+            };
+        }
+
+        AudioGateEvent::Silence
+    }
+
+    pub fn flush(&mut self) -> Option<AudioGateEvent> {
+        if !self.in_speech || self.buffer.is_empty() {
+            self.in_speech = false;
+            self.buffer.clear();
+            return None;
+        }
+        let started_at_ms = self.speech_started_ms;
+        let ended_at_ms = self.last_speech_ms.max(started_at_ms);
+        let sample_rate_hz = self.sample_rate_hz;
+        let samples = std::mem::take(&mut self.buffer);
+        self.in_speech = false;
+        Some(AudioGateEvent::UtteranceComplete {
+            started_at_ms,
+            ended_at_ms,
+            sample_rate_hz,
+            samples,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioTranscriberError {
+    Unavailable(String),
+    PermissionDenied(String),
+    Failed(String),
+}
+
+impl std::fmt::Display for AudioTranscriberError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable(msg) => write!(f, "audio transcriber unavailable: {msg}"),
+            Self::PermissionDenied(msg) => write!(f, "audio permission denied: {msg}"),
+            Self::Failed(msg) => write!(f, "audio transcription failed: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for AudioTranscriberError {}
+
+/// Pluggable on-device speech-to-text seam. Always degrades cleanly to [`AudioTranscriberError::Unavailable`]
+/// when TCC permissions, `Info.plist` keys, or speech runtimes are missing.
+pub trait AudioTranscriber: Send + Sync {
+    fn is_available(&self) -> bool;
+
+    fn transcribe<'a>(
+        &'a self,
+        samples: Vec<f32>,
+        sample_rate_hz: u32,
+        language: String,
+    ) -> BoxFuture<'a, Result<String, AudioTranscriberError>>;
+}
+
+/// Platform speech transcriber guarded by [`tutor::speech_recognition_available`] so missing
+/// `Info.plist` usage descriptions (such as in CLI or test binaries) never crash under macOS TCC.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PlatformAudioTranscriber;
+
+impl PlatformAudioTranscriber {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl AudioTranscriber for PlatformAudioTranscriber {
+    fn is_available(&self) -> bool {
+        tutor::speech_recognition_available()
+    }
+
+    fn transcribe<'a>(
+        &'a self,
+        _samples: Vec<f32>,
+        _sample_rate_hz: u32,
+        _language: String,
+    ) -> BoxFuture<'a, Result<String, AudioTranscriberError>> {
+        Box::pin(async move {
+            if !self.is_available() {
+                return Err(AudioTranscriberError::Unavailable(
+                    "On-device speech recognition is unavailable (missing macOS privacy description or unsupported host)."
+                        .to_string(),
+                ));
+            }
+            Err(AudioTranscriberError::Unavailable(
+                "Direct PCM transcription delegates to the Web Speech Think-Aloud bridge."
+                    .to_string(),
+            ))
+        })
+    }
+}
+
+/// Always-unavailable fallback transcriber (never crashes).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnavailableAudioTranscriber;
+
+impl AudioTranscriber for UnavailableAudioTranscriber {
+    fn is_available(&self) -> bool {
+        false
+    }
+
+    fn transcribe<'a>(
+        &'a self,
+        _samples: Vec<f32>,
+        _sample_rate_hz: u32,
+        _language: String,
+    ) -> BoxFuture<'a, Result<String, AudioTranscriberError>> {
+        Box::pin(async move {
+            Err(AudioTranscriberError::Unavailable(
+                "Speech recognition is disabled or unavailable.".to_string(),
+            ))
+        })
+    }
+}
+
+/// Unified Vision + Voice rolling timeline linking spoken utterances to concurrent screen snapshots
+/// and caching verbatim Tier-0 ANE OCR per snapshot.
+#[derive(Debug, Default, Clone)]
+pub struct SensoryTimeline {
+    beats: Vec<SightBeat>,
+    utterances: Vec<AudioUtterance>,
+    next_utterance_seq: u64,
+    ocr_by_snapshot: HashMap<String, String>,
+    ocr_order: Vec<String>,
+}
+
+impl SensoryTimeline {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn beats(&self) -> &[SightBeat] {
+        &self.beats
+    }
+
+    pub fn utterances(&self) -> &[AudioUtterance] {
+        &self.utterances
+    }
+
+    pub fn push_beat(&mut self, beat: SightBeat) {
+        if self.beats.last().is_some_and(|b| b.seq == beat.seq) {
+            if let Some(last) = self.beats.last_mut() {
+                *last = beat;
+            }
+        } else {
+            self.beats.push(beat);
+            while self.beats.len() > MAX_TIMELINE_BEATS {
+                self.beats.remove(0);
+            }
+        }
+    }
+
+    pub fn record_ocr(&mut self, snapshot_id: impl Into<String>, text: impl Into<String>) {
+        let id = snapshot_id.into();
+        let trimmed = text.into().trim().to_string();
+        if id.is_empty() || trimmed.is_empty() {
+            return;
+        }
+        if !self.ocr_by_snapshot.contains_key(&id) {
+            self.ocr_order.push(id.clone());
+            while self.ocr_order.len() > MAX_OCR_CACHE_ENTRIES {
+                let oldest = self.ocr_order.remove(0);
+                self.ocr_by_snapshot.remove(&oldest);
+            }
+        }
+        self.ocr_by_snapshot.insert(id, trimmed);
+    }
+
+    pub fn ocr_for_snapshot(&self, snapshot_id: &str) -> Option<&str> {
+        self.ocr_by_snapshot.get(snapshot_id).map(String::as_str)
+    }
+
+    pub fn record_utterance(
+        &mut self,
+        source: impl Into<String>,
+        text: impl Into<String>,
+        started_at_ms: i64,
+        ended_at_ms: i64,
+        is_final: bool,
+        linked_snapshot_id: Option<String>,
+    ) -> AudioUtterance {
+        let source = source.into();
+        let clean_source = if source.trim().is_empty() {
+            AUDIO_SOURCE_CAST_SENDER.to_string()
+        } else {
+            source.trim().to_string()
+        };
+        let clean_text = collapse_whitespace(&text.into());
+        let resolved_snapshot = linked_snapshot_id
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.beats.last().and_then(|b| b.snapshot_id.clone()));
+
+        if !is_final {
+            if let Some(last) = self.utterances.last_mut() {
+                if !last.is_final && last.source == clean_source {
+                    last.text = clean_text;
+                    last.ended_at_ms = ended_at_ms.max(last.started_at_ms);
+                    if resolved_snapshot.is_some() {
+                        last.linked_snapshot_id = resolved_snapshot;
+                    }
+                    return last.clone();
+                }
+            }
+        } else if let Some(last) = self.utterances.last_mut() {
+            if !last.is_final && last.source == clean_source {
+                last.text = clean_text;
+                last.ended_at_ms = ended_at_ms.max(last.started_at_ms);
+                last.is_final = true;
+                if resolved_snapshot.is_some() {
+                    last.linked_snapshot_id = resolved_snapshot;
+                }
+                return last.clone();
+            }
+        }
+
+        self.next_utterance_seq = self.next_utterance_seq.saturating_add(1);
+        let utt = AudioUtterance {
+            seq: self.next_utterance_seq,
+            source: clean_source,
+            started_at_ms,
+            ended_at_ms: ended_at_ms.max(started_at_ms),
+            is_final,
+            text: clean_text,
+            linked_snapshot_id: resolved_snapshot,
+        };
+        self.utterances.push(utt.clone());
+        while self.utterances.len() > MAX_AUDIO_UTTERANCES {
+            self.utterances.remove(0);
+        }
+        utt
+    }
+
+    pub fn recent_utterances(&self, max_items: usize) -> Vec<AudioUtterance> {
+        let start = self.utterances.len().saturating_sub(max_items);
+        self.utterances[start..].to_vec()
+    }
+
+    pub fn fused_context_summary(&self, current_feedback: Option<&SightFeedback>) -> Option<String> {
+        if self.beats.is_empty() && self.utterances.is_empty() && current_feedback.is_none() {
+            return None;
+        }
+        let mut lines = Vec::new();
+        for beat in self.beats.iter().rev().take(4).rev() {
+            lines.push(format!("- Frame #{}: {}", beat.seq, beat.observation));
+        }
+        for utt in self.utterances.iter().rev().take(6).rev() {
+            if utt.text.is_empty() {
+                continue;
+            }
+            match &utt.linked_snapshot_id {
+                Some(snap_id) => lines.push(format!(
+                    "- Learner said ({}, screen {}): \"{}\"",
+                    utt.source, snap_id, utt.text
+                )),
+                None => lines.push(format!("- Learner said ({}): \"{}\"", utt.source, utt.text)),
+            }
+        }
+        if let Some(fb) = current_feedback {
+            lines.push(format!("Latest coach note: {} — {}", fb.headline, fb.feedback));
+        }
+        if lines.is_empty() {
+            None
+        } else {
+            Some(lines.join("\n"))
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.beats.clear();
+        self.utterances.clear();
+        self.next_utterance_seq = 0;
+        self.ocr_by_snapshot.clear();
+        self.ocr_order.clear();
+    }
+}
+
+/// Computes token-level Jaccard similarity between two OCR text extracts.
+/// Returns `0.0` when either side has no recognized tokens so blank or diagram-only frames
+/// never falsely trigger semantic VLM skipping.
+pub fn ocr_jaccard(prev: &str, curr: &str) -> f32 {
+    let a: HashSet<String> = prev
+        .split_whitespace()
+        .map(|tok| tok.to_ascii_lowercase())
+        .filter(|tok| !tok.is_empty())
+        .collect();
+    let b: HashSet<String> = curr
+        .split_whitespace()
+        .map(|tok| tok.to_ascii_lowercase())
+        .filter(|tok| !tok.is_empty())
+        .collect();
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let inter = a.intersection(&b).count() as f32;
+    let union = a.union(&b).count() as f32;
+    if union <= 0.0 {
+        0.0
+    } else {
+        inter / union
+    }
+}
+
+/// Tier-0 semantic gating rule: skip Tier-1 VLM inference when visual delta is minor AND
+/// on-device ANE OCR confirms the visible text is >95% unchanged.
+pub fn should_skip_vlm_semantic(
+    change_score: u32,
+    tile_max_delta: u8,
+    prev_ocr: Option<&str>,
+    curr_ocr: Option<&str>,
+) -> bool {
+    let (Some(prev), Some(curr)) = (prev_ocr, curr_ocr) else {
+        return false;
+    };
+    change_score < SEMANTIC_SKIP_MAX_CHANGE_SCORE
+        && tile_max_delta < SEMANTIC_SKIP_MAX_TILE_DELTA
+        && ocr_jaccard(prev, curr) > SEMANTIC_SKIP_MIN_OCR_JACCARD
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -113,6 +628,14 @@ pub struct CastSightState {
     pub last_latency_ms: Option<u64>,
     pub current_feedback: Option<SightFeedback>,
     pub timeline: Vec<SightBeat>,
+    #[serde(default)]
+    pub recent_utterances: Vec<AudioUtterance>,
+    #[serde(default)]
+    pub last_ocr_text: Option<String>,
+    #[serde(default)]
+    pub vlm_calls: u64,
+    #[serde(default)]
+    pub vlm_skipped_semantic: u64,
     pub error: Option<String>,
 }
 
@@ -128,6 +651,10 @@ impl Default for CastSightState {
             last_latency_ms: None,
             current_feedback: None,
             timeline: Vec::new(),
+            recent_utterances: Vec::new(),
+            last_ocr_text: None,
+            vlm_calls: 0,
+            vlm_skipped_semantic: 0,
             error: None,
         }
     }
@@ -138,6 +665,8 @@ pub struct SightAnalysisRequest {
     pub snapshot: CastSnapshot,
     pub image_bytes: Vec<u8>,
     pub timeline: Vec<SightBeat>,
+    pub ocr_text: Option<String>,
+    pub recent_utterances: Vec<AudioUtterance>,
     pub language: String,
 }
 
@@ -191,6 +720,23 @@ pub trait SightAnalyzer: Send + Sync {
     fn learner_language(&self) -> String {
         "English".to_string()
     }
+
+    /// Tier-0 on-device ANE OCR (0% Metal GPU) run before Tier-1 VLM on all engines.
+    /// Defaults to [`tutor::ocr_image_text`] in a blocking pool; tests may override for
+    /// deterministic semantic-gating checks.
+    fn extract_ocr<'a>(&'a self, image_bytes: Vec<u8>) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                tutor::ocr_image_text(&image_bytes)
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .await
+            .ok()
+            .flatten()
+        })
+    }
 }
 
 struct SightRuntime {
@@ -198,15 +744,20 @@ struct SightRuntime {
     task: JoinHandle<()>,
 }
 
+pub type SensoryPresence = CastSightEngine;
+
 pub struct CastSightEngine {
     state: Arc<Mutex<CastSightState>>,
+    sensory: Arc<Mutex<SensoryTimeline>>,
     event_tx: broadcast::Sender<AppEvent>,
     receiver: Arc<CastReceiver>,
     runtime: tokio::sync::Mutex<Option<SightRuntime>>,
     manual_trigger: Arc<Notify>,
+    voice_trigger: Arc<Notify>,
     resume_notify: Arc<Notify>,
     force_analyze: Arc<AtomicBool>,
     last_attempted_seq: Arc<AtomicU64>,
+    voice_seq_pending: Arc<AtomicU64>,
     paused_flag: Arc<AtomicBool>,
     enabled_flag: Arc<AtomicBool>,
 }
@@ -219,13 +770,16 @@ impl CastSightEngine {
                 enabled: initial_enabled,
                 ..CastSightState::default()
             })),
+            sensory: Arc::new(Mutex::new(SensoryTimeline::new())),
             event_tx,
             receiver,
             runtime: tokio::sync::Mutex::new(None),
             manual_trigger: Arc::new(Notify::new()),
+            voice_trigger: Arc::new(Notify::new()),
             resume_notify: Arc::new(Notify::new()),
             force_analyze: Arc::new(AtomicBool::new(false)),
             last_attempted_seq: Arc::new(AtomicU64::new(0)),
+            voice_seq_pending: Arc::new(AtomicU64::new(0)),
             paused_flag: Arc::new(AtomicBool::new(false)),
             enabled_flag: Arc::new(AtomicBool::new(initial_enabled)),
         }
@@ -266,20 +820,24 @@ impl CastSightEngine {
 
         let (stop_tx, stop_rx) = watch::channel(false);
         let settled_rx = self.receiver.subscribe_settled();
+        let transcript_rx = self.receiver.subscribe_transcript();
         let ctx = WorkerCtx {
             state: Arc::clone(&self.state),
+            sensory: Arc::clone(&self.sensory),
             event_tx: self.event_tx.clone(),
             receiver: Arc::clone(&self.receiver),
             analyzer,
             manual_trigger: Arc::clone(&self.manual_trigger),
+            voice_trigger: Arc::clone(&self.voice_trigger),
             resume_notify: Arc::clone(&self.resume_notify),
             force_analyze: Arc::clone(&self.force_analyze),
             last_attempted_seq: Arc::clone(&self.last_attempted_seq),
+            voice_seq_pending: Arc::clone(&self.voice_seq_pending),
             paused_flag: Arc::clone(&self.paused_flag),
             enabled_flag: Arc::clone(&self.enabled_flag),
         };
         let task = tokio::spawn(async move {
-            run_sight_worker(ctx, settled_rx, stop_rx).await;
+            run_sight_worker(ctx, settled_rx, transcript_rx, stop_rx).await;
         });
 
         *rt_guard = Some(SightRuntime { stop_tx, task });
@@ -379,9 +937,15 @@ impl CastSightEngine {
         next
     }
 
-    /// Clears all proactive sight feedback, rolling observations, errors, and sequence counters.
+    /// Clears all proactive sight feedback, rolling observations, voice utterances, errors,
+    /// and sequence counters.
     pub fn clear(&self) -> CastSightState {
         self.last_attempted_seq.store(0, Ordering::SeqCst);
+        self.voice_seq_pending.store(0, Ordering::SeqCst);
+        self.sensory
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         let next = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             guard.last_analyzed_seq = 0;
@@ -391,6 +955,10 @@ impl CastSightEngine {
             guard.last_latency_ms = None;
             guard.current_feedback = None;
             guard.timeline.clear();
+            guard.recent_utterances.clear();
+            guard.last_ocr_text = None;
+            guard.vlm_calls = 0;
+            guard.vlm_skipped_semantic = 0;
             guard.error = None;
             if guard.status != SightStatus::Idle && guard.status != SightStatus::Paused {
                 guard.status = SightStatus::Watching;
@@ -401,20 +969,83 @@ impl CastSightEngine {
         next
     }
 
-    /// Compact summary of recent proactive observations for enriching interactive tutor turns.
+    /// Records a spoken think-aloud utterance into the unified [`SensoryTimeline`], automatically
+    /// linking it to the currently active cast snapshot. Final utterances wake the Sight worker
+    /// so Vision + Voice fuse proactively.
+    pub fn record_utterance(
+        &self,
+        source: impl Into<String>,
+        text: impl Into<String>,
+        is_final: bool,
+        started_at_ms: i64,
+        ended_at_ms: i64,
+    ) -> AudioUtterance {
+        let now = now_millis();
+        let start = if started_at_ms > 0 { started_at_ms } else { now };
+        let end = if ended_at_ms >= start { ended_at_ms } else { now.max(start) };
+        let active_snap_id = self
+            .receiver
+            .latest_settled()
+            .map(|s| s.id)
+            .or_else(|| self.receiver.list_snapshots().last().map(|s| s.id.clone()));
+
+        let (utt, recent) = {
+            let mut timeline = self
+                .sensory
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let utt = timeline.record_utterance(source, text, start, end, is_final, active_snap_id);
+            let recent = timeline.recent_utterances(MAX_AUDIO_UTTERANCES);
+            (utt, recent)
+        };
+
+        let next = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.recent_utterances = recent;
+            guard.clone()
+        };
+        self.emit_state(next);
+
+        if is_final && !utt.text.is_empty() {
+            self.voice_seq_pending.store(utt.seq, Ordering::SeqCst);
+            self.voice_trigger.notify_one();
+        }
+        utt
+    }
+
+    /// Returns cached Tier-0 ANE OCR text for a snapshot, if previously extracted.
+    pub fn ocr_for_snapshot(&self, snapshot_id: &str) -> Option<String> {
+        self.sensory
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ocr_for_snapshot(snapshot_id)
+            .map(str::to_string)
+    }
+
+    /// Returns `true` when spoken think-aloud utterances have been recorded in this session.
+    pub fn has_recent_utterances(&self) -> bool {
+        !self
+            .sensory
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .utterances()
+            .is_empty()
+    }
+
+    /// Compact fused summary of recent proactive observations + spoken utterances for enriching
+    /// interactive tutor turns.
     pub fn rolling_context_summary(&self) -> Option<String> {
-        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.timeline.is_empty() && guard.current_feedback.is_none() {
-            return None;
-        }
-        let mut lines = Vec::new();
-        for beat in guard.timeline.iter().rev().take(4).rev() {
-            lines.push(format!("- Frame #{}: {}", beat.seq, beat.observation));
-        }
-        if let Some(fb) = &guard.current_feedback {
-            lines.push(format!("Latest coach note: {} — {}", fb.headline, fb.feedback));
-        }
-        Some(lines.join("\n"))
+        let feedback = self
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .current_feedback
+            .clone();
+        let timeline = self
+            .sensory
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        timeline.fused_context_summary(feedback.as_ref())
     }
 
     fn emit_state(&self, state: CastSightState) {
@@ -424,13 +1055,16 @@ impl CastSightEngine {
 
 struct WorkerCtx {
     state: Arc<Mutex<CastSightState>>,
+    sensory: Arc<Mutex<SensoryTimeline>>,
     event_tx: broadcast::Sender<AppEvent>,
     receiver: Arc<CastReceiver>,
     analyzer: Arc<dyn SightAnalyzer>,
     manual_trigger: Arc<Notify>,
+    voice_trigger: Arc<Notify>,
     resume_notify: Arc<Notify>,
     force_analyze: Arc<AtomicBool>,
     last_attempted_seq: Arc<AtomicU64>,
+    voice_seq_pending: Arc<AtomicU64>,
     paused_flag: Arc<AtomicBool>,
     enabled_flag: Arc<AtomicBool>,
 }
@@ -461,18 +1095,55 @@ impl WorkerCtx {
             st.lag_frames = st.latest_settled_seq.saturating_sub(st.last_analyzed_seq);
         });
     }
+
+    fn record_incoming_transcript(&self, ev: CastTranscriptEvent, fallback_snap_id: Option<String>) {
+        let active_snap_id = self
+            .receiver
+            .latest_settled()
+            .map(|s| s.id)
+            .or(fallback_snap_id)
+            .or_else(|| self.receiver.list_snapshots().last().map(|s| s.id.clone()));
+        let (utt, recent) = {
+            let mut timeline = self.sensory.lock().unwrap_or_else(PoisonError::into_inner);
+            let utt = timeline.record_utterance(
+                ev.source,
+                ev.text,
+                ev.started_at_ms,
+                ev.ended_at_ms,
+                ev.is_final,
+                active_snap_id,
+            );
+            let recent = timeline.recent_utterances(MAX_AUDIO_UTTERANCES);
+            (utt, recent)
+        };
+        self.update_state(|st| {
+            st.recent_utterances = recent;
+        });
+        if ev.is_final && !utt.text.is_empty() {
+            self.voice_seq_pending.store(utt.seq, Ordering::SeqCst);
+        }
+    }
 }
 
 async fn run_sight_worker(
     ctx: WorkerCtx,
     mut settled_rx: watch::Receiver<Option<CastSnapshot>>,
+    mut transcript_rx: broadcast::Receiver<CastTranscriptEvent>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
     let mut pending_snap: Option<CastSnapshot> = settled_rx.borrow_and_update().clone();
+    let mut last_vlm_ocr: Option<String> = None;
+    let mut last_analyzed_voice_seq: u64 = 0;
 
     loop {
         if *stop_rx.borrow() {
             break;
+        }
+
+        // Drain any pending spoken transcripts before deciding whether to run analysis.
+        while let Ok(ev) = transcript_rx.try_recv() {
+            let fallback = pending_snap.as_ref().map(|s| s.id.clone());
+            ctx.record_incoming_transcript(ev, fallback);
         }
 
         // Always pull the very latest settled frame from the watch channel if updated.
@@ -507,11 +1178,14 @@ async fn run_sight_worker(
             .unwrap_or_else(PoisonError::into_inner)
             .last_analyzed_seq;
         let last_attempted = ctx.last_attempted_seq.load(Ordering::SeqCst);
+        let current_voice_seq = ctx.voice_seq_pending.load(Ordering::SeqCst);
+        let has_new_voice = current_voice_seq > last_analyzed_voice_seq;
 
-        let target_snap = match (&pending_snap, enabled, paused, forced) {
-            (Some(snap), true, false, true) => Some(snap.clone()),
-            (Some(snap), true, true, true) => Some(snap.clone()),
-            (Some(snap), true, false, false)
+        let target_snap = match (&pending_snap, enabled, paused, forced, has_new_voice) {
+            (Some(snap), true, false, true, _) => Some(snap.clone()),
+            (Some(snap), true, true, true, _) => Some(snap.clone()),
+            (Some(snap), true, false, false, true) => Some(snap.clone()),
+            (Some(snap), true, false, false, false)
                 if snap.seq > last_analyzed && snap.seq > last_attempted =>
             {
                 Some(snap.clone())
@@ -520,7 +1194,7 @@ async fn run_sight_worker(
         };
 
         let Some(snap) = target_snap else {
-            // Wait reactively for a new settled frame, manual trigger, resume, or shutdown.
+            // Wait reactively for a new settled frame, spoken transcript, manual trigger, resume, or shutdown.
             tokio::select! {
                 _ = stop_rx.changed() => {
                     if *stop_rx.borrow() {
@@ -535,13 +1209,21 @@ async fn run_sight_worker(
                                 pending_snap = Some(latest);
                             } else {
                                 pending_snap = None;
+                                last_vlm_ocr = None;
                                 ctx.last_attempted_seq.store(0, Ordering::SeqCst);
                             }
                         }
                         Err(_) => break,
                     }
                 }
+                res = transcript_rx.recv() => {
+                    if let Ok(ev) = res {
+                        let fallback = pending_snap.as_ref().map(|s| s.id.clone());
+                        ctx.record_incoming_transcript(ev, fallback);
+                    }
+                }
                 _ = ctx.manual_trigger.notified() => {}
+                _ = ctx.voice_trigger.notified() => {}
                 _ = ctx.resume_notify.notified() => {}
             }
             continue;
@@ -566,6 +1248,12 @@ async fn run_sight_worker(
                         break;
                     }
                 }
+                res = transcript_rx.recv() => {
+                    if let Ok(ev) = res {
+                        let fallback = pending_snap.as_ref().map(|s| s.id.clone());
+                        ctx.record_incoming_transcript(ev, fallback);
+                    }
+                }
                 _ = tokio::time::sleep(YIELD_POLL_INTERVAL) => {}
             }
             continue;
@@ -583,7 +1271,56 @@ async fn run_sight_worker(
             }
         };
 
-        let timeline_snapshot = {
+        // Tier-0 ANE Vision OCR (<80ms, 0% Metal GPU) runs BEFORE Tier-1 VLM on ALL engines.
+        let ocr_text = ctx.analyzer.extract_ocr(image_bytes.clone()).await;
+        if let Some(ref ocr) = ocr_text {
+            ctx.sensory
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .record_ocr(snap.id.clone(), ocr.clone());
+        }
+
+        // Semantic gating: if visual change is minor AND on-device OCR confirms the visible text
+        // is >95% unchanged (and neither forced nor woken by a new voice question), skip Tier-1 VLM!
+        if !forced
+            && !has_new_voice
+            && last_analyzed > 0
+            && should_skip_vlm_semantic(
+                snap.change_score,
+                snap.tile_max_delta,
+                last_vlm_ocr.as_deref(),
+                ocr_text.as_deref(),
+            )
+        {
+            ctx.last_attempted_seq.fetch_max(snap.seq, Ordering::SeqCst);
+            let is_paused_now = ctx.paused_flag.load(Ordering::SeqCst);
+            let is_enabled_now = ctx.enabled_flag.load(Ordering::SeqCst);
+            let has_newer_pending = pending_snap.as_ref().is_some_and(|p| p.seq > snap.seq);
+            ctx.update_state(|st| {
+                st.vlm_skipped_semantic = st.vlm_skipped_semantic.saturating_add(1);
+                st.last_analyzed_seq = st.last_analyzed_seq.max(snap.seq);
+                st.latest_settled_seq = st.latest_settled_seq.max(snap.seq);
+                st.lag_frames = st.latest_settled_seq.saturating_sub(st.last_analyzed_seq);
+                if ocr_text.is_some() {
+                    st.last_ocr_text = ocr_text.clone();
+                }
+                st.status = if !is_enabled_now {
+                    SightStatus::Idle
+                } else if is_paused_now {
+                    SightStatus::Paused
+                } else if st.lag_frames == 0 && !has_newer_pending {
+                    SightStatus::CaughtUp
+                } else {
+                    SightStatus::Analyzing
+                };
+            });
+            if !has_newer_pending {
+                pending_snap = None;
+            }
+            continue;
+        }
+
+        let (timeline_snapshot, utterances_snapshot) = {
             let mut guard = ctx.state.lock().unwrap_or_else(PoisonError::into_inner);
             guard.status = SightStatus::Analyzing;
             if snap.seq > guard.latest_settled_seq {
@@ -593,17 +1330,28 @@ async fn run_sight_worker(
                 .latest_settled_seq
                 .saturating_sub(guard.last_analyzed_seq);
             guard.error = None;
+            if ocr_text.is_some() {
+                guard.last_ocr_text = ocr_text.clone();
+            }
+            guard.vlm_calls = guard.vlm_calls.saturating_add(1);
             let tl = guard.timeline.clone();
+            let utts = ctx
+                .sensory
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .recent_utterances(6);
             let snapshot_state = guard.clone();
             drop(guard);
             ctx.emit(snapshot_state);
-            tl
+            (tl, utts)
         };
 
         let req = SightAnalysisRequest {
             snapshot: snap.clone(),
             image_bytes,
             timeline: timeline_snapshot,
+            ocr_text: ocr_text.clone(),
+            recent_utterances: utterances_snapshot,
             language: ctx.analyzer.learner_language(),
         };
 
@@ -702,12 +1450,19 @@ async fn run_sight_worker(
             Ok(output) => {
                 let elapsed_ms = started.elapsed().as_millis() as u64;
                 let analyzed_at = now_secs();
+                last_vlm_ocr = ocr_text.clone();
+                last_analyzed_voice_seq = last_analyzed_voice_seq.max(current_voice_seq);
                 let beat = SightBeat {
                     seq: snap.seq,
+                    snapshot_id: Some(snap.id.clone()),
                     captured_at: snap.captured_at,
                     observation: output.observation.clone(),
                     verdict: output.verdict,
                 };
+                ctx.sensory
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push_beat(beat.clone());
                 let feedback = SightFeedback {
                     snapshot_id: snap.id.clone(),
                     seq: snap.seq,
@@ -821,11 +1576,32 @@ pub fn build_sight_user_prompt(req: &SightAnalysisRequest, ocr_text: Option<&str
         }
         out.push('\n');
     }
+    if !req.recent_utterances.is_empty() {
+        let non_empty: Vec<&AudioUtterance> = req
+            .recent_utterances
+            .iter()
+            .filter(|u| !u.text.trim().is_empty())
+            .collect();
+        if !non_empty.is_empty() {
+            out.push_str("Recent spoken thoughts from learner (Voice Think-Aloud):\n");
+            for utt in non_empty {
+                match &utt.linked_snapshot_id {
+                    Some(snap_id) => out.push_str(&format!(
+                        "- [{} · screen {}] \"{}\"\n",
+                        utt.source, snap_id, utt.text
+                    )),
+                    None => out.push_str(&format!("- [{}] \"{}\"\n", utt.source, utt.text)),
+                }
+            }
+            out.push('\n');
+        }
+    }
     out.push_str(&format!(
         "Latest settled frame #{} from \"{}\" (change score {}).",
         req.snapshot.seq, req.snapshot.device_name, req.snapshot.change_score
     ));
-    if let Some(ocr) = ocr_text.map(str::trim).filter(|s| !s.is_empty()) {
+    let effective_ocr = ocr_text.or(req.ocr_text.as_deref());
+    if let Some(ocr) = effective_ocr.map(str::trim).filter(|s| !s.is_empty()) {
         let clipped: String = ocr.chars().take(1800).collect();
         out.push_str("\n\nVisible text extracted on-device via OCR:\n");
         out.push_str(&clipped);
@@ -1183,7 +1959,7 @@ async fn analyze_via_omlx(
     }
 
     let system = build_sight_system_prompt(&req.language);
-    let user = build_sight_user_prompt(&req, None);
+    let user = build_sight_user_prompt(&req, req.ocr_text.as_deref());
     let messages = vec![
         ChatCompletionMessage::system(system),
         ChatCompletionMessage::user_multimodal(user, &[data_uri]),
@@ -1191,6 +1967,7 @@ async fn analyze_via_omlx(
 
     let mut cfg = InklingClientConfig::new(base_url, api_key, model)
         .with_thinking(false)
+        .with_priority("background")
         .with_affinity_key("didactum-cast-sight");
     cfg.max_tokens = SIGHT_MAX_TOKENS;
     cfg.temperature = SIGHT_TEMPERATURE;
@@ -1207,30 +1984,17 @@ async fn analyze_via_omlx(
     parse_sight_analysis_output(&resp.content)
 }
 
-async fn extract_ocr_for_cli(bytes: Vec<u8>) -> Option<String> {
-    tokio::task::spawn_blocking(move || {
-        tutor::ocr_image_text(&bytes)
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-    })
-    .await
-    .ok()
-    .flatten()
-}
-
 async fn analyze_via_claude(
     model: String,
     binary_path: Option<PathBuf>,
     req: SightAnalysisRequest,
     cancel: CancelToken,
 ) -> Result<SightAnalysisOutput, SightAnalyzeError> {
-    let ocr = extract_ocr_for_cli(req.image_bytes.clone()).await;
     if cancel.is_cancelled() {
         return Err(SightAnalyzeError::Cancelled);
     }
     let system = build_sight_system_prompt(&req.language);
-    let user = build_sight_user_prompt(&req, ocr.as_deref());
+    let user = build_sight_user_prompt(&req, req.ocr_text.as_deref());
     let chat_req = crate::claude_cli::ClaudeChatRequest {
         prompt: user,
         system_prompt: Some(system),
@@ -1258,12 +2022,11 @@ async fn analyze_via_agy(
     req: SightAnalysisRequest,
     cancel: CancelToken,
 ) -> Result<SightAnalysisOutput, SightAnalyzeError> {
-    let ocr = extract_ocr_for_cli(req.image_bytes.clone()).await;
     if cancel.is_cancelled() {
         return Err(SightAnalyzeError::Cancelled);
     }
     let system = build_sight_system_prompt(&req.language);
-    let user = build_sight_user_prompt(&req, ocr.as_deref());
+    let user = build_sight_user_prompt(&req, req.ocr_text.as_deref());
     let chat_req = crate::agy::AgyChatRequest {
         prompt: format!("{system}\n\n{user}"),
         model,
@@ -1288,5 +2051,12 @@ fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
         .unwrap_or(0)
 }

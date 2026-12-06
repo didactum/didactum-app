@@ -22,7 +22,8 @@ pub use error::TutorError;
 pub use docx::{extract_docx_text, MAX_DOCX_INFLATED_BYTES};
 pub use media::{
     extract_pdf, frame_luma_grid, is_docx, normalize_image_to_jpeg, ocr_image_text,
-    process_attachment, AttachmentKind, PdfExtraction, ProcessedAttachment, DOCX_MIME,
+    process_attachment, speech_recognition_available, AttachmentKind, PdfExtraction,
+    ProcessedAttachment, DOCX_MIME,
 };
 pub use prompt::{
     build_system_prompt, build_system_prompt_for_turn, build_system_prompt_with_profile,

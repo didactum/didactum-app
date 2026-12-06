@@ -7,15 +7,19 @@ use didactum_desktop_lib::cast::{
     CastReceiver, CastSnapshot, ENV_CAST_BIND, ENV_CAST_NO_DISCOVERY, MAJOR_SCENE_JUMP_BITS,
 };
 use didactum_desktop_lib::cast_sight::{
-    parse_sight_analysis_output, BoxFuture, CastSightEngine, SightAnalysisOutput,
-    SightAnalysisRequest, SightAnalyzeError, SightAnalyzer, SightBeat, SightStatus, SightVerdict,
-    MAX_TIMELINE_BEATS,
+    build_sight_user_prompt, ocr_jaccard, parse_sight_analysis_output, should_skip_vlm_semantic,
+    AppSightAnalyzer, AudioChunk, AudioGate, AudioGateEvent, AudioTranscriber,
+    AudioTranscriberError, BoxFuture, CastSightEngine, PlatformAudioTranscriber, SensoryTimeline,
+    SightAnalysisOutput, SightAnalysisRequest, SightAnalyzeError, SightAnalyzer, SightBeat,
+    SightStatus, SightVerdict, AUDIO_SOURCE_CAST_SENDER, MAX_TIMELINE_BEATS,
 };
 use didactum_desktop_lib::commands::dispatch_command;
 use didactum_desktop_lib::state::{AppState, AppStateConfig};
 use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::sync::Notify;
-use tutor::CancelToken;
+use tutor::{CancelToken, ChatCompletionMessage, InklingClient, InklingClientConfig};
 
 static TEST_ENV_INIT: Once = Once::new();
 
@@ -108,6 +112,15 @@ fn make_slide_bytes(seed: u8) -> Vec<u8> {
 }
 
 fn write_synthetic_snapshot(dir: &Path, seq: u64, change_score: u32) -> CastSnapshot {
+    write_synthetic_snapshot_with_tile(dir, seq, change_score, 0)
+}
+
+fn write_synthetic_snapshot_with_tile(
+    dir: &Path,
+    seq: u64,
+    change_score: u32,
+    tile_max_delta: u8,
+) -> CastSnapshot {
     let bytes = make_slide_bytes((seq as u8).wrapping_mul(13).wrapping_add(5));
     let path = dir.join(format!("snap-{seq:05}.png"));
     std::fs::write(&path, &bytes).expect("write synthetic snapshot");
@@ -119,6 +132,7 @@ fn write_synthetic_snapshot(dir: &Path, seq: u64, change_score: u32) -> CastSnap
         mime_type: "image/png".to_string(),
         size_bytes: bytes.len(),
         change_score,
+        tile_max_delta,
         path: path.display().to_string(),
         width: Some(32),
         height: Some(32),
@@ -128,6 +142,8 @@ fn write_synthetic_snapshot(dir: &Path, seq: u64, change_score: u32) -> CastSnap
 struct MockCall {
     seq: u64,
     timeline: Vec<SightBeat>,
+    ocr_text: Option<String>,
+    prompt: String,
 }
 
 struct MockAnalyzer {
@@ -138,6 +154,7 @@ struct MockAnalyzer {
     yield_flag: AtomicBool,
     in_flight: AtomicUsize,
     max_concurrent: AtomicUsize,
+    ocr_override: Mutex<Option<String>>,
 }
 
 impl MockAnalyzer {
@@ -150,7 +167,12 @@ impl MockAnalyzer {
             yield_flag: AtomicBool::new(false),
             in_flight: AtomicUsize::new(0),
             max_concurrent: AtomicUsize::new(0),
+            ocr_override: Mutex::new(None),
         })
+    }
+
+    fn set_ocr_override(&self, text: Option<&str>) {
+        *self.ocr_override.lock().unwrap() = text.map(str::to_string);
     }
 
     fn analyzed_seqs(&self) -> Vec<u64> {
@@ -167,6 +189,11 @@ impl SightAnalyzer for MockAnalyzer {
         self.yield_flag.load(Ordering::SeqCst)
     }
 
+    fn extract_ocr<'a>(&'a self, _image_bytes: Vec<u8>) -> BoxFuture<'a, Option<String>> {
+        let ocr = self.ocr_override.lock().unwrap().clone();
+        Box::pin(async move { ocr })
+    }
+
     fn analyze<'a>(
         &'a self,
         req: SightAnalysisRequest,
@@ -177,9 +204,12 @@ impl SightAnalyzer for MockAnalyzer {
             self.max_concurrent.fetch_max(current, Ordering::SeqCst);
 
             let seq = req.snapshot.seq;
+            let prompt = build_sight_user_prompt(&req, req.ocr_text.as_deref());
             self.calls.lock().unwrap().push(MockCall {
                 seq,
                 timeline: req.timeline.clone(),
+                ocr_text: req.ocr_text.clone(),
+                prompt,
             });
             self.started_notify.notify_waiters();
 
@@ -559,11 +589,14 @@ async fn pause_resume_foreground_yield_and_strict_offline_mode_safety() {
 
     wait_for(Duration::from_secs(2), || {
         let st = state.cast_sight.status();
-        // Either offline_unavailable (when no oMLX is auto-discovered on host) or caught_up/error
-        // if a local oMLX server happened to be running on the developer's Mac.
+        // Either offline_unavailable (when no oMLX is auto-discovered on host) or
+        // analyzing/caught_up/error if a local oMLX server happened to be running on the Mac.
         st.status == SightStatus::OfflineUnavailable
             || (state.omlx.base_url().is_some()
-                && matches!(st.status, SightStatus::CaughtUp | SightStatus::Error))
+                && matches!(
+                    st.status,
+                    SightStatus::Analyzing | SightStatus::CaughtUp | SightStatus::Error
+                ))
     })
     .await;
 
@@ -602,4 +635,410 @@ async fn pause_resume_foreground_yield_and_strict_offline_mode_safety() {
     state.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&app_dir);
+}
+
+#[tokio::test]
+async fn semantic_ocr_gating_skips_vlm_on_unchanged_ocr_and_fires_on_change() {
+    init_test_env();
+    let dir = temp_dir("semantic-gate");
+    let (tx, _rx) = tokio::sync::broadcast::channel(128);
+    let receiver = Arc::new(CastReceiver::new(dir.join("cast_snapshots"), tx.clone()));
+    let engine = CastSightEngine::new(Arc::clone(&receiver), tx);
+    let mock = MockAnalyzer::new(Duration::from_millis(0));
+    mock.set_ocr_override(Some("2x + 4 = 10\n2x = 6\nx = 3"));
+    engine.start(mock.clone()).await;
+
+    // Frame #1: initial analysis always invokes Tier-1 VLM.
+    let s1 = write_synthetic_snapshot_with_tile(&dir, 1, 64, 255);
+    receiver.publish_settled_snapshot(s1);
+    wait_for(Duration::from_secs(1), || {
+        let st = engine.status();
+        st.last_analyzed_seq == 1 && st.status == SightStatus::CaughtUp
+    })
+    .await;
+
+    // Frame #2: minor visual jitter (change_score < 12, tile_max_delta < 18) with identical OCR (>0.95 Jaccard)
+    // MUST skip Tier-1 VLM (`vlm_calls == 1`, `vlm_skipped_semantic >= 1`).
+    let s2 = write_synthetic_snapshot_with_tile(&dir, 2, 8, 10);
+    receiver.publish_settled_snapshot(s2);
+    wait_for(Duration::from_secs(1), || {
+        let st = engine.status();
+        st.last_analyzed_seq == 2 && st.status == SightStatus::CaughtUp
+    })
+    .await;
+
+    let st_after_skip = engine.status();
+    assert_eq!(st_after_skip.vlm_calls, 1, "unchanged OCR should skip Tier-1 VLM");
+    assert!(
+        st_after_skip.vlm_skipped_semantic >= 1,
+        "expected vlm_skipped_semantic >= 1, got {}",
+        st_after_skip.vlm_skipped_semantic
+    );
+    assert_eq!(mock.analyzed_seqs(), vec![1]);
+    assert_eq!(
+        mock.calls.lock().unwrap()[0].ocr_text.as_deref(),
+        Some("2x + 4 = 10\n2x = 6\nx = 3")
+    );
+
+    // Frame #3: OCR text changes (even with low visual score) -> MUST NOT skip VLM!
+    mock.set_ocr_override(Some("2x - 4 = 10\n2x = 14\nx = 7"));
+    let s3 = write_synthetic_snapshot_with_tile(&dir, 3, 7, 9);
+    receiver.publish_settled_snapshot(s3);
+    wait_for(Duration::from_secs(1), || {
+        let st = engine.status();
+        st.last_analyzed_seq == 3 && st.status == SightStatus::CaughtUp
+    })
+    .await;
+
+    let st_after_change = engine.status();
+    assert_eq!(st_after_change.vlm_calls, 2);
+    assert_eq!(mock.analyzed_seqs(), vec![1, 3]);
+
+    // Boundary checks on pure predicate (mutation-testable guardrails).
+    assert!(should_skip_vlm_semantic(11, 17, Some("a b c d"), Some("a b c d")));
+    assert!(!should_skip_vlm_semantic(12, 17, Some("a b c d"), Some("a b c d")));
+    assert!(!should_skip_vlm_semantic(11, 18, Some("a b c d"), Some("a b c d")));
+    assert!(!should_skip_vlm_semantic(5, 5, Some("x - 3 = 0"), Some("x + 3 = 0")));
+    assert!((ocr_jaccard("a b c", "a b c") - 1.0).abs() < 1e-6);
+    assert_eq!(ocr_jaccard("", ""), 0.0);
+
+    engine.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+async fn spawn_header_capturing_omlx_mock() -> (String, Arc<Mutex<Vec<(String, String)>>>, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock omlx");
+    let addr = listener.local_addr().expect("mock omlx addr");
+    let captured: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_task = Arc::clone(&captured);
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let cap = Arc::clone(&captured_task);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 64 * 1024];
+                let mut total = 0usize;
+                loop {
+                    let Ok(n) = stream.read(&mut buf[total..]).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                    if let Some(pos) = buf[..total].windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..pos]).into_owned();
+                        let content_len: usize = head
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim().eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        let body_start = pos + 4;
+                        while total < body_start + content_len {
+                            if total >= buf.len() {
+                                buf.resize(buf.len() * 2, 0);
+                            }
+                            let Ok(m) = stream.read(&mut buf[total..]).await else {
+                                return;
+                            };
+                            if m == 0 {
+                                break;
+                            }
+                            total += m;
+                        }
+                        let mut priority = String::new();
+                        let mut path = String::new();
+                        for (idx, line) in head.lines().enumerate() {
+                            if idx == 0 {
+                                path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                            } else if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("x-omlx-priority") {
+                                    priority = v.trim().to_string();
+                                }
+                            }
+                        }
+                        cap.lock().unwrap().push((path.clone(), priority));
+
+                        if path.starts_with("/v1/models") {
+                            let body = r#"{"data":[{"id":"mock-vlm"}]}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        } else {
+                            let sse = concat!(
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"verdict\\\":\\\"on_track\\\",\\\"headline\\\":\\\"Good step\\\",\\\"feedback\\\":\\\"Your algebra looks clean.\\\",\\\"observation\\\":\\\"Solved step 1.\\\"}\"}}]}\n\n",
+                                "data: [DONE]\n\n"
+                            );
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                sse.len(),
+                                sse
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                        let _ = stream.shutdown().await;
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    (format!("http://{addr}"), captured, handle)
+}
+
+#[tokio::test]
+async fn cast_sight_sends_background_priority_while_interactive_chat_sends_interactive() {
+    init_test_env();
+    let (mock_url, captured, server_handle) = spawn_header_capturing_omlx_mock().await;
+
+    // 1. Interactive chat client MUST send `x-omlx-priority: interactive`.
+    let interactive_client = InklingClient::new(InklingClientConfig::new(
+        mock_url.clone(),
+        "test-key",
+        "mock-vlm",
+    ));
+    interactive_client
+        .stream_chat_completion(
+            &[ChatCompletionMessage::user_text("Explain derivatives")],
+            &[],
+            &CancelToken::new(),
+            |_| {},
+        )
+        .await
+        .expect("interactive completion");
+
+    // 2. Proactive `cast_sight` (`AppSightAnalyzer`) MUST send `x-omlx-priority: background`.
+    let app_dir = temp_dir("priority-app");
+    let state = Arc::new(
+        AppState::init(AppStateConfig {
+            data_dir: app_dir.clone(),
+            extra_app_origins: Vec::new(),
+            external_omlx_url: Some(mock_url.clone()),
+            external_omlx_api_key: Some("test-key".to_string()),
+            omlx_binary_override: None,
+        })
+        .await
+        .expect("init AppState"),
+    );
+    let _ = dispatch_command(
+        &state,
+        "update_settings",
+        json!({ "offlineMode": true, "activeModel": "mock-vlm" }),
+    )
+    .await
+    .expect("set activeModel");
+
+    let snap = write_synthetic_snapshot_with_tile(&app_dir, 1, 64, 255);
+    let image_bytes = std::fs::read(&snap.path).expect("read snap bytes");
+    let analyzer = AppSightAnalyzer::new(Arc::downgrade(&state));
+    let out = analyzer
+        .analyze(
+            SightAnalysisRequest {
+                snapshot: snap,
+                image_bytes,
+                timeline: Vec::new(),
+                ocr_text: Some("y = x^2".to_string()),
+                recent_utterances: Vec::new(),
+                language: "English".to_string(),
+            },
+            CancelToken::new(),
+        )
+        .await
+        .expect("cast sight analyze via omlx");
+    assert_eq!(out.verdict, SightVerdict::OnTrack);
+
+    let completion_priorities: Vec<String> = captured
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(path, _)| path == "/v1/chat/completions")
+        .map(|(_, prio)| prio.clone())
+        .collect();
+    assert_eq!(
+        completion_priorities,
+        vec!["interactive".to_string(), "background".to_string()],
+        "interactive chat must send 'interactive' and cast_sight must send 'background'"
+    );
+
+    state.shutdown().await;
+    server_handle.abort();
+    let _ = std::fs::remove_dir_all(&app_dir);
+}
+
+#[tokio::test]
+async fn audio_gate_vad_sensory_timeline_linkage_and_voice_screen_fusion() {
+    init_test_env();
+    // 1. AudioGate 650ms energy + ZCR VAD framing: speech vs silence.
+    let mut gate = AudioGate::new();
+    let sr = 16_000u32;
+    let frame_samples = 1_600usize; // 100ms chunks
+    let silence = vec![0.0f32; frame_samples];
+
+    // Pure silence stays Silence.
+    assert_eq!(
+        gate.push(&AudioChunk {
+            sample_rate_hz: sr,
+            timestamp_ms: 0,
+            samples: silence.clone(),
+        }),
+        AudioGateEvent::Silence
+    );
+
+    // 440 Hz sine wave (clear speech-band RMS & ZCR ~0.055) triggers SpeechActive.
+    let speech: Vec<f32> = (0..frame_samples)
+        .map(|i| {
+            let t = i as f32 / sr as f32;
+            0.25 * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
+        })
+        .collect();
+    for step in 0..3 {
+        let ev = gate.push(&AudioChunk {
+            sample_rate_hz: sr,
+            timestamp_ms: 100 + step * 100,
+            samples: speech.clone(),
+        });
+        assert!(
+            matches!(ev, AudioGateEvent::SpeechActive { started_at_ms: 100, .. }),
+            "expected SpeechActive for speech chunk, got {ev:?}"
+        );
+    }
+
+    // 500ms of silence (< 650ms hang time) keeps speech active.
+    for step in 0..5 {
+        let ev = gate.push(&AudioChunk {
+            sample_rate_hz: sr,
+            timestamp_ms: 400 + step * 100,
+            samples: silence.clone(),
+        });
+        assert!(
+            matches!(ev, AudioGateEvent::SpeechActive { .. }),
+            "silence under 650ms must not prematurely close utterance"
+        );
+    }
+
+    // Crossing >= 650ms silence emits UtteranceComplete with exact speech boundaries.
+    let completed = gate.push(&AudioChunk {
+        sample_rate_hz: sr,
+        timestamp_ms: 1_000,
+        samples: silence.clone(),
+    });
+    match completed {
+        AudioGateEvent::UtteranceComplete {
+            started_at_ms,
+            ended_at_ms,
+            sample_rate_hz,
+            samples,
+        } => {
+            assert_eq!(started_at_ms, 100);
+            assert_eq!(ended_at_ms, 400);
+            assert_eq!(sample_rate_hz, sr);
+            assert!(!samples.is_empty());
+        }
+        other => panic!("expected UtteranceComplete after 650ms silence, got {other:?}"),
+    }
+
+    // 2. SensoryTimeline links AudioUtterance to concurrent snapshot_id & fuses into Sight prompt.
+    let mut timeline = SensoryTimeline::new();
+    timeline.push_beat(SightBeat {
+        seq: 1,
+        snapshot_id: Some("snap-42".to_string()),
+        captured_at: 1_700_000_001,
+        observation: "Learner wrote -2(x - 3) = -2x - 6".to_string(),
+        verdict: SightVerdict::Misconception,
+    });
+    let utt = timeline.record_utterance(
+        AUDIO_SOURCE_CAST_SENDER,
+        "wait, why did that sign flip?",
+        1_000,
+        2_400,
+        true,
+        None,
+    );
+    assert_eq!(utt.linked_snapshot_id.as_deref(), Some("snap-42"));
+    assert_eq!(utt.seq, 1);
+
+    let dir = temp_dir("voice-fusion");
+    let (tx, _rx) = tokio::sync::broadcast::channel(128);
+    let receiver = Arc::new(CastReceiver::new(dir.join("cast_snapshots"), tx.clone()));
+    let engine = CastSightEngine::new(Arc::clone(&receiver), tx);
+    let mock = MockAnalyzer::new(Duration::from_millis(0));
+    mock.set_ocr_override(Some("-2(x - 3) = -2x - 6"));
+    engine.start(mock.clone()).await;
+
+    // Publish settled snapshot #1, wait for initial Sight pass.
+    let s1 = write_synthetic_snapshot_with_tile(&dir, 1, 64, 255);
+    receiver.publish_settled_snapshot(s1);
+    wait_for(Duration::from_secs(1), || engine.status().last_analyzed_seq == 1).await;
+
+    // Speak a think-aloud question via CastReceiver::ingest_transcript (same path as POST /api/cast/transcript):
+    // must link to "snap-1", wake Sight even with unchanged screen, and fuse voice + OCR in prompt!
+    receiver
+        .ingest_transcript(
+            "Student iPad",
+            AUDIO_SOURCE_CAST_SENDER,
+            "wait, why did that sign flip?",
+            true,
+            10_000,
+            11_500,
+        )
+        .expect("ingest transcript");
+
+    wait_for(Duration::from_secs(2), || mock.calls.lock().unwrap().len() >= 2).await;
+
+    let st = engine.status();
+    assert_eq!(st.recent_utterances.len(), 1);
+    assert_eq!(st.recent_utterances[0].linked_snapshot_id.as_deref(), Some("snap-1"));
+    assert!(st.recent_utterances[0].text.contains("sign flip"));
+
+    let fused_prompt = mock.calls.lock().unwrap()[1].prompt.clone();
+    assert!(
+        fused_prompt.contains("wait, why did that sign flip?"),
+        "sight prompt must include recent spoken utterance: {fused_prompt}"
+    );
+    assert!(
+        fused_prompt.contains("-2(x - 3) = -2x - 6"),
+        "sight prompt must include Tier-0 OCR text: {fused_prompt}"
+    );
+
+    // 3. t=0 live frame fallback: clear disk snapshots while keeping live frame -> sight_snapshots_for_turn still returns immediately!
+    receiver
+        .ingest_frame("Student iPad", Some("image/png"), make_slide_bytes(99))
+        .expect("ingest live frame");
+    receiver.clear_snapshots();
+    assert!(receiver.list_snapshots().is_empty());
+    let fallback = receiver.sight_snapshots_for_turn(false);
+    assert!(
+        fallback.is_some(),
+        "sight_snapshots_for_turn must fall back to latest live frame at t=0 / empty snapshots"
+    );
+
+    engine.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn missing_info_plist_key_in_test_binary_returns_unavailable_without_crashing() {
+    let transcriber = PlatformAudioTranscriber::new();
+    assert!(
+        !transcriber.is_available(),
+        "test binary has no Info.plist TCC usage keys, so speech availability must be false"
+    );
+    let res = transcriber
+        .transcribe(vec![0.1, -0.1, 0.2, -0.2], 16_000, "en-US".to_string())
+        .await;
+    assert!(
+        matches!(res, Err(AudioTranscriberError::Unavailable(_))),
+        "missing Info.plist key must return AudioTranscriberError::Unavailable cleanly, got {res:?}"
+    );
 }

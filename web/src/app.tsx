@@ -19,7 +19,7 @@ import { StudioMenu } from './components/StudioMenu';
 import { IconButton, notify, Toasts } from './components/ui';
 import { consumeHotReloadState, useHotUpdateReload } from './hooks/useAppUpdate';
 import { useChat } from './hooks/useChat';
-import { detectLocale, hasChosenLocale, isRtl, type Locale, matchLocale, setLocale, t, useLocale } from './i18n';
+import { detectLocale, hasChosenLocale, isRtl, type Locale, matchLocale, setLocale, t, tn, useLocale } from './i18n';
 import { activeCli, detectUnified, type Engines, fetchEngines, tutorName as engineTutorName } from './lib/engines';
 import { aiStatus } from './lib/format';
 import { applyTheme, readPref, storedTheme, writePref } from './lib/prefs';
@@ -161,6 +161,9 @@ function Studio(props: StudioProps) {
   const [cast, setCast] = useState<CastStatus | null>(null);
   const [castStageOpen, setCastStageOpen] = useState(false);
   const [castFrameTick, setCastFrameTick] = useState(0);
+  const [unreadCoachNotes, setUnreadCoachNotes] = useState(0);
+  const castWasConnectedRef = useRef(false);
+  const lastCoachNoteKeyRef = useRef<string | null>(null);
   const locked = kiosk?.active === true;
   const { onKiosk } = props;
   useEffect(() => {
@@ -456,12 +459,36 @@ function Studio(props: StudioProps) {
         airdropWarning: ({ message }) => notify(message, 'bad'),
         castStatus: (next) => {
           setCast(next);
-          if (!next.running) setCastStageOpen(false);
+          if (!next.running) {
+            setCastStageOpen(false);
+            castWasConnectedRef.current = false;
+            setUnreadCoachNotes(0);
+          } else if (!next.connectedDevice) {
+            castWasConnectedRef.current = false;
+          }
         },
         castFrame: () => {
           setCastFrameTick((n) => n + 1);
-          setMode('studio');
-          setCastStageOpen(true);
+          // Focus-safe: never hijack an active ExplainerStage, ReviewDeck, or ConceptGraph.
+          // Only auto-open CastStage on the initial idle -> connected transition when idle in Studio.
+          const isInitialConnect = !castWasConnectedRef.current;
+          castWasConnectedRef.current = true;
+          if (isInitialConnect && modeRef.current === 'studio' && targetRef.current === null) {
+            setCastStageOpen(true);
+            setUnreadCoachNotes(0);
+          }
+        },
+        castSightUpdate: (next) => {
+          const fb = next.currentFeedback;
+          if (!fb) return;
+          const key = `${fb.seq}:${fb.analyzedAt}`;
+          if (lastCoachNoteKeyRef.current === key) return;
+          lastCoachNoteKeyRef.current = key;
+          const viewingCast =
+            modeRef.current === 'studio' && targetRef.current === null && castStageOpenRef.current;
+          if (!viewingCast) {
+            setUnreadCoachNotes((n) => n + 1);
+          }
         },
         languageChanged: ({ locale: next }) => {
           const matched = matchLocale(next);
@@ -698,6 +725,22 @@ function Studio(props: StudioProps) {
   const onStage =
     target && explainer && (explainer.id === target.idOrSlug || explainer.slug === target.idOrSlug) ? explainer : null;
 
+  const viewingCastStage = mode === 'studio' && target === null && castStageOpen && cast?.running === true;
+  const openCastStageFromPill = useCallback(() => {
+    setMode('studio');
+    modeRef.current = 'studio';
+    closeExplainer();
+    setCastStageOpen(true);
+    castStageOpenRef.current = true;
+    setUnreadCoachNotes(0);
+  }, [closeExplainer]);
+
+  useEffect(() => {
+    if (viewingCastStage && unreadCoachNotes > 0) {
+      setUnreadCoachNotes(0);
+    }
+  }, [viewingCastStage, unreadCoachNotes]);
+
   return (
     <div class={`app ${railCollapsed ? 'rail-collapsed' : ''} ${focused ? 'focused' : ''} ${locked ? 'kiosk' : ''}`}>
       <header class="titlebar" data-tauri-drag-region>
@@ -705,6 +748,21 @@ function Studio(props: StudioProps) {
         <p class="titlebar-title" data-tauri-drag-region dir="auto">
           {mode === 'review' ? t('app.review') : mode === 'graph' ? t('app.conceptGraph') : (onStage?.title ?? t('app.studio'))}
         </p>
+        {cast?.running && !viewingCastStage && (
+          <button
+            type="button"
+            class={`cast-presence-pill ${unreadCoachNotes > 0 ? 'has-notes' : ''}`}
+            onClick={openCastStageFromPill}
+            title={t('cast.openStage')}
+          >
+            <span class="cast-dot" />
+            <span>
+              {unreadCoachNotes > 0
+                ? tn('cast.presenceNotes', unreadCoachNotes)
+                : t('cast.presenceLive')}
+            </span>
+          </button>
+        )}
         {locked && (
           <button type="button" class="kiosk-pill" onClick={toggleKiosk} title={t('app.kioskUnlockTitle')}>
             <Icon name="lock" size={12} />
@@ -796,6 +854,7 @@ function Studio(props: StudioProps) {
               onThinking={changeThinking}
               agyActive={cliActive}
               agyOfflineBlocked={cliActive && offlineMode}
+              castActive={cast?.running === true}
             />
             <div
               class="splitter"

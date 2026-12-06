@@ -21,5 +21,11 @@
 	</array>
 	<key>CFBundleAllowMixedLocalizations</key>
 	<true/>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Didactum uses on-device speech recognition when you enable Think Aloud so your tutor can hear your questions alongside your screen.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Didactum uses the microphone only when you turn on Voice Think-Aloud to speak questions while studying.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Didactum discovers and receives local Wi-Fi screen casts (Web Cast, AirPlay, and DIAL) from your nearby study devices.</string>
 </dict>
 </plist>

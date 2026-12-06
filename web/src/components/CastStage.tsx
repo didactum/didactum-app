@@ -7,14 +7,17 @@ import {
   errorText,
   getCastSightStatus,
   listCastSnapshots,
+  recordCastTranscript,
   setCastSightPaused,
   subscribeEvents,
 } from '../api';
-import { type MessageKey, t, useLocale } from '../i18n';
+import { useVoiceInput } from '../hooks/useVoiceInput';
+import { type MessageKey, t, tn, useLocale } from '../i18n';
 import type {
   CastSightState,
   CastSnapshot,
   CastStatus,
+  SightBeat,
   SightVerdict,
 } from '../types';
 import { Icon } from './Icons';
@@ -45,16 +48,46 @@ function verdictLabel(verdict: SightVerdict): string {
   return t(`cast.sightVerdict.${verdict}` as MessageKey);
 }
 
+function firstSentence(text: string): string {
+  const trimmed = text.trim();
+  const match = trimmed.match(/^[^.!?\n]+[.!?]/);
+  return match ? match[0].trim() : trimmed;
+}
+
 export function CastStage(props: CastStageProps) {
-  useLocale();
+  const locale = useLocale();
   const { status, frameTick } = props;
   const [snapshots, setSnapshots] = useState<CastSnapshot[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedBeat, setSelectedBeat] = useState<SightBeat | null>(null);
   const [capturing, setCapturing] = useState(false);
   const [copied, setCopied] = useState(false);
   const [sight, setSight] = useState<CastSightState | null>(null);
+  const [coachVoiceOn, setCoachVoiceOn] = useState(false);
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const lastSpokenKeyRef = useRef<string | null>(null);
+
+  const voice = useVoiceInput({
+    lang: locale,
+    onTranscript: (text, isFinal, startedAtMs, endedAtMs) => {
+      void recordCastTranscript({
+        text,
+        source: 'local_mic',
+        isFinal,
+        startedAtMs,
+        endedAtMs,
+      }).catch(() => {});
+    },
+    onError: () => {
+      notify(t('chat.micUnavailable'), 'bad');
+    },
+  });
+
+  const speechSynthAvailable =
+    typeof window !== 'undefined' &&
+    typeof window.speechSynthesis !== 'undefined' &&
+    typeof window.SpeechSynthesisUtterance === 'function';
 
   const loopbackBaseUrl = status.loopbackBaseUrl;
   const streamToken = status.streamToken;
@@ -151,6 +184,51 @@ export function CastStage(props: CastStageProps) {
     return () => window.clearInterval(timer);
   }, [sight?.lastAnalyzedAt]);
 
+  // Calm on-device Coach Voice (OFF by default, zero cloud, non-intrusive):
+  // speaks a concise 1-sentence coaching nudge when Sight spots a misconception, nudge, or milestone.
+  useEffect(() => {
+    if (!coachVoiceOn || !speechSynthAvailable) {
+      if (speechSynthAvailable) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch {
+          // Ignore WebKit speechSynthesis errors.
+        }
+      }
+      return;
+    }
+    const fb = sight?.currentFeedback;
+    if (!fb) return;
+    const key = `${fb.seq}:${fb.analyzedAt}`;
+    if (lastSpokenKeyRef.current === key) return;
+    lastSpokenKeyRef.current = key;
+    if (fb.verdict !== 'misconception' && fb.verdict !== 'nudge' && fb.verdict !== 'milestone') {
+      return;
+    }
+    try {
+      window.speechSynthesis.cancel();
+      const line = `${fb.headline}. ${firstSentence(fb.feedback)}`;
+      const utt = new window.SpeechSynthesisUtterance(line);
+      utt.lang = locale;
+      utt.rate = 1.0;
+      window.speechSynthesis.speak(utt);
+    } catch {
+      // Never crash if speech synthesis is unavailable.
+    }
+  }, [coachVoiceOn, speechSynthAvailable, sight?.currentFeedback, locale]);
+
+  useEffect(() => {
+    return () => {
+      if (speechSynthAvailable) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch {
+          // Ignore cleanup errors.
+        }
+      }
+    };
+  }, [speechSynthAvailable]);
+
   const handleCapture = async () => {
     if (capturing) return;
     setCapturing(true);
@@ -170,9 +248,34 @@ export function CastStage(props: CastStageProps) {
       await clearCastSnapshots();
       setSnapshots([]);
       setSelectedId(null);
+      setSelectedBeat(null);
     } catch (error) {
       notify(errorText(error), 'bad');
     }
+  };
+
+  const handleSelectMoment = (beat: SightBeat) => {
+    const matched =
+      (beat.snapshotId ? snapshots.find((s) => s.id === beat.snapshotId) : undefined) ??
+      snapshots.find((s) => s.seq === beat.seq) ??
+      null;
+    if (matched) {
+      if (selectedId === matched.id) {
+        setSelectedId(null);
+        setSelectedBeat(null);
+      } else {
+        setSelectedId(matched.id);
+        setSelectedBeat(beat);
+      }
+    } else {
+      setSelectedBeat(beat);
+    }
+  };
+
+  const handleAskSelectedMoment = (snap: CastSnapshot | null, beat: SightBeat | null) => {
+    const seq = beat?.seq ?? snap?.seq ?? 1;
+    const observation = beat?.observation ?? t('cast.viewingSnapshot', { seq });
+    props.onAskAboutScreen(t('cast.askMomentPrompt', { seq, observation }));
   };
 
   const handleCopyUrl = async () => {
@@ -245,11 +348,21 @@ export function CastStage(props: CastStageProps) {
 
   const feedback = sight?.currentFeedback ?? null;
   const timeline = sight?.timeline ?? [];
+  const recentUtterances = sight?.recentUtterances ?? [];
+  const latestUtterance = recentUtterances[recentUtterances.length - 1] ?? null;
   const sightStatus = sight?.status ?? (status.sightEnabled ? 'watching' : 'idle');
   const isPaused = sightStatus === 'paused';
   const isAnalyzing = sightStatus === 'analyzing';
   const showCoachCard =
-    status.sightEnabled || feedback !== null || timeline.length > 0 || Boolean(sight?.error);
+    status.sightEnabled ||
+    feedback !== null ||
+    timeline.length > 0 ||
+    recentUtterances.length > 0 ||
+    Boolean(sight?.error);
+
+  const freshnessAge = sight?.lastAnalyzedAt
+    ? formatFreshnessAge(sight.lastAnalyzedAt, nowSec)
+    : t('cast.sightJustNow');
 
   const statusBadgeClass =
     sightStatus === 'caught_up'
@@ -263,11 +376,9 @@ export function CastStage(props: CastStageProps) {
   const statusBadgeText = (() => {
     switch (sightStatus) {
       case 'caught_up':
-        return t('cast.sightCaughtUp', {
-          age: sight?.lastAnalyzedAt
-            ? formatFreshnessAge(sight.lastAnalyzedAt, nowSec)
-            : t('cast.sightJustNow'),
-        });
+        return timeline.length > 0
+          ? tn('cast.sightArc', timeline.length, { age: freshnessAge })
+          : t('cast.sightCaughtUp', { age: freshnessAge });
       case 'analyzing':
         return t('cast.sightViewing');
       case 'paused':
@@ -340,9 +451,26 @@ export function CastStage(props: CastStageProps) {
             />
             <div class="cast-overlay-bar">
               <span>{t('cast.viewingSnapshot', { seq: selectedSnap.seq })}</span>
-              <button type="button" class="button small" onClick={() => setSelectedId(null)}>
-                {t('cast.backToLive')}
-              </button>
+              <div class="cast-overlay-actions">
+                <button
+                  type="button"
+                  class="button small primary"
+                  onClick={() => handleAskSelectedMoment(selectedSnap, selectedBeat)}
+                >
+                  <Icon name="spark" size={12} />
+                  <span>{t('cast.askMoment', { tutor: props.tutorName })}</span>
+                </button>
+                <button
+                  type="button"
+                  class="button small"
+                  onClick={() => {
+                    setSelectedId(null);
+                    setSelectedBeat(null);
+                  }}
+                >
+                  {t('cast.backToLive')}
+                </button>
+              </div>
             </div>
           </div>
         ) : showLiveMjpeg && liveMjpegUrl ? (
@@ -401,6 +529,37 @@ export function CastStage(props: CastStageProps) {
               </span>
             </div>
             <div class="cast-sight-controls">
+              <button
+                type="button"
+                class={`button small ghost ${voice.listening ? 'mic-active' : ''}`}
+                aria-pressed={voice.listening}
+                disabled={!voice.supported}
+                title={voice.supported ? t('cast.thinkAloudTitle') : t('chat.micUnavailable')}
+                onClick={voice.toggle}
+              >
+                <Icon name="mic" size={13} />
+                <span>{voice.listening ? t('cast.thinkAloudOn') : t('cast.thinkAloud')}</span>
+              </button>
+              {speechSynthAvailable && (
+                <button
+                  type="button"
+                  class={`button small ghost ${coachVoiceOn ? 'voice-active' : ''}`}
+                  aria-pressed={coachVoiceOn}
+                  title={t('cast.coachVoiceTitle')}
+                  onClick={() => {
+                    setCoachVoiceOn((on) => {
+                      const next = !on;
+                      if (next && feedback) {
+                        lastSpokenKeyRef.current = `${feedback.seq}:${feedback.analyzedAt}`;
+                      }
+                      return next;
+                    });
+                  }}
+                >
+                  <Icon name="volume" size={13} />
+                  <span>{coachVoiceOn ? t('cast.coachVoiceOn') : t('cast.coachVoice')}</span>
+                </button>
+              )}
               <button
                 type="button"
                 class="button small ghost"
@@ -475,18 +634,62 @@ export function CastStage(props: CastStageProps) {
             </p>
           )}
 
+          {(voice.interim || latestUtterance) && (
+            <div class="cast-voice-strip" role="status" aria-live="polite">
+              <Icon name="mic" size={12} />
+              <strong>{t('cast.voiceHeard')}:</strong>
+              <span class="ellipsis" dir="auto">
+                “{voice.interim || latestUtterance?.text}”
+              </span>
+            </div>
+          )}
+
           {timeline.length > 0 && (
-            <details class="cast-sight-timeline">
-              <summary>{t('cast.sightTimeline', { count: timeline.length })}</summary>
-              <ol class="cast-sight-timeline-list">
-                {[...timeline].reverse().map((beat) => (
-                  <li key={`${beat.seq}-${beat.capturedAt}`} class="cast-sight-timeline-item">
-                    <span class="cast-sight-timeline-seq">#{beat.seq}</span>
-                    <span dir="auto">{beat.observation}</span>
-                  </li>
-                ))}
-              </ol>
-            </details>
+            <div class="cast-moment-wrap">
+              <span class="cast-moment-label">
+                {t('cast.momentTimeline', { count: timeline.length })}
+              </span>
+              <div class="cast-moment-chips" role="list">
+                {[...timeline].reverse().map((beat) => {
+                  const snapMatch =
+                    (beat.snapshotId
+                      ? snapshots.find((s) => s.id === beat.snapshotId)
+                      : undefined) ?? snapshots.find((s) => s.seq === beat.seq);
+                  const active = Boolean(
+                    (snapMatch && selectedId === snapMatch.id) ||
+                      (!snapMatch && selectedBeat?.seq === beat.seq),
+                  );
+                  return (
+                    <button
+                      key={`${beat.seq}-${beat.capturedAt}`}
+                      type="button"
+                      role="listitem"
+                      class={`cast-moment-chip ${active ? 'active' : ''}`}
+                      onClick={() => handleSelectMoment(beat)}
+                      title={beat.observation}
+                    >
+                      <span class={`cast-moment-dot ${beat.verdict}`} />
+                      <span class="cast-sight-timeline-seq">#{beat.seq}</span>
+                      <span class="cast-moment-text" dir="auto">
+                        {beat.observation}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+              {selectedBeat && !selectedSnap && (
+                <div class="cast-moment-actions">
+                  <button
+                    type="button"
+                    class="button small primary"
+                    onClick={() => handleAskSelectedMoment(null, selectedBeat)}
+                  >
+                    <Icon name="spark" size={12} />
+                    <span>{t('cast.askMoment', { tutor: props.tutorName })}</span>
+                  </button>
+                </div>
+              )}
+            </div>
           )}
         </section>
       )}
@@ -532,7 +735,10 @@ export function CastStage(props: CastStageProps) {
                   type="button"
                   role="listitem"
                   class={`cast-thumb ${selectedId === snap.id ? 'selected' : ''}`}
-                  onClick={() => setSelectedId((cur) => (cur === snap.id ? null : snap.id))}
+                  onClick={() => {
+                    setSelectedBeat(null);
+                    setSelectedId((cur) => (cur === snap.id ? null : snap.id));
+                  }}
                   title={`#${snap.seq} · ${snap.deviceName}`}
                 >
                   {thumbSrc ? (

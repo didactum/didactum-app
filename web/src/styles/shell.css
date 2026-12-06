@@ -2041,3 +2041,152 @@ button.studio-row:hover:not(:disabled) {
   font: 600 10.5px/1 var(--mono);
   color: var(--ink-muted);
 }
+
+/* ---------------- SensoryPresence: Presence Pill, Moment Replay & Voice ---------------- */
+
+.cast-presence-pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--good) 45%, var(--line));
+  background: color-mix(in srgb, var(--good) 12%, var(--card));
+  color: var(--good);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.cast-presence-pill:hover {
+  border-color: var(--good);
+}
+
+.cast-presence-pill.has-notes {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+  background: color-mix(in srgb, var(--accent) 14%, var(--card));
+  color: var(--accent);
+}
+
+.cast-presence-pill .cast-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
+}
+
+.cast-overlay-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cast-voice-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--ink-muted);
+  min-width: 0;
+}
+
+.cast-voice-strip strong {
+  color: var(--good);
+  flex: none;
+}
+
+.cast-moment-wrap {
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+  display: grid;
+  gap: 6px;
+}
+
+.cast-moment-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.cast-moment-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+.cast-moment-chip {
+  flex: none;
+  max-width: 240px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--ink);
+  font-size: 12px;
+  cursor: pointer;
+  text-align: start;
+}
+
+.cast-moment-chip:hover {
+  border-color: var(--line-strong);
+}
+
+.cast-moment-chip.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.cast-moment-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ink-muted);
+  flex: none;
+}
+
+.cast-moment-dot.on_track {
+  background: var(--good);
+}
+
+.cast-moment-dot.nudge {
+  background: var(--warn, #d97706);
+}
+
+.cast-moment-dot.misconception {
+  background: var(--bad);
+}
+
+.cast-moment-dot.milestone {
+  background: var(--accent);
+}
+
+.cast-moment-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cast-moment-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.button.mic-active,
+.button.voice-active {
+  color: var(--good);
+  border-color: color-mix(in srgb, var(--good) 50%, var(--line));
+  background: color-mix(in srgb, var(--good) 12%, transparent);
+}

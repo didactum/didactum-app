@@ -36,7 +36,8 @@
       "icons/icon.png"
     ],
     "macOS": {
-      "minimumSystemVersion": "14.0"
+      "minimumSystemVersion": "14.0",
+      "entitlements": "entitlements.plist"
     },
     "fileAssociations": [
       { "ext": ["heic", "heif"], "contentTypes": ["public.heic", "public.heif"], "name": "HEIC Photo", "role": "Viewer", "rank": "Alternate" },

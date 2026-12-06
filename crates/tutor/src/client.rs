@@ -62,6 +62,8 @@ pub struct InklingClientConfig {
     /// Deep Reasoning. Off by default: a learner waiting on an answer gets the first
     /// token sooner when the model skips its thinking pass.
     pub thinking_enabled: bool,
+    /// oMLX scheduling priority (`"interactive"` for foreground chat, `"background"` for Sight).
+    pub priority: String,
 }
 
 impl InklingClientConfig {
@@ -78,11 +80,20 @@ impl InklingClientConfig {
             temperature: omlx_defaults::DEFAULT_TEMPERATURE,
             affinity_key: None,
             thinking_enabled: false,
+            priority: "interactive".to_string(),
         }
     }
 
     pub fn with_thinking(mut self, enabled: bool) -> Self {
         self.thinking_enabled = enabled;
+        self
+    }
+
+    pub fn with_priority(mut self, priority: impl Into<String>) -> Self {
+        let trimmed = priority.into();
+        if !trimmed.trim().is_empty() {
+            self.priority = trimmed.trim().to_string();
+        }
         self
     }
 
@@ -485,7 +496,7 @@ impl InklingClient {
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ACCEPT, "text/event-stream")
             .header(header::AUTHORIZATION, format!("Bearer {api_key}"))
-            .header("x-omlx-priority", "interactive");
+            .header("x-omlx-priority", self.config.priority.as_str());
         if let Some(ref affinity) = self.config.affinity_key {
             builder = builder.header("x-affinity-key", affinity.as_str());
         }
