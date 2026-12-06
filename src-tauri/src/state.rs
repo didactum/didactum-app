@@ -21,7 +21,7 @@ use tutor::CancelToken;
 
 use crate::agy::{AgyManager, DEFAULT_EFFORT, PROVIDER_AGY, PROVIDER_OMLX};
 use crate::airdrop::{AirDropConfig, AirDropInbox};
-use crate::cast::{CastFrameEvent, CastReceiver, CastStatus};
+use crate::cast::{CastFrameEvent, CastReceiver, CastStatus, DeckCommandEvent};
 use crate::cast_sight::{CastSightEngine, CastSightState};
 use crate::claude_cli::{ClaudeCliManager, DEFAULT_CLAUDE_MODEL, PROVIDER_CLAUDE};
 use crate::hot_update::{HotBundleManager, HotProtocolResponse, HotStartupOutcome};
@@ -29,7 +29,7 @@ use crate::kiosk::KioskManager;
 use crate::profiles::{ActiveProfile, ProfileManager};
 use crate::telemetry::Telemetry;
 use crate::updater::{Tools as UpdaterTools, Updater};
-pub use crate::cast::{EVENT_CAST_FRAME, EVENT_CAST_STATUS};
+pub use crate::cast::{EVENT_CAST_FRAME, EVENT_CAST_STATUS, EVENT_DECK_COMMAND};
 pub use crate::cast_sight::EVENT_CAST_SIGHT_UPDATE;
 pub use crate::kiosk::{EVENT_KIOSK_STATUS, EVENT_KIOSK_UNLOCK_REQUESTED};
 
@@ -103,6 +103,8 @@ pub enum AppEvent {
     CastFrame(CastFrameEvent),
     /// Proactive Teacher Sight status or coaching feedback updated.
     CastSightUpdate(CastSightState),
+    /// Remote presenter clicker command targeting the currently open `<didactum-deck>`.
+    DeckCommand(DeckCommandEvent),
 }
 
 impl AppEvent {
@@ -123,6 +125,7 @@ impl AppEvent {
             Self::CastStatus(_) => EVENT_CAST_STATUS,
             Self::CastFrame(_) => EVENT_CAST_FRAME,
             Self::CastSightUpdate(_) => EVENT_CAST_SIGHT_UPDATE,
+            Self::DeckCommand(_) => EVENT_DECK_COMMAND,
         }
     }
 
@@ -161,6 +164,7 @@ impl AppEvent {
             Self::CastStatus(s) => serde_json::to_value(s).unwrap_or_else(|_| json!({})),
             Self::CastFrame(f) => serde_json::to_value(f).unwrap_or_else(|_| json!({})),
             Self::CastSightUpdate(s) => serde_json::to_value(s).unwrap_or_else(|_| json!({})),
+            Self::DeckCommand(c) => serde_json::to_value(c).unwrap_or_else(|_| json!({})),
         }
     }
 
@@ -168,7 +172,10 @@ impl AppEvent {
     pub fn is_learner_activity(&self) -> bool {
         matches!(
             self,
-            Self::AirDropReceived { .. } | Self::ProfileSwitched(_) | Self::CastFrame(_)
+            Self::AirDropReceived { .. }
+                | Self::ProfileSwitched(_)
+                | Self::CastFrame(_)
+                | Self::DeckCommand(_)
         )
     }
 

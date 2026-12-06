@@ -6,7 +6,7 @@ use std::time::Duration;
 use didactum_desktop_lib::cast::{
     build_bonjour_registration_specs, compute_frame_signature, frames_visually_changed,
     hamming_distance, is_local_lan_peer, render_qr_svg, select_diverse_snapshots, tile_max_delta,
-    AirPlayTrustPolicy, CastReceiver, CastSnapshot, AIRPLAY_HONEST_FEATURES_MASK,
+    AirPlayTrustPolicy, CastReceiver, CastSnapshot, DeckState, AIRPLAY_HONEST_FEATURES_MASK,
     AIRPLAY_SCREEN_MIRRORING_BIT, CHANGE_THRESHOLD_BITS, DEFAULT_DECK_MAX_SNAPSHOTS, ENV_CAST_BIND,
     ENV_CAST_NO_DISCOVERY, MAX_CAST_SNAPSHOTS, TILE_CHANGE_THRESHOLD,
 };
@@ -139,11 +139,15 @@ async fn http_request(
     stream.flush().await.expect("flush");
 
     let mut resp = Vec::new();
-    stream.read_to_end(&mut resp).await.expect("read response");
-    let split = resp
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .expect("HTTP response header separator");
+    let mut tmp = [0u8; 4096];
+    let split = loop {
+        if let Some(pos) = resp.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        let n = stream.read(&mut tmp).await.expect("read response headers");
+        assert!(n > 0, "unexpected EOF waiting for HTTP response headers");
+        resp.extend_from_slice(&tmp[..n]);
+    };
     let head = String::from_utf8_lossy(&resp[..split]).into_owned();
     let status_code = head
         .lines()
@@ -151,7 +155,32 @@ async fn http_request(
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse::<u16>().ok())
         .expect("HTTP status code");
-    (status_code, head, resp[split + 4..].to_vec())
+    let content_len = head.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim()
+            .eq_ignore_ascii_case("content-length")
+            .then(|| v.trim().parse::<usize>().ok())
+            .flatten()
+    });
+    let mut body = resp[split + 4..].to_vec();
+    if let Some(expected) = content_len {
+        while body.len() < expected {
+            let n = stream.read(&mut tmp).await.expect("read response body");
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        body.truncate(expected);
+    } else {
+        while let Ok(n) = stream.read(&mut tmp).await {
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+    }
+    (status_code, head, body)
 }
 
 #[tokio::test]
@@ -1424,5 +1453,179 @@ async fn select_diverse_snapshots_and_prepare_cast_deck_context_capture_full_12_
     assert_eq!(rpc["selectedCount"].as_u64(), Some(ctx.selected_count as u64));
 
     state.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+async fn read_sse_event(
+    body: &mut hyper::body::Incoming,
+    buf: &mut Vec<u8>,
+) -> String {
+    loop {
+        if let Some(pos) = buf.windows(2).position(|w| w == b"\n\n") {
+            let chunk: Vec<u8> = buf.drain(..pos + 2).collect();
+            return String::from_utf8_lossy(&chunk).into_owned();
+        }
+        let frame = timeout(Duration::from_secs(5), body.frame())
+            .await
+            .expect("sse frame timeout")
+            .expect("unexpected EOF on SSE stream")
+            .expect("sse body read error");
+        if let Ok(data) = frame.into_data() {
+            buf.extend_from_slice(&data);
+        }
+    }
+}
+
+#[tokio::test]
+async fn remote_clicker_advances_deck_and_streams_teleprompter_notes_over_cast_events_sse() {
+    init_test_env();
+    let dir = temp_dir("wireless-clicker");
+    let (tx, mut app_rx) = tokio::sync::broadcast::channel(64);
+    let receiver = Arc::new(CastReceiver::new(dir.join("cast_snapshots"), tx));
+
+    let status = receiver.start(None).await.expect("start cast");
+    let port = status.port.expect("port");
+    let pin = status.pin.clone().expect("pin");
+
+    // Pair device to obtain a trust token (clicker works with trust token too!).
+    let pair_body = json!({ "pin": pin, "deviceName": "Presenter Phone" }).to_string();
+    let (pair_code, _, pair_resp) = http_request(
+        port,
+        "POST",
+        "/api/cast/verify",
+        &[("Content-Type", "application/json")],
+        pair_body.as_bytes(),
+    )
+    .await;
+    assert_eq!(pair_code, 200);
+    let trust_token = serde_json::from_slice::<serde_json::Value>(&pair_resp)
+        .expect("pair json")["trustToken"]
+        .as_str()
+        .expect("trustToken")
+        .to_string();
+
+    // Unauthenticated requests to /api/cast/events and /api/cast/remote are rejected with 401.
+    let (unauth_ev, _, _) = http_request(port, "GET", "/api/cast/events", &[], &[]).await;
+    assert_eq!(unauth_ev, 401);
+    let (unauth_rem, _, _) = http_request(
+        port,
+        "POST",
+        "/api/cast/remote",
+        &[("Content-Type", "application/json")],
+        br#"{"action":"next"}"#,
+    )
+    .await;
+    assert_eq!(unauth_rem, 401);
+
+    // Seed initial open `<didactum-deck>` state on slide 1.
+    receiver.update_deck_state(Some(DeckState {
+        slide_index: 0,
+        slide_count: 4,
+        build_step: 0,
+        build_count: 1,
+        title: "Why Orbits Work".to_string(),
+        notes: "Start with Newton's cannonball analogy.".to_string(),
+    }));
+
+    // Connect to GET /api/cast/events?token=<trust_token> SSE stream.
+    let tcp = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect sse");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+        .await
+        .expect("sse http1 handshake");
+    let conn_task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let sse_req = http::Request::builder()
+        .method("GET")
+        .uri(format!("/api/cast/events?token={trust_token}"))
+        .header("host", format!("127.0.0.1:{port}"))
+        .body(Empty::<Bytes>::new())
+        .expect("build sse req");
+    let resp = timeout(Duration::from_secs(5), sender.send_request(sse_req))
+        .await
+        .expect("sse response timeout")
+        .expect("sse response");
+    assert_eq!(resp.status(), 200);
+    assert!(resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .contains("text/event-stream"));
+    let mut sse_body = resp.into_body();
+    let mut sse_buf = Vec::new();
+
+    // 1. Initial SSE event pushes slide 1 state & speaker notes immediately.
+    let first_ev = read_sse_event(&mut sse_body, &mut sse_buf).await;
+    assert!(first_ev.contains("event: deck"));
+    assert!(first_ev.contains("Why Orbits Work"));
+    assert!(first_ev.contains("Newton's cannonball analogy"));
+
+    // Drain prior events before issuing remote click.
+    while app_rx.try_recv().is_ok() {}
+
+    // 2. Invalid action rejected with 400.
+    let (bad_action, _, _) = http_request(
+        port,
+        "POST",
+        "/api/cast/remote",
+        &[
+            ("Content-Type", "application/json"),
+            ("X-Cast-Token", &trust_token),
+        ],
+        br#"{"action":"explode"}"#,
+    )
+    .await;
+    assert_eq!(bad_action, 400);
+
+    // 3. Valid remote clicker POST /api/cast/remote {"action":"next"} emits AppEvent::DeckCommand.
+    let (rem_code, _, rem_body) = http_request(
+        port,
+        "POST",
+        "/api/cast/remote",
+        &[
+            ("Content-Type", "application/json"),
+            ("X-Cast-Token", &trust_token),
+        ],
+        br#"{"action":"next"}"#,
+    )
+    .await;
+    assert_eq!(rem_code, 200);
+    let rem_json: serde_json::Value = serde_json::from_slice(&rem_body).expect("rem json");
+    assert_eq!(rem_json["ok"], true);
+    assert_eq!(rem_json["action"], "next");
+
+    let deck_cmd_ev = timeout(Duration::from_secs(2), app_rx.recv())
+        .await
+        .expect("deck command event timeout")
+        .expect("deck command event");
+    match deck_cmd_ev {
+        AppEvent::DeckCommand(cmd) => {
+            assert_eq!(cmd.action, "next");
+            // Simulate ExplainerStage advancing `<didactum-deck>` and pushing slide 2 state back.
+            receiver.update_deck_state(Some(DeckState {
+                slide_index: 1,
+                slide_count: 4,
+                build_step: 0,
+                build_count: 2,
+                title: "Two Hohmann Burns".to_string(),
+                notes: "Highlight prograde delta-v at periapsis and apoapsis.".to_string(),
+            }));
+        }
+        other => panic!("expected AppEvent::DeckCommand, got {other:?}"),
+    }
+
+    // 4. SSE stream immediately delivers slide 2 updated teleprompter notes!
+    let second_ev = read_sse_event(&mut sse_body, &mut sse_buf).await;
+    assert!(second_ev.contains("event: deck"));
+    assert!(second_ev.contains("Two Hohmann Burns"));
+    assert!(second_ev.contains("prograde delta-v at periapsis and apoapsis"));
+
+    drop(sse_body);
+    drop(sender);
+    conn_task.abort();
+    receiver.stop().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

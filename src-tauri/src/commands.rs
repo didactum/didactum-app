@@ -180,6 +180,7 @@ pub async fn dispatch_command(
         "cast_build_deck" => cmd_cast_build_deck(state, args).await,
         "cast_reset_trusted_devices" => cmd_cast_reset_trusted_devices(state),
         "cast_set_airplay_policy" => cmd_cast_set_airplay_policy(state, args).await,
+        "cast_update_deck_state" => cmd_cast_update_deck_state(state, args),
         "cast_sight_status" => cmd_cast_sight_status(state),
         "cast_sight_pause" => cmd_cast_sight_pause(state, args),
         "cast_sight_analyze_now" => cmd_cast_sight_analyze_now(state).await,
@@ -2845,6 +2846,18 @@ fn cmd_cast_reset_trusted_devices(state: &Arc<AppState>) -> Result<Value, ApiErr
     to_json(status)
 }
 
+fn cmd_cast_update_deck_state(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let deck_state = match args.get("deckState") {
+        None | Some(Value::Null) => None,
+        Some(val) => Some(
+            serde_json::from_value::<crate::cast::DeckState>(val.clone())
+                .map_err(|e| ApiError::bad_request(format!("invalid deckState: {e}")))?,
+        ),
+    };
+    state.cast.update_deck_state(deck_state.clone());
+    Ok(json!({ "ok": true, "deckState": deck_state }))
+}
+
 async fn cmd_cast_set_airplay_policy(
     state: &Arc<AppState>,
     args: Value,
@@ -4358,6 +4371,14 @@ pub async fn cast_set_airplay_policy(
     policy: String,
 ) -> Result<Value, ApiError> {
     dispatch_command(&state, "cast_set_airplay_policy", json!({ "policy": policy })).await
+}
+
+#[tauri::command]
+pub async fn cast_update_deck_state(
+    state: State<'_, Arc<AppState>>,
+    deck_state: Option<crate::cast::DeckState>,
+) -> Result<Value, ApiError> {
+    dispatch_command(&state, "cast_update_deck_state", json!({ "deckState": deck_state })).await
 }
 
 #[tauri::command]

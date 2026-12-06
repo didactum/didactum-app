@@ -1,10 +1,12 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { compileExpression } from '../src/expression.js';
 
 describe('study kit', () => {
   let reports: any[];
   let faults: string[];
   let stored: Record<string, unknown>;
+  let asked: { prompt: string; context?: Record<string, unknown> }[];
+  let deckStates: any[];
 
   beforeAll(async () => {
     await import('../src/kit.js');
@@ -14,17 +16,25 @@ describe('study kit', () => {
     reports = [];
     faults = [];
     stored = {};
+    asked = [];
+    deckStates = [];
     (window as any).Didactum = {
       reportProgress: (r: unknown) => {
         reports.push(r);
         return Promise.reject(new Error('host gone'));
       },
       reportFault: (m: string) => faults.push(m),
+      askTutor: (prompt: string, context?: Record<string, unknown>) => {
+        asked.push({ prompt, context });
+        return Promise.resolve({ ok: true, id: 'ask1' });
+      },
+      reportDeckState: (s: unknown) => deckStates.push(s),
       store: { get: (k: string) => stored[k], set: (k: string, v: unknown) => (stored[k] = v) },
     };
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     document.body.innerHTML = '';
     delete (window as any).Didactum;
   });
@@ -224,18 +234,22 @@ describe('study kit', () => {
     afterEach(() => history.replaceState(null, '', '#'));
 
     it('steps through builds and slides forward and back, keeping the #slide.build address', () => {
+      vi.useFakeTimers();
       const deck = mount(DECK);
       expect(deck.querySelector('[role="alert"]')).toBeNull();
       expect(active(deck)).toBe('intro');
       expect(location.hash).toBe('#1');
+      vi.advanceTimersByTime(500);
       const trail: string[] = [];
       for (const k of ['ArrowRight', ' ', 'PageDown', 'ArrowRight']) {
         go(k);
         trail.push(location.hash);
       }
+      vi.advanceTimersByTime(500);
       expect(trail).toEqual(['#2', '#2.1', '#2.2', '#3']);
       go('ArrowLeft');
       expect([active(deck), location.hash, shown(deck)]).toEqual(['burn', '#2.2', [true, true]]);
+      vi.advanceTimersByTime(500);
       go('PageUp');
       expect([location.hash, shown(deck)]).toEqual(['#2.1', [true, false]]);
       const hidden = deck.querySelector('[data-build="2"]')!;
@@ -246,8 +260,70 @@ describe('study kit', () => {
       go('Home');
       expect(location.hash).toBe('#1');
       expect(deck.querySelector('.dk-hud')!.textContent).toContain('1 / 3');
-      expect(reports).toEqual([1, 2, 3].map((step) => ({ kind: 'step_complete', step, total: 3 })));
+      expect(reports).toEqual([1, 3, 2].map((step) => ({ kind: 'step_complete', step, total: 3 })));
       expect(stored.deck).toBe(0);
+    });
+
+    it('coalesces rapid 10x slide advance to <= 1 step_complete within 500ms', () => {
+      vi.useFakeTimers();
+      const manySlides = Array.from(
+        { length: 12 },
+        (_, i) =>
+          `<didactum-slide data-slide-id="s${i + 1}" data-title="Slide ${i + 1}"><h2>Slide ${i + 1}</h2><aside data-notes><p>Note ${i + 1}</p></aside></didactum-slide>`,
+      ).join('');
+      const deck = mount(`<didactum-deck ratio="16:9">${manySlides}</didactum-deck>`);
+      expect(active(deck)).toBe('s1');
+
+      // Flip 10 slides rapidly (each 30ms apart = 300ms total < 500ms settle window).
+      for (let i = 0; i < 10; i++) {
+        vi.advanceTimersByTime(30);
+        go('ArrowRight');
+      }
+      expect(active(deck)).toBe('s11');
+      // Within 500ms of the final flip, <= 1 step_complete (in fact 0 until settled).
+      vi.advanceTimersByTime(499);
+      const stepReportsBeforeSettle = reports.filter((r) => r.kind === 'step_complete');
+      expect(stepReportsBeforeSettle.length).toBeLessThanOrEqual(1);
+      expect(stepReportsBeforeSettle.length).toBe(0);
+
+      // Once settled at 500ms, emits exactly 1 coalesced step_complete for the settled slide.
+      vi.advanceTimersByTime(1);
+      const stepReportsAfterSettle = reports.filter((r) => r.kind === 'step_complete');
+      expect(stepReportsAfterSettle).toEqual([{ kind: 'step_complete', step: 11, total: 12 }]);
+    });
+
+    it('broadcasts live deck state, handles remote clicker commands, and wires Ask Tutor button', () => {
+      const deck = mount(DECK);
+      expect(deckStates.at(-1)).toEqual({
+        slideIndex: 0,
+        slideCount: 3,
+        buildStep: 0,
+        buildCount: 0,
+        title: 'Intro',
+        notes: 'Open with the launch.',
+      });
+
+      window.dispatchEvent(new CustomEvent('didactum:deck_cmd', { detail: 'next' }));
+      expect(active(deck)).toBe('burn');
+      expect(deckStates.at(-1)).toMatchObject({
+        slideIndex: 1,
+        slideCount: 3,
+        buildStep: 0,
+        buildCount: 2,
+        title: 'Burns',
+      });
+
+      window.dispatchEvent(new CustomEvent('didactum:deck_cmd', { detail: 'notes' }));
+      expect(deck.querySelector<HTMLElement>('.dk-notes')!.hidden).toBe(false);
+      window.dispatchEvent(new CustomEvent('didactum:deck_cmd', { detail: 'overview' }));
+      expect(deck.querySelector<HTMLElement>('.dk-grid')!.hidden).toBe(false);
+
+      const askBtn = deck.querySelector<HTMLButtonElement>('.dk-hud .dk-ask')!;
+      expect(askBtn).not.toBeNull();
+      askBtn.click();
+      expect(asked).toHaveLength(1);
+      expect(asked[0].prompt).toContain('Burns');
+      expect(asked[0].context).toMatchObject({ slideIndex: 1, slideCount: 3, slideTitle: 'Burns' });
     });
 
     it('toggles the overview grid and notes drawer, and jumps from a thumbnail', () => {

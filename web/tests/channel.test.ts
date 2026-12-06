@@ -15,6 +15,7 @@ function connect(overrides: { explainerId?: string; source?: object } = {}) {
     }),
     onAction: vi.fn(),
     onFault: vi.fn(),
+    onDeckState: vi.fn(),
   };
   let host: ExplainerHost;
   // The page's parent is the app; the app posts into the frame. jsdom cannot carry a port
@@ -93,6 +94,33 @@ describe('explainer channel host', () => {
     expect(askedByClick(true, 1_000)).toBe(false);
     expect(askedByClick(false, 60_000)).toBe(false);
     expect(askedByClick(undefined, 60_000)).toBe(false);
+  });
+
+  it('relays live deck state to the host and remote deck commands back into the frame', async () => {
+    const { page, host, deps } = connect();
+    await vi.waitFor(() => expect(page.revision).toBe(4));
+
+    const deckState = {
+      slideIndex: 2,
+      slideCount: 8,
+      buildStep: 1,
+      buildCount: 3,
+      title: 'Orbital Mechanics',
+      notes: 'Emphasize delta-v.',
+    };
+    page.reportDeckState(deckState);
+    await vi.waitFor(() => expect(deps.onDeckState).toHaveBeenCalledWith(deckState));
+
+    const received: string[] = [];
+    const onCmd = (ev: Event) => received.push((ev as CustomEvent<string>).detail);
+    window.addEventListener('didactum:deck_cmd', onCmd);
+    try {
+      host.sendDeckCommand('next');
+      host.sendDeckCommand('notes');
+      await vi.waitFor(() => expect(received).toEqual(['next', 'notes']));
+    } finally {
+      window.removeEventListener('didactum:deck_cmd', onCmd);
+    }
   });
 
   it('gives no port to another window or to a page claiming another explainer', () => {

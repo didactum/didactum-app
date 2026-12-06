@@ -46,6 +46,7 @@ use crate::state::AppEvent;
 
 pub const EVENT_CAST_STATUS: &str = "didactum:cast-status";
 pub const EVENT_CAST_FRAME: &str = "didactum:cast-frame";
+pub const EVENT_DECK_COMMAND: &str = "didactum:deck-command";
 
 pub const ENV_CAST_BIND: &str = "DIDACTUM_CAST_BIND";
 pub const ENV_CAST_NO_DISCOVERY: &str = "DIDACTUM_CAST_NO_DISCOVERY";
@@ -85,6 +86,27 @@ const SSDP_MULTICAST_ADDR: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
 const SSDP_PORT: u16 = 1900;
 
 const CAST_WEB_HTML: &str = include_str!("cast_web.html");
+
+/// Compact live state broadcast by an open `<didactum-deck>` for the phone wireless clicker
+/// and speaker-notes teleprompter over `/api/cast/events` SSE.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeckState {
+    pub slide_index: usize,
+    pub slide_count: usize,
+    pub build_step: usize,
+    pub build_count: usize,
+    pub title: String,
+    pub notes: String,
+}
+
+/// Remote presenter command dispatched from a paired phone (`POST /api/cast/remote`) to the
+/// currently open `<didactum-deck>` via `AppEvent::DeckCommand` -> `MessagePort`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeckCommandEvent {
+    pub action: String,
+}
 
 /// Explicit trust policy gating AirPlay Photo/Slideshow HTTP endpoints.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -397,6 +419,8 @@ pub struct CastReceiver {
     live_frame_tx: watch::Sender<Option<Arc<LiveFrame>>>,
     _live_frame_keepalive: watch::Receiver<Option<Arc<LiveFrame>>>,
     transcript_tx: broadcast::Sender<CastTranscriptEvent>,
+    deck_state_tx: watch::Sender<Option<DeckState>>,
+    _deck_state_keepalive: watch::Receiver<Option<DeckState>>,
 }
 
 impl CastReceiver {
@@ -427,6 +451,7 @@ impl CastReceiver {
         let (latest_settled_tx, latest_settled_rx) = watch::channel(None);
         let (live_frame_tx, live_frame_rx) = watch::channel(None);
         let (transcript_tx, _) = broadcast::channel(64);
+        let (deck_state_tx, deck_state_rx) = watch::channel(None);
         let trusted_devices_path = tls_dir
             .parent()
             .unwrap_or(tls_dir.as_path())
@@ -484,6 +509,8 @@ impl CastReceiver {
             live_frame_tx,
             _live_frame_keepalive: live_frame_rx,
             transcript_tx,
+            deck_state_tx,
+            _deck_state_keepalive: deck_state_rx,
         }
     }
 
@@ -1257,6 +1284,35 @@ impl CastReceiver {
             return Some((device_name, 1, vec![(snap, frame.bytes.as_ref().clone())]));
         }
         Some((device_name, total, loaded))
+    }
+
+    /// Updates the live `<didactum-deck>` state broadcast to paired presenter clickers over SSE.
+    pub fn update_deck_state(&self, state: Option<DeckState>) {
+        self.deck_state_tx.send_replace(state);
+    }
+
+    /// Returns the currently open `<didactum-deck>` state, if any.
+    pub fn deck_state(&self) -> Option<DeckState> {
+        self.deck_state_tx.borrow().clone()
+    }
+
+    /// Subscribes to live `<didactum-deck>` state updates for `/api/cast/events` SSE clients.
+    pub fn subscribe_deck_state(&self) -> watch::Receiver<Option<DeckState>> {
+        self.deck_state_tx.subscribe()
+    }
+
+    /// Validates and broadcasts a remote presenter clicker command (`next | prev | overview | notes`)
+    /// via `AppEvent::DeckCommand` so the open `<didactum-deck>` advances live.
+    pub fn dispatch_deck_command(&self, action: &str) -> Result<DeckCommandEvent, ApiError> {
+        let normalized = action.trim().to_ascii_lowercase();
+        if !matches!(normalized.as_str(), "next" | "prev" | "overview" | "notes") {
+            return Err(ApiError::bad_request(format!(
+                "invalid deck remote action '{action}'; expected next, prev, overview, or notes"
+            )));
+        }
+        let ev = DeckCommandEvent { action: normalized };
+        let _ = self.event_tx.send(AppEvent::DeckCommand(ev.clone()));
+        Ok(ev)
     }
 
     /// Returns all currently persisted trusted paired devices.
@@ -2214,7 +2270,7 @@ async fn handle_lan_request(
     req: Request<Incoming>,
     peer_ip: IpAddr,
     receiver: Arc<CastReceiver>,
-    _shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
 ) -> Response<CastBody> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
@@ -2241,9 +2297,87 @@ async fn handle_lan_request(
                 "httpsAvailable": st.https_url.is_some(),
                 "connectedDevice": st.connected_device,
                 "snapshotCount": st.snapshot_count,
+                "deckOpen": receiver.deck_state().is_some(),
             })
             .to_string();
             lan_response(StatusCode::OK, "application/json", &[], body)
+        }
+        (Method::GET, "/api/cast/events") => {
+            let query_pin = query.as_deref().and_then(|q| query_param(q, "pin"));
+            let query_token = query.as_deref().and_then(|q| query_param(q, "token"));
+            let pin = header_str(&req, "x-cast-pin")
+                .map(str::to_string)
+                .or(query_pin);
+            let token = header_str(&req, "x-cast-token")
+                .map(str::to_string)
+                .or(query_token);
+            if !receiver.verify_pin_or_token(pin.as_deref(), token.as_deref()) {
+                return lan_response(
+                    StatusCode::UNAUTHORIZED,
+                    "application/json",
+                    &[],
+                    br#"{"error":"invalid or missing cast PIN or trust token"}"#.as_slice(),
+                );
+            }
+            let (tx, rx) = mpsc::channel::<Bytes>(16);
+            let deck_rx = receiver.subscribe_deck_state();
+            tokio::spawn(pump_cast_sse_events(tx, deck_rx, shutdown_rx));
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/event-stream; charset=utf-8")
+                .header("cache-control", "no-store, no-cache, must-revalidate")
+                .header("x-accel-buffering", "no")
+                .header("access-control-allow-origin", "*")
+                .header(
+                    "access-control-allow-headers",
+                    "Content-Type, X-Cast-Pin, X-Cast-Token, X-Cast-Device",
+                )
+                .body(CastBody::Stream(rx))
+                .unwrap_or_else(|_| {
+                    lan_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "text/plain",
+                        &[],
+                        b"sse error".as_slice(),
+                    )
+                })
+        }
+        (Method::POST, "/api/cast/remote") => {
+            let pin = header_str(&req, "x-cast-pin").map(str::to_string);
+            let token = header_str(&req, "x-cast-token").map(str::to_string);
+            let body_bytes = match collect_limited_body(req.into_body()).await {
+                Ok(b) => b,
+                Err(code) => {
+                    return lan_response(
+                        code,
+                        "application/json",
+                        &[],
+                        br#"{"error":"invalid request body"}"#.as_slice(),
+                    );
+                }
+            };
+            if !receiver.verify_pin_or_token(pin.as_deref(), token.as_deref()) {
+                return lan_response(
+                    StatusCode::UNAUTHORIZED,
+                    "application/json",
+                    &[],
+                    br#"{"error":"invalid or missing cast PIN or trust token"}"#.as_slice(),
+                );
+            }
+            let action = serde_json::from_slice::<serde_json::Value>(&body_bytes)
+                .ok()
+                .and_then(|v| v.get("action").and_then(|a| a.as_str()).map(str::to_string))
+                .unwrap_or_default();
+            match receiver.dispatch_deck_command(&action) {
+                Ok(ev) => {
+                    let body = json!({ "ok": true, "action": ev.action }).to_string();
+                    lan_response(StatusCode::OK, "application/json", &[], body)
+                }
+                Err(err) => {
+                    let body = json!({ "error": err.message }).to_string();
+                    lan_response(StatusCode::BAD_REQUEST, "application/json", &[], body)
+                }
+            }
         }
         (Method::POST, "/api/cast/verify") => {
             let header_pin = header_str(&req, "x-cast-pin").map(str::to_string);
@@ -2810,6 +2944,48 @@ async fn send_chunk_or_stop(
         res = shutdown_rx.changed() => {
             let _ = res;
             false
+        }
+    }
+}
+
+async fn pump_cast_sse_events(
+    tx: mpsc::Sender<Bytes>,
+    mut deck_rx: watch::Receiver<Option<DeckState>>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let format_deck_event = |state: &Option<DeckState>| -> Bytes {
+        let data = serde_json::to_string(state).unwrap_or_else(|_| "null".to_string());
+        Bytes::from(format!("event: deck\ndata: {data}\n\n"))
+    };
+
+    // Immediately push current live deck state upon SSE connect.
+    let initial = deck_rx.borrow_and_update().clone();
+    if !send_chunk_or_stop(&tx, format_deck_event(&initial), &mut shutdown_rx).await {
+        return;
+    }
+
+    loop {
+        tokio::select! {
+            _ = tx.closed() => break,
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            res = deck_rx.changed() => {
+                if res.is_err() {
+                    break;
+                }
+                let next = deck_rx.borrow_and_update().clone();
+                if !send_chunk_or_stop(&tx, format_deck_event(&next), &mut shutdown_rx).await {
+                    break;
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_secs(15)) => {
+                if !send_chunk_or_stop(&tx, Bytes::from_static(b": keepalive\n\n"), &mut shutdown_rx).await {
+                    break;
+                }
+            }
         }
     }
 }

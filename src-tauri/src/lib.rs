@@ -539,6 +539,7 @@ pub fn run() {
             commands::cast_build_deck,
             commands::cast_reset_trusted_devices,
             commands::cast_set_airplay_policy,
+            commands::cast_update_deck_state,
             commands::cast_sight_status,
             commands::cast_sight_pause,
             commands::cast_sight_analyze_now,

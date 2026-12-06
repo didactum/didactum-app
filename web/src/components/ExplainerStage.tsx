@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
-import { call, errorText } from '../api';
+import { call, errorText, subscribeEvents, updateCastDeckState } from '../api';
 import { createExplainerHost, type ExplainerHost } from '../channel';
 import { t } from '../i18n';
 import { difficultyLabel, faultSummary } from '../lib/format';
@@ -120,6 +120,9 @@ export function ExplainerStage(props: ExplainerStageProps) {
         reportExplainer(kind, { fault: message });
       },
       onOpen: setLink,
+      onDeckState: (deckState) => {
+        void updateCastDeckState(deckState).catch(() => {});
+      },
       onReady: () => {
         if (rendered) return;
         rendered = true;
@@ -128,10 +131,19 @@ export function ExplainerStage(props: ExplainerStageProps) {
     });
     host.current = created;
     window.addEventListener('message', created.handleWindowMessage);
+    const unsubDeckCmd = subscribeEvents({
+      deckCommand: (cmd) => {
+        if (cmd && typeof cmd.action === 'string') {
+          host.current?.sendDeckCommand(cmd.action);
+        }
+      },
+    });
     return () => {
+      unsubDeckCmd();
       window.removeEventListener('message', created.handleWindowMessage);
       created.dispose();
       host.current = null;
+      void updateCastDeckState(null).catch(() => {});
     };
   }, [showing]);
 

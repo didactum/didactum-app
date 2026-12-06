@@ -2,6 +2,7 @@
  * Offline Study Kit: custom elements explainers use without writing their own scripts.
  * Works without the SDK too (exported standalone pages), just without reporting.
  */
+import { BRAND } from './brand.generated.js';
 import { compileExpression, isReservedName, type Compiled, type Scope } from './expression.js';
 import { kitText } from './i18n.js';
 import { appendRichText, renderMath } from './math.js';
@@ -585,15 +586,23 @@ const WIDGETS = 'didactum-quiz,didactum-flashcards,didactum-stepper,didactum-plo
 // Clicks and Space on these belong to them, never to the deck.
 const OWN = `a,button,input,select,textarea,label,summary,[contenteditable],${WIDGETS}`;
 
+const DECK_CMD_EVENT = `${BRAND.MSG_PREFIX}deck_cmd`;
+const STEP_SETTLE_MS = 500;
+
 class Deck extends KitElement {
   private onKey: ((event: KeyboardEvent) => void) | null = null;
   private onHash: (() => void) | null = null;
+  private onCmd: ((action: string) => void) | null = null;
+  private reportTimer: ReturnType<typeof setTimeout> | null = null;
   private onDocKey = (event: KeyboardEvent) => {
     const target = event.target as Element;
     const idle = target === document.body || target === document.documentElement;
     if (this.contains(target) || (idle && this.owner())) this.onKey?.(event);
   };
   private hashed = () => this.onHash?.();
+  private onDeckCmd = (event: Event) => {
+    if (this.owner()) this.onCmd?.((event as CustomEvent<string>).detail);
+  };
 
   /** The first deck on the page owns the address bar and idle keys. */
   private owner(): boolean {
@@ -604,11 +613,18 @@ class Deck extends KitElement {
     super.connectedCallback();
     document.addEventListener('keydown', this.onDocKey);
     window.addEventListener('hashchange', this.hashed);
+    window.addEventListener(DECK_CMD_EVENT, this.onDeckCmd);
   }
 
   disconnectedCallback(): void {
     document.removeEventListener('keydown', this.onDocKey);
     window.removeEventListener('hashchange', this.hashed);
+    window.removeEventListener(DECK_CMD_EVENT, this.onDeckCmd);
+    if (this.reportTimer) {
+      clearTimeout(this.reportTimer);
+      this.reportTimer = null;
+    }
+    if (this.owner()) sdk()?.reportDeckState?.(null);
   }
 
   protected build(): void {
@@ -643,6 +659,18 @@ class Deck extends KitElement {
         // Fullscreen is not allowed in this frame.
       }
     };
+    const askSlide = () => {
+      const slideTitle = title(slides[at], at);
+      sdk()
+        ?.askTutor?.(`Explain slide ${at + 1}: "${slideTitle}"`, {
+          slideIndex: at,
+          slideCount: n,
+          slideTitle,
+        })
+        ?.catch?.(() => {});
+    };
+    const askBtn = icon('✦', 'Ask Tutor about this slide', askSlide);
+    askBtn.className = 'dk-ask';
     this.replaceChildren(
       stage,
       notes,
@@ -652,6 +680,7 @@ class Deck extends KitElement {
         'div',
         { class: 'dk-hud' },
         count,
+        askBtn,
         icon('▦', 'Overview (G)', () => overview(grid.hidden)),
         icon('✎', 'Notes (N)', () => (notes.hidden = !notes.hidden)),
         icon('⛶', 'Fullscreen (F)', full),
@@ -664,6 +693,16 @@ class Deck extends KitElement {
     let at = 0;
     let step = 0;
     const seen = new Set<number>();
+    const scheduleStepReport = (slideIdx: number) => {
+      if (this.reportTimer) clearTimeout(this.reportTimer);
+      this.reportTimer = setTimeout(() => {
+        this.reportTimer = null;
+        if (!seen.has(slideIdx)) {
+          seen.add(slideIdx);
+          report({ kind: 'step_complete', step: slideIdx + 1, total: n });
+        }
+      }, STEP_SETTLE_MS);
+    };
     const show = (slide: number, build: number) => {
       const moved = slide !== at;
       at = Math.min(Math.max(slide, 0), n - 1);
@@ -682,6 +721,8 @@ class Deck extends KitElement {
       count.textContent = `${at + 1} / ${n}`;
       bar.style.width = `${((at + 1) / n) * 100}%`;
       const aside = slides[at].querySelector('[data-notes]');
+      const slideTitle = title(slides[at], at);
+      const noteText = text(aside);
       notes.replaceChildren(...(aside ? Array.from(aside.childNodes, (c) => c.cloneNode(true)) : ['—']));
       if (this.owner()) {
         try {
@@ -689,15 +730,26 @@ class Deck extends KitElement {
         } catch {
           // Sandboxed frames may refuse history access; navigation still works.
         }
+        sdk()?.reportDeckState?.({
+          slideIndex: at,
+          slideCount: n,
+          buildStep: step,
+          buildCount: steps[at],
+          title: slideTitle,
+          notes: noteText,
+        });
       }
       if (moved) sdk()?.store?.set('deck', at);
-      if (!seen.has(at)) {
-        seen.add(at);
-        report({ kind: 'step_complete', step: at + 1, total: n });
-      }
+      scheduleStepReport(at);
     };
     const next = () => (step < steps[at] ? show(at, step + 1) : at < n - 1 && show(at + 1, 0));
     const prev = () => (step > 0 ? show(at, step - 1) : at > 0 && show(at - 1, steps[at - 1]));
+    this.onCmd = (action) => {
+      if (action === 'next') next();
+      else if (action === 'prev') prev();
+      else if (action === 'overview') overview(grid.hidden);
+      else if (action === 'notes') notes.hidden = !notes.hidden;
+    };
     const parse = (hash: string): [number, number] | null => {
       const m = /^#(\d+)(?:\.(\d+))?$/.exec(hash);
       if (m) return +m[1] >= 1 && +m[1] <= n ? [+m[1] - 1, +(m[2] ?? 0)] : null;
