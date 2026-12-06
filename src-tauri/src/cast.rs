@@ -1225,6 +1225,8 @@ impl CastReceiver {
                     path: String::new(),
                     width: frame.width,
                     height: frame.height,
+                    dhash: frame.signature.dhash,
+                    ocr_text: None,
                 };
                 (device, 1, Vec::new(), Some((snap, frame.bytes.as_ref().clone())))
             } else {
@@ -1280,6 +1282,8 @@ impl CastReceiver {
                 path: String::new(),
                 width: frame.width,
                 height: frame.height,
+                dhash: frame.signature.dhash,
+                ocr_text: None,
             };
             return Some((device_name, 1, vec![(snap, frame.bytes.as_ref().clone())]));
         }
