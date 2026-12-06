@@ -11,6 +11,7 @@ import type {
   AppUpdateReady,
   CastFrameEvent,
   CastFramePayload,
+  CastSightState,
   CastSnapshot,
   CastSnapshotData,
   CastStatus,
@@ -118,6 +119,21 @@ export const captureCastNow = (): Promise<CastSnapshot> => call<CastSnapshot>('c
 
 export const clearCastSnapshots = (): Promise<CastStatus> => call<CastStatus>('cast_clear_snapshots');
 
+export const getCastSightStatus = (): Promise<CastSightState> =>
+  call<CastSightState>('cast_sight_status');
+
+export const setCastSightPaused = (paused: boolean): Promise<CastSightState> =>
+  call<CastSightState>('cast_sight_pause', { paused });
+
+export const analyzeCastSightNow = (): Promise<CastSightState> =>
+  call<CastSightState>('cast_sight_analyze_now');
+
+export const dismissCastSight = (): Promise<CastSightState> =>
+  call<CastSightState>('cast_sight_dismiss');
+
+export const clearCastSight = (): Promise<CastSightState> =>
+  call<CastSightState>('cast_sight_clear');
+
 export const EVENTS = {
   tutor: `${BRAND.MSG_PREFIX}tutor-event`,
   install: `${BRAND.MSG_PREFIX}install-progress`,
@@ -133,6 +149,7 @@ export const EVENTS = {
   languageChanged: `${BRAND.MSG_PREFIX}language-changed`,
   castStatus: `${BRAND.MSG_PREFIX}cast-status`,
   castFrame: `${BRAND.MSG_PREFIX}cast-frame`,
+  castSightUpdate: `${BRAND.MSG_PREFIX}cast-sight-update`,
 } as const;
 
 /** A native menu pick (`{ action: 'kiosk_toggle' }`) forwarded by the desktop shell. */
@@ -163,6 +180,8 @@ export interface EventHandlers {
   castStatus?: (status: CastStatus) => void;
   /** A new live frame arrived on the LAN Cast receiver. */
   castFrame?: (frame: CastFrameEvent) => void;
+  /** Proactive Teacher Sight status or feedback updated. */
+  castSightUpdate?: (state: CastSightState) => void;
   /** The stream dropped and came back, so events may have been missed. */
   reconnected?: () => void;
 }
@@ -184,6 +203,7 @@ export function subscribeEvents(handlers: EventHandlers): () => void {
     [EVENTS.languageChanged, handlers.languageChanged],
     [EVENTS.castStatus, handlers.castStatus],
     [EVENTS.castFrame, handlers.castFrame],
+    [EVENTS.castSightUpdate, handlers.castSightUpdate],
   ];
 
   if (isTauri()) {
