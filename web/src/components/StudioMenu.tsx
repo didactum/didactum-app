@@ -9,6 +9,7 @@ import { call, errorText, refreshAgyModels } from '../api';
 import { useAppUpdate } from '../hooks/useAppUpdate';
 import { LANGUAGES, type Locale, type MessageKey, t, useLocale } from '../i18n';
 import {
+  activateLocalModel,
   activeCli,
   applySelection,
   type CliProvider,
@@ -124,11 +125,13 @@ function TutorPanel(props: {
   const [refreshing, setRefreshing] = useState(false);
   const [localModels, setLocalModels] = useState<ModelCatalogItem[]>([]);
   const [downloadingModel, setDownloadingModel] = useState<ModelCatalogItem | null>(null);
+  const mountedRef = useRef(true);
   const providers = installedProviders(engines);
   const cli = activeCli(engines);
   const offline = engines?.offlineMode ?? omlx?.offlineMode ?? false;
 
   useEffect(() => {
+    mountedRef.current = true;
     let cancelled = false;
     call<ModelCatalogItem[]>('omlx_models')
       .then((items) => {
@@ -138,6 +141,7 @@ function TutorPanel(props: {
       .catch(() => {});
     return () => {
       cancelled = true;
+      mountedRef.current = false;
     };
   }, []);
 
@@ -149,7 +153,7 @@ function TutorPanel(props: {
     } catch (error) {
       notify(errorText(error), 'bad');
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   };
 
@@ -160,29 +164,31 @@ function TutorPanel(props: {
     setBusy(true);
     if (needsDownload && picked) setDownloadingModel(picked);
     try {
-      let targetId = modelId;
-      if (needsDownload && picked) {
-        const downloaded = await call<ModelCatalogItem | null>('omlx_download_model', { repoId: picked.repoId });
-        targetId = downloaded?.id || picked.id;
-        const refreshed = await call<ModelCatalogItem[]>('omlx_models').catch(() => null);
-        if (Array.isArray(refreshed) && refreshed.length > 0) {
-          setLocalModels(refreshed.filter((m): m is ModelCatalogItem => Boolean(m && typeof m.id === 'string')));
-        } else {
-          setLocalModels((prev) =>
-            prev.map((m) => (m.id === picked.id || m.id === targetId ? { ...m, id: targetId, installed: true } : m)),
-          );
-        }
-      }
-      const nextStatus = await call<OmlxStatus>('omlx_set_active_model', { modelId: targetId });
-      if (nextStatus) props.onOmlx?.(nextStatus);
-      if (engines && engines.provider !== 'omlx') {
-        props.onEngines(await applySelection(engines, { provider: 'omlx' }));
-      }
+      await activateLocalModel({
+        modelId,
+        model: picked,
+        engines,
+        onAfterDownload: async (targetId) => {
+          const refreshed = await call<ModelCatalogItem[]>('omlx_models').catch(() => null);
+          if (!mountedRef.current) return;
+          if (Array.isArray(refreshed) && refreshed.length > 0) {
+            setLocalModels(refreshed.filter((m): m is ModelCatalogItem => Boolean(m && typeof m.id === 'string')));
+          } else if (picked) {
+            setLocalModels((prev) =>
+              prev.map((m) => (m.id === picked.id || m.id === targetId ? { ...m, id: targetId, installed: true } : m)),
+            );
+          }
+        },
+        onOmlx: props.onOmlx,
+        onEngines: props.onEngines,
+      });
     } catch (error) {
       notify(errorText(error), 'bad');
     } finally {
-      setDownloadingModel(null);
-      setBusy(false);
+      if (mountedRef.current) {
+        setDownloadingModel(null);
+        setBusy(false);
+      }
     }
   };
 

@@ -499,13 +499,23 @@ fn strip_image_urls_from_messages(messages: &mut [ChatCompletionMessage]) -> usi
             let mut text_segments = Vec::new();
             for part in parts {
                 match part {
-                    crate::client::ContentPart::Text { text } => text_segments.push(text),
+                    crate::client::ContentPart::Text { text } => {
+                        if !text.trim().is_empty() {
+                            text_segments.push(text);
+                        }
+                    }
                     crate::client::ContentPart::ImageUrl { .. } => {
                         total_stripped += 1;
                     }
                 }
             }
-            msg.content = Some(MessageContent::Text(text_segments.join("\n\n")));
+            let combined = if text_segments.is_empty() {
+                "[Attached image omitted because this model endpoint does not support image input.]"
+                    .to_string()
+            } else {
+                text_segments.join("\n\n")
+            };
+            msg.content = Some(MessageContent::Text(combined));
         }
     }
     total_stripped
@@ -1444,13 +1454,27 @@ fn parse_external_didactum_tool(raw_block: &str) -> Result<(String, Value), Stri
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "Missing non-empty string field 'name' in <didactum_tool> JSON".to_string())?;
 
-    let raw_args = match envelope.get("arguments").or_else(|| envelope.get("args")) {
-        None | Some(Value::Null) => Value::Object(serde_json::Map::new()),
-        Some(Value::Object(_)) => envelope
-            .get("arguments")
-            .or_else(|| envelope.get("args"))
-            .cloned()
-            .unwrap_or_else(|| Value::Object(serde_json::Map::new())),
+    let explicit_args = envelope
+        .get("arguments")
+        .or_else(|| envelope.get("args"))
+        .or_else(|| envelope.get("input"))
+        .or_else(|| envelope.get("parameters"));
+
+    let raw_args = match explicit_args {
+        None => {
+            // Recover flat tool envelopes like `{"name":"organize_library","action":"delete_item","explainer_id":"..."}`.
+            let mut flat = serde_json::Map::new();
+            if let Some(obj) = envelope.as_object() {
+                for (k, v) in obj {
+                    if k != "name" && k != "tool" {
+                        flat.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            Value::Object(flat)
+        }
+        Some(Value::Null) => Value::Object(serde_json::Map::new()),
+        Some(Value::Object(obj)) => Value::Object(obj.clone()),
         Some(Value::String(encoded)) => parse_tool_arguments(encoded)
             .map_err(|e| format!("Malformed 'arguments' JSON string for '{raw_name}': {e}"))?,
         Some(_) => {
@@ -2194,5 +2218,33 @@ mod tests {
         let renamed_sub = execute_tool("t4", TOOL_ORGANIZE_LIBRARY, &json!({"action": "rename_subject", "subject": "Chem", "new_name": "Chemistry"}), &OrgHost, locale).await;
         assert_eq!(renamed_sub.record.summary, "Renamed subject 'Chem' -> 'Chemistry'");
         assert!(renamed_sub.library_changed);
+    }
+
+    #[test]
+    fn external_tool_parser_recovers_flat_and_alias_envelopes_and_image_strip_keeps_non_empty_text() {
+        let (name, args) = parse_external_didactum_tool(
+            r#"{"name":"organize_library","action":"delete_item","explainer_id":"e42"}"#,
+        )
+        .expect("flat envelope must recover sibling args");
+        assert_eq!(name, TOOL_ORGANIZE_LIBRARY);
+        assert_eq!(args["action"], "delete_item");
+        assert_eq!(args["explainer_id"], "e42");
+
+        let (name2, args2) = parse_external_didactum_tool(
+            r#"{"tool":"search_library","input":{"q":"fourier"}}"#,
+        )
+        .expect("input alias must parse");
+        assert_eq!(name2, TOOL_SEARCH_LIBRARY);
+        assert_eq!(args2["q"], "fourier");
+
+        let mut msgs = vec![ChatCompletionMessage::user_multimodal(
+            String::new(),
+            &["data:image/png;base64,AAAA".to_string()],
+        )];
+        assert_eq!(strip_image_urls_from_messages(&mut msgs), 1);
+        match &msgs[0].content {
+            Some(MessageContent::Text(t)) => assert!(!t.trim().is_empty(), "must not become empty text"),
+            other => panic!("expected Text after stripping images, got {other:?}"),
+        }
     }
 }

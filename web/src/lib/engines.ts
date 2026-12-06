@@ -2,7 +2,7 @@
 // `engines_status` that adds the Claude Code CLI. The Studio menu reads only this shape.
 
 import { call } from '../api';
-import type { AgyEffort, AgyStatus, OmlxStatus, Settings } from '../types';
+import type { AgyEffort, AgyStatus, ModelCatalogItem, OmlxStatus, Settings } from '../types';
 import { aiStatus, modelShortName, servedModel, tutorDisplayName, type AiState } from './format';
 
 export type Provider = 'omlx' | 'agy' | 'claude';
@@ -205,6 +205,33 @@ export async function applySelection(engines: Engines, next: Selection): Promise
   // A unified backend that still answers with the agy-only shape is re-read in full.
   if (parsed && (!unified || looksUnified(reply as Record<string, unknown>))) return parsed;
   return (await fetchEngines()) ?? engines;
+}
+
+/**
+ * Downloads a local catalog model when not yet installed, activates it in oMLX, and switches the
+ * active tutor provider to `omlx` when currently on a CLI provider.
+ */
+export async function activateLocalModel(opts: {
+  modelId: string;
+  model?: Pick<ModelCatalogItem, 'id' | 'repoId' | 'installed'>;
+  engines?: Engines | null;
+  onAfterDownload?: (targetId: string) => Promise<void> | void;
+  onOmlx?: (next: OmlxStatus) => void;
+  onEngines?: (next: Engines) => void;
+}): Promise<{ targetId: string; status: OmlxStatus | null }> {
+  let targetId = opts.modelId;
+  if (opts.model && !opts.model.installed) {
+    const downloaded = await call<ModelCatalogItem | null>('omlx_download_model', { repoId: opts.model.repoId });
+    targetId = downloaded?.id || opts.model.id;
+    await opts.onAfterDownload?.(targetId);
+  }
+  const nextStatus = await call<OmlxStatus>('omlx_set_active_model', { modelId: targetId });
+  if (nextStatus) opts.onOmlx?.(nextStatus);
+  if (opts.engines && opts.engines.provider !== 'omlx') {
+    const nextEngines = await applySelection(opts.engines, { provider: 'omlx' });
+    opts.onEngines?.(nextEngines);
+  }
+  return { targetId, status: nextStatus ?? null };
 }
 
 /** The selected CLI model's clean name (`Gemini 4 Neon`, `Claude Sonnet`). */

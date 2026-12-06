@@ -29,6 +29,7 @@ import {
   useAppUpdate,
   useHotUpdateReload,
 } from '../src/hooks/useAppUpdate';
+import { useVoiceInput } from '../src/hooks/useVoiceInput';
 
 const flush = () =>
   act(async () => {
@@ -244,5 +245,111 @@ describe('15-min polite background check & zero-intervention live auto-apply', (
     await act(() => void render(h(ReloadHarness, { isStreaming: false }), root));
     expect(reload).toHaveBeenCalledTimes(1);
     expect(consumeHotReloadState()?.updatedVersion).toBe('0.3.1');
+  });
+
+  it('auto-applies a live hot update after streaming ends even when useAppUpdate and useHotUpdateReload are mounted together', async () => {
+    const liveReadyStatus: AppUpdateStatus = {
+      state: 'ready',
+      currentVersion: '0.4.1',
+      latestVersion: '0.4.2',
+      notes: 'Co-mounted streaming guard',
+      mode: 'live',
+      liveReady: true,
+    };
+    call.mockImplementation(async (cmd: string) => {
+      if (cmd === 'app_update_status') return liveReadyStatus;
+      if (cmd === 'app_update_apply') return { liveApplied: true };
+      return {};
+    });
+
+    function AppOrderHarness({ isStreaming }: { isStreaming: boolean }) {
+      useAppUpdate({ isStreaming });
+      useHotUpdateReload({
+        isStreaming,
+        conversationId: 'conv-1',
+        activeExplainerId: null,
+        mode: 'studio',
+        filter: { view: 'all' },
+        castStageOpen: false,
+        focus: false,
+        draft: '',
+        reload: vi.fn(),
+      });
+      return h('div', null);
+    }
+
+    await act(() => void render(h(AppOrderHarness, { isStreaming: true }), root));
+    await flush();
+    expect(call).not.toHaveBeenCalledWith('app_update_apply');
+
+    // When both hooks transition to idle in app.tsx order, live update must auto-apply instead of deadlocking.
+    await act(() => void render(h(AppOrderHarness, { isStreaming: false }), root));
+    await flush();
+    expect(call.mock.calls.filter(([cmd]) => cmd === 'app_update_apply')).toHaveLength(1);
+  });
+});
+
+describe('useVoiceInput fatal-error & restart guard', () => {
+  let root: HTMLDivElement;
+
+  beforeEach(() => {
+    root = document.createElement('div');
+    document.body.append(root);
+  });
+
+  afterEach(() => {
+    render(null, root);
+    root.remove();
+    delete (window as unknown as Record<string, unknown>).SpeechRecognition;
+  });
+
+  it('stops cleanly on fatal audio-capture error instead of looping rec.start() on onend', async () => {
+    let startCount = 0;
+    let instance: {
+      onresult: ((e: unknown) => void) | null;
+      onerror: ((e: { error?: string }) => void) | null;
+      onend: (() => void) | null;
+      start: () => void;
+      stop: () => void;
+    } | null = null;
+
+    class FakeSpeechRecognition {
+      continuous = false;
+      interimResults = false;
+      lang = '';
+      onresult: ((e: unknown) => void) | null = null;
+      onerror: ((e: { error?: string }) => void) | null = null;
+      onend: (() => void) | null = null;
+      constructor() {
+        instance = this;
+      }
+      start() {
+        startCount += 1;
+      }
+      stop() {}
+    }
+
+    (window as unknown as Record<string, unknown>).SpeechRecognition = FakeSpeechRecognition;
+
+    const onError = vi.fn();
+    let api!: ReturnType<typeof useVoiceInput>;
+    function VoiceHarness() {
+      api = useVoiceInput({ onTranscript: vi.fn(), onError });
+      return h('div', null);
+    }
+
+    await act(() => void render(h(VoiceHarness, null), root));
+    await act(() => api.toggle());
+    expect(startCount).toBe(1);
+    expect(api.listening).toBe(true);
+
+    // Fatal mic error followed by onend must report error and NOT restart in a loop.
+    await act(() => {
+      instance?.onerror?.({ error: 'audio-capture' });
+      instance?.onend?.();
+    });
+    expect(onError).toHaveBeenCalledWith('audio-capture');
+    expect(startCount).toBe(1);
+    expect(api.listening).toBe(false);
   });
 });

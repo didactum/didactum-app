@@ -58,6 +58,15 @@ export interface VoiceInputState {
  * Guarded, zero-cloud Web Speech API input hook.
  * Degrades cleanly to `supported: false` on WebViews/browsers without SpeechRecognition.
  */
+const FATAL_SPEECH_ERRORS = new Set([
+  'not-allowed',
+  'service-not-allowed',
+  'audio-capture',
+  'language-not-supported',
+  'network',
+]);
+const MAX_CONSECUTIVE_EMPTY_RESTARTS = 3;
+
 export function useVoiceInput(options: VoiceInputOptions): VoiceInputState {
   const ctor = getSpeechRecognitionCtor();
   const supported = ctor !== null;
@@ -66,12 +75,14 @@ export function useVoiceInput(options: VoiceInputOptions): VoiceInputState {
   const recRef = useRef<SpeechRecognitionLike | null>(null);
   const activeRef = useRef(false);
   const startedAtRef = useRef(0);
+  const emptyRestartsRef = useRef(0);
   const callbacksRef = useRef(options);
   callbacksRef.current = options;
 
   const stop = useCallback(() => {
     activeRef.current = false;
     startedAtRef.current = 0;
+    emptyRestartsRef.current = 0;
     setListening(false);
     setInterim('');
     const rec = recRef.current;
@@ -99,9 +110,11 @@ export function useVoiceInput(options: VoiceInputOptions): VoiceInputState {
       rec.lang = callbacksRef.current.lang || (typeof navigator !== 'undefined' ? navigator.language : 'en-US');
       recRef.current = rec;
       activeRef.current = true;
+      emptyRestartsRef.current = 0;
       setListening(true);
 
       rec.onresult = (event) => {
+        emptyRestartsRef.current = 0;
         let interimText = '';
         let finalText = '';
         for (let i = event.resultIndex; i < event.results.length; i++) {
@@ -118,9 +131,12 @@ export function useVoiceInput(options: VoiceInputOptions): VoiceInputState {
         const cleanInterim = interimText.trim();
         if (cleanFinal) {
           const started = startedAtRef.current || now;
-          startedAtRef.current = 0;
-          setInterim('');
+          startedAtRef.current = cleanInterim ? now : 0;
+          setInterim(cleanInterim);
           callbacksRef.current.onTranscript(cleanFinal, true, started, now);
+          if (cleanInterim) {
+            callbacksRef.current.onTranscript(cleanInterim, false, now, now);
+          }
         } else if (cleanInterim) {
           setInterim(cleanInterim);
           callbacksRef.current.onTranscript(cleanInterim, false, startedAtRef.current || now, now);
@@ -128,14 +144,20 @@ export function useVoiceInput(options: VoiceInputOptions): VoiceInputState {
       };
 
       rec.onerror = (event) => {
-        if (event?.error === 'not-allowed' || event?.error === 'service-not-allowed') {
-          callbacksRef.current.onError?.(event.error);
+        const code = event?.error;
+        if (code && FATAL_SPEECH_ERRORS.has(code)) {
+          callbacksRef.current.onError?.(code);
           stop();
         }
       };
 
       rec.onend = () => {
         if (activeRef.current && recRef.current === rec) {
+          if (emptyRestartsRef.current >= MAX_CONSECUTIVE_EMPTY_RESTARTS) {
+            stop();
+            return;
+          }
+          emptyRestartsRef.current += 1;
           try {
             rec.start();
           } catch {
