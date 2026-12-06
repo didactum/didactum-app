@@ -176,6 +176,8 @@ pub async fn dispatch_command(
         "cast_get_snapshot" => cmd_cast_get_snapshot(state, args),
         "cast_capture_now" => cmd_cast_capture_now(state),
         "cast_clear_snapshots" => cmd_cast_clear_snapshots(state),
+        "cast_prepare_deck_context" => cmd_cast_prepare_deck_context(state, args).await,
+        "cast_build_deck" => cmd_cast_build_deck(state, args).await,
         "cast_reset_trusted_devices" => cmd_cast_reset_trusted_devices(state),
         "cast_set_airplay_policy" => cmd_cast_set_airplay_policy(state, args).await,
         "cast_sight_status" => cmd_cast_sight_status(state),
@@ -2289,43 +2291,63 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         build_processed_attachments(state, &profile.blobs, &user_message.attachments);
     let mut turn_user_text = content.clone();
     let has_voice = state.cast_sight.has_recent_utterances();
-    if let Some((device_name, total_snapshots, sight_snaps)) =
-        state.cast.sight_snapshots_for_turn(wants_multi_slide(&content))
-    {
-        let cached_ocr: Vec<Option<String>> = sight_snaps
-            .iter()
-            .map(|(snap, _)| state.cast_sight.ocr_for_snapshot(&snap.id))
-            .collect();
-        let header_tag = if has_voice {
-            "Live Cast Sight + Voice"
-        } else {
-            "Live Cast Sight"
-        };
-        let mut sight_note = format!(
-            "[{header_tag}: receiving screen from \"{device_name}\" — {total_snapshots} periodic snapshots captured; latest attached below.]"
-        );
-        if let Some(rolling) = state.cast_sight.rolling_context_summary() {
-            sight_note.push_str("\n[Proactive Teacher Sight observations so far:\n");
-            sight_note.push_str(&rolling);
-            sight_note.push(']');
+    let explicit_deck_mode = args
+        .get("castDeckMode")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut handled_cast_deck = false;
+    if explicit_deck_mode || (wants_cast_deck(&content) && !state.cast.list_snapshots().is_empty()) {
+        if let Ok((deck_ctx, deck_attachments)) = prepare_cast_deck_context(
+            state,
+            crate::cast::DEFAULT_DECK_MAX_SNAPSHOTS,
+            (!content.trim().is_empty()).then_some(content.as_str()),
+        )
+        .await
+        {
+            turn_user_text = deck_ctx.prompt;
+            processed_attachments.extend(deck_attachments);
+            handled_cast_deck = true;
         }
-        turn_user_text = if turn_user_text.trim().is_empty() {
-            sight_note
-        } else {
-            format!("{sight_note}\n\n{turn_user_text}")
-        };
-        let cast_attachments = build_cast_sight_attachments(sight_snaps, cached_ocr).await;
-        processed_attachments.extend(cast_attachments);
-    } else if has_voice {
-        if let Some(rolling) = state.cast_sight.rolling_context_summary() {
-            let voice_note = format!(
-                "[Live Cast Sight + Voice: recent learner think-aloud transcript:\n{rolling}]"
-            );
-            turn_user_text = if turn_user_text.trim().is_empty() {
-                voice_note
+    }
+    if !handled_cast_deck {
+        if let Some((device_name, total_snapshots, sight_snaps)) =
+            state.cast.sight_snapshots_for_turn(wants_multi_slide(&content))
+        {
+            let cached_ocr: Vec<Option<String>> = sight_snaps
+                .iter()
+                .map(|(snap, _)| state.cast_sight.ocr_for_snapshot(&snap.id))
+                .collect();
+            let header_tag = if has_voice {
+                "Live Cast Sight + Voice"
             } else {
-                format!("{voice_note}\n\n{turn_user_text}")
+                "Live Cast Sight"
             };
+            let mut sight_note = format!(
+                "[{header_tag}: receiving screen from \"{device_name}\" — {total_snapshots} periodic snapshots captured; latest attached below.]"
+            );
+            if let Some(rolling) = state.cast_sight.rolling_context_summary() {
+                sight_note.push_str("\n[Proactive Teacher Sight observations so far:\n");
+                sight_note.push_str(&rolling);
+                sight_note.push(']');
+            }
+            turn_user_text = if turn_user_text.trim().is_empty() {
+                sight_note
+            } else {
+                format!("{sight_note}\n\n{turn_user_text}")
+            };
+            let cast_attachments = build_cast_sight_attachments(sight_snaps, cached_ocr).await;
+            processed_attachments.extend(cast_attachments);
+        } else if has_voice {
+            if let Some(rolling) = state.cast_sight.rolling_context_summary() {
+                let voice_note = format!(
+                    "[Live Cast Sight + Voice: recent learner think-aloud transcript:\n{rolling}]"
+                );
+                turn_user_text = if turn_user_text.trim().is_empty() {
+                    voice_note
+                } else {
+                    format!("{voice_note}\n\n{turn_user_text}")
+                };
+            }
         }
     }
     let effective_explainer_id = active_explainer_id.or_else(|| conv.active_explainer_id.clone());
@@ -2920,6 +2942,239 @@ fn wants_multi_slide(prompt: &str) -> bool {
     ]
     .iter()
     .any(|kw| lower.contains(kw))
+}
+
+fn wants_cast_deck(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    let wants_build = [
+        "interactive deck",
+        "slide deck",
+        "slideshow",
+        "turn the slides",
+        "turn these slides",
+        "build deck",
+        "create slides",
+        "study lesson and flashcards",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    wants_build
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CastDeckKeyframe {
+    pub snapshot: crate::cast::CastSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ocr_text: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CastDeckContext {
+    pub device_name: String,
+    pub total_snapshots: usize,
+    pub selected_count: usize,
+    pub keyframes: Vec<CastDeckKeyframe>,
+    pub timeline: Vec<crate::cast_sight::SensoryObservation>,
+    pub prompt: String,
+}
+
+/// Assembles a full-session Cast-to-Interactive-Deck prompt combining diverse keyframes,
+/// Tier-0 OCR text, and `SensoryTimeline` visual & voice observations, explicitly triggering
+/// both `[slide-to-lesson]` and `[slideshow]` skills in a single turn.
+pub fn cast_build_deck_prompt(
+    device_name: &str,
+    total_snapshots: usize,
+    keyframes: &[CastDeckKeyframe],
+    timeline: &[crate::cast_sight::SensoryObservation],
+    user_instruction: Option<&str>,
+) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Turn these lecture slides and cast snapshots from \"{device_name}\" ({} maximally distinct keyframes selected from {total_snapshots} session captures) into a complete interactive slideshow slide deck (`<didactum-deck>` via `create_slideshow`), a targeted mastery quiz (`create_quiz`), and an SM-2 flashcard study deck (`create_flashcards`), linked via `link_concepts`.\n",
+        keyframes.len()
+    ));
+    if let Some(extra) = user_instruction.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(&format!("\nLearner request: {extra}\n"));
+    }
+    out.push_str("\n[CAST SESSION KEYFRAMES + TIER-0 OCR]\n");
+    for (idx, kf) in keyframes.iter().enumerate() {
+        let num = idx + 1;
+        out.push_str(&format!(
+            "- Keyframe {num} (snapshot #{}, captured_at={})",
+            kf.snapshot.seq, kf.snapshot.captured_at
+        ));
+        if let Some(ocr) = kf.ocr_text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let clipped: String = ocr.chars().take(600).collect();
+            let one_line = clipped.split_whitespace().collect::<Vec<_>>().join(" ");
+            out.push_str(&format!(": OCR=\"{one_line}\""));
+        }
+        out.push('\n');
+    }
+    if !timeline.is_empty() {
+        out.push_str("\n[SENSORY TIMELINE — VISUAL & VOICE OBSERVATIONS]\n");
+        for obs in timeline {
+            out.push_str(&format!(
+                "- [{} #{}] {}\n",
+                obs.source, obs.seq, obs.text
+            ));
+        }
+    }
+    out.push_str(
+        "\nDeliverables:\n\
+         1. Build a rich `<didactum-deck>` slideshow (`create_slideshow`) covering every distinct slide/beat in logical teaching order, citing source keyframe numbers in each slide's speaker notes.\n\
+         2. Build a targeted `create_quiz` testing the core concepts and misconceptions from these slides.\n\
+         3. Build `create_flashcards` (SM-2) for key definitions, formulas, and takeaways.\n\
+         4. Call `link_concepts` to connect the slideshow deck, quiz, and flashcards.\n",
+    );
+    out
+}
+
+/// Prepares up to `max_count` (default 12) maximally distinct cast session keyframes using
+/// greedy max-min spatial dHash + Tier-0 OCR diversity plus the `SensoryTimeline`.
+pub async fn prepare_cast_deck_context(
+    state: &Arc<AppState>,
+    max_count: usize,
+    user_instruction: Option<&str>,
+) -> Result<(CastDeckContext, Vec<ProcessedAttachment>), ApiError> {
+    let cap = max_count.clamp(1, crate::cast::DEFAULT_DECK_MAX_SNAPSHOTS);
+    if state.cast.list_snapshots().is_empty() && state.cast.has_live_frame() {
+        let _ = state.cast.capture_now();
+    }
+    let snapshots = state.cast.list_snapshots();
+    if snapshots.is_empty() {
+        return Err(ApiError::bad_request(
+            "No cast snapshots captured yet. Cast slides or capture a frame first.",
+        ));
+    }
+    let total_snapshots = snapshots.len();
+    let device_name = state
+        .cast
+        .status()
+        .connected_device
+        .or_else(|| snapshots.last().map(|s| s.device_name.clone()))
+        .unwrap_or_else(|| "Cast Device".to_string());
+
+    // Enrich missing Tier-0 OCR on snapshots (reusing SensoryTimeline's ANE OCR cache first)
+    // so diversity selection uses BOTH spatial dHash and OCR text across the entire session.
+    let cast_ref = Arc::clone(&state.cast);
+    let sight_ref = Arc::clone(&state.cast_sight);
+    let enriched: Vec<(crate::cast::CastSnapshot, Vec<u8>)> =
+        tokio::task::spawn_blocking(move || {
+            snapshots
+                .into_iter()
+                .filter_map(|mut snap| {
+                    let bytes = std::fs::read(&snap.path).ok()?;
+                    if bytes.is_empty() {
+                        return None;
+                    }
+                    if snap.dhash == 0 {
+                        snap.dhash = crate::cast::compute_perceptual_dhash(&bytes);
+                    }
+                    if snap.ocr_text.is_none() {
+                        if let Some(cached) = sight_ref.ocr_for_snapshot(&snap.id) {
+                            cast_ref.update_snapshot_ocr(&snap.id, cached.clone());
+                            snap.ocr_text = Some(cached);
+                        } else if let Ok(ocr) = tutor::ocr_image_text(&bytes) {
+                            let clean = ocr.trim().to_string();
+                            if !clean.is_empty() {
+                                cast_ref.update_snapshot_ocr(&snap.id, clean.clone());
+                                snap.ocr_text = Some(clean);
+                            }
+                        }
+                    }
+                    Some((snap, bytes))
+                })
+                .collect()
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("cast deck OCR task failed: {e}")))?;
+
+    if enriched.is_empty() {
+        return Err(ApiError::bad_request(
+            "Captured cast snapshots are no longer available on disk.",
+        ));
+    }
+
+    let snap_metas: Vec<crate::cast::CastSnapshot> =
+        enriched.iter().map(|(s, _)| s.clone()).collect();
+    let selected_metas = crate::cast::select_diverse_snapshots(&snap_metas, cap);
+
+    let mut by_id: std::collections::HashMap<String, Vec<u8>> = enriched
+        .into_iter()
+        .map(|(s, b)| (s.id, b))
+        .collect();
+
+    let mut selected_with_bytes = Vec::with_capacity(selected_metas.len());
+    let mut cached_ocr = Vec::with_capacity(selected_metas.len());
+    let mut keyframes = Vec::with_capacity(selected_metas.len());
+    for snap in selected_metas {
+        if let Some(bytes) = by_id.remove(&snap.id) {
+            cached_ocr.push(snap.ocr_text.clone());
+            keyframes.push(CastDeckKeyframe {
+                ocr_text: snap.ocr_text.clone(),
+                snapshot: snap.clone(),
+            });
+            selected_with_bytes.push((snap, bytes));
+        }
+    }
+
+    let timeline = state.cast_sight.sensory_observations();
+    let prompt = cast_build_deck_prompt(
+        &device_name,
+        total_snapshots,
+        &keyframes,
+        &timeline,
+        user_instruction,
+    );
+    let attachments = build_cast_sight_attachments(selected_with_bytes, cached_ocr).await;
+
+    let ctx = CastDeckContext {
+        device_name,
+        total_snapshots,
+        selected_count: keyframes.len(),
+        keyframes,
+        timeline,
+        prompt,
+    };
+    Ok((ctx, attachments))
+}
+
+async fn cmd_cast_prepare_deck_context(
+    state: &Arc<AppState>,
+    args: Value,
+) -> Result<Value, ApiError> {
+    let max_count = args
+        .get("maxCount")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(crate::cast::DEFAULT_DECK_MAX_SNAPSHOTS);
+    let instruction = args.get("instruction").and_then(Value::as_str);
+    let (ctx, _) = prepare_cast_deck_context(state, max_count, instruction).await?;
+    to_json(ctx)
+}
+
+async fn cmd_cast_build_deck(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let conversation_id = match args.get("conversationId").and_then(Value::as_str) {
+        Some(id) if !id.trim().is_empty() => id.trim().to_string(),
+        _ => {
+            let conv = state.db().create_conversation("Cast Interactive Deck", None, None)?;
+            conv.id
+        }
+    };
+    let instruction = args
+        .get("instruction")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Turn the slides currently being cast into an interactive Didactum slideshow deck, quiz, and flashcards.");
+    let send_args = json!({
+        "conversationId": conversation_id,
+        "content": instruction,
+        "castDeckMode": true,
+    });
+    cmd_send_chat_message(state, send_args).await
 }
 
 async fn build_cast_sight_attachments(
@@ -4062,6 +4317,34 @@ pub async fn cast_capture_now(state: State<'_, Arc<AppState>>) -> Result<Value, 
 #[tauri::command]
 pub async fn cast_clear_snapshots(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
     dispatch_command(&state, "cast_clear_snapshots", json!({})).await
+}
+
+#[tauri::command]
+pub async fn cast_prepare_deck_context(
+    state: State<'_, Arc<AppState>>,
+    max_count: Option<usize>,
+    instruction: Option<String>,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "cast_prepare_deck_context",
+        json!({ "maxCount": max_count, "instruction": instruction }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn cast_build_deck(
+    state: State<'_, Arc<AppState>>,
+    conversation_id: Option<String>,
+    instruction: Option<String>,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "cast_build_deck",
+        json!({ "conversationId": conversation_id, "instruction": instruction }),
+    )
+    .await
 }
 
 #[tauri::command]

@@ -5,12 +5,12 @@ use std::time::Duration;
 
 use didactum_desktop_lib::cast::{
     build_bonjour_registration_specs, compute_frame_signature, frames_visually_changed,
-    hamming_distance, is_local_lan_peer, render_qr_svg, tile_max_delta, AirPlayTrustPolicy,
-    CastReceiver, AIRPLAY_HONEST_FEATURES_MASK, AIRPLAY_SCREEN_MIRRORING_BIT,
-    CHANGE_THRESHOLD_BITS, ENV_CAST_BIND, ENV_CAST_NO_DISCOVERY, MAX_CAST_SNAPSHOTS,
-    TILE_CHANGE_THRESHOLD,
+    hamming_distance, is_local_lan_peer, render_qr_svg, select_diverse_snapshots, tile_max_delta,
+    AirPlayTrustPolicy, CastReceiver, CastSnapshot, AIRPLAY_HONEST_FEATURES_MASK,
+    AIRPLAY_SCREEN_MIRRORING_BIT, CHANGE_THRESHOLD_BITS, DEFAULT_DECK_MAX_SNAPSHOTS, ENV_CAST_BIND,
+    ENV_CAST_NO_DISCOVERY, MAX_CAST_SNAPSHOTS, TILE_CHANGE_THRESHOLD,
 };
-use didactum_desktop_lib::commands::dispatch_command;
+use didactum_desktop_lib::commands::{dispatch_command, prepare_cast_deck_context};
 use didactum_desktop_lib::state::{AppEvent, AppState, AppStateConfig};
 use http_body_util::{BodyExt, Empty};
 use hyper::body::Bytes;
@@ -1248,5 +1248,181 @@ async fn spatial_dhash_and_tile_sad_ignore_jpeg_recompression_and_catch_corner_s
     );
     assert_eq!(ev3.captured_count, 2);
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn select_diverse_snapshots_and_prepare_cast_deck_context_capture_full_12_slide_session() {
+    init_test_env();
+    // 1. 16-frame mock cast session (12 distinct slides + 4 near-duplicates) yields 10..=12
+    //    maximally distinct keyframes in chronological order (NOT capped at 2!).
+    let mut mock_snaps = Vec::new();
+    let distinct_hashes: [u64; 12] = [
+        0x0000_0000_0000_0000,
+        0xFFFF_FFFF_FFFF_FFFF,
+        0xAAAA_AAAA_AAAA_AAAA,
+        0x5555_5555_5555_5555,
+        0xF0F0_F0F0_F0F0_F0F0,
+        0x0F0F_0F0F_0F0F_0F0F,
+        0xFF00_FF00_FF00_FF00,
+        0x00FF_00FF_00FF_00FF,
+        0xFFFF_0000_FFFF_0000,
+        0x0000_FFFF_0000_FFFF,
+        0xCCCC_3333_CCCC_3333,
+        0x3333_CCCC_3333_CCCC,
+    ];
+    let topics = [
+        "Kinematics displacement velocity vectors",
+        "Newtons second law force mass acceleration",
+        "Work energy theorem kinetic potential",
+        "Conservation of linear momentum collisions",
+        "Rotational inertia torque angular momentum",
+        "Simple harmonic oscillation pendulum frequency",
+        "Universal gravitation Kepler orbital periods",
+        "Thermodynamics first law enthalpy entropy",
+        "Electrostatics Coulomb field Gauss surface",
+        "Circuits Ohm Kirchhoff resistance capacitance",
+        "Magnetism Lorentz force Faraday induction",
+        "Optics Snell refraction diffraction interference",
+    ];
+    let mut seq = 0u64;
+    for i in 0..12 {
+        seq += 1;
+        mock_snaps.push(CastSnapshot {
+            id: format!("slide-{seq}"),
+            seq,
+            captured_at: 1_700_000_000 + (seq as i64) * 60,
+            device_name: "Lecture iPad".to_string(),
+            mime_type: "image/jpeg".to_string(),
+            size_bytes: 2048,
+            change_score: 28,
+            path: format!("/tmp/mock-{seq}.jpg"),
+            width: Some(1280),
+            height: Some(720),
+            dhash: distinct_hashes[i],
+            ocr_text: Some(topics[i].to_string()),
+        });
+        // Inject 4 near-duplicate frames after slides 1, 4, 7, 10 (1-bit dHash jitter + same OCR).
+        if matches!(i, 0 | 3 | 6 | 9) {
+            seq += 1;
+            mock_snaps.push(CastSnapshot {
+                id: format!("dup-{seq}"),
+                seq,
+                captured_at: 1_700_000_000 + (seq as i64) * 60,
+                device_name: "Lecture iPad".to_string(),
+                mime_type: "image/jpeg".to_string(),
+                size_bytes: 2048,
+                change_score: 1,
+                path: format!("/tmp/mock-{seq}.jpg"),
+                width: Some(1280),
+                height: Some(720),
+                dhash: distinct_hashes[i] ^ 0x1,
+                ocr_text: Some(topics[i].to_string()),
+            });
+        }
+    }
+    assert_eq!(mock_snaps.len(), 16, "16-frame mock cast session");
+
+    let diverse = select_diverse_snapshots(&mock_snaps, DEFAULT_DECK_MAX_SNAPSHOTS);
+    assert!(
+        (10..=12).contains(&diverse.len()),
+        "expected 10..=12 distinct keyframes from 16-frame session, got {}",
+        diverse.len()
+    );
+    assert_eq!(diverse.len(), 12, "all 12 distinct slides selected, all 4 near-duplicates dropped");
+    assert!(
+        diverse.iter().all(|s| !s.id.starts_with("dup-")),
+        "near-duplicate frames must be excluded"
+    );
+    assert!(
+        diverse.windows(2).all(|w| w[0].seq < w[1].seq),
+        "selected keyframes must stay in chronological order"
+    );
+
+    // OCR-only diversity: identical visual template (same dHash) with distinct OCR text stays distinct.
+    let template_snaps: Vec<CastSnapshot> = (0..12)
+        .map(|i| CastSnapshot {
+            id: format!("ocr-slide-{i}"),
+            seq: (i + 1) as u64,
+            captured_at: 1_700_000_000 + i as i64,
+            device_name: "Lecture iPad".to_string(),
+            mime_type: "image/jpeg".to_string(),
+            size_bytes: 1024,
+            change_score: 10,
+            path: format!("/tmp/ocr-{i}.jpg"),
+            width: Some(1280),
+            height: Some(720),
+            dhash: 0x1234_5678_9ABC_DEF0,
+            ocr_text: Some(topics[i].to_string()),
+        })
+        .collect();
+    let ocr_diverse = select_diverse_snapshots(&template_snaps, DEFAULT_DECK_MAX_SNAPSHOTS);
+    assert_eq!(ocr_diverse.len(), 12, "OCR diversity distinguishes same-template slides");
+
+    // 2. End-to-end prepare_cast_deck_context on real AppState with 16 ingested frames + SensoryTimeline.
+    let dir = temp_dir("deck-context");
+    let state = Arc::new(
+        AppState::init(AppStateConfig {
+            data_dir: dir.clone(),
+            extra_app_origins: Vec::new(),
+            external_omlx_url: None,
+            external_omlx_api_key: None,
+            omlx_binary_override: None,
+        })
+        .await
+        .expect("init AppState"),
+    );
+    state
+        .cast
+        .set_timing(Duration::from_secs(60), Duration::from_millis(0));
+    for idx in 0u8..16u8 {
+        let img = make_slide_jpeg(idx.wrapping_mul(13).wrapping_add(5));
+        state
+            .cast
+            .ingest_frame("Lecture iPad", Some("image/jpeg"), img)
+            .expect("ingest cast slide");
+    }
+    for (idx, snap) in state.cast.list_snapshots().iter().enumerate() {
+        state.cast.update_snapshot_ocr(
+            &snap.id,
+            format!("Lecture topic {} formula section alpha{}", idx + 1, idx * 17),
+        );
+    }
+    state
+        .cast_sight
+        .record_voice_observation("Professor emphasized conservation of energy on slide 3.");
+
+    let (ctx, attachments) = prepare_cast_deck_context(&state, DEFAULT_DECK_MAX_SNAPSHOTS, None)
+        .await
+        .expect("prepare_cast_deck_context");
+    assert!(
+        (10..=12).contains(&ctx.selected_count),
+        "expected 10..=12 selected keyframes, got {}",
+        ctx.selected_count
+    );
+    assert_eq!(attachments.len(), ctx.selected_count);
+    assert!(ctx.prompt.contains("conservation of energy"));
+
+    // Verify the assembled prompt explicitly triggers BOTH `slide-to-lesson` and `slideshow`!
+    let matched_ids: Vec<&str> = tutor::match_skills(&ctx.prompt)
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+    assert!(
+        matched_ids.contains(&"slide-to-lesson"),
+        "deck prompt must trigger slide-to-lesson, got: {matched_ids:?}"
+    );
+    assert!(
+        matched_ids.contains(&"slideshow"),
+        "deck prompt must trigger slideshow, got: {matched_ids:?}"
+    );
+
+    // Command dispatch endpoint works too.
+    let rpc = dispatch_command(&state, "cast_prepare_deck_context", json!({ "maxCount": 12 }))
+        .await
+        .expect("cast_prepare_deck_context RPC");
+    assert_eq!(rpc["selectedCount"].as_u64(), Some(ctx.selected_count as u64));
+
+    state.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

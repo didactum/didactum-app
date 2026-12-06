@@ -53,6 +53,8 @@ pub const ENV_CAST_SETTLE_MS: &str = "DIDACTUM_CAST_SETTLE_MS";
 
 pub const MAX_CAST_BODY_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_CAST_SNAPSHOTS: usize = 24;
+/// Default cap of maximally distinct keyframes selected for Cast-to-Interactive-Deck.
+pub const DEFAULT_DECK_MAX_SNAPSHOTS: usize = 12;
 pub const DEFAULT_CAPTURE_INTERVAL_SECS: u64 = 15;
 pub const MIN_CAPTURE_INTERVAL_SECS: u64 = 5;
 pub const MAX_CAPTURE_INTERVAL_SECS: u64 = 120;
@@ -165,6 +167,12 @@ pub struct CastSnapshot {
     pub width: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
+    /// 64-bit spatial perceptual difference hash computed at ingest time.
+    #[serde(default)]
+    pub dhash: u64,
+    /// Optional Tier-0 OCR excerpt cached for diversity selection and deck synthesis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_text: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1113,6 +1121,50 @@ impl CastReceiver {
         status
     }
 
+    /// Caches Tier-0 OCR text on an existing in-memory snapshot for fast diversity selection.
+    pub fn update_snapshot_ocr(&self, snapshot_id: &str, ocr_text: String) {
+        let trimmed = ocr_text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(snap) = guard.snapshots.iter_mut().find(|s| s.id == snapshot_id) {
+            snap.ocr_text = Some(trimmed.to_string());
+        }
+    }
+
+    /// Selects up to `max_count` maximally distinct keyframes across the entire cast session
+    /// using greedy max-min spatial dHash + OCR diversity, returning them in chronological order.
+    pub fn deck_snapshots_for_session(&self, max_count: usize) -> Option<CastSightSelection> {
+        let (device_name, total, selected) = {
+            let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.snapshots.is_empty() {
+                return None;
+            }
+            let total = guard.snapshots.len();
+            let all: Vec<CastSnapshot> = guard.snapshots.iter().cloned().collect();
+            let device = guard
+                .connected_device
+                .clone()
+                .unwrap_or_else(|| all.last().map(|s| s.device_name.clone()).unwrap_or_else(|| "Cast Device".to_string()));
+            let picked = select_diverse_snapshots(&all, max_count);
+            (device, total, picked)
+        };
+
+        let mut loaded = Vec::with_capacity(selected.len());
+        for snap in selected {
+            if let Ok(bytes) = std::fs::read(&snap.path) {
+                if !bytes.is_empty() {
+                    loaded.push((snap, bytes));
+                }
+            }
+        }
+        if loaded.is_empty() {
+            return None;
+        }
+        Some((device_name, total, loaded))
+    }
+
     /// Returns snapshots to attach to a tutor turn when Teacher Sight is active.
     /// Includes the latest snapshot, and up to 2 most recent distinct snapshots when `multi_slide`
     /// is true (e.g., learner asks about "the slides" or "what's on screen").
@@ -1673,6 +1725,8 @@ fn persist_snapshot_locked(
         path: full_path.display().to_string(),
         width: frame.width,
         height: frame.height,
+        dhash: frame.signature.dhash,
+        ocr_text: None,
     };
 
     guard.snapshots.push_back(snap.clone());
@@ -3319,6 +3373,176 @@ pub fn compute_perceptual_dhash(bytes: &[u8]) -> u64 {
 
 pub fn hamming_distance(a: u64, b: u64) -> u32 {
     (a ^ b).count_ones()
+}
+
+const DIVERSE_DHASH_MIN_BITS: u32 = 4;
+const DIVERSE_OCR_MIN_JACCARD_DIST: f64 = 0.15;
+
+fn ocr_token_set(text: Option<&str>) -> std::collections::HashSet<String> {
+    let Some(raw) = text else {
+        return std::collections::HashSet::new();
+    };
+    raw.split(|c: char| !c.is_alphanumeric())
+        .filter_map(|tok| {
+            let lower = tok.to_lowercase();
+            (lower.chars().count() >= 2).then_some(lower)
+        })
+        .collect()
+}
+
+fn ocr_jaccard_distance(
+    a: &std::collections::HashSet<String>,
+    b: &std::collections::HashSet<String>,
+) -> Option<f64> {
+    if a.is_empty() && b.is_empty() {
+        return None;
+    }
+    let intersection = a.intersection(b).count();
+    let union = a.len() + b.len() - intersection;
+    if union == 0 {
+        return Some(0.0);
+    }
+    Some(1.0 - (intersection as f64 / union as f64))
+}
+
+/// Pairwise visual + OCR diversity distance in `[0.0, 1.0]` combining spatial 64-bit dHash
+/// Hamming distance and Tier-0 OCR token Jaccard distance.
+pub fn snapshot_diversity_distance(a: &CastSnapshot, b: &CastSnapshot) -> f64 {
+    let tokens_a = ocr_token_set(a.ocr_text.as_deref());
+    let tokens_b = ocr_token_set(b.ocr_text.as_deref());
+    snapshot_pair_distance(a, &tokens_a, b, &tokens_b).0
+}
+
+fn snapshot_pair_distance(
+    a: &CastSnapshot,
+    tokens_a: &std::collections::HashSet<String>,
+    b: &CastSnapshot,
+    tokens_b: &std::collections::HashSet<String>,
+) -> (f64, bool) {
+    let dhash_bits = hamming_distance(a.dhash, b.dhash);
+    let dhash_norm = (dhash_bits as f64) / 64.0;
+    match ocr_jaccard_distance(tokens_a, tokens_b) {
+        Some(ocr_dist) => {
+            let combined = 0.60 * dhash_norm + 0.40 * ocr_dist;
+            let distinct =
+                dhash_bits >= DIVERSE_DHASH_MIN_BITS || ocr_dist >= DIVERSE_OCR_MIN_JACCARD_DIST;
+            (combined, distinct)
+        }
+        None => {
+            let distinct = if a.dhash == 0 && b.dhash == 0 {
+                a.id != b.id
+            } else {
+                dhash_bits >= DIVERSE_DHASH_MIN_BITS
+            };
+            (dhash_norm, distinct)
+        }
+    }
+}
+
+/// Selects up to `max_count` (typically 10–12) maximally distinct keyframes across an entire
+/// cast session using greedy max-min spatial dHash + OCR diversity, returned in chronological
+/// (`seq` ascending) order.
+pub fn select_diverse_snapshots(snapshots: &[CastSnapshot], max_count: usize) -> Vec<CastSnapshot> {
+    if snapshots.is_empty() || max_count == 0 {
+        return Vec::new();
+    }
+    if max_count == 1 {
+        return vec![snapshots[snapshots.len() - 1].clone()];
+    }
+
+    let raw_tokens: Vec<std::collections::HashSet<String>> = snapshots
+        .iter()
+        .map(|s| ocr_token_set(s.ocr_text.as_deref()))
+        .collect();
+
+    // Pass 1: Collapse near-duplicate clusters (same slide + 1..3-bit JPEG jitter & same OCR),
+    // keeping the sharpest representative (highest `change_score`, tie-break earliest `seq`).
+    let mut reps: Vec<usize> = Vec::with_capacity(snapshots.len());
+    for idx in 0..snapshots.len() {
+        let dup_pos = reps.iter().position(|&rep_idx| {
+            let (_, distinct) = snapshot_pair_distance(
+                &snapshots[idx],
+                &raw_tokens[idx],
+                &snapshots[rep_idx],
+                &raw_tokens[rep_idx],
+            );
+            !distinct
+        });
+        if let Some(pos) = dup_pos {
+            let existing = reps[pos];
+            if snapshots[idx].change_score > snapshots[existing].change_score {
+                reps[pos] = idx;
+            }
+        } else {
+            reps.push(idx);
+        }
+    }
+
+    if reps.len() <= max_count {
+        reps.sort_by_key(|&i| (snapshots[i].seq, i));
+        return reps.into_iter().map(|i| snapshots[i].clone()).collect();
+    }
+
+    // Pass 2: Greedy max-min farthest-point sampling across distinct representatives,
+    // anchoring the opening and closing slides of the session.
+    let mut chosen_indices: Vec<usize> = Vec::with_capacity(max_count);
+    let mut is_chosen = vec![false; reps.len()];
+
+    chosen_indices.push(0);
+    is_chosen[0] = true;
+
+    let last = reps.len() - 1;
+    if last > 0 && chosen_indices.len() < max_count {
+        chosen_indices.push(last);
+        is_chosen[last] = true;
+    }
+
+    while chosen_indices.len() < max_count {
+        let mut best: Option<(usize, f64, u32)> = None;
+        for pos in 0..reps.len() {
+            if is_chosen[pos] {
+                continue;
+            }
+            let cand_idx = reps[pos];
+            let mut min_dist = f64::INFINITY;
+            for &sel_pos in &chosen_indices {
+                let sel_idx = reps[sel_pos];
+                let (dist, _) = snapshot_pair_distance(
+                    &snapshots[cand_idx],
+                    &raw_tokens[cand_idx],
+                    &snapshots[sel_idx],
+                    &raw_tokens[sel_idx],
+                );
+                if dist < min_dist {
+                    min_dist = dist;
+                }
+            }
+            let score = snapshots[cand_idx].change_score;
+            let is_better = match best {
+                None => true,
+                Some((_, best_dist, best_score)) => {
+                    min_dist > best_dist + 1e-9
+                        || ((min_dist - best_dist).abs() <= 1e-9 && score > best_score)
+                }
+            };
+            if is_better {
+                best = Some((pos, min_dist, score));
+            }
+        }
+        let Some((pick, _, _)) = best else {
+            break;
+        };
+        chosen_indices.push(pick);
+        is_chosen[pick] = true;
+    }
+
+    // Restore chronological story order (seq ascending, tie-break by original index).
+    let mut selected_snaps: Vec<usize> = chosen_indices.into_iter().map(|p| reps[p]).collect();
+    selected_snaps.sort_by_key(|&i| (snapshots[i].seq, i));
+    selected_snaps
+        .into_iter()
+        .map(|i| snapshots[i].clone())
+        .collect()
 }
 
 /* ---------------- Pure-Rust Inline SVG QR Code Encoder (Versions 1–5, ECC Level L) ---------------- */

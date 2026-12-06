@@ -122,6 +122,18 @@ export const captureCastNow = (): Promise<CastSnapshot> => call<CastSnapshot>('c
 
 export const clearCastSnapshots = (): Promise<CastStatus> => call<CastStatus>('cast_clear_snapshots');
 
+export const prepareCastDeckContext = (maxCount?: number, instruction?: string): Promise<unknown> =>
+  call('cast_prepare_deck_context', {
+    ...(maxCount !== undefined ? { maxCount } : {}),
+    ...(instruction ? { instruction } : {}),
+  });
+
+export const buildCastDeck = (conversationId?: string, instruction?: string): Promise<unknown> =>
+  call('cast_build_deck', {
+    ...(conversationId ? { conversationId } : {}),
+    ...(instruction ? { instruction } : {}),
+  });
+
 export const resetCastTrustedDevices = (): Promise<CastStatus> =>
   call<CastStatus>('cast_reset_trusted_devices');
 
