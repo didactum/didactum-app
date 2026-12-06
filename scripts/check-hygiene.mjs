@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
-import { dirname, join, relative, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 
@@ -287,7 +288,26 @@ function main() {
       violations.push(`binary not found: ${binaryPath}`);
     } else {
       const binBuf = readFileSync(binaryPath);
-      const binStrings = extractPrintableStrings(binBuf, 4);
+      let binStrings = extractPrintableStrings(binBuf, 4);
+      // `didactum-airplay-bridge` links LGPL `shairplay`, which embeds the well-known public
+      // AirPort Express RAOP protocol key (`airport.key`). Mask only that exact public key's
+      // PEM header line when followed by its SHA-256-verified first body line, keeping secret
+      // detection active for every other key and every other binary.
+      const binName = basename(binaryPath);
+      if (binName === 'didactum-airplay-bridge' || binName === 'didactum-airplay-bridge.exe') {
+        const AIRPORT_KEY_LINE1_SHA256 =
+          'f646355041b224656ee92032d74a27acae50c1a1e369d7e461ed0d0625bf6d2d';
+        const pemHeaderRe = new RegExp(`-----BEGIN RSA ${esc(PRIVKEY)}-----`, 'g');
+        const lines = binStrings.split('\n');
+        for (let i = 0; i + 1 < lines.length; i++) {
+          if (
+            createHash('sha256').update(lines[i + 1]).digest('hex') === AIRPORT_KEY_LINE1_SHA256
+          ) {
+            lines[i] = lines[i].replace(pemHeaderRe, '');
+          }
+        }
+        binStrings = lines.join('\n');
+      }
       scanAll(`binary(${binaryPath})`, binStrings);
     }
   }
