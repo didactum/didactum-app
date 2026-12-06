@@ -2394,10 +2394,23 @@ button.studio-row:hover:not(:disabled) {
   color: var(--ink-muted);
 }
 
+.cast-peer-empty-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .cast-peer-empty {
   margin: 2px 0 0;
   font-size: 12.5px;
   color: var(--ink-muted);
+}
+
+.cast-privacy-link {
+  font-size: 12px;
+  white-space: nowrap;
 }
 
 .cast-peer-scanning {
@@ -2471,6 +2484,14 @@ button.studio-row:hover:not(:disabled) {
   text-align: center;
 }
 
+.cast-send-error-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+
 .cast-send-error {
   margin: 0;
   min-width: 0;
@@ -2478,6 +2499,10 @@ button.studio-row:hover:not(:disabled) {
   font-size: 12.5px;
   color: var(--bad);
   line-height: 1.4;
+}
+
+.cast-privacy-btn {
+  white-space: nowrap;
 }
 
 .cast-send-live-card {

@@ -556,6 +556,7 @@ pub fn run() {
             commands::cast_send_status,
             commands::cast_send_start,
             commands::cast_send_stop,
+            commands::open_privacy_settings,
             commands::telemetry_record_explainer,
             commands::telemetry_report_frontend_error,
         ])

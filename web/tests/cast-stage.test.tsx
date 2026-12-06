@@ -924,4 +924,53 @@ describe('CastStage unified Receive + Send UI', () => {
     }
     expect(violations).toEqual([]);
   });
+
+  it('offers one-click Local Network Settings recovery when Send Cast hits macOS Local Network block', async () => {
+    discoverCastPeers.mockResolvedValue([]);
+    startCastSend.mockRejectedValue(
+      new Error('macOS blocked Local Network access for Didactum. Open System Settings → Privacy & Security → Local Network.'),
+    );
+
+    await act(
+      () =>
+        void render(
+          <CastStage
+            status={waitingStatus}
+            frameTick={0}
+            tutorName="Tutor"
+            onStop={() => {}}
+            onAskAboutScreen={() => {}}
+            onBuildDeck={() => {}}
+          />,
+          root,
+        ),
+    );
+    await settle();
+
+    const sendTab = [...root.querySelectorAll<HTMLButtonElement>('.cast-mode-toggle button')].find(
+      (b) => b.textContent?.trim() === 'Send',
+    )!;
+    await act(() => void sendTab.click());
+    await settle();
+
+    // Empty discovery view offers subtle Local Network Settings link.
+    const emptyLink = root.querySelector<HTMLButtonElement>('.cast-privacy-link');
+    expect(emptyLink).not.toBeNull();
+    await act(() => void emptyLink!.click());
+    expect(call).toHaveBeenCalledWith('open_privacy_settings', { pane: 'local_network' });
+
+    // Entering an address and hitting a Local Network error renders the primary recovery button.
+    const addrInput = root.querySelector<HTMLInputElement>('#cast-send-address')!;
+    addrInput.value = 'study-mac.local:7788';
+    await act(() => void addrInput.dispatchEvent(new Event('input', { bubbles: true })));
+    const form = addrInput.closest('form')!;
+    await act(() => void form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    await settle();
+
+    const recoveryBtn = root.querySelector<HTMLButtonElement>('.cast-privacy-btn');
+    expect(recoveryBtn).not.toBeNull();
+    expect(recoveryBtn!.textContent).toContain('Open Local Network Settings');
+    await act(() => void recoveryBtn!.click());
+    expect(call).toHaveBeenCalledWith('open_privacy_settings', { pane: 'local_network' });
+  });
 });

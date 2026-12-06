@@ -715,9 +715,18 @@ export function CastStage(props: CastStageProps) {
                     ))}
                   </div>
                 ) : (
-                  <p class="cast-peer-empty" role="status" aria-live="polite">
-                    {t('cast.noPeers')}
-                  </p>
+                  <div class="cast-peer-empty-row">
+                    <p class="cast-peer-empty" role="status" aria-live="polite">
+                      {t('cast.noPeers')}
+                    </p>
+                    <button
+                      type="button"
+                      class="link cast-privacy-link"
+                      onClick={() => void call('open_privacy_settings', { pane: 'local_network' }).catch(() => {})}
+                    >
+                      Local Network Settings
+                    </button>
+                  </div>
                 )}
               </div>
 
@@ -804,11 +813,29 @@ export function CastStage(props: CastStageProps) {
                   </form>
                 )}
 
-                {(sendError || sendStatus?.error) && (
-                  <p class="cast-send-error" role="alert">
-                    {sendError || sendStatus?.error}
-                  </p>
-                )}
+                {(sendError || sendStatus?.error) && (() => {
+                  const activeErr = sendError || sendStatus?.error || '';
+                  const needsLocalNet = /local network|no route to host|os error 65/i.test(activeErr);
+                  const needsScreenRec = /screen recording/i.test(activeErr);
+                  return (
+                    <div class="cast-send-error-wrap" role="alert">
+                      <p class="cast-send-error">{activeErr}</p>
+                      {(needsLocalNet || needsScreenRec) && (
+                        <button
+                          type="button"
+                          class="button small cast-privacy-btn"
+                          onClick={() =>
+                            void call('open_privacy_settings', {
+                              pane: needsScreenRec ? 'screen_recording' : 'local_network',
+                            }).catch(() => {})
+                          }
+                        >
+                          {needsScreenRec ? 'Open Screen Recording Settings' : 'Open Local Network Settings'}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
             </div>
           )

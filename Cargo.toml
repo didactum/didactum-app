@@ -11,7 +11,7 @@ members = [
 exclude = ["crates/airplay-bridge"]
 
 [workspace.package]
-version = "0.4.4"
+version = "0.4.5"
 edition = "2021"
 license = "MIT"
 
@@ -47,6 +47,7 @@ base64 = "0.22"
 flate2 = "1"
 quick-xml = "0.42"
 libc = "0.2"
+socket2 = "0.6"
 uuid = { version = "1", features = ["v4"] }
 rand = "0.8"
 regex = "1"

@@ -191,6 +191,7 @@ pub async fn dispatch_command(
         "cast_send_status" => cmd_cast_send_status(state),
         "cast_send_start" => cmd_cast_send_start(state, args).await,
         "cast_send_stop" => cmd_cast_send_stop(state).await,
+        "open_privacy_settings" => cmd_open_privacy_settings(state, &args),
 
         "telemetry_record_explainer" => cmd_telemetry_record_explainer(state, &args),
         "telemetry_report_frontend_error" => cmd_telemetry_report_frontend_error(state, &args),
@@ -3007,6 +3008,44 @@ async fn cmd_cast_send_stop(state: &Arc<AppState>) -> Result<Value, ApiError> {
     to_json(status)
 }
 
+fn cmd_open_privacy_settings(state: &Arc<AppState>, args: &Value) -> Result<Value, ApiError> {
+    if state.kiosk.is_active() {
+        return Err(ApiError::new(
+            ErrorCode::Forbidden,
+            "System Settings cannot be opened while Kiosk Mode is active.",
+        ));
+    }
+    let pane = opt_str(args, "pane").unwrap_or("local_network");
+    let url = match pane {
+        "local_network" => {
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork"
+        }
+        "screen_recording" => {
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        }
+        other => {
+            return Err(ApiError::bad_request(format!(
+                "Unknown privacy settings pane '{other}'"
+            )));
+        }
+    };
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("/usr/bin/open")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| ApiError::internal(format!("Could not open System Settings: {e}")))?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = url;
+    }
+    Ok(json!({ "opened": true, "pane": pane }))
+}
+
 fn wants_multi_slide(prompt: &str) -> bool {
     let lower = prompt.to_ascii_lowercase();
     [
@@ -4552,6 +4591,14 @@ pub async fn cast_send_start(
 #[tauri::command]
 pub async fn cast_send_stop(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
     dispatch_command(&state, "cast_send_stop", json!({})).await
+}
+
+#[tauri::command]
+pub async fn open_privacy_settings(
+    state: State<'_, Arc<AppState>>,
+    pane: Option<String>,
+) -> Result<Value, ApiError> {
+    dispatch_command(&state, "open_privacy_settings", json!({ "pane": pane })).await
 }
 
 #[cfg(test)]

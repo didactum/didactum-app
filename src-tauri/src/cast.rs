@@ -301,6 +301,7 @@ impl DiscoveryRuntime {
                 &self.mac_address,
                 airplay_policy,
                 advertise_airplay,
+                Some(lan_ip),
             );
             airplay_policy != AirPlayTrustPolicy::Disabled
                 && (!advertise_airplay || !self.dnssd_children.is_empty())
@@ -2505,15 +2506,41 @@ async fn bind_lan_listener(port: Option<u16>, tls_dir: &Path) -> Result<TcpListe
     bind_lan_listener_with_env(port, env_bind.as_deref(), tls_dir).await
 }
 
+/// Binds a dual-stack IPv6 (`[::]:port`, `IPV6_V6ONLY = false`) TCP listener so both IPv4
+/// and IPv6 (`fe80::` / `fd00::`) mDNS clients connect on the first SYN,
+/// falling back cleanly to IPv4-only (`0.0.0.0:port`) on hosts without IPv6.
+async fn bind_dual_stack_or_v4(port: u16) -> std::io::Result<TcpListener> {
+    let try_dual = || -> std::io::Result<TcpListener> {
+        let sock = socket2::Socket::new(
+            socket2::Domain::IPV6,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )?;
+        sock.set_only_v6(false)?;
+        sock.set_reuse_address(true)?;
+        sock.set_nonblocking(true)?;
+        let addr = SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port));
+        sock.bind(&addr.into())?;
+        sock.listen(128)?;
+        let std_listener: std::net::TcpListener = sock.into();
+        TcpListener::from_std(std_listener)
+    };
+    match try_dual() {
+        Ok(listener) => Ok(listener),
+        Err(_) => TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))).await,
+    }
+}
+
 async fn bind_lan_listener_with_env(
     port: Option<u16>,
     bind_env: Option<&str>,
     tls_dir: &Path,
 ) -> Result<TcpListener, ApiError> {
     if let Some(explicit_port) = port {
-        let addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, explicit_port));
-        return TcpListener::bind(addr).await.map_err(|e| {
-            ApiError::unavailable(format!("Could not start the Cast receiver on {addr}: {e}"))
+        return bind_dual_stack_or_v4(explicit_port).await.map_err(|e| {
+            ApiError::unavailable(format!(
+                "Could not start the Cast receiver on port {explicit_port}: {e}"
+            ))
         });
     }
     if let Some(raw) = bind_env {
@@ -2530,18 +2557,15 @@ async fn bind_lan_listener_with_env(
 
     // Try fixed default port 7788 first so Chromebook bookmarks & TLS trust stay stable across restarts.
     let port_file = tls_dir.join("port.txt");
-    if let Ok(listener) =
-        TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, DEFAULT_CAST_PORT))).await
-    {
+    if let Ok(listener) = bind_dual_stack_or_v4(DEFAULT_CAST_PORT).await {
         let _ = std::fs::create_dir_all(tls_dir);
         let _ = std::fs::write(&port_file, format!("{DEFAULT_CAST_PORT}\n"));
         return Ok(listener);
     }
 
-    // Port 7788 is already in use: fall back cleanly to an ephemeral port on 0.0.0.0:0.
-    let addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
-    let listener = TcpListener::bind(addr).await.map_err(|e| {
-        ApiError::unavailable(format!("Could not start the Cast receiver on {addr}: {e}"))
+    // Port 7788 is already in use: fall back cleanly to an ephemeral port.
+    let listener = bind_dual_stack_or_v4(0).await.map_err(|e| {
+        ApiError::unavailable(format!("Could not start the Cast receiver: {e}"))
     })?;
     if let Ok(local) = listener.local_addr() {
         let _ = std::fs::create_dir_all(tls_dir);
@@ -4029,6 +4053,24 @@ fn build_bonjour_registration_specs_with_airplay(
     airplay_policy: AirPlayTrustPolicy,
     advertise_airplay: bool,
 ) -> Vec<Vec<String>> {
+    build_bonjour_registration_specs_with_airplay_and_ip(
+        display_name,
+        port,
+        mac_address,
+        airplay_policy,
+        advertise_airplay,
+        None,
+    )
+}
+
+fn build_bonjour_registration_specs_with_airplay_and_ip(
+    display_name: &str,
+    port: u16,
+    mac_address: &str,
+    airplay_policy: AirPlayTrustPolicy,
+    advertise_airplay: bool,
+    lan_ip: Option<&str>,
+) -> Vec<Vec<String>> {
     let advertised = sanitize_display_name(display_name);
     let port_str = port.to_string();
     let mut specs = Vec::new();
@@ -4047,7 +4089,7 @@ fn build_bonjour_registration_specs_with_airplay(
             "vv=2".into(),
         ]);
     }
-    specs.push(vec![
+    let mut didactum_spec = vec![
         "-R".into(),
         advertised,
         "_didactum-cast._tcp".into(),
@@ -4055,7 +4097,14 @@ fn build_bonjour_registration_specs_with_airplay(
         port_str,
         "path=/cast".into(),
         "version=1".into(),
-    ]);
+    ];
+    if let Some(ip) = lan_ip
+        .map(str::trim)
+        .filter(|s| s.parse::<Ipv4Addr>().is_ok_and(|v4| !v4.is_loopback() && !v4.is_unspecified()))
+    {
+        didactum_spec.push(format!("ip={ip}"));
+    }
+    specs.push(didactum_spec);
     specs
 }
 
@@ -4066,13 +4115,15 @@ fn spawn_macos_bonjour(
     mac_address: &str,
     airplay_policy: AirPlayTrustPolicy,
     advertise_airplay: bool,
+    lan_ip: Option<&str>,
 ) -> Vec<Child> {
-    let specs = build_bonjour_registration_specs_with_airplay(
+    let specs = build_bonjour_registration_specs_with_airplay_and_ip(
         display_name,
         port,
         mac_address,
         airplay_policy,
         advertise_airplay,
+        lan_ip,
     );
 
     let mut children = Vec::new();
@@ -5698,5 +5749,44 @@ mod tests {
 
         receiver.stop().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dual_stack_cast_listener_accepts_ipv4_and_ipv6_and_bonjour_includes_ip() {
+        let listener = bind_dual_stack_or_v4(0)
+            .await
+            .expect("bind dual-stack or v4 listener");
+        let port = listener.local_addr().expect("local_addr").port();
+        let is_v6 = listener.local_addr().unwrap().is_ipv6();
+
+        let accept_task = tokio::spawn(async move {
+            let _ = listener.accept().await;
+            if is_v6 {
+                let _ = listener.accept().await;
+            }
+        });
+
+        let v4_conn = tokio::net::TcpStream::connect(("127.0.0.1", port)).await;
+        assert!(v4_conn.is_ok(), "IPv4 client must connect to cast listener");
+        drop(v4_conn);
+
+        if is_v6 {
+            let v6_conn = tokio::net::TcpStream::connect(("::1", port)).await;
+            assert!(v6_conn.is_ok(), "IPv6 client must connect to dual-stack cast listener");
+            drop(v6_conn);
+        }
+        let _ = accept_task.await;
+
+        let sample_ip = Ipv4Addr::new(192, 168, 1, 42).to_string();
+        let specs = build_bonjour_registration_specs_with_airplay_and_ip(
+            "Didactum",
+            7788,
+            "11:22:33:44:55:66",
+            AirPlayTrustPolicy::LanPeers,
+            false,
+            Some(&sample_ip),
+        );
+        assert_eq!(specs.len(), 1);
+        assert!(specs[0].iter().any(|a| a == &format!("ip={sample_ip}")));
     }
 }
