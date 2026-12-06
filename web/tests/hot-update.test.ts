@@ -360,4 +360,46 @@ describe('useVoiceInput fatal-error & restart guard', () => {
     expect(startCount).toBe(1);
     expect(api.listening).toBe(false);
   });
+
+  it('useAppUpdate live auto-apply clears applying cleanly instead of self-cancelling on setApplying(true)', async () => {
+    let resolveApply!: (value: { liveApplied: boolean }) => void;
+    call.mockImplementation((cmd: string) => {
+      if (cmd === 'app_update_status') {
+        return Promise.resolve({
+          state: 'ready',
+          currentVersion: '0.4.2',
+          latestVersion: '0.4.3',
+          liveReady: true,
+        } satisfies Partial<AppUpdateStatus>);
+      }
+      if (cmd === 'app_update_apply') {
+        return new Promise((resolve) => {
+          resolveApply = resolve;
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    let latest!: ReturnType<typeof useAppUpdate>;
+    function Harness() {
+      latest = useAppUpdate({ isStreaming: false });
+      return h('div', null);
+    }
+
+    await act(() => void render(h(Harness, null), root));
+    await flush();
+
+    // Auto-apply started and set applying=true.
+    expect(call).toHaveBeenCalledWith('app_update_apply');
+    expect(latest.applying).toBe(true);
+
+    // Resolving app_update_apply MUST clear applying=false and clear update (must NOT be self-cancelled).
+    await act(async () => {
+      resolveApply({ liveApplied: true });
+      await Promise.resolve();
+    });
+    await flush();
+    expect(latest.applying).toBe(false);
+    expect(latest.update).toBeNull();
+  });
 });

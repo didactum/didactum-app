@@ -624,8 +624,16 @@ struct ThinkSplitter {
 }
 
 impl ThinkSplitter {
-    const OPEN: &'static str = "<think>";
-    const CLOSE: &'static str = "</think>";
+    const OPEN_TAGS: &'static [&'static str] = &["<think>", "<thought>", "<|thought|>"];
+    const CLOSE_TAGS: &'static [&'static str] = &["</think>", "</thought>", "<|/thought|>"];
+    const ALL_TAGS: &'static [&'static str] = &[
+        "<think>",
+        "</think>",
+        "<thought>",
+        "</thought>",
+        "<|thought|>",
+        "<|/thought|>",
+    ];
 
     /// Feed one content chunk; returns `(is_thinking, text)` pieces in stream order.
     fn push(&mut self, chunk: &str) -> Vec<(bool, String)> {
@@ -633,12 +641,12 @@ impl ThinkSplitter {
         buf.push_str(chunk);
         let mut out = Vec::new();
         loop {
-            // Outside, a stray `</think>` (the opening tag lived in the prompt template) is
+            // Outside, a stray closing tag (the opening tag lived in the prompt template) is
             // swallowed rather than shown.
             let tags: &[&str] = if self.inside {
-                &[Self::CLOSE]
+                Self::CLOSE_TAGS
             } else {
-                &[Self::OPEN, Self::CLOSE]
+                Self::ALL_TAGS
             };
             let found = tags
                 .iter()
@@ -648,7 +656,7 @@ impl ThinkSplitter {
                 if at > 0 {
                     out.push((self.inside, buf[..at].to_string()));
                 }
-                if tag == Self::OPEN {
+                if Self::OPEN_TAGS.contains(&tag) {
                     self.inside = true;
                 } else if self.inside {
                     self.inside = false;

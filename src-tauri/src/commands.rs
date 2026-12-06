@@ -363,6 +363,11 @@ fn cmd_omlx_models(state: &Arc<AppState>) -> Result<Value, ApiError> {
         } else {
             let family = omlx::model_family(loaded_id);
             let is_known = family != "mlx";
+            let supports_vision = state
+                .omlx
+                .base_url()
+                .map(|u| !tutor::is_known_text_only_endpoint(&u, loaded_id))
+                .unwrap_or(true);
             models.insert(
                 0,
                 protocol::ModelCatalogItem {
@@ -372,7 +377,7 @@ fn cmd_omlx_models(state: &Arc<AppState>) -> Result<Value, ApiError> {
                     family: family.to_string(),
                     size_gb: 0.0,
                     min_ram_gb: 0,
-                    supports_vision: true,
+                    supports_vision,
                     recommended_for_host: is_known,
                     fit_label: "Loaded & ready on oMLX".to_string(),
                     installed: true,
@@ -2315,6 +2320,11 @@ async fn store_attachment(
             .vision_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if cache.len() >= 24 {
+            if let Some(evict_key) = cache.keys().next().cloned() {
+                cache.remove(&evict_key);
+            }
+        }
         cache.insert(record.id.clone(), processed.image_data_uris);
     }
 
@@ -3389,14 +3399,22 @@ fn build_processed_attachments(
     blobs: &content::BlobStore,
     records: &[protocol::AttachmentRecord],
 ) -> Vec<ProcessedAttachment> {
-    let cache = state
-        .vision_cache
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    // Snapshot cache hits under a brief lock, then release before any disk I/O or OCR/PDF work.
+    let cached_uris: Vec<Vec<String>> = {
+        let cache = state
+            .vision_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        records
+            .iter()
+            .map(|rec| cache.get(&rec.id).cloned().unwrap_or_default())
+            .collect()
+    };
 
     records
         .iter()
-        .map(|rec| {
+        .zip(cached_uris)
+        .map(|(rec, mut image_data_uris)| {
             let kind = if rec.mime_type == "application/pdf"
                 || rec.filename.to_ascii_lowercase().ends_with(".pdf")
             {
@@ -3407,16 +3425,24 @@ fn build_processed_attachments(
                 AttachmentKind::Text
             };
 
-            let mut image_data_uris = cache.get(&rec.id).cloned().unwrap_or_default();
-            // Recover vision pages from disk after an app restart if not in memory cache.
-            if image_data_uris.is_empty() && matches!(kind, AttachmentKind::Image | AttachmentKind::Pdf) {
+            let mut extracted_text = rec.extracted_text.clone();
+            // Recover vision pages (and on-device OCR text for legacy image rows) from disk after restart.
+            if (image_data_uris.is_empty()
+                || (matches!(kind, AttachmentKind::Image) && extracted_text.is_none()))
+                && matches!(kind, AttachmentKind::Image | AttachmentKind::Pdf)
+            {
                 if let Some(rest) = rec.storage_path.strip_prefix("attachments/") {
                     if let Some((blob_id, fname)) = rest.split_once('/') {
                         if let Ok(blob) = blobs.read_attachment(blob_id, fname) {
                             if let Ok(reproc) =
                                 tutor::process_attachment(&rec.filename, &rec.mime_type, &blob.bytes)
                             {
-                                image_data_uris = reproc.image_data_uris;
+                                if image_data_uris.is_empty() {
+                                    image_data_uris = reproc.image_data_uris;
+                                }
+                                if extracted_text.is_none() {
+                                    extracted_text = reproc.extracted_text;
+                                }
                             }
                         }
                     }
@@ -3429,7 +3455,7 @@ fn build_processed_attachments(
                 kind,
                 sha256: rec.sha256.clone(),
                 byte_size: rec.byte_size.max(0) as usize,
-                extracted_text: rec.extracted_text.clone(),
+                extracted_text,
                 page_count: rec.page_count,
                 image_data_uris,
                 normalized_bytes: None,

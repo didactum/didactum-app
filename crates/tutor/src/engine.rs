@@ -139,10 +139,10 @@ impl TutorEngine {
                     messages.push(ChatCompletionMessage::user_text(msg.content.clone()));
                 }
                 "assistant" if !msg.content.trim().is_empty() => {
-                    messages.push(ChatCompletionMessage::assistant(
-                        msg.content.clone(),
-                        Vec::new(),
-                    ));
+                    let cleaned = strip_protocol_artifacts(&msg.content);
+                    if !cleaned.trim().is_empty() {
+                        messages.push(ChatCompletionMessage::assistant(cleaned, Vec::new()));
+                    }
                 }
                 _ => {}
             }
@@ -150,12 +150,24 @@ impl TutorEngine {
 
         messages.push(build_user_message(&req.user_text, &req.attachments));
 
+        // If this (base_url, model) endpoint already told us it runs text-only (e.g. a cluster
+        // text head), strip image_url parts up-front so we never waste a multi-MB upload + HTTP
+        // 400 round-trip on subsequent turns.
+        let endpoint_base_url = self.client.config().base_url.clone();
+        let endpoint_model = self.client.config().model.clone();
+        let mut retried_text_only_after_vision_400 = false;
+        if is_known_text_only_endpoint(&endpoint_base_url, &endpoint_model)
+            && messages_contain_image_url(&messages)
+        {
+            strip_image_urls_from_messages(&mut messages);
+            retried_text_only_after_vision_400 = true;
+        }
+
         let mut accumulated_text = String::new();
         let mut accumulated_reasoning = String::new();
         let mut all_tool_records = Vec::new();
         let mut updated_explainer_ids = Vec::new();
         let mut continued_after_length = false;
-        let mut retried_text_only_after_vision_400 = false;
 
         for turn in 0..self.max_turns {
             if req.cancel.is_cancelled() {
@@ -170,6 +182,7 @@ impl TutorEngine {
 
             let conv_for_cb = conv_id.clone();
             let mut emitted_visible_this_attempt = false;
+            let mut stream_filter = ProtocolArtifactFilter::new();
             let first_attempt = self
                 .client
                 .stream_chat_completion(&messages, &self.tools, &req.cancel, |delta| match delta {
@@ -180,16 +193,25 @@ impl TutorEngine {
                         });
                     }
                     StreamDelta::Text(chunk) => {
-                        if !chunk.is_empty() {
+                        let clean = stream_filter.push(&chunk);
+                        if !clean.is_empty() {
                             emitted_visible_this_attempt = true;
+                            let _ = event_tx.send(TutorStreamEvent::TextDelta {
+                                conversation_id: conv_for_cb.clone(),
+                                delta: clean,
+                            });
                         }
-                        let _ = event_tx.send(TutorStreamEvent::TextDelta {
-                            conversation_id: conv_for_cb.clone(),
-                            delta: chunk,
-                        });
                     }
                 })
                 .await;
+            let tail = stream_filter.finish();
+            if first_attempt.is_ok() && !tail.is_empty() {
+                emitted_visible_this_attempt = true;
+                let _ = event_tx.send(TutorStreamEvent::TextDelta {
+                    conversation_id: conv_id.clone(),
+                    delta: tail,
+                });
+            }
 
             let resp = match first_attempt {
                 Ok(r) => r,
@@ -200,6 +222,9 @@ impl TutorEngine {
                         && is_image_rejection_http_400(&err) =>
                 {
                     retried_text_only_after_vision_400 = true;
+                    if is_text_only_model_rejection(&err) {
+                        mark_text_only_endpoint(&endpoint_base_url, &endpoint_model);
+                    }
                     let stripped = strip_image_urls_from_messages(&mut messages);
                     warn!(
                         conversation_id = %conv_id,
@@ -209,7 +234,8 @@ impl TutorEngine {
                         "oMLX rejected image payload with HTTP 400; retrying once text-only"
                     );
                     let conv_for_retry = conv_id.clone();
-                    match self
+                    let mut retry_filter = ProtocolArtifactFilter::new();
+                    let retry_res = self
                         .client
                         .stream_chat_completion(&messages, &self.tools, &req.cancel, |delta| {
                             match delta {
@@ -220,15 +246,25 @@ impl TutorEngine {
                                     });
                                 }
                                 StreamDelta::Text(chunk) => {
-                                    let _ = event_tx.send(TutorStreamEvent::TextDelta {
-                                        conversation_id: conv_for_retry.clone(),
-                                        delta: chunk,
-                                    });
+                                    let clean = retry_filter.push(&chunk);
+                                    if !clean.is_empty() {
+                                        let _ = event_tx.send(TutorStreamEvent::TextDelta {
+                                            conversation_id: conv_for_retry.clone(),
+                                            delta: clean,
+                                        });
+                                    }
                                 }
                             }
                         })
-                        .await
-                    {
+                        .await;
+                    let retry_tail = retry_filter.finish();
+                    if retry_res.is_ok() && !retry_tail.is_empty() {
+                        let _ = event_tx.send(TutorStreamEvent::TextDelta {
+                            conversation_id: conv_id.clone(),
+                            delta: retry_tail,
+                        });
+                    }
+                    match retry_res {
                         Ok(r) => r,
                         Err(retry_err) => {
                             if !matches!(retry_err, TutorError::Cancelled) {
@@ -277,18 +313,19 @@ impl TutorEngine {
                 }
                 accumulated_reasoning.push_str(&resp.reasoning);
             }
+            let sanitized_content = strip_protocol_artifacts(&resp.content);
             let turn_content = if !resp.tool_calls.is_empty()
-                && looks_like_leaked_tool_fragment(&resp.content)
+                && looks_like_leaked_tool_fragment(&sanitized_content)
             {
                 debug!(
                     conversation_id = %conv_id,
                     turn = turn + 1,
-                    dropped_bytes = resp.content.len(),
+                    dropped_bytes = sanitized_content.len(),
                     "discarded leaked tool-call fragment from assistant turn text"
                 );
                 String::new()
             } else {
-                resp.content
+                sanitized_content
             };
 
             if !turn_content.is_empty() {
@@ -451,10 +488,60 @@ struct ToolOutcome {
     library_changed: bool,
 }
 
-/// Returns `true` when oMLX rejected a request with HTTP 400 due to an undecodable image payload
-/// or a model/cluster endpoint that does not support vision/multimodal inputs.
+static TEXT_ONLY_ENDPOINTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(String, String)>>> =
+    std::sync::OnceLock::new();
+
+fn text_only_endpoints_store() -> &'static std::sync::Mutex<std::collections::HashSet<(String, String)>> {
+    TEXT_ONLY_ENDPOINTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+pub fn is_known_text_only_endpoint(base_url: &str, model: &str) -> bool {
+    text_only_endpoints_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&(base_url.to_string(), model.to_string()))
+}
+
+pub fn mark_text_only_endpoint(base_url: &str, model: &str) {
+    let mut guard = text_only_endpoints_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= 16 {
+        guard.clear();
+    }
+    guard.insert((base_url.to_string(), model.to_string()));
+}
+
+pub fn clear_text_only_endpoints() {
+    text_only_endpoints_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+/// Returns `true` when the rejection specifically indicates the endpoint/model is text-only
+/// (as opposed to one corrupt image attachment), making it safe to cache across turns.
+fn is_text_only_model_rejection(err: &TutorError) -> bool {
+    let TutorError::Http(message) = err else {
+        return false;
+    };
+    let lower = message.to_ascii_lowercase();
+    [
+        "image, video and audio input are not supported",
+        "text model only",
+        "does not support image",
+        "not a vlm",
+        "vision is not supported",
+        "multimodal input is not supported",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Returns `true` when oMLX rejected a request with HTTP 400/422 due to an undecodable image
+/// payload or a model/cluster endpoint that does not support vision/multimodal inputs.
 pub fn is_image_rejection_http_400(err: &TutorError) -> bool {
-    if http_status_of(err) != Some(400) {
+    if !matches!(http_status_of(err), Some(400 | 422)) {
         return false;
     }
     let TutorError::Http(message) = err else {
@@ -465,12 +552,164 @@ pub fn is_image_rejection_http_400(err: &TutorError) -> bool {
         "image_url",
         "decodable image",
         "image, video and audio input are not supported",
+        "text model only",
         "does not support image",
+        "image input",
+        "not a vlm",
+        "unsupported content",
         "multimodal",
         "vision",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
+}
+
+const PROTOCOL_ARTIFACT_PREFIX: &str = "[System:";
+const PROTOCOL_ARTIFACT_MAX_LEN: usize = 128;
+
+fn is_protocol_artifact_bracket(tag: &str) -> bool {
+    let lower = tag.to_ascii_lowercase();
+    lower.starts_with("[system:")
+        && lower.ends_with(']')
+        && (lower.contains("empty message content")
+            || lower.contains("sanitised to satisfy protocol")
+            || lower.contains("sanitized to satisfy protocol"))
+}
+
+const MODEL_CONTROL_TOKENS: &[&str] = &["<|im_end|>", "<|endoftext|>", "<end_of_turn>"];
+
+/// Strips leaked model/protocol placeholder lines such as
+/// `[System: Empty message content sanitised to satisfy protocol]` and stray EOS/chat-template
+/// control tokens (`<|im_end|>`, `<|endoftext|>`, `<end_of_turn>`) from assistant text while
+/// leaving genuine bracketed learner/tutor prose intact.
+pub fn strip_protocol_artifacts(text: &str) -> String {
+    let mut cleaned_tokens = text.to_string();
+    for tok in MODEL_CONTROL_TOKENS {
+        if cleaned_tokens.contains(tok) {
+            cleaned_tokens = cleaned_tokens.replace(tok, "");
+        }
+    }
+    if !cleaned_tokens.contains('[') {
+        return cleaned_tokens;
+    }
+    let mut out = String::with_capacity(cleaned_tokens.len());
+    let mut rest = cleaned_tokens.as_str();
+    let mut stripped_any = false;
+    while let Some(open) = rest.find('[') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open..];
+        let search_limit = after_open
+            .char_indices()
+            .take_while(|(idx, _)| *idx < PROTOCOL_ARTIFACT_MAX_LEN)
+            .last()
+            .map(|(idx, ch)| idx + ch.len_utf8())
+            .unwrap_or(after_open.len());
+        if let Some(close_rel) = after_open[..search_limit].find(']') {
+            let candidate = &after_open[..=close_rel];
+            if is_protocol_artifact_bracket(candidate) {
+                stripped_any = true;
+                rest = &after_open[close_rel + 1..];
+                // Trim immediate trailing whitespace/newlines left behind by the removed placeholder.
+                rest = rest.trim_start_matches([' ', '\t', '\r', '\n']);
+                continue;
+            }
+        }
+        out.push('[');
+        rest = &after_open[1..];
+    }
+    out.push_str(rest);
+    if stripped_any {
+        out.trim_matches(['\r', '\n']).to_string()
+    } else {
+        out
+    }
+}
+
+/// Streaming filter that suppresses `[System: Empty message content sanitised to satisfy protocol]`
+/// tokens before they reach the learner's UI while passing all normal text through with zero
+/// added latency.
+struct ProtocolArtifactFilter {
+    pending: String,
+    swallowing_trailing_ws: bool,
+}
+
+impl ProtocolArtifactFilter {
+    fn new() -> Self {
+        Self {
+            pending: String::new(),
+            swallowing_trailing_ws: false,
+        }
+    }
+
+    fn push(&mut self, chunk: &str) -> String {
+        if chunk.is_empty() {
+            return String::new();
+        }
+        let mut out = String::new();
+        if self.pending.is_empty() && !self.swallowing_trailing_ws && !chunk.contains('[') {
+            return chunk.to_string();
+        }
+        self.pending.push_str(chunk);
+        loop {
+            if self.swallowing_trailing_ws {
+                let trimmed = self.pending.trim_start_matches([' ', '\t', '\r', '\n']);
+                if trimmed.is_empty() {
+                    self.pending.clear();
+                    break;
+                }
+                let consumed = self.pending.len() - trimmed.len();
+                self.pending.drain(..consumed);
+                self.swallowing_trailing_ws = false;
+            }
+
+            let Some(open) = self.pending.find('[') else {
+                out.push_str(&self.pending);
+                self.pending.clear();
+                break;
+            };
+            if open > 0 {
+                out.push_str(&self.pending[..open]);
+                self.pending.drain(..open);
+            }
+
+            // Now `self.pending` starts with `[`. Check if it can still match `[System:...`.
+            let prefix_len = self.pending.len().min(PROTOCOL_ARTIFACT_PREFIX.len());
+            if !self.pending[..prefix_len]
+                .eq_ignore_ascii_case(&PROTOCOL_ARTIFACT_PREFIX[..prefix_len])
+            {
+                out.push('[');
+                self.pending.drain(..1);
+                continue;
+            }
+
+            if let Some(close) = self.pending.find(']') {
+                let candidate = &self.pending[..=close];
+                if is_protocol_artifact_bracket(candidate) {
+                    self.pending.drain(..=close);
+                    self.swallowing_trailing_ws = true;
+                    continue;
+                }
+                out.push_str(candidate);
+                self.pending.drain(..=close);
+                continue;
+            }
+
+            if self.pending.len() >= PROTOCOL_ARTIFACT_MAX_LEN || self.pending.contains('\n') {
+                out.push_str(&self.pending);
+                self.pending.clear();
+            }
+            break;
+        }
+        out
+    }
+
+    fn finish(mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let tail = std::mem::take(&mut self.pending);
+        strip_protocol_artifacts(&tail)
+    }
 }
 
 fn messages_contain_image_url(messages: &[ChatCompletionMessage]) -> bool {
@@ -2246,5 +2485,33 @@ mod tests {
             Some(MessageContent::Text(t)) => assert!(!t.trim().is_empty(), "must not become empty text"),
             other => panic!("expected Text after stripping images, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn protocol_artifact_filter_strips_sanitised_placeholder_across_chunk_boundaries() {
+        let polluted = "[System: Empty message content sanitised to satisfy protocol]\n\n\
+            [System: Empty message content sanitized to satisfy protocol]\n\
+            Done — removed 2 items [1]. [System: custom note]";
+        assert_eq!(
+            strip_protocol_artifacts(polluted),
+            "Done — removed 2 items [1]. [System: custom note]"
+        );
+
+        // Stream 3-char chunks to prove split tokens are suppressed without delaying normal text.
+        let mut filter = ProtocolArtifactFilter::new();
+        let mut streamed = String::new();
+        let chars: Vec<char> = polluted.chars().collect();
+        for chunk in chars.chunks(3) {
+            let part: String = chunk.iter().collect();
+            streamed.push_str(&filter.push(&part));
+        }
+        streamed.push_str(&filter.finish());
+        assert_eq!(streamed, "Done — removed 2 items [1]. [System: custom note]");
+
+        // Pure placeholder-only tool-call turn produces empty text.
+        assert_eq!(
+            strip_protocol_artifacts("[System: Empty message content sanitised to satisfy protocol]"),
+            ""
+        );
     }
 }

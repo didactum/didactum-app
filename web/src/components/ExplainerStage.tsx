@@ -173,8 +173,10 @@ export function ExplainerStage(props: ExplainerStageProps) {
     const current = detailRef.current;
     if (seen.current === props.libraryRevision || !current) return;
     seen.current = props.libraryRevision;
+    let stale = false;
     call<ExplainerDetail>('get_explainer', { idOrSlug: current.id }).then(
       (next) => {
+        if (stale) return;
         const prev = detailRef.current;
         const newer = prev ? next.currentVersion > prev.currentVersion : false;
         adopt(next);
@@ -182,9 +184,13 @@ export function ExplainerStage(props: ExplainerStageProps) {
         else if (newer && versionRef.current !== next.currentVersion) setVersion(next.currentVersion);
       },
       (reason) => {
+        if (stale) return;
         if ((reason as { code?: string }).code === 'not_found') latest.current.onClose();
       },
     );
+    return () => {
+      stale = true;
+    };
   }, [props.libraryRevision, adopt]);
 
   const togglePin = async () => {

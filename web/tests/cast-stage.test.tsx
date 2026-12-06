@@ -812,4 +812,116 @@ describe('CastStage unified Receive + Send UI', () => {
     });
     expect(root.querySelector('[data-testid="cast-send-pin-form"]')).toBeNull();
   });
+
+  it('never collides with chat typing-dots .waiting class and never aborts in-flight frame fetches on rapid frameTick updates', async () => {
+    // 1. Idle CastStage must use cast-idle (never bare `.waiting`), preventing the 6px typing-dot collision.
+    await act(
+      () =>
+        void render(
+          <CastStage
+            status={waitingStatus}
+            frameTick={0}
+            tutorName="Tutor"
+            onStop={() => {}}
+            onAskAboutScreen={() => {}}
+            onBuildDeck={() => {}}
+          />,
+          root,
+        ),
+    );
+    await settle();
+    expect(root.querySelector('.cast-stage')?.classList.contains('waiting')).toBe(false);
+    expect(root.querySelector('.cast-viewport')?.classList.contains('waiting')).toBe(false);
+
+    // 2. Rapid frameTick increments while a frame.jpg fetch is in-flight must NOT abort the active fetch.
+    let resolveFirstFetch!: (res: unknown) => void;
+    let firstSignal: AbortSignal | undefined;
+    let callCount = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((_url: string, init?: RequestInit) => {
+        callCount += 1;
+        if (callCount === 1) {
+          firstSignal = init?.signal ?? undefined;
+          return new Promise((resolve) => {
+            resolveFirstFetch = resolve;
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          blob: async () => new Blob([new Uint8Array([0xff, 0xd8, 0xff, 0xd9])], { type: 'image/jpeg' }),
+        });
+      }),
+    );
+
+    await act(
+      () =>
+        void render(
+          <CastStage
+            status={liveStatus}
+            frameTick={1}
+            tutorName="Tutor"
+            onStop={() => {}}
+            onAskAboutScreen={() => {}}
+            onBuildDeck={() => {}}
+          />,
+          root,
+        ),
+    );
+    expect(callCount).toBe(1);
+    expect(firstSignal?.aborted).toBe(false);
+
+    // Simulate incoming frames arriving before the first fetch completes.
+    await act(
+      () =>
+        void render(
+          <CastStage
+            status={{ ...liveStatus, frameSeq: 3 }}
+            frameTick={2}
+            tutorName="Tutor"
+            onStop={() => {}}
+            onAskAboutScreen={() => {}}
+            onBuildDeck={() => {}}
+          />,
+          root,
+        ),
+    );
+    expect(firstSignal?.aborted).toBe(false);
+
+    // Once the first fetch finishes, the pending latest-frame fetch immediately fires.
+    await act(async () => {
+      resolveFirstFetch({
+        ok: true,
+        blob: async () => new Blob([new Uint8Array([0xff, 0xd8, 0xff, 0xd9])], { type: 'image/jpeg' }),
+      });
+      await Promise.resolve();
+    });
+    await settle();
+    expect(callCount).toBe(2);
+  });
+
+  it('static CSS guard: forbids unscoped generic state classes with descendant element selectors across stylesheets', async () => {
+    const [tokensCss, shellCss, viewsCss] = await Promise.all([
+      import('../src/styles/tokens.css?raw').then((m) => m.default),
+      import('../src/styles/shell.css?raw').then((m) => m.default),
+      import('../src/styles/views.css?raw').then((m) => m.default),
+    ]);
+    const genericClasses = ['waiting', 'live', 'active', 'open', 'loading', 'paused', 'error'];
+    const violations: string[] = [];
+
+    for (const [file, css] of [
+      ['tokens.css', tokensCss],
+      ['shell.css', shellCss],
+      ['views.css', viewsCss],
+    ] as const) {
+      const stripped = css.replace(/\/\*[\s\S]*?\*\//g, '');
+      for (const cls of genericClasses) {
+        const re = new RegExp(`(^|[,}\\n])\\s*\\.${cls}\\s+(span|button|div|p|h[1-6]|svg|a|input)\\b`, 'g');
+        if (re.test(stripped)) {
+          violations.push(`${file}: unscoped '.${cls} <element>' selector`);
+        }
+      }
+    }
+    expect(violations).toEqual([]);
+  });
 });

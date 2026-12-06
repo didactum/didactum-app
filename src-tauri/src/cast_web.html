@@ -31,7 +31,7 @@
     <div class="live-head"><span class="dot" aria-hidden="true"></span><h1 id="live-title">Casting to Didactum</h1></div>
     <button id="btn-stop" class="btn-stop" type="button">Stop Casting</button>
   </section>
-  <input id="cam-input" type="file" accept="image/*" capture="environment" hidden><video id="video" playsinline muted autoplay style="position:fixed;width:1px;height:1px;opacity:0.01;pointer-events:none;left:-10px;top:-10px;"></video><canvas id="canvas" hidden></canvas>
+  <input id="cam-input" type="file" accept="image/*" capture="environment" hidden><video id="video" playsinline muted autoplay style="position:fixed;width:1px;height:1px;opacity:0.01;pointer-events:none;left:0;top:0;"></video><canvas id="canvas" hidden></canvas>
 </main>
 <script>
 (() => {
@@ -138,7 +138,7 @@
     const wait = Math.max(16, ((performance.now() - lastMotion) < HOLD_MS ? ACTIVE_MS : IDLE_MS) - (performance.now() - lastSent));
     if (video.requestVideoFrameCallback) {
       vfc = video.requestVideoFrameCallback(() => { vfc = null; if (timer) { clearTimeout(timer); timer = null; } void pump(); });
-      timer = setTimeout(() => { timer = null; if (vfc !== null) { try { video.cancelVideoFrameCallback(vfc); } catch (_) {} vfc = null; } void pump(); }, IDLE_MS);
+      timer = setTimeout(() => { timer = null; if (vfc !== null) { try { video.cancelVideoFrameCallback(vfc); } catch (_) {} vfc = null; } void pump(); }, wait);
     } else timer = setTimeout(() => { timer = null; void pump(); }, wait);
   };
   const pump = async () => {

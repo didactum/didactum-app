@@ -132,7 +132,10 @@ export function useAppUpdate(opts?: { isStreaming?: boolean }) {
   }, []);
 
   // Reset shared coordination state when the first hook mounts / last hook unmounts.
+  const mountedRef = useRef(true);
+  const applyingRef = useRef(false);
   useEffect(() => {
+    mountedRef.current = true;
     if (mountedAppUpdateHooks === 0) {
       lastStageCheckAt = Date.now();
       stageCheckInFlight = false;
@@ -140,6 +143,7 @@ export function useAppUpdate(opts?: { isStreaming?: boolean }) {
     }
     mountedAppUpdateHooks += 1;
     return () => {
+      mountedRef.current = false;
       mountedAppUpdateHooks = Math.max(0, mountedAppUpdateHooks - 1);
       if (mountedAppUpdateHooks === 0) {
         lastStageCheckAt = 0;
@@ -235,32 +239,33 @@ export function useAppUpdate(opts?: { isStreaming?: boolean }) {
   // Zero-intervention live hot-update apply once idle (native updates still wait for manual restart).
   useEffect(() => {
     if (!update?.liveReady) return;
-    if (applying) return;
+    if (applyingRef.current) return;
     if (isAnyStreaming(opts?.isStreaming)) return;
     if (autoAppliedVersions.has(update.version)) return;
 
-    let active = true;
-    autoAppliedVersions.add(update.version);
+    const version = update.version;
+    autoAppliedVersions.add(version);
+    applyingRef.current = true;
     setApplying(true);
     void call<{ liveApplied?: boolean } | null>('app_update_apply').then(
       (result) => {
-        if (!active) return;
+        applyingRef.current = false;
+        if (!mountedRef.current) return;
+        setApplying(false);
         if (result?.liveApplied) {
-          setApplying(false);
           setUpdate(null);
         } else {
-          setApplying(false);
+          autoAppliedVersions.delete(version);
         }
       },
       () => {
+        applyingRef.current = false;
+        autoAppliedVersions.delete(version);
         // Quietly keep the manual control available if live apply cannot proceed yet.
-        if (active) setApplying(false);
+        if (mountedRef.current) setApplying(false);
       },
     );
-    return () => {
-      active = false;
-    };
-  }, [update, applying, opts?.isStreaming, idleTick]);
+  }, [update, opts?.isStreaming, idleTick]);
 
   const restart = useCallback(async () => {
     setApplying(true);

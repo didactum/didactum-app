@@ -1383,6 +1383,7 @@ async fn run_send_loop(
     let mut last_sent_at: Option<Instant> = None;
     let mut last_change_at = Instant::now();
     let mut frame_seq: u64 = 0;
+    let mut consecutive_send_errors: u32 = 0;
     let mut final_error: Option<String> = None;
     let mut final_needs_pin = false;
     let mut remote_stopped = false;
@@ -1458,6 +1459,7 @@ async fn run_send_loop(
                     if generation_arc.load(Ordering::SeqCst) != my_gen {
                         break;
                     }
+                    consecutive_send_errors = 0;
                     last_hash = Some(hash);
                     last_sent_at = Some(Instant::now());
                     frame_seq = frame_seq.saturating_add(1);
@@ -1488,8 +1490,16 @@ async fn run_send_loop(
                         remote_stopped = true;
                         break;
                     }
-                    final_error = Some(err);
-                    break;
+                    consecutive_send_errors = consecutive_send_errors.saturating_add(1);
+                    tracing::warn!(
+                        consecutive = consecutive_send_errors,
+                        error = %err,
+                        "cast sender transient frame upload error"
+                    );
+                    if consecutive_send_errors >= 3 {
+                        final_error = Some(err);
+                        break;
+                    }
                 }
             }
         }

@@ -571,13 +571,25 @@ pub fn process_attachment(
                 Vec::new()
             };
 
+            #[cfg(target_os = "macos")]
+            let extracted_text = ocr_image_text(&normalized).ok().and_then(|raw| {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(truncate_utf8_with_notice(trimmed, MAX_EXTRACTED_TEXT_BYTES))
+                }
+            });
+            #[cfg(not(target_os = "macos"))]
+            let extracted_text = None;
+
             Ok(ProcessedAttachment {
                 filename: filename.to_string(),
                 mime_type: out_mime,
                 kind: AttachmentKind::Image,
                 sha256,
                 byte_size: bytes.len(),
-                extracted_text: None,
+                extracted_text,
                 page_count: None,
                 image_data_uris,
                 normalized_bytes: Some(normalized),

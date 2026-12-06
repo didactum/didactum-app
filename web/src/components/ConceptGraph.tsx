@@ -32,7 +32,19 @@ export function ConceptGraph(props: { revision: number; onOpen: (id: string) => 
   const drag = useRef<{ x: number; y: number } | null>(null);
 
   useEffect(() => {
-    call<Graph>('list_concept_graph').then(setGraph, (reason) => setError(errorText(reason)));
+    let stale = false;
+    setError(null);
+    call<Graph>('list_concept_graph').then(
+      (next) => {
+        if (!stale) setGraph(next);
+      },
+      (reason) => {
+        if (!stale) setError(errorText(reason));
+      },
+    );
+    return () => {
+      stale = true;
+    };
   }, [props.revision]);
 
   const layout = useMemo(() => (graph ? layoutGraph(graph) : null), [graph]);
