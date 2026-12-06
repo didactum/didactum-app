@@ -122,12 +122,63 @@ pub struct CreateFlashcardsRequest {
     pub deck_html: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrganizeLibraryAction {
+    List,
+    #[default]
+    UpdateItem,
+    DeleteItem,
+    CreateSubject,
+    RenameSubject,
+    DeleteSubject,
+    RenameTopic,
+    DeleteTopic,
+}
+
+impl OrganizeLibraryAction {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::UpdateItem => "update_item",
+            Self::DeleteItem => "delete_item",
+            Self::CreateSubject => "create_subject",
+            Self::RenameSubject => "rename_subject",
+            Self::DeleteSubject => "delete_subject",
+            Self::RenameTopic => "rename_topic",
+            Self::DeleteTopic => "delete_topic",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "list" => Some(Self::List),
+            "update_item" => Some(Self::UpdateItem),
+            "delete_item" => Some(Self::DeleteItem),
+            "create_subject" => Some(Self::CreateSubject),
+            "rename_subject" => Some(Self::RenameSubject),
+            "delete_subject" => Some(Self::DeleteSubject),
+            "rename_topic" => Some(Self::RenameTopic),
+            "delete_topic" => Some(Self::DeleteTopic),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OrganizeLibraryRequest {
-    pub explainer_id: String,
+    pub action: OrganizeLibraryAction,
+    pub explainer_id: Option<String>,
+    pub title: Option<String>,
+    pub summary: Option<String>,
+    pub kind: Option<ExplainerKind>,
+    pub difficulty: Option<Difficulty>,
+    /// Subject name, id, or slug; `Some("")` on `update_item` clears/unfiles the subject.
     pub subject_name: Option<String>,
+    /// Topic name, id, or slug; `Some("")` on `update_item` clears the topic.
     pub topic_name: Option<String>,
+    pub new_name: Option<String>,
     pub tags: Option<Vec<String>>,
     pub pinned: Option<bool>,
     pub subject_color: Option<String>,
@@ -211,16 +262,92 @@ pub struct FlashcardsWriteResult {
     pub deck_created: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OrganizeLibraryResult {
-    pub explainer_id: String,
-    pub subject_id: Option<String>,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryTopicEntry {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    pub item_count: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibrarySubjectEntry {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    pub color: String,
+    pub icon: String,
+    pub item_count: i64,
+    pub topics: Vec<LibraryTopicEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LibraryItemEntry {
+    pub id: String,
+    pub slug: String,
+    pub title: String,
+    pub kind: ExplainerKind,
+    pub difficulty: Difficulty,
     pub subject_name: Option<String>,
-    pub topic_id: Option<String>,
     pub topic_name: Option<String>,
     pub tags: Vec<String>,
     pub pinned: bool,
+    pub mastery_score: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum OrganizeLibraryResult {
+    List {
+        subjects: Vec<LibrarySubjectEntry>,
+        items: Vec<LibraryItemEntry>,
+    },
+    UpdateItem {
+        explainer_id: String,
+        title: String,
+        kind: ExplainerKind,
+        difficulty: Difficulty,
+        subject_id: Option<String>,
+        subject_name: Option<String>,
+        topic_id: Option<String>,
+        topic_name: Option<String>,
+        tags: Vec<String>,
+        pinned: bool,
+    },
+    DeleteItem {
+        deleted_id: String,
+        deleted_title: String,
+    },
+    CreateSubject {
+        subject_id: String,
+        subject_name: String,
+        topic_id: Option<String>,
+        topic_name: Option<String>,
+    },
+    RenameSubject {
+        subject_id: String,
+        old_name: String,
+        name: String,
+    },
+    DeleteSubject {
+        subject_id: String,
+        name: String,
+        deleted: bool,
+    },
+    RenameTopic {
+        topic_id: String,
+        subject_id: String,
+        subject_name: String,
+        old_name: String,
+        name: String,
+    },
+    DeleteTopic {
+        topic_id: String,
+        subject_id: String,
+        subject_name: String,
+        name: String,
+        deleted: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -663,22 +790,77 @@ pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::function(
             TOOL_ORGANIZE_LIBRARY,
-            "Assign or update an explainer's Subject -> Topic placement, tags, or pinned status.",
+            "Manage the learner's entire library: list subjects/topics/items, update an item's title/kind/difficulty/summary/subject/topic/tags/pinned, delete an item, and create/rename/delete subjects and topics.",
             json!({
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["explainer_id"],
+                "required": [],
                 "properties": {
-                    "explainer_id": { "type": "string" },
-                    "pinned": { "type": "boolean" },
-                    "subject": { "type": "string" },
-                    "subject_color": { "type": "string" },
-                    "subject_icon": { "type": "string" },
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "list",
+                            "update_item",
+                            "delete_item",
+                            "create_subject",
+                            "rename_subject",
+                            "delete_subject",
+                            "rename_topic",
+                            "delete_topic"
+                        ],
+                        "description": "Library management action; defaults to \"update_item\" when omitted."
+                    },
+                    "difficulty": {
+                        "type": "string",
+                        "enum": ["introductory", "intermediate", "advanced"],
+                        "description": "Updated pedagogical depth for update_item."
+                    },
+                    "explainer_id": {
+                        "type": "string",
+                        "description": "ID or slug of the library item (required for update_item and delete_item)."
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["lesson", "quiz", "flashcards", "explainer", "cheatsheet"],
+                        "description": "Filter by kind on list, or reclassify item kind on update_item."
+                    },
+                    "new_name": {
+                        "type": "string",
+                        "description": "New name for rename_subject or rename_topic."
+                    },
+                    "pinned": {
+                        "type": "boolean",
+                        "description": "Pin or unpin the item on update_item."
+                    },
+                    "subject": {
+                        "type": "string",
+                        "description": "Subject name, id, or slug; pass \"\" on update_item to unfile from its subject."
+                    },
+                    "subject_color": {
+                        "type": "string",
+                        "description": "Hex color for create_subject or when assigning a subject on update_item."
+                    },
+                    "subject_icon": {
+                        "type": "string",
+                        "description": "Icon name for create_subject or when assigning a subject on update_item."
+                    },
+                    "summary": {
+                        "type": "string",
+                        "description": "Updated summary for update_item."
+                    },
                     "tags": {
                         "type": "array",
-                        "items": { "type": "string" }
+                        "items": { "type": "string" },
+                        "description": "Updated tags list for update_item."
                     },
-                    "topic": { "type": "string" }
+                    "title": {
+                        "type": "string",
+                        "description": "Updated title for update_item."
+                    },
+                    "topic": {
+                        "type": "string",
+                        "description": "Topic name, id, or slug; pass \"\" on update_item to clear its topic."
+                    }
                 }
             }),
         ),
@@ -756,7 +938,10 @@ pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50 },
                     "max_mastery": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
                     "pinned_only": { "type": "boolean" },
-                    "query": { "type": "string", "description": "Full-text search query." },
+                    "query": {
+                        "type": "string",
+                        "description": "Full-text search query (may be empty \"\" when filtering by subject, topic, kind, tag, pinned_only, due_only, or max_mastery)."
+                    },
                     "scope": {
                         "type": "string",
                         "enum": ["all", "explainers", "flashcards", "messages", "attachments"]
@@ -1622,17 +1807,176 @@ pub fn parse_save_learner_profile_args(args: &Value) -> Result<SaveLearnerProfil
     })
 }
 
-pub fn parse_organize_library_args(args: &Value) -> Result<OrganizeLibraryRequest, String> {
-    let explainer_id = required_nonempty_str(args, "explainer_id")?.trim().to_string();
-    Ok(OrganizeLibraryRequest {
-        explainer_id,
-        subject_name: optional_trimmed(args, "subject"),
-        topic_name: optional_trimmed(args, "topic"),
-        tags: args.get("tags").map(|v| parse_tags(Some(v))),
-        pinned: args.get("pinned").and_then(Value::as_bool),
-        subject_color: optional_trimmed(args, "subject_color"),
-        subject_icon: optional_trimmed(args, "subject_icon"),
+fn parse_optional_kind(args: &Value) -> Result<Option<ExplainerKind>, String> {
+    let Some(val) = args.get("kind").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let raw = val
+        .as_str()
+        .ok_or_else(|| "field 'kind' must be a string".to_string())?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    ExplainerKind::parse(trimmed).map(Some).ok_or_else(|| {
+        format!(
+            "invalid kind '{trimmed}'; choose one of: lesson, quiz, flashcards, explainer, cheatsheet"
+        )
     })
+}
+
+fn parse_optional_difficulty(args: &Value) -> Result<Option<Difficulty>, String> {
+    let Some(val) = args.get("difficulty").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let raw = val
+        .as_str()
+        .ok_or_else(|| "field 'difficulty' must be a string".to_string())?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "introductory" | "beginner" | "easy" => Ok(Some(Difficulty::Introductory)),
+        "intermediate" | "medium" => Ok(Some(Difficulty::Intermediate)),
+        "advanced" | "hard" => Ok(Some(Difficulty::Advanced)),
+        _ => Err(format!(
+            "invalid difficulty '{trimmed}'; choose one of: introductory, intermediate, advanced"
+        )),
+    }
+}
+
+/// Returns `Some("")` if `key` is explicitly present as an empty/whitespace string (to clear a field),
+/// `Some(trimmed)` if non-empty, or `None` when omitted/null.
+fn optional_clearable_trimmed(obj: &Value, key: &str) -> Option<String> {
+    optional_str(obj, key).map(|s| s.trim().to_string())
+}
+
+pub fn parse_organize_library_args(args: &Value) -> Result<OrganizeLibraryRequest, String> {
+    let action = match args.get("action").filter(|v| !v.is_null()) {
+        None => OrganizeLibraryAction::UpdateItem,
+        Some(val) => {
+            let raw = val
+                .as_str()
+                .ok_or_else(|| "field 'action' must be a string".to_string())?;
+            OrganizeLibraryAction::parse(raw).ok_or_else(|| {
+                format!(
+                    "unknown action '{raw}'; choose one of: list, update_item, delete_item, create_subject, rename_subject, delete_subject, rename_topic, delete_topic"
+                )
+            })?
+        }
+    };
+
+    match action {
+        OrganizeLibraryAction::List => Ok(OrganizeLibraryRequest {
+            action,
+            subject_name: optional_trimmed(args, "subject"),
+            topic_name: optional_trimmed(args, "topic"),
+            kind: parse_optional_kind(args)?,
+            ..Default::default()
+        }),
+        OrganizeLibraryAction::UpdateItem => {
+            let explainer_id = required_nonempty_str(args, "explainer_id")
+                .map_err(|e| format!("{e} (required for action 'update_item')"))?
+                .trim()
+                .to_string();
+            Ok(OrganizeLibraryRequest {
+                action,
+                explainer_id: Some(explainer_id),
+                title: optional_trimmed(args, "title").map(|s| truncate_chars(&s, limits::TITLE_MAX)),
+                summary: optional_trimmed(args, "summary")
+                    .map(|s| truncate_chars(&s, limits::SUMMARY_MAX)),
+                kind: parse_optional_kind(args)?,
+                difficulty: parse_optional_difficulty(args)?,
+                subject_name: optional_clearable_trimmed(args, "subject"),
+                topic_name: optional_clearable_trimmed(args, "topic"),
+                new_name: None,
+                tags: args
+                    .get("tags")
+                    .filter(|v| !v.is_null())
+                    .map(|v| parse_tags(Some(v))),
+                pinned: args.get("pinned").and_then(Value::as_bool),
+                subject_color: optional_trimmed(args, "subject_color"),
+                subject_icon: optional_trimmed(args, "subject_icon"),
+            })
+        }
+        OrganizeLibraryAction::DeleteItem => {
+            let explainer_id = required_nonempty_str(args, "explainer_id")
+                .map_err(|e| format!("{e} (required for action 'delete_item')"))?
+                .trim()
+                .to_string();
+            Ok(OrganizeLibraryRequest {
+                action,
+                explainer_id: Some(explainer_id),
+                ..Default::default()
+            })
+        }
+        OrganizeLibraryAction::CreateSubject => {
+            let subject = required_str(args, "subject", limits::TITLE_MAX)
+                .map_err(|e| format!("{e} (required for action 'create_subject')"))?;
+            Ok(OrganizeLibraryRequest {
+                action,
+                subject_name: Some(subject),
+                topic_name: optional_trimmed(args, "topic")
+                    .map(|s| truncate_chars(&s, limits::TITLE_MAX)),
+                subject_color: optional_trimmed(args, "subject_color"),
+                subject_icon: optional_trimmed(args, "subject_icon"),
+                ..Default::default()
+            })
+        }
+        OrganizeLibraryAction::RenameSubject => {
+            let subject = required_nonempty_str(args, "subject")
+                .map_err(|e| format!("{e} (required for action 'rename_subject')"))?
+                .trim()
+                .to_string();
+            let new_name = required_str(args, "new_name", limits::TITLE_MAX)
+                .map_err(|e| format!("{e} (required for action 'rename_subject')"))?;
+            Ok(OrganizeLibraryRequest {
+                action,
+                subject_name: Some(subject),
+                new_name: Some(new_name),
+                ..Default::default()
+            })
+        }
+        OrganizeLibraryAction::DeleteSubject => {
+            let subject = required_nonempty_str(args, "subject")
+                .map_err(|e| format!("{e} (required for action 'delete_subject')"))?
+                .trim()
+                .to_string();
+            Ok(OrganizeLibraryRequest {
+                action,
+                subject_name: Some(subject),
+                ..Default::default()
+            })
+        }
+        OrganizeLibraryAction::RenameTopic => {
+            let topic = required_nonempty_str(args, "topic")
+                .map_err(|e| format!("{e} (required for action 'rename_topic')"))?
+                .trim()
+                .to_string();
+            let new_name = required_str(args, "new_name", limits::TITLE_MAX)
+                .map_err(|e| format!("{e} (required for action 'rename_topic')"))?;
+            Ok(OrganizeLibraryRequest {
+                action,
+                subject_name: optional_trimmed(args, "subject"),
+                topic_name: Some(topic),
+                new_name: Some(new_name),
+                ..Default::default()
+            })
+        }
+        OrganizeLibraryAction::DeleteTopic => {
+            let topic = required_nonempty_str(args, "topic")
+                .map_err(|e| format!("{e} (required for action 'delete_topic')"))?
+                .trim()
+                .to_string();
+            Ok(OrganizeLibraryRequest {
+                action,
+                subject_name: optional_trimmed(args, "subject"),
+                topic_name: Some(topic),
+                ..Default::default()
+            })
+        }
+    }
 }
 
 pub fn parse_link_concepts_args(args: &Value) -> Result<LinkConceptsRequest, String> {
@@ -1650,7 +1994,10 @@ pub fn parse_link_concepts_args(args: &Value) -> Result<LinkConceptsRequest, Str
 }
 
 pub fn parse_search_library_args(args: &Value) -> Result<SearchQuery, String> {
-    let q = required_nonempty_str(args, "query")?.trim().to_string();
+    let q = optional_str(args, "query")
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
     let scope = optional_str(args, "scope").and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
         "all" => Some(SearchScope::All),
         "explainers" => Some(SearchScope::Explainers),
@@ -1659,25 +2006,46 @@ pub fn parse_search_library_args(args: &Value) -> Result<SearchQuery, String> {
         "attachments" => Some(SearchScope::Attachments),
         _ => None,
     });
+    let subject = optional_trimmed(args, "subject");
+    let topic = optional_trimmed(args, "topic");
     let kind = optional_str(args, "kind").and_then(ExplainerKind::parse);
+    let tag = optional_trimmed(args, "tag");
+    let due_only = args.get("due_only").and_then(Value::as_bool).unwrap_or(false);
+    let pinned_only = args
+        .get("pinned_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let max_mastery = args.get("max_mastery").and_then(Value::as_f64);
     let limit = args
         .get("limit")
         .and_then(Value::as_u64)
         .map(|n| (n as usize).clamp(1, 50));
 
+    let has_filter = subject.is_some()
+        || topic.is_some()
+        || kind.is_some()
+        || tag.is_some()
+        || due_only
+        || pinned_only
+        || max_mastery.is_some();
+
+    if q.is_empty() && !has_filter {
+        return Err(
+            "field 'query' must not be empty unless filtering by subject, topic, kind, tag, pinned_only, due_only, or max_mastery"
+                .to_string(),
+        );
+    }
+
     Ok(SearchQuery {
         q,
         scope,
-        subject: optional_trimmed(args, "subject"),
-        topic: optional_trimmed(args, "topic"),
+        subject,
+        topic,
         kind,
-        tag: optional_trimmed(args, "tag"),
-        due_only: args.get("due_only").and_then(Value::as_bool).unwrap_or(false),
-        pinned_only: args
-            .get("pinned_only")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        max_mastery: args.get("max_mastery").and_then(Value::as_f64),
+        tag,
+        due_only,
+        pinned_only,
+        max_mastery,
         limit,
     })
 }
@@ -2044,5 +2412,196 @@ mod tests {
             .unwrap();
             assert_eq!(req.kind, ExplainerKind::Explainer, "{title:?} must remain Explainer");
         }
+    }
+
+    #[test]
+    fn organize_library_parses_all_eight_actions_and_stays_backwards_compatible() {
+        // Schema check: organize_library stays in the 12-tool list with required=[] and sorted properties.
+        let defs = tutor_tool_definitions();
+        let org = defs
+            .iter()
+            .find(|d| d.function.name == TOOL_ORGANIZE_LIBRARY)
+            .unwrap();
+        assert_eq!(org.function.parameters["required"], json!([]));
+        let props: Vec<&str> = org.function.parameters["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            props,
+            vec![
+                "action",
+                "difficulty",
+                "explainer_id",
+                "kind",
+                "new_name",
+                "pinned",
+                "subject",
+                "subject_color",
+                "subject_icon",
+                "summary",
+                "tags",
+                "title",
+                "topic",
+            ]
+        );
+        assert_eq!(
+            org.function.parameters["properties"]["action"]["enum"],
+            json!([
+                "list",
+                "update_item",
+                "delete_item",
+                "create_subject",
+                "rename_subject",
+                "delete_subject",
+                "rename_topic",
+                "delete_topic"
+            ])
+        );
+
+        // 1. Backwards-compatible call omitting action defaults to update_item and requires explainer_id.
+        let legacy = parse_organize_library_args(&json!({
+            "explainer_id": "fourier-1",
+            "subject": "Physics",
+            "topic": "Waves",
+            "tags": ["fourier", "dsp"],
+            "pinned": true,
+            "subject_color": "#44aa99",
+            "subject_icon": "wave"
+        }))
+        .unwrap();
+        assert_eq!(legacy.action, OrganizeLibraryAction::UpdateItem);
+        assert_eq!(legacy.explainer_id.as_deref(), Some("fourier-1"));
+        assert_eq!(legacy.subject_name.as_deref(), Some("Physics"));
+        assert_eq!(legacy.topic_name.as_deref(), Some("Waves"));
+        assert_eq!(legacy.tags.as_deref(), Some(&["fourier".to_string(), "dsp".to_string()][..]));
+        assert_eq!(legacy.pinned, Some(true));
+        assert!(parse_organize_library_args(&json!({})).unwrap_err().contains("explainer_id"));
+
+        // 2. Explicit update_item with reclassify, rename, summary, difficulty, and empty-string clearing.
+        let update = parse_organize_library_args(&json!({
+            "action": "update_item",
+            "explainer_id": "exp-1",
+            "title": "Stoichiometry Lab",
+            "summary": "Balanced equations workbench.",
+            "kind": "lesson",
+            "difficulty": "advanced",
+            "subject": "",
+            "topic": "   ",
+            "pinned": false
+        }))
+        .unwrap();
+        assert_eq!(update.action, OrganizeLibraryAction::UpdateItem);
+        assert_eq!(update.title.as_deref(), Some("Stoichiometry Lab"));
+        assert_eq!(update.summary.as_deref(), Some("Balanced equations workbench."));
+        assert_eq!(update.kind, Some(ExplainerKind::Lesson));
+        assert_eq!(update.difficulty, Some(Difficulty::Advanced));
+        assert_eq!(update.subject_name.as_deref(), Some(""));
+        assert_eq!(update.topic_name.as_deref(), Some(""));
+        assert!(parse_organize_library_args(&json!({"action": "update_item", "explainer_id": "x", "kind": "podcast"})).is_err());
+        assert!(parse_organize_library_args(&json!({"action": "update_item", "explainer_id": "x", "difficulty": "godmode"})).is_err());
+
+        // 3. list (with and without filters).
+        let list_all = parse_organize_library_args(&json!({"action": "list"})).unwrap();
+        assert_eq!(list_all.action, OrganizeLibraryAction::List);
+        assert_eq!((list_all.subject_name, list_all.topic_name, list_all.kind), (None, None, None));
+        let list_filtered = parse_organize_library_args(&json!({
+            "action": "list",
+            "subject": "Chemistry",
+            "topic": "Stoichiometry",
+            "kind": "quiz"
+        }))
+        .unwrap();
+        assert_eq!(list_filtered.subject_name.as_deref(), Some("Chemistry"));
+        assert_eq!(list_filtered.topic_name.as_deref(), Some("Stoichiometry"));
+        assert_eq!(list_filtered.kind, Some(ExplainerKind::Quiz));
+
+        // 4. delete_item.
+        let del_item = parse_organize_library_args(&json!({"action": "delete_item", "explainer_id": "old-draft"})).unwrap();
+        assert_eq!(del_item.action, OrganizeLibraryAction::DeleteItem);
+        assert_eq!(del_item.explainer_id.as_deref(), Some("old-draft"));
+        assert!(parse_organize_library_args(&json!({"action": "delete_item"})).unwrap_err().contains("explainer_id"));
+
+        // 5. create_subject.
+        let create_sub = parse_organize_library_args(&json!({
+            "action": "create_subject",
+            "subject": "Astrophysics",
+            "topic": "Exoplanets",
+            "subject_color": "#88ccff",
+            "subject_icon": "sparkles"
+        }))
+        .unwrap();
+        assert_eq!(create_sub.action, OrganizeLibraryAction::CreateSubject);
+        assert_eq!(create_sub.subject_name.as_deref(), Some("Astrophysics"));
+        assert_eq!(create_sub.topic_name.as_deref(), Some("Exoplanets"));
+        assert!(parse_organize_library_args(&json!({"action": "create_subject"})).unwrap_err().contains("subject"));
+
+        // 6. rename_subject.
+        let rename_sub = parse_organize_library_args(&json!({
+            "action": "rename_subject",
+            "subject": "Chem",
+            "new_name": "Chemistry"
+        }))
+        .unwrap();
+        assert_eq!(rename_sub.action, OrganizeLibraryAction::RenameSubject);
+        assert_eq!(rename_sub.subject_name.as_deref(), Some("Chem"));
+        assert_eq!(rename_sub.new_name.as_deref(), Some("Chemistry"));
+        assert!(parse_organize_library_args(&json!({"action": "rename_subject", "subject": "Chem"})).unwrap_err().contains("new_name"));
+
+        // 7. delete_subject.
+        let del_sub = parse_organize_library_args(&json!({"action": "delete_subject", "subject": "Temp"})).unwrap();
+        assert_eq!(del_sub.action, OrganizeLibraryAction::DeleteSubject);
+        assert_eq!(del_sub.subject_name.as_deref(), Some("Temp"));
+        assert!(parse_organize_library_args(&json!({"action": "delete_subject"})).unwrap_err().contains("subject"));
+
+        // 8. rename_topic & delete_topic.
+        let rename_top = parse_organize_library_args(&json!({
+            "action": "rename_topic",
+            "subject": "Physics",
+            "topic": "Waves",
+            "new_name": "Optics & Waves"
+        }))
+        .unwrap();
+        assert_eq!(rename_top.action, OrganizeLibraryAction::RenameTopic);
+        assert_eq!(rename_top.subject_name.as_deref(), Some("Physics"));
+        assert_eq!(rename_top.topic_name.as_deref(), Some("Waves"));
+        assert_eq!(rename_top.new_name.as_deref(), Some("Optics & Waves"));
+        assert!(parse_organize_library_args(&json!({"action": "rename_topic", "topic": "Waves"})).unwrap_err().contains("new_name"));
+
+        let del_top = parse_organize_library_args(&json!({"action": "delete_topic", "topic": "Waves"})).unwrap();
+        assert_eq!(del_top.action, OrganizeLibraryAction::DeleteTopic);
+        assert_eq!(del_top.topic_name.as_deref(), Some("Waves"));
+        assert!(parse_organize_library_args(&json!({"action": "delete_topic"})).unwrap_err().contains("topic"));
+
+        // Unknown action is refused with the valid action list.
+        let bad_action = parse_organize_library_args(&json!({"action": "nuke_all"})).unwrap_err();
+        assert!(bad_action.contains("unknown action 'nuke_all'") && bad_action.contains("delete_topic"), "{bad_action}");
+    }
+
+    #[test]
+    fn search_library_allows_empty_query_with_any_filter_and_rejects_unfiltered_blank() {
+        for filtered in [
+            json!({"query": "", "subject": "Physics"}),
+            json!({"query": "", "topic": "Waves"}),
+            json!({"query": "", "kind": "lesson"}),
+            json!({"query": "", "tag": "slideshow"}),
+            json!({"query": "", "pinned_only": true}),
+            json!({"query": "", "due_only": true}),
+            json!({"query": "", "max_mastery": 0.5}),
+            json!({"subject": "Chemistry"}),
+        ] {
+            let parsed = parse_search_library_args(&filtered).expect("filtered empty query must pass");
+            assert_eq!(parsed.q, "");
+        }
+
+        assert!(parse_search_library_args(&json!({"query": ""})).is_err());
+        assert!(parse_search_library_args(&json!({"query": "   "})).is_err());
+        assert!(parse_search_library_args(&json!({})).is_err());
+        assert_eq!(
+            parse_search_library_args(&json!({"query": "eigenvalues"})).unwrap().q,
+            "eigenvalues"
+        );
     }
 }
