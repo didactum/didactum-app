@@ -13,7 +13,11 @@ use serde_json::{json, Value};
 
 use crate::client::ToolDefinition;
 use crate::error::TutorError;
-use crate::sanitizer::{sanitize_explainer_html, SanitizeReport};
+use crate::sanitizer::{
+    replace_slide, sanitize_explainer_html, sanitize_fragment, slide_id_from, SanitizeReport, DECK_THEMES,
+    SLIDE_LAYOUTS,
+};
+use crate::skills::{all_skills, find_skill};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -339,17 +343,26 @@ pub trait TutorHost: Send + Sync {
 pub const TOOL_CREATE_EXPLAINER: &str = "create_explainer";
 pub const TOOL_CREATE_FLASHCARDS: &str = "create_flashcards";
 pub const TOOL_CREATE_QUIZ: &str = "create_quiz";
+pub const TOOL_CREATE_SLIDESHOW: &str = "create_slideshow";
 pub const TOOL_GET_EXPLAINER: &str = "get_explainer";
 pub const TOOL_LINK_CONCEPTS: &str = "link_concepts";
+pub const TOOL_LOAD_SKILL: &str = "load_skill";
 pub const TOOL_LOG_MASTERY: &str = "log_mastery";
 pub const TOOL_ORGANIZE_LIBRARY: &str = "organize_library";
 pub const TOOL_PATCH_EXPLAINER: &str = "patch_explainer";
 pub const TOOL_SAVE_LEARNER_PROFILE: &str = "save_learner_profile";
 pub const TOOL_SEARCH_LIBRARY: &str = "search_library";
 
-/// Return all 10 Didactum tutor tool definitions in deterministic alphabetical order
+/// The tag every compiled slideshow carries, so library filters and search find decks without a
+/// new `ExplainerKind` (and without a database migration).
+pub const SLIDESHOW_TAG: &str = "slideshow";
+/// The most slides one `create_slideshow` call compiles.
+pub const MAX_SLIDES: usize = 40;
+
+/// Return all 12 Didactum tutor tool definitions in deterministic alphabetical order
 /// with canonical sorted JSON schema keys for maximum oMLX SSD KV prefix cache hits.
 pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
+    let skill_ids: Vec<&str> = std::iter::once("list").chain(all_skills().iter().map(|s| s.id)).collect();
     let mut defs = vec![
         ToolDefinition::function(
             TOOL_CREATE_EXPLAINER,
@@ -366,7 +379,7 @@ pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "html": {
                         "type": "string",
-                        "description": "Complete self-contained offline HTML document (no external CDNs, links, scripts, or iframes). May use inline <style>, <script>, <svg>, <canvas>, and <didactum-quiz>/<didactum-flashcards>/<didactum-stepper>/<didactum-plot>."
+                        "description": "Complete self-contained offline HTML document (no external CDNs, links, scripts, or iframes). May use inline <style>, <script>, <svg>, <canvas>, and <didactum-quiz>/<didactum-flashcards>/<didactum-stepper>/<didactum-plot>/<didactum-deck>."
                     },
                     "kind": {
                         "type": "string",
@@ -522,6 +535,60 @@ pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
             }),
         ),
         ToolDefinition::function(
+            TOOL_CREATE_SLIDESHOW,
+            "Compile structured slides into a verified, offline, 16:9 interactive <didactum-deck> slideshow (manual builds, speaker notes, overview grid, inline SVG diagrams, embedded quizzes) and save it to the library.",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["title", "slides"],
+                "properties": {
+                    "difficulty": {
+                        "type": "string",
+                        "enum": ["introductory", "intermediate", "advanced"]
+                    },
+                    "slides": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": MAX_SLIDES,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["title"],
+                            "properties": {
+                                "bodyHtml": { "type": "string", "description": "Optional short HTML body: <p>, <ul>, <strong>, <span class=\"math\">. At most 3 short cues." },
+                                "builds": { "type": "array", "items": { "type": "string" }, "description": "Cues revealed one per advance, in order." },
+                                "eyebrow": { "type": "string", "description": "Optional small kicker above the title." },
+                                "id": { "type": "string", "description": "Stable kebab-case slide id, used to patch this slide later." },
+                                "layout": { "type": "string", "enum": SLIDE_LAYOUTS },
+                                "notes": { "type": "string", "description": "Speaker or study notes (N key)." },
+                                "quiz": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "required": ["q", "options", "answer"],
+                                    "properties": {
+                                        "answer": { "type": "integer", "minimum": 0, "description": "0-based index of the correct option." },
+                                        "concept": { "type": "string" },
+                                        "explanation": { "type": "string" },
+                                        "options": { "type": "array", "minItems": 2, "items": { "type": "string" } },
+                                        "q": { "type": "string" }
+                                    }
+                                },
+                                "title": { "type": "string", "description": "The slide's headline: up to 8 words." },
+                                "visualSvg": { "type": "string", "description": "Optional inline <svg viewBox=...> diagram: the slide's dominant visual." }
+                            }
+                        }
+                    },
+                    "slug": { "type": "string" },
+                    "subject": { "type": "string" },
+                    "summary": { "type": "string" },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "theme": { "type": "string", "enum": DECK_THEMES, "description": "Deck palette; omit to follow the learner's theme." },
+                    "title": { "type": "string" },
+                    "topic": { "type": "string" }
+                }
+            }),
+        ),
+        ToolDefinition::function(
             TOOL_GET_EXPLAINER,
             "Inspect an existing explainer's metadata, links, flashcards, and HTML before patching or building on it.",
             json!({
@@ -551,6 +618,18 @@ pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "source_id": { "type": "string" },
                     "target_id": { "type": "string" }
+                }
+            }),
+        ),
+        ToolDefinition::function(
+            TOOL_LOAD_SKILL,
+            "Load a craft guide (skill) into this turn: its full instructions come back as the result. Use skill_id \"list\" to see every skill.",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["skill_id"],
+                "properties": {
+                    "skill_id": { "type": "string", "enum": skill_ids }
                 }
             }),
         ),
@@ -600,11 +679,11 @@ pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::function(
             TOOL_PATCH_EXPLAINER,
-            "Publish a new version of an existing explainer with updated offline HTML and optional metadata.",
+            "Publish a new version of an existing explainer with updated offline HTML and optional metadata. For a slideshow, send slide_id + slide_html instead of html to replace just that slide.",
             json!({
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["explainer_id", "html", "version_note"],
+                "required": ["explainer_id", "version_note"],
                 "properties": {
                     "difficulty": {
                         "type": "string",
@@ -614,6 +693,14 @@ pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
                     "html": {
                         "type": "string",
                         "description": "Complete updated self-contained offline HTML document."
+                    },
+                    "slide_html": {
+                        "type": "string",
+                        "description": "One complete replacement <didactum-slide> element for slide_id."
+                    },
+                    "slide_id": {
+                        "type": "string",
+                        "description": "data-slide-id of the one slide to replace in a <didactum-deck>."
                     },
                     "summary": { "type": "string" },
                     "tags": {
@@ -831,6 +918,309 @@ pub fn compile_flashcards_html(title: &str, cards: &[FlashcardInput], locale: Lo
     kit_page(title, &body, locale)
 }
 
+/// One slide of a `create_slideshow` call. `body_html` and `visual_svg` are model-authored and
+/// pass through [`sanitize_fragment`] before they reach the page.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlideInput {
+    pub id: String,
+    pub title: String,
+    pub layout: Option<String>,
+    pub eyebrow: Option<String>,
+    pub body_html: Option<String>,
+    pub visual_svg: Option<String>,
+    pub builds: Vec<String>,
+    pub notes: Option<String>,
+    pub quiz: Option<QuizQuestionInput>,
+}
+
+/// A parsed `create_slideshow` call: the explainer to save plus what the model should hear back.
+#[derive(Debug, Clone)]
+pub struct SlideshowBuild {
+    pub request: CreateExplainerRequest,
+    pub slide_ids: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// The compiled deck fills its frame: a full-viewport stage instead of the reading column.
+const SLIDESHOW_PAGE_CSS: &str = r#"
+  :root { color-scheme: dark light; }
+  html, html body { height: 100%; }
+  html body { max-width: none; margin: 0; padding: 0; background: var(--dk-bg, #15251f); }
+  body > didactum-deck { height: 100vh; max-height: none; margin: 0; border-radius: 0; aspect-ratio: auto; }
+"#;
+
+fn notes_html(notes: &str) -> String {
+    notes
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|p| format!("<p>{}</p>", escape_html(p)))
+        .collect()
+}
+
+/// Compile slides into one self-contained offline page holding a `<didactum-deck>` that `kit.js`
+/// runs: a 16:9 stage, `data-build` reveals, `<aside data-notes>` speaker notes, and embedded
+/// `<didactum-quiz>` self-checks. Every slide keeps the stable `data-slide-id` it was given.
+pub fn compile_slideshow_html(title: &str, theme: Option<&str>, slides: &[SlideInput], locale: Locale) -> String {
+    let theme = theme
+        .filter(|t| DECK_THEMES.contains(t))
+        .map(|t| format!(" theme=\"{t}\""))
+        .unwrap_or_default();
+    let mut deck = format!("<didactum-deck ratio=\"16:9\"{theme} data-title=\"{}\">\n", escape_html(title));
+    for (index, slide) in slides.iter().enumerate() {
+        let layout = slide
+            .layout
+            .as_deref()
+            .filter(|l| SLIDE_LAYOUTS.contains(l))
+            .map(|l| format!(" data-layout=\"{l}\""))
+            .unwrap_or_default();
+        let esc_title = escape_html(&slide.title);
+        deck.push_str(&format!(
+            "<didactum-slide data-slide-id=\"{}\" data-title=\"{esc_title}\"{layout}>\n<header>",
+            escape_html(&slide.id)
+        ));
+        if let Some(eyebrow) = slide.eyebrow.as_deref().filter(|e| !e.trim().is_empty()) {
+            deck.push_str(&format!("<p class=\"dk-eyebrow\">{}</p>", escape_html(eyebrow.trim())));
+        }
+        let heading = if index == 0 || slide.layout.as_deref() == Some("hero") { "h1" } else { "h2" };
+        deck.push_str(&format!("<{heading}>{esc_title}</{heading}></header>\n"));
+
+        let body = slide.body_html.as_deref().map(|b| sanitize_fragment(b).html).unwrap_or_default();
+        if !body.trim().is_empty() || !slide.builds.is_empty() {
+            deck.push_str("<div class=\"dk-body\">");
+            deck.push_str(body.trim());
+            // Compared sides stand as columns of their own; other builds are a list of cues.
+            let side_by_side = slide.layout.as_deref() == Some("compare");
+            if !slide.builds.is_empty() && !side_by_side {
+                deck.push_str("<ul class=\"dk-builds\">");
+            }
+            for (n, cue) in slide.builds.iter().enumerate() {
+                let tag = if side_by_side { "p" } else { "li" };
+                deck.push_str(&format!("<{tag} data-build=\"{}\">{}</{tag}>", n + 1, escape_html(cue)));
+            }
+            if !slide.builds.is_empty() && !side_by_side {
+                deck.push_str("</ul>");
+            }
+            deck.push_str("</div>\n");
+        }
+        if let Some(svg) = slide.visual_svg.as_deref().map(|s| sanitize_fragment(s).html).filter(|s| !s.trim().is_empty()) {
+            deck.push_str(&format!("<figure class=\"dk-visual\">{}</figure>\n", svg.trim()));
+        }
+        if let Some(q) = &slide.quiz {
+            let item = json!({
+                "q": q.prompt,
+                "options": q.choices,
+                "answer": q.correct_index,
+                "explanation": q.explanation,
+                "concept": q.concept.clone().unwrap_or_default(),
+            });
+            deck.push_str(&format!("<didactum-quiz>{}</didactum-quiz>\n", json_script(vec![item])));
+        }
+        if let Some(notes) = slide.notes.as_deref().map(notes_html).filter(|n| !n.is_empty()) {
+            deck.push_str(&format!("<aside data-notes>{notes}</aside>\n"));
+        }
+        deck.push_str("</didactum-slide>\n");
+    }
+    deck.push_str("</didactum-deck>");
+
+    let (lang, dir) = (locale.code, locale.dir());
+    format!(
+        "<!doctype html>\n<html lang=\"{lang}\" dir=\"{dir}\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"color-scheme\" content=\"dark light\">\n<title>{}</title>\n<style>{SLIDESHOW_PAGE_CSS}</style>\n</head>\n<body>\n{deck}\n</body>\n</html>\n",
+        escape_html(title)
+    )
+}
+
+/// The first string among `keys` (models mix camelCase and snake_case).
+fn str_alias<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|k| obj.get(*k).and_then(Value::as_str)).map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn parse_slide_quiz(raw: &Value, at: &str) -> Result<QuizQuestionInput, String> {
+    let prompt = str_alias(raw, &["q", "prompt", "question"]).ok_or_else(|| format!("{at}.quiz needs \"q\""))?;
+    let choices: Vec<String> = ["options", "choices"]
+        .iter()
+        .find_map(|k| raw.get(*k).and_then(Value::as_array))
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect())
+        .unwrap_or_default();
+    if choices.len() < 2 {
+        return Err(format!("{at}.quiz needs at least 2 \"options\""));
+    }
+    let answer = ["answer", "correct_index", "correctIndex"]
+        .iter()
+        .find_map(|k| raw.get(*k).and_then(Value::as_u64))
+        .ok_or_else(|| format!("{at}.quiz needs an integer \"answer\" (0-based)"))? as usize;
+    if answer >= choices.len() {
+        return Err(format!("{at}.quiz answer {answer} is out of range for {} options (0-based)", choices.len()));
+    }
+    Ok(QuizQuestionInput {
+        prompt: prompt.to_string(),
+        choices,
+        correct_index: answer,
+        explanation: str_alias(raw, &["explanation"]).unwrap_or_default().to_string(),
+        concept: str_alias(raw, &["concept"]).map(String::from),
+    })
+}
+
+/// Parse a `create_slideshow` payload, sanitize its HTML and SVG fragments, and compile the deck.
+pub fn parse_create_slideshow_args(args: &Value, locale: Locale) -> Result<SlideshowBuild, String> {
+    parse_create_slideshow_args_tallied(args, locale, &mut None)
+}
+
+/// [`parse_create_slideshow_args`], also reporting what the sanitizer did.
+pub fn parse_create_slideshow_args_tallied(
+    args: &Value,
+    locale: Locale,
+    tally: &mut Option<SanitizerTally>,
+) -> Result<SlideshowBuild, String> {
+    let title = required_str(args, "title", limits::TITLE_MAX)?;
+    let raw_slides = args
+        .get("slides")
+        .and_then(Value::as_array)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing required non-empty array field 'slides'".to_string())?;
+    if raw_slides.len() > MAX_SLIDES {
+        return Err(format!("'slides' has {} slides; split the deck (at most {MAX_SLIDES})", raw_slides.len()));
+    }
+    let mut warnings = Vec::new();
+    let theme = optional_trimmed(args, "theme");
+    if let Some(t) = theme.as_deref().filter(|t| !DECK_THEMES.contains(t)) {
+        warnings.push(format!("unknown theme \"{t}\" ignored (use {})", DECK_THEMES.join(", ")));
+    }
+
+    let mut stripped = 0usize;
+    let mut slides: Vec<SlideInput> = Vec::with_capacity(raw_slides.len());
+    for (index, raw) in raw_slides.iter().enumerate() {
+        let at = format!("slides[{index}]");
+        let slide_title = str_alias(raw, &["title"])
+            .map(|t| truncate_chars(t, limits::TITLE_MAX))
+            .ok_or_else(|| format!("{at}: missing required string field 'title'"))?;
+        // Stable, unique, kebab-case ids: the handle for every later surgical patch.
+        let given = str_alias(raw, &["id", "slide_id", "slideId"]).unwrap_or_default();
+        let mut id = slide_id_from(given).or_else(|| slide_id_from(&slide_title)).unwrap_or_default();
+        if id.is_empty() || slides.iter().any(|s| s.id == id) {
+            id = format!("{}-{}", if id.is_empty() { "slide" } else { &id }, index + 1);
+        }
+        let layout = str_alias(raw, &["layout"]).map(str::to_ascii_lowercase);
+        if let Some(l) = layout.as_deref().filter(|l| !SLIDE_LAYOUTS.contains(l)) {
+            warnings.push(format!("{at}: unknown layout \"{l}\" ignored (use {})", SLIDE_LAYOUTS.join(", ")));
+        }
+        let mut fragment = |keys: &[&str]| {
+            str_alias(raw, keys).map(|html| {
+                let clean = sanitize_fragment(html);
+                stripped += clean.stripped;
+                clean.html
+            })
+        };
+        let body_html = fragment(&["bodyHtml", "body_html", "body"]);
+        let visual_svg = fragment(&["visualSvg", "visual_svg", "svg"]);
+        let builds: Vec<String> = raw
+            .get("builds")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect())
+            .unwrap_or_default();
+        let quiz = raw.get("quiz").filter(|q| q.is_object()).map(|q| parse_slide_quiz(q, &at)).transpose()?;
+        // Unset layouts follow the slide's job.
+        let has_body = body_html.is_some() || !builds.is_empty();
+        let layout = layout.filter(|l| SLIDE_LAYOUTS.contains(&l.as_str())).or_else(|| {
+            match (index, quiz.is_some(), visual_svg.is_some(), has_body) {
+                (_, true, _, _) => Some("quiz"),
+                (0, ..) => Some("hero"),
+                (_, _, true, true) => Some("split"),
+                (_, _, true, false) => Some("diagram"),
+                _ => None,
+            }
+            .map(String::from)
+        });
+        slides.push(SlideInput {
+            id,
+            title: slide_title,
+            layout,
+            eyebrow: str_alias(raw, &["eyebrow"]).map(String::from),
+            body_html,
+            visual_svg,
+            builds,
+            notes: str_alias(raw, &["notes"]).map(String::from),
+            quiz,
+        });
+    }
+    if stripped > 0 {
+        warnings.push(format!("stripped {stripped} unsafe element(s) or attribute(s) from slide HTML/SVG"));
+    }
+
+    let html = compile_slideshow_html(&title, theme.as_deref(), &slides, locale);
+    let sanitized = sanitize_explainer_html(&html);
+    *tally = Some(SanitizerTally {
+        kind: ExplainerKind::Lesson,
+        stripped: stripped + sanitized.total_stripped(),
+        rejected: !sanitized.errors.is_empty(),
+    });
+    reject_unrenderable(&sanitized)?;
+    warnings.extend(sanitized.warnings);
+
+    let mut tags = vec![SLIDESHOW_TAG.to_string()];
+    tags.extend(parse_tags(args.get("tags")).into_iter().filter(|t| !t.eq_ignore_ascii_case(SLIDESHOW_TAG)));
+    tags.truncate(limits::TAGS_PER_EXPLAINER);
+    let summary = optional_trimmed(args, "summary")
+        .map(|s| truncate_chars(&s, limits::SUMMARY_MAX))
+        .unwrap_or_else(|| format!("{}-slide interactive slideshow: {title}", slides.len()));
+    Ok(SlideshowBuild {
+        request: CreateExplainerRequest {
+            slug: normalize_slug(optional_str(args, "slug"), &title),
+            title,
+            kind: ExplainerKind::Lesson,
+            difficulty: optional_str(args, "difficulty").map(Difficulty::parse).unwrap_or(Difficulty::Intermediate),
+            summary,
+            subject_name: str_alias(args, &["subject", "subject_name"]).map(String::from),
+            topic_name: str_alias(args, &["topic", "topic_name"]).map(String::from),
+            tags,
+            html: sanitized.html,
+            version_note: "Initial slideshow".to_string(),
+        },
+        slide_ids: slides.into_iter().map(|s| s.id).collect(),
+        warnings,
+    })
+}
+
+/// Run `load_skill`: `"list"` names every skill; a skill id returns its full guide.
+pub fn execute_load_skill(args: &Value) -> Result<Value, String> {
+    let wanted = required_nonempty_str(args, "skill_id")?.trim();
+    if wanted.eq_ignore_ascii_case("list") {
+        let skills: Vec<Value> = all_skills()
+            .iter()
+            .map(|s| json!({ "id": s.id, "title": s.title, "summary": s.summary }))
+            .collect();
+        return Ok(json!({ "ok": true, "skills": skills }));
+    }
+    let skill = find_skill(wanted).ok_or_else(|| {
+        let ids: Vec<&str> = all_skills().iter().map(|s| s.id).collect();
+        format!("unknown skill '{wanted}'; choose one of: list, {}", ids.join(", "))
+    })?;
+    Ok(json!({ "ok": true, "skill": skill.id, "title": skill.title, "instructions": skill.instructions }))
+}
+
+/// The explainer a slide-level `patch_explainer` call targets: `Some` when it sends `slide_id`
+/// instead of a whole `html` document, so the host must read the saved deck first.
+pub fn slide_patch_target(args: &Value) -> Option<String> {
+    let wants_slide = optional_trimmed(args, "slide_id").is_some() && optional_trimmed(args, "html").is_none();
+    wants_slide.then(|| optional_trimmed(args, "explainer_id")).flatten()
+}
+
+/// Turn a slide-level `patch_explainer` call into an ordinary one: splice `slide_html` into the
+/// saved deck `current_html` in place of `slide_id`, every other byte untouched.
+pub fn resolve_slide_patch(args: &Value, current_html: &str) -> Result<Value, String> {
+    let slide_id = required_nonempty_str(args, "slide_id")?;
+    let slide_html = required_nonempty_str(args, "slide_html")?;
+    let html = replace_slide(current_html, slide_id, slide_html)?;
+    let mut resolved = args.clone();
+    if let Some(map) = resolved.as_object_mut() {
+        map.remove("slide_id");
+        map.remove("slide_html");
+        map.insert("html".to_string(), Value::String(html));
+    }
+    Ok(resolved)
+}
+
 pub fn escape_html(input: &str) -> String {
     input
         .replace('&', "&amp;")
@@ -942,7 +1332,9 @@ pub fn parse_patch_explainer_args_tallied(
     tally: &mut Option<SanitizerTally>,
 ) -> Result<(PatchExplainerRequest, Vec<String>), String> {
     let explainer_id = required_nonempty_str(args, "explainer_id")?.trim().to_string();
-    let raw_html = required_nonempty_str(args, "html")?;
+    let raw_html = required_nonempty_str(args, "html").map_err(|e| {
+        format!("{e} (or, for a slideshow, send slide_id + slide_html to replace one slide)")
+    })?;
     let version_note = required_str(args, "version_note", 240)?;
     let title = optional_trimmed(args, "title").map(|s| truncate_chars(&s, limits::TITLE_MAX));
     let summary = optional_trimmed(args, "summary").map(|s| truncate_chars(&s, limits::SUMMARY_MAX));
@@ -1288,9 +1680,9 @@ mod tests {
     use protocol::locale::{resolve_locale, DEFAULT_LOCALE};
 
     #[test]
-    fn ten_tool_schemas_are_sorted_and_complete() {
+    fn twelve_tool_schemas_are_sorted_and_complete() {
         let defs = tutor_tool_definitions();
-        assert_eq!(defs.len(), 10);
+        assert_eq!(defs.len(), 12);
         let names: Vec<&str> = defs.iter().map(|d| d.function.name.as_str()).collect();
         assert_eq!(
             names,
@@ -1298,14 +1690,24 @@ mod tests {
                 "create_explainer",
                 "create_flashcards",
                 "create_quiz",
+                "create_slideshow",
                 "get_explainer",
                 "link_concepts",
+                "load_skill",
                 "log_mastery",
                 "organize_library",
                 "patch_explainer",
                 "save_learner_profile",
                 "search_library",
             ]
+        );
+        // Byte-identical across calls: the tool block is part of the cached request prefix.
+        let again = serde_json::to_string(&tutor_tool_definitions()).unwrap();
+        assert_eq!(serde_json::to_string(&defs).unwrap(), again);
+        let load = defs.iter().find(|d| d.function.name == TOOL_LOAD_SKILL).unwrap();
+        assert_eq!(
+            load.function.parameters["properties"]["skill_id"]["enum"],
+            json!(["list", "slideshow", "visual-explainer", "socratic-coach", "slide-to-lesson"])
         );
     }
 
