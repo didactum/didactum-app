@@ -1,6 +1,7 @@
 pub mod agy;
 pub mod airdrop;
 pub mod cast;
+pub mod cast_sight;
 pub mod claude_cli;
 pub mod cli_sandbox;
 pub mod commands;
@@ -225,6 +226,7 @@ async fn finish(state: &Arc<AppState>) {
     let quitting_with_update = !state.updater_relaunching.load(Ordering::SeqCst)
         && state.updater.ready().is_some();
     if quitting_with_update {
+        state.cast_sight.stop().await;
         state.cast.stop().await;
         if let Ok(exe) = std::env::current_exe().and_then(|p| p.canonicalize()) {
             match commands::apply_staged_update(state, updater::Trigger::Quit, &exe).await {
@@ -501,6 +503,11 @@ pub fn run() {
             commands::cast_get_snapshot,
             commands::cast_capture_now,
             commands::cast_clear_snapshots,
+            commands::cast_sight_status,
+            commands::cast_sight_pause,
+            commands::cast_sight_analyze_now,
+            commands::cast_sight_dismiss,
+            commands::cast_sight_clear,
             commands::telemetry_record_explainer,
             commands::telemetry_report_frontend_error,
         ])

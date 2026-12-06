@@ -37,6 +37,7 @@ pub const EVENT_CAST_FRAME: &str = "didactum:cast-frame";
 
 pub const ENV_CAST_BIND: &str = "DIDACTUM_CAST_BIND";
 pub const ENV_CAST_NO_DISCOVERY: &str = "DIDACTUM_CAST_NO_DISCOVERY";
+pub const ENV_CAST_SETTLE_MS: &str = "DIDACTUM_CAST_SETTLE_MS";
 
 pub const MAX_CAST_BODY_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_CAST_SNAPSHOTS: usize = 24;
@@ -45,6 +46,9 @@ pub const MIN_CAPTURE_INTERVAL_SECS: u64 = 5;
 pub const MAX_CAPTURE_INTERVAL_SECS: u64 = 120;
 pub const DEFAULT_MIN_CHANGE_COOLDOWN_SECS: u64 = 2;
 pub const CHANGE_THRESHOLD_BITS: u32 = 8;
+pub const DEFAULT_SETTLE_DELAY_MS: u64 = 1_800;
+pub const DEFAULT_MAX_SETTLE_WAIT_MS: u64 = 4_000;
+pub const MAJOR_SCENE_JUMP_BITS: u32 = 20;
 
 const MAX_HTTP_HEAD_BYTES: usize = 32 * 1024;
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(15);
@@ -159,6 +163,16 @@ struct CastInner {
     min_change_cooldown: Duration,
     last_capture_at: Option<Instant>,
     last_capture_hash: Option<u64>,
+    last_frame_snapshot: Option<(u64, CastSnapshot)>,
+    settle_delay: Duration,
+    max_settle_wait: Duration,
+    last_settled_hash: Option<u64>,
+    pending_settle_seq: Option<u64>,
+    pending_candidate_hash: Option<u64>,
+    first_pending_change_at: Option<Instant>,
+    last_change_at: Option<Instant>,
+    settle_generation: u64,
+    settle_timer: Option<JoinHandle<()>>,
     snapshots_dir: PathBuf,
     snapshots: VecDeque<CastSnapshot>,
     airplay_ready: bool,
@@ -166,6 +180,19 @@ struct CastInner {
 }
 
 impl CastInner {
+    fn reset_settle_state(&mut self) {
+        if let Some(handle) = self.settle_timer.take() {
+            handle.abort();
+        }
+        self.settle_generation = self.settle_generation.wrapping_add(1);
+        self.last_frame_snapshot = None;
+        self.last_settled_hash = None;
+        self.pending_settle_seq = None;
+        self.pending_candidate_hash = None;
+        self.first_pending_change_at = None;
+        self.last_change_at = None;
+    }
+
     fn status(&self) -> CastStatus {
         CastStatus {
             running: self.running,
@@ -189,10 +216,26 @@ impl CastInner {
     }
 }
 
+fn initial_settle_timing() -> (Duration, Duration) {
+    if let Ok(raw) = std::env::var(ENV_CAST_SETTLE_MS) {
+        if let Ok(ms) = raw.trim().parse::<u64>() {
+            let settle = Duration::from_millis(ms);
+            let max_wait = Duration::from_millis(ms.saturating_mul(2).max(50));
+            return (settle, max_wait);
+        }
+    }
+    (
+        Duration::from_millis(DEFAULT_SETTLE_DELAY_MS),
+        Duration::from_millis(DEFAULT_MAX_SETTLE_WAIT_MS),
+    )
+}
+
 pub struct CastReceiver {
-    inner: Mutex<CastInner>,
+    inner: Arc<Mutex<CastInner>>,
     runtime: tokio::sync::Mutex<Option<RunningRuntime>>,
     event_tx: broadcast::Sender<AppEvent>,
+    latest_settled_tx: watch::Sender<Option<CastSnapshot>>,
+    _latest_settled_keepalive: watch::Receiver<Option<CastSnapshot>>,
 }
 
 impl CastReceiver {
@@ -207,8 +250,10 @@ impl CastReceiver {
             rng.gen::<u8>(),
             rng.gen::<u8>(),
         );
+        let (settle_delay, max_settle_wait) = initial_settle_timing();
+        let (latest_settled_tx, latest_settled_rx) = watch::channel(None);
         Self {
-            inner: Mutex::new(CastInner {
+            inner: Arc::new(Mutex::new(CastInner {
                 running: false,
                 port: None,
                 lan_ip: None,
@@ -227,13 +272,25 @@ impl CastReceiver {
                 min_change_cooldown: Duration::from_secs(DEFAULT_MIN_CHANGE_COOLDOWN_SECS),
                 last_capture_at: None,
                 last_capture_hash: None,
+                last_frame_snapshot: None,
+                settle_delay,
+                max_settle_wait,
+                last_settled_hash: None,
+                pending_settle_seq: None,
+                pending_candidate_hash: None,
+                first_pending_change_at: None,
+                last_change_at: None,
+                settle_generation: 0,
+                settle_timer: None,
                 snapshots_dir,
                 snapshots: VecDeque::with_capacity(MAX_CAST_SNAPSHOTS),
                 airplay_ready: false,
                 dial_ready: false,
-            }),
+            })),
             runtime: tokio::sync::Mutex::new(None),
             event_tx,
+            latest_settled_tx,
+            _latest_settled_keepalive: latest_settled_rx,
         }
     }
 
@@ -252,6 +309,37 @@ impl CastReceiver {
         guard.min_change_cooldown = min_change_cooldown;
     }
 
+    /// Adjust visual settle debouncer timing (used by tests and tuning).
+    pub fn set_settle_timing(&self, settle_delay: Duration, max_settle_wait: Duration) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.settle_delay = settle_delay;
+        guard.max_settle_wait = max_settle_wait.max(settle_delay);
+    }
+
+    /// Subscribes to the latest settled keyframe stream (single-flight latest-frame-wins).
+    pub fn subscribe_settled(&self) -> watch::Receiver<Option<CastSnapshot>> {
+        self.latest_settled_tx.subscribe()
+    }
+
+    /// Returns the most recently promoted settled keyframe, if any.
+    pub fn latest_settled(&self) -> Option<CastSnapshot> {
+        self.latest_settled_tx.borrow().clone()
+    }
+
+    /// Publishes an explicit settled snapshot notification on the watch channel.
+    pub fn publish_settled_snapshot(&self, snap: CastSnapshot) {
+        self.latest_settled_tx.send_replace(Some(snap));
+    }
+
+    /// Whether at least one live frame has been received in the current session.
+    pub fn has_live_frame(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .last_frame
+            .is_some()
+    }
+
     /// Switches the active profile's snapshot directory and clears in-memory session frames so
     /// one learner never sees another learner's cast screenshots.
     pub fn switch_snapshots_dir(&self, next_dir: PathBuf) {
@@ -265,8 +353,10 @@ impl CastReceiver {
             guard.last_capture_at = None;
             guard.last_capture_hash = None;
             guard.connected_device = None;
+            guard.reset_settle_state();
             guard.status()
         };
+        self.latest_settled_tx.send_replace(None);
         let _ = self.event_tx.send(AppEvent::CastStatus(status));
     }
 
@@ -405,8 +495,10 @@ impl CastReceiver {
             guard.connected_device = None;
             guard.airplay_ready = false;
             guard.dial_ready = false;
+            guard.reset_settle_state();
             guard.status()
         };
+        self.latest_settled_tx.send_replace(None);
         let _ = self.event_tx.send(AppEvent::CastStatus(status.clone()));
         status
     }
@@ -474,9 +566,10 @@ impl CastReceiver {
         Ok((snap, bytes))
     }
 
-    /// Forces an immediate keyframe snapshot of the latest live frame (bypassing cooldown/dHash).
+    /// Forces an immediate keyframe snapshot of the latest live frame (bypassing cooldown/dHash)
+    /// and promotes it immediately as a settled keyframe for Proactive Teacher Sight.
     pub fn capture_now(&self) -> Result<CastSnapshot, ApiError> {
-        let (snap, status) = {
+        let (snap, settled, status) = {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             let frame = guard
                 .last_frame
@@ -486,9 +579,26 @@ impl CastReceiver {
                 .last_capture_hash
                 .map(|prev| hamming_distance(prev, frame.dhash))
                 .unwrap_or(64);
+            let settled_score = guard
+                .last_settled_hash
+                .map(|prev| hamming_distance(prev, frame.dhash))
+                .unwrap_or(64);
             let snap = persist_snapshot_locked(&mut guard, &frame, score, Instant::now())?;
-            (snap, guard.status())
+            if let Some(handle) = guard.settle_timer.take() {
+                handle.abort();
+            }
+            guard.settle_generation = guard.settle_generation.wrapping_add(1);
+            guard.last_frame_snapshot = Some((frame.frame_seq, snap.clone()));
+            guard.last_settled_hash = Some(frame.dhash);
+            guard.pending_settle_seq = None;
+            guard.pending_candidate_hash = None;
+            guard.first_pending_change_at = None;
+            guard.last_change_at = None;
+            let mut settled = snap.clone();
+            settled.change_score = settled_score;
+            (snap, settled, guard.status())
         };
+        self.latest_settled_tx.send_replace(Some(settled));
         let _ = self.event_tx.send(AppEvent::CastStatus(status));
         Ok(snap)
     }
@@ -510,8 +620,10 @@ impl CastReceiver {
             }
             guard.last_capture_at = None;
             guard.last_capture_hash = None;
+            guard.reset_settle_state();
             guard.status()
         };
+        self.latest_settled_tx.send_replace(None);
         let _ = self.event_tx.send(AppEvent::CastStatus(status.clone()));
         status
     }
@@ -629,7 +741,7 @@ impl CastReceiver {
         let now_unix = now_secs();
         let now_inst = Instant::now();
 
-        let (frame_event, status_update) = {
+        let (frame_event, status_update, settled_now) = {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             let prev_device = guard.connected_device.clone();
             guard.frame_seq = guard.frame_seq.saturating_add(1);
@@ -660,19 +772,118 @@ impl CastReceiver {
             };
 
             let mut captured_new = false;
+            guard.last_frame_snapshot = None;
             if should_capture {
-                if let Err(err) = persist_snapshot_locked(&mut guard, &frame, change_score, now_inst) {
-                    tracing::warn!(error = %err, "failed to persist cast keyframe snapshot");
-                } else {
-                    captured_new = true;
+                match persist_snapshot_locked(&mut guard, &frame, change_score, now_inst) {
+                    Ok(snap) => {
+                        guard.last_frame_snapshot = Some((frame_seq, snap));
+                        captured_new = true;
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to persist cast keyframe snapshot");
+                    }
+                }
+            }
+
+            guard.last_frame = Some(frame);
+
+            // Visual Settle Detector: debounce rapid motion/scrolling/drawing into crisp settled
+            // keyframes delivered over `latest_settled_tx` (single-flight latest-frame-wins).
+            let mut settled_now: Option<CastSnapshot> = None;
+            let mut settled_persisted_new = false;
+            let mut schedule_timer: Option<(u64, Duration)> = None;
+
+            if guard.pending_settle_seq.is_some() {
+                let ref_hash = guard.pending_candidate_hash.or(guard.last_settled_hash);
+                let motion = ref_hash
+                    .map(|h| hamming_distance(h, dhash) >= CHANGE_THRESHOLD_BITS)
+                    .unwrap_or(true);
+                if motion {
+                    guard.pending_settle_seq = Some(frame_seq);
+                    guard.pending_candidate_hash = Some(dhash);
+                    guard.last_change_at = Some(now_inst);
+                    let max_wait_hit = guard
+                        .first_pending_change_at
+                        .is_some_and(|first| now_inst.saturating_duration_since(first) >= guard.max_settle_wait);
+                    if max_wait_hit || guard.settle_delay.is_zero() {
+                        if let Some((snap, newly_persisted)) = promote_settled_locked(&mut guard, now_inst) {
+                            settled_now = Some(snap);
+                            settled_persisted_new = newly_persisted;
+                        }
+                    } else {
+                        guard.settle_generation = guard.settle_generation.wrapping_add(1);
+                        if let Some(old) = guard.settle_timer.take() {
+                            old.abort();
+                        }
+                        schedule_timer = Some((guard.settle_generation, guard.settle_delay));
+                    }
+                } else if guard
+                    .last_change_at
+                    .is_some_and(|last| now_inst.saturating_duration_since(last) >= guard.settle_delay)
+                {
+                    if let Some((snap, newly_persisted)) = promote_settled_locked(&mut guard, now_inst) {
+                        settled_now = Some(snap);
+                        settled_persisted_new = newly_persisted;
+                    }
+                }
+            } else {
+                let changed_from_settled = guard
+                    .last_settled_hash
+                    .map(|h| hamming_distance(h, dhash) >= CHANGE_THRESHOLD_BITS)
+                    .unwrap_or(true);
+                if changed_from_settled {
+                    guard.pending_settle_seq = Some(frame_seq);
+                    guard.pending_candidate_hash = Some(dhash);
+                    guard.first_pending_change_at = Some(now_inst);
+                    guard.last_change_at = Some(now_inst);
+                    if guard.settle_delay.is_zero() {
+                        if let Some((snap, newly_persisted)) = promote_settled_locked(&mut guard, now_inst) {
+                            settled_now = Some(snap);
+                            settled_persisted_new = newly_persisted;
+                        }
+                    } else {
+                        guard.settle_generation = guard.settle_generation.wrapping_add(1);
+                        if let Some(old) = guard.settle_timer.take() {
+                            old.abort();
+                        }
+                        schedule_timer = Some((guard.settle_generation, guard.settle_delay));
+                    }
+                }
+            }
+
+            if let Some((expected_gen, delay)) = schedule_timer {
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    let inner_arc = Arc::clone(&self.inner);
+                    let settled_tx = self.latest_settled_tx.clone();
+                    let ev_tx = self.event_tx.clone();
+                    let handle = rt.spawn(async move {
+                        tokio::time::sleep(delay).await;
+                        let promoted = {
+                            let mut g = inner_arc.lock().unwrap_or_else(PoisonError::into_inner);
+                            if g.settle_generation != expected_gen || g.pending_settle_seq.is_none() {
+                                None
+                            } else {
+                                g.settle_timer = None;
+                                promote_settled_locked(&mut g, Instant::now()).map(|(snap, newly)| {
+                                    let st = newly.then(|| g.status());
+                                    (snap, st)
+                                })
+                            }
+                        };
+                        if let Some((snap, st)) = promoted {
+                            settled_tx.send_replace(Some(snap));
+                            if let Some(status) = st {
+                                let _ = ev_tx.send(AppEvent::CastStatus(status));
+                            }
+                        }
+                    });
+                    guard.settle_timer = Some(handle);
                 }
             }
 
             let captured_count = guard.snapshots.len();
-            guard.last_frame = Some(frame);
-
             let device_changed = prev_device.as_deref() != Some(clean_device.as_str());
-            let status = (captured_new || device_changed).then(|| guard.status());
+            let status = (captured_new || settled_persisted_new || device_changed).then(|| guard.status());
 
             let ev = CastFrameEvent {
                 device_name: clean_device,
@@ -680,18 +891,60 @@ impl CastReceiver {
                 height,
                 frame_seq,
                 captured_count,
-                captured_new_snapshot: captured_new,
+                captured_new_snapshot: captured_new || settled_persisted_new,
                 captured_at: now_unix,
             };
-            (ev, status)
+            (ev, status, settled_now)
         };
 
+        if let Some(settled) = settled_now {
+            self.latest_settled_tx.send_replace(Some(settled));
+        }
         let _ = self.event_tx.send(AppEvent::CastFrame(frame_event.clone()));
         if let Some(st) = status_update {
             let _ = self.event_tx.send(AppEvent::CastStatus(st));
         }
         Ok(frame_event)
     }
+}
+
+/// Promotes the latest live frame as a settled keyframe for Proactive Teacher Sight, reusing its
+/// already-persisted snapshot if present or persisting it on disk otherwise.
+/// Returns `(settled_snapshot, newly_persisted)`.
+fn promote_settled_locked(
+    guard: &mut CastInner,
+    now_inst: Instant,
+) -> Option<(CastSnapshot, bool)> {
+    let frame = guard.last_frame.clone()?;
+    let settled_change_score = guard
+        .last_settled_hash
+        .map(|prev| hamming_distance(prev, frame.dhash))
+        .unwrap_or(64);
+
+    let (mut snap, newly_persisted) = match guard.last_frame_snapshot.as_ref() {
+        Some((seq, existing)) if *seq == frame.frame_seq => (existing.clone(), false),
+        _ => match persist_snapshot_locked(guard, &frame, settled_change_score, now_inst) {
+            Ok(created) => {
+                guard.last_frame_snapshot = Some((frame.frame_seq, created.clone()));
+                (created, true)
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to persist settled cast keyframe");
+                return None;
+            }
+        },
+    };
+    snap.change_score = settled_change_score;
+    guard.last_settled_hash = Some(frame.dhash);
+    guard.pending_settle_seq = None;
+    guard.pending_candidate_hash = None;
+    guard.first_pending_change_at = None;
+    guard.last_change_at = None;
+    guard.settle_generation = guard.settle_generation.wrapping_add(1);
+    if let Some(old) = guard.settle_timer.take() {
+        old.abort();
+    }
+    Some((snap, newly_persisted))
 }
 
 fn persist_snapshot_locked(
