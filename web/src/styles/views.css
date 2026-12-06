@@ -405,6 +405,10 @@ button.card:hover {
   stroke-width: 5.5;
 }
 
+.node:focus-visible .node-body {
+  filter: drop-shadow(0 0 4px var(--accent));
+}
+
 .node text {
   fill: var(--ink);
   font: 12px var(--serif);

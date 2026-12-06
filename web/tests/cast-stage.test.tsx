@@ -752,4 +752,64 @@ describe('CastStage unified Receive + Send UI', () => {
     expect(labels.some((l) => l.includes('Show QR code / PIN'))).toBe(true);
     expect(root.querySelector('[data-action="stop-casting"]')).not.toBeNull();
   });
+
+  it('shows scanning and empty states in Send mode, and cancels PIN entry on Escape', async () => {
+    let resolvePeers!: (peers: CastPeer[]) => void;
+    discoverCastPeers.mockImplementation(
+      () =>
+        new Promise<CastPeer[]>((resolve) => {
+          resolvePeers = resolve;
+        }),
+    );
+    startCastSend.mockResolvedValueOnce({
+      ...idleSendStatus,
+      targetName: 'Lab Mac',
+      targetUrl: 'http://lab.local:7788',
+      needsPin: true,
+    });
+
+    await act(
+      () =>
+        void render(
+          <CastStage
+            status={waitingStatus}
+            frameTick={0}
+            tutorName="Tutor"
+            onStop={() => {}}
+            onAskAboutScreen={() => {}}
+            onBuildDeck={() => {}}
+            initialMode="send"
+          />,
+          root,
+        ),
+    );
+    await settle();
+
+    expect(root.querySelector('.cast-peer-scanning')?.textContent).toContain('Scanning network…');
+
+    await act(async () => {
+      resolvePeers([]);
+      await Promise.resolve();
+    });
+    await settle();
+    expect(root.querySelector('.cast-peer-empty')?.textContent).toContain('No nearby Didactum Macs found yet.');
+
+    // Enter manual URL and submit -> triggers PIN entry -> Escape cancels PIN entry cleanly.
+    const addrInput = root.querySelector<HTMLInputElement>('#cast-send-address')!;
+    await act(() => {
+      addrInput.value = 'http://lab.local:7788';
+      addrInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(() => {
+      addrInput.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await settle();
+
+    const pinInput = root.querySelector<HTMLInputElement>('#cast-send-pin')!;
+    expect(pinInput).not.toBeNull();
+    await act(() => {
+      pinInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(root.querySelector('[data-testid="cast-send-pin-form"]')).toBeNull();
+  });
 });

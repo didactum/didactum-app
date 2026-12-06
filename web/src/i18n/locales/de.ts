@@ -639,6 +639,8 @@ export const de: Messages = {
   'chat.copy': 'Kopieren',
   'chat.copied': 'Kopiert',
   'chat.jumpLatest': 'Zum Neuesten springen',
+  'chat.queued': 'In der Warteschlange: „{preview}“',
+  'chat.cancelQueued': 'Eingereihte Nachfrage abbrechen',
   'review.askTutor': '{tutor} fragen',
   'review.askPrompt': 'Ich komme bei dieser Karteikarte nicht weiter.\n\nVorderseite: {front}\n\nRückseite: {back}\n\nHilf mir, sie wirklich zu verstehen.',
   'review.intervalSoon': '<1 T',

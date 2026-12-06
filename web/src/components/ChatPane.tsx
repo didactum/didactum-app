@@ -190,7 +190,9 @@ export function ChatPane(props: {
   const pinned = useRef(true);
   const busy = turnActive(chat.turn);
   const uploading = chat.attachments.some((a) => !a.record);
-  const canSend = !busy && !uploading && (chat.draft.trim() !== '' || chat.attachments.length > 0);
+  const hasInput = chat.draft.trim() !== '' || chat.attachments.length > 0;
+  const canSend = !busy && !uploading && hasInput;
+  const canQueue = busy && !uploading && hasInput;
 
   const voice = useVoiceInput({
     lang: locale,
@@ -232,7 +234,7 @@ export function ChatPane(props: {
   }, [chat.draft]);
 
   const submit = () => {
-    if (!canSend) return;
+    if (!canSend && !canQueue) return;
     pinned.current = true;
     void chat.send(chat.draft, { activeExplainerId: activeExplainer?.id, fromComposer: true });
     setUnlinked(null);
@@ -334,6 +336,25 @@ export function ChatPane(props: {
               <p>{props.agyOfflineBlocked ? t('engine.offlineBlocked') : t('chat.aiDown')}</p>
             </div>
           ))}
+        {chat.queued && (
+          <div class="queued-chip" role="status" aria-live="polite">
+            <span class="ellipsis" dir="auto" title={chat.queued.text}>
+              {t('chat.queued', { preview: chat.queued.text })}
+            </span>
+            <button
+              type="button"
+              class="context-clear"
+              aria-label={t('chat.cancelQueued')}
+              title={t('chat.cancelQueued')}
+              onClick={() => {
+                chat.cancelQueued?.();
+                input.current?.focus();
+              }}
+            >
+              <Icon name="close" size={11} />
+            </button>
+          </div>
+        )}
         <form
           class="composer"
           onSubmit={(e) => {

@@ -639,6 +639,8 @@ export const zhHans: Messages = {
   'chat.copy': '复制',
   'chat.copied': '已复制',
   'chat.jumpLatest': '跳到最新',
+  'chat.queued': '待发送：“{preview}”',
+  'chat.cancelQueued': '取消待发送的追问',
   'review.askTutor': '问 {tutor}',
   'review.askPrompt': '这张闪卡我卡住了。\n\n正面：{front}\n\n背面：{back}\n\n请帮我真正理解它。',
   'review.intervalSoon': '<1天',

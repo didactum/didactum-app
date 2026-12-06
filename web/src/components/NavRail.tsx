@@ -224,14 +224,27 @@ export function NavRail(props: NavRailProps) {
                     <button
                       type="button"
                       class="rail-item"
+                      title={subject.name}
                       aria-current={props.libraryActive && filter.subjectId === subject.id && !filter.topicId ? 'page' : undefined}
                       onClick={() => {
                         setOpen({ ...open, [subject.id]: true });
                         props.onFilter({ view: 'all', subjectId: subject.id });
                       }}
+                      onKeyDown={(e) => {
+                        const rtl = document.documentElement.dir === 'rtl';
+                        const expandKey = rtl ? 'ArrowLeft' : 'ArrowRight';
+                        const collapseKey = rtl ? 'ArrowRight' : 'ArrowLeft';
+                        if (e.key === expandKey && !expanded) {
+                          e.preventDefault();
+                          setOpen({ ...open, [subject.id]: true });
+                        } else if (e.key === collapseKey && expanded) {
+                          e.preventDefault();
+                          setOpen({ ...open, [subject.id]: false });
+                        }
+                      }}
                     >
                       <span class="dot" style={{ background: subjectColor(subject.color) }} />
-                      <span class="ellipsis">{subject.name}</span>
+                      <span class="ellipsis" dir="auto">{subject.name}</span>
                       <span class="count">{subject.explainerCount}</span>
                     </button>
                     <ConfirmButton
@@ -248,10 +261,11 @@ export function NavRail(props: NavRailProps) {
                           <button
                             type="button"
                             class="rail-item"
+                            title={topic.name}
                             aria-current={props.libraryActive && filter.topicId === topic.id ? 'page' : undefined}
                             onClick={() => props.onFilter({ view: 'all', subjectId: subject.id, topicId: topic.id })}
                           >
-                            <span class="ellipsis">{topic.name}</span>
+                            <span class="ellipsis" dir="auto">{topic.name}</span>
                             <span class="mastery-pill" title={t('nav.topicMastery', { items: tn('count.item', topic.explainerCount) })}>
                               {Math.round(topic.masteryPct)}%
                             </span>
@@ -304,11 +318,12 @@ export function NavRail(props: NavRailProps) {
                 <button
                   type="button"
                   class="rail-item"
+                  title={c.title}
                   aria-current={c.id === props.activeConversationId ? 'true' : undefined}
                   onClick={() => props.onSelectChat(c.id)}
                 >
                   <Icon name="chat" size={14} />
-                  <span class="ellipsis">{c.title}</span>
+                  <span class="ellipsis" dir="auto">{c.title}</span>
                 </button>
                 <ConfirmButton
                   class="row-action"

@@ -639,6 +639,8 @@ export const hi: Messages = {
   'chat.copy': 'कॉपी करें',
   'chat.copied': 'कॉपी हो गया',
   'chat.jumpLatest': 'नवीनतम पर जाएँ',
+  'chat.queued': 'कतार में: “{preview}”',
+  'chat.cancelQueued': 'कतारबद्ध अगला प्रश्न रद्द करें',
   'review.askTutor': '{tutor} से पूछें',
   'review.askPrompt': 'मैं इस फ़्लैशकार्ड पर अटक गया हूँ।\n\nआगे: {front}\n\nपीछे: {back}\n\nइसे सच में समझने में मेरी मदद करें।',
   'review.intervalSoon': '<1 दिन',

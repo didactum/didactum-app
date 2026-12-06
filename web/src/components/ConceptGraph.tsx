@@ -38,6 +38,7 @@ export function ConceptGraph(props: { revision: number; onOpen: (id: string) => 
   const layout = useMemo(() => (graph ? layoutGraph(graph) : null), [graph]);
 
   const zoomBy = (factor: number) => setView((v) => ({ ...v, zoom: Math.min(4, Math.max(0.4, v.zoom * factor)) }));
+  const resetView = () => setView({ zoom: 1, x: 0, y: 0 });
 
   const neighbours = new Set<string>();
   if (focus && graph) {
@@ -55,15 +56,34 @@ export function ConceptGraph(props: { revision: number; onOpen: (id: string) => 
   }
 
   return (
-    <section class="graph" aria-label={t('app.conceptGraph')}>
+    <section
+      class="graph"
+      aria-label={t('app.conceptGraph')}
+      onKeyDown={(e) => {
+        if (e.metaKey || e.ctrlKey || e.altKey) return;
+        if (e.key === '+' || e.key === '=') {
+          e.preventDefault();
+          zoomBy(1.25);
+        } else if (e.key === '-' || e.key === '_') {
+          e.preventDefault();
+          zoomBy(0.8);
+        } else if (e.key === '0') {
+          e.preventDefault();
+          resetView();
+        } else if (e.key === 'Escape' && focus !== null) {
+          e.preventDefault();
+          setFocus(null);
+        }
+      }}
+    >
       <header class="library-title">
         <h1>{t('app.conceptGraph')}</h1>
         <div class="row">
           <IconButton icon="plus" label={t('graph.zoomIn')} onClick={() => zoomBy(1.25)} />
-          <button type="button" class="button ghost small" onClick={() => zoomBy(0.8)} aria-label={t('graph.zoomOut')}>
+          <button type="button" class="button ghost small" onClick={() => zoomBy(0.8)} aria-label={t('graph.zoomOut')} title={t('graph.zoomOut')}>
             −
           </button>
-          <button type="button" class="button ghost small" onClick={() => setView({ zoom: 1, x: 0, y: 0 })}>
+          <button type="button" class="button ghost small" onClick={resetView} title={t('graph.fit')}>
             {t('graph.fit')}
           </button>
         </div>

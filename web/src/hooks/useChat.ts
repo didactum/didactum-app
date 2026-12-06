@@ -12,6 +12,22 @@ export interface PendingAttachment {
   record: AttachmentRecord | null;
 }
 
+export interface QueuedFollowUp {
+  conversationId: string;
+  text: string;
+  activeExplainerId?: string | null;
+  attach?: AttachmentRecord[];
+  castDeckMode?: boolean;
+}
+
+interface SendOptions {
+  conversationId?: string;
+  activeExplainerId?: string | null;
+  fromComposer?: boolean;
+  attach?: AttachmentRecord[];
+  castDeckMode?: boolean;
+}
+
 const SETTLE_TRIES = 6;
 const SETTLE_WAIT_MS = 300;
 const STOP_GRACE_MS = 2000;
@@ -64,22 +80,24 @@ const localMessage = (conversationId: string, role: string, content: string, ext
 });
 
 /** `tutorName` is only copy (`Qwen4 is still answering`); it never reaches the backend. */
-export function useChat(tutorName = t('ai.tutor')) {
+export function useChat(_tutorName = t('ai.tutor')) {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Record<string, ChatMessage[]>>({});
   const [turns, setTurns] = useState<Record<string, LiveTurn>>({});
   const [draft, setDraft] = useState('');
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
+  const [queued, setQueued] = useState<QueuedFollowUp | null>(null);
   const [focusRequest, setFocusRequest] = useState(0);
 
   const activeRef = useRef(activeId);
   const turnsRef = useRef(turns);
+  const queuedRef = useRef(queued);
+  const sendRef = useRef<(text: string, options?: SendOptions) => Promise<void>>(async () => {});
   const creating = useRef<Promise<string> | null>(null);
   const settling = useRef(new Set<string>());
   activeRef.current = activeId;
-  const tutorNameRef = useRef(tutorName);
-  tutorNameRef.current = tutorName;
+  queuedRef.current = queued;
   // Deltas arrive 60-150+ times a second; they render once per frame, never one by one.
   const pendingDeltas = useRef(new Map<string, PendingDeltas>());
   /** Conversations whose turn was dropped (done, stopped, deleted): a late delta must not reopen one. */
@@ -145,24 +163,50 @@ export function useChat(tutorName = t('ai.tutor')) {
 
   useEffect(() => void refreshConversations(), [refreshConversations]);
 
-  const select = useCallback(async (id: string | null) => {
-    creating.current = null;
-    activeRef.current = id;
-    setActiveId(id);
-    setAttachments([]);
-    if (!id) {
-      setFocusRequest((n) => n + 1);
-      return;
-    }
-    // A running turn already holds the newest view of this conversation.
-    if (turnActive(turnsRef.current[id])) return;
-    try {
-      const list = await call<ChatMessage[]>('list_messages', { conversationId: id });
-      setMessages((all) => ({ ...all, [id]: list }));
-    } catch (error) {
-      notify(errorText(error), 'bad');
-    }
+  const clearQueued = useCallback((onlyForId?: string) => {
+    if (onlyForId && queuedRef.current?.conversationId !== onlyForId) return;
+    queuedRef.current = null;
+    setQueued(null);
   }, []);
+
+  const cancelQueued = useCallback(() => clearQueued(), [clearQueued]);
+
+  const flushQueued = useCallback((id: string): boolean => {
+    const item = queuedRef.current;
+    if (!item || item.conversationId !== id || activeRef.current !== id) return false;
+    queuedRef.current = null;
+    setQueued(null);
+    void sendRef.current(item.text, {
+      conversationId: id,
+      activeExplainerId: item.activeExplainerId,
+      attach: item.attach,
+      castDeckMode: item.castDeckMode,
+    });
+    return true;
+  }, []);
+
+  const select = useCallback(
+    async (id: string | null) => {
+      creating.current = null;
+      activeRef.current = id;
+      setActiveId(id);
+      setAttachments([]);
+      clearQueued();
+      if (!id) {
+        setFocusRequest((n) => n + 1);
+        return;
+      }
+      // A running turn already holds the newest view of this conversation.
+      if (turnActive(turnsRef.current[id])) return;
+      try {
+        const list = await call<ChatMessage[]>('list_messages', { conversationId: id });
+        setMessages((all) => ({ ...all, [id]: list }));
+      } catch (error) {
+        notify(errorText(error), 'bad');
+      }
+    },
+    [clearQueued],
+  );
 
   /** The conversation to write into, created on first use so no empty chats pile up. */
   const ensureConversation = useCallback((): Promise<string> => {
@@ -239,22 +283,22 @@ export function useChat(tutorName = t('ai.tutor')) {
       if (!current && !opens) return event;
       if (opens) closedTurns.current.delete(id);
       patchTurns((all) => ({ ...all, [id]: reduceTurn(all[id] ?? newTurn(), event) }));
-      if (ending) void settle(id);
+      if (ending) {
+        const nextStatus = turnsRef.current[id]?.status;
+        if (nextStatus === 'done' || nextStatus === 'stopped') {
+          if (!flushQueued(id)) void settle(id);
+        } else {
+          clearQueued(id);
+          void settle(id);
+        }
+      }
       return event;
     },
-    [flushDeltas, patchTurns, settle],
+    [clearQueued, flushDeltas, flushQueued, patchTurns, settle],
   );
 
   const send = useCallback(
-    async (
-      text: string,
-      options: {
-        activeExplainerId?: string | null;
-        fromComposer?: boolean;
-        attach?: AttachmentRecord[];
-        castDeckMode?: boolean;
-      } = {},
-    ) => {
+    async (text: string, options: SendOptions = {}) => {
       const ready = options.fromComposer
         ? attachments.flatMap((a) => (a.record ? [a.record] : []))
         : (options.attach ?? []);
@@ -262,15 +306,31 @@ export function useChat(tutorName = t('ai.tutor')) {
       if (!content) return;
 
       let id: string;
-      try {
-        id = await ensureConversation();
-      } catch (error) {
-        notify(errorText(error), 'bad');
-        return;
+      const knownId = options.conversationId ?? activeRef.current;
+      if (knownId) {
+        id = knownId;
+      } else {
+        try {
+          id = await ensureConversation();
+        } catch (error) {
+          notify(errorText(error), 'bad');
+          return;
+        }
       }
       if (turnActive(turnsRef.current[id])) {
-        setDraft(content);
-        notify(t('chat.stillAnswering', { tutor: tutorNameRef.current }));
+        const next: QueuedFollowUp = {
+          conversationId: id,
+          text: content,
+          activeExplainerId: options.activeExplainerId,
+          attach: ready,
+          castDeckMode: options.castDeckMode,
+        };
+        queuedRef.current = next;
+        setQueued(next);
+        if (options.fromComposer) {
+          setDraft('');
+          setAttachments([]);
+        }
         return;
       }
 
@@ -314,6 +374,7 @@ export function useChat(tutorName = t('ai.tutor')) {
     },
     [attachments, ensureConversation, patchTurns],
   );
+  sendRef.current = send;
 
   /** Asks the last question again, with its attachments. */
   const retry = useCallback(
@@ -337,7 +398,7 @@ export function useChat(tutorName = t('ai.tutor')) {
     const finish = () => {
       if (turnsRef.current[id]?.status !== 'stopping') return;
       patchTurns((all) => ({ ...all, [id]: { ...all[id]!, status: 'stopped' } }));
-      void settle(id);
+      if (!flushQueued(id)) void settle(id);
     };
     try {
       const { stopped } = await call<{ stopped: boolean }>('stop_chat_generation', { conversationId: id });
@@ -346,11 +407,12 @@ export function useChat(tutorName = t('ai.tutor')) {
     } catch (error) {
       notify(errorText(error), 'bad');
     }
-  }, [patchTurns, settle]);
+  }, [flushQueued, patchTurns, settle]);
 
   const remove = useCallback(
     async (id: string) => {
       try {
+        clearQueued(id);
         if (turnActive(turnsRef.current[id])) await call('stop_chat_generation', { conversationId: id });
         await call('delete_conversation', { id });
         dropTurn(id);
@@ -360,7 +422,7 @@ export function useChat(tutorName = t('ai.tutor')) {
         notify(errorText(error), 'bad');
       }
     },
-    [dropTurn, refreshConversations, select],
+    [clearQueued, dropTurn, refreshConversations, select],
   );
 
   const addFiles = useCallback(
@@ -414,6 +476,8 @@ export function useChat(tutorName = t('ai.tutor')) {
     draft,
     setDraft,
     attachments,
+    queued: activeId && queued?.conversationId === activeId ? queued : null,
+    cancelQueued,
     addFiles,
     ingestAirDrop,
     removeAttachment,
@@ -430,4 +494,7 @@ export function useChat(tutorName = t('ai.tutor')) {
   };
 }
 
-export type Chat = ReturnType<typeof useChat>;
+export type Chat = Omit<ReturnType<typeof useChat>, 'queued' | 'cancelQueued'> & {
+  queued?: QueuedFollowUp | null;
+  cancelQueued?: () => void;
+};

@@ -640,6 +640,8 @@ export const en = {
   'chat.copy': 'Copy',
   'chat.copied': 'Copied',
   'chat.jumpLatest': 'Jump to latest',
+  'chat.queued': 'Queued: “{preview}”',
+  'chat.cancelQueued': 'Cancel queued follow-up',
   'review.askTutor': 'Ask {tutor}',
   'review.askPrompt': 'I’m stuck on this flashcard.\n\nFront: {front}\n\nBack: {back}\n\nHelp me really understand it.',
   'review.intervalSoon': '<1d',
