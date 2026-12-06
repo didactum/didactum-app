@@ -209,6 +209,127 @@ describe('study kit', () => {
     });
   });
 
+  describe('slideshow deck', () => {
+    const DECK = `<didactum-deck ratio="16:9" theme="chalk">
+      <didactum-slide data-slide-id="intro" data-title="Intro" data-layout="hero"><h2>Orbits</h2><aside data-notes><p>Open with the launch.</p></aside></didactum-slide>
+      <didactum-slide data-slide-id="burn" data-title="Burns" data-layout="split"><h2>Two burns</h2>
+        <p data-build="1">Burn one</p><p data-build="2">Burn two</p><svg viewBox="0 0 10 10"><circle id="sun" r="4"/></svg></didactum-slide>
+      <didactum-slide data-slide-id="check" data-title="Check" data-layout="quiz"><didactum-quiz><script type="application/json">[{"q":"Q?","options":["a","b"],"answer":0}]</script></didactum-quiz></didactum-slide>
+    </didactum-deck>`;
+    const active = (deck: Element) => deck.querySelector('.dk-stage > didactum-slide.is-active')!.getAttribute('data-slide-id');
+    const shown = (deck: Element) =>
+      [...deck.querySelectorAll('.dk-stage [data-build]')].map((el) => el.classList.contains('dk-in'));
+    const go = (name: string) => key(document.body, name);
+
+    afterEach(() => history.replaceState(null, '', '#'));
+
+    it('steps through builds and slides forward and back, keeping the #slide.build address', () => {
+      const deck = mount(DECK);
+      expect(deck.querySelector('[role="alert"]')).toBeNull();
+      expect(active(deck)).toBe('intro');
+      expect(location.hash).toBe('#1');
+      const trail: string[] = [];
+      for (const k of ['ArrowRight', ' ', 'PageDown', 'ArrowRight']) {
+        go(k);
+        trail.push(location.hash);
+      }
+      expect(trail).toEqual(['#2', '#2.1', '#2.2', '#3']);
+      go('ArrowLeft');
+      expect([active(deck), location.hash, shown(deck)]).toEqual(['burn', '#2.2', [true, true]]);
+      go('PageUp');
+      expect([location.hash, shown(deck)]).toEqual(['#2.1', [true, false]]);
+      const hidden = deck.querySelector('[data-build="2"]')!;
+      expect(hidden.getAttribute('aria-hidden')).toBe('true');
+      expect(hidden.hasAttribute('inert')).toBe(true);
+      go('End');
+      expect(active(deck)).toBe('check');
+      go('Home');
+      expect(location.hash).toBe('#1');
+      expect(deck.querySelector('.dk-hud')!.textContent).toContain('1 / 3');
+      expect(reports).toEqual([1, 2, 3].map((step) => ({ kind: 'step_complete', step, total: 3 })));
+      expect(stored.deck).toBe(0);
+    });
+
+    it('toggles the overview grid and notes drawer, and jumps from a thumbnail', () => {
+      const deck = mount(DECK);
+      const grid = deck.querySelector<HTMLElement>('.dk-grid')!;
+      const notes = deck.querySelector<HTMLElement>('.dk-notes')!;
+      go('n');
+      expect(notes.hidden).toBe(false);
+      expect(notes.textContent).toContain('Open with the launch.');
+      go('g');
+      expect(grid.hidden).toBe(false);
+      const thumbs = grid.querySelectorAll('.dk-thumb');
+      expect(thumbs).toHaveLength(3);
+      expect(thumbs[0].getAttribute('aria-current')).toBe('true');
+      // Thumbnails are settled copies: no duplicate ids, no live widgets.
+      expect(grid.querySelector('#sun')).toBeNull();
+      expect(grid.querySelector('didactum-quiz')).toBeNull();
+      expect(document.querySelectorAll('didactum-quiz')).toHaveLength(1);
+      go('Escape');
+      expect([grid.hidden, notes.hidden]).toEqual([true, true]);
+      go('G');
+      (grid.querySelectorAll('.dk-thumb')[2] as HTMLButtonElement).click();
+      expect([grid.hidden, active(deck), location.hash]).toEqual([true, 'check', '#3']);
+      expect(notes.textContent).toBe('\u2014');
+    });
+
+    it('keeps navigating when history is locked down in an origin "null" frame', () => {
+      const original = history.replaceState;
+      history.replaceState = () => {
+        throw new DOMException('denied', 'SecurityError');
+      };
+      try {
+        const deck = mount(DECK);
+        expect(deck.querySelector('[role="alert"]')).toBeNull();
+        expect(() => go('ArrowRight')).not.toThrow();
+        go('ArrowRight');
+        expect([active(deck), shown(deck)]).toEqual(['burn', [true, false]]);
+        expect(faults).toEqual([]);
+      } finally {
+        history.replaceState = original;
+      }
+    });
+
+    it('restores the exact state from a deep link, a stable slide id or the saved slide', () => {
+      history.replaceState(null, '', '#2.1');
+      let deck = mount(DECK);
+      expect([active(deck), shown(deck)]).toEqual(['burn', [true, false]]);
+      history.replaceState(null, '', '#check');
+      deck = mount(DECK);
+      expect(active(deck)).toBe('check');
+      history.replaceState(null, '', '#99');
+      stored.deck = 1;
+      deck = mount(DECK);
+      expect([active(deck), shown(deck)]).toEqual(['burn', [false, false]]);
+    });
+
+    it('advances on plain clicks and on clicker keys, but leaves controls and held keys alone', () => {
+      const deck = mount(DECK);
+      const stage = deck.querySelector('.dk-stage')!;
+      stage.querySelector('h2')!.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }));
+      expect(active(deck)).toBe('burn');
+      deck.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', repeat: true, bubbles: true }));
+      expect(location.hash).toBe('#2');
+      go('End');
+      const option = deck.querySelector('.dk-option') as HTMLButtonElement;
+      key(option, ' ');
+      option.click();
+      expect(location.hash).toBe('#3');
+      expect(reports.at(-1)).toMatchObject({ kind: 'quiz_submit', score: 1 });
+    });
+
+    it('scales the reference stage to the box it is given', () => {
+      const deck = mount(DECK);
+      Object.defineProperties(deck, { clientWidth: { value: 640 }, clientHeight: { value: 480 } });
+      window.dispatchEvent(new Event('resize'));
+      expect(deck.style.getPropertyValue('--stage-scale')).toBe('0.5');
+      expect(deck.querySelector<HTMLElement>('.dk-stage')!.style.transform).toBe('translate(0px,60px) scale(0.5)');
+      expect(mount('<didactum-deck></didactum-deck>').querySelector('[role="alert"]')).not.toBeNull();
+      expect(faults[0]).toContain('didactum-deck');
+    });
+  });
+
   it('formats math as elements, never as markup', () => {
     const span = mount('<span></span>');
     span.textContent = '\\frac{-b \\pm \\sqrt{\\Delta}}{2a} \\le x_1^{2} <img src=x>';

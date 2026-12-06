@@ -224,9 +224,9 @@ const RATINGS = ['again', 'hard', 'good', 'easy'] as const;
 class Flashcards extends KitElement {
   private onKey: ((event: KeyboardEvent) => void) | null = null;
   private onBodyKey = (event: KeyboardEvent) => {
-    // With nothing focused, the keys drive the first deck on the page.
+    // With nothing focused, the keys drive the first deck on the page (a slideshow owns them).
     const idle = event.target === document.body || event.target === document.documentElement;
-    if (idle && document.querySelector(this.localName) === this) this.onKey?.(event);
+    if (idle && document.querySelector(this.localName) === this && !this.closest('didactum-deck')) this.onKey?.(event);
   };
 
   disconnectedCallback(): void {
@@ -572,6 +572,229 @@ class Plot extends KitElement {
   }
 }
 
+/* ---- slideshow ---- */
+
+// Presentation engine distilled from slideshow-skill by Eduardo De Bastiani (MIT License,
+// Copyright (c) 2026, github.com/eduardo-de-bastiani/slideshow-skill): one logical state
+// (slide + manual build), `#slide.build` addresses, a proportionally scaled reference stage,
+// and clicker-safe keys.
+
+const NEXT = ['ArrowRight', 'ArrowDown', ' ', 'PageDown'];
+const PREV = ['ArrowLeft', 'ArrowUp', 'PageUp'];
+const WIDGETS = 'didactum-quiz,didactum-flashcards,didactum-stepper,didactum-plot';
+// Clicks and Space on these belong to them, never to the deck.
+const OWN = `a,button,input,select,textarea,label,summary,[contenteditable],${WIDGETS}`;
+
+class Deck extends KitElement {
+  private onKey: ((event: KeyboardEvent) => void) | null = null;
+  private onHash: (() => void) | null = null;
+  private onDocKey = (event: KeyboardEvent) => {
+    const target = event.target as Element;
+    const idle = target === document.body || target === document.documentElement;
+    if (this.contains(target) || (idle && this.owner())) this.onKey?.(event);
+  };
+  private hashed = () => this.onHash?.();
+
+  /** The first deck on the page owns the address bar and idle keys. */
+  private owner(): boolean {
+    return document.querySelector(this.localName) === this;
+  }
+
+  override connectedCallback(): void {
+    super.connectedCallback();
+    document.addEventListener('keydown', this.onDocKey);
+    window.addEventListener('hashchange', this.hashed);
+  }
+
+  disconnectedCallback(): void {
+    document.removeEventListener('keydown', this.onDocKey);
+    window.removeEventListener('hashchange', this.hashed);
+  }
+
+  protected build(): void {
+    const slides = Array.from(this.querySelectorAll<HTMLElement>(':scope > didactum-slide'));
+    const n = slides.length;
+    if (!n) throw new Error('needs <didactum-slide> children');
+    const [rw, rh] = (this.getAttribute('ratio') ?? '').split(':').map(Number);
+    const H = 720;
+    const W = rw > 0 && rh > 0 ? Math.round((H * rw) / rh) : 1280;
+    const level = (el: Element) => Number(el.getAttribute('data-build')) || 0;
+    const steps = slides.map((s) => Math.max(0, ...Array.from(s.querySelectorAll('[data-build]'), level)));
+    const title = (s: HTMLElement, k: number) =>
+      s.dataset.title || text(s.querySelector('h1,h2,h3')) || kitText('step', { n: k + 1 });
+
+    const stage = h('div', { class: 'dk-stage' });
+    stage.append(...slides);
+    const count = h('span', { 'aria-live': 'polite' });
+    const bar = h('div', { class: 'dk-bar' });
+    const notes = h('div', { class: 'dk-notes' });
+    const grid = h('div', { class: 'dk-grid' });
+    notes.hidden = grid.hidden = true;
+    const icon = (glyph: string, label: string, act: () => void) => {
+      const node = button(glyph, '', act);
+      node.setAttribute('aria-label', label);
+      node.title = label;
+      return node;
+    };
+    const full = () => {
+      try {
+        (document.fullscreenElement ? document.exitFullscreen() : this.requestFullscreen())?.catch?.(() => {});
+      } catch {
+        // Fullscreen is not allowed in this frame.
+      }
+    };
+    this.replaceChildren(
+      stage,
+      notes,
+      grid,
+      bar,
+      h(
+        'div',
+        { class: 'dk-hud' },
+        count,
+        icon('▦', 'Overview (G)', () => overview(grid.hidden)),
+        icon('✎', 'Notes (N)', () => (notes.hidden = !notes.hidden)),
+        icon('⛶', 'Fullscreen (F)', full),
+      ),
+    );
+    this.setAttribute('role', 'region');
+    this.setAttribute('aria-roledescription', 'slideshow');
+    this.tabIndex = -1;
+
+    let at = 0;
+    let step = 0;
+    const seen = new Set<number>();
+    const show = (slide: number, build: number) => {
+      const moved = slide !== at;
+      at = Math.min(Math.max(slide, 0), n - 1);
+      step = Math.min(Math.max(build, 0), steps[at]);
+      slides.forEach((s, k) => {
+        s.classList.toggle('is-active', k === at);
+        s.setAttribute('aria-label', `${k + 1} / ${n}: ${title(s, k)}`);
+      });
+      // Future builds keep their room but stay out of sight, focus and assistive tech.
+      slides[at].querySelectorAll('[data-build]').forEach((el) => {
+        const on = level(el) <= step;
+        el.classList.toggle('dk-in', on);
+        el.toggleAttribute('inert', !on);
+        el.setAttribute('aria-hidden', String(!on));
+      });
+      count.textContent = `${at + 1} / ${n}`;
+      bar.style.width = `${((at + 1) / n) * 100}%`;
+      const aside = slides[at].querySelector('[data-notes]');
+      notes.replaceChildren(...(aside ? Array.from(aside.childNodes, (c) => c.cloneNode(true)) : ['—']));
+      if (this.owner()) {
+        try {
+          history.replaceState(null, '', `#${at + 1}${step ? `.${step}` : ''}`);
+        } catch {
+          // Sandboxed frames may refuse history access; navigation still works.
+        }
+      }
+      if (moved) sdk()?.store?.set('deck', at);
+      if (!seen.has(at)) {
+        seen.add(at);
+        report({ kind: 'step_complete', step: at + 1, total: n });
+      }
+    };
+    const next = () => (step < steps[at] ? show(at, step + 1) : at < n - 1 && show(at + 1, 0));
+    const prev = () => (step > 0 ? show(at, step - 1) : at > 0 && show(at - 1, steps[at - 1]));
+    const parse = (hash: string): [number, number] | null => {
+      const m = /^#(\d+)(?:\.(\d+))?$/.exec(hash);
+      if (m) return +m[1] >= 1 && +m[1] <= n ? [+m[1] - 1, +(m[2] ?? 0)] : null;
+      const k = slides.findIndex((s) => hash && s.dataset.slideId === decodeURIComponent(hash.slice(1)));
+      return k < 0 ? null : [k, 0];
+    };
+
+    const overview = (open: boolean) => {
+      grid.hidden = !open;
+      if (!open) return;
+      grid.replaceChildren(
+        ...slides.map((s, k) => {
+          // A settled, inert copy: widgets become placeholders and ids stay unique.
+          const copy = s.cloneNode(true) as HTMLElement;
+          copy.querySelectorAll('script,[data-notes]').forEach((el) => el.remove());
+          copy.querySelectorAll(WIDGETS).forEach((el) => el.replaceWith(h('div', { class: 'dk-ph' })));
+          copy.querySelectorAll('[id]').forEach((el) => el.removeAttribute('id'));
+          copy.classList.add('is-active');
+          copy.style.cssText = `width:${W}px;transform:scale(${192 / W})`;
+          const mini = h('span', { class: 'dk-mini', style: `aspect-ratio:${W}/${H}` }, copy);
+          const thumb = button('', 'dk-thumb', () => {
+            overview(false);
+            show(k, 0);
+            this.focus({ preventScroll: true });
+          });
+          thumb.append(mini, `${k + 1}. ${title(s, k)}`);
+          if (k === at) thumb.setAttribute('aria-current', 'true');
+          return thumb;
+        }),
+      );
+      grid.querySelector<HTMLElement>('[aria-current]')?.focus();
+    };
+
+    this.onKey = (event) => {
+      const target = event.target as Element;
+      if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
+      if (target.closest('input,textarea,select,[contenteditable]')) return;
+      const key = event.key;
+      // A focused control turns Space into its own click.
+      if (key === ' ' && target.closest(OWN)) return;
+      const forward = NEXT.includes(key);
+      let act: (() => unknown) | null = null;
+      if (forward || PREV.includes(key)) act = event.repeat ? () => {} : forward ? next : prev;
+      else if (key === 'Home') act = () => show(0, 0);
+      else if (key === 'End') act = () => show(n - 1, steps[n - 1]);
+      else if (key === 'Escape' && !(grid.hidden && notes.hidden)) act = () => (grid.hidden = notes.hidden = true);
+      else if (/^[gG]$/.test(key)) act = () => overview(grid.hidden);
+      else if (/^[nN]$/.test(key)) act = () => (notes.hidden = !notes.hidden);
+      else if (/^[fF]$/.test(key)) act = full;
+      if (!act) return;
+      event.preventDefault();
+      act();
+    };
+    this.onHash = () => {
+      const wanted = this.owner() && parse(location.hash);
+      if (wanted && (wanted[0] !== at || wanted[1] !== step)) show(...wanted);
+    };
+
+    // Plain clicks on the slide advance; the left fifth steps back. Controls keep their clicks.
+    stage.addEventListener('click', (event) => {
+      const target = event.target as Element;
+      if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      if (target.closest(OWN) || String(window.getSelection?.() ?? '')) return;
+      this.focus({ preventScroll: true });
+      const box = stage.getBoundingClientRect();
+      if (event.clientX - box.left < box.width / 5) prev();
+      else next();
+    });
+    let x0 = 0;
+    stage.addEventListener('touchstart', (event) => (x0 = event.touches[0].clientX), { passive: true });
+    stage.addEventListener('touchend', (event) => {
+      const dx = event.changedTouches[0].clientX - x0;
+      if (Math.abs(dx) > 40) (dx < 0 ? next : prev)();
+    });
+
+    // Scale the W x H reference stage to fit; wider viewports get more logical width.
+    const fit = () => {
+      const w = this.clientWidth;
+      const v = this.clientHeight;
+      if (!w || !v) return;
+      const scale = Math.min(w / W, v / H);
+      const width = Math.max(W, w / scale);
+      this.style.setProperty('--stage-scale', String(scale));
+      stage.style.width = `${width}px`;
+      stage.style.transform = `translate(${(w - width * scale) / 2}px,${(v - H * scale) / 2}px) scale(${scale})`;
+    };
+    stage.style.height = `${H}px`;
+    if (typeof ResizeObserver === 'function') new ResizeObserver(fit).observe(this);
+    else window.addEventListener('resize', fit);
+    fit();
+
+    const saved = sdk()?.store?.get('deck');
+    at = -1;
+    show(...((this.owner() && parse(location.hash)) || [Number.isInteger(saved) ? saved : 0, 0]));
+  }
+}
+
 /* ---- registration ---- */
 
 for (const [name, element] of [
@@ -579,6 +802,7 @@ for (const [name, element] of [
   ['didactum-flashcards', Flashcards],
   ['didactum-stepper', Stepper],
   ['didactum-plot', Plot],
+  ['didactum-deck', Deck],
 ] as const) {
   if (!customElements.get(name)) customElements.define(name, element);
 }
