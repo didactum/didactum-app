@@ -17,7 +17,7 @@ use crate::sanitizer::{
     replace_slide, sanitize_explainer_html, sanitize_fragment, slide_id_from, SanitizeReport, DECK_THEMES,
     SLIDE_LAYOUTS,
 };
-use crate::skills::{all_skills, find_skill};
+use crate::skills::{all_skills, SkillRegistry};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -337,6 +337,11 @@ pub trait TutorHost: Send + Sync {
         req: SaveLearnerProfileRequest,
     ) -> BoxFuture<'_, Result<LearnerProfile, String>> {
         Box::pin(async move { Ok(req.into_profile()) })
+    }
+
+    /// Layered skill registry (built-ins + any verified hot-loaded `skills/*.md` overlays).
+    fn skill_registry(&self) -> SkillRegistry {
+        SkillRegistry::builtin()
     }
 }
 
@@ -1182,18 +1187,28 @@ pub fn parse_create_slideshow_args_tallied(
     })
 }
 
-/// Run `load_skill`: `"list"` names every skill; a skill id returns its full guide.
+/// Run `load_skill` against `BUILTIN_SKILLS`.
 pub fn execute_load_skill(args: &Value) -> Result<Value, String> {
+    execute_load_skill_with_registry(args, &SkillRegistry::builtin())
+}
+
+/// Run `load_skill` against a layered [`SkillRegistry`]: `"list"` names every built-in and
+/// hot-loaded skill; a skill id returns its full craft guide.
+pub fn execute_load_skill_with_registry(
+    args: &Value,
+    registry: &SkillRegistry,
+) -> Result<Value, String> {
     let wanted = required_nonempty_str(args, "skill_id")?.trim();
     if wanted.eq_ignore_ascii_case("list") {
-        let skills: Vec<Value> = all_skills()
+        let skills: Vec<Value> = registry
+            .all()
             .iter()
             .map(|s| json!({ "id": s.id, "title": s.title, "summary": s.summary }))
             .collect();
         return Ok(json!({ "ok": true, "skills": skills }));
     }
-    let skill = find_skill(wanted).ok_or_else(|| {
-        let ids: Vec<&str> = all_skills().iter().map(|s| s.id).collect();
+    let skill = registry.find(wanted).ok_or_else(|| {
+        let ids: Vec<&str> = registry.all().iter().map(|s| s.id.as_str()).collect();
         format!("unknown skill '{wanted}'; choose one of: list, {}", ids.join(", "))
     })?;
     Ok(json!({ "ok": true, "skill": skill.id, "title": skill.title, "instructions": skill.instructions }))

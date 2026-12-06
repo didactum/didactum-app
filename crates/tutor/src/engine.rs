@@ -12,9 +12,9 @@ use crate::client::{
 };
 use crate::error::TutorError;
 use crate::media::{AttachmentKind, ProcessedAttachment};
-use crate::prompt::build_system_prompt_for_turn;
+use crate::prompt::build_system_prompt_for_turn_with_registry;
 use crate::tools::{
-    execute_load_skill, parse_create_explainer_args_tallied, parse_create_flashcards_args,
+    execute_load_skill_with_registry, parse_create_explainer_args_tallied, parse_create_flashcards_args,
     parse_create_quiz_args, parse_create_slideshow_args_tallied, parse_get_explainer_args,
     parse_link_concepts_args, parse_log_mastery_args, parse_organize_library_args,
     parse_patch_explainer_args_tallied, parse_save_learner_profile_args, parse_search_library_args,
@@ -121,11 +121,13 @@ impl TutorEngine {
         // Quizzes and decks the tools compile speak the learner's language.
         let locale = resolve_locale(profile.as_ref().map_or("", |p| p.language.as_str()));
         // Skills the learner's message calls for join the end of the prompt: no extra round trip.
-        let system_prompt = build_system_prompt_for_turn(
+        let skills = host.skill_registry();
+        let system_prompt = build_system_prompt_for_turn_with_registry(
             &outline,
             req.active_explainer.as_ref(),
             profile.as_ref(),
             &req.user_text,
+            &skills,
         );
         let mut messages = Vec::with_capacity(req.history.len() + 4);
         messages.push(ChatCompletionMessage::system(system_prompt));
@@ -587,27 +589,30 @@ async fn execute_tool(
             },
             Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
         },
-        TOOL_LOAD_SKILL => match execute_load_skill(args) {
-            Ok(result) => {
-                let summary = match result.get("skill").and_then(Value::as_str) {
-                    Some(id) => format!("Loaded skill \"{id}\""),
-                    None => "Listed skills".to_string(),
-                };
-                ToolOutcome {
-                    compact_json: result.to_string(),
-                    record: ToolCallRecord {
-                        id: tool_id.to_string(),
-                        name: tool_name.to_string(),
-                        summary,
-                        explainer_id: None,
-                        ok: true,
-                    },
-                    updated_explainer: None,
-                    library_changed: false,
+        TOOL_LOAD_SKILL => {
+            let skills = host.skill_registry();
+            match execute_load_skill_with_registry(args, &skills) {
+                Ok(result) => {
+                    let summary = match result.get("skill").and_then(Value::as_str) {
+                        Some(id) => format!("Loaded skill \"{id}\""),
+                        None => "Listed skills".to_string(),
+                    };
+                    ToolOutcome {
+                        compact_json: result.to_string(),
+                        record: ToolCallRecord {
+                            id: tool_id.to_string(),
+                            name: tool_name.to_string(),
+                            summary,
+                            explainer_id: None,
+                            ok: true,
+                        },
+                        updated_explainer: None,
+                        library_changed: false,
+                    }
                 }
+                Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
             }
-            Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
-        },
+        }
         TOOL_CREATE_QUIZ => match parse_create_quiz_args(args, locale) {
             Ok(req) => {
                 let q_count = req.questions.len();
@@ -1211,11 +1216,13 @@ where
         }
     };
     let locale = resolve_locale(profile.as_ref().map_or("", |p| p.language.as_str()));
-    let system_prompt = build_system_prompt_for_turn(
+    let skills = host.skill_registry();
+    let system_prompt = build_system_prompt_for_turn_with_registry(
         &outline,
         req.active_explainer.as_ref(),
         profile.as_ref(),
         &req.user_text,
+        &skills,
     );
     let (system_part, user_part) =
         build_external_prompt_parts(&system_prompt, &req.history, &req.user_text, &req.attachments);

@@ -1,7 +1,7 @@
 use protocol::locale::{resolve_locale, Locale};
 use protocol::types::{ExplainerSummary, LearnerProfile};
 
-use crate::skills::{match_skills, push_active_skills, push_skill_index};
+use crate::skills::{push_skill_index, SkillRegistry};
 use crate::tools::{LibraryOutline, SyllabusOutline};
 
 /// Static core kept byte-identical across turns and sessions so oMLX's SSD KV prefix cache
@@ -150,15 +150,37 @@ pub fn build_system_prompt(
 
 /// The system prompt for one turn: [`build_system_prompt_with_profile`], then the full guide of
 /// each skill the learner's message activates (progressive disclosure), last of all, so every
-/// byte before it is shared with turns that activate nothing.
+/// byte before `[ACTIVE SKILL:` is shared across turns for 100% oMLX KV prefix cache reuse.
 pub fn build_system_prompt_for_turn(
     outline: &LibraryOutline,
     active_explainer: Option<&ExplainerSummary>,
     profile: Option<&LearnerProfile>,
     user_text: &str,
 ) -> String {
+    build_system_prompt_for_turn_with_registry(
+        outline,
+        active_explainer,
+        profile,
+        user_text,
+        &SkillRegistry::builtin(),
+    )
+}
+
+/// Like [`build_system_prompt_for_turn`], resolving active skills against a layered
+/// [`SkillRegistry`] (built-ins + verified hot `skills/*.md` overlays).
+///
+/// **KV-Cache Invariant:** Every byte before `[ACTIVE SKILL:` is identical to
+/// [`build_system_prompt_with_profile`] across turns and even across hot skill overlays.
+pub fn build_system_prompt_for_turn_with_registry(
+    outline: &LibraryOutline,
+    active_explainer: Option<&ExplainerSummary>,
+    profile: Option<&LearnerProfile>,
+    user_text: &str,
+    registry: &SkillRegistry,
+) -> String {
     let mut prompt = build_system_prompt_with_profile(outline, active_explainer, profile);
-    push_active_skills(&mut prompt, &match_skills(user_text));
+    let matched = registry.match_message(user_text);
+    registry.push_active_skills(&mut prompt, &matched);
     prompt
 }
 
@@ -339,6 +361,64 @@ mod tests {
         let deck = build_system_prompt_for_turn(&outline, None, None, "Build a slideshow on Hohmann transfers");
         assert!(deck.starts_with(&plain), "the whole unmatched prompt stays a shared prefix");
         assert!(deck[plain.len()..].starts_with("\n[ACTIVE SKILL: slideshow]\nSLIDESHOW CRAFT"));
+    }
+
+    #[test]
+    fn layered_hot_skills_preserve_byte_identical_kv_cache_prefix() {
+        let dir = std::env::temp_dir().join(format!("didactum-kv-skills-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp skills dir");
+        std::fs::write(
+            dir.join("lab-guide.md"),
+            "---\nid: lab-guide\nname: Lab Guide\nsummary: Lab analysis helper\ntriggers: [oscilloscope lab]\n---\nOSCILLOSCOPE LAB CRAFT\n- Verify probe attenuation and trigger edge first.\n",
+        )
+        .expect("write hot skill");
+
+        let registry = SkillRegistry::load_layered(Some(&dir), true, false);
+        let outline = LibraryOutline::default();
+        let base_prefix = build_system_prompt_with_profile(&outline, None, None);
+
+        let turn_quiet = build_system_prompt_for_turn_with_registry(
+            &outline,
+            None,
+            None,
+            "Explain Ohm's law",
+            &registry,
+        );
+        let turn_builtin = build_system_prompt_for_turn_with_registry(
+            &outline,
+            None,
+            None,
+            "Build a slideshow on circuits",
+            &registry,
+        );
+        let turn_hot = build_system_prompt_for_turn_with_registry(
+            &outline,
+            None,
+            None,
+            "Help me with my oscilloscope lab",
+            &registry,
+        );
+
+        assert_eq!(turn_quiet, base_prefix, "unmatched turn must equal static prefix byte-for-byte");
+        let builtin_split = turn_builtin
+            .find("\n[ACTIVE SKILL:")
+            .expect("builtin active skill marker");
+        let hot_split = turn_hot
+            .find("\n[ACTIVE SKILL:")
+            .expect("hot active skill marker");
+        assert_eq!(
+            &turn_builtin[..builtin_split],
+            base_prefix.as_str(),
+            "prefix before [ACTIVE SKILL: must stay byte-identical for builtin skill turn"
+        );
+        assert_eq!(
+            &turn_hot[..hot_split],
+            base_prefix.as_str(),
+            "prefix before [ACTIVE SKILL: must stay byte-identical for hot skill turn"
+        );
+        assert!(turn_hot[hot_split..].contains("[ACTIVE SKILL: lab-guide]\nOSCILLOSCOPE LAB CRAFT"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

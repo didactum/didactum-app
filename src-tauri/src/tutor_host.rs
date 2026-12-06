@@ -773,6 +773,12 @@ impl TutorHost for AppTutorHost {
             Ok(saved)
         })
     }
+
+    fn skill_registry(&self) -> tutor::SkillRegistry {
+        let hot_dir = self.state.hot_updates.active_skills_dir();
+        let kiosk_active = self.state.kiosk.is_active();
+        tutor::SkillRegistry::load_layered(hot_dir.as_deref(), true, kiosk_active)
+    }
 }
 
 #[cfg(test)]
