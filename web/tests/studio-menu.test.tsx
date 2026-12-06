@@ -931,7 +931,7 @@ describe('the Studio menu', () => {
     const localSelect = menu()!.querySelector<HTMLSelectElement>('select[aria-labelledby="studio-local-model-label"]')!;
     expect(localSelect).not.toBeNull();
     const groups = [...localSelect.querySelectorAll('optgroup')];
-    expect(groups.map((g) => g.label)).toEqual(['Ready', 'Download to use']);
+    expect(groups.map((g) => g.label)).toEqual(['Ready', 'Available']);
     const optionTexts = [...localSelect.options].map((o) => o.textContent);
     expect(optionTexts).toEqual([
       'Inkling 2 Mini · Balanced (4-bit)',

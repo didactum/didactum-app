@@ -571,7 +571,7 @@ checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 
 [[package]]
 name = "content"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -859,7 +859,7 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
 name = "db"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "protocol",
  "rusqlite",
@@ -951,7 +951,7 @@ dependencies = [
 
 [[package]]
 name = "didactum-desktop"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "base64 0.22.1",
  "cc",
@@ -2924,7 +2924,7 @@ dependencies = [
 
 [[package]]
 name = "omlx"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "dirs 5.0.1",
  "hex",
@@ -3266,7 +3266,7 @@ dependencies = [
 
 [[package]]
 name = "protocol"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -4878,7 +4878,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "tutor"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "base64 0.22.1",
  "cc",
