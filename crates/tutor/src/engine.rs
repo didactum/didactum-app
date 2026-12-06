@@ -12,17 +12,17 @@ use crate::client::{
 };
 use crate::error::TutorError;
 use crate::media::{AttachmentKind, ProcessedAttachment};
-use crate::prompt::build_system_prompt_for_turn_with_registry;
+use crate::prompt::{build_system_prompt_for_turn_with_registry, push_explainer_outline_line};
 use crate::tools::{
     execute_load_skill_with_registry, parse_create_explainer_args_tallied, parse_create_flashcards_args,
     parse_create_quiz_args, parse_create_slideshow_args_tallied, parse_get_explainer_args,
     parse_link_concepts_args, parse_log_mastery_args, parse_organize_library_args,
     parse_patch_explainer_args_tallied, parse_save_learner_profile_args, parse_search_library_args,
     resolve_slide_patch, slide_patch_target, tutor_tool_definitions, InferenceSample,
-    OrganizeLibraryResult, SanitizerTally, TurnFault, TutorHost, TOOL_CREATE_EXPLAINER,
-    TOOL_CREATE_FLASHCARDS, TOOL_CREATE_QUIZ, TOOL_CREATE_SLIDESHOW, TOOL_GET_EXPLAINER,
-    TOOL_LINK_CONCEPTS, TOOL_LOAD_SKILL, TOOL_LOG_MASTERY, TOOL_ORGANIZE_LIBRARY,
-    TOOL_PATCH_EXPLAINER, TOOL_SAVE_LEARNER_PROFILE, TOOL_SEARCH_LIBRARY,
+    LibraryOutline, OrganizeLibraryResult, SanitizerTally, TurnFault, TutorHost,
+    TOOL_CREATE_EXPLAINER, TOOL_CREATE_FLASHCARDS, TOOL_CREATE_QUIZ, TOOL_CREATE_SLIDESHOW,
+    TOOL_GET_EXPLAINER, TOOL_LINK_CONCEPTS, TOOL_LOAD_SKILL, TOOL_LOG_MASTERY,
+    TOOL_ORGANIZE_LIBRARY, TOOL_PATCH_EXPLAINER, TOOL_SAVE_LEARNER_PROFILE, TOOL_SEARCH_LIBRARY,
 };
 
 const MAX_GET_EXPLAINER_HTML_BYTES: usize = 64 * 1024;
@@ -155,6 +155,7 @@ impl TutorEngine {
         let mut all_tool_records = Vec::new();
         let mut updated_explainer_ids = Vec::new();
         let mut continued_after_length = false;
+        let mut retried_text_only_after_vision_400 = false;
 
         for turn in 0..self.max_turns {
             if req.cancel.is_cancelled() {
@@ -168,7 +169,8 @@ impl TutorEngine {
             debug!(conversation_id = %conv_id, turn = turn + 1, "starting Inkling stream turn");
 
             let conv_for_cb = conv_id.clone();
-            let resp = match self
+            let mut emitted_visible_this_attempt = false;
+            let first_attempt = self
                 .client
                 .stream_chat_completion(&messages, &self.tools, &req.cancel, |delta| match delta {
                     StreamDelta::Thinking(chunk) => {
@@ -178,19 +180,79 @@ impl TutorEngine {
                         });
                     }
                     StreamDelta::Text(chunk) => {
+                        if !chunk.is_empty() {
+                            emitted_visible_this_attempt = true;
+                        }
                         let _ = event_tx.send(TutorStreamEvent::TextDelta {
                             conversation_id: conv_for_cb.clone(),
                             delta: chunk,
                         });
                     }
                 })
-                .await
-            {
+                .await;
+
+            let resp = match first_attempt {
                 Ok(r) => r,
+                Err(err)
+                    if !retried_text_only_after_vision_400
+                        && !emitted_visible_this_attempt
+                        && messages_contain_image_url(&messages)
+                        && is_image_rejection_http_400(&err) =>
+                {
+                    retried_text_only_after_vision_400 = true;
+                    let stripped = strip_image_urls_from_messages(&mut messages);
+                    warn!(
+                        conversation_id = %conv_id,
+                        turn = turn + 1,
+                        stripped_images = stripped,
+                        error = %err,
+                        "oMLX rejected image payload with HTTP 400; retrying once text-only"
+                    );
+                    let conv_for_retry = conv_id.clone();
+                    match self
+                        .client
+                        .stream_chat_completion(&messages, &self.tools, &req.cancel, |delta| {
+                            match delta {
+                                StreamDelta::Thinking(chunk) => {
+                                    let _ = event_tx.send(TutorStreamEvent::ThinkingDelta {
+                                        conversation_id: conv_for_retry.clone(),
+                                        delta: chunk,
+                                    });
+                                }
+                                StreamDelta::Text(chunk) => {
+                                    let _ = event_tx.send(TutorStreamEvent::TextDelta {
+                                        conversation_id: conv_for_retry.clone(),
+                                        delta: chunk,
+                                    });
+                                }
+                            }
+                        })
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(retry_err) => {
+                            if !matches!(retry_err, TutorError::Cancelled) {
+                                host.record_turn_fault(
+                                    TurnFault::Stream {
+                                        http_status: http_status_of(&retry_err),
+                                    },
+                                    turn,
+                                );
+                            }
+                            let _ = event_tx.send(TutorStreamEvent::Error {
+                                conversation_id: conv_id,
+                                message: retry_err.to_string(),
+                            });
+                            return Err(retry_err);
+                        }
+                    }
+                }
                 Err(err) => {
                     if !matches!(err, TutorError::Cancelled) {
                         host.record_turn_fault(
-                            TurnFault::Stream { http_status: http_status_of(&err) },
+                            TurnFault::Stream {
+                                http_status: http_status_of(&err),
+                            },
                             turn,
                         );
                     }
@@ -389,13 +451,82 @@ struct ToolOutcome {
     library_changed: bool,
 }
 
+/// Returns `true` when oMLX rejected a request with HTTP 400 due to an undecodable image payload
+/// or a model/cluster endpoint that does not support vision/multimodal inputs.
+pub fn is_image_rejection_http_400(err: &TutorError) -> bool {
+    if http_status_of(err) != Some(400) {
+        return false;
+    }
+    let TutorError::Http(message) = err else {
+        return false;
+    };
+    let lower = message.to_ascii_lowercase();
+    [
+        "image_url",
+        "decodable image",
+        "image, video and audio input are not supported",
+        "does not support image",
+        "multimodal",
+        "vision",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn messages_contain_image_url(messages: &[ChatCompletionMessage]) -> bool {
+    messages.iter().any(|m| match &m.content {
+        Some(MessageContent::Parts(parts)) => parts
+            .iter()
+            .any(|p| matches!(p, crate::client::ContentPart::ImageUrl { .. })),
+        _ => false,
+    })
+}
+
+fn strip_image_urls_from_messages(messages: &mut [ChatCompletionMessage]) -> usize {
+    let mut total_stripped = 0usize;
+    for msg in messages.iter_mut() {
+        let has_image = matches!(
+            &msg.content,
+            Some(MessageContent::Parts(parts))
+                if parts
+                    .iter()
+                    .any(|p| matches!(p, crate::client::ContentPart::ImageUrl { .. }))
+        );
+        if !has_image {
+            continue;
+        }
+        if let Some(MessageContent::Parts(parts)) = msg.content.take() {
+            let mut text_segments = Vec::new();
+            for part in parts {
+                match part {
+                    crate::client::ContentPart::Text { text } => text_segments.push(text),
+                    crate::client::ContentPart::ImageUrl { .. } => {
+                        total_stripped += 1;
+                    }
+                }
+            }
+            msg.content = Some(MessageContent::Text(text_segments.join("\n\n")));
+        }
+    }
+    total_stripped
+}
+
 fn build_user_message(user_text: &str, attachments: &[ProcessedAttachment]) -> ChatCompletionMessage {
     let mut text = user_text.trim().to_string();
     let mut image_uris = Vec::new();
 
     for att in attachments {
         for uri in &att.image_data_uris {
-            image_uris.push(uri.clone());
+            let trimmed = uri.trim();
+            if crate::media::is_valid_image_data_uri(trimmed) {
+                image_uris.push(trimmed.to_string());
+            } else {
+                warn!(
+                    filename = %att.filename,
+                    uri_len = uri.len(),
+                    "dropping empty or malformed image_data_uri before serializing user message"
+                );
+            }
         }
 
         let kind_label = match att.kind {
@@ -1080,29 +1211,97 @@ pub enum ExternalDelta {
     Thinking(String),
 }
 
-const EXTERNAL_EXPLAINER_PROTOCOL_NOTE: &str = "\n\n## Text-Only Kiosk Mode Output Protocol\n\
-You are running inside Didactum's Kiosk-safe text-only tutor runtime with NO host tools. \
-NEVER call any host, shell, file, browser, or MCP tools.\n\
-Answer directly in clear Markdown. Whenever you want to create and file an interactive lesson \
-or explainer in the learner's library, include a JSON object inside `<explainer_json>...</explainer_json>` \
-tags matching the `create_explainer` schema (`title`, `kind`, `difficulty`, `summary`, `subject`, `topic`, `tags`, `html`). \
-Do not wrap `<explainer_json>` inside a code fence; Didactum will extract and render it on the canvas automatically.";
+const EXTERNAL_EXPLAINER_PROTOCOL_NOTE: &str = "\n\n## Kiosk-Safe Didactum Study Studio Protocol\n\
+You are running inside Didactum's Kiosk-safe tutor runtime. Host OS, shell, filesystem, browser, \
+and MCP tools are disabled for safety — NEVER call any host, shell, file, browser, or MCP tools.\n\
+However, **Didactum Study Studio tools ARE available and live** via XML tags executed directly \
+against the learner's local Didactum library:\n\
+1. **Didactum tools** — emit one or more `<didactum_tool>{\"name\":\"<tool_name>\",\"arguments\":{...}}</didactum_tool>` \
+blocks anywhere in your reply. Multiple `<didactum_tool>` blocks may be emitted in a single turn \
+(for example, deleting 3 duplicate explainers and renaming another in one reply). Use the exact \
+`explainer_id`, `subject_id`, and `topic_id` values shown in Current Library Context above.\n\
+   Available tools:\n\
+   - `organize_library`: full library management via `action`: `delete_item` (`explainer_id`), \
+`update_item` (`explainer_id`, plus any of `title`, `kind`, `difficulty`, `summary`, `subject`, `topic`, `tags`, `pinned`), \
+`create_subject` (`subject`, optional `topic`, `subject_color`, `subject_icon`), \
+`rename_subject` (`subject`, `new_name`), `delete_subject` (`subject`), \
+`rename_topic` (`topic`, `new_name`, optional `subject`), `delete_topic` (`topic`, optional `subject`), and `list`.\n\
+   - `create_explainer`, `create_slideshow`, `create_quiz`, `create_flashcards`, `update_explainer`, \
+`patch_explainer`, `link_concepts`, `log_mastery`, `search_library`, `save_learner_profile`.\n\
+2. **Interactive lessons & slideshows** — you may also emit `<explainer_json>...</explainer_json>` \
+containing a `create_explainer` JSON object (`title`, `kind`, `difficulty`, `summary`, `subject`, `topic`, `tags`, `html`), \
+and Didactum will extract and render it on the canvas automatically.\n\
+Answer directly in clear Markdown. NEVER wrap `<didactum_tool>` or `<explainer_json>` inside code fences; \
+Didactum parses and executes them silently without leaking JSON into chat bubbles.";
 
 const EXPLAINER_OPEN_TAG: &str = "<explainer_json>";
 const EXPLAINER_CLOSE_TAG: &str = "</explainer_json>";
+const DIDACTUM_TOOL_OPEN_TAG: &str = "<didactum_tool>";
+const DIDACTUM_TOOL_CLOSE_TAG: &str = "</didactum_tool>";
 
-/// Streaming filter that passes visible tutor prose straight through while capturing
-/// `<explainer_json>...</explainer_json>` blocks without leaking raw JSON into chat bubbles.
+const TRUNCATED_EXPLAINER_BLOCK_NOTE: &str =
+    "_(The interactive lesson payload was cut off before finishing, so nothing was saved to your library. Ask me to continue or retry with a more concise lesson.)_";
+const TRUNCATED_TOOL_BLOCK_NOTE: &str =
+    "_(A Didactum library action was cut off before finishing, so that change was not applied. Ask me to retry and I will complete it.)_";
+
+/// A structured Didactum action extracted from an external CLI response stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalAction {
+    /// `<explainer_json>...</explainer_json>` payload routed to `create_explainer`.
+    ExplainerJson(String),
+    /// `<didactum_tool>{"name":"...","arguments":{...}}</didactum_tool>` payload routed through `execute_tool`.
+    DidactumTool(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveExternalTag {
+    ExplainerJson,
+    DidactumTool,
+}
+
+impl ActiveExternalTag {
+    fn open_tag(self) -> &'static str {
+        match self {
+            Self::ExplainerJson => EXPLAINER_OPEN_TAG,
+            Self::DidactumTool => DIDACTUM_TOOL_OPEN_TAG,
+        }
+    }
+
+    fn close_tag(self) -> &'static str {
+        match self {
+            Self::ExplainerJson => EXPLAINER_CLOSE_TAG,
+            Self::DidactumTool => DIDACTUM_TOOL_CLOSE_TAG,
+        }
+    }
+
+    fn into_action(self, payload: String) -> ExternalAction {
+        match self {
+            Self::ExplainerJson => ExternalAction::ExplainerJson(payload),
+            Self::DidactumTool => ExternalAction::DidactumTool(payload),
+        }
+    }
+
+    fn truncation_note(self) -> &'static str {
+        match self {
+            Self::ExplainerJson => TRUNCATED_EXPLAINER_BLOCK_NOTE,
+            Self::DidactumTool => TRUNCATED_TOOL_BLOCK_NOTE,
+        }
+    }
+}
+
+/// Streaming filter that passes visible tutor prose straight through while capturing both
+/// `<explainer_json>...</explainer_json>` and `<didactum_tool>...</didactum_tool>` blocks in
+/// stream order without leaking raw JSON into chat bubbles.
 #[derive(Debug, Default)]
-pub struct ExplainerTagFilter {
+pub struct ExternalActionFilter {
     pending: String,
-    in_block: bool,
+    active_tag: Option<ActiveExternalTag>,
     current_block: String,
-    blocks: Vec<String>,
+    actions: Vec<ExternalAction>,
     visible: String,
 }
 
-impl ExplainerTagFilter {
+impl ExternalActionFilter {
     pub fn new() -> Self {
         Self::default()
     }
@@ -1115,58 +1314,194 @@ impl ExplainerTagFilter {
         self.pending.push_str(chunk);
 
         loop {
-            if !self.in_block {
-                if let Some(idx) = self.pending.find(EXPLAINER_OPEN_TAG) {
-                    if idx > 0 {
-                        let visible_part = self.pending[..idx].to_string();
+            match self.active_tag {
+                None => {
+                    let next_open = [ActiveExternalTag::ExplainerJson, ActiveExternalTag::DidactumTool]
+                        .into_iter()
+                        .filter_map(|tag| self.pending.find(tag.open_tag()).map(|idx| (idx, tag)))
+                        .min_by_key(|(idx, _)| *idx);
+
+                    if let Some((idx, tag)) = next_open {
+                        if idx > 0 {
+                            let visible_part = self.pending[..idx].to_string();
+                            self.visible.push_str(&visible_part);
+                            emit(visible_part);
+                        }
+                        self.pending.drain(..idx + tag.open_tag().len());
+                        self.active_tag = Some(tag);
+                        self.current_block.clear();
+                        continue;
+                    }
+
+                    let keep = trailing_tag_prefix_len(&self.pending, EXPLAINER_OPEN_TAG)
+                        .max(trailing_tag_prefix_len(&self.pending, DIDACTUM_TOOL_OPEN_TAG));
+                    let flush_len = self.pending.len().saturating_sub(keep);
+                    if flush_len > 0 {
+                        let visible_part = self.pending[..flush_len].to_string();
+                        self.pending.drain(..flush_len);
                         self.visible.push_str(&visible_part);
                         emit(visible_part);
                     }
-                    self.pending.drain(..idx + EXPLAINER_OPEN_TAG.len());
-                    self.in_block = true;
-                    self.current_block.clear();
-                    continue;
+                    break;
                 }
-                let keep = trailing_tag_prefix_len(&self.pending, EXPLAINER_OPEN_TAG);
-                let flush_len = self.pending.len().saturating_sub(keep);
-                if flush_len > 0 {
-                    let visible_part = self.pending[..flush_len].to_string();
-                    self.pending.drain(..flush_len);
-                    self.visible.push_str(&visible_part);
-                    emit(visible_part);
-                }
-                break;
-            } else {
-                if let Some(idx) = self.pending.find(EXPLAINER_CLOSE_TAG) {
-                    self.current_block.push_str(&self.pending[..idx]);
-                    let completed = std::mem::take(&mut self.current_block);
-                    if !completed.trim().is_empty() {
-                        self.blocks.push(completed);
+                Some(tag) => {
+                    let close_tag = tag.close_tag();
+                    if let Some(idx) = self.pending.find(close_tag) {
+                        self.current_block.push_str(&self.pending[..idx]);
+                        let completed = std::mem::take(&mut self.current_block);
+                        if !completed.trim().is_empty() {
+                            self.actions.push(tag.into_action(completed));
+                        }
+                        self.pending.drain(..idx + close_tag.len());
+                        self.active_tag = None;
+                        continue;
                     }
-                    self.pending.drain(..idx + EXPLAINER_CLOSE_TAG.len());
-                    self.in_block = false;
-                    continue;
+                    let keep = trailing_tag_prefix_len(&self.pending, close_tag);
+                    let consume_len = self.pending.len().saturating_sub(keep);
+                    if consume_len > 0 {
+                        self.current_block.push_str(&self.pending[..consume_len]);
+                        self.pending.drain(..consume_len);
+                    }
+                    break;
                 }
-                let keep = trailing_tag_prefix_len(&self.pending, EXPLAINER_CLOSE_TAG);
-                let consume_len = self.pending.len().saturating_sub(keep);
-                if consume_len > 0 {
-                    self.current_block.push_str(&self.pending[..consume_len]);
-                    self.pending.drain(..consume_len);
-                }
-                break;
             }
         }
     }
 
     /// Flushes any trailing buffered visible text once the stream completes.
-    pub fn finish(mut self, mut emit: impl FnMut(String)) -> (String, Vec<String>) {
-        if !self.in_block && !self.pending.is_empty() {
-            let tail = std::mem::take(&mut self.pending);
-            self.visible.push_str(&tail);
-            emit(tail);
+    ///
+    /// If the stream ended while still inside an unclosed `<explainer_json>` or `<didactum_tool>`
+    /// block (for example after a max-tokens cutoff), emits a clear, learner-friendly note instead
+    /// of silently dropping the response or leaking truncated JSON.
+    pub fn finish(mut self, mut emit: impl FnMut(String)) -> (String, Vec<ExternalAction>) {
+        match self.active_tag {
+            None => {
+                if !self.pending.is_empty() {
+                    let tail = std::mem::take(&mut self.pending);
+                    self.visible.push_str(&tail);
+                    emit(tail);
+                }
+            }
+            Some(tag) => {
+                let dropped_bytes = self.current_block.len() + self.pending.len();
+                warn!(
+                    tag = tag.open_tag(),
+                    dropped_bytes,
+                    "external CLI stream ended inside an unclosed action block"
+                );
+                let note = if self.visible.trim().is_empty() {
+                    tag.truncation_note().to_string()
+                } else {
+                    format!("\n\n{}", tag.truncation_note())
+                };
+                self.visible.push_str(&note);
+                emit(note);
+            }
         }
-        (self.visible, self.blocks)
+        (self.visible, self.actions)
     }
+}
+
+/// Backwards-compatible wrapper around [`ExternalActionFilter`] that returns only
+/// `<explainer_json>` payloads.
+#[derive(Debug, Default)]
+pub struct ExplainerTagFilter {
+    inner: ExternalActionFilter,
+}
+
+impl ExplainerTagFilter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feeds the next streamed text chunk and invokes `emit` with any newly confirmed visible text.
+    pub fn push(&mut self, chunk: &str, emit: impl FnMut(String)) {
+        self.inner.push(chunk, emit);
+    }
+
+    /// Flushes any trailing buffered visible text once the stream completes.
+    pub fn finish(self, emit: impl FnMut(String)) -> (String, Vec<String>) {
+        let (visible, actions) = self.inner.finish(emit);
+        let blocks = actions
+            .into_iter()
+            .filter_map(|action| match action {
+                ExternalAction::ExplainerJson(raw) => Some(raw),
+                ExternalAction::DidactumTool(_) => None,
+            })
+            .collect();
+        (visible, blocks)
+    }
+}
+
+fn parse_external_didactum_tool(raw_block: &str) -> Result<(String, Value), String> {
+    let envelope = parse_tool_arguments(raw_block)
+        .map_err(|e| format!("Malformed <didactum_tool> JSON: {e}"))?;
+    let raw_name = envelope
+        .get("name")
+        .or_else(|| envelope.get("tool"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Missing non-empty string field 'name' in <didactum_tool> JSON".to_string())?;
+
+    let raw_args = match envelope.get("arguments").or_else(|| envelope.get("args")) {
+        None | Some(Value::Null) => Value::Object(serde_json::Map::new()),
+        Some(Value::Object(_)) => envelope
+            .get("arguments")
+            .or_else(|| envelope.get("args"))
+            .cloned()
+            .unwrap_or_else(|| Value::Object(serde_json::Map::new())),
+        Some(Value::String(encoded)) => parse_tool_arguments(encoded)
+            .map_err(|e| format!("Malformed 'arguments' JSON string for '{raw_name}': {e}"))?,
+        Some(_) => {
+            return Err(format!(
+                "Field 'arguments' for '{raw_name}' must be a JSON object"
+            ));
+        }
+    };
+
+    Ok(normalize_external_tool_invocation(raw_name, raw_args))
+}
+
+fn normalize_external_tool_invocation(name: &str, args: Value) -> (String, Value) {
+    let trimmed = name.trim();
+    if trimmed == "update_explainer" {
+        let has_content_patch = args
+            .get("html")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+            || args
+                .get("slide_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+            || args
+                .get("slide_html")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+        if has_content_patch {
+            let mut patched = args;
+            if let Some(obj) = patched.as_object_mut() {
+                let missing_note = obj
+                    .get("version_note")
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| s.trim().is_empty());
+                if missing_note {
+                    obj.insert(
+                        "version_note".to_string(),
+                        Value::String("Updated explainer".to_string()),
+                    );
+                }
+            }
+            return (TOOL_PATCH_EXPLAINER.to_string(), patched);
+        }
+        let mut org = args;
+        if let Some(obj) = org.as_object_mut() {
+            obj.entry("action".to_string())
+                .or_insert_with(|| Value::String("update_item".to_string()));
+        }
+        return (TOOL_ORGANIZE_LIBRARY.to_string(), org);
+    }
+    (trimmed.to_string(), args)
 }
 
 fn trailing_tag_prefix_len(text: &str, tag: &str) -> usize {
@@ -1182,12 +1517,19 @@ fn trailing_tag_prefix_len(text: &str, tag: &str) -> usize {
 
 fn build_external_prompt_parts(
     system_prompt: &str,
+    outline: &LibraryOutline,
     history: &[ChatMessage],
     user_text: &str,
     attachments: &[ProcessedAttachment],
 ) -> (String, String) {
-    let mut system_out = String::with_capacity(system_prompt.len() + 512);
+    let mut system_out = String::with_capacity(system_prompt.len() + 1024);
     system_out.push_str(system_prompt);
+    if outline.recent_explainers.len() > 12 {
+        system_out.push_str("\n- Additional library items (for direct organize_library actions):\n");
+        for item in outline.recent_explainers.iter().skip(12) {
+            push_explainer_outline_line(&mut system_out, item);
+        }
+    }
     system_out.push_str(EXTERNAL_EXPLAINER_PROTOCOL_NOTE);
 
     let mut user_out = String::with_capacity(1024);
@@ -1323,10 +1665,15 @@ where
         &req.user_text,
         &skills,
     );
-    let (system_part, user_part) =
-        build_external_prompt_parts(&system_prompt, &req.history, &req.user_text, &req.attachments);
+    let (system_part, user_part) = build_external_prompt_parts(
+        &system_prompt,
+        &outline,
+        &req.history,
+        &req.user_text,
+        &req.attachments,
+    );
 
-    let filter = std::sync::Arc::new(std::sync::Mutex::new(ExplainerTagFilter::new()));
+    let filter = std::sync::Arc::new(std::sync::Mutex::new(ExternalActionFilter::new()));
     let filter_cb = std::sync::Arc::clone(&filter);
     let reasoning = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let reasoning_cb = std::sync::Arc::clone(&reasoning);
@@ -1372,7 +1719,7 @@ where
         }
     };
 
-    let (visible_text, explainer_blocks) = {
+    let (visible_text, external_actions) = {
         let taken = match filter.lock() {
             Ok(mut guard) => std::mem::take(&mut *guard),
             Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
@@ -1395,25 +1742,41 @@ where
     let mut all_tool_records = Vec::new();
     let mut updated_explainer_ids = Vec::new();
 
-    for (idx, raw_block) in explainer_blocks.iter().enumerate() {
-        let tool_id = format!("ext-explainer-{}", idx + 1);
+    for (idx, action) in external_actions.iter().enumerate() {
+        if req.cancel.is_cancelled() {
+            let _ = event_tx.send(TutorStreamEvent::Error {
+                conversation_id: conv_id,
+                message: TutorError::Cancelled.to_string(),
+            });
+            return Err(TutorError::Cancelled);
+        }
+
+        let (tool_id, tool_name, parsed_args) = match action {
+            ExternalAction::ExplainerJson(raw_block) => (
+                format!("ext-explainer-{}", idx + 1),
+                TOOL_CREATE_EXPLAINER.to_string(),
+                parse_tool_arguments(raw_block).map_err(|e| format!("Malformed explainer JSON: {e}")),
+            ),
+            ExternalAction::DidactumTool(raw_block) => {
+                let tool_id = format!("ext-tool-{}", idx + 1);
+                match parse_external_didactum_tool(raw_block) {
+                    Ok((name, args)) => (tool_id, name, Ok(args)),
+                    Err(err) => (tool_id, "didactum_tool".to_string(), Err(err)),
+                }
+            }
+        };
+
         let _ = event_tx.send(TutorStreamEvent::ToolStarted {
             conversation_id: conv_id.clone(),
             tool_id: tool_id.clone(),
-            name: TOOL_CREATE_EXPLAINER.to_string(),
+            name: tool_name.clone(),
         });
 
-        let outcome = match parse_tool_arguments(raw_block) {
-            Ok(args_val) => {
-                execute_tool(&tool_id, TOOL_CREATE_EXPLAINER, &args_val, host, locale).await
-            }
+        let outcome = match parsed_args {
+            Ok(args_val) => execute_tool(&tool_id, &tool_name, &args_val, host, locale).await,
             Err(parse_err) => {
                 host.record_turn_fault(TurnFault::MalformedToolJson, 0);
-                tool_error_outcome(
-                    &tool_id,
-                    TOOL_CREATE_EXPLAINER,
-                    &format!("Malformed explainer JSON: {parse_err}"),
-                )
+                tool_error_outcome(&tool_id, &tool_name, &parse_err)
             }
         };
 

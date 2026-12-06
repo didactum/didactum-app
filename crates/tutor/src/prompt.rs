@@ -219,15 +219,16 @@ pub fn build_system_prompt_with_profile(
         subjects.sort_by(|a, b| a.sort_order.cmp(&b.sort_order).then_with(|| a.name.cmp(&b.name)));
         for subject in subjects {
             prompt.push_str(&format!(
-                "  - {} ({} explainers)\n",
-                subject.name, subject.explainer_count
+                "  - {} (subject_id={}, {} explainers)\n",
+                subject.name, subject.id, subject.explainer_count
             ));
             let mut topics = subject.topics;
             topics.sort_by(|a, b| a.sort_order.cmp(&b.sort_order).then_with(|| a.name.cmp(&b.name)));
             for topic in topics {
                 prompt.push_str(&format!(
-                    "    - {} ({} explainers, {:.0}% mastery)\n",
+                    "    - {} (topic_id={}, {} explainers, {:.0}% mastery)\n",
                     topic.name,
+                    topic.id,
                     topic.explainer_count,
                     topic.mastery_pct * 100.0
                 ));
@@ -238,26 +239,13 @@ pub fn build_system_prompt_with_profile(
     if !outline.recent_explainers.is_empty() {
         prompt.push_str("- Recent explainers:\n");
         for item in outline.recent_explainers.iter().take(12) {
-            let placement = match (&item.subject_name, &item.topic_name) {
-                (Some(s), Some(t)) => format!(" [{s} / {t}]"),
-                (Some(s), None) => format!(" [{s}]"),
-                _ => String::new(),
-            };
-            prompt.push_str(&format!(
-                "  - id={} slug={} title=\"{}\" kind={} mastery={:.0}%{}\n",
-                item.id,
-                item.slug,
-                item.title,
-                item.kind.as_str(),
-                item.mastery_score * 100.0,
-                placement
-            ));
+            push_explainer_outline_line(&mut prompt, item);
         }
     }
 
     if let Some(active) = active_explainer {
         prompt.push_str(&format!(
-            "- Currently open explainer: id={} slug={} title=\"{}\" kind={} version=v{}\n",
+            "- Currently open explainer: explainer_id={} slug={} title=\"{}\" kind={} version=v{}\n",
             active.id,
             active.slug,
             active.title,
@@ -267,6 +255,32 @@ pub fn build_system_prompt_with_profile(
     }
 
     prompt
+}
+
+/// Formats one library item line carrying its concrete `explainer_id` (plus `subject_id` /
+/// `topic_id` when assigned) so tools like `organize_library` can act immediately in one turn.
+pub(crate) fn push_explainer_outline_line(prompt: &mut String, item: &ExplainerSummary) {
+    let placement = match (&item.subject_name, &item.topic_name) {
+        (Some(s), Some(t)) => format!(" [{s} / {t}]"),
+        (Some(s), None) => format!(" [{s}]"),
+        _ => String::new(),
+    };
+    let id_refs = match (&item.subject_id, &item.topic_id) {
+        (Some(sid), Some(tid)) => format!(" subject_id={sid} topic_id={tid}"),
+        (Some(sid), None) => format!(" subject_id={sid}"),
+        (None, Some(tid)) => format!(" topic_id={tid}"),
+        (None, None) => String::new(),
+    };
+    prompt.push_str(&format!(
+        "  - explainer_id={} slug={} title=\"{}\" kind={} mastery={:.0}%{}{}\n",
+        item.id,
+        item.slug,
+        item.title,
+        item.kind.as_str(),
+        item.mastery_score * 100.0,
+        id_refs,
+        placement
+    ));
 }
 
 #[cfg(test)]
