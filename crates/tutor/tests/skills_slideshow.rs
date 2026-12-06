@@ -125,9 +125,15 @@ fn load_skill_lists_skills_and_returns_a_full_guide() {
     assert_eq!(coach["skill"], "socratic-coach");
     assert!(coach["instructions"].as_str().unwrap().starts_with("SOCRATIC COACH CRAFT"));
 
+    let coach_underscore = execute_load_skill(&json!({ "skill_id": "socratic_coach" })).unwrap();
+    assert_eq!(coach_underscore["skill"], "socratic-coach");
+
+    let empty_list = execute_load_skill(&json!({})).unwrap();
+    assert_eq!(empty_list["ok"], true);
+    assert_eq!(empty_list["skills"], list["skills"]);
+
     let err = execute_load_skill(&json!({ "skill_id": "juggling" })).unwrap_err();
     assert!(err.contains("unknown skill 'juggling'") && err.contains("slide-to-lesson"), "{err}");
-    assert!(execute_load_skill(&json!({})).is_err());
 }
 
 #[test]
