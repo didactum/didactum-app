@@ -5176,29 +5176,36 @@ mod tests {
         let tls_dir = dir.join("cast_tls");
         std::fs::create_dir_all(&tls_dir).unwrap();
 
-        // Occupy 7788 (if available) to verify fallback to ephemeral 0.0.0.0:0.
-        let blocker = TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, DEFAULT_CAST_PORT)))
+        // Bind default port first (avoids drop+rebind FD-inheritance races with parallel tests
+        // that fork/exec child processes while a blocker socket is open).
+        let primary = bind_lan_listener_with_env(None, None, &tls_dir)
             .await
-            .ok();
-        let fallback = bind_lan_listener_with_env(None, None, &tls_dir)
-            .await
-            .expect("ephemeral fallback bind");
-        let fallback_port = fallback.local_addr().unwrap().port();
-        assert_ne!(fallback_port, 0);
-        if blocker.is_some() {
+            .expect("primary default port bind");
+        let primary_port = primary.local_addr().unwrap().port();
+        assert_ne!(primary_port, 0);
+
+        if primary_port == DEFAULT_CAST_PORT {
+            // While 7788 is held by `primary`, a second bind must fall back to an ephemeral port.
+            let fallback = bind_lan_listener_with_env(None, None, &tls_dir)
+                .await
+                .expect("ephemeral fallback bind");
+            let fallback_port = fallback.local_addr().unwrap().port();
+            assert_ne!(fallback_port, 0);
             assert_ne!(
                 fallback_port, DEFAULT_CAST_PORT,
                 "must fall back to ephemeral port when 7788 is already bound"
             );
             drop(fallback);
-            drop(blocker);
-
-            // Now that 7788 is free, default bind picks 7788 deterministically.
-            let primary = bind_lan_listener_with_env(None, None, &tls_dir)
-                .await
-                .expect("primary default port bind");
-            assert_eq!(primary.local_addr().unwrap().port(), DEFAULT_CAST_PORT);
+        } else {
+            // Only acceptable if an external process already occupies 7788 on this host.
+            assert!(
+                TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, DEFAULT_CAST_PORT)))
+                    .await
+                    .is_err(),
+                "expected default bind to pick {DEFAULT_CAST_PORT} when free, got {primary_port}"
+            );
         }
+        drop(primary);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5215,8 +5222,10 @@ mod tests {
         let ready = dir.join("ready.txt");
 
         // Child 1 traps SIGTERM, writes marker, and exits cleanly.
+        // Background `sleep` + builtin `wait` ensures POSIX `/bin/sh` delivers the TERM trap
+        // immediately instead of deferring it until a foreground `sleep` process exits.
         let script = format!(
-            "trap 'echo term > \"{}\"; exit 0' TERM; echo ok > \"{}\"; while true; do sleep 0.05; done",
+            "trap 'kill \"$SPID\" 2>/dev/null || true; echo term > \"{}\"; exit 0' TERM; echo ok > \"{}\"; /bin/sleep 10 & SPID=$!; wait \"$SPID\"",
             marker.display(),
             ready.display()
         );
@@ -5237,9 +5246,9 @@ mod tests {
         }
         assert!(ready.exists(), "polite child trap failed to arm");
 
-        // Child 2 ignores SIGTERM to test the 150ms fallback to SIGKILL.
+        // Child 2 ignores SIGTERM to test the 150ms fallback to SIGKILL (`exec` avoids orphan sleep).
         let child_stubborn = tokio::process::Command::new("/bin/sh")
-            .args(["-c", "trap '' TERM; sleep 10"])
+            .args(["-c", "trap '' TERM; exec /bin/sleep 10"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -5435,6 +5444,7 @@ mod tests {
                esac\n\
              done\n\
              on_term() {{\n\
+               kill \"$SPID\" 2>/dev/null || true\n\
                if [ -S \"$SOCK\" ]; then\n\
                  echo \"SIGTERM|$NAME|SOCK_ALIVE\" >> \"{log}\"\n\
                else\n\
@@ -5444,7 +5454,8 @@ mod tests {
              }}\n\
              trap on_term TERM\n\
              echo \"START|$NAME|$SOCK|$HW\" >> \"{log}\"\n\
-             while true; do sleep 0.05; done\n",
+             /bin/sleep 30 & SPID=$!\n\
+             wait \"$SPID\"\n",
             log = log_path.display()
         );
         std::fs::write(&mock_bin, script).unwrap();
