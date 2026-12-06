@@ -330,7 +330,7 @@ mod tests {
 
     #[test]
     fn h264_decoder_constructs_handles_empty_and_parameter_sets_and_drops_cleanly() {
-        let frames: Arc<Mutex<Vec<(Vec<u8>, u32, u32)>>> = Arc::new(Mutex::new(Vec::new()));
+        let frames = Arc::new(Mutex::new(Vec::new()));
         let frames_cb = Arc::clone(&frames);
         let mut decoder = H264Decoder::new(move |jpeg, w, h| {
             frames_cb.lock().unwrap().push((jpeg, w, h));

@@ -272,7 +272,7 @@ impl DiscoveryRuntime {
             ssdp.abort();
             let _ = ssdp.await;
         }
-        let children: Vec<Child> = self.dnssd_children.drain(..).collect();
+        let children = std::mem::take(&mut self.dnssd_children);
         terminate_children_gracefully(children, DNSSD_SIGTERM_GRACE).await;
     }
 
