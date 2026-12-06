@@ -535,20 +535,14 @@
 
   async function sendTranscript(text, isFinal) {
     var clean = (text || '').trim();
-    if (!clean) return;
-    var pin = getPin();
-    if (pin.length !== 6) return;
+    if (!clean || !hasAuth()) return;
     var now = Date.now();
     var started = utteranceStartedAt || now;
     if (isFinal) utteranceStartedAt = 0;
     try {
       await fetch('/api/cast/transcript', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Cast-Pin': pin,
-          'X-Cast-Device': (deviceEl.value || detectDeviceName()).trim().slice(0, 48)
-        },
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           text: clean,
           isFinal: Boolean(isFinal),
