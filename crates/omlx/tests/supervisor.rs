@@ -753,3 +753,316 @@ async fn set_active_model_retries_once_after_507_oom_by_unloading_previous_model
         vec!["load:model-b:507", "unload:model-a", "load:model-b:200"]
     );
 }
+
+#[tokio::test]
+async fn set_active_model_507_retry_unloads_all_other_loaded_models_on_external_server() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let unloaded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let unloaded_srv = std::sync::Arc::clone(&unloaded);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let unloaded = std::sync::Arc::clone(&unloaded_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let first = head.lines().next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                let (code, reason, body) = match (method, path) {
+                    ("GET", "/health") => (200, "OK", r#"{"status":"healthy"}"#.to_string()),
+                    ("GET", "/v1/models/status") => {
+                        let done = {
+                            let u = unloaded.lock().unwrap();
+                            u.iter().any(|m| m == "model-a") && u.iter().any(|m| m == "model-c")
+                        };
+                        let models = if done {
+                            r#"[{"id":"model-b","loaded":true}]"#
+                        } else {
+                            r#"[{"id":"model-a","loaded":true},{"id":"model-c","loaded":true}]"#
+                        };
+                        (200, "OK", format!(r#"{{"models":{models}}}"#))
+                    }
+                    ("POST", "/v1/models/model-a/unload") => {
+                        unloaded.lock().unwrap().push("model-a".into());
+                        (200, "OK", r#"{"status":"unloaded"}"#.to_string())
+                    }
+                    ("POST", "/v1/models/model-c/unload") => {
+                        unloaded.lock().unwrap().push("model-c".into());
+                        (200, "OK", r#"{"status":"unloaded"}"#.to_string())
+                    }
+                    ("POST", "/v1/models/model-b/load") => {
+                        let freed_both = {
+                            let u = unloaded.lock().unwrap();
+                            u.iter().any(|m| m == "model-a") && u.iter().any(|m| m == "model-c")
+                        };
+                        if freed_both {
+                            (200, "OK", r#"{"status":"loaded"}"#.to_string())
+                        } else {
+                            (
+                                507,
+                                "Insufficient Storage",
+                                r#"{"detail":"both model-a and model-c must be unloaded"}"#
+                                    .to_string(),
+                            )
+                        }
+                    }
+                    _ => (404, "Not Found", r#"{}"#.to_string()),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = OmlxConfig::new(root.path().join("base"), root.path().join("models"));
+    cfg.external_base_url = Some(base_url);
+    let sup = OmlxSupervisor::new(cfg);
+
+    let initial = sup.refresh_health().await;
+    assert_eq!(initial.loaded_models, ["model-a", "model-c"]);
+
+    let switched = sup.set_active_model("model-b").await.unwrap();
+    assert_eq!(switched.active_model.as_deref(), Some("model-b"));
+    assert_eq!(switched.loaded_models, ["model-b"]);
+    let unloaded = unloaded.lock().unwrap();
+    assert!(unloaded.iter().any(|m| m == "model-a"), "{unloaded:?}");
+    assert!(unloaded.iter().any(|m| m == "model-c"), "{unloaded:?}");
+}
+
+#[tokio::test]
+async fn external_omlx_falls_back_to_direct_download_when_admin_unsupported() {
+    let root = tempfile::tempdir().unwrap();
+    let models = root.path().join("models");
+
+    // External oMLX server does NOT expose /admin/api/models/download (returns 404).
+    let ext = Server::start().await;
+    ext.json("/health", json!({"status": "healthy"}));
+    ext.json(
+        "/v1/models/status",
+        json!({"models": [{"id": "existing-model", "loaded": true}]}),
+    );
+
+    // Loopback Hugging Face endpoint serving a small valid model repository.
+    let hf = Server::start().await;
+    let config_bytes = br#"{"model_type":"gemma4"}"#;
+    let weights_bytes = b"gemma4-weights-0123456789";
+    hf.json(
+        "/api/models/lmstudio-community/gemma-4-12B-it-MLX-4bit/revision/main",
+        json!({"sha": "deadbeef"}),
+    );
+    hf.json(
+        "/api/models/lmstudio-community/gemma-4-12B-it-MLX-4bit/tree/deadbeef?recursive=true",
+        json!([
+            {"type": "file", "path": "config.json", "size": config_bytes.len()},
+            {"type": "file", "path": "model.safetensors", "size": weights_bytes.len()},
+        ]),
+    );
+    hf.put(
+        "/lmstudio-community/gemma-4-12B-it-MLX-4bit/resolve/deadbeef/config.json",
+        Route::Body(config_bytes.to_vec()),
+    );
+    hf.put(
+        "/lmstudio-community/gemma-4-12B-it-MLX-4bit/resolve/deadbeef/model.safetensors",
+        Route::Body(weights_bytes.to_vec()),
+    );
+
+    let mut cfg = OmlxConfig::new(root.path().join("base"), &models);
+    cfg.external_base_url = Some(ext.url.clone());
+    let sup = OmlxSupervisor::new(cfg).with_hf_endpoint(&hf.url);
+    assert!(sup.refresh_health().await.running);
+
+    let (progress, events) = recorder();
+    sup.download_model("lmstudio-community/gemma-4-12B-it-MLX-4bit", progress)
+        .await
+        .expect("external oMLX should fall back to direct download on AdminOutcome::Unsupported");
+
+    let dest = models.join("lmstudio-community/gemma-4-12B-it-MLX-4bit");
+    assert!(dest.join("config.json").is_file());
+    assert_eq!(
+        std::fs::read(dest.join("model.safetensors")).unwrap(),
+        weights_bytes
+    );
+    assert!(events.lock().unwrap().last().unwrap().done);
+}
+
+const FAIL_ONLINE_MOCK_OMLX: &str = r#"#!/usr/bin/env python3
+import http.server, json, os, socketserver, sys, threading
+
+t = threading.Timer(30, os._exit, [3]); t.daemon = True; t.start()
+argv = sys.argv[1:]
+if argv[:2] == ["serve", "--help"]:
+    print("usage: omlx serve")
+    sys.exit(0)
+if os.environ.get("HF_HUB_OFFLINE") != "1":
+    sys.stderr.write("refused online launch\n")
+    sys.exit(9)
+host = argv[argv.index("--host") + 1]
+port = int(argv[argv.index("--port") + 1])
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        data = json.dumps({"status": "healthy"} if self.path == "/health" else {"models": [{"id": "tiny", "loaded": True}]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+class S(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    daemon_threads = True
+S((host, port), H).serve_forever()
+"#;
+
+#[tokio::test]
+async fn set_offline_mode_records_last_error_when_relaunch_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let binary = root.join("fail-online-omlx");
+    script(&binary, FAIL_ONLINE_MOCK_OMLX);
+
+    let mut cfg = OmlxConfig::new(root.join("base"), root.join("models"));
+    cfg.port = 0;
+    cfg.offline_mode = true;
+    cfg.binary_override = Some(binary);
+    let sup = OmlxSupervisor::new(cfg)
+        .with_timeouts(Duration::from_secs(30), Duration::from_millis(500));
+
+    let started = sup.start().await.unwrap();
+    assert!(started.running && started.last_error.is_none());
+
+    let err = sup.set_offline_mode(false).await.unwrap_err();
+    let status = sup.status();
+    assert!(!status.running);
+    assert_eq!(
+        status.last_error.as_deref(),
+        Some(err.to_string().as_str()),
+        "failed relaunch in set_offline_mode must populate status.last_error"
+    );
+}
+
+const PRESERVE_ACTIVE_MOCK_OMLX: &str = r#"#!/usr/bin/env python3
+import http.server, json, os, socketserver, sys, threading
+
+t = threading.Timer(30, os._exit, [3]); t.daemon = True; t.start()
+argv = sys.argv[1:]
+if argv[:2] == ["serve", "--help"]:
+    print("usage: omlx serve")
+    sys.exit(0)
+host = argv[argv.index("--host") + 1]
+port = int(argv[argv.index("--port") + 1])
+base = argv[argv.index("--base-path") + 1]
+trust = os.environ.get("OMLX_TRUST_REMOTE_CODE") == "1"
+# On relaunch with trust_remote_code, initially serve Qwen4 instead of inkling-local
+# to verify restart_to_trust_remote_code restores the previous active model.
+state = {"loaded": ["Qwen4-35B-A3B-oQ4e-mtp"] if trust else ["inkling-local"]}
+with open(os.path.join(base, "launches.jsonl"), "a") as f:
+    f.write(json.dumps({"trust": trust}) + "\n")
+
+class H(http.server.BaseHTTPRequestHandler):
+    def reply(self, code, body):
+        data = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+    def do_GET(self):
+        if self.path == "/health":
+            self.reply(200, {"status": "healthy"})
+        elif self.path == "/v1/models/status":
+            self.reply(200, {"models": [{"id": m, "loaded": True} for m in state["loaded"]]})
+        else:
+            self.reply(404, {})
+    def do_POST(self):
+        with open(os.path.join(base, "posts.jsonl"), "a") as f:
+            f.write(json.dumps({"path": self.path}) + "\n")
+        if self.path.startswith("/v1/models/") and self.path.endswith("/load"):
+            mid = self.path[len("/v1/models/"):-len("/load")]
+            if mid not in state["loaded"]:
+                state["loaded"].append(mid)
+            self.reply(200, {"status": "loaded", "model": mid})
+        else:
+            self.reply(404, {})
+
+class S(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    daemon_threads = True
+S((host, port), H).serve_forever()
+"#;
+
+#[tokio::test]
+async fn restart_to_trust_remote_code_preserves_previous_active_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let base = root.join("base");
+    let models = root.join("models");
+    let binary = root.join("preserve-active-omlx");
+    script(&binary, PRESERVE_ACTIVE_MOCK_OMLX);
+
+    let hf = Server::start().await;
+    let config_bytes = br#"{"model_type":"qwen4"}"#;
+    let weights_bytes = b"qwen4-weights-0123456789";
+    hf.json(
+        "/api/models/mlx-community/Qwen4-35B-A3B-oQ4e-mtp/revision/main",
+        json!({"sha": "cafe1234"}),
+    );
+    hf.json(
+        "/api/models/mlx-community/Qwen4-35B-A3B-oQ4e-mtp/tree/cafe1234?recursive=true",
+        json!([
+            {"type": "file", "path": "config.json", "size": config_bytes.len()},
+            {"type": "file", "path": "model.safetensors", "size": weights_bytes.len()},
+        ]),
+    );
+    hf.put(
+        "/mlx-community/Qwen4-35B-A3B-oQ4e-mtp/resolve/cafe1234/config.json",
+        Route::Body(config_bytes.to_vec()),
+    );
+    hf.put(
+        "/mlx-community/Qwen4-35B-A3B-oQ4e-mtp/resolve/cafe1234/model.safetensors",
+        Route::Body(weights_bytes.to_vec()),
+    );
+
+    let mut cfg = OmlxConfig::new(&base, &models);
+    cfg.port = 0;
+    cfg.offline_mode = true;
+    cfg.binary_override = Some(binary);
+    let sup = OmlxSupervisor::new(cfg)
+        .with_timeouts(Duration::from_secs(30), Duration::from_millis(500))
+        .with_hf_endpoint(&hf.url);
+
+    let started = sup.start().await.unwrap();
+    assert_eq!(started.active_model.as_deref(), Some("inkling-local"));
+
+    let (progress, _) = recorder();
+    sup.download_model("mlx-community/Qwen4-35B-A3B-oQ4e-mtp", progress)
+        .await
+        .unwrap();
+
+    // Server restarted with trust_remote_code, and restored inkling-local instead of switching.
+    let all_launches = launches(&base);
+    assert_eq!(all_launches.len(), 2, "{all_launches:?}");
+    assert_eq!(all_launches[1]["trust"], true);
+    let after = sup.status();
+    assert_eq!(after.active_model.as_deref(), Some("inkling-local"));
+    let posts = std::fs::read_to_string(base.join("posts.jsonl")).unwrap_or_default();
+    assert!(
+        posts.contains("/v1/models/inkling-local/load"),
+        "expected reload of previous active model: {posts}"
+    );
+
+    sup.stop().await.unwrap();
+}

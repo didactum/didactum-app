@@ -634,25 +634,15 @@ impl OmlxSupervisor {
         } else {
             binary.as_ref().map(|b| b.source.to_string())
         };
-        let mut last_error = state.last_error.clone();
-        if last_error.is_none()
-            && !external
-            && omlx_version
-                .as_deref()
-                .is_some_and(|v| compare_versions(v, QWEN4_MIN_OMLX_VERSION) == Ordering::Less)
-        {
-            let qwen4_active = state
-                .active_model
-                .as_deref()
-                .is_some_and(|m| is_qwen4_model(m, &self.inner.config.models_dir))
-                || state
-                    .loaded_models
-                    .iter()
-                    .any(|m| is_qwen4_model(m, &self.inner.config.models_dir));
-            if qwen4_active {
-                last_error = Some(QWEN4_MIN_VERSION_HINT.to_string());
-            }
-        }
+        let last_error = state.last_error.clone().or_else(|| {
+            qwen4_version_hint(
+                external,
+                omlx_version.as_deref(),
+                state.active_model.as_deref(),
+                &state.loaded_models,
+                &self.inner.config.models_dir,
+            )
+        });
         OmlxStatus {
             installed: external || binary.is_some(),
             install_source,
@@ -995,23 +985,14 @@ impl OmlxSupervisor {
                 state.active_model = picked;
             }
         }
-        if !external
-            && state.last_error.is_none()
-            && local_version
-                .as_deref()
-                .is_some_and(|v| compare_versions(v, QWEN4_MIN_OMLX_VERSION) == Ordering::Less)
-        {
-            let qwen4_active = state
-                .active_model
-                .as_deref()
-                .is_some_and(|m| is_qwen4_model(m, &self.inner.config.models_dir))
-                || state
-                    .loaded_models
-                    .iter()
-                    .any(|m| is_qwen4_model(m, &self.inner.config.models_dir));
-            if qwen4_active {
-                state.last_error = Some(QWEN4_MIN_VERSION_HINT.to_string());
-            }
+        if state.last_error.is_none() {
+            state.last_error = qwen4_version_hint(
+                external,
+                local_version.as_deref(),
+                state.active_model.as_deref(),
+                &state.loaded_models,
+                &self.inner.config.models_dir,
+            );
         }
         drop(state);
         if key_newly_rejected {
@@ -1210,7 +1191,13 @@ impl OmlxSupervisor {
         };
         if restart {
             self.terminate().await?;
-            self.launch(generation).await?;
+            if let Err(error) = self.launch(generation).await {
+                let mut state = self.state();
+                if state.generation == generation {
+                    state.last_error = Some(error.to_string());
+                }
+                return Err(error);
+            }
         }
         Ok(self.status())
     }
@@ -1284,31 +1271,24 @@ impl OmlxSupervisor {
         }
         let reachable = external || self.status().running;
         if let Some(server) = self.server().filter(|_| reachable) {
-            let (prev_active, to_unload) = {
+            let to_unload = {
                 let state = self.state();
-                let prev = state
-                    .active_model
-                    .clone()
-                    .filter(|m| !m.is_empty() && m != model_id)
-                    .or_else(|| {
-                        state
-                            .loaded_models
-                            .iter()
-                            .find(|m| !m.is_empty() && m.as_str() != model_id)
-                            .cloned()
-                    });
                 let mut others: Vec<String> = state
                     .loaded_models
                     .iter()
                     .filter(|m| !m.is_empty() && m.as_str() != model_id)
                     .cloned()
                     .collect();
-                if let Some(prev_id) = &prev {
-                    if !others.iter().any(|m| m == prev_id) {
-                        others.push(prev_id.clone());
+                if let Some(active) = state
+                    .active_model
+                    .as_ref()
+                    .filter(|m| !m.is_empty() && m.as_str() != model_id)
+                {
+                    if !others.iter().any(|m| m == active) {
+                        others.push(active.clone());
                     }
                 }
-                (prev, others)
+                others
             };
 
             // Swap out previously loaded models on managed oMLX before loading the new one.
@@ -1326,12 +1306,12 @@ impl OmlxSupervisor {
                 server.call(Method::POST, "/admin/api/reload", None).await?;
                 answer = load().await?;
             }
-            // HTTP 507 OOM auto-swap retry (even on external servers).
-            if answer.0 == 507 {
-                if let Some(prev_id) = prev_active.as_deref() {
-                    Self::best_effort_unload(&server, prev_id).await;
-                    answer = load().await?;
+            // HTTP 507 OOM auto-swap retry (even on external servers): unload all differing models.
+            if answer.0 == 507 && !to_unload.is_empty() {
+                for other in &to_unload {
+                    Self::best_effort_unload(&server, other).await;
                 }
+                answer = load().await?;
             }
             let (status, body) = answer;
             let detail = body["detail"]
@@ -1395,13 +1375,8 @@ impl OmlxSupervisor {
             let poll = Duration::from_secs(1);
             match download::through_server(&server, repo_id, progress, poll).await? {
                 AdminOutcome::Done => return Ok(()),
-                AdminOutcome::Unsupported(why) if external => {
-                    return Err(OmlxError::Unavailable(format!(
-                        "the external oMLX cannot download models: {why}"
-                    )))
-                }
                 AdminOutcome::Unsupported(why) => {
-                    tracing::warn!(%why, "oMLX cannot download; fetching directly");
+                    tracing::warn!(%why, external, "oMLX cannot download; fetching directly");
                 }
             }
         }
@@ -1433,18 +1408,66 @@ impl OmlxSupervisor {
     async fn restart_to_trust_remote_code(&self) -> Result<bool> {
         let generation = self.state().generation;
         let _lifecycle = self.inner.lifecycle.lock().await;
-        let needed = {
+        let (needed, prev_active) = {
             let state = self.state();
-            state.process.is_some()
+            let needed = state.process.is_some()
                 && !state.trusts_remote_code
-                && models_dir_has_qwen4(&self.inner.config.models_dir)
+                && models_dir_has_qwen4(&self.inner.config.models_dir);
+            (needed, state.active_model.clone())
         };
         if !needed {
             return Ok(false);
         }
         tracing::info!("restarting oMLX so it may run the Qwen4 model code");
         self.terminate().await?;
-        self.launch(generation).await?;
+        if let Err(error) = self.launch(generation).await {
+            let mut state = self.state();
+            if state.generation == generation {
+                state.last_error = Some(error.to_string());
+            }
+            return Err(error);
+        }
+        if let Some(prev) = prev_active.filter(|m| !m.is_empty()) {
+            let need_restore = {
+                let state = self.state();
+                state.generation == generation
+                    && state.active_model.as_deref() != Some(prev.as_str())
+            };
+            if need_restore {
+                if let Some(server) = self.server() {
+                    let path = format!("/v1/models/{}/load", encode_segment(&prev));
+                    match server
+                        .call_within(Method::POST, &path, None, MODEL_LOAD_TIMEOUT)
+                        .await
+                    {
+                        Ok((200, _)) => {
+                            let mut state = self.state();
+                            if state.generation == generation {
+                                state.active_model = Some(prev.clone());
+                                if !state.loaded_models.iter().any(|m| m == &prev) {
+                                    state.loaded_models.push(prev);
+                                }
+                            }
+                        }
+                        Ok((status, body)) => {
+                            tracing::warn!(
+                                model = %prev,
+                                status,
+                                body = %body,
+                                "could not reload previous active model after Qwen4 remote-code restart"
+                            );
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                model = %prev,
+                                %error,
+                                "could not reload previous active model after Qwen4 remote-code restart"
+                            );
+                        }
+                    }
+                }
+            }
+        }
         Ok(true)
     }
 
@@ -1673,6 +1696,25 @@ fn extract_status_models(value: &serde_json::Value) -> Vec<String> {
         .filter(|m| m["is_helper"] != true)
         .filter_map(|m| m["id"].as_str().map(str::to_string))
         .collect()
+}
+
+fn qwen4_version_hint(
+    external: bool,
+    omlx_version: Option<&str>,
+    active_model: Option<&str>,
+    loaded_models: &[String],
+    models_dir: &Path,
+) -> Option<String> {
+    if external {
+        return None;
+    }
+    let version = omlx_version?;
+    if compare_versions(version, QWEN4_MIN_OMLX_VERSION) != Ordering::Less {
+        return None;
+    }
+    let qwen4_active = active_model.is_some_and(|m| is_qwen4_model(m, models_dir))
+        || loaded_models.iter().any(|m| is_qwen4_model(m, models_dir));
+    qwen4_active.then(|| QWEN4_MIN_VERSION_HINT.to_string())
 }
 
 fn is_qwen4_model(model_id: &str, models_dir: &Path) -> bool {

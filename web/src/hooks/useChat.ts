@@ -213,6 +213,8 @@ export function useChat(tutorName = t('ai.tutor')) {
       if (!event) return null;
       const id = event.conversationId;
       if (event.type === 'thinking_delta' || event.type === 'text_delta') {
+        const current = turnsRef.current[id];
+        if (current && !turnActive(current)) return event;
         const pending = pendingDeltas.current.get(id) ?? { thinking: '', text: '' };
         if (event.type === 'thinking_delta') pending.thinking += event.delta;
         else pending.text += event.delta;
@@ -240,7 +242,12 @@ export function useChat(tutorName = t('ai.tutor')) {
   const send = useCallback(
     async (
       text: string,
-      options: { activeExplainerId?: string | null; fromComposer?: boolean; attach?: AttachmentRecord[] } = {},
+      options: {
+        activeExplainerId?: string | null;
+        fromComposer?: boolean;
+        attach?: AttachmentRecord[];
+        castDeckMode?: boolean;
+      } = {},
     ) => {
       const ready = options.fromComposer
         ? attachments.flatMap((a) => (a.record ? [a.record] : []))
@@ -288,6 +295,7 @@ export function useChat(tutorName = t('ai.tutor')) {
           content,
           attachmentIds: ready.map((a) => a.id),
           activeExplainerId: options.activeExplainerId ?? undefined,
+          ...(options.castDeckMode ? { castDeckMode: true } : {}),
         });
         setMessages((all) => ({
           ...all,

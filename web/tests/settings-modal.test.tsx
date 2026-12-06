@@ -457,4 +457,187 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
     expect(details.textContent).toMatch(/uv/i);
     expect(details.textContent).toMatch(/detect again/i);
   });
+
+  it('always shows downloadable benchmarked catalog models even when managedExternally is true, and downloads + auto-switches', async () => {
+    const mixedCatalog: ModelCatalogItem[] = [
+      {
+        id: 'Inkling-2-Mini-oQ4e-mtp',
+        displayName: 'Inkling 2 Mini · Balanced (4-bit)',
+        repoId: 'mlx-community/Inkling-2-Mini-oQ4e-mtp',
+        family: 'inkling',
+        sizeGb: 16.9,
+        minRamGb: 24,
+        supportsVision: true,
+        recommendedForHost: false,
+        fitLabel: 'Loaded & ready on oMLX',
+        installed: true,
+        localPath: null,
+      },
+      {
+        id: 'gemma-4-12B-it-MLX-4bit',
+        displayName: 'Gemma 4 12B · Compact (4-bit)',
+        repoId: 'lmstudio-community/gemma-4-12B-it-MLX-4bit',
+        family: 'gemma4',
+        sizeGb: 6.77,
+        minRamGb: 16,
+        supportsVision: true,
+        recommendedForHost: true,
+        fitLabel: 'Recommended for your Mac',
+        installed: false,
+        localPath: null,
+      },
+      {
+        id: 'Qwen3.5-9B-MLX-4bit',
+        displayName: 'Qwen 3.5 9B · Compact (4-bit)',
+        repoId: 'mlx-community/Qwen3.5-9B-MLX-4bit',
+        family: 'qwen',
+        sizeGb: 5.98,
+        minRamGb: 16,
+        supportsVision: true,
+        recommendedForHost: false,
+        fitLabel: 'Fits comfortably',
+        installed: false,
+        localPath: null,
+      },
+      {
+        id: 'Qwen4-35B-A3B-oQ4e-mtp',
+        displayName: 'Qwen4 35B-A3B · High-Capacity VLM (4-bit)',
+        repoId: 'mlx-community/Qwen4-35B-A3B-oQ4e-mtp',
+        family: 'qwen4',
+        sizeGb: 35.2,
+        minRamGb: 48,
+        supportsVision: true,
+        recommendedForHost: false,
+        fitLabel: 'Needs 48 GB RAM',
+        installed: false,
+        localPath: null,
+      },
+    ];
+    const status = externalStatus({
+      activeModel: 'Inkling-2-Mini-oQ4e-mtp',
+      loadedModels: ['Inkling-2-Mini-oQ4e-mtp'],
+    });
+    mockBackend({ status, models: mixedCatalog });
+    const baseImpl = call.getMockImplementation()!;
+    call.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'omlx_download_model') {
+        return { ...mixedCatalog[1]!, installed: true };
+      }
+      return baseImpl(cmd, args);
+    });
+    const onEngines = vi.fn();
+
+    await act(() => {
+      render(
+        <OmlxSetupModal
+          firstRun={false}
+          status={status}
+          engines={agyEngines()}
+          progress={null}
+          theme="dark"
+          onStatus={() => {}}
+          onEngines={onEngines}
+          onTheme={() => {}}
+          onClearProgress={() => {}}
+          onClose={() => {}}
+        />,
+        root,
+      );
+    });
+    await flush();
+
+    // Installed model appears first, AND downloadable benchmarked models are visible even when managedExternally.
+    const cards = [...root.querySelectorAll('.models li')];
+    expect(cards.length).toBe(4);
+    expect(cards[0]!.textContent).toContain('Inkling 2 Mini · Balanced (4-bit)');
+    const text = mainViewTextExcludingDetails(root);
+    expect(text).toContain('Gemma 4 12B · Compact (4-bit)');
+    expect(text).toContain('Qwen 3.5 9B · Compact (4-bit)');
+    expect(text).toContain('Qwen4 35B-A3B · High-Capacity VLM (4-bit)');
+
+    // Clicking Download downloads the model AND automatically activates it + switches provider to omlx.
+    const gemmaCard = cards.find((c) => c.textContent?.includes('Gemma 4 12B'))!;
+    const downloadBtn = gemmaCard.querySelector<HTMLButtonElement>('.model-actions button')!;
+    expect(downloadBtn.textContent).toContain('Download');
+    await act(() => void downloadBtn.click());
+    await flush(6);
+
+    expect(call).toHaveBeenCalledWith('omlx_download_model', {
+      repoId: 'lmstudio-community/gemma-4-12B-it-MLX-4bit',
+    });
+    expect(call).toHaveBeenCalledWith('omlx_set_active_model', { modelId: 'gemma-4-12B-it-MLX-4bit' });
+    expect(call).toHaveBeenCalledWith('set_inference_selection', { provider: 'omlx' });
+    expect(onEngines).toHaveBeenCalledWith(expect.objectContaining({ provider: 'omlx' }));
+  });
+
+  it('cancelling an in-flight start does not flash a cancelled error or clear busy prematurely', async () => {
+    const stoppedStatus = baseStatus({ running: false, activeModel: null, loadedModels: [] });
+    let rejectStart!: (reason: Error) => void;
+    let resolveStop!: (status: OmlxStatus) => void;
+
+    call.mockImplementation(async (cmd: string) => {
+      if (cmd === 'omlx_status') return stoppedStatus;
+      if (cmd === 'omlx_models') return catalog;
+      if (cmd === 'get_settings') return settingsReply;
+      if (cmd === 'app_update_status') return appUpdate;
+      if (cmd === 'omlx_start') {
+        return new Promise<OmlxStatus>((_, reject) => {
+          rejectStart = reject;
+        });
+      }
+      if (cmd === 'omlx_stop') {
+        return new Promise<OmlxStatus>((resolve) => {
+          resolveStop = resolve;
+        });
+      }
+      return {};
+    });
+
+    await act(() => {
+      render(
+        <OmlxSetupModal
+          firstRun={false}
+          status={stoppedStatus}
+          engines={localEngines()}
+          progress={null}
+          theme="dark"
+          onStatus={() => {}}
+          onEngines={() => {}}
+          onTheme={() => {}}
+          onClearProgress={() => {}}
+          onClose={() => {}}
+        />,
+        root,
+      );
+    });
+    await flush();
+
+    const engineBtn = () => root.querySelector<HTMLButtonElement>('.engine button')!;
+    expect(engineBtn().textContent?.trim()).toBe('Start Engine');
+
+    // Start engine -> button turns into Cancel start.
+    await act(() => void engineBtn().click());
+    await flush(2);
+    expect(engineBtn().textContent?.trim()).toBe('Cancel start');
+
+    // Click Cancel start -> omlx_start rejects while omlx_stop is still pending.
+    await act(() => void engineBtn().click());
+    await flush(2);
+    await act(async () => {
+      rejectStart(new Error('oMLX start was cancelled'));
+    });
+    await flush(4);
+
+    // No red error alert flashed, and busy has NOT cleared while omlx_stop is still pending.
+    expect(root.querySelector('[role="alert"]')).toBeNull();
+    expect(engineBtn().disabled).toBe(true);
+
+    // Once omlx_stop finishes, busy clears cleanly with no error alert.
+    await act(async () => {
+      resolveStop(stoppedStatus);
+    });
+    await flush(4);
+    expect(root.querySelector('[role="alert"]')).toBeNull();
+    expect(engineBtn().disabled).toBe(false);
+  });
 });

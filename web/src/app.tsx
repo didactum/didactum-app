@@ -317,6 +317,30 @@ function Studio(props: StudioProps) {
     setSubjects((prev) => mergeTopic(prev, subjectId, created));
   }, []);
 
+  const applyCastStatus = useCallback((next: CastStatus | null) => {
+    setCast(next);
+    if (!next?.running) {
+      setCastStageOpen(false);
+      castStageOpenRef.current = false;
+      castWasConnectedRef.current = false;
+      setCastFrameTick(0);
+      setUnreadCoachNotes(0);
+      setFocus(false);
+    } else if (!next.connectedDevice) {
+      castWasConnectedRef.current = false;
+      setCastFrameTick(0);
+    }
+  }, []);
+
+  const openCastStage = useCallback(() => {
+    setMode('studio');
+    modeRef.current = 'studio';
+    closeExplainer();
+    setCastStageOpen(true);
+    castStageOpenRef.current = true;
+    setUnreadCoachNotes(0);
+  }, [closeExplainer]);
+
   /** Fast, Kiosk-safe full live refresh of the active view (Ctrl+R / Cmd+R / View -> Refresh View). */
   const refreshView = useCallback(() => {
     reloadLibraryNow();
@@ -326,16 +350,12 @@ function Studio(props: StudioProps) {
     fetchEngines().then((found) => found && setEngines(found), () => {});
     getCastStatus().then((st) => {
       if (!st) return;
-      setCast(st);
-      if (!st.running) {
-        setCastStageOpen(false);
-        castStageOpenRef.current = false;
-        castWasConnectedRef.current = false;
-        setUnreadCoachNotes(0);
+      applyCastStatus(st);
+      if (st.running && st.connectedDevice && castStageOpenRef.current) {
+        setCastFrameTick((n) => n + 1);
       }
     }, () => {});
-    if (castStageOpenRef.current) setCastFrameTick((n) => n + 1);
-  }, [chat.refresh, refreshStatus, reloadLibraryNow]);
+  }, [applyCastStatus, chat.refresh, refreshStatus, reloadLibraryNow]);
 
   const changeTheme = useCallback((next: Theme) => {
     setTheme(next);
@@ -382,7 +402,7 @@ function Studio(props: StudioProps) {
       getCastStatus().catch(() => null),
     ]).then(
       async ([settings, omlx, lock, profile, initialCast]) => {
-        if (initialCast) setCast(initialCast);
+        if (initialCast) applyCastStatus(initialCast);
         if (profile) {
           profileRef.current = profile;
           const stored = matchLocale(profile.language) ?? 'en';
@@ -469,17 +489,7 @@ function Studio(props: StudioProps) {
         airdropReceived: (arrival) =>
           setArrivals((all) => (all.some((a) => a.id === arrival.id) ? all : [...all, arrival])),
         airdropWarning: ({ message }) => notify(message, 'bad'),
-        castStatus: (next) => {
-          setCast(next);
-          if (!next.running) {
-            setCastStageOpen(false);
-            castStageOpenRef.current = false;
-            castWasConnectedRef.current = false;
-            setUnreadCoachNotes(0);
-          } else if (!next.connectedDevice) {
-            castWasConnectedRef.current = false;
-          }
-        },
+        castStatus: applyCastStatus,
         castFrame: () => {
           setCastFrameTick((n) => n + 1);
           // Focus-safe: never hijack an active ExplainerStage, ReviewDeck, or ConceptGraph.
@@ -514,18 +524,11 @@ function Studio(props: StudioProps) {
           fetchEngines().then((found) => found && setEngines(found), () => {});
           call<KioskStatus>('kiosk_status').then(applyKiosk, () => {});
           getCastStatus().then((st) => {
-            if (!st) return;
-            setCast(st);
-            if (!st.running) {
-              setCastStageOpen(false);
-              castStageOpenRef.current = false;
-              castWasConnectedRef.current = false;
-              setUnreadCoachNotes(0);
-            }
+            if (st) applyCastStatus(st);
           }, () => {});
         },
       }),
-    [autoOpenExplainer, scheduleLibraryReload, refreshStatus, applyKiosk],
+    [applyCastStatus, autoOpenExplainer, scheduleLibraryReload, refreshStatus, applyKiosk],
   );
 
   // Loading finishes without an event, so poll while it lasts.
@@ -705,12 +708,8 @@ function Studio(props: StudioProps) {
 
   const stopCastSession = useCallback(async (): Promise<void> => {
     const next = await stopCast();
-    setCast(next ?? null);
-    setCastStageOpen(false);
-    castStageOpenRef.current = false;
-    castWasConnectedRef.current = false;
-    setUnreadCoachNotes(0);
-  }, []);
+    applyCastStatus(next ?? null);
+  }, [applyCastStatus]);
 
   const handleCastStop = useCallback(async (): Promise<void> => {
     try {
@@ -723,35 +722,31 @@ function Studio(props: StudioProps) {
 
   const toggleCast = useCallback(() => {
     if (cast?.running) {
-      void stopCastSession().catch((reason) => notify(errorText(reason), 'bad'));
+      openCastStage();
     } else {
       startCast().then(
         (next) => {
-          setCast(next);
-          setMode('studio');
-          setTarget(null);
-          setExplainer(null);
-          setCastStageOpen(true);
-          castStageOpenRef.current = true;
+          applyCastStatus(next);
+          openCastStage();
         },
         (reason) => notify(errorText(reason), 'bad'),
       );
     }
-  }, [cast?.running, stopCastSession]);
+  }, [applyCastStatus, cast?.running, openCastStage]);
 
   const updateCastSight = useCallback((enabled: boolean, intervalSecs?: number) => {
     setCastSight(enabled, intervalSecs).then(
-      (next) => setCast(next),
+      (next) => applyCastStatus(next),
       (reason) => notify(errorText(reason), 'bad'),
     );
-  }, []);
+  }, [applyCastStatus]);
 
   const sendOrPrefill = useCallback(
-    (prompt: string) => {
+    (prompt: string, options?: { castDeckMode?: boolean }) => {
       const busy = chat.turn?.status === 'streaming' || chat.turn?.status === 'stopping';
       const engineReady = cliActive ? !offlineMode : aiStatus(status).state === 'ready';
       if (!busy && engineReady) {
-        void chat.send(prompt);
+        void chat.send(prompt, options);
       } else {
         chat.prefill(prompt);
       }
@@ -768,13 +763,13 @@ function Studio(props: StudioProps) {
   };
 
   const ready = cliActive ? !offlineMode : aiStatus(status).state === 'ready';
-  const focused = focus && mode === 'studio' && target !== null;
   // `explainer` is whatever loaded last. While another one loads, or when it fails to open, the
   // chat must not keep pointing the tutor at the previous one.
   const onStage =
     target && explainer && (explainer.id === target.idOrSlug || explainer.slug === target.idOrSlug) ? explainer : null;
 
   const viewingCastStage = mode === 'studio' && target === null && castStageOpen && cast?.running === true;
+  const focused = focus && mode === 'studio' && (target !== null || viewingCastStage);
   let latestUserPrompt: string | undefined;
   for (let i = chat.messages.length - 1; i >= 0; i--) {
     if (chat.messages[i]!.role === 'user') {
@@ -788,29 +783,12 @@ function Studio(props: StudioProps) {
     hasOpenTarget: target !== null,
     targetTitle: onStage?.title,
   });
-  const openCastStageFromPill = useCallback(() => {
-    setMode('studio');
-    modeRef.current = 'studio';
-    closeExplainer();
-    setCastStageOpen(true);
-    castStageOpenRef.current = true;
-    setUnreadCoachNotes(0);
-  }, [closeExplainer]);
 
   useEffect(() => {
     if (viewingCastStage && unreadCoachNotes > 0) {
       setUnreadCoachNotes(0);
     }
   }, [viewingCastStage, unreadCoachNotes]);
-
-  useEffect(() => {
-    if (cast && !cast.running) {
-      setCastStageOpen(false);
-      castStageOpenRef.current = false;
-      castWasConnectedRef.current = false;
-      setUnreadCoachNotes(0);
-    }
-  }, [cast]);
 
   return (
     <div class={`app ${railCollapsed ? 'rail-collapsed' : ''} ${focused ? 'focused' : ''} ${locked ? 'kiosk' : ''}`}>
@@ -823,7 +801,7 @@ function Studio(props: StudioProps) {
           <button
             type="button"
             class={`cast-presence-pill ${unreadCoachNotes > 0 ? 'has-notes' : ''}`}
-            onClick={openCastStageFromPill}
+            onClick={openCastStage}
             title={t('cast.openStage')}
           >
             <span class="cast-dot" />
@@ -869,6 +847,7 @@ function Studio(props: StudioProps) {
             profiles={props.profiles}
             engines={engines}
             omlx={status}
+            progress={progress}
             theme={theme}
             locked={locked}
             kioskAvailable={kiosk !== null}
@@ -882,17 +861,7 @@ function Studio(props: StudioProps) {
             onToggleKiosk={toggleKiosk}
             cast={cast}
             onToggleCast={!locked || allowAirdrop ? toggleCast : undefined}
-            onOpenCastStage={
-              cast?.running
-                ? () => {
-                    setMode('studio');
-                    setTarget(null);
-                    setExplainer(null);
-                    setCastStageOpen(true);
-                  }
-                : undefined
-            }
-            onCastSight={!locked || allowAirdrop ? updateCastSight : undefined}
+            onOpenCastStage={!locked || allowAirdrop ? openCastStage : undefined}
             onShare={!locked || allowAirdrop ? shareApp : undefined}
             onOpenSettings={openSetup}
           />
@@ -989,7 +958,7 @@ function Studio(props: StudioProps) {
                 }}
                 onBuildDeck={() => {
                   setFocus(false);
-                  sendOrPrefill(t('cast.deckPrompt'));
+                  sendOrPrefill(t('cast.deckPrompt'), { castDeckMode: true });
                 }}
               />
             ) : crafting && !craftingDismissed ? (
