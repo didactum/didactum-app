@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
@@ -107,7 +107,7 @@ fn make_slide_bytes(seed: u8) -> Vec<u8> {
     png
 }
 
-fn write_synthetic_snapshot(dir: &PathBuf, seq: u64, change_score: u32) -> CastSnapshot {
+fn write_synthetic_snapshot(dir: &Path, seq: u64, change_score: u32) -> CastSnapshot {
     let bytes = make_slide_bytes((seq as u8).wrapping_mul(13).wrapping_add(5));
     let path = dir.join(format!("snap-{seq:05}.png"));
     std::fs::write(&path, &bytes).expect("write synthetic snapshot");
