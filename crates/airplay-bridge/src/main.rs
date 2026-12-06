@@ -30,7 +30,7 @@ const MAGIC_HELLO: &[u8; 5] = b"DACT\x01";
 const MAGIC_BYE: &[u8; 5] = b"DACT\x02";
 const HELLO_DEVICE_LABEL: &str = "AirPlay Screen";
 const MAX_BRIDGE_FRAME_BYTES: usize = 4 * 1024 * 1024;
-const VIDEO_CHANNEL_CAPACITY: usize = 64;
+const VIDEO_CHANNEL_CAPACITY: usize = 256;
 const SOCKET_CONNECT_RETRIES: usize = 5;
 const SOCKET_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(50);
 
@@ -222,6 +222,7 @@ impl VideoHandler for BridgeVideoHandler {
             tx: Some(tx),
             nal_len_size: 4,
             sps_pps: Vec::new(),
+            sps_pps_pending: false,
         })
     }
 }
@@ -230,6 +231,7 @@ struct BridgeVideoSession {
     tx: Option<mpsc::Sender<BridgeCmd>>,
     nal_len_size: usize,
     sps_pps: Vec<u8>,
+    sps_pps_pending: bool,
 }
 
 impl VideoSession for BridgeVideoSession {
@@ -242,7 +244,9 @@ impl VideoSession for BridgeVideoSession {
                 if let Some((nal_len_size, sps_pps)) = avcc_config_to_annexb(&packet.payload) {
                     self.nal_len_size = nal_len_size;
                     self.sps_pps = sps_pps.clone();
-                    let _ = tx.try_send(BridgeCmd::Frame(sps_pps));
+                    // Deliver SPS/PPS reliably: if the channel is transiently full, mark pending
+                    // so the next Payload prepends the stored parameter sets unconditionally.
+                    self.sps_pps_pending = tx.try_send(BridgeCmd::Frame(sps_pps)).is_err();
                 }
             }
             PacketKind::Payload => {
@@ -250,8 +254,17 @@ impl VideoSession for BridgeVideoSession {
                 if annexb.is_empty() {
                     return;
                 }
-                let frame = prepend_sps_pps_if_idr(annexb, &self.sps_pps);
-                let _ = tx.try_send(BridgeCmd::Frame(frame));
+                let frame = if self.sps_pps_pending && !self.sps_pps.is_empty() {
+                    let mut combined = Vec::with_capacity(self.sps_pps.len() + annexb.len());
+                    combined.extend_from_slice(&self.sps_pps);
+                    combined.extend_from_slice(&annexb);
+                    combined
+                } else {
+                    prepend_sps_pps_if_idr(annexb, &self.sps_pps)
+                };
+                if tx.try_send(BridgeCmd::Frame(frame)).is_ok() {
+                    self.sps_pps_pending = false;
+                }
             }
             PacketKind::HvcC | PacketKind::Plist | PacketKind::Other(_) => {}
         }

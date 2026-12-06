@@ -22,6 +22,7 @@ typedef void (*DidactumJpegFrameCallback)(
 
 static const double kDidactumMaxDecodeFps = 15.0;
 static const float kDidactumDefaultJpegQuality = 0.80f;
+static const CGFloat kDidactumMaxDecodedDim = 1920.0;
 
 static uint64_t didactum_monotonic_ns(void) {
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -38,6 +39,8 @@ static uint64_t didactum_monotonic_ns(void) {
     NSData *_sps;
     NSData *_pps;
     BOOL _paramsChanged;
+    BOOL _decodeFailed;
+    int64_t _frameIndex;
 
     CMVideoFormatDescriptionRef _formatDesc;
     VTDecompressionSessionRef _session;
@@ -101,6 +104,8 @@ static void didactum_vt_decompression_callback(
         _sps = nil;
         _pps = nil;
         _paramsChanged = NO;
+        _decodeFailed = NO;
+        _frameIndex = 0;
         _formatDesc = NULL;
         _session = NULL;
         _ciContext = nil;
@@ -200,7 +205,11 @@ static void didactum_vt_decompression_callback(
 - (void)handleDecodedPixelBuffer:(CVImageBufferRef)imageBuffer
                           status:(OSStatus)status
                        infoFlags:(VTDecodeInfoFlags)infoFlags {
-    if (status != noErr || imageBuffer == NULL || _callback == NULL) {
+    if (status != noErr) {
+        _decodeFailed = YES;
+        return;
+    }
+    if (imageBuffer == NULL || _callback == NULL) {
         return;
     }
     if ((infoFlags & kVTDecodeInfo_FrameDropped) != 0) {
@@ -237,8 +246,25 @@ static void didactum_vt_decompression_callback(
             return;
         }
 
-        CGRect rect = CGRectMake(0.0, 0.0, (CGFloat)width, (CGFloat)height);
-        CGImageRef cgImage = [_ciContext createCGImage:ciImage fromRect:rect];
+        size_t outWidth = width;
+        size_t outHeight = height;
+        CIImage *renderImage = ciImage;
+        size_t maxSide = width > height ? width : height;
+        if ((CGFloat)maxSide > kDidactumMaxDecodedDim) {
+            CGFloat scale = kDidactumMaxDecodedDim / (CGFloat)maxSide;
+            renderImage = [ciImage imageByApplyingTransform:CGAffineTransformMakeScale(scale, scale)];
+            outWidth = (size_t)llround((double)width * (double)scale);
+            outHeight = (size_t)llround((double)height * (double)scale);
+            if (outWidth == 0) {
+                outWidth = 1;
+            }
+            if (outHeight == 0) {
+                outHeight = 1;
+            }
+        }
+
+        CGRect rect = CGRectMake(0.0, 0.0, (CGFloat)outWidth, (CGFloat)outHeight);
+        CGImageRef cgImage = [_ciContext createCGImage:renderImage fromRect:rect];
         if (cgImage == NULL) {
             return;
         }
@@ -269,8 +295,8 @@ static void didactum_vt_decompression_callback(
                 _callbackCtx,
                 (const uint8_t *)jpegData.bytes,
                 (size_t)jpegData.length,
-                (uint32_t)width,
-                (uint32_t)height
+                (uint32_t)outWidth,
+                (uint32_t)outHeight
             );
         }
     }
@@ -288,14 +314,14 @@ static BOOL didactum_find_start_code(
     }
     for (size_t i = from; i + 2 < len; i++) {
         if (data[i] == 0x00 && data[i + 1] == 0x00) {
-            if (data[i + 2] == 0x01) {
-                *outPos = i;
-                *outPrefixLen = 3;
-                return YES;
-            }
             if (i + 3 < len && data[i + 2] == 0x00 && data[i + 3] == 0x01) {
                 *outPos = i;
                 *outPrefixLen = 4;
+                return YES;
+            }
+            if (data[i + 2] == 0x01) {
+                *outPos = i;
+                *outPrefixLen = 3;
                 return YES;
             }
         }
@@ -324,11 +350,6 @@ static BOOL didactum_find_start_code(
             size_t nextPrefix = 0;
             BOOL hasNext = didactum_find_start_code(data, len, pos, &nextPos, &nextPrefix);
             size_t nalEnd = hasNext ? nextPos : len;
-
-            // Trim trailing zero padding before next start code only if empty guard holds.
-            while (nalEnd > pos && data[nalEnd - 1] == 0x00) {
-                nalEnd--;
-            }
 
             if (nalEnd > pos) {
                 const uint8_t *nalBytes = data + pos;
@@ -409,14 +430,19 @@ static BOOL didactum_find_start_code(
         }
 
         size_t sampleSize = avccLen;
+        CMSampleTimingInfo timing;
+        timing.duration = CMTimeMake(1, 60);
+        timing.presentationTimeStamp = CMTimeMake(++_frameIndex, 60);
+        timing.decodeTimeStamp = kCMTimeInvalid;
+
         CMSampleBufferRef sampleBuf = NULL;
         OSStatus sampleStatus = CMSampleBufferCreateReady(
             kCFAllocatorDefault,
             blockBuf,
             _formatDesc,
             1,
-            0,
-            NULL,
+            1,
+            &timing,
             1,
             &sampleSize,
             &sampleBuf
@@ -429,6 +455,7 @@ static BOOL didactum_find_start_code(
             return (int32_t)sampleStatus;
         }
 
+        _decodeFailed = NO;
         VTDecodeInfoFlags infoFlags = 0;
         // Synchronous decode (`decodeFlags = 0`): invokes the output callback on this thread
         // before returning, eliminating use-after-free races on teardown.
@@ -440,6 +467,14 @@ static BOOL didactum_find_start_code(
             &infoFlags
         );
         CFRelease(sampleBuf);
+
+        if (decodeStatus != noErr || _decodeFailed) {
+            // Resolution/orientation switch or decode fault (e.g. -12909/-12911): tear down
+            // cleanly so the session recreates on the next parameter set / keyframe.
+            _decodeFailed = NO;
+            [self teardownSession];
+            _paramsChanged = YES;
+        }
 
         return (int32_t)decodeStatus;
     }

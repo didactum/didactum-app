@@ -535,6 +535,24 @@ export interface CastSnapshotData {
   dataBase64: string;
 }
 
+export interface CastPeer {
+  name: string;
+  url: string;
+  host: string;
+  port: number;
+  https: boolean;
+}
+
+export interface CastSendStatus {
+  sending: boolean;
+  targetName: string | null;
+  targetUrl: string | null;
+  source: string;
+  frameSeq: number;
+  error: string | null;
+  needsPin: boolean;
+}
+
 export type SightStatus =
   | 'idle'
   | 'watching'

@@ -32,11 +32,11 @@ fn find_annexb_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
     let mut i = from;
     while i + 2 < data.len() {
         if data[i] == 0x00 && data[i + 1] == 0x00 {
-            if data[i + 2] == 0x01 {
-                return Some((i, 3));
-            }
             if i + 3 < data.len() && data[i + 2] == 0x00 && data[i + 3] == 0x01 {
                 return Some((i, 4));
+            }
+            if data[i + 2] == 0x01 {
+                return Some((i, 3));
             }
         }
         i += 1;
@@ -305,6 +305,16 @@ mod tests {
         assert_eq!(nals[3].data, &[0x65, 0x88, 0x84, 0x21]);
         assert_eq!(nals[4].nal_type, NAL_TYPE_NON_IDR);
         assert_eq!(nals[4].data, &[0x41, 0x9A, 0x22]);
+
+        // Trailing 0x00 bytes inside CABAC slices must never be stripped.
+        let trailing_zero_slice = [
+            0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x00,
+            0x00, 0x00, 0x00, 0x01, 0x41, 0x77, 0x00,
+        ];
+        let zero_nals = split_annexb_nals(&trailing_zero_slice);
+        assert_eq!(zero_nals.len(), 2);
+        assert_eq!(zero_nals[0].data, &[0x41, 0x9A, 0x00]);
+        assert_eq!(zero_nals[1].data, &[0x41, 0x77, 0x00]);
 
         assert!(split_annexb_nals(&[]).is_empty());
         assert!(split_annexb_nals(&[0x01, 0x02, 0x03]).is_empty());

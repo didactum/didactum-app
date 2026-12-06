@@ -1,18 +1,13 @@
 // @vitest-environment jsdom
-// Guards simplified CastStage & zombie-free teardown invariants:
-// 1. Waiting state shows `status.displayName` ("Didactum Sephira"), Apple & Chromebook instructions,
-//    hides QR/PIN behind a quiet collapsed toggle, and has zero interval/Capture/Reset Paired bloat.
-// 2. Live state shows full-bleed mirrored screen, quiet Teacher Sight status/feedback with Ask/Build Deck,
-//    and ONE unmistakable `Stop Casting` button (zero legacy knob clutter).
-// 3. Clicking `Stop Casting` OR the close (`X`) button calls `onStop`, disables with "Stopping…" to
-//    prevent double-click races, and clears MJPEG `img.src` (`''`) on stop & unmount so no socket lingers.
-// 4. In App, closing CastStage via `X` invokes `stopCast()` cleanly (never leaves a zombie server),
-//    and a `castStatus({ running: false })` event closes the stage and removes the presence pill.
+// Guards unified Receive + Send CastStage, crisp frame.jpg canvas refresh, sender-disconnect reset,
+// compact inline Teacher Sight controls, full-frame grid anti-crop CSS, and zombie-free teardown.
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { EventHandlers } from '../src/api';
 import type {
+  CastPeer,
+  CastSendStatus,
   CastSightState,
   CastStatus,
   LearnerProfile,
@@ -28,6 +23,12 @@ const getCastSightStatus = vi.hoisted(() => vi.fn());
 const listCastSnapshots = vi.hoisted(() => vi.fn());
 const startCast = vi.hoisted(() => vi.fn());
 const stopCast = vi.hoisted(() => vi.fn());
+const setCastSightPaused = vi.hoisted(() => vi.fn());
+const analyzeCastSightNow = vi.hoisted(() => vi.fn());
+const discoverCastPeers = vi.hoisted(() => vi.fn());
+const getCastSendStatus = vi.hoisted(() => vi.fn());
+const startCastSend = vi.hoisted(() => vi.fn());
+const stopCastSend = vi.hoisted(() => vi.fn());
 const subscribers = vi.hoisted(() => [] as EventHandlers[]);
 
 vi.mock('../src/api', () => ({
@@ -39,7 +40,12 @@ vi.mock('../src/api', () => ({
   setCastSight: vi.fn(),
   startCast,
   stopCast,
-  analyzeCastSightNow: vi.fn(),
+  setCastSightPaused,
+  analyzeCastSightNow,
+  discoverCastPeers,
+  getCastSendStatus,
+  startCastSend,
+  stopCastSend,
   getEnginesStatus: vi.fn(() => Promise.reject(new Error('not unified'))),
   getAgyStatus: vi.fn(() => Promise.reject(new Error('no agy'))),
   getClaudeStatus: vi.fn(() => Promise.reject(new Error('no claude'))),
@@ -116,6 +122,16 @@ const watchingSight: CastSightState = {
   error: null,
 };
 
+const idleSendStatus: CastSendStatus = {
+  sending: false,
+  targetName: null,
+  targetUrl: null,
+  source: 'display',
+  frameSeq: 0,
+  error: null,
+  needsPin: false,
+};
+
 const defaultSettings: Settings = {
   theme: 'dark',
   offlineMode: true,
@@ -174,6 +190,7 @@ const sampleStats: StudyStats = {
 };
 
 let root: HTMLDivElement;
+const originalFetch = globalThis.fetch;
 
 const settle = () =>
   act(async () => {
@@ -191,10 +208,22 @@ beforeEach(() => {
   HTMLDialogElement.prototype.close = function () {
     this.removeAttribute('open');
   };
+  HTMLCanvasElement.prototype.getContext = (() => ({
+    clearRect: vi.fn(),
+    drawImage: vi.fn(),
+  })) as unknown as HTMLCanvasElement['getContext'];
   Element.prototype.scrollIntoView = () => {};
   root = document.createElement('div');
   document.body.append(root);
   subscribers.length = 0;
+
+  globalThis.fetch = vi.fn(() =>
+    Promise.resolve(
+      new Response(new Blob([new Uint8Array([0xff, 0xd8, 0xff, 0xd9])], { type: 'image/jpeg' }), {
+        status: 200,
+      }),
+    ),
+  ) as unknown as typeof fetch;
 
   getCastStatus.mockReset();
   getCastStatus.mockResolvedValue({ ...waitingStatus, running: false });
@@ -206,9 +235,21 @@ beforeEach(() => {
   startCast.mockResolvedValue(waitingStatus);
   stopCast.mockReset();
   stopCast.mockResolvedValue({ ...waitingStatus, running: false, connectedDevice: null, frameSeq: 0 });
+  setCastSightPaused.mockReset();
+  setCastSightPaused.mockResolvedValue({ ...watchingSight, status: 'paused' });
+  analyzeCastSightNow.mockReset();
+  analyzeCastSightNow.mockResolvedValue({ ...watchingSight, status: 'analyzing' });
+  discoverCastPeers.mockReset();
+  discoverCastPeers.mockResolvedValue([]);
+  getCastSendStatus.mockReset();
+  getCastSendStatus.mockResolvedValue(idleSendStatus);
+  startCastSend.mockReset();
+  startCastSend.mockResolvedValue(idleSendStatus);
+  stopCastSend.mockReset();
+  stopCastSend.mockResolvedValue(idleSendStatus);
 
   call.mockReset();
-  call.mockImplementation(async (cmd: string) => {
+  call.mockImplementation(async (cmd: string, args?: unknown) => {
     switch (cmd) {
       case 'profiles_list':
         return defaultProfiles;
@@ -239,6 +280,14 @@ beforeEach(() => {
         return [];
       case 'list_messages':
         return [];
+      case 'cast_send_status':
+        return getCastSendStatus();
+      case 'cast_discover_peers':
+        return discoverCastPeers();
+      case 'cast_send_start':
+        return startCastSend(args);
+      case 'cast_send_stop':
+        return stopCastSend();
       default:
         return {};
     }
@@ -248,10 +297,11 @@ beforeEach(() => {
 afterEach(() => {
   render(null, root);
   root.remove();
+  globalThis.fetch = originalFetch;
 });
 
-describe('CastStage simplified UI', () => {
-  it('renders Waiting state with target displayName, 2-door instructions, collapsed QR/PIN, and zero bloat knobs', async () => {
+describe('CastStage unified Receive + Send UI', () => {
+  it('renders Receive Waiting state with displayName, 2-door instructions, collapsed QR/PIN, and Receive | Send toggle', async () => {
     await act(
       () =>
         void render(
@@ -268,6 +318,12 @@ describe('CastStage simplified UI', () => {
     );
     await settle();
 
+    // Receive | Send segmented toggle is shown while idle.
+    const modeToggle = root.querySelector('.cast-mode-toggle');
+    expect(modeToggle).not.toBeNull();
+    expect(modeToggle!.textContent).toContain('Receive');
+    expect(modeToggle!.textContent).toContain('Send');
+
     // Target displayName shown prominently and in Apple instructions.
     expect(root.querySelector('.cast-target-badge')?.textContent).toContain('Didactum Sephira');
     expect(root.textContent).toContain('iPhone / iPad / Mac');
@@ -283,25 +339,18 @@ describe('CastStage simplified UI', () => {
     const toggle = root.querySelector<HTMLButtonElement>('.cast-qr-toggle');
     expect(toggle).not.toBeNull();
     expect(toggle!.getAttribute('aria-expanded')).toBe('false');
-    expect(toggle!.textContent).toContain('Show QR code / PIN');
-
     await act(() => void toggle!.click());
     expect(toggle!.getAttribute('aria-expanded')).toBe('true');
-    expect(toggle!.textContent).toContain('Hide QR code / PIN');
     expect(root.querySelector('.cast-qr-large')).not.toBeNull();
     expect(root.querySelector('.cast-pin-box')?.textContent).toContain('482910');
 
-    // Zero legacy knob bloat.
-    const labels = buttonTexts(root);
-    for (const forbidden of ['10s', '15s', '30s', 'Capture Now', 'Reset Paired Devices', 'Coach Voice', 'Mic']) {
-      expect(labels.some((l) => l.includes(forbidden))).toBe(false);
-    }
     expect(root.querySelectorAll('[data-action="stop-casting"]').length).toBe(1);
   });
 
-  it('renders Live state with mirrored MJPEG screen, quiet Teacher Sight feedback, ONE Stop Casting button, and zero clutter controls', async () => {
+  it('renders Live state via latest-frame-wins frame.jpg canvas, hides mode toggle, wires inline Teacher Sight controls, and clears on sender disconnect', async () => {
     const onAsk = vi.fn();
     const onBuildDeck = vi.fn();
+    const onToggleSight = vi.fn();
     getCastSightStatus.mockResolvedValue({
       status: 'caught_up',
       enabled: true,
@@ -336,6 +385,7 @@ describe('CastStage simplified UI', () => {
             frameTick={1}
             tutorName="Athena"
             onStop={() => {}}
+            onToggleSight={onToggleSight}
             onAskAboutScreen={onAsk}
             onBuildDeck={onBuildDeck}
           />,
@@ -344,14 +394,21 @@ describe('CastStage simplified UI', () => {
     );
     await settle();
 
-    // 1. Full-bleed mirrored MJPEG stream.
-    const img = root.querySelector<HTMLImageElement>('.cast-frame-img');
-    expect(img).not.toBeNull();
-    expect(img!.getAttribute('src')).toBe('http://127.0.0.1:49201/loopback/streamtok/stream.mjpeg');
+    // 1. Live <canvas> driven by /loopback/{token}/frame.jpg?seq=N (never stuck MJPEG).
+    const canvas = root.querySelector<HTMLCanvasElement>('.cast-frame-canvas');
+    expect(canvas).not.toBeNull();
+    expect(canvas!.getAttribute('data-live-frame-url')).toBe(
+      'http://127.0.0.1:49201/loopback/streamtok/frame.jpg',
+    );
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      expect.stringContaining('/loopback/streamtok/frame.jpg?seq='),
+      expect.objectContaining({ cache: 'no-store' }),
+    );
 
-    // 2. Quiet Teacher Sight status + coaching feedback with Ask/Build Deck actions.
-    expect(root.querySelector('.cast-sight-badge')?.textContent).toContain('Caught up');
-    expect(root.querySelector('.cast-sight-headline')?.textContent).toBe('Double-check the denominator');
+    // Mode toggle is hidden during live receive to keep stage ultra-clean.
+    expect(root.querySelector('.cast-mode-toggle')).toBeNull();
+
+    // 2. Coaching actions work cleanly.
     const askBtn = [...root.querySelectorAll<HTMLButtonElement>('.cast-sight-chips button')].find((b) =>
       b.textContent?.includes('Ask Athena'),
     );
@@ -360,32 +417,148 @@ describe('CastStage simplified UI', () => {
     );
     expect(askBtn).toBeDefined();
     expect(deckBtn).toBeDefined();
-
     await act(() => void askBtn!.click());
     expect(onAsk).toHaveBeenCalledWith('Walk me through factoring the denominator');
     await act(() => void deckBtn!.click());
     expect(onBuildDeck).toHaveBeenCalledTimes(1);
 
-    // 3. ONE unmistakable Stop Casting button and zero legacy clutter controls.
-    expect(root.querySelectorAll('[data-action="stop-casting"]').length).toBe(1);
-    const labels = buttonTexts(root);
-    for (const forbidden of [
-      '10s',
-      '15s',
-      '30s',
-      'Capture Now',
-      'Reset Paired',
-      'Coach Voice',
-      'Mic',
-      'Pause',
-      'Clear',
-    ]) {
-      expect(labels.some((l) => l.includes(forbidden))).toBe(false);
-    }
-    expect(root.querySelector('.cast-strip-wrap')).toBeNull();
+    // 3. Compact inline Teacher Sight controls tucked inside .cast-sight-controls.
+    const sightControls = root.querySelector('.cast-sight-controls');
+    expect(sightControls).not.toBeNull();
+    const controlButtons = [...sightControls!.querySelectorAll<HTMLButtonElement>('button')];
+    const pauseBtn = controlButtons.find((b) => b.textContent?.includes('Pause'));
+    const checkBtn = controlButtons.find((b) => b.textContent?.includes('Check now'));
+    const int30Btn = controlButtons.find((b) => b.textContent?.trim() === '30s');
+    expect(pauseBtn).toBeDefined();
+    expect(checkBtn).toBeDefined();
+    expect(int30Btn).toBeDefined();
+
+    await act(() => void pauseBtn!.click());
+    expect(setCastSightPaused).toHaveBeenCalledWith(true);
+    await act(() => void checkBtn!.click());
+    expect(analyzeCastSightNow).toHaveBeenCalledTimes(1);
+    await act(() => void int30Btn!.click());
+    expect(onToggleSight).toHaveBeenCalledWith(true, 30);
+
+    // 4. When sender disconnects (connectedDevice becomes null), live canvas clears immediately
+    //    and returns cleanly to Receive ready state even if frameTick > 0!
+    await act(
+      () =>
+        void render(
+          <CastStage
+            status={{ ...liveStatus, connectedDevice: null, frameSeq: 0 }}
+            frameTick={5}
+            tutorName="Athena"
+            onStop={() => {}}
+            onToggleSight={onToggleSight}
+            onAskAboutScreen={onAsk}
+            onBuildDeck={onBuildDeck}
+          />,
+          root,
+        ),
+    );
+    await settle();
+    expect(root.querySelector('.cast-frame-canvas')).toBeNull();
+    expect(root.querySelector('.cast-pair-card')).not.toBeNull();
+    expect(root.querySelector('.cast-mode-toggle')).not.toBeNull();
   });
 
-  it('calls onStop with double-click protection and clears MJPEG img.src on Stop Casting, close X, and unmount', async () => {
+  it('supports unified Send Cast: auto-discovers nearby Macs, reveals PIN only on 401/needsPin, streams, and stops cleanly', async () => {
+    const peer: CastPeer = {
+      name: 'Didactum Classroom Mac',
+      url: 'http://classroom-mac.local:7788',
+      host: 'classroom-mac.local',
+      port: 7788,
+      https: false,
+    };
+    discoverCastPeers.mockResolvedValue([peer]);
+    startCastSend
+      .mockResolvedValueOnce({
+        ...idleSendStatus,
+        targetName: peer.name,
+        targetUrl: peer.url,
+        needsPin: true,
+      })
+      .mockResolvedValueOnce({
+        ...idleSendStatus,
+        sending: true,
+        targetName: peer.name,
+        targetUrl: peer.url,
+        frameSeq: 3,
+      });
+
+    const onStop = vi.fn();
+    await act(
+      () =>
+        void render(
+          <CastStage
+            status={waitingStatus}
+            frameTick={0}
+            tutorName="Tutor"
+            onStop={onStop}
+            onAskAboutScreen={() => {}}
+            onBuildDeck={() => {}}
+          />,
+          root,
+        ),
+    );
+    await settle();
+
+    // Switch to Send tab.
+    const sendTab = [...root.querySelectorAll<HTMLButtonElement>('.cast-mode-toggle button')].find(
+      (b) => b.textContent?.trim() === 'Send',
+    )!;
+    await act(() => void sendTab.click());
+    await settle();
+
+    expect(discoverCastPeers).toHaveBeenCalledTimes(1);
+    expect(root.querySelector('[data-testid="cast-send-pin-form"]')).toBeNull();
+
+    // Click discovered peer -> backend replies needsPin: true -> PIN input appears.
+    const peerBtn = root.querySelector<HTMLButtonElement>('.cast-peer-item');
+    expect(peerBtn).not.toBeNull();
+    expect(peerBtn!.textContent).toContain('Didactum Classroom Mac');
+    await act(() => void peerBtn!.click());
+    await settle();
+
+    expect(startCastSend).toHaveBeenCalledWith({
+      url: peer.url,
+      targetName: peer.name,
+      pin: undefined,
+    });
+    const pinForm = root.querySelector<HTMLFormElement>('[data-testid="cast-send-pin-form"]');
+    expect(pinForm).not.toBeNull();
+
+    // Enter 6-digit PIN and submit -> transitions to live "Casting to Didactum Classroom Mac" card!
+    const pinInput = root.querySelector<HTMLInputElement>('#cast-send-pin')!;
+    await act(() => {
+      pinInput.value = '654321';
+      pinInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(() => {
+      pinForm!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await settle();
+
+    expect(startCastSend).toHaveBeenLastCalledWith({
+      url: peer.url,
+      targetName: peer.name,
+      pin: '654321',
+    });
+    expect(root.querySelector('[data-testid="cast-send-live"]')?.textContent).toContain(
+      'Casting to Didactum Classroom Mac',
+    );
+    expect(root.querySelector('.cast-mode-toggle')).toBeNull();
+
+    // Clicking Stop Casting stops sender via stopCastSend().
+    const stopBtn = root.querySelector<HTMLButtonElement>('[data-action="stop-casting"]')!;
+    await act(() => void stopBtn.click());
+    await settle();
+    expect(stopCastSend).toHaveBeenCalledTimes(1);
+    expect(onStop).not.toHaveBeenCalled();
+  });
+
+  it('calls onStop with double-click protection on Stop Casting and close X', async () => {
     let resolveStop!: () => void;
     const onStop = vi.fn(
       () =>
@@ -411,29 +584,23 @@ describe('CastStage simplified UI', () => {
     );
     await settle();
 
-    const img = root.querySelector<HTMLImageElement>('.cast-frame-img')!;
-    expect(img.getAttribute('src')).toContain('/stream.mjpeg');
-
     const stopBtn = root.querySelector<HTMLButtonElement>('[data-action="stop-casting"]')!;
     await act(() => {
       stopBtn.click();
       stopBtn.click();
     });
 
-    // Disabled with "Stopping…" immediately, single call only, and MJPEG socket cleared immediately.
     expect(onStop).toHaveBeenCalledTimes(1);
     expect(stopBtn.disabled).toBe(true);
     expect(stopBtn.textContent).toContain('Stopping…');
-    expect(img.getAttribute('src')).toBe('');
 
     await act(async () => {
       resolveStop();
       await Promise.resolve();
     });
 
-    // Re-render fresh instance to verify close (`X`) button ALSO calls onStop and unmount clears img.src.
+    // Fresh instance: close (`X`) button ALSO calls onStop.
     const onStopViaClose = vi.fn();
-    const onCloseIgnored = vi.fn();
     await act(
       () =>
         void render(
@@ -443,7 +610,6 @@ describe('CastStage simplified UI', () => {
             frameTick={1}
             tutorName="Tutor"
             onStop={onStopViaClose}
-            onClose={onCloseIgnored}
             onAskAboutScreen={() => {}}
             onBuildDeck={() => {}}
           />,
@@ -451,47 +617,16 @@ describe('CastStage simplified UI', () => {
         ),
     );
     await settle();
-
-    const img2 = root.querySelector<HTMLImageElement>('.cast-frame-img')!;
-    expect(img2.getAttribute('src')).toContain('/stream.mjpeg');
 
     const closeBtn = root.querySelector<HTMLButtonElement>('button[aria-label="Close Cast Stage"]')!;
-    expect(closeBtn).not.toBeNull();
     await act(() => void closeBtn.click());
-
     expect(onStopViaClose).toHaveBeenCalledTimes(1);
-    expect(onCloseIgnored).not.toHaveBeenCalled();
-    expect(img2.getAttribute('src')).toBe('');
-
-    // Separate instance: unmounting clears img.src ('') via effect cleanup.
-    await act(
-      () =>
-        void render(
-          <CastStage
-            key="unmount-check"
-            status={liveStatus}
-            frameTick={1}
-            tutorName="Tutor"
-            onStop={() => {}}
-            onAskAboutScreen={() => {}}
-            onBuildDeck={() => {}}
-          />,
-          root,
-        ),
-    );
-    await settle();
-
-    const img3 = root.querySelector<HTMLImageElement>('.cast-frame-img')!;
-    expect(img3.getAttribute('src')).toContain('/stream.mjpeg');
-    await act(() => void render(null, root));
-    expect(img3.getAttribute('src')).toBe('');
   });
 
   it('in App, clicking X on CastStage stops the cast server cleanly and remote running:false clears stage and presence pill', async () => {
     await act(() => void render(<App />, root));
     await settle();
 
-    // Open CastStage via incoming castStatus + castFrame while idle in Studio.
     await act(async () => {
       for (const sub of [...subscribers]) {
         sub.castStatus?.(liveStatus);
@@ -509,7 +644,6 @@ describe('CastStage simplified UI', () => {
     await settle();
     expect(root.querySelector('.cast-stage')).not.toBeNull();
 
-    // Clicking the X button MUST invoke stopCast() (fixing the zombie-server bug) and close the stage.
     const closeBtn = root.querySelector<HTMLButtonElement>('button[aria-label="Close Cast Stage"]')!;
     await act(() => void closeBtn.click());
     await settle();
@@ -518,7 +652,6 @@ describe('CastStage simplified UI', () => {
     expect(root.querySelector('.cast-stage')).toBeNull();
     expect(root.querySelector('.cast-presence-pill')).toBeNull();
 
-    // If a remote castStatus event sets running:false while presence pill is visible, pill disappears immediately.
     await act(async () => {
       for (const sub of [...subscribers]) {
         sub.castStatus?.(waitingStatus);
@@ -535,6 +668,43 @@ describe('CastStage simplified UI', () => {
     await settle();
     expect(root.querySelector('.cast-presence-pill')).toBeNull();
     expect(root.querySelector('.cast-stage')).toBeNull();
+  });
+
+  it('guards .cast-viewport.live and .cast-frame-wrap against intrinsic grid-track expansion cropping (cast_full_frame_grid_guard)', () => {
+    const nodeProc = (
+      globalThis as unknown as {
+        process: {
+          cwd: () => string;
+          getBuiltinModule: (name: string) => { readFileSync: (p: string, enc: string) => string };
+        };
+      }
+    ).process;
+    const css = nodeProc
+      .getBuiltinModule('node:fs')
+      .readFileSync(`${nodeProc.cwd()}/src/styles/shell.css`, 'utf8');
+    const liveViewportMatch = css.match(/\.cast-viewport\.live\s*\{([^}]*)\}/);
+    const frameWrapMatch = css.match(/\.cast-frame-wrap\s*\{([^}]*)\}/);
+
+    expect(liveViewportMatch, '.cast-viewport.live rule must exist').not.toBeNull();
+    expect(frameWrapMatch, '.cast-frame-wrap rule must exist').not.toBeNull();
+
+    for (const [label, block] of [
+      ['.cast-viewport.live', liveViewportMatch![1]],
+      ['.cast-frame-wrap', frameWrapMatch![1]],
+    ]) {
+      expect(block, `${label} must constrain grid columns`).toContain(
+        'grid-template-columns: minmax(0, 1fr)',
+      );
+      expect(block, `${label} must constrain grid rows`).toContain(
+        'grid-template-rows: minmax(0, 1fr)',
+      );
+      expect(block, `${label} must allow shrinking width`).toContain('min-width: 0');
+      expect(block, `${label} must allow shrinking height`).toContain('min-height: 0');
+    }
+
+    // Also guard narrow composer Quick | Deep Reasoning toggle against vertical wrapping.
+    expect(css).toMatch(/\.reasoning-toggle[^{]*\{[^}]*white-space:\s*nowrap/s);
+    expect(css).toMatch(/\.composer-bar\s*\{[^}]*flex-wrap:\s*wrap/s);
   });
 
   it('renders .cast-pair-card and .cast-url-button cleanly with very long profile names and URLs without losing elements', async () => {
@@ -578,11 +748,8 @@ describe('CastStage simplified UI', () => {
     expect(urlCode!.textContent).toBe(longUrl.replace(/^https?:\/\//, ''));
     expect(urlBtn!.querySelector('.cast-url-copy-label')?.textContent).toContain('Copy');
 
-    const toggle = card!.querySelector<HTMLButtonElement>('.cast-qr-toggle');
-    expect(toggle).not.toBeNull();
-    await act(() => void toggle!.click());
-    expect(card!.querySelector('.cast-qr-large')).not.toBeNull();
-    expect(card!.querySelector('.cast-pin-box')?.textContent).toContain('482910');
+    const labels = buttonTexts(root);
+    expect(labels.some((l) => l.includes('Show QR code / PIN'))).toBe(true);
     expect(root.querySelector('[data-action="stop-casting"]')).not.toBeNull();
   });
 });

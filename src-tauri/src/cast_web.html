@@ -31,7 +31,7 @@
     <div class="live-head"><span class="dot" aria-hidden="true"></span><h1 id="live-title">Casting to Didactum</h1></div>
     <button id="btn-stop" class="btn-stop" type="button">Stop Casting</button>
   </section>
-  <input id="cam-input" type="file" accept="image/*" capture="environment" hidden><video id="video" playsinline muted autoplay hidden></video><canvas id="canvas" hidden></canvas>
+  <input id="cam-input" type="file" accept="image/*" capture="environment" hidden><video id="video" playsinline muted autoplay style="position:fixed;width:1px;height:1px;opacity:0.01;pointer-events:none;left:-10px;top:-10px;"></video><canvas id="canvas" hidden></canvas>
 </main>
 <script>
 (() => {
@@ -164,7 +164,7 @@
     try {
       stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 15, max: 30 }, width: { ideal: 1280 } }, audio: false });
       stream.getTracks().forEach((t) => { t.onended = () => stopCasting(true, 'Casting stopped'); });
-      video.srcObject = stream; setLiveUi(true); connectEvents(); void pump();
+      video.srcObject = stream; video.play().catch(() => {}); setLiveUi(true); connectEvents(); void pump();
     } catch (_) { setStatus('Screen share cancelled.', ''); }
   };
   camInput.addEventListener('change', async () => {
