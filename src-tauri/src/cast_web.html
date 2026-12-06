@@ -1,1257 +1,196 @@
 <!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>Didactum Cast</title>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Didactum Cast</title>
 <style>
-  :root {
-    --bg: #15251f;
-    --panel: #1d3129;
-    --card: #243b32;
-    --line: rgba(245, 241, 232, 0.14);
-    --ink: #f5f1e8;
-    --muted: rgba(245, 241, 232, 0.7);
-    --accent: #f7d16c;
-    --on-accent: #15251f;
-    --good: #6ee7b7;
-    --bad: #fca5a5;
-  }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0;
-    min-height: 100dvh;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    background: var(--bg);
-    color: var(--ink);
-    display: flex;
-    justify-content: center;
-    padding: max(16px, env(safe-area-inset-top)) 16px max(24px, env(safe-area-inset-bottom));
-  }
-  .shell {
-    width: min(560px, 100%);
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
-  }
-  header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-  }
-  .brand {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-  }
-  .brand h1 {
-    margin: 0;
-    font-size: 20px;
-    font-weight: 700;
-    letter-spacing: -0.01em;
-  }
-  .brand p {
-    margin: 2px 0 0;
-    font-size: 12.5px;
-    color: var(--muted);
-  }
-  .pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 5px 10px;
-    border-radius: 999px;
-    background: var(--panel);
-    border: 1px solid var(--line);
-    font-size: 12px;
-    color: var(--muted);
-    white-space: nowrap;
-  }
-  .pill.live {
-    color: var(--good);
-    border-color: rgba(110, 231, 183, 0.4);
-  }
-  .dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: var(--muted);
-  }
-  .pill.live .dot {
-    background: var(--good);
-  }
-  .card {
-    background: var(--panel);
-    border: 1px solid var(--line);
-    border-radius: 14px;
-    padding: 16px;
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-  }
-  .row {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 10px;
-  }
-  @media (max-width: 440px) {
-    .row { grid-template-columns: 1fr; }
-  }
-  label {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-    font-size: 12px;
-    color: var(--muted);
-  }
-  input[type="text"] {
-    width: 100%;
-    padding: 10px 12px;
-    border-radius: 10px;
-    border: 1px solid var(--line);
-    background: var(--card);
-    color: var(--ink);
-    font-size: 16px;
-    font-weight: 600;
-    outline: none;
-  }
-  input[type="text"]:focus {
-    border-color: var(--accent);
-  }
-  #pin {
-    letter-spacing: 0.24em;
-    font-variant-numeric: tabular-nums;
-    text-align: center;
-  }
-  .actions {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 8px;
-  }
-  @media (max-width: 440px) {
-    .actions { grid-template-columns: 1fr; }
-  }
-  button {
-    appearance: none;
-    border: 1px solid var(--line);
-    border-radius: 10px;
-    padding: 11px 12px;
-    background: var(--card);
-    color: var(--ink);
-    font-size: 13.5px;
-    font-weight: 600;
-    cursor: pointer;
-    transition: opacity 120ms ease, border-color 120ms ease, transform 80ms ease;
-  }
-  button:hover:not(:disabled) {
-    border-color: var(--accent);
-  }
-  button:active:not(:disabled) {
-    transform: translateY(1px);
-  }
-  button:disabled {
-    opacity: 0.45;
-    cursor: not-allowed;
-  }
-  button.primary {
-    background: var(--accent);
-    color: var(--on-accent);
-    border-color: var(--accent);
-  }
-  button.danger {
-    border-color: rgba(252, 165, 165, 0.4);
-    color: var(--bad);
-  }
-  button.mic-on {
-    border-color: rgba(110, 231, 183, 0.65);
-    background: rgba(110, 231, 183, 0.16);
-    color: var(--good);
-  }
-  .voice-transcript {
-    font-size: 12.5px;
-    color: var(--ink);
-    background: rgba(0, 0, 0, 0.18);
-    border: 1px solid var(--line);
-    border-radius: 10px;
-    padding: 8px 10px;
-    line-height: 1.4;
-  }
-  .voice-transcript small {
-    color: var(--good);
-    font-weight: 600;
-    margin-right: 6px;
-  }
-  .dropzone {
-    border: 1.5px dashed var(--line);
-    border-radius: 12px;
-    padding: 18px 14px;
-    text-align: center;
-    font-size: 13px;
-    color: var(--muted);
-    background: rgba(0, 0, 0, 0.12);
-    cursor: pointer;
-  }
-  .dropzone.drag {
-    border-color: var(--accent);
-    color: var(--ink);
-    background: rgba(247, 209, 108, 0.1);
-  }
-  .preview-wrap {
-    position: relative;
-    border-radius: 12px;
-    overflow: hidden;
-    background: #0d1713;
-    border: 1px solid var(--line);
-    aspect-ratio: 16 / 10;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-  }
-  .preview-wrap video,
-  .preview-wrap img {
-    width: 100%;
-    height: 100%;
-    object-fit: contain;
-    display: none;
-  }
-  .preview-wrap video.show,
-  .preview-wrap img.show {
-    display: block;
-  }
-  .placeholder {
-    font-size: 13px;
-    color: var(--muted);
-    padding: 16px;
-    text-align: center;
-  }
-  .bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-  .bar-group {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-  .meta {
-    font-size: 12px;
-    color: var(--muted);
-    font-variant-numeric: tabular-nums;
-  }
-  .status-msg {
-    min-height: 18px;
-    font-size: 12.5px;
-    color: var(--muted);
-  }
-  .status-msg.err {
-    color: var(--bad);
-  }
-  .status-msg.ok {
-    color: var(--good);
-  }
-  .https-banner {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    padding: 10px 12px;
-    border-radius: 10px;
-    background: rgba(247, 209, 108, 0.12);
-    border: 1px solid rgba(247, 209, 108, 0.42);
-    font-size: 12.5px;
-    color: var(--ink);
-    flex-wrap: wrap;
-  }
-  .https-banner a {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 7px 11px;
-    border-radius: 8px;
-    background: var(--accent);
-    color: var(--on-accent);
-    font-weight: 700;
-    font-size: 12.5px;
-    text-decoration: none;
-    white-space: nowrap;
-  }
-  .https-banner a:hover {
-    opacity: 0.92;
-  }
-  .https-banner a:hover {
-    opacity: 0.92;
-  }
-  .trust-badge {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 5px 10px;
-    border-radius: 999px;
-    background: rgba(110, 231, 183, 0.12);
-    border: 1px solid rgba(110, 231, 183, 0.35);
-    color: var(--good);
-    font-size: 12px;
-    font-weight: 600;
-  }
-  .clicker-card {
-    border-color: rgba(247, 209, 108, 0.38);
-    background: linear-gradient(180deg, rgba(247, 209, 108, 0.08), var(--panel));
-  }
-  .clicker-head {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 10px;
-    flex-wrap: wrap;
-  }
-  .clicker-title {
-    margin: 0;
-    font-size: 16px;
-    font-weight: 700;
-    color: var(--ink);
-  }
-  .clicker-counter {
-    font-size: 13px;
-    font-weight: 700;
-    color: var(--accent);
-    font-variant-numeric: tabular-nums;
-  }
-  .clicker-controls {
-    display: grid;
-    grid-template-columns: 1fr 1.35fr;
-    gap: 10px;
-  }
-  .clicker-btn {
-    min-height: 64px;
-    font-size: 17px;
-    font-weight: 700;
-    border-radius: 12px;
-  }
-  .clicker-secondary {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 8px;
-  }
-  .teleprompter {
-    background: #0d1713;
-    border: 1px solid var(--line);
-    border-radius: 12px;
-    padding: 14px;
-    min-height: 92px;
-    max-height: 220px;
-    overflow-y: auto;
-  }
-  .teleprompter-label {
-    font-size: 11px;
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
-    color: var(--muted);
-    margin: 0 0 6px;
-  }
-  .teleprompter-text {
-    margin: 0;
-    font-size: 16px;
-    line-height: 1.55;
-    color: var(--ink);
-    white-space: pre-wrap;
-  }
-  .hidden { display: none !important; }
+  :root { --bg:#15251f; --panel:#1d3129; --card:#243b32; --line:rgba(245,241,232,.14); --ink:#f5f1e8; --muted:rgba(245,241,232,.72); --accent:#f7d16c; --on-accent:#15251f; --live-bg:#143628; --live-line:rgba(110,231,183,.45); --good:#6ee7b7; --bad:#fca5a5; }
+  * { box-sizing:border-box; }
+  body { margin:0; min-height:100dvh; display:grid; place-items:center; padding:20px; background:radial-gradient(circle at top,#1d352b,var(--bg) 65%); color:var(--ink); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
+  main { width:min(420px,100%); background:var(--panel); border:1px solid var(--line); border-radius:20px; padding:28px 24px; text-align:center; box-shadow:0 18px 48px rgba(0,0,0,.32); }
+  main.live { background:var(--live-bg); border-color:var(--live-line); }
+  h1 { margin:0; font-size:22px; font-weight:700; letter-spacing:-.01em; }
+  .live-head { display:flex; align-items:center; justify-content:center; gap:10px; }
+  .dot { width:10px; height:10px; border-radius:50%; background:var(--good); box-shadow:0 0 0 6px rgba(110,231,183,.18); animation:pulse 1.8s infinite; }
+  @keyframes pulse { 50% { opacity:.45; transform:scale(.9); } }
+  .pin-wrap { display:flex; flex-direction:column; gap:6px; margin-top:14px; } .pin-wrap label { font-size:12px; color:var(--muted); }
+  #pin { width:100%; padding:12px; border-radius:12px; border:1px solid var(--line); background:var(--card); color:var(--ink); font-size:22px; font-weight:700; letter-spacing:.3em; text-align:center; font-variant-numeric:tabular-nums; outline:none; } #pin:focus { border-color:var(--accent); }
+  .cta { margin-top:18px; display:flex; flex-direction:column; gap:10px; }
+  button { width:100%; border:0; border-radius:14px; padding:16px 20px; font-size:17px; font-weight:700; cursor:pointer; } button:active { transform:scale(.98); }
+  .btn-primary { background:var(--accent); color:var(--on-accent); } .btn-stop { background:#ef4444; color:#fff; margin-top:20px; }
+  .status { margin:12px 0 0; min-height:20px; font-size:13.5px; color:var(--muted); line-height:1.4; } .status.ok { color:var(--good); } .status.err { color:var(--bad); }
+  .https-link { font-size:13px; color:var(--accent); text-decoration:underline; } .hidden { display:none !important; }
 </style>
 </head>
 <body>
-<main class="shell">
-  <header>
-    <div class="brand">
-      <svg width="30" height="30" viewBox="0 0 32 32" aria-hidden="true">
-        <rect x="1" y="2" width="30" height="25" rx="4" fill="#6B4F37"/>
-        <rect x="3.5" y="4.5" width="25" height="20" rx="2" fill="#15251F"/>
-        <path d="M12 9.5v10M12 9.7c6.2-.6 9.4 1.6 9.3 4.9-.1 3.4-3.2 5.4-9.1 4.9" fill="none" stroke="#F7D16C" stroke-width="2.3" stroke-linecap="round"/>
-        <rect x="4" y="27" width="24" height="2.4" rx="1.2" fill="#6B4F37"/>
-      </svg>
-      <div>
-        <h1>Didactum Cast</h1>
-        <p>Local Wi-Fi screen, camera &amp; slide cast</p>
-      </div>
-    </div>
-    <span class="pill" id="live-pill"><span class="dot"></span><span id="live-label">Ready</span></span>
-  </header>
-
-  <section id="clicker-card" class="card clicker-card hidden" aria-label="Presenter Clicker and Speaker Notes">
-    <div class="clicker-head">
-      <h2 id="clicker-title" class="clicker-title">Presenter Clicker</h2>
-      <span id="clicker-counter" class="clicker-counter">Slide 1 / 1</span>
-    </div>
-    <div class="clicker-controls">
-      <button id="btn-remote-prev" class="clicker-btn" type="button">← Prev</button>
-      <button id="btn-remote-next" class="clicker-btn primary" type="button">Next →</button>
-    </div>
-    <div class="clicker-secondary">
-      <button id="btn-remote-overview" type="button">Overview (G)</button>
-      <button id="btn-remote-notes" type="button">Toggle Notes (N)</button>
-    </div>
-    <div class="teleprompter" aria-live="polite">
-      <p class="teleprompter-label">Speaker Notes Teleprompter</p>
-      <p id="teleprompter-notes" class="teleprompter-text">No speaker notes on this slide.</p>
-    </div>
+<main id="shell">
+  <section id="idle-view">
+    <h1 id="idle-title">Didactum</h1>
+    <div id="pin-wrap" class="pin-wrap hidden"><label for="pin">Enter 6-digit PIN from Didactum</label><input id="pin" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="000000"></div>
+    <div class="cta"><button id="btn-share" class="btn-primary" type="button">Share Screen</button><a id="https-link" class="https-link hidden" href="#">Enable Live Screen &amp; Camera (HTTPS)</a></div>
+    <p id="status" class="status" role="status" aria-live="polite"></p>
   </section>
-
-  <section class="card">
-    <div id="trust-row" class="bar hidden">
-      <span class="trust-badge">Trusted device · Auto-connected</span>
-      <button id="btn-forget-trust" type="button">Change PIN</button>
-    </div>
-    <div id="pin-row" class="row">
-      <label>
-        <span>6-digit PIN</span>
-        <input id="pin" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000000">
-      </label>
-      <label>
-        <span>Device name</span>
-        <input id="device" type="text" maxlength="48" placeholder="My Device">
-      </label>
-    </div>
-
-    <div id="https-banner" class="https-banner hidden">
-      <span>Live screen &amp; camera require a local encrypted link (accept self-signed cert once).</span>
-      <a id="https-upgrade-link" href="#">Enable Live Screen &amp; Camera (HTTPS)</a>
-    </div>
-
-    <div class="actions">
-      <button id="btn-screen" class="primary" type="button">Share Screen</button>
-      <button id="btn-camera" type="button">Document Cam</button>
-      <button id="btn-photo" type="button">Send Photo</button>
-    </div>
-
-    <input id="camera-input" class="hidden" type="file" accept="image/*" capture="environment">
-    <input id="file-input" class="hidden" type="file" accept="image/*" multiple>
-    <div id="dropzone" class="dropzone" tabindex="0" role="button">
-      Tap to pick photos / slides, drop images here, or paste from clipboard
-    </div>
-
-    <div id="status" class="status-msg" role="status" aria-live="polite"></div>
+  <section id="live-view" class="hidden">
+    <div class="live-head"><span class="dot" aria-hidden="true"></span><h1 id="live-title">Casting to Didactum</h1></div>
+    <button id="btn-stop" class="btn-stop" type="button">Stop Casting</button>
   </section>
-
-  <section class="card">
-    <div class="preview-wrap">
-      <video id="video" playsinline muted autoplay></video>
-      <img id="still" alt="Current cast preview">
-      <div id="placeholder" class="placeholder">Choose Screen Share, Document Cam, or a Photo to begin casting to Didactum.</div>
-    </div>
-
-    <div class="bar">
-      <div class="bar-group">
-        <button id="btn-mic" type="button" aria-pressed="false">Think Aloud (Mic)</button>
-        <button id="btn-flip" class="hidden" type="button">Flip Camera</button>
-        <button id="btn-prev" class="hidden" type="button">Prev Slide</button>
-        <button id="btn-next" class="hidden" type="button">Next Slide</button>
-        <button id="btn-pause" class="hidden" type="button">Pause</button>
-      </div>
-      <div class="bar-group">
-        <span id="meta" class="meta">0 frames sent</span>
-        <button id="btn-stop" class="danger hidden" type="button">Disconnect</button>
-      </div>
-    </div>
-    <div id="voice-transcript" class="voice-transcript hidden" role="status" aria-live="polite"></div>
-  </section>
+  <input id="cam-input" type="file" accept="image/*" capture="environment" hidden><video id="video" playsinline muted autoplay hidden></video><canvas id="canvas" hidden></canvas>
 </main>
-
-<canvas id="canvas" class="hidden"></canvas>
-
 <script>
-(function () {
-  var pinEl = document.getElementById('pin');
-  var deviceEl = document.getElementById('device');
-  var btnScreen = document.getElementById('btn-screen');
-  var btnCamera = document.getElementById('btn-camera');
-  var btnPhoto = document.getElementById('btn-photo');
-  var btnFlip = document.getElementById('btn-flip');
-  var btnPrev = document.getElementById('btn-prev');
-  var btnNext = document.getElementById('btn-next');
-  var btnPause = document.getElementById('btn-pause');
-  var btnStop = document.getElementById('btn-stop');
-  var btnMic = document.getElementById('btn-mic');
-  var voiceTranscriptEl = document.getElementById('voice-transcript');
-  var httpsBanner = document.getElementById('https-banner');
-  var httpsUpgradeLink = document.getElementById('https-upgrade-link');
-  var trustRow = document.getElementById('trust-row');
-  var pinRow = document.getElementById('pin-row');
-  var btnForgetTrust = document.getElementById('btn-forget-trust');
-  var clickerCard = document.getElementById('clicker-card');
-  var clickerTitle = document.getElementById('clicker-title');
-  var clickerCounter = document.getElementById('clicker-counter');
-  var teleprompterNotes = document.getElementById('teleprompter-notes');
-  var btnRemotePrev = document.getElementById('btn-remote-prev');
-  var btnRemoteNext = document.getElementById('btn-remote-next');
-  var btnRemoteOverview = document.getElementById('btn-remote-overview');
-  var btnRemoteNotes = document.getElementById('btn-remote-notes');
-  var cameraInput = document.getElementById('camera-input');
-  var fileInput = document.getElementById('file-input');
-  var dropzone = document.getElementById('dropzone');
-  var video = document.getElementById('video');
-  var still = document.getElementById('still');
-  var placeholder = document.getElementById('placeholder');
-  var statusEl = document.getElementById('status');
-  var metaEl = document.getElementById('meta');
-  var livePill = document.getElementById('live-pill');
-  var liveLabel = document.getElementById('live-label');
-  var canvas = document.getElementById('canvas');
-  var ctx = canvas.getContext('2d');
-
-  // Lightweight 32x18 luma diff canvas for adaptive 15 fps (motion) / 1 fps (static) cadence.
-  var DIFF_W = 32;
-  var DIFF_H = 18;
-  var diffCanvas = document.createElement('canvas');
-  diffCanvas.width = DIFF_W;
-  diffCanvas.height = DIFF_H;
-  var diffCtx = diffCanvas.getContext('2d', { willReadFrequently: true });
-  var currLuma = new Uint8Array(DIFF_W * DIFF_H);
-  var prevLuma = null;
-
-  var MAX_DIM = 1280;
-  var ACTIVE_INTERVAL_MS = 66;   // ~15 fps during motion/scrolling
-  var IDLE_INTERVAL_MS = 1000;   // 1 fps keepalive when static
-  var MOTION_HOLD_MS = 1200;     // hold active cadence briefly after motion stops
-  var stream = null;
-  var facingMode = 'environment';
-  var mode = 'idle'; // idle | screen | camera | photo
-  var paused = false;
-  var sending = false;
-  var timer = null;
-  var vfcHandle = null;
-  var lastSentAt = 0;
-  var lastMotionAt = 0;
-  var framesSent = 0;
-  var slides = [];
-  var slideIndex = 0;
-  var activeStillUrl = null;
-  var SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition || null;
-  var recognition = null;
-  var micActive = false;
-  var utteranceStartedAt = 0;
-
-  async function sendTranscript(text, isFinal) {
-    var clean = (text || '').trim();
-    if (!clean || !hasAuth()) return;
-    var now = Date.now();
-    var started = utteranceStartedAt || now;
-    if (isFinal) utteranceStartedAt = 0;
-    try {
-      await fetch('/api/cast/transcript', {
-        method: 'POST',
-        headers: authHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({
-          text: clean,
-          isFinal: Boolean(isFinal),
-          startedAtMs: started,
-          endedAtMs: now,
-          source: 'cast_sender'
-        })
-      });
-    } catch (_) {}
-  }
-
-  function updateMicUi() {
-    if (!btnMic) return;
-    btnMic.setAttribute('aria-pressed', micActive ? 'true' : 'false');
-    btnMic.classList.toggle('mic-on', micActive);
-    btnMic.textContent = micActive ? 'Listening (Mic On)' : 'Think Aloud (Mic)';
-    if (!micActive && voiceTranscriptEl) {
-      voiceTranscriptEl.classList.add('hidden');
-      voiceTranscriptEl.textContent = '';
-    }
-  }
-
-  function stopMic() {
-    micActive = false;
-    utteranceStartedAt = 0;
-    if (recognition) {
-      try { recognition.onend = null; recognition.stop(); } catch (_) {}
-      recognition = null;
-    }
-    updateMicUi();
-  }
-
-  function startMic() {
-    if (!requirePin()) return;
-    if (!SpeechRec) {
-      setStatus('Voice Think-Aloud is not supported in this browser.', 'err');
-      return;
-    }
-    try {
-      recognition = new SpeechRec();
-      recognition.continuous = true;
-      recognition.interimResults = true;
-      recognition.lang = navigator.language || 'en-US';
-      micActive = true;
-      updateMicUi();
-      recognition.onresult = function (event) {
-        var interim = '';
-        var finalText = '';
-        for (var i = event.resultIndex; i < event.results.length; i++) {
-          var res = event.results[i];
-          var seg = res[0] && res[0].transcript ? res[0].transcript : '';
-          if (res.isFinal) finalText += seg + ' ';
-          else interim += seg;
-        }
-        if (!utteranceStartedAt && (interim || finalText)) {
-          utteranceStartedAt = Date.now();
-        }
-        var shown = (finalText || interim).trim();
-        if (shown && voiceTranscriptEl) {
-          voiceTranscriptEl.classList.remove('hidden');
-          voiceTranscriptEl.innerHTML = '';
-          var tag = document.createElement('small');
-          tag.textContent = finalText ? 'Sent:' : 'Listening:';
-          voiceTranscriptEl.appendChild(tag);
-          voiceTranscriptEl.appendChild(document.createTextNode(shown));
-        }
-        if (finalText.trim()) {
-          void sendTranscript(finalText.trim(), true);
-        } else if (interim.trim()) {
-          void sendTranscript(interim.trim(), false);
-        }
-      };
-      recognition.onerror = function (e) {
-        if (e && e.error === 'not-allowed') {
-          setStatus('Microphone permission denied.', 'err');
-          stopMic();
-        }
-      };
-      recognition.onend = function () {
-        if (micActive && recognition) {
-          try { recognition.start(); } catch (_) { stopMic(); }
-        }
-      };
-      recognition.start();
-      setStatus('Think Aloud (Mic) active — speak your questions as you work.', 'ok');
-    } catch (e) {
-      stopMic();
-      setStatus('Could not start voice recognition.', 'err');
-    }
-  }
-
-  function detectDeviceName() {
-    var ua = navigator.userAgent || '';
-    if (/iPad/i.test(ua)) return 'iPad';
-    if (/iPhone/i.test(ua)) return 'iPhone';
-    if (/CrOS/i.test(ua)) return 'Chromebook';
-    if (/Android/i.test(ua)) return 'Android';
-    if (/Macintosh/i.test(ua)) return 'Mac';
-    if (/Windows/i.test(ua)) return 'Windows PC';
-    return 'Web Device';
-  }
-
-  function setStatus(msg, cls) {
-    statusEl.textContent = msg || '';
-    statusEl.className = 'status-msg' + (cls ? ' ' + cls : '');
-  }
-
-  function setLive(active, label) {
-    livePill.className = active ? 'pill live' : 'pill';
-    liveLabel.textContent = label || (active ? 'Casting' : 'Ready');
-  }
-
-  function updateControls() {
-    var active = mode !== 'idle';
-    btnStop.classList.toggle('hidden', !active);
-    btnPause.classList.toggle('hidden', mode !== 'screen' && mode !== 'camera');
-    btnFlip.classList.toggle('hidden', mode !== 'camera');
-    var multi = mode === 'photo' && slides.length > 1;
-    btnPrev.classList.toggle('hidden', !multi);
-    btnNext.classList.toggle('hidden', !multi);
-    btnPause.textContent = paused ? 'Resume' : 'Pause';
-    metaEl.textContent = framesSent + (framesSent === 1 ? ' frame sent' : ' frames sent') +
-      (multi ? ' · Slide ' + (slideIndex + 1) + '/' + slides.length : '');
-  }
-
-  var TRUST_TOKEN_KEY = 'didactum.cast.trustToken';
-  var TRUST_DEVICE_KEY = 'didactum.cast.deviceName';
-  var trustToken = '';
-  var sessionToken = '';
-  var eventSource = null;
-  var activeDeck = null;
-
-  function readSaved(key) {
-    try { return window.localStorage ? (localStorage.getItem(key) || '') : ''; } catch (_) { return ''; }
-  }
-  function writeSaved(key, val) {
-    try {
-      if (!window.localStorage) return;
-      if (val) localStorage.setItem(key, val);
-      else localStorage.removeItem(key);
-    } catch (_) {}
-  }
-
-  function updateTrustUi() {
-    var paired = Boolean(trustToken);
-    if (trustRow) trustRow.classList.toggle('hidden', !paired);
-    if (pinRow) pinRow.classList.toggle('hidden', paired);
-  }
-
-  function clearTrust() {
-    trustToken = '';
-    sessionToken = '';
-    writeSaved(TRUST_TOKEN_KEY, '');
-    if (eventSource) {
-      try { eventSource.close(); } catch (_) {}
-      eventSource = null;
-    }
-    updateTrustUi();
-  }
-
-  function authHeaders(extra) {
-    var headers = Object.assign({}, extra || {});
-    var tok = trustToken || sessionToken;
-    if (tok) headers['X-Cast-Token'] = tok;
-    var pin = getPin();
-    if (pin.length === 6) headers['X-Cast-Pin'] = pin;
-    headers['X-Cast-Device'] = (deviceEl.value || detectDeviceName()).trim().slice(0, 48);
-    return headers;
-  }
-
-  function hasAuth() {
-    return Boolean(trustToken || sessionToken || getPin().length === 6);
-  }
-
-  function requireAuth() {
-    if (hasAuth()) return true;
-    setStatus('Enter the 6-digit PIN shown in Didactum.', 'err');
-    if (pinRow) pinRow.classList.remove('hidden');
-    pinEl.focus();
-    return false;
-  }
-
-  function renderClicker(deck) {
-    activeDeck = deck;
-    if (!clickerCard) return;
-    if (!deck || !deck.slideCount) {
-      clickerCard.classList.add('hidden');
-      return;
-    }
-    clickerCard.classList.remove('hidden');
-    clickerTitle.textContent = deck.title || 'Presentation Deck';
-    var counter = 'Slide ' + (deck.slideIndex + 1) + ' / ' + deck.slideCount;
-    if (deck.buildCount > 0) {
-      counter += ' · Build ' + deck.buildStep + '/' + deck.buildCount;
-    }
-    clickerCounter.textContent = counter;
-    teleprompterNotes.textContent = (deck.notes && deck.notes.trim())
-      ? deck.notes
-      : 'No speaker notes on this slide.';
-  }
-
-  function connectCastEvents() {
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const shell = $('shell'), idleView = $('idle-view'), liveView = $('live-view'), statusEl = $('status');
+  const idleTitle = $('idle-title'), liveTitle = $('live-title'), pinWrap = $('pin-wrap'), pinEl = $('pin');
+  const btnShare = $('btn-share'), btnStop = $('btn-stop'), httpsLink = $('https-link'), camInput = $('cam-input');
+  const video = $('video'), canvas = $('canvas'), ctx = canvas.getContext('2d');
+  const diffCtx = Object.assign(document.createElement('canvas'), { width: 32, height: 18 }).getContext('2d', { willReadFrequently: true });
+  const TRUST_KEY = 'didactum_cast_trust', LEGACY_KEY = 'didactum.cast.trustToken', ACTIVE_MS = 83, IDLE_MS = 1000, HOLD_MS = 1200, MAX_DIM = 1280;
+  const canScreen = Boolean(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia);
+  let displayName = 'Didactum', trustToken = '', sessionToken = '', stream = null, es = null;
+  let timer = null, vfc = null, sending = false, live = false, lastSent = 0, lastMotion = 0, prevLuma = null;
+  const currLuma = new Uint8Array(576);
+  const readStore = (k) => { try { return localStorage.getItem(k) || ''; } catch (_) { return ''; } };
+  const writeStore = (k, v) => { try { v ? localStorage.setItem(k, v) : localStorage.removeItem(k); } catch (_) {} };
+  const getPin = () => (pinEl.value || '').replace(/\D/g, '').slice(0, 6);
+  const hasAuth = () => Boolean(trustToken || sessionToken || getPin().length === 6);
+  const deviceName = () => { const ua = navigator.userAgent || ''; return /CrOS/i.test(ua) ? 'Chromebook' : /iPad/i.test(ua) ? 'iPad' : /iPhone/i.test(ua) ? 'iPhone' : /Android/i.test(ua) ? 'Android' : /Macintosh/i.test(ua) ? 'Mac' : /Windows/i.test(ua) ? 'Windows PC' : 'Web Device'; };
+  const setStatus = (msg, cls) => { statusEl.textContent = msg || ''; statusEl.className = 'status' + (cls ? ' ' + cls : ''); };
+  const setLiveUi = (on) => { live = on; shell.classList.toggle('live', on); idleView.classList.toggle('hidden', on); liveView.classList.toggle('hidden', !on); };
+  const authHeaders = (extra) => { const h = Object.assign({ 'X-Cast-Device': deviceName() }, extra || {}); if (trustToken || sessionToken) h['X-Cast-Token'] = trustToken || sessionToken; if (getPin().length === 6) h['X-Cast-Pin'] = getPin(); return h; };
+  const authQuery = () => (trustToken || sessionToken) ? ('?token=' + encodeURIComponent(trustToken || sessionToken)) : (getPin().length === 6 ? ('?pin=' + encodeURIComponent(getPin())) : '');
+  const clearAuth = () => { trustToken = ''; sessionToken = ''; writeStore(TRUST_KEY, ''); writeStore(LEGACY_KEY, ''); pinWrap.classList.remove('hidden'); if (es) { try { es.close(); } catch (_) {} es = null; } };
+  const connectEvents = () => {
     if (!hasAuth() || typeof EventSource !== 'function') return;
-    if (eventSource) {
-      try { eventSource.close(); } catch (_) {}
-      eventSource = null;
-    }
-    var tok = trustToken || sessionToken;
-    var qs = tok
-      ? ('?token=' + encodeURIComponent(tok))
-      : ('?pin=' + encodeURIComponent(getPin()));
+    if (es) { try { es.close(); } catch (_) {} es = null; }
     try {
-      var es = new EventSource('/api/cast/events' + qs);
-      eventSource = es;
-      es.addEventListener('deck', function (ev) {
-        try {
-          renderClicker(JSON.parse(ev.data));
-        } catch (_) {}
-      });
+      es = new EventSource('/api/cast/events' + authQuery());
+      const onStop = () => stopCasting(false, 'Casting stopped');
+      es.addEventListener('stop', onStop); es.addEventListener('ended', onStop);
+      es.onmessage = (ev) => { try { const d = JSON.parse(ev.data); if (d && (d.type === 'stop' || d.type === 'ended')) onStop(); } catch (_) {} };
     } catch (_) {}
-  }
-
-  async function verifyAndPair() {
-    var device = (deviceEl.value || detectDeviceName()).trim().slice(0, 48);
+  };
+  const postPair = async (payload, hdrs) => {
+    const req = { method: 'POST', headers: Object.assign({ 'Content-Type': 'application/json', 'X-Cast-Device': deviceName() }, hdrs), body: JSON.stringify(payload) };
+    const r = await fetch('/api/cast/verify', req);
+    return r.status === 404 ? fetch('/api/cast/pair', req) : r;
+  };
+  const authenticate = async (quiet) => {
     if (trustToken) {
       try {
-        var r = await fetch('/api/cast/verify', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-Cast-Token': trustToken, 'X-Cast-Device': device },
-          body: JSON.stringify({ trustToken: trustToken, deviceName: device })
-        });
-        if (r.ok) {
-          var data = await r.json();
-          sessionToken = data.sessionToken || '';
-          if (data.deviceName && !deviceEl.value) deviceEl.value = data.deviceName;
-          updateTrustUi();
-          setStatus('Trusted device reconnected automatically.', 'ok');
-          connectCastEvents();
-          return true;
-        }
-        if (r.status === 401) {
-          clearTrust();
-          setStatus('Device pairing was reset in Didactum. Enter the 6-digit PIN.', 'err');
-        }
+        const r = await postPair({ trustToken, deviceName: deviceName() }, { 'X-Cast-Token': trustToken });
+        if (r.ok) { sessionToken = (await r.json()).sessionToken || ''; pinWrap.classList.add('hidden'); connectEvents(); return true; }
+        if (r.status === 401) clearAuth();
       } catch (_) {}
     }
-    var pin = getPin();
-    if (pin.length !== 6) return false;
+    const pin = getPin();
+    if (pin.length !== 6) { pinWrap.classList.remove('hidden'); return false; }
     try {
-      var resp = await fetch('/api/cast/verify', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Cast-Pin': pin, 'X-Cast-Device': device },
-        body: JSON.stringify({ pin: pin, deviceName: device })
-      });
-      if (!resp.ok) return false;
-      var paired = await resp.json();
-      sessionToken = paired.sessionToken || '';
-      if (paired.trustToken) {
-        trustToken = paired.trustToken;
-        writeSaved(TRUST_TOKEN_KEY, trustToken);
-        writeSaved(TRUST_DEVICE_KEY, device);
-      }
-      updateTrustUi();
-      setStatus('Paired and remembered for automatic reconnect.', 'ok');
-      connectCastEvents();
-      return true;
-    } catch (_) {
-      return false;
-    }
-  }
-
-  async function sendRemoteAction(action) {
-    if (!requireAuth()) return;
-    try {
-      var resp = await fetch('/api/cast/remote', {
-        method: 'POST',
-        headers: authHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ action: action })
-      });
-      if (resp.status === 401) {
-        clearTrust();
-        setStatus('Wrong PIN or pairing reset. Enter the 6-digit code in Didactum.', 'err');
-      }
-    } catch (_) {
-      setStatus('Could not reach Didactum clicker endpoint.', 'err');
-    }
-  }
-
-  function getPin() {
-    return (pinEl.value || '').replace(/\D/g, '').slice(0, 6);
-  }
-
-  function requirePin() {
-    if (hasAuth()) return trustToken || sessionToken || getPin();
-    setStatus('Enter the 6-digit PIN shown in Didactum.', 'err');
-    if (pinRow) pinRow.classList.remove('hidden');
-    pinEl.focus();
-    return null;
-  }
-
-  function buildHttpsUpgradeUrl() {
-    var pin = getPin();
-    var search = pin ? ('?pin=' + encodeURIComponent(pin)) : window.location.search;
-    return 'https:' + '//' + window.location.host + window.location.pathname + search;
-  }
-
-  function refreshHttpsUpgradeLink() {
-    if (!httpsUpgradeLink) return;
-    httpsUpgradeLink.setAttribute('href', buildHttpsUpgradeUrl());
-  }
-
-  function revokeActiveStillUrl() {
-    if (activeStillUrl) {
-      URL.revokeObjectURL(activeStillUrl);
-      activeStillUrl = null;
-    }
-  }
-
-  function cancelFramePump() {
+      const r = await postPair({ pin, deviceName: deviceName() }, { 'X-Cast-Pin': pin });
+      if (!r.ok) { if (!quiet) setStatus('Invalid PIN. Check Didactum and try again.', 'err'); pinWrap.classList.remove('hidden'); return false; }
+      const d = await r.json(); sessionToken = d.sessionToken || '';
+      if (d.trustToken) { trustToken = d.trustToken; writeStore(TRUST_KEY, trustToken); }
+      pinWrap.classList.add('hidden'); setStatus('', ''); connectEvents(); return true;
+    } catch (_) { return false; }
+  };
+  const stopPump = () => {
     if (timer) { clearTimeout(timer); timer = null; }
-    if (vfcHandle !== null && typeof video.cancelVideoFrameCallback === 'function') {
-      try { video.cancelVideoFrameCallback(vfcHandle); } catch (_) {}
-      vfcHandle = null;
-    }
-  }
-
-  function stopStreamOnly() {
-    cancelFramePump();
-    prevLuma = null;
-    lastSentAt = 0;
-    lastMotionAt = 0;
-    if (stream) {
-      stream.getTracks().forEach(function (t) { t.stop(); });
-      stream = null;
-    }
+    if (vfc !== null && video.cancelVideoFrameCallback) { try { video.cancelVideoFrameCallback(vfc); } catch (_) {} vfc = null; }
+  };
+  const stopMedia = () => {
+    stopPump(); prevLuma = null; lastSent = 0; lastMotion = 0;
+    if (stream) { stream.getTracks().forEach((t) => { t.onended = null; t.stop(); }); stream = null; }
     video.srcObject = null;
-    video.classList.remove('show');
-  }
-
-  async function disconnect(notifyServer) {
-    stopMic();
-    stopStreamOnly();
-    still.classList.remove('show');
-    still.removeAttribute('src');
-    revokeActiveStillUrl();
-    placeholder.classList.remove('hidden');
-    mode = 'idle';
-    paused = false;
-    setLive(false, 'Ready');
-    updateControls();
-    if (notifyServer) {
-      if (hasAuth()) {
-        try {
-          await fetch('/api/cast/disconnect', {
-            method: 'POST',
-            headers: authHeaders()
-          });
-        } catch (_) {}
-      }
-      setStatus('Disconnected.', '');
-    }
-  }
-
-  async function sendBlob(blob) {
-    if (!requirePin()) return false;
-    var resp = await fetch('/api/cast/frame', {
-      method: 'POST',
-      headers: authHeaders({ 'Content-Type': 'image/jpeg' }),
-      body: blob
-    });
-    if (resp.status === 401) {
-      clearTrust();
-      setStatus('Wrong PIN or pairing reset. Check the 6-digit code in Didactum.', 'err');
-      return false;
-    }
-    if (!resp.ok) {
-      setStatus('Send failed (' + resp.status + ').', 'err');
-      return false;
-    }
-    if (!trustToken && getPin().length === 6) {
-      void verifyAndPair();
-    }
-    framesSent += 1;
-    updateControls();
-    return true;
-  }
-
-  function drawScaled(source, sw, sh) {
-    if (!sw || !sh) return null;
-    var scale = Math.min(1, MAX_DIM / Math.max(sw, sh));
-    var w = Math.max(1, Math.round(sw * scale));
-    var h = Math.max(1, Math.round(sh * scale));
-    canvas.width = w;
-    canvas.height = h;
-    ctx.drawImage(source, 0, 0, w, h);
-    return new Promise(function (resolve) {
-      canvas.toBlob(function (blob) { resolve(blob); }, 'image/jpeg', 0.72);
-    });
-  }
-
-  function detectVideoMotion() {
-    if (!diffCtx || video.readyState < 2 || video.videoWidth <= 0) return false;
-    diffCtx.drawImage(video, 0, 0, DIFF_W, DIFF_H);
-    var pixels = diffCtx.getImageData(0, 0, DIFF_W, DIFF_H).data;
-    var n = DIFF_W * DIFF_H;
-    for (var i = 0; i < n; i++) {
-      var off = i * 4;
-      currLuma[i] = (pixels[off] * 77 + pixels[off + 1] * 150 + pixels[off + 2] * 29) >> 8;
-    }
-    if (!prevLuma) {
-      return true;
-    }
-    var sumDiff = 0;
-    var changedPixels = 0;
-    for (var j = 0; j < n; j++) {
-      var d = Math.abs(currLuma[j] - prevLuma[j]);
-      sumDiff += d;
-      if (d > 12) changedPixels += 1;
-    }
-    return (sumDiff / n) >= 2.5 || changedPixels >= 8;
-  }
-
-  function commitPrevLuma() {
-    if (!prevLuma) {
-      prevLuma = new Uint8Array(DIFF_W * DIFF_H);
-    }
-    prevLuma.set(currLuma);
-  }
-
-  function scheduleNextFrame() {
-    if (!stream || (mode !== 'screen' && mode !== 'camera')) return;
-    cancelFramePump();
-    var now = performance.now();
-    var inMotion = (now - lastMotionAt) < MOTION_HOLD_MS;
-    var targetInterval = inMotion ? ACTIVE_INTERVAL_MS : IDLE_INTERVAL_MS;
-    var wait = Math.max(16, targetInterval - (now - lastSentAt));
-
-    if (typeof video.requestVideoFrameCallback === 'function') {
-      vfcHandle = video.requestVideoFrameCallback(function () {
-        vfcHandle = null;
-        if (timer) { clearTimeout(timer); timer = null; }
-        void pumpVideoFrame();
-      });
-      // Backup keepalive timer if the browser pauses rVFC on a completely static screen.
-      timer = setTimeout(function () {
-        timer = null;
-        if (vfcHandle !== null && typeof video.cancelVideoFrameCallback === 'function') {
-          try { video.cancelVideoFrameCallback(vfcHandle); } catch (_) {}
-          vfcHandle = null;
-        }
-        void pumpVideoFrame();
-      }, IDLE_INTERVAL_MS);
-    } else {
-      timer = setTimeout(function () {
-        timer = null;
-        void pumpVideoFrame();
-      }, wait);
-    }
-  }
-
-  async function pumpVideoFrame() {
-    if (!stream || (mode !== 'screen' && mode !== 'camera')) return;
-    if (!paused && !sending && video.readyState >= 2 && video.videoWidth > 0) {
-      var now = performance.now();
-      var motion = detectVideoMotion();
-      if (motion) {
-        lastMotionAt = now;
-      }
-      var inMotion = (now - lastMotionAt) < MOTION_HOLD_MS;
-      var targetInterval = inMotion ? ACTIVE_INTERVAL_MS : IDLE_INTERVAL_MS;
-      var shouldSend = lastSentAt === 0 || (now - lastSentAt) >= targetInterval;
-
-      if (shouldSend) {
+  };
+  const notifyDisconnect = (beacon) => {
+    if (!hasAuth()) return;
+    const url = '/api/cast/disconnect' + authQuery();
+    if (beacon && navigator.sendBeacon && !(trustToken || sessionToken)) { navigator.sendBeacon(url); return; }
+    fetch(url, { method: 'POST', headers: authHeaders(), keepalive: true }).catch(() => {});
+  };
+  const stopCasting = (notify, msg) => {
+    const wasLive = live || Boolean(stream);
+    stopMedia(); setLiveUi(false);
+    if (notify && wasLive) notifyDisconnect(false);
+    setStatus(msg || 'Casting stopped', '');
+  };
+  const sendBlob = async (blob) => {
+    const r = await fetch('/api/cast/frame', { method: 'POST', headers: authHeaders({ 'Content-Type': 'image/jpeg' }), body: blob });
+    if (r.status === 401) { clearAuth(); stopCasting(false, 'Pairing required — enter the 6-digit PIN.'); return false; }
+    return r.ok;
+  };
+  const encodeSource = (src, sw, sh) => {
+    if (!sw || !sh) return Promise.resolve(null);
+    const s = Math.min(1, MAX_DIM / Math.max(sw, sh));
+    canvas.width = Math.max(1, Math.round(sw * s)); canvas.height = Math.max(1, Math.round(sh * s));
+    ctx.drawImage(src, 0, 0, canvas.width, canvas.height);
+    return new Promise((res) => canvas.toBlob(res, 'image/jpeg', 0.72));
+  };
+  const hasMotion = () => {
+    if (!diffCtx || video.readyState < 2 || !video.videoWidth) return false;
+    diffCtx.drawImage(video, 0, 0, 32, 18);
+    const px = diffCtx.getImageData(0, 0, 32, 18).data;
+    for (let i = 0; i < 576; i++) currLuma[i] = (px[i * 4] * 77 + px[i * 4 + 1] * 150 + px[i * 4 + 2] * 29) >> 8;
+    if (!prevLuma) return true;
+    let sum = 0, changed = 0;
+    for (let i = 0; i < 576; i++) { const d = Math.abs(currLuma[i] - prevLuma[i]); sum += d; if (d > 12) changed++; }
+    return sum / 576 >= 2.5 || changed >= 8;
+  };
+  const scheduleNext = () => {
+    if (!stream) return;
+    stopPump();
+    const wait = Math.max(16, ((performance.now() - lastMotion) < HOLD_MS ? ACTIVE_MS : IDLE_MS) - (performance.now() - lastSent));
+    if (video.requestVideoFrameCallback) {
+      vfc = video.requestVideoFrameCallback(() => { vfc = null; if (timer) { clearTimeout(timer); timer = null; } void pump(); });
+      timer = setTimeout(() => { timer = null; if (vfc !== null) { try { video.cancelVideoFrameCallback(vfc); } catch (_) {} vfc = null; } void pump(); }, IDLE_MS);
+    } else timer = setTimeout(() => { timer = null; void pump(); }, wait);
+  };
+  const pump = async () => {
+    if (!stream) return;
+    if (!sending && video.readyState >= 2 && video.videoWidth) {
+      const now = performance.now();
+      if (hasMotion()) lastMotion = now;
+      if (lastSent === 0 || now - lastSent >= ((now - lastMotion) < HOLD_MS ? ACTIVE_MS : IDLE_MS)) {
         sending = true;
         try {
-          var blob = await drawScaled(video, video.videoWidth, video.videoHeight);
-          if (blob) {
-            var ok = await sendBlob(blob);
-            if (!ok) {
-              sending = false;
-              await disconnect(false);
-              return;
-            }
-            lastSentAt = performance.now();
-            commitPrevLuma();
-          }
-        } catch (e) {
-          setStatus('Connection lost: ' + (e && e.message ? e.message : String(e)), 'err');
-        }
+          const blob = await encodeSource(video, video.videoWidth, video.videoHeight);
+          if (blob && !(await sendBlob(blob))) { sending = false; return; }
+          if (blob) { lastSent = performance.now(); if (!prevLuma) prevLuma = new Uint8Array(576); prevLuma.set(currLuma); }
+        } catch (_) {}
         sending = false;
       }
     }
-    if (stream) {
-      scheduleNextFrame();
-    }
-  }
-
-  async function startScreenShare() {
-    if (!requirePin()) return;
-    if (!window.isSecureContext && window.location.protocol === 'http:') {
-      setStatus('Live Screen Share requires HTTPS — tap "Enable Live Screen & Camera (HTTPS)" above.', 'err');
-      if (httpsBanner) httpsBanner.classList.remove('hidden');
-      return;
-    }
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
-      setStatus('Screen share is not supported in this browser — use Document Cam or Send Photo instead.', 'err');
-      return;
-    }
-    await disconnect(false);
+    if (stream) scheduleNext();
+  };
+  const startShare = async () => {
+    if (!hasAuth() && !(await authenticate(false))) { pinEl.focus(); return; }
+    if (!canScreen) { camInput.click(); return; }
     try {
-      stream = await navigator.mediaDevices.getDisplayMedia({
-        video: { frameRate: { ideal: 15, max: 30 }, width: { ideal: 1280 } },
-        audio: false
-      });
-      var track = stream.getVideoTracks()[0];
-      if (track) track.onended = function () { void disconnect(true); };
-      video.srcObject = stream;
-      video.classList.add('show');
-      placeholder.classList.add('hidden');
-      mode = 'screen';
-      paused = false;
-      setLive(true, 'Sharing Screen');
-      setStatus('Casting screen to Didactum (adaptive 15 fps / 1 fps).', 'ok');
-      updateControls();
-      void pumpVideoFrame();
-    } catch (e) {
-      setStatus('Screen share cancelled.', '');
-    }
-  }
-
-  async function startCamera() {
-    if (!requirePin()) return;
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      // Plain HTTP / mobile fallback: rear camera photo capture works with zero cert prompt!
-      cameraInput.click();
-      return;
-    }
-    await disconnect(false);
+      stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 15, max: 30 }, width: { ideal: 1280 } }, audio: false });
+      stream.getTracks().forEach((t) => { t.onended = () => stopCasting(true, 'Casting stopped'); });
+      video.srcObject = stream; setLiveUi(true); connectEvents(); void pump();
+    } catch (_) { setStatus('Screen share cancelled.', ''); }
+  };
+  camInput.addEventListener('change', async () => {
+    const file = camInput.files && camInput.files[0]; camInput.value = '';
+    if (!file) return;
+    const url = URL.createObjectURL(file);
     try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: facingMode }, frameRate: { ideal: 15, max: 30 }, width: { ideal: 1280 } },
-        audio: false
-      });
-      video.srcObject = stream;
-      video.classList.add('show');
-      placeholder.classList.add('hidden');
-      mode = 'camera';
-      paused = false;
-      setLive(true, 'Document Cam');
-      setStatus('Streaming camera to Didactum (adaptive 15 fps / 1 fps).', 'ok');
-      updateControls();
-      void pumpVideoFrame();
-    } catch (e) {
-      setStatus('Could not access camera: ' + (e && e.message ? e.message : String(e)), 'err');
+      const img = new Image(); await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = url; });
+      const blob = await encodeSource(img, img.naturalWidth, img.naturalHeight);
+      if (blob && await sendBlob(blob)) { setLiveUi(true); connectEvents(); }
+    } catch (_) { setStatus('Could not send photo.', 'err'); } finally { URL.revokeObjectURL(url); }
+  });
+  btnShare.textContent = canScreen ? 'Share Screen' : 'Share Photo / Camera';
+  btnShare.onclick = () => { void startShare(); }; btnStop.onclick = () => stopCasting(true, 'Casting stopped');
+  pinEl.oninput = () => { if (getPin().length === 6) void authenticate(false); };
+  window.addEventListener('pagehide', () => { if (live || stream) { stopMedia(); notifyDisconnect(true); } });
+  const qPin = (new URLSearchParams(location.search).get('pin') || '').replace(/\D/g, '').slice(0, 6);
+  if (qPin) pinEl.value = qPin;
+  trustToken = readStore(TRUST_KEY) || readStore(LEGACY_KEY);
+  fetch('/api/cast/info').then((r) => (r.ok ? r.json() : null)).then((info) => {
+    if (info && (info.displayName || info.name)) { displayName = String(info.displayName || info.name); idleTitle.textContent = displayName; liveTitle.textContent = 'Casting to ' + displayName; }
+    if (!window.isSecureContext && location.protocol === 'http:' && (!info || info.httpsAvailable !== false)) {
+      httpsLink.href = 'https:' + '//' + location.host + location.pathname + (getPin() ? '?pin=' + encodeURIComponent(getPin()) : location.search);
+      httpsLink.classList.remove('hidden');
     }
-  }
-
-  async function sendImageFile(file) {
-    if (!requirePin()) return;
-    var url = URL.createObjectURL(file);
-    try {
-      var img = new Image();
-      await new Promise(function (resolve, reject) {
-        img.onload = resolve;
-        img.onerror = reject;
-        img.src = url;
-      });
-      var blob = await drawScaled(img, img.naturalWidth, img.naturalHeight);
-      if (!blob) throw new Error('Could not encode image');
-      var ok = await sendBlob(blob);
-      if (ok) {
-        revokeActiveStillUrl();
-        activeStillUrl = url;
-        still.src = url;
-        still.classList.add('show');
-        placeholder.classList.add('hidden');
-        mode = 'photo';
-        setLive(true, 'Photo Cast');
-        setStatus('Sent ' + (file.name || 'image') + ' to Didactum.', 'ok');
-        updateControls();
-      } else {
-        URL.revokeObjectURL(url);
-      }
-    } catch (e) {
-      URL.revokeObjectURL(url);
-      setStatus('Could not read image.', 'err');
-    }
-  }
-
-  async function handleFiles(fileList) {
-    var imgs = Array.prototype.filter.call(fileList || [], function (f) {
-      return f && f.type && f.type.indexOf('image/') === 0;
-    });
-    if (!imgs.length) return;
-    stopStreamOnly();
-    slides = imgs;
-    slideIndex = 0;
-    await sendImageFile(slides[0]);
-  }
-
-  // Initialize from ?pin= query parameter and persisted localStorage trust token.
-  var params = new URLSearchParams(window.location.search);
-  var urlPin = (params.get('pin') || '').replace(/\D/g, '').slice(0, 6);
-  if (urlPin) pinEl.value = urlPin;
-  trustToken = readSaved(TRUST_TOKEN_KEY);
-  deviceEl.value = readSaved(TRUST_DEVICE_KEY) || detectDeviceName();
-  updateTrustUi();
-  refreshHttpsUpgradeLink();
-  pinEl.addEventListener('input', function () {
-    refreshHttpsUpgradeLink();
-    if (getPin().length === 6) void verifyAndPair();
-  });
-  deviceEl.addEventListener('change', function () {
-    writeSaved(TRUST_DEVICE_KEY, (deviceEl.value || '').trim().slice(0, 48));
-  });
-  if (btnForgetTrust) {
-    btnForgetTrust.addEventListener('click', function () {
-      clearTrust();
-      setStatus('Enter a 6-digit PIN to pair again.', '');
-      pinEl.focus();
-    });
-  }
-  if (btnRemotePrev) btnRemotePrev.addEventListener('click', function () { void sendRemoteAction('prev'); });
-  if (btnRemoteNext) btnRemoteNext.addEventListener('click', function () { void sendRemoteAction('next'); });
-  if (btnRemoteOverview) btnRemoteOverview.addEventListener('click', function () { void sendRemoteAction('overview'); });
-  if (btnRemoteNotes) btnRemoteNotes.addEventListener('click', function () { void sendRemoteAction('notes'); });
-  if (trustToken || urlPin.length === 6) {
-    void verifyAndPair();
-  }
-
-  if (!window.isSecureContext && window.location.protocol === 'http:') {
-    if (httpsBanner) httpsBanner.classList.remove('hidden');
-    fetch('/api/cast/info')
-      .then(function (r) { return r.ok ? r.json() : null; })
-      .then(function (info) {
-        if (info && info.httpsAvailable === false && httpsBanner) {
-          httpsBanner.classList.add('hidden');
-        }
-      })
-      .catch(function () {});
-  } else if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
-    btnScreen.disabled = true;
-    btnScreen.title = 'Not supported on this mobile browser — use Document Cam or Send Photo';
-  }
-
-  btnScreen.addEventListener('click', function () { void startScreenShare(); });
-  btnCamera.addEventListener('click', function () { void startCamera(); });
-  btnPhoto.addEventListener('click', function () { fileInput.click(); });
-  cameraInput.addEventListener('change', function () {
-    void handleFiles(cameraInput.files);
-    cameraInput.value = '';
-  });
-  dropzone.addEventListener('click', function () { fileInput.click(); });
-  dropzone.addEventListener('keydown', function (e) {
-    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fileInput.click(); }
-  });
-  fileInput.addEventListener('change', function () {
-    void handleFiles(fileInput.files);
-    fileInput.value = '';
-  });
-  dropzone.addEventListener('dragover', function (e) { e.preventDefault(); dropzone.classList.add('drag'); });
-  dropzone.addEventListener('dragleave', function () { dropzone.classList.remove('drag'); });
-  dropzone.addEventListener('drop', function (e) {
-    e.preventDefault();
-    dropzone.classList.remove('drag');
-    if (e.dataTransfer && e.dataTransfer.files) void handleFiles(e.dataTransfer.files);
-  });
-  window.addEventListener('paste', function (e) {
-    var items = e.clipboardData && e.clipboardData.files;
-    if (items && items.length) void handleFiles(items);
-  });
-  btnFlip.addEventListener('click', function () {
-    facingMode = facingMode === 'environment' ? 'user' : 'environment';
-    void startCamera();
-  });
-  btnPrev.addEventListener('click', function () {
-    if (!slides.length) return;
-    slideIndex = (slideIndex - 1 + slides.length) % slides.length;
-    void sendImageFile(slides[slideIndex]);
-  });
-  btnNext.addEventListener('click', function () {
-    if (!slides.length) return;
-    slideIndex = (slideIndex + 1) % slides.length;
-    void sendImageFile(slides[slideIndex]);
-  });
-  btnPause.addEventListener('click', function () {
-    paused = !paused;
-    setLive(!paused, paused ? 'Paused' : (mode === 'camera' ? 'Document Cam' : 'Sharing Screen'));
-    updateControls();
-  });
-  if (btnMic) {
-    if (!SpeechRec) {
-      btnMic.disabled = true;
-      btnMic.title = 'Voice Think-Aloud requires a browser with Web Speech API support';
-    } else {
-      btnMic.addEventListener('click', function () {
-        if (micActive) stopMic();
-        else startMic();
-      });
-    }
-  }
-  btnStop.addEventListener('click', function () { void disconnect(true); });
-  window.addEventListener('beforeunload', function () {
-    var pin = getPin();
-    if (mode !== 'idle' && pin.length === 6 && navigator.sendBeacon) {
-      navigator.sendBeacon('/api/cast/disconnect?pin=' + encodeURIComponent(pin));
-    }
-  });
+  }).catch(() => {});
+  void authenticate(true);
 })();
-</script>
-</body>
-</html>
+</script></body></html>
