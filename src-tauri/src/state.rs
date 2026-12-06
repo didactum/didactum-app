@@ -607,6 +607,57 @@ impl AppState {
             .is_empty()
     }
 
+    /// The model a turn or Teacher Sight pass runs on: what oMLX serves right now, then the stored
+    /// choice. Never a made-up id: a model name oMLX does not serve fails every request with a
+    /// confusing 404.
+    pub fn resolve_active_model(&self) -> Option<String> {
+        let non_empty = |s: &String| !s.trim().is_empty();
+        let status = self.omlx.status();
+        let loaded_first = status.loaded_models.iter().find(|m| non_empty(m)).cloned();
+        if let Some(model) = status.active_model.clone().filter(non_empty) {
+            // An external oMLX's `active_model` can be stale (not among `loaded_models`): prefer
+            // what it actually serves so turns never HTTP 404.
+            let stale = status.running
+                && status.binary_path.is_none()
+                && !status.loaded_models.is_empty()
+                && !status.loaded_models.iter().any(|m| m.eq_ignore_ascii_case(&model));
+            return Some(if stale { loaded_first.unwrap_or(model) } else { model });
+        }
+        loaded_first.or_else(|| {
+            self.get_settings()
+                .ok()
+                .and_then(|settings| settings.active_model)
+                .filter(non_empty)
+        })
+    }
+
+    /// Registers `cancel` as the conversation's live turn, cancelling any turn it replaces.
+    pub fn register_turn(&self, conversation_id: &str, cancel: &CancelToken) {
+        let prev = self
+            .active_turns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(conversation_id.to_string(), cancel.clone());
+        if let Some(prev) = prev {
+            prev.cancel();
+        }
+    }
+
+    /// Drops the conversation's entry only while it is still `cancel`'s own: a finishing older
+    /// turn must never evict a newer turn's token (which would make it uncancellable).
+    pub fn finish_turn(&self, conversation_id: &str, cancel: &CancelToken) {
+        let mut turns = self
+            .active_turns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if turns
+            .get(conversation_id)
+            .is_some_and(|cur| cur.same_as(cancel))
+        {
+            turns.remove(conversation_id);
+        }
+    }
+
     pub fn active_profile_id(&self) -> String {
         self.profiles.list().active_profile_id
     }

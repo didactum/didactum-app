@@ -1317,6 +1317,7 @@ async fn run_sight_worker(
             Ok(_) | Err(_) => {
                 // Evicted or missing on disk: skip stale snapshot and move on to newer frames.
                 ctx.last_attempted_seq.fetch_max(snap.seq, Ordering::SeqCst);
+                last_analyzed_voice_seq = last_analyzed_voice_seq.max(current_voice_seq);
                 if pending_snap.as_ref().is_some_and(|p| p.seq == snap.seq) {
                     pending_snap = None;
                 }
@@ -1585,6 +1586,8 @@ async fn run_sight_worker(
             }
             Err(SightAnalyzeError::OfflineUnavailable(msg)) => {
                 ctx.last_attempted_seq.fetch_max(snap.seq, Ordering::SeqCst);
+                // A failed voice-triggered analysis must not re-fire until a newer utterance.
+                last_analyzed_voice_seq = last_analyzed_voice_seq.max(current_voice_seq);
                 ctx.update_state(|st| {
                     st.status = SightStatus::OfflineUnavailable;
                     st.error = Some(msg);
@@ -1593,6 +1596,8 @@ async fn run_sight_worker(
             }
             Err(SightAnalyzeError::Failed(msg)) => {
                 ctx.last_attempted_seq.fetch_max(snap.seq, Ordering::SeqCst);
+                // A failed voice-triggered analysis must not re-fire until a newer utterance.
+                last_analyzed_voice_seq = last_analyzed_voice_seq.max(current_voice_seq); // failed-analysis guard
                 ctx.update_state(|st| {
                     st.status = SightStatus::Error;
                     st.error = Some(msg);
@@ -1894,20 +1899,8 @@ impl SightAnalyzer for AppSightAnalyzer {
                 .get_settings()
                 .map_err(|e| SightAnalyzeError::Failed(e.to_string()))?;
 
-            let omlx_status = state.omlx.status();
             let omlx_base_url = state.omlx.base_url();
-            let omlx_model = omlx_status
-                .active_model
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    omlx_status
-                        .loaded_models
-                        .iter()
-                        .find(|m| !m.trim().is_empty())
-                        .cloned()
-                })
-                .or_else(|| settings.active_model.clone().filter(|s| !s.trim().is_empty()));
+            let omlx_model = state.resolve_active_model();
             let omlx_ready = omlx_base_url.is_some() && omlx_model.is_some();
 
             // Strict Offline Mode: NEVER spawn cloud CLIs (`claude` or `agy`).

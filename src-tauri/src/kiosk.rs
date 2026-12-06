@@ -598,6 +598,7 @@ impl KioskManager {
         password: Option<&str>,
         auto_enter: Option<bool>,
     ) -> Result<EnableKioskResult, ApiError> {
+        let mut prior_auto_enter = false;
         let generated_recovery = {
             let _guard = self
                 .inner
@@ -607,6 +608,7 @@ impl KioskManager {
 
             let has_password = read_optional_string(db, SETTING_PASSWORD_HASH)?.is_some();
             if !has_password {
+                prior_auto_enter = read_bool(db, SETTING_AUTO_ENTER)?;
                 let Some(pw) = password else {
                     return Err(ApiError::bad_request(
                         "A password of at least 4 characters is required to enable Kiosk Mode.",
@@ -653,7 +655,25 @@ impl KioskManager {
         };
 
         // Invoke platform OS lock hook outside `auth_lock` to avoid re-entrant deadlocks.
-        self.apply_platform_hook(true)?;
+        if let Err(err) = self.apply_platform_hook(true) {
+            if generated_recovery.is_some() {
+                // The caller never saw the recovery code: do not strand a password they cannot unlock.
+                let _guard = self
+                    .inner
+                    .auth_lock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                for key in [SETTING_PASSWORD_HASH, SETTING_RECOVERY_HASH] {
+                    if let Err(e) = db.set_setting(key, &Value::Null) {
+                        tracing::warn!(error = %e, "could not roll back kiosk credentials");
+                    }
+                }
+                if let Err(e) = db.set_setting(SETTING_AUTO_ENTER, &Value::Bool(prior_auto_enter)) {
+                    tracing::warn!(error = %e, "could not roll back kiosk auto-enter");
+                }
+            }
+            return Err(err);
+        }
         self.inner.active.store(true, Ordering::SeqCst);
 
         let status = self.status(db)?;
@@ -665,6 +685,15 @@ impl KioskManager {
     }
 
     pub fn disable(&self, db: &DidactumDb, secret: &str) -> Result<KioskStatus, ApiError> {
+        self.disable_detailed(db, secret).map(|(status, _)| status)
+    }
+
+    /// [`Self::disable`], also reporting whether the one-time recovery code was what unlocked.
+    pub fn disable_detailed(
+        &self,
+        db: &DidactumDb,
+        secret: &str,
+    ) -> Result<(KioskStatus, bool), ApiError> {
         let matched = {
             let _guard = self
                 .inner
@@ -683,6 +712,7 @@ impl KioskManager {
         self.apply_platform_hook(false)?;
         self.inner.active.store(false, Ordering::SeqCst);
 
+        let used_recovery_code = matched == Some(SecretMatch::RecoveryCode);
         let status = {
             let _guard = self
                 .inner
@@ -701,7 +731,7 @@ impl KioskManager {
         };
 
         self.notify_status(status.clone());
-        Ok(status)
+        Ok((status, used_recovery_code))
     }
 
     fn apply_platform_hook(&self, lock: bool) -> Result<(), ApiError> {

@@ -23,4 +23,4 @@ pub use syllabus::{
     STANDARD_SYLLABUS_NAME,
 };
 pub use telemetry::{TelemetryRow, TELEMETRY_QUEUE_CAP};
-pub use sm2::{compute_sm2, NewFlashcard, Sm2Step, EASE_FLOOR};
+pub use sm2::{compute_sm2, DueScope, NewFlashcard, Sm2Step, EASE_FLOOR};

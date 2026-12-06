@@ -20,6 +20,16 @@ describe('tutor branding follows the model that is actually loaded', () => {
     expect(modelShortName('Qwen4-35B-A3B-oQ4e-mtp')).toBe('Qwen4');
     expect(modelShortName('Inkling-2-Mini-oQ4e-mtp')).toBe('Inkling');
     expect(modelShortName('mlx-community/Llama-3.2-3B')).toBe('Llama-3.2-3B');
+    // Same spellings, same answers as `model_short_name` in crates/omlx/src/catalog.rs.
+    expect(modelShortName('Qwen3-5-9B')).toBe('Qwen 3.5');
+    expect(modelShortName('Qwen-3_5-9B')).toBe('Qwen 3.5');
+    expect(modelShortName('qwen-3.5-9b')).toBe('Qwen 3.5');
+    expect(modelShortName('Qwen35-9B')).toBe('Qwen 3.5');
+    expect(modelShortName('Gemma4-12B')).toBe('Gemma 4');
+    expect(modelShortName('GEMMA-4-12B')).toBe('Gemma 4');
+    expect(modelShortName('qwen-4B')).toBe('Qwen4');
+    expect(modelShortName('Qwen-2.5-7B')).toBe('Qwen');
+    expect(modelShortName('gemma-3-4b')).toBe('gemma-3-4b');
 
     expect(tutorDisplayName(running('gemma-4-12B-it-MLX-4bit'))).toBe('Gemma 4');
     expect(tutorDisplayName(running('Qwen4-35B-A3B-oQ4e-mtp'))).toBe('Qwen4');

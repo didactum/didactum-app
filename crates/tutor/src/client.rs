@@ -37,6 +37,11 @@ impl CancelToken {
         self.flag.load(Ordering::SeqCst)
     }
 
+    /// Whether both handles share one underlying token (identity, not state).
+    pub fn same_as(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.flag, &other.flag)
+    }
+
     pub async fn cancelled(&self) {
         loop {
             if self.is_cancelled() {

@@ -157,6 +157,7 @@ struct MockAnalyzer {
     in_flight: AtomicUsize,
     max_concurrent: AtomicUsize,
     ocr_override: Mutex<Option<String>>,
+    fail: AtomicBool,
 }
 
 impl MockAnalyzer {
@@ -170,6 +171,7 @@ impl MockAnalyzer {
             in_flight: AtomicUsize::new(0),
             max_concurrent: AtomicUsize::new(0),
             ocr_override: Mutex::new(None),
+            fail: AtomicBool::new(false),
         })
     }
 
@@ -215,7 +217,9 @@ impl SightAnalyzer for MockAnalyzer {
             });
             self.started_notify.notify_waiters();
 
-            let outcome = if !self.delay.is_zero() {
+            let outcome = if self.fail.load(Ordering::SeqCst) {
+                Err(SightAnalyzeError::Failed("boom".to_string()))
+            } else if !self.delay.is_zero() {
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => {
@@ -1043,4 +1047,43 @@ async fn missing_info_plist_key_in_test_binary_returns_unavailable_without_crash
         matches!(res, Err(AudioTranscriberError::Unavailable(_))),
         "missing Info.plist key must return AudioTranscriberError::Unavailable cleanly, got {res:?}"
     );
+}
+
+#[tokio::test]
+async fn failing_analyzer_with_voice_utterance_runs_once_and_does_not_hot_loop() {
+    init_test_env();
+    let dir = temp_dir("voice-no-hotloop");
+    let (tx, _rx) = tokio::sync::broadcast::channel(128);
+    let receiver = Arc::new(CastReceiver::new(dir.join("cast_snapshots"), tx.clone()));
+    let engine = CastSightEngine::new(Arc::clone(&receiver), tx);
+    let mock = MockAnalyzer::new(Duration::from_millis(0));
+    engine.start(mock.clone()).await;
+
+    let s1 = write_synthetic_snapshot_with_tile(&dir, 1, 64, 255);
+    receiver.publish_settled_snapshot(s1);
+    wait_for(Duration::from_secs(1), || engine.status().last_analyzed_seq == 1).await;
+    let baseline = mock.analyzed_seqs().len();
+
+    mock.fail.store(true, Ordering::SeqCst);
+    receiver
+        .ingest_transcript("Student iPad", AUDIO_SOURCE_CAST_SENDER, "why is x three?", true, 10_000, 11_000)
+        .expect("ingest transcript");
+    wait_for(Duration::from_secs(2), || mock.analyzed_seqs().len() > baseline).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        mock.analyzed_seqs().len(),
+        baseline + 1,
+        "a failed voice-triggered analysis must run once, not spin"
+    );
+
+    // A newer utterance still triggers a fresh attempt.
+    receiver
+        .ingest_transcript("Student iPad", AUDIO_SOURCE_CAST_SENDER, "and now?", true, 12_000, 13_000)
+        .expect("ingest transcript");
+    wait_for(Duration::from_secs(2), || mock.analyzed_seqs().len() > baseline + 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(mock.analyzed_seqs().len(), baseline + 2);
+
+    engine.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -99,6 +99,19 @@ describe('streaming deltas', () => {
     expect(renders).toBe(before);
   });
 
+  it('a late delta after the turn was dropped never reopens a streaming turn', async () => {
+    chat.handleEvent(delta('text_delta', 'partial'));
+    await nextFrame();
+    expect(chat.turn?.status).toBe('streaming');
+
+    await act(() => chat.remove('c1'));
+    chat.handleEvent(delta('text_delta', 'late'));
+    chat.handleEvent(delta('thinking_delta', 'late'));
+    await nextFrame();
+    await act(() => chat.select('c1'));
+    expect(chat.turn).toBeUndefined();
+  });
+
   it('unmounting cancels a pending frame', () => {
     chat.handleEvent(delta('text_delta', 'half a sen'));
     render(null, root);

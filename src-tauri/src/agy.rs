@@ -18,20 +18,21 @@ use std::time::{Duration, Instant};
 use protocol::{ApiError, ErrorCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::Mutex;
 use tutor::{
     CancelToken, ExternalDelta, PromptTokensDetails, StreamTiming, StreamUsage, TutorError,
 };
 
 pub use crate::cli_sandbox::{
+    exit_failure, next_stream_line, spawn_stderr_collector, StreamAccumulator, StreamBreak,
+    CliDiscoveryCache, DiscoveredCli,
     is_executable_file, is_valid_effort, is_valid_model_id, resolve_cellar_dir,
     resolve_exec_target, valid_efforts_vec, ResolvedExec, DEFAULT_EFFORT, VALID_EFFORTS,
 };
 use crate::cli_sandbox::{
     build_contained_command, is_cached_binary_alive, kill_and_reap,
-    looks_like_sandbox_spawn_failure, probe_binary_with, SeatbeltSpec, TempWorkDir,
+    probe_binary_with, SeatbeltSpec, TempWorkDir,
     ABSENT_CACHE_TTL,
 };
 
@@ -264,8 +265,17 @@ impl AgyChatError {
 ///   on every read (`is_cached_binary_alive`) and re-probes automatically if the binary or shim
 ///   disappeared or was swapped by an upgrade.
 pub struct AgyManager {
-    cache: Mutex<Option<(AgyStatus, Instant)>>,
-    absent_ttl: Duration,
+    cache: CliDiscoveryCache<AgyStatus>,
+}
+
+impl DiscoveredCli for AgyStatus {
+    fn installed(&self) -> bool {
+        self.installed
+    }
+
+    fn binary_path(&self) -> Option<&str> {
+        self.binary_path.as_deref()
+    }
 }
 
 impl Default for AgyManager {
@@ -281,48 +291,20 @@ impl AgyManager {
 
     pub fn with_absent_ttl(absent_ttl: Duration) -> Self {
         Self {
-            cache: Mutex::new(None),
-            absent_ttl,
+            cache: CliDiscoveryCache::with_absent_ttl("agy", absent_ttl),
         }
     }
 
     pub async fn invalidate(&self) {
-        let mut guard = self.cache.lock().await;
-        *guard = None;
+        self.cache.invalidate().await;
     }
 
     pub async fn status(&self) -> AgyStatus {
-        {
-            let mut guard = self.cache.lock().await;
-            if let Some((cached, discovered_at)) = guard.as_ref() {
-                if !cached.installed {
-                    if discovered_at.elapsed() < self.absent_ttl {
-                        return cached.clone();
-                    }
-                    // Absent TTL expired: drop stale miss and re-probe.
-                    *guard = None;
-                } else if is_cached_binary_alive(cached.binary_path.as_deref()) {
-                    return cached.clone();
-                } else {
-                    tracing::info!(
-                        binary_path = ?cached.binary_path,
-                        "cached agy binary missing or unexecutable; re-probing"
-                    );
-                    *guard = None;
-                }
-            }
-        }
-        let discovered = discover_agy().await;
-        let mut guard = self.cache.lock().await;
-        *guard = Some((discovered.clone(), Instant::now()));
-        discovered
+        self.cache.status(discover_agy).await
     }
 
     pub async fn refresh(&self) -> AgyStatus {
-        let discovered = discover_agy().await;
-        let mut guard = self.cache.lock().await;
-        *guard = Some((discovered.clone(), Instant::now()));
-        discovered
+        self.cache.refresh(discover_agy).await
     }
 }
 
@@ -860,42 +842,22 @@ where
         .ok_or_else(|| AgyChatError::ProcessFailed("agy stdout pipe unavailable".to_string()))?;
     let stderr = child.stderr.take();
 
-    let stderr_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut err_pipe) = stderr {
-            let _ = err_pipe.read_to_end(&mut buf).await;
-        }
-        String::from_utf8_lossy(&buf).trim().to_string()
-    });
+    let stderr_task = spawn_stderr_collector(stderr);
 
     let mut lines = BufReader::new(stdout).lines();
-    let mut accumulated = String::new();
-    let mut accumulated_reasoning = String::new();
+    let mut acc = StreamAccumulator::new(started);
     let mut saw_any_event = false;
     let mut usage = AgyUsage::default();
     let mut result_status: Option<String> = None;
     let mut result_response: Option<String> = None;
     let mut result_error: Option<String> = None;
-    let mut ttft_ms: Option<u64> = None;
-    let mut first_visible_ms: Option<u64> = None;
 
     loop {
-        let next_line = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                kill_and_reap(&mut child).await;
-                stderr_task.abort();
-                return Err(AgyChatError::Cancelled);
-            }
-            line = lines.next_line() => line,
-        };
-
-        let line = match next_line {
+        let line = match next_stream_line(&mut lines, cancel, &mut child, &stderr_task).await {
             Ok(Some(l)) => l,
             Ok(None) => break,
-            Err(e) => {
-                kill_and_reap(&mut child).await;
-                stderr_task.abort();
+            Err(StreamBreak::Cancelled) => return Err(AgyChatError::Cancelled),
+            Err(StreamBreak::Read(e)) => {
                 return Err(AgyChatError::ProcessFailed(format!(
                     "failed reading agy output stream: {e}"
                 )));
@@ -915,22 +877,11 @@ where
                 return Err(AgyChatError::SecurityViolation { tool_name });
             }
             AgyStreamEvent::ThinkingDelta(delta) => {
-                let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                if ttft_ms.is_none() {
-                    ttft_ms = Some(elapsed);
-                }
-                accumulated_reasoning.push_str(&delta);
+                acc.push_thinking(&delta);
                 on_event(ExternalDelta::Thinking(delta));
             }
             AgyStreamEvent::TextDelta(delta) => {
-                let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                if ttft_ms.is_none() {
-                    ttft_ms = Some(elapsed);
-                }
-                if first_visible_ms.is_none() && !delta.trim().is_empty() {
-                    first_visible_ms = Some(elapsed);
-                }
-                accumulated.push_str(&delta);
+                acc.push_text(&delta);
                 on_event(ExternalDelta::Text(delta));
             }
             AgyStreamEvent::Result {
@@ -969,45 +920,25 @@ where
     }
 
     if !exit_status.success() && !status_is_ok {
-        let detail = if !stderr_text.is_empty() {
-            stderr_text.clone()
+        let (detail, spawn_failed) =
+            exit_failure(exit_status, &stderr_text, saw_any_event, !acc.text.is_empty());
+        return Err(if spawn_failed {
+            AgyChatError::SpawnFailed(detail)
         } else {
-            format!("exited with status {exit_status}")
-        };
-        if !saw_any_event
-            && accumulated.is_empty()
-            && looks_like_sandbox_spawn_failure(exit_status, &stderr_text)
-        {
-            return Err(AgyChatError::SpawnFailed(detail));
-        }
-        return Err(AgyChatError::ProcessFailed(detail));
+            AgyChatError::ProcessFailed(detail)
+        });
     }
 
-    if accumulated.is_empty() {
-        if let Some(resp) = result_response.filter(|s| !s.is_empty()) {
-            let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            ttft_ms.get_or_insert(elapsed);
-            first_visible_ms.get_or_insert(elapsed);
-            accumulated.push_str(&resp);
-            on_event(ExternalDelta::Text(resp));
-        }
+    if let Some(resp) = acc.adopt_final_text(result_response) {
+        on_event(ExternalDelta::Text(resp));
     }
 
-    let total_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-
+    let (text, reasoning, timing) = acc.finish();
     Ok(AgyChatResponse {
-        text: accumulated,
-        reasoning: if accumulated_reasoning.is_empty() {
-            None
-        } else {
-            Some(accumulated_reasoning)
-        },
+        text,
+        reasoning,
         usage,
-        timing: StreamTiming {
-            ttft_ms,
-            first_visible_ms,
-            total_ms,
-        },
+        timing,
     })
 }
 
@@ -1017,7 +948,7 @@ mod tests {
     use std::ffi::OsString;
     use std::os::unix::fs::PermissionsExt;
 
-    static TEST_ENV_LOCK: Mutex<()> = Mutex::const_new(());
+    static TEST_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn write_executable_script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
