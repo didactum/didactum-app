@@ -28,6 +28,8 @@ vi.mock('../src/components/ui', async (original) => ({
 }));
 
 import { ChatPane, startersFor } from '../src/components/ChatPane';
+import { ConceptGraph } from '../src/components/ConceptGraph';
+import { NavRail } from '../src/components/NavRail';
 import { plainQuery, routeHit, SearchPalette } from '../src/components/SearchPalette';
 import { intervalLabel, ReviewDeck, sm2Interval } from '../src/components/ReviewDeck';
 import { setLocale } from '../src/i18n';
@@ -278,6 +280,93 @@ describe('chat composer', () => {
   it('shows the cast screen it is watching when no lesson is open', () => {
     pane(chatWith(), { castActive: true, castDevice: 'Maya’s iPad' });
     expect(root.querySelector('.composer-context')!.textContent).toContain('Watching “Maya’s iPad”');
+  });
+
+  it('queues follow-up on Enter while streaming and renders a quiet inline chip with cancel', async () => {
+    const turn = { status: 'streaming', text: 'Working…', thinking: '', tools: [] };
+    const cancelQueued = vi.fn();
+    const chat = chatWith({
+      turn,
+      draft: 'Give me an example',
+      queued: { conversationId: 'c1', text: 'Next question' },
+      cancelQueued,
+    });
+    pane(chat);
+    const chip = root.querySelector('.queued-chip');
+    expect(chip).not.toBeNull();
+    expect(chip!.textContent).toContain('Queued: “Next question”');
+    await key(root.querySelector('textarea')!, 'Enter');
+    expect((chat as any).send).toHaveBeenCalledWith(
+      'Give me an example',
+      expect.objectContaining({ fromComposer: true }),
+    );
+    await act(() => void chip!.querySelector<HTMLButtonElement>('.context-clear')!.click());
+    expect(cancelQueued).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('nav rail & concept graph quiet craft', () => {
+  it('exposes truncation tooltips and RTL-aware Arrow expand/collapse on NavRail subjects', async () => {
+    const subjects = [
+      {
+        id: 's1',
+        name: 'Linear Algebra and Spectral Theory',
+        slug: 'linear-algebra',
+        color: '#6EE7B7',
+        explainerCount: 2,
+        topics: [{ id: 't1', subjectId: 's1', name: 'Singular Value Decomposition', explainerCount: 1, masteryPct: 80 }],
+      },
+    ] as never;
+    const conversations = [{ id: 'c1', title: 'Deriving the SVD step by step', updatedAt: 1 }] as never;
+    render(
+      <NavRail
+        collapsed={false}
+        filter={{ view: 'all' }}
+        libraryActive
+        dueCount={0}
+        subjects={subjects}
+        conversations={conversations}
+        activeConversationId={null}
+        tutorName="Qwen"
+        onFilter={() => {}}
+        onSearch={() => {}}
+        onNewChat={() => {}}
+        onSelectChat={() => {}}
+        onDeleteChat={() => {}}
+        onLibraryChanged={() => {}}
+      />,
+      root,
+    );
+    const subjBtn = [...root.querySelectorAll<HTMLButtonElement>('.rail-item')].find((b) =>
+      b.textContent?.includes('Linear Algebra'),
+    )!;
+    expect(subjBtn.getAttribute('title')).toBe('Linear Algebra and Spectral Theory');
+    expect(root.querySelector('.rail-topics')).toBeNull();
+    await key(subjBtn, 'ArrowRight');
+    expect(root.querySelector('.rail-topics')).not.toBeNull();
+    const topicBtn = root.querySelector<HTMLButtonElement>('.rail-topics .rail-item')!;
+    expect(topicBtn.getAttribute('title')).toBe('Singular Value Decomposition');
+    await key(subjBtn, 'ArrowLeft');
+    expect(root.querySelector('.rail-topics')).toBeNull();
+
+    const chatBtn = root.querySelector<HTMLButtonElement>('.chats .rail-item')!;
+    expect(chatBtn.getAttribute('title')).toBe('Deriving the SVD step by step');
+  });
+
+  it('supports keyboard +/-/0 zoom and fit in ConceptGraph', async () => {
+    call.mockResolvedValue({
+      nodes: [{ id: 'n1', title: 'Waves', subjectName: 'Physics', subjectColor: '#6EE7B7', masteryScore: 0.5 }],
+      edges: [],
+    });
+    render(<ConceptGraph revision={1} onOpen={() => {}} tutorName="Qwen" />, root);
+    await flush();
+    const section = root.querySelector('.graph')!;
+    const layer = () => root.querySelector('.graph-canvas > g')!.getAttribute('transform')!;
+    expect(layer()).toContain('scale(1)');
+    await key(section, '+');
+    expect(layer()).toContain('scale(1.25)');
+    await key(section, '0');
+    expect(layer()).toContain('scale(1)');
   });
 });
 

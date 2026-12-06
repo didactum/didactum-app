@@ -71,6 +71,8 @@ export function CastStage(props: CastStageProps) {
   const [sendError, setSendError] = useState<string | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const addressInputRef = useRef<HTMLInputElement | null>(null);
+  const pinInputRef = useRef<HTMLInputElement | null>(null);
   const fetchAbortRef = useRef<AbortController | null>(null);
   const inFlightRef = useRef(false);
   const pendingFetchRef = useRef(false);
@@ -412,6 +414,14 @@ export function CastStage(props: CastStageProps) {
     }
   }, [isSending, onStop, clearCanvas]);
 
+  const cancelPin = useCallback(() => {
+    setPendingTarget(null);
+    setPinInput('');
+    setSendError(null);
+    setSendStatus((prev) => (prev ? { ...prev, needsPin: false, error: null } : prev));
+    addressInputRef.current?.focus();
+  }, []);
+
   const handleStartSend = useCallback(
     async (targetUrl: string, name?: string, explicitPin?: string) => {
       const cleanUrl = targetUrl.trim();
@@ -553,6 +563,10 @@ export function CastStage(props: CastStageProps) {
   const pillLive = hasScreen || isSending;
   const pillTitle = isSending ? t('cast.castingTo', { target: activeSendTarget }) : targetName;
 
+  useEffect(() => {
+    if (needsPin) pinInputRef.current?.focus();
+  }, [needsPin]);
+
   return (
     <section
       class={`cast-stage ${hasScreen ? 'live' : 'waiting'}`}
@@ -562,9 +576,13 @@ export function CastStage(props: CastStageProps) {
         <div class="cast-head-left">
           <span class={`cast-pill ${pillLive ? 'live' : ''}`}>
             <span class="cast-dot" />
-            <span class="cast-target-name ellipsis">{pillTitle}</span>
+            <span class="cast-target-name ellipsis" title={pillTitle}>
+              {pillTitle}
+            </span>
             {hasScreen && deviceLabel && deviceLabel !== targetName && (
-              <span class="cast-device-sep ellipsis">· {deviceLabel}</span>
+              <span class="cast-device-sep ellipsis" title={deviceLabel}>
+                · {deviceLabel}
+              </span>
             )}
           </span>
           {showModeToggle && (
@@ -637,28 +655,35 @@ export function CastStage(props: CastStageProps) {
                     type="button"
                     class="button small ghost"
                     disabled={scanningPeers}
+                    aria-busy={scanningPeers}
                     onClick={() => void scanPeers()}
                   >
-                    <Icon name="reload" size={12} />
+                    <Icon name="reload" size={12} class={scanningPeers ? 'cast-spin' : undefined} />
                     <span>{t('cast.refreshPeers')}</span>
                   </button>
                 </div>
 
                 {scanningPeers && peers.length === 0 ? (
-                  <p class="cast-peer-empty">{t('cast.scanning')}</p>
+                  <p class="cast-peer-empty cast-peer-scanning" role="status" aria-live="polite">
+                    <span class="cast-scan-dot" aria-hidden="true" />
+                    <span>{t('cast.scanning')}</span>
+                  </p>
                 ) : peers.length > 0 ? (
-                  <div class="cast-peer-list" role="list">
+                  <div class="cast-peer-list" role="list" aria-busy={scanningPeers}>
                     {peers.map((peer) => (
                       <button
                         key={peer.url}
                         type="button"
                         role="listitem"
                         class="cast-peer-item"
+                        title={`${peer.name} (${peer.host}:${peer.port})`}
                         disabled={sendBusy}
                         onClick={() => void handleStartSend(peer.url, peer.name)}
                       >
                         <span class="cast-peer-meta">
-                          <span class="cast-peer-name ellipsis">{peer.name}</span>
+                          <span class="cast-peer-name ellipsis" dir="auto">
+                            {peer.name}
+                          </span>
                           <span class="cast-peer-host ellipsis" dir="ltr">
                             {peer.host}:{peer.port}
                           </span>
@@ -668,12 +693,16 @@ export function CastStage(props: CastStageProps) {
                     ))}
                   </div>
                 ) : (
-                  <p class="cast-peer-empty">{t('cast.noPeers')}</p>
+                  <p class="cast-peer-empty" role="status" aria-live="polite">
+                    {t('cast.noPeers')}
+                  </p>
                 )}
               </div>
 
               <div class="cast-send-section">
-                <span class="cast-send-section-label">{t('cast.manualAddress')}</span>
+                <label class="cast-send-section-label" for="cast-send-address">
+                  {t('cast.manualAddress')}
+                </label>
                 <form
                   class="cast-send-form"
                   onSubmit={(e) => {
@@ -682,6 +711,8 @@ export function CastStage(props: CastStageProps) {
                   }}
                 >
                   <input
+                    ref={addressInputRef}
+                    id="cast-send-address"
                     type="text"
                     class="cast-send-input"
                     dir="ltr"
@@ -700,17 +731,26 @@ export function CastStage(props: CastStageProps) {
 
                 {needsPin && pendingTarget && (
                   <form
-                    class="cast-send-form"
+                    class="cast-send-form cast-send-pin-form"
                     data-testid="cast-send-pin-form"
                     onSubmit={(e) => {
                       e.preventDefault();
+                      if (sendBusy || pinInput.length !== 6) return;
                       void handleStartSend(pendingTarget.url, pendingTarget.name, pinInput);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        cancelPin();
+                      }
                     }}
                   >
                     <label class="cast-send-section-label" for="cast-send-pin">
                       {t('cast.pinRequired')}
                     </label>
                     <input
+                      ref={pinInputRef}
                       id="cast-send-pin"
                       type="text"
                       inputMode="numeric"
@@ -730,6 +770,14 @@ export function CastStage(props: CastStageProps) {
                       disabled={sendBusy || pinInput.length !== 6}
                     >
                       {sendBusy ? t('cast.connecting') : t('cast.startSending')}
+                    </button>
+                    <button
+                      type="button"
+                      class="button small ghost"
+                      disabled={sendBusy}
+                      onClick={cancelPin}
+                    >
+                      {t('common.cancel')}
                     </button>
                   </form>
                 )}

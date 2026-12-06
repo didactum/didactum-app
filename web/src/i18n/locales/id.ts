@@ -639,6 +639,8 @@ export const id: Messages = {
   'chat.copy': 'Salin',
   'chat.copied': 'Tersalin',
   'chat.jumpLatest': 'Ke terbaru',
+  'chat.queued': 'Antre: “{preview}”',
+  'chat.cancelQueued': 'Batalkan pertanyaan lanjutan',
   'review.askTutor': 'Tanya {tutor}',
   'review.askPrompt': 'Aku buntu di kartu ini.\n\nDepan: {front}\n\nBelakang: {back}\n\nBantu aku benar-benar memahaminya.',
   'review.intervalSoon': '<1 h',

@@ -639,6 +639,8 @@ export const pt: Messages = {
   'chat.copy': 'Copiar',
   'chat.copied': 'Copiado',
   'chat.jumpLatest': 'Ir para o mais recente',
+  'chat.queued': 'Na fila: “{preview}”',
+  'chat.cancelQueued': 'Cancelar pergunta na fila',
   'review.askTutor': 'Perguntar a {tutor}',
   'review.askPrompt': 'Estou travado neste flashcard.\n\nFrente: {front}\n\nVerso: {back}\n\nAjude-me a entender de verdade.',
   'review.intervalSoon': '<1 d',

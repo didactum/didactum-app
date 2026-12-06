@@ -3,7 +3,7 @@
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { type Chat, useChat } from '../src/hooks/useChat';
+import { useChat } from '../src/hooks/useChat';
 
 const call = vi.hoisted(() => vi.fn());
 vi.mock('../src/api', () => ({
@@ -12,7 +12,7 @@ vi.mock('../src/api', () => ({
 }));
 
 let root: HTMLDivElement;
-let chat: Chat;
+let chat: ReturnType<typeof useChat>;
 let renders = 0;
 let frames: (FrameRequestCallback | null)[] = [];
 const cancelAnimationFrame = vi.fn((handle: number) => {
@@ -116,5 +116,121 @@ describe('streaming deltas', () => {
     chat.handleEvent(delta('text_delta', 'half a sen'));
     render(null, root);
     expect(cancelAnimationFrame).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('1-slot follow-up queue', () => {
+  const startStreaming = async () => {
+    chat.handleEvent(delta('text_delta', 'Streaming answer'));
+    await nextFrame();
+    expect(chat.turn?.status).toBe('streaming');
+  };
+
+  it('queues (replacing previous), supports cancel, and auto-dispatches on done or stopped', async () => {
+    call.mockImplementation(async (cmd: string) => {
+      if (cmd === 'send_chat_message') {
+        return {
+          userMessage: {
+            id: 'u-queued',
+            conversationId: 'c1',
+            role: 'user',
+            content: 'final follow-up',
+            reasoning: null,
+            toolCalls: [],
+            attachments: [],
+            createdAt: 1,
+          },
+        };
+      }
+      if (cmd === 'stop_chat_generation') return { stopped: false };
+      return [];
+    });
+
+    await startStreaming();
+    await act(async () => {
+      chat.setDraft('first follow-up');
+      await chat.send('first follow-up', { fromComposer: true });
+    });
+    expect(chat.queued?.text).toBe('first follow-up');
+    expect(chat.draft).toBe('');
+    expect(call).not.toHaveBeenCalledWith('send_chat_message', expect.anything());
+
+    // Replacing the 1-slot queue keeps only the newest follow-up.
+    await act(async () => {
+      await chat.send('replaced follow-up', { fromComposer: true });
+    });
+    expect(chat.queued?.text).toBe('replaced follow-up');
+
+    // Cancelling drops the queued prompt.
+    await act(() => chat.cancelQueued());
+    expect(chat.queued).toBeNull();
+
+    // Queue a prompt and finish with `done` -> auto-dispatches immediately on c1.
+    await act(async () => {
+      await chat.send('final follow-up', { activeExplainerId: 'e1', fromComposer: true });
+    });
+    expect(chat.queued?.text).toBe('final follow-up');
+
+    await act(() => void chat.handleEvent({ type: 'done', conversation_id: 'c1', message_id: 'm1' }));
+    expect(chat.queued).toBeNull();
+    expect(call).toHaveBeenCalledWith(
+      'send_chat_message',
+      expect.objectContaining({ conversationId: 'c1', content: 'final follow-up', activeExplainerId: 'e1' }),
+    );
+
+    // Stopping a streaming turn also auto-dispatches a queued follow-up.
+    call.mockClear();
+    await act(async () => {
+      await chat.send('after stop', { fromComposer: true });
+    });
+    expect(chat.queued?.text).toBe('after stop');
+    await act(() => chat.stop());
+    expect(chat.queued).toBeNull();
+    expect(call).toHaveBeenCalledWith(
+      'send_chat_message',
+      expect.objectContaining({ conversationId: 'c1', content: 'after stop' }),
+    );
+  });
+
+  it('never auto-dispatches queued follow-up on error, conversation switch, or delete', async () => {
+    await startStreaming();
+    await act(async () => {
+      await chat.send('do not send on error', { fromComposer: true });
+    });
+    await act(() => void chat.handleEvent({ type: 'error', conversation_id: 'c1', message: 'model crashed' }));
+    expect(chat.queued).toBeNull();
+    expect(call).not.toHaveBeenCalledWith('send_chat_message', expect.anything());
+
+    // Conversation switch clears queued follow-up.
+    await act(async () => {
+      await chat.select('c2');
+    });
+    chat.handleEvent({ type: 'text_delta', conversation_id: 'c2', delta: 'hi' });
+    await nextFrame();
+    await act(async () => {
+      await chat.send('do not leak across chats', { fromComposer: true });
+    });
+    expect(chat.queued?.text).toBe('do not leak across chats');
+    await act(async () => {
+      await chat.select('c1');
+    });
+    expect(chat.queued).toBeNull();
+    await act(() => void chat.handleEvent({ type: 'done', conversation_id: 'c2', message_id: 'm2' }));
+    expect(call).not.toHaveBeenCalledWith('send_chat_message', expect.anything());
+
+    // Deleting a conversation clears queued follow-up.
+    await act(async () => {
+      await chat.select('c3');
+    });
+    chat.handleEvent({ type: 'text_delta', conversation_id: 'c3', delta: 'hi' });
+    await nextFrame();
+    await act(async () => {
+      await chat.send('do not send on delete', { fromComposer: true });
+    });
+    await act(async () => {
+      await chat.remove('c3');
+    });
+    expect(chat.queued).toBeNull();
+    expect(call).not.toHaveBeenCalledWith('send_chat_message', expect.anything());
   });
 });

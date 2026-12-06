@@ -641,6 +641,8 @@ export const ar: Messages = {
   'chat.copy': 'نسخ',
   'chat.copied': 'تم النسخ',
   'chat.jumpLatest': 'الانتقال إلى الأحدث',
+  'chat.queued': 'في الانتظار: «{preview}»',
+  'chat.cancelQueued': 'إلغاء المتابعة المنتظرة',
   'review.askTutor': 'اسأل {tutor}',
   'review.askPrompt': 'أنا عالق في هذه البطاقة.\n\nالوجه: {front}\n\nالظهر: {back}\n\nساعدني على فهمها حقًا.',
   'review.intervalSoon': 'أقل من يوم',

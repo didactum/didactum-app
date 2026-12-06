@@ -45,35 +45,35 @@ export interface KitStrings {
   finish: string;
   done: string;
   graphOf: string; // {formula}
+  reviewMissed: string;
 }
 
-const KIT_KEYS = [
-  'scored', 'tryAgain', 'correct', 'notQuite', 'question', 'reviewAgain', 'deckComplete',
-  'again', 'hard', 'good', 'easy', 'showHint', 'left', 'step', 'previous', 'next', 'finish', 'done', 'graphOf',
-] as const satisfies readonly (keyof KitStrings)[];
-
-const RAW_STRINGS: Record<Locale, string> = {
-  en: 'You scored {correct} of {total} ({percent}%)|Try again|Correct!|Not quite.|Question {n}|Review again|Deck complete.|Again|Hard|Good|Easy|Show hint|{n} left|Step {n}|Previous|Next|Finish|Done ✓|Graph of y = {formula}',
-  es: 'Acertaste {correct} de {total} ({percent} %)|Intentar de nuevo|¡Correcto!|No del todo.|Pregunta {n}|Repasar de nuevo|Mazo completado.|Otra vez|Difícil|Bien|Fácil|Ver pista|Quedan {n}|Paso {n}|Anterior|Siguiente|Terminar|Hecho ✓|Gráfica de y = {formula}',
-  'zh-Hans': '你答对了 {correct} / {total} 题（{percent}%）|再试一次|正确！|不太对。|第 {n} 题|重新复习|本组卡片已完成。|重来|困难|良好|简单|显示提示|还剩 {n} 张|第 {n} 步|上一步|下一步|完成|已完成 ✓|y = {formula} 的图像',
-  hi: 'आपके {total} में से {correct} सही ({percent}%)|फिर से कोशिश करें|सही!|पूरी तरह सही नहीं।|प्रश्न {n}|फिर से दोहराएँ|डेक पूरा हुआ।|फिर से|कठिन|अच्छा|आसान|संकेत दिखाएँ|{n} बाकी|चरण {n}|पिछला|अगला|समाप्त करें|हो गया ✓|y = {formula} का ग्राफ़',
-  ar: 'أجبت عن {correct} من {total} إجابةً صحيحة ({percent}%)|حاول مرة أخرى|إجابة صحيحة!|ليس تمامًا.|السؤال {n}|راجِع مرة أخرى|اكتملت المجموعة.|مرة أخرى|صعب|جيد|سهل|أظهر التلميح|بقي {n}|الخطوة {n}|السابق|التالي|إنهاء|تم ✓|التمثيل البياني لـ y = {formula}',
-  fr: 'Score : {correct} sur {total} ({percent} %)|Réessayer|Exact !|Pas tout à fait.|Question {n}|Réviser à nouveau|Paquet terminé.|À revoir|Difficile|Bien|Facile|Afficher l’indice|Encore {n}|Étape {n}|Précédent|Suivant|Terminer|Terminé ✓|Courbe de y = {formula}',
-  pt: 'Você acertou {correct} de {total} ({percent}%)|Tentar de novo|Correto!|Não exatamente.|Pergunta {n}|Revisar de novo|Baralho concluído.|De novo|Difícil|Bom|Fácil|Mostrar dica|Faltam {n}|Passo {n}|Anterior|Próximo|Concluir|Concluído ✓|Gráfico de y = {formula}',
-  de: 'Du hast {correct} von {total} richtig ({percent} %)|Noch einmal|Richtig!|Nicht ganz.|Frage {n}|Erneut wiederholen|Stapel abgeschlossen.|Nochmal|Schwer|Gut|Leicht|Hinweis zeigen|Noch {n}|Schritt {n}|Zurück|Weiter|Abschließen|Fertig ✓|Graph von y = {formula}',
-  ja: '{total} 問中 {correct} 問正解（{percent}%）|もう一度挑戦|正解！|惜しい。|問題 {n}|もう一度復習|このデッキは完了です。|もう一度|難しい|普通|簡単|ヒントを表示|残り {n} 枚|ステップ {n}|前へ|次へ|完了する|完了 ✓|y = {formula} のグラフ',
-  ko: '{total}문제 중 {correct}문제 정답 ({percent}%)|다시 풀기|정답!|아쉬워요.|문제 {n}|다시 복습하기|덱을 모두 마쳤어요.|다시|어려움|보통|쉬움|힌트 보기|{n}장 남음|{n}단계|이전|다음|마치기|완료 ✓|y = {formula}의 그래프',
-  ru: 'Правильных ответов: {correct} из {total} ({percent} %)|Попробовать снова|Верно!|Не совсем.|Вопрос {n}|Повторить ещё раз|Колода пройдена.|Снова|Трудно|Хорошо|Легко|Показать подсказку|Осталось: {n}|Шаг {n}|Назад|Далее|Завершить|Готово ✓|График y = {formula}',
-  id: 'Skor Anda {correct} dari {total} ({percent}%)|Coba lagi|Benar!|Belum tepat.|Soal {n}|Ulangi lagi|Dek selesai.|Ulang|Sulit|Baik|Mudah|Tampilkan petunjuk|{n} tersisa|Langkah {n}|Sebelumnya|Berikutnya|Selesaikan|Selesai ✓|Grafik y = {formula}',
-};
-
-export const KIT_STRINGS = /*#__PURE__*/ (() =>
-  Object.fromEntries(
-    LOCALES.map((loc) => {
-      const parts = RAW_STRINGS[loc].split('|');
-      return [loc, Object.fromEntries(KIT_KEYS.map((k, i) => [k, parts[i]]))];
+export const KIT_STRINGS = /*#__PURE__*/ (() => {
+  const keys =
+    'scored tryAgain correct notQuite question reviewAgain deckComplete again hard good easy showHint left step previous next finish done graphOf reviewMissed'.split(
+      ' ',
+    ) as (keyof KitStrings)[];
+  const rows = [
+    'You scored {correct} of {total} ({percent}%)|Try again|Correct!|Not quite.|Question {n}|Review again|Deck complete.|Again|Hard|Good|Easy|Show hint|{n} left|Step {n}|Previous|Next|Finish|Done ✓|Graph of y = {formula}|Review missed with Tutor',
+    'Acertaste {correct} de {total} ({percent} %)|Intentar de nuevo|¡Correcto!|No del todo.|Pregunta {n}|Repasar de nuevo|Mazo completado.|Otra vez|Difícil|Bien|Fácil|Ver pista|Quedan {n}|Paso {n}|Anterior|Siguiente|Terminar|Hecho ✓|Gráfica de y = {formula}|Repasar con Tutor',
+    '你答对了 {correct} / {total} 题（{percent}%）|再试一次|正确！|不太对。|第 {n} 题|重新复习|本组卡片已完成。|重来|困难|良好|简单|显示提示|还剩 {n} 张|第 {n} 步|上一步|下一步|完成|已完成 ✓|y = {formula} 的图像|导师复习错题',
+    'आपके {total} में से {correct} सही ({percent}%)|फिर से कोशिश करें|सही!|पूरी तरह सही नहीं।|प्रश्न {n}|फिर से दोहराएँ|डेक पूरा हुआ।|फिर से|कठिन|अच्छा|आसान|संकेत दिखाएँ|{n} बाकी|चरण {n}|पिछला|अगला|समाप्त करें|हो गया ✓|y = {formula} का ग्राफ़|ट्यूटर से दोहराएँ',
+    'أجبت عن {correct} من {total} إجابةً صحيحة ({percent}%)|حاول مرة أخرى|إجابة صحيحة!|ليس تمامًا.|السؤال {n}|راجِع مرة أخرى|اكتملت المجموعة.|مرة أخرى|صعب|جيد|سهل|أظهر التلميح|بقي {n}|الخطوة {n}|السابق|التالي|إنهاء|تم ✓|التمثيل البياني لـ y = {formula}|راجِع مع المعلم',
+    'Score : {correct} sur {total} ({percent} %)|Réessayer|Exact !|Pas tout à fait.|Question {n}|Réviser à nouveau|Paquet terminé.|À revoir|Difficile|Bien|Facile|Afficher l’indice|Encore {n}|Étape {n}|Précédent|Suivant|Terminer|Terminé ✓|Courbe de y = {formula}|Réviser avec le tuteur',
+    'Você acertou {correct} de {total} ({percent}%)|Tentar de novo|Correto!|Não exatamente.|Pergunta {n}|Revisar de novo|Baralho concluído.|De novo|Difícil|Bom|Fácil|Mostrar dica|Faltam {n}|Passo {n}|Anterior|Próximo|Concluir|Concluído ✓|Gráfico de y = {formula}|Revisar com o tutor',
+    'Du hast {correct} von {total} richtig ({percent} %)|Noch einmal|Richtig!|Nicht ganz.|Frage {n}|Erneut wiederholen|Stapel abgeschlossen.|Nochmal|Schwer|Gut|Leicht|Hinweis zeigen|Noch {n}|Schritt {n}|Zurück|Weiter|Abschließen|Fertig ✓|Graph von y = {formula}|Mit Tutor wiederholen',
+    '{total} 問中 {correct} 問正解（{percent}%）|もう一度挑戦|正解！|惜しい。|問題 {n}|もう一度復習|このデッキは完了です。|もう一度|難しい|普通|簡単|ヒントを表示|残り {n} 枚|ステップ {n}|前へ|次へ|完了する|完了 ✓|y = {formula} のグラフ|チューターと復習',
+    '{total}문제 중 {correct}문제 정답 ({percent}%)|다시 풀기|정답!|아쉬워요.|문제 {n}|다시 복습하기|덱을 모두 마쳤어요.|다시|어려움|보통|쉬움|힌트 보기|{n}장 남음|{n}단계|이전|다음|마치기|완료 ✓|y = {formula}의 그래프|튜터와 복습',
+    'Правильных ответов: {correct} из {total} ({percent} %)|Попробовать снова|Верно!|Не совсем.|Вопрос {n}|Повторить ещё раз|Колода пройдена.|Снова|Трудно|Хорошо|Легко|Показать подсказку|Осталось: {n}|Шаг {n}|Назад|Далее|Завершить|Готово ✓|График y = {formula}|Повторить с тьютором',
+    'Skor Anda {correct} dari {total} ({percent}%)|Coba lagi|Benar!|Belum tepat.|Soal {n}|Ulangi lagi|Dek selesai.|Ulang|Sulit|Baik|Mudah|Tampilkan petunjuk|{n} tersisa|Langkah {n}|Sebelumnya|Berikutnya|Selesaikan|Selesai ✓|Grafik y = {formula}|Ulangi dengan Tutor',
+  ];
+  return Object.fromEntries(
+    LOCALES.map((loc, j) => {
+      const parts = rows[j].split('|');
+      return [loc, Object.fromEntries(keys.map((k, i) => [k, parts[i]]))];
     }),
-  ) as Record<Locale, KitStrings>)();
+  ) as Record<Locale, KitStrings>;
+})();
 
 /** The page's locale: its `<html lang>`, else the bootstrap's, else English. */
 export function pageLocale(doc: Document = document): Locale {

@@ -641,6 +641,8 @@ export const ru: Messages = {
   'chat.copy': 'Копировать',
   'chat.copied': 'Скопировано',
   'chat.jumpLatest': 'К последнему',
+  'chat.queued': 'В очереди: «{preview}»',
+  'chat.cancelQueued': 'Отменить вопрос в очереди',
   'review.askTutor': 'Спросить {tutor}',
   'review.askPrompt': 'Я застрял на этой карточке.\n\nЛицо: {front}\n\nОборот: {back}\n\nПомоги мне по-настоящему её понять.',
   'review.intervalSoon': '<1 дн.',

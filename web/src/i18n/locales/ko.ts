@@ -639,6 +639,8 @@ export const ko: Messages = {
   'chat.copy': '복사',
   'chat.copied': '복사됨',
   'chat.jumpLatest': '최신으로 이동',
+  'chat.queued': '대기 중: “{preview}”',
+  'chat.cancelQueued': '대기 중인 질문 취소',
   'review.askTutor': '{tutor}에게 질문',
   'review.askPrompt': '이 카드에서 막혔어요.\n\n앞면: {front}\n\n뒷면: {back}\n\n제대로 이해하도록 도와주세요.',
   'review.intervalSoon': '<1일',

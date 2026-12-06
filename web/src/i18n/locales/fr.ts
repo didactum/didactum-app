@@ -639,6 +639,8 @@ export const fr: Messages = {
   'chat.copy': 'Copier',
   'chat.copied': 'Copié',
   'chat.jumpLatest': 'Aller au dernier message',
+  'chat.queued': 'En attente : « {preview} »',
+  'chat.cancelQueued': 'Annuler la question en attente',
   'review.askTutor': 'Demander à {tutor}',
   'review.askPrompt': 'Je bloque sur cette fiche.\n\nRecto : {front}\n\nVerso : {back}\n\nAide-moi à vraiment la comprendre.',
   'review.intervalSoon': '<1 j',

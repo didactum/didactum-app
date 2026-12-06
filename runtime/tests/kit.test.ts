@@ -65,18 +65,33 @@ describe('study kit', () => {
       { kind: 'quiz_submit', score: 0.5, correctCount: 1, totalCount: 2, missedConcepts: ['doubling'] },
     ]);
     expect(quiz.querySelector('img')).toBeNull();
+    // Missed questions expose a compact Ask Tutor CTA right beside Try again inside .dk-summary.
+    const reviewBtn = quiz.querySelector<HTMLButtonElement>('.dk-summary .dk-ask');
+    expect(reviewBtn?.textContent).toBe('Review missed with Tutor');
+    reviewBtn!.click();
+    expect(asked).toHaveLength(1);
+    expect(asked[0].prompt).toContain('2+2?');
+    expect(asked[0].prompt).not.toContain('1+1?');
+    expect(asked[0].context).toEqual({ missedConcepts: ['doubling'] });
+
     press(quiz, 'Try again');
     expect(quiz.querySelectorAll('button:disabled')).toHaveLength(0);
+    // Perfect score omits the Review missed button.
+    press(quiz, '2');
+    press(quiz, '4');
+    expect(quiz.querySelector('.dk-summary .dk-ask')).toBeNull();
   });
 
-  it('rates flashcards by key only after the flip and repeats forgotten cards', () => {
+  it('reveals a flashcard hint on H without flipping and rates by key after flip', () => {
     const deck = mount(
-      `<didactum-flashcards data-cards='[{"id":"c1","front":"F1","back":"B1","hint":"H"},{"front":"F2","back":"B2"}]'></didactum-flashcards>`,
+      `<didactum-flashcards data-cards='[{"id":"c1","front":"F1","back":"B1","hint":"Think small"},{"front":"F2","back":"B2"}]'></didactum-flashcards>`,
     );
     key(deck, '3');
     expect(reports).toEqual([]);
-    press(deck, 'Show hint');
-    expect(deck.textContent).toContain('H');
+    expect(deck.querySelector('.dk-hint')).toBeNull();
+    key(deck, 'h');
+    expect(deck.querySelector('.dk-hint')?.textContent).toBe('Think small');
+    expect(deck.querySelector('.dk-card')?.getAttribute('data-side')).toBe('front');
     key(deck, ' ');
     expect(deck.textContent).toContain('B1');
     key(deck, '1');
@@ -87,6 +102,9 @@ describe('study kit', () => {
       { kind: 'flashcard_rate', cardId: '1', front: 'F2', rating: 'easy' },
     ]);
     expect(deck.textContent).toContain('F1');
+    // Uppercase H from idle body also reveals the hint on the returned card.
+    key(document.body, 'H');
+    expect(deck.querySelector('.dk-hint')?.textContent).toBe('Think small');
   });
 
   it('resumes and persists the stepper position', () => {

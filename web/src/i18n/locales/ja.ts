@@ -639,6 +639,8 @@ export const ja: Messages = {
   'chat.copy': 'コピー',
   'chat.copied': 'コピーしました',
   'chat.jumpLatest': '最新へ移動',
+  'chat.queued': '送信予約：「{preview}」',
+  'chat.cancelQueued': '予約中の質問を取り消す',
   'review.askTutor': '{tutor}に聞く',
   'review.askPrompt': 'このカードでつまずいています。\n\n表: {front}\n\n裏: {back}\n\n本当に理解できるよう助けてください。',
   'review.intervalSoon': '<1日',
