@@ -648,14 +648,13 @@ mod tests {
         client1.flush().await.unwrap();
         tokio::time::sleep(Duration::from_millis(30)).await;
 
-        // Client 2 connects BEFORE client 1 closes, and becomes the active stream.
+        // Client 2 connects BEFORE client 1 closes, while live frames are active on the receiver.
+        receiver.ingest_decoded_frame("New iPad", minimal_jpeg, Some(640), Some(480));
         let mut client2 = UnixStream::connect(&sock_path).await.expect("connect2");
         client2.write_all(&encode_hello("New iPad")).await.unwrap();
         client2.flush().await.unwrap();
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        receiver.ingest_decoded_frame("New iPad", minimal_jpeg, Some(640), Some(480));
 
-        // Client 1 now sends Bye and closes: MUST NOT disconnect Client 2's live stream!
+        // Client 1 now exits (either superseded or via Bye/EOF): MUST NOT kill Client 2's stream!
         let _ = client1.write_all(&encode_bye()).await;
         drop(client1);
         tokio::time::sleep(Duration::from_millis(80)).await;

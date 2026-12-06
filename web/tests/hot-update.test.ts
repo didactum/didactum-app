@@ -262,8 +262,13 @@ describe('15-min polite background check & zero-intervention live auto-apply', (
       return {};
     });
 
-    function AppOrderHarness({ isStreaming }: { isStreaming: boolean }) {
-      useAppUpdate({ isStreaming });
+    function StudioMenuConsumer() {
+      // StudioMenu calls useAppUpdate() without passing isStreaming; it relies on shared
+      // streamingOwners notifications to wake up when sibling useHotUpdateReload goes idle.
+      useAppUpdate();
+      return h('div', null);
+    }
+    function ReloadOwner({ isStreaming }: { isStreaming: boolean }) {
       useHotUpdateReload({
         isStreaming,
         conversationId: 'conv-1',
@@ -277,12 +282,15 @@ describe('15-min polite background check & zero-intervention live auto-apply', (
       });
       return h('div', null);
     }
+    function AppOrderHarness({ isStreaming }: { isStreaming: boolean }) {
+      return h('div', null, h(ReloadOwner, { isStreaming }), h(StudioMenuConsumer, null));
+    }
 
     await act(() => void render(h(AppOrderHarness, { isStreaming: true }), root));
     await flush();
     expect(call).not.toHaveBeenCalledWith('app_update_apply');
 
-    // When both hooks transition to idle in app.tsx order, live update must auto-apply instead of deadlocking.
+    // When ReloadOwner transitions to idle, StudioMenuConsumer wakes up and auto-applies once.
     await act(() => void render(h(AppOrderHarness, { isStreaming: false }), root));
     await flush();
     expect(call.mock.calls.filter(([cmd]) => cmd === 'app_update_apply')).toHaveLength(1);

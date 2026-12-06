@@ -628,12 +628,11 @@ mod tests {
         let mut received = Vec::new();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         while tokio::time::Instant::now() < deadline {
-            match tokio::time::timeout(Duration::from_millis(50), rx.recv()).await {
-                Ok(Ok(AppEvent::AirDropReceived { filename, .. })) => {
-                    received.push(filename);
-                    break;
-                }
-                _ => {}
+            if let Ok(Ok(AppEvent::AirDropReceived { filename, .. })) =
+                tokio::time::timeout(Duration::from_millis(50), rx.recv()).await
+            {
+                received.push(filename);
+                break;
             }
         }
         handle.abort();
