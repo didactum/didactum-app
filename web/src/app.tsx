@@ -324,7 +324,16 @@ function Studio(props: StudioProps) {
     void chat.refresh();
     refreshStatus();
     fetchEngines().then((found) => found && setEngines(found), () => {});
-    getCastStatus().then((st) => st && setCast(st), () => {});
+    getCastStatus().then((st) => {
+      if (!st) return;
+      setCast(st);
+      if (!st.running) {
+        setCastStageOpen(false);
+        castStageOpenRef.current = false;
+        castWasConnectedRef.current = false;
+        setUnreadCoachNotes(0);
+      }
+    }, () => {});
     if (castStageOpenRef.current) setCastFrameTick((n) => n + 1);
   }, [chat.refresh, refreshStatus, reloadLibraryNow]);
 
@@ -464,6 +473,7 @@ function Studio(props: StudioProps) {
           setCast(next);
           if (!next.running) {
             setCastStageOpen(false);
+            castStageOpenRef.current = false;
             castWasConnectedRef.current = false;
             setUnreadCoachNotes(0);
           } else if (!next.connectedDevice) {
@@ -503,7 +513,16 @@ function Studio(props: StudioProps) {
           refreshStatus();
           fetchEngines().then((found) => found && setEngines(found), () => {});
           call<KioskStatus>('kiosk_status').then(applyKiosk, () => {});
-          getCastStatus().then((st) => st && setCast(st), () => {});
+          getCastStatus().then((st) => {
+            if (!st) return;
+            setCast(st);
+            if (!st.running) {
+              setCastStageOpen(false);
+              castStageOpenRef.current = false;
+              castWasConnectedRef.current = false;
+              setUnreadCoachNotes(0);
+            }
+          }, () => {});
         },
       }),
     [autoOpenExplainer, scheduleLibraryReload, refreshStatus, applyKiosk],
@@ -684,15 +703,27 @@ function Studio(props: StudioProps) {
     call('share_app_via_airdrop').catch((reason) => notify(errorText(reason), 'bad'));
   };
 
+  const stopCastSession = useCallback(async (): Promise<void> => {
+    const next = await stopCast();
+    setCast(next ?? null);
+    setCastStageOpen(false);
+    castStageOpenRef.current = false;
+    castWasConnectedRef.current = false;
+    setUnreadCoachNotes(0);
+  }, []);
+
+  const handleCastStop = useCallback(async (): Promise<void> => {
+    try {
+      await stopCastSession();
+    } catch (reason) {
+      notify(errorText(reason), 'bad');
+      throw reason;
+    }
+  }, [stopCastSession]);
+
   const toggleCast = useCallback(() => {
     if (cast?.running) {
-      stopCast().then(
-        (next) => {
-          setCast(next);
-          setCastStageOpen(false);
-        },
-        (reason) => notify(errorText(reason), 'bad'),
-      );
+      void stopCastSession().catch((reason) => notify(errorText(reason), 'bad'));
     } else {
       startCast().then(
         (next) => {
@@ -701,11 +732,12 @@ function Studio(props: StudioProps) {
           setTarget(null);
           setExplainer(null);
           setCastStageOpen(true);
+          castStageOpenRef.current = true;
         },
         (reason) => notify(errorText(reason), 'bad'),
       );
     }
-  }, [cast?.running]);
+  }, [cast?.running, stopCastSession]);
 
   const updateCastSight = useCallback((enabled: boolean, intervalSecs?: number) => {
     setCastSight(enabled, intervalSecs).then(
@@ -770,6 +802,15 @@ function Studio(props: StudioProps) {
       setUnreadCoachNotes(0);
     }
   }, [viewingCastStage, unreadCoachNotes]);
+
+  useEffect(() => {
+    if (cast && !cast.running) {
+      setCastStageOpen(false);
+      castStageOpenRef.current = false;
+      castWasConnectedRef.current = false;
+      setUnreadCoachNotes(0);
+    }
+  }, [cast]);
 
   return (
     <div class={`app ${railCollapsed ? 'rail-collapsed' : ''} ${focused ? 'focused' : ''} ${locked ? 'kiosk' : ''}`}>
@@ -938,8 +979,8 @@ function Studio(props: StudioProps) {
                 status={cast}
                 frameTick={castFrameTick}
                 tutorName={tutorName}
-                onClose={() => setCastStageOpen(false)}
-                onStop={toggleCast}
+                onClose={handleCastStop}
+                onStop={handleCastStop}
                 onToggleSight={updateCastSight}
                 onAskAboutScreen={(prompt?: string) => {
                   setFocus(false);

@@ -583,6 +583,18 @@ export const en = {
   'cast.momentTimeline': 'Moments ({count})',
   'cast.resetPaired': 'Reset Paired Devices',
   'cast.pairedReset': 'Paired cast devices cleared',
+  'cast.readyAs': 'Ready to cast as',
+  'cast.appleLabel': 'iPhone / iPad / Mac',
+  'cast.appleHint': 'Open Screen Mirroring and tap {name}.',
+  'cast.chromebookLabel': 'Chromebook / Browser',
+  'cast.chromebookHint': 'Open this link in any browser:',
+  'cast.showQr': 'Show QR code / PIN',
+  'cast.hideQr': 'Hide QR code / PIN',
+  'cast.stopCasting': 'Stop Casting',
+  'cast.stopping': 'Stopping…',
+  'cast.teacherWatching': 'Teacher watching',
+  'cast.askTutor': 'Ask {tutor}',
+  'cast.buildDeckShort': 'Build Deck',
 } as const;
 
 export type MessageKey = keyof typeof en;

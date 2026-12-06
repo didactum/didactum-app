@@ -490,6 +490,8 @@ export interface CastStatus {
   snapshotCount: number;
   airplayReady: boolean;
   dialReady: boolean;
+  displayName?: string;
+  activeVersion?: string;
   trustedDeviceCount?: number;
   airplayPolicy?: AirPlayTrustPolicy;
 }
