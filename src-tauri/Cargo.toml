@@ -52,3 +52,4 @@ hyper-util.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 tokio-rustls.workspace = true
+str0m.workspace = true

@@ -1,0 +1,455 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#15251f">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Didactum Cast</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%2315251f'/%3E%3Cpath d='M16 44h32M22 20h20a4 4 0 0 1 4 4v14H18V24a4 4 0 0 1 4-4z' stroke='%23f7d16c' stroke-width='4' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="manifest" href="data:application/manifest+json,%7B%22name%22%3A%22Didactum%20Cast%22%2C%22short_name%22%3A%22Didactum%20Cast%22%2C%22display%22%3A%22standalone%22%2C%22background_color%22%3A%22%2315251f%22%2C%22theme_color%22%3A%22%2315251f%22%7D">
+<style>
+  :root {
+    --bg:#15251f; --panel:#1d3129; --card:#243b32; --line:rgba(245,241,232,.14);
+    --ink:#f5f1e8; --muted:rgba(245,241,232,.72); --accent:#f7d16c; --on-accent:#15251f;
+    --live-bg:#143628; --live-line:rgba(110,231,183,.45); --good:#6ee7b7; --bad:#fca5a5;
+  }
+  * { box-sizing:border-box; }
+  body {
+    margin:0; min-height:100dvh; display:grid; place-items:center; padding:20px;
+    background:radial-gradient(circle at top,#1d352b,var(--bg) 65%); color:var(--ink);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+  }
+  main {
+    width:min(440px,100%); background:var(--panel); border:1px solid var(--line);
+    border-radius:20px; padding:28px 24px; text-align:center;
+    box-shadow:0 18px 48px rgba(0,0,0,.32); display:flex; flex-direction:column; gap:16px;
+  }
+  main.live { background:var(--live-bg); border-color:var(--live-line); }
+  h1 { margin:0; font-size:22px; font-weight:700; letter-spacing:-.01em; }
+  .sub { margin:4px 0 0; font-size:13px; color:var(--muted); }
+  .live-head { display:flex; align-items:center; justify-content:center; gap:10px; }
+  .dot {
+    width:10px; height:10px; border-radius:50%; background:var(--good);
+    box-shadow:0 0 0 6px rgba(110,231,183,.18); animation:pulse 1.8s infinite;
+  }
+  @keyframes pulse { 50% { opacity:.45; transform:scale(.9); } }
+  button {
+    width:100%; border:0; border-radius:14px; padding:16px 20px; font-size:17px; font-weight:700;
+    cursor:pointer; transition:transform .08s ease,opacity .15s ease;
+  }
+  button:active:not(:disabled) { transform:scale(.98); }
+  button:disabled { opacity:.55; cursor:default; }
+  .btn-primary { background:var(--accent); color:var(--on-accent); }
+  .btn-secondary {
+    background:var(--card); color:var(--ink); border:1px solid var(--line);
+    padding:11px 14px; font-size:14px; border-radius:11px;
+  }
+  .btn-stop { background:#ef4444; color:#fff; }
+  .pair-box {
+    display:flex; flex-direction:column; gap:10px; text-align:left;
+    padding:14px; border-radius:14px; background:var(--card); border:1px solid var(--line);
+  }
+  .pair-box label { font-size:12px; color:var(--muted); display:block; margin-bottom:4px; }
+  textarea {
+    width:100%; min-height:66px; resize:vertical; border-radius:10px; padding:9px 10px;
+    border:1px solid var(--line); background:var(--bg); color:var(--ink);
+    font:12px/1.35 ui-monospace,SFMono-Regular,Menlo,monospace; outline:none;
+  }
+  textarea:focus { border-color:var(--accent); }
+  .row { display:flex; gap:8px; }
+  .status { margin:0; min-height:20px; font-size:13.5px; color:var(--muted); line-height:1.45; }
+  .status.ok { color:var(--good); }
+  .status.err { color:var(--bad); }
+  .hidden { display:none !important; }
+</style>
+</head>
+<body>
+<main id="shell">
+  <section id="idle-view">
+    <h1 id="idle-title">Didactum</h1>
+    <p class="sub">Direct local Wi-Fi screen cast — zero cloud video relay</p>
+    <div style="margin-top:18px;display:flex;flex-direction:column;gap:12px">
+      <button id="btn-share" class="btn-primary" type="button">Share Screen</button>
+    </div>
+    <div id="pair-box" class="pair-box hidden" style="margin-top:14px">
+      <div>
+        <label for="offer-out">1. Copy this connection code into Didactum</label>
+        <textarea id="offer-out" readonly spellcheck="false"></textarea>
+      </div>
+      <button id="btn-copy-offer" class="btn-secondary" type="button">Copy Offer Code</button>
+      <div>
+        <label for="answer-in">2. Paste Didactum's answer code</label>
+        <textarea id="answer-in" spellcheck="false" placeholder="Paste answer SDP or pairing code..."></textarea>
+      </div>
+      <div class="row">
+        <button id="btn-connect" class="btn-primary" style="padding:11px 14px;font-size:14px" type="button">Connect</button>
+        <button id="btn-cancel-pair" class="btn-secondary" style="width:auto;padding:11px 14px" type="button">Cancel</button>
+      </div>
+    </div>
+    <p id="status" class="status" style="margin-top:12px" role="status" aria-live="polite"></p>
+  </section>
+  <section id="live-view" class="hidden">
+    <div class="live-head"><span class="dot" aria-hidden="true"></span><h1 id="live-title">Casting to Didactum</h1></div>
+    <button id="btn-stop" class="btn-stop" type="button" style="margin-top:20px">Stop Casting</button>
+  </section>
+</main>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const shell = $('shell'), idleView = $('idle-view'), liveView = $('live-view');
+  const idleTitle = $('idle-title'), liveTitle = $('live-title'), statusEl = $('status');
+  const btnShare = $('btn-share'), btnStop = $('btn-stop');
+  const pairBox = $('pair-box'), offerOut = $('offer-out'), answerIn = $('answer-in');
+  const btnCopyOffer = $('btn-copy-offer'), btnConnect = $('btn-connect'), btnCancelPair = $('btn-cancel-pair');
+
+  const AP_ISOLATION_MSG =
+    'Your Wi-Fi network is blocking direct device-to-device casting (AP isolation). Try a home/hotspot Wi-Fi.';
+  const ICE_CONNECT_TIMEOUT_MS = 2500;
+  const ICE_GATHER_TIMEOUT_MS = 1500;
+
+  const params = new URLSearchParams(window.location.search);
+  let displayName = (params.get('name') || params.get('displayName') || '').trim() || 'Didactum';
+  const signalUrl = (params.get('signal') || params.get('room') || '').trim();
+  const pin = (params.get('pin') || '').replace(/\D/g, '').slice(0, 6);
+  const trustToken = (params.get('token') || '').trim();
+  const presetAnswer = (params.get('answer') || '').trim();
+
+  let pc = null;
+  let controlDc = null;
+  let stream = null;
+  let iceTimer = null;
+  let isLive = false;
+  let stopping = false;
+
+  const renderName = () => {
+    idleTitle.textContent = displayName;
+    liveTitle.textContent = 'Casting to ' + displayName;
+  };
+  const setStatus = (msg, cls) => {
+    statusEl.textContent = msg || '';
+    statusEl.className = 'status' + (cls ? ' ' + cls : '');
+  };
+  const setLiveUi = (on) => {
+    isLive = on;
+    shell.classList.toggle('live', on);
+    idleView.classList.toggle('hidden', on);
+    liveView.classList.toggle('hidden', !on);
+    if (on) pairBox.classList.add('hidden');
+  };
+  const clearIceTimer = () => {
+    if (iceTimer) { clearTimeout(iceTimer); iceTimer = null; }
+  };
+
+  function deviceName() {
+    const ua = navigator.userAgent || '';
+    if (/CrOS/i.test(ua)) return 'Chromebook';
+    if (/Macintosh/i.test(ua)) return 'Mac';
+    if (/Windows/i.test(ua)) return 'Windows PC';
+    if (/Android/i.test(ua)) return 'Android';
+    return 'Browser';
+  }
+
+  function encodeSignal(sdp) {
+    try {
+      const bytes = new TextEncoder().encode(JSON.stringify({ type: 'offer', sdp }));
+      let bin = '';
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    } catch (_) {
+      return sdp;
+    }
+  }
+
+  function decodeAnswerSdp(raw) {
+    const trimmed = (raw || '').trim();
+    if (!trimmed) return '';
+    if (trimmed.indexOf('v=0') === 0) return trimmed;
+    if (trimmed.indexOf('{') === 0) {
+      try {
+        const obj = JSON.parse(trimmed);
+        return (obj && (obj.sdp || obj.answer || '')) || '';
+      } catch (_) {}
+    }
+    try {
+      const norm = trimmed.replace(/-/g, '+').replace(/_/g, '/');
+      const pad = norm + '==='.slice((norm.length + 3) % 4);
+      const bin = atob(pad);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const decoded = new TextDecoder().decode(bytes).trim();
+      if (decoded.indexOf('v=0') === 0) return decoded;
+      const obj = JSON.parse(decoded);
+      return (obj && (obj.sdp || obj.answer || '')) || '';
+    } catch (_) {
+      return trimmed.indexOf('v=0') >= 0 ? trimmed : '';
+    }
+  }
+
+  function preferH264ConstrainedBaseline(transceiver) {
+    if (!transceiver || typeof transceiver.setCodecPreferences !== 'function') return;
+    if (typeof RTCRtpSender === 'undefined' || typeof RTCRtpSender.getCapabilities !== 'function') return;
+    const caps = RTCRtpSender.getCapabilities('video');
+    if (!caps || !Array.isArray(caps.codecs) || !caps.codecs.length) return;
+    const isH264 = (c) => (c.mimeType || '').toLowerCase() === 'video/h264';
+    const isBaseline42e01f = (c) => isH264(c) && (c.sdpFmtpLine || '').toLowerCase().includes('profile-level-id=42e01f');
+    const isConstrained = (c) => isH264(c) && (c.sdpFmtpLine || '').toLowerCase().includes('profile-level-id=42e0');
+    const ordered = [
+      ...caps.codecs.filter(isBaseline42e01f),
+      ...caps.codecs.filter((c) => isConstrained(c) && !isBaseline42e01f(c)),
+      ...caps.codecs.filter((c) => isH264(c) && !isConstrained(c)),
+      ...caps.codecs.filter((c) => !isH264(c))
+    ];
+    try { transceiver.setCodecPreferences(ordered); } catch (_) {}
+  }
+
+  function waitForIceGathering(conn) {
+    if (conn.iceGatheringState === 'complete') return Promise.resolve();
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(t);
+        conn.removeEventListener('icegatheringstatechange', onState);
+        resolve();
+      };
+      const onState = () => { if (conn.iceGatheringState === 'complete') finish(); };
+      const t = setTimeout(finish, ICE_GATHER_TIMEOUT_MS);
+      conn.addEventListener('icegatheringstatechange', onState);
+    });
+  }
+
+  function stopTracks() {
+    if (!stream) return;
+    stream.getTracks().forEach((track) => {
+      track.onended = null;
+      try { track.stop(); } catch (_) {}
+    });
+    stream = null;
+  }
+
+  function closePeer(notifyPeer) {
+    clearIceTimer();
+    const dc = controlDc;
+    const conn = pc;
+    controlDc = null;
+    pc = null;
+    if (notifyPeer && dc && dc.readyState === 'open') {
+      try { dc.send(JSON.stringify({ type: 'stop' })); } catch (_) {}
+    }
+    const finalize = () => {
+      if (dc) { try { dc.close(); } catch (_) {} }
+      if (conn) {
+        conn.oniceconnectionstatechange = null;
+        conn.onconnectionstatechange = null;
+        try { conn.close(); } catch (_) {}
+      }
+    };
+    if (notifyPeer && dc && dc.readyState === 'open') {
+      setTimeout(finalize, 40);
+    } else {
+      finalize();
+    }
+  }
+
+  function stopCasting(notifyPeer, msg, cls) {
+    if (stopping) return;
+    stopping = true;
+    stopTracks();
+    closePeer(notifyPeer);
+    pairBox.classList.add('hidden');
+    btnShare.disabled = false;
+    setLiveUi(false);
+    setStatus(msg || 'Casting stopped', cls || '');
+    stopping = false;
+  }
+
+  function bindControlChannel(dc) {
+    controlDc = dc;
+    dc.onmessage = (ev) => {
+      const raw = typeof ev.data === 'string' ? ev.data.trim() : '';
+      if (!raw) return;
+      if (raw === 'stop') { stopCasting(false, 'Casting stopped'); return; }
+      try {
+        const msg = JSON.parse(raw);
+        if (msg && (msg.type === 'stop' || msg.type === 'ended')) {
+          stopCasting(false, 'Casting stopped');
+        }
+      } catch (_) {}
+    };
+    dc.onclose = () => {
+      if (isLive) stopCasting(false, 'Casting stopped');
+    };
+  }
+
+  async function applyAnswerSdp(answerSdp) {
+    if (!pc) return;
+    const clean = decodeAnswerSdp(answerSdp);
+    if (!clean) {
+      setStatus('Invalid answer code. Copy the full answer from Didactum.', 'err');
+      return;
+    }
+    setStatus('Connecting over local Wi-Fi...', '');
+    try {
+      await pc.setRemoteDescription({ type: 'answer', sdp: clean });
+    } catch (err) {
+      setStatus('Could not accept Didactum answer: ' + (err && err.message ? err.message : String(err)), 'err');
+      return;
+    }
+    clearIceTimer();
+    iceTimer = setTimeout(() => {
+      if (!pc) return;
+      const st = pc.iceConnectionState;
+      if (st !== 'connected' && st !== 'completed') {
+        stopCasting(false, AP_ISOLATION_MSG, 'err');
+      }
+    }, ICE_CONNECT_TIMEOUT_MS);
+  }
+
+  async function exchangeWithSignalServer(offerSdp) {
+    if (!signalUrl) return null;
+    const headers = { 'Content-Type': 'application/json', 'X-Cast-Device': deviceName() };
+    if (pin) headers['X-Cast-Pin'] = pin;
+    if (trustToken) headers['X-Cast-Token'] = trustToken;
+    const resp = await fetch(signalUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ type: 'offer', sdp: offerSdp, deviceName: deviceName() })
+    });
+    if (!resp.ok) throw new Error('Signaling returned HTTP ' + resp.status);
+    const ct = (resp.headers.get('content-type') || '').toLowerCase();
+    if (ct.includes('application/json')) {
+      const data = await resp.json();
+      if (data && (data.displayName || data.name)) {
+        displayName = String(data.displayName || data.name);
+        renderName();
+      }
+      return data.sdp || data.answer || '';
+    }
+    return await resp.text();
+  }
+
+  async function startCasting() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+      setStatus('Screen sharing requires Chrome, Edge, or a desktop browser over HTTPS.', 'err');
+      return;
+    }
+    if (typeof RTCPeerConnection !== 'function') {
+      setStatus('WebRTC is not supported in this browser.', 'err');
+      return;
+    }
+    btnShare.disabled = true;
+    setStatus('', '');
+    try {
+      stream = await navigator.mediaDevices.getDisplayMedia({
+        video: { frameRate: { ideal: 15, max: 30 } },
+        audio: false
+      });
+    } catch (_) {
+      btnShare.disabled = false;
+      setStatus('Screen share cancelled.', '');
+      return;
+    }
+
+    const videoTrack = stream.getVideoTracks()[0];
+    if (!videoTrack) {
+      stopCasting(false, 'No video track was shared.', 'err');
+      return;
+    }
+    videoTrack.onended = () => stopCasting(true, 'Casting stopped');
+
+    try {
+      pc = new RTCPeerConnection({ iceServers: [] });
+      const dc = pc.createDataChannel('control', { ordered: true });
+      bindControlChannel(dc);
+
+      const transceiver = pc.addTransceiver(videoTrack, {
+        direction: 'sendonly',
+        streams: [stream]
+      });
+      preferH264ConstrainedBaseline(transceiver);
+
+      pc.oniceconnectionstatechange = () => {
+        if (!pc) return;
+        const st = pc.iceConnectionState;
+        if (st === 'connected' || st === 'completed') {
+          clearIceTimer();
+          setLiveUi(true);
+          setStatus('', '');
+        } else if (st === 'failed') {
+          stopCasting(false, AP_ISOLATION_MSG, 'err');
+        } else if (st === 'disconnected' || st === 'closed') {
+          if (isLive) stopCasting(false, 'Casting stopped');
+        }
+      };
+      pc.onconnectionstatechange = () => {
+        if (!pc) return;
+        if (pc.connectionState === 'failed') {
+          stopCasting(false, AP_ISOLATION_MSG, 'err');
+        } else if (pc.connectionState === 'closed' && isLive) {
+          stopCasting(false, 'Casting stopped');
+        }
+      };
+
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      await waitForIceGathering(pc);
+      const localSdp = (pc.localDescription && pc.localDescription.sdp) || offer.sdp;
+
+      if (presetAnswer) {
+        await applyAnswerSdp(presetAnswer);
+        return;
+      }
+
+      if (signalUrl) {
+        setStatus('Pairing with ' + displayName + '...', '');
+        try {
+          const answerSdp = await exchangeWithSignalServer(localSdp);
+          if (answerSdp) {
+            await applyAnswerSdp(answerSdp);
+            return;
+          }
+        } catch (_) {
+          setStatus('Direct pairing could not reach Didactum. Paste the code below to connect.', 'err');
+        }
+      }
+
+      offerOut.value = encodeSignal(localSdp);
+      answerIn.value = '';
+      pairBox.classList.remove('hidden');
+      btnShare.disabled = false;
+      if (!signalUrl) {
+        setStatus('Copy the offer code into Didactum, then paste Didactum\'s answer.', '');
+      }
+    } catch (err) {
+      stopCasting(false, 'Could not start WebRTC cast: ' + (err && err.message ? err.message : String(err)), 'err');
+    }
+  }
+
+  btnShare.addEventListener('click', () => { void startCasting(); });
+  btnStop.addEventListener('click', () => stopCasting(true, 'Casting stopped'));
+  btnCopyOffer.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(offerOut.value);
+      btnCopyOffer.textContent = 'Copied!';
+      setTimeout(() => { btnCopyOffer.textContent = 'Copy Offer Code'; }, 1400);
+    } catch (_) {
+      offerOut.focus();
+      offerOut.select();
+    }
+  });
+  btnConnect.addEventListener('click', () => { void applyAnswerSdp(answerIn.value); });
+  btnCancelPair.addEventListener('click', () => stopCasting(false, 'Casting cancelled.'));
+  window.addEventListener('pagehide', () => {
+    if (isLive || pc || stream) {
+      stopTracks();
+      closePeer(true);
+    }
+  });
+
+  renderName();
+})();
+</script>
+</body>
+</html>
