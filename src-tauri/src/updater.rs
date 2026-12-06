@@ -18,13 +18,15 @@
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use protocol::{ApiError, ErrorCode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::process::Command;
+
+use crate::hot_update::{HotBundleManager, StagedHotBundle};
 
 pub const MANIFEST_NAME: &str = "latest.json";
 /// Written by every healthy start; the relaunch helper waits for a fresh one.
@@ -340,6 +342,18 @@ pub struct Manifest {
     pub notes: String,
     #[serde(default)]
     pub published_at: Option<String>,
+    /// Optional live hot-update archive (`hot-bundle.tar.gz`), relative to the manifest or absolute.
+    #[serde(default)]
+    pub hot_url: Option<String>,
+    /// SHA-256 of the `hot_url` archive.
+    #[serde(default)]
+    pub hot_sha256: Option<String>,
+    /// Size in bytes of the `hot_url` archive.
+    #[serde(default)]
+    pub hot_size: Option<u64>,
+    /// Minimum native binary version ABI-compatible with the live hot bundle.
+    #[serde(default)]
+    pub min_native_version: Option<String>,
 }
 
 impl Manifest {
@@ -366,9 +380,49 @@ impl Manifest {
         omlx::compare_versions(&self.version, current) == std::cmp::Ordering::Greater
     }
 
+    /// True when this release carries a valid `hotUrl` + `hotSha256` AND `minNativeVersion`
+    /// is semver `<= current_native_version`.
+    pub fn supports_live_hot_update(&self, current_native_version: &str) -> bool {
+        let has_url = self
+            .hot_url
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|u| !u.is_empty());
+        let has_sha = self
+            .hot_sha256
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+        let Some(min_native) = self
+            .min_native_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| is_version(v))
+        else {
+            return false;
+        };
+        has_url
+            && has_sha
+            && omlx::compare_versions(min_native, current_native_version)
+                != std::cmp::Ordering::Greater
+    }
+
     /// Where the archive is, resolved against the manifest's own location.
     pub fn archive(&self, manifest: &Location) -> Result<Location, ApiError> {
         resolve_relative(manifest, self.url.trim())
+    }
+
+    /// Where the optional live hot-update archive is, resolved against the manifest's location.
+    pub fn hot_archive(&self, manifest: &Location) -> Result<Option<Location>, ApiError> {
+        let Some(url) = self
+            .hot_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        else {
+            return Ok(None);
+        };
+        resolve_relative(manifest, url).map(Some)
     }
 }
 
@@ -462,8 +516,12 @@ where
             .ok_or_else(|| ApiError::unavailable("latest.json asset has no download URL"))?;
         let mut manifest = Manifest::parse(fetch(url.to_string()).await?)?;
         // Relative archive names in a release manifest are siblings of the asset.
-        if let Location::Url(archive) = manifest.archive(&Location::Url(url.to_string()))? {
+        let base_url = Location::Url(url.to_string());
+        if let Location::Url(archive) = manifest.archive(&base_url)? {
             manifest.url = archive;
+        }
+        if let Some(Location::Url(hot_archive)) = manifest.hot_archive(&base_url)? {
+            manifest.hot_url = Some(hot_archive);
         }
         return Ok(manifest);
     }
@@ -992,6 +1050,39 @@ pub struct UpdateStatus {
     pub blocked: Option<Blocked>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// `"live"` for zero-restart hot bundles, `"native"` for full `.app` replacement.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<&'static str>,
+    /// True when a verified live hot bundle is staged and ready to swap with zero downloads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_ready: Option<bool>,
+}
+
+/// Either a live hot-update bundle or a native `.app` bundle staged and ready to apply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StagedOutcome {
+    Live(StagedHotBundle),
+    Native(StagedUpdate),
+}
+
+impl StagedOutcome {
+    pub fn version(&self) -> &str {
+        match self {
+            Self::Live(hot) => &hot.version,
+            Self::Native(native) => &native.version,
+        }
+    }
+
+    pub fn notes(&self) -> &str {
+        match self {
+            Self::Live(hot) => &hot.notes,
+            Self::Native(native) => &native.notes,
+        }
+    }
+
+    pub fn is_live(&self) -> bool {
+        matches!(self, Self::Live(_))
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1002,6 +1093,7 @@ enum Phase {
     Available(Manifest),
     Staging(Manifest),
     Ready(StagedUpdate),
+    ReadyLive(StagedHotBundle),
     Blocked(Refusal),
     Failed(String),
 }
@@ -1012,6 +1104,7 @@ pub struct Updater {
     /// One check or stage at a time.
     work: tokio::sync::Mutex<()>,
     tools: Mutex<Tools>,
+    hot_manager: Option<Arc<HotBundleManager>>,
 }
 
 impl Default for Updater {
@@ -1026,6 +1119,17 @@ impl Updater {
             phase: Mutex::new((Phase::Idle, None)),
             work: tokio::sync::Mutex::new(()),
             tools: Mutex::new(tools),
+            hot_manager: None,
+        }
+    }
+
+    /// Creates an updater wired with a [`HotBundleManager`] for two-tier live/native staging.
+    pub fn with_hot_manager(tools: Tools, hot_manager: Arc<HotBundleManager>) -> Self {
+        Self {
+            phase: Mutex::new((Phase::Idle, None)),
+            work: tokio::sync::Mutex::new(()),
+            tools: Mutex::new(tools),
+            hot_manager: Some(hot_manager),
         }
     }
 
@@ -1043,11 +1147,43 @@ impl Updater {
         *self.phase.lock().unwrap_or_else(PoisonError::into_inner) = (phase, source);
     }
 
+    /// Returns a staged native `.app` bundle, if ready.
     pub fn ready(&self) -> Option<StagedUpdate> {
         match &self.phase.lock().unwrap_or_else(PoisonError::into_inner).0 {
             Phase::Ready(staged) => Some(staged.clone()),
             _ => None,
         }
+    }
+
+    /// Returns a staged live hot bundle, if ready.
+    pub fn ready_live(&self) -> Option<StagedHotBundle> {
+        match &self.phase.lock().unwrap_or_else(PoisonError::into_inner).0 {
+            Phase::ReadyLive(staged) => Some(staged.clone()),
+            _ => None,
+        }
+    }
+
+    /// Returns whichever staged update (live or native) is currently ready.
+    pub fn ready_any(&self) -> Option<StagedOutcome> {
+        match &self.phase.lock().unwrap_or_else(PoisonError::into_inner).0 {
+            Phase::ReadyLive(hot) => Some(StagedOutcome::Live(hot.clone())),
+            Phase::Ready(native) => Some(StagedOutcome::Native(native.clone())),
+            _ => None,
+        }
+    }
+
+    /// True if either a live hot bundle or a native `.app` update is staged and ready.
+    pub fn has_ready(&self) -> bool {
+        self.ready_any().is_some()
+    }
+
+    fn effective_running_version(&self, native_version: &str) -> String {
+        if let Some(active) = self.hot_manager.as_ref().and_then(|h| h.active_version()) {
+            if omlx::compare_versions(&active, native_version) == std::cmp::Ordering::Greater {
+                return active;
+            }
+        }
+        native_version.to_string()
     }
 
     pub fn status(&self) -> UpdateStatus {
@@ -1062,10 +1198,16 @@ impl Updater {
             source_origin: source.as_ref().map(|s| s.origin),
             blocked: None,
             message: None,
+            mode: None,
+            live_ready: None,
         };
         let with = |status: &mut UpdateStatus, manifest: &Manifest| {
             status.latest_version = Some(manifest.version.clone());
             status.notes = Some(manifest.notes.clone()).filter(|n| !n.is_empty());
+            let is_live = self.hot_manager.is_some()
+                && manifest.supports_live_hot_update(current_version());
+            status.mode = Some(if is_live { "live" } else { "native" });
+            status.live_ready = Some(false);
         };
         match phase {
             Phase::Idle => {}
@@ -1082,6 +1224,15 @@ impl Updater {
                 status.state = "ready";
                 status.latest_version = Some(staged.version.clone());
                 status.notes = Some(staged.notes.clone()).filter(|n| !n.is_empty());
+                status.mode = Some("native");
+                status.live_ready = Some(false);
+            }
+            Phase::ReadyLive(staged) => {
+                status.state = "ready";
+                status.latest_version = Some(staged.version.clone());
+                status.notes = Some(staged.notes.clone()).filter(|n| !n.is_empty());
+                status.mode = Some("live");
+                status.live_ready = Some(true);
             }
             Phase::Blocked(refusal) => {
                 status.state = "blocked";
@@ -1099,16 +1250,19 @@ impl Updater {
     /// Look for a newer build. A staged one stays staged.
     pub async fn check(&self, setting: Option<&str>, offline: bool) -> Result<UpdateStatus, ApiError> {
         let _work = self.work.lock().await;
-        if self.ready().is_some() {
+        if self.has_ready() {
             return Ok(self.status());
         }
-        self.check_locked(setting, offline).await.map(|_| self.status())
+        self.check_locked(setting, offline, current_version())
+            .await
+            .map(|_| self.status())
     }
 
     async fn check_locked(
         &self,
         setting: Option<&str>,
         offline: bool,
+        current_native_version: &str,
     ) -> Result<Option<(UpdateSource, Manifest)>, ApiError> {
         let source = match configured_source(setting) {
             Ok(Some(source)) => source,
@@ -1133,8 +1287,9 @@ impl Updater {
             self.set(Phase::Blocked(refusal), Some(source));
             return Ok(None);
         }
+        let effective = self.effective_running_version(current_native_version);
         match read_manifest(&source, offline).await {
-            Ok(manifest) if manifest.is_newer_than(current_version()) => {
+            Ok(manifest) if manifest.is_newer_than(&effective) => {
                 self.set(Phase::Available(manifest.clone()), Some(source.clone()));
                 Ok(Some((source, manifest)))
             }
@@ -1149,21 +1304,59 @@ impl Updater {
         }
     }
 
-    /// Check, and stage a newer build beside `exe`'s bundle. Returns the staged
-    /// update when one is (now) ready.
+    /// Check, and stage a newer build. Preserves backwards-compatible return type for native callers.
     pub async fn check_and_stage(
         &self,
         setting: Option<&str>,
         offline: bool,
         exe: &Path,
     ) -> Result<Option<StagedUpdate>, ApiError> {
+        match self
+            .check_and_stage_two_tier(setting, offline, exe, current_version())
+            .await?
+        {
+            Some(StagedOutcome::Native(staged)) => Ok(Some(staged)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Two-tier staging: downloads ONLY `hot-bundle.tar.gz` when the release supports live
+    /// hot updates for `current_native_version`, falling back to native `.app.tar.gz` only
+    /// when `minNativeVersion > current_native_version` or no hot bundle is published.
+    pub async fn check_and_stage_two_tier(
+        &self,
+        setting: Option<&str>,
+        offline: bool,
+        exe: &Path,
+        current_native_version: &str,
+    ) -> Result<Option<StagedOutcome>, ApiError> {
         let _work = self.work.lock().await;
-        if let Some(staged) = self.ready() {
+        if let Some(staged) = self.ready_any() {
             return Ok(Some(staged));
         }
-        let Some((source, manifest)) = self.check_locked(setting, offline).await? else {
+        let Some((source, manifest)) = self
+            .check_locked(setting, offline, current_native_version)
+            .await?
+        else {
             return Ok(None);
         };
+
+        if let Some(hot_manager) = &self.hot_manager {
+            if manifest.supports_live_hot_update(current_native_version) {
+                self.set(Phase::Staging(manifest.clone()), Some(source.clone()));
+                return match hot_manager.stage(&source, &manifest, offline).await {
+                    Ok(staged) => {
+                        self.set(Phase::ReadyLive(staged.clone()), Some(source));
+                        Ok(Some(StagedOutcome::Live(staged)))
+                    }
+                    Err(error) => {
+                        self.set(Phase::Failed(error.message.clone()), Some(source));
+                        Err(error)
+                    }
+                };
+            }
+        }
+
         let app = match locate_app(exe) {
             Ok(app) => app,
             Err(refusal) => {
@@ -1175,7 +1368,7 @@ impl Updater {
         match stage(&source, &manifest, offline, &app, &self.tools()).await {
             Ok(staged) => {
                 self.set(Phase::Ready(staged.clone()), Some(source));
-                Ok(Some(staged))
+                Ok(Some(StagedOutcome::Native(staged)))
             }
             Err(error) => {
                 self.set(Phase::Failed(error.message.clone()), Some(source));

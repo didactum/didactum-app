@@ -4,7 +4,10 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use content::{BlobStore, ContentError, ContentServerHandle, ShowingRegistry, StoreSlot};
+use content::{
+    BlobStore, ContentError, ContentServerHandle, RuntimeAssetsOverride, RuntimeAssetsSlot,
+    ShowingRegistry, StoreSlot,
+};
 use db::DidactumDb;
 use omlx::{OmlxConfig, OmlxSupervisor};
 use protocol::{
@@ -20,10 +23,11 @@ use crate::agy::{AgyManager, DEFAULT_EFFORT, PROVIDER_AGY, PROVIDER_OMLX};
 use crate::airdrop::{AirDropConfig, AirDropInbox};
 use crate::cast::{CastFrameEvent, CastReceiver, CastStatus};
 use crate::claude_cli::{ClaudeCliManager, DEFAULT_CLAUDE_MODEL, PROVIDER_CLAUDE};
+use crate::hot_update::{HotBundleManager, HotProtocolResponse, HotStartupOutcome};
 use crate::kiosk::KioskManager;
 use crate::profiles::{ActiveProfile, ProfileManager};
 use crate::telemetry::Telemetry;
-use crate::updater::Updater;
+use crate::updater::{Tools as UpdaterTools, Updater};
 pub use crate::cast::{EVENT_CAST_FRAME, EVENT_CAST_STATUS};
 pub use crate::kiosk::{EVENT_KIOSK_STATUS, EVENT_KIOSK_UNLOCK_REQUESTED};
 
@@ -34,6 +38,7 @@ pub const EVENT_OMLX_STATUS: &str = "didactum:omlx-status";
 pub const EVENT_AIRDROP_RECEIVED: &str = "didactum:airdrop-received";
 pub const EVENT_AIRDROP_WARNING: &str = "didactum:airdrop-warning";
 pub const EVENT_APP_UPDATE_READY: &str = "didactum:app-update-ready";
+pub const EVENT_HOT_UPDATE_APPLIED: &str = "didactum:hot-update-applied";
 pub const EVENT_PROFILE_SWITCHED: &str = "didactum:profile-switched";
 pub const EVENT_LANGUAGE_CHANGED: &str = "didactum:language-changed";
 
@@ -80,6 +85,12 @@ pub enum AppEvent {
         version: String,
         notes: String,
     },
+    /// A live hot bundle was activated in-place with zero restart; WebView should refresh cleanly.
+    HotUpdateApplied {
+        version: String,
+        build_sha: Option<String>,
+        notes: String,
+    },
     /// Another learner is now active: everything learner-specific must be reloaded.
     ProfileSwitched(ProfileSummary),
     /// The learner's language changed (from Settings or from the tutor).
@@ -102,6 +113,7 @@ impl AppEvent {
             Self::AirDropReceived { .. } => EVENT_AIRDROP_RECEIVED,
             Self::AirDropWarning { .. } => EVENT_AIRDROP_WARNING,
             Self::AppUpdateReady { .. } => EVENT_APP_UPDATE_READY,
+            Self::HotUpdateApplied { .. } => EVENT_HOT_UPDATE_APPLIED,
             Self::ProfileSwitched(_) => EVENT_PROFILE_SWITCHED,
             Self::LanguageChanged(_) => EVENT_LANGUAGE_CHANGED,
             Self::CastStatus(_) => EVENT_CAST_STATUS,
@@ -134,6 +146,11 @@ impl AppEvent {
             }),
             Self::AirDropWarning { message } => json!({ "message": message }),
             Self::AppUpdateReady { version, notes } => json!({ "version": version, "notes": notes }),
+            Self::HotUpdateApplied {
+                version,
+                build_sha,
+                notes,
+            } => json!({ "version": version, "buildSha": build_sha, "notes": notes }),
             Self::ProfileSwitched(profile) => json!({ "profile": profile }),
             Self::LanguageChanged(locale) => json!({ "locale": locale.code, "dir": locale.dir() }),
             Self::CastStatus(s) => serde_json::to_value(s).unwrap_or_else(|_| json!({})),
@@ -303,11 +320,13 @@ pub struct AppState {
     pub content_origin: String,
     pub app_origins: Vec<String>,
     pub showings: Arc<ShowingRegistry>,
+    runtime_override: RuntimeAssetsSlot,
     content_server: tokio::sync::Mutex<Option<ContentServerHandle>>,
     pub omlx: OmlxSupervisor,
     pub agy: AgyManager,
     pub claude: ClaudeCliManager,
     pub kiosk: KioskManager,
+    pub hot_updates: Arc<HotBundleManager>,
     pub updater: Updater,
     pub telemetry: Telemetry,
     pub event_tx: broadcast::Sender<AppEvent>,
@@ -373,6 +392,7 @@ impl AppState {
             .map_err(content_error_to_api)?;
         let content_origin = content_server.origin.clone();
         let showings = Arc::clone(&content_server.registry);
+        let runtime_override = content_server.runtime_override_slot();
 
         let offline_mode = machine_db
             .get_setting("offline_mode")?
@@ -439,6 +459,42 @@ impl AppState {
         // Everything that can fail has started: tell a pending update relaunch this build works.
         crate::updater::write_boot_ok(&config.data_dir);
 
+        let hot_updates = Arc::new(HotBundleManager::new(&config.data_dir));
+        match hot_updates.startup_sync(crate::updater::current_version(), &runtime_override) {
+            HotStartupOutcome::None => {}
+            HotStartupOutcome::Loaded {
+                version,
+                runtime_version,
+            } => {
+                tracing::info!(
+                    version = %version,
+                    runtime_version = %runtime_version,
+                    "loaded active live hot-update bundle"
+                );
+            }
+            HotStartupOutcome::SupersededByNative {
+                pruned_version,
+                native_version,
+            } => {
+                tracing::info!(
+                    pruned_version = %pruned_version,
+                    native_version = %native_version,
+                    "pruned older hot-update bundle superseded by newer native binary"
+                );
+            }
+            HotStartupOutcome::RolledBack { version, reason } => {
+                tracing::warn!(
+                    version = %version,
+                    reason = %reason,
+                    "rolled back unhealthy hot-update bundle to compiled-in assets"
+                );
+                let mut extra = serde_json::Map::new();
+                extra.insert("kind".into(), json!(reason));
+                telemetry.record_error("hot_update_rollback", extra);
+            }
+        }
+        let updater = Updater::with_hot_manager(UpdaterTools::default(), Arc::clone(&hot_updates));
+
         showings.set_locale(&crate::tutor_host::load_learner_profile(&profiles.active().db).language);
 
         let cast_dir = profiles
@@ -457,12 +513,14 @@ impl AppState {
             content_origin,
             app_origins,
             showings,
+            runtime_override,
             content_server: tokio::sync::Mutex::new(Some(content_server)),
             omlx,
             agy: AgyManager::new(),
             claude: ClaudeCliManager::new(),
             kiosk,
-            updater: Updater::default(),
+            hot_updates,
+            updater,
             telemetry,
             event_tx,
             active_turns: Mutex::new(HashMap::new()),
@@ -567,6 +625,50 @@ impl AppState {
 
     pub fn emit(&self, event: AppEvent) {
         let _ = self.event_tx.send(event);
+    }
+
+    pub fn runtime_override_slot(&self) -> RuntimeAssetsSlot {
+        Arc::clone(&self.runtime_override)
+    }
+
+    pub fn runtime_override(&self) -> Option<RuntimeAssetsOverride> {
+        content::read_runtime_override(&self.runtime_override)
+    }
+
+    pub fn set_runtime_override(&self, override_assets: Option<RuntimeAssetsOverride>) {
+        content::write_runtime_override(&self.runtime_override, override_assets);
+    }
+
+    /// Rolls back any active live hot bundle, restores compiled-in runtime assets, and
+    /// records a zero-PII `hot_update_rollback` telemetry event.
+    pub fn rollback_hot_update(&self, reason: Option<&str>) -> Option<String> {
+        let rolled = self.hot_updates.rollback_active(&self.runtime_override);
+        if rolled.is_some() {
+            let mut extra = serde_json::Map::new();
+            if let Some(kind) = reason.filter(|r| !r.is_empty()) {
+                extra.insert("kind".into(), json!(kind));
+            }
+            self.telemetry.record_error("hot_update_rollback", extra);
+        }
+        rolled
+    }
+
+    /// Serves a `didactum-hot://` URI path from the active verified hot bundle, recording
+    /// a zero-PII `hot_update_rollback` telemetry event if the boot guard triggers rollback.
+    pub fn serve_hot_protocol(&self, uri_path: &str) -> HotProtocolResponse {
+        let resp = self
+            .hot_updates
+            .serve_protocol_request(uri_path, &self.runtime_override);
+        if let Some(version) = &resp.rolled_back_version {
+            tracing::warn!(
+                version = %version,
+                "rolled back unconfirmed hot-update bundle during protocol boot"
+            );
+            let mut extra = serde_json::Map::new();
+            extra.insert("kind".into(), json!("unconfirmed_boot"));
+            self.telemetry.record_error("hot_update_rollback", extra);
+        }
+        resp
     }
 
     /// The active learner's knowledge base. A long task should take it once and keep it, so it

@@ -101,6 +101,8 @@ pub async fn dispatch_command(
         "app_update_apply" => cmd_app_update_apply(state).await,
         "app_update_set_source" => cmd_app_update_set_source(state, args).await,
         "app_update_resume" => Ok(json!({ "conversationId": state.take_resume_conversation() })),
+        "app_hot_boot_ok" => cmd_app_hot_boot_ok(state),
+        "app_hot_boot_failed" => cmd_app_hot_boot_failed(state, &args),
 
         "kiosk_status" => cmd_kiosk_status(state),
         "kiosk_set_password" => cmd_kiosk_set_password(state, args),
@@ -195,6 +197,8 @@ fn is_status_poll(cmd: &str) -> bool {
             | "engines_status"
             | "app_update_status"
             | "app_update_resume"
+            | "app_hot_boot_ok"
+            | "app_hot_boot_failed"
             | "kiosk_status"
             | "profiles_list"
             | "get_study_stats"
@@ -211,10 +215,11 @@ async fn cmd_get_app_info(state: &Arc<AppState>) -> Result<Value, ApiError> {
     let settings = state.get_settings()?;
     let study_stats = state.db().get_study_stats()?;
     let omlx_status = state.omlx.refresh_health().await;
+    let runtime_override = state.runtime_override();
     Ok(json!({
         "contentOrigin": state.content_origin,
         "appOrigins": state.app_origins,
-        "runtimeVersion": content::runtime_version(),
+        "runtimeVersion": content::active_runtime_version(runtime_override.as_ref()),
         "dataDir": state.data_dir.display().to_string(),
         "theme": settings.theme,
         "studyStats": study_stats,
@@ -794,25 +799,96 @@ async fn cmd_app_update_stage(state: &Arc<AppState>) -> Result<Value, ApiError> 
     let source_kind = crate::telemetry::update_source_kind(setting.as_deref());
     let staged = state
         .updater
-        .check_and_stage(setting.as_deref(), offline, &exe)
+        .check_and_stage_two_tier(setting.as_deref(), offline, &exe, updater::current_version())
         .await
         .inspect_err(|error| record_update_failure(state, source_kind, error))?;
     if let Some(staged) = staged {
         state
             .telemetry
-            .record_update(Some(&staged.version), source_kind, "staged", None);
+            .record_update(Some(staged.version()), source_kind, "staged", None);
         state.emit(AppEvent::AppUpdateReady {
-            version: staged.version,
-            notes: staged.notes,
+            version: staged.version().to_string(),
+            notes: staged.notes().to_string(),
         });
     }
     to_json(state.updater.status())
 }
 
-/// "Restart now": swap the staged build in and hand over to the relaunch helper. The
-/// caller exits the process afterwards. Kiosk Mode refuses: only an educator who has
-/// unlocked it restarts by hand (silent updates re-enter it by themselves).
+fn cmd_app_hot_boot_ok(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    let cleared = state.hot_updates.confirm_boot_ok()?;
+    Ok(json!({ "ok": true, "confirmed": cleared }))
+}
+
+fn cmd_app_hot_boot_failed(state: &Arc<AppState>, args: &Value) -> Result<Value, ApiError> {
+    let reason = opt_str(args, "reason").unwrap_or("bootloader_error");
+    let rolled = state.rollback_hot_update(Some(reason));
+    Ok(json!({ "rolledBack": rolled.is_some(), "version": rolled }))
+}
+
+/// Activates a staged live hot bundle in-place with zero downloads, zero app restart,
+/// zero Kiosk unlock, and zero oMLX restart.
+pub fn apply_live_hot_update(
+    state: &Arc<AppState>,
+    trigger: updater::Trigger,
+) -> Result<crate::hot_update::ActivatedHotBundle, ApiError> {
+    use updater::Trigger;
+    let staged = state
+        .updater
+        .ready_live()
+        .ok_or_else(|| ApiError::conflict("no live update is ready to apply"))?;
+    if matches!(trigger, Trigger::Sleep | Trigger::Idle) && state.is_generating() {
+        return Err(ApiError::conflict(
+            "a lesson is being generated; the update waits",
+        ));
+    }
+    let started = std::time::Instant::now();
+    let activated = state
+        .hot_updates
+        .activate_staged(&staged, &state.runtime_override_slot())?;
+    let swap_ms = started.elapsed().as_millis() as u64;
+    state.updater.clear();
+
+    let source_kind =
+        crate::telemetry::update_source_kind(update_inputs(state).ok().and_then(|(u, _)| u).as_deref());
+    state.telemetry.record_update_outcome(&crate::telemetry::UpdateOutcome {
+        from_version: updater::current_version(),
+        to_version: Some(&activated.version),
+        source_kind,
+        outcome: "applied",
+        trigger: Some(trigger.as_str()),
+        in_kiosk: Some(state.kiosk.is_active()),
+    });
+    tracing::info!(
+        version = %activated.version,
+        runtime_version = %activated.runtime_version,
+        trigger = trigger.as_str(),
+        swap_ms,
+        "live hot update applied in-place"
+    );
+    state.emit(AppEvent::HotUpdateApplied {
+        version: activated.version.clone(),
+        build_sha: activated.build_sha.clone(),
+        notes: activated.notes.clone(),
+    });
+    Ok(activated)
+}
+
+/// Applies the staged update.
+///
+/// - When a **live** hot bundle is staged: activates in-place (<150ms, zero downloads, no app
+///   quit, Kiosk stays locked, oMLX stays warm) and emits `HotUpdateApplied`.
+/// - Otherwise (native `.app` update): swaps the staged build in and hands over to the relaunch
+///   helper; Kiosk Mode refuses manual native restarts.
 async fn cmd_app_update_apply(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    if state.updater.ready_live().is_some() {
+        let activated = apply_live_hot_update(state, updater::Trigger::Manual)?;
+        return Ok(json!({
+            "relaunching": false,
+            "liveApplied": true,
+            "version": activated.version,
+            "runtimeVersion": activated.runtime_version,
+        }));
+    }
     if state.kiosk.is_active() {
         return Err(updater::Refusal {
             reason: updater::Blocked::KioskActive,
@@ -826,7 +902,7 @@ async fn cmd_app_update_apply(state: &Arc<AppState>) -> Result<Value, ApiError> 
     if let Some(relaunch) = &applied.relaunch {
         spawn_relaunch(relaunch)?;
     }
-    Ok(json!({ "relaunching": true, "version": applied.version }))
+    Ok(json!({ "relaunching": true, "liveApplied": false, "version": applied.version }))
 }
 
 /// A staged build, swapped into place.
@@ -1132,7 +1208,7 @@ async fn cmd_app_update_set_source(state: &Arc<AppState>, args: Value) -> Result
 pub async fn stage_updates_in_background(state: Arc<AppState>) {
     tokio::time::sleep(std::time::Duration::from_secs(15)).await;
     loop {
-        if state.updater.ready().is_none() {
+        if !state.updater.has_ready() {
             if let Err(error) = cmd_app_update_stage(&state).await {
                 tracing::info!(error = %error, "background update check");
             }
@@ -1169,7 +1245,7 @@ where
             () = tokio::time::sleep(std::time::Duration::from_secs(30)) => false,
         };
         let Some(trigger) = updater::silent_trigger(
-            state.updater.ready().is_some(),
+            state.updater.has_ready(),
             state.is_generating(),
             going_to_sleep,
             state.idle_duration(),
@@ -1177,6 +1253,12 @@ where
         ) else {
             continue;
         };
+        if state.updater.ready_live().is_some() {
+            if let Err(error) = apply_live_hot_update(&state, trigger) {
+                tracing::info!(error = %error, trigger = trigger.as_str(), "silent live update not applied");
+            }
+            continue;
+        }
         match apply_staged_update(&state, trigger, &exe).await {
             Ok(applied) => {
                 relaunch(applied);
@@ -1633,8 +1715,11 @@ fn cmd_export_explainer_html(state: &Arc<AppState>, args: Value) -> Result<Value
         )
         .map_err(content_error_to_api)?;
     let raw_html = String::from_utf8_lossy(&blob.bytes);
-    let kit_css = std::str::from_utf8(content::embedded_kit_css()).unwrap_or("");
-    let kit_js = std::str::from_utf8(content::embedded_kit_js()).unwrap_or("");
+    let runtime_override = state.runtime_override();
+    let kit_css_bytes = content::active_kit_css(runtime_override.as_ref());
+    let kit_js_bytes = content::active_kit_js(runtime_override.as_ref());
+    let kit_css = std::str::from_utf8(&kit_css_bytes).unwrap_or("");
+    let kit_js = std::str::from_utf8(&kit_js_bytes).unwrap_or("");
 
     let html = db::export_standalone_html(&detail, &raw_html, kit_css, kit_js);
     let filename = format!("{}.html", detail.summary.slug);
@@ -3113,12 +3198,27 @@ pub async fn app_update_apply(
     state: State<'_, Arc<AppState>>,
 ) -> Result<Value, ApiError> {
     let result = dispatch_command(&state, "app_update_apply", json!({})).await?;
-    // The relaunch helper waits for this process to be gone before it starts the new build.
-    state
-        .updater_relaunching
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    app.exit(0);
+    if result.get("relaunching").and_then(Value::as_bool) == Some(true) {
+        // The relaunch helper waits for this process to be gone before it starts the new build.
+        state
+            .updater_relaunching
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        app.exit(0);
+    }
     Ok(result)
+}
+
+#[tauri::command]
+pub async fn app_hot_boot_ok(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "app_hot_boot_ok", json!({})).await
+}
+
+#[tauri::command]
+pub async fn app_hot_boot_failed(
+    state: State<'_, Arc<AppState>>,
+    reason: Option<String>,
+) -> Result<Value, ApiError> {
+    dispatch_command(&state, "app_hot_boot_failed", json!({ "reason": reason })).await
 }
 
 #[tauri::command]

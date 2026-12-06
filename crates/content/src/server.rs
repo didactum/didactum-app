@@ -17,11 +17,14 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
 use crate::error::ContentError;
-use crate::html::{build_bootstrap_tags, inject_html_bytes};
+use crate::html::{build_bootstrap_tags, inject_html_bytes, sanitize_runtime_version};
 use crate::range::{evaluate_range, RangeOutcome};
 use crate::showing::{Showing, ShowingRegistry};
 use crate::store::{BlobStore, StoreSlot, StoredBlob};
-use crate::{KIT_CSS, KIT_JS, RUNTIME_JS, RUNTIME_VERSION};
+use crate::{
+    new_runtime_override_slot, read_runtime_override, write_runtime_override,
+    RuntimeAssetsOverride, RuntimeAssetsSlot, KIT_CSS, KIT_JS, RUNTIME_JS, RUNTIME_VERSION,
+};
 
 const MAX_HEAD_BYTES: usize = 16 * 1024;
 const MAX_HEADERS: usize = 64;
@@ -41,6 +44,7 @@ pub struct ContentServerHandle {
     /// `http://127.0.0.1:<port>`
     pub origin: String,
     pub registry: Arc<ShowingRegistry>,
+    runtime_override: RuntimeAssetsSlot,
     stop: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
 }
@@ -49,6 +53,7 @@ pub struct ContentServerHandle {
 struct Context {
     store: Arc<StoreSlot>,
     registry: Arc<ShowingRegistry>,
+    runtime_override: RuntimeAssetsSlot,
     app_origins: Vec<String>,
     hosts: [String; 2],
 }
@@ -77,9 +82,11 @@ impl ContentServerHandle {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let port = listener.local_addr()?.port();
         let registry = Arc::new(ShowingRegistry::new());
+        let runtime_override = new_runtime_override_slot();
         let context = Arc::new(Context {
             store,
             registry: registry.clone(),
+            runtime_override: Arc::clone(&runtime_override),
             app_origins,
             hosts: [format!("127.0.0.1:{port}"), format!("localhost:{port}")],
         });
@@ -89,9 +96,27 @@ impl ContentServerHandle {
             port,
             origin: format!("http://127.0.0.1:{port}"),
             registry,
+            runtime_override,
             stop,
             task: Some(task),
         })
+    }
+
+    /// Atomically installs or clears an in-memory Study Kit & Sandbox runtime override.
+    /// Takes effect on the very next HTTP request with zero server restart.
+    pub fn set_runtime_override(&self, override_assets: Option<RuntimeAssetsOverride>) {
+        write_runtime_override(&self.runtime_override, override_assets);
+    }
+
+    /// Returns the shared override slot so callers (e.g. export helpers) can read or swap
+    /// the active runtime assets without locking the server handle.
+    pub fn runtime_override_slot(&self) -> RuntimeAssetsSlot {
+        Arc::clone(&self.runtime_override)
+    }
+
+    /// Returns the currently installed runtime override, if any.
+    pub fn runtime_override(&self) -> Option<RuntimeAssetsOverride> {
+        read_runtime_override(&self.runtime_override)
     }
 
     /// The iframe `src` for a showing.
@@ -371,7 +396,7 @@ fn respond(request: &Request, context: &Context) -> Response {
     let asset_root = brand::RUNTIME_PATH_PREFIX.trim_start_matches('/');
 
     match segments.as_slice() {
-        [root, name] if *root == asset_root => shared_asset(name, origins),
+        [root, name] if *root == asset_root => shared_asset(name, context),
         ["s", token, "v", version, rest @ ..] => {
             let Some(showing) = context
                 .registry
@@ -441,9 +466,30 @@ fn percent_decode(segment: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// The embedded runtime and study kit. Only the current version exists, so an immutable
-/// cache entry can never hold the wrong bytes.
-fn shared_asset(name: &str, app_origins: &[String]) -> Response {
+/// The embedded or hot-swapped runtime and study kit. Only the active version exists,
+/// so a cached entry can never hold the wrong bytes.
+fn shared_asset(name: &str, context: &Context) -> Response {
+    let app_origins = &context.app_origins;
+    if let Some(ov) = read_runtime_override(&context.runtime_override) {
+        let ver = sanitize_runtime_version(&ov.version);
+        let found = if name == format!("runtime.{ver}.js") {
+            Some((ov.runtime_js, "text/javascript; charset=utf-8"))
+        } else if name == format!("kit.{ver}.js") {
+            Some((ov.kit_js, "text/javascript; charset=utf-8"))
+        } else if name == format!("kit.{ver}.css") {
+            Some((ov.kit_css, "text/css; charset=utf-8"))
+        } else {
+            None
+        };
+        return match found {
+            Some((bytes, content_type)) => Response::new(200, (*bytes).clone())
+                .with("Content-Type", content_type)
+                .with("Cache-Control", NO_STORE)
+                .with("Content-Security-Policy", fallback_sandbox_csp(app_origins)),
+            None => Response::error(404, app_origins),
+        };
+    }
+
     let assets: [(String, &[u8], &str); 3] = [
         (
             format!("runtime.{RUNTIME_VERSION}.js"),
@@ -521,7 +567,10 @@ fn html_page(context: &Context, host: &str, showing: Showing, blob: &StoredBlob)
         locale: Some(locale.code.to_string()),
         dir: Some(locale.dir().to_string()),
     };
-    let tags = build_bootstrap_tags(&bootstrap, RUNTIME_VERSION, &content_origin);
+    let active_version = read_runtime_override(&context.runtime_override)
+        .map(|ov| ov.version)
+        .unwrap_or_else(|| RUNTIME_VERSION.to_string());
+    let tags = build_bootstrap_tags(&bootstrap, &active_version, &content_origin);
     Response::new(200, inject_html_bytes(&blob.bytes, &tags))
         .with("Content-Type", "text/html; charset=utf-8")
         .with("Cache-Control", NO_STORE)

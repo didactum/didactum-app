@@ -2,6 +2,14 @@ use protocol::{brand, IframeBootstrap};
 
 pub const HELD_MOST: usize = 64 * 1024;
 
+/// Strips characters not allowed in versioned runtime asset URLs.
+pub fn sanitize_runtime_version(runtime_version: &str) -> String {
+    runtime_version
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect()
+}
+
 /// Tags injected at the top of every explainer page: the bootstrap object, then the kit
 /// stylesheet, the runtime and the study kit, all from the loopback content origin.
 pub fn build_bootstrap_tags(
@@ -15,10 +23,7 @@ pub fn build_bootstrap_tags(
         .replace('<', "\\u003c")
         .replace('\u{2028}', "\\u2028")
         .replace('\u{2029}', "\\u2029");
-    let safe_ver: String = runtime_version
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-        .collect();
+    let safe_ver = sanitize_runtime_version(runtime_version);
     let origin = content_origin
         .replace('&', "&amp;")
         .replace('"', "&quot;")

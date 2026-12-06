@@ -17,6 +17,7 @@ import { ReviewDeck } from './components/ReviewDeck';
 import { SearchPalette } from './components/SearchPalette';
 import { StudioMenu } from './components/StudioMenu';
 import { IconButton, notify, Toasts } from './components/ui';
+import { consumeHotReloadState, useHotUpdateReload } from './hooks/useAppUpdate';
 import { useChat } from './hooks/useChat';
 import { detectLocale, hasChosenLocale, isRtl, type Locale, matchLocale, setLocale, t, useLocale } from './i18n';
 import { activeCli, detectUnified, type Engines, fetchEngines, tutorName as engineTutorName } from './lib/engines';
@@ -343,15 +344,25 @@ function Studio(props: StudioProps) {
     return () => clearInterval(poll);
   }, [status?.loading, refreshStatus]);
 
-  // After a silent update relaunch, reopen the conversation the learner had on screen.
+  // Seamless in-place WebView reload after a live hot update (waits for streaming turns to finish).
+  useHotUpdateReload({
+    isStreaming: turnActive(chat.turn),
+    conversationId: chat.activeId,
+    activeExplainerId: target?.idOrSlug ?? null,
+  });
+
+  // Restore active conversation & explainer after a live hot reload or silent native relaunch.
   useEffect(() => {
+    const hotState = consumeHotReloadState();
+    if (hotState?.conversationId) void chat.select(hotState.conversationId);
+    if (hotState?.activeExplainerId) openExplainer(hotState.activeExplainerId);
     call<{ conversationId: string | null }>('app_update_resume').then(
       ({ conversationId }) => {
-        if (conversationId) void chat.select(conversationId);
+        if (conversationId && !hotState?.conversationId) void chat.select(conversationId);
       },
       () => {},
     );
-  }, [chat.select]);
+  }, [chat.select, openExplainer]);
 
   const newChat = useCallback(() => {
     setMode('studio');
