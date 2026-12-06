@@ -165,6 +165,16 @@ pub async fn dispatch_command(
         "send_chat_message" => cmd_send_chat_message(state, args).await,
         "stop_chat_generation" => cmd_stop_chat_generation(state, args),
 
+        "cast_status" => cmd_cast_status(state),
+        "cast_start" => cmd_cast_start(state, args).await,
+        "cast_stop" => cmd_cast_stop(state).await,
+        "cast_set_sight_enabled" => cmd_cast_set_sight_enabled(state, args),
+        "cast_latest_frame" => cmd_cast_latest_frame(state),
+        "cast_list_snapshots" => cmd_cast_list_snapshots(state),
+        "cast_get_snapshot" => cmd_cast_get_snapshot(state, args),
+        "cast_capture_now" => cmd_cast_capture_now(state),
+        "cast_clear_snapshots" => cmd_cast_clear_snapshots(state),
+
         "telemetry_record_explainer" => cmd_telemetry_record_explainer(state, &args),
         "telemetry_report_frontend_error" => cmd_telemetry_report_frontend_error(state, &args),
 
@@ -188,6 +198,9 @@ fn is_status_poll(cmd: &str) -> bool {
             | "kiosk_status"
             | "profiles_list"
             | "get_study_stats"
+            | "cast_status"
+            | "cast_latest_frame"
+            | "cast_list_snapshots"
             | "telemetry_record_explainer"
     )
 }
@@ -2171,8 +2184,24 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         attachment_ids,
     })?;
 
-    let processed_attachments =
+    let mut processed_attachments =
         build_processed_attachments(state, &profile.blobs, &user_message.attachments);
+    let mut turn_user_text = content.clone();
+    let is_cli_backend = matches!(backend, ChatBackend::Agy { .. } | ChatBackend::Claude { .. });
+    if let Some((device_name, total_snapshots, sight_snaps)) =
+        state.cast.sight_snapshots_for_turn(wants_multi_slide(&content))
+    {
+        let sight_note = format!(
+            "[Live Cast Sight: receiving screen from \"{device_name}\" — {total_snapshots} periodic snapshots captured; latest attached below.]"
+        );
+        turn_user_text = if turn_user_text.trim().is_empty() {
+            sight_note
+        } else {
+            format!("{sight_note}\n\n{turn_user_text}")
+        };
+        let cast_attachments = build_cast_sight_attachments(sight_snaps, is_cli_backend).await;
+        processed_attachments.extend(cast_attachments);
+    }
     let effective_explainer_id = active_explainer_id.or_else(|| conv.active_explainer_id.clone());
     let active_explainer = effective_explainer_id
         .as_deref()
@@ -2212,7 +2241,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         let req = TurnRequest {
             conversation_id: bg_conv_id.clone(),
             history,
-            user_text: content,
+            user_text: turn_user_text,
             attachments: processed_attachments,
             active_explainer,
             cancel: cancel.clone(),
@@ -2579,6 +2608,148 @@ fn cmd_stop_chat_generation(state: &Arc<AppState>, args: Value) -> Result<Value,
         false
     };
     Ok(json!({ "stopped": stopped }))
+}
+
+/* ---------------- LAN Cast Receiver + Teacher Sight ---------------- */
+
+fn cmd_cast_status(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    to_json(state.cast.status())
+}
+
+async fn cmd_cast_start(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    if state.kiosk.is_active() && !state.kiosk.allow_airdrop() {
+        return Err(ApiError::new(
+            ErrorCode::Forbidden,
+            "Screen casting is turned off for this Kiosk session.",
+        ));
+    }
+    let port = match args.get("port") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let p = v
+                .as_u64()
+                .and_then(|n| u16::try_from(n).ok())
+                .ok_or_else(|| ApiError::bad_request("port must be an integer 0..=65535"))?;
+            Some(p)
+        }
+    };
+    let status = state.cast.start(port).await?;
+    to_json(status)
+}
+
+async fn cmd_cast_stop(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    let status = state.cast.stop().await;
+    to_json(status)
+}
+
+fn cmd_cast_set_sight_enabled(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let enabled = args
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| ApiError::bad_request("missing boolean field 'enabled'"))?;
+    let capture_interval_secs = match args.get("captureIntervalSecs") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .ok_or_else(|| ApiError::bad_request("captureIntervalSecs must be a positive integer"))?,
+        ),
+    };
+    let status = state.cast.set_sight_enabled(enabled, capture_interval_secs)?;
+    to_json(status)
+}
+
+fn cmd_cast_latest_frame(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    to_json(state.cast.latest_frame())
+}
+
+fn cmd_cast_list_snapshots(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    to_json(state.cast.list_snapshots())
+}
+
+fn cmd_cast_get_snapshot(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let id = req_str(&args, "id")?;
+    let (snapshot, bytes) = state.cast.get_snapshot(id)?;
+    let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok(json!({
+        "snapshot": snapshot,
+        "dataBase64": data_base64,
+    }))
+}
+
+fn cmd_cast_capture_now(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    let snap = state.cast.capture_now()?;
+    to_json(snap)
+}
+
+fn cmd_cast_clear_snapshots(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    let status = state.cast.clear_snapshots();
+    to_json(status)
+}
+
+fn wants_multi_slide(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    [
+        "slides",
+        "slide",
+        "deck",
+        "screen",
+        "board",
+        "whiteboard",
+        "cast",
+        "previous",
+        "earlier",
+        "compare",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+async fn build_cast_sight_attachments(
+    snaps: Vec<(crate::cast::CastSnapshot, Vec<u8>)>,
+    run_ocr: bool,
+) -> Vec<ProcessedAttachment> {
+    tokio::task::spawn_blocking(move || {
+        use sha2::{Digest, Sha256};
+
+        snaps
+            .into_iter()
+            .map(|(snap, raw_bytes)| {
+                let (out_mime, jpeg_bytes) = if snap.mime_type == "image/jpeg" {
+                    ("image/jpeg".to_string(), raw_bytes)
+                } else {
+                    match tutor::normalize_image_to_jpeg(&raw_bytes, 1280) {
+                        Ok(norm) => ("image/jpeg".to_string(), norm),
+                        Err(_) => (snap.mime_type.clone(), raw_bytes),
+                    }
+                };
+                let extracted_text = if run_ocr {
+                    tutor::ocr_image_text(&jpeg_bytes)
+                        .ok()
+                        .map(|t| t.trim().to_string())
+                        .filter(|t| !t.is_empty())
+                } else {
+                    None
+                };
+                let sha256 = hex::encode(Sha256::digest(&jpeg_bytes));
+                let byte_size = jpeg_bytes.len();
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes);
+                let data_uri = format!("data:{out_mime};base64,{b64}");
+                ProcessedAttachment {
+                    filename: format!("cast-snapshot-{}.jpg", snap.seq),
+                    mime_type: out_mime,
+                    kind: AttachmentKind::Image,
+                    sha256,
+                    byte_size,
+                    extracted_text,
+                    page_count: None,
+                    image_data_uris: vec![data_uri],
+                    normalized_bytes: None,
+                }
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /* ---------------- helpers ---------------- */
@@ -3597,4 +3768,64 @@ pub async fn stop_chat_generation(
         json!({ "conversationId": conversation_id }),
     )
     .await
+}
+
+#[tauri::command]
+pub async fn cast_status(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "cast_status", json!({})).await
+}
+
+#[tauri::command]
+pub async fn cast_start(
+    state: State<'_, Arc<AppState>>,
+    port: Option<u16>,
+) -> Result<Value, ApiError> {
+    dispatch_command(&state, "cast_start", json!({ "port": port })).await
+}
+
+#[tauri::command]
+pub async fn cast_stop(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "cast_stop", json!({})).await
+}
+
+#[tauri::command]
+pub async fn cast_set_sight_enabled(
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+    capture_interval_secs: Option<u64>,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "cast_set_sight_enabled",
+        json!({ "enabled": enabled, "captureIntervalSecs": capture_interval_secs }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn cast_latest_frame(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "cast_latest_frame", json!({})).await
+}
+
+#[tauri::command]
+pub async fn cast_list_snapshots(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "cast_list_snapshots", json!({})).await
+}
+
+#[tauri::command]
+pub async fn cast_get_snapshot(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<Value, ApiError> {
+    dispatch_command(&state, "cast_get_snapshot", json!({ "id": id })).await
+}
+
+#[tauri::command]
+pub async fn cast_capture_now(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "cast_capture_now", json!({})).await
+}
+
+#[tauri::command]
+pub async fn cast_clear_snapshots(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "cast_clear_snapshots", json!({})).await
 }
