@@ -1846,6 +1846,7 @@ fn ensure_tls_identity(tls_dir: &Path, lan_ip: &str) -> Result<(Vec<u8>, Vec<u8>
     let ec_tmp = tls_dir.join(format!("ec-{nonce}.tmp"));
     let key_tmp = tls_dir.join(format!("key-{nonce}.der.tmp"));
     let cert_tmp = tls_dir.join(format!("cert-{nonce}.der.tmp"));
+    let rnd_tmp = tls_dir.join(format!("rnd-{nonce}.tmp"));
 
     let cfg_body = format!(
         "[req]\n\
@@ -1868,6 +1869,7 @@ fn ensure_tls_identity(tls_dir: &Path, lan_ip: &str) -> Result<(Vec<u8>, Vec<u8>
         let _ = std::fs::remove_file(&ec_tmp);
         let _ = std::fs::remove_file(&key_tmp);
         let _ = std::fs::remove_file(&cert_tmp);
+        let _ = std::fs::remove_file(&rnd_tmp);
     };
 
     if let Err(e) = std::fs::write(&cfg_path, cfg_body) {
@@ -1878,6 +1880,7 @@ fn ensure_tls_identity(tls_dir: &Path, lan_ip: &str) -> Result<(Vec<u8>, Vec<u8>
     let run_openssl = |args: &[&str]| -> Result<(), String> {
         let output = std::process::Command::new(OPENSSL_BIN)
             .args(args)
+            .env("RANDFILE", &rnd_tmp)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -1989,6 +1992,7 @@ fn ensure_tls_identity(tls_dir: &Path, lan_ip: &str) -> Result<(Vec<u8>, Vec<u8>
     let _ = std::fs::write(&san_path, format!("{ip_str}\n"));
     let _ = std::fs::remove_file(&cfg_path);
     let _ = std::fs::remove_file(&ec_tmp);
+    let _ = std::fs::remove_file(&rnd_tmp);
 
     Ok((cert_der, key_der))
 }
