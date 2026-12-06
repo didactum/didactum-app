@@ -72,7 +72,14 @@ mod macos_ffi {
 
         fn didactum_frame_luma_grid(data: *const u8, len: usize, out_16x16: *mut u8) -> i32;
 
+        fn didactum_speech_available() -> i32;
+
         fn didactum_free_buf(ptr: *mut c_void);
+    }
+
+    pub fn speech_recognition_available() -> bool {
+        // SAFETY: pure Objective-C bundle Info.plist & class presence probe; never triggers TCC.
+        unsafe { didactum_speech_available() == 1 }
     }
 
     pub fn frame_luma_grid(bytes: &[u8]) -> Option<[u8; 256]> {
@@ -393,6 +400,21 @@ pub fn normalize_image_to_jpeg(bytes: &[u8], max_dim: u32) -> Result<Vec<u8>, Tu
             return Err(TutorError::Media("empty image payload".to_string()));
         }
         Ok(bytes.to_vec())
+    }
+}
+
+/// Returns `true` when macOS on-device speech recognition is safely available in the running
+/// bundle (both `NSSpeechRecognitionUsageDescription` and `NSMicrophoneUsageDescription` are
+/// present in `Info.plist` and `SFSpeechRecognizer` is loaded). Always returns `false` on
+/// non-macOS hosts or in unbundled CLI/test binaries so TCC never aborts the process.
+pub fn speech_recognition_available() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos_ffi::speech_recognition_available()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
     }
 }
 

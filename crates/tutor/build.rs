@@ -17,6 +17,7 @@ fn main() {
             "Vision",
             "CoreGraphics",
             "AppKit",
+            "Speech",
         ] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }

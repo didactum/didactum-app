@@ -475,3 +475,30 @@ void didactum_free_buf(void *ptr) {
         free(ptr);
     }
 }
+
+/// TCC-safe probe for macOS on-device speech recognition availability.
+///
+/// Never invokes `SFSpeechRecognizer` unless BOTH `NSSpeechRecognitionUsageDescription` and
+/// `NSMicrophoneUsageDescription` are present and non-empty in the running bundle's `Info.plist`,
+/// so CLI / `cargo test` binaries without an app bundle never crash under macOS TCC.
+int32_t didactum_speech_available(void) {
+    @autoreleasepool {
+        NSDictionary *info = [[NSBundle mainBundle] infoDictionary];
+        if (info == nil) {
+            return 0;
+        }
+        id speechDesc = info[@"NSSpeechRecognitionUsageDescription"];
+        id micDesc = info[@"NSMicrophoneUsageDescription"];
+        if (![speechDesc isKindOfClass:[NSString class]] || [(NSString *)speechDesc length] == 0) {
+            return 0;
+        }
+        if (![micDesc isKindOfClass:[NSString class]] || [(NSString *)micDesc length] == 0) {
+            return 0;
+        }
+        Class recognizerClass = NSClassFromString(@"SFSpeechRecognizer");
+        if (recognizerClass == Nil) {
+            return 0;
+        }
+        return 1;
+    }
+}
