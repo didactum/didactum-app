@@ -52,6 +52,7 @@ pub const EVENT_DECK_COMMAND: &str = "didactum:deck-command";
 pub const ENV_CAST_BIND: &str = "DIDACTUM_CAST_BIND";
 pub const ENV_CAST_NO_DISCOVERY: &str = "DIDACTUM_CAST_NO_DISCOVERY";
 pub const ENV_CAST_SETTLE_MS: &str = "DIDACTUM_CAST_SETTLE_MS";
+pub const ENV_AIRPLAY_BRIDGE_BIN: &str = "DIDACTUM_AIRPLAY_BRIDGE_BIN";
 
 pub const MAX_CAST_BODY_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_CAST_SNAPSHOTS: usize = 24;
@@ -86,6 +87,11 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const PEEK_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_SSE_FLUSH_TIMEOUT: Duration = Duration::from_millis(50);
 const DNSSD_SIGTERM_GRACE: Duration = Duration::from_millis(150);
+const AIRPLAY_BRIDGE_SIGTERM_GRACE: Duration = Duration::from_millis(500);
+#[cfg(windows)]
+const AIRPLAY_BRIDGE_BINARY_NAME: &str = "didactum-airplay-bridge.exe";
+#[cfg(not(windows))]
+const AIRPLAY_BRIDGE_BINARY_NAME: &str = "didactum-airplay-bridge";
 const TLS_CERT_VALIDITY_DAYS: &str = "397";
 const TLS_CERT_RENEW_AFTER: Duration = Duration::from_secs(300 * 24 * 60 * 60);
 const MJPEG_BOUNDARY: &str = "didactumframe";
@@ -281,6 +287,7 @@ impl DiscoveryRuntime {
         lan_ip: &str,
         airplay_policy: AirPlayTrustPolicy,
         display_name: &str,
+        advertise_airplay: bool,
     ) -> (bool, bool) {
         self.stop_all().await;
         if self.no_discovery {
@@ -293,12 +300,14 @@ impl DiscoveryRuntime {
                 self.bound_port,
                 &self.mac_address,
                 airplay_policy,
+                advertise_airplay,
             );
-            airplay_policy != AirPlayTrustPolicy::Disabled && !self.dnssd_children.is_empty()
+            airplay_policy != AirPlayTrustPolicy::Disabled
+                && (!advertise_airplay || !self.dnssd_children.is_empty())
         };
         #[cfg(not(target_os = "macos"))]
         let airplay_ready = {
-            let _ = (&self.mac_address, display_name);
+            let _ = (&self.mac_address, display_name, advertise_airplay);
             airplay_policy != AirPlayTrustPolicy::Disabled
         };
         let (ssdp_tx, ssdp_rx) = watch::channel(false);
@@ -430,6 +439,9 @@ struct RunningRuntime {
     active_sse_clients: Arc<AtomicUsize>,
     discovery: Arc<tokio::sync::Mutex<DiscoveryRuntime>>,
     airplay_bridge: Option<crate::airplay_bridge::AirPlayBridgeServer>,
+    airplay_sidecar: Arc<tokio::sync::Mutex<Option<Child>>>,
+    airplay_socket_path: Option<PathBuf>,
+    no_discovery: bool,
 }
 
 struct CastInner {
@@ -474,6 +486,7 @@ struct CastInner {
     airplay_ready: bool,
     dial_ready: bool,
     airplay_policy: AirPlayTrustPolicy,
+    airplay_bridge_bin_override: Option<PathBuf>,
 }
 
 impl CastInner {
@@ -626,6 +639,7 @@ impl CastReceiver {
                 airplay_ready: false,
                 dial_ready: false,
                 airplay_policy: AirPlayTrustPolicy::default(),
+                airplay_bridge_bin_override: None,
             })),
             runtime: tokio::sync::Mutex::new(None),
             active_webrtc: tokio::sync::Mutex::new(None),
@@ -802,7 +816,7 @@ impl CastReceiver {
 
     /// Updates the advertised display name (e.g. `"Didactum Sephira"`, max 48 chars, fallback
     /// `"Didactum"`). Updates `/api/cast/info`, DIAL `<friendlyName>`, and if currently running,
-    /// cleanly re-registers Bonjour with the new name.
+    /// cleanly restarts `didactum-airplay-bridge` (if active) and Bonjour with the new name.
     pub async fn set_display_name(&self, name: &str) -> CastStatus {
         let sanitized = sanitize_display_name(name);
         let restart_params = {
@@ -810,24 +824,46 @@ impl CastReceiver {
             let changed = guard.display_name != sanitized;
             guard.display_name = sanitized.clone();
             if changed && guard.running {
-                guard
-                    .lan_ip
-                    .clone()
-                    .map(|ip| (ip, guard.airplay_policy))
+                guard.lan_ip.clone().map(|ip| {
+                    (
+                        ip,
+                        guard.airplay_policy,
+                        guard.mac_address.clone(),
+                        guard.airplay_bridge_bin_override.clone(),
+                    )
+                })
             } else {
                 None
             }
         };
 
-        if let Some((ip, airplay_policy)) = restart_params {
-            let discovery_arc = {
+        if let Some((ip, airplay_policy, mac_address, bin_override)) = restart_params {
+            let rt_handles = {
                 let rt_guard = self.runtime.lock().await;
-                rt_guard.as_ref().map(|rt| Arc::clone(&rt.discovery))
+                rt_guard.as_ref().map(|rt| {
+                    (
+                        Arc::clone(&rt.discovery),
+                        Arc::clone(&rt.airplay_sidecar),
+                        rt.airplay_socket_path.clone(),
+                        rt.no_discovery,
+                    )
+                })
             };
-            if let Some(disc) = discovery_arc {
+            if let Some((disc, sidecar_arc, sock_path, no_discovery)) = rt_handles {
+                let advertise_airplay = restart_airplay_sidecar(
+                    &sidecar_arc,
+                    bin_override.as_deref(),
+                    &sanitized,
+                    sock_path.as_deref(),
+                    &mac_address,
+                    airplay_policy,
+                    no_discovery,
+                )
+                .await;
                 let (airplay_ready, dial_ready) = {
                     let mut d = disc.lock().await;
-                    d.start_or_restart(&ip, airplay_policy, &sanitized).await
+                    d.start_or_restart(&ip, airplay_policy, &sanitized, advertise_airplay)
+                        .await
                 };
                 let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
                 guard.airplay_ready = airplay_ready;
@@ -848,7 +884,7 @@ impl CastReceiver {
             return Ok(self.status());
         }
 
-        let (device_uuid, mac_address, tls_dir, airplay_policy, display_name) = {
+        let (device_uuid, mac_address, tls_dir, airplay_policy, display_name, bin_override) = {
             let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             (
                 guard.device_uuid.clone(),
@@ -856,6 +892,7 @@ impl CastReceiver {
                 guard.tls_dir.clone(),
                 guard.airplay_policy,
                 guard.display_name.clone(),
+                guard.airplay_bridge_bin_override.clone(),
             )
         };
 
@@ -969,21 +1006,6 @@ impl CastReceiver {
             .await;
         });
 
-        let discovery = Arc::new(tokio::sync::Mutex::new(DiscoveryRuntime {
-            ssdp_shutdown_tx: None,
-            ssdp_task: None,
-            dnssd_children: Vec::new(),
-            no_discovery,
-            bound_port,
-            device_uuid,
-            mac_address,
-        }));
-        let (airplay_ready, dial_ready) = {
-            let mut disc = discovery.lock().await;
-            disc.start_or_restart(&lan_ip, airplay_policy, &display_name)
-                .await
-        };
-
         let airplay_bridge = if let Some(data_dir) = tls_dir.parent() {
             match crate::airplay_bridge::AirPlayBridgeServer::start(data_dir, Arc::clone(self))
                 .await
@@ -996,6 +1018,34 @@ impl CastReceiver {
             }
         } else {
             None
+        };
+        let airplay_socket_path = airplay_bridge.as_ref().map(|s| s.socket_path().to_path_buf());
+
+        let airplay_sidecar_child = if airplay_policy != AirPlayTrustPolicy::Disabled && !no_discovery
+        {
+            airplay_socket_path.as_deref().and_then(|sock_path| {
+                let bin = resolve_airplay_bridge_binary(bin_override.as_deref())?;
+                spawn_airplay_bridge_sidecar(&bin, &display_name, sock_path, &mac_address)
+            })
+        } else {
+            None
+        };
+        let advertise_airplay = airplay_sidecar_child.is_none();
+        let airplay_sidecar = Arc::new(tokio::sync::Mutex::new(airplay_sidecar_child));
+
+        let discovery = Arc::new(tokio::sync::Mutex::new(DiscoveryRuntime {
+            ssdp_shutdown_tx: None,
+            ssdp_task: None,
+            dnssd_children: Vec::new(),
+            no_discovery,
+            bound_port,
+            device_uuid,
+            mac_address,
+        }));
+        let (airplay_ready, dial_ready) = {
+            let mut disc = discovery.lock().await;
+            disc.start_or_restart(&lan_ip, airplay_policy, &display_name, advertise_airplay)
+                .await
         };
 
         let status = {
@@ -1062,6 +1112,9 @@ impl CastReceiver {
             active_sse_clients,
             discovery,
             airplay_bridge,
+            airplay_sidecar,
+            airplay_socket_path,
+            no_discovery,
         });
 
         let _ = self.event_tx.send(AppEvent::CastStatus(status.clone()));
@@ -1141,13 +1194,28 @@ impl CastReceiver {
             *slot = next_acceptor;
         }
 
-        let discovery_arc = {
+        let rt_handles = {
             let rt_guard = self.runtime.lock().await;
-            rt_guard.as_ref().map(|rt| Arc::clone(&rt.discovery))
+            rt_guard
+                .as_ref()
+                .map(|rt| (Arc::clone(&rt.discovery), Arc::clone(&rt.airplay_sidecar)))
         };
-        let (airplay_ready, dial_ready) = if let Some(disc) = discovery_arc {
+        let (airplay_ready, dial_ready) = if let Some((disc, sidecar_arc)) = rt_handles {
+            let sidecar_alive = {
+                let mut sc = sidecar_arc.lock().await;
+                if let Some(child) = sc.as_mut() {
+                    if child.try_wait().ok().flatten().is_some() {
+                        *sc = None;
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                }
+            };
             let mut d = disc.lock().await;
-            d.start_or_restart(&trimmed, airplay_policy, &display_name)
+            d.start_or_restart(&trimmed, airplay_policy, &display_name, !sidecar_alive)
                 .await
         } else {
             return Ok(false);
@@ -1271,12 +1339,22 @@ impl CastReceiver {
             let _ = rt.loopback_task.await;
             rt.active_tasks.abort_all_and_drain().await;
 
-            // Stop local AirPlay ingest bridge socket if active.
+            // (c1) Gracefully SIGTERM didactum-airplay-bridge BEFORE stopping the Unix socket
+            // server so `_airplay._tcp` + `_raop._tcp` withdraw cleanly via Bonjour goodbye.
+            let sidecar = {
+                let mut sc = rt.airplay_sidecar.lock().await;
+                sc.take()
+            };
+            if let Some(child) = sidecar {
+                terminate_children_gracefully(vec![child], AIRPLAY_BRIDGE_SIGTERM_GRACE).await;
+            }
+
+            // (c2) Stop local AirPlay ingest bridge socket if active.
             if let Some(bridge) = rt.airplay_bridge {
                 bridge.stop().await;
             }
 
-            // (c) Graceful `dns-sd` goodbye (`SIGTERM` + 150ms grace before `SIGKILL`).
+            // (c3) Graceful `dns-sd` goodbye (`SIGTERM` + 150ms grace before `SIGKILL`).
             let mut disc = rt.discovery.lock().await;
             disc.stop_all().await;
         }
@@ -1635,25 +1713,52 @@ impl CastReceiver {
             .clone()
     }
 
-    /// Sets the explicit AirPlay LAN trust policy and updates discovery if running.
+    /// Sets the explicit AirPlay LAN trust policy and updates discovery and sidecar if running.
     pub async fn set_airplay_policy(&self, policy: AirPlayTrustPolicy) -> CastStatus {
         let restart_info = {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             guard.airplay_policy = policy;
             guard
                 .running
-                .then(|| guard.lan_ip.clone().map(|ip| (ip, guard.display_name.clone())))
+                .then(|| {
+                    guard.lan_ip.clone().map(|ip| {
+                        (
+                            ip,
+                            guard.display_name.clone(),
+                            guard.mac_address.clone(),
+                            guard.airplay_bridge_bin_override.clone(),
+                        )
+                    })
+                })
                 .flatten()
         };
-        if let Some((ip, display_name)) = restart_info {
-            let discovery_arc = {
+        if let Some((ip, display_name, mac_address, bin_override)) = restart_info {
+            let rt_handles = {
                 let rt_guard = self.runtime.lock().await;
-                rt_guard.as_ref().map(|rt| Arc::clone(&rt.discovery))
+                rt_guard.as_ref().map(|rt| {
+                    (
+                        Arc::clone(&rt.discovery),
+                        Arc::clone(&rt.airplay_sidecar),
+                        rt.airplay_socket_path.clone(),
+                        rt.no_discovery,
+                    )
+                })
             };
-            if let Some(disc) = discovery_arc {
+            if let Some((disc, sidecar_arc, sock_path, no_discovery)) = rt_handles {
+                let advertise_airplay = restart_airplay_sidecar(
+                    &sidecar_arc,
+                    bin_override.as_deref(),
+                    &display_name,
+                    sock_path.as_deref(),
+                    &mac_address,
+                    policy,
+                    no_discovery,
+                )
+                .await;
                 let (airplay_ready, dial_ready) = {
                     let mut d = disc.lock().await;
-                    d.start_or_restart(&ip, policy, &display_name).await
+                    d.start_or_restart(&ip, policy, &display_name, advertise_airplay)
+                        .await
                 };
                 let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
                 guard.airplay_ready = airplay_ready;
@@ -3690,6 +3795,115 @@ pub fn build_bonjour_registration_specs(
     )
 }
 
+/// Locates the standalone `didactum-airplay-bridge` sidecar binary:
+/// 1. `DIDACTUM_AIRPLAY_BRIDGE_BIN` environment override (when pointing to an existing file).
+/// 2. Sibling of `std::env::current_exe()` (`<exe_dir>/didactum-airplay-bridge`), which covers
+///    `Didactum.app/Contents/MacOS/didactum-airplay-bridge` in release bundles and
+///    `target/{debug,release}/didactum-airplay-bridge` in dev.
+pub fn find_airplay_bridge_binary() -> Option<PathBuf> {
+    let env_override = std::env::var(ENV_AIRPLAY_BRIDGE_BIN).ok();
+    let current_exe = std::env::current_exe().ok();
+    find_airplay_bridge_binary_with(env_override.as_deref(), current_exe.as_deref())
+}
+
+fn find_airplay_bridge_binary_with(
+    env_override: Option<&str>,
+    current_exe: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(raw) = env_override {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(trimmed);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(exe_dir) = current_exe.and_then(Path::parent) {
+        let sibling = exe_dir.join(AIRPLAY_BRIDGE_BINARY_NAME);
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    None
+}
+
+fn resolve_airplay_bridge_binary(override_path: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = override_path {
+        return path.is_file().then(|| path.to_path_buf());
+    }
+    find_airplay_bridge_binary()
+}
+
+fn spawn_airplay_bridge_sidecar(
+    bin: &Path,
+    display_name: &str,
+    socket_path: &Path,
+    mac_address: &str,
+) -> Option<Child> {
+    let advertised = sanitize_display_name(display_name);
+    let sock_arg = socket_path.to_string_lossy().into_owned();
+    match tokio::process::Command::new(bin)
+        .args([
+            "--name",
+            &advertised,
+            "--socket",
+            &sock_arg,
+            "--hwaddr",
+            mac_address,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(child) => {
+            tracing::info!(
+                bin = %bin.display(),
+                name = %advertised,
+                socket = %socket_path.display(),
+                "spawned didactum-airplay-bridge sidecar"
+            );
+            Some(child)
+        }
+        Err(err) => {
+            tracing::warn!(
+                bin = %bin.display(),
+                error = %err,
+                "failed to spawn didactum-airplay-bridge sidecar; falling back to AirPlay Photo Bonjour"
+            );
+            None
+        }
+    }
+}
+
+/// Gracefully stops any running `didactum-airplay-bridge` child and respawns it when AirPlay is
+/// enabled and discovery is active. Returns `advertise_airplay` for `DiscoveryRuntime` (`false`
+/// when the sidecar owns `_airplay._tcp` + `_raop._tcp`, `true` when falling back).
+async fn restart_airplay_sidecar(
+    sidecar_arc: &Arc<tokio::sync::Mutex<Option<Child>>>,
+    bin_override: Option<&Path>,
+    display_name: &str,
+    socket_path: Option<&Path>,
+    mac_address: &str,
+    airplay_policy: AirPlayTrustPolicy,
+    no_discovery: bool,
+) -> bool {
+    let mut sc = sidecar_arc.lock().await;
+    if let Some(existing) = sc.take() {
+        terminate_children_gracefully(vec![existing], AIRPLAY_BRIDGE_SIGTERM_GRACE).await;
+    }
+    if airplay_policy != AirPlayTrustPolicy::Disabled && !no_discovery {
+        if let Some(sock) = socket_path {
+            if let Some(bin) = resolve_airplay_bridge_binary(bin_override) {
+                *sc = spawn_airplay_bridge_sidecar(&bin, display_name, sock, mac_address);
+            }
+        }
+    }
+    sc.is_none()
+}
+
 /// Builds the macOS `dns-sd` registration argument lists advertising `display_name` (sanitized,
 /// max 48 chars, fallback `"Didactum"`) on `_airplay._tcp` and `_didactum-cast._tcp`, while
 /// keeping `AIRPLAY_HONEST_FEATURES_MASK = 0x22` intact.
@@ -3699,10 +3913,26 @@ pub fn build_bonjour_registration_specs_for_display_name(
     mac_address: &str,
     airplay_policy: AirPlayTrustPolicy,
 ) -> Vec<Vec<String>> {
+    build_bonjour_registration_specs_with_airplay(
+        display_name,
+        port,
+        mac_address,
+        airplay_policy,
+        true,
+    )
+}
+
+fn build_bonjour_registration_specs_with_airplay(
+    display_name: &str,
+    port: u16,
+    mac_address: &str,
+    airplay_policy: AirPlayTrustPolicy,
+    advertise_airplay: bool,
+) -> Vec<Vec<String>> {
     let advertised = sanitize_display_name(display_name);
     let port_str = port.to_string();
     let mut specs = Vec::new();
-    if airplay_policy != AirPlayTrustPolicy::Disabled {
+    if advertise_airplay && airplay_policy != AirPlayTrustPolicy::Disabled {
         specs.push(vec![
             "-R".into(),
             advertised.clone(),
@@ -3735,12 +3965,14 @@ fn spawn_macos_bonjour(
     port: u16,
     mac_address: &str,
     airplay_policy: AirPlayTrustPolicy,
+    advertise_airplay: bool,
 ) -> Vec<Child> {
-    let specs = build_bonjour_registration_specs_for_display_name(
+    let specs = build_bonjour_registration_specs_with_airplay(
         display_name,
         port,
         mac_address,
         airplay_policy,
+        advertise_airplay,
     );
 
     let mut children = Vec::new();
@@ -4944,29 +5176,36 @@ mod tests {
         let tls_dir = dir.join("cast_tls");
         std::fs::create_dir_all(&tls_dir).unwrap();
 
-        // Occupy 7788 (if available) to verify fallback to ephemeral 0.0.0.0:0.
-        let blocker = TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, DEFAULT_CAST_PORT)))
+        // Bind default port first (avoids drop+rebind FD-inheritance races with parallel tests
+        // that fork/exec child processes while a blocker socket is open).
+        let primary = bind_lan_listener_with_env(None, None, &tls_dir)
             .await
-            .ok();
-        let fallback = bind_lan_listener_with_env(None, None, &tls_dir)
-            .await
-            .expect("ephemeral fallback bind");
-        let fallback_port = fallback.local_addr().unwrap().port();
-        assert_ne!(fallback_port, 0);
-        if blocker.is_some() {
+            .expect("primary default port bind");
+        let primary_port = primary.local_addr().unwrap().port();
+        assert_ne!(primary_port, 0);
+
+        if primary_port == DEFAULT_CAST_PORT {
+            // While 7788 is held by `primary`, a second bind must fall back to an ephemeral port.
+            let fallback = bind_lan_listener_with_env(None, None, &tls_dir)
+                .await
+                .expect("ephemeral fallback bind");
+            let fallback_port = fallback.local_addr().unwrap().port();
+            assert_ne!(fallback_port, 0);
             assert_ne!(
                 fallback_port, DEFAULT_CAST_PORT,
                 "must fall back to ephemeral port when 7788 is already bound"
             );
             drop(fallback);
-            drop(blocker);
-
-            // Now that 7788 is free, default bind picks 7788 deterministically.
-            let primary = bind_lan_listener_with_env(None, None, &tls_dir)
-                .await
-                .expect("primary default port bind");
-            assert_eq!(primary.local_addr().unwrap().port(), DEFAULT_CAST_PORT);
+        } else {
+            // Only acceptable if an external process already occupies 7788 on this host.
+            assert!(
+                TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, DEFAULT_CAST_PORT)))
+                    .await
+                    .is_err(),
+                "expected default bind to pick {DEFAULT_CAST_PORT} when free, got {primary_port}"
+            );
         }
+        drop(primary);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4983,8 +5222,10 @@ mod tests {
         let ready = dir.join("ready.txt");
 
         // Child 1 traps SIGTERM, writes marker, and exits cleanly.
+        // Background `sleep` + builtin `wait` ensures POSIX `/bin/sh` delivers the TERM trap
+        // immediately instead of deferring it until a foreground `sleep` process exits.
         let script = format!(
-            "trap 'echo term > \"{}\"; exit 0' TERM; echo ok > \"{}\"; while true; do sleep 0.05; done",
+            "trap 'kill \"$SPID\" 2>/dev/null || true; echo term > \"{}\"; exit 0' TERM; echo ok > \"{}\"; /bin/sleep 10 & SPID=$!; wait \"$SPID\"",
             marker.display(),
             ready.display()
         );
@@ -5005,9 +5246,9 @@ mod tests {
         }
         assert!(ready.exists(), "polite child trap failed to arm");
 
-        // Child 2 ignores SIGTERM to test the 150ms fallback to SIGKILL.
+        // Child 2 ignores SIGTERM to test the 150ms fallback to SIGKILL (`exec` avoids orphan sleep).
         let child_stubborn = tokio::process::Command::new("/bin/sh")
-            .args(["-c", "trap '' TERM; sleep 10"])
+            .args(["-c", "trap '' TERM; exec /bin/sleep 10"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -5114,6 +5355,175 @@ mod tests {
             receiver.active_webrtc.lock().await.is_none(),
             "stop() must tear down and clear active WebRTC session"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_airplay_bridge_binary_checks_env_override_then_exe_sibling() {
+        let dir = std::env::temp_dir().join(format!(
+            "didactum-cast-binfind-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let exe_dir = dir.join("MacOS");
+        let override_dir = dir.join("override");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::create_dir_all(&override_dir).unwrap();
+
+        let fake_exe = exe_dir.join("Didactum");
+        std::fs::write(&fake_exe, b"exe").unwrap();
+
+        // Neither env override nor sibling exists -> None.
+        assert_eq!(
+            find_airplay_bridge_binary_with(None, Some(&fake_exe)),
+            None
+        );
+
+        // Sibling binary beside current_exe -> found.
+        let sibling = exe_dir.join(AIRPLAY_BRIDGE_BINARY_NAME);
+        std::fs::write(&sibling, b"sibling").unwrap();
+        assert_eq!(
+            find_airplay_bridge_binary_with(None, Some(&fake_exe)),
+            Some(sibling.clone())
+        );
+
+        // Non-existent env override falls back to sibling.
+        let missing = override_dir.join("does-not-exist");
+        assert_eq!(
+            find_airplay_bridge_binary_with(missing.to_str(), Some(&fake_exe)),
+            Some(sibling)
+        );
+
+        // Existing env override takes priority over sibling.
+        let override_bin = override_dir.join("custom-airplay-bridge");
+        std::fs::write(&override_bin, b"override").unwrap();
+        assert_eq!(
+            find_airplay_bridge_binary_with(override_bin.to_str(), Some(&fake_exe)),
+            Some(override_bin)
+        );
+
+        // Duplicate Bonjour suppression: when sidecar owns AirPlay, advertise_airplay=false
+        // must omit _airplay._tcp and only register _didactum-cast._tcp.
+        let specs_no_ap = build_bonjour_registration_specs_with_airplay(
+            "Didactum Sephira",
+            DEFAULT_CAST_PORT,
+            "AA:BB:CC:DD:EE:FF",
+            AirPlayTrustPolicy::LanPeers,
+            false,
+        );
+        assert_eq!(specs_no_ap.len(), 1);
+        assert!(specs_no_ap[0].iter().any(|a| a == "_didactum-cast._tcp"));
+        assert!(!specs_no_ap[0].iter().any(|a| a == "_airplay._tcp"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn airplay_bridge_sidecar_lifecycle_spawns_restarts_on_rename_and_sigterms_before_socket_stop() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let dir = PathBuf::from(format!("/tmp/dact-sc-{short_id}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("sidecar.log");
+        let mock_bin = dir.join("didactum-airplay-bridge");
+
+        // Mock sidecar executable that records argv, waits until SIGTERM, checks whether the
+        // Unix socket is still alive at SIGTERM time, and exits 0 cleanly.
+        let script = format!(
+            "#!/bin/sh\n\
+             NAME=\"\"\n\
+             SOCK=\"\"\n\
+             HW=\"\"\n\
+             while [ $# -gt 0 ]; do\n\
+               case \"$1\" in\n\
+                 --name) NAME=\"$2\"; shift 2 ;;\n\
+                 --socket) SOCK=\"$2\"; shift 2 ;;\n\
+                 --hwaddr) HW=\"$2\"; shift 2 ;;\n\
+                 *) shift ;;\n\
+               esac\n\
+             done\n\
+             on_term() {{\n\
+               kill \"$SPID\" 2>/dev/null || true\n\
+               if [ -S \"$SOCK\" ]; then\n\
+                 echo \"SIGTERM|$NAME|SOCK_ALIVE\" >> \"{log}\"\n\
+               else\n\
+                 echo \"SIGTERM|$NAME|SOCK_GONE\" >> \"{log}\"\n\
+               fi\n\
+               exit 0\n\
+             }}\n\
+             trap on_term TERM\n\
+             echo \"START|$NAME|$SOCK|$HW\" >> \"{log}\"\n\
+             /bin/sleep 30 & SPID=$!\n\
+             wait \"$SPID\"\n",
+            log = log_path.display()
+        );
+        std::fs::write(&mock_bin, script).unwrap();
+        std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (tx, _rx) = broadcast::channel(64);
+        let receiver = Arc::new(CastReceiver::with_tls_dir(
+            dir.join("snaps"),
+            dir.join("tls"),
+            tx,
+        ));
+        receiver
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .airplay_bridge_bin_override = Some(mock_bin);
+
+        let expected_sock = dir.join(crate::airplay_bridge::AIRPLAY_BRIDGE_SOCKET_NAME);
+        let status = receiver.start(Some(0)).await.expect("start cast receiver");
+        assert!(status.running);
+        assert!(status.airplay_ready);
+
+        // Wait for first sidecar launch line.
+        let mut log_text = String::new();
+        for _ in 0..60 {
+            log_text = std::fs::read_to_string(&log_path).unwrap_or_default();
+            if log_text.contains("START|Didactum|") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            log_text.contains(&format!("START|Didactum|{}|", expected_sock.display())),
+            "sidecar must spawn with initial display name and socket path, got:\n{log_text}"
+        );
+
+        // Renaming display name while running must SIGTERM old sidecar and respawn with new name.
+        receiver.set_display_name("Didactum Sephira").await;
+        for _ in 0..60 {
+            log_text = std::fs::read_to_string(&log_path).unwrap_or_default();
+            if log_text.contains("START|Didactum Sephira|") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            log_text.contains("SIGTERM|Didactum|SOCK_ALIVE"),
+            "rename must SIGTERM first sidecar cleanly while socket is live, got:\n{log_text}"
+        );
+        assert!(
+            log_text.contains(&format!(
+                "START|Didactum Sephira|{}|",
+                expected_sock.display()
+            )),
+            "rename must respawn sidecar with new display name, got:\n{log_text}"
+        );
+
+        // Stopping receiver must SIGTERM sidecar BEFORE removing airplay-ingest.sock.
+        let stopped = receiver.stop().await;
+        assert!(!stopped.running);
+        assert!(!expected_sock.exists(), "airplay-ingest.sock must be removed on stop()");
+
+        let final_log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(
+            final_log.contains("SIGTERM|Didactum Sephira|SOCK_ALIVE"),
+            "stop() must SIGTERM sidecar BEFORE stopping airplay-ingest.sock, got:\n{final_log}"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

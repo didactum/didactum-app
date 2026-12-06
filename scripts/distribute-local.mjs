@@ -251,7 +251,7 @@ function signAppBundle(appPath, developerId) {
     run('codesign', signArgs(target));
   }
   run('codesign', signArgs(appPath));
-  run('codesign', ['--verify', '--verbose=2', appPath]);
+  run('codesign', ['--verify', '--deep', '--strict', '--verbose=2', appPath]);
 }
 
 export function buildReleaseRustflags(env = process.env, rootDir = ROOT, homeDir = homedir()) {
@@ -306,6 +306,18 @@ function buildAppIfNeeded(opts) {
       ['build', '--release', '--locked', '-p', 'didactum-desktop', '--bin', 'didactum_mcp'],
       { env: releaseEnv },
     );
+    console.log('[distribute] Building didactum-airplay-bridge sidecar binary...');
+    run(
+      'cargo',
+      [
+        'build',
+        '--manifest-path',
+        join('crates', 'airplay-bridge', 'Cargo.toml'),
+        '--release',
+        '--locked',
+      ],
+      { env: releaseEnv },
+    );
   }
 
   const appPath = APP_CANDIDATES.find((candidate) => existsSync(candidate));
@@ -321,6 +333,28 @@ function buildAppIfNeeded(opts) {
     if (existsSync(mcpBinSrc)) {
       copyFileSync(mcpBinSrc, mcpBinDest);
       chmodSync(mcpBinDest, 0o755);
+    }
+    const airplayBridgeSrc = join(
+      ROOT,
+      'crates',
+      'airplay-bridge',
+      'target',
+      'release',
+      'didactum-airplay-bridge',
+    );
+    const airplayBridgeDest = join(appPath, 'Contents', 'MacOS', 'didactum-airplay-bridge');
+    if (!existsSync(airplayBridgeSrc)) {
+      throw new Error(`Missing built didactum-airplay-bridge binary at ${airplayBridgeSrc}`);
+    }
+    copyFileSync(airplayBridgeSrc, airplayBridgeDest);
+    chmodSync(airplayBridgeDest, 0o755);
+    const airplayLicenseSrc = join(ROOT, 'crates', 'airplay-bridge', 'LICENSE-LGPL-3.0.txt');
+    const resourcesDir = join(appPath, 'Contents', 'Resources');
+    if (existsSync(airplayLicenseSrc) && existsSync(resourcesDir)) {
+      copyFileSync(
+        airplayLicenseSrc,
+        join(resourcesDir, 'LICENSE-LGPL-3.0-airplay-bridge.txt'),
+      );
     }
     stripAndCheckReleaseBinaries(appPath);
   }
