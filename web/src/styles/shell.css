@@ -387,29 +387,42 @@ body,
 
 .chat-empty {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   align-content: center;
+  align-content: safe center;
   gap: 12px;
+  min-width: 0;
+  max-width: 100%;
   min-height: 100%;
+  overflow-wrap: break-word;
 }
 
 .chat-empty h1 {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
   font-size: 27px;
   letter-spacing: -0.015em;
 }
 
 .chat-empty p {
+  min-width: 0;
   color: var(--ink-muted);
-  max-width: 44ch;
+  max-width: min(44ch, 100%);
+  overflow-wrap: break-word;
 }
 
 .chat-empty ul {
   list-style: none;
   padding: 0;
   margin-top: 6px;
+  min-width: 0;
+  max-width: 100%;
   border-top: 1px solid var(--line);
 }
 
 .chat-empty li {
+  min-width: 0;
   border-bottom: 1px solid var(--line);
 }
 
@@ -418,9 +431,17 @@ body,
   align-items: flex-start;
   gap: 11px;
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
   padding: 12px 6px;
   text-align: start;
   font-size: 14px;
+  overflow-wrap: break-word;
+}
+
+.chat-empty li button span {
+  min-width: 0;
+  overflow-wrap: break-word;
 }
 
 .chat-empty li button:hover {
@@ -703,6 +724,13 @@ button.tool-pill:hover {
   grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   padding: 8px 12px 12px;
+}
+
+.notice {
+  min-width: 0;
+  max-width: 100%;
+  flex-wrap: wrap;
+  overflow-wrap: break-word;
 }
 
 .notice.setup {
@@ -1009,10 +1037,12 @@ button.tool-pill:hover {
 
 .crafting-canvas {
   position: relative;
-  display: grid;
-  place-items: center;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
   border-radius: 6px;
-  overflow: hidden;
+  overflow: auto;
   padding: 32px 24px;
   background-color: var(--canvas);
   background-image:
@@ -1033,9 +1063,14 @@ button.tool-pill:hover {
 
 .crafting-card {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   justify-items: center;
   gap: 12px;
-  max-width: 420px;
+  margin: auto;
+  width: min(100%, 420px);
+  max-width: 100%;
+  min-width: 0;
+  overflow-wrap: break-word;
   padding: 28px 26px 24px;
   border-radius: 14px;
   background: color-mix(in srgb, var(--panel) 84%, transparent);
@@ -1077,16 +1112,21 @@ button.tool-pill:hover {
 }
 
 .crafting-title {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
   font-size: 20px;
   color: var(--ink);
   letter-spacing: -0.01em;
 }
 
 .crafting-sub {
+  min-width: 0;
   font-size: 13px;
   line-height: 1.5;
   color: var(--ink-muted);
-  max-width: 36ch;
+  max-width: min(36ch, 100%);
+  overflow-wrap: break-word;
 }
 
 .crafting-shimmer {
@@ -1125,6 +1165,8 @@ button.tool-pill:hover {
   z-index: 6;
   display: flex;
   justify-content: center;
+  min-width: 0;
+  max-width: 100%;
   pointer-events: none;
 }
 
@@ -1132,7 +1174,9 @@ button.tool-pill:hover {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
   max-width: min(360px, 100%);
+  overflow-wrap: break-word;
   padding: 6px 13px;
   border-radius: 999px;
   border: 1px solid color-mix(in srgb, var(--accent) 48%, var(--line-strong));
@@ -1200,6 +1244,28 @@ button.tool-pill:hover {
   }
 }
 
+.empty {
+  grid-template-columns: minmax(0, 1fr);
+  align-content: center;
+  align-content: safe center;
+  min-width: 0;
+  max-width: 100%;
+  overflow: auto;
+  overflow-wrap: break-word;
+}
+
+.empty h2 {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
+}
+
+.empty p {
+  min-width: 0;
+  max-width: min(46ch, 100%);
+  overflow-wrap: break-word;
+}
+
 .board > .empty,
 .board > .board-loading {
   border-radius: 6px;
@@ -1208,7 +1274,12 @@ button.tool-pill:hover {
 
 .board-loading {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   place-content: center;
+  align-content: safe center;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
   padding: 40px;
   color: var(--ink-muted);
   font-family: var(--serif);
@@ -1817,7 +1888,8 @@ button.studio-row:hover:not(:disabled) {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  max-width: 340px;
+  min-width: 0;
+  max-width: min(340px, 100%);
   padding: 5px 12px;
   border-radius: 999px;
   border: 1px solid var(--line);
@@ -1870,14 +1942,17 @@ button.studio-row:hover:not(:disabled) {
 
 .cast-viewport {
   flex: 1;
+  min-width: 0;
   min-height: 0;
-  display: grid;
-  place-items: center;
+  display: flex;
+  flex-direction: column;
   padding: 20px;
   overflow: auto;
 }
 
 .cast-viewport.live {
+  display: grid;
+  place-items: center;
   padding: 10px 12px;
   overflow: hidden;
 }
@@ -1917,9 +1992,14 @@ button.studio-row:hover:not(:disabled) {
 
 .cast-pair-card {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   justify-items: center;
   gap: 14px;
-  width: min(100%, 440px);
+  margin: auto;
+  width: min(100%, 460px);
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   padding: 28px 24px;
   border-radius: 16px;
   background: var(--panel);
@@ -1938,7 +2018,11 @@ button.studio-row:hover:not(:disabled) {
 .cast-target-badge {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
   padding: 10px 18px;
   border-radius: 999px;
   border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
@@ -1948,6 +2032,9 @@ button.studio-row:hover:not(:disabled) {
 
 .cast-target-badge h2 {
   margin: 0;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
   font-size: 20px;
   font-weight: 700;
   letter-spacing: -0.01em;
@@ -1955,14 +2042,22 @@ button.studio-row:hover:not(:disabled) {
 
 .cast-doors {
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
   text-align: start;
 }
 
 .cast-door {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
   padding: 13px 14px;
   border-radius: 12px;
   background: var(--card);
@@ -1970,6 +2065,9 @@ button.studio-row:hover:not(:disabled) {
 }
 
 .cast-door-title {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
   font-size: 12.5px;
   font-weight: 650;
   color: var(--ink);
@@ -1977,6 +2075,9 @@ button.studio-row:hover:not(:disabled) {
 
 .cast-door-body {
   margin: 0;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
   font-size: 13px;
   color: var(--ink-muted);
   line-height: 1.45;
@@ -1988,6 +2089,9 @@ button.studio-row:hover:not(:disabled) {
   justify-content: space-between;
   gap: 10px;
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
   margin-top: 2px;
   padding: 7px 10px;
   border-radius: var(--radius-small);
@@ -2003,8 +2107,12 @@ button.studio-row:hover:not(:disabled) {
 }
 
 .cast-url-button code {
+  flex: 1 1 auto;
   font-size: 12px;
   min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--ink);
 }
 
@@ -2020,7 +2128,11 @@ button.studio-row:hover:not(:disabled) {
 
 .cast-qr-collapse {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
   margin-top: 4px;
 }
 
@@ -2044,8 +2156,11 @@ button.studio-row:hover:not(:disabled) {
 
 .cast-qr-drawer {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   justify-items: center;
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
   padding-top: 8px;
   border-top: 1px solid var(--line);
 }
@@ -2067,8 +2182,13 @@ button.studio-row:hover:not(:disabled) {
 
 .cast-pin-box {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: baseline;
+  justify-content: center;
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
   padding: 6px 14px;
   border-radius: var(--radius-small);
   background: var(--panel);
@@ -2087,12 +2207,15 @@ button.studio-row:hover:not(:disabled) {
 
 .cast-sight-card {
   flex: none;
+  min-width: 0;
+  overflow-wrap: break-word;
   margin: 0 16px 10px;
   padding: 12px 14px;
   border-radius: 12px;
   border: 1px solid var(--line);
   background: var(--card);
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
 }
 
@@ -2183,6 +2306,8 @@ button.studio-row:hover:not(:disabled) {
 
 .cast-sight-body {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   gap: 6px;
 }
 
@@ -2231,6 +2356,9 @@ button.studio-row:hover:not(:disabled) {
 
 .cast-sight-headline {
   margin: 0;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
   font-size: 14px;
   font-weight: 650;
   line-height: 1.3;
@@ -2239,6 +2367,9 @@ button.studio-row:hover:not(:disabled) {
 
 .cast-sight-feedback {
   margin: 0;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
   font-size: 13px;
   line-height: 1.48;
   color: var(--ink);
@@ -2246,6 +2377,9 @@ button.studio-row:hover:not(:disabled) {
 
 .cast-sight-error {
   margin: 0;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
   font-size: 12.5px;
   color: var(--ink-muted);
 }

@@ -536,4 +536,53 @@ describe('CastStage simplified UI', () => {
     expect(root.querySelector('.cast-presence-pill')).toBeNull();
     expect(root.querySelector('.cast-stage')).toBeNull();
   });
+
+  it('renders .cast-pair-card and .cast-url-button cleanly with very long profile names and URLs without losing elements', async () => {
+    const longName =
+      'Didactum Supercalifragilisticexpialidocious-Classroom-Display-Profile-Name-2026';
+    const longUrl =
+      'http://198.51.100.42:49200/cast/classroom-session/extremely-long-receiver-url-for-narrow-split-pane-testing?token=abcdef0123456789';
+    const longStatus: CastStatus = {
+      ...waitingStatus,
+      displayName: longName,
+      url: longUrl,
+    };
+
+    await act(
+      () =>
+        void render(
+          <CastStage
+            status={longStatus}
+            frameTick={0}
+            tutorName="Tutor"
+            onStop={() => {}}
+            onAskAboutScreen={() => {}}
+            onBuildDeck={() => {}}
+          />,
+          root,
+        ),
+    );
+    await settle();
+
+    const card = root.querySelector('.cast-pair-card');
+    expect(card).not.toBeNull();
+    expect(card!.querySelector('.cast-target-badge h2')?.textContent).toBe(longName);
+    expect(card!.querySelectorAll('.cast-door').length).toBe(2);
+
+    const urlBtn = card!.querySelector<HTMLButtonElement>('.cast-url-button');
+    expect(urlBtn).not.toBeNull();
+    expect(urlBtn!.getAttribute('title')).toBe(longUrl);
+    const urlCode = urlBtn!.querySelector('code');
+    expect(urlCode).not.toBeNull();
+    expect(urlCode!.classList.contains('ellipsis')).toBe(true);
+    expect(urlCode!.textContent).toBe(longUrl.replace(/^https?:\/\//, ''));
+    expect(urlBtn!.querySelector('.cast-url-copy-label')?.textContent).toContain('Copy');
+
+    const toggle = card!.querySelector<HTMLButtonElement>('.cast-qr-toggle');
+    expect(toggle).not.toBeNull();
+    await act(() => void toggle!.click());
+    expect(card!.querySelector('.cast-qr-large')).not.toBeNull();
+    expect(card!.querySelector('.cast-pin-box')?.textContent).toContain('482910');
+    expect(root.querySelector('[data-action="stop-casting"]')).not.toBeNull();
+  });
 });

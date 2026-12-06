@@ -28,9 +28,9 @@ Story first
 - Palette anchor: pick `theme` (`parchment` | `chalk` | `editorial`) and reserve the accent color for the single focal point.
 
 Fill the 1280x720 stage boldly
-- Avoid tiny sparse text or miniature visuals. Give inline SVGs a generous `viewBox="0 0 640 420"` with bold visual weight, labels `>= 20px`, strokes `>= 3px`, and theme tokens (`var(--dk-accent)`, `var(--dk-fg)`, `var(--dk-muted)`, `var(--dk-line)`). Label directly on the drawing. No scripts, event handlers, external links, or `<foreignObject>`.
-- Embed `<didactum-plot>`, `<didactum-quiz>`, or `<didactum-perspectives>` directly inside slides when interactivity helps the point click.
-- Type for the farthest seat: headlines <= 8 words, cues <= 12 words, in the learner's language. Split a crowded slide instead of shrinking text.
+- Give inline SVGs `viewBox="0 0 640 420"` with `>= 10%` edge margins, labels `>= 20px` (`text-anchor="middle"`, non-overlapping), strokes `>= 3px`, and `--dk-*` tokens. Label directly on the drawing; no scripts, handlers, external links, or `<foreignObject>`.
+- Embed `<didactum-plot>`, `<didactum-quiz>`, or `<didactum-perspectives>` inside slides when interactivity helps.
+- Zero overflow: use `minmax(0, 1fr)` grids (no bare `1fr` or oversized `px` widths), `min-width: 0; overflow-wrap: break-word` on cards, and `ctx.measureText` + padded bounds in `<canvas>`. Headlines <= 8 words, cues <= 12 words; split crowded slides instead of shrinking text.
 
 Manual builds & surgical edits
 - Show the title and context on entry; reveal `builds` / `data-build="1"`, `"2"`... one beat per advance (label with its object, evidence before conclusion, connector after both ends).
