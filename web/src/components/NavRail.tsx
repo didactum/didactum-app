@@ -39,9 +39,10 @@ function InlineAdd(props: { label: string; onAdd: (name: string) => Promise<void
       class="inline-add"
       onSubmit={async (event) => {
         event.preventDefault();
-        if (!name.trim()) return props.onDone();
+        const value = (input.current?.value ?? name).trim();
+        if (!value) return props.onDone();
         try {
-          await props.onAdd(name.trim());
+          await props.onAdd(value);
           props.onDone();
         } catch (error) {
           notify(errorText(error), 'bad');

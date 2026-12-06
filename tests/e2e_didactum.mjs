@@ -672,7 +672,11 @@ async function main() {
       const inp = document.querySelector('input[aria-label="New subject name"]');
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(inp, 'Astrophysics');
       inp.dispatchEvent(new Event('input', { bubbles: true }));
-      inp.form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    })()`, sessionId);
+    await new Promise((r) => setTimeout(r, 50));
+    await cdp.eval(`(() => {
+      const inp = document.querySelector('input[aria-label="New subject name"]');
+      inp.form.requestSubmit();
     })()`, sessionId);
     await waitFor('Astrophysics subject immediately visible in left rail', () => cdp.eval(`
       document.querySelector('.rail')?.textContent?.includes('Astrophysics')
