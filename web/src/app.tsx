@@ -15,9 +15,10 @@ import { OmlxSetupModal } from './components/OmlxSetupModal';
 import { ProfileSwitcher } from './components/ProfileSwitcher';
 import { ReviewDeck } from './components/ReviewDeck';
 import { SearchPalette } from './components/SearchPalette';
+import { deriveStageCrafting, StageCraftingOverlay } from './components/StageCraftingOverlay';
 import { StudioMenu } from './components/StudioMenu';
 import { IconButton, notify, Toasts } from './components/ui';
-import { consumeHotReloadState, useHotUpdateReload } from './hooks/useAppUpdate';
+import { consumeHotReloadState, useAppUpdate, useHotUpdateReload } from './hooks/useAppUpdate';
 import { useChat } from './hooks/useChat';
 import { detectLocale, hasChosenLocale, isRtl, type Locale, matchLocale, setLocale, t, tn, useLocale } from './i18n';
 import { activeCli, detectUnified, type Engines, fetchEngines, tutorName as engineTutorName } from './lib/engines';
@@ -147,6 +148,7 @@ function Studio(props: StudioProps) {
   const [reviewSubject, setReviewSubject] = useState<string | undefined>();
   const [target, setTarget] = useState<StageTarget | null>(null);
   const [explainer, setExplainer] = useState<ExplainerDetail | null>(null);
+  const [craftingDismissed, setCraftingDismissed] = useState(false);
   const [focus, setFocus] = useState(false);
   const [railCollapsed, setRailCollapsed] = useState(() => readPref('rail') === 'collapsed');
   const [chatWidth, setChatWidth] = useState(() => clampChat(Number(readPref('chatWidth')) || 400));
@@ -179,8 +181,9 @@ function Studio(props: StudioProps) {
   explainerRef.current = explainer;
   const castStageOpenRef = useRef(castStageOpen);
   castStageOpenRef.current = castStageOpen;
+  const isStreaming = turnActive(chat.turn);
   const activeTurnRef = useRef(false);
-  activeTurnRef.current = turnActive(chat.turn);
+  activeTurnRef.current = isStreaming;
   const currentToolRef = useRef<string | null>(null);
   const turnPrimaryOpenedRef = useRef(false);
   /** The stored profile: a language change must not mark an unanswered profile configured. */
@@ -513,9 +516,17 @@ function Studio(props: StudioProps) {
     return () => clearInterval(poll);
   }, [status?.loading, refreshStatus]);
 
+  // Reset the "Back to Library" crafting dismissal once a turn finishes or chats switch.
+  useEffect(() => {
+    if (!isStreaming) setCraftingDismissed(false);
+  }, [isStreaming, chat.activeId]);
+
+  // Polite 15-minute background update check + zero-intervention live hot-update apply when idle.
+  useAppUpdate({ isStreaming });
+
   // Seamless in-place WebView reload after a live hot update (waits for streaming turns to finish).
   useHotUpdateReload({
-    isStreaming: turnActive(chat.turn),
+    isStreaming,
     conversationId: chat.activeId,
     activeExplainerId: target?.idOrSlug ?? null,
     mode,
@@ -539,6 +550,11 @@ function Studio(props: StudioProps) {
       }
       if (hotState.mode !== 'studio') setMode(hotState.mode);
       if (hotState.draft) chat.setDraft(hotState.draft);
+      notify(
+        hotState.updatedVersion
+          ? t('update.liveApplied', { version: hotState.updatedVersion })
+          : t('update.liveAppliedGeneric'),
+      );
     }
     call<{ conversationId: string | null }>('app_update_resume').then(
       ({ conversationId }) => {
@@ -624,6 +640,7 @@ function Studio(props: StudioProps) {
       } else {
         setMode('studio');
         closeExplainer();
+        if (activeTurnRef.current) setCraftingDismissed(true);
       }
       setFilter(next);
     },
@@ -726,6 +743,19 @@ function Studio(props: StudioProps) {
     target && explainer && (explainer.id === target.idOrSlug || explainer.slug === target.idOrSlug) ? explainer : null;
 
   const viewingCastStage = mode === 'studio' && target === null && castStageOpen && cast?.running === true;
+  let latestUserPrompt: string | undefined;
+  for (let i = chat.messages.length - 1; i >= 0; i--) {
+    if (chat.messages[i]!.role === 'user') {
+      latestUserPrompt = chat.messages[i]!.content;
+      break;
+    }
+  }
+  const crafting = deriveStageCrafting({
+    turn: chat.turn,
+    latestUserPrompt,
+    hasOpenTarget: target !== null,
+    targetTitle: onStage?.title,
+  });
   const openCastStageFromPill = useCallback(() => {
     setMode('studio');
     modeRef.current = 'studio';
@@ -891,6 +921,7 @@ function Studio(props: StudioProps) {
                 refreshNonce={refreshNonce}
                 focus={focused}
                 tutorName={tutorName}
+                crafting={crafting}
                 onToggleFocus={() => setFocus((f) => !f)}
                 onClose={closeExplainer}
                 onLoaded={handleExplainerLoaded}
@@ -918,6 +949,13 @@ function Studio(props: StudioProps) {
                   setFocus(false);
                   sendOrPrefill(t('cast.deckPrompt'));
                 }}
+              />
+            ) : crafting && !craftingDismissed ? (
+              <StageCraftingOverlay
+                mode="stage"
+                crafting={crafting}
+                tutorName={tutorName}
+                onBrowseLibrary={() => setCraftingDismissed(true)}
               />
             ) : (
               <LibraryView
