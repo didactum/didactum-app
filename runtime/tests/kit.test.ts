@@ -395,14 +395,256 @@ describe('study kit', () => {
       expect(reports.at(-1)).toMatchObject({ kind: 'quiz_submit', score: 1 });
     });
 
-    it('scales the reference stage to the box it is given', () => {
+    it('scales the reference stage to the box it is given and centers exact W x H on wide viewports', () => {
       const deck = mount(DECK);
-      Object.defineProperties(deck, { clientWidth: { value: 640 }, clientHeight: { value: 480 } });
+      Object.defineProperties(deck, {
+        clientWidth: { value: 640, configurable: true },
+        clientHeight: { value: 480, configurable: true },
+      });
       window.dispatchEvent(new Event('resize'));
+      const stage = deck.querySelector<HTMLElement>('.dk-stage')!;
       expect(deck.style.getPropertyValue('--stage-scale')).toBe('0.5');
-      expect(deck.querySelector<HTMLElement>('.dk-stage')!.style.transform).toBe('translate(0px,60px) scale(0.5)');
+      expect(stage.style.width).toBe('1280px');
+      expect(stage.style.transform).toBe('translate(0px,60px) scale(0.5)');
+
+      // Wide viewport: stage stays exact 1280px wide and centers horizontally instead of stretching.
+      Object.defineProperties(deck, {
+        clientWidth: { value: 1920, configurable: true },
+        clientHeight: { value: 720, configurable: true },
+      });
+      window.dispatchEvent(new Event('resize'));
+      expect(deck.style.getPropertyValue('--stage-scale')).toBe('1');
+      expect(stage.style.width).toBe('1280px');
+      expect(stage.style.transform).toBe('translate(320px,0px) scale(1)');
+
       expect(mount('<didactum-deck></didactum-deck>').querySelector('[role="alert"]')).not.toBeNull();
       expect(faults[0]).toContain('didactum-deck');
+    });
+
+    it('falls back to .is-expanded when fullscreen rejects or is unavailable, and exits on Escape', async () => {
+      const deck = mount(DECK);
+      (deck as any).requestFullscreen = () => Promise.reject(new DOMException('denied', 'NotAllowedError'));
+      const fullBtn = deck.querySelector<HTMLButtonElement>('button[aria-label="Fullscreen (F)"]')!;
+      fullBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(deck.classList.contains('is-expanded')).toBe(true);
+
+      // Escape exits expanded mode.
+      go('Escape');
+      expect(deck.classList.contains('is-expanded')).toBe(false);
+
+      // When requestFullscreen is unavailable in a sandboxed iframe, 'f' toggles .is-expanded directly.
+      (deck as any).requestFullscreen = undefined;
+      go('f');
+      expect(deck.classList.contains('is-expanded')).toBe(true);
+      go('f');
+      expect(deck.classList.contains('is-expanded')).toBe(false);
+    });
+  });
+
+  describe('perspectives switcher', () => {
+    const HTML = `<didactum-perspectives>
+      <section data-label="Intuition">Intuition body</section>
+      <section data-title="Visual Lab">Visual body</section>
+      <section title="Formal">Formal body</section>
+    </didactum-perspectives>`;
+
+    it('renders pill tabs, switches on click & Arrow/Home/End keys, dispatches resize, and persists store key', () => {
+      const persp = mount(HTML);
+      const tablist = persp.querySelector('[role="tablist"]')!;
+      const tabs = [...persp.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+      const panels = [...persp.querySelectorAll<HTMLElement>('[role="tabpanel"]')];
+      expect(tabs.map((t) => t.textContent)).toEqual(['Intuition', 'Visual Lab', 'Formal']);
+      expect(tabs.map((t) => t.getAttribute('aria-selected'))).toEqual(['true', 'false', 'false']);
+      expect(panels.map((p) => p.hidden)).toEqual([false, true, true]);
+
+      let resizes = 0;
+      const onResize = () => resizes++;
+      window.addEventListener('resize', onResize);
+      try {
+        tabs[1].click();
+        expect(tabs.map((t) => t.getAttribute('aria-selected'))).toEqual(['false', 'true', 'false']);
+        expect(panels.map((p) => p.hidden)).toEqual([true, false, true]);
+        expect(stored.persp).toBe(1);
+        expect(resizes).toBe(1);
+
+        key(tablist, 'ArrowRight');
+        expect(tabs[2].getAttribute('aria-selected')).toBe('true');
+        expect(panels[2].hidden).toBe(false);
+        expect(stored.persp).toBe(2);
+        expect(resizes).toBe(2);
+
+        // Wraps from last to first on ArrowRight and first to last on ArrowLeft.
+        key(tablist, 'ArrowRight');
+        expect(tabs[0].getAttribute('aria-selected')).toBe('true');
+        key(tablist, 'ArrowLeft');
+        expect(tabs[2].getAttribute('aria-selected')).toBe('true');
+        key(tablist, 'Home');
+        expect(tabs[0].getAttribute('aria-selected')).toBe('true');
+        key(tablist, 'End');
+        expect(tabs[2].getAttribute('aria-selected')).toBe('true');
+      } finally {
+        window.removeEventListener('resize', onResize);
+      }
+    });
+
+    it('restores saved lens and isolates keys for multiple instances on one page', () => {
+      stored.persp = 2;
+      stored['persp-2'] = 1;
+      document.body.innerHTML = `${HTML}${HTML}`;
+      const [first, second] = [...document.body.querySelectorAll('didactum-perspectives')];
+      expect([...first.querySelectorAll<HTMLElement>('[role="tabpanel"]')].map((p) => p.hidden)).toEqual([true, true, false]);
+      expect([...second.querySelectorAll<HTMLElement>('[role="tabpanel"]')].map((p) => p.hidden)).toEqual([true, false, true]);
+      (second.querySelectorAll<HTMLButtonElement>('[role="tab"]')[0]).click();
+      expect(stored['persp-2']).toBe(0);
+      expect(stored.persp).toBe(2);
+    });
+  });
+
+  describe('DidactumKit.animate', () => {
+    const fakeCtx = () => ({ setTransform: vi.fn() }) as unknown as CanvasRenderingContext2D;
+    const origMatchMedia = window.matchMedia;
+    const origDpr = window.devicePixelRatio;
+    const origHidden = Object.getOwnPropertyDescriptor(document, 'hidden');
+
+    const setHidden = (val: boolean) => {
+      Object.defineProperty(document, 'hidden', { value: val, configurable: true });
+    };
+    const setReducedMotion = (matches: boolean) => {
+      window.matchMedia = vi.fn().mockReturnValue({ matches }) as any;
+    };
+
+    beforeEach(() => {
+      setReducedMotion(false);
+      setHidden(false);
+    });
+
+    afterEach(() => {
+      window.matchMedia = origMatchMedia;
+      Object.defineProperty(window, 'devicePixelRatio', { value: origDpr, configurable: true });
+      if (origHidden) Object.defineProperty(document, 'hidden', origHidden);
+      else delete (document as any).hidden;
+    });
+
+    it('renders HiDPI frames, supports play/pause/seek/speed, auto-pauses on visibilitychange, and cleans up on destroy', () => {
+      const rafQueue: FrameRequestCallback[] = [];
+      const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+        rafQueue.push(cb);
+        return rafQueue.length;
+      });
+      const cancelSpy = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {});
+      const stepRaf = (now: number) => {
+        const cb = rafQueue.shift();
+        if (cb) cb(now);
+      };
+
+      try {
+        Object.defineProperty(window, 'devicePixelRatio', { value: 2, configurable: true });
+        const host = mount('<div class="dk-player"><canvas class="dk-canvas" width="300" height="150"></canvas></div>');
+        const canvas = host.querySelector('canvas')!;
+        const ctx = fakeCtx();
+        vi.spyOn(canvas, 'getContext').mockReturnValue(ctx);
+        canvas.getBoundingClientRect = () => ({ width: 400, height: 200 } as DOMRect);
+        document.documentElement.style.setProperty('--dk-accent', '#f7d16c');
+
+        const frames: any[] = [];
+        const draw = vi.fn((_c: any, s: any) => frames.push(s));
+        const ctrl = (window as any).DidactumKit.animate(canvas, draw, {
+          duration: 10,
+          captions: [
+            { at: 0, text: 'Launch' },
+            { at: 4, text: 'Cruise' },
+            { at: 8, text: 'Orbit' },
+          ],
+        });
+
+        expect(canvas.width).toBe(800);
+        expect(canvas.height).toBe(400);
+        expect((ctx as any).setTransform).toHaveBeenCalledWith(2, 0, 0, 2, 0, 0);
+        expect(frames[0]).toMatchObject({ t: 0, w: 400, h: 200, progress: 0, playing: true });
+        expect(frames[0].colors.accent).toBe('#f7d16c');
+        expect(host.querySelector('.dk-caption')!.textContent).toBe('Launch');
+        expect(host.querySelector('.dk-player-bar input[type="range"]')).not.toBeNull();
+
+        // Advance rAF frames and verify speed multiplier.
+        stepRaf(1000);
+        stepRaf(1050); // +0.05s at 1x
+        expect(frames[frames.length - 1].t).toBeCloseTo(0.05, 5);
+        ctrl.setSpeed(2);
+        stepRaf(1100); // +0.05s * 2x = +0.10s -> 0.15s
+        expect(frames[frames.length - 1].t).toBeCloseTo(0.15, 5);
+
+        // Seek updates state, scrubber, and synced caption.
+        ctrl.seek(5);
+        expect(frames[frames.length - 1]).toMatchObject({ t: 5, progress: 0.5 });
+        expect(host.querySelector('.dk-caption')!.textContent).toBe('Cruise');
+        ctrl.seek(8.5);
+        expect(host.querySelector('.dk-caption')!.textContent).toBe('Orbit');
+
+        // visibilitychange auto-pauses when document becomes hidden.
+        const countBeforeHide = draw.mock.calls.length;
+        setHidden(true);
+        document.dispatchEvent(new Event('visibilitychange'));
+        expect(cancelSpy).toHaveBeenCalled();
+        expect(host.querySelector<HTMLButtonElement>('.dk-player-bar button')!.getAttribute('aria-label')).toBe('Play');
+        stepRaf(1200);
+        expect(draw.mock.calls.length).toBe(countBeforeHide);
+
+        // Manual pause/play cycle works when visible again.
+        setHidden(false);
+        ctrl.play();
+        expect(host.querySelector<HTMLButtonElement>('.dk-player-bar button')!.getAttribute('aria-label')).toBe('Pause');
+        ctrl.pause();
+        expect(host.querySelector<HTMLButtonElement>('.dk-player-bar button')!.getAttribute('aria-label')).toBe('Play');
+
+        // destroy() removes injected controls and blocks further draws.
+        const countBeforeDestroy = draw.mock.calls.length;
+        ctrl.destroy();
+        expect(host.querySelector('.dk-player-bar')).toBeNull();
+        expect(host.querySelector('.dk-caption')).toBeNull();
+        ctrl.seek(1);
+        ctrl.play();
+        expect(draw.mock.calls.length).toBe(countBeforeDestroy);
+      } finally {
+        rafSpy.mockRestore();
+        cancelSpy.mockRestore();
+        document.documentElement.style.removeProperty('--dk-accent');
+      }
+    });
+
+    it('renders a settled still frame under prefers-reduced-motion without auto-playing, while allowing manual seek', () => {
+      setReducedMotion(true);
+      const rafSpy = vi.spyOn(window, 'requestAnimationFrame');
+      try {
+        const host = mount('<div class="dk-player"><canvas width="320" height="180"></canvas></div>');
+        const canvas = host.querySelector('canvas')!;
+        vi.spyOn(canvas, 'getContext').mockReturnValue(fakeCtx());
+
+        const states: any[] = [];
+        const ctrl = (window as any).DidactumKit.animate(
+          canvas,
+          (_c: any, s: any) => states.push(s),
+          {
+            duration: 10,
+            captions: [
+              { at: 0, text: 'Start' },
+              { at: 6, text: 'Settled' },
+            ],
+          },
+        );
+        expect(rafSpy).not.toHaveBeenCalled();
+        expect(states).toHaveLength(1);
+        expect(states[0]).toMatchObject({ t: 6.5, progress: 0.65, playing: false });
+        expect(host.querySelector('.dk-caption')!.textContent).toBe('Settled');
+
+        ctrl.seek(1);
+        expect(states[1]).toMatchObject({ t: 1, progress: 0.1, playing: false });
+        expect(host.querySelector('.dk-caption')!.textContent).toBe('Start');
+        ctrl.destroy();
+      } finally {
+        rafSpy.mockRestore();
+      }
     });
   });
 

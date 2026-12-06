@@ -6,14 +6,25 @@ import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText, subscribeEvents } from '../api';
 import type { LibraryFilter, SmartView } from '../components/NavRail';
 import { notify } from '../components/ui';
-import type { AppUpdateReady, AppUpdateStatus } from '../types';
+import type { AppUpdateReady, AppUpdateStatus, HotUpdateApplied } from '../types';
 
 export const HOT_RELOAD_STATE_KEY = 'didactum.hotReloadState';
+export const UPDATE_CHECK_INTERVAL_MS = 15 * 60_000;
 
 export type HotReloadMode = 'studio' | 'review' | 'graph';
 
 const VALID_MODES = new Set<HotReloadMode>(['studio', 'review', 'graph']);
 const VALID_VIEWS = new Set<SmartView>(['all', 'due', 'lesson', 'quiz', 'flashcards', 'weak', 'pinned', 'graph']);
+
+// Shared across active hook instances on the same page (e.g. App + StudioMenu) so background
+// polling and live auto-apply never double-fire and always honor an active streaming turn.
+let mountedAppUpdateHooks = 0;
+let lastStageCheckAt = 0;
+let stageCheckInFlight = false;
+const autoAppliedVersions = new Set<string>();
+const streamingOwners = new Set<symbol>();
+
+const isAnyStreaming = (local?: boolean): boolean => Boolean(local) || streamingOwners.size > 0;
 
 export interface HotReloadSessionState {
   conversationId: string | null;
@@ -23,6 +34,7 @@ export interface HotReloadSessionState {
   castStageOpen: boolean;
   focus: boolean;
   draft: string;
+  updatedVersion?: string;
 }
 
 function parseFilter(raw: unknown): LibraryFilter {
@@ -55,7 +67,7 @@ export function consumeHotReloadState(): HotReloadSessionState | null {
       typeof parsed.mode === 'string' && VALID_MODES.has(parsed.mode as HotReloadMode)
         ? (parsed.mode as HotReloadMode)
         : 'studio';
-    return {
+    const state: HotReloadSessionState = {
       conversationId: typeof parsed.conversationId === 'string' ? parsed.conversationId : null,
       activeExplainerId: typeof parsed.activeExplainerId === 'string' ? parsed.activeExplainerId : null,
       mode,
@@ -64,31 +76,167 @@ export function consumeHotReloadState(): HotReloadSessionState | null {
       focus: parsed.focus === true,
       draft: typeof parsed.draft === 'string' ? parsed.draft : '',
     };
+    if (typeof parsed.updatedVersion === 'string' && parsed.updatedVersion.trim().length > 0) {
+      state.updatedVersion = parsed.updatedVersion.trim();
+    }
+    return state;
   } catch {
     return null;
   }
 }
 
-export function useAppUpdate() {
+function toReadyUpdate(status: AppUpdateStatus | null | undefined): AppUpdateReady | null {
+  if (!status || status.state !== 'ready' || !status.latestVersion) return null;
+  return {
+    version: status.latestVersion,
+    notes: status.notes ?? '',
+    mode: status.mode,
+    liveReady: status.liveReady,
+  };
+}
+
+export function useAppUpdate(opts?: { isStreaming?: boolean }) {
   const [update, setUpdate] = useState<AppUpdateReady | null>(null);
   const [applying, setApplying] = useState(false);
+  const owner = useRef(Symbol('useAppUpdate'));
+  const isStreamingRef = useRef(Boolean(opts?.isStreaming));
+  isStreamingRef.current = Boolean(opts?.isStreaming);
+
+  // Publish this hook's streaming state so sibling callers (like StudioMenu) pause too.
+  useEffect(() => {
+    const token = owner.current;
+    if (opts?.isStreaming) streamingOwners.add(token);
+    else streamingOwners.delete(token);
+    return () => {
+      streamingOwners.delete(token);
+    };
+  }, [opts?.isStreaming]);
+
+  // Reset shared coordination state when the first hook mounts / last hook unmounts.
+  useEffect(() => {
+    if (mountedAppUpdateHooks === 0) {
+      lastStageCheckAt = Date.now();
+      stageCheckInFlight = false;
+      autoAppliedVersions.clear();
+    }
+    mountedAppUpdateHooks += 1;
+    return () => {
+      mountedAppUpdateHooks = Math.max(0, mountedAppUpdateHooks - 1);
+      if (mountedAppUpdateHooks === 0) {
+        lastStageCheckAt = 0;
+        stageCheckInFlight = false;
+        autoAppliedVersions.clear();
+      }
+    };
+  }, []);
+
+  const adoptStatus = useCallback((status: AppUpdateStatus | null | undefined) => {
+    const ready = toReadyUpdate(status);
+    if (ready) setUpdate(ready);
+  }, []);
 
   useEffect(() => {
+    let active = true;
     call<AppUpdateStatus>('app_update_status').then(
       (status) => {
-        if (status.state === 'ready' && status.latestVersion) {
-          setUpdate({
-            version: status.latestVersion,
-            notes: status.notes ?? '',
-            mode: status.mode,
-            liveReady: status.liveReady,
-          });
-        }
+        if (active) adoptStatus(status);
       },
       () => {},
     );
-    return subscribeEvents({ appUpdateReady: setUpdate });
-  }, []);
+    const unsub = subscribeEvents({
+      appUpdateReady: (incoming) => {
+        if (!active) return;
+        setUpdate(incoming);
+        // v0.3.0 AppUpdateReady events omit `liveReady`; read full status so live hot bundles auto-apply.
+        if (incoming.liveReady === undefined) {
+          call<AppUpdateStatus>('app_update_status').then(
+            (status) => {
+              if (active) adoptStatus(status);
+            },
+            () => {},
+          );
+        }
+      },
+    });
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, [adoptStatus]);
+
+  const maybeStageCheck = useCallback(
+    async (minElapsedMs: number) => {
+      if (typeof document !== 'undefined' && (document.hidden || document.visibilityState === 'hidden')) return;
+      if (isAnyStreaming(isStreamingRef.current)) return;
+      if (stageCheckInFlight) return;
+      if (Date.now() - lastStageCheckAt < minElapsedMs) return;
+
+      lastStageCheckAt = Date.now();
+      stageCheckInFlight = true;
+      try {
+        const status = await call<AppUpdateStatus>('app_update_stage');
+        adoptStatus(status);
+      } catch {
+        // Swallow silently on offline / dev / test hosts.
+      } finally {
+        stageCheckInFlight = false;
+      }
+    },
+    [adoptStatus],
+  );
+
+  // Polite 15-minute background poll + foreground visibility nudge when >= 15 min elapsed.
+  useEffect(() => {
+    const interval = setInterval(() => {
+      void maybeStageCheck(UPDATE_CHECK_INTERVAL_MS - 1_000);
+    }, UPDATE_CHECK_INTERVAL_MS);
+    const onVisibility = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        void maybeStageCheck(UPDATE_CHECK_INTERVAL_MS);
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibility);
+    }
+    return () => {
+      clearInterval(interval);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibility);
+      }
+    };
+  }, [maybeStageCheck]);
+
+  // If a periodic check was deferred while streaming, run it once the turn settles.
+  useEffect(() => {
+    if (!opts?.isStreaming) {
+      void maybeStageCheck(UPDATE_CHECK_INTERVAL_MS);
+    }
+  }, [opts?.isStreaming, maybeStageCheck]);
+
+  // Zero-intervention live hot-update apply once idle (native updates still wait for manual restart).
+  useEffect(() => {
+    if (!update?.liveReady) return;
+    if (applying) return;
+    if (isAnyStreaming(opts?.isStreaming)) return;
+    if (autoAppliedVersions.has(update.version)) return;
+
+    autoAppliedVersions.add(update.version);
+    setApplying(true);
+    void call<{ liveApplied?: boolean } | null>('app_update_apply').then(
+      (result) => {
+        if (result?.liveApplied) {
+          setApplying(false);
+          setUpdate(null);
+        } else {
+          setApplying(false);
+        }
+      },
+      () => {
+        // Quietly keep the manual control available if live apply cannot proceed yet.
+        setApplying(false);
+      },
+    );
+  }, [update, applying, opts?.isStreaming]);
 
   const restart = useCallback(async () => {
     setApplying(true);
@@ -123,11 +271,24 @@ export function useHotUpdateReload(opts: {
   reload?: () => void;
 }) {
   const [pending, setPending] = useState(false);
+  const owner = useRef(Symbol('useHotUpdateReload'));
+  const pendingVersionRef = useRef<string | undefined>(undefined);
   const latest = useRef(opts);
   latest.current = opts;
 
-  const performReload = useCallback(() => {
-    saveHotReloadState({
+  useEffect(() => {
+    const token = owner.current;
+    if (opts.isStreaming) streamingOwners.add(token);
+    else streamingOwners.delete(token);
+    return () => {
+      streamingOwners.delete(token);
+    };
+  }, [opts.isStreaming]);
+
+  const performReload = useCallback((version?: string) => {
+    const updatedVersion = version ?? pendingVersionRef.current;
+    pendingVersionRef.current = undefined;
+    const state: HotReloadSessionState = {
       conversationId: latest.current.conversationId,
       activeExplainerId: latest.current.activeExplainerId,
       mode: latest.current.mode,
@@ -135,7 +296,11 @@ export function useHotUpdateReload(opts: {
       castStageOpen: latest.current.castStageOpen,
       focus: latest.current.focus,
       draft: latest.current.draft,
-    });
+    };
+    if (typeof updatedVersion === 'string' && updatedVersion.trim().length > 0) {
+      state.updatedVersion = updatedVersion.trim();
+    }
+    saveHotReloadState(state);
     if (latest.current.reload) latest.current.reload();
     else window.location.reload();
   }, []);
@@ -143,11 +308,13 @@ export function useHotUpdateReload(opts: {
   useEffect(
     () =>
       subscribeEvents({
-        hotUpdateApplied: () => {
+        hotUpdateApplied: (payload?: HotUpdateApplied) => {
+          const version = typeof payload?.version === 'string' && payload.version.trim() ? payload.version.trim() : undefined;
           if (latest.current.isStreaming) {
+            pendingVersionRef.current = version;
             setPending(true);
           } else {
-            performReload();
+            performReload(version);
           }
         },
       }),

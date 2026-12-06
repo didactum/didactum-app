@@ -1296,6 +1296,95 @@ pub fn parse_create_explainer_args(args: &Value) -> Result<(CreateExplainerReque
     parse_create_explainer_args_tallied(args, &mut None)
 }
 
+const LESSON_HTML_PRIMITIVES: &[&str] = &[
+    "<didactum-deck",
+    "<didactum-stepper",
+    "<didactum-perspectives",
+];
+
+const LESSON_TEXT_INDICATORS: &[&str] = &[
+    "lesson",
+    "tutorial",
+    "walkthrough",
+    "crash course",
+    "study guide",
+    "module",
+];
+
+const NON_LESSON_TEXT_INDICATORS: &[&str] = &[
+    "quiz",
+    "quizzes",
+    "flashcard",
+    "flashcards",
+    "cheatsheet",
+    "cheat sheet",
+];
+
+/// Returns `true` when `phrase` (already lowercase) occurs in `haystack_lower` on word boundaries.
+fn contains_whole_phrase(haystack_lower: &str, phrase: &str) -> bool {
+    let is_word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    haystack_lower.match_indices(phrase).any(|(at, _)| {
+        !is_word(haystack_lower[..at].chars().next_back())
+            && !is_word(haystack_lower[at + phrase.len()..].chars().next())
+    })
+}
+
+/// Resolve `create_explainer`'s `kind` with smart lesson inference:
+/// - Explicit `lesson`, `quiz`, `flashcards`, and `cheatsheet` are always preserved.
+/// - Explicit `explainer` promotes to `Lesson` only when `title` or `tags` explicitly contains the
+///   whole word `"lesson"` (case-insensitive) and `title` does not explicitly say `"explainer"`.
+/// - When `kind` is omitted or unparseable, infer `Lesson` from structured lesson Study Kit HTML
+///   primitives or whole-word lesson indicators in `title`/`summary`/`tags` (unless quiz,
+///   flashcards, or cheatsheet indicators are also present); otherwise default to `Explainer`.
+fn infer_create_explainer_kind(
+    explicit: Option<ExplainerKind>,
+    title: &str,
+    summary: &str,
+    tags: &[String],
+    raw_html: &str,
+) -> ExplainerKind {
+    match explicit {
+        Some(ExplainerKind::Lesson) => ExplainerKind::Lesson,
+        Some(ExplainerKind::Quiz) => ExplainerKind::Quiz,
+        Some(ExplainerKind::Flashcards) => ExplainerKind::Flashcards,
+        Some(ExplainerKind::Cheatsheet) => ExplainerKind::Cheatsheet,
+        Some(ExplainerKind::Explainer) => {
+            let title_lc = title.to_lowercase();
+            let title_says_explainer = contains_whole_phrase(&title_lc, "explainer");
+            let has_lesson = contains_whole_phrase(&title_lc, "lesson")
+                || tags
+                    .iter()
+                    .any(|t| contains_whole_phrase(&t.to_lowercase(), "lesson"));
+            if has_lesson && !title_says_explainer {
+                ExplainerKind::Lesson
+            } else {
+                ExplainerKind::Explainer
+            }
+        }
+        None => {
+            let html_lc = raw_html.to_ascii_lowercase();
+            if LESSON_HTML_PRIMITIVES.iter().any(|tag| html_lc.contains(tag)) {
+                return ExplainerKind::Lesson;
+            }
+            let title_lc = title.to_lowercase();
+            let summary_lc = summary.to_lowercase();
+            let tags_lc: Vec<String> = tags.iter().map(|t| t.to_lowercase()).collect();
+            let any_contains = |phrases: &[&str]| {
+                phrases.iter().any(|p| {
+                    contains_whole_phrase(&title_lc, p)
+                        || contains_whole_phrase(&summary_lc, p)
+                        || tags_lc.iter().any(|t| contains_whole_phrase(t, p))
+                })
+            };
+            if any_contains(LESSON_TEXT_INDICATORS) && !any_contains(NON_LESSON_TEXT_INDICATORS) {
+                ExplainerKind::Lesson
+            } else {
+                ExplainerKind::Explainer
+            }
+        }
+    }
+}
+
 /// [`parse_create_explainer_args`], also reporting what the sanitizer did.
 pub fn parse_create_explainer_args_tallied(
     args: &Value,
@@ -1305,15 +1394,14 @@ pub fn parse_create_explainer_args_tallied(
     let summary = required_str(args, "summary", limits::SUMMARY_MAX)?;
     let raw_html = required_nonempty_str(args, "html")?;
     let slug = normalize_slug(optional_str(args, "slug"), &title);
-    let kind = optional_str(args, "kind")
-        .and_then(ExplainerKind::parse)
-        .unwrap_or(ExplainerKind::Explainer);
     let difficulty = optional_str(args, "difficulty")
         .map(Difficulty::parse)
         .unwrap_or(Difficulty::Intermediate);
     let subject_name = optional_trimmed(args, "subject");
     let topic_name = optional_trimmed(args, "topic");
     let tags = parse_tags(args.get("tags"));
+    let explicit_kind = optional_str(args, "kind").and_then(ExplainerKind::parse);
+    let kind = infer_create_explainer_kind(explicit_kind, &title, &summary, &tags, raw_html);
     let version_note = optional_trimmed(args, "version_note")
         .unwrap_or_else(|| "Initial explainer".to_string());
 
@@ -1847,5 +1935,114 @@ mod tests {
         assert!(profile.configured);
         assert_eq!((profile.who.as_str(), profile.location.as_str(), profile.level.as_str()), ("nurse", "Dallas", "advanced"));
         assert_eq!(profile.language, "en");
+    }
+
+    #[test]
+    fn create_explainer_kind_inference_preserves_explicit_kinds_and_promotes_lessons() {
+        let plain_html = "<!doctype html><html><body><p>Balanced equations.</p></body></html>";
+
+        // Explicit non-explainer kinds are NEVER overridden, even with "Lesson" in the title.
+        for (raw_kind, expected) in [
+            ("quiz", ExplainerKind::Quiz),
+            ("flashcards", ExplainerKind::Flashcards),
+            ("cheatsheet", ExplainerKind::Cheatsheet),
+            ("lesson", ExplainerKind::Lesson),
+        ] {
+            let args = json!({
+                "title": "Chemistry Lesson Review",
+                "summary": "A lesson tutorial",
+                "kind": raw_kind,
+                "tags": ["lesson"],
+                "html": "<didactum-perspectives><section data-label=\"Intuition\">A</section></didactum-perspectives>",
+            });
+            let (req, _) = parse_create_explainer_args(&args).unwrap();
+            assert_eq!(req.kind, expected, "explicit kind={raw_kind} must be preserved");
+        }
+
+        // Explicit "explainer" without "lesson" stays Explainer (including partial-word lookalikes).
+        for title in ["Wave Interference", "Interactive Optics Explainer", "Lessoning in Rhetoric", "Lesson Explainer"] {
+            let args = json!({
+                "title": title,
+                "summary": "Interactive walkthrough of optics",
+                "kind": "explainer",
+                "html": plain_html,
+            });
+            let (req, _) = parse_create_explainer_args(&args).unwrap();
+            assert_eq!(req.kind, ExplainerKind::Explainer, "title={title:?} must stay Explainer");
+        }
+
+        // Explicit "explainer" whose title or tags explicitly contains whole-word "lesson" promotes to Lesson.
+        let mut tally = None;
+        let (req, _) = parse_create_explainer_args_tallied(
+            &json!({
+                "title": "Interactive chemistry lesson on balancing chemical equations",
+                "summary": "Hands-on stoichiometry lab",
+                "kind": "explainer",
+                "html": plain_html,
+            }),
+            &mut tally,
+        )
+        .unwrap();
+        assert_eq!(req.kind, ExplainerKind::Lesson);
+        assert_eq!(tally.map(|t| t.kind), Some(ExplainerKind::Lesson));
+
+        let (req_tag, _) = parse_create_explainer_args(&json!({
+            "title": "Balancing Chemical Equations",
+            "summary": "Hands-on stoichiometry lab",
+            "kind": "explainer",
+            "tags": ["chemistry", "Lesson"],
+            "html": plain_html,
+        }))
+        .unwrap();
+        assert_eq!(req_tag.kind, ExplainerKind::Lesson);
+
+        // Omitted (or unparseable) kind promotes on lesson HTML primitives or lesson text indicators.
+        let deck_html = "<didactum-deck ratio=\"16:9\" theme=\"chalk\"><didactum-slide data-slide-id=\"intro\" data-title=\"Intro\" data-layout=\"hero\"><h1>Orbits</h1></didactum-slide></didactum-deck>";
+        let stepper_html = "<didactum-stepper><section data-title=\"Step 1\">Start</section></didactum-stepper>";
+        let perspectives_html = "<didactum-perspectives><section data-label=\"Intuition\">See it</section></didactum-perspectives>";
+        for html in [deck_html, stepper_html, perspectives_html] {
+            let (req, _) = parse_create_explainer_args(&json!({
+                "title": "Orbits",
+                "summary": "Visual model",
+                "html": html,
+            }))
+            .unwrap();
+            assert_eq!(req.kind, ExplainerKind::Lesson, "lesson HTML primitive must infer Lesson");
+        }
+
+        for (title, summary, tags) in [
+            ("Crash Course in Linear Algebra", "Vectors and matrices", json!([])),
+            ("Photosynthesis", "Step-by-step walkthrough of light reactions", json!([])),
+            ("Cell Division", "Core biology concepts", json!(["biology", "tutorial"])),
+            ("Module 4: Thermodynamics", "Entropy and heat", json!([])),
+            ("Calculus Study Guide", "Limits and derivatives", json!([])),
+        ] {
+            let (req, _) = parse_create_explainer_args(&json!({
+                "title": title,
+                "summary": summary,
+                "kind": "unknown-kind",
+                "tags": tags,
+                "html": plain_html,
+            }))
+            .unwrap();
+            assert_eq!(req.kind, ExplainerKind::Lesson, "omitted/unknown kind with {title:?} must infer Lesson");
+        }
+
+        // Omitted kind with quiz/flashcards/cheatsheet indicators does NOT promote to Lesson.
+        for (title, summary, tags) in [
+            ("Lesson 1 Quiz", "Check your knowledge", json!([])),
+            ("Tutorial Flashcards", "Active recall deck", json!([])),
+            ("Module 2 Cheatsheet", "Quick formulas", json!([])),
+            ("Wave Interference", "Interactive wave demo", json!(["physics"])),
+        ] {
+            let (req, _) = parse_create_explainer_args(&json!({
+                "title": title,
+                "summary": summary,
+                "tags": tags,
+                "html": plain_html,
+            }))
+            .unwrap();
+            assert_eq!(req.kind, ExplainerKind::Explainer, "{title:?} must remain Explainer");
+        }
     }
 }
