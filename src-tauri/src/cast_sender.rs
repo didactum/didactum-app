@@ -810,7 +810,7 @@ pub async fn discover_peers(
                 peers.push(peer);
             }
         }
-        peers.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        peers.sort_by_key(|a| a.name.to_lowercase());
         peers
     }
 }

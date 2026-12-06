@@ -1661,9 +1661,7 @@ impl CastReceiver {
         if loaded.is_empty() {
             // Disk snapshot evicted/missing: fall back to live in-memory frame if present.
             let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            if guard.connected_device.is_none() {
-                return None;
-            }
+            guard.connected_device.as_ref()?;
             let frame = guard.last_frame.clone()?;
             let snap = build_live_frame_snapshot(&frame);
             return Some((device_name, 1, vec![(snap, frame.bytes.as_ref().clone())]));
