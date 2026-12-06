@@ -7,11 +7,12 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use http::{Method, Request, StatusCode};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
@@ -48,6 +49,7 @@ const DISCOVERY_BROWSE_TIMEOUT: Duration = Duration::from_millis(1_100);
 const DISCOVERY_LOOKUP_TIMEOUT: Duration = Duration::from_millis(600);
 const MAX_DISCOVERED_PEERS: usize = 16;
 const MAX_FRAME_DIM: u32 = 1280;
+const MAX_HTTP_RESPONSE_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -148,6 +150,9 @@ pub fn parse_cast_target(raw: &str) -> Result<ParsedCastTarget, ApiError> {
         (authority.to_string(), DEFAULT_CAST_PORT)
     };
 
+    if port == 0 {
+        return Err(ApiError::bad_request("Port number must be between 1 and 65535."));
+    }
     if host.is_empty()
         || host.chars().any(|c| c.is_whitespace() || c.is_control())
     {
@@ -170,12 +175,7 @@ pub fn parse_cast_target(raw: &str) -> Result<ParsedCastTarget, ApiError> {
         });
 
     let scheme = if https { "https" } else { "http" };
-    let host_fmt = if host.contains(':') {
-        format!("[{host}]")
-    } else {
-        host.clone()
-    };
-    let base_url = format!("{scheme}://{host_fmt}:{port}");
+    let base_url = format!("{scheme}://{}", format_host_port(&host, port));
 
     Ok(ParsedCastTarget {
         base_url,
@@ -184,6 +184,14 @@ pub fn parse_cast_target(raw: &str) -> Result<ParsedCastTarget, ApiError> {
         https,
         embedded_pin,
     })
+}
+
+fn format_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
 }
 
 fn is_lan_host(host: &str) -> bool {
@@ -263,6 +271,38 @@ fn build_lan_tls_connector() -> Result<TlsConnector, String> {
     Ok(TlsConnector::from(Arc::new(cfg)))
 }
 
+async fn execute_http1_request<I>(
+    io: TokioIo<I>,
+    req: Request<Full<Bytes>>,
+    req_timeout: Duration,
+    proto_label: &str,
+) -> Result<(StatusCode, Vec<u8>), String>
+where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sender, conn) = timeout(HTTP_CONNECT_TIMEOUT, http1::handshake(io))
+        .await
+        .map_err(|_| format!("{proto_label} handshake timed out"))?
+        .map_err(|e| format!("{proto_label} handshake failed: {e}"))?;
+    let conn_task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let resp = timeout(req_timeout, sender.send_request(req))
+        .await
+        .map_err(|_| "Request timed out".to_string())?
+        .map_err(|e| format!("{proto_label} request failed: {e}"))?;
+    let status = resp.status();
+    let limited = Limited::new(resp.into_body(), MAX_HTTP_RESPONSE_BYTES);
+    let bytes = timeout(req_timeout, limited.collect())
+        .await
+        .map_err(|_| "Response body timed out".to_string())?
+        .map_err(|e| format!("Failed to read {proto_label} response: {e}"))?
+        .to_bytes()
+        .to_vec();
+    conn_task.abort();
+    Ok((status, bytes))
+}
+
 async fn send_http_once(
     target: &ParsedCastTarget,
     use_https: bool,
@@ -272,23 +312,17 @@ async fn send_http_once(
     body: Vec<u8>,
     req_timeout: Duration,
 ) -> Result<(StatusCode, Vec<u8>), String> {
-    let connect_addr = format!("{}:{}", target.host, target.port);
+    let connect_addr = format_host_port(&target.host, target.port);
     let tcp = timeout(HTTP_CONNECT_TIMEOUT, TcpStream::connect(&connect_addr))
         .await
         .map_err(|_| format!("Timed out connecting to {connect_addr}"))?
         .map_err(|e| format!("Could not connect to {connect_addr}: {e}"))?;
     let _ = tcp.set_nodelay(true);
 
-    let host_header = if target.host.contains(':') {
-        format!("[{}]:{}", target.host, target.port)
-    } else {
-        format!("{}:{}", target.host, target.port)
-    };
-
     let mut req_builder = Request::builder()
         .method(method)
         .uri(path)
-        .header("host", &host_header)
+        .header("host", &connect_addr)
         .header("connection", "close");
     for (k, v) in headers {
         req_builder = req_builder.header(*k, *v);
@@ -309,45 +343,9 @@ async fn send_http_once(
             .map_err(|_| format!("TLS handshake timed out with {connect_addr}"))?
             .map_err(|e| format!("TLS handshake failed with {connect_addr}: {e}"))?;
 
-        let (mut sender, conn) = http1::handshake(TokioIo::new(tls_stream))
-            .await
-            .map_err(|e| format!("HTTPS handshake failed: {e}"))?;
-        let conn_task = tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        let resp = timeout(req_timeout, sender.send_request(req))
-            .await
-            .map_err(|_| "Request timed out".to_string())?
-            .map_err(|e| format!("HTTPS request failed: {e}"))?;
-        let status = resp.status();
-        let bytes = timeout(req_timeout, resp.into_body().collect())
-            .await
-            .map_err(|_| "Response body timed out".to_string())?
-            .map_err(|e| format!("Failed to read HTTPS response: {e}"))?
-            .to_bytes()
-            .to_vec();
-        conn_task.abort();
-        Ok((status, bytes))
+        execute_http1_request(TokioIo::new(tls_stream), req, req_timeout, "HTTPS").await
     } else {
-        let (mut sender, conn) = http1::handshake(TokioIo::new(tcp))
-            .await
-            .map_err(|e| format!("HTTP handshake failed: {e}"))?;
-        let conn_task = tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        let resp = timeout(req_timeout, sender.send_request(req))
-            .await
-            .map_err(|_| "Request timed out".to_string())?
-            .map_err(|e| format!("HTTP request failed: {e}"))?;
-        let status = resp.status();
-        let bytes = timeout(req_timeout, resp.into_body().collect())
-            .await
-            .map_err(|_| "Response body timed out".to_string())?
-            .map_err(|e| format!("Failed to read HTTP response: {e}"))?
-            .to_bytes()
-            .to_vec();
-        conn_task.abort();
-        Ok((status, bytes))
+        execute_http1_request(TokioIo::new(tcp), req, req_timeout, "HTTP").await
     }
 }
 
@@ -399,22 +397,16 @@ async fn listen_for_receiver_stop(
         "/api/cast/events".to_string()
     };
 
-    let connect_addr = format!("{}:{}", target.host, target.port);
+    let connect_addr = format_host_port(&target.host, target.port);
     let Ok(Ok(tcp)) = timeout(HTTP_CONNECT_TIMEOUT, TcpStream::connect(&connect_addr)).await else {
         return false;
     };
     let _ = tcp.set_nodelay(true);
 
-    let host_header = if target.host.contains(':') {
-        format!("[{}]:{}", target.host, target.port)
-    } else {
-        format!("{}:{}", target.host, target.port)
-    };
-
     let mut req_builder = Request::builder()
         .method(Method::GET)
         .uri(&query)
-        .header("host", &host_header)
+        .header("host", &connect_addr)
         .header("accept", "text/event-stream");
     if let Some(ref tok) = auth_token {
         req_builder = req_builder.header("x-cast-token", tok.as_str());
@@ -494,10 +486,7 @@ async fn read_sse_until_stop(
                     if sse_buffer_contains_stop(&buf) {
                         return true;
                     }
-                    if buf.len() > 8192 {
-                        let tail_start = buf.len().saturating_sub(1024);
-                        buf = buf[tail_start..].to_string();
-                    }
+                    trim_sse_buffer_utf8_safe(&mut buf);
                 }
             }
             Some(Err(_)) | None => {
@@ -505,6 +494,16 @@ async fn read_sse_until_stop(
                 return !*stop_rx.borrow();
             }
         }
+    }
+}
+
+fn trim_sse_buffer_utf8_safe(buf: &mut String) {
+    if buf.len() > 8192 {
+        let mut tail_start = buf.len().saturating_sub(1024);
+        while tail_start < buf.len() && !buf.is_char_boundary(tail_start) {
+            tail_start += 1;
+        }
+        *buf = buf[tail_start..].to_string();
     }
 }
 
@@ -550,7 +549,7 @@ pub fn parse_dnssd_browse_output(stdout: &str) -> Vec<String> {
             continue;
         }
         let action = parts[1];
-        if action != "Add" {
+        if action != "Add" && action != "Rmv" {
             continue;
         }
         // Find the service type token (`_didactum-cast._tcp.` or `_didactum-cast._tcp`),
@@ -558,11 +557,13 @@ pub fn parse_dnssd_browse_output(stdout: &str) -> Vec<String> {
         if let Some(idx) = line.find("_didactum-cast._tcp") {
             let after_svc = &line[idx + "_didactum-cast._tcp".len()..];
             let instance = after_svc.trim_start_matches('.').trim();
-            if !instance.is_empty() && !names.iter().any(|n| n == instance) {
+            if instance.is_empty() {
+                continue;
+            }
+            if action == "Rmv" {
+                names.retain(|n| n != instance);
+            } else if !names.iter().any(|n| n == instance) && names.len() < MAX_DISCOVERED_PEERS {
                 names.push(instance.to_string());
-                if names.len() >= MAX_DISCOVERED_PEERS {
-                    break;
-                }
             }
         }
     }
@@ -700,8 +701,9 @@ fn is_self_receiver(
 /// Probes `GET /api/cast/info` on a candidate `(host, port)` to confirm it is a running Didactum
 /// receiver and fetch its friendly `displayName`.
 pub async fn probe_cast_peer(host: &str, port: u16, fallback_name: &str) -> Option<CastPeer> {
+    let base_url = format!("http://{}", format_host_port(host, port));
     let target = ParsedCastTarget {
-        base_url: format!("http://{host}:{port}"),
+        base_url: base_url.clone(),
         host: host.to_string(),
         port,
         https: false,
@@ -729,10 +731,9 @@ pub async fn probe_cast_peer(host: &str, port: u16, fallback_name: &str) -> Opti
         .get("httpsAvailable")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let url = format!("http://{host}:{port}");
     Some(CastPeer {
         name,
-        url,
+        url: base_url,
         host: host.to_string(),
         port,
         https,
@@ -881,7 +882,20 @@ pub struct CastSender {
     status: Arc<Mutex<CastSendStatus>>,
     trust_tokens: Arc<Mutex<HashMap<String, String>>>,
     active: tokio::sync::Mutex<Option<ActiveSender>>,
+    generation: Arc<AtomicU64>,
     event_tx: broadcast::Sender<AppEvent>,
+}
+
+impl Drop for CastSender {
+    fn drop(&mut self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut slot) = self.active.try_lock() {
+            if let Some(session) = slot.take() {
+                let _ = session.stop_tx.send(true);
+                session.task.abort();
+            }
+        }
+    }
 }
 
 impl CastSender {
@@ -890,6 +904,7 @@ impl CastSender {
             status: Arc::new(Mutex::new(CastSendStatus::default())),
             trust_tokens: Arc::new(Mutex::new(HashMap::new())),
             active: tokio::sync::Mutex::new(None),
+            generation: Arc::new(AtomicU64::new(0)),
             event_tx,
         }
     }
@@ -905,6 +920,17 @@ impl CastSender {
         *self.status.lock().unwrap_or_else(PoisonError::into_inner) = next.clone();
         let _ = self.event_tx.send(AppEvent::CastSendStatus(next.clone()));
         next
+    }
+
+    fn is_superseded(&self, gen_id: u64) -> bool {
+        self.generation.load(Ordering::SeqCst) != gen_id
+    }
+
+    fn set_status_if_current(&self, gen_id: u64, next: CastSendStatus) -> CastSendStatus {
+        if self.is_superseded(gen_id) {
+            return self.status();
+        }
+        self.set_status_and_emit(next)
     }
 
     /// Starts casting this Mac's screen to the target Didactum receiver.
@@ -943,8 +969,14 @@ impl CastSender {
             .unwrap_or(DEFAULT_SOURCE)
             .to_string();
 
-        // Stop any existing send session cleanly first.
-        self.stop().await;
+        // Claim a monotonic generation so any overlapping start()/stop() supersedes older attempts.
+        let my_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+
+        // Stop any existing send session cleanly first (without advancing past `my_gen`).
+        self.stop_active_session().await;
+        if self.is_superseded(my_gen) {
+            return Ok(self.status());
+        }
 
         // 1. Probe /api/cast/info to verify reachability and discover the receiver's display name.
         let (info_status, info_body) = send_http(
@@ -966,9 +998,13 @@ impl CastSender {
                 error: Some(err.clone()),
                 needs_pin: false,
             };
-            self.set_status_and_emit(st);
+            self.set_status_if_current(my_gen, st);
             ApiError::unavailable(err)
         })?;
+
+        if self.is_superseded(my_gen) {
+            return Ok(self.status());
+        }
 
         if !info_status.is_success() {
             let msg = format!(
@@ -985,7 +1021,7 @@ impl CastSender {
                 error: Some(msg.clone()),
                 needs_pin: false,
             };
-            self.set_status_and_emit(st);
+            self.set_status_if_current(my_gen, st);
             return Err(ApiError::unavailable(msg));
         }
 
@@ -1096,7 +1132,7 @@ impl CastSender {
                             error: Some("Invalid PIN — check the 6-digit PIN on the receiving Mac.".to_string()),
                             needs_pin: true,
                         };
-                        return Ok(self.set_status_and_emit(status));
+                        return Ok(self.set_status_if_current(my_gen, status));
                     }
                     if !st.is_success() {
                         let msg = format!("Pairing failed with HTTP {}", st.as_u16());
@@ -1109,7 +1145,7 @@ impl CastSender {
                             error: Some(msg.clone()),
                             needs_pin: false,
                         };
-                        self.set_status_and_emit(status);
+                        self.set_status_if_current(my_gen, status);
                         return Err(ApiError::unavailable(msg));
                     }
                     let parsed = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
@@ -1150,21 +1186,43 @@ impl CastSender {
                             error: None,
                             needs_pin: true,
                         };
-                        return Ok(self.set_status_and_emit(status));
+                        return Ok(self.set_status_if_current(my_gen, status));
                     }
-                    if st.is_success() {
-                        let parsed = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
-                        session_token = parsed
-                            .get("sessionToken")
-                            .or_else(|| parsed.get("trustToken"))
-                            .and_then(Value::as_str)
-                            .map(str::to_string);
+                    if !st.is_success() {
+                        let msg = format!("Pairing failed with HTTP {}", st.as_u16());
+                        let status = CastSendStatus {
+                            sending: false,
+                            target_name: Some(resolved_name),
+                            target_url: Some(target.base_url.clone()),
+                            source: source_val,
+                            frame_seq: 0,
+                            error: Some(msg.clone()),
+                            needs_pin: false,
+                        };
+                        self.set_status_if_current(my_gen, status);
+                        return Err(ApiError::unavailable(msg));
                     }
+                    let parsed = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
+                    session_token = parsed
+                        .get("sessionToken")
+                        .or_else(|| parsed.get("trustToken"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
                 }
             }
         }
 
-        // 3. Authorized: emit live sending state and spawn capture + SSE stop-listener task.
+        // 3. Authorized: hold the active slot lock while checking generation so a concurrent
+        // start()/stop() can never leave an orphaned streaming task running in the background.
+        let mut slot = self.active.lock().await;
+        if self.is_superseded(my_gen) {
+            return Ok(self.status());
+        }
+        if let Some(prev) = slot.take() {
+            let _ = prev.stop_tx.send(true);
+            prev.task.abort();
+        }
+
         let initial_status = CastSendStatus {
             sending: true,
             target_name: Some(resolved_name.clone()),
@@ -1178,6 +1236,7 @@ impl CastSender {
 
         let (stop_tx, stop_rx) = watch::channel(false);
         let status_arc = Arc::clone(&self.status);
+        let generation_arc = Arc::clone(&self.generation);
         let event_tx = self.event_tx.clone();
         let target_for_task = target.clone();
         let token_for_task = session_token.clone();
@@ -1197,12 +1256,14 @@ impl CastSender {
                 capturer,
                 stop_rx,
                 status_arc,
+                generation_arc,
+                my_gen,
                 event_tx,
             )
             .await;
         });
 
-        *self.active.lock().await = Some(ActiveSender {
+        *slot = Some(ActiveSender {
             target,
             auth_token: session_token,
             auth_pin: active_pin,
@@ -1214,15 +1275,14 @@ impl CastSender {
         Ok(initial_status)
     }
 
-    /// Aborts any active capture loop, sends best-effort `POST /api/cast/disconnect`, and emits
-    /// the reset `CastSendStatus`.
-    pub async fn stop(&self) -> CastSendStatus {
+    async fn stop_active_session(&self) {
         let active = {
             let mut slot = self.active.lock().await;
             slot.take()
         };
 
         if let Some(session) = active {
+            let was_running = !session.task.is_finished();
             let _ = session.stop_tx.send(true);
             let mut handle = session.task;
             if timeout(Duration::from_millis(500), &mut handle)
@@ -1233,25 +1293,33 @@ impl CastSender {
                 let _ = handle.await;
             }
 
-            let mut headers: Vec<(&str, &str)> =
-                vec![("x-cast-device", session.device_name.as_str())];
-            if let Some(ref tok) = session.auth_token {
-                headers.push(("x-cast-token", tok.as_str()));
+            if was_running {
+                let mut headers: Vec<(&str, &str)> =
+                    vec![("x-cast-device", session.device_name.as_str())];
+                if let Some(ref tok) = session.auth_token {
+                    headers.push(("x-cast-token", tok.as_str()));
+                }
+                if let Some(ref pin) = session.auth_pin {
+                    headers.push(("x-cast-pin", pin.as_str()));
+                }
+                let _ = send_http(
+                    &session.target,
+                    Method::POST,
+                    "/api/cast/disconnect",
+                    &headers,
+                    Vec::new(),
+                    Duration::from_secs(2),
+                )
+                .await;
             }
-            if let Some(ref pin) = session.auth_pin {
-                headers.push(("x-cast-pin", pin.as_str()));
-            }
-            let _ = send_http(
-                &session.target,
-                Method::POST,
-                "/api/cast/disconnect",
-                &headers,
-                Vec::new(),
-                Duration::from_secs(2),
-            )
-            .await;
         }
+    }
 
+    /// Aborts any active capture loop, sends best-effort `POST /api/cast/disconnect`, and emits
+    /// the reset `CastSendStatus`.
+    pub async fn stop(&self) -> CastSendStatus {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.stop_active_session().await;
         let reset = CastSendStatus::default();
         self.set_status_and_emit(reset)
     }
@@ -1296,6 +1364,8 @@ async fn run_send_loop(
     capturer: FrameCapturer,
     mut stop_rx: watch::Receiver<bool>,
     status_arc: Arc<Mutex<CastSendStatus>>,
+    generation_arc: Arc<AtomicU64>,
+    my_gen: u64,
     event_tx: broadcast::Sender<AppEvent>,
 ) {
     let (sse_stop_tx, mut sse_stop_rx) = watch::channel(false);
@@ -1318,7 +1388,7 @@ async fn run_send_loop(
     let mut remote_stopped = false;
 
     loop {
-        if *stop_rx.borrow() {
+        if *stop_rx.borrow() || generation_arc.load(Ordering::SeqCst) != my_gen {
             break;
         }
         if *sse_stop_rx.borrow() {
@@ -1327,7 +1397,11 @@ async fn run_send_loop(
         }
 
         let cap = Arc::clone(&capturer);
-        let captured = tokio::task::spawn_blocking(move || cap()).await;
+        let captured = tokio::select! {
+            _ = stop_rx.changed() => break,
+            _ = sse_stop_rx.changed() => { remote_stopped = true; break; }
+            res = tokio::task::spawn_blocking(move || cap()) => res,
+        };
         let jpeg_bytes = match captured {
             Ok(Ok(bytes)) if !bytes.is_empty() => bytes,
             Ok(Err(err)) => {
@@ -1381,6 +1455,9 @@ async fn run_send_loop(
 
             match post_res {
                 Ok((StatusCode::OK, _)) => {
+                    if generation_arc.load(Ordering::SeqCst) != my_gen {
+                        break;
+                    }
                     last_hash = Some(hash);
                     last_sent_at = Some(Instant::now());
                     frame_seq = frame_seq.saturating_add(1);
@@ -1436,8 +1513,8 @@ async fn run_send_loop(
 
     sse_task.abort();
 
-    // If stopped remotely or via error (not manual stop() which emits its own reset), update status.
-    if !*stop_rx.borrow() {
+    // If stopped remotely or via error (not manual stop() or superseded start()), update status.
+    if !*stop_rx.borrow() && generation_arc.load(Ordering::SeqCst) == my_gen {
         let ended = CastSendStatus {
             sending: false,
             target_name: if final_needs_pin { Some(target_name) } else { None },
@@ -1488,7 +1565,105 @@ mod tests {
         assert_eq!(c.embedded_pin.as_deref(), Some("482910"));
 
         assert!(parse_cast_target("").is_err());
+        assert!(parse_cast_target("127.0.0.1:0").is_err());
         assert!(parse_cast_target("ftp://127.0.0.1:7788").is_err());
+        assert_eq!(format_host_port("::1", 7788), "[::1]:7788");
+    }
+
+    #[test]
+    fn sse_buffer_trim_handles_multibyte_utf8_and_dnssd_rmv_removes_added_peer() {
+        // Build a >8192 byte buffer where a 4-byte emoji straddles `len - 1024`.
+        let mut buf = "a".repeat(7170);
+        buf.push('🎓'); // 4 bytes: indices 7170..7174; total len = 7174 + 1022 = 8196 -> len - 1024 = 7172 (mid-emoji!)
+        buf.push_str(&"b".repeat(1022));
+        assert!(!buf.is_char_boundary(buf.len() - 1024));
+        trim_sse_buffer_utf8_safe(&mut buf);
+        assert!(buf.len() <= 1024 && buf.ends_with("bbb"));
+
+        let browse = "\
+ 9:30:00.100  Add        2   6 local.               _didactum-cast._tcp. Ephemeral Mac
+ 9:30:00.120  Add        2   6 local.               _didactum-cast._tcp. Staying Mac
+ 9:30:00.140  Rmv        0   6 local.               _didactum-cast._tcp. Ephemeral Mac
+";
+        assert_eq!(parse_dnssd_browse_output(browse), vec!["Staying Mac"]);
+    }
+
+    #[tokio::test]
+    async fn pair_500_fails_closed_and_concurrent_stop_cancels_inflight_start() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}");
+        let (slow_gate_tx, slow_gate_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let mut gate = Some(slow_gate_rx);
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /api/cast/info") {
+                    if let Some(rx) = gate.take() {
+                        // First /info succeeds immediately (for the 500 pair test).
+                        let body = r#"{"running":true,"displayName":"Faulty Mac","requiresPin":true}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        drop(rx);
+                    } else {
+                        // Second /info waits briefly so stop() overtakes start() mid-flight.
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        let body = r#"{"running":true,"displayName":"Slow Mac","requiresPin":false}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                } else {
+                    let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nboom";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+        let _ = slow_gate_tx.send(());
+
+        let (tx_ev, _tx_rx) = broadcast::channel(32);
+        let sender = Arc::new(CastSender::new(tx_ev));
+        let captures = Arc::new(AtomicUsize::new(0));
+        let cap_count = Arc::clone(&captures);
+        let capturer: FrameCapturer = Arc::new(move || {
+            cap_count.fetch_add(1, Ordering::SeqCst);
+            Ok(minimal_jpeg_with_tag(1))
+        });
+
+        // 1. Non-401 error (500) during no-PIN verify must fail closed and never start sending.
+        let err = sender
+            .start_with_capturer(&url, None, None, None, Arc::clone(&capturer))
+            .await;
+        assert!(err.is_err(), "HTTP 500 during no-PIN verify must fail closed");
+        assert!(!sender.status().sending, "failed pairing must not enter sending state");
+        assert_eq!(captures.load(Ordering::SeqCst), 0);
+
+        // 2. Concurrent stop() while start() is awaiting /api/cast/info prevents orphaned send loop.
+        let s1 = Arc::clone(&sender);
+        let u1 = url.clone();
+        let c1 = Arc::clone(&capturer);
+        let start_fut = tokio::spawn(async move { s1.start_with_capturer(&u1, None, None, None, c1).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let stopped = sender.stop().await;
+        assert!(!stopped.sending);
+        let _ = start_fut.await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(!sender.status().sending, "superseded start() must not start sending after stop()");
+        assert_eq!(captures.load(Ordering::SeqCst), 0, "superseded start() must not leak capture loop");
+
+        server.abort();
     }
 
     #[test]

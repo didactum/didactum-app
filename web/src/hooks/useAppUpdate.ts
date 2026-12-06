@@ -23,8 +23,18 @@ let lastStageCheckAt = 0;
 let stageCheckInFlight = false;
 const autoAppliedVersions = new Set<string>();
 const streamingOwners = new Set<symbol>();
+const streamingIdleListeners = new Set<() => void>();
 
 const isAnyStreaming = (local?: boolean): boolean => Boolean(local) || streamingOwners.size > 0;
+
+function setStreamingOwner(token: symbol, streaming: boolean): void {
+  const wasStreaming = streamingOwners.size > 0;
+  if (streaming) streamingOwners.add(token);
+  else streamingOwners.delete(token);
+  if (wasStreaming && streamingOwners.size === 0) {
+    for (const listener of [...streamingIdleListeners]) listener();
+  }
+}
 
 export interface HotReloadSessionState {
   conversationId: string | null;
@@ -98,19 +108,28 @@ function toReadyUpdate(status: AppUpdateStatus | null | undefined): AppUpdateRea
 export function useAppUpdate(opts?: { isStreaming?: boolean }) {
   const [update, setUpdate] = useState<AppUpdateReady | null>(null);
   const [applying, setApplying] = useState(false);
+  const [idleTick, setIdleTick] = useState(0);
   const owner = useRef(Symbol('useAppUpdate'));
   const isStreamingRef = useRef(Boolean(opts?.isStreaming));
   isStreamingRef.current = Boolean(opts?.isStreaming);
 
-  // Publish this hook's streaming state so sibling callers (like StudioMenu) pause too.
+  // Publish this hook's streaming state so sibling callers (like StudioMenu) pause too,
+  // and wake up whenever the last streaming owner (e.g. useHotUpdateReload) becomes idle.
   useEffect(() => {
     const token = owner.current;
-    if (opts?.isStreaming) streamingOwners.add(token);
-    else streamingOwners.delete(token);
+    setStreamingOwner(token, Boolean(opts?.isStreaming));
     return () => {
-      streamingOwners.delete(token);
+      setStreamingOwner(token, false);
     };
   }, [opts?.isStreaming]);
+
+  useEffect(() => {
+    const onIdle = () => setIdleTick((n) => n + 1);
+    streamingIdleListeners.add(onIdle);
+    return () => {
+      streamingIdleListeners.delete(onIdle);
+    };
+  }, []);
 
   // Reset shared coordination state when the first hook mounts / last hook unmounts.
   useEffect(() => {
@@ -206,12 +225,12 @@ export function useAppUpdate(opts?: { isStreaming?: boolean }) {
     };
   }, [maybeStageCheck]);
 
-  // If a periodic check was deferred while streaming, run it once the turn settles.
+  // If a periodic check was deferred while streaming, run it once all streaming owners settle.
   useEffect(() => {
-    if (!opts?.isStreaming) {
+    if (!isAnyStreaming(opts?.isStreaming)) {
       void maybeStageCheck(UPDATE_CHECK_INTERVAL_MS);
     }
-  }, [opts?.isStreaming, maybeStageCheck]);
+  }, [opts?.isStreaming, idleTick, maybeStageCheck]);
 
   // Zero-intervention live hot-update apply once idle (native updates still wait for manual restart).
   useEffect(() => {
@@ -220,10 +239,12 @@ export function useAppUpdate(opts?: { isStreaming?: boolean }) {
     if (isAnyStreaming(opts?.isStreaming)) return;
     if (autoAppliedVersions.has(update.version)) return;
 
+    let active = true;
     autoAppliedVersions.add(update.version);
     setApplying(true);
     void call<{ liveApplied?: boolean } | null>('app_update_apply').then(
       (result) => {
+        if (!active) return;
         if (result?.liveApplied) {
           setApplying(false);
           setUpdate(null);
@@ -233,10 +254,13 @@ export function useAppUpdate(opts?: { isStreaming?: boolean }) {
       },
       () => {
         // Quietly keep the manual control available if live apply cannot proceed yet.
-        setApplying(false);
+        if (active) setApplying(false);
       },
     );
-  }, [update, applying, opts?.isStreaming]);
+    return () => {
+      active = false;
+    };
+  }, [update, applying, opts?.isStreaming, idleTick]);
 
   const restart = useCallback(async () => {
     setApplying(true);
@@ -278,10 +302,9 @@ export function useHotUpdateReload(opts: {
 
   useEffect(() => {
     const token = owner.current;
-    if (opts.isStreaming) streamingOwners.add(token);
-    else streamingOwners.delete(token);
+    setStreamingOwner(token, opts.isStreaming);
     return () => {
-      streamingOwners.delete(token);
+      setStreamingOwner(token, false);
     };
   }, [opts.isStreaming]);
 

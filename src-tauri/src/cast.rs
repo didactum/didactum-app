@@ -15,7 +15,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -550,6 +550,7 @@ pub struct CastReceiver {
     inner: Arc<Mutex<CastInner>>,
     runtime: tokio::sync::Mutex<Option<RunningRuntime>>,
     active_webrtc: tokio::sync::Mutex<Option<crate::cast_webrtc::WebRtcCastSession>>,
+    webrtc_generation: Arc<AtomicU64>,
     tls_acceptor: Arc<RwLock<Option<TlsAcceptor>>>,
     event_tx: broadcast::Sender<AppEvent>,
     latest_settled_tx: watch::Sender<Option<CastSnapshot>>,
@@ -643,6 +644,7 @@ impl CastReceiver {
             })),
             runtime: tokio::sync::Mutex::new(None),
             active_webrtc: tokio::sync::Mutex::new(None),
+            webrtc_generation: Arc::new(AtomicU64::new(0)),
             tls_acceptor: Arc::new(RwLock::new(None)),
             event_tx,
             latest_settled_tx,
@@ -1294,10 +1296,15 @@ impl CastReceiver {
                 .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
         };
 
+        let my_gen = self.webrtc_generation.fetch_add(1, Ordering::SeqCst) + 1;
         let clean_name = sanitize_device_name(device_name);
         let receiver_for_frames = Arc::clone(self);
         let name_for_frames = clean_name.clone();
+        let gen_for_frames = Arc::clone(&self.webrtc_generation);
         let decoder = crate::video_decode::H264Decoder::new(move |jpeg, w, h| {
+            if gen_for_frames.load(Ordering::SeqCst) != my_gen {
+                return;
+            }
             receiver_for_frames.ingest_decoded_frame(&name_for_frames, jpeg, Some(w), Some(h));
         })
         .map_err(|e| ApiError::internal(format!("failed to initialize H.264 decoder: {e}")))?;
@@ -1309,8 +1316,11 @@ impl CastReceiver {
             }
         });
         let receiver_for_stop = Arc::clone(self);
+        let gen_for_stop = Arc::clone(&self.webrtc_generation);
         let on_remote_stop: crate::cast_webrtc::RemoteStopCallback = Arc::new(move || {
-            receiver_for_stop.mark_disconnected();
+            if gen_for_stop.load(Ordering::SeqCst) == my_gen {
+                receiver_for_stop.mark_disconnected();
+            }
         });
 
         let (session, answer_sdp) = crate::cast_webrtc::WebRtcCastSession::accept_offer(
@@ -1323,6 +1333,12 @@ impl CastReceiver {
 
         let prev = {
             let mut slot = self.active_webrtc.lock().await;
+            if self.webrtc_generation.load(Ordering::SeqCst) != my_gen {
+                drop(slot);
+                let mut stale = session;
+                stale.stop().await;
+                return Err(ApiError::conflict("superseded by a newer WebRTC cast offer"));
+            }
             slot.replace(session)
         };
         if let Some(mut old) = prev {
@@ -1332,6 +1348,7 @@ impl CastReceiver {
     }
 
     pub async fn stop(&self) -> CastStatus {
+        self.webrtc_generation.fetch_add(1, Ordering::SeqCst);
         // Notify & close any active WebRTC LAN session (sends `{"type":"stop"}` over DataChannel).
         let webrtc_session = {
             let mut slot = self.active_webrtc.lock().await;

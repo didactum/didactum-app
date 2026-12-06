@@ -146,7 +146,7 @@ fn parse_exact(raw: &str) -> Result<Location, ApiError> {
     Ok(Location::Path(path))
 }
 
-fn percent_decode(input: &str) -> Option<String> {
+pub(crate) fn percent_decode(input: &str) -> Option<String> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -455,7 +455,19 @@ fn resolve_relative(base: &Location, target: &str) -> Result<Location, ApiError>
         Location::Url(url) => {
             let without_query = url.split(['?', '#']).next().unwrap_or(url);
             let directory = without_query.rsplit_once('/').map_or(without_query, |(d, _)| d);
-            Ok(Location::Url(format!("{directory}/{target}")))
+            let normalized: Vec<&str> = relative
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(part) => part.to_str(),
+                    _ => None,
+                })
+                .collect();
+            if normalized.is_empty() {
+                return Err(ApiError::bad_request(format!(
+                    "update archive '{target}' must name a file beside latest.json"
+                )));
+            }
+            Ok(Location::Url(format!("{directory}/{}", normalized.join("/"))))
         }
     }
 }

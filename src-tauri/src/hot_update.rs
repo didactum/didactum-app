@@ -267,19 +267,21 @@ impl HotBundleManager {
         // Automatic Rollback Guard: if `pending_boot` reached `MAX_UNCONFIRMED_BOOT_ATTEMPTS`
         // without confirmation via `app_hot_boot_ok`, deactivate and roll back to compiled-in assets.
         if let Some(mut pending) = self.read_pending_boot_locked() {
-            if pending.attempts >= MAX_UNCONFIRMED_BOOT_ATTEMPTS {
-                let version = pointer.version.clone();
-                let bad_dir = self.bundle_dir_for(&pointer.bundle_dir);
-                self.clear_active_locked();
-                let _ = std::fs::remove_dir_all(&bad_dir);
-                content::write_runtime_override(runtime_slot, None);
-                return HotStartupOutcome::RolledBack {
-                    version,
-                    reason: "unconfirmed_boot".into(),
-                };
+            if pending.bundle_dir == pointer.bundle_dir {
+                if pending.attempts >= MAX_UNCONFIRMED_BOOT_ATTEMPTS {
+                    let version = pointer.version.clone();
+                    let bad_dir = self.bundle_dir_for(&pointer.bundle_dir);
+                    self.clear_active_locked();
+                    let _ = std::fs::remove_dir_all(&bad_dir);
+                    content::write_runtime_override(runtime_slot, None);
+                    return HotStartupOutcome::RolledBack {
+                        version,
+                        reason: "unconfirmed_boot".into(),
+                    };
+                }
+                pending.attempts += 1;
+                let _ = write_json_atomic(&self.pending_boot_path(), &pending);
             }
-            pending.attempts += 1;
-            let _ = write_json_atomic(&self.pending_boot_path(), &pending);
         }
 
         let bundle_dir = self.bundle_dir_for(&pointer.bundle_dir);
@@ -566,16 +568,18 @@ impl HotBundleManager {
             };
             // Automatic rollback guard on repeated unconfirmed WebView boot/reload.
             if let Some(mut pending) = self.read_pending_boot_locked() {
-                if pending.attempts >= MAX_UNCONFIRMED_BOOT_ATTEMPTS {
-                    let rolled_version = pointer.version.clone();
-                    let bad_dir = self.bundle_dir_for(&pointer.bundle_dir);
-                    self.clear_active_locked();
-                    let _ = std::fs::remove_dir_all(&bad_dir);
-                    content::write_runtime_override(runtime_slot, None);
-                    return not_found(Some(rolled_version));
+                if pending.bundle_dir == pointer.bundle_dir {
+                    if pending.attempts >= MAX_UNCONFIRMED_BOOT_ATTEMPTS {
+                        let rolled_version = pointer.version.clone();
+                        let bad_dir = self.bundle_dir_for(&pointer.bundle_dir);
+                        self.clear_active_locked();
+                        let _ = std::fs::remove_dir_all(&bad_dir);
+                        content::write_runtime_override(runtime_slot, None);
+                        return not_found(Some(rolled_version));
+                    }
+                    pending.attempts += 1;
+                    let _ = write_json_atomic(&self.pending_boot_path(), &pending);
                 }
-                pending.attempts += 1;
-                let _ = write_json_atomic(&self.pending_boot_path(), &pending);
             }
 
             let manifest_path = self.bundle_dir_for(&pointer.bundle_dir).join("manifest.json");
@@ -772,7 +776,7 @@ fn validate_relative_subpath(raw: &str) -> Option<PathBuf> {
     if raw.is_empty() || raw.contains(['\\', '\0']) {
         return None;
     }
-    let decoded = percent_decode_path(raw)?;
+    let decoded = updater::percent_decode(raw)?;
     if decoded.is_empty() || decoded.starts_with('/') || decoded.contains(['\\', '\0']) {
         return None;
     }
@@ -791,23 +795,6 @@ fn validate_relative_subpath(raw: &str) -> Option<PathBuf> {
         return None;
     }
     Some(out)
-}
-
-fn percent_decode_path(input: &str) -> Option<String> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
 }
 
 /// Validates a tar entry path strictly: relative, no `..`, no symlinks, no control characters.

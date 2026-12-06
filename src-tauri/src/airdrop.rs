@@ -318,7 +318,23 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
     tokio::task::spawn_blocking(f).await.ok()
 }
 
+fn emit_watcher_warning(
+    dir: &Path,
+    err: &std::io::Error,
+    events: &broadcast::Sender<AppEvent>,
+) {
+    let message = if err.kind() == ErrorKind::PermissionDenied {
+        "Didactum cannot see your Downloads folder, so AirDropped files will not appear. Allow it in System Settings → Privacy & Security → Files and Folders.".to_string()
+    } else {
+        format!("Didactum cannot watch {} for AirDropped files: {err}", dir.display())
+    };
+    tracing::warn!(dir = %dir.display(), error = %err, "AirDrop watcher cannot read folder");
+    let _ = events.send(AppEvent::AirDropWarning { message });
+}
+
 /// Starts the watcher on its own task. Files present at start are never announced.
+/// Degrades quietly on `PermissionDenied` (emits one warning and stops polling so macOS TCC
+/// is never re-hit in a loop) and seeds cleanly if the watched folder appears later.
 pub fn spawn_watcher(
     config: AirDropConfig,
     inbox: Arc<AirDropInbox>,
@@ -327,15 +343,32 @@ pub fn spawn_watcher(
     tokio::spawn(async move {
         let dir = config.dir.clone();
         let mut scanner = Scanner::default();
+        let mut seeded = false;
+        let mut warned = false;
+
         let baseline_dir = dir.clone();
-        if let Some(Ok(listing)) = blocking(move || list_dir(&baseline_dir)).await {
-            scanner.seed(listing);
+        match blocking(move || list_dir(&baseline_dir)).await {
+            Some(Ok(listing)) => {
+                scanner.seed(listing);
+                seeded = true;
+            }
+            Some(Err(err)) if err.kind() == ErrorKind::PermissionDenied => {
+                emit_watcher_warning(&dir, &err, &events);
+                return;
+            }
+            Some(Err(err)) => {
+                warned = true;
+                emit_watcher_warning(&dir, &err, &events);
+            }
+            None => {}
         }
         tracing::info!(dir = %dir.display(), "AirDrop watcher started");
 
-        let mut ticker = tokio::time::interval(config.interval);
+        let mut ticker = tokio::time::interval_at(
+            tokio::time::Instant::now() + config.interval,
+            config.interval,
+        );
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut warned = false;
         loop {
             ticker.tick().await;
             let scan_dir = dir.clone();
@@ -345,18 +378,23 @@ pub fn spawn_watcher(
             let listing = match listing {
                 Ok(listing) => {
                     warned = false;
+                    if !seeded {
+                        scanner.seed(listing);
+                        seeded = true;
+                        continue;
+                    }
                     listing
                 }
                 Err(err) => {
+                    if err.kind() == ErrorKind::PermissionDenied {
+                        if !warned {
+                            emit_watcher_warning(&dir, &err, &events);
+                        }
+                        break;
+                    }
                     if !warned {
                         warned = true;
-                        let message = if err.kind() == ErrorKind::PermissionDenied {
-                            "Didactum cannot see your Downloads folder, so AirDropped files will not appear. Allow it in System Settings → Privacy & Security → Files and Folders.".to_string()
-                        } else {
-                            format!("Didactum cannot watch {} for AirDropped files: {err}", dir.display())
-                        };
-                        tracing::warn!(dir = %dir.display(), error = %err, "AirDrop watcher cannot read folder");
-                        let _ = events.send(AppEvent::AirDropWarning { message });
+                        emit_watcher_warning(&dir, &err, &events);
                     }
                     continue;
                 }
@@ -517,5 +555,92 @@ mod tests {
         assert!(scanner.fresh(&[item("new.pdf", 7)]).is_empty(), "rejected, unchanged");
         let changed = Listed { stamp: Stamp { mtime_ns: 2, size: 11 }, ..item("new.pdf", 7) };
         assert_eq!(scanner.fresh(&[changed]).len(), 1, "rejected, then rewritten");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn permission_denied_exits_quietly_and_delayed_folder_seeds_baseline() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. PermissionDenied must warn once and terminate the watcher task cleanly (no spin/re-prompt loop).
+        let locked_dir = std::env::temp_dir().join(format!(
+            "didactum-airdrop-denied-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&locked_dir).unwrap();
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        // Only assert PermissionDenied when OS enforces chmod 000 (non-root).
+        let unreadable = std::fs::read_dir(&locked_dir)
+            .is_err_and(|e| e.kind() == ErrorKind::PermissionDenied);
+        if unreadable {
+            let (tx, mut rx) = broadcast::channel(16);
+            let inbox = Arc::new(AirDropInbox::default());
+            let handle = spawn_watcher(
+                AirDropConfig {
+                    dir: locked_dir.clone(),
+                    interval: Duration::from_millis(20),
+                    settle: Duration::from_millis(10),
+                },
+                inbox,
+                tx,
+            );
+            tokio::time::timeout(Duration::from_secs(2), handle)
+                .await
+                .expect("watcher must exit cleanly on PermissionDenied instead of looping forever")
+                .expect("watcher task must not panic");
+
+            let mut warnings = 0usize;
+            while let Ok(ev) = rx.try_recv() {
+                if matches!(ev, AppEvent::AirDropWarning { .. }) {
+                    warnings += 1;
+                }
+            }
+            assert_eq!(warnings, 1, "PermissionDenied must emit exactly one warning");
+        }
+        let _ = std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&locked_dir);
+
+        // 2. If watched folder is missing at boot and later appears with existing files, seed
+        // them silently instead of flooding AirDropReceived, then announce genuinely new arrivals.
+        let delayed_dir = std::env::temp_dir().join(format!(
+            "didactum-airdrop-delayed-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&delayed_dir);
+        let (tx, mut rx) = broadcast::channel(16);
+        let inbox = Arc::new(AirDropInbox::default());
+        let handle = spawn_watcher(
+            AirDropConfig {
+                dir: delayed_dir.clone(),
+                interval: Duration::from_millis(25),
+                settle: Duration::from_millis(15),
+            },
+            inbox,
+            tx,
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        std::fs::create_dir_all(&delayed_dir).unwrap();
+        std::fs::write(delayed_dir.join("preexisting.pdf"), b"%PDF-1.7\nold").unwrap();
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        std::fs::write(delayed_dir.join("new_arrival.pdf"), b"%PDF-1.7\nnew").unwrap();
+
+        let mut received = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(AppEvent::AirDropReceived { filename, .. })) =
+                tokio::time::timeout(Duration::from_millis(50), rx.recv()).await
+            {
+                received.push(filename);
+                break;
+            }
+        }
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&delayed_dir);
+        assert_eq!(
+            received,
+            vec!["new_arrival.pdf"],
+            "pre-existing files when folder first becomes readable must be seeded, not announced"
+        );
     }
 }

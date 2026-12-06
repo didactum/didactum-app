@@ -5,8 +5,8 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
 import { t } from '../i18n';
 import {
+  activateLocalModel,
   activeCli,
-  applySelection,
   cliLabel,
   type Engines,
   tutorName as engineTutorName,
@@ -49,6 +49,7 @@ export function OmlxSetupModal(props: {
   const [diagnostics, setDiagnostics] = useState(true);
   const cancellingRef = useRef(false);
   const activeOpRef = useRef(0);
+  const mountedRef = useRef(true);
 
   const effectiveOffline = status?.offlineMode ?? props.engines?.offlineMode ?? false;
   const effectiveEngines = props.engines ? { ...props.engines, offlineMode: effectiveOffline } : null;
@@ -60,20 +61,28 @@ export function OmlxSetupModal(props: {
   const refresh = async () => {
     try {
       const [next, list] = await Promise.all([call<OmlxStatus>('omlx_status'), call<ModelCatalogItem[]>('omlx_models')]);
+      if (!mountedRef.current) return;
       props.onStatus(next);
       setModels(list);
     } catch (reason) {
-      setError(errorText(reason));
+      if (mountedRef.current) setError(errorText(reason));
     }
   };
 
   useEffect(() => {
+    mountedRef.current = true;
     void refresh();
     call<Settings>('get_settings').then((s) => {
+      if (!mountedRef.current) return;
       setUpdateSource(s.updateUrl ?? '');
       setDiagnostics(s.telemetryEnabled ?? true);
     }, () => {});
-    call<AppUpdateStatus>('app_update_status').then(setAppUpdate, () => {});
+    call<AppUpdateStatus>('app_update_status').then((st) => {
+      if (mountedRef.current) setAppUpdate(st);
+    }, () => {});
+    return () => {
+      mountedRef.current = false;
+    };
   }, []);
 
   const run = async (key: string, work: () => Promise<unknown>) => {
@@ -85,11 +94,11 @@ export function OmlxSetupModal(props: {
     try {
       await work();
     } catch (reason) {
-      if (!(key === 'start' && cancellingRef.current)) {
+      if (mountedRef.current && !(key === 'start' && cancellingRef.current)) {
         setError(errorText(reason));
       }
     } finally {
-      if (activeOpRef.current === op) {
+      if (mountedRef.current && activeOpRef.current === op) {
         setBusy(null);
         await refresh();
       }
@@ -105,24 +114,25 @@ export function OmlxSetupModal(props: {
   };
 
   const useLocalModel = (modelId: string) =>
-    run('model', async () => {
-      props.onStatus(await call<OmlxStatus>('omlx_set_active_model', { modelId }));
-      if (props.engines && props.engines.provider !== 'omlx') {
-        const next = await applySelection(props.engines, { provider: 'omlx' });
-        props.onEngines?.(next);
-      }
-    });
+    run('model', () =>
+      activateLocalModel({
+        modelId,
+        engines: props.engines,
+        onOmlx: props.onStatus,
+        onEngines: props.onEngines,
+      }),
+    );
 
   const downloadAndUseModel = (model: ModelCatalogItem) =>
-    run(`get:${model.repoId}`, async () => {
-      const downloaded = await call<ModelCatalogItem | null>('omlx_download_model', { repoId: model.repoId });
-      const targetId = downloaded?.id || model.id;
-      props.onStatus(await call<OmlxStatus>('omlx_set_active_model', { modelId: targetId }));
-      if (props.engines && props.engines.provider !== 'omlx') {
-        const next = await applySelection(props.engines, { provider: 'omlx' });
-        props.onEngines?.(next);
-      }
-    });
+    run(`get:${model.repoId}`, () =>
+      activateLocalModel({
+        modelId: model.id,
+        model,
+        engines: props.engines,
+        onOmlx: props.onStatus,
+        onEngines: props.onEngines,
+      }),
+    );
 
   const setOffline = (offline: boolean) =>
     run('offline', async () => {

@@ -258,6 +258,8 @@ mod unix_server {
         receiver: Arc<CastReceiver>,
         mut shutdown_rx: watch::Receiver<bool>,
     ) {
+        let (active_client_tx, active_client_rx) = watch::channel(0u64);
+        let mut next_client_id: u64 = 0;
         let mut clients = JoinSet::new();
         loop {
             tokio::select! {
@@ -270,10 +272,14 @@ mod unix_server {
                 accepted = listener.accept() => {
                     match accepted {
                         Ok((stream, _peer)) => {
+                            next_client_id = next_client_id.wrapping_add(1).max(1);
+                            let client_id = next_client_id;
+                            let _ = active_client_tx.send(client_id);
                             let rx = Arc::clone(&receiver);
                             let peer_shutdown = shutdown_rx.clone();
+                            let peer_active = active_client_rx.clone();
                             clients.spawn(async move {
-                                serve_bridge_client(stream, rx, peer_shutdown).await;
+                                serve_bridge_client(stream, rx, peer_shutdown, client_id, peer_active).await;
                             });
                         }
                         Err(err) => {
@@ -292,12 +298,18 @@ mod unix_server {
         mut stream: UnixStream,
         receiver: Arc<CastReceiver>,
         mut shutdown_rx: watch::Receiver<bool>,
+        client_id: u64,
+        mut active_client_rx: watch::Receiver<u64>,
     ) {
         let device_name = Arc::new(Mutex::new(DEFAULT_BRIDGE_DEVICE_NAME.to_string()));
         let cb_device = Arc::clone(&device_name);
         let cb_receiver = Arc::clone(&receiver);
+        let cb_active = active_client_rx.clone();
 
         let mut decoder = match H264Decoder::new(move |jpeg, width, height| {
+            if *cb_active.borrow() != client_id {
+                return;
+            }
             let name = cb_device
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -313,10 +325,19 @@ mod unix_server {
 
         let mut server_shutting_down = false;
         loop {
+            if *active_client_rx.borrow() != client_id {
+                break;
+            }
             let msg = tokio::select! {
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
                         server_shutting_down = true;
+                        break;
+                    }
+                    continue;
+                }
+                res = active_client_rx.changed() => {
+                    if res.is_err() || *active_client_rx.borrow() != client_id {
                         break;
                     }
                     continue;
@@ -345,7 +366,10 @@ mod unix_server {
             }
         }
 
-        if !server_shutting_down && !*shutdown_rx.borrow() {
+        if !server_shutting_down
+            && !*shutdown_rx.borrow()
+            && *active_client_rx.borrow() == client_id
+        {
             receiver.handle_sender_disconnected();
         }
     }
@@ -583,6 +607,77 @@ mod tests {
         let after_eof = receiver.status();
         assert_eq!(after_eof.connected_device, None, "EOF must clear connected_device");
         assert_eq!(after_eof.frame_seq, 0, "EOF must reset frame_seq");
+
+        server.stop().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn superseded_bridge_client_exit_does_not_kill_newer_client_stream() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::UnixStream;
+
+        use crate::cast::CastReceiver;
+
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let dir = PathBuf::from(format!("/tmp/didactum-ab-race-{short_id}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (tx, _rx) = tokio::sync::broadcast::channel(16);
+        let receiver = Arc::new(CastReceiver::with_tls_dir(
+            dir.join("snaps"),
+            dir.join("tls"),
+            tx,
+        ));
+        let server = AirPlayBridgeServer::start(&dir, Arc::clone(&receiver))
+            .await
+            .expect("start AirPlayBridgeServer");
+        let sock_path = server.socket_path().to_path_buf();
+
+        let minimal_jpeg = vec![
+            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x01, 0xE0, 0x02, 0x80, 0x01, 0x01, 0x11,
+            0x00, 0xFF, 0xD9,
+        ];
+
+        // Client 1 connects first.
+        let mut client1 = UnixStream::connect(&sock_path).await.expect("connect1");
+        client1.write_all(&encode_hello("Old iPad")).await.unwrap();
+        client1.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Client 2 connects BEFORE client 1 closes, while live frames are active on the receiver.
+        receiver.ingest_decoded_frame("New iPad", minimal_jpeg, Some(640), Some(480));
+        let mut client2 = UnixStream::connect(&sock_path).await.expect("connect2");
+        client2.write_all(&encode_hello("New iPad")).await.unwrap();
+        client2.flush().await.unwrap();
+
+        // Client 1 now exits (either superseded or via Bye/EOF): MUST NOT kill Client 2's stream!
+        let _ = client1.write_all(&encode_bye()).await;
+        drop(client1);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let status = receiver.status();
+        assert_eq!(
+            status.connected_device.as_deref(),
+            Some("New iPad"),
+            "old bridge client exit must not wipe newer client's connected_device"
+        );
+        assert_eq!(status.frame_seq, 1, "old bridge client exit must not reset newer client's frame_seq");
+        assert!(receiver.has_live_frame(), "old bridge client exit must not clear newer client's frame");
+
+        // When Client 2 disconnects, it DOES clear the stream cleanly.
+        let _ = client2.write_all(&encode_bye()).await;
+        drop(client2);
+        for _ in 0..40 {
+            if receiver.status().connected_device.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(receiver.status().connected_device, None);
 
         server.stop().await;
         let _ = std::fs::remove_dir_all(&dir);
