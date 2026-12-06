@@ -881,30 +881,24 @@ let perspSeq = 0;
 
 class Perspectives extends KitElement {
   protected build(): void {
-    const panels = [
-      ...this.querySelectorAll<HTMLElement>(':scope > section, :scope > [data-title], :scope > article, :scope > [data-label]'),
-    ];
+    const panels = [...this.querySelectorAll<HTMLElement>(':scope > :is(section,article,[data-title],[data-label])')];
     if (!panels.length) throw new Error('needs <section> children');
     const uid = `dkp-${++perspSeq}`;
     let [key, current] = storeSlot(this, 'persp', panels.length);
-
     const tabs = panels.map((panel, i) => {
-      const label = attrOf(panel, 'data-label', 'data-title', 'title') || kitText('step', { n: i + 1 });
       const tid = `${uid}t${i}`;
-      const pid = (panel.id ||= `${uid}p${i}`);
-      setAttrs(panel, { role: 'tabpanel', 'aria-labelledby': tid });
-      const tab = button(label, 'dk-persp-tab', () => show(i, false));
-      setAttrs(tab, { id: tid, role: 'tab', 'aria-controls': pid });
+      setAttrs(panel, { role: 'tabpanel', 'aria-labelledby': tid, id: (panel.id ||= `${uid}p${i}`) });
+      const tab = button(attrOf(panel, 'data-label', 'data-title', 'title') || kitText('step', { n: i + 1 }), 'dk-persp-tab', () => show(i));
+      setAttrs(tab, { id: tid, role: 'tab', 'aria-controls': panel.id });
       return tab;
     });
-
-    const show = (index: number, focusTab: boolean) => {
+    const show = (index: number, focus?: boolean) => {
       const next = clamp(index, 0, panels.length - 1);
       const changed = next !== current;
       current = next;
-      panels.forEach((panel, i) => {
+      panels.forEach((p, i) => {
         const on = i === current;
-        panel.hidden = !on;
+        p.hidden = !on;
         tabs[i].setAttribute('aria-selected', String(on));
         tabs[i].tabIndex = on ? 0 : -1;
       });
@@ -912,9 +906,8 @@ class Perspectives extends KitElement {
         sdk()?.store?.set(key, current);
         window.dispatchEvent(new Event('resize'));
       }
-      if (focusTab) tabs[current].focus();
+      if (focus) tabs[current].focus();
     };
-
     const bar = h('div', { class: 'dk-persp-tabs', role: 'tablist' }, ...tabs);
     bar.addEventListener('keydown', (e) => {
       const n = panels.length;
@@ -924,9 +917,8 @@ class Perspectives extends KitElement {
       e.preventDefault();
       show(next, true);
     });
-
     this.prepend(bar);
-    show(current, false);
+    show(current);
   }
 }
 
@@ -972,18 +964,10 @@ function animate(
   const loop = opts.loop ?? true;
   const reduced = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
   const captions = [...(opts.captions ?? [])].sort((a, b) => a.at - b.at);
-
   const initW = canvas.width || 600;
   const initH = canvas.height || 360;
-  let cw = initW;
-  let ch = initH;
-  let t = reduced ? (opts.reducedMotionT ?? dur * 0.65) : 0;
-  let speed = 1;
-  let playing = false;
-  let destroyed = !ctx;
-  let raf = 0;
-  let last: number | null = null;
-  let lastCap = '';
+  let cw = initW, ch = initH, t = reduced ? (opts.reducedMotionT ?? dur * 0.65) : 0, speed = 1;
+  let playing = false, destroyed = !ctx, raf = 0, last: number | null = null, lastCap = '';
   const cleanups: (() => void)[] = [];
   const on = (el: EventTarget, ev: string, fn: EventListener) => {
     el.addEventListener(ev, fn);
@@ -995,8 +979,7 @@ function animate(
     const r = canvas.getBoundingClientRect();
     cw = Math.max(1, Math.round(r.width || canvas.clientWidth || initW));
     ch = Math.max(1, Math.round(r.height || canvas.clientHeight || initH));
-    const bw = Math.round(cw * dpr);
-    const bh = Math.round(ch * dpr);
+    const bw = Math.round(cw * dpr), bh = Math.round(ch * dpr);
     if (canvas.width !== bw || canvas.height !== bh) {
       canvas.width = bw;
       canvas.height = bh;
@@ -1004,10 +987,8 @@ function animate(
     ctx!.setTransform?.(dpr, 0, 0, dpr, 0, 0);
   };
 
-  let playBtn: HTMLButtonElement | null = null;
-  let scrubber: HTMLInputElement | null = null;
-  let speedBtn: HTMLButtonElement | null = null;
-  let captionEl: HTMLElement | null = null;
+  let playBtn: HTMLButtonElement | null = null, speedBtn: HTMLButtonElement | null = null;
+  let scrubber: HTMLInputElement | null = null, captionEl: HTMLElement | null = null;
 
   const syncUi = () => {
     if (playBtn) {
@@ -1025,13 +1006,9 @@ function animate(
 
   const render = (dt: number) => {
     if (destroyed) return;
-    const cs = getComputedStyle(canvas);
-    const rs = getComputedStyle(document.documentElement);
+    const cs = getComputedStyle(canvas), rs = getComputedStyle(document.documentElement);
     const colors: Record<string, string> = {};
-    for (const k of TOKENS) {
-      const p = `--dk-${k}`;
-      colors[k] = (cs.getPropertyValue(p) || rs.getPropertyValue(p)).trim();
-    }
+    for (const k of TOKENS) colors[k] = (cs.getPropertyValue(`--dk-${k}`) || rs.getPropertyValue(`--dk-${k}`)).trim();
     draw(ctx!, { t, dt, w: cw, h: ch, progress: dur ? clamp(t / dur, 0, 1) : 0, colors, playing });
     syncUi();
   };
@@ -1077,19 +1054,12 @@ function animate(
   };
 
   if (ctx) {
-    const host =
-      typeof opts.player === 'string'
-        ? document.querySelector<HTMLElement>(opts.player)
-        : (opts.player ?? canvas.closest<HTMLElement>('.dk-player'));
+    const host = typeof opts.player === 'string'
+      ? document.querySelector<HTMLElement>(opts.player)
+      : (opts.player ?? canvas.closest<HTMLElement>('.dk-player'));
     if (host) {
-      const add = <T extends HTMLElement>(el: T): T => {
-        host.append(el);
-        cleanups.push(() => el.remove());
-        return el;
-      };
-      captionEl =
-        host.querySelector('.dk-caption') ??
-        (captions.length ? add(h('p', { class: 'dk-caption', 'aria-live': 'polite' })) : null);
+      const add = <T extends HTMLElement>(el: T): T => (host.append(el), cleanups.push(() => el.remove()), el);
+      captionEl = host.querySelector('.dk-caption') ?? (captions.length ? add(h('p', { class: 'dk-caption', 'aria-live': 'polite' })) : null);
       let bar = host.querySelector<HTMLElement>('.dk-player-bar');
       if (bar) {
         [playBtn = null, speedBtn = null] = bar.querySelectorAll('button');
@@ -1098,51 +1068,36 @@ function animate(
         playBtn = button('', 'dk-button dk-quiet');
         speedBtn = button('', 'dk-button dk-quiet');
         speedBtn.setAttribute('aria-label', 'Speed');
-        bar = add(h('div', { class: 'dk-player-bar' }, playBtn));
-        if (dur) {
-          scrubber = h('input', {
-            type: 'range',
-            min: '0',
-            max: String(dur),
-            step: 'any',
-            'aria-label': 'Timeline',
-          }) as HTMLInputElement;
-          bar.append(scrubber);
-        }
-        bar.append(speedBtn);
+        scrubber = dur ? (h('input', { type: 'range', min: '0', max: String(dur), step: 'any', 'aria-label': 'Timeline' }) as HTMLInputElement) : null;
+        add(h('div', { class: 'dk-player-bar' }, ...(scrubber ? [playBtn, scrubber, speedBtn] : [playBtn, speedBtn])));
       }
       if (playBtn) on(playBtn, 'click', () => (playing ? pause() : play()));
       if (scrubber) on(scrubber, 'input', () => seek(Number(scrubber!.value)));
       if (speedBtn) on(speedBtn, 'click', () => setSpeed(SPEEDS[(SPEEDS.indexOf(speed) + 1) % 3]));
     }
-
-    on(document, 'visibilitychange', () => {
-      if (document.hidden && playing) pause();
-    });
-    cleanups.push(
-      observeSize(canvas, () => {
-        size();
-        render(0);
-      }),
-    );
+    on(document, 'visibilitychange', () => document.hidden && playing && pause());
+    cleanups.push(observeSize(canvas, () => (size(), render(0))));
     const mo = new MutationObserver(() => render(0));
     mo.observe(document.documentElement, { attributes: true });
     cleanups.push(() => mo.disconnect());
-
     size();
     playing = !reduced && (opts.autoplay ?? true) && !document.hidden;
     render(0);
     if (playing) raf = requestAnimationFrame(tick);
   }
 
-  const destroy = () => {
-    if (destroyed) return;
-    destroyed = true;
-    pause();
-    cleanups.splice(0).forEach((fn) => fn());
+  return {
+    play,
+    pause,
+    seek,
+    setSpeed,
+    destroy: () => {
+      if (destroyed) return;
+      destroyed = true;
+      pause();
+      cleanups.splice(0).forEach((fn) => fn());
+    },
   };
-
-  return { play, pause, seek, setSpeed, destroy };
 }
 
 /* ---- registration ---- */
