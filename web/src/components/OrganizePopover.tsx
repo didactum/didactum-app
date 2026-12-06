@@ -15,6 +15,7 @@ export function OrganizePopover(props: {
   onClose: () => void;
 }) {
   const { explainer } = props;
+  const [title, setTitle] = useState(explainer.title);
   const [subject, setSubject] = useState(explainer.subjectName ?? '');
   const [topic, setTopic] = useState(explainer.topicName ?? '');
   const [kind, setKind] = useState<ExplainerKind>(explainer.kind);
@@ -43,6 +44,7 @@ export function OrganizePopover(props: {
   const save = async (event: Event) => {
     event.preventDefault();
     const changes: Record<string, unknown> = {};
+    if (title.trim() && title.trim() !== explainer.title) changes.title = title.trim();
     if (subject.trim() !== (explainer.subjectName ?? '')) changes.subject = subject.trim();
     // Moving subject drops the old topic, so the topic is sent along with it.
     if (topic.trim() !== (explainer.topicName ?? '') || 'subject' in changes) changes.topic = topic.trim();
@@ -78,6 +80,10 @@ export function OrganizePopover(props: {
       onSubmit={save}
       onKeyDown={(e) => e.key === 'Escape' && (e.stopPropagation(), props.onClose())}
     >
+      <label>
+        {t('organize.title')}
+        <input value={title} maxLength={200} dir="auto" onInput={(e) => setTitle(e.currentTarget.value)} />
+      </label>
       <label>
         {t('organize.subject')}
         <input list="subject-names" value={subject} maxLength={80} placeholder={t('common.unfiled')} dir="auto" onInput={(e) => setSubject(e.currentTarget.value)} />

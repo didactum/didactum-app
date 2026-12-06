@@ -13,13 +13,41 @@ const RATINGS: [FlashcardRating, MessageKey][] = [
   ['easy', 'rate.easy'],
 ];
 
+/** The interval each rating would give next: the same classic SM-2 as `crates/db/src/sm2.rs`. */
+export function sm2Interval(card: Pick<Flashcard, 'easeFactor' | 'intervalDays' | 'repetitions'>, rating: FlashcardRating): number {
+  const { easeFactor: ease, intervalDays: days, repetitions: reps } = card;
+  switch (rating) {
+    case 'again':
+      return 1;
+    case 'hard':
+      return reps === 0 ? 1 : reps === 1 ? 3 : Math.max(Math.round(days * 1.2), days + 1);
+    case 'good':
+      return reps === 0 ? 1 : reps === 1 ? 6 : Math.max(Math.round(days * ease), 1);
+    case 'easy':
+      return reps === 0 ? 4 : reps === 1 ? 8 : Math.max(Math.round(days * ease * 1.3), days + 1);
+  }
+}
+
+/** `<1d` for a card that comes straight back; otherwise days, months or years. */
+export function intervalLabel(days: number, rating: FlashcardRating): string {
+  if (rating === 'again') return t('review.intervalSoon');
+  if (days >= 365) return t('review.intervalYears', { n: Math.round(days / 365) });
+  if (days >= 30) return t('review.intervalMonths', { n: Math.round(days / 30) });
+  return t('review.intervalDays', { n: days });
+}
+
 const typing = (target: EventTarget | null) =>
   target instanceof HTMLElement && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName));
 
 export function ReviewDeck(props: {
   subjectSlug?: string;
+  topicId?: string;
+  explainerId?: string;
+  tutorName: string;
   onExit: () => void;
   onOpenExplainer: (id: string) => void;
+  /** Stuck on a card: hand its front and back to the tutor, against its own lesson. */
+  onAskTutor: (card: Flashcard) => void;
   onRated: () => void;
 }) {
   const [queue, setQueue] = useState<Flashcard[] | null>(null);
@@ -37,14 +65,16 @@ export function ReviewDeck(props: {
     let stale = false;
     setError(null);
     setQueue(null);
-    call<Flashcard[]>('list_due_flashcards', { subjectSlug: props.subjectSlug, limit: 200 }).then(
-      (cards) => !stale && setQueue(cards),
+    const { subjectSlug, topicId, explainerId } = props;
+    call<Flashcard[]>('list_due_flashcards', { subjectSlug, topicId, explainerId, limit: 200 }).then(
+      // A backend that does not narrow by lesson still must not show another lesson's cards.
+      (cards) => !stale && setQueue(explainerId ? cards.filter((c) => c.explainerId === explainerId) : cards),
       (reason) => !stale && setError(errorText(reason)),
     );
     return () => {
       stale = true;
     };
-  }, [props.subjectSlug, attempt]);
+  }, [props.subjectSlug, props.topicId, props.explainerId, attempt]);
 
   useEffect(() => root.current?.focus(), []);
 
@@ -89,9 +119,11 @@ export function ReviewDeck(props: {
     if (!card) return;
     // Space on a focused button already clicks it.
     const onButton = event.target instanceof HTMLButtonElement;
-    if (event.key === ' ' && !onButton) {
+    if ((event.key === ' ' || (event.key === 'Enter' && !flipped)) && !onButton) {
       event.preventDefault();
       setFlipped((f) => !f);
+    } else if (event.key.toLowerCase() === 'a') {
+      props.onAskTutor(card);
     } else if (event.key.toLowerCase() === 'h' && card.hint) {
       setHinted(true);
     } else if (flipped && /^[1-4]$/.test(event.key)) {
@@ -181,6 +213,9 @@ export function ReviewDeck(props: {
               <Icon name="link" size={13} />
               {card.explainerTitle ?? t('review.openSource')}
             </button>
+            <button type="button" class="link" onClick={() => props.onAskTutor(card)}>
+              {t('review.askTutor', { tutor: props.tutorName })} <kbd>A</kbd>
+            </button>
             {card.hint && !flipped && !hinted && (
               <button type="button" class="link" onClick={() => setHinted(true)}>
                 {t('review.showHint')} <kbd>H</kbd>
@@ -193,6 +228,7 @@ export function ReviewDeck(props: {
                 <button key={rating} type="button" class={`rate rate-${rating}`} disabled={saving} onClick={() => void rate(rating)}>
                   <kbd>{i + 1}</kbd>
                   {t(label)}
+                  <span class="rate-next">· {intervalLabel(sm2Interval(card, rating), rating)}</span>
                 </button>
               ))}
             </div>

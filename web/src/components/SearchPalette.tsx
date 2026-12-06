@@ -15,7 +15,7 @@ const SCOPES: [SearchScope, MessageKey][] = [
   ['attachments', 'search.files'],
 ];
 
-const FACETS = ['kind:lesson', 'kind:quiz', 'kind:flashcards', 'due:today', 'mastery:low'];
+const FACETS = ['kind:lesson', 'kind:quiz', 'kind:flashcards', 'due:today', 'mastery:low', 'is:pinned'];
 
 const HIT_ICON: Record<SearchHit['hitType'], IconName> = {
   explainer: 'lesson',
@@ -26,9 +26,32 @@ const HIT_ICON: Record<SearchHit['hitType'], IconName> = {
 
 const DEBOUNCE_MS = 110;
 
+export type HitRoute = { to: 'chat'; conversationId: string; explainerId: string | null } | { to: 'explainer'; id: string } | null;
+
+/** Where a hit leads. A chat or file hit belongs to its conversation, whatever lesson it also points at. */
+export function routeHit(hit: SearchHit): HitRoute {
+  if ((hit.hitType === 'message' || hit.hitType === 'attachment') && hit.conversationId) {
+    return { to: 'chat', conversationId: hit.conversationId, explainerId: hit.explainerId };
+  }
+  if (hit.explainerId) return { to: 'explainer', id: hit.explainerId };
+  if (hit.hitType === 'explainer') return { to: 'explainer', id: hit.id };
+  if (hit.conversationId) return { to: 'chat', conversationId: hit.conversationId, explainerId: null };
+  return null;
+}
+
+/** Whitespace-separated tokens; a quoted `sub:"two words"` stays whole. */
+const tokenize = (query: string): string[] => query.match(/(?:[^\s"]+|"[^"]*"?)+/g) ?? [];
+
+/** What is left once the facet tokens (`kind:lesson`, `sub:"a b"`) are taken out: the words to teach. */
+export const plainQuery = (query: string): string =>
+  tokenize(query)
+    .filter((token) => !/^(sub|subject|topic|kind|tag|due|is|pinned|mastery):/i.test(token))
+    .join(' ')
+    .trim();
+
 /** Adds or removes a facet token; a new kind or subject replaces the old one. */
 export function toggleFacet(query: string, facet: string): string {
-  const tokens: string[] = query.match(/(?:[^\s"]+|"[^"]*"?)+/g) ?? [];
+  const tokens = tokenize(query);
   if (tokens.includes(facet)) return tokens.filter((t) => t !== facet).join(' ');
   const prefix = facet.slice(0, facet.indexOf(':') + 1);
   return [...tokens.filter((t) => !t.startsWith(prefix)), facet].join(' ') + ' ';
@@ -38,6 +61,9 @@ export function SearchPalette(props: {
   subjects: Subject[];
   onClose: () => void;
   onPick: (hit: SearchHit) => void;
+  /** Nothing matched: teach the plain words instead of stopping at a dead end. */
+  onAsk: (query: string) => void;
+  tutorName: string;
 }) {
   const [text, setText] = useState('');
   const [scope, setScope] = useState<SearchScope>('all');
@@ -48,6 +74,8 @@ export function SearchPalette(props: {
   const input = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLUListElement>(null);
   const sequence = useRef(0);
+  const tokens = tokenize(text);
+  const askQuery = hits?.length === 0 ? plainQuery(text) : '';
 
   useEffect(() => {
     const mine = ++sequence.current;
@@ -88,6 +116,7 @@ export function SearchPalette(props: {
       event.preventDefault();
       const hit = hits?.[active];
       if (hit) props.onPick(hit);
+      else if (askQuery) props.onAsk(askQuery);
     } else if (event.key === 'Escape') {
       event.preventDefault();
       props.onClose();
@@ -104,7 +133,7 @@ export function SearchPalette(props: {
           role="combobox"
           aria-expanded="true"
           aria-controls="palette-results"
-          aria-activedescendant={hits?.length ? `hit-${active}` : undefined}
+          aria-activedescendant={hits?.length ? `hit-${active}` : askQuery ? 'hit-ask' : undefined}
           aria-label={t('search.placeholder')}
           placeholder={t('search.placeholder')}
           dir="auto"
@@ -132,11 +161,16 @@ export function SearchPalette(props: {
           ))}
         </div>
         <div class="facets">
-          <button type="button" class="facet" aria-expanded={picking} onClick={() => setPicking(!picking)}>
+          <button
+            type="button"
+            class="facet"
+            aria-expanded={picking}
+            aria-pressed={tokens.some((token) => token.startsWith('sub:'))}
+            onClick={() => setPicking(!picking)}>
             sub:
           </button>
           {FACETS.map((facet) => (
-            <button key={facet} type="button" class="facet" aria-pressed={text.split(/\s+/).includes(facet)} onClick={() => apply(facet)}>
+            <button key={facet} type="button" class="facet" aria-pressed={tokens.includes(facet)} onClick={() => apply(facet)}>
               {facet}
             </button>
           ))}
@@ -144,16 +178,14 @@ export function SearchPalette(props: {
         {picking && (
           <div class="facets subjects">
             {props.subjects.length === 0 && <span class="rail-hint">{t('search.noSubjects')}</span>}
-            {props.subjects.map((s) => (
-              <button
-                key={s.id}
-                type="button"
-                class="facet"
-                onClick={() => apply(/\s/.test(s.slug) ? `sub:"${s.slug}"` : `sub:${s.slug}`)}
-              >
-                sub:{s.slug}
-              </button>
-            ))}
+            {props.subjects.map((s) => {
+              const facet = /\s/.test(s.slug) ? `sub:"${s.slug}"` : `sub:${s.slug}`;
+              return (
+                <button key={s.id} type="button" class="facet" aria-pressed={tokens.includes(facet)} onClick={() => apply(facet)}>
+                  sub:{s.slug}
+                </button>
+              );
+            })}
           </div>
         )}
       </div>
@@ -182,6 +214,14 @@ export function SearchPalette(props: {
             </span>
           </li>
         ))}
+        {askQuery && (
+          <li id="hit-ask" role="option" aria-selected="true" onClick={() => props.onAsk(askQuery)}>
+            <Icon name="spark" />
+            <div>
+              <p class="hit-title ellipsis" dir="auto">{t('search.ask', { tutor: props.tutorName, query: askQuery })}</p>
+            </div>
+          </li>
+        )}
       </ul>
       <p class="palette-foot" role="status">
         {error ?? (hits === null ? t('search.searching') : hits.length === 0 ? t('search.none') : t('search.help'))}

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText, getCastStatus, setCastSight, startCast, stopCast, subscribeEvents } from './api';
-import { askedByClick } from './channel';
+import { askedByClick, type Shortcut } from './channel';
 import { AirDropToast } from './components/AirDropToast';
 import { CastStage } from './components/CastStage';
 import { ChatPane } from './components/ChatPane';
@@ -14,7 +14,7 @@ import { type LibraryFilter, NavRail } from './components/NavRail';
 import { OmlxSetupModal } from './components/OmlxSetupModal';
 import { ProfileSwitcher } from './components/ProfileSwitcher';
 import { ReviewDeck } from './components/ReviewDeck';
-import { SearchPalette } from './components/SearchPalette';
+import { routeHit, SearchPalette } from './components/SearchPalette';
 import { deriveStageCrafting, StageCraftingOverlay } from './components/StageCraftingOverlay';
 import { StudioMenu } from './components/StudioMenu';
 import { IconButton, notify, Toasts } from './components/ui';
@@ -30,6 +30,7 @@ import type {
   AirDropArrival,
   CastStatus,
   ExplainerDetail,
+  Flashcard,
   InstallProgress,
   KioskStatus,
   LearnerProfile,
@@ -145,7 +146,7 @@ function Studio(props: StudioProps) {
   const [progress, setProgress] = useState<InstallProgress | null>(null);
   const [mode, setMode] = useState<Mode>('studio');
   const [filter, setFilter] = useState<LibraryFilter>({ view: 'all' });
-  const [reviewSubject, setReviewSubject] = useState<string | undefined>();
+  const [reviewScope, setReviewScope] = useState<{ subjectSlug?: string; topicId?: string; explainerId?: string }>({});
   const [target, setTarget] = useState<StageTarget | null>(null);
   const [explainer, setExplainer] = useState<ExplainerDetail | null>(null);
   const [craftingDismissed, setCraftingDismissed] = useState(false);
@@ -600,6 +601,16 @@ function Studio(props: StudioProps) {
     else if (action === 'refresh_view') refreshView();
   };
 
+  /** Shortcuts typed inside a lesson's frame arrive here; the window's own keys are handled below. */
+  const shortcutRef = useRef<(shortcut: Shortcut) => void>(() => {});
+  shortcutRef.current = (shortcut) => {
+    if (shortcut === 'search') setSearching((open) => !open);
+    else if (shortcut === 'newChat') newChat();
+    else if (shortcut === 'sidebar') setRailCollapsed((c) => !c);
+    else if (shortcut === 'focus') setFocus((f) => !f);
+    else if (!document.querySelector('dialog[open]')) setFocus(false);
+  };
+
   // While locked there is no inspector and no context menu to escape through.
   useEffect(() => {
     if (!locked) return;
@@ -623,6 +634,9 @@ function Studio(props: StudioProps) {
       } else if (command && !event.altKey && !event.shiftKey && key === 'r') {
         event.preventDefault();
         refreshView();
+      } else if (command && event.shiftKey && key === 'f') {
+        event.preventDefault();
+        shortcutRef.current('focus');
       } else if (command && key === 'k') {
         event.preventDefault();
         setSearching((open) => !open);
@@ -655,7 +669,7 @@ function Studio(props: StudioProps) {
     (next: LibraryFilter) => {
       setFocus(false);
       if (next.view === 'due') {
-        setReviewSubject(undefined);
+        setReviewScope({});
         setMode('review');
       } else if (next.view === 'graph') {
         setMode('graph');
@@ -669,16 +683,31 @@ function Studio(props: StudioProps) {
     [closeExplainer],
   );
 
+  /**
+   * Opens a past chat on the lesson it was about, so the composer's "Asking about" line is the
+   * truth and the next message does not quietly re-point the chat. A lesson that is gone is skipped.
+   */
+  const openChat = (conversationId: string, explainerId?: string | null) => {
+    setMode('studio');
+    setFocus(false);
+    void chat.select(conversationId);
+    const lesson = explainerId ?? chat.conversations.find((c) => c.id === conversationId)?.activeExplainerId;
+    if (lesson) call('get_explainer', { idOrSlug: lesson }).then(() => openExplainer(lesson), () => {});
+  };
+
   const pick = (hit: SearchHit) => {
     setSearching(false);
-    if (hit.explainerId) return openExplainer(hit.explainerId);
-    if (hit.hitType === 'explainer') return openExplainer(hit.id);
-    if (hit.conversationId) {
-      setMode('studio');
-      setFocus(false);
-      return void chat.select(hit.conversationId);
-    }
+    const route = routeHit(hit);
+    if (route?.to === 'chat') return openChat(route.conversationId, route.explainerId);
+    if (route) return openExplainer(route.id);
     notify(t('app.fileGone'));
+  };
+
+  const askFromSearch = (query: string) => {
+    setSearching(false);
+    setMode('studio');
+    setFocus(false);
+    sendOrPrefill(`${t('app.teachMe')}${query}`);
   };
 
   const closeSetup = () => {
@@ -686,6 +715,11 @@ function Studio(props: StudioProps) {
       call('update_settings', { onboardingCompleted: true }).catch((reason) => notify(errorText(reason), 'bad'));
     }
     setSetup(null);
+  };
+
+  const askAboutCard = (card: Flashcard) => {
+    openExplainer(card.explainerId);
+    sendOrPrefill(t('review.askPrompt', { front: card.front, back: card.back }), { activeExplainerId: card.explainerId });
   };
 
   const askTutor = (prompt: string, source: ExplainerDetail) => {
@@ -742,7 +776,7 @@ function Studio(props: StudioProps) {
   }, [applyCastStatus]);
 
   const sendOrPrefill = useCallback(
-    (prompt: string, options?: { castDeckMode?: boolean }) => {
+    (prompt: string, options?: { castDeckMode?: boolean; activeExplainerId?: string }) => {
       const busy = chat.turn?.status === 'streaming' || chat.turn?.status === 'stopping';
       const engineReady = cliActive ? !offlineMode : aiStatus(status).state === 'ready';
       if (!busy && engineReady) {
@@ -832,11 +866,7 @@ function Studio(props: StudioProps) {
         onFilter={applyFilter}
         onSearch={() => setSearching(true)}
         onNewChat={newChat}
-        onSelectChat={(id) => {
-          setMode('studio');
-          setFocus(false);
-          void chat.select(id);
-        }}
+        onSelectChat={(id) => openChat(id)}
         onDeleteChat={(id) => void chat.remove(id)}
         onLibraryChanged={reloadLibraryNow}
         libraryReady={libraryReady}
@@ -871,13 +901,16 @@ function Studio(props: StudioProps) {
       <main class="workspace">
         {mode === 'review' ? (
           <ReviewDeck
-            subjectSlug={reviewSubject}
+            {...reviewScope}
+            tutorName={tutorName}
             onExit={() => {
               setMode('studio');
-              setFilter({ view: 'all' });
+              // Back where the learner was: only the review pseudo-views have nowhere to land.
+              setFilter((f) => (f.view === 'due' || f.view === 'graph' ? { view: 'all' } : f));
               reloadLibraryNow();
             }}
             onOpenExplainer={openExplainer}
+            onAskTutor={askAboutCard}
             onRated={reloadLibraryNow}
           />
         ) : mode === 'graph' ? (
@@ -896,6 +929,8 @@ function Studio(props: StudioProps) {
               agyActive={cliActive}
               agyOfflineBlocked={cliActive && offlineMode}
               castActive={cast?.running === true}
+              castDevice={cast?.connectedDevice}
+              libraryEmpty={stats?.totalExplainers === 0}
             />
             <div
               class="splitter"
@@ -941,8 +976,14 @@ function Studio(props: StudioProps) {
                 onAskTutor={askTutor}
                 onRepair={(prompt, source) => {
                   setFocus(false);
-                  void chat.send(prompt, { activeExplainerId: source.id });
+                  sendOrPrefill(prompt, { activeExplainerId: source.id });
                 }}
+                onOpenLink={openExplainer}
+                onReview={(explainerId) => {
+                  setReviewScope({ explainerId });
+                  setMode('review');
+                }}
+                onShortcut={(shortcut) => shortcutRef.current(shortcut)}
               />
             ) : castStageOpen && cast?.running ? (
               <CastStage
@@ -975,11 +1016,11 @@ function Studio(props: StudioProps) {
                 revision={revision}
                 onFilter={applyFilter}
                 onOpen={openExplainer}
-                onReview={(subjectSlug) => {
-                  setReviewSubject(subjectSlug);
+                onReview={(scope) => {
+                  setReviewScope(scope);
                   setMode('review');
                 }}
-                onStartLesson={() => chat.prefill(t('app.teachMe'))}
+                onStartLesson={chat.prefill}
                 onLibraryChanged={reloadLibraryNow}
                 tutorName={tutorName}
               />
@@ -988,7 +1029,15 @@ function Studio(props: StudioProps) {
         )}
       </main>
 
-      {searching && <SearchPalette subjects={subjects} onClose={() => setSearching(false)} onPick={pick} />}
+      {searching && (
+        <SearchPalette
+          subjects={subjects}
+          tutorName={tutorName}
+          onClose={() => setSearching(false)}
+          onPick={pick}
+          onAsk={askFromSearch}
+        />
+      )}
       {setup && !locked && (
         <OmlxSetupModal
           firstRun={setup === 'first'}

@@ -83,8 +83,9 @@ export function LibraryView(props: {
   revision: number;
   onFilter: (filter: LibraryFilter) => void;
   onOpen: (id: string) => void;
-  onReview: (subjectSlug?: string) => void;
-  onStartLesson: () => void;
+  onReview: (scope: { subjectSlug?: string; topicId?: string }) => void;
+  /** A prompt seeded from the shelf the learner is standing in front of. */
+  onStartLesson: (prompt: string) => void;
   onLibraryChanged?: () => void;
   tutorName: string;
 }) {
@@ -120,6 +121,15 @@ export function LibraryView(props: {
     (items ?? []).filter((item) => filter.view !== 'weak' || item.masteryScore < 0.6),
     sort,
   );
+  const topic = subject?.topics.find((x) => x.id === filter.topicId);
+  const seed =
+    filter.view === 'weak'
+      ? t('app.quizWeak')
+      : topic && subject
+        ? t('app.teachTopic', { topic: topic.name, subject: subject.name })
+        : subject
+          ? t('app.teachSubject', { subject: subject.name })
+          : t('app.teachMe');
   const due = shown.reduce((sum, item) => sum + item.dueCards, 0);
 
   return (
@@ -149,7 +159,7 @@ export function LibraryView(props: {
               {t('syllabus.title')}
             </button>
             {due > 0 && (
-              <button type="button" class="button primary" onClick={() => props.onReview(subject?.slug)}>
+              <button type="button" class="button primary" onClick={() => props.onReview({ subjectSlug: subject?.slug, topicId: filter.topicId })}>
                 <Icon name="flashcards" />
                 {t('library.review', { cards: tn('count.card', due) })}
               </button>
@@ -205,7 +215,7 @@ export function LibraryView(props: {
                 ? t('library.pinnedHint')
                 : t('library.emptyHint', { tutor: props.tutorName })}
           </p>
-          <button type="button" class="button primary" onClick={props.onStartLesson}>
+          <button type="button" class="button primary" onClick={() => props.onStartLesson(seed)}>
             {t('library.ask', { tutor: props.tutorName })}
           </button>
         </EmptyState>

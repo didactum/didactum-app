@@ -1,0 +1,312 @@
+// @vitest-environment jsdom
+// "Less is more" depth: existing controls that no longer dead-end. Search routing and its
+// Ask-the-tutor fallback, next-interval previews on the rating buttons, shortcuts that survive
+// the lesson frame, and the chat composer's keyboard.
+import { render } from 'preact';
+import { act } from 'preact/test-utils';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const call = vi.hoisted(() => vi.fn());
+const voice = vi.hoisted(() => ({ interim: '', listening: false, onError: undefined as undefined | ((m: string) => void) }));
+const notifications = vi.hoisted(() => [] as string[]);
+
+vi.mock('../src/api', () => ({
+  call,
+  errorText: (e: unknown) => String(e),
+  recordCastTranscript: vi.fn(),
+  subscribeEvents: () => () => {},
+}));
+vi.mock('../src/hooks/useVoiceInput', () => ({
+  useVoiceInput: (options: { onError?: (m: string) => void }) => {
+    voice.onError = options.onError;
+    return { supported: true, listening: voice.listening, interim: voice.interim, toggle: vi.fn(), stop: vi.fn() };
+  },
+}));
+vi.mock('../src/components/ui', async (original) => ({
+  ...(await original<typeof import('../src/components/ui')>()),
+  notify: (message: string) => notifications.push(message),
+}));
+
+import { ChatPane, startersFor } from '../src/components/ChatPane';
+import { plainQuery, routeHit, SearchPalette } from '../src/components/SearchPalette';
+import { intervalLabel, ReviewDeck, sm2Interval } from '../src/components/ReviewDeck';
+import { setLocale } from '../src/i18n';
+import type { ExplainerDetail, Flashcard, SearchHit } from '../src/types';
+import { ExplainerStage } from '../src/components/ExplainerStage';
+
+let root: HTMLElement;
+beforeEach(() => {
+  setLocale('en');
+  root = document.body.appendChild(document.createElement('div'));
+  call.mockReset();
+  notifications.length = 0;
+  Object.assign(voice, { interim: '', listening: false });
+  Element.prototype.scrollIntoView = vi.fn();
+  HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', ''); };
+  HTMLDialogElement.prototype.close = function () { this.removeAttribute('open'); };
+  Element.prototype.scrollTo = vi.fn() as never;
+});
+afterEach(() => {
+  render(null, root);
+  root.remove();
+});
+
+const flush = () => act(async () => void (await new Promise((r) => setTimeout(r, 160))));
+const key = (target: EventTarget, k: string, init: KeyboardEventInit = {}) =>
+  act(() => void target.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...init })));
+
+const hit = (over: Partial<SearchHit>): SearchHit => ({
+  hitType: 'explainer',
+  id: 'h1',
+  explainerId: null,
+  conversationId: null,
+  slug: null,
+  title: 'T',
+  snippet: '',
+  subjectName: null,
+  topicName: null,
+  kind: null,
+  tags: [],
+  masteryScore: null,
+  rank: 0,
+  ...over,
+});
+
+describe('search', () => {
+  it('sends a chat or file hit to its conversation even when it also names a lesson', () => {
+    expect(routeHit(hit({ hitType: 'message', conversationId: 'c1', explainerId: 'e1' }))).toEqual({
+      to: 'chat',
+      conversationId: 'c1',
+      explainerId: 'e1',
+    });
+    expect(routeHit(hit({ hitType: 'attachment', conversationId: 'c2', explainerId: 'e1' }))?.to).toBe('chat');
+    expect(routeHit(hit({ hitType: 'flashcard', explainerId: 'e1' }))).toEqual({ to: 'explainer', id: 'e1' });
+    expect(routeHit(hit({ hitType: 'explainer', id: 'e9' }))).toEqual({ to: 'explainer', id: 'e9' });
+  });
+
+  it('strips facets, not words, from what the tutor is asked', () => {
+    expect(plainQuery('fourier sub:"signal processing" kind:lesson is:pinned')).toBe('fourier');
+    expect(plainQuery('Note: waves')).toBe('Note: waves');
+  });
+
+  it('offers one active row that teaches the words when nothing matches, and Enter takes it', async () => {
+    call.mockResolvedValue([]);
+    const onAsk = vi.fn();
+    render(<SearchPalette subjects={[]} tutorName="Qwen" onClose={() => {}} onPick={vi.fn()} onAsk={onAsk} />, root);
+    const input = root.querySelector('input')!;
+    await act(async () => {
+      input.value = 'photosynthesis kind:lesson';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await flush();
+    const row = root.querySelector('#palette-results [role="option"]')!;
+    expect(row.textContent).toContain('Ask Qwen to teach “photosynthesis”');
+    expect(row.getAttribute('aria-selected')).toBe('true');
+    await key(input, 'Enter');
+    expect(onAsk).toHaveBeenCalledWith('photosynthesis');
+  });
+
+  it('shows no ask row for an empty query and marks quoted subject facets pressed', async () => {
+    call.mockResolvedValue([]);
+    const subjects = [{ id: 's1', slug: 'signal processing', name: 'Signals', topics: [] }] as never;
+    render(<SearchPalette subjects={subjects} tutorName="Qwen" onClose={() => {}} onPick={vi.fn()} onAsk={vi.fn()} />, root);
+    await flush();
+    expect(root.querySelector('#hit-ask')).toBeNull();
+    const input = root.querySelector('input')!;
+    await act(async () => {
+      input.value = 'sub:"signal processing" ';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(() => void root.querySelector<HTMLButtonElement>('.facet')!.click());
+    const chips = [...root.querySelectorAll('.facets.subjects .facet')];
+    expect(chips[0]!.getAttribute('aria-pressed')).toBe('true');
+    expect(root.querySelector('.facet')!.getAttribute('aria-pressed')).toBe('true');
+    expect([...root.querySelectorAll('.facet')].some((b) => b.textContent === 'is:pinned')).toBe(true);
+  });
+});
+
+const card = (over: Partial<Flashcard> = {}): Flashcard => ({
+  id: 'k1',
+  explainerId: 'e1',
+  explainerTitle: 'Waves',
+  front: 'Q?',
+  back: 'A.',
+  hint: null,
+  easeFactor: 2.5,
+  intervalDays: 6,
+  repetitions: 2,
+  lapses: 0,
+  dueAt: 0,
+  lastReviewedAt: 1,
+  ...over,
+});
+
+describe('review deck', () => {
+  it('previews the interval each rating would give, as the scheduler computes it', () => {
+    const fresh = { easeFactor: 2.5, intervalDays: 0, repetitions: 0 };
+    expect(['again', 'hard', 'good', 'easy'].map((r) => sm2Interval(fresh, r as never))).toEqual([1, 1, 1, 4]);
+    const second = { ...fresh, intervalDays: 1, repetitions: 1 };
+    expect(['hard', 'good', 'easy'].map((r) => sm2Interval(second, r as never))).toEqual([3, 6, 8]);
+    const mature = { easeFactor: 2.5, intervalDays: 6, repetitions: 2 };
+    expect(['hard', 'good', 'easy'].map((r) => sm2Interval(mature, r as never))).toEqual([7, 15, 20]);
+    expect([intervalLabel(1, 'again'), intervalLabel(3, 'hard'), intervalLabel(60, 'good'), intervalLabel(800, 'easy')]).toEqual([
+      '<1d',
+      '3d',
+      '2mo',
+      '2y',
+    ]);
+  });
+
+  it('flips on Enter, shows the intervals on the ratings, and hands a stuck card to the tutor on A', async () => {
+    call.mockResolvedValue([card()]);
+    const onAskTutor = vi.fn();
+    render(
+      <ReviewDeck
+        explainerId="e1"
+        tutorName="Qwen"
+        onExit={() => {}}
+        onOpenExplainer={() => {}}
+        onAskTutor={onAskTutor}
+        onRated={() => {}}
+      />,
+      root,
+    );
+    await flush();
+    expect(call).toHaveBeenCalledWith('list_due_flashcards', expect.objectContaining({ explainerId: 'e1' }));
+    expect(root.querySelector('.rating-bar .rate')).toBeNull();
+    await key(document, 'Enter');
+    const rates = [...root.querySelectorAll('.rate')].map((b) => b.textContent);
+    expect(rates).toEqual(['1Again· <1d', '2Hard· 7d', '3Good· 15d', '4Easy· 20d']);
+    await key(document, 'a');
+    expect(onAskTutor).toHaveBeenCalledWith(expect.objectContaining({ id: 'k1' }));
+    expect(root.querySelector('.deck-meta')!.textContent).toContain('Ask Qwen');
+  });
+
+  it("never shows another lesson's card when scoped to one lesson", async () => {
+    call.mockResolvedValue([card({ id: 'a', explainerId: 'other' }), card({ id: 'b' })]);
+    render(
+      <ReviewDeck explainerId="e1" tutorName="Q" onExit={() => {}} onOpenExplainer={() => {}} onAskTutor={() => {}} onRated={() => {}} />,
+      root,
+    );
+    await flush();
+    expect(root.querySelector('.review-count')!.textContent).toBe('0 / 1');
+  });
+});
+
+describe('chat composer', () => {
+  const chatWith = (over: Record<string, unknown> = {}) =>
+    ({
+      messages: [],
+      turn: null,
+      draft: '',
+      attachments: [],
+      conversations: [],
+      activeId: null,
+      focusRequest: 0,
+      setDraft: vi.fn(),
+      prefill: vi.fn(),
+      send: vi.fn(),
+      stop: vi.fn(),
+      retry: vi.fn(),
+      addFiles: vi.fn(),
+      removeAttachment: vi.fn(),
+      ...over,
+    }) as never;
+  const pane = (chat: unknown, extra: Record<string, unknown> = {}) =>
+    render(
+      <ChatPane
+        chat={chat as never}
+        aiReady
+        tutorName="Qwen"
+        activeExplainer={null}
+        onOpenExplainer={() => {}}
+        thinking={false}
+        onThinking={() => {}}
+        {...extra}
+      />,
+      root,
+    );
+
+  it('offers starters that fit what the learner is looking at', () => {
+    const keys = (c: Parameters<typeof startersFor>[0]) => startersFor(c).map((s) => s.key);
+    expect(keys({ explainer: true, cast: true, library: true })).toEqual(['chat.starterQuiz', 'chat.starterCards', 'chat.starterSimplify']);
+    expect(keys({ explainer: false, cast: true, library: true })).toEqual(['chat.starterScreen', 'chat.starterSlides']);
+    expect(keys({ explainer: false, cast: false, library: false })).not.toContain('chat.starterWeak');
+  });
+
+  it('sends a starter at once when the tutor is ready, against the lesson on stage', async () => {
+    const chat = chatWith();
+    pane(chat, { activeExplainer: { id: 'e1', title: 'Waves' } });
+    await act(() => void root.querySelector<HTMLButtonElement>('.chat-empty li button')!.click());
+    expect((chat as any).send).toHaveBeenCalledWith('Quiz me on this', expect.objectContaining({ activeExplainerId: 'e1' }));
+  });
+
+  it('shows live dictation, reports a denied microphone, and unlinks the lesson for one question', async () => {
+    Object.assign(voice, { listening: true, interim: 'what is a eigen' });
+    const chat = chatWith({ draft: 'hi', messages: [{ id: 'm', role: 'user', content: 'x', attachments: [], toolCalls: [] }] });
+    pane(chat, { activeExplainer: { id: 'e1', title: 'Waves' } });
+    expect(root.querySelector('.composer-context.interim')!.textContent).toContain('what is a eigen');
+    voice.onError!('not-allowed');
+    expect(notifications.length).toBe(1);
+    expect(root.querySelector('.composer-context')!.textContent).toContain('Waves');
+    await act(() => void root.querySelector<HTMLButtonElement>('.context-clear')!.click());
+    expect(root.querySelector('.composer-context:not(.interim)')).toBeNull();
+    await act(() => void root.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    expect((chat as any).send).toHaveBeenCalledWith('hi', expect.objectContaining({ activeExplainerId: undefined }));
+  });
+
+  it('Escape stops a streaming answer; ArrowUp on an empty composer recalls the last question', async () => {
+    const turn = { status: 'streaming', text: 'x', thinking: '', tools: [] };
+    const streaming = chatWith({ turn });
+    pane(streaming);
+    const area = root.querySelector('textarea')!;
+    await key(area, 'Escape');
+    expect((streaming as any).stop).toHaveBeenCalled();
+
+    const idle = chatWith({
+      messages: [
+        { id: 'a', role: 'user', content: 'first', attachments: [], toolCalls: [] },
+        { id: 'b', role: 'assistant', content: 'ok', attachments: [], toolCalls: [] },
+        { id: 'c', role: 'user', content: 'second', attachments: [], toolCalls: [] },
+      ],
+    });
+    pane(idle);
+    await key(root.querySelector('textarea')!, 'ArrowUp');
+    expect((idle as any).setDraft).toHaveBeenCalledWith('second');
+  });
+
+  it('shows the cast screen it is watching when no lesson is open', () => {
+    pane(chatWith(), { castActive: true, castDevice: 'Maya’s iPad' });
+    expect(root.querySelector('.composer-context')!.textContent).toContain('Watching “Maya’s iPad”');
+  });
+});
+
+describe('explainer stage', () => {
+  it('lists linked concepts and its due cards in the meta line, and steps through them', async () => {
+    const link = (relation: string, title: string, id: string) => ({ sourceId: 'e1', targetId: id, targetSlug: id, targetTitle: title, targetKind: 'lesson', targetMastery: 0, relation });
+    const detail = {
+      id: 'e1', slug: 'waves', title: 'Waves', kind: 'lesson', difficulty: "intermediate", summary: '', subjectId: null, subjectName: null,
+      subjectColor: null, topicId: null, topicName: null, tags: [], pinned: false, masteryScore: 0, currentVersion: 1, dueCards: 3,
+      createdAt: 0, updatedAt: 0, lastStudiedAt: null, state: {}, stateRevision: 0, store: {}, versions: [{ version: 1, note: '', createdAt: 0 }],
+      flashcards: [], links: [link('prerequisite', 'Sine', 'e0'), link('next_step', 'Fourier', 'e2'), link('related', 'Sound', 'e3')],
+    } as unknown as ExplainerDetail;
+    call.mockResolvedValue({ token: 't', explainer: detail, url: 'about:blank' });
+    const props = { onOpenLink: vi.fn(), onReview: vi.fn() };
+    render(
+      <ExplainerStage
+        target={{ idOrSlug: 'e1' }} theme="light" subjects={[]} libraryRevision={0} focus={false} tutorName="Qwen"
+        onToggleFocus={() => {}} onClose={() => {}} onLoaded={() => {}} onFilter={() => {}} onLibraryChanged={() => {}}
+        onAskTutor={() => {}} onRepair={() => {}} onShortcut={() => {}} {...props}
+      />,
+      root,
+    );
+    await flush();
+    const chips = [...root.querySelectorAll<HTMLButtonElement>('.stage-meta .link-chip')];
+    expect(chips.map((c) => c.textContent)).toEqual(['← Prereq: Sine', 'Next: Fourier →', 'Related: Sound']);
+    await act(() => void chips[1]!.click());
+    expect(props.onOpenLink).toHaveBeenCalledWith('e2');
+    await act(() => void root.querySelector<HTMLButtonElement>('.review-pill')!.click());
+    expect(props.onReview).toHaveBeenCalledWith('e1');
+    expect(root.querySelector('.review-pill')!.textContent).toBe('Review 3 cards');
+  });
+});

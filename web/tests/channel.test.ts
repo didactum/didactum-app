@@ -2,7 +2,7 @@
 // The app-side host against the real page SDK, so drift on either side fails here.
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BrowserRuntime } from '../../runtime/src/sdk';
-import { askedByClick, createExplainerHost, type ExplainerHost } from '../src/channel';
+import { askedByClick, createExplainerHost, type ExplainerHost, shortcutOf } from '../src/channel';
 
 const APP = 'tauri://localhost';
 
@@ -16,6 +16,7 @@ function connect(overrides: { explainerId?: string; source?: object } = {}) {
     onAction: vi.fn(),
     onFault: vi.fn(),
     onDeckState: vi.fn(),
+    onShortcut: vi.fn(),
   };
   let host: ExplainerHost;
   // The page's parent is the app; the app posts into the frame. jsdom cannot carry a port
@@ -127,5 +128,33 @@ describe('explainer channel host', () => {
     expect(connect({ source: {} }).frame.postMessage).not.toHaveBeenCalled();
     cleanup.splice(0).forEach((undo) => undo());
     expect(connect({ explainerId: 'someone-else' }).frame.postMessage).not.toHaveBeenCalled();
+  });
+});
+
+describe('shortcuts typed inside a lesson', () => {
+  afterEach(() => cleanup.splice(0).forEach((undo) => undo()));
+
+  const type = (init: KeyboardEventInit) => window.dispatchEvent(new KeyboardEvent('keydown', init));
+
+  it('hand back only the allowlisted app shortcuts, never an arbitrary key', async () => {
+    const { page, deps } = connect();
+    await vi.waitFor(() => expect(page.revision).toBe(4));
+    type({ key: 'Escape' });
+    type({ key: 'k', metaKey: true });
+    type({ key: 'n', ctrlKey: true });
+    type({ key: '\\', metaKey: true });
+    type({ key: 'F', metaKey: true, shiftKey: true });
+    await vi.waitFor(() => expect(deps.onShortcut.mock.calls.map((c) => c[0])).toEqual(['escape', 'search', 'newChat', 'sidebar', 'focus']));
+
+    // Ordinary typing, other chords and a key the page already used never reach the app.
+    deps.onShortcut.mockClear();
+    type({ key: 'k' });
+    type({ key: 'c', metaKey: true });
+    type({ key: 'q', metaKey: true, shiftKey: true });
+    type({ key: 'Escape', shiftKey: true });
+    type({ key: 'Escape', cancelable: true });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(deps.onShortcut.mock.calls.map((c) => c[0])).toEqual(['escape']);
+    expect(shortcutOf('Delete', true, false)).toBeNull();
   });
 });

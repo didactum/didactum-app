@@ -23,6 +23,20 @@ export interface DeckState {
   notes: string;
 }
 
+/**
+ * The app shortcuts a sandboxed page may hand back: the frame swallows every key typed inside it,
+ * so these would otherwise be dead while a lesson has focus. An allowlist, never the raw key.
+ */
+export type Shortcut = 'escape' | 'search' | 'newChat' | 'sidebar' | 'focus';
+
+export function shortcutOf(key: unknown, mod: unknown, shift: unknown): Shortcut | null {
+  if (typeof key !== 'string') return null;
+  const k = key.toLowerCase();
+  if (!mod) return k === 'escape' && !shift ? 'escape' : null;
+  if (shift) return k === 'f' ? 'focus' : null;
+  return k === 'k' ? 'search' : k === 'n' ? 'newChat' : k === '\\' ? 'sidebar' : null;
+}
+
 export type DeckCommandAction = 'next' | 'prev' | 'overview' | 'notes';
 
 export interface ChannelExplainer {
@@ -41,6 +55,8 @@ export interface ExplainerHostDeps {
   onAction?: (name: string, payload: unknown) => void;
   onFault?: (message: string) => void;
   onOpen?: (url: string) => void;
+  /** An allowlisted app shortcut typed inside the page. */
+  onShortcut?: (shortcut: Shortcut) => void;
   /** Compact live slideshow state pushed whenever the open `<didactum-deck>` changes slide/build. */
   onDeckState?: (state: DeckState | null) => void;
   /** The page said hello and got its port: it is up. Once per document. */
@@ -148,6 +164,11 @@ export function createExplainerHost(deps: ExplainerHostDeps): ExplainerHost {
           deps.onOpen?.(data.url);
         }
         break;
+      case type('key'): {
+        const shortcut = shortcutOf(data.key, data.mod, data.shift);
+        if (shortcut) deps.onShortcut?.(shortcut);
+        break;
+      }
       case type('deck_state'): {
         const raw = data.state;
         if (raw === null) {
