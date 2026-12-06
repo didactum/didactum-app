@@ -133,6 +133,12 @@ mod macos_ffi {
         // SAFETY: freeing buffer allocated by `didactum_normalize_image_to_jpeg`.
         unsafe { didactum_free_buf(out_ptr.cast()) };
 
+        if jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 || jpeg[2] != 0xFF {
+            return Err(TutorError::Media(
+                "macOS ImageIO returned invalid JPEG payload".to_string(),
+            ));
+        }
+
         Ok(jpeg)
     }
 
@@ -386,6 +392,38 @@ fn decode_png_luma_16x16(bytes: &[u8]) -> Option<[u8; 256]> {
     Some(grid)
 }
 
+/// Returns `true` when `uri` is a well-formed `data:image/<subtype>;base64,<payload>` URI
+/// carrying a non-empty, decodable base64 image payload.
+pub fn is_valid_image_data_uri(uri: &str) -> bool {
+    let trimmed = uri.trim();
+    let Some(rest) = trimmed
+        .get(..11)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("data:image/"))
+        .map(|_| &trimmed[11..])
+    else {
+        return false;
+    };
+    let Some((subtype, payload)) = rest.split_once(";base64,") else {
+        return false;
+    };
+    let subtype = subtype.trim();
+    if subtype.is_empty()
+        || !subtype
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'+' | b'.'))
+    {
+        return false;
+    }
+    let payload = payload.trim();
+    if payload.is_empty() || payload.bytes().any(|b| b.is_ascii_whitespace()) {
+        return false;
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(payload)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(payload))
+        .is_ok_and(|bytes| !bytes.is_empty())
+}
+
 /// Normalize an image (HEIC/HEIF/PNG/TIFF/WebP/JPEG) to an EXIF-oriented RGB JPEG
 /// bounded to `max_dim` pixels on the longer side.
 pub fn normalize_image_to_jpeg(bytes: &[u8], max_dim: u32) -> Result<Vec<u8>, TutorError> {
@@ -501,17 +539,37 @@ pub fn process_attachment(
                 normalize_image_to_jpeg(bytes, DEFAULT_IMAGE_MAX_DIM)?,
             );
             #[cfg(not(target_os = "macos"))]
-            let (out_mime, normalized) = (
-                if mime_type.trim().is_empty() {
-                    "application/octet-stream".to_string()
+            let (out_mime, normalized) = {
+                let candidate = mime_type
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let mime = if candidate.starts_with("image/") {
+                    candidate
                 } else {
-                    mime_type.trim().to_ascii_lowercase()
-                },
-                bytes.to_vec(),
-            );
+                    match extension_of(filename).as_str() {
+                        "png" => "image/png",
+                        "webp" => "image/webp",
+                        "gif" => "image/gif",
+                        "heic" | "heif" => "image/heic",
+                        "tif" | "tiff" => "image/tiff",
+                        "bmp" => "image/bmp",
+                        _ => "image/jpeg",
+                    }
+                    .to_string()
+                };
+                (mime, bytes.to_vec())
+            };
 
             let b64 = base64::engine::general_purpose::STANDARD.encode(&normalized);
             let data_uri = format!("data:{out_mime};base64,{b64}");
+            let image_data_uris = if is_valid_image_data_uri(&data_uri) {
+                vec![data_uri]
+            } else {
+                Vec::new()
+            };
 
             Ok(ProcessedAttachment {
                 filename: filename.to_string(),
@@ -521,7 +579,7 @@ pub fn process_attachment(
                 byte_size: bytes.len(),
                 extracted_text: None,
                 page_count: None,
-                image_data_uris: vec![data_uri],
+                image_data_uris,
                 normalized_bytes: Some(normalized),
             })
         }
@@ -538,7 +596,14 @@ pub fn process_attachment(
             let image_data_uris = extracted
                 .rendered_pages_b64
                 .into_iter()
-                .map(|b64| format!("data:image/jpeg;base64,{b64}"))
+                .filter_map(|b64| {
+                    let trimmed = b64.trim();
+                    if trimmed.is_empty() {
+                        return None;
+                    }
+                    let uri = format!("data:image/jpeg;base64,{trimmed}");
+                    is_valid_image_data_uri(&uri).then_some(uri)
+                })
                 .collect();
 
             Ok(ProcessedAttachment {

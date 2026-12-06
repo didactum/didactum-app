@@ -404,6 +404,7 @@ pub fn to_canonical_json_string(value: &Value) -> Result<String, TutorError> {
 }
 
 const HTTP_STATUS_PREFIX: &str = "oMLX returned HTTP ";
+const ERROR_BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The status oMLX answered with, when `err` is a non-200 answer (not a transport failure).
 pub fn http_status_of(err: &TutorError) -> Option<u16> {
@@ -517,7 +518,18 @@ impl InklingClient {
 
         if status != StatusCode::OK {
             let mut err_buf = Vec::new();
-            while let Some(frame_res) = body.frame().await {
+            let deadline = tokio::time::Instant::now() + ERROR_BODY_READ_TIMEOUT;
+            loop {
+                let cancel_err_body = cancel.cancelled();
+                let next_frame = tokio::select! {
+                    biased;
+                    () = cancel_err_body => return Err(TutorError::Cancelled),
+                    () = tokio::time::sleep_until(deadline) => break,
+                    frame = body.frame() => frame,
+                };
+                let Some(frame_res) = next_frame else {
+                    break;
+                };
                 if let Ok(frame) = frame_res {
                     if let Some(chunk) = frame.data_ref() {
                         let remain = 8192usize.saturating_sub(err_buf.len());

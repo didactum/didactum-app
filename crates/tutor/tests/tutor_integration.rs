@@ -20,8 +20,10 @@ use tutor::{
 #[derive(Default)]
 struct HostState {
     created_explainers: Vec<CreateExplainerRequest>,
+    patched_explainers: Vec<PatchExplainerRequest>,
     created_quizzes: Vec<CreateQuizRequest>,
     created_flashcards: Vec<CreateFlashcardsRequest>,
+    organize_requests: Vec<OrganizeLibraryRequest>,
     linked: Vec<LinkConceptsRequest>,
     mastery_logs: Vec<LogMasteryRequest>,
 }
@@ -53,7 +55,50 @@ impl TutorHost for MockHost {
                         mastery_pct: 0.5,
                     }],
                 }],
-                recent_explainers: Vec::new(),
+                recent_explainers: vec![
+                    ExplainerSummary {
+                        id: "exp_keep".to_string(),
+                        slug: "standing-waves".to_string(),
+                        title: "Standing Waves".to_string(),
+                        kind: ExplainerKind::Explainer,
+                        difficulty: Difficulty::Intermediate,
+                        summary: "Core standing waves lesson".to_string(),
+                        subject_id: Some("subj_phys".to_string()),
+                        subject_name: Some("Physics".to_string()),
+                        subject_color: Some("#F7D16C".to_string()),
+                        topic_id: Some("top_waves".to_string()),
+                        topic_name: Some("Waves".to_string()),
+                        tags: vec!["waves".to_string()],
+                        pinned: false,
+                        mastery_score: 0.5,
+                        current_version: 1,
+                        due_cards: 0,
+                        created_at: 0,
+                        updated_at: 0,
+                        last_studied_at: None,
+                    },
+                    ExplainerSummary {
+                        id: "exp_dup_1".to_string(),
+                        slug: "standing-waves-copy".to_string(),
+                        title: "Standing Waves (Copy)".to_string(),
+                        kind: ExplainerKind::Explainer,
+                        difficulty: Difficulty::Intermediate,
+                        summary: "Duplicate draft".to_string(),
+                        subject_id: Some("subj_phys".to_string()),
+                        subject_name: Some("Physics".to_string()),
+                        subject_color: Some("#F7D16C".to_string()),
+                        topic_id: Some("top_waves".to_string()),
+                        topic_name: Some("Waves".to_string()),
+                        tags: Vec::new(),
+                        pinned: false,
+                        mastery_score: 0.0,
+                        current_version: 1,
+                        due_cards: 0,
+                        created_at: 0,
+                        updated_at: 0,
+                        last_studied_at: None,
+                    },
+                ],
                 stats: Some(StudyStats {
                     total_explainers: 1,
                     total_subjects: 1,
@@ -92,11 +137,15 @@ impl TutorHost for MockHost {
         &self,
         req: PatchExplainerRequest,
     ) -> BoxFuture<'_, Result<ExplainerWriteResult, TutorError>> {
+        let state = self.state.clone();
         Box::pin(async move {
+            let explainer_id = req.explainer_id.clone();
+            let title = req.title.clone().unwrap_or_else(|| "Patched".to_string());
+            state.lock().unwrap().patched_explainers.push(req);
             Ok(ExplainerWriteResult {
-                explainer_id: req.explainer_id,
+                explainer_id,
                 slug: "patched".to_string(),
-                title: req.title.unwrap_or_else(|| "Patched".to_string()),
+                title,
                 version: 2,
                 subject_name: None,
                 topic_name: None,
@@ -154,18 +203,28 @@ impl TutorHost for MockHost {
         &self,
         req: OrganizeLibraryRequest,
     ) -> BoxFuture<'_, Result<OrganizeLibraryResult, TutorError>> {
+        let state = self.state.clone();
         Box::pin(async move {
-            Ok(OrganizeLibraryResult::UpdateItem {
-                explainer_id: req.explainer_id.unwrap_or_else(|| "exp_1".to_string()),
-                title: req.title.unwrap_or_else(|| "Sample".to_string()),
-                kind: req.kind.unwrap_or(ExplainerKind::Explainer),
-                difficulty: req.difficulty.unwrap_or(Difficulty::Intermediate),
-                subject_id: Some("subj_phys".to_string()),
-                subject_name: req.subject_name,
-                topic_id: Some("top_waves".to_string()),
-                topic_name: req.topic_name,
-                tags: req.tags.unwrap_or_default(),
-                pinned: req.pinned.unwrap_or(false),
+            state.lock().unwrap().organize_requests.push(req.clone());
+            Ok(match req.action {
+                tutor::tools::OrganizeLibraryAction::DeleteItem => {
+                    OrganizeLibraryResult::DeleteItem {
+                        deleted_id: req.explainer_id.unwrap_or_else(|| "exp_dup_1".to_string()),
+                        deleted_title: "Standing Waves (Copy)".to_string(),
+                    }
+                }
+                _ => OrganizeLibraryResult::UpdateItem {
+                    explainer_id: req.explainer_id.unwrap_or_else(|| "exp_1".to_string()),
+                    title: req.title.unwrap_or_else(|| "Sample".to_string()),
+                    kind: req.kind.unwrap_or(ExplainerKind::Explainer),
+                    difficulty: req.difficulty.unwrap_or(Difficulty::Intermediate),
+                    subject_id: Some("subj_phys".to_string()),
+                    subject_name: req.subject_name,
+                    topic_id: Some("top_waves".to_string()),
+                    topic_name: req.topic_name,
+                    tags: req.tags.unwrap_or_default(),
+                    pinned: req.pinned.unwrap_or(false),
+                },
             })
         })
     }
@@ -701,5 +760,261 @@ async fn cancellation_aborts_stalled_sse_stream_immediately() {
         }
     }
     assert!(saw_error, "cancelled turn emits Error event");
+    let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn external_turn_executes_multiple_didactum_tool_organize_library_calls_with_live_outline_ids()
+{
+    let host = MockHost::default();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let captured_system = Arc::new(Mutex::new(String::new()));
+    let sys_sink = Arc::clone(&captured_system);
+
+    let output = tutor::run_external_turn_with_callbacks(
+        TurnRequest {
+            conversation_id: "conv_ext_tools".to_string(),
+            history: Vec::new(),
+            user_text: "Delete the duplicate Standing Waves draft and rename the main one."
+                .to_string(),
+            attachments: Vec::new(),
+            active_explainer: None,
+            cancel: CancelToken::new(),
+        },
+        &host,
+        &tx,
+        move |system_prompt, _user_prompt, mut emit| async move {
+            *sys_sink.lock().unwrap() = system_prompt;
+            for chunk in [
+                "Cleaned up your library! ",
+                "<didactum_",
+                r#"tool>{"name":"organize_library","arguments":{"action":"delete_item","explainer_id":"exp_dup_1"}}</didactum_"#,
+                "tool>",
+                r#"<didactum_tool>{"name":"organize_library","arguments":{"action":"update_item","explainer_id":"exp_keep","title":"Standing Waves Masterclass"}}</didactum_tool>"#,
+                r#"<didactum_tool>{"name":"update_explainer","arguments":{"explainer_id":"exp_keep","html":"<!doctype html><html><body><h1>Masterclass</h1></body></html>"}}</didactum_tool>"#,
+                "Everything is tidy now.",
+            ] {
+                emit(tutor::ExternalDelta::Text(chunk.to_string()));
+            }
+            Ok(tutor::ExternalTurnResult::default())
+        },
+    )
+    .await
+    .expect("external turn succeeds");
+
+    // 1. External system prompt carries concrete subject_id / topic_id / explainer_id values.
+    let sys = captured_system.lock().unwrap().clone();
+    assert!(sys.contains("subject_id=subj_phys"), "missing subject_id in outline:\n{sys}");
+    assert!(sys.contains("topic_id=top_waves"), "missing topic_id in outline:\n{sys}");
+    assert!(sys.contains("explainer_id=exp_keep"), "missing explainer_id in outline:\n{sys}");
+    assert!(sys.contains("explainer_id=exp_dup_1"), "missing duplicate explainer_id:\n{sys}");
+    assert!(sys.contains("<didactum_tool>"), "missing didactum_tool protocol note");
+
+    // 2. Visible chat text has zero leaked JSON or XML tags.
+    assert_eq!(output.content, "Cleaned up your library! Everything is tidy now.");
+    assert!(!output.content.contains("didactum_tool") && !output.content.contains("delete_item"));
+    assert_eq!(output.tool_calls.len(), 3);
+    assert!(output.tool_calls.iter().all(|r| r.ok), "{:?}", output.tool_calls);
+    assert_eq!(output.updated_explainer_ids, vec!["exp_keep"]);
+
+    // 3. Host received delete_item, update_item, and patched explainer.
+    {
+        let st = host.state.lock().unwrap();
+        assert_eq!(st.organize_requests.len(), 2);
+        assert_eq!(st.organize_requests[0].action, tutor::tools::OrganizeLibraryAction::DeleteItem);
+        assert_eq!(st.organize_requests[0].explainer_id.as_deref(), Some("exp_dup_1"));
+        assert_eq!(st.organize_requests[1].action, tutor::tools::OrganizeLibraryAction::UpdateItem);
+        assert_eq!(st.organize_requests[1].explainer_id.as_deref(), Some("exp_keep"));
+        assert_eq!(st.organize_requests[1].title.as_deref(), Some("Standing Waves Masterclass"));
+        assert_eq!(st.patched_explainers.len(), 1);
+        assert_eq!(st.patched_explainers[0].explainer_id, "exp_keep");
+    }
+
+    // 4. Streamed events emitted ToolStarted, ToolFinished, ExplainerUpdated, LibraryChanged, and clean TextDelta.
+    let mut streamed_text = String::new();
+    let mut library_changed_count = 0usize;
+    let mut explainer_updated_count = 0usize;
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            TutorStreamEvent::TextDelta { delta, .. } => streamed_text.push_str(&delta),
+            TutorStreamEvent::LibraryChanged { .. } => library_changed_count += 1,
+            TutorStreamEvent::ExplainerUpdated { .. } => explainer_updated_count += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(streamed_text, "Cleaned up your library! Everything is tidy now.");
+    assert_eq!(library_changed_count, 3);
+    assert_eq!(explainer_updated_count, 1);
+
+    // 5. Unclosed <didactum_tool> block on max-tokens cutoff emits a friendly note instead of silently dropping.
+    let mut filter = tutor::engine::ExternalActionFilter::new();
+    let mut emitted = String::new();
+    filter.push("Working on it.<didactum_tool>{\"name\":\"organize_library\",\"arg", |s| {
+        emitted.push_str(&s)
+    });
+    let (visible, actions) = filter.finish(|s| emitted.push_str(&s));
+    assert!(actions.is_empty());
+    assert!(visible.starts_with("Working on it."));
+    assert!(visible.contains("cut off before finishing"), "{visible}");
+    assert!(!visible.contains("organize_library"), "truncated JSON must never leak: {visible}");
+    assert_eq!(emitted, visible);
+}
+
+#[tokio::test]
+async fn inkling_run_turn_recovers_from_http_400_image_rejection_by_retrying_text_only() {
+    let error_bodies = [
+        r#"{"error":{"message":"image_url does not contain a decodable image.","type":"invalid_request_error","param":"image_url","code":null}}"#,
+        r#"{"error":{"message":"Image, video and audio input are not supported while this model runs on a cluster. The cluster serves its text model only."}}"#,
+    ];
+
+    for (case_idx, err_body) in error_bodies.iter().enumerate() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+        let req_sink = Arc::clone(&captured);
+        let err_payload = (*err_body).to_string();
+
+        let server_task = tokio::spawn(async move {
+            // Attempt 1: reject image payload with HTTP 400.
+            {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let req = read_http_request(&mut sock).await;
+                req_sink.lock().unwrap().push(req);
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    err_payload.len(),
+                    err_payload
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                let _ = sock.shutdown().await;
+            }
+            // Attempt 2: text-only retry succeeds.
+            {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let req = read_http_request(&mut sock).await;
+                req_sink.lock().unwrap().push(req);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{}data: [DONE]\n\n",
+                    sse_data(&json!({"choices":[{"delta":{"content":"Using your OCR text, Ohm's law is V = IR."},"finish_reason":"stop"}]}))
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let client = InklingClient::new(InklingClientConfig::new(
+            format!("http://{addr}"),
+            "key",
+            "qwen4-cluster",
+        ));
+        let engine = TutorEngine::new(client);
+        let host = MockHost::default();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let attachment = ProcessedAttachment {
+            filename: "whiteboard.jpg".to_string(),
+            mime_type: "image/jpeg".to_string(),
+            kind: AttachmentKind::Image,
+            sha256: "11".repeat(32),
+            byte_size: 256,
+            extracted_text: Some("Tier-0 ANE OCR: Ohm's law V = IR".to_string()),
+            page_count: None,
+            image_data_uris: vec![
+                "".to_string(),
+                "not-a-data-uri".to_string(),
+                "data:image/jpeg;base64,".to_string(),
+                "data:image/jpeg;base64,/9j/4AAQSkZJRg==".to_string(),
+            ],
+            normalized_bytes: None,
+        };
+
+        let out = engine
+            .run_turn(
+                TurnRequest {
+                    conversation_id: format!("conv_vision_400_{case_idx}"),
+                    history: Vec::new(),
+                    user_text: "Summarize the whiteboard photo.".to_string(),
+                    attachments: vec![attachment],
+                    active_explainer: None,
+                    cancel: CancelToken::new(),
+                },
+                &host,
+                &tx,
+            )
+            .await
+            .expect("HTTP 400 image rejection should auto-recover text-only");
+
+        server_task.await.unwrap();
+        assert_eq!(out.content, "Using your OCR text, Ohm's law is V = IR.");
+
+        while let Ok(ev) = rx.try_recv() {
+            assert!(
+                !matches!(ev, TutorStreamEvent::Error { .. }),
+                "recovered HTTP 400 must not emit TutorStreamEvent::Error"
+            );
+        }
+
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 2, "expected 1 failed multimodal attempt + 1 text-only retry");
+
+        // Attempt 1 serialized ONLY the 1 valid image URI (empty/malformed URIs were dropped).
+        let parts_first = reqs[0].json_body["messages"][1]["content"]
+            .as_array()
+            .expect("first attempt is multimodal");
+        assert_eq!(parts_first.len(), 2);
+        assert_eq!(parts_first[1]["type"], "image_url");
+
+        // Attempt 2 stripped all image_url parts while preserving verbatim Tier-0 ANE OCR text.
+        let retry_content = reqs[1].json_body["messages"][1]["content"]
+            .as_str()
+            .expect("retry collapses to pure text content");
+        assert!(retry_content.contains("Tier-0 ANE OCR: Ohm's law V = IR"));
+        assert!(!reqs[1].raw_body.contains("image_url"));
+    }
+}
+
+#[tokio::test]
+async fn stalled_non_200_error_body_respects_cancel_token_immediately() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let _req = read_http_request(&mut sock).await;
+        // Advertise a 4096-byte 502 error body, send 16 bytes, then stall.
+        let partial = "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: 4096\r\n\r\nupstream stalled";
+        let _ = sock.write_all(partial.as_bytes()).await;
+        let mut discard = [0u8; 64];
+        let _ = tokio::time::timeout(Duration::from_secs(6), sock.read(&mut discard)).await;
+    });
+
+    let client = InklingClient::new(InklingClientConfig::new(
+        format!("http://{addr}"),
+        "key",
+        "inkling-local",
+    ));
+    let cancel = CancelToken::new();
+    let trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        trigger.cancel();
+    });
+
+    let start = std::time::Instant::now();
+    let res = client
+        .stream_chat_completion(
+            &[tutor::ChatCompletionMessage::user_text("hi")],
+            &[],
+            &cancel,
+            |_| {},
+        )
+        .await;
+
+    assert!(matches!(res, Err(TutorError::Cancelled)), "got {res:?}");
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "stalled 5xx error body must cancel immediately, took {:?}",
+        start.elapsed()
+    );
     let _ = server_task.await;
 }

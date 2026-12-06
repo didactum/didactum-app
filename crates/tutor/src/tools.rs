@@ -1870,13 +1870,16 @@ pub fn parse_organize_library_args(args: &Value) -> Result<OrganizeLibraryReques
     match action {
         OrganizeLibraryAction::List => Ok(OrganizeLibraryRequest {
             action,
-            subject_name: optional_trimmed(args, "subject"),
-            topic_name: optional_trimmed(args, "topic"),
+            subject_name: optional_trimmed(args, "subject")
+                .or_else(|| optional_trimmed(args, "subject_id")),
+            topic_name: optional_trimmed(args, "topic")
+                .or_else(|| optional_trimmed(args, "topic_id")),
             kind: parse_optional_kind(args)?,
             ..Default::default()
         }),
         OrganizeLibraryAction::UpdateItem => {
             let explainer_id = required_nonempty_str(args, "explainer_id")
+                .or_else(|err| required_nonempty_str(args, "id").map_err(|_| err))
                 .map_err(|e| format!("{e} (required for action 'update_item')"))?
                 .trim()
                 .to_string();
@@ -1888,8 +1891,10 @@ pub fn parse_organize_library_args(args: &Value) -> Result<OrganizeLibraryReques
                     .map(|s| truncate_chars(&s, limits::SUMMARY_MAX)),
                 kind: parse_optional_kind(args)?,
                 difficulty: parse_optional_difficulty(args)?,
-                subject_name: optional_clearable_trimmed(args, "subject"),
-                topic_name: optional_clearable_trimmed(args, "topic"),
+                subject_name: optional_clearable_trimmed(args, "subject")
+                    .or_else(|| optional_clearable_trimmed(args, "subject_id")),
+                topic_name: optional_clearable_trimmed(args, "topic")
+                    .or_else(|| optional_clearable_trimmed(args, "topic_id")),
                 new_name: None,
                 tags: args
                     .get("tags")
@@ -1902,6 +1907,7 @@ pub fn parse_organize_library_args(args: &Value) -> Result<OrganizeLibraryReques
         }
         OrganizeLibraryAction::DeleteItem => {
             let explainer_id = required_nonempty_str(args, "explainer_id")
+                .or_else(|err| required_nonempty_str(args, "id").map_err(|_| err))
                 .map_err(|e| format!("{e} (required for action 'delete_item')"))?
                 .trim()
                 .to_string();
@@ -1926,6 +1932,7 @@ pub fn parse_organize_library_args(args: &Value) -> Result<OrganizeLibraryReques
         }
         OrganizeLibraryAction::RenameSubject => {
             let subject = required_nonempty_str(args, "subject")
+                .or_else(|err| required_nonempty_str(args, "subject_id").map_err(|_| err))
                 .map_err(|e| format!("{e} (required for action 'rename_subject')"))?
                 .trim()
                 .to_string();
@@ -1940,6 +1947,7 @@ pub fn parse_organize_library_args(args: &Value) -> Result<OrganizeLibraryReques
         }
         OrganizeLibraryAction::DeleteSubject => {
             let subject = required_nonempty_str(args, "subject")
+                .or_else(|err| required_nonempty_str(args, "subject_id").map_err(|_| err))
                 .map_err(|e| format!("{e} (required for action 'delete_subject')"))?
                 .trim()
                 .to_string();
@@ -1951,6 +1959,7 @@ pub fn parse_organize_library_args(args: &Value) -> Result<OrganizeLibraryReques
         }
         OrganizeLibraryAction::RenameTopic => {
             let topic = required_nonempty_str(args, "topic")
+                .or_else(|err| required_nonempty_str(args, "topic_id").map_err(|_| err))
                 .map_err(|e| format!("{e} (required for action 'rename_topic')"))?
                 .trim()
                 .to_string();
@@ -1958,7 +1967,8 @@ pub fn parse_organize_library_args(args: &Value) -> Result<OrganizeLibraryReques
                 .map_err(|e| format!("{e} (required for action 'rename_topic')"))?;
             Ok(OrganizeLibraryRequest {
                 action,
-                subject_name: optional_trimmed(args, "subject"),
+                subject_name: optional_trimmed(args, "subject")
+                    .or_else(|| optional_trimmed(args, "subject_id")),
                 topic_name: Some(topic),
                 new_name: Some(new_name),
                 ..Default::default()
@@ -1966,12 +1976,14 @@ pub fn parse_organize_library_args(args: &Value) -> Result<OrganizeLibraryReques
         }
         OrganizeLibraryAction::DeleteTopic => {
             let topic = required_nonempty_str(args, "topic")
+                .or_else(|err| required_nonempty_str(args, "topic_id").map_err(|_| err))
                 .map_err(|e| format!("{e} (required for action 'delete_topic')"))?
                 .trim()
                 .to_string();
             Ok(OrganizeLibraryRequest {
                 action,
-                subject_name: optional_trimmed(args, "subject"),
+                subject_name: optional_trimmed(args, "subject")
+                    .or_else(|| optional_trimmed(args, "subject_id")),
                 topic_name: Some(topic),
                 ..Default::default()
             })
