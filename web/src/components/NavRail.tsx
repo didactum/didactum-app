@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
 import type { ComponentChildren } from 'preact';
 import { type MessageKey, t, tn } from '../i18n';
-import type { Conversation, Subject } from '../types';
+import type { Conversation, Subject, Topic } from '../types';
 import { BrandMark, Icon, type IconName } from './Icons';
 import { ConfirmButton, notify } from './ui';
 
@@ -78,6 +78,10 @@ export interface NavRailProps {
   onSelectChat: (id: string) => void;
   onDeleteChat: (id: string) => void;
   onLibraryChanged: () => void;
+  /** False until the first subjects snapshot loads, so boot hydration doesn't expand every subject. */
+  libraryReady?: boolean;
+  onSubjectUpserted?: (subject: Subject) => void;
+  onTopicUpserted?: (subjectId: string, topic: Topic) => void;
   /** The one anchor for everything that is not learning: the Studio menu. */
   footer?: ComponentChildren;
 }
@@ -85,8 +89,43 @@ export interface NavRailProps {
 export function NavRail(props: NavRailProps) {
   const [open, setOpen] = useState<Record<string, boolean>>({});
   const [adding, setAdding] = useState<string | null>(null);
+  const prevTopics = useRef<Map<string, number> | null>(null);
   const { filter } = props;
   const selected = (view: SmartView) => props.libraryActive && filter.view === view && !filter.subjectId;
+
+  // Auto-expand any subject that gains a topic (via +, Syllabus, or the AI tutor).
+  useEffect(() => {
+    if (props.libraryReady === false) {
+      prevTopics.current = null;
+      return;
+    }
+    const nextCounts = new Map(props.subjects.map((s) => [s.id, s.topics.length]));
+    if (prevTopics.current === null) {
+      prevTopics.current = nextCounts;
+      return;
+    }
+    const toExpand: string[] = [];
+    for (const subject of props.subjects) {
+      const prior = prevTopics.current.get(subject.id);
+      if ((prior !== undefined && subject.topics.length > prior) || (prior === undefined && subject.topics.length > 0)) {
+        toExpand.push(subject.id);
+      }
+    }
+    prevTopics.current = nextCounts;
+    if (toExpand.length > 0) {
+      setOpen((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const id of toExpand) {
+          if (!next[id]) {
+            next[id] = true;
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }
+  }, [props.subjects, props.libraryReady]);
 
   const remove = async (cmd: 'delete_subject' | 'delete_topic', id: string) => {
     try {
@@ -155,7 +194,10 @@ export function NavRail(props: NavRailProps) {
               onDone={() => setAdding(null)}
               onAdd={async (name) => {
                 const color = SWATCHES[props.subjects.length % SWATCHES.length];
-                await call('upsert_subject', { name, color });
+                const created = await call<Subject>('upsert_subject', { name, color });
+                if (created && typeof created === 'object' && typeof created.id === 'string') {
+                  props.onSubjectUpserted?.(created);
+                }
                 props.onLibraryChanged();
               }}
             />
@@ -227,7 +269,11 @@ export function NavRail(props: NavRailProps) {
                             label={t('nav.newTopic')}
                             onDone={() => setAdding(null)}
                             onAdd={async (name) => {
-                              await call('upsert_topic', { subjectId: subject.id, name });
+                              const created = await call<Topic>('upsert_topic', { subjectId: subject.id, name });
+                              setOpen((prev) => ({ ...prev, [subject.id]: true }));
+                              if (created && typeof created === 'object' && typeof created.id === 'string') {
+                                props.onTopicUpserted?.(subject.id, created);
+                              }
                               props.onLibraryChanged();
                             }}
                           />

@@ -23,6 +23,7 @@ export interface ExplainerStageProps {
   theme: Theme;
   subjects: Subject[];
   libraryRevision: number;
+  refreshNonce?: number;
   focus: boolean;
   onToggleFocus: () => void;
   onClose: () => void;
@@ -50,8 +51,18 @@ export function ExplainerStage(props: ExplainerStageProps) {
   const generation = useRef(0);
   const latest = useRef(props);
   latest.current = props;
+  const detailRef = useRef(detail);
+  detailRef.current = detail;
+  const versionRef = useRef(version);
+  versionRef.current = version;
+
+  // Keep selected version in sync when the stage target is updated in-place (e.g. patched v1 -> v2).
+  useEffect(() => {
+    setVersion(props.target.version);
+  }, [props.target.idOrSlug, props.target.version]);
 
   const adopt = useCallback((next: ExplainerDetail) => {
+    detailRef.current = next;
     setDetail(next);
     latest.current.onLoaded(next);
   }, []);
@@ -77,7 +88,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
     return () => {
       stale = true;
     };
-  }, [props.target.idOrSlug, version, reload, adopt]);
+  }, [props.target.idOrSlug, version, reload, props.refreshNonce, adopt]);
 
   // Layout effect: the listener must exist before the frame can say hello.
   useLayoutEffect(() => {
@@ -130,20 +141,22 @@ export function ExplainerStage(props: ExplainerStageProps) {
   // else would throw away a half-finished quiz.
   const seen = useRef(props.libraryRevision);
   useEffect(() => {
-    if (seen.current === props.libraryRevision || !detail) return;
+    const current = detailRef.current;
+    if (seen.current === props.libraryRevision || !current) return;
     seen.current = props.libraryRevision;
-    call<ExplainerDetail>('get_explainer', { idOrSlug: detail.id }).then(
+    call<ExplainerDetail>('get_explainer', { idOrSlug: current.id }).then(
       (next) => {
-        const newer = next.currentVersion > detail.currentVersion;
+        const prev = detailRef.current;
+        const newer = prev ? next.currentVersion > prev.currentVersion : false;
         adopt(next);
-        if (newer && version === undefined) setReload((n) => n + 1);
-        else if (newer) setVersion(undefined);
+        if (newer && versionRef.current === undefined) setReload((n) => n + 1);
+        else if (newer && versionRef.current !== next.currentVersion) setVersion(next.currentVersion);
       },
       (reason) => {
         if ((reason as { code?: string }).code === 'not_found') latest.current.onClose();
       },
     );
-  }, [props.libraryRevision]);
+  }, [props.libraryRevision, adopt]);
 
   const togglePin = async () => {
     if (!detail) return;
