@@ -661,4 +661,135 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn repo_hot_skills_load_cleanly_within_budget_and_activate_expected_guides() {
+        let skills_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills");
+        assert!(skills_dir.is_dir(), "repo skills/ directory must exist at {}", skills_dir.display());
+
+        let md_files: Vec<String> = std::fs::read_dir(&skills_dir)
+            .expect("read repo skills/")
+            .filter_map(Result::ok)
+            .filter_map(|e| {
+                let p = e.path();
+                let ext = p.extension().and_then(|s| s.to_str())?;
+                ext.eq_ignore_ascii_case("md").then(|| {
+                    p.file_name()
+                        .expect("file name")
+                        .to_string_lossy()
+                        .into_owned()
+                })
+            })
+            .collect();
+        assert!(md_files.len() >= 5, "expected at least 5 repo hot skills, found {:?}", md_files);
+
+        let registry = SkillRegistry::load_layered(Some(&skills_dir), true, false);
+        let hot_skills: Vec<&SkillSpec> = registry.all().iter().filter(|s| !s.is_builtin).collect();
+        assert_eq!(
+            hot_skills.len(),
+            md_files.len(),
+            "every skills/*.md file must parse and load cleanly without being skipped (files: {:?}, loaded hot ids: {:?})",
+            md_files,
+            hot_skills.iter().map(|s| s.id.as_str()).collect::<Vec<_>>()
+        );
+
+        for expected_id in ["lesson", "visual-explainer", "interactive-lab", "slideshow", "slide-to-lesson"] {
+            let spec = registry
+                .find(expected_id)
+                .unwrap_or_else(|| panic!("expected hot skill '{expected_id}' to be loaded"));
+            assert!(!spec.is_builtin, "expected '{expected_id}' to come from repo skills/*.md overlay");
+        }
+
+        for skill in &hot_skills {
+            let char_len = skill.instructions.chars().count();
+            assert!(
+                char_len <= 2350,
+                "hot skill '{}' body is {} chars (must be <= 2350 so any two fit inside MAX_ACTIVE_SKILL_CHARS)",
+                skill.id,
+                char_len
+            );
+            assert!(
+                skill.instructions.len() <= 2350,
+                "hot skill '{}' body is {} bytes (must be <= 2350 so any two fit inside MAX_ACTIVE_SKILL_CHARS)",
+                skill.id,
+                skill.instructions.len()
+            );
+            assert!(
+                !skill.summary.is_empty()
+                    && skill.summary.chars().count() <= MAX_HOT_SKILL_SUMMARY_CHARS
+                    && !skill.summary.contains('\n'),
+                "hot skill '{}' summary must be single-line and <= {} chars",
+                skill.id,
+                MAX_HOT_SKILL_SUMMARY_CHARS
+            );
+            assert!(
+                !skill.triggers.is_empty() && skill.triggers.len() <= MAX_HOT_SKILL_TRIGGERS,
+                "hot skill '{}' must have 1..={} triggers",
+                skill.id,
+                MAX_HOT_SKILL_TRIGGERS
+            );
+            for trigger in &skill.triggers {
+                assert_eq!(
+                    *trigger,
+                    trigger.to_lowercase(),
+                    "hot skill '{}' trigger '{}' must be lowercase",
+                    skill.id,
+                    trigger
+                );
+            }
+        }
+
+        // Any pair of distinct skills in the layered registry must fit within MAX_ACTIVE_SKILL_CHARS.
+        for (i, a) in registry.all().iter().enumerate() {
+            for b in &registry.all()[i + 1..] {
+                assert!(
+                    a.instructions.len() + b.instructions.len() <= MAX_ACTIVE_SKILL_CHARS,
+                    "pair ('{}' {}B, '{}' {}B) exceeds MAX_ACTIVE_SKILL_CHARS ({})",
+                    a.id,
+                    a.instructions.len(),
+                    b.id,
+                    b.instructions.len(),
+                    MAX_ACTIVE_SKILL_CHARS
+                );
+            }
+        }
+
+        let lesson_hits: Vec<&str> = registry
+            .match_message("teach me a lesson on photosynthesis")
+            .into_iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert!(
+            lesson_hits.contains(&"lesson"),
+            "expected 'lesson' to activate for lesson prompt, got {:?}",
+            lesson_hits
+        );
+
+        let lab_hits: Vec<&str> = registry
+            .match_message("build an animated mini-video simulation of orbits")
+            .into_iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert!(
+            lab_hits.contains(&"interactive-lab"),
+            "expected 'interactive-lab' to activate for animation prompt, got {:?}",
+            lab_hits
+        );
+        assert!(
+            lab_hits.contains(&"visual-explainer"),
+            "expected 'visual-explainer' to co-activate for simulation prompt, got {:?}",
+            lab_hits
+        );
+
+        let slide_hits: Vec<&str> = registry
+            .match_message("create a slideshow on cellular respiration")
+            .into_iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert!(
+            slide_hits.contains(&"slideshow"),
+            "expected 'slideshow' to activate for slideshow prompt, got {:?}",
+            slide_hits
+        );
+    }
 }
