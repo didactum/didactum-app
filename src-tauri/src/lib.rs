@@ -540,6 +540,8 @@ pub fn run() {
             commands::cast_sight_analyze_now,
             commands::cast_sight_dismiss,
             commands::cast_sight_clear,
+            commands::cast_sight_transcript,
+            commands::cast_speech_status,
             commands::telemetry_record_explainer,
             commands::telemetry_report_frontend_error,
         ])

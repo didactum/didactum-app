@@ -181,6 +181,8 @@ pub async fn dispatch_command(
         "cast_sight_analyze_now" => cmd_cast_sight_analyze_now(state).await,
         "cast_sight_dismiss" => cmd_cast_sight_dismiss(state),
         "cast_sight_clear" => cmd_cast_sight_clear(state),
+        "cast_sight_transcript" => cmd_cast_sight_transcript(state, args),
+        "cast_speech_status" => cmd_cast_speech_status(),
 
         "telemetry_record_explainer" => cmd_telemetry_record_explainer(state, &args),
         "telemetry_report_frontend_error" => cmd_telemetry_report_frontend_error(state, &args),
@@ -211,6 +213,7 @@ fn is_status_poll(cmd: &str) -> bool {
             | "cast_latest_frame"
             | "cast_list_snapshots"
             | "cast_sight_status"
+            | "cast_speech_status"
             | "telemetry_record_explainer"
     )
 }
@@ -2283,12 +2286,21 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
     let mut processed_attachments =
         build_processed_attachments(state, &profile.blobs, &user_message.attachments);
     let mut turn_user_text = content.clone();
-    let is_cli_backend = matches!(backend, ChatBackend::Agy { .. } | ChatBackend::Claude { .. });
+    let has_voice = state.cast_sight.has_recent_utterances();
     if let Some((device_name, total_snapshots, sight_snaps)) =
         state.cast.sight_snapshots_for_turn(wants_multi_slide(&content))
     {
+        let cached_ocr: Vec<Option<String>> = sight_snaps
+            .iter()
+            .map(|(snap, _)| state.cast_sight.ocr_for_snapshot(&snap.id))
+            .collect();
+        let header_tag = if has_voice {
+            "Live Cast Sight + Voice"
+        } else {
+            "Live Cast Sight"
+        };
         let mut sight_note = format!(
-            "[Live Cast Sight: receiving screen from \"{device_name}\" — {total_snapshots} periodic snapshots captured; latest attached below.]"
+            "[{header_tag}: receiving screen from \"{device_name}\" — {total_snapshots} periodic snapshots captured; latest attached below.]"
         );
         if let Some(rolling) = state.cast_sight.rolling_context_summary() {
             sight_note.push_str("\n[Proactive Teacher Sight observations so far:\n");
@@ -2300,8 +2312,19 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         } else {
             format!("{sight_note}\n\n{turn_user_text}")
         };
-        let cast_attachments = build_cast_sight_attachments(sight_snaps, is_cli_backend).await;
+        let cast_attachments = build_cast_sight_attachments(sight_snaps, cached_ocr).await;
         processed_attachments.extend(cast_attachments);
+    } else if has_voice {
+        if let Some(rolling) = state.cast_sight.rolling_context_summary() {
+            let voice_note = format!(
+                "[Live Cast Sight + Voice: recent learner think-aloud transcript:\n{rolling}]"
+            );
+            turn_user_text = if turn_user_text.trim().is_empty() {
+                voice_note
+            } else {
+                format!("{voice_note}\n\n{turn_user_text}")
+            };
+        }
     }
     let effective_explainer_id = active_explainer_id.or_else(|| conv.active_explainer_id.clone());
     let active_explainer = effective_explainer_id
@@ -2822,6 +2845,39 @@ fn cmd_cast_sight_clear(state: &Arc<AppState>) -> Result<Value, ApiError> {
     to_json(state.cast_sight.clear())
 }
 
+fn cmd_cast_sight_transcript(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let text = req_str(&args, "text")?;
+    if text.trim().is_empty() {
+        return Err(ApiError::bad_request("transcript text must not be empty"));
+    }
+    let source = args
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or(crate::cast_sight::AUDIO_SOURCE_LOCAL_MIC);
+    let is_final = args
+        .get("isFinal")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let started_at_ms = args
+        .get("startedAtMs")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let ended_at_ms = args
+        .get("endedAtMs")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let utt = state
+        .cast_sight
+        .record_utterance(source, text, is_final, started_at_ms, ended_at_ms);
+    to_json(utt)
+}
+
+fn cmd_cast_speech_status() -> Result<Value, ApiError> {
+    Ok(json!({
+        "available": tutor::speech_recognition_available(),
+    }))
+}
+
 fn wants_multi_slide(prompt: &str) -> bool {
     let lower = prompt.to_ascii_lowercase();
     [
@@ -2842,14 +2898,15 @@ fn wants_multi_slide(prompt: &str) -> bool {
 
 async fn build_cast_sight_attachments(
     snaps: Vec<(crate::cast::CastSnapshot, Vec<u8>)>,
-    run_ocr: bool,
+    cached_ocr: Vec<Option<String>>,
 ) -> Vec<ProcessedAttachment> {
     tokio::task::spawn_blocking(move || {
         use sha2::{Digest, Sha256};
 
         snaps
             .into_iter()
-            .map(|(snap, raw_bytes)| {
+            .zip(cached_ocr.into_iter().chain(std::iter::repeat(None)))
+            .map(|((snap, raw_bytes), cached)| {
                 let (out_mime, jpeg_bytes) = if snap.mime_type == "image/jpeg" {
                     ("image/jpeg".to_string(), raw_bytes)
                 } else {
@@ -2858,14 +2915,14 @@ async fn build_cast_sight_attachments(
                         Err(_) => (snap.mime_type.clone(), raw_bytes),
                     }
                 };
-                let extracted_text = if run_ocr {
+                // Always attach verbatim Tier-0 ANE OCR (reusing cached OCR when available) so
+                // oMLX VLMs, CLI models (`agy`/`claude`), and Deck generation all see crisp text.
+                let extracted_text = cached.or_else(|| {
                     tutor::ocr_image_text(&jpeg_bytes)
                         .ok()
                         .map(|t| t.trim().to_string())
                         .filter(|t| !t.is_empty())
-                } else {
-                    None
-                };
+                });
                 let sha256 = hex::encode(Sha256::digest(&jpeg_bytes));
                 let byte_size = jpeg_bytes.len();
                 let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes);
@@ -4007,4 +4064,32 @@ pub async fn cast_sight_dismiss(state: State<'_, Arc<AppState>>) -> Result<Value
 #[tauri::command]
 pub async fn cast_sight_clear(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
     dispatch_command(&state, "cast_sight_clear", json!({})).await
+}
+
+#[tauri::command]
+pub async fn cast_sight_transcript(
+    state: State<'_, Arc<AppState>>,
+    text: String,
+    source: Option<String>,
+    is_final: Option<bool>,
+    started_at_ms: Option<i64>,
+    ended_at_ms: Option<i64>,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "cast_sight_transcript",
+        json!({
+            "text": text,
+            "source": source,
+            "isFinal": is_final.unwrap_or(true),
+            "startedAtMs": started_at_ms,
+            "endedAtMs": ended_at_ms,
+        }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn cast_speech_status(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "cast_speech_status", json!({})).await
 }

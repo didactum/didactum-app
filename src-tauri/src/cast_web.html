@@ -163,6 +163,25 @@
     border-color: rgba(252, 165, 165, 0.4);
     color: var(--bad);
   }
+  button.mic-on {
+    border-color: rgba(110, 231, 183, 0.65);
+    background: rgba(110, 231, 183, 0.16);
+    color: var(--good);
+  }
+  .voice-transcript {
+    font-size: 12.5px;
+    color: var(--ink);
+    background: rgba(0, 0, 0, 0.18);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 8px 10px;
+    line-height: 1.4;
+  }
+  .voice-transcript small {
+    color: var(--good);
+    font-weight: 600;
+    margin-right: 6px;
+  }
   .dropzone {
     border: 1.5px dashed var(--line);
     border-radius: 12px;
@@ -325,6 +344,7 @@
 
     <div class="bar">
       <div class="bar-group">
+        <button id="btn-mic" type="button" aria-pressed="false">Think Aloud (Mic)</button>
         <button id="btn-flip" class="hidden" type="button">Flip Camera</button>
         <button id="btn-prev" class="hidden" type="button">Prev Slide</button>
         <button id="btn-next" class="hidden" type="button">Next Slide</button>
@@ -335,6 +355,7 @@
         <button id="btn-stop" class="danger hidden" type="button">Disconnect</button>
       </div>
     </div>
+    <div id="voice-transcript" class="voice-transcript hidden" role="status" aria-live="polite"></div>
   </section>
 </main>
 
@@ -352,6 +373,8 @@
   var btnNext = document.getElementById('btn-next');
   var btnPause = document.getElementById('btn-pause');
   var btnStop = document.getElementById('btn-stop');
+  var btnMic = document.getElementById('btn-mic');
+  var voiceTranscriptEl = document.getElementById('voice-transcript');
   var httpsBanner = document.getElementById('https-banner');
   var httpsUpgradeLink = document.getElementById('https-upgrade-link');
   var cameraInput = document.getElementById('camera-input');
@@ -394,6 +417,117 @@
   var slides = [];
   var slideIndex = 0;
   var activeStillUrl = null;
+  var SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition || null;
+  var recognition = null;
+  var micActive = false;
+  var utteranceStartedAt = 0;
+
+  async function sendTranscript(text, isFinal) {
+    var clean = (text || '').trim();
+    if (!clean) return;
+    var pin = getPin();
+    if (pin.length !== 6) return;
+    var now = Date.now();
+    var started = utteranceStartedAt || now;
+    if (isFinal) utteranceStartedAt = 0;
+    try {
+      await fetch('/api/cast/transcript', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Cast-Pin': pin,
+          'X-Cast-Device': (deviceEl.value || detectDeviceName()).trim().slice(0, 48)
+        },
+        body: JSON.stringify({
+          text: clean,
+          isFinal: Boolean(isFinal),
+          startedAtMs: started,
+          endedAtMs: now,
+          source: 'cast_sender'
+        })
+      });
+    } catch (_) {}
+  }
+
+  function updateMicUi() {
+    if (!btnMic) return;
+    btnMic.setAttribute('aria-pressed', micActive ? 'true' : 'false');
+    btnMic.classList.toggle('mic-on', micActive);
+    btnMic.textContent = micActive ? 'Listening (Mic On)' : 'Think Aloud (Mic)';
+    if (!micActive && voiceTranscriptEl) {
+      voiceTranscriptEl.classList.add('hidden');
+      voiceTranscriptEl.textContent = '';
+    }
+  }
+
+  function stopMic() {
+    micActive = false;
+    utteranceStartedAt = 0;
+    if (recognition) {
+      try { recognition.onend = null; recognition.stop(); } catch (_) {}
+      recognition = null;
+    }
+    updateMicUi();
+  }
+
+  function startMic() {
+    if (!requirePin()) return;
+    if (!SpeechRec) {
+      setStatus('Voice Think-Aloud is not supported in this browser.', 'err');
+      return;
+    }
+    try {
+      recognition = new SpeechRec();
+      recognition.continuous = true;
+      recognition.interimResults = true;
+      recognition.lang = navigator.language || 'en-US';
+      micActive = true;
+      updateMicUi();
+      recognition.onresult = function (event) {
+        var interim = '';
+        var finalText = '';
+        for (var i = event.resultIndex; i < event.results.length; i++) {
+          var res = event.results[i];
+          var seg = res[0] && res[0].transcript ? res[0].transcript : '';
+          if (res.isFinal) finalText += seg + ' ';
+          else interim += seg;
+        }
+        if (!utteranceStartedAt && (interim || finalText)) {
+          utteranceStartedAt = Date.now();
+        }
+        var shown = (finalText || interim).trim();
+        if (shown && voiceTranscriptEl) {
+          voiceTranscriptEl.classList.remove('hidden');
+          voiceTranscriptEl.innerHTML = '';
+          var tag = document.createElement('small');
+          tag.textContent = finalText ? 'Sent:' : 'Listening:';
+          voiceTranscriptEl.appendChild(tag);
+          voiceTranscriptEl.appendChild(document.createTextNode(shown));
+        }
+        if (finalText.trim()) {
+          void sendTranscript(finalText.trim(), true);
+        } else if (interim.trim()) {
+          void sendTranscript(interim.trim(), false);
+        }
+      };
+      recognition.onerror = function (e) {
+        if (e && e.error === 'not-allowed') {
+          setStatus('Microphone permission denied.', 'err');
+          stopMic();
+        }
+      };
+      recognition.onend = function () {
+        if (micActive && recognition) {
+          try { recognition.start(); } catch (_) { stopMic(); }
+        }
+      };
+      recognition.start();
+      setStatus('Think Aloud (Mic) active — speak your questions as you work.', 'ok');
+    } catch (e) {
+      stopMic();
+      setStatus('Could not start voice recognition.', 'err');
+    }
+  }
 
   function detectDeviceName() {
     var ua = navigator.userAgent || '';
@@ -483,6 +617,7 @@
   }
 
   async function disconnect(notifyServer) {
+    stopMic();
     stopStreamOnly();
     still.classList.remove('show');
     still.removeAttribute('src');
@@ -813,6 +948,17 @@
     setLive(!paused, paused ? 'Paused' : (mode === 'camera' ? 'Document Cam' : 'Sharing Screen'));
     updateControls();
   });
+  if (btnMic) {
+    if (!SpeechRec) {
+      btnMic.disabled = true;
+      btnMic.title = 'Voice Think-Aloud requires a browser with Web Speech API support';
+    } else {
+      btnMic.addEventListener('click', function () {
+        if (micActive) stopMic();
+        else startMic();
+      });
+    }
+  }
   btnStop.addEventListener('click', function () { void disconnect(true); });
   window.addEventListener('beforeunload', function () {
     var pin = getPin();
