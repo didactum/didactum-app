@@ -4,7 +4,8 @@
 //! and tears down immediately when stopped locally or remotely via `/api/cast/events` SSE.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::io::ErrorKind;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -44,9 +45,9 @@ const IDLE_FRAME_INTERVAL: Duration = Duration::from_millis(1_000);
 const ACTIVE_HOLD_DURATION: Duration = Duration::from_millis(1_200);
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-const PROBE_TIMEOUT: Duration = Duration::from_millis(900);
-const DISCOVERY_BROWSE_TIMEOUT: Duration = Duration::from_millis(1_100);
-const DISCOVERY_LOOKUP_TIMEOUT: Duration = Duration::from_millis(600);
+const PROBE_TIMEOUT: Duration = Duration::from_millis(2_500);
+const DISCOVERY_BROWSE_TIMEOUT: Duration = Duration::from_millis(1_400);
+const DISCOVERY_LOOKUP_TIMEOUT: Duration = Duration::from_millis(1_200);
 const MAX_DISCOVERED_PEERS: usize = 16;
 const MAX_FRAME_DIM: u32 = 1280;
 const MAX_HTTP_RESPONSE_BYTES: usize = 256 * 1024;
@@ -303,6 +304,126 @@ where
     Ok((status, bytes))
 }
 
+const LOCAL_NETWORK_PERMISSION_MSG: &str = "macOS blocked Local Network access for Didactum. Open System Settings → Privacy & Security → Local Network and enable Didactum (if already on, toggle it off and back on after updating).";
+
+fn is_ipv6_link_local(addr: &std::net::Ipv6Addr) -> bool {
+    (addr.segments()[0] & 0xffc0) == 0xfe80
+}
+
+/// Orders resolved socket addresses so IPv4 is attempted first, then global/ULA IPv6, and
+/// link-local IPv6 (`fe80::`) last. macOS mDNS frequently returns multiple link-local IPv6
+/// addresses (including inactive/AWDL interfaces) ahead of IPv4, which otherwise burn the
+/// entire probe timeout before IPv4 is even attempted.
+fn sort_connect_addrs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let mut ranked: Vec<(u8, usize, SocketAddr)> = addrs
+        .into_iter()
+        .enumerate()
+        .map(|(idx, addr)| {
+            let bucket = match addr {
+                SocketAddr::V4(_) => 0,
+                SocketAddr::V6(v6) if !is_ipv6_link_local(v6.ip()) => 1,
+                SocketAddr::V6(_) => 2,
+            };
+            (bucket, idx, addr)
+        })
+        .collect();
+    ranked.sort_by_key(|(bucket, idx, _)| (*bucket, *idx));
+    let mut out = Vec::with_capacity(ranked.len());
+    for (_, _, addr) in ranked {
+        if !out.contains(&addr) {
+            out.push(addr);
+        }
+    }
+    out
+}
+
+fn is_local_network_block_io(host: &str, err: &std::io::Error) -> bool {
+    if !is_lan_host(host) {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if err.raw_os_error() == Some(65) {
+            return true;
+        }
+    }
+    err.kind() == ErrorKind::PermissionDenied
+}
+
+fn format_lan_connect_error(host: &str, connect_addr: &str, err: &std::io::Error) -> String {
+    if is_local_network_block_io(host, err) {
+        LOCAL_NETWORK_PERMISSION_MSG.to_string()
+    } else {
+        format!("Could not connect to {connect_addr}: {err}")
+    }
+}
+
+async fn connect_lan_tcp(
+    host: &str,
+    port: u16,
+    total_timeout: Duration,
+) -> Result<TcpStream, String> {
+    let connect_addr = format_host_port(host, port);
+    let deadline = Instant::now() + total_timeout;
+
+    let addrs = if let Ok(ip) = host.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!("Timed out resolving {connect_addr}"));
+        }
+        let resolved: Vec<SocketAddr> =
+            timeout(remaining, tokio::net::lookup_host((host, port)))
+                .await
+                .map_err(|_| format!("Timed out resolving {connect_addr}"))?
+                .map_err(|e| format_lan_connect_error(host, &connect_addr, &e))?
+                .collect();
+        sort_connect_addrs(resolved)
+    };
+
+    if addrs.is_empty() {
+        return Err(format!("Could not resolve host '{host}'"));
+    }
+
+    let mut local_net_blocked = false;
+    let mut last_err: Option<std::io::Error> = None;
+
+    for (idx, addr) in addrs.iter().enumerate() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let has_more = idx + 1 < addrs.len();
+        let attempt_budget = if has_more {
+            remaining.min(Duration::from_millis(1_200))
+        } else {
+            remaining
+        };
+        match timeout(attempt_budget, TcpStream::connect(*addr)).await {
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
+            Ok(Err(err)) => {
+                if is_local_network_block_io(host, &err) {
+                    local_net_blocked = true;
+                }
+                last_err = Some(err);
+            }
+            Err(_) => {}
+        }
+    }
+
+    if local_net_blocked {
+        return Err(LOCAL_NETWORK_PERMISSION_MSG.to_string());
+    }
+    if let Some(err) = last_err {
+        return Err(format_lan_connect_error(host, &connect_addr, &err));
+    }
+    Err(format!("Timed out connecting to {connect_addr}"))
+}
+
 async fn send_http_once(
     target: &ParsedCastTarget,
     use_https: bool,
@@ -313,11 +434,8 @@ async fn send_http_once(
     req_timeout: Duration,
 ) -> Result<(StatusCode, Vec<u8>), String> {
     let connect_addr = format_host_port(&target.host, target.port);
-    let tcp = timeout(HTTP_CONNECT_TIMEOUT, TcpStream::connect(&connect_addr))
-        .await
-        .map_err(|_| format!("Timed out connecting to {connect_addr}"))?
-        .map_err(|e| format!("Could not connect to {connect_addr}: {e}"))?;
-    let _ = tcp.set_nodelay(true);
+    let connect_budget = req_timeout.min(HTTP_CONNECT_TIMEOUT);
+    let tcp = connect_lan_tcp(&target.host, target.port, connect_budget).await?;
 
     let mut req_builder = Request::builder()
         .method(method)
@@ -338,7 +456,7 @@ async fn send_http_once(
         let connector = build_lan_tls_connector()?;
         let server_name = ServerName::try_from(target.host.clone())
             .map_err(|_| format!("Invalid TLS host '{}'", target.host))?;
-        let tls_stream = timeout(HTTP_CONNECT_TIMEOUT, connector.connect(server_name, tcp))
+        let tls_stream = timeout(connect_budget, connector.connect(server_name, tcp))
             .await
             .map_err(|_| format!("TLS handshake timed out with {connect_addr}"))?
             .map_err(|e| format!("TLS handshake failed with {connect_addr}: {e}"))?;
@@ -398,10 +516,9 @@ async fn listen_for_receiver_stop(
     };
 
     let connect_addr = format_host_port(&target.host, target.port);
-    let Ok(Ok(tcp)) = timeout(HTTP_CONNECT_TIMEOUT, TcpStream::connect(&connect_addr)).await else {
+    let Ok(tcp) = connect_lan_tcp(&target.host, target.port, HTTP_CONNECT_TIMEOUT).await else {
         return false;
     };
-    let _ = tcp.set_nodelay(true);
 
     let mut req_builder = Request::builder()
         .method(Method::GET)
@@ -570,22 +687,46 @@ pub fn parse_dnssd_browse_output(stdout: &str) -> Vec<String> {
     names
 }
 
-/// Parses `dns-sd -L <name> _didactum-cast._tcp local` stdout to extract `(host, port)`.
-pub fn parse_dnssd_lookup_output(stdout: &str) -> Option<(String, u16)> {
+/// Parses `dns-sd -L <name> _didactum-cast._tcp local` stdout to extract `(host, port)` and
+/// an optional LAN IPv4 address from the TXT record (`ip=<ipv4>`).
+pub fn parse_dnssd_lookup_details(stdout: &str) -> Option<(String, u16, Option<String>)> {
+    let mut found: Option<(String, u16)> = None;
+    let mut txt_ip: Option<String> = None;
     for line in stdout.lines() {
-        let Some(idx) = line.find("can be reached at ") else {
-            continue;
-        };
-        let rest = &line[idx + "can be reached at ".len()..];
-        let token = rest.split_whitespace().next()?;
-        let (raw_host, raw_port) = token.rsplit_once(':')?;
-        let port = raw_port.parse::<u16>().ok()?;
-        let host = raw_host.trim().trim_end_matches('.').to_string();
-        if !host.is_empty() && port > 0 {
-            return Some((host, port));
+        if found.is_none() {
+            if let Some(idx) = line.find("can be reached at ") {
+                let rest = &line[idx + "can be reached at ".len()..];
+                if let Some(token) = rest.split_whitespace().next() {
+                    if let Some((raw_host, raw_port)) = token.rsplit_once(':') {
+                        if let Ok(port) = raw_port.parse::<u16>() {
+                            let host = raw_host.trim().trim_end_matches('.').to_string();
+                            if !host.is_empty() && port > 0 {
+                                found = Some((host, port));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if txt_ip.is_none() {
+            for tok in line.split_whitespace() {
+                if let Some(raw_ip) = tok.strip_prefix("ip=") {
+                    if let Ok(v4) = raw_ip.parse::<Ipv4Addr>() {
+                        if !v4.is_loopback() && !v4.is_unspecified() {
+                            txt_ip = Some(v4.to_string());
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
-    None
+    found.map(|(host, port)| (host, port, txt_ip))
+}
+
+/// Parses `dns-sd -L <name> _didactum-cast._tcp local` stdout to extract `(host, port)`.
+pub fn parse_dnssd_lookup_output(stdout: &str) -> Option<(String, u16)> {
+    parse_dnssd_lookup_details(stdout).map(|(host, port, _)| (host, port))
 }
 
 #[cfg(target_os = "macos")]
@@ -775,34 +916,69 @@ pub async fn discover_peers(
                     DISCOVERY_LOOKUP_TIMEOUT,
                 )
                 .await;
-                parse_dnssd_lookup_output(&out).map(|(host, port)| (inst, host, port))
+                parse_dnssd_lookup_details(&out).map(|(host, port, txt_ip)| (inst, host, port, txt_ip))
             });
         }
 
-        let mut candidates: Vec<(String, String, u16)> = Vec::new();
+        let mut candidates: Vec<(String, String, u16, Option<String>)> = Vec::new();
         while let Some(res) = lookups.join_next().await {
-            if let Ok(Some((inst, host, port))) = res {
-                if is_self_receiver(
+            if let Ok(Some((inst, host, port, txt_ip))) = res {
+                let is_self_host = is_self_receiver(
                     &host,
                     port,
                     local_receiver_port,
                     local_lan_ip.as_deref(),
                     local_mdns.as_deref(),
-                ) {
+                );
+                let is_self_ip = txt_ip.as_deref().is_some_and(|ip| {
+                    is_self_receiver(
+                        ip,
+                        port,
+                        local_receiver_port,
+                        local_lan_ip.as_deref(),
+                        local_mdns.as_deref(),
+                    )
+                });
+                if is_self_host || is_self_ip {
                     continue;
                 }
-                let key_exists = candidates
-                    .iter()
-                    .any(|(_, h, p)| *p == port && h.eq_ignore_ascii_case(&host));
+                let key_exists = candidates.iter().any(|(_, h, p, tip)| {
+                    *p == port
+                        && (h.eq_ignore_ascii_case(&host)
+                            || (txt_ip.is_some() && tip.as_deref() == txt_ip.as_deref()))
+                });
                 if !key_exists {
-                    candidates.push((inst, host, port));
+                    candidates.push((inst, host, port, txt_ip));
                 }
             }
         }
 
         let mut probes = JoinSet::new();
-        for (inst, host, port) in candidates {
-            probes.spawn(async move { probe_cast_peer(&host, port, &inst).await });
+        for (inst, host, port, txt_ip) in candidates {
+            probes.spawn(async move {
+                if let Some(ip) = txt_ip {
+                    if let Some(peer) = probe_cast_peer(&ip, port, &inst).await {
+                        return Some(peer);
+                    }
+                }
+                let mut peer = probe_cast_peer(&host, port, &inst).await?;
+                // Prefer direct IPv4 in the returned peer URL when resolvable so clicking a
+                // discovered peer skips mDNS re-resolution on cast start.
+                if host.parse::<IpAddr>().is_err() {
+                    if let Ok(Ok(addrs)) =
+                        timeout(Duration::from_millis(400), tokio::net::lookup_host((host.as_str(), port))).await
+                    {
+                        if let Some(v4) = addrs.into_iter().find_map(|sa| match sa {
+                            SocketAddr::V4(v4) if !v4.ip().is_loopback() => Some(v4.ip().to_string()),
+                            _ => None,
+                        }) {
+                            peer.url = format!("http://{}", format_host_port(&v4, port));
+                            peer.host = v4;
+                        }
+                    }
+                }
+                Some(peer)
+            });
         }
 
         let mut peers = Vec::new();
@@ -1822,5 +1998,55 @@ Lookup Didactum Sephira._didactum-cast._tcp.local
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sort_connect_addrs_prefers_ipv4_then_non_link_local_v6_then_link_local_v6() {
+        let ll_v6: SocketAddr = "[fe80::185d:c4e6:c74a:77c9]:7788".parse().unwrap();
+        let ula_v6: SocketAddr = "[fd4d:1754:f2b3:4d06::1]:7788".parse().unwrap();
+        let v4 = SocketAddr::from((Ipv4Addr::new(192, 168, 1, 42), 7788));
+        let sorted = sort_connect_addrs(vec![ll_v6, ula_v6, v4, v4, ll_v6]);
+        assert_eq!(sorted, vec![v4, ula_v6, ll_v6]);
+    }
+
+    #[test]
+    fn dnssd_lookup_details_extracts_optional_txt_ipv4_and_keeps_compat() {
+        let sample_ip = Ipv4Addr::new(192, 168, 1, 42).to_string();
+        let with_ip = format!(
+            "Lookup Didactum._didactum-cast._tcp.local\n\
+             14:23:23.781  Didactum._didactum-cast._tcp.local. can be reached at study-host.local.:7788 (interface 7) Flags: 1\n \
+             path=/cast version=1 ip={sample_ip}\n"
+        );
+        assert_eq!(
+            parse_dnssd_lookup_details(&with_ip),
+            Some(("study-host.local".to_string(), 7788, Some(sample_ip)))
+        );
+
+        let without_ip = "\
+14:23:25.862  Didactum\\032Learner._didactum-cast._tcp.local. can be reached at learner-mac.local.:7788 (interface 7) Flags: 1
+ path=/cast version=1
+";
+        assert_eq!(
+            parse_dnssd_lookup_details(without_ip),
+            Some(("learner-mac.local".to_string(), 7788, None))
+        );
+    }
+
+    #[test]
+    fn lan_connect_error_explains_macos_local_network_block_on_ehostunreach() {
+        let lan_ip = Ipv4Addr::new(192, 168, 1, 42).to_string();
+        let lan_addr = format!("{lan_ip}:7788");
+        #[cfg(target_os = "macos")]
+        {
+            let err = std::io::Error::from_raw_os_error(65);
+            let msg = format_lan_connect_error(&lan_ip, &lan_addr, &err);
+            assert!(msg.contains("Local Network"), "expected Local Network guidance, got: {msg}");
+
+            let non_lan = format_lan_connect_error("example.com", "example.com:7788", &err);
+            assert!(!non_lan.contains("Local Network"), "non-LAN error must not claim Local Network block");
+        }
+        let denied = std::io::Error::new(ErrorKind::PermissionDenied, "permission denied");
+        let msg = format_lan_connect_error(&lan_ip, &lan_addr, &denied);
+        assert!(msg.contains("Local Network"), "expected Local Network guidance, got: {msg}");
     }
 }

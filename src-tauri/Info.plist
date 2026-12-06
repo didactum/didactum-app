@@ -27,5 +27,11 @@
 	<string>Didactum uses the microphone only when you turn on Voice Think-Aloud to speak questions while studying.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Didactum discovers and receives local Wi-Fi screen casts (Web Cast, AirPlay, and DIAL) from your nearby study devices.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_didactum-cast._tcp</string>
+		<string>_airplay._tcp</string>
+		<string>_raop._tcp</string>
+	</array>
 </dict>
 </plist>
