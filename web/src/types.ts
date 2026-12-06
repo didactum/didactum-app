@@ -524,3 +524,48 @@ export interface CastSnapshotData {
   snapshot: CastSnapshot;
   dataBase64: string;
 }
+
+export type SightStatus =
+  | 'idle'
+  | 'watching'
+  | 'analyzing'
+  | 'caught_up'
+  | 'paused'
+  | 'offline_unavailable'
+  | 'error';
+
+export type SightVerdict = 'on_track' | 'nudge' | 'misconception' | 'milestone' | 'observing';
+
+export interface SightFeedback {
+  snapshotId: string;
+  seq: number;
+  capturedAt: number;
+  analyzedAt: number;
+  deviceName: string;
+  verdict: SightVerdict;
+  headline: string;
+  feedback: string;
+  observation: string;
+  suggestedPrompt: string | null;
+  topic: string | null;
+}
+
+export interface SightBeat {
+  seq: number;
+  capturedAt: number;
+  observation: string;
+  verdict: SightVerdict;
+}
+
+export interface CastSightState {
+  status: SightStatus;
+  enabled: boolean;
+  lastAnalyzedSeq: number;
+  latestSettledSeq: number;
+  lagFrames: number;
+  lastAnalyzedAt: number | null;
+  lastLatencyMs: number | null;
+  currentFeedback: SightFeedback | null;
+  timeline: SightBeat[];
+  error: string | null;
+}

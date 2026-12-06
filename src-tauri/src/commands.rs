@@ -170,12 +170,17 @@ pub async fn dispatch_command(
         "cast_status" => cmd_cast_status(state),
         "cast_start" => cmd_cast_start(state, args).await,
         "cast_stop" => cmd_cast_stop(state).await,
-        "cast_set_sight_enabled" => cmd_cast_set_sight_enabled(state, args),
+        "cast_set_sight_enabled" => cmd_cast_set_sight_enabled(state, args).await,
         "cast_latest_frame" => cmd_cast_latest_frame(state),
         "cast_list_snapshots" => cmd_cast_list_snapshots(state),
         "cast_get_snapshot" => cmd_cast_get_snapshot(state, args),
         "cast_capture_now" => cmd_cast_capture_now(state),
         "cast_clear_snapshots" => cmd_cast_clear_snapshots(state),
+        "cast_sight_status" => cmd_cast_sight_status(state),
+        "cast_sight_pause" => cmd_cast_sight_pause(state, args),
+        "cast_sight_analyze_now" => cmd_cast_sight_analyze_now(state).await,
+        "cast_sight_dismiss" => cmd_cast_sight_dismiss(state),
+        "cast_sight_clear" => cmd_cast_sight_clear(state),
 
         "telemetry_record_explainer" => cmd_telemetry_record_explainer(state, &args),
         "telemetry_report_frontend_error" => cmd_telemetry_report_frontend_error(state, &args),
@@ -205,6 +210,7 @@ fn is_status_poll(cmd: &str) -> bool {
             | "cast_status"
             | "cast_latest_frame"
             | "cast_list_snapshots"
+            | "cast_sight_status"
             | "telemetry_record_explainer"
     )
 }
@@ -2276,9 +2282,14 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
     if let Some((device_name, total_snapshots, sight_snaps)) =
         state.cast.sight_snapshots_for_turn(wants_multi_slide(&content))
     {
-        let sight_note = format!(
+        let mut sight_note = format!(
             "[Live Cast Sight: receiving screen from \"{device_name}\" — {total_snapshots} periodic snapshots captured; latest attached below.]"
         );
+        if let Some(rolling) = state.cast_sight.rolling_context_summary() {
+            sight_note.push_str("\n[Proactive Teacher Sight observations so far:\n");
+            sight_note.push_str(&rolling);
+            sight_note.push(']');
+        }
         turn_user_text = if turn_user_text.trim().is_empty() {
             sight_note
         } else {
@@ -2719,15 +2730,18 @@ async fn cmd_cast_start(state: &Arc<AppState>, args: Value) -> Result<Value, Api
         }
     };
     let status = state.cast.start(port).await?;
+    let analyzer = Arc::new(crate::cast_sight::AppSightAnalyzer::new(Arc::downgrade(state)));
+    state.cast_sight.start(analyzer).await;
     to_json(status)
 }
 
 async fn cmd_cast_stop(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    state.cast_sight.stop().await;
     let status = state.cast.stop().await;
     to_json(status)
 }
 
-fn cmd_cast_set_sight_enabled(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+async fn cmd_cast_set_sight_enabled(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let enabled = args
         .get("enabled")
         .and_then(Value::as_bool)
@@ -2740,6 +2754,8 @@ fn cmd_cast_set_sight_enabled(state: &Arc<AppState>, args: Value) -> Result<Valu
         ),
     };
     let status = state.cast.set_sight_enabled(enabled, capture_interval_secs)?;
+    let analyzer = Arc::new(crate::cast_sight::AppSightAnalyzer::new(Arc::downgrade(state)));
+    state.cast_sight.set_enabled(enabled, Some(analyzer)).await;
     to_json(status)
 }
 
@@ -2768,7 +2784,37 @@ fn cmd_cast_capture_now(state: &Arc<AppState>) -> Result<Value, ApiError> {
 
 fn cmd_cast_clear_snapshots(state: &Arc<AppState>) -> Result<Value, ApiError> {
     let status = state.cast.clear_snapshots();
+    state.cast_sight.clear();
     to_json(status)
+}
+
+fn cmd_cast_sight_status(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    to_json(state.cast_sight.status())
+}
+
+fn cmd_cast_sight_pause(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let paused = args
+        .get("paused")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| ApiError::bad_request("missing boolean field 'paused'"))?;
+    to_json(state.cast_sight.set_paused(paused))
+}
+
+async fn cmd_cast_sight_analyze_now(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    if state.cast.latest_settled().is_none() && state.cast.has_live_frame() {
+        let _ = state.cast.capture_now();
+    }
+    let analyzer = Arc::new(crate::cast_sight::AppSightAnalyzer::new(Arc::downgrade(state)));
+    state.cast_sight.start(analyzer).await;
+    to_json(state.cast_sight.analyze_now())
+}
+
+fn cmd_cast_sight_dismiss(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    to_json(state.cast_sight.dismiss())
+}
+
+fn cmd_cast_sight_clear(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    to_json(state.cast_sight.clear())
 }
 
 fn wants_multi_slide(prompt: &str) -> bool {
@@ -3928,4 +3974,32 @@ pub async fn cast_capture_now(state: State<'_, Arc<AppState>>) -> Result<Value, 
 #[tauri::command]
 pub async fn cast_clear_snapshots(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
     dispatch_command(&state, "cast_clear_snapshots", json!({})).await
+}
+
+#[tauri::command]
+pub async fn cast_sight_status(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "cast_sight_status", json!({})).await
+}
+
+#[tauri::command]
+pub async fn cast_sight_pause(
+    state: State<'_, Arc<AppState>>,
+    paused: bool,
+) -> Result<Value, ApiError> {
+    dispatch_command(&state, "cast_sight_pause", json!({ "paused": paused })).await
+}
+
+#[tauri::command]
+pub async fn cast_sight_analyze_now(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "cast_sight_analyze_now", json!({})).await
+}
+
+#[tauri::command]
+pub async fn cast_sight_dismiss(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "cast_sight_dismiss", json!({})).await
+}
+
+#[tauri::command]
+pub async fn cast_sight_clear(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "cast_sight_clear", json!({})).await
 }

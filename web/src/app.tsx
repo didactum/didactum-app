@@ -686,9 +686,9 @@ function Studio(props: StudioProps) {
                 onClose={() => setCastStageOpen(false)}
                 onStop={toggleCast}
                 onToggleSight={updateCastSight}
-                onAskAboutScreen={() => {
+                onAskAboutScreen={(prompt?: string) => {
                   setFocus(false);
-                  sendOrPrefill(t('cast.askPrompt'));
+                  sendOrPrefill(prompt ?? t('cast.askPrompt'));
                 }}
                 onBuildDeck={() => {
                   setFocus(false);
