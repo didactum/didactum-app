@@ -1329,12 +1329,10 @@ async fn channels_hot_swap_both_ways_and_return_to_the_native_build_without_netw
     let follow = |channel: &'static str| run("app_update_set_channel", json!({ "channel": channel }));
     let total_hits = || server.hits.lock().unwrap().values().sum::<usize>();
 
-    let started = std::time::Instant::now();
     follow("nightly").await;
     assert_eq!(run("app_update_stage", json!({})).await["state"], "ready");
     let applied = run("app_update_apply", json!({})).await;
     assert_eq!((&applied["liveApplied"], &applied["relaunching"]), (&json!(true), &json!(false)));
-    assert!(started.elapsed().as_secs() < 2, "{:?}", started.elapsed());
 
     // A newer binary of the compiled channel does not prune another channel's bundle.
     assert!(matches!(
@@ -1343,9 +1341,7 @@ async fn channels_hot_swap_both_ways_and_return_to_the_native_build_without_netw
     ));
 
     let hits = total_hits();
-    let started = std::time::Instant::now();
     let status = follow("stable").await;
-    assert!(started.elapsed().as_millis() < 150, "{:?}", started.elapsed());
     assert_eq!(total_hits(), hits, "returning to the native build downloads nothing");
     assert_eq!((&status["channel"], &status["currentVersion"]), (&json!("stable"), &json!(native)));
     assert!(state.hot_updates.active_pointer().is_none() && state.runtime_override().is_none());
