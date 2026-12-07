@@ -158,6 +158,7 @@ fn normalize_base_url(raw: &str) -> String {
 /// Verify that an HTTP server on a candidate port actually speaks the oMLX /
 /// OpenAI models protocol (prevents false positives on unrelated local dev servers).
 async fn looks_like_omlx(server: &Server) -> bool {
+    let mut checked_openai_models = false;
     // 1. Check `/health` first (fast and exposes `engine_pool` / `default_model` / `loading`).
     if let Ok((status, body)) = server
         .call_within(Method::GET, "/health", None, PROBE_TIMEOUT)
@@ -168,6 +169,7 @@ async fn looks_like_omlx(server: &Server) -> bool {
         }
         // A generic `{ "status": "ok" }` might be another service; confirm via `/v1/models`.
         if status == 200 {
+            checked_openai_models = true;
             if let Ok((200, models)) = server
                 .call_within(Method::GET, "/v1/models", None, PROBE_TIMEOUT)
                 .await
@@ -188,12 +190,14 @@ async fn looks_like_omlx(server: &Server) -> bool {
             return true;
         }
     }
-    if let Ok((200, body)) = server
-        .call_within(Method::GET, "/v1/models", None, PROBE_TIMEOUT)
-        .await
-    {
-        if is_openai_models_list(&body) {
-            return true;
+    if !checked_openai_models {
+        if let Ok((200, body)) = server
+            .call_within(Method::GET, "/v1/models", None, PROBE_TIMEOUT)
+            .await
+        {
+            if is_openai_models_list(&body) {
+                return true;
+            }
         }
     }
 
@@ -291,5 +295,104 @@ mod tests {
 
         assert_eq!(found.base_url, format!("http://127.0.0.1:{omlx_port}"));
         assert_eq!(found.source, "local oMLX router");
+    }
+
+    #[tokio::test]
+    async fn discovers_503_loading_skips_stalled_and_enforces_bearer_auth_fallback() {
+        // 1. Stalled server accepts TCP and holds connections open past PROBE_TIMEOUT.
+        let stalled_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalled_port = stalled_listener.local_addr().unwrap().port();
+        let (_hold_tx, mut hold_rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                tokio::select! {
+                    Ok((stream, _)) = stalled_listener.accept() => held.push(stream),
+                    _ = hold_rx.changed() => break,
+                }
+            }
+        });
+
+        // 2. Auth-gated server: /health returns 401, /v1/models/status requires Bearer key.
+        let auth_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let auth_port = auth_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = auth_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let authed = req
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer good-key");
+                let (code, body) = match (path, authed) {
+                    ("/v1/models/status", true) => (200, r#"{"models":[{"id":"gemma-4-12B-it-MLX-4bit"}]}"#),
+                    (_, false) => (401, r#"{"error":"unauthorized"}"#),
+                    _ => (404, "{}"),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {code} Status\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        // Stalled server is skipped; wrong-key auth server is skipped; right-key auth server matches.
+        let found = probe_candidates(&[
+            DiscoveryCandidate {
+                base_url: format!("http://127.0.0.1:{stalled_port}"),
+                api_key: None,
+                source: "stalled".to_string(),
+            },
+            DiscoveryCandidate {
+                base_url: format!("http://127.0.0.1:{auth_port}"),
+                api_key: Some("wrong-key".to_string()),
+                source: "bad-auth".to_string(),
+            },
+            DiscoveryCandidate {
+                base_url: format!("http://127.0.0.1:{auth_port}"),
+                api_key: Some("good-key".to_string()),
+                source: "good-auth".to_string(),
+            },
+        ])
+        .await
+        .expect("must skip stalled and bad-auth to discover good-auth");
+        assert_eq!(found.source, "good-auth");
+        assert_eq!(found.api_key.as_deref(), Some("good-key"));
+
+        // 3. Cold-boot 503 {"status":"loading"} is recognized immediately as oMLX,
+        //    and generic /health {"status":"ok"} falls back to /v1/models OpenAI list.
+        let loading_port =
+            spawn_one_shot_http(vec![("/health", 503, r#"{"status":"loading"}"#)]).await;
+        let loading = probe_candidates(&[DiscoveryCandidate {
+            base_url: format!("http://127.0.0.1:{loading_port}/v1/"),
+            api_key: None,
+            source: "cold-boot-loading".to_string(),
+        }])
+        .await
+        .expect("503 loading must count as oMLX");
+        assert_eq!(loading.base_url, format!("http://127.0.0.1:{loading_port}"));
+
+        let openai_port = spawn_one_shot_http(vec![
+            ("/health", 200, r#"{"status":"ok"}"#),
+            ("/v1/models", 200, r#"{"object":"list","data":[{"id":"lmstudio-community/gemma-4-12B-it-MLX-4bit"}]}"#),
+        ])
+        .await;
+        let fallback = probe_candidates(&[DiscoveryCandidate {
+            base_url: format!("http://127.0.0.1:{openai_port}"),
+            api_key: None,
+            source: "openai-fallback".to_string(),
+        }])
+        .await
+        .expect("generic ok + OpenAI /v1/models list must match");
+        assert_eq!(fallback.source, "openai-fallback");
     }
 }
