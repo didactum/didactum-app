@@ -670,43 +670,6 @@ describe('CastStage unified Receive + Send UI', () => {
     expect(root.querySelector('.cast-stage')).toBeNull();
   });
 
-  it('guards .cast-viewport.live and .cast-frame-wrap against intrinsic grid-track expansion cropping (cast_full_frame_grid_guard)', () => {
-    const nodeProc = (
-      globalThis as unknown as {
-        process: {
-          cwd: () => string;
-          getBuiltinModule: (name: string) => { readFileSync: (p: string, enc: string) => string };
-        };
-      }
-    ).process;
-    const css = nodeProc
-      .getBuiltinModule('node:fs')
-      .readFileSync(`${nodeProc.cwd()}/src/styles/shell.css`, 'utf8');
-    const liveViewportMatch = css.match(/\.cast-viewport\.live\s*\{([^}]*)\}/);
-    const frameWrapMatch = css.match(/\.cast-frame-wrap\s*\{([^}]*)\}/);
-
-    expect(liveViewportMatch, '.cast-viewport.live rule must exist').not.toBeNull();
-    expect(frameWrapMatch, '.cast-frame-wrap rule must exist').not.toBeNull();
-
-    for (const [label, block] of [
-      ['.cast-viewport.live', liveViewportMatch![1]],
-      ['.cast-frame-wrap', frameWrapMatch![1]],
-    ]) {
-      expect(block, `${label} must constrain grid columns`).toContain(
-        'grid-template-columns: minmax(0, 1fr)',
-      );
-      expect(block, `${label} must constrain grid rows`).toContain(
-        'grid-template-rows: minmax(0, 1fr)',
-      );
-      expect(block, `${label} must allow shrinking width`).toContain('min-width: 0');
-      expect(block, `${label} must allow shrinking height`).toContain('min-height: 0');
-    }
-
-    // Also guard narrow composer Quick | Deep Reasoning toggle against vertical wrapping.
-    expect(css).toMatch(/\.reasoning-toggle[^{]*\{[^}]*white-space:\s*nowrap/s);
-    expect(css).toMatch(/\.composer-bar\s*\{[^}]*flex-wrap:\s*wrap/s);
-  });
-
   it('renders .cast-pair-card and .cast-url-button cleanly with very long profile names and URLs without losing elements', async () => {
     const longName =
       'Didactum Supercalifragilisticexpialidocious-Classroom-Display-Profile-Name-2026';

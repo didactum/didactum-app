@@ -326,6 +326,8 @@ struct State {
     offline_mode: bool,
     active_model: Option<String>,
     loaded_models: Vec<String>,
+    /// All non-helper model IDs advertised by the running server (loaded + unloaded on disk).
+    server_models: Vec<String>,
     last_error: Option<String>,
     /// Bumped by `stop`, so work started earlier knows to give up.
     generation: u64,
@@ -346,6 +348,7 @@ impl State {
         self.loading = false;
         self.api_key = None;
         self.loaded_models.clear();
+        self.server_models.clear();
     }
 }
 
@@ -876,6 +879,10 @@ impl OmlxSupervisor {
             Ok((200, value)) => Some(extract_status_models(value)),
             _ => None,
         });
+        let all_status_models = listing.as_ref().and_then(|res| match res {
+            Ok((200, value)) => Some(extract_all_status_models(value)),
+            _ => None,
+        });
         let need_v1_models = match (&health, &listing, &status_models) {
             (Health::Down(_), _, _) => false,
             (_, Some(Ok((401 | 403, _))), _) => false,
@@ -946,13 +953,21 @@ impl OmlxSupervisor {
             state.last_error = Some(KEY_REJECTED.into());
         } else if let Some(models) = status_models.filter(|m| !m.is_empty()) {
             state.loaded_models = models;
+            if let Some(all) = all_status_models.filter(|m| !m.is_empty()) {
+                state.server_models = all;
+            }
         } else if let Some(Ok((200, value))) = fallback_models {
-            state.loaded_models = value["data"]
+            let ids: Vec<String> = value["data"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter_map(|m| m["id"].as_str().map(str::to_string))
                 .collect();
+            state.loaded_models = ids.clone();
+            state.server_models = ids;
+        }
+        if state.server_models.is_empty() && !state.loaded_models.is_empty() {
+            state.server_models = state.loaded_models.clone();
         }
         if state.loaded_models.is_empty() {
             if let Some(default_model) = health_default_model.clone() {
@@ -1298,20 +1313,57 @@ impl OmlxSupervisor {
                 }
             }
 
-            let path = format!("/v1/models/{}/load", encode_segment(model_id));
-            let load = || server.call_within(Method::POST, &path, None, MODEL_LOAD_TIMEOUT);
-            let mut answer = load().await?;
+            let mut target_id = Self::resolve_server_model_id(&server, model_id)
+                .await
+                .unwrap_or_else(|| model_id.to_string());
+            let mut answer = {
+                let path = format!("/v1/models/{}/load", encode_segment(&target_id));
+                server
+                    .call_within(Method::POST, &path, None, MODEL_LOAD_TIMEOUT)
+                    .await?
+            };
             if answer.0 == 404 {
-                // Added after the server started: rescan and try once more.
-                server.call(Method::POST, "/admin/api/reload", None).await?;
-                answer = load().await?;
+                // Added after the server started: ask oMLX to rescan, re-resolve the canonical
+                // server ID (which may include an owner prefix), and retry once.
+                let _ = server.call(Method::POST, "/admin/api/reload", None).await;
+                if let Some(resolved) = Self::resolve_server_model_id(&server, model_id).await {
+                    target_id = resolved;
+                }
+                let path = format!("/v1/models/{}/load", encode_segment(&target_id));
+                answer = server
+                    .call_within(Method::POST, &path, None, MODEL_LOAD_TIMEOUT)
+                    .await?;
+            }
+            // If managed oMLX still returns 404 (e.g. /admin/api/reload required admin auth or was
+            // unsupported) while valid weights exist in Didactum's models_dir, restart managed oMLX
+            // so it rescans models_dir on startup, then retry loading.
+            if answer.0 == 404
+                && !external
+                && models_dir_has_model(&self.inner.config.models_dir, model_id)
+                && self.restart_to_rescan_models().await?
+            {
+                if let Some(restarted) = self.server() {
+                    if let Some(resolved) =
+                        Self::resolve_server_model_id(&restarted, model_id).await
+                    {
+                        target_id = resolved;
+                    }
+                    let path = format!("/v1/models/{}/load", encode_segment(&target_id));
+                    answer = restarted
+                        .call_within(Method::POST, &path, None, MODEL_LOAD_TIMEOUT)
+                        .await?;
+                }
             }
             // HTTP 507 OOM auto-swap retry (even on external servers): unload all differing models.
             if answer.0 == 507 && !to_unload.is_empty() {
+                let active_server = self.server().unwrap_or(server);
                 for other in &to_unload {
-                    Self::best_effort_unload(&server, other).await;
+                    Self::best_effort_unload(&active_server, other).await;
                 }
-                answer = load().await?;
+                let path = format!("/v1/models/{}/load", encode_segment(&target_id));
+                answer = active_server
+                    .call_within(Method::POST, &path, None, MODEL_LOAD_TIMEOUT)
+                    .await?;
             }
             let (status, body) = answer;
             let detail = body["detail"]
@@ -1321,6 +1373,12 @@ impl OmlxSupervisor {
             match status {
                 200 => {}
                 404 => {
+                    if external && models_dir_has_model(&self.inner.config.models_dir, model_id) {
+                        return Err(OmlxError::NotFound(format!(
+                            "Connected external oMLX has no model named {model_id}. Weights are in Didactum's folder ({}); add that folder to your external oMLX model paths or stop external oMLX to use Didactum's built-in engine.",
+                            self.inner.config.models_dir.display()
+                        )));
+                    }
                     return Err(OmlxError::NotFound(format!(
                         "oMLX has no model named {model_id}"
                     )))
@@ -1338,8 +1396,10 @@ impl OmlxSupervisor {
                     )))
                 }
             }
+            self.state().active_model = Some(target_id);
+        } else {
+            self.state().active_model = Some(model_id.to_string());
         }
-        self.state().active_model = Some(model_id.to_string());
         Ok(self.refresh_health().await)
     }
 
@@ -1374,7 +1434,10 @@ impl OmlxSupervisor {
                 .ok_or_else(|| OmlxError::Unavailable("oMLX is not running".into()))?;
             let poll = Duration::from_secs(1);
             match download::through_server(&server, repo_id, progress, poll).await? {
-                AdminOutcome::Done => return Ok(()),
+                AdminOutcome::Done => {
+                    let _ = server.call(Method::POST, "/admin/api/reload", None).await;
+                    return Ok(());
+                }
                 AdminOutcome::Unsupported(why) => {
                     tracing::warn!(%why, external, "oMLX cannot download; fetching directly");
                 }
@@ -1400,6 +1463,57 @@ impl OmlxSupervisor {
             }
         }
         Ok(())
+    }
+
+    /// All non-helper model IDs advertised by the running server (loaded and unloaded on disk).
+    pub fn server_models(&self) -> Vec<String> {
+        self.state().server_models.clone()
+    }
+
+    /// True when bound to an externally managed oMLX server rather than Didactum's child process.
+    pub fn is_external(&self) -> bool {
+        self.external_url().is_some()
+    }
+
+    /// Query the running oMLX server for its model list and resolve `requested` against exact,
+    /// case-insensitive, or leaf-segment (`owner/name` <-> `name`) matches.
+    async fn resolve_server_model_id(server: &Server, requested: &str) -> Option<String> {
+        let mut candidates: Vec<String> = Vec::new();
+        if let Ok((200, val)) = server.call(Method::GET, "/v1/models/status", None).await {
+            candidates.extend(extract_all_status_models(&val));
+        }
+        if let Ok((200, val)) = server.call(Method::GET, "/v1/models", None).await {
+            for id in val["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|m| m["id"].as_str())
+            {
+                if !candidates.iter().any(|c| c == id) {
+                    candidates.push(id.to_string());
+                }
+            }
+        }
+        match_server_model_id(&candidates, requested)
+    }
+
+    /// Restart a running managed oMLX process so it rescans `models_dir` on boot.
+    async fn restart_to_rescan_models(&self) -> Result<bool> {
+        let generation = self.state().generation;
+        let _lifecycle = self.inner.lifecycle.lock().await;
+        if self.state().process.is_none() {
+            return Ok(false);
+        }
+        tracing::info!("restarting managed oMLX so it rescans newly downloaded models");
+        self.terminate().await?;
+        if let Err(error) = self.launch(generation).await {
+            let mut state = self.state();
+            if state.generation == generation {
+                state.last_error = Some(error.to_string());
+            }
+            return Err(error);
+        }
+        Ok(true)
     }
 
     /// A Qwen4 model that arrived after launch needs a server started with
@@ -1678,6 +1792,40 @@ async fn probe(server: &Server) -> Health {
         Ok((status, _)) => Health::Down(format!("oMLX health check answered HTTP {status}")),
         Err(error) => Health::Down(error.to_string()),
     }
+}
+
+/// Collect all non-helper models from `/v1/models/status` (both loaded and unloaded on disk).
+fn extract_all_status_models(value: &serde_json::Value) -> Vec<String> {
+    value["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| m["is_helper"] != true)
+        .filter_map(|m| m["id"].as_str().map(str::to_string))
+        .collect()
+}
+
+fn match_server_model_id(candidates: &[String], requested: &str) -> Option<String> {
+    if let Some(exact) = candidates.iter().find(|c| c.as_str() == requested) {
+        return Some(exact.clone());
+    }
+    if let Some(ci) = candidates.iter().find(|c| c.eq_ignore_ascii_case(requested)) {
+        return Some(ci.clone());
+    }
+    let req_leaf = requested.rsplit('/').next().unwrap_or(requested);
+    candidates
+        .iter()
+        .find(|c| c.rsplit('/').next().unwrap_or(c).eq_ignore_ascii_case(req_leaf))
+        .cloned()
+}
+
+fn models_dir_has_model(models_dir: &Path, model_id: &str) -> bool {
+    let req_leaf = model_id.rsplit('/').next().unwrap_or(model_id);
+    scan_models_dir(models_dir).into_iter().any(|m| {
+        m.id.eq_ignore_ascii_case(model_id)
+            || m.relative.eq_ignore_ascii_case(model_id)
+            || m.id.eq_ignore_ascii_case(req_leaf)
+    })
 }
 
 /// Collect loaded models from `/v1/models/status`. If no model is currently
