@@ -92,7 +92,8 @@ jobs:
           if [[ "$DIDACTUM_CHANNEL" == stable ]]; then
             # Channel releases are prereleases, so this is the last real Stable.
             last="$(gh release list --exclude-drafts --exclude-pre-releases --limit 1 --json tagName,publishedAt)"
-            soak="$(gh release view "$BETA_TAG" --json publishedAt)"
+            # No Beta release means no soak: only an emergency hotfix gets past the gate.
+            soak="$(gh release view "$BETA_TAG" --json publishedAt || echo '{}')"
             last_tag="$(node -p "($last)[0]?.tagName ?? ''")"
             git log --format=%s "${last_tag:+$last_tag..}HEAD" > dist/subjects.txt
             LAST="$last" SOAK="$soak" node --input-type=module -e '
