@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use http::{header, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -56,6 +57,31 @@ impl CancelToken {
     }
 }
 
+/// How long a stream may stay quiet before the turn fails with [`TutorError::Timeout`].
+///
+/// oMLX sends a keepalive frame every 10 s by default, through model load, prefill and a
+/// buffered tool call, so silence means a wedged server. Keepalives alone are not progress:
+/// `stall` bounds an engine that hangs behind a live HTTP layer.
+#[derive(Debug, Clone, Copy)]
+pub struct StreamTimeouts {
+    /// Longest silence before the model's first output: response headers, then each frame.
+    pub first_byte: Duration,
+    /// Longest silence between frames once output has started.
+    pub idle: Duration,
+    /// Longest time without model output, keepalives or not.
+    pub stall: Duration,
+}
+
+impl Default for StreamTimeouts {
+    fn default() -> Self {
+        Self {
+            first_byte: Duration::from_secs(600),
+            idle: Duration::from_secs(300),
+            stall: Duration::from_secs(1800),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct InklingClientConfig {
     pub base_url: String,
@@ -69,6 +95,7 @@ pub struct InklingClientConfig {
     pub thinking_enabled: bool,
     /// oMLX scheduling priority (`"interactive"` for foreground chat, `"background"` for Sight).
     pub priority: String,
+    pub timeouts: StreamTimeouts,
 }
 
 impl InklingClientConfig {
@@ -86,6 +113,7 @@ impl InklingClientConfig {
             affinity_key: None,
             thinking_enabled: false,
             priority: "interactive".to_string(),
+            timeouts: StreamTimeouts::default(),
         }
     }
 
@@ -409,7 +437,13 @@ pub fn to_canonical_json_string(value: &Value) -> Result<String, TutorError> {
 }
 
 const HTTP_STATUS_PREFIX: &str = "oMLX returned HTTP ";
-const ERROR_BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const ERROR_BODY_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_STREAM_ERROR_CHARS: usize = 500;
+
+fn timed_out(what: &str, after: Duration) -> TutorError {
+    TutorError::Timeout(format!("{what} for {} s", after.as_secs()))
+}
 
 /// The status oMLX answered with, when `err` is a non-200 answer (not a transport failure).
 pub fn http_status_of(err: &TutorError) -> Option<u16> {
@@ -434,12 +468,20 @@ impl InklingClient {
     pub fn new(config: InklingClientConfig) -> Self {
         let mut connector = HttpConnector::new();
         connector.set_nodelay(true);
+        connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
         let http = Client::builder(TokioExecutor::new()).build(connector);
         Self { config, http }
     }
 
     pub fn config(&self) -> &InklingClientConfig {
         &self.config
+    }
+
+    /// The same endpoint and connection pool with the thinking pass switched off.
+    pub fn without_thinking(&self) -> Self {
+        let mut client = self.clone();
+        client.config.thinking_enabled = false;
+        client
     }
 
     /// Build the canonical request body sent to `/v1/chat/completions`.
@@ -510,9 +552,14 @@ impl InklingClient {
             .body(Full::new(Bytes::from(body_json)))
             .map_err(|e| TutorError::Http(format!("failed to build request: {e}")))?;
 
+        let timeouts = self.config.timeouts;
+        let mut last_output = tokio::time::Instant::now();
         let response = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(TutorError::Cancelled),
+            () = tokio::time::sleep(timeouts.first_byte) => {
+                return Err(timed_out("no response from the model server", timeouts.first_byte));
+            }
             res = self.http.request(req) => {
                 res.map_err(|e| TutorError::Http(format!("request to {url} failed: {e}")))?
             }
@@ -558,9 +605,23 @@ impl InklingClient {
         let mut line_buf = Vec::<u8>::with_capacity(4096);
 
         loop {
+            let (quiet, what) = if acc.ttft_ms.is_none() {
+                (timeouts.first_byte, "the model sent nothing")
+            } else {
+                (timeouts.idle, "the model stream went silent")
+            };
+            let quiet_at = tokio::time::Instant::now() + quiet;
+            let stall_at = last_output + timeouts.stall;
             let next_frame = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Err(TutorError::Cancelled),
+                () = tokio::time::sleep_until(quiet_at.min(stall_at)) => {
+                    return Err(if stall_at < quiet_at {
+                        timed_out("the model made no progress", timeouts.stall)
+                    } else {
+                        timed_out(what, quiet)
+                    });
+                }
                 frame = body.frame() => frame,
             };
 
@@ -573,6 +634,7 @@ impl InklingClient {
 
             if let Some(chunk) = frame.data_ref() {
                 line_buf.extend_from_slice(chunk);
+                let outputs_before = acc.outputs;
 
                 while let Some(nl_pos) = line_buf.iter().position(|&b| b == b'\n') {
                     let mut raw_line = line_buf.drain(..=nl_pos).collect::<Vec<u8>>();
@@ -588,15 +650,24 @@ impl InklingClient {
                         return Ok(acc.finish());
                     }
                 }
+                if acc.outputs != outputs_before {
+                    last_output = tokio::time::Instant::now();
+                }
             }
         }
+
+        // EOF without `[DONE]`. Only a `finish_reason` proves the reply is whole.
+        let mut done = false;
 
         if !line_buf.is_empty() {
             if line_buf.last() == Some(&b'\r') {
                 line_buf.pop();
             }
             let line = String::from_utf8_lossy(&line_buf);
-            let _ = acc.feed_sse_line(&line, &mut on_delta)?;
+            done = acc.feed_sse_line(&line, &mut on_delta)?;
+        }
+        if !done && acc.finish_reason.is_none() {
+            return Err(TutorError::Protocol("stream ended early".to_string()));
         }
 
         acc.flush(&mut on_delta);
@@ -703,6 +774,8 @@ struct SseAccumulator {
     started: std::time::Instant,
     ttft_ms: Option<u64>,
     first_visible_ms: Option<u64>,
+    /// Deltas that carried model output (keepalive chunks do not).
+    outputs: u64,
 }
 
 impl Default for SseAccumulator {
@@ -724,6 +797,7 @@ impl SseAccumulator {
             started,
             ttft_ms: None,
             first_visible_ms: None,
+            outputs: 0,
         }
     }
 
@@ -756,6 +830,17 @@ impl SseAccumulator {
         let chunk: SseChunk = serde_json::from_str(payload)
             .map_err(|e| TutorError::Protocol(format!("malformed SSE JSON chunk: {e}: {payload}")))?;
 
+        // oMLX reports a failed generation as an error chunk, then still sends `[DONE]`.
+        if let Some(error) = chunk.error {
+            let message = error
+                .get("message")
+                .unwrap_or(&error)
+                .as_str()
+                .map_or_else(|| error.to_string(), str::to_string);
+            let message: String = message.chars().take(MAX_STREAM_ERROR_CHARS).collect();
+            return Err(TutorError::Protocol(format!("model server error: {message}")));
+        }
+
         // oMLX sends `usage` on its own trailing chunk whose `choices` is `[]`: take it before
         // the empty-choices early return below, or it is lost.
         if let Some(usage) = chunk.usage {
@@ -781,12 +866,14 @@ impl SseAccumulator {
             .filter(|s| !s.is_empty())
             .or_else(|| delta.reasoning.filter(|s| !s.is_empty()));
 
-        if self.ttft_ms.is_none()
-            && (reasoning_piece.is_some()
-                || delta.content.as_deref().is_some_and(|c| !c.is_empty())
-                || delta.tool_calls.as_ref().is_some_and(|t| !t.is_empty()))
+        if reasoning_piece.is_some()
+            || delta.content.as_deref().is_some_and(|c| !c.is_empty())
+            || delta.tool_calls.as_ref().is_some_and(|t| !t.is_empty())
         {
-            self.ttft_ms = Some(self.elapsed_ms());
+            self.outputs += 1;
+            if self.ttft_ms.is_none() {
+                self.ttft_ms = Some(self.elapsed_ms());
+            }
         }
 
         if let Some(thinking) = reasoning_piece {
@@ -903,6 +990,8 @@ struct SseChunk {
     choices: Vec<SseChoice>,
     #[serde(default)]
     usage: Option<StreamUsage>,
+    #[serde(default)]
+    error: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]

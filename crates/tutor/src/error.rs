@@ -14,6 +14,9 @@ pub enum TutorError {
     #[error("protocol error: {0}")]
     Protocol(String),
 
+    #[error("the model timed out: {0}")]
+    Timeout(String),
+
     #[error("host error: {0}")]
     Host(String),
 
@@ -24,8 +27,8 @@ pub enum TutorError {
     #[error("tutor turn cancelled")]
     Cancelled,
 
-    #[error("autonomous tutor exceeded maximum tool turns ({0})")]
-    MaxTurnsExceeded(usize),
+    #[error("the model returned an empty reply. Please try again.")]
+    EmptyReply,
 
     #[error("serialization error: {0}")]
     Serialization(#[from] serde_json::Error),

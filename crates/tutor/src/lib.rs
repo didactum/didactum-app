@@ -12,7 +12,7 @@ pub use client::{
     canonicalize_json, http_status_of, to_canonical_json_string, AssistantToolCall, CancelToken,
     ChatCompletionMessage, CompletionResponse, ContentPart, FunctionCall, ImageUrlPart,
     InklingClient, InklingClientConfig, MessageContent, PromptTokensDetails, StreamDelta,
-    StreamTiming, StreamUsage, ToolDefinition, ToolFunctionDef,
+    StreamTimeouts, StreamTiming, StreamUsage, ToolDefinition, ToolFunctionDef,
 };
 pub use engine::{
     clear_text_only_endpoints, is_image_rejection_http_400, is_known_text_only_endpoint,

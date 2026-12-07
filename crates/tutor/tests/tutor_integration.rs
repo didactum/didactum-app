@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use protocol::types::{
-    Difficulty, ExplainerDetail, ExplainerKind, ExplainerSummary, SearchHit, SearchQuery,
+    ChatMessage, Difficulty, ExplainerDetail, ExplainerKind, ExplainerSummary, SearchHit, SearchQuery,
     StudyStats, Subject, Topic, TutorStreamEvent,
 };
 use serde_json::{json, Value};
@@ -14,7 +14,7 @@ use tutor::{
     CreateQuizRequest, ExplainerReadResult, ExplainerWriteResult, FlashcardsWriteResult,
     InklingClient, InklingClientConfig, LibraryOutline, LinkConceptsRequest, LinkConceptsResult,
     LogMasteryRequest, LogMasteryResult, OrganizeLibraryRequest, OrganizeLibraryResult,
-    PatchExplainerRequest, ProcessedAttachment, TurnRequest, TutorEngine, TutorError, TutorHost,
+    PatchExplainerRequest, ProcessedAttachment, StreamTimeouts, TurnOutput, TurnRequest, TutorEngine, TutorError, TutorHost,
 };
 
 #[derive(Default)]
@@ -1017,4 +1017,220 @@ async fn stalled_non_200_error_body_respects_cancel_token_immediately() {
         start.elapsed()
     );
     let _ = server_task.await;
+}
+
+/// Loopback SSE stub: the Nth request gets the Nth body (the last one repeats), then EOF.
+async fn spawn_sse_script(bodies: Vec<String>) -> (String, Arc<Mutex<Vec<Value>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    tokio::spawn(async move {
+        for idx in 0..=usize::MAX {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut sock).await;
+            sink.lock().unwrap().push(req.json_body);
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            let body = &bodies[idx.min(bodies.len() - 1)];
+            let _ = sock.write_all(format!("{head}{body}").as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+    (url, seen)
+}
+
+fn sse_reply(delta: Value, finish: &str) -> String {
+    let chunk = json!({"choices":[{"delta": delta, "finish_reason": finish}]});
+    format!("{}data: [DONE]\n\n", sse_data(&chunk))
+}
+
+async fn run_against(
+    engine: TutorEngine,
+    history: Vec<ChatMessage>,
+) -> (Result<TurnOutput, TutorError>, Vec<TutorStreamEvent>) {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let req = TurnRequest {
+        conversation_id: "conv".to_string(),
+        history,
+        user_text: "Explain resonance".to_string(),
+        attachments: Vec::new(),
+        active_explainer: None,
+        cancel: CancelToken::new(),
+    };
+    let host = MockHost::default();
+    let res = tokio::time::timeout(Duration::from_secs(5), engine.run_turn(req, &host, &tx))
+        .await
+        .expect("turn must not hang");
+    let events = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    (res, events)
+}
+
+fn engine_at(url: &str) -> TutorEngine {
+    TutorEngine::new(InklingClient::new(InklingClientConfig::new(url, "", "m")))
+}
+
+fn saw_done(events: &[TutorStreamEvent]) -> bool {
+    events.iter().any(|e| matches!(e, TutorStreamEvent::Done { .. }))
+}
+
+#[tokio::test]
+async fn a_stream_that_errors_or_ends_early_is_never_saved_as_a_complete_reply() {
+    let partial = sse_data(&json!({"choices":[{"delta":{"content":"Half an ans"}}]}));
+    let error = sse_data(&json!({"error":{"message":"metal: out of memory","type":"server_error"}}));
+    let cases = [
+        (format!("{partial}{error}data: [DONE]\n\n"), "metal: out of memory"),
+        (partial.clone(), "stream ended early"),
+        (String::new(), "stream ended early"),
+    ];
+    for (body, expected) in cases {
+        let (url, _) = spawn_sse_script(vec![body]).await;
+        let (res, events) = run_against(engine_at(&url), Vec::new()).await;
+        let err = res.expect_err(expected);
+        assert!(err.to_string().contains(expected), "{err}");
+        assert!(!saw_done(&events));
+    }
+}
+
+#[tokio::test]
+async fn a_stalled_stream_times_out_even_behind_keepalives() {
+    let ms = Duration::from_millis;
+    // (frame repeated every 40 ms after the headers, expected reason)
+    let output = sse_data(&json!({"choices":[{"delta":{"content":"Hi"}}]}));
+    let keepalive = sse_data(&json!({"choices":[{"delta":{"role":"assistant","content":""}}]}));
+    let cases = [
+        (String::new(), None, "sent nothing"),
+        (output, None, "went silent"),
+        (String::new(), Some(keepalive), "no progress"),
+    ];
+    for (first, repeat, expected) in cases {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut sock).await;
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+            let _ = sock.write_all(format!("{head}{first}").as_bytes()).await;
+            loop {
+                tokio::time::sleep(ms(40)).await;
+                if let Some(frame) = &repeat {
+                    let _ = sock.write_all(frame.as_bytes()).await;
+                }
+            }
+        });
+        let mut cfg = InklingClientConfig::new(url, "", "m");
+        cfg.timeouts = StreamTimeouts { first_byte: ms(300), idle: ms(200), stall: ms(600) };
+        let (res, events) = run_against(TutorEngine::new(InklingClient::new(cfg)), Vec::new()).await;
+        server.abort();
+        match res {
+            Err(TutorError::Timeout(reason)) => assert!(reason.contains(expected), "{reason}"),
+            other => panic!("expected a timeout ({expected}), got {other:?}"),
+        }
+        assert!(!saw_done(&events));
+    }
+}
+
+#[tokio::test]
+async fn a_think_only_reply_is_retried_without_thinking_and_never_ends_blank() {
+    let think_only = sse_reply(json!({"content":"<think>hmm</think>"}), "stop");
+    let answer = sse_reply(json!({"content":"Resonance is..."}), "stop");
+    let deep_engine = |url: &str| {
+        let cfg = InklingClientConfig::new(url, "", "m").with_thinking(true);
+        TutorEngine::new(InklingClient::new(cfg)).with_max_turns(1)
+    };
+
+    let (url, seen) = spawn_sse_script(vec![think_only.clone(), answer]).await;
+    let (res, _) = run_against(deep_engine(&url), Vec::new()).await;
+    assert_eq!(res.unwrap().content, "Resonance is...");
+    let thinking: Vec<Value> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|b| b["chat_template_kwargs"]["enable_thinking"].clone())
+        .collect();
+    assert_eq!(thinking, [json!(true), json!(false)]);
+
+    let (url, seen) = spawn_sse_script(vec![think_only]).await;
+    let (res, events) = run_against(deep_engine(&url), Vec::new()).await;
+    assert!(res.is_err(), "{res:?}");
+    assert!(!saw_done(&events));
+    assert_eq!(seen.lock().unwrap().len(), 2, "exactly one retry");
+
+    // External CLI providers: a run that produced nothing is an error too.
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let req = TurnRequest {
+        conversation_id: "conv".to_string(),
+        history: Vec::new(),
+        user_text: "hi".to_string(),
+        attachments: Vec::new(),
+        active_explainer: None,
+        cancel: CancelToken::new(),
+    };
+    let host = MockHost::default();
+    let res = tutor::run_external_turn_with_callbacks(req, &host, &tx, |_, _, _| async {
+        Ok(tutor::ExternalTurnResult::default())
+    })
+    .await;
+    assert!(matches!(res, Err(TutorError::EmptyReply)), "{res:?}");
+}
+
+#[tokio::test]
+async fn running_out_of_tool_turns_keeps_the_text_and_the_tool_records() {
+    let call = json!({"content":"Checking your library.","tool_calls":[{"index":0,"id":"c1",
+        "type":"function","function":{"name":"search_library","arguments":"{\"query\":\"waves\"}"}}]});
+    let (url, _) = spawn_sse_script(vec![sse_reply(call, "tool_calls")]).await;
+    let (res, events) = run_against(engine_at(&url).with_max_turns(2), Vec::new()).await;
+    let out = res.expect("work so far is kept");
+    assert!(out.content.starts_with("Checking your library."), "{}", out.content);
+    assert!(out.content.contains("limit of steps"), "{}", out.content);
+    assert_eq!(out.tool_calls.len(), 2);
+    assert!(saw_done(&events));
+}
+
+#[tokio::test]
+async fn a_long_lopsided_history_is_trimmed_to_budget_and_strictly_alternates() {
+    // 200 messages, ~400k chars, with doubled user turns and an unanswered one at the end.
+    let history: Vec<ChatMessage> = (0..200)
+        .map(|i| ChatMessage {
+            id: format!("m{i}"),
+            conversation_id: "conv".to_string(),
+            role: if i % 4 == 2 { "assistant" } else { "user" }.to_string(),
+            content: format!("message-{i} {}", "x".repeat(2000)),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            attachments: Vec::new(),
+            created_at: i,
+        })
+        .collect();
+    let (url, seen) = spawn_sse_script(vec![sse_reply(json!({"content":"ok"}), "stop")]).await;
+    run_against(engine_at(&url), history).await.0.unwrap();
+
+    let body = seen.lock().unwrap()[0].clone();
+    let messages = body["messages"].as_array().unwrap();
+    let turns = &messages[1..];
+    for (i, m) in turns.iter().enumerate() {
+        assert_eq!(m["role"], if i % 2 == 0 { "user" } else { "assistant" }, "turn {i}");
+    }
+    assert_eq!(turns.last().unwrap()["role"], "user");
+    let sent: String = turns.iter().map(|m| m["content"].as_str().unwrap()).collect();
+    assert!(sent.len() < 66_000, "history over budget: {}", sent.len());
+    assert!(sent.len() > 40_000, "trimmed too hard: {}", sent.len());
+    assert!(sent.contains("message-199 ") && !sent.contains("message-0 "));
+    assert!(sent.ends_with("Explain resonance"));
+
+    // One reply bigger than the whole budget keeps its end, on a character boundary.
+    let huge = ChatMessage {
+        id: "big".to_string(),
+        conversation_id: "conv".to_string(),
+        role: "assistant".to_string(),
+        content: format!("{}THE-END", "é".repeat(70_000)),
+        reasoning: None,
+        tool_calls: Vec::new(),
+        attachments: Vec::new(),
+        created_at: 0,
+    };
+    run_against(engine_at(&url), vec![huge]).await.0.unwrap();
+    let body = seen.lock().unwrap()[1].clone();
+    assert_eq!(body["messages"][1]["role"], "user");
+    let kept = body["messages"][2]["content"].as_str().unwrap();
+    assert!(kept.chars().count() == 64_000 && kept.ends_with("THE-END"));
 }
