@@ -1461,13 +1461,15 @@ async fn a_native_build_signed_by_anyone_but_the_release_team_is_refused() {
     let pinned = Updater::with_hot_manager(tools.clone(), Arc::clone(&manager));
     pinned.set_trust(test_trust());
     let error = pinned.check_and_stage(Some(&setting), true, &exe).await.unwrap_err();
-    assert!(error.message.contains("code signature"), "{}", error.message);
+    // Refused by the team requirement itself, not by a broken signature or a bad rule.
+    assert!(error.message.contains("failed to satisfy"), "{}", error.message);
     assert!(pinned.ready().is_none() && pinned.status().dmg_path.is_none());
 
     // Somebody else's real signature (Apple's, on `ls`) fails the same pin.
     let foreign = Path::new("/bin/ls");
     assert!(updater::verify_code_signature(foreign, &tools, &Trust { team_id: None, ..test_trust() }).await.is_ok());
-    assert!(updater::verify_code_signature(foreign, &tools, &test_trust()).await.is_err());
+    let refused = updater::verify_code_signature(foreign, &tools, &test_trust()).await.unwrap_err();
+    assert!(refused.message.contains("failed to satisfy"), "{}", refused.message);
 
     // An ad-hoc build never swaps itself; it offers the signed-for disk image instead.
     let ad_hoc = Updater::with_hot_manager(tools.clone(), Arc::clone(&manager));

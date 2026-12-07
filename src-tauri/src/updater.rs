@@ -2139,6 +2139,15 @@ mod tests {
         updater
     }
 
+    // A misread override would trust nothing, and every update would be refused.
+    #[test]
+    fn the_release_key_override_reads_bare_and_named_keys() {
+        let key = base64::engine::general_purpose::STANDARD.encode([1u8; 32]);
+        assert_eq!(release_keys(Some(&key)), vec![(BAKED_KEYS[0].0.to_string(), vec![1u8; 32])]);
+        let ids: Vec<String> = release_keys(Some(&format!("a={key},b={key}"))).into_iter().map(|k| k.0).collect();
+        assert_eq!(ids, ["a", "b"]);
+    }
+
     #[test]
     fn versions_order_by_semver_prerelease_precedence() {
         // The chain from SemVer 2.0 section 11, then the numeric cases channels rely on.

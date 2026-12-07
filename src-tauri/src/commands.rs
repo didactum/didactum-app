@@ -1057,8 +1057,11 @@ pub fn apply_live_hot_update(
         .activate_staged(&staged, &state.runtime_override_slot())?;
     let swap_ms = started.elapsed().as_millis() as u64;
     state.updater.clear();
+    // The bundle is live either way: a failed write must not swallow the reload event.
     if let Some(release) = staged.release {
-        state.updater.channels().installed(release)?;
+        if let Err(error) = state.updater.channels().installed(release) {
+            tracing::warn!(%error, "could not record the installed release");
+        }
     }
 
     let source_kind =
