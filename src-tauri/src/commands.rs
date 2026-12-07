@@ -346,41 +346,68 @@ async fn cmd_omlx_status(state: &Arc<AppState>) -> Result<Value, ApiError> {
 
 fn cmd_omlx_models(state: &Arc<AppState>) -> Result<Value, ApiError> {
     let status = state.omlx.status();
+    let external = state.omlx.is_external();
     let mut models = omlx::model_catalog(&status.hardware, &state.models_dir);
 
-    // Reflect models already loaded and served by a connected/running oMLX server
-    // so Didactum never asks the user to re-download weights already available locally.
-    for loaded_id in &status.loaded_models {
-        if let Some(existing) = models.iter_mut().find(|m| {
-            m.id.eq_ignore_ascii_case(loaded_id)
-                || m.repo_id
-                    .rsplit('/')
-                    .next()
-                    .is_some_and(|leaf| leaf.eq_ignore_ascii_case(loaded_id))
-        }) {
-            existing.id = loaded_id.clone();
-            existing.installed = true;
-            existing.fit_label = "Loaded & ready on oMLX".to_string();
+    // When connected to an externally managed oMLX server, weights sitting in Didactum's
+    // private models_dir are NOT automatically visible to that external server — only mark
+    // models `installed = true` if the external server itself advertises them.
+    if external {
+        for m in &mut models {
+            m.installed = false;
+            m.local_path = None;
+        }
+    }
+
+    // Collect every model advertised by the running server (loaded first, then unloaded-on-disk)
+    // so Didactum never asks to re-download weights already available on oMLX, and never tries
+    // to load a model an external oMLX server does not have.
+    let mut advertised: Vec<(String, bool)> = Vec::new();
+    for id in &status.loaded_models {
+        advertised.push((id.clone(), true));
+    }
+    for id in state.omlx.server_models() {
+        if !advertised.iter().any(|(existing, _)| existing == &id) {
+            advertised.push((id, false));
+        }
+    }
+
+    for (server_id, is_loaded) in advertised {
+        let label = if is_loaded {
+            "Loaded & ready on oMLX"
         } else {
-            let family = omlx::model_family(loaded_id);
+            "Ready on oMLX"
+        };
+        let server_leaf = server_id.rsplit('/').next().unwrap_or(&server_id);
+        if let Some(existing) = models.iter_mut().find(|m| {
+            let repo_leaf = m.repo_id.rsplit('/').next().unwrap_or(&m.repo_id);
+            m.id.eq_ignore_ascii_case(&server_id)
+                || m.repo_id.eq_ignore_ascii_case(&server_id)
+                || repo_leaf.eq_ignore_ascii_case(server_leaf)
+        }) {
+            existing.id = server_id;
+            existing.installed = true;
+            existing.fit_label = label.to_string();
+        } else {
+            let family = omlx::model_family(&server_id);
             let is_known = family != "mlx";
             let supports_vision = state
                 .omlx
                 .base_url()
-                .map(|u| !tutor::is_known_text_only_endpoint(&u, loaded_id))
+                .map(|u| !tutor::is_known_text_only_endpoint(&u, &server_id))
                 .unwrap_or(true);
             models.insert(
                 0,
                 protocol::ModelCatalogItem {
-                    id: loaded_id.clone(),
-                    display_name: loaded_id.clone(),
-                    repo_id: loaded_id.clone(),
+                    id: server_id.clone(),
+                    display_name: server_id.clone(),
+                    repo_id: server_id,
                     family: family.to_string(),
                     size_gb: 0.0,
                     min_ram_gb: 0,
                     supports_vision,
                     recommended_for_host: is_known,
-                    fit_label: "Loaded & ready on oMLX".to_string(),
+                    fit_label: label.to_string(),
                     installed: true,
                     local_path: None,
                 },

@@ -1066,3 +1066,181 @@ async fn restart_to_trust_remote_code_preserves_previous_active_model() {
 
     sup.stop().await.unwrap();
 }
+
+#[tokio::test]
+async fn set_active_model_resolves_owner_prefixed_id_from_v1_models() {
+    let root = tempfile::tempdir().unwrap();
+    let ext = Server::start().await;
+    ext.json("/health", json!({"status": "healthy"}));
+    ext.json(
+        "/v1/models/status",
+        json!({"models": [
+            {"id": "Inkling-2-Mini-4bit", "loaded": true},
+            {"id": "lmstudio-community/gemma-4-12B-it-MLX-4bit", "loaded": false}
+        ]}),
+    );
+    ext.json(
+        "/v1/models",
+        json!({"data": [
+            {"id": "Inkling-2-Mini-4bit"},
+            {"id": "lmstudio-community/gemma-4-12B-it-MLX-4bit"}
+        ]}),
+    );
+    ext.json(
+        "/v1/models/lmstudio-community%2Fgemma-4-12B-it-MLX-4bit/load",
+        json!({"status": "ok"}),
+    );
+
+    let mut cfg = OmlxConfig::new(root.path().join("base"), root.path().join("models"));
+    cfg.external_base_url = Some(ext.url.clone());
+    let sup = OmlxSupervisor::new(cfg);
+    let status = sup.refresh_health().await;
+    assert!(status.running);
+    assert_eq!(status.loaded_models, ["Inkling-2-Mini-4bit"]);
+    assert_eq!(
+        sup.server_models(),
+        ["Inkling-2-Mini-4bit", "lmstudio-community/gemma-4-12B-it-MLX-4bit"]
+    );
+
+    // Caller passes leaf catalog ID; supervisor resolves canonical owner-prefixed server ID.
+    let switched = sup
+        .set_active_model("gemma-4-12B-it-MLX-4bit")
+        .await
+        .expect("should resolve owner-prefixed server model ID");
+    let reqs = ext.requests.lock().unwrap().clone();
+    assert!(
+        reqs.iter()
+            .any(|p| p == "/v1/models/lmstudio-community%2Fgemma-4-12B-it-MLX-4bit/load"),
+        "expected load of canonical owner-prefixed ID, got requests: {reqs:?}"
+    );
+    assert!(switched.running);
+}
+
+#[tokio::test]
+async fn external_omlx_reports_disjoint_models_dir_when_weights_only_in_didactum_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let models = root.path().join("models");
+    let gemma_dir = models.join("lmstudio-community/gemma-4-12B-it-MLX-4bit");
+    std::fs::create_dir_all(&gemma_dir).unwrap();
+    std::fs::write(gemma_dir.join("config.json"), br#"{"model_type":"gemma4"}"#).unwrap();
+    std::fs::write(gemma_dir.join("model.safetensors"), b"fake-weights").unwrap();
+
+    let ext = Server::start().await;
+    ext.json("/health", json!({"status": "healthy"}));
+    ext.json(
+        "/v1/models/status",
+        json!({"models": [{"id": "Inkling-2-Mini-4bit", "loaded": true}]}),
+    );
+    ext.json("/v1/models", json!({"data": [{"id": "Inkling-2-Mini-4bit"}]}));
+
+    let mut cfg = OmlxConfig::new(root.path().join("base"), &models);
+    cfg.external_base_url = Some(ext.url.clone());
+    let sup = OmlxSupervisor::new(cfg);
+    assert!(sup.refresh_health().await.running);
+
+    let err = sup
+        .set_active_model("gemma-4-12B-it-MLX-4bit")
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("external oMLX") && msg.contains("gemma-4-12B-it-MLX-4bit"),
+        "expected actionable disjoint-folder error, got: {msg}"
+    );
+}
+
+const RELOAD_DENIED_MOCK_OMLX: &str = r#"#!/usr/bin/env python3
+import http.server, json, os, socketserver, sys, threading
+
+t = threading.Timer(30, os._exit, [3]); t.daemon = True; t.start()
+argv = sys.argv[1:]
+if argv[:2] == ["serve", "--help"]:
+    print("usage: omlx serve")
+    sys.exit(0)
+host = argv[argv.index("--host") + 1]
+port = int(argv[argv.index("--port") + 1])
+base = argv[argv.index("--base-path") + 1]
+model_dir = argv[argv.index("--model-dir") + 1]
+
+# Snapshot models visible at startup only (simulating /admin/api/reload returning 401).
+discovered = []
+for root_d, dirs, files in os.walk(model_dir):
+    if "config.json" in files:
+        discovered.append(os.path.basename(root_d))
+state = {"loaded": discovered[:1] or ["inkling-local"], "discovered": discovered or ["inkling-local"]}
+with open(os.path.join(base, "launches.jsonl"), "a") as f:
+    f.write(json.dumps({"discovered": state["discovered"]}) + "\n")
+
+class H(http.server.BaseHTTPRequestHandler):
+    def reply(self, code, body):
+        data = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+    def do_GET(self):
+        if self.path == "/health":
+            self.reply(200, {"status": "healthy"})
+        elif self.path == "/v1/models/status":
+            self.reply(200, {"models": [{"id": m, "loaded": m in state["loaded"]} for m in state["discovered"]]})
+        elif self.path == "/v1/models":
+            self.reply(200, {"data": [{"id": m} for m in state["discovered"]]})
+        else:
+            self.reply(404, {})
+    def do_POST(self):
+        if self.path == "/admin/api/reload":
+            self.reply(401, {"detail": "admin auth required"})
+            return
+        if self.path.startswith("/v1/models/") and self.path.endswith("/load"):
+            mid = self.path[len("/v1/models/"):-len("/load")]
+            if mid in state["discovered"]:
+                state["loaded"] = [mid]
+                self.reply(200, {"status": "ok", "model_id": mid})
+            else:
+                self.reply(404, {"detail": f"Model not found: {mid}"})
+        else:
+            self.reply(404, {})
+
+class S(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    daemon_threads = True
+S((host, port), H).serve_forever()
+"#;
+
+#[tokio::test]
+async fn set_active_model_restarts_managed_omlx_when_reload_returns_401() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let base = root.join("base");
+    let models = root.join("models");
+    let binary = root.join("reload-denied-omlx");
+    script(&binary, RELOAD_DENIED_MOCK_OMLX);
+
+    let mut cfg = OmlxConfig::new(&base, &models);
+    cfg.port = 0;
+    cfg.binary_override = Some(binary);
+    let sup = OmlxSupervisor::new(cfg)
+        .with_timeouts(Duration::from_secs(30), Duration::from_millis(500));
+
+    let started = sup.start().await.unwrap();
+    assert!(started.running);
+    assert_eq!(launches(&base).len(), 1);
+
+    // Simulate a new model landing in models_dir after boot (e.g., direct HF download).
+    let gemma_dir = models.join("lmstudio-community/gemma-4-12B-it-MLX-4bit");
+    std::fs::create_dir_all(&gemma_dir).unwrap();
+    std::fs::write(gemma_dir.join("config.json"), br#"{"model_type":"gemma4"}"#).unwrap();
+    std::fs::write(gemma_dir.join("model.safetensors"), b"fake-weights").unwrap();
+
+    // /admin/api/reload returns 401 -> managed oMLX restarts, rescans models_dir, and loads 200.
+    let switched = sup
+        .set_active_model("gemma-4-12B-it-MLX-4bit")
+        .await
+        .expect("managed oMLX should restart to rescan when reload returns 401");
+    assert_eq!(launches(&base).len(), 2);
+    assert_eq!(
+        switched.active_model.as_deref(),
+        Some("gemma-4-12B-it-MLX-4bit")
+    );
+
+    sup.stop().await.unwrap();
+}
