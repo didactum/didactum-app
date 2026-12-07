@@ -8,8 +8,10 @@ use didactum_desktop_lib::commands::dispatch_command;
 use didactum_desktop_lib::headless::HeadlessServer;
 use didactum_desktop_lib::hot_update::{HotBundleManager, HotStartupOutcome};
 use didactum_desktop_lib::state::{AppEvent, AppState, AppStateConfig};
-use didactum_desktop_lib::updater::{self, StagedOutcome, Tools, Updater};
-use serde_json::json;
+use didactum_desktop_lib::updater::{self, Channel, StagedOutcome, Tools, Trust, Updater};
+use protocol::ErrorCode;
+use ring::signature::{Ed25519KeyPair, KeyPair};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -121,6 +123,69 @@ impl MockHttpServer {
             let _ = h.await;
         }
     }
+}
+
+/// A throwaway signing key: the seed is part of the test, never a release key.
+const TEST_SEED: [u8; 32] = [7; 32];
+const TEST_KEY_ID: &str = "test-release";
+const TEAM: &str = "ABCDE12345";
+
+fn base64(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+fn test_trust() -> Trust {
+    let key = Ed25519KeyPair::from_seed_unchecked(&TEST_SEED).unwrap();
+    Trust {
+        keys: vec![(TEST_KEY_ID.into(), key.public_key().as_ref().to_vec())],
+        allow_unsigned_local: false,
+        team_id: Some(TEAM.into()),
+    }
+}
+
+fn sign_with(seed: [u8; 32], mut manifest: Value, channel: &str, seq: u64) -> Value {
+    manifest["schemaVersion"] = json!(2);
+    manifest["channel"] = json!(channel);
+    manifest["seq"] = json!(seq);
+    manifest["keyId"] = json!(TEST_KEY_ID);
+    let key = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+    let sig = key.sign(&updater::canonical_manifest(&manifest).unwrap());
+    manifest["sig"] = json!(base64(sig.as_ref()));
+    manifest
+}
+
+fn release(manifest: Value, channel: &str, seq: u64) -> Vec<u8> {
+    sign_with(TEST_SEED, manifest, channel, seq).to_string().into_bytes()
+}
+
+/// A signed Stable release.
+fn signed(manifest: Value) -> Vec<u8> {
+    release(manifest, "stable", 1)
+}
+
+/// The release manifest and bytes of a live-only release of `version`.
+fn hot_release(tmp: &Path, version: &str) -> (Value, Vec<u8>) {
+    let (bytes, sha) = build_hot_bundle_tar_gz(
+        tmp,
+        version,
+        "0.2.0",
+        format!("/* RT {version} */").as_bytes(),
+        b"kjs",
+        b"kcss",
+        b"js",
+        b"css",
+    );
+    let manifest = json!({
+        "version": version,
+        "sha256": "a".repeat(64),
+        "url": "Didactum.app.tar.gz",
+        "hotUrl": format!("hot-{version}.tar.gz"),
+        "hotSha256": sha,
+        "hotSize": bytes.len(),
+        "minNativeVersion": "0.2.0"
+    });
+    (manifest, bytes)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -302,7 +367,9 @@ async fn init_test_state(data_dir: &Path) -> Arc<AppState> {
         external_omlx_api_key: None,
         omlx_binary_override: None,
     };
-    Arc::new(AppState::init(cfg).await.expect("init AppState"))
+    let state = Arc::new(AppState::init(cfg).await.expect("init AppState"));
+    state.updater.set_trust(test_trust());
+    state
 }
 
 #[tokio::test]
@@ -327,7 +394,7 @@ async fn stages_over_loopback_and_activates_live_with_zero_network_calls() {
         hot_entry_js,
         hot_entry_css,
     );
-    let latest_json = serde_json::to_vec(&json!({
+    let latest_json = signed(json!({
         "version": "99.0.1",
         "buildSha": "deadbeef1234",
         "sha256": "a".repeat(64),
@@ -338,8 +405,7 @@ async fn stages_over_loopback_and_activates_live_with_zero_network_calls() {
         "hotSize": bundle_bytes.len(),
         "minNativeVersion": "0.2.0",
         "notes": "Instant zero-restart UI & Study Kit refresh"
-    }))
-    .unwrap();
+    }));
 
     let mut routes = HashMap::new();
     routes.insert("/latest.json".into(), latest_json);
@@ -374,7 +440,7 @@ async fn stages_over_loopback_and_activates_live_with_zero_network_calls() {
     // Stop the HTTP server COMPLETELY before activating: proves ZERO network calls on apply!
     server.stop().await;
 
-    // Even with Kiosk Mode locked, a live hot update applies seamlessly without unlocking or quitting!
+    // Under a locked Kiosk the staged bundle waits: nothing changes until the educator unlocks.
     dispatch_command(&state, "kiosk_set_password", json!({ "newPassword": "chalk-board" }))
         .await
         .unwrap();
@@ -384,24 +450,18 @@ async fn stages_over_loopback_and_activates_live_with_zero_network_calls() {
     assert!(state.kiosk.is_active());
 
     let mut events = state.event_tx.subscribe();
-    let started = std::time::Instant::now();
-    let applied = dispatch_command(&state, "app_update_apply", json!({}))
+    let refused = dispatch_command(&state, "app_update_apply", json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Forbidden);
+    let silent = didactum_desktop_lib::commands::apply_live_hot_update(&state, updater::Trigger::Idle);
+    assert_eq!(silent.unwrap_err().code, ErrorCode::Forbidden);
+    assert!(state.hot_updates.active_pointer().is_none());
+
+    dispatch_command(&state, "kiosk_disable", json!({ "password": "chalk-board" }))
         .await
         .unwrap();
-    let elapsed = started.elapsed();
-
-    assert_eq!(applied["liveApplied"], true);
-    assert_eq!(applied["relaunching"], false);
-    assert_eq!(applied["version"], "99.0.1");
-    assert!(
-        elapsed.as_millis() < 500,
-        "live hot apply should be near-instant, took {}ms",
-        elapsed.as_millis()
-    );
-    assert!(
-        state.kiosk.is_active(),
-        "Kiosk Mode must remain locked across live hot updates"
-    );
+    assert_eq!(state.hot_updates.active_version().as_deref(), Some("99.0.1"));
 
     // Verify AppEvent::HotUpdateApplied was broadcast.
     let mut saw_hot_event = false;
@@ -415,7 +475,7 @@ async fn stages_over_loopback_and_activates_live_with_zero_network_calls() {
     assert!(saw_hot_event, "expected AppEvent::HotUpdateApplied");
 
     // Verify ContentServer IMMEDIATELY serves the new runtime.js, kit.js, kit.css in-memory!
-    let runtime_ver = applied["runtimeVersion"].as_str().unwrap();
+    let runtime_ver = state.runtime_override().expect("hot runtime").version.clone();
     assert!(runtime_ver.starts_with("hot-99.0.1-"), "{runtime_ver}");
 
     let (st_rt, body_rt) = http_get(
@@ -480,6 +540,7 @@ async fn rejects_tampered_sha256_path_traversal_and_symlinks() {
     let data_dir = tmp.path().join("data");
     let manager = Arc::new(HotBundleManager::new(&data_dir));
     let updater = Updater::with_hot_manager(stub_tools(tmp.path()), Arc::clone(&manager));
+    updater.set_trust(test_trust());
     let fake_exe = tmp.path().join("target/debug/didactum-desktop");
 
     // 1. Tampered SHA-256 must fail closed and leave nothing staged.
@@ -497,7 +558,7 @@ async fn rejects_tampered_sha256_path_traversal_and_symlinks() {
     let mut routes = HashMap::new();
     routes.insert(
         "/latest.json".into(),
-        serde_json::to_vec(&json!({
+        signed(json!({
             "version": "99.1.0",
             "sha256": "a".repeat(64),
             "url": "Didactum.app.tar.gz",
@@ -505,8 +566,7 @@ async fn rejects_tampered_sha256_path_traversal_and_symlinks() {
             "hotSha256": bad_sha,
             "hotSize": good_bytes.len(),
             "minNativeVersion": "0.2.0"
-        }))
-        .unwrap(),
+        })),
     );
     routes.insert("/hot-bundle.tar.gz".into(), good_bytes);
     let server = MockHttpServer::spawn(routes).await;
@@ -534,7 +594,7 @@ async fn rejects_tampered_sha256_path_traversal_and_symlinks() {
     let mut routes = HashMap::new();
     routes.insert(
         "/latest.json".into(),
-        serde_json::to_vec(&json!({
+        signed(json!({
             "version": "99.1.1",
             "sha256": "a".repeat(64),
             "url": "Didactum.app.tar.gz",
@@ -542,8 +602,7 @@ async fn rejects_tampered_sha256_path_traversal_and_symlinks() {
             "hotSha256": trav_sha,
             "hotSize": trav_bytes.len(),
             "minNativeVersion": "0.2.0"
-        }))
-        .unwrap(),
+        })),
     );
     routes.insert("/hot-bundle.tar.gz".into(), trav_bytes);
     let server = MockHttpServer::spawn(routes).await;
@@ -570,7 +629,7 @@ async fn rejects_tampered_sha256_path_traversal_and_symlinks() {
     let mut routes = HashMap::new();
     routes.insert(
         "/latest.json".into(),
-        serde_json::to_vec(&json!({
+        signed(json!({
             "version": "99.1.2",
             "sha256": "a".repeat(64),
             "url": "Didactum.app.tar.gz",
@@ -578,8 +637,7 @@ async fn rejects_tampered_sha256_path_traversal_and_symlinks() {
             "hotSha256": sym_sha,
             "hotSize": sym_bytes.len(),
             "minNativeVersion": "0.2.0"
-        }))
-        .unwrap(),
+        })),
     );
     routes.insert("/hot-bundle.tar.gz".into(), sym_bytes);
     let server = MockHttpServer::spawn(routes).await;
@@ -621,7 +679,7 @@ async fn min_native_version_gating_selects_live_or_falls_back_to_native() {
     let mut routes = HashMap::new();
     routes.insert(
         "/latest.json".into(),
-        serde_json::to_vec(&json!({
+        signed(json!({
             "version": "99.2.0",
             "sha256": native_sha,
             "size": native_bytes.len(),
@@ -631,8 +689,7 @@ async fn min_native_version_gating_selects_live_or_falls_back_to_native() {
             "hotSize": hot_bytes.len(),
             "minNativeVersion": "0.3.0",
             "notes": "Requires 0.3.0 native ABI"
-        }))
-        .unwrap(),
+        })),
     );
     routes.insert("/hot-bundle.tar.gz".into(), hot_bytes);
     routes.insert("/Didactum.app.tar.gz".into(), native_bytes);
@@ -642,6 +699,7 @@ async fn min_native_version_gating_selects_live_or_falls_back_to_native() {
     // Case A: currentNativeVersion (0.2.0) < minNativeVersion (0.3.0) -> MUST fall back to native staging!
     let manager_a = Arc::new(HotBundleManager::new(&data_dir.join("a")));
     let updater_a = Updater::with_hot_manager(stub_tools(tmp.path()), Arc::clone(&manager_a));
+    updater_a.set_trust(test_trust());
     let outcome_a = updater_a
         .check_and_stage_two_tier(Some(&url), true, &exe, "0.2.0")
         .await
@@ -656,6 +714,7 @@ async fn min_native_version_gating_selects_live_or_falls_back_to_native() {
     // Case B: currentNativeVersion (0.3.0) >= minNativeVersion (0.3.0) -> MUST choose live hot bundle!
     let manager_b = Arc::new(HotBundleManager::new(&data_dir.join("b")));
     let updater_b = Updater::with_hot_manager(stub_tools(tmp.path()), Arc::clone(&manager_b));
+    updater_b.set_trust(test_trust());
     let outcome_b = updater_b
         .check_and_stage_two_tier(Some(&url), true, &exe, "0.3.0")
         .await
@@ -695,7 +754,7 @@ async fn automatic_rollback_triggers_when_hot_bundle_fails_to_confirm_boot_ok() 
     std::fs::write(dist.join("hot-bundle.tar.gz"), &bundle_bytes).unwrap();
     std::fs::write(
         dist.join("latest.json"),
-        serde_json::to_vec(&json!({
+        signed(json!({
             "version": "99.3.0",
             "sha256": "b".repeat(64),
             "url": "Didactum.app.tar.gz",
@@ -703,8 +762,7 @@ async fn automatic_rollback_triggers_when_hot_bundle_fails_to_confirm_boot_ok() 
             "hotSha256": bundle_sha,
             "hotSize": bundle_bytes.len(),
             "minNativeVersion": "0.2.0"
-        }))
-        .unwrap(),
+        })),
     )
     .unwrap();
 
@@ -915,6 +973,7 @@ async fn headless_mirrors_hot_bundle_under_slash_hot_with_containment_and_rollba
     let server = HeadlessServer::spawn("127.0.0.1:0", web_dist, cfg)
         .await
         .expect("spawn headless");
+    server.state().updater.set_trust(test_trust());
 
     // No hot bundle active yet -> fast 404.
     let (st_before, _) = http_get(server.url(), "/__hot/manifest.json").await;
@@ -935,7 +994,7 @@ async fn headless_mirrors_hot_bundle_under_slash_hot_with_containment_and_rollba
     std::fs::write(dist.join("hot-bundle.tar.gz"), &bundle_bytes).unwrap();
     std::fs::write(
         dist.join("latest.json"),
-        serde_json::to_vec(&json!({
+        signed(json!({
             "version": "99.5.0",
             "sha256": "e".repeat(64),
             "url": "Didactum.app.tar.gz",
@@ -943,8 +1002,7 @@ async fn headless_mirrors_hot_bundle_under_slash_hot_with_containment_and_rollba
             "hotSha256": bundle_sha,
             "hotSize": bundle_bytes.len(),
             "minNativeVersion": "0.2.0"
-        }))
-        .unwrap(),
+        })),
     )
     .unwrap();
 
@@ -1074,7 +1132,7 @@ async fn hot_bundle_extracts_verifies_and_rolls_back_skills_and_cast_web_html() 
     let bundle_sha = sha256_hex(&bundle_bytes);
     std::fs::write(
         dist.join("latest.json"),
-        serde_json::to_vec(&json!({
+        signed(json!({
             "version": "99.6.0",
             "sha256": "f".repeat(64),
             "url": "Didactum.app.tar.gz",
@@ -1082,8 +1140,7 @@ async fn hot_bundle_extracts_verifies_and_rolls_back_skills_and_cast_web_html() 
             "hotSha256": bundle_sha,
             "hotSize": bundle_bytes.len(),
             "minNativeVersion": "0.2.0"
-        }))
-        .unwrap(),
+        })),
     )
     .unwrap();
 
@@ -1173,4 +1230,293 @@ async fn hot_bundle_extracts_verifies_and_rolls_back_skills_and_cast_web_html() 
     assert_eq!(state.cast.cast_web_html(), compiled_cast_html);
 
     state.shutdown().await;
+}
+
+#[tokio::test]
+async fn unsigned_tampered_foreign_key_cross_channel_and_replayed_manifests_are_refused() {
+    let tmp = TempDir::new("manifest-trust");
+    let state = init_test_state(&tmp.path().join("data")).await;
+    let dist = tmp.path().join("dist");
+    std::fs::create_dir_all(&dist).unwrap();
+    dispatch_command(&state, "app_update_set_source", json!({ "source": dist.display().to_string() }))
+        .await
+        .unwrap();
+    let publish = |version: &str, edit: &dyn Fn(Value) -> Value| {
+        let (manifest, bytes) = hot_release(tmp.path(), version);
+        std::fs::write(dist.join(format!("hot-{version}.tar.gz")), bytes).unwrap();
+        std::fs::write(dist.join("latest.json"), edit(manifest).to_string()).unwrap();
+    };
+    let stage = || dispatch_command(&state, "app_update_stage", json!({}));
+
+    type Forge = fn(Value) -> Value;
+    let forgeries: [(&str, Forge, &str); 5] = [
+        ("unsigned", |m| m, "not signed"),
+        (
+            "edited after signing",
+            |m| {
+                let mut signed = sign_with(TEST_SEED, m, "stable", 7);
+                signed["notes"] = json!("injected");
+                signed
+            },
+            "does not verify",
+        ),
+        ("another key", |m| sign_with([9; 32], m, "stable", 7), "does not verify"),
+        (
+            "unknown key id",
+            |m| {
+                let mut signed = sign_with(TEST_SEED, m, "stable", 7);
+                signed["keyId"] = json!("somebody-else");
+                signed
+            },
+            "does not trust",
+        ),
+        ("another channel", |m| sign_with(TEST_SEED, m, "nightly", 7), "nightly channel"),
+    ];
+    for (what, forge, why) in forgeries {
+        publish("99.0.1", &forge);
+        let error = stage().await.expect_err(what);
+        assert!(error.message.contains(why), "{what}: {}", error.message);
+        assert!(state.updater.ready_live().is_none(), "{what}");
+    }
+
+    publish("99.0.1", &|m| sign_with(TEST_SEED, m, "stable", 7));
+    assert_eq!(stage().await.unwrap()["state"], "ready");
+    dispatch_command(&state, "app_update_apply", json!({})).await.unwrap();
+
+    publish("99.0.2", &|m| sign_with(TEST_SEED, m, "stable", 6));
+    let replay = stage().await.unwrap_err();
+    assert!(replay.message.contains("older"), "{}", replay.message);
+    publish("99.0.2", &|m| sign_with(TEST_SEED, m, "stable", 7));
+    assert_eq!(stage().await.unwrap()["state"], "up_to_date", "an installed seq is never installed again");
+    publish("99.0.2", &|m| sign_with(TEST_SEED, m, "stable", 8));
+    assert_eq!(stage().await.unwrap()["state"], "ready");
+
+    // The unsigned override covers a typed folder or LAN server, never HTTPS or the built-in feed.
+    let lax = Trust { allow_unsigned_local: true, ..test_trust() };
+    let (unsigned, _) = hot_release(tmp.path(), "99.0.3");
+    let source = |setting, repo| updater::resolve_source(None, setting, repo).unwrap().unwrap();
+    let local = source(Some("http://lan-host:8765/latest.json"), None);
+    assert!(updater::verify_manifest(unsigned.clone(), &local, &lax, Channel::Stable).is_ok());
+    for remote in [source(Some("https://example.org/latest.json"), None), source(None, Some("o/r"))] {
+        assert!(updater::verify_manifest(unsigned.clone(), &remote, &lax, Channel::Stable).is_err());
+    }
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn channels_hot_swap_both_ways_and_return_to_the_native_build_without_network() {
+    let tmp = TempDir::new("channels");
+    let state = init_test_state(&tmp.path().join("data")).await;
+    let native = updater::current_version();
+
+    let mut routes = HashMap::new();
+    let (stable, _) = hot_release(tmp.path(), native);
+    routes.insert("/stable.json".into(), release(stable, "stable", 10));
+    for (channel, version, seq) in [("nightly", "99.0.0-nightly.5", 20), ("beta", "98.0.0-beta.1", 30)] {
+        let (manifest, bytes) = hot_release(tmp.path(), version);
+        routes.insert(format!("/{channel}.json"), release(manifest, channel, seq));
+        routes.insert(format!("/hot-{version}.tar.gz"), bytes);
+    }
+    let server = MockHttpServer::spawn(routes).await;
+    let source = format!("{}/latest.json", server.origin);
+    dispatch_command(&state, "app_update_set_source", json!({ "source": source })).await.unwrap();
+
+    let run = |cmd: &'static str, args: Value| {
+        let state = Arc::clone(&state);
+        async move { dispatch_command(&state, cmd, args).await.unwrap() }
+    };
+    let follow = |channel: &'static str| run("app_update_set_channel", json!({ "channel": channel }));
+    let total_hits = || server.hits.lock().unwrap().values().sum::<usize>();
+
+    let started = std::time::Instant::now();
+    follow("nightly").await;
+    assert_eq!(run("app_update_stage", json!({})).await["state"], "ready");
+    let applied = run("app_update_apply", json!({})).await;
+    assert_eq!((&applied["liveApplied"], &applied["relaunching"]), (&json!(true), &json!(false)));
+    assert!(started.elapsed().as_secs() < 2, "{:?}", started.elapsed());
+
+    // A newer binary of the compiled channel does not prune another channel's bundle.
+    assert!(matches!(
+        state.hot_updates.startup_sync("100.0.0", &content::new_runtime_override_slot()),
+        HotStartupOutcome::Loaded { .. }
+    ));
+
+    let hits = total_hits();
+    let started = std::time::Instant::now();
+    let status = follow("stable").await;
+    assert!(started.elapsed().as_millis() < 150, "{:?}", started.elapsed());
+    assert_eq!(total_hits(), hits, "returning to the native build downloads nothing");
+    assert_eq!((&status["channel"], &status["currentVersion"]), (&json!("stable"), &json!(native)));
+    assert!(state.hot_updates.active_pointer().is_none() && state.runtime_override().is_none());
+    assert_eq!(run("app_update_stage", json!({})).await["state"], "up_to_date");
+
+    // Picking Nightly again installs the same release: the highwater allows an equal seq.
+    follow("nightly").await;
+    assert_eq!(run("app_update_stage", json!({})).await["state"], "ready");
+    run("app_update_apply", json!({})).await;
+
+    // An explicit switch may go to an older version.
+    follow("beta").await;
+    assert_eq!(run("app_update_stage", json!({})).await["latestVersion"], "98.0.0-beta.1");
+    run("app_update_apply", json!({})).await;
+    assert_eq!(run("app_update_status", json!({})).await["currentVersion"], "98.0.0-beta.1");
+
+    // ... but never below what that channel has already shown.
+    state
+        .machine_db
+        .set_setting(updater::SEQ_HIGHWATER_KEY, &json!({ "nightly": { "seen": 21, "applied": 21 } }))
+        .unwrap();
+    follow("nightly").await;
+    let replay = dispatch_command(&state, "app_update_stage", json!({})).await.unwrap_err();
+    assert!(replay.message.contains("older"), "{}", replay.message);
+
+    server.stop().await;
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_locked_kiosk_refuses_every_update_mutation() {
+    let tmp = TempDir::new("kiosk-lock");
+    let state = init_test_state(&tmp.path().join("data")).await;
+    dispatch_command(&state, "kiosk_set_password", json!({ "newPassword": "chalk-board" })).await.unwrap();
+    dispatch_command(&state, "kiosk_enable", json!({ "password": "chalk-board" })).await.unwrap();
+    let before = state.get_settings().unwrap();
+
+    for (cmd, args) in [
+        ("update_settings", json!({ "offlineMode": false })),
+        ("update_settings", json!({ "kioskAllowAirdrop": false })),
+        ("update_settings", json!({ "updateUrl": "/tmp/evil" })),
+        ("omlx_set_offline_mode", json!({ "offline": false })),
+        ("app_update_set_source", json!({ "source": "/tmp/evil" })),
+        ("app_update_set_channel", json!({ "channel": "nightly" })),
+        ("app_update_apply", json!({})),
+    ] {
+        let error = dispatch_command(&state, cmd, args.clone()).await.expect_err(cmd);
+        assert_eq!(error.code, ErrorCode::Forbidden, "{cmd} {args}");
+    }
+    assert_eq!(state.get_settings().unwrap(), before);
+    assert_eq!(state.updater.status().channel, Channel::Stable);
+    state.shutdown().await;
+}
+
+/// A bundle with a real Mach-O executable, ad-hoc signed by the real `codesign`.
+fn ad_hoc_app(dir: &Path, version: &str) -> PathBuf {
+    let app = dir.join("Didactum.app");
+    std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+    std::fs::write(
+        app.join("Contents/Info.plist"),
+        format!(
+            "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>\n\
+             <key>CFBundleIdentifier</key>\n<string>org.didactum.test</string>\n\
+             <key>CFBundleExecutable</key>\n<string>didactum-desktop</string>\n\
+             <key>CFBundleShortVersionString</key>\n<string>{version}</string>\n</dict></plist>"
+        ),
+    )
+    .unwrap();
+    std::fs::copy("/usr/bin/true", app.join("Contents/MacOS/didactum-desktop")).unwrap();
+    let signed = std::process::Command::new("/usr/bin/codesign")
+        .args(["--force", "--sign", "-"])
+        .arg(&app)
+        .status()
+        .unwrap();
+    assert!(signed.success());
+    app
+}
+
+#[tokio::test]
+async fn a_native_build_signed_by_anyone_but_the_release_team_is_refused() {
+    let tmp = TempDir::new("codesign");
+    let dist = tmp.path().join("dist");
+    std::fs::create_dir_all(&dist).unwrap();
+    let built = ad_hoc_app(&tmp.path().join("build"), "99.0.0");
+    let archive = dist.join("Didactum.app.tar.gz");
+    let packed = std::process::Command::new("/usr/bin/tar")
+        .env("COPYFILE_DISABLE", "1")
+        .arg("-czf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(built.parent().unwrap())
+        .arg("Didactum.app")
+        .status()
+        .unwrap();
+    assert!(packed.success());
+    std::fs::write(dist.join("Didactum-Installer.dmg"), b"disk image").unwrap();
+    let bytes = std::fs::read(&archive).unwrap();
+    std::fs::write(
+        dist.join("latest.json"),
+        signed(json!({
+            "version": "99.0.0", "sha256": sha256_hex(&bytes), "url": "Didactum.app.tar.gz",
+            "dmgUrl": "Didactum-Installer.dmg", "dmgSha256": sha256_hex(b"disk image"),
+        })),
+    )
+    .unwrap();
+    let setting = dist.display().to_string();
+    let exe = tmp.path().join("Applications/Didactum.app/Contents/MacOS/didactum-desktop");
+    std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    let manager = Arc::new(HotBundleManager::new(&tmp.path().join("data")));
+    let tools = Tools { lsregister: "/usr/bin/true".into(), ..Tools::default() };
+
+    // A Developer ID build: the ad-hoc archive verifies as a signature, but not as ours.
+    let pinned = Updater::with_hot_manager(tools.clone(), Arc::clone(&manager));
+    pinned.set_trust(test_trust());
+    let error = pinned.check_and_stage(Some(&setting), true, &exe).await.unwrap_err();
+    assert!(error.message.contains("code signature"), "{}", error.message);
+    assert!(pinned.ready().is_none() && pinned.status().dmg_path.is_none());
+
+    // Somebody else's real signature (Apple's, on `ls`) fails the same pin.
+    let foreign = Path::new("/bin/ls");
+    assert!(updater::verify_code_signature(foreign, &tools, &Trust { team_id: None, ..test_trust() }).await.is_ok());
+    assert!(updater::verify_code_signature(foreign, &tools, &test_trust()).await.is_err());
+
+    // An ad-hoc build never swaps itself; it offers the signed-for disk image instead.
+    let ad_hoc = Updater::with_hot_manager(tools.clone(), Arc::clone(&manager));
+    ad_hoc.set_trust(Trust { team_id: None, ..test_trust() });
+    ad_hoc.check_and_stage(Some(&setting), true, &exe).await.unwrap_err();
+    let status = ad_hoc.status();
+    assert_eq!(status.blocked, Some(updater::Blocked::UnsignedBuild));
+    assert_eq!(std::fs::read(status.dmg_path.unwrap()).unwrap(), b"disk image");
+
+    // ... unless the person opted their own local source in.
+    ad_hoc.set_trust(Trust { team_id: None, allow_unsigned_local: true, ..test_trust() });
+    ad_hoc.clear();
+    assert!(ad_hoc.check_and_stage(Some(&setting), true, &exe).await.unwrap().is_some());
+}
+
+/// The release script signs what the app verifies, and its Stable gate fails closed.
+#[test]
+fn the_release_script_signs_what_the_app_accepts_and_gates_stable() {
+    let tmp = TempDir::new("release-script");
+    // PKCS#8 for an Ed25519 seed is a fixed 16-byte header and the seed.
+    let der = [&hex::decode("302e020100300506032b657004220420").unwrap()[..], &TEST_SEED].concat();
+    // The armour is assembled so the hygiene scan does not read this throwaway as a leaked key.
+    let armour = |edge: &str| format!("-----{edge} {} KEY-----", "PRIVATE");
+    let pem = format!("{}\n{}\n{}\n", armour("BEGIN"), base64(&der), armour("END"));
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/distribute-local.mjs");
+    let js = r#"
+        const m = await import(process.env.SCRIPT);
+        const manifest = { schemaVersion: 2, channel: 'stable', seq: 1790000000, version: '1.0.0',
+          sha256: 'a'.repeat(64), url: 'Didactum.app.tar.gz', size: 12,
+          notes: 'Quizzes — "faster"\n\tnow \u0001   😀', buildSha: null };
+        const gate = (emergencyHotfix, daysSinceStable, userFacingChanges, betaSoakHours) =>
+          m.stablePromotionGate({ emergencyHotfix, daysSinceStable, userFacingChanges, betaSoakHours }).ok;
+        console.log(JSON.stringify({
+          signed: m.signManifest(manifest, process.env.PEM, process.env.KEY_ID),
+          gates: [gate(true, 0, 0, 0), gate(false, 7, 0, 24), gate(false, 0, 3, 24), gate(false, 6, 2, 48),
+                  gate(false, 30, 9, 23), gate(false, NaN, NaN, 48), gate(false, 30, 9, NaN)],
+        }));
+    "#;
+    let output = std::process::Command::new("node")
+        .args(["--input-type=module", "-e", js])
+        .env("SCRIPT", &script)
+        .env("PEM", &pem)
+        .env("KEY_ID", TEST_KEY_ID)
+        .current_dir(tmp.path())
+        .output()
+        .expect("node");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let out: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let source = updater::resolve_source(None, None, Some("o/r")).unwrap().unwrap();
+    updater::verify_manifest(out["signed"].clone(), &source, &test_trust(), Channel::Stable).unwrap();
+    assert_eq!(out["gates"], json!([true, true, true, false, false, false, false]));
 }

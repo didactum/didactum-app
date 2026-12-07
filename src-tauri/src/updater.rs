@@ -2124,6 +2124,35 @@ mod tests {
         (dist, sha)
     }
 
+    /// These tests publish unsigned folder builds, which takes the local override.
+    fn local_trust() -> Trust {
+        Trust {
+            keys: Vec::new(),
+            allow_unsigned_local: true,
+            team_id: None,
+        }
+    }
+
+    fn local_updater(tools: Tools) -> Updater {
+        let updater = Updater::new(tools);
+        updater.set_trust(local_trust());
+        updater
+    }
+
+    #[test]
+    fn versions_order_by_semver_prerelease_precedence() {
+        // The chain from SemVer 2.0 section 11, then the numeric cases channels rely on.
+        let ascending = [
+            "1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta", "1.0.0-beta.2",
+            "1.0.0-beta.11", "1.0.0-rc.1", "1.0.0", "1.0.1-nightly.9", "1.0.1-nightly.10", "v1.1",
+        ];
+        for pair in ascending.windows(2) {
+            assert_eq!(compare_versions(pair[0], pair[1]), Ordering::Less, "{pair:?}");
+            assert_eq!(compare_versions(pair[1], pair[0]), Ordering::Greater, "{pair:?}");
+        }
+        assert_eq!(compare_versions("1.0.0+build.5", "1.0"), Ordering::Equal);
+    }
+
     fn folder_source(dist: &Path) -> UpdateSource {
         resolve_source(None, Some(&format!("file://{}", dist.display())), None)
             .unwrap()
@@ -2206,7 +2235,9 @@ mod tests {
     async fn offline_check_reads_a_local_folder_and_never_touches_the_network() {
         let root = TestDir::new();
         let (dist, _) = dist_folder(&root.0, "99.0.0");
-        let manifest = read_manifest(&folder_source(&dist), true).await.unwrap();
+        let manifest = read_manifest(&folder_source(&dist), true, Channel::Stable, &local_trust())
+            .await
+            .unwrap();
         assert_eq!(manifest.version, "99.0.0");
         assert!(manifest.is_newer_than(current_version()));
         assert_eq!(manifest.archive(&folder_source(&dist).manifest).unwrap(), Location::Path(dist.join("Didactum.app.tar.gz")));
@@ -2218,9 +2249,10 @@ mod tests {
             origin: SourceOrigin::Settings,
             github_repo: None,
         };
-        assert_eq!(read_manifest(&remote, true).await.unwrap_err().code, ErrorCode::Forbidden);
+        let refused = read_manifest(&remote, true, Channel::Stable, &local_trust()).await;
+        assert_eq!(refused.unwrap_err().code, ErrorCode::Forbidden);
 
-        let updater = Updater::new(stub_tools(&root.0, true));
+        let updater = local_updater(stub_tools(&root.0, true));
         let status = updater.check(Some("https://updates.invalid/latest.json"), true).await.unwrap();
         assert_eq!((status.state, status.blocked), ("blocked", Some(Blocked::OfflineMode)));
     }
@@ -2261,7 +2293,7 @@ mod tests {
         fake_app(&app, current_version(), "#!/bin/sh\nexit 0\n");
         let exe = app.join("Contents/MacOS/didactum-desktop");
 
-        let updater = Updater::new(stub_tools(&root.0, true));
+        let updater = local_updater(stub_tools(&root.0, true));
         let setting = format!("file://{}", dist.display());
         let staged = updater.check_and_stage(Some(&setting), true, &exe).await.unwrap().unwrap();
         assert_eq!(staged.staging_dir, root.0.join("Applications/.Didactum.app.new-99.0.0"));
@@ -2283,42 +2315,41 @@ mod tests {
         fake_app(&app, current_version(), "#!/bin/sh\nexit 0\n");
         let staging = root.0.join("Applications/.Didactum.app.new-99.0.0");
         let source = folder_source(&dist);
-        let manifest = read_manifest(&source, true).await.unwrap();
+        let trust = local_trust();
+        let manifest = read_manifest(&source, true, Channel::Stable, &trust).await.unwrap();
 
         let tampered = Manifest { sha256: sha.chars().rev().collect(), ..manifest.clone() };
-        let error = stage(&source, &tampered, true, &app, &stub_tools(&root.0, true)).await.unwrap_err();
+        let error = stage(&source, &tampered, true, &app, &stub_tools(&root.0, true), &trust).await.unwrap_err();
         assert!(error.message.contains("SHA-256"), "{}", error.message);
         assert!(!staging.exists());
 
-        let error = stage(&source, &manifest, true, &app, &stub_tools(&root.0, false)).await.unwrap_err();
+        let error = stage(&source, &manifest, true, &app, &stub_tools(&root.0, false), &trust).await.unwrap_err();
         assert!(error.message.contains("signature"), "{}", error.message);
         assert!(!staging.exists());
 
         let mislabelled = Manifest { version: "98.0.0".into(), ..manifest };
-        let error = stage(&source, &mislabelled, true, &app, &stub_tools(&root.0, true)).await.unwrap_err();
+        let error = stage(&source, &mislabelled, true, &app, &stub_tools(&root.0, true), &trust).await.unwrap_err();
         assert!(error.message.contains("99.0.0"), "{}", error.message);
     }
 
     #[tokio::test]
-    async fn a_release_without_latest_json_is_read_from_its_archive_asset() {
-        let release = serde_json::json!({
-            "tag_name": "v2.0.0", "body": "notes",
-            "assets": [{ "name": "Didactum.app.tar.gz", "size": 10,
-                         "digest": format!("sha256:{}", "a".repeat(64)),
-                         "browser_download_url": "https://example.org/d/Didactum.app.tar.gz" }]
-        });
-        let manifest = manifest_from_release(&release, |_| async { unreachable!() }).await.unwrap();
-        assert_eq!((manifest.version.as_str(), manifest.size), ("2.0.0", Some(10)));
-        assert_eq!(manifest.url, "https://example.org/d/Didactum.app.tar.gz");
-
-        let with_manifest = serde_json::json!({ "assets": [{ "name": "latest.json",
-            "browser_download_url": "https://example.org/d/latest.json" }] });
-        let manifest = manifest_from_release(&with_manifest, |url| async move {
-            assert_eq!(url, "https://example.org/d/latest.json");
+    async fn the_github_fallback_reads_the_channel_release() {
+        assert_eq!(
+            channel_release_api("o/r", Channel::Beta),
+            "https://api.github.com/repos/o/r/releases/tags/channel-beta"
+        );
+        let release = serde_json::json!({ "assets": [
+            { "name": "latest.json", "browser_download_url": "https://example.org/d/latest.json" },
+            { "name": "beta.json", "browser_download_url": "https://example.org/d/beta.json" },
+        ] });
+        let (value, base) = manifest_from_release(&release, Channel::Beta, |url| async move {
+            assert_eq!(url, "https://example.org/d/beta.json");
             Ok(serde_json::json!({ "version": "2.0.1", "sha256": "b".repeat(64), "url": "Didactum.app.tar.gz" }))
         })
         .await
         .unwrap();
+        let mut manifest = Manifest::parse(value).unwrap();
+        manifest.absolutize(&base).unwrap();
         assert_eq!(manifest.url, "https://example.org/d/Didactum.app.tar.gz");
     }
 
@@ -2443,6 +2474,8 @@ mod tests {
                 bundle_dir,
                 entry_js: "assets/index.js".to_string(),
                 entry_css: None,
+                release: None,
+                reset_to_native: false,
             };
             hot.activate_staged(&staged, &runtime_slot).unwrap();
         };

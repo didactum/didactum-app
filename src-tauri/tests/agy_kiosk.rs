@@ -169,9 +169,9 @@ exit 0
     .expect_err("offline mode must block selecting agy");
     assert_eq!(offline_err.code, ErrorCode::Forbidden);
 
-    // Disable offline mode, keep Kiosk Mode active.
-    dispatch_command(&state, "update_settings", json!({ "offlineMode": false }))
-        .await
+    // Offline mode was turned off before the lock (a locked Kiosk refuses that change).
+    state
+        .set_setting("offline_mode", &json!(false))
         .expect("turn off offline mode");
     assert!(state.kiosk.is_active(), "kiosk remains active");
 

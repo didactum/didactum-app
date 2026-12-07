@@ -1711,6 +1711,11 @@ mod silent_updates {
             plutil: "/usr/bin/plutil".into(),
             lsregister: "/usr/bin/true".into(),
         });
+        // An unsigned folder build on an ad-hoc binary needs the local override.
+        state.updater.set_trust(updater::Trust {
+            allow_unsigned_local: true,
+            ..updater::Trust::default()
+        });
         let app = root.join("Applications/Didactum.app");
         fake_app(&app, updater::current_version());
         let exe = app.join("Contents/MacOS/didactum-desktop");
