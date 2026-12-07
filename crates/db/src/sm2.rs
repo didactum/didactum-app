@@ -7,6 +7,8 @@ use crate::error::DbError;
 
 pub const EASE_FLOOR: f64 = 1.3;
 pub const SECONDS_PER_DAY: i64 = 86_400;
+/// Longest gap between reviews (100 years). Unbounded, the 22nd straight `Easy` overflows `due_at`.
+pub const MAX_INTERVAL_DAYS: i64 = 36_500;
 
 /// Input payload for creating a flashcard via [`DidactumDb::add_flashcards`].
 #[derive(Debug, Clone)]
@@ -40,7 +42,8 @@ fn sm2_ease_delta(quality: i32) -> f64 {
     0.1 - d * (0.08 + d * 0.02)
 }
 
-/// Pure classic SM-2 transition with an ease factor floor of `1.3`.
+/// Pure classic SM-2 transition with an ease factor floor of `1.3` and intervals of at most
+/// [`MAX_INTERVAL_DAYS`]. Out-of-range stored state is pulled back into range, not propagated.
 pub fn compute_sm2(
     ease_factor: f64,
     interval_days: i64,
@@ -49,12 +52,16 @@ pub fn compute_sm2(
     rating: FlashcardRating,
     now: i64,
 ) -> Sm2Step {
+    let ease_factor = if ease_factor.is_finite() { ease_factor.max(EASE_FLOOR) } else { 2.5 };
+    let interval_days = interval_days.clamp(0, MAX_INTERVAL_DAYS);
+    let repetitions = repetitions.max(0);
+    let lapses = lapses.max(0);
     let (next_ease, next_interval, next_reps, next_lapses) = match rating {
         FlashcardRating::Again => (
             (ease_factor + sm2_ease_delta(1)).max(EASE_FLOOR),
             1,
             0,
-            lapses + 1,
+            lapses.saturating_add(1),
         ),
         FlashcardRating::Hard => {
             let interval = match repetitions {
@@ -67,7 +74,7 @@ pub fn compute_sm2(
             (
                 (ease_factor + sm2_ease_delta(3)).max(EASE_FLOOR),
                 interval,
-                repetitions + 1,
+                repetitions.saturating_add(1),
                 lapses,
             )
         }
@@ -80,7 +87,7 @@ pub fn compute_sm2(
             (
                 (ease_factor + sm2_ease_delta(4)).max(EASE_FLOOR),
                 interval,
-                repetitions + 1,
+                repetitions.saturating_add(1),
                 lapses,
             )
         }
@@ -95,18 +102,19 @@ pub fn compute_sm2(
             (
                 (ease_factor + sm2_ease_delta(5)).max(EASE_FLOOR),
                 interval,
-                repetitions + 1,
+                repetitions.saturating_add(1),
                 lapses,
             )
         }
     };
 
+    let next_interval = next_interval.min(MAX_INTERVAL_DAYS);
     Sm2Step {
         ease_factor: next_ease,
         interval_days: next_interval,
         repetitions: next_reps,
         lapses: next_lapses,
-        due_at: now + next_interval * SECONDS_PER_DAY,
+        due_at: now.saturating_add(next_interval * SECONDS_PER_DAY),
     }
 }
 
