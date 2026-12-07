@@ -2888,13 +2888,19 @@ S((host, port), H).serve_forever()
             );
         }
 
-        // Invalid model-name guard rejects empty and control characters.
-        dispatch_command(&state, "omlx_set_active_model", json!({ "modelId": "" }))
+        // Invalid model-name guard rejects empty and control characters with InvalidInput / BadRequest.
+        assert!(matches!(
+            state.omlx.set_active_model("").await,
+            Err(omlx::OmlxError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            state.omlx.set_active_model("bad\nmodel").await,
+            Err(omlx::OmlxError::InvalidInput(_))
+        ));
+        let ctrl_err = dispatch_command(&state, "omlx_set_active_model", json!({ "modelId": "bad\nmodel" }))
             .await
             .unwrap_err();
-        dispatch_command(&state, "omlx_set_active_model", json!({ "modelId": "bad\nmodel" }))
-            .await
-            .unwrap_err();
+        assert_eq!(ctrl_err.code, protocol::ErrorCode::BadRequest, "{ctrl_err}");
 
         // Model sitting only in Didactum's private models_dir (absent from external oMLX) surfaces actionable error.
         let disjoint = dispatch_command(
