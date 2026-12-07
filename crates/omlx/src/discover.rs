@@ -4,7 +4,7 @@
 //! ports so Didactum uses an existing oMLX + Inkling installation instead of
 //! prompting the user to install or re-download weights.
 
-use std::path::PathBuf;
+use std::path::Path;
 use std::time::Duration;
 
 use http::Method;
@@ -15,19 +15,41 @@ use crate::http::Server;
 const PROBE_TIMEOUT: Duration = Duration::from_millis(600);
 
 /// An already-running oMLX endpoint discovered in the host environment.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DiscoveredServer {
     pub base_url: String,
+    /// The key the server accepted, or the first candidate when it accepted none.
     pub api_key: Option<String>,
     pub source: String,
 }
 
+impl std::fmt::Debug for DiscoveredServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiscoveredServer")
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("source", &self.source)
+            .finish()
+    }
+}
+
 /// One candidate endpoint to probe during discovery.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DiscoveryCandidate {
     pub base_url: String,
-    pub api_key: Option<String>,
+    /// Keys to try against `/v1/models`, in order. No key at all is always tried last.
+    pub api_keys: Vec<String>,
     pub source: String,
+}
+
+impl std::fmt::Debug for DiscoveryCandidate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiscoveryCandidate")
+            .field("base_url", &self.base_url)
+            .field("api_keys", &self.api_keys.len())
+            .field("source", &self.source)
+            .finish()
+    }
 }
 
 /// Whether `DIDACTUM_DISABLE_AUTODISCOVER` disables loopback port probing.
@@ -49,31 +71,17 @@ pub async fn discover_running_omlx() -> Option<DiscoveredServer> {
         return None;
     }
 
-    let env_key = read_env_api_key();
-    let lan_key = read_lan_key_file();
-    let fallback_key = env_key.clone().or(lan_key);
-
+    let api_keys = local_api_keys();
+    let candidate = |port: u16, what: &str| DiscoveryCandidate {
+        base_url: format!("http://127.0.0.1:{port}"),
+        api_keys: api_keys.clone(),
+        source: format!("{what} (127.0.0.1:{port})"),
+    };
     let mut candidates = vec![
-        DiscoveryCandidate {
-            base_url: "http://127.0.0.1:8094".to_string(),
-            api_key: fallback_key.clone(),
-            source: "local oMLX router (127.0.0.1:8094)".to_string(),
-        },
-        DiscoveryCandidate {
-            base_url: "http://127.0.0.1:8000".to_string(),
-            api_key: fallback_key.clone(),
-            source: "running oMLX (127.0.0.1:8000)".to_string(),
-        },
-        DiscoveryCandidate {
-            base_url: "http://127.0.0.1:8092".to_string(),
-            api_key: fallback_key,
-            source: "running oMLX (127.0.0.1:8092)".to_string(),
-        },
-        DiscoveryCandidate {
-            base_url: "http://127.0.0.1:18420".to_string(),
-            api_key: env_key,
-            source: "running oMLX (127.0.0.1:18420)".to_string(),
-        },
+        candidate(8094, "local oMLX router"),
+        candidate(8000, "running oMLX"),
+        candidate(8092, "running oMLX"),
+        candidate(18420, "running oMLX"),
     ];
     // Preserve order and avoid duplicate URLs.
     candidates.dedup_by(|a, b| a.base_url == b.base_url);
@@ -91,17 +99,91 @@ pub async fn probe_candidates(candidates: &[DiscoveryCandidate]) -> Option<Disco
         }
         let server = Server {
             base_url: base_url.clone(),
-            api_key: cand.api_key.clone(),
+            api_key: cand.api_keys.first().cloned(),
         };
         if looks_like_omlx(&server).await {
+            let api_key = accepted_api_key(&base_url, &cand.api_keys).await;
             return Some(DiscoveredServer {
                 base_url,
-                api_key: cand.api_key.clone(),
+                api_key,
                 source: cand.source.clone(),
             });
         }
     }
     None
+}
+
+/// The first of `keys` (then no key at all) that `/v1/models` does not refuse.
+///
+/// A server that refuses every key is still returned by discovery, with the first key, so
+/// the supervisor reports the rejection (`Auth401`) instead of pretending nothing is there.
+async fn accepted_api_key(base_url: &str, keys: &[String]) -> Option<String> {
+    let tries = keys.iter().cloned().map(Some).chain(std::iter::once(None));
+    for key in tries {
+        let server = Server {
+            base_url: base_url.to_string(),
+            api_key: key.clone(),
+        };
+        match server
+            .call_within(Method::GET, "/v1/models", None, PROBE_TIMEOUT)
+            .await
+        {
+            Ok((401 | 403, _)) => continue,
+            // Accepted, or a server that does not guard `/v1/models`: auth is not the issue.
+            _ => return key,
+        }
+    }
+    keys.first().cloned()
+}
+
+/// Keys an oMLX on this Mac may expect, most explicit first: the environment, then what
+/// oMLX.app saved in its settings, then a shared key file.
+pub fn local_api_keys() -> Vec<String> {
+    let mut keys: Vec<String> = read_env_api_key().into_iter().collect();
+    if let Some(home) = dirs::home_dir() {
+        keys.extend(api_keys_in_home(&home));
+    }
+    dedup_keys(keys)
+}
+
+/// Keys found under `home`: `auth.api_key` (or a top-level `api_key`) in oMLX's
+/// `settings.json`, then `~/.omlx/lan.key`.
+pub fn api_keys_in_home(home: &Path) -> Vec<String> {
+    let mut keys = Vec::new();
+    for settings in [
+        home.join(".omlx/settings.json"),
+        home.join("Library/Application Support/oMLX/settings.json"),
+    ] {
+        keys.extend(read_settings_key(&settings));
+    }
+    keys.extend(read_key_file(&home.join(".omlx/lan.key")));
+    dedup_keys(keys)
+}
+
+fn read_settings_key(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let settings: Value = serde_json::from_slice(&bytes).ok()?;
+    let key = [&settings["auth"]["api_key"], &settings["api_key"]]
+        .into_iter()
+        .find_map(|v| v.as_str().map(str::trim).filter(|k| !k.is_empty()))
+        .map(str::to_string);
+    key
+}
+
+fn read_key_file(path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn dedup_keys(keys: Vec<String>) -> Vec<String> {
+    let mut seen = Vec::with_capacity(keys.len());
+    for key in keys {
+        if !seen.contains(&key) {
+            seen.push(key);
+        }
+    }
+    seen
 }
 
 /// Check explicit environment overrides (`DIDACTUM_OMLX_URL`, `OMLX_BASE_URL`, `OMLX_URL`).
@@ -136,14 +218,6 @@ fn read_env_api_key() -> Option<String> {
         }
     }
     None
-}
-
-fn read_lan_key_file() -> Option<String> {
-    let home = dirs::home_dir()?;
-    let path: PathBuf = home.join(".omlx/lan.key");
-    let raw = std::fs::read_to_string(path).ok()?;
-    let trimmed = raw.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 fn normalize_base_url(raw: &str) -> String {
@@ -281,12 +355,12 @@ mod tests {
         let found = probe_candidates(&[
             DiscoveryCandidate {
                 base_url: format!("http://127.0.0.1:{random_port}"),
-                api_key: None,
+                api_keys: Vec::new(),
                 source: "unrelated".to_string(),
             },
             DiscoveryCandidate {
                 base_url: format!("http://127.0.0.1:{omlx_port}"),
-                api_key: None,
+                api_keys: Vec::new(),
                 source: "local oMLX router".to_string(),
             },
         ])
@@ -349,17 +423,17 @@ mod tests {
         let found = probe_candidates(&[
             DiscoveryCandidate {
                 base_url: format!("http://127.0.0.1:{stalled_port}"),
-                api_key: None,
+                api_keys: Vec::new(),
                 source: "stalled".to_string(),
             },
             DiscoveryCandidate {
                 base_url: format!("http://127.0.0.1:{auth_port}"),
-                api_key: Some("wrong-key".to_string()),
+                api_keys: vec!["wrong-key".to_string()],
                 source: "bad-auth".to_string(),
             },
             DiscoveryCandidate {
                 base_url: format!("http://127.0.0.1:{auth_port}"),
-                api_key: Some("good-key".to_string()),
+                api_keys: vec!["good-key".to_string()],
                 source: "good-auth".to_string(),
             },
         ])
@@ -374,7 +448,7 @@ mod tests {
             spawn_one_shot_http(vec![("/health", 503, r#"{"status":"loading"}"#)]).await;
         let loading = probe_candidates(&[DiscoveryCandidate {
             base_url: format!("http://127.0.0.1:{loading_port}/v1/"),
-            api_key: None,
+            api_keys: Vec::new(),
             source: "cold-boot-loading".to_string(),
         }])
         .await
@@ -388,11 +462,33 @@ mod tests {
         .await;
         let fallback = probe_candidates(&[DiscoveryCandidate {
             base_url: format!("http://127.0.0.1:{openai_port}"),
-            api_key: None,
+            api_keys: Vec::new(),
             source: "openai-fallback".to_string(),
         }])
         .await
         .expect("generic ok + OpenAI /v1/models list must match");
         assert_eq!(fallback.source, "openai-fallback");
+    }
+
+    #[test]
+    fn reads_omlx_app_keys_from_settings_then_key_file() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let write = |rel: &str, body: &str| {
+            let path = home.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        assert!(api_keys_in_home(home).is_empty());
+
+        write(".omlx/settings.json", r#"{"version":1,"auth":{"api_key":" sk-app "}}"#);
+        write("Library/Application Support/oMLX/settings.json", r#"{"api_key":"sk-support"}"#);
+        write(".omlx/lan.key", "sk-app\n");
+        assert_eq!(api_keys_in_home(home), ["sk-app", "sk-support"]);
+
+        // A null key (scrubbed, or never set) and a broken file are no key at all.
+        write(".omlx/settings.json", r#"{"auth":{"api_key":null}}"#);
+        write("Library/Application Support/oMLX/settings.json", "{not json");
+        assert_eq!(api_keys_in_home(home), ["sk-app"]);
     }
 }

@@ -1244,3 +1244,114 @@ async fn set_active_model_restarts_managed_omlx_when_reload_returns_401() {
 
     sup.stop().await.unwrap();
 }
+
+/* ---- Issue #64: an oMLX.app someone else runs, with or without an API key ---- */
+
+/// A running oMLX.app on loopback, discovered the way Didactum finds one, with the keys
+/// `home` holds (`~/.omlx/settings.json`, ...) and `extra` tried first.
+async fn discovered_external(
+    server: &Server,
+    home: &Path,
+    extra: &[&str],
+) -> (OmlxSupervisor, std::sync::Arc<std::sync::Mutex<Vec<omlx::OmlxFault>>>, tempfile::TempDir) {
+    server.json("/health", json!({"status": "healthy", "default_model": "Qwen4-35B-A3B-4bit"}));
+    server.json(
+        "/v1/models/status",
+        json!({"models": [{"id": "Qwen4-35B-A3B-4bit", "loaded": true}]}),
+    );
+    server.json("/v1/models", json!({"object": "list", "data": [{"id": "Qwen4-35B-A3B-4bit"}]}));
+    let mut api_keys: Vec<String> = extra.iter().map(|k| k.to_string()).collect();
+    api_keys.extend(omlx::api_keys_in_home(home));
+    let root = tempfile::tempdir().unwrap();
+    let mut config = OmlxConfig::new(root.path().join("omlx"), root.path().join("models"));
+    config.auto_discover = true;
+    let supervisor = OmlxSupervisor::new(config).with_discovery_candidates(vec![
+        omlx::DiscoveryCandidate {
+            base_url: server.url.clone(),
+            api_keys,
+            source: "running oMLX".into(),
+        },
+    ]);
+    let faults = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = faults.clone();
+    supervisor.set_fault_observer(std::sync::Arc::new(move |f| sink.lock().unwrap().push(f)));
+    (supervisor, faults, root)
+}
+
+fn omlx_settings(home: &Path, settings: Value) {
+    std::fs::create_dir_all(home.join(".omlx")).unwrap();
+    std::fs::write(home.join(".omlx/settings.json"), settings.to_string()).unwrap();
+}
+
+#[tokio::test]
+async fn external_omlx_keyed_in_its_settings_authenticates_by_itself() {
+    let home = tempfile::tempdir().unwrap();
+    omlx_settings(home.path(), json!({"version": 1, "auth": {"api_key": "sk-omlx-app"}}));
+    std::fs::write(home.path().join(".omlx/lan.key"), "some-other-key\n").unwrap();
+    let server = Server::start().await;
+    server.require_bearer("sk-omlx-app");
+    // A stale environment key is tried first and refused; the settings key is adopted.
+    let (supervisor, faults, _root) =
+        discovered_external(&server, home.path(), &["stale-env-key"]).await;
+
+    let status = supervisor.refresh_health().await;
+    assert!(status.running && status.last_error.is_none(), "{status:?}");
+    assert_eq!(status.active_model.as_deref(), Some("Qwen4-35B-A3B-4bit"));
+    assert_eq!(supervisor.api_key().as_deref(), Some("sk-omlx-app"));
+    assert!(faults.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn keyless_external_omlx_is_sent_no_bearer() {
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::start().await;
+    let (supervisor, faults, _root) = discovered_external(&server, home.path(), &[]).await;
+
+    let status = supervisor.refresh_health().await;
+    assert!(status.running && status.last_error.is_none(), "{status:?}");
+    assert_eq!(supervisor.api_key(), None);
+    assert!(faults.lock().unwrap().is_empty());
+    let heads = server.heads.lock().unwrap();
+    assert!(!heads.is_empty());
+    assert!(heads.iter().all(|h| !h.contains("authorization:")), "{heads:?}");
+}
+
+#[tokio::test]
+async fn external_omlx_refusing_every_key_reports_auth401_with_a_way_out() {
+    let home = tempfile::tempdir().unwrap();
+    omlx_settings(home.path(), json!({"api_key": "sk-old"}));
+    let server = Server::start().await;
+    server.require_bearer("sk-current");
+    let (supervisor, faults, _root) = discovered_external(&server, home.path(), &[]).await;
+
+    let status = supervisor.refresh_health().await;
+    // Found, not hidden: the learner sees the server and what to do about the key.
+    assert_eq!(status.base_url.as_deref(), Some(server.url.as_str()));
+    assert_eq!(status.last_error.as_deref(), Some(omlx::EXTERNAL_KEY_REJECTED));
+    assert!(status.last_error.unwrap().contains("auth.api_key"));
+    assert!(matches!(faults.lock().unwrap().as_slice(), [omlx::OmlxFault::Auth401]));
+
+    // Reported once, not on every poll.
+    supervisor.refresh_health().await;
+    assert_eq!(faults.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_key_the_user_enters_overrides_discovery() {
+    let home = tempfile::tempdir().unwrap();
+    omlx_settings(home.path(), json!({"auth": {"api_key": "sk-old"}}));
+    let server = Server::start().await;
+    server.require_bearer("sk-entered");
+    let (supervisor, _faults, _root) = discovered_external(&server, home.path(), &[]).await;
+    assert!(supervisor.refresh_health().await.last_error.is_some());
+
+    supervisor.set_external_api_key(Some("  sk-entered \n".into()));
+    let status = supervisor.refresh_health().await;
+    assert!(status.running && status.last_error.is_none(), "{status:?}");
+    assert_eq!(supervisor.api_key().as_deref(), Some("sk-entered"));
+    assert!(supervisor.has_user_api_key());
+
+    // Clearing it goes back to what discovery found.
+    supervisor.set_external_api_key(Some("   ".into()));
+    assert_eq!(supervisor.api_key().as_deref(), Some("sk-old"));
+}

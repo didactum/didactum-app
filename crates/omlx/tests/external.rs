@@ -110,7 +110,7 @@ async fn late_rediscovery_picks_up_server_started_after_launch() {
     let supervisor = OmlxSupervisor::new(config).with_discovery_candidates(vec![
         omlx::DiscoveryCandidate {
             base_url: server.url.clone(),
-            api_key: None,
+            api_keys: Vec::new(),
             source: "late oMLX".to_string(),
         },
     ]);

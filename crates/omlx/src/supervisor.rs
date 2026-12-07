@@ -249,6 +249,8 @@ fn read_log_tail(path: &Path, max_lines: usize) -> Vec<String> {
 /// Marks keys this supervisor minted, so only those are ever scrubbed from disk.
 const KEY_PREFIX: &str = "didactum-";
 const KEY_REJECTED: &str = "oMLX rejected the API key";
+/// What to do about it when the server is someone else's oMLX.
+pub const EXTERNAL_KEY_REJECTED: &str = "oMLX rejected the API key. Enter the key your oMLX expects in Settings \u{2192} On-Device AI \u{2192} oMLX API key; oMLX keeps it in ~/.omlx/settings.json (auth.api_key).";
 const MODEL_LOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const QWEN4_MIN_OMLX_VERSION: &str = "0.8.0";
 const QWEN4_MIN_VERSION_HINT: &str =
@@ -339,6 +341,8 @@ struct State {
     ever_started: bool,
     /// The user stopped the server: the self-heal loop leaves it alone until `start`.
     stopped_by_user: bool,
+    /// A key the user entered for an external oMLX. Wins over every discovered key.
+    user_api_key: Option<String>,
 }
 
 impl State {
@@ -577,14 +581,41 @@ impl OmlxSupervisor {
     /// Bearer key for `base_url`. For a managed server it lives only in memory
     /// and changes at every launch.
     pub fn api_key(&self) -> Option<String> {
-        if self.configured_external_url().is_some() {
-            return self.inner.config.external_api_key.clone();
-        }
         let state = self.state();
+        if self.configured_external_url().is_some() {
+            return state
+                .user_api_key
+                .clone()
+                .or_else(|| self.inner.config.external_api_key.clone());
+        }
         if let Some(discovered) = &state.discovered {
-            return discovered.api_key.clone();
+            return state
+                .user_api_key
+                .clone()
+                .or_else(|| discovered.api_key.clone());
         }
         state.api_key.clone()
+    }
+
+    /// Use `key` for an external oMLX (configured or discovered), in place of any key found
+    /// on this Mac. `None` or blank goes back to discovery. A managed server keeps its own.
+    /// Takes effect at the next `refresh_health`.
+    pub fn set_external_api_key(&self, key: Option<String>) {
+        let mut state = self.state();
+        state.user_api_key = key
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty());
+        if matches!(
+            state.last_error.as_deref(),
+            Some(KEY_REJECTED | EXTERNAL_KEY_REJECTED)
+        ) {
+            state.last_error = None;
+        }
+    }
+
+    /// Whether the user entered a key for an external oMLX.
+    pub fn has_user_api_key(&self) -> bool {
+        self.state().user_api_key.is_some()
     }
 
     fn server(&self) -> Option<Server> {
@@ -912,6 +943,8 @@ impl OmlxSupervisor {
             return;
         }
         let mut health_default_model: Option<String> = None;
+        // Health clears `last_error` below; a rejection already reported stays reported.
+        let previous_error = state.last_error.clone();
         match health {
             Health::Ready {
                 default_model,
@@ -949,8 +982,9 @@ impl OmlxSupervisor {
         }
         let mut key_newly_rejected = false;
         if let Some(Ok((401 | 403, _))) = listing {
-            key_newly_rejected = state.last_error.as_deref() != Some(KEY_REJECTED);
-            state.last_error = Some(KEY_REJECTED.into());
+            let rejected = if external { EXTERNAL_KEY_REJECTED } else { KEY_REJECTED };
+            key_newly_rejected = previous_error.as_deref() != Some(rejected);
+            state.last_error = Some(rejected.into());
         } else if let Some(models) = status_models.filter(|m| !m.is_empty()) {
             state.loaded_models = models;
             if let Some(all) = all_status_models.filter(|m| !m.is_empty()) {
@@ -1025,6 +1059,7 @@ impl OmlxSupervisor {
         {
             return false;
         }
+        // A key the user entered wins in `api_key`, whatever discovery settles on.
         let found = match &self.discovery_candidates {
             Some(candidates) => probe_candidates(candidates).await,
             None => discover_running_omlx().await,
