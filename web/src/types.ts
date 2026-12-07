@@ -396,6 +396,8 @@ export interface AirDropArrival {
   viaAirdrop?: boolean;
 }
 
+export type UpdateChannel = 'stable' | 'beta' | 'nightly';
+
 /** The app's own update, staged quietly while the learner studies. */
 export interface AppUpdateStatus {
   state: 'idle' | 'up_to_date' | 'available' | 'staging' | 'ready' | 'blocked' | 'error';
@@ -404,10 +406,14 @@ export interface AppUpdateStatus {
   notes?: string;
   source?: string;
   sourceOrigin?: 'env' | 'settings' | 'default';
-  blocked?: 'no_source' | 'offline_mode' | 'dev_build' | 'read_only_volume' | 'needs_user_applications_fallback' | 'kiosk_active';
+  blocked?: 'no_source' | 'offline_mode' | 'dev_build' | 'read_only_volume' | 'needs_user_applications_fallback' | 'kiosk_active' | 'unsigned_build';
   message?: string;
   mode?: 'live' | 'native';
   liveReady?: boolean;
+  /** The release channel this Mac follows. */
+  channel?: UpdateChannel;
+  /** A verified disk image to install by hand, when the app cannot swap itself. */
+  dmgPath?: string;
 }
 
 export interface AppUpdateReady {

@@ -6,7 +6,7 @@ import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText, subscribeEvents } from '../api';
 import type { LibraryFilter, SmartView } from '../components/NavRail';
 import { notify } from '../components/ui';
-import type { AppUpdateReady, AppUpdateStatus, HotUpdateApplied } from '../types';
+import type { AppUpdateReady, AppUpdateStatus, HotUpdateApplied, UpdateChannel } from '../types';
 
 export const HOT_RELOAD_STATE_KEY = 'didactum.hotReloadState';
 export const UPDATE_CHECK_INTERVAL_MS = 15 * 60_000;
@@ -24,6 +24,19 @@ let stageCheckInFlight = false;
 const autoAppliedVersions = new Set<string>();
 const streamingOwners = new Set<symbol>();
 const streamingIdleListeners = new Set<() => void>();
+const channelListeners = new Set<() => void>();
+
+/**
+ * Follow another release channel, then fetch what it publishes. A live bundle applies by itself
+ * through the mounted hook; a native build waits for a restart as usual.
+ */
+export async function switchUpdateChannel(channel: UpdateChannel): Promise<AppUpdateStatus> {
+  await call<AppUpdateStatus>('app_update_set_channel', { channel });
+  // What was ready belonged to the old channel, and a version may be installed a second time.
+  autoAppliedVersions.clear();
+  for (const listener of [...channelListeners]) listener();
+  return call<AppUpdateStatus>('app_update_stage');
+}
 
 const isAnyStreaming = (local?: boolean): boolean => Boolean(local) || streamingOwners.size > 0;
 
@@ -150,6 +163,14 @@ export function useAppUpdate(opts?: { isStreaming?: boolean }) {
         stageCheckInFlight = false;
         autoAppliedVersions.clear();
       }
+    };
+  }, []);
+
+  useEffect(() => {
+    const forget = () => setUpdate(null);
+    channelListeners.add(forget);
+    return () => {
+      channelListeners.delete(forget);
     };
   }, []);
 
