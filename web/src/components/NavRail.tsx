@@ -71,8 +71,6 @@ export interface NavRailProps {
   subjects: Subject[];
   conversations: Conversation[];
   activeConversationId: string | null;
-  /** The loaded model's family (`Qwen4`), or `Tutor`. */
-  tutorName: string;
   onFilter: (filter: LibraryFilter) => void;
   onSearch: () => void;
   onNewChat: () => void;
@@ -204,7 +202,10 @@ export function NavRail(props: NavRailProps) {
             />
           )}
           {props.subjects.length === 0 && adding === null && (
-            <p class="rail-hint">{t('nav.subjectsHint', { tutor: props.tutorName })}</p>
+            <button type="button" class="rail-item subtle" onClick={() => setAdding('')}>
+              <Icon name="plus" size={13} />
+              <span>{t('nav.addSubject')}</span>
+            </button>
           )}
           <ul class="rail-list">
             {props.subjects.map((subject) => {

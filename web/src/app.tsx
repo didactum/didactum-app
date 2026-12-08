@@ -895,7 +895,6 @@ function Studio(props: StudioProps) {
         subjects={subjects}
         conversations={chat.conversations}
         activeConversationId={chat.activeId}
-        tutorName={tutorName}
         onFilter={applyFilter}
         onSearch={() => setSearching(true)}
         onNewChat={newChat}

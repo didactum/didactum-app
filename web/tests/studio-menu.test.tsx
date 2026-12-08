@@ -768,7 +768,7 @@ describe('the Studio menu', () => {
     const agy = buttons(root.querySelector('.studio-providers')!).find((b) => b.textContent === 'agy')!;
     expect(agy.disabled).toBe(true);
     expect(agy.title).toContain('Strict Offline Mode');
-    expect(menu()!.textContent).toContain('cloud tutors are paused');
+    expect(menu()!.textContent).toContain('Cloud tutors are off');
     expect(menu()!.querySelector('.studio-efforts')).toBeNull();
   });
 

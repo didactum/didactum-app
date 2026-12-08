@@ -143,7 +143,7 @@ describe('turning Kiosk Mode on', () => {
     await act(() => void root.querySelector('dialog')!.dispatchEvent(new Event('cancel', { cancelable: true })));
     expect(onClose).not.toHaveBeenCalled();
 
-    const go = buttonNamed(/Continue into Kiosk/)!;
+    const go = buttonNamed(/^Enter Kiosk Mode$/)!;
     expect(go.disabled).toBe(true);
     await click(input('input[type=checkbox]'));
     await click(go);
@@ -165,7 +165,7 @@ describe('turning Kiosk Mode on', () => {
     await click(buttonNamed(/Create password/));
     await flush();
     await click(input('input[type=checkbox]'));
-    await click(buttonNamed(/Continue into Kiosk/));
+    await click(buttonNamed(/^Enter Kiosk Mode$/));
     await flush();
     expect(root.querySelector('[role=alert]')!.textContent).toContain('failed to enter macOS kiosk lock');
     expect(call.mock.calls.filter(([cmd]) => cmd === 'kiosk_enable')).toHaveLength(1);

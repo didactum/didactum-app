@@ -1,8 +1,8 @@
-// First-run and on-demand interactive walkthrough. Calm, visual, skippable, 100% offline.
+// First-run and on-demand walkthrough.
 
 import { useEffect, useState } from 'preact/hooks';
 import { readPref, writePref } from '../lib/prefs';
-import { BrandMark, Icon, type IconName } from './Icons';
+import { BrandMark, Icon } from './Icons';
 import { IconButton, Modal } from './ui';
 
 export const WALKTHROUGH_PREF_KEY = 'walkthrough.v1';
@@ -17,65 +17,34 @@ export function markWalkthroughSeen(): void {
 
 interface TourStep {
   id: string;
-  eyebrow: string;
   title: string;
   body: string;
-  icon: IconName;
-  highlights: { icon: IconName; label: string }[];
   visual: 'studio' | 'local-ai' | 'cast' | 'kiosk';
 }
 
 const TOUR_STEPS: TourStep[] = [
   {
     id: 'studio',
-    eyebrow: 'Interactive Study Studio',
-    title: 'Understand every idea, not just the answer',
-    body: 'Ask a question or drop in a worksheet, photo, PDF, or slide deck. Didactum builds interactive visual lessons, quizzes, and flashcards filed into a searchable library.',
-    icon: 'lesson',
-    highlights: [
-      { icon: 'search', label: '⌘K Instant Search' },
-      { icon: 'due', label: 'Spaced Repetition' },
-      { icon: 'graph', label: 'Concept Graph' },
-    ],
+    title: 'Ask, or drop in a worksheet',
+    body: 'Get a lesson, quiz or flashcards, saved to your library. Find it again with ⌘K.',
     visual: 'studio',
   },
   {
     id: 'local-ai',
-    eyebrow: 'Private On-Device AI',
-    title: 'Runs locally on your Mac — zero cloud required',
-    body: 'Pick a local model (Gemma 4, Qwen, or Inkling) right from the Studio menu. Didactum downloads and swaps models on oMLX automatically and works in Strict Offline Mode.',
-    icon: 'cpu',
-    highlights: [
-      { icon: 'cpu', label: 'oMLX Local Models' },
-      { icon: 'check', label: 'No Account Needed' },
-      { icon: 'lock', label: 'Strict Offline Mode' },
-    ],
+    title: 'Pick your tutor',
+    body: 'Choose a local model in the Studio menu. It downloads once, then runs on this Mac.',
     visual: 'local-ai',
   },
   {
     id: 'cast',
-    eyebrow: 'Cast & Teacher Sight',
-    title: 'Mirror any screen or AirDrop homework straight in',
-    body: 'Receive AirPlay or browser casts from an iPad, phone, Chromebook, or another Mac. Teacher Sight watches the board and guides step by step without handing over answers.',
-    icon: 'cast',
-    highlights: [
-      { icon: 'cast', label: 'AirPlay & Web Cast' },
-      { icon: 'airdrop', label: 'AirDrop Photos & PDFs' },
-      { icon: 'spark', label: 'Teacher Sight' },
-    ],
+    title: 'Cast your work',
+    body: 'Mirror an iPad, phone or Chromebook. Teacher Sight coaches you step by step.',
     visual: 'cast',
   },
   {
     id: 'kiosk',
-    eyebrow: 'Single-Purpose Learning Device',
-    title: 'Lock in focus with Kiosk Mode & Learner Profiles',
-    body: 'Turn a shared or student Mac into a distraction-free study studio with a parent or educator password. Multiple learners keep separate libraries, goals, and mastery history.',
-    icon: 'lock',
-    highlights: [
-      { icon: 'lock', label: '⌘⇧L Kiosk Mode' },
-      { icon: 'user', label: 'Multi-Learner Profiles' },
-      { icon: 'globe', label: '12 Languages' },
-    ],
+    title: 'Lock in with Kiosk Mode',
+    body: 'Press ⌘⇧L and set a password. Each learner keeps their own library.',
     visual: 'kiosk',
   },
 ];
@@ -112,17 +81,13 @@ function StepIllustration({ kind }: { kind: TourStep['visual'] }) {
       <div class="tour-visual tour-visual-local" aria-hidden="true">
         <div class="tour-model-row tour-model-selected">
           <Icon name="cpu" size={15} />
-          <span class="tour-model-name">Gemma 4 12B · On-device</span>
+          <span class="tour-model-name">Gemma 4 12B</span>
           <span class="tour-mini-badge tour-badge-good">Ready</span>
         </div>
         <div class="tour-model-row">
           <Icon name="cpu" size={15} />
-          <span class="tour-model-name">Qwen 3.5 9B · Vision</span>
+          <span class="tour-model-name">Qwen 3.5 9B</span>
           <span class="tour-mini-badge">Use</span>
-        </div>
-        <div class="tour-model-row">
-          <Icon name="lock" size={15} />
-          <span class="tour-model-name">Strict Offline Mode · Zero data leaves this Mac</span>
         </div>
       </div>
     );
@@ -132,8 +97,8 @@ function StepIllustration({ kind }: { kind: TourStep['visual'] }) {
       <div class="tour-visual tour-visual-cast" aria-hidden="true">
         <div class="tour-cast-screen">
           <div class="tour-cast-pill">
-            <span class="tour-live-dot" />
-            <span>iPad · AirPlay Screen</span>
+            <Icon name="cast" size={13} />
+            <span>iPad</span>
           </div>
           <div class="tour-cast-board">
             <span class="tour-formula">x² + 6x + 5 = 0</span>
@@ -141,7 +106,7 @@ function StepIllustration({ kind }: { kind: TourStep['visual'] }) {
         </div>
         <div class="tour-sight-note">
           <Icon name="spark" size={13} />
-          <span>Teacher Sight: Factor pair adds to 6 and multiplies to 5 — try testing (x + 1)…</span>
+          <span>Find two numbers that add to 6 and multiply to 5.</span>
         </div>
       </div>
     );
@@ -151,8 +116,8 @@ function StepIllustration({ kind }: { kind: TourStep['visual'] }) {
       <div class="tour-kiosk-shield">
         <Icon name="lock" size={18} />
         <div>
-          <strong>Kiosk Mode · Study Studio Locked</strong>
-          <span>Distractions blocked · Parent password to exit</span>
+          <strong>Kiosk Mode</strong>
+          <span>Password to exit</span>
         </div>
       </div>
       <div class="tour-profile-strip">
@@ -232,18 +197,8 @@ export function WalkthroughModal(props: {
 
       <div class="tour-body" data-tour-step={step.id}>
         <StepIllustration kind={step.visual} />
-        <p class="tour-eyebrow">{step.eyebrow}</p>
         <h2 class="tour-title">{step.title}</h2>
         <p class="tour-copy">{step.body}</p>
-
-        <ul class="tour-highlights">
-          {step.highlights.map((item) => (
-            <li key={item.label} class="tour-highlight-chip">
-              <Icon name={item.icon} size={13} />
-              <span>{item.label}</span>
-            </li>
-          ))}
-        </ul>
       </div>
 
       <footer class="tour-foot">
@@ -254,7 +209,7 @@ export function WalkthroughModal(props: {
               type="button"
               role="tab"
               aria-selected={i === index}
-              aria-label={`Step ${i + 1}: ${s.eyebrow}`}
+              aria-label={`Step ${i + 1}: ${s.title}`}
               class={`tour-dot ${i === index ? 'tour-dot-current' : ''}`}
               onClick={() => setIndex(i)}
             />

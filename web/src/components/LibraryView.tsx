@@ -49,7 +49,7 @@ function titleFor(filter: LibraryFilter, subjects: Subject[]): string {
   return t(titles[filter.view] ?? 'library.yours');
 }
 
-function Card({ item, onOpen }: { item: ExplainerSummary; onOpen: (id: string) => void }) {
+function Card({ item, showKind, onOpen }: { item: ExplainerSummary; showKind: boolean; onOpen: (id: string) => void }) {
   return (
     <li>
       <button type="button" class="card" onClick={() => onOpen(item.id)}>
@@ -68,7 +68,7 @@ function Card({ item, onOpen }: { item: ExplainerSummary; onOpen: (id: string) =
           ))}
         </span>
         <span class="card-foot">
-          <KindBadge kind={item.kind} />
+          {showKind && <KindBadge kind={item.kind} />}
           {item.dueCards > 0 && <span class="badge due">{t('nav.cardsDue', { cards: tn('count.card', item.dueCards) })}</span>}
           <span class="card-when">{relativeTime(item.updatedAt)}</span>
         </span>
@@ -168,7 +168,6 @@ export function LibraryView(props: {
         </div>
         {syllabusOpen && (
           <SyllabusModal
-            tutorName={props.tutorName}
             onClose={() => setSyllabusOpen(false)}
             onLibraryChanged={props.onLibraryChanged}
           />
@@ -222,7 +221,7 @@ export function LibraryView(props: {
       ) : (
         <ul class="card-grid">
           {shown.map((item) => (
-            <Card key={item.id} item={item} onOpen={props.onOpen} />
+            <Card key={item.id} item={item} showKind={!fixedKind && kind === null} onOpen={props.onOpen} />
           ))}
         </ul>
       )}
