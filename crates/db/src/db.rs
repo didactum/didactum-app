@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use protocol::validation::slugify;
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 
 use crate::error::DbError;
 
@@ -72,13 +72,18 @@ impl DidactumDb {
     }
 
     /// Folds the write-ahead log back into the database file, so a build swapped in
-    /// underneath finds one self-contained file.
+    /// underneath finds one self-contained file. Fails if another connection kept the
+    /// log from being folded back.
     pub fn checkpoint(&self) -> Result<(), DbError> {
         let conn = self
             .writer
             .lock()
             .map_err(|_| DbError::Conflict("database writer lock poisoned".to_string()))?;
-        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        // The pragma reports a blocked checkpoint in its first column, not as an error.
+        let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+        if busy != 0 {
+            return Err(DbError::Conflict("database is in use; write-ahead log not folded back".to_string()));
+        }
         Ok(())
     }
 
@@ -111,7 +116,7 @@ impl DidactumDb {
 fn configure_writer(conn: &Connection) -> Result<(), DbError> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;\n\
-         PRAGMA synchronous = NORMAL;\n\
+         PRAGMA synchronous = FULL;\n\
          PRAGMA foreign_keys = ON;\n\
          PRAGMA busy_timeout = 5000;",
     )?;
@@ -127,36 +132,31 @@ fn configure_reader(conn: &Connection) -> Result<(), DbError> {
     Ok(())
 }
 
+/// Brings the schema up to date one version at a time. Each step and its `user_version` bump
+/// commit together, so a crash or a failed statement leaves the previous version whole. A newer
+/// schema is left alone: the updater may roll back to an older build.
 fn apply_migrations(conn: &Connection) -> Result<(), DbError> {
-    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version < 1 {
-        conn.execute_batch(INIT_SQL)?;
-        conn.execute_batch("PRAGMA user_version = 1;")?;
-    }
-    if version < 2 {
-        conn.execute_batch(TELEMETRY_QUEUE_SQL)?;
-        conn.execute_batch("PRAGMA user_version = 2;")?;
-    }
-    if version < 3 {
-        conn.execute_batch("BEGIN IMMEDIATE;")?;
-        let applied = conn
-            .execute_batch(SYLLABUS_SQL)
-            .map_err(DbError::from)
-            .and_then(|()| crate::syllabus::seed_standard_syllabus(conn))
-            .and_then(|()| conn.execute_batch("PRAGMA user_version = 3;").map_err(DbError::from));
-        match applied {
-            Ok(()) => conn.execute_batch("COMMIT;")?,
-            Err(err) => {
-                let _ = conn.execute_batch("ROLLBACK;");
-                return Err(err);
-            }
+    let steps = [INIT_SQL, TELEMETRY_QUEUE_SQL, SYLLABUS_SQL, TELEMETRY_DIAGNOSTICS_SQL];
+    for (version, sql) in (1_i64..).zip(steps) {
+        if user_version(conn)? >= version {
+            continue;
         }
-    }
-    if version < 4 {
-        conn.execute_batch(TELEMETRY_DIAGNOSTICS_SQL)?;
-        conn.execute_batch("PRAGMA user_version = 4;")?;
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        // Read again under the write lock: another connection may have just applied it.
+        if user_version(&tx)? < version {
+            tx.execute_batch(sql)?;
+            if version == 3 {
+                crate::syllabus::seed_standard_syllabus(&tx)?;
+            }
+            tx.pragma_update(None, "user_version", version)?;
+        }
+        tx.commit()?;
     }
     Ok(())
+}
+
+fn user_version(conn: &Connection) -> Result<i64, DbError> {
+    Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
 }
 
 pub(crate) fn now_secs() -> i64 {
