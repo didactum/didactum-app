@@ -132,6 +132,8 @@ export const fr: Messages = {
   'chat.emptyTitle': 'Qu’étudions-nous ?',
   'chat.emptyBody': 'Votre tuteur fonctionne sur ce Mac. Il enseigne, crée des leçons interactives et les range dans votre bibliothèque.',
   'chat.failed': '{tutor} n’a pas pu répondre. {error}',
+  'chat.lessonFailed': 'La leçon n’a pas chargé.',
+  'chat.stepFailed': 'Cette étape a échoué.',
   'chat.aiDown': 'L’IA locale n’est pas lancée. Votre bibliothèque fonctionne toujours hors ligne.',
   'chat.setUp': 'Configurer',
   'chat.asking': 'Question sur « {title} »',

@@ -36,12 +36,6 @@ export function sortExplainers(items: ExplainerSummary[], sort: LibrarySort): Ex
   return copy;
 }
 
-/** The first line of a page fault, short enough to sit beside the repair button. */
-export function faultSummary(fault: string, max = 140): string {
-  const line = fault.split('\n').find((l) => l.trim())?.trim() ?? '';
-  return line.length > max ? `${line.slice(0, max - 1)}…` : line;
-}
-
 export interface ModelGroup<T> {
   family: string;
   label: string;
@@ -114,3 +108,9 @@ export function aiStatus(status: OmlxStatus | null): { state: AiState; label: st
   if (status.offlineMode) return { state: 'offline', label: t('ai.offline') };
   return { state: 'stopped', label: t('ai.stopped') };
 }
+
+/** Messages written for a developer. A learner gets nothing from them. */
+const INTERNAL = /\bline \d+|\bcolumn \d+|json|serde|panicked|tool error|\bexpected\b|\btool turns\b|::|[{}<>]/i;
+
+/** A backend error worth showing, or nothing. Plain advice such as "sign in" passes through. */
+export const learnerError = (error: string | null | undefined): string => (error && !INTERNAL.test(error) ? error : '');

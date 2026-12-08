@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preac
 import { call, errorText, subscribeEvents } from '../api';
 import { createExplainerHost, type ExplainerHost, type Shortcut } from '../channel';
 import { t, tn } from '../i18n';
-import { difficultyLabel, faultSummary } from '../lib/format';
+import { difficultyLabel, learnerError } from '../lib/format';
 import { downloadText } from '../lib/files';
 import { reportExplainer } from '../lib/telemetry';
 import type { ExplainerDetail, ExplainerLink, Showing, Subject, Theme } from '../types';
@@ -327,9 +327,8 @@ export function ExplainerStage(props: ExplainerStageProps) {
       {fault && detail && (
         <div class="notice glitch" role="alert">
           <Icon name="alert" />
-          <p class="glitch-text" title={fault}>
+          <p class="glitch-text">
             <strong>{t('stage.glitch')}</strong>
-            <span class="ellipsis">{faultSummary(fault)}</span>
           </p>
           <button
             type="button"
@@ -375,7 +374,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
         {error ? (
           <div class="empty">
             <h2>{t('stage.openFailed')}</h2>
-            <p>{error}</p>
+            {learnerError(error) && <p>{learnerError(error)}</p>}
             <button type="button" class="button primary" onClick={() => setReload((n) => n + 1)}>
               {t('common.tryAgain')}
             </button>

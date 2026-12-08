@@ -1484,6 +1484,106 @@ fn reject_unrenderable(report: &SanitizeReport) -> Result<(), String> {
     ))
 }
 
+/// Keys a lesson-writing call may carry. A quote inside `html` only ends the string when what
+/// follows is one of these (or the end of the document), so inline JSON in a page stays inline.
+const LESSON_KEYS: &[&str] = &[
+    "title", "kind", "difficulty", "summary", "subject", "topic", "tags", "html", "version_note",
+    "explainer_id", "slide_id", "slide_html", "subject_color", "subject_icon", "name", "arguments",
+];
+
+/// Repair the JSON slips models make around a large `html` string: unescaped quotes, raw
+/// newlines, lone backslashes (LaTeX) and trailing commas. A cut-off document is never closed,
+/// so half a lesson is never saved. The caller still has to parse the result.
+pub(crate) fn repair_lesson_json(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 64);
+    let mut open = Vec::new();
+    let (mut in_string, mut is_key, mut last) = (false, false, ' ');
+    let mut chars = raw.char_indices();
+    while let Some((at, c)) = chars.next() {
+        let rest = &raw[at + c.len_utf8()..];
+        if !in_string {
+            match c {
+                '"' => {
+                    in_string = true;
+                    is_key = open.last() == Some(&'{') && matches!(last, '{' | ',');
+                }
+                '{' | '[' => open.push(c),
+                '}' | ']' => {
+                    open.pop();
+                }
+                ',' if rest.trim_start().starts_with(['}', ']']) => continue,
+                _ => {}
+            }
+            if !c.is_whitespace() {
+                last = c;
+            }
+            out.push(c);
+            continue;
+        }
+        match c {
+            '\\' => {
+                let mut next = rest.chars();
+                match next.next() {
+                    Some(e @ ('"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't')) => {
+                        out.push('\\');
+                        out.push(e);
+                        chars.next();
+                    }
+                    Some('u') if next.take(4).filter(char::is_ascii_hexdigit).count() == 4 => out.push('\\'),
+                    _ => out.push_str("\\\\"),
+                }
+            }
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c < ' ' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            '"' => {
+                if quote_ends_string(rest, is_key, &open) {
+                    in_string = false;
+                    last = '"';
+                    out.push('"');
+                } else {
+                    out.push_str("\\\"");
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn quote_ends_string(rest: &str, is_key: bool, open: &[char]) -> bool {
+    let rest = rest.trim_start();
+    if is_key {
+        return rest.starts_with(':');
+    }
+    let mut chars = rest.chars();
+    let Some(first) = chars.next() else { return true };
+    let after = chars.as_str().trim_start();
+    let inside = open.last().copied();
+    match first {
+        ',' if inside == Some('[') => after.starts_with(['"', ']']),
+        ',' => {
+            after.starts_with('}')
+                || LESSON_KEYS.iter().any(|key| {
+                    after
+                        .strip_prefix('"')
+                        .and_then(|a| a.strip_prefix(key))
+                        .and_then(|a| a.strip_prefix('"'))
+                        .is_some_and(|a| a.trim_start().starts_with(':'))
+                })
+        }
+        '}' | ']' if inside == Some(if first == '}' { '{' } else { '[' }) => {
+            if open.len() == 1 {
+                after.is_empty() || after == "```"
+            } else {
+                after.starts_with([',', '}', ']'])
+            }
+        }
+        _ => false,
+    }
+}
+
 /// Parse and normalize a `create_explainer` tool invocation payload.
 pub fn parse_create_explainer_args(args: &Value) -> Result<(CreateExplainerRequest, Vec<String>), String> {
     parse_create_explainer_args_tallied(args, &mut None)
