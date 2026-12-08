@@ -27,6 +27,17 @@ use crate::tools::{
 
 const MAX_GET_EXPLAINER_HTML_BYTES: usize = 64 * 1024;
 
+/// Characters of earlier conversation sent with a turn, roughly 16k tokens of English.
+const HISTORY_CHAR_BUDGET: usize = 64_000;
+/// Stands in as the first user turn when trimmed history would open on the assistant.
+const OMITTED_HISTORY_NOTE: &str = "(Earlier messages are not shown.)";
+/// The reply when tools ran but the model wrote nothing, even when asked again.
+const TOOLS_ONLY_NOTE: &str =
+    "_(I ran the steps shown here but did not write a reply. Ask me if you would like a summary.)_";
+/// Appended when a reply uses up its tool rounds.
+const MAX_TURNS_NOTE: &str =
+    "_(I reached my limit of steps for one reply, so I stopped here. Ask me to continue and I will pick up from here.)_";
+
 /// Asked once when a reply stops at the token limit with nothing left to run.
 const CONTINUE_NOTE: &str =
     "Your reply stopped at the token limit. Continue exactly where you stopped, concisely, and finish. Do not repeat what you already wrote.";
@@ -130,25 +141,24 @@ impl TutorEngine {
             &req.user_text,
             &skills,
         );
-        let mut messages = Vec::with_capacity(req.history.len() + 4);
+        let mut history = history_turns(&req.history, HISTORY_CHAR_BUDGET);
+        // A question that never got an answer joins this one, so roles keep alternating.
+        let unanswered = history.pop_if(|(role, _)| *role == "user");
+        let mut messages = Vec::with_capacity(history.len() + 4);
         messages.push(ChatCompletionMessage::system(system_prompt));
-
-        for msg in &req.history {
-            match msg.role.as_str() {
-                "user" if !msg.content.trim().is_empty() => {
-                    messages.push(ChatCompletionMessage::user_text(msg.content.clone()));
-                }
-                "assistant" if !msg.content.trim().is_empty() => {
-                    let cleaned = strip_protocol_artifacts(&msg.content);
-                    if !cleaned.trim().is_empty() {
-                        messages.push(ChatCompletionMessage::assistant(cleaned, Vec::new()));
-                    }
-                }
-                _ => {}
-            }
+        for (role, text) in history {
+            messages.push(if role == "user" {
+                ChatCompletionMessage::user_text(text)
+            } else {
+                ChatCompletionMessage::assistant(text, Vec::new())
+            });
         }
 
-        messages.push(build_user_message(&req.user_text, &req.attachments));
+        let mut user_message = build_user_message(&req.user_text, &req.attachments);
+        if let Some((_, earlier)) = unanswered {
+            prepend_text(&mut user_message, &earlier);
+        }
+        messages.push(user_message);
 
         // If this (base_url, model) endpoint already told us it runs text-only (e.g. a cluster
         // text head), strip image_url parts up-front so we never waste a multi-MB upload + HTTP
@@ -168,8 +178,16 @@ impl TutorEngine {
         let mut all_tool_records = Vec::new();
         let mut updated_explainer_ids = Vec::new();
         let mut continued_after_length = false;
+        let mut client = self.client.clone();
+        let mut retried_empty = false;
+        let mut turns_used = 0;
 
-        for turn in 0..self.max_turns {
+        // One round beyond `max_turns` exists only to pay for the empty-reply retry.
+        for turn in 0..=self.max_turns {
+            if turn == self.max_turns && !retried_empty {
+                break;
+            }
+            turns_used = turn + 1;
             if req.cancel.is_cancelled() {
                 let _ = event_tx.send(TutorStreamEvent::Error {
                     conversation_id: conv_id,
@@ -183,8 +201,7 @@ impl TutorEngine {
             let conv_for_cb = conv_id.clone();
             let mut emitted_visible_this_attempt = false;
             let mut stream_filter = ProtocolArtifactFilter::new();
-            let first_attempt = self
-                .client
+            let first_attempt = client
                 .stream_chat_completion(&messages, &self.tools, &req.cancel, |delta| match delta {
                     StreamDelta::Thinking(chunk) => {
                         let _ = event_tx.send(TutorStreamEvent::ThinkingDelta {
@@ -235,8 +252,7 @@ impl TutorEngine {
                     );
                     let conv_for_retry = conv_id.clone();
                     let mut retry_filter = ProtocolArtifactFilter::new();
-                    let retry_res = self
-                        .client
+                    let retry_res = client
                         .stream_chat_completion(&messages, &self.tools, &req.cancel, |delta| {
                             match delta {
                                 StreamDelta::Thinking(chunk) => {
@@ -340,6 +356,29 @@ impl TutorEngine {
             }
 
             let truncated = resp.finish_reason.as_deref() == Some("length");
+
+            // Thinking only, or nothing at all: ask once more with thinking off.
+            if resp.tool_calls.is_empty() && accumulated_text.trim().is_empty() {
+                if !retried_empty {
+                    retried_empty = true;
+                    client = client.without_thinking();
+                    warn!(conversation_id = %conv_id, turn = turn + 1, "empty reply; retrying with thinking off");
+                    continue;
+                }
+                if all_tool_records.is_empty() {
+                    host.record_turn_fault(TurnFault::Stream { http_status: None }, turn);
+                    let _ = event_tx.send(TutorStreamEvent::Error {
+                        conversation_id: conv_id,
+                        message: TutorError::EmptyReply.to_string(),
+                    });
+                    return Err(TutorError::EmptyReply);
+                }
+                accumulated_text = TOOLS_ONLY_NOTE.to_string();
+                let _ = event_tx.send(TutorStreamEvent::TextDelta {
+                    conversation_id: conv_id.clone(),
+                    delta: TOOLS_ONLY_NOTE.to_string(),
+                });
+            }
 
             if resp.tool_calls.is_empty() && truncated && !continued_after_length {
                 // Cut off mid-answer with nothing to run: ask once for the rest, and the
@@ -471,13 +510,31 @@ impl TutorEngine {
             }
         }
 
+        // Out of rounds: what was written and done is real, so keep it and say we stopped.
         host.record_turn_fault(TurnFault::MaxTurns, self.max_turns);
-        let err = TutorError::MaxTurnsExceeded(self.max_turns);
-        let _ = event_tx.send(TutorStreamEvent::Error {
-            conversation_id: conv_id,
-            message: err.to_string(),
+        let note = if accumulated_text.is_empty() {
+            MAX_TURNS_NOTE.to_string()
+        } else {
+            format!("\n\n{MAX_TURNS_NOTE}")
+        };
+        accumulated_text.push_str(&note);
+        let _ = event_tx.send(TutorStreamEvent::TextDelta {
+            conversation_id: conv_id.clone(),
+            delta: note,
         });
-        Err(err)
+        let message_id = Uuid::new_v4().to_string();
+        let _ = event_tx.send(TutorStreamEvent::Done {
+            conversation_id: conv_id,
+            message_id: message_id.clone(),
+        });
+        Ok(TurnOutput {
+            message_id,
+            content: accumulated_text,
+            reasoning: (!accumulated_reasoning.is_empty()).then_some(accumulated_reasoning),
+            tool_calls: all_tool_records,
+            turns_used,
+            updated_explainer_ids,
+        })
     }
 }
 
@@ -758,6 +815,70 @@ fn strip_image_urls_from_messages(messages: &mut [ChatCompletionMessage]) -> usi
         }
     }
     total_stripped
+}
+
+/// Earlier turns as `(role, text)`: the newest ones that fit `budget` characters, with
+/// consecutive same-role turns merged and a user turn first, as strict-alternation chat
+/// templates (Gemma) require.
+fn history_turns(history: &[ChatMessage], budget: usize) -> Vec<(&'static str, String)> {
+    let mut turns: Vec<(&'static str, String)> = history
+        .iter()
+        .filter_map(|msg| {
+            let (role, text) = match msg.role.as_str() {
+                "user" => ("user", msg.content.clone()),
+                "assistant" => ("assistant", strip_protocol_artifacts(&msg.content)),
+                _ => return None,
+            };
+            (!text.trim().is_empty()).then_some((role, text))
+        })
+        .collect();
+
+    // Cut in steps of a quarter budget, so the prefix oMLX has cached survives several turns.
+    let total: usize = turns.iter().map(|(_, text)| text.chars().count()).sum();
+    let step = (budget / 4).max(1);
+    let target = total.saturating_sub(budget).div_ceil(step) * step;
+    let (mut start, mut dropped) = (0, 0);
+    while start + 1 < turns.len() && dropped < target {
+        dropped += turns[start].1.chars().count();
+        start += 1;
+    }
+    turns.drain(..start);
+    // A newest turn larger than the whole budget keeps its end.
+    if let [(_, text)] = turns.as_mut_slice() {
+        if let Some((cut, ch)) = text.char_indices().rev().nth(budget) {
+            text.drain(..cut + ch.len_utf8());
+        }
+    }
+
+    let mut merged: Vec<(&'static str, String)> = Vec::with_capacity(turns.len() + 1);
+    if turns.first().is_some_and(|(role, _)| *role == "assistant") {
+        merged.push(("user", OMITTED_HISTORY_NOTE.to_string()));
+    }
+    for (role, text) in turns {
+        match merged.last_mut() {
+            Some((last_role, last_text)) if *last_role == role => {
+                last_text.push_str("\n\n");
+                last_text.push_str(&text);
+            }
+            _ => merged.push((role, text)),
+        }
+    }
+    merged
+}
+
+/// Put `earlier` ahead of a user message's text, keeping any images.
+fn prepend_text(message: &mut ChatCompletionMessage, earlier: &str) {
+    let text = match &mut message.content {
+        Some(MessageContent::Text(text)) => Some(text),
+        Some(MessageContent::Parts(parts)) => parts.iter_mut().find_map(|part| match part {
+            crate::client::ContentPart::Text { text } => Some(text),
+            crate::client::ContentPart::ImageUrl { .. } => None,
+        }),
+        None => None,
+    };
+    if let Some(text) = text {
+        *text = format!("{earlier}\n\n{text}");
+    }
 }
 
 fn build_user_message(user_text: &str, attachments: &[ProcessedAttachment]) -> ChatCompletionMessage {
@@ -2074,6 +2195,23 @@ where
         tool_calls: all_tool_records.len(),
     });
 
+    let mut content = visible_text.trim().to_string();
+    if content.is_empty() {
+        if all_tool_records.is_empty() {
+            host.record_turn_fault(TurnFault::Stream { http_status: None }, 0);
+            let _ = event_tx.send(TutorStreamEvent::Error {
+                conversation_id: conv_id,
+                message: TutorError::EmptyReply.to_string(),
+            });
+            return Err(TutorError::EmptyReply);
+        }
+        content = TOOLS_ONLY_NOTE.to_string();
+        let _ = event_tx.send(TutorStreamEvent::TextDelta {
+            conversation_id: conv_id.clone(),
+            delta: content.clone(),
+        });
+    }
+
     let message_id = Uuid::new_v4().to_string();
     let _ = event_tx.send(TutorStreamEvent::Done {
         conversation_id: conv_id,
@@ -2082,7 +2220,7 @@ where
 
     Ok(TurnOutput {
         message_id,
-        content: visible_text.trim().to_string(),
+        content,
         reasoning: if accumulated_reasoning.is_empty() {
             None
         } else {
