@@ -240,14 +240,14 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
     expect(subtitle).toBe('Gemini 4 Neon · via agy');
 
     // Loaded oMLX model must NOT say "In use" while agy is answering.
-    const cards = [...root.querySelectorAll('.models li')];
-    expect(cards.length).toBe(2);
-    const loadedCard = cards[0]!;
-    expect(loadedCard.classList.contains('active')).toBe(false);
-    expect(loadedCard.textContent).not.toContain('In use');
-    expect(loadedCard.textContent).toContain('Ready');
+    const picker = root.querySelector('.model-picker')!;
+    const select = picker.querySelector<HTMLSelectElement>('select')!;
+    expect(select.querySelectorAll('option').length).toBe(2);
+    expect(select.value).toBe('qwen-3.5-9b');
+    expect(picker.textContent).not.toContain('In use');
+    expect(select.querySelector('optgroup')?.getAttribute('label')).toBe('Ready');
 
-    const useButton = loadedCard.querySelector<HTMLButtonElement>('.model-actions button');
+    const useButton = picker.querySelector<HTMLButtonElement>('button');
     expect(useButton?.textContent?.trim()).toBe('Use');
 
     // Clicking "Use" sets the local model AND switches Didactum's active provider to omlx.
@@ -284,10 +284,10 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
     await flush();
 
     expect(root.querySelector('.drawer-head p')?.textContent).toBe('Claude Sonnet · via Claude');
-    const loadedCard = root.querySelector('.models li')!;
-    expect(loadedCard.textContent).not.toContain('In use');
-    expect(loadedCard.textContent).toContain('Ready');
-    const useButton = loadedCard.querySelector<HTMLButtonElement>('.model-actions button');
+    const picker = root.querySelector('.model-picker')!;
+    expect(picker.textContent).not.toContain('In use');
+    expect(picker.querySelector('optgroup')?.getAttribute('label')).toBe('Ready');
+    const useButton = picker.querySelector<HTMLButtonElement>('button');
     expect(useButton?.textContent?.trim()).toBe('Use');
 
     await act(() => void useButton!.click());
@@ -321,11 +321,11 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
 
     expect(root.querySelector('.drawer-head p')?.textContent).toBe('Qwen 3.5 · On-device');
 
-    const cards = [...root.querySelectorAll('.models li')];
-    expect(cards[0]!.classList.contains('active')).toBe(true);
-    expect(cards[0]!.querySelector('.model-actions')?.textContent).toContain('In use');
-    expect(cards[1]!.classList.contains('active')).toBe(false);
-    expect(cards[1]!.querySelector('.model-actions button')?.textContent?.trim()).toBe('Use');
+    const picker = root.querySelector('.model-picker')!;
+    const select = picker.querySelector<HTMLSelectElement>('select')!;
+    expect(select.value).toBe('qwen-3.5-9b');
+    expect(picker.querySelector('.model-picker-status')?.textContent).toContain('In use');
+    expect(picker.querySelector('button')).toBeNull();
   });
 
   it('omits verbose external-oMLX and internal developer explainers from the main view', async () => {
@@ -546,24 +546,25 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
     });
     await flush();
 
-    // Installed model appears first, AND downloadable benchmarked models are visible even when managedExternally.
-    const cards = [...root.querySelectorAll('.models li')];
-    expect(cards.length).toBe(4);
-    expect(cards[0]!.textContent).toContain('Inkling 2 Mini · Balanced (4-bit)');
+    // Installed model appears first, AND downloadable benchmarked models are in the compact picker even when managedExternally.
+    const picker = root.querySelector('.model-picker')!;
+    const select = picker.querySelector<HTMLSelectElement>('select')!;
+    const options = [...select.querySelectorAll('option')];
+    expect(options.length).toBe(4);
+    expect(options[0]!.textContent).toContain('Inkling 2 Mini · Balanced (4-bit)');
     const text = mainViewTextExcludingDetails(root);
     expect(text).toContain('Gemma 4 12B · Compact (4-bit)');
     expect(text).toContain('Qwen 3.5 9B · Compact (4-bit)');
     expect(text).toContain('Qwen4 35B-A3B · High-Capacity VLM (4-bit)');
+    expect(text).not.toMatch(/\bDownload\b/);
+    // Since a model is already installed, downloadable options stay calm (no Recommended tag).
+    expect(options.find((o) => o.value === 'gemma-4-12B-it-MLX-4bit')?.textContent).not.toContain('Recommended');
 
-    // Clicking "Use" on an uninstalled model implicitly downloads it AND automatically activates it + switches provider to omlx.
-    const gemmaCard = cards.find((c) => c.textContent?.includes('Gemma 4 12B'))!;
-    const useBtn = gemmaCard.querySelector<HTMLButtonElement>('.model-actions button')!;
-    expect(useBtn.textContent?.trim()).toBe('Use');
-    expect(mainViewTextExcludingDetails(root)).not.toMatch(/\bDownload\b/);
-    // Since a model is already installed, unselected cards stay calm (no Recommended badge or primary button).
-    expect(gemmaCard.textContent).not.toContain('Recommended');
-    expect(useBtn.classList.contains('primary')).toBe(false);
-    await act(() => void useBtn.click());
+    // Selecting an uninstalled model implicitly downloads it AND automatically activates it + switches provider to omlx.
+    await act(() => {
+      select.value = 'gemma-4-12B-it-MLX-4bit';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
     await flush(6);
 
     expect(call).toHaveBeenCalledWith('omlx_download_model', {

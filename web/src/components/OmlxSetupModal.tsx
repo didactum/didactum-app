@@ -178,6 +178,27 @@ export function OmlxSetupModal(props: {
     .filter((m) => m.installed)
     .sort((a, b) => Number(b.id === activeLocalId) - Number(a.id === activeLocalId));
   const downloadableModels = (models ?? []).filter((m) => !m.installed);
+  const allModels = [...installedModels, ...downloadableModels];
+  const defaultSelectedId =
+    (activeLocalId && allModels.some((m) => m.id === activeLocalId) ? activeLocalId : null) ??
+    installedModels[0]?.id ??
+    downloadableModels.find((m) => m.recommendedForHost)?.id ??
+    downloadableModels[0]?.id ??
+    '';
+  const [pickedModelId, setPickedModelId] = useState<string>('');
+  const selectedModelId = pickedModelId && allModels.some((m) => m.id === pickedModelId)
+    ? pickedModelId
+    : defaultSelectedId;
+  const selectedModel = allModels.find((m) => m.id === selectedModelId) ?? null;
+  const downloadingModel =
+    busy?.startsWith('get:') ? allModels.find((m) => `get:${m.repoId}` === busy) ?? null : null;
+
+  const optionLabel = (model: ModelCatalogItem) => {
+    const parts = [model.displayName];
+    if (model.sizeGb > 0) parts.push(gigabytes(model.sizeGb));
+    if (model.recommendedForHost && installedModels.length === 0) parts.push(t('omlx.recommended'));
+    return parts.join(' · ');
+  };
 
   const headerSubtitle = (() => {
     if (props.firstRun) {
@@ -216,50 +237,6 @@ export function OmlxSetupModal(props: {
         <Progress value={null} label={label} />
       </div>
     );
-
-  const renderModelCard = (model: ModelCatalogItem) => {
-    const isSelectedLocal = servedModel(status) === model.id;
-    const isLoadedInOmlx = isSelectedLocal || Boolean(status?.loadedModels?.includes(model.id));
-    const isTrulyInUse = localActive && isSelectedLocal;
-    const isReadyNotActive = !localActive && isLoadedInOmlx;
-    const downloading = busy === `get:${model.repoId}`;
-    const highlightPrimary = model.installed || (model.recommendedForHost && installedModels.length === 0);
-    return (
-      <li key={model.id} class={isTrulyInUse ? 'active' : ''}>
-        <div class="model-name">
-          <strong>{model.displayName}</strong>
-          {model.recommendedForHost && installedModels.length === 0 && (
-            <span class="badge due">{t('omlx.recommended')}</span>
-          )}
-          {isReadyNotActive && <span class="badge">{t('omlx.modelReady')}</span>}
-        </div>
-        {(model.sizeGb > 0 || model.supportsVision) && (
-          <p class="model-meta">
-            {model.sizeGb > 0 && <span>{gigabytes(model.sizeGb)}</span>}
-            {model.supportsVision && <span class="badge">{t('omlx.vision')}</span>}
-          </p>
-        )}
-        <div class="model-actions">
-          {isTrulyInUse ? (
-            <span class="found">
-              <Icon name="check" />
-              {t('omlx.inUse')}
-            </span>
-          ) : (
-            <button
-              type="button"
-              class={`button small ${highlightPrimary ? 'primary' : ''}`}
-              disabled={busy !== null}
-              onClick={() => void selectLocalModel(model)}
-            >
-              {t('omlx.useModel')}
-            </button>
-          )}
-        </div>
-        {downloading && bar(t('omlx.downloadingModel', { name: model.displayName }))}
-      </li>
-    );
-  };
 
   return (
     <Modal label={t('omlx.label')} class="drawer" onClose={props.onClose}>
@@ -329,20 +306,59 @@ export function OmlxSetupModal(props: {
               </p>
             ) : null
           ) : (
-            <>
-              {installedModels.length > 0 && (
-                <div class="model-group" data-group="installed">
-                  <h4>{t('omlx.modelReady')}</h4>
-                  <ul class="models">{installedModels.map(renderModelCard)}</ul>
-                </div>
-              )}
-              {groupModelsByFamily(downloadableModels).map((group) => (
-                <div class="model-group" key={group.family} data-group={group.family}>
-                  <h4>{group.label}</h4>
-                  <ul class="models">{group.models.map(renderModelCard)}</ul>
-                </div>
-              ))}
-            </>
+            <div class="model-picker">
+              <div class="model-picker-row">
+                <span class="studio-select model-picker-select">
+                  <select
+                    aria-label={t('engine.model')}
+                    value={selectedModelId}
+                    disabled={busy !== null}
+                    onChange={(e) => {
+                      const nextId = e.currentTarget.value;
+                      setPickedModelId(nextId);
+                      const chosen = allModels.find((m) => m.id === nextId);
+                      if (chosen) void selectLocalModel(chosen);
+                    }}
+                  >
+                    {installedModels.length > 0 && (
+                      <optgroup label={t('omlx.modelReady')}>
+                        {installedModels.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {optionLabel(m)}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    {groupModelsByFamily(downloadableModels).map((group) => (
+                      <optgroup key={group.family} label={group.label}>
+                        {group.models.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {optionLabel(m)}
+                          </option>
+                        ))}
+                      </optgroup>
+                    ))}
+                  </select>
+                  <Icon name="down" size={13} />
+                </span>
+                {selectedModel && (localActive && activeLocalId === selectedModel.id ? (
+                  <span class="found model-picker-status">
+                    <Icon name="check" />
+                    {t('omlx.inUse')}
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    class={`button small ${selectedModel.installed ? 'primary' : ''}`}
+                    disabled={busy !== null}
+                    onClick={() => void selectLocalModel(selectedModel)}
+                  >
+                    {t('omlx.useModel')}
+                  </button>
+                ))}
+              </div>
+              {downloadingModel && bar(t('omlx.downloadingModel', { name: downloadingModel.displayName }))}
+            </div>
           )}
 
           {(status?.installed || managedExternally) && (
