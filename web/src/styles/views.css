@@ -619,7 +619,8 @@ dialog::backdrop {
   border-bottom: 1px solid var(--line);
 }
 
-.drawer-head > div {
+.drawer-head > div,
+.drawer-head > h2 {
   flex: 1;
   min-width: 0;
   overflow-wrap: anywhere;
@@ -784,7 +785,8 @@ dialog::backdrop {
   align-items: flex-start;
 }
 
-.panel-head > div {
+.panel-head > h2 {
+  align-self: center;
   flex: 1;
   min-width: 0;
   overflow-wrap: anywhere;
@@ -1021,8 +1023,8 @@ dialog::backdrop {
 .syllabus-choices {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 6px;
   list-style: none;
+  padding: 0;
 }
 
 .syllabus-choices li {
@@ -1032,6 +1034,10 @@ dialog::backdrop {
   gap: 6px;
 }
 
+.syllabus-choices li + li {
+  border-top: 1px solid var(--line);
+}
+
 .syllabus-choice {
   flex: 1;
   min-width: 0;
@@ -1039,10 +1045,9 @@ dialog::backdrop {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 2px;
-  padding: 9px 12px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--card);
+  margin-block: 4px;
+  padding: 8px 12px;
+  border-radius: var(--radius-small);
   color: var(--ink);
   text-align: start;
 }
@@ -1053,7 +1058,6 @@ dialog::backdrop {
 }
 
 .syllabus-choice[aria-pressed='true'] {
-  border-color: var(--accent);
   background: var(--accent-soft);
 }
 
@@ -1205,8 +1209,7 @@ dialog::backdrop {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 16px 20px 12px;
-  border-bottom: 1px solid var(--line);
+  padding: 16px 24px 0;
 }
 
 .tour-brand {
@@ -1217,9 +1220,6 @@ dialog::backdrop {
 
 .tour-step-count {
   font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
   color: var(--ink-muted);
 }
 
@@ -1238,17 +1238,15 @@ dialog::backdrop {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 12px;
-  padding: 20px 22px 18px;
+  padding: 24px;
 }
 
 .tour-visual {
-  border: 1px solid var(--line);
-  border-radius: calc(var(--radius) + 2px);
-  background: var(--canvas);
-  padding: 14px;
   min-height: 128px;
   display: grid;
+  align-content: center;
   gap: 8px;
+  margin-bottom: 12px;
 }
 
 .tour-visual-studio {
@@ -1376,23 +1374,14 @@ dialog::backdrop {
   color: var(--ink);
 }
 
-.tour-live-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--good);
-}
-
 .tour-cast-board {
-  padding: 10px;
-  border-radius: 8px;
-  border: 1px dashed var(--line-strong);
+  padding: 12px;
   text-align: center;
 }
 
 .tour-formula {
-  font-family: var(--mono);
-  font-size: 14px;
+  font-family: var(--serif);
+  font-size: 16px;
   font-weight: 700;
   color: var(--ink);
 }
@@ -1454,15 +1443,6 @@ dialog::backdrop {
   font-weight: 600;
 }
 
-.tour-eyebrow {
-  margin: 4px 0 0;
-  font-size: 11.5px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--accent);
-}
-
 .tour-title {
   margin: 0;
   font-family: var(--serif);
@@ -1478,36 +1458,12 @@ dialog::backdrop {
   color: var(--ink-muted);
 }
 
-.tour-highlights {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 7px;
-  list-style: none;
-  margin: 2px 0 0;
-  padding: 0;
-}
-
-.tour-highlight-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 10px;
-  border-radius: 999px;
-  border: 1px solid var(--line);
-  background: var(--card);
-  font-size: 12px;
-  color: var(--ink);
-  white-space: nowrap;
-}
-
 .tour-foot {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 14px 20px;
-  border-top: 1px solid var(--line);
-  background: var(--canvas);
+  padding: 0 24px 24px;
 }
 
 .tour-dots {

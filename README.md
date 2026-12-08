@@ -1,74 +1,41 @@
 # Didactum
 
-**An offline-first study studio for macOS on Apple Silicon.** A tutor that runs entirely on your
-Mac, turns what you are studying into interactive explainers, and files everything into a
-searchable library. No account, no cloud, no data leaving the machine.
+**A study studio for macOS on Apple Silicon.** Ask a tutor that runs on your Mac, get interactive
+lessons, and keep them in a searchable library.
 
-## Download & Install (macOS Apple Silicon)
+## Install
 
-1. **Zero-Quarantine 1-Line Install (Recommended — no Gatekeeper warning):**
+```bash
+curl -fsSL https://github.com/didactum/didactum-app/releases/latest/download/install.sh | sh
+```
 
-   ```bash
-   curl -fsSL https://github.com/didactum/didactum-app/releases/latest/download/install.sh | sh
-   ```
+Verifies the download, installs `Didactum.app` and opens it.
 
-   Downloads `Didactum.app.tar.gz` without macOS quarantine flags, verifies its SHA-256 checksum and
-   code signature, installs to `/Applications/Didactum.app` (or `~/Applications`), and opens
-   Didactum.
-
-2. **Installer DMG (Direct Download):**
-
-   Download [**Didactum-Installer.dmg**](https://github.com/didactum/didactum-app/releases/latest/download/Didactum-Installer.dmg),
-   open the disk image, and double-click **`Install Didactum.command`** (automatically copies to
-   `/Applications`, clears download quarantine, and opens Didactum) — or drag `Didactum.app` to
-   Applications.
-
-3. **All Releases & Checksums:**
-
-   Browse all versions, release notes, and SHA-256 manifests on
-   [**GitHub Releases**](https://github.com/didactum/didactum-app/releases). Once installed,
-   Didactum updates itself silently in the background from GitHub Releases (or from a local/LAN
-   distribution folder).
+Or download [**Didactum-Installer.dmg**](https://github.com/didactum/didactum-app/releases/latest/download/Didactum-Installer.dmg)
+and double-click **Install Didactum.command**. Release notes and checksums are on
+[GitHub Releases](https://github.com/didactum/didactum-app/releases). Didactum updates itself.
 
 ## What it does
 
-- **Local inference.** Didactum installs and supervises [oMLX](https://github.com/jundot/omlx) and
-  serves benchmarked MLX models sized to your Mac's memory (Gemma 4 12B, Qwen, and Inkling
-  families) — pick a model in the Studio menu and Didactum handles downloading and swapping
-  automatically. Strict Offline Mode keeps everything on-device.
-- **Study Kit explainers.** Ask a question or drop in a PDF, image, slide deck, Markdown or code,
-  and the tutor builds a sandboxed interactive explainer: lessons, quizzes, flashcards, step-by-step
-  walkthroughs and plots, with offline math rendering.
-- **Cast & Teacher Sight.** Receive AirPlay or browser screen casts from an iPad, iPhone,
-  Chromebook, or another Mac — or cast your Mac to another Didactum Mac on LAN. Teacher Sight
-  watches the board (with automatic Apple Vision ANE OCR fallback for text-only models) and guides
-  without handing over answers.
-- **First-run & on-demand Quick Tour.** New learners get a concise 4-step walkthrough on launch,
-  replayable anytime from the Studio menu.
-- **Syllabus-driven library.** Import a syllabus and every explainer files under canonical subjects
-  and topics, linked to its prerequisites and indexed for full-text search (`⌘K`, with facets such
-  as `sub:`, `kind:`, `tag:`, `due:today`, `mastery:low`). Flashcards are scheduled with SM-2
-  spaced repetition.
-- **12 languages, including Arabic RTL.** The studio, menus, and tutor speak twelve languages with
-  full right-to-left layout support for Arabic.
-- **Multi-learner profiles.** Several learners can share one Mac — including in Kiosk Mode — each
-  with their own library, conversations, mastery history, and learner profile (level, goals,
-  preferred language, answer length).
-- **Kiosk Mode.** A password-locked, full-screen mode that turns a student's Mac into a
-  single-purpose learning studio. In classroom mode AirDrop prompts may appear over the lock; exam
-  mode allows nothing but Didactum.
-- **AirDrop in and out.** Photos (HEIC, PNG, JPEG), PDFs and Word documents saved to Downloads
-  appear in a queue at once, even mid-answer, ready to study. "Share Didactum (AirDrop)" sends
-  the app itself to a nearby Mac, without any of the sender's chats or library.
-- **Silent, transparent self-updates.** Live web updates hot-swap in place with zero restart;
-  native updates stage quietly in the background with automatic rollback if a build fails to boot.
-- **Opt-in PII-free diagnostics.** Anonymous hardware, inference, and crash reports are off until
-  enabled and only sent when Strict Offline Mode is off.
-- **Portable.** Any explainer exports as a single self-contained `.html` file.
+- **Local tutor.** Pick a model in the Studio menu; Didactum sets up
+  [oMLX](https://github.com/jundot/omlx) and downloads it. Offline Mode keeps everything on the Mac.
+- **Lessons you can use.** Ask a question, or drop in a PDF, photo, slide deck or code. Get lessons,
+  quizzes, flashcards, walkthroughs and plots.
+- **Cast.** Mirror an iPad, iPhone, Chromebook or Mac. Teacher Sight coaches without giving the
+  answer away.
+- **Library.** Import your syllabus and lessons file themselves under it. Search with `⌘K`
+  (`sub:`, `kind:`, `tag:`, `due:today`, `mastery:low`). Flashcards return when they are due.
+- **Learners.** Share one Mac; each learner keeps their own library, chats and progress.
+- **Kiosk Mode.** Lock Didactum full screen behind a password. For a device-wide lock, add Screen
+  Time or MDM.
+- **AirDrop.** Send homework in, or send Didactum to a friend's Mac.
+- **12 languages**, with right-to-left Arabic.
+- **Export** any explainer as a single `.html` file.
+- **Crash reports** are anonymous and off until you turn them on.
 
 ## Community Requests & Contributing
 
-We'd love your help — PRs (including AI-assisted PRs) are warmly welcomed! See
+Pull requests are welcome, AI-assisted ones included. See
 [**CONTRIBUTING.md**](CONTRIBUTING.md) and [**llms.txt**](llms.txt).
 
 - **Hardware testing:** Reports on **MacBook Neo** and 8–16 GB Apple Silicon Macs.
@@ -104,7 +71,7 @@ typecheck, `cargo clippy -D warnings`, and the Rust workspace tests. CI runs the
 | --- | --- |
 | `crates/protocol` | Brand constants, shared types, validation, the strict offline CSP |
 | `crates/content` | Blob store, the loopback content server, bootstrap injection |
-| `crates/db` | SQLite knowledge base: FTS5 search, SM-2 scheduling, prerequisite graph, export |
+| `crates/db` | SQLite knowledge base: search, review scheduling, prerequisite graph, export |
 | `crates/omlx` | Hardware probe, model catalog, oMLX installer and supervisor |
 | `crates/tutor` | Native ingestion (PDFKit, Vision OCR, ImageIO), streaming client, tutor tools |
 | `runtime/` | The sandboxed explainer SDK and the Study Kit components |

@@ -656,18 +656,11 @@ export function CastStage(props: CastStageProps) {
                 <span class="cast-send-live-dot" aria-hidden="true" />
                 <h2>{t('cast.castingTo', { target: activeSendTarget })}</h2>
               </div>
-              {sendStatus && sendStatus.frameSeq > 0 && (
-                <p class="cast-send-live-meta">
-                  {t('cast.sendingFrames', { seq: sendStatus.frameSeq })}
-                </p>
-              )}
-              <p class="cast-send-live-hint">{t('cast.sendActiveHint')}</p>
             </div>
           ) : (
             <div class="cast-send-card" data-testid="cast-send-panel">
               <div class="cast-send-head">
                 <h2>{t('cast.sendTitle')}</h2>
-                <p>{t('cast.sendSubtitle')}</p>
               </div>
 
               <div class="cast-send-section">
@@ -687,7 +680,6 @@ export function CastStage(props: CastStageProps) {
 
                 {scanningPeers && peers.length === 0 ? (
                   <p class="cast-peer-empty cast-peer-scanning" role="status" aria-live="polite">
-                    <span class="cast-scan-dot" aria-hidden="true" />
                     <span>{t('cast.scanning')}</span>
                   </p>
                 ) : peers.length > 0 ? (
@@ -884,7 +876,6 @@ export function CastStage(props: CastStageProps) {
           </div>
         ) : (
           <div class="cast-pair-card">
-            <span class="cast-ready-label">{t('cast.readyAs')}</span>
             <div class="cast-target-badge">
               <Icon name="cast" size={18} />
               <h2>{targetName}</h2>

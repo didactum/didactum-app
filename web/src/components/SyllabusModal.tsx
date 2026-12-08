@@ -15,7 +15,7 @@ const counts = (subjects: number, units: number) =>
 
 export const SYLLABUS_ACCEPT = '.pdf,.docx,.txt,.md,.markdown,.png,.jpg,.jpeg,.heic,.heif,.webp,.tif,.tiff';
 
-export function SyllabusModal(props: { tutorName: string; onClose: () => void; onLibraryChanged?: () => void }) {
+export function SyllabusModal(props: { onClose: () => void; onLibraryChanged?: () => void }) {
   const [list, setList] = useState<SyllabusList | null>(null);
   const [active, setActive] = useState<Syllabus | null>(null);
   const [pasted, setPasted] = useState('');
@@ -108,15 +108,10 @@ export function SyllabusModal(props: { tutorName: string; onClose: () => void; o
       notify(tn('syllabus.undone', restored));
     });
 
-  const tutor = props.tutorName === 'Tutor' ? t('syllabus.yourTutor') : props.tutorName;
-
   return (
     <Modal label={t('syllabus.title')} class="drawer syllabus" onClose={props.onClose}>
       <header class="drawer-head">
-        <div>
-          <h2>{t('syllabus.title')}</h2>
-          <p>{t('syllabus.intro', { tutor })}</p>
-        </div>
+        <h2>{t('syllabus.title')}</h2>
         <IconButton icon="close" label={t('common.close')} onClick={props.onClose} />
       </header>
 
@@ -162,7 +157,6 @@ export function SyllabusModal(props: { tutorName: string; onClose: () => void; o
                     onClick={() => active !== null && void choose(null)}
                   >
                     <strong>{t('syllabus.none')}</strong>
-                    <span>{t('syllabus.noneHint')}</span>
                   </button>
                 </li>
               </ul>
@@ -194,7 +188,6 @@ export function SyllabusModal(props: { tutorName: string; onClose: () => void; o
 
             <section aria-label={t('syllabus.unfiled')}>
               <h3>{t('syllabus.unfiled')}</h3>
-              <p class="rail-hint">{t('syllabus.unfiledHint')}</p>
               <div class="panel-actions start">
                 <button type="button" class="button primary" disabled={busy !== null || active === null} onClick={() => void organize()}>
                   <Icon name="spark" />
@@ -225,8 +218,7 @@ export function SyllabusModal(props: { tutorName: string; onClose: () => void; o
             </section>
 
             <section aria-label={t('syllabus.import')}>
-              <h3>{t('syllabus.importTitle')}</h3>
-              <p class="rail-hint">{t('syllabus.importHint')}</p>
+              <h3>{t('syllabus.import')}</h3>
               <label class="field">
                 <span>{t('syllabus.name')}</span>
                 <input value={name} placeholder={t('syllabus.namePlaceholder')} maxLength={80} onInput={(e) => setName(e.currentTarget.value)} />

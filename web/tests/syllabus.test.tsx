@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// Auto-organize files unfiled lessons, and Undo puts back exactly that batch.
+// File lessons files unfiled lessons, and Undo puts back exactly that batch.
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -73,12 +73,12 @@ const button = (label: string) =>
 
 describe('syllabus drawer', () => {
   it('files unfiled lessons, shows where they went, and undoes that batch', async () => {
-    await act(() => void render(<SyllabusModal tutorName="Tutor" onClose={() => {}} />, root));
+    await act(() => void render(<SyllabusModal onClose={() => {}} />, root));
     await settle();
     expect(root.textContent).toContain('Optics & Waves');
     expect(button('Undo')).toBeUndefined();
 
-    await act(async () => button('Auto-organize Unfiled Lessons')!.click());
+    await act(async () => button('File lessons')!.click());
     await settle();
     expect(root.querySelector('.syllabus-report')?.textContent).toContain('Why the Sky Is Blue');
     expect(root.querySelector('.syllabus-report')?.textContent).toContain('Physics / Optics & Waves');

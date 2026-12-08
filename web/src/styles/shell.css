@@ -1553,18 +1553,9 @@ button.tool-pill:hover {
   padding: 8px 8px 10px;
 }
 
-.studio-learner-text {
-  display: grid;
+.studio-learner strong {
   min-width: 0;
-}
-
-.studio-learner-text strong {
   font: 700 15px/1.25 var(--serif);
-}
-
-.studio-learner-text small {
-  color: var(--ink-muted);
-  font-size: 11.5px;
 }
 
 .studio-learner-actions {
@@ -1705,13 +1696,6 @@ button.studio-row:hover:not(:disabled) {
   line-height: 1.45;
 }
 
-.studio-note.quiet {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 11px;
-}
-
 /* Native selects keep the platform's keyboard and screen-reader behaviour; only the face is ours. */
 .studio-select {
   position: relative;
@@ -1785,108 +1769,6 @@ button.studio-row:hover:not(:disabled) {
 }
 
 /* ---- LAN Cast Receiver card (StudioMenu) & CastStage ---- */
-
-.studio-cast-card {
-  display: grid;
-  gap: 8px;
-  margin: 2px 0 6px;
-  padding: 10px;
-  border-radius: var(--radius-small);
-  background: var(--canvas);
-  border: 1px solid var(--line);
-}
-
-.studio-cast-top {
-  display: grid;
-  grid-template-columns: 76px minmax(0, 1fr);
-  gap: 10px;
-  align-items: center;
-}
-
-.studio-cast-qr {
-  width: 76px;
-  height: 76px;
-  border-radius: 6px;
-  overflow: hidden;
-  border: 1px solid var(--line);
-  background: #ffffff;
-}
-
-.studio-cast-qr svg {
-  display: block;
-  width: 100%;
-  height: 100%;
-}
-
-.studio-cast-meta {
-  display: grid;
-  gap: 4px;
-  min-width: 0;
-}
-
-.studio-cast-pin {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-  font-size: 11px;
-  color: var(--ink-muted);
-}
-
-.studio-cast-pin strong {
-  font-family: var(--mono);
-  font-size: 16px;
-  letter-spacing: 0.14em;
-  color: var(--ink);
-}
-
-.studio-cast-proto {
-  font-size: 10.5px;
-  color: var(--good);
-  font-weight: 600;
-}
-
-.studio-cast-url {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  max-width: 100%;
-  padding: 3px 6px;
-  border-radius: 6px;
-  border: 1px solid var(--line);
-  background: var(--card);
-  color: var(--ink-muted);
-  font: 11px/1.2 var(--mono);
-  text-align: start;
-}
-
-.studio-cast-url:hover {
-  border-color: var(--line-strong);
-  color: var(--ink);
-}
-
-.studio-cast-sight {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 6px;
-  align-items: center;
-}
-
-.studio-cast-sight .studio-chip.active {
-  border-color: var(--accent);
-  color: var(--accent);
-}
-
-.studio-cast-intervals button {
-  padding: 3px 6px;
-  font-size: 11px;
-}
-
-.studio-cast-actions {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-}
 
 .cast-stage {
   display: flex;
@@ -2067,25 +1949,14 @@ button.studio-row:hover:not(:disabled) {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   justify-items: center;
-  gap: 14px;
+  gap: 24px;
   margin: auto;
   width: min(100%, 460px);
   max-width: 100%;
   min-width: 0;
   box-sizing: border-box;
-  padding: clamp(16px, 4vw, 28px) clamp(14px, 4vw, 24px);
-  border-radius: 16px;
-  background: var(--panel);
-  border: 1px solid var(--line);
+  padding: clamp(16px, 4vw, 32px) clamp(16px, 4vw, 24px);
   text-align: center;
-}
-
-.cast-ready-label {
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: var(--ink-muted);
 }
 
 .cast-target-badge {
@@ -2096,10 +1967,6 @@ button.studio-row:hover:not(:disabled) {
   min-width: 0;
   max-width: 100%;
   overflow-wrap: break-word;
-  padding: 10px 18px;
-  border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
-  background: color-mix(in srgb, var(--accent) 12%, var(--card));
   color: var(--ink);
 }
 
@@ -2113,6 +1980,10 @@ button.studio-row:hover:not(:disabled) {
   letter-spacing: -0.01em;
 }
 
+.cast-door + .cast-door {
+  border-top: 1px solid var(--line);
+}
+
 .cast-doors {
   width: 100%;
   min-width: 0;
@@ -2120,21 +1991,17 @@ button.studio-row:hover:not(:disabled) {
   overflow-wrap: break-word;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 10px;
   text-align: start;
 }
 
 .cast-door {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
   max-width: 100%;
   overflow-wrap: break-word;
-  padding: 13px 14px;
-  border-radius: 12px;
-  background: var(--card);
-  border: 1px solid var(--line);
+  padding: 16px 0;
 }
 
 .cast-door-title {
@@ -2283,16 +2150,13 @@ button.studio-row:hover:not(:disabled) {
 .cast-send-card {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 14px;
+  gap: 16px;
   margin: auto;
   width: min(100%, 460px);
   max-width: 100%;
   min-width: 0;
   box-sizing: border-box;
-  padding: clamp(16px, 4vw, 24px) clamp(14px, 4vw, 22px);
-  border-radius: 16px;
-  background: var(--panel);
-  border: 1px solid var(--line);
+  padding: clamp(16px, 4vw, 24px);
   text-align: start;
 }
 
@@ -2310,22 +2174,13 @@ button.studio-row:hover:not(:disabled) {
   color: var(--ink);
 }
 
-.cast-send-head p {
-  margin: 0;
-  font-size: 13px;
-  color: var(--ink-muted);
-  line-height: 1.45;
-}
-
 .cast-send-section {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   min-width: 0;
-  padding: 12px 14px;
-  border-radius: 12px;
-  background: var(--card);
-  border: 1px solid var(--line);
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
 }
 
 .cast-send-section-head {
@@ -2417,15 +2272,6 @@ button.studio-row:hover:not(:disabled) {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-}
-
-.cast-scan-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--accent);
-  flex: none;
-  animation: cast-sight-pulse 1.1s ease-in-out infinite;
 }
 
 .cast-spin {
@@ -2548,20 +2394,6 @@ button.studio-row:hover:not(:disabled) {
   box-shadow: 0 0 0 5px color-mix(in srgb, var(--good) 22%, transparent);
   animation: cast-sight-pulse 1.5s ease-in-out infinite;
   flex: none;
-}
-
-.cast-send-live-meta {
-  margin: 0;
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--good);
-}
-
-.cast-send-live-hint {
-  margin: 0;
-  font-size: 13px;
-  color: var(--ink-muted);
-  line-height: 1.45;
 }
 
 /* ---------------- Proactive Teacher Sight Coach Card ---------------- */

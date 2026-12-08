@@ -66,10 +66,7 @@ function Unlock(props: { status: KioskStatus; onStatus: (s: KioskStatus) => void
         <span class="panel-badge">
           <Icon name="lock" size={18} />
         </span>
-        <div>
-          <h2>{t('kiosk.onTitle')}</h2>
-          <p>{t('kiosk.onBody')}</p>
-        </div>
+        <h2>{t('kiosk.onTitle')}</h2>
       </header>
       <label class="field">
         <span>{t('kiosk.secretLabel')}</span>
@@ -281,7 +278,7 @@ function Setup(props: {
     return (
       <Recovery
         code={step.code}
-        confirmLabel={t(step.enter ? 'kiosk.continue' : 'kiosk.done')}
+        confirmLabel={t(step.enter ? 'kiosk.enter' : 'kiosk.done')}
         busy={busy}
         error={error}
         onLater={step.enter ? props.onClose : undefined}
@@ -298,10 +295,7 @@ function Setup(props: {
         <span class="panel-badge">
           <Icon name="lock" size={18} />
         </span>
-        <div>
-          <h2>{t('kiosk.title')}</h2>
-          <p>{t(status.hasPassword ? 'kiosk.introSet' : 'kiosk.introNew')}</p>
-        </div>
+        <h2>{t('kiosk.title')}</h2>
       </header>
 
       {!status.hasPassword ? (
@@ -323,7 +317,6 @@ function Setup(props: {
           <div class="toggle">
             <span>
               <strong>{t('kiosk.autoTitle')}</strong>
-              <small>{t('kiosk.autoBody')}</small>
             </span>
             <input type="checkbox" role="switch" checked={wantAuto} onChange={(e) => setWantAuto(e.currentTarget.checked)} />
           </div>
@@ -347,7 +340,6 @@ function Setup(props: {
             <span>
               <strong>{t('kiosk.airdropTitle')}</strong>
               <small>{t('kiosk.airdropBody')}</small>
-              {props.allowAirdrop && <small>{t('airdrop.tip')}</small>}
             </span>
             <input
               type="checkbox"
@@ -382,9 +374,7 @@ function Setup(props: {
         </p>
       )}
 
-      <p class="field-note">
-        {t(status.supported ? 'kiosk.noteSupported' : 'kiosk.noteUnsupported')}
-      </p>
+      {!status.supported && <p class="field-note">{t('kiosk.noteUnsupported')}</p>}
 
       <div class="panel-actions">
         <button type="button" class="button ghost" onClick={props.onClose}>

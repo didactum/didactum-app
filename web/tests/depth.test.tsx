@@ -327,7 +327,6 @@ describe('nav rail & concept graph quiet craft', () => {
         subjects={subjects}
         conversations={conversations}
         activeConversationId={null}
-        tutorName="Qwen"
         onFilter={() => {}}
         onSearch={() => {}}
         onNewChat={() => {}}

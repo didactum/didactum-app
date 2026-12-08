@@ -431,11 +431,6 @@ function TutorPanel(props: {
               </div>
             </div>
           )}
-
-          <p class="studio-note quiet">
-            <Icon name="lock" size={11} />
-            <span>{t('engine.kioskSafe')}</span>
-          </p>
         </>
       )}
     </div>
@@ -573,10 +568,7 @@ export function StudioMenu(props: StudioMenuProps) {
         >
           <header class="studio-learner">
             <Avatar name={name} color={color} size="large" />
-            <div class="studio-learner-text">
-              <strong class="ellipsis">{name}</strong>
-              <small>{t('studio.learner')}</small>
-            </div>
+            <strong class="ellipsis">{name}</strong>
           </header>
           <div class="studio-learner-actions">
             <button type="button" class="studio-chip" data-action="switch-learner" onClick={then(props.onSwitchLearner)}>
