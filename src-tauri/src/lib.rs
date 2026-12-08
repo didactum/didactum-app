@@ -468,6 +468,7 @@ pub fn run() {
             commands::omlx_download_model,
             commands::omlx_import_local_model,
             commands::omlx_set_offline_mode,
+            commands::omlx_set_api_key,
             commands::omlx_set_active_model,
             commands::omlx_check_update,
             commands::omlx_update,

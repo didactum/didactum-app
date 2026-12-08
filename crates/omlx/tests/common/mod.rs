@@ -16,6 +16,7 @@ pub enum Route {
     /// Served with `Range` support.
     Body(Vec<u8>),
     Redirect(String),
+    Status(&'static str, Vec<u8>),
 }
 
 pub struct Server {
@@ -25,6 +26,9 @@ pub struct Server {
     pub requests: Arc<Mutex<Vec<String>>>,
     /// Request line and headers, lowercased.
     pub heads: Arc<Mutex<Vec<String>>>,
+    /// When set, `/v1/...` answers 401 unless sent `Authorization: Bearer <key>`, like an
+    /// oMLX with `auth.api_key` in its settings.
+    pub bearer: Arc<Mutex<Option<String>>>,
 }
 
 impl Server {
@@ -36,6 +40,8 @@ impl Server {
         let heads: Arc<Mutex<Vec<String>>> = Arc::default();
         let (shared_routes, shared_requests) = (routes.clone(), requests.clone());
         let shared_heads = heads.clone();
+        let bearer: Arc<Mutex<Option<String>>> = Arc::default();
+        let shared_bearer = bearer.clone();
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let mut head = Vec::new();
@@ -75,8 +81,24 @@ impl Server {
                     Some(from) => format!("{path} bytes={from}-"),
                     None => path.clone(),
                 });
-                let route = shared_routes.lock().unwrap().get(&path).cloned();
+                let wanted = shared_bearer.lock().unwrap().clone();
+                let refused = wanted.is_some_and(|key| {
+                    path.starts_with("/v1/")
+                        && !head
+                            .to_ascii_lowercase()
+                            .lines()
+                            .any(|l| l == format!("authorization: bearer {}", key.to_ascii_lowercase()))
+                });
+                let route = if refused {
+                    Some(Route::Status(
+                        "401 Unauthorized",
+                        br#"{"error":{"message":"Invalid API key","type":"authentication_error"}}"#.to_vec(),
+                    ))
+                } else {
+                    shared_routes.lock().unwrap().get(&path).cloned()
+                };
                 let (status, extra, body) = match route {
+                    Some(Route::Status(status, body)) => (status, String::new(), body),
                     Some(Route::Body(body)) => match from {
                         Some(from) => ("206 Partial Content", String::new(), body[from..].to_vec()),
                         None => ("200 OK", String::new(), body),
@@ -103,7 +125,13 @@ impl Server {
             routes,
             requests,
             heads,
+            bearer,
         }
+    }
+
+    /// Require `key` on `/v1/...`, as oMLX does once it has an API key.
+    pub fn require_bearer(&self, key: &str) {
+        *self.bearer.lock().unwrap() = Some(key.to_string());
     }
 
     pub fn put(&self, path: &str, route: Route) {

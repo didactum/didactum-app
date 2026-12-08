@@ -230,6 +230,9 @@ pub struct AppSettings {
     /// Selected Claude Code CLI reasoning effort (`low | medium | high | xhigh | max`).
     #[serde(default = "default_agy_effort")]
     pub claude_effort: String,
+    /// The learner entered a key for an external oMLX. The key itself never leaves the backend.
+    #[serde(default)]
+    pub omlx_api_key_set: bool,
 }
 
 fn default_true() -> bool {
@@ -264,6 +267,7 @@ impl Default for AppSettings {
             agy_effort: default_agy_effort(),
             claude_model: default_claude_model(),
             claude_effort: default_agy_effort(),
+            omlx_api_key_set: false,
         }
     }
 }
@@ -274,6 +278,9 @@ impl AppSettings {
         self.telemetry_enabled && !self.offline_mode
     }
 }
+
+/// Machine setting holding the key a learner entered for an external oMLX.
+pub const SETTING_OMLX_API_KEY: &str = "omlx_api_key";
 
 #[derive(Debug, Clone)]
 pub struct AppStateConfig {
@@ -450,6 +457,11 @@ impl AppState {
         }
 
         let omlx = OmlxSupervisor::new(omlx_cfg);
+        omlx.set_external_api_key(
+            machine_db
+                .get_setting(SETTING_OMLX_API_KEY)?
+                .and_then(|v| v.as_str().map(str::to_string)),
+        );
         // Machine-wide like Kiosk and oMLX: the install id, the outbox and consent survive a
         // learner switch.
         let telemetry = Telemetry::new(machine_db.clone());
@@ -965,6 +977,7 @@ impl AppState {
             agy_effort,
             claude_model,
             claude_effort,
+            omlx_api_key_set: self.omlx.has_user_api_key(),
         })
     }
 

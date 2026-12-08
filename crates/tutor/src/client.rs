@@ -532,19 +532,18 @@ impl InklingClient {
         let body_json = self.build_request_body(messages, tools)?;
         let url = self.config.completions_url();
         let started = std::time::Instant::now();
-        let api_key = if self.config.api_key.is_empty() {
-            "didactum-local"
-        } else {
-            self.config.api_key.as_str()
-        };
-
         let mut builder = Request::builder()
             .method(Method::POST)
             .uri(&url)
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ACCEPT, "text/event-stream")
-            .header(header::AUTHORIZATION, format!("Bearer {api_key}"))
             .header("x-omlx-priority", self.config.priority.as_str());
+        // A keyless oMLX gets no Authorization at all: a made-up bearer is refused by one
+        // that has a key, and tells the learner nothing about which key it wanted.
+        let api_key = self.config.api_key.trim();
+        if !api_key.is_empty() {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {api_key}"));
+        }
         if let Some(ref affinity) = self.config.affinity_key {
             builder = builder.header("x-affinity-key", affinity.as_str());
         }

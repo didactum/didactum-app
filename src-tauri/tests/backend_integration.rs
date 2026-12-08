@@ -3221,3 +3221,31 @@ S((host, port), H).serve_forever()
         state.shutdown().await;
     }
 }
+
+/// Issue #64: the key for someone else's oMLX is saved machine-wide, survives a restart,
+/// is never echoed back to the UI, and is an educator's call in Kiosk Mode.
+#[tokio::test]
+async fn external_omlx_api_key_persists_redacted_and_kiosk_locked() {
+    let dir = TestDir::new("omlx-api-key");
+    let nowhere = Some("http://127.0.0.1:9".to_string());
+    let state = init_state(&dir, nowhere.clone()).await;
+    call(&state, "omlx_set_api_key", json!({ "apiKey": "  sk-entered \n" })).await;
+    assert_eq!(state.omlx.api_key().as_deref(), Some("sk-entered"));
+    let settings = call(&state, "get_settings", json!({})).await;
+    assert_eq!(settings["omlxApiKeySet"], true);
+    assert!(!settings.to_string().contains("sk-entered"), "{settings}");
+
+    state.shutdown().await;
+    drop(state);
+    let state = init_state(&dir, nowhere).await;
+    assert_eq!(state.omlx.api_key().as_deref(), Some("sk-entered"));
+
+    call(&state, "kiosk_set_password", json!({ "newPassword": "chalk-board" })).await;
+    call(&state, "kiosk_enable", json!({ "password": "chalk-board" })).await;
+    let refused = dispatch_command(&state, "omlx_set_api_key", json!({ "apiKey": null }))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, protocol::ErrorCode::Forbidden);
+    assert_eq!(state.omlx.api_key().as_deref(), Some("sk-entered"));
+    state.shutdown().await;
+}

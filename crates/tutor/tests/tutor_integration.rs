@@ -1234,3 +1234,56 @@ async fn a_long_lopsided_history_is_trimmed_to_budget_and_strictly_alternates() 
     let kept = body["messages"][2]["content"].as_str().unwrap();
     assert!(kept.chars().count() == 64_000 && kept.ends_with("THE-END"));
 }
+
+/// Issue #64: a keyless client must not invent a bearer. An oMLX that has a key refuses a
+/// made-up one with 401; one without a key must see no Authorization header at all.
+#[tokio::test]
+async fn keyless_client_sends_no_authorization_header() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let req = read_http_request(&mut sock).await;
+        let headers = req.headers.to_ascii_lowercase();
+        let resp = if headers.contains("authorization:") {
+            let body = r#"{"error":{"message":"Invalid API key","type":"authentication_error"}}"#;
+            format!("HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+        } else {
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+             data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"},\"finish_reason\":\"stop\"}]}\n\n\
+             data: [DONE]\n\n"
+                .to_string()
+        };
+        sock.write_all(resp.as_bytes()).await.unwrap();
+        let _ = sock.shutdown().await;
+        headers
+    });
+
+    let client = InklingClient::new(InklingClientConfig::new(
+        format!("http://{addr}"),
+        "",
+        "qwen4-local",
+    ));
+    let engine = TutorEngine::new(client);
+    let host = MockHost::default();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let output = engine
+        .run_turn(
+            TurnRequest {
+                conversation_id: "conv_keyless".to_string(),
+                history: Vec::new(),
+                user_text: "Hi".to_string(),
+                attachments: Vec::new(),
+                active_explainer: None,
+                cancel: CancelToken::new(),
+            },
+            &host,
+            &tx,
+        )
+        .await
+        .expect("a keyless oMLX answers a keyless client");
+
+    let headers = server_task.await.unwrap();
+    assert!(!headers.contains("authorization:"), "{headers}");
+    assert!(output.content.contains("Hello"));
+}

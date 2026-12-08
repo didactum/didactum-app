@@ -384,6 +384,8 @@ export interface Settings {
   agyEffort?: AgyEffort;
   claudeModel?: string | null;
   claudeEffort?: ReasoningEffort;
+  /** A key for an external oMLX was entered. The key itself is never sent to the UI. */
+  omlxApiKeySet?: boolean;
 }
 
 /** A study file that just landed in Downloads (AirDrop) or was opened with Didactum. */

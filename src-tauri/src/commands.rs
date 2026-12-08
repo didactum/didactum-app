@@ -85,6 +85,7 @@ pub async fn dispatch_command(
         "omlx_import_local_model" => cmd_omlx_import_local_model(state, args).await,
         "omlx_set_offline_mode" => cmd_omlx_set_offline_mode(state, args).await,
         "omlx_set_active_model" => cmd_omlx_set_active_model(state, args).await,
+        "omlx_set_api_key" => cmd_omlx_set_api_key(state, args).await,
         "omlx_check_update" => cmd_omlx_check_update(state).await,
         "omlx_update" => cmd_omlx_update(state).await,
 
@@ -527,6 +528,30 @@ async fn cmd_omlx_set_active_model(state: &Arc<AppState>, args: Value) -> Result
     let model_id = req_str(&args, "modelId")?;
     let status = state.omlx.set_active_model(model_id).await?;
     state.set_setting("active_model", &Value::String(model_id.to_string()))?;
+    state.emit(AppEvent::OmlxStatus(status.clone()));
+    to_json(status)
+}
+
+/// The key for an oMLX someone else runs (oMLX.app). Saved machine-wide, never echoed back,
+/// and an educator's call in Kiosk Mode: a wrong key cuts the tutor off.
+async fn cmd_omlx_set_api_key(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    if state.kiosk.is_active() {
+        return Err(ApiError::new(
+            ErrorCode::Forbidden,
+            "Unlock Kiosk Mode to change the oMLX API key.",
+        ));
+    }
+    let key = match args.get("apiKey") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(key)) => Some(key.trim().to_string()).filter(|k| !k.is_empty()),
+        Some(_) => return Err(ApiError::bad_request("apiKey must be a string or null")),
+    };
+    state.set_setting(
+        crate::state::SETTING_OMLX_API_KEY,
+        &key.clone().map_or(Value::Null, Value::String),
+    )?;
+    state.omlx.set_external_api_key(key);
+    let status = state.omlx.refresh_health().await;
     state.emit(AppEvent::OmlxStatus(status.clone()));
     to_json(status)
 }
@@ -3721,6 +3746,14 @@ pub async fn omlx_set_offline_mode(
     offline: bool,
 ) -> Result<Value, ApiError> {
     dispatch_command(&state, "omlx_set_offline_mode", json!({ "offline": offline })).await
+}
+
+#[tauri::command]
+pub async fn omlx_set_api_key(
+    state: State<'_, Arc<AppState>>,
+    api_key: Option<String>,
+) -> Result<Value, ApiError> {
+    dispatch_command(&state, "omlx_set_api_key", json!({ "apiKey": api_key })).await
 }
 
 #[tauri::command]

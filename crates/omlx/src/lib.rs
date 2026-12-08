@@ -14,8 +14,8 @@ pub mod supervisor;
 
 pub use catalog::{import_local_model_dir, model_catalog, model_family, model_short_name};
 pub use discover::{
-    discover_running_omlx, env_configured_server, probe_candidates, DiscoveredServer,
-    DiscoveryCandidate,
+    api_keys_in_home, discover_running_omlx, env_configured_server, local_api_keys,
+    probe_candidates, DiscoveredServer, DiscoveryCandidate,
 };
 pub use error::{OmlxError, Result};
 pub use hardware::{classify_hardware, probe_hardware};
@@ -24,4 +24,7 @@ pub use installer::{
     compare_versions, detect_omlx_binary, detect_omlx_version, DetectedBinary, OmlxInstaller,
     ProgressSink,
 };
-pub use supervisor::{FaultObserver, LogRing, OmlxConfig, OmlxFault, OmlxSupervisor, LOG_RING_LINES};
+pub use supervisor::{
+    FaultObserver, LogRing, OmlxConfig, OmlxFault, OmlxSupervisor, EXTERNAL_KEY_REJECTED,
+    LOG_RING_LINES,
+};

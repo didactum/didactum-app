@@ -63,6 +63,8 @@ export function OmlxSetupModal(props: {
   const [update, setUpdate] = useState<OmlxUpdateInfo | null>(null);
   const [appUpdate, setAppUpdate] = useState<AppUpdateStatus | null>(null);
   const [updateSource, setUpdateSource] = useState('');
+  const [apiKey, setApiKey] = useState('');
+  const [apiKeySet, setApiKeySet] = useState(false);
   const [diagnostics, setDiagnostics] = useState(true);
   const [kioskLocked, setKioskLocked] = useState(false);
   const cancellingRef = useRef(false);
@@ -93,6 +95,7 @@ export function OmlxSetupModal(props: {
     call<Settings>('get_settings').then((s) => {
       if (!mountedRef.current) return;
       setUpdateSource(s.updateUrl ?? '');
+      setApiKeySet(Boolean(s.omlxApiKeySet));
       setDiagnostics(s.telemetryEnabled ?? true);
     }, () => {});
     call<AppUpdateStatus>('app_update_status').then((st) => {
@@ -359,6 +362,36 @@ export function OmlxSetupModal(props: {
               </div>
               {downloadingModel && bar(t('omlx.downloadingModel', { name: downloadingModel.displayName }))}
             </div>
+          )}
+
+          {managedExternally && (
+            <form
+              class="import"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void run('api-key', async () => {
+                  const key = apiKey.trim();
+                  props.onStatus(await call<OmlxStatus>('omlx_set_api_key', { apiKey: key || null }));
+                  setApiKey('');
+                  setApiKeySet(Boolean(key));
+                });
+              }}
+            >
+              <label>
+                {t('omlx.apiKey')}
+                <input
+                  type="password"
+                  value={apiKey}
+                  placeholder={apiKeySet ? '••••••••' : t('omlx.apiKeyPlaceholder')}
+                  autocomplete="off"
+                  spellcheck={false}
+                  onInput={(e) => setApiKey(e.currentTarget.value)}
+                />
+              </label>
+              <button type="submit" class="button" disabled={busy !== null || (!apiKey.trim() && !apiKeySet)}>
+                {apiKey.trim() || !apiKeySet ? t('common.save') : t('omlx.apiKeyClear')}
+              </button>
+            </form>
           )}
 
           {(status?.installed || managedExternally) && (
