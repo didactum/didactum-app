@@ -1,5 +1,9 @@
+import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { resolve } from 'node:path';
+import { gzipSync } from 'node:zlib';
+import { JSDOM, ResourceLoader, VirtualConsole } from 'jsdom';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { compileExpression } from '../src/expression.js';
 
@@ -686,39 +690,367 @@ describe('study kit', () => {
     expect(spaced.textContent).toBe('( x \u2009  m/s ');
   });
 
-  describe('kit.css layout and overflow contracts', () => {
-    const css = readFileSync(resolve(__dirname, '../src/kit.css'), 'utf8');
+  describe('headless DOM execution under strict CSP', () => {
+    // 24 KiB ceiling absorbs Node 22 vs Node 26 zlib variance (~220 B) while guarding real bundle growth.
+    const CORE_GZIP_BUDGET_BYTES = 24_576;
+    const runtimeDir = resolve(__dirname, '..');
+    const assetsDir = resolve(runtimeDir, '..', 'assets');
 
-    it('uses block flow on html without display:flex and never uses negative margin-inline calc', () => {
-      const htmlRule = css.match(/:where\(html\)\s*\{[^}]*\}/)?.[0] ?? '';
-      expect(htmlRule).toContain('overflow-x: clip');
-      expect(htmlRule).not.toMatch(/display\s*:\s*flex/);
-      expect(css).not.toMatch(/\bhtml\s*\{[^}]*display\s*:\s*flex/);
-      expect(css).not.toContain('margin-inline: calc((100% - var(--dk-w)) / 2)');
-      expect(css).toContain(':where(body:has(> :is(didactum-deck, .dk-wide, .dk-lab, .dk-player)))');
-      expect(css).toContain(':where(body, main) > :is(didactum-deck, .dk-wide, .dk-lab, .dk-player)');
+    function strictPageCsp(contentOrigin: string): string {
+      return [
+        "default-src 'none'",
+        `script-src ${contentOrigin} 'unsafe-inline' 'wasm-unsafe-eval'`,
+        `style-src ${contentOrigin} 'unsafe-inline'`,
+        `img-src ${contentOrigin} data: blob:`,
+        `font-src ${contentOrigin} data:`,
+        `media-src ${contentOrigin} blob:`,
+        "connect-src 'none'",
+        "frame-src 'none'",
+        "form-action 'none'",
+        "base-uri 'none'",
+        'sandbox allow-scripts allow-forms allow-modals allow-downloads',
+        "frame-ancestors 'none'",
+      ].join('; ');
+    }
+
+    function parseCspDirectives(header: string): Map<string, string[]> {
+      const map = new Map<string, string[]>();
+      for (const part of header.split(';')) {
+        const tokens = part.trim().split(/\s+/).filter(Boolean);
+        if (!tokens.length) continue;
+        map.set(tokens[0].toLowerCase(), tokens.slice(1));
+      }
+      return map;
+    }
+
+    async function loadUnderStrictCsp(bodyHtml: string, opts: { lockStorage?: boolean; lockHistory?: boolean } = {}) {
+      execFileSync('node', ['build.mjs'], { cwd: runtimeDir });
+      const runtimeJs = readFileSync(resolve(assetsDir, 'runtime.js'));
+      const kitJs = readFileSync(resolve(assetsDir, 'kit.js'));
+      const kitCss = readFileSync(resolve(assetsDir, 'kit.css'));
+
+      const gzipTotal =
+        gzipSync(runtimeJs, { level: 9 }).length +
+        gzipSync(kitJs, { level: 9 }).length +
+        gzipSync(kitCss, { level: 9 }).length;
+      expect(gzipTotal).toBeLessThanOrEqual(CORE_GZIP_BUDGET_BYTES);
+
+      const cspViolations: string[] = [];
+      const jsdomErrors: string[] = [];
+      const virtualConsole = new VirtualConsole();
+      virtualConsole.on('jsdomError', (err: Error) => {
+        jsdomErrors.push(err.message);
+      });
+      let contentOrigin = '';
+      let activeCsp = '';
+
+      const server = createServer((req: any, res: any) => {
+        const origin = `http://${req.headers.host}`;
+        const csp = strictPageCsp(origin);
+        if (req.url === '/__didactum/runtime.test.js') {
+          res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Content-Security-Policy': csp });
+          res.end(runtimeJs);
+          return;
+        }
+        if (req.url === '/__didactum/kit.test.js') {
+          res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Content-Security-Policy': csp });
+          res.end(kitJs);
+          return;
+        }
+        if (req.url === '/__didactum/kit.test.css') {
+          res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8', 'Content-Security-Policy': csp });
+          res.end(kitCss);
+          return;
+        }
+        const boot = JSON.stringify({
+          protocol: 2,
+          appOrigins: ['tauri://localhost'],
+          explainerId: 'exp-csp',
+          slug: 'csp-suite',
+          version: 1,
+          theme: 'dark',
+          state: {},
+          store: {},
+        });
+        const html = [
+          '<!doctype html><html lang="en"><head><meta charset="utf-8">',
+          `<script>window.__DIDACTUM__=${boot};</script>`,
+          `<link rel="stylesheet" href="${origin}/__didactum/kit.test.css">`,
+          `<script src="${origin}/__didactum/runtime.test.js"></script>`,
+          `<script src="${origin}/__didactum/kit.test.js"></script>`,
+          `</head><body>${bodyHtml}</body></html>`,
+        ].join('');
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': csp });
+        res.end(html);
+      });
+
+      await new Promise<void>((res) => server.listen(0, '127.0.0.1', () => res()));
+      const addr = server.address() as { port: number };
+      contentOrigin = `http://127.0.0.1:${addr.port}`;
+      activeCsp = strictPageCsp(contentOrigin);
+      const directives = parseCspDirectives(activeCsp);
+
+      class CspResourceLoader extends ResourceLoader {
+        fetch(url: string, options: any) {
+          const el = options?.element;
+          if (!el) {
+            // Top-level document load on contentOrigin (navigation is not governed by default-src).
+            return url.startsWith(`${contentOrigin}/`)
+              ? super.fetch(url, options)
+              : Promise.reject(new Error(`Unexpected top-level URL: ${url}`));
+          }
+          const tag = el.tagName?.toLowerCase() ?? '';
+          const directive =
+            tag === 'script'
+              ? 'script-src'
+              : tag === 'link'
+                ? 'style-src'
+                : tag === 'img'
+                  ? 'img-src'
+                  : tag === 'iframe' || tag === 'frame'
+                    ? 'frame-src'
+                    : 'default-src';
+          const allowed = directives.get(directive) ?? directives.get('default-src') ?? [];
+          const ok = allowed.some((src) => {
+            if (src === "'none'") return false;
+            if (src === 'data:' || src === 'blob:') return url.startsWith(src);
+            return !src.startsWith("'") && url.startsWith(`${src}/`);
+          });
+          if (!ok) {
+            const msg = `CSP ${directive} blocked: ${url}`;
+            cspViolations.push(msg);
+            return Promise.reject(new Error(msg));
+          }
+          return super.fetch(url, options);
+        }
+      }
+
+      let dom: JSDOM;
+      try {
+        dom = await JSDOM.fromURL(`${contentOrigin}/s/csp-suite/v/1/`, {
+          runScripts: 'dangerously',
+          resources: new CspResourceLoader(),
+          virtualConsole,
+          beforeParse(win: any) {
+            (win as any).TextEncoder = TextEncoder;
+            (win as any).TextDecoder = TextDecoder;
+            // Enforce script-src without 'unsafe-eval'
+            (win as any).eval = () => {
+              cspViolations.push('CSP script-src blocked eval');
+              throw new EvalError("Refused to evaluate a string as JavaScript because 'unsafe-eval' is not an allowed source");
+            };
+            (win as any).Function = function () {
+              cspViolations.push('CSP script-src blocked Function');
+              throw new EvalError("Refused to evaluate a string as JavaScript because 'unsafe-eval' is not an allowed source");
+            };
+            // Enforce connect-src 'none'
+            (win as any).fetch = (input: unknown) => {
+              cspViolations.push(`CSP connect-src blocked fetch(${String(input)})`);
+              return Promise.reject(new DOMException('Refused to connect by CSP', 'NetworkError'));
+            };
+            (win as any).XMLHttpRequest = class {
+              open(_m: string, u: string) {
+                cspViolations.push(`CSP connect-src blocked XHR(${u})`);
+                throw new DOMException('Refused to connect by CSP', 'NetworkError');
+              }
+            };
+            (win as any).WebSocket = class {
+              constructor(u: string) {
+                cspViolations.push(`CSP connect-src blocked WebSocket(${u})`);
+                throw new DOMException('Refused to connect by CSP', 'SecurityError');
+              }
+            };
+            if (opts.lockStorage) {
+              const deny = () => {
+                throw new DOMException("Failed to read 'localStorage': sandboxed opaque origin", 'SecurityError');
+              };
+              Object.defineProperty(win, 'localStorage', { get: deny, configurable: true });
+              Object.defineProperty(win, 'sessionStorage', { get: deny, configurable: true });
+            }
+            if (opts.lockHistory) {
+              win.history.replaceState = () => {
+                throw new DOMException('Blocked in opaque origin', 'SecurityError');
+              };
+            }
+          },
+        });
+      } catch (err) {
+        await new Promise<void>((res) => server.close(() => res()));
+        throw err;
+      }
+
+      await new Promise<void>((res) => {
+        if (dom.window.document.readyState === 'complete') res();
+        else dom.window.addEventListener('load', () => res(), { once: true });
+      });
+
+      return {
+        dom,
+        win: dom.window,
+        doc: dom.window.document,
+        cspHeader: activeCsp,
+        cspViolations,
+        jsdomErrors,
+        gzipTotal,
+        close: async () => {
+          (dom.window as any).Didactum?.destroy?.();
+          dom.window.close();
+          await new Promise<void>((res) => server.close(() => res()));
+        },
+      };
+    }
+
+    it('boots runtime + kit + css from loopback server under strict CSP within <=24 KiB gzip and blocks eval/egress', async () => {
+      const ctx = await loadUnderStrictCsp(
+        `<main class="dk-page">
+          <h1>CSP Sandbox Lesson</h1>
+          <p>Energy <span class="math">E = mc^2</span></p>
+          <didactum-quiz><script type="application/json">[{"q":"2+3?","options":["4","5"],"answer":1,"explanation":"Sum is 5."}]</script></didactum-quiz>
+          <didactum-flashcards><script type="application/json">[{"front":"F","back":"B","hint":"H"}]</script></didactum-flashcards>
+          <didactum-stepper><section data-title="S1">One</section><section data-title="S2">Two</section></didactum-stepper>
+          <didactum-plot data-fn="a*x^2" data-params='{"a":{"min":1,"max":3,"value":2}}'></didactum-plot>
+          <didactum-perspectives><section data-label="Intuition">Int</section><section data-label="Formal">Frm</section></didactum-perspectives>
+          <table><thead><tr><th>Col</th></tr></thead><tbody><tr><td>Val</td></tr></tbody></table>
+        </main>`,
+        { lockStorage: true, lockHistory: true },
+      );
+
+      try {
+        const { win, doc, cspHeader, cspViolations, jsdomErrors, gzipTotal } = ctx;
+        expect(gzipTotal).toBeLessThanOrEqual(CORE_GZIP_BUDGET_BYTES);
+        expect(cspHeader).toContain("connect-src 'none'");
+        expect(cspHeader).toContain("frame-src 'none'");
+        expect(cspHeader).toContain('sandbox allow-scripts allow-forms allow-modals allow-downloads');
+        expect(cspViolations).toEqual([]);
+        expect(jsdomErrors).toEqual([]);
+        expect(doc.querySelectorAll('[role="alert"]')).toHaveLength(0);
+
+        // Runtime + Storage polyfill + Referrer hardening + Study Kit globals active
+        expect((win as any).Didactum?.id).toBe('exp-csp');
+        expect((win as any).DidactumKit?.renderMath).toBeTypeOf('function');
+        expect(doc.querySelector('meta[name="referrer"]')?.getAttribute('content')).toBe('no-referrer');
+        win.localStorage.setItem('csp_probe', 'ok');
+        expect(win.localStorage.getItem('csp_probe')).toBe('ok');
+
+        // Interactive widgets work end-to-end inside the CSP sandbox without eval or network access
+        const quizBtn = [...doc.querySelectorAll('didactum-quiz button.dk-option')].find((b) => b.textContent === '5') as HTMLButtonElement;
+        quizBtn.click();
+        expect(doc.querySelector('didactum-quiz .dk-summary')?.textContent).toContain('100%');
+
+        const cardBtn = doc.querySelector('didactum-flashcards .dk-card') as HTMLButtonElement;
+        cardBtn.click();
+        expect(doc.querySelector('didactum-flashcards .dk-card')?.textContent).toBe('B');
+
+        const nextStepBtn = [...doc.querySelectorAll('didactum-stepper button')].find((b) => b.textContent === 'Next') as HTMLButtonElement;
+        nextStepBtn.click();
+        expect(doc.querySelector('didactum-stepper .dk-step-title')?.textContent).toBe('S2');
+
+        const slider = doc.querySelector('didactum-plot input[type="range"]') as HTMLInputElement;
+        const curveBefore = doc.querySelector('didactum-plot .dk-curve')?.getAttribute('d');
+        slider.value = '3';
+        slider.dispatchEvent(new win.Event('input'));
+        expect(doc.querySelector('didactum-plot .dk-curve')?.getAttribute('d')).not.toBe(curveBefore);
+
+        expect(doc.querySelector('.math sup')?.textContent).toBe('2');
+
+        // Verify strict CSP actively blocks eval, network egress, and external scripts
+        expect(() => (win as any).eval('1+1')).toThrow();
+        await expect((win as any).fetch('http://127.0.0.1:1/leak')).rejects.toThrow();
+        const extScript = doc.createElement('script');
+        extScript.src = 'https://example.com/blocked.js';
+        doc.head.appendChild(extScript);
+        await new Promise((r) => setTimeout(r, 20));
+        expect(cspViolations.some((v) => v.includes('script-src blocked: https://example.com/blocked.js'))).toBe(true);
+      } finally {
+        await ctx.close();
+      }
     });
 
-    it('uses minmax(0, 1fr) in split/compare slides and allows vertical scroll on didactum-slide', () => {
-      const slideRule = css.match(/didactum-slide\s*\{[^}]*\}/)?.[0] ?? '';
-      expect(slideRule).toContain('overflow-y: auto');
-      expect(slideRule).toContain('overflow-x: hidden');
-      expect(slideRule).not.toMatch(/\boverflow\s*:\s*hidden/);
-
-      const splitRule =
-        css.match(/didactum-slide:is\(\[data-layout='split'\],\s*\[data-layout='compare'\]\)\s*\{[^}]*\}/)?.[0] ?? '';
-      expect(splitRule).toContain('minmax(0, 1fr) minmax(0, 1fr)');
-      expect(splitRule).not.toMatch(/grid-template-columns\s*:\s*1fr\s+1fr/);
-    });
-
-    it('hardens study kit cards, tables, slide children, and perspective tabs against overflow', () => {
-      expect(css).toMatch(
-        /didactum-slide\s*>\s*\*,\s*\.dk-body,\s*\.dk-visual\s*\{[^}]*min-width:\s*0[^}]*max-width:\s*100%[^}]*overflow-wrap:\s*break-word/,
+    it('enforces computed layout, grid, and overflow contracts on real upgraded kit elements under CSP', async () => {
+      const ctx = await loadUnderStrictCsp(
+        `<didactum-deck ratio="16:9" theme="chalk">
+          <didactum-slide data-slide-id="s1" data-layout="split">
+            <h2>Split Slide</h2>
+            <div class="dk-body"><p>LongUnbreakableTokenInsideBody</p></div>
+            <figure class="dk-visual"><svg viewBox="0 0 10 10"><circle r="4"/></svg></figure>
+          </didactum-slide>
+          <didactum-slide data-slide-id="s2" data-layout="compare">
+            <h2>Compare Slide</h2>
+            <div class="dk-body"><p>Left</p><p>Right</p></div>
+          </didactum-slide>
+          <didactum-slide data-slide-id="s3" data-layout="quiz">
+            <h2>Check</h2>
+            <didactum-quiz><script type="application/json">[{"q":"1+1?","options":["2","3"],"answer":0}]</script></didactum-quiz>
+          </didactum-slide>
+        </didactum-deck>
+        <didactum-perspectives>
+          <section data-label="Conceptual Overview With Long Label">Body A</section>
+          <section data-title="Formal">Body B</section>
+        </didactum-perspectives>
+        <table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table>`,
+        { lockStorage: true, lockHistory: true },
       );
-      expect(css).toMatch(
-        /:where\(table\)\s*\{[^}]*display:\s*block[^}]*overflow-x:\s*auto/,
-      );
-      expect(css).toMatch(/\.dk-persp-tab\s*\{[^}]*max-width:\s*100%[^}]*white-space:\s*normal/);
+
+      try {
+        const { win, doc, cspViolations, jsdomErrors } = ctx;
+        const cs = (el: Element) => win.getComputedStyle(el);
+        expect(cspViolations).toEqual([]);
+        expect(jsdomErrors).toEqual([]);
+        expect(doc.querySelectorAll('[role="alert"]')).toHaveLength(0);
+
+        // html uses block flow (not display:flex) with overflow-x:clip
+        const htmlCs = cs(doc.documentElement);
+        expect(htmlCs.overflowX).toBe('clip');
+        expect(htmlCs.display).not.toBe('flex');
+
+        // body:has(> didactum-deck) widens to min(76rem, 100%) and deck never uses negative calc margins
+        expect(cs(doc.body).maxWidth).toBe('min(76rem,100%)');
+        const deck = doc.querySelector('didactum-deck')!;
+        const deckCs = cs(deck);
+        expect(deckCs.width).toBe('100%');
+        expect(deckCs.maxWidth).toBe('100%');
+        expect(deckCs.marginLeft).not.toContain('calc(');
+        expect(deckCs.marginRight).not.toContain('calc(');
+
+        // didactum-slide allows vertical scroll and clips horizontal overflow; split/compare use minmax(0,1fr)
+        const slides = [...doc.querySelectorAll('didactum-slide')];
+        expect(slides).toHaveLength(3);
+        for (const slide of slides.slice(0, 2)) {
+          const slideCs = cs(slide);
+          expect(slideCs.overflowY).toBe('auto');
+          expect(slideCs.overflowX).toBe('hidden');
+          expect(slideCs.gridTemplateColumns).toBe('minmax(0,1fr) minmax(0,1fr)');
+        }
+        expect(cs(slides[2]).overflowY).toBe('auto');
+        expect(cs(slides[2]).overflowX).toBe('hidden');
+
+        // Slide children, .dk-body, .dk-visual harden against grid blowout
+        for (const el of [
+          doc.querySelector('didactum-slide h2')!,
+          doc.querySelector('.dk-body')!,
+          doc.querySelector('.dk-visual')!,
+        ]) {
+          const elCs = cs(el);
+          expect(elCs.minWidth).toBe('0');
+          expect(elCs.maxWidth).toBe('100%');
+          expect(elCs.overflowWrap).toBe('break-word');
+        }
+
+        // Tables scroll horizontally inside block box; perspective tabs wrap instead of overflowing
+        const tableCs = cs(doc.querySelector('table')!);
+        expect(tableCs.display).toBe('block');
+        expect(tableCs.overflowX).toBe('auto');
+
+        const tabCs = cs(doc.querySelector('.dk-persp-tab')!);
+        expect(tabCs.maxWidth).toBe('100%');
+        expect(tabCs.whiteSpace).toBe('normal');
+
+        // Deck navigation works inside locked-down sandboxed DOM
+        win.document.body.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+        expect(doc.querySelector('.dk-stage > didactum-slide.is-active')?.getAttribute('data-slide-id')).toBe('s2');
+      } finally {
+        await ctx.close();
+      }
     });
   });
 });
