@@ -132,6 +132,8 @@ export const de: Messages = {
   'chat.emptyTitle': 'Was lernen wir heute?',
   'chat.emptyBody': 'Dein Tutor läuft auf diesem Mac. Er unterrichtet, baut interaktive Lektionen und legt sie in deiner Bibliothek ab.',
   'chat.failed': '{tutor} konnte nicht antworten. {error}',
+  'chat.lessonFailed': 'Die Lektion wurde nicht geladen.',
+  'chat.stepFailed': 'Dieser Schritt ist fehlgeschlagen.',
   'chat.aiDown': 'Die lokale KI läuft nicht. Deine Bibliothek funktioniert weiterhin offline.',
   'chat.setUp': 'Einrichten',
   'chat.asking': 'Frage zu „{title}“',

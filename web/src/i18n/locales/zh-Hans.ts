@@ -132,6 +132,8 @@ export const zhHans: Messages = {
   'chat.emptyTitle': '今天学点什么？',
   'chat.emptyBody': '你的导师运行在这台 Mac 上。它会讲解、制作互动课程，并把它们归入你的资料库。',
   'chat.failed': '{tutor} 无法回复。{error}',
+  'chat.lessonFailed': '课程没有加载成功。',
+  'chat.stepFailed': '这一步没有完成。',
   'chat.aiDown': '本地 AI 未运行。你的资料库仍可离线使用。',
   'chat.setUp': '设置',
   'chat.asking': '正在提问「{title}」',

@@ -4,7 +4,8 @@ import type { Chat } from '../hooks/useChat';
 import { useVoiceInput } from '../hooks/useVoiceInput';
 import { ACCEPT } from '../lib/files';
 import { CopyButton, Markdown } from '../lib/markdown';
-import { type LiveTurn, type ToolActivity, turnActive } from '../lib/stream';
+import { learnerError } from '../lib/format';
+import { type LiveTurn, type ToolActivity, turnActive, unsavedWork } from '../lib/stream';
 import { type MessageKey, t, tn, useLocale } from '../i18n';
 import type { AttachmentRecord, ChatMessage } from '../types';
 import { Icon } from './Icons';
@@ -68,9 +69,9 @@ function Thinking({ text, live }: { text: string; live: boolean }) {
 
 function ToolPill({ tool, onOpen }: { tool: ToolActivity; onOpen: (id: string) => void }) {
   const label = tool.running ? runningLabel(tool.name) : tool.summary || tool.name;
-  const className = `tool-pill ${tool.running ? 'running' : tool.ok ? 'ok' : 'failed'}`;
-  const icon = <Icon name={tool.running ? 'tool' : tool.ok ? 'check' : 'alert'} size={13} />;
-  if (tool.explainerId && tool.ok && !tool.running) {
+  const className = `tool-pill ${tool.running ? 'running' : 'ok'}`;
+  const icon = <Icon name={tool.running ? 'tool' : 'check'} size={13} />;
+  if (tool.explainerId && !tool.running) {
     return (
       <button type="button" class={className} onClick={() => onOpen(tool.explainerId!)} title={t('chat.openCanvas')}>
         {icon}
@@ -83,6 +84,25 @@ function ToolPill({ tool, onOpen }: { tool: ToolActivity; onOpen: (id: string) =
     <div class={className}>
       {icon}
       <span>{label}</span>
+    </div>
+  );
+}
+
+/** Failed calls never show as pills: their detail is for the model, which may still retry. */
+const shown = (tool: ToolActivity) => tool.running || tool.ok;
+
+function Unsaved({ tools, onRetry }: { tools: ToolActivity[]; onRetry?: () => void }) {
+  const kind = unsavedWork(tools);
+  if (!kind) return null;
+  return (
+    <div class="notice bad" role="alert">
+      <Icon name="alert" />
+      <p>{t(kind === 'lesson' ? 'chat.lessonFailed' : 'chat.stepFailed')}</p>
+      {onRetry && (
+        <button type="button" class="button" onClick={onRetry}>
+          {t('common.tryAgain')}
+        </button>
+      )}
     </div>
   );
 }
@@ -103,7 +123,18 @@ function Chip({ record, filename, onRemove }: { record: AttachmentRecord | null;
   );
 }
 
-function Message({ message, onOpen, tutorName }: { message: ChatMessage; onOpen: (id: string) => void; tutorName: string }) {
+function Message({
+  message,
+  onOpen,
+  tutorName,
+  onRetry,
+}: {
+  message: ChatMessage;
+  onOpen: (id: string) => void;
+  tutorName: string;
+  /** Only the newest reply can be asked for again. */
+  onRetry?: () => void;
+}) {
   if (message.role === 'user') {
     return (
       <article class="msg msg-user" aria-label={t('chat.you')}>
@@ -119,24 +150,36 @@ function Message({ message, onOpen, tutorName }: { message: ChatMessage; onOpen:
     );
   }
   if (message.role !== 'assistant') return null;
+  const tools = message.toolCalls.map((t) => ({ ...t, running: false }));
   return (
     <article class="msg msg-tutor" aria-label={tutorName}>
       {message.reasoning && <Thinking text={message.reasoning} live={false} />}
-      {message.toolCalls.map((t) => (
-        <ToolPill key={t.id} tool={{ ...t, running: false }} onOpen={onOpen} />
+      {tools.filter(shown).map((t) => (
+        <ToolPill key={t.id} tool={t} onOpen={onOpen} />
       ))}
       <Markdown text={message.content} copyable />
       {message.content && <CopyButton text={message.content} class="msg-copy" />}
+      <Unsaved tools={tools} onRetry={onRetry} />
     </article>
   );
 }
 
-function Live({ turn, onOpen, tutorName }: { turn: LiveTurn; onOpen: (id: string) => void; tutorName: string }) {
+function Live({
+  turn,
+  onOpen,
+  tutorName,
+  onRetry,
+}: {
+  turn: LiveTurn;
+  onOpen: (id: string) => void;
+  tutorName: string;
+  onRetry: () => void;
+}) {
   const active = turnActive(turn);
   return (
     <article class="msg msg-tutor" aria-label={tutorName} aria-busy={active}>
       {turn.thinking && <Thinking text={turn.thinking} live={active && !turn.text} />}
-      {turn.tools.map((t) => (
+      {turn.tools.filter(shown).map((t) => (
         <ToolPill key={t.id} tool={t} onOpen={onOpen} />
       ))}
       {turn.text && <Markdown text={turn.text} copyable />}
@@ -147,6 +190,8 @@ function Live({ turn, onOpen, tutorName }: { turn: LiveTurn; onOpen: (id: string
           <span />
         </p>
       )}
+      {/* An errored turn already carries its own Try again below. */}
+      {!active && turn.status !== 'error' && <Unsaved tools={turn.tools} onRetry={onRetry} />}
       {turn.status === 'stopped' && <p class="turn-note">{t('chat.stopped')}</p>}
     </article>
   );
@@ -300,14 +345,27 @@ export function ChatPane(props: {
           </div>
         ) : (
           <div class="thread">
-            {chat.messages.map((m) => (
-              <Message key={m.id} message={m} onOpen={props.onOpenExplainer} tutorName={props.tutorName} />
+            {chat.messages.map((m, i) => (
+              <Message
+                key={m.id}
+                message={m}
+                onOpen={props.onOpenExplainer}
+                tutorName={props.tutorName}
+                onRetry={!chat.turn && i === chat.messages.length - 1 ? () => chat.retry(activeExplainer?.id) : undefined}
+              />
             ))}
-            {chat.turn && <Live turn={chat.turn} onOpen={props.onOpenExplainer} tutorName={props.tutorName} />}
+            {chat.turn && (
+              <Live
+                turn={chat.turn}
+                onOpen={props.onOpenExplainer}
+                tutorName={props.tutorName}
+                onRetry={() => chat.retry(activeExplainer?.id)}
+              />
+            )}
             {chat.turn?.status === 'error' && (
               <div class="notice bad" role="alert">
                 <Icon name="alert" />
-                <p>{t('chat.failed', { tutor: props.tutorName, error: chat.turn.error ?? '' })}</p>
+                <p>{t('chat.failed', { tutor: props.tutorName, error: learnerError(chat.turn.error) }).trim()}</p>
                 <button type="button" class="button" onClick={() => chat.retry(activeExplainer?.id)}>
                   {t('common.tryAgain')}
                 </button>

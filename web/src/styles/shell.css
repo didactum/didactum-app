@@ -591,6 +591,50 @@ body,
   vertical-align: middle;
 }
 
+/* Chat only (lib/math.ts). */
+.dk-bf,
+.dk-bf i {
+  font-weight: 700;
+  font-style: normal;
+}
+
+.dk-env {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.2em;
+  vertical-align: middle;
+}
+
+.dk-fence {
+  display: inline-block;
+  font-weight: 200;
+}
+
+.dk-matrix {
+  display: inline-table;
+  border-spacing: 0.6em 0.1em;
+}
+
+.dk-row {
+  display: table-row;
+}
+
+.dk-cell {
+  display: table-cell;
+  text-align: center;
+}
+
+.dk-aligned .dk-cell,
+.dk-cases .dk-cell {
+  text-align: start;
+}
+
+.md-math {
+  overflow-x: auto;
+  text-align: center;
+  padding: 4px 0;
+}
+
 .md-link {
   text-decoration: underline dotted;
   text-underline-offset: 3px;

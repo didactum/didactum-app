@@ -132,6 +132,8 @@ export const id: Messages = {
   'chat.emptyTitle': 'Mau belajar apa?',
   'chat.emptyBody': 'Tutor Anda berjalan di Mac ini. Ia mengajar, membuat pelajaran interaktif, dan mengarsipkannya ke perpustakaan Anda.',
   'chat.failed': '{tutor} tidak bisa menjawab. {error}',
+  'chat.lessonFailed': 'Pelajaran itu gagal dimuat.',
+  'chat.stepFailed': 'Langkah itu tidak selesai.',
   'chat.aiDown': 'AI lokal tidak berjalan. Perpustakaan Anda tetap bisa dipakai secara luring.',
   'chat.setUp': 'Siapkan',
   'chat.asking': 'Bertanya tentang “{title}”',

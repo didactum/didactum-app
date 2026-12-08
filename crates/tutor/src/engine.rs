@@ -18,7 +18,7 @@ use crate::tools::{
     parse_create_quiz_args, parse_create_slideshow_args_tallied, parse_get_explainer_args,
     parse_link_concepts_args, parse_log_mastery_args, parse_organize_library_args,
     parse_patch_explainer_args_tallied, parse_save_learner_profile_args, parse_search_library_args,
-    resolve_slide_patch, slide_patch_target, tutor_tool_definitions, InferenceSample,
+    repair_lesson_json, resolve_slide_patch, slide_patch_target, tutor_tool_definitions, InferenceSample,
     LibraryOutline, OrganizeLibraryResult, SanitizerTally, TurnFault, TutorHost,
     TOOL_CREATE_EXPLAINER, TOOL_CREATE_FLASHCARDS, TOOL_CREATE_QUIZ, TOOL_CREATE_SLIDESHOW,
     TOOL_GET_EXPLAINER, TOOL_LINK_CONCEPTS, TOOL_LOAD_SKILL, TOOL_LOG_MASTERY,
@@ -404,7 +404,7 @@ impl TutorEngine {
                 });
                 return Ok(TurnOutput {
                     message_id,
-                    content: accumulated_text,
+                    content: without_false_claims(accumulated_text, &all_tool_records),
                     reasoning: if accumulated_reasoning.is_empty() {
                         None
                     } else {
@@ -437,7 +437,7 @@ impl TutorEngine {
                     name: tool_name.clone(),
                 });
 
-                let outcome = match parse_tool_arguments(&tc.function.arguments) {
+                let outcome = match parse_call_arguments(&tool_name, &tc.function.arguments) {
                     Ok(args_val) => {
                         execute_tool(&tc.id, &tool_name, &args_val, host, locale).await
                     }
@@ -456,25 +456,13 @@ impl TutorEngine {
                             error = %parse_err,
                             "malformed tool call JSON; returning compact repair guidance"
                         );
-                        let compact = json!({
-                            "ok": false,
-                            "error": format!(
+                        tool_error_outcome(
+                            &tc.id,
+                            &tool_name,
+                            &format!(
                                 "Malformed JSON arguments for tool '{tool_name}': {parse_err}. Please retry with a single valid JSON object matching the schema."
-                            )
-                        })
-                        .to_string();
-                        ToolOutcome {
-                            compact_json: compact,
-                            record: ToolCallRecord {
-                                id: tc.id.clone(),
-                                name: tool_name.clone(),
-                                summary: format!("Invalid JSON arguments ({parse_err}); asked model to self-repair"),
-                                explainer_id: None,
-                                ok: false,
-                            },
-                            updated_explainer: None,
-                            library_changed: false,
-                        }
+                            ),
+                        )
                     }
                 };
 
@@ -826,7 +814,7 @@ fn history_turns(history: &[ChatMessage], budget: usize) -> Vec<(&'static str, S
         .filter_map(|msg| {
             let (role, text) = match msg.role.as_str() {
                 "user" => ("user", msg.content.clone()),
-                "assistant" => ("assistant", strip_protocol_artifacts(&msg.content)),
+                "assistant" => ("assistant", assistant_history_text(msg)),
                 _ => return None,
             };
             (!text.trim().is_empty()).then_some((role, text))
@@ -961,6 +949,98 @@ fn parse_tool_arguments(raw: &str) -> Result<Value, String> {
         return Err("tool arguments must be a JSON object".to_string());
     }
     Ok(parsed)
+}
+
+fn is_lesson_write(name: &str) -> bool {
+    matches!(name, TOOL_CREATE_EXPLAINER | TOOL_PATCH_EXPLAINER | "update_explainer")
+}
+
+/// [`parse_tool_arguments`], repairing a malformed lesson payload before giving up on it.
+fn parse_call_arguments(tool_name: &str, raw: &str) -> Result<Value, String> {
+    parse_tool_arguments(raw).or_else(|err| {
+        if !is_lesson_write(tool_name) {
+            return Err(err);
+        }
+        parse_tool_arguments(&repair_lesson_json(raw)).map_err(|_| err)
+    })
+}
+
+/// Which study artifact a tool writes, if any. A later success of the same family is a retry
+/// that worked. The chat pane applies the same rule.
+fn artifact_family(tool_name: &str) -> Option<&'static str> {
+    match tool_name {
+        TOOL_CREATE_EXPLAINER | TOOL_PATCH_EXPLAINER | TOOL_CREATE_SLIDESHOW => Some("lesson"),
+        "create_quiz" => Some("quiz"),
+        "create_flashcards" => Some("flashcards"),
+        _ => None,
+    }
+}
+
+fn has_unsaved_artifact(records: &[ToolCallRecord]) -> bool {
+    records.iter().enumerate().any(|(at, failed)| {
+        let Some(family) = artifact_family(&failed.name) else { return false };
+        !failed.ok && !records[at + 1..].iter().any(|r| r.ok && artifact_family(&r.name) == Some(family))
+    })
+}
+
+/// Drop sentences announcing a canvas build when nothing was saved. External engines write
+/// their prose before the tool runs, so the claim cannot be prevented, only removed.
+fn without_false_claims(text: String, records: &[ToolCallRecord]) -> String {
+    if !has_unsaved_artifact(records) {
+        return text;
+    }
+    let mut kept = String::with_capacity(text.len());
+    let mut fenced = false;
+    for line in text.split_inclusive('\n') {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+        }
+        if fenced {
+            kept.push_str(line);
+            continue;
+        }
+        let mut start = 0;
+        let mut chars = line.char_indices().peekable();
+        while let Some((at, c)) = chars.next() {
+            let end = at + c.len_utf8();
+            let boundary = match chars.peek() {
+                None => true,
+                Some((_, next)) => matches!(c, '.' | '!' | '?') && next.is_whitespace(),
+            };
+            if boundary {
+                let sentence = &line[start..end];
+                if !claims_a_build(sentence) {
+                    kept.push_str(sentence);
+                }
+                start = end;
+            }
+        }
+    }
+    kept.trim().to_string()
+}
+
+fn claims_a_build(sentence: &str) -> bool {
+    let s = sentence.to_lowercase().replace('’', "'");
+    let s = s.trim_start_matches(|c: char| !c.is_alphanumeric());
+    const OPENERS: &[&str] = &["built ", "created ", "here's your interactive", "here is your interactive"];
+    const ANYWHERE: &[&str] = &[
+        "on the canvas", "on your canvas", "to your library", "in your library", "i built", "i've built",
+        "i have built", "i created", "i've created", "i have created", "i made you", "i've made",
+        "i put together", "i've put together", "i've added",
+    ];
+    OPENERS.iter().any(|p| s.starts_with(p)) || ANYWHERE.iter().any(|p| s.contains(p))
+}
+
+/// What a past reply says to the model, including that a build in it never landed.
+fn assistant_history_text(msg: &ChatMessage) -> String {
+    let mut text = strip_protocol_artifacts(&msg.content);
+    if has_unsaved_artifact(&msg.tool_calls) {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str("(The canvas build in this reply failed. Nothing was saved.)");
+    }
+    text
 }
 
 fn strip_json_code_fence(input: &str) -> Option<&str> {
@@ -1507,17 +1587,19 @@ fn summarize_organize_library_result(
     }
 }
 
+/// The detail goes to the model and the log. The record the learner's screen reads carries none.
 fn tool_error_outcome(tool_id: &str, tool_name: &str, error_msg: &str) -> ToolOutcome {
+    warn!(tool = %tool_name, error = %error_msg, "tool call failed");
+    let mut result = json!({ "ok": false, "error": error_msg });
+    if artifact_family(tool_name).is_some() {
+        result["canvas"] = json!("unchanged: nothing was saved. Do not tell the learner it was built unless a retry returns ok.");
+    }
     ToolOutcome {
-        compact_json: json!({
-            "ok": false,
-            "error": error_msg,
-        })
-        .to_string(),
+        compact_json: result.to_string(),
         record: ToolCallRecord {
             id: tool_id.to_string(),
             name: tool_name.to_string(),
-            summary: format!("Tool error: {error_msg}"),
+            summary: "Not saved".to_string(),
             explainer_id: None,
             ok: false,
         },
@@ -1602,7 +1684,10 @@ blocks anywhere in your reply. Multiple `<didactum_tool>` blocks may be emitted 
 containing a `create_explainer` JSON object (`title`, `kind`, `difficulty`, `summary`, `subject`, `topic`, `tags`, `html`), \
 and Didactum will extract and render it on the canvas automatically.\n\
 Answer directly in clear Markdown. NEVER wrap `<didactum_tool>` or `<explainer_json>` inside code fences; \
-Didactum parses and executes them silently without leaking JSON into chat bubbles.";
+Didactum parses and executes them silently without leaking JSON into chat bubbles. \
+Inside JSON strings escape every double quote, backslash and newline. You write your reply before \
+these actions run, so never say something was built, saved or put on the canvas: name what the \
+learner can try.";
 
 const EXPLAINER_OPEN_TAG: &str = "<explainer_json>";
 const EXPLAINER_CLOSE_TAG: &str = "</explainer_json>";
@@ -1610,7 +1695,7 @@ const DIDACTUM_TOOL_OPEN_TAG: &str = "<didactum_tool>";
 const DIDACTUM_TOOL_CLOSE_TAG: &str = "</didactum_tool>";
 
 const TRUNCATED_EXPLAINER_BLOCK_NOTE: &str =
-    "_(The interactive lesson payload was cut off before finishing, so nothing was saved to your library. Ask me to continue or retry with a more concise lesson.)_";
+    "_(The lesson was cut off before finishing and was not saved. Ask me to retry.)_";
 const TRUNCATED_TOOL_BLOCK_NOTE: &str =
     "_(A Didactum library action was cut off before finishing, so that change was not applied. Ask me to retry and I will complete it.)_";
 
@@ -1805,6 +1890,13 @@ impl ExplainerTagFilter {
 
 fn parse_external_didactum_tool(raw_block: &str) -> Result<(String, Value), String> {
     let envelope = parse_tool_arguments(raw_block)
+        .or_else(|err| {
+            // Only a lesson write is worth repairing; a guessed library action is not.
+            parse_tool_arguments(&repair_lesson_json(raw_block))
+                .ok()
+                .filter(|v| v.get("name").and_then(Value::as_str).is_some_and(is_lesson_write))
+                .ok_or(err)
+        })
         .map_err(|e| format!("Malformed <didactum_tool> JSON: {e}"))?;
     let raw_name = envelope
         .get("name")
@@ -1920,7 +2012,11 @@ fn build_external_prompt_parts(
 
     let history_items: Vec<&ChatMessage> = history
         .iter()
-        .filter(|m| matches!(m.role.as_str(), "user" | "assistant") && !m.content.trim().is_empty())
+        .filter(|m| match m.role.as_str() {
+            "user" => !m.content.trim().is_empty(),
+            "assistant" => !assistant_history_text(m).trim().is_empty(),
+            _ => false,
+        })
         .collect();
 
     if !history_items.is_empty() {
@@ -1929,7 +2025,11 @@ fn build_external_prompt_parts(
             let role_label = if msg.role == "user" { "Learner" } else { "Tutor" };
             user_out.push_str(role_label);
             user_out.push_str(": ");
-            user_out.push_str(msg.content.trim());
+            if msg.role == "user" {
+                user_out.push_str(msg.content.trim());
+            } else {
+                user_out.push_str(assistant_history_text(msg).trim());
+            }
             user_out.push_str("\n\n");
         }
     }
@@ -2139,7 +2239,8 @@ where
             ExternalAction::ExplainerJson(raw_block) => (
                 format!("ext-explainer-{}", idx + 1),
                 TOOL_CREATE_EXPLAINER.to_string(),
-                parse_tool_arguments(raw_block).map_err(|e| format!("Malformed explainer JSON: {e}")),
+                parse_call_arguments(TOOL_CREATE_EXPLAINER, raw_block)
+                    .map_err(|e| format!("Malformed explainer JSON: {e}")),
             ),
             ExternalAction::DidactumTool(raw_block) => {
                 let tool_id = format!("ext-tool-{}", idx + 1);
@@ -2220,7 +2321,7 @@ where
 
     Ok(TurnOutput {
         message_id,
-        content,
+        content: without_false_claims(content, &all_tool_records),
         reasoning: if accumulated_reasoning.is_empty() {
             None
         } else {
@@ -2652,4 +2753,42 @@ mod tests {
             ""
         );
     }
+
+    #[tokio::test]
+    async fn malformed_lesson_json_is_repaired_and_a_hopeless_one_leaks_nothing_and_claims_nothing() {
+        // Unescaped quotes (including inline kit JSON), a raw newline, LaTeX and a trailing comma.
+        let sloppy = "{\"title\":\"Null space\",\"html\":\"<p class=\"a\">$\\mathbf{x}$</p>\n<script type=\"application/json\">[{\"q\":\"Why?\",\"options\":[\"a\",\"b\"],\"answer\":0}]</script>\",}";
+        let args = parse_call_arguments(TOOL_CREATE_EXPLAINER, sloppy).expect("repairable");
+        assert_eq!(
+            args["html"],
+            "<p class=\"a\">$\\mathbf{x}$</p>\n<script type=\"application/json\">[{\"q\":\"Why?\",\"options\":[\"a\",\"b\"],\"answer\":0}]</script>"
+        );
+        assert!(parse_call_arguments(TOOL_CREATE_EXPLAINER, "{\"title\":\"x\",\"html\":\"<p>cut").is_err());
+        assert!(parse_call_arguments(TOOL_ORGANIZE_LIBRARY, "{\"action\":\"delete_item\",}").is_err());
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let out = run_external_turn_with_callbacks(
+            TurnRequest {
+                conversation_id: "c".into(),
+                history: Vec::new(),
+                user_text: "build it".into(),
+                attachments: Vec::new(),
+                active_explainer: None,
+                cancel: CancelToken::new(),
+            },
+            &Quiet,
+            &tx,
+            |_sys, _user, mut emit| async move {
+                emit(ExternalDelta::Text(
+                    "Built a new lab on the canvas. The null space solves Ax = 0.<explainer_json>{\"title\" oops</explainer_json>".into(),
+                ));
+                Ok(ExternalTurnResult::default())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.content, "The null space solves Ax = 0.");
+        assert_eq!((out.tool_calls[0].ok, out.tool_calls[0].summary.as_str()), (false, "Not saved"));
+    }
+
 }

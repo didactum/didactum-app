@@ -31,7 +31,10 @@ function el(tag: string, className: string, ...children: (Node | string)[]): HTM
   return node;
 }
 
-export function mathNodes(source: string): DocumentFragment {
+/** Commands a host adds on top, kept out of the size-budgeted kit. `take` consumes up to `end`. */
+export type MathExtension = (name: string, argument: () => Node, take: (end: string) => string) => Node | undefined;
+
+export function mathNodes(source: string, extend?: MathExtension): DocumentFragment {
   let at = 0;
 
   const group = (closer: string, depth: number): DocumentFragment => {
@@ -76,6 +79,13 @@ export function mathNodes(source: string): DocumentFragment {
       return document.createTextNode(SPACES.get(escaped) ?? escaped);
     }
     at += name.length;
+    const extra = extend?.(name, () => argument(depth + 1), (end) => {
+      const found = source.indexOf(end, at);
+      const body = source.slice(at, found < 0 ? source.length : found);
+      at = found < 0 ? source.length : found + end.length;
+      return body;
+    });
+    if (extra) return extra;
     const space = SPACES.get(name);
     if (space !== undefined) return document.createTextNode(space);
     // Delimiter sizing: the bracket itself follows, and `.` stands for "none".

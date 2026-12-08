@@ -132,6 +132,8 @@ export const ja: Messages = {
   'chat.emptyTitle': '何を学びましょうか？',
   'chat.emptyBody': 'あなたの講師はこの Mac 上で動きます。教え、インタラクティブなレッスンを作り、ライブラリに整理します。',
   'chat.failed': '{tutor} は回答できませんでした。{error}',
+  'chat.lessonFailed': 'レッスンを読み込めませんでした。',
+  'chat.stepFailed': 'この操作は完了しませんでした。',
   'chat.aiDown': 'ローカル AI が動いていません。ライブラリはオフラインでも使えます。',
   'chat.setUp': '設定する',
   'chat.asking': '「{title}」について質問中',

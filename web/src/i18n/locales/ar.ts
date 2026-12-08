@@ -134,6 +134,8 @@ export const ar: Messages = {
   'chat.emptyTitle': 'ماذا سندرس؟',
   'chat.emptyBody': 'يعمل معلّمك على جهاز Mac هذا. يشرح وينشئ دروسًا تفاعلية ويحفظها في مكتبتك.',
   'chat.failed': 'تعذّر على {tutor} الرد. {error}',
+  'chat.lessonFailed': 'لم يتم تحميل الدرس.',
+  'chat.stepFailed': 'لم تكتمل هذه الخطوة.',
   'chat.aiDown': 'الذكاء الاصطناعي المحلي لا يعمل. تبقى مكتبتك متاحة دون اتصال.',
   'chat.setUp': 'إعداد',
   'chat.asking': 'سؤال عن «{title}»',

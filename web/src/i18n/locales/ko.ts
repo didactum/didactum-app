@@ -132,6 +132,8 @@ export const ko: Messages = {
   'chat.emptyTitle': '무엇을 공부할까요?',
   'chat.emptyBody': '튜터는 이 Mac에서 실행됩니다. 가르치고, 인터랙티브 수업을 만들고, 라이브러리에 정리합니다.',
   'chat.failed': '{tutor}이(가) 답하지 못했습니다. {error}',
+  'chat.lessonFailed': '레슨을 불러오지 못했어요.',
+  'chat.stepFailed': '작업을 마치지 못했어요.',
   'chat.aiDown': '로컬 AI가 실행 중이 아닙니다. 라이브러리는 오프라인에서도 계속 사용할 수 있습니다.',
   'chat.setUp': '설정',
   'chat.asking': '“{title}”에 대해 질문 중',

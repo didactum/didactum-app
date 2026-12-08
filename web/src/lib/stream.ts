@@ -36,6 +36,29 @@ export interface ToolActivity {
   explainerId: string | null;
 }
 
+/** Mirrors `artifact_family` in the tutor engine. */
+const FAMILY: Record<string, string> = {
+  create_explainer: 'lesson',
+  patch_explainer: 'lesson',
+  create_slideshow: 'lesson',
+  create_quiz: 'quiz',
+  create_flashcards: 'flashcards',
+};
+const READ_ONLY = new Set(['search_library', 'get_explainer', 'load_skill']);
+
+/** What the learner still has to be told about: a failure no later call made good. */
+export function unsavedWork(tools: { name: string; ok: boolean }[]): 'lesson' | 'step' | null {
+  let found: 'step' | null = null;
+  for (const [at, tool] of tools.entries()) {
+    if (tool.ok || READ_ONLY.has(tool.name)) continue;
+    const family = FAMILY[tool.name] ?? tool.name;
+    if (tools.slice(at + 1).some((t) => t.ok && (FAMILY[t.name] ?? t.name) === family)) continue;
+    if (FAMILY[tool.name]) return 'lesson';
+    found = 'step';
+  }
+  return found;
+}
+
 export type TurnStatus = 'streaming' | 'stopping' | 'done' | 'stopped' | 'error';
 
 export interface LiveTurn {

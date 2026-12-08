@@ -133,6 +133,8 @@ export const en = {
   'chat.emptyTitle': 'What are we studying?',
   'chat.emptyBody': 'Your tutor runs on this Mac. It teaches, builds interactive lessons and files them in your library.',
   'chat.failed': '{tutor} could not answer. {error}',
+  'chat.lessonFailed': 'That lesson didn’t load.',
+  'chat.stepFailed': 'That step didn’t finish.',
   'chat.aiDown': 'Local AI is not running. Your library still works offline.',
   'chat.setUp': 'Set up',
   'chat.asking': 'Asking about “{title}”',

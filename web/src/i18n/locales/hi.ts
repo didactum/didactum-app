@@ -132,6 +132,8 @@ export const hi: Messages = {
   'chat.emptyTitle': 'आज क्या पढ़ें?',
   'chat.emptyBody': 'आपका शिक्षक इसी Mac पर चलता है। यह पढ़ाता है, इंटरैक्टिव पाठ बनाता है और उन्हें आपकी लाइब्रेरी में रखता है।',
   'chat.failed': '{tutor} जवाब नहीं दे सका। {error}',
+  'chat.lessonFailed': 'पाठ लोड नहीं हुआ।',
+  'chat.stepFailed': 'यह चरण पूरा नहीं हुआ।',
   'chat.aiDown': 'लोकल AI नहीं चल रहा। आपकी लाइब्रेरी ऑफ़लाइन चलती रहेगी।',
   'chat.setUp': 'सेट करें',
   'chat.asking': '“{title}” के बारे में पूछ रहे हैं',
