@@ -967,6 +967,7 @@ dependencies = [
  "protocol",
  "rand 0.8.8",
  "regex",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",

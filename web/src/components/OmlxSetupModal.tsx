@@ -3,6 +3,7 @@
 
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
+import { switchUpdateChannel } from '../hooks/useAppUpdate';
 import { t } from '../i18n';
 import {
   activateLocalModel,
@@ -20,9 +21,25 @@ import {
   servedModel,
   versionLabel,
 } from '../lib/format';
-import type { AppUpdateStatus, InstallProgress, ModelCatalogItem, OmlxStatus, OmlxUpdateInfo, Settings, Theme } from '../types';
+import type {
+  AppUpdateStatus,
+  InstallProgress,
+  KioskStatus,
+  ModelCatalogItem,
+  OmlxStatus,
+  OmlxUpdateInfo,
+  Settings,
+  Theme,
+  UpdateChannel,
+} from '../types';
 import { Icon } from './Icons';
 import { IconButton, Modal, notify, Progress } from './ui';
+
+const CHANNELS = [
+  ['stable', 'omlx.channelStable'],
+  ['beta', 'omlx.channelBeta'],
+  ['nightly', 'omlx.channelNightly'],
+] as const;
 
 const gigabytes = (value: number) => `${value >= 100 ? Math.round(value) : Math.round(value * 10) / 10} GB`;
 
@@ -47,6 +64,7 @@ export function OmlxSetupModal(props: {
   const [appUpdate, setAppUpdate] = useState<AppUpdateStatus | null>(null);
   const [updateSource, setUpdateSource] = useState('');
   const [diagnostics, setDiagnostics] = useState(true);
+  const [kioskLocked, setKioskLocked] = useState(false);
   const cancellingRef = useRef(false);
   const activeOpRef = useRef(0);
   const mountedRef = useRef(true);
@@ -79,6 +97,9 @@ export function OmlxSetupModal(props: {
     }, () => {});
     call<AppUpdateStatus>('app_update_status').then((st) => {
       if (mountedRef.current) setAppUpdate(st);
+    }, () => {});
+    call<KioskStatus>('kiosk_status').then((kiosk) => {
+      if (mountedRef.current) setKioskLocked(Boolean(kiosk?.active));
     }, () => {});
     return () => {
       mountedRef.current = false;
@@ -132,6 +153,20 @@ export function OmlxSetupModal(props: {
         props.onEngines({ ...props.engines, offlineMode: offline });
       }
       setAppUpdate(await call<AppUpdateStatus>('app_update_status'));
+    });
+
+  const channel = appUpdate?.channel ?? 'stable';
+  const follow = (next: UpdateChannel) =>
+    run('channel', async () => {
+      try {
+        const staged = await switchUpdateChannel(next);
+        if (mountedRef.current) setAppUpdate(staged);
+      } catch (reason) {
+        // The choice is saved even when the new channel cannot be read yet.
+        const current = await call<AppUpdateStatus>('app_update_status');
+        if (mountedRef.current) setAppUpdate(current);
+        throw reason;
+      }
     });
 
   const hardware = status?.hardware;
@@ -362,7 +397,7 @@ export function OmlxSetupModal(props: {
               type="checkbox"
               role="switch"
               checked={status?.offlineMode ?? true}
-              disabled={busy !== null}
+              disabled={busy !== null || kioskLocked}
               onChange={(e) => void setOffline(e.currentTarget.checked)}
             />
           </label>
@@ -389,6 +424,35 @@ export function OmlxSetupModal(props: {
 
         <section>
           <h3>{t('omlx.appUpdates')}</h3>
+          <div class="toggle">
+            <span>
+              <strong>{t('omlx.channel')}</strong>{' '}
+              {appUpdate?.currentVersion && <span class="badge">v{appUpdate.currentVersion}</span>}
+              {kioskLocked && (
+                <small>
+                  <Icon name="lock" size={12} /> {t('omlx.kioskLocked')}
+                </small>
+              )}
+            </span>
+            <div class="segmented" role="group" aria-label={t('omlx.channel')}>
+              {CHANNELS.map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  aria-pressed={channel === id}
+                  disabled={busy !== null || kioskLocked}
+                  onClick={() => void (channel !== id && follow(id))}
+                >
+                  {t(label)}
+                </button>
+              ))}
+            </div>
+          </div>
+          {channel !== 'stable' && (
+            <button type="button" class="link" disabled={busy !== null || kioskLocked} onClick={() => void follow('stable')}>
+              {t('omlx.returnStable')}
+            </button>
+          )}
           <div class="engine">
             <span>
               <strong>{appUpdateLine(appUpdate)}</strong>
@@ -397,7 +461,7 @@ export function OmlxSetupModal(props: {
               <button
                 type="button"
                 class="button small primary"
-                disabled={busy !== null}
+                disabled={busy !== null || kioskLocked}
                 onClick={() => void run('app-apply', async () => void (await call('app_update_apply')))}
               >
                 {busy === 'app-apply' ? t('update.restarting') : t('update.restart')}
@@ -573,7 +637,7 @@ export function OmlxSetupModal(props: {
                   onInput={(e) => setUpdateSource(e.currentTarget.value)}
                 />
               </label>
-              <button type="submit" class="button" disabled={busy !== null}>
+              <button type="submit" class="button" disabled={busy !== null || kioskLocked}>
                 {t('common.save')}
               </button>
             </form>

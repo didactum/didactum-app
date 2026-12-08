@@ -6,6 +6,10 @@
 //! minutes with no lesson being generated (Kiosk Mode included, which is re-entered
 //! after the relaunch). A bundle that cannot boot is swapped back out.
 //!
+//! Releases are signed: an Ed25519 signature over the manifest is checked before any hash
+//! in it is believed, and each channel (stable, beta, nightly) has a sequence highwater so
+//! an old manifest cannot be replayed.
+//!
 //! Where updates come from, in order: `DIDACTUM_UPDATE_URL`, the `update_url`
 //! setting, then the public release feed of `didactum/didactum-app` (another
 //! `<owner>/<repo>` can be baked in with `DIDACTUM_UPDATE_REPO`, and `none` turns the
@@ -15,12 +19,15 @@
 //! Strict Offline Mode allows a folder on disk and loopback servers, and nothing that
 //! would leave the machine.
 
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use base64::Engine as _;
 use protocol::{ApiError, ErrorCode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -98,6 +105,13 @@ impl UpdateSource {
     /// feed is HTTPS and stays that way.
     fn allows_lan_http(&self) -> bool {
         self.origin != SourceOrigin::Default
+    }
+
+    /// A folder or plain-HTTP server a person typed in: the only place an unsigned
+    /// override applies. The built-in feed and anything over HTTPS must be signed.
+    fn is_local(&self) -> bool {
+        let https = matches!(&self.manifest, Location::Url(url) if url.starts_with("https://"));
+        self.origin != SourceOrigin::Default && !https
     }
 }
 
@@ -219,6 +233,345 @@ fn baked_repo(raw: Option<&'static str>) -> Option<&'static str> {
 pub fn configured_source(setting: Option<&str>) -> Result<Option<UpdateSource>, ApiError> {
     let env = std::env::var("DIDACTUM_UPDATE_URL").ok();
     resolve_source(env.as_deref(), setting, default_repo())
+}
+
+/* ---------------- channels ---------------- */
+
+/// A release train. A build only ever follows the one the educator picked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Channel {
+    Stable,
+    Beta,
+    Nightly,
+}
+
+impl Channel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Beta => "beta",
+            Self::Nightly => "nightly",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        [Self::Stable, Self::Beta, Self::Nightly]
+            .into_iter()
+            .find(|c| c.as_str() == raw)
+    }
+}
+
+/// The train this binary was built for (`DIDACTUM_CHANNEL` at build time).
+pub fn compiled_channel() -> Channel {
+    option_env!("DIDACTUM_CHANNEL")
+        .and_then(Channel::parse)
+        .unwrap_or(Channel::Stable)
+}
+
+/// The signed release a staged build came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReleaseMark {
+    pub channel: Channel,
+    /// `None` for an unsigned local build, which never moves a highwater.
+    pub seq: Option<u64>,
+    /// False when this is only the native half of a release whose live bundle is newer.
+    pub complete: bool,
+}
+
+/// The highest sequence numbers one channel has shown (`seen`) and installed (`applied`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeqMark {
+    #[serde(default)]
+    pub seen: u64,
+    #[serde(default)]
+    pub applied: u64,
+}
+
+/// What a check has to respect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChannelPolicy {
+    pub channel: Channel,
+    pub mark: SeqMark,
+    /// An educator picked this channel and nothing from it is installed yet: an older
+    /// version is a legitimate target (Nightly back to Stable).
+    pub switching: bool,
+}
+
+pub const CHANNEL_KEY: &str = "update_channel";
+pub const SEQ_HIGHWATER_KEY: &str = "update_seq_highwater";
+pub const CHANNEL_SWITCHING_KEY: &str = "update_channel_switching";
+
+/// Where the chosen channel and the highwaters live: `machine.db` in the app.
+pub enum ChannelStore {
+    Memory(Mutex<BTreeMap<&'static str, serde_json::Value>>),
+    Machine(db::DidactumDb),
+}
+
+impl ChannelStore {
+    fn get(&self, key: &'static str) -> Result<Option<serde_json::Value>, ApiError> {
+        match self {
+            Self::Memory(map) => Ok(map.lock().unwrap_or_else(PoisonError::into_inner).get(key).cloned()),
+            Self::Machine(db) => Ok(db.get_setting(key)?),
+        }
+    }
+
+    fn put(&self, key: &'static str, value: serde_json::Value) -> Result<(), ApiError> {
+        match self {
+            Self::Memory(map) => {
+                map.lock().unwrap_or_else(PoisonError::into_inner).insert(key, value);
+                Ok(())
+            }
+            Self::Machine(db) => Ok(db.set_setting(key, &value)?),
+        }
+    }
+
+    fn marks(&self) -> Result<BTreeMap<String, SeqMark>, ApiError> {
+        Ok(self
+            .get(SEQ_HIGHWATER_KEY)?
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default())
+    }
+
+    pub fn policy(&self) -> Result<ChannelPolicy, ApiError> {
+        let channel = self
+            .get(CHANNEL_KEY)?
+            .and_then(|v| v.as_str().and_then(Channel::parse))
+            .unwrap_or_else(compiled_channel);
+        Ok(ChannelPolicy {
+            channel,
+            mark: self.marks()?.get(channel.as_str()).copied().unwrap_or_default(),
+            switching: self.get(CHANNEL_SWITCHING_KEY)?.and_then(|v| v.as_bool()) == Some(true),
+        })
+    }
+
+    /// An educator picked `channel`.
+    pub fn select(&self, channel: Channel) -> Result<(), ApiError> {
+        self.put(CHANNEL_KEY, serde_json::json!(channel.as_str()))?;
+        self.put(CHANNEL_SWITCHING_KEY, serde_json::json!(true))
+    }
+
+    fn raise(&self, channel: Channel, raise: impl FnOnce(&mut SeqMark)) -> Result<(), ApiError> {
+        let mut marks = self.marks()?;
+        raise(marks.entry(channel.as_str().to_string()).or_default());
+        self.put(SEQ_HIGHWATER_KEY, serde_json::json!(marks))
+    }
+
+    /// A verified manifest was read: anything older on this channel is a replay from now on.
+    fn saw(&self, channel: Channel, seq: u64) -> Result<(), ApiError> {
+        self.raise(channel, |mark| mark.seen = mark.seen.max(seq))
+    }
+
+    /// The release is what runs now.
+    pub fn installed(&self, release: ReleaseMark) -> Result<(), ApiError> {
+        if !release.complete {
+            return Ok(());
+        }
+        if let Some(seq) = release.seq {
+            self.raise(release.channel, |mark| mark.applied = mark.applied.max(seq))?;
+        }
+        if self.policy()?.channel == release.channel {
+            self.put(CHANNEL_SWITCHING_KEY, serde_json::json!(false))?;
+        }
+        Ok(())
+    }
+}
+
+/* ---------------- trust ---------------- */
+
+/// Release verification keys, raw 32-byte Ed25519 in base64, by `keyId`. Two so that one can
+/// be rotated out. Owner gate: empty until the keys are minted, and an empty slot trusts nothing.
+const BAKED_KEYS: [(&str, &str); 2] = [("didactum-release-1", ""), ("didactum-release-2", "")];
+
+/// What a manifest and a native build must prove before they are installed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Trust {
+    pub keys: Vec<(String, Vec<u8>)>,
+    /// `DIDACTUM_ALLOW_UNSIGNED_LOCAL=1`: a folder or LAN source a person typed may be unsigned.
+    pub allow_unsigned_local: bool,
+    /// The Developer ID team a native build must be signed by (`DIDACTUM_TEAM_ID` at build time).
+    pub team_id: Option<String>,
+}
+
+impl Default for Trust {
+    fn default() -> Self {
+        Self {
+            keys: release_keys(option_env!("DIDACTUM_RELEASE_PUBKEY")),
+            allow_unsigned_local: std::env::var("DIDACTUM_ALLOW_UNSIGNED_LOCAL").as_deref() == Ok("1"),
+            team_id: option_env!("DIDACTUM_TEAM_ID")
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string),
+        }
+    }
+}
+
+/// The baked keys, or the build override `keyId=base64[,keyId=base64]` (a bare key takes the first id).
+fn release_keys(overridden: Option<&str>) -> Vec<(String, Vec<u8>)> {
+    let pairs: Vec<(&str, &str)> = match overridden.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => raw
+            .split(',')
+            .map(|entry| match entry.split_once('=') {
+                // Base64 padding is also `=`: an id is never empty after its separator.
+                Some((id, key)) if !key.trim_matches('=').is_empty() => (id.trim(), key.trim()),
+                _ => (BAKED_KEYS[0].0, entry.trim()),
+            })
+            .collect(),
+        None => BAKED_KEYS.to_vec(),
+    };
+    pairs
+        .into_iter()
+        .filter_map(|(id, key)| {
+            let bytes = base64::engine::general_purpose::STANDARD.decode(key).ok()?;
+            (bytes.len() == 32).then(|| (id.to_string(), bytes))
+        })
+        .collect()
+}
+
+/// The bytes a release signature covers: the manifest without `sig`, keys sorted, no spaces.
+/// `scripts/distribute-local.mjs` produces the same bytes.
+pub fn canonical_manifest(manifest: &serde_json::Value) -> Result<Vec<u8>, ApiError> {
+    fn write(value: &serde_json::Value, out: &mut String) -> Result<(), ApiError> {
+        use serde_json::Value;
+        match value {
+            Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                out.push('{');
+                for (i, key) in keys.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write(&Value::String(key.clone()), out)?;
+                    out.push(':');
+                    write(&map[key], out)?;
+                }
+                out.push('}');
+            }
+            Value::Array(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write(item, out)?;
+                }
+                out.push(']');
+            }
+            // Floats print differently across languages; a manifest has none.
+            Value::Number(n) if !n.is_u64() && !n.is_i64() => {
+                return Err(integrity("the update manifest holds a non-integer number".into()));
+            }
+            other => out.push_str(&other.to_string()),
+        }
+        Ok(())
+    }
+    let mut unsigned = manifest.clone();
+    if let Some(map) = unsigned.as_object_mut() {
+        map.remove("sig");
+    }
+    let mut out = String::new();
+    write(&unsigned, &mut out)?;
+    Ok(out.into_bytes())
+}
+
+fn verify_signature(manifest: &serde_json::Value, trust: &Trust) -> Result<(), ApiError> {
+    let refuse = |why: &str| integrity(format!("the update manifest {why}; nothing was installed"));
+    let key_id = manifest["keyId"].as_str().ok_or_else(|| refuse("names no signing key"))?;
+    let key = trust
+        .keys
+        .iter()
+        .find(|(id, _)| id == key_id)
+        .ok_or_else(|| refuse("is signed with a key this build does not trust"))?;
+    let sig = manifest["sig"]
+        .as_str()
+        .and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok())
+        .ok_or_else(|| refuse("has an unreadable signature"))?;
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &key.1)
+        .verify(&canonical_manifest(manifest)?, &sig)
+        .map_err(|_| refuse("signature does not verify"))
+}
+
+/// Authenticate a manifest read for `channel`, before anything in it (a hash, a URL) is used.
+pub fn verify_manifest(
+    value: serde_json::Value,
+    source: &UpdateSource,
+    trust: &Trust,
+    channel: Channel,
+) -> Result<Manifest, ApiError> {
+    let signed = value.get("sig").is_some();
+    if signed {
+        verify_signature(&value, trust)?;
+        if value["schemaVersion"] != 2 || !value["seq"].is_u64() || !value["channel"].is_string() {
+            return Err(integrity("the signed update manifest is not schemaVersion 2".into()));
+        }
+    } else if !(source.is_local() && trust.allow_unsigned_local) {
+        return Err(integrity(
+            "the update manifest is not signed; nothing was installed. For your own folder or LAN \
+             server, sign it or start Didactum with DIDACTUM_ALLOW_UNSIGNED_LOCAL=1."
+                .into(),
+        ));
+    }
+    let mut manifest = Manifest::parse(value)?;
+    if !signed {
+        manifest.seq = None;
+    }
+    if let Some(offered) = manifest.channel.as_deref() {
+        if offered != channel.as_str() {
+            return Err(integrity(format!(
+                "the update manifest is for the {offered} channel, not {}; nothing was installed",
+                channel.as_str()
+            )));
+        }
+    }
+    Ok(manifest)
+}
+
+/* ---------------- versions ---------------- */
+
+/// SemVer 2.0 precedence, tolerating a `v` prefix and a missing patch number.
+pub fn compare_versions(a: &str, b: &str) -> Ordering {
+    fn parse(raw: &str) -> Option<(Vec<u64>, Vec<&str>)> {
+        let raw = raw.trim().trim_start_matches(['v', 'V']);
+        let raw = raw.split('+').next()?;
+        let (core, pre) = raw.split_once('-').map_or((raw, None), |(c, p)| (c, Some(p)));
+        let core = core.split('.').map(|p| p.parse().ok()).collect::<Option<Vec<u64>>>()?;
+        Some((core, pre.map(|p| p.split('.').collect()).unwrap_or_default()))
+    }
+    fn identifier(a: &str, b: &str) -> Ordering {
+        let numeric = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+        match (numeric(a), numeric(b)) {
+            (true, true) => {
+                let (a, b) = (a.trim_start_matches('0'), b.trim_start_matches('0'));
+                a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+            }
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (false, false) => a.cmp(b),
+        }
+    }
+    let (Some((core_a, pre_a)), Some((core_b, pre_b))) = (parse(a), parse(b)) else {
+        return a.cmp(b);
+    };
+    for i in 0..core_a.len().max(core_b.len()) {
+        let at = |core: &[u64]| core.get(i).copied().unwrap_or(0);
+        match at(&core_a).cmp(&at(&core_b)) {
+            Ordering::Equal => {}
+            other => return other,
+        }
+    }
+    match (pre_a.is_empty(), pre_b.is_empty()) {
+        (true, true) => Ordering::Equal,
+        // A release outranks its own prereleases.
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => pre_a
+            .iter()
+            .zip(&pre_b)
+            .map(|(x, y)| identifier(x, y))
+            .find(|o| *o != Ordering::Equal)
+            .unwrap_or_else(|| pre_a.len().cmp(&pre_b.len())),
+    }
 }
 
 /* ---------------- when to swap ---------------- */
@@ -354,6 +707,20 @@ pub struct Manifest {
     /// Minimum native binary version ABI-compatible with the live hot bundle.
     #[serde(default)]
     pub min_native_version: Option<String>,
+    #[serde(default)]
+    pub schema_version: Option<u32>,
+    #[serde(default)]
+    pub channel: Option<String>,
+    /// Rises with every publish on a channel.
+    #[serde(default)]
+    pub seq: Option<u64>,
+    #[serde(default)]
+    pub key_id: Option<String>,
+    #[serde(default)]
+    pub sig: Option<String>,
+    /// The version inside the `url` archive, when a live-only release reuses an older one.
+    #[serde(default)]
+    pub native_version: Option<String>,
 }
 
 impl Manifest {
@@ -370,6 +737,9 @@ impl Manifest {
                 manifest.version
             )));
         }
+        if manifest.native_version.as_deref().is_some_and(|v| !is_version(v)) {
+            return Err(ApiError::bad_request("update manifest nativeVersion is not a version number"));
+        }
         if manifest.url.trim().is_empty() {
             return Err(ApiError::bad_request("update manifest has no archive url"));
         }
@@ -377,7 +747,34 @@ impl Manifest {
     }
 
     pub fn is_newer_than(&self, current: &str) -> bool {
-        omlx::compare_versions(&self.version, current) == std::cmp::Ordering::Greater
+        compare_versions(&self.version, current) == Ordering::Greater
+    }
+
+    /// The version of the `.app` inside the archive.
+    pub fn native_version(&self) -> &str {
+        self.native_version.as_deref().unwrap_or(&self.version).trim()
+    }
+
+    fn release(&self, channel: Channel, native: bool) -> ReleaseMark {
+        ReleaseMark {
+            channel,
+            seq: self.seq,
+            complete: !native || compare_versions(self.native_version(), &self.version) == Ordering::Equal,
+        }
+    }
+
+    /// Relative names in a downloaded manifest are siblings of where it was found.
+    fn absolutize(&mut self, base: &Location) -> Result<(), ApiError> {
+        if !matches!(base, Location::Url(_)) {
+            return Ok(());
+        }
+        self.url = resolve_relative(base, self.url.trim())?.to_string();
+        for url in [&mut self.hot_url, &mut self.dmg_url] {
+            if let Some(raw) = url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+                *url = Some(resolve_relative(base, raw)?.to_string());
+            }
+        }
+        Ok(())
     }
 
     /// True when this release carries a valid `hotUrl` + `hotSha256` AND `minNativeVersion`
@@ -403,8 +800,7 @@ impl Manifest {
         };
         has_url
             && has_sha
-            && omlx::compare_versions(min_native, current_native_version)
-                != std::cmp::Ordering::Greater
+            && compare_versions(min_native, current_native_version) != Ordering::Greater
     }
 
     /// Where the archive is, resolved against the manifest's own location.
@@ -472,33 +868,89 @@ fn resolve_relative(base: &Location, target: &str) -> Result<Location, ApiError>
     }
 }
 
-/// Read the manifest the source names. The default feed falls back to the GitHub
-/// Releases API when the `latest/download` redirect is not served.
-pub async fn read_manifest(source: &UpdateSource, offline: bool) -> Result<Manifest, ApiError> {
-    network_gate(&source.manifest, offline)?;
-    let value = match &source.manifest {
+/// Where a channel's manifest may be, best first.
+fn manifest_candidates(source: &UpdateSource, channel: Channel) -> Vec<Location> {
+    let name = format!("{}.json", channel.as_str());
+    if let Some(repo) = &source.github_repo {
+        let mut found = vec![Location::Url(format!(
+            "https://github.com/{repo}/releases/download/channel-{}/{name}",
+            channel.as_str()
+        ))];
+        // `latest.json` of the latest release mirrors `stable.json` byte for byte.
+        if channel == Channel::Stable {
+            found.push(source.manifest.clone());
+        }
+        return found;
+    }
+    // A folder or server that publishes channels has `<channel>.json` beside `latest.json`.
+    let sibling = match &source.manifest {
+        Location::Path(path) if path.file_name() == Some(OsStr::new(MANIFEST_NAME)) => {
+            Some(Location::Path(path.with_file_name(&name)))
+        }
+        Location::Url(url) => url
+            .strip_suffix(MANIFEST_NAME)
+            .filter(|dir| dir.ends_with('/'))
+            .map(|dir| Location::Url(format!("{dir}{name}"))),
+        Location::Path(_) => None,
+    };
+    sibling.into_iter().chain([source.manifest.clone()]).collect()
+}
+
+async fn fetch_manifest(location: &Location, allow_lan_http: bool) -> Result<serde_json::Value, ApiError> {
+    match location {
         Location::Path(path) => {
             let bytes = tokio::fs::read(path).await.map_err(|e| {
                 ApiError::not_found(format!("no update manifest at {}: {e}", path.display()))
             })?;
             serde_json::from_slice(&bytes)
-                .map_err(|e| ApiError::bad_request(format!("unreadable update manifest: {e}")))?
+                .map_err(|e| ApiError::bad_request(format!("unreadable update manifest: {e}")))
         }
-        Location::Url(url) => match omlx::remote::fetch_json(url, source.allows_lan_http()).await {
-            Ok(value) => value,
-            Err(error) => match &source.github_repo {
-                Some(repo) => return releases_api_manifest(repo).await,
-                None => return Err(error.into()),
-            },
-        },
-    };
-    Manifest::parse(value)
+        Location::Url(url) => Ok(omlx::remote::fetch_json(url, allow_lan_http).await?),
+    }
 }
 
-async fn releases_api_manifest(repo: &str) -> Result<Manifest, ApiError> {
-    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
-    let release = omlx::remote::fetch_json(&url, false).await?;
-    manifest_from_release(&release, |manifest_url| async move {
+/// Read and authenticate the manifest `source` publishes for `channel`. The default feed
+/// falls back to the GitHub Releases API when the download redirect is not served.
+pub async fn read_manifest(
+    source: &UpdateSource,
+    offline: bool,
+    channel: Channel,
+    trust: &Trust,
+) -> Result<Manifest, ApiError> {
+    network_gate(&source.manifest, offline)?;
+    let mut last = ApiError::not_found("no update manifest");
+    let mut found = None;
+    for location in manifest_candidates(source, channel) {
+        match fetch_manifest(&location, source.allows_lan_http()).await {
+            Ok(value) => {
+                found = Some((value, location));
+                break;
+            }
+            // A file that is there and broken is not skipped in favour of another one.
+            Err(error) if matches!(location, Location::Path(_)) && error.code == ErrorCode::BadRequest => {
+                return Err(error);
+            }
+            Err(error) => last = error,
+        }
+    }
+    let (value, base) = match (found, &source.github_repo) {
+        (Some(found), _) => found,
+        (None, Some(repo)) => releases_api_manifest(repo, channel).await?,
+        (None, None) => return Err(last),
+    };
+    let mut manifest = verify_manifest(value, source, trust, channel)?;
+    manifest.absolutize(&base)?;
+    Ok(manifest)
+}
+
+/// The rolling release that carries one channel's files.
+pub fn channel_release_api(repo: &str, channel: Channel) -> String {
+    format!("https://api.github.com/repos/{repo}/releases/tags/channel-{}", channel.as_str())
+}
+
+async fn releases_api_manifest(repo: &str, channel: Channel) -> Result<(serde_json::Value, Location), ApiError> {
+    let release = omlx::remote::fetch_json(&channel_release_api(repo, channel), false).await?;
+    manifest_from_release(&release, channel, |manifest_url| async move {
         omlx::remote::fetch_json(&manifest_url, false)
             .await
             .map_err(ApiError::from)
@@ -506,48 +958,24 @@ async fn releases_api_manifest(repo: &str) -> Result<Manifest, ApiError> {
     .await
 }
 
-/// A release's `latest.json` asset, or one assembled from its tag and archive asset.
+/// A channel release's `<channel>.json` asset, and the URL its relative names resolve against.
 pub async fn manifest_from_release<F, Fut>(
     release: &serde_json::Value,
+    channel: Channel,
     fetch: F,
-) -> Result<Manifest, ApiError>
+) -> Result<(serde_json::Value, Location), ApiError>
 where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Result<serde_json::Value, ApiError>>,
 {
-    let assets = release["assets"].as_array().cloned().unwrap_or_default();
-    let named = |name: &str| {
-        assets
-            .iter()
-            .find(|a| a["name"].as_str() == Some(name))
-            .cloned()
-    };
-    if let Some(asset) = named(MANIFEST_NAME) {
-        let url = asset["browser_download_url"]
-            .as_str()
-            .ok_or_else(|| ApiError::unavailable("latest.json asset has no download URL"))?;
-        let mut manifest = Manifest::parse(fetch(url.to_string()).await?)?;
-        // Relative archive names in a release manifest are siblings of the asset.
-        let base_url = Location::Url(url.to_string());
-        if let Location::Url(archive) = manifest.archive(&base_url)? {
-            manifest.url = archive;
-        }
-        if let Some(Location::Url(hot_archive)) = manifest.hot_archive(&base_url)? {
-            manifest.hot_url = Some(hot_archive);
-        }
-        return Ok(manifest);
-    }
-    let archive = named("Didactum.app.tar.gz")
-        .ok_or_else(|| ApiError::not_found("the latest release has no Didactum.app.tar.gz"))?;
-    let tag = release["tag_name"].as_str().unwrap_or_default();
-    Manifest::parse(serde_json::json!({
-        "version": tag.trim_start_matches(['v', 'V']),
-        "sha256": archive["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).unwrap_or_default(),
-        "size": archive["size"],
-        "url": archive["browser_download_url"],
-        "notes": release["body"].as_str().unwrap_or_default(),
-        "publishedAt": release["published_at"],
-    }))
+    let name = format!("{}.json", channel.as_str());
+    let url = release["assets"]
+        .as_array()
+        .and_then(|assets| assets.iter().find(|a| a["name"].as_str() == Some(name.as_str())))
+        .and_then(|asset| asset["browser_download_url"].as_str())
+        .ok_or_else(|| ApiError::not_found(format!("the {} release has no {name}", channel.as_str())))?
+        .to_string();
+    Ok((fetch(url.clone()).await?, Location::Url(url)))
 }
 
 /* ---------------- pre-flight ---------------- */
@@ -562,6 +990,8 @@ pub enum Blocked {
     ReadOnlyVolume,
     NeedsUserApplicationsFallback,
     KioskActive,
+    /// An ad-hoc build cannot prove who signed the next one, so it does not swap itself.
+    UnsignedBuild,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -672,6 +1102,7 @@ pub struct StagedUpdate {
     pub staged_app: PathBuf,
     /// `Contents/MacOS/<CFBundleExecutable>` of the staged app.
     pub executable: PathBuf,
+    pub release: Option<ReleaseMark>,
 }
 
 fn integrity(message: String) -> ApiError {
@@ -686,7 +1117,9 @@ pub async fn stage(
     offline: bool,
     app: &Path,
     tools: &Tools,
+    trust: &Trust,
 ) -> Result<StagedUpdate, ApiError> {
+    check_signing_policy(source, trust)?;
     let parent = app
         .parent()
         .ok_or_else(|| ApiError::internal("the app has no parent folder"))?;
@@ -694,7 +1127,7 @@ pub async fn stage(
         .file_name()
         .and_then(OsStr::to_str)
         .unwrap_or("Didactum.app");
-    let version = manifest.version.trim();
+    let version = manifest.native_version();
     if version.contains(['/', '\0']) || version.starts_with('.') {
         return Err(ApiError::bad_request("invalid version in update manifest"));
     }
@@ -703,7 +1136,7 @@ pub async fn stage(
     tokio::fs::create_dir_all(&staging)
         .await
         .map_err(|e| ApiError::internal(format!("cannot create {}: {e}", staging.display())))?;
-    let result = stage_into(source, manifest, offline, &staging, tools).await;
+    let result = stage_into(source, manifest, offline, &staging, tools, trust).await;
     if result.is_err() {
         let _ = remove_dir(&staging).await;
     }
@@ -716,6 +1149,7 @@ async fn stage_into(
     offline: bool,
     staging: &Path,
     tools: &Tools,
+    trust: &Trust,
 ) -> Result<StagedUpdate, ApiError> {
     let archive = staging.join("Didactum.app.tar.gz");
     match manifest.archive(&source.manifest)? {
@@ -766,25 +1200,15 @@ async fn stage_into(
     {
         tracing::debug!(%error, "no quarantine attribute to clear");
     }
-    run(
-        &tools.codesign,
-        &[
-            "--verify".as_ref(),
-            "--deep".as_ref(),
-            "--strict".as_ref(),
-            staged_app.as_os_str(),
-        ],
-    )
-    .await
-    .map_err(|e| integrity(format!("the update's code signature does not verify: {}", e.message)))?;
+    verify_code_signature(&staged_app, tools, trust).await?;
 
     let plist = read_info_plist(&staged_app.join("Contents/Info.plist"), tools).await?;
     let bundle_version = plist_string(&plist, "CFBundleShortVersionString")
         .ok_or_else(|| integrity("the update's Info.plist has no version".into()))?;
-    if omlx::compare_versions(&bundle_version, &manifest.version) != std::cmp::Ordering::Equal {
+    if compare_versions(&bundle_version, manifest.native_version()) != Ordering::Equal {
         return Err(integrity(format!(
             "the archive holds Didactum {bundle_version}, not the {} its manifest promises",
-            manifest.version
+            manifest.native_version()
         )));
     }
     let executable = plist_string(&plist, "CFBundleExecutable")
@@ -793,12 +1217,97 @@ async fn stage_into(
         .ok_or_else(|| integrity("the update has no launchable executable".into()))?;
 
     Ok(StagedUpdate {
-        version: manifest.version.clone(),
+        version: manifest.native_version().to_string(),
         notes: manifest.notes.clone(),
         staging_dir: staging.to_path_buf(),
         staged_app,
         executable,
+        release: manifest
+            .channel
+            .as_deref()
+            .and_then(Channel::parse)
+            .map(|channel| manifest.release(channel, true)),
     })
+}
+
+/// Without a pinned team, only the local unsigned override lets a native build replace this one.
+fn check_signing_policy(source: &UpdateSource, trust: &Trust) -> Result<(), Refusal> {
+    if trust.team_id.is_some() || (source.is_local() && trust.allow_unsigned_local) {
+        return Ok(());
+    }
+    Err(Refusal {
+        reason: Blocked::UnsignedBuild,
+        message: "This copy of Didactum is not signed with a Developer ID, so it will not replace \
+                  itself. Install the new version from its disk image."
+            .into(),
+    })
+}
+
+/// `codesign --verify`, pinned to the release team in a Developer ID build.
+pub async fn verify_code_signature(app: &Path, tools: &Tools, trust: &Trust) -> Result<(), ApiError> {
+    let requirement = match trust.team_id.as_deref() {
+        // The team id goes into the requirement language: nothing but an id is let in.
+        Some(team) if team.len() == 10 && team.bytes().all(|b| b.is_ascii_alphanumeric()) => Some(format!(
+            "=anchor apple generic and certificate leaf[subject.OU] = \"{team}\""
+        )),
+        Some(_) => return Err(integrity("this build has a malformed Developer ID team".into())),
+        None => None,
+    };
+    let mut args: Vec<&OsStr> = vec!["--verify".as_ref(), "--deep".as_ref(), "--strict".as_ref()];
+    if let Some(requirement) = &requirement {
+        args.extend::<[&OsStr; 2]>(["-R".as_ref(), requirement.as_ref()]);
+    }
+    args.push(app.as_os_str());
+    run(&tools.codesign, &args)
+        .await
+        .map(|_| ())
+        .map_err(|e| integrity(format!("the update's code signature does not verify: {}", e.message)))
+}
+
+/// When the app cannot be swapped in place, fetch the release's disk image instead and
+/// check it against the signed `dmgSha256`.
+async fn fetch_installer(
+    source: &UpdateSource,
+    manifest: &Manifest,
+    offline: bool,
+    folder: &Path,
+) -> Result<PathBuf, ApiError> {
+    let (Some(url), Some(expected)) = (manifest.dmg_url.as_deref(), manifest.dmg_sha256.as_deref()) else {
+        return Err(ApiError::not_found("this release has no disk image"));
+    };
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(integrity("the update manifest has no valid dmgSha256".into()));
+    }
+    tokio::fs::create_dir_all(folder)
+        .await
+        .map_err(|e| ApiError::internal(format!("cannot create {}: {e}", folder.display())))?;
+    let version: String = manifest
+        .native_version()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+        .collect();
+    let installer = folder.join(format!("Didactum-{version}-Installer.dmg"));
+    let matches = |digest: &str| digest.eq_ignore_ascii_case(expected);
+    if sha256_file(&installer).await.is_ok_and(|(digest, _)| matches(&digest)) {
+        return Ok(installer);
+    }
+    match resolve_relative(&source.manifest, url)? {
+        Location::Path(path) => {
+            tokio::fs::copy(&path, &installer)
+                .await
+                .map_err(|e| ApiError::not_found(format!("cannot read {}: {e}", path.display())))?;
+        }
+        Location::Url(url) => {
+            network_gate(&Location::Url(url.clone()), offline)?;
+            omlx::remote::download_verified(&url, &installer, None, expected, source.allows_lan_http(), &|_| {})
+                .await?;
+        }
+    }
+    if !sha256_file(&installer).await.is_ok_and(|(digest, _)| matches(&digest)) {
+        let _ = tokio::fs::remove_file(&installer).await;
+        return Err(integrity("the disk image does not match its published SHA-256".into()));
+    }
+    Ok(installer)
 }
 
 fn single_app(dir: &Path) -> Result<PathBuf, ApiError> {
@@ -1068,6 +1577,11 @@ pub struct UpdateStatus {
     /// True when a verified live hot bundle is staged and ready to swap with zero downloads.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live_ready: Option<bool>,
+    /// The channel this Mac follows.
+    pub channel: Channel,
+    /// A verified disk image to install by hand, when the app cannot swap itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dmg_path: Option<String>,
 }
 
 /// Either a live hot-update bundle or a native `.app` bundle staged and ready to apply.
@@ -1107,6 +1621,8 @@ enum Phase {
     Ready(StagedUpdate),
     ReadyLive(StagedHotBundle),
     Blocked(Refusal),
+    /// Not installable in place; the verified disk image is here.
+    Installer(Refusal, PathBuf),
     Failed(String),
 }
 
@@ -1116,6 +1632,8 @@ pub struct Updater {
     /// One check or stage at a time.
     work: tokio::sync::Mutex<()>,
     tools: Mutex<Tools>,
+    trust: Mutex<Trust>,
+    channels: ChannelStore,
     hot_manager: Option<Arc<HotBundleManager>>,
 }
 
@@ -1131,6 +1649,8 @@ impl Updater {
             phase: Mutex::new((Phase::Idle, None)),
             work: tokio::sync::Mutex::new(()),
             tools: Mutex::new(tools),
+            trust: Mutex::default(),
+            channels: ChannelStore::Memory(Mutex::default()),
             hot_manager: None,
         }
     }
@@ -1138,11 +1658,36 @@ impl Updater {
     /// Creates an updater wired with a [`HotBundleManager`] for two-tier live/native staging.
     pub fn with_hot_manager(tools: Tools, hot_manager: Arc<HotBundleManager>) -> Self {
         Self {
-            phase: Mutex::new((Phase::Idle, None)),
-            work: tokio::sync::Mutex::new(()),
-            tools: Mutex::new(tools),
             hot_manager: Some(hot_manager),
+            ..Self::new(tools)
         }
+    }
+
+    /// Keep the channel choice and highwaters in `machine.db`.
+    pub fn with_machine_db(mut self, machine: db::DidactumDb) -> Self {
+        self.channels = ChannelStore::Machine(machine);
+        self
+    }
+
+    pub fn channels(&self) -> &ChannelStore {
+        &self.channels
+    }
+
+    pub fn trust(&self) -> Trust {
+        self.trust.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Swap what is trusted (tests sign with their own keys).
+    pub fn set_trust(&self, trust: Trust) {
+        *self.trust.lock().unwrap_or_else(PoisonError::into_inner) = trust;
+    }
+
+    /// Follow `channel` from now on. Waits for a check in flight and drops what it staged.
+    pub async fn select_channel(&self, channel: Channel) -> Result<(), ApiError> {
+        let _work = self.work.lock().await;
+        self.channels.select(channel)?;
+        self.clear();
+        Ok(())
     }
 
     /// The system tools staging and applying run.
@@ -1190,9 +1735,12 @@ impl Updater {
     }
 
     fn effective_running_version(&self, native_version: &str) -> String {
-        if let Some(active) = self.hot_manager.as_ref().and_then(|h| h.active_version()) {
-            if omlx::compare_versions(&active, native_version) == std::cmp::Ordering::Greater {
-                return active;
+        if let Some(active) = self.hot_manager.as_ref().and_then(|h| h.active_pointer()) {
+            // A bundle from another channel runs even when it is older than the binary.
+            if active.is_from_another_channel()
+                || compare_versions(&active.version, native_version) == Ordering::Greater
+            {
+                return active.version;
             }
         }
         native_version.to_string()
@@ -1218,6 +1766,8 @@ impl Updater {
             message: None,
             mode: None,
             live_ready: None,
+            channel: self.channels.policy().map_or_else(|_| compiled_channel(), |p| p.channel),
+            dmg_path: None,
         };
         let with = |status: &mut UpdateStatus, manifest: &Manifest| {
             status.latest_version = Some(manifest.version.clone());
@@ -1256,6 +1806,12 @@ impl Updater {
                 status.state = "blocked";
                 status.blocked = Some(refusal.reason);
                 status.message = Some(refusal.message.clone());
+            }
+            Phase::Installer(refusal, installer) => {
+                status.state = "blocked";
+                status.blocked = Some(refusal.reason);
+                status.message = Some(refusal.message.clone());
+                status.dmg_path = Some(installer.display().to_string());
             }
             Phase::Failed(message) => {
                 status.state = "error";
@@ -1306,12 +1862,12 @@ impl Updater {
             return Ok(None);
         }
         let effective = self.effective_running_version(current_native_version);
-        match read_manifest(&source, offline).await {
-            Ok(manifest) if manifest.is_newer_than(&effective) => {
+        match self.offered(&source, offline, &effective).await {
+            Ok(Some(manifest)) => {
                 self.set(Phase::Available(manifest.clone()), Some(source.clone()));
                 Ok(Some((source, manifest)))
             }
-            Ok(_) => {
+            Ok(None) => {
                 self.set(Phase::UpToDate, Some(source));
                 Ok(None)
             }
@@ -1319,6 +1875,37 @@ impl Updater {
                 self.set(Phase::Failed(error.message.clone()), Some(source));
                 Err(error)
             }
+        }
+    }
+
+    /// The release this Mac should move to, if there is one.
+    async fn offered(
+        &self,
+        source: &UpdateSource,
+        offline: bool,
+        running: &str,
+    ) -> Result<Option<Manifest>, ApiError> {
+        let policy = self.channels.policy()?;
+        let manifest = read_manifest(source, offline, policy.channel, &self.trust()).await?;
+        if let Some(seq) = manifest.seq {
+            if seq < policy.mark.seen.max(policy.mark.applied) {
+                return Err(integrity(format!(
+                    "the update manifest is older than one already seen on {} (seq {seq}); nothing was installed",
+                    policy.channel.as_str()
+                )));
+            }
+            self.channels.saw(policy.channel, seq)?;
+            if !policy.switching && seq <= policy.mark.applied {
+                return Ok(None);
+            }
+        }
+        match compare_versions(&manifest.version, running) {
+            Ordering::Equal => {
+                self.channels.installed(manifest.release(policy.channel, false))?;
+                Ok(None)
+            }
+            Ordering::Less if !policy.switching => Ok(None),
+            _ => Ok(Some(manifest)),
         }
     }
 
@@ -1360,6 +1947,15 @@ impl Updater {
         };
 
         if let Some(hot_manager) = &self.hot_manager {
+            // The release is the binary itself: drop the live bundle, download nothing.
+            if compare_versions(&manifest.version, current_native_version) == Ordering::Equal
+                && hot_manager.active_pointer().is_some()
+            {
+                let release = manifest.release(self.channels.policy()?.channel, false);
+                let staged = StagedHotBundle::native_reset(current_native_version, &manifest.notes, Some(release));
+                self.set(Phase::ReadyLive(staged.clone()), Some(source));
+                return Ok(Some(StagedOutcome::Live(staged)));
+            }
             if manifest.supports_live_hot_update(current_native_version) {
                 self.set(Phase::Staging(manifest.clone()), Some(source.clone()));
                 return match hot_manager.stage(&source, &manifest, offline).await {
@@ -1375,24 +1971,67 @@ impl Updater {
             }
         }
 
-        let app = match locate_app(exe) {
+        let trust = self.trust();
+        let app = match locate_app(exe).and_then(|app| check_signing_policy(&source, &trust).map(|()| app)) {
             Ok(app) => app,
-            Err(refusal) => {
-                self.set(Phase::Blocked(refusal.clone()), Some(source));
-                return Err(refusal.into());
-            }
+            Err(refusal) => return Err(self.refuse(source, &manifest, offline, refusal).await),
         };
         self.set(Phase::Staging(manifest.clone()), Some(source.clone()));
-        match stage(&source, &manifest, offline, &app, &self.tools()).await {
+        match stage(&source, &manifest, offline, &app, &self.tools(), &trust).await {
             Ok(staged) => {
                 self.set(Phase::Ready(staged.clone()), Some(source));
                 Ok(Some(StagedOutcome::Native(staged)))
             }
-            Err(error) => {
+            // A build that fails verification is refused outright; one that merely could
+            // not be fetched or unpacked here is still offered as a disk image.
+            Err(error) if matches!(error.code, ErrorCode::Conflict | ErrorCode::Forbidden) => {
                 self.set(Phase::Failed(error.message.clone()), Some(source));
                 Err(error)
             }
+            Err(error) => {
+                let refusal = Refusal {
+                    reason: Blocked::NeedsUserApplicationsFallback,
+                    message: error.message,
+                };
+                Err(self.refuse(source, &manifest, offline, refusal).await)
+            }
         }
+    }
+
+    /// The app cannot be swapped here: offer the verified disk image where there is one.
+    async fn refuse(
+        &self,
+        source: UpdateSource,
+        manifest: &Manifest,
+        offline: bool,
+        mut refusal: Refusal,
+    ) -> ApiError {
+        let folder = self
+            .hot_manager
+            .as_ref()
+            .and_then(|h| h.root_dir().parent())
+            .map(|data| data.join("updates"))
+            .filter(|_| refusal.reason != Blocked::DevBuild);
+        let installer = match folder {
+            Some(folder) => fetch_installer(&source, manifest, offline, &folder)
+                .await
+                .inspect_err(|error| tracing::info!(%error, "no disk image fallback"))
+                .ok(),
+            None => None,
+        };
+        let phase = match installer {
+            Some(installer) => {
+                refusal.message = format!(
+                    "{} A verified installer is saved at {}.",
+                    refusal.message,
+                    installer.display()
+                );
+                Phase::Installer(refusal.clone(), installer)
+            }
+            None => Phase::Blocked(refusal.clone()),
+        };
+        self.set(phase, Some(source));
+        refusal.into()
     }
 
     /// Forget a staged build that was swapped in, or whose folder vanished.
@@ -1485,6 +2124,44 @@ mod tests {
         (dist, sha)
     }
 
+    /// These tests publish unsigned folder builds, which takes the local override.
+    fn local_trust() -> Trust {
+        Trust {
+            keys: Vec::new(),
+            allow_unsigned_local: true,
+            team_id: None,
+        }
+    }
+
+    fn local_updater(tools: Tools) -> Updater {
+        let updater = Updater::new(tools);
+        updater.set_trust(local_trust());
+        updater
+    }
+
+    // A misread override would trust nothing, and every update would be refused.
+    #[test]
+    fn the_release_key_override_reads_bare_and_named_keys() {
+        let key = base64::engine::general_purpose::STANDARD.encode([1u8; 32]);
+        assert_eq!(release_keys(Some(&key)), vec![(BAKED_KEYS[0].0.to_string(), vec![1u8; 32])]);
+        let ids: Vec<String> = release_keys(Some(&format!("a={key},b={key}"))).into_iter().map(|k| k.0).collect();
+        assert_eq!(ids, ["a", "b"]);
+    }
+
+    #[test]
+    fn versions_order_by_semver_prerelease_precedence() {
+        // The chain from SemVer 2.0 section 11, then the numeric cases channels rely on.
+        let ascending = [
+            "1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta", "1.0.0-beta.2",
+            "1.0.0-beta.11", "1.0.0-rc.1", "1.0.0", "1.0.1-nightly.9", "1.0.1-nightly.10", "v1.1",
+        ];
+        for pair in ascending.windows(2) {
+            assert_eq!(compare_versions(pair[0], pair[1]), Ordering::Less, "{pair:?}");
+            assert_eq!(compare_versions(pair[1], pair[0]), Ordering::Greater, "{pair:?}");
+        }
+        assert_eq!(compare_versions("1.0.0+build.5", "1.0"), Ordering::Equal);
+    }
+
     fn folder_source(dist: &Path) -> UpdateSource {
         resolve_source(None, Some(&format!("file://{}", dist.display())), None)
             .unwrap()
@@ -1567,7 +2244,9 @@ mod tests {
     async fn offline_check_reads_a_local_folder_and_never_touches_the_network() {
         let root = TestDir::new();
         let (dist, _) = dist_folder(&root.0, "99.0.0");
-        let manifest = read_manifest(&folder_source(&dist), true).await.unwrap();
+        let manifest = read_manifest(&folder_source(&dist), true, Channel::Stable, &local_trust())
+            .await
+            .unwrap();
         assert_eq!(manifest.version, "99.0.0");
         assert!(manifest.is_newer_than(current_version()));
         assert_eq!(manifest.archive(&folder_source(&dist).manifest).unwrap(), Location::Path(dist.join("Didactum.app.tar.gz")));
@@ -1579,9 +2258,10 @@ mod tests {
             origin: SourceOrigin::Settings,
             github_repo: None,
         };
-        assert_eq!(read_manifest(&remote, true).await.unwrap_err().code, ErrorCode::Forbidden);
+        let refused = read_manifest(&remote, true, Channel::Stable, &local_trust()).await;
+        assert_eq!(refused.unwrap_err().code, ErrorCode::Forbidden);
 
-        let updater = Updater::new(stub_tools(&root.0, true));
+        let updater = local_updater(stub_tools(&root.0, true));
         let status = updater.check(Some("https://updates.invalid/latest.json"), true).await.unwrap();
         assert_eq!((status.state, status.blocked), ("blocked", Some(Blocked::OfflineMode)));
     }
@@ -1622,7 +2302,7 @@ mod tests {
         fake_app(&app, current_version(), "#!/bin/sh\nexit 0\n");
         let exe = app.join("Contents/MacOS/didactum-desktop");
 
-        let updater = Updater::new(stub_tools(&root.0, true));
+        let updater = local_updater(stub_tools(&root.0, true));
         let setting = format!("file://{}", dist.display());
         let staged = updater.check_and_stage(Some(&setting), true, &exe).await.unwrap().unwrap();
         assert_eq!(staged.staging_dir, root.0.join("Applications/.Didactum.app.new-99.0.0"));
@@ -1644,42 +2324,41 @@ mod tests {
         fake_app(&app, current_version(), "#!/bin/sh\nexit 0\n");
         let staging = root.0.join("Applications/.Didactum.app.new-99.0.0");
         let source = folder_source(&dist);
-        let manifest = read_manifest(&source, true).await.unwrap();
+        let trust = local_trust();
+        let manifest = read_manifest(&source, true, Channel::Stable, &trust).await.unwrap();
 
         let tampered = Manifest { sha256: sha.chars().rev().collect(), ..manifest.clone() };
-        let error = stage(&source, &tampered, true, &app, &stub_tools(&root.0, true)).await.unwrap_err();
+        let error = stage(&source, &tampered, true, &app, &stub_tools(&root.0, true), &trust).await.unwrap_err();
         assert!(error.message.contains("SHA-256"), "{}", error.message);
         assert!(!staging.exists());
 
-        let error = stage(&source, &manifest, true, &app, &stub_tools(&root.0, false)).await.unwrap_err();
+        let error = stage(&source, &manifest, true, &app, &stub_tools(&root.0, false), &trust).await.unwrap_err();
         assert!(error.message.contains("signature"), "{}", error.message);
         assert!(!staging.exists());
 
         let mislabelled = Manifest { version: "98.0.0".into(), ..manifest };
-        let error = stage(&source, &mislabelled, true, &app, &stub_tools(&root.0, true)).await.unwrap_err();
+        let error = stage(&source, &mislabelled, true, &app, &stub_tools(&root.0, true), &trust).await.unwrap_err();
         assert!(error.message.contains("99.0.0"), "{}", error.message);
     }
 
     #[tokio::test]
-    async fn a_release_without_latest_json_is_read_from_its_archive_asset() {
-        let release = serde_json::json!({
-            "tag_name": "v2.0.0", "body": "notes",
-            "assets": [{ "name": "Didactum.app.tar.gz", "size": 10,
-                         "digest": format!("sha256:{}", "a".repeat(64)),
-                         "browser_download_url": "https://example.org/d/Didactum.app.tar.gz" }]
-        });
-        let manifest = manifest_from_release(&release, |_| async { unreachable!() }).await.unwrap();
-        assert_eq!((manifest.version.as_str(), manifest.size), ("2.0.0", Some(10)));
-        assert_eq!(manifest.url, "https://example.org/d/Didactum.app.tar.gz");
-
-        let with_manifest = serde_json::json!({ "assets": [{ "name": "latest.json",
-            "browser_download_url": "https://example.org/d/latest.json" }] });
-        let manifest = manifest_from_release(&with_manifest, |url| async move {
-            assert_eq!(url, "https://example.org/d/latest.json");
+    async fn the_github_fallback_reads_the_channel_release() {
+        assert_eq!(
+            channel_release_api("o/r", Channel::Beta),
+            "https://api.github.com/repos/o/r/releases/tags/channel-beta"
+        );
+        let release = serde_json::json!({ "assets": [
+            { "name": "latest.json", "browser_download_url": "https://example.org/d/latest.json" },
+            { "name": "beta.json", "browser_download_url": "https://example.org/d/beta.json" },
+        ] });
+        let (value, base) = manifest_from_release(&release, Channel::Beta, |url| async move {
+            assert_eq!(url, "https://example.org/d/beta.json");
             Ok(serde_json::json!({ "version": "2.0.1", "sha256": "b".repeat(64), "url": "Didactum.app.tar.gz" }))
         })
         .await
         .unwrap();
+        let mut manifest = Manifest::parse(value).unwrap();
+        manifest.absolutize(&base).unwrap();
         assert_eq!(manifest.url, "https://example.org/d/Didactum.app.tar.gz");
     }
 
@@ -1804,6 +2483,8 @@ mod tests {
                 bundle_dir,
                 entry_js: "assets/index.js".to_string(),
                 entry_css: None,
+                release: None,
+                reset_to_native: false,
             };
             hot.activate_staged(&staged, &runtime_slot).unwrap();
         };

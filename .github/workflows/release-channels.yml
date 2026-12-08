@@ -1,0 +1,226 @@
+name: Release channels
+
+# Nightly: every green CI run on main. Beta: a v*-beta.* tag. Stable: run by hand to promote
+# a Beta tag, and only when the promotion gate allows it.
+#
+# Owner setup (nothing publishes without the first two):
+#   secret DIDACTUM_RELEASE_SIGNING_KEY      Ed25519 private key, PEM
+#   var    DIDACTUM_RELEASE_PUBKEY           keyId=base64 (or bake it into src-tauri/src/updater.rs)
+#   var    DIDACTUM_RELEASE_KEY_ID           default didactum-release-1
+#   var    DIDACTUM_TEAM_ID, DIDACTUM_DEVELOPER_ID
+#   secret DIDACTUM_DEVELOPER_ID_P12 (base64), DIDACTUM_DEVELOPER_ID_P12_PASSWORD
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  push:
+    tags: ["v*-beta.*"]
+  workflow_dispatch:
+    inputs:
+      beta_tag:
+        description: Beta tag to promote to Stable (vX.Y.Z-beta.N)
+        required: true
+      emergency_hotfix:
+        description: Skip the cadence and soak gate
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+# One publish per channel at a time; a running one is never cut off mid-upload.
+concurrency:
+  group: release-${{ github.event_name }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: "3"
+      GH_TOKEN: ${{ github.token }}
+      DIDACTUM_CHANNEL: ${{ github.event_name == 'workflow_run' && 'nightly' || github.event_name == 'push' && 'beta' || 'stable' }}
+      DIDACTUM_RELEASE_PUBKEY: ${{ vars.DIDACTUM_RELEASE_PUBKEY }}
+      DIDACTUM_RELEASE_KEY_ID: ${{ vars.DIDACTUM_RELEASE_KEY_ID }}
+      DIDACTUM_TEAM_ID: ${{ vars.DIDACTUM_TEAM_ID }}
+      DEVELOPER_ID: ${{ vars.DIDACTUM_DEVELOPER_ID }}
+      BETA_TAG: ${{ inputs.beta_tag || github.ref_name }}
+      EMERGENCY_HOTFIX: ${{ inputs.emergency_hotfix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || inputs.beta_tag || github.ref }}
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Plan the release
+        shell: bash
+        run: |
+          set -euo pipefail
+          native_paths=(src-tauri crates Cargo.lock)
+          base="$(node -p "require('./src-tauri/tauri.conf.json').version.split('-')[0]")"
+          seq="$(date +%s)"
+          hot_only=false
+          min_native=""
+          mkdir -p dist
+          case "$DIDACTUM_CHANNEL" in
+            nightly)
+              version="$(node -p "const [a,b,c]='$base'.split('.').map(Number); [a,b,c+1].join('.')")-nightly.$seq"
+              if gh release download channel-nightly -p nightly.json -D dist 2>/dev/null; then
+                last="$(node -p "require('./dist/nightly.json').buildSha")"
+                if git cat-file -e "$last^{commit}" 2>/dev/null && git diff --quiet "$last" HEAD -- "${native_paths[@]}"; then
+                  hot_only=true
+                fi
+              fi
+              ;;
+            beta|stable)
+              [[ "$BETA_TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-beta\.[0-9]+$ ]] || { echo "not a beta tag: $BETA_TAG" >&2; exit 1; }
+              version="${BETA_TAG#v}"
+              if [[ "$DIDACTUM_CHANNEL" == stable ]]; then version="${BASH_REMATCH[1]}"; fi
+              ;;
+          esac
+
+          if [[ "$DIDACTUM_CHANNEL" == stable ]]; then
+            # Channel releases are prereleases, so this is the last real Stable.
+            last="$(gh release list --exclude-drafts --exclude-pre-releases --limit 1 --json tagName,publishedAt)"
+            # No Beta release means no soak: only an emergency hotfix gets past the gate.
+            soak="$(gh release view "$BETA_TAG" --json publishedAt || echo '{}')"
+            last_tag="$(node -p "($last)[0]?.tagName ?? ''")"
+            git log --format=%s "${last_tag:+$last_tag..}HEAD" > dist/subjects.txt
+            LAST="$last" SOAK="$soak" node --input-type=module -e '
+              import { readFileSync } from "node:fs";
+              import { countUserFacing, stablePromotionGate } from "./scripts/distribute-local.mjs";
+              const hours = (iso) => (Date.now() - Date.parse(iso)) / 3_600_000;
+              const last = JSON.parse(process.env.LAST)[0];
+              const verdict = stablePromotionGate({
+                emergencyHotfix: process.env.EMERGENCY_HOTFIX === "true",
+                daysSinceStable: last ? hours(last.publishedAt) / 24 : Infinity,
+                userFacingChanges: countUserFacing(readFileSync("dist/subjects.txt", "utf8").split("\n")),
+                betaSoakHours: hours(JSON.parse(process.env.SOAK).publishedAt),
+              });
+              console.log(`Promotion gate: ${verdict.ok ? "PASS" : "REFUSED"} (${verdict.reason})`);
+              process.exit(verdict.ok ? 0 : 1);
+            '
+            rm dist/subjects.txt
+            # Native code untouched since the last Stable: keep its floor, so the live bundle applies.
+            if [[ -n "$last_tag" ]] && git diff --quiet "$last_tag" HEAD -- "${native_paths[@]}" \
+              && gh release download "$last_tag" -p latest.json -D dist/last; then
+              min_native="$(node -p "require('./dist/last/latest.json').minNativeVersion ?? ''")"
+            fi
+          fi
+          {
+            echo "VERSION=$version"
+            echo "SEQ=$seq"
+            echo "HOT_ONLY=$hot_only"
+            echo "MIN_NATIVE=${min_native}"
+          } >> "$GITHUB_ENV"
+
+      - name: Refuse to publish what no app could verify
+        env:
+          DIDACTUM_RELEASE_SIGNING_KEY: ${{ secrets.DIDACTUM_RELEASE_SIGNING_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ -n "$DIDACTUM_RELEASE_SIGNING_KEY" ]] || { echo "::error::DIDACTUM_RELEASE_SIGNING_KEY is not set" >&2; exit 1; }
+          public="$(node --input-type=module -e '
+            import { publicKeyBase64 } from "./scripts/distribute-local.mjs";
+            console.log(publicKeyBase64(process.env.DIDACTUM_RELEASE_SIGNING_KEY));
+          ')"
+          [[ "$DIDACTUM_RELEASE_PUBKEY" == *"$public"* ]] || grep -qF "$public" src-tauri/src/updater.rs \
+            || { echo "::error::the signing key does not match any public key built into the app" >&2; exit 1; }
+          [[ -z "$DIDACTUM_TEAM_ID" || -n "$DEVELOPER_ID" ]] \
+            || { echo "::error::DIDACTUM_TEAM_ID pins a team but DIDACTUM_DEVELOPER_ID is not set" >&2; exit 1; }
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install JS dependencies
+        run: |
+          npm ci
+          npm ci --prefix runtime
+          npm ci --prefix web
+
+      - name: Stamp the version
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --input-type=module -e '
+            import { readFileSync, writeFileSync } from "node:fs";
+            const version = process.env.VERSION;
+            const conf = "src-tauri/tauri.conf.json";
+            writeFileSync(conf, readFileSync(conf, "utf8").replace(/("version":\s*")[^"]+"/, `$1${version}"`));
+            const cargo = "Cargo.toml";
+            writeFileSync(cargo, readFileSync(cargo, "utf8").replace(/^version = "[^"]+"/m, `version = "${version}"`));
+          '
+          cargo update --workspace
+
+      - name: Import the Developer ID certificate
+        if: vars.DIDACTUM_DEVELOPER_ID != ''
+        env:
+          P12: ${{ secrets.DIDACTUM_DEVELOPER_ID_P12 }}
+          P12_PASSWORD: ${{ secrets.DIDACTUM_DEVELOPER_ID_P12_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/release.keychain-db"
+          password="$(uuidgen)"
+          echo "$P12" | base64 --decode > "$RUNNER_TEMP/developer-id.p12"
+          security create-keychain -p "$password" "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/developer-id.p12" -k "$keychain" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          rm "$RUNNER_TEMP/developer-id.p12"
+
+      - name: Build and sign
+        env:
+          DIDACTUM_RELEASE_SIGNING_KEY: ${{ secrets.DIDACTUM_RELEASE_SIGNING_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=(--dist --out dist --channel "$DIDACTUM_CHANNEL" --seq "$SEQ"
+                --sign-key env:DIDACTUM_RELEASE_SIGNING_KEY
+                --notes "$(git log -1 --format=%s)")
+          if [[ "$HOT_ONLY" == true ]]; then args+=(--hot-only); fi
+          if [[ -n "$MIN_NATIVE" ]]; then
+            args+=(--min-native "$MIN_NATIVE")
+          elif [[ "$DIDACTUM_CHANNEL" == stable ]]; then
+            args+=(--min-native "$VERSION")
+          fi
+          if [[ -n "$DEVELOPER_ID" ]]; then args+=(--developer-id "$DEVELOPER_ID"); fi
+          node scripts/distribute-local.mjs "${args[@]}"
+
+      - name: Publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          assets=(dist/hot-bundle.tar.gz)
+          if [[ "$HOT_ONLY" != true ]]; then
+            assets+=(dist/Didactum.app.tar.gz dist/Didactum-Installer.dmg dist/install.sh)
+          fi
+          rolling="channel-$DIDACTUM_CHANNEL"
+          gh release view "$rolling" >/dev/null 2>&1 || gh release create "$rolling" \
+            --target "$sha" --prerelease --latest=false \
+            --title "$DIDACTUM_CHANNEL channel" --notes "Rolling files for the $DIDACTUM_CHANNEL update channel."
+          # Files first, the manifest last: nobody reads a manifest ahead of its files.
+          gh release upload "$rolling" "${assets[@]}" --clobber
+          gh release upload "$rolling" "dist/$DIDACTUM_CHANNEL.json" --clobber
+
+          if [[ "$DIDACTUM_CHANNEL" == beta ]]; then
+            gh release create "$BETA_TAG" "${assets[@]}" dist/beta.json \
+              --verify-tag --prerelease --latest=false --title "$BETA_TAG" --notes "$(git log -1 --format=%s)"
+          elif [[ "$DIDACTUM_CHANNEL" == stable ]]; then
+            # Apps up to v0.4.6 read releases/latest/download/latest.json: the same bytes as stable.json.
+            cmp dist/stable.json dist/latest.json
+            gh release create "v$VERSION" "${assets[@]}" dist/latest.json \
+              --target "$sha" --latest --title "v$VERSION" --generate-notes
+          fi

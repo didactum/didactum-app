@@ -8,9 +8,11 @@
  *   Didactum-Installer.dmg   1-click installer command + drag-to-Applications image + install notes
  *   install.sh               zero-quarantine curl installer (SHA-256 + codesign + lsregister)
  *   latest.json              version, build SHA and SHA-256 of archive and DMG
+ * With --channel the manifest is also written as <channel>.json (schemaVersion 2), and with
+ * --sign-key it carries an Ed25519 signature the app verifies before trusting any hash.
  * Zero external dependencies (Node ESM built-ins + macOS CLI tools).
  */
-import { createHash } from 'node:crypto';
+import { createHash, createPrivateKey, createPublicKey, sign as cryptoSign } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
@@ -41,6 +43,8 @@ const DMG_NAME = 'Didactum-Installer.dmg';
 const INSTALL_SCRIPT_NAME = 'install.sh';
 const DMG_INSTALL_COMMAND = 'Install Didactum.command';
 const MANIFEST_NAME = 'latest.json';
+const CHANNELS = ['stable', 'beta', 'nightly'];
+const DEFAULT_KEY_ID = 'didactum-release-1';
 const DEFAULT_RELEASE_BASE_URL =
   'https://github.com/didactum/didactum-app/releases/latest/download';
 const LSREGISTER =
@@ -70,6 +74,13 @@ Options:
   --notes <text>          Release notes shown in the app's update banner
   --min-native <ver>      Minimum native binary version compatible with ${HOT_BUNDLE_NAME}
                           (default: current major.minor.0, e.g. 0.2.0)
+  --channel <name>        stable | beta | nightly: also write <name>.json (schemaVersion 2)
+  --seq <n>               Release sequence number; must rise with every publish on a channel
+                          (default: seconds since the epoch)
+  --sign-key <key>        Ed25519 private key (PEM): a file, or env:NAME to read a variable.
+                          keyId comes from DIDACTUM_RELEASE_KEY_ID (default ${DEFAULT_KEY_ID})
+  --hot-only              Publish only a new ${HOT_BUNDLE_NAME}; the native archive and DMG stay
+                          those of the previous manifest in the output folder
   --skip-build            Reuse existing target/release/bundle/macos/Didactum.app
   --sign-adhoc            Bottom-up ad-hoc codesign (default: true; disable with --no-sign-adhoc)
   --developer-id <id>     Sign with a Developer ID identity (hardened runtime + timestamp)
@@ -98,6 +109,10 @@ export function parseArgs(argv) {
     developerId: null,
     port: DEFAULT_PORT,
     serveModels: null,
+    channel: null,
+    seq: null,
+    signKey: null,
+    hotOnly: false,
     help: false,
   };
 
@@ -137,6 +152,20 @@ export function parseArgs(argv) {
         throw new Error(`Invalid --min-native version: ${ver}`);
       }
       opts.minNative = ver;
+    } else if (arg === '--channel' || arg.startsWith('--channel=')) {
+      const name = arg === '--channel' ? argv[++i] : arg.slice('--channel='.length);
+      if (!CHANNELS.includes(name)) throw new Error(`Invalid --channel: ${name ?? ''}`);
+      opts.channel = name;
+    } else if (arg === '--seq' || arg.startsWith('--seq=')) {
+      const raw = arg === '--seq' ? argv[++i] : arg.slice('--seq='.length);
+      if (!/^[1-9]\d{0,14}$/.test(raw ?? '')) throw new Error(`Invalid --seq: ${raw ?? ''}`);
+      opts.seq = Number(raw);
+    } else if (arg === '--sign-key' || arg.startsWith('--sign-key=')) {
+      const key = arg === '--sign-key' ? argv[++i] : arg.slice('--sign-key='.length);
+      if (!key) throw new Error('--sign-key requires a PEM file or env:NAME');
+      opts.signKey = key;
+    } else if (arg === '--hot-only') {
+      opts.hotOnly = true;
     } else if (arg === '--serve') {
       opts.serve = true;
     } else if (arg === '--airdrop') {
@@ -548,6 +577,9 @@ function serveDistribution(dist, opts) {
     [`/${DMG_NAME}`, { path: dist.dmgPath, type: 'application/x-apple-diskimage' }],
     [`/${MANIFEST_NAME}`, { path: dist.manifestPath, type: 'application/json', fresh: true }],
   ]);
+  if (dist.channelPath) {
+    files.set(`/${dist.manifest.channel}.json`, { path: dist.channelPath, type: 'application/json', fresh: true });
+  }
 
   let modelFiles = [];
   let modelMap = new Map();
@@ -714,6 +746,59 @@ function appVersion() {
   return conf.version;
 }
 
+/** The signed bytes: keys sorted, no spaces. Mirrors `canonical_manifest` in updater.rs. */
+export function canonicalManifest(value) {
+  if (Array.isArray(value)) return `[${value.map(canonicalManifest).join(',')}]`;
+  if (value && typeof value === 'object') {
+    const keys = Object.keys(value).filter((key) => value[key] !== undefined).sort();
+    return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalManifest(value[key])}`).join(',')}}`;
+  }
+  if (typeof value === 'number' && !Number.isSafeInteger(value)) {
+    throw new Error(`A manifest holds only integers, not ${value}`);
+  }
+  return JSON.stringify(value);
+}
+
+/** `manifest` with `keyId` and an Ed25519 `sig` over its canonical form. */
+export function signManifest(manifest, privateKeyPem, keyId = DEFAULT_KEY_ID) {
+  const { sig: _previous, ...rest } = manifest;
+  const unsigned = { ...rest, keyId };
+  const sig = cryptoSign(null, Buffer.from(canonicalManifest(unsigned)), createPrivateKey(privateKeyPem));
+  return { ...unsigned, sig: sig.toString('base64') };
+}
+
+/** The raw public key, base64: what DIDACTUM_RELEASE_PUBKEY and updater.rs hold. */
+export function publicKeyBase64(privateKeyPem) {
+  const der = createPublicKey(createPrivateKey(privateKeyPem)).export({ type: 'spki', format: 'der' });
+  return der.subarray(-32).toString('base64');
+}
+
+function readSigningKey(spec) {
+  const pem = spec.startsWith('env:') ? process.env[spec.slice(4)] : readFileSync(spec, 'utf8');
+  if (!pem?.trim()) throw new Error(`No signing key in ${spec}`);
+  return pem;
+}
+
+export function countUserFacing(subjects) {
+  return subjects.filter((s) => /^(feat|fix|perf)(\([^)]*\))?!?:/.test(s)).length;
+}
+
+/**
+ * May a Beta become Stable? An emergency hotfix always may. Otherwise the release must be due
+ * (7 days, or 3 user-facing changes, since the last Stable) AND have soaked 24 h in Beta.
+ * Anything unknown (NaN, undefined) counts as not met.
+ */
+export function stablePromotionGate({ emergencyHotfix, daysSinceStable, userFacingChanges, betaSoakHours }) {
+  if (emergencyHotfix === true) return { ok: true, reason: 'emergency hotfix' };
+  const due = daysSinceStable >= 7 || userFacingChanges >= 3;
+  const soaked = betaSoakHours >= 24;
+  if (due && soaked) return { ok: true, reason: 'due and soaked' };
+  const reason = !due
+    ? `not due: ${daysSinceStable} days and ${userFacingChanges} user-facing changes since the last Stable`
+    : `Beta has soaked ${betaSoakHours} h of 24`;
+  return { ok: false, reason };
+}
+
 /** Default compatible native floor for live hot bundles: `major.minor.0` (e.g. `0.2.3` -> `0.2.0`). */
 export function defaultMinNativeVersion(version) {
   const match = /^v?(\d+)\.(\d+)/i.exec(String(version).trim());
@@ -873,60 +958,98 @@ function produceDist(appPath, opts) {
   const archivePath = join(outDir, ARCHIVE_NAME);
   const installScriptPath = join(outDir, INSTALL_SCRIPT_NAME);
   const manifestPath = join(outDir, MANIFEST_NAME);
+  const channel = opts.channel ?? (opts.seq || opts.signKey || opts.hotOnly ? 'stable' : null);
+  const channelPath = channel ? join(outDir, `${channel}.json`) : null;
+  // A live-only publish keeps the native half of the release before it.
+  let previous = null;
+  if (opts.hotOnly) {
+    const from = [channelPath, manifestPath].find((p) => p && existsSync(p));
+    if (!from) throw new Error(`--hot-only needs the previous ${channel}.json in ${outDir}`);
+    previous = JSON.parse(readFileSync(from, 'utf8'));
+    if (previous.channel && previous.channel !== channel) {
+      throw new Error(`--hot-only: ${from} is a ${previous.channel} manifest, not ${channel}`);
+    }
+  }
+  const signingKey = opts.signKey ? readSigningKey(opts.signKey) : null;
   rmSync(manifestPath, { force: true });
+  if (channelPath) rmSync(channelPath, { force: true });
 
   const version = appVersion();
   const sha = buildSha();
-  const minNativeVersion = opts.minNative || defaultMinNativeVersion(version);
+  const previousNative = previous ? (previous.nativeVersion ?? previous.version) : null;
+  // A prerelease sorts below its own major.minor.0, so those channels default to themselves.
+  const minNativeVersion =
+    opts.minNative || previousNative || (version.includes('-') ? version : defaultMinNativeVersion(version));
 
-  console.log(`[distribute] Creating ${archivePath}...`);
-  run('tar', ['-czf', archivePath, '-C', dirname(appPath), APP_NAME], {
-    env: { ...process.env, COPYFILE_DISABLE: '1' },
-  });
+  if (!previous) {
+    console.log(`[distribute] Creating ${archivePath}...`);
+    run('tar', ['-czf', archivePath, '-C', dirname(appPath), APP_NAME], {
+      env: { ...process.env, COPYFILE_DISABLE: '1' },
+    });
+  }
   console.log(`[distribute] Creating ${join(outDir, HOT_BUNDLE_NAME)} (minNativeVersion=${minNativeVersion})...`);
   const { hotBundlePath, hotSha256, hotSize } = packageHotBundle(outDir, {
     version,
     buildSha: sha,
     minNativeVersion,
   });
-  console.log(`[distribute] Creating ${join(outDir, DMG_NAME)}...`);
-  const dmgPath = packageDmg(appPath, outDir);
+  let native;
+  let dmgPath = join(outDir, DMG_NAME);
+  if (previous) {
+    const { sha256, size, url, dmgUrl, dmgSha256 } = previous;
+    native = { sha256, size, url, dmgUrl, dmgSha256, nativeVersion: previousNative };
+  } else {
+    console.log(`[distribute] Creating ${dmgPath}...`);
+    dmgPath = packageDmg(appPath, outDir);
+    const archiveSha256 = sha256File(archivePath);
+    console.log(`[distribute] Writing ${installScriptPath}...`);
+    writeFileSync(
+      installScriptPath,
+      buildInstallScript({
+        baseUrl: opts.baseUrl,
+        archiveSha256,
+        modelFiles: [],
+      }),
+    );
+    chmodSync(installScriptPath, 0o755);
+    native = {
+      sha256: archiveSha256,
+      size: statSync(archivePath).size,
+      url: ARCHIVE_NAME,
+      dmgUrl: DMG_NAME,
+      dmgSha256: sha256File(dmgPath),
+    };
+  }
 
-  const archiveSha256 = sha256File(archivePath);
-  console.log(`[distribute] Writing ${installScriptPath}...`);
-  writeFileSync(
-    installScriptPath,
-    buildInstallScript({
-      baseUrl: opts.baseUrl,
-      archiveSha256,
-      modelFiles: [],
-    }),
-  );
-  chmodSync(installScriptPath, 0o755);
-
-  const manifest = {
+  let manifest = {
+    ...(channel ? { schemaVersion: 2, channel, seq: opts.seq ?? Math.floor(Date.now() / 1000) } : {}),
     version,
     buildSha: sha,
-    sha256: archiveSha256,
-    size: statSync(archivePath).size,
-    url: ARCHIVE_NAME,
+    ...native,
     hotUrl: HOT_BUNDLE_NAME,
     hotSha256,
     hotSize,
     minNativeVersion,
-    dmgUrl: DMG_NAME,
-    dmgSha256: sha256File(dmgPath),
     minMacos: '14.0',
     notes: opts.notes,
     publishedAt: new Date().toISOString(),
   };
-  const temp = `${manifestPath}.tmp`;
-  writeFileSync(temp, `${JSON.stringify(manifest, null, 2)}\n`);
-  renameSync(temp, manifestPath);
+  if (signingKey) {
+    manifest = signManifest(manifest, signingKey, process.env.DIDACTUM_RELEASE_KEY_ID || DEFAULT_KEY_ID);
+  } else {
+    console.warn('[distribute] UNSIGNED manifest: the app takes it only with DIDACTUM_ALLOW_UNSIGNED_LOCAL=1.');
+  }
+  // <channel>.json and latest.json are the same bytes.
+  const body = `${JSON.stringify(manifest, null, 2)}\n`;
+  for (const target of [channelPath, manifestPath]) {
+    if (!target) continue;
+    writeFileSync(`${target}.tmp`, body);
+    renameSync(`${target}.tmp`, target);
+  }
   console.log(
     `[distribute] Distribution folder ready: ${outDir} (Didactum ${manifest.version}, ${manifest.buildSha}, hot=${hotSize}B)`,
   );
-  return { archivePath, hotBundlePath, dmgPath, installScriptPath, manifestPath, manifest };
+  return { archivePath, hotBundlePath, dmgPath, installScriptPath, manifestPath, channelPath, manifest };
 }
 
 function main() {
@@ -940,7 +1063,10 @@ function main() {
     process.exit(1);
   }
 
-  const appPath = buildAppIfNeeded(opts);
+  if (opts.hotOnly && !opts.skipBuild) {
+    run(process.execPath, [join('scripts', 'build-assets.mjs')]);
+  }
+  const appPath = opts.hotOnly ? null : buildAppIfNeeded(opts);
   const dist = produceDist(appPath, opts);
   if (opts.airdrop) {
     console.log(`[distribute] AirDrop this disk image: ${dist.dmgPath}`);

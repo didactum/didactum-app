@@ -516,7 +516,8 @@ impl AppState {
                 telemetry.record_error("hot_update_rollback", extra);
             }
         }
-        let updater = Updater::with_hot_manager(UpdaterTools::default(), Arc::clone(&hot_updates));
+        let updater = Updater::with_hot_manager(UpdaterTools::default(), Arc::clone(&hot_updates))
+            .with_machine_db(machine_db.clone());
 
         showings.set_locale(&crate::tutor_host::load_learner_profile(&profiles.active().db).language);
 

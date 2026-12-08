@@ -18,7 +18,7 @@ use protocol::{ApiError, ErrorCode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::updater::{self, Location, Manifest, UpdateSource};
+use crate::updater::{self, Channel, Location, Manifest, ReleaseMark, UpdateSource};
 
 /// Maximum compressed `hot-bundle.tar.gz` archive size (32 MiB; typical bundle is ~180 KB).
 pub const MAX_HOT_ARCHIVE_BYTES: u64 = 32 * 1024 * 1024;
@@ -66,6 +66,27 @@ pub struct StagedHotBundle {
     pub bundle_dir: PathBuf,
     pub entry_js: String,
     pub entry_css: Option<String>,
+    pub release: Option<ReleaseMark>,
+    /// The release is the running binary itself: activating drops the live bundle.
+    pub reset_to_native: bool,
+}
+
+impl StagedHotBundle {
+    /// Back to the compiled-in assets, with nothing to download.
+    pub fn native_reset(version: &str, notes: &str, release: Option<ReleaseMark>) -> Self {
+        Self {
+            version: version.to_string(),
+            build_sha: None,
+            min_native_version: version.to_string(),
+            notes: notes.to_string(),
+            bundle_dir_name: String::new(),
+            bundle_dir: PathBuf::new(),
+            entry_js: String::new(),
+            entry_css: None,
+            release,
+            reset_to_native: true,
+        }
+    }
 }
 
 /// Persisted pointer in `<data_dir>/hot-bundles/active.json`.
@@ -84,6 +105,18 @@ pub struct ActiveHotPointer {
     pub notes: String,
     #[serde(default)]
     pub activated_at: i64,
+    /// The channel the bundle came from; pointers written before channels have none.
+    #[serde(default)]
+    pub channel: Option<String>,
+}
+
+impl ActiveHotPointer {
+    /// Whether this bundle belongs to a different train than the compiled binary.
+    pub fn is_from_another_channel(&self) -> bool {
+        self.channel
+            .as_deref()
+            .is_some_and(|c| c != updater::compiled_channel().as_str())
+    }
 }
 
 /// Persisted boot-verification guard in `<data_dir>/hot-bundles/pending_boot.json`.
@@ -238,9 +271,11 @@ impl HotBundleManager {
             return HotStartupOutcome::None;
         };
 
-        // Native-Wins Guard: a strictly newer native binary always supersedes older hot bundles.
-        if omlx::compare_versions(current_native_version, &pointer.version)
-            == std::cmp::Ordering::Greater
+        // Native-Wins Guard: a strictly newer native binary supersedes older hot bundles of its
+        // own channel. Another channel's bundle was chosen on purpose and stays.
+        if !pointer.is_from_another_channel()
+            && updater::compare_versions(current_native_version, &pointer.version)
+                == std::cmp::Ordering::Greater
         {
             let pruned_dir = self.bundle_dir_for(&pointer.bundle_dir);
             self.clear_active_locked();
@@ -253,7 +288,7 @@ impl HotBundleManager {
         }
 
         // Compatibility guard: if minNativeVersion > current native binary, deactivate safely.
-        if omlx::compare_versions(&pointer.min_native_version, current_native_version)
+        if updater::compare_versions(&pointer.min_native_version, current_native_version)
             == std::cmp::Ordering::Greater
         {
             self.clear_active_locked();
@@ -337,6 +372,15 @@ impl HotBundleManager {
             return Err(ApiError::bad_request("invalid version in update manifest"));
         }
         let sha_short = &expected_sha[..12.min(expected_sha.len())].to_ascii_lowercase();
+        let release = manifest
+            .channel
+            .as_deref()
+            .and_then(Channel::parse)
+            .map(|channel| ReleaseMark {
+                channel,
+                seq: manifest.seq,
+                complete: true,
+            });
         let bundle_dir_name = format!("{safe_ver}-{sha_short}");
 
         let staged_root = self.staged_root();
@@ -363,7 +407,7 @@ impl HotBundleManager {
         if result.is_err() {
             let _ = tokio::fs::remove_dir_all(&temp_dir).await;
         }
-        result
+        result.map(|staged| StagedHotBundle { release, ..staged })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -453,6 +497,8 @@ impl HotBundleManager {
                 bundle_dir: final_dir,
                 entry_js: bundle_manifest.entry_js,
                 entry_css: bundle_manifest.entry_css,
+                release: None,
+                reset_to_native: false,
             })
         })
         .await
@@ -473,6 +519,16 @@ impl HotBundleManager {
         runtime_slot: &RuntimeAssetsSlot,
     ) -> Result<ActivatedHotBundle, ApiError> {
         let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if staged.reset_to_native {
+            self.clear_active_locked();
+            content::write_runtime_override(runtime_slot, None);
+            return Ok(ActivatedHotBundle {
+                version: staged.version.clone(),
+                build_sha: None,
+                notes: staged.notes.clone(),
+                runtime_version: content::runtime_version().to_string(),
+            });
+        }
         if !staged.bundle_dir.is_dir() {
             return Err(ApiError::conflict(
                 "the staged live update is gone; check for updates again",
@@ -502,6 +558,7 @@ impl HotBundleManager {
             entry_css: staged.entry_css.clone(),
             notes: staged.notes.clone(),
             activated_at: now_secs(),
+            channel: staged.release.map(|r| r.channel.as_str().to_string()),
         };
         write_json_atomic(&self.active_pointer_path(), &pointer)?;
 
@@ -543,6 +600,13 @@ impl HotBundleManager {
         } else {
             None
         }
+    }
+
+    /// Drop the pointer without touching what is serving now: a native build was just
+    /// swapped in and starts from its own compiled-in assets.
+    pub fn forget_active(&self) {
+        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        self.clear_active_locked();
     }
 
     /// Serves a hot-bundle asset request (`/manifest.json` or `/web/<path>`) strictly from the
@@ -1162,7 +1226,7 @@ fn validate_extracted_bundle(
     let manifest: HotBundleManifest = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| integrity(format!("hot bundle manifest.json is unreadable: {e}")))?;
 
-    if omlx::compare_versions(&manifest.version, expected_version) != std::cmp::Ordering::Equal {
+    if updater::compare_versions(&manifest.version, expected_version) != std::cmp::Ordering::Equal {
         return Err(integrity(format!(
             "hot bundle holds version {}, not the {} its release manifest promises",
             manifest.version, expected_version

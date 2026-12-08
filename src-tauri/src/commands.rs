@@ -99,6 +99,7 @@ pub async fn dispatch_command(
         "app_update_stage" => cmd_app_update_stage(state).await,
         "app_update_apply" => cmd_app_update_apply(state).await,
         "app_update_set_source" => cmd_app_update_set_source(state, args).await,
+        "app_update_set_channel" => cmd_app_update_set_channel(state, args).await,
         "app_update_resume" => Ok(json!({ "conversationId": state.take_resume_conversation() })),
         "app_hot_boot_ok" => cmd_app_hot_boot_ok(state),
         "app_hot_boot_failed" => cmd_app_hot_boot_failed(state, &args),
@@ -259,6 +260,11 @@ async fn cmd_update_settings(state: &Arc<AppState>, args: Value) -> Result<Value
     let obj = args
         .as_object()
         .ok_or_else(|| ApiError::bad_request("update_settings expects a JSON object"))?;
+
+    // Refused before anything in the request is applied.
+    if ["offlineMode", "kioskAllowAirdrop", "updateUrl"].iter().any(|key| obj.contains_key(*key)) {
+        refuse_while_kiosk_locked(state)?;
+    }
 
     if let Some(theme_val) = obj.get("theme") {
         let theme = theme_val
@@ -509,6 +515,7 @@ async fn cmd_omlx_set_offline_mode(state: &Arc<AppState>, args: Value) -> Result
         .get("offline")
         .and_then(Value::as_bool)
         .ok_or_else(|| ApiError::bad_request("missing boolean field 'offline'"))?;
+    refuse_while_kiosk_locked(state)?;
 
     let status = state.omlx.set_offline_mode(offline).await?;
     state.set_setting("offline_mode", &Value::Bool(offline))?;
@@ -558,6 +565,20 @@ async fn cmd_omlx_update(state: &Arc<AppState>) -> Result<Value, ApiError> {
 }
 
 /* ---------------- app updates ---------------- */
+
+/// What decides where updates come from, and installing one, belong to the educator:
+/// 403 while Kiosk Mode is locked.
+fn refuse_while_kiosk_locked(state: &Arc<AppState>) -> Result<(), ApiError> {
+    if !state.kiosk.is_active() {
+        return Ok(());
+    }
+    Err(updater::Refusal {
+        reason: updater::Blocked::KioskActive,
+        message: "Kiosk Mode is on. An educator must unlock it before updates can be changed or installed."
+            .into(),
+    }
+    .into())
+}
 
 fn store_update_source(state: &Arc<AppState>, value: &Value) -> Result<(), ApiError> {
     let stored = match value {
@@ -1013,13 +1034,14 @@ fn cmd_app_hot_boot_failed(state: &Arc<AppState>, args: &Value) -> Result<Value,
     Ok(json!({ "rolledBack": rolled.is_some(), "version": rolled }))
 }
 
-/// Activates a staged live hot bundle in-place with zero downloads, zero app restart,
-/// zero Kiosk unlock, and zero oMLX restart.
+/// Activates a staged live hot bundle in-place with zero downloads, zero app restart
+/// and zero oMLX restart. Under Kiosk Mode it stays staged until the educator unlocks.
 pub fn apply_live_hot_update(
     state: &Arc<AppState>,
     trigger: updater::Trigger,
 ) -> Result<crate::hot_update::ActivatedHotBundle, ApiError> {
     use updater::Trigger;
+    refuse_while_kiosk_locked(state)?;
     let staged = state
         .updater
         .ready_live()
@@ -1035,6 +1057,12 @@ pub fn apply_live_hot_update(
         .activate_staged(&staged, &state.runtime_override_slot())?;
     let swap_ms = started.elapsed().as_millis() as u64;
     state.updater.clear();
+    // The bundle is live either way: a failed write must not swallow the reload event.
+    if let Some(release) = staged.release {
+        if let Err(error) = state.updater.channels().installed(release) {
+            tracing::warn!(%error, "could not record the installed release");
+        }
+    }
 
     let source_kind =
         crate::telemetry::update_source_kind(update_inputs(state).ok().and_then(|(u, _)| u).as_deref());
@@ -1064,10 +1092,13 @@ pub fn apply_live_hot_update(
 /// Applies the staged update.
 ///
 /// - When a **live** hot bundle is staged: activates in-place (<150ms, zero downloads, no app
-///   quit, Kiosk stays locked, oMLX stays warm) and emits `HotUpdateApplied`.
+///   quit, oMLX stays warm) and emits `HotUpdateApplied`.
 /// - Otherwise (native `.app` update): swaps the staged build in and hands over to the relaunch
-///   helper; Kiosk Mode refuses manual native restarts.
+///   helper.
+///
+/// Kiosk Mode refuses both.
 async fn cmd_app_update_apply(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    refuse_while_kiosk_locked(state)?;
     if state.updater.ready_live().is_some() {
         let activated = apply_live_hot_update(state, updater::Trigger::Manual)?;
         return Ok(json!({
@@ -1076,14 +1107,6 @@ async fn cmd_app_update_apply(state: &Arc<AppState>) -> Result<Value, ApiError> 
             "version": activated.version,
             "runtimeVersion": activated.runtime_version,
         }));
-    }
-    if state.kiosk.is_active() {
-        return Err(updater::Refusal {
-            reason: updater::Blocked::KioskActive,
-            message: "Kiosk Mode is on. An educator must unlock it before Didactum can restart to update."
-                .into(),
-        }
-        .into());
     }
     let exe = running_exe()?;
     let applied = apply_staged_update(state, updater::Trigger::Manual, &exe).await?;
@@ -1168,6 +1191,14 @@ pub async fn apply_staged_update(
     state.shutdown().await;
     tracing::info!(version = %staged.version, trigger = trigger.as_str(), swap_ms = swap.as_millis() as u64, "update swapped in");
     state.updater.clear();
+    // The new binary starts from its own assets, and its release counts as installed even if
+    // it fails to boot: a build that was rolled back is not offered again.
+    state.hot_updates.forget_active();
+    if let Some(release) = staged.release {
+        if let Err(error) = state.updater.channels().installed(release) {
+            tracing::warn!(%error, "could not record the installed release");
+        }
+    }
     // Off the critical path: the empty staging folder, the build before last, Launch Services.
     let _ = std::fs::remove_dir_all(&staged.staging_dir);
     if let Some(stale) = stale {
@@ -1384,7 +1415,32 @@ fn cmd_telemetry_report_frontend_error(state: &Arc<AppState>, args: &Value) -> R
     Ok(json!({ "queued": queued }))
 }
 
+/// Follow another channel. Returning to the channel this binary was built for drops a
+/// foreign live bundle at once, with no download; the next check then brings it up to date.
+async fn cmd_app_update_set_channel(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    refuse_while_kiosk_locked(state)?;
+    let channel = updater::Channel::parse(req_str(&args, "channel")?)
+        .ok_or_else(|| ApiError::bad_request("channel must be 'stable', 'beta' or 'nightly'"))?;
+    if state.updater.channels().policy()?.channel != channel {
+        state.updater.select_channel(channel).await?;
+        let foreign = state.hot_updates.active_pointer().is_some_and(|p| p.is_from_another_channel());
+        if channel == updater::compiled_channel() && foreign {
+            let reset = crate::hot_update::StagedHotBundle::native_reset(updater::current_version(), "", None);
+            let activated = state
+                .hot_updates
+                .activate_staged(&reset, &state.runtime_override_slot())?;
+            state.emit(AppEvent::HotUpdateApplied {
+                version: activated.version,
+                build_sha: None,
+                notes: activated.notes,
+            });
+        }
+    }
+    to_json(state.updater.status())
+}
+
 async fn cmd_app_update_set_source(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    refuse_while_kiosk_locked(state)?;
     store_update_source(state, args.get("source").unwrap_or(&Value::Null))?;
     to_json(state.get_settings()?)
 }
@@ -1592,6 +1648,12 @@ fn cmd_kiosk_disable(state: &Arc<AppState>, args: Value) -> Result<Value, ApiErr
     let mut out = to_json(status)?;
     if let Some(obj) = out.as_object_mut() {
         obj.insert("usedRecoveryCode".to_string(), Value::Bool(used_recovery_code));
+    }
+    // A live update that waited for the lock goes in now.
+    if state.updater.ready_live().is_some() {
+        if let Err(error) = apply_live_hot_update(state, updater::Trigger::Manual) {
+            tracing::warn!(%error, "staged live update not applied on unlock");
+        }
     }
     Ok(out)
 }
@@ -3774,6 +3836,14 @@ pub async fn app_update_set_source(
     source: Option<String>,
 ) -> Result<Value, ApiError> {
     dispatch_command(&state, "app_update_set_source", json!({ "source": source })).await
+}
+
+#[tauri::command]
+pub async fn app_update_set_channel(
+    state: State<'_, Arc<AppState>>,
+    channel: String,
+) -> Result<Value, ApiError> {
+    dispatch_command(&state, "app_update_set_channel", json!({ "channel": channel })).await
 }
 
 #[tauri::command]
