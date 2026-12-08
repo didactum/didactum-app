@@ -231,10 +231,14 @@ impl Server {
         request.json = json;
         request.timeout = limit;
         request.allow_remote_http = true;
-        let response = send(request).await?;
-        let status = response.status.as_u16();
-        let body = response.json().await.unwrap_or(serde_json::Value::Null);
-        Ok((status, body))
+        timeout(limit, async {
+            let response = send(request).await?;
+            let status = response.status.as_u16();
+            let body = response.json().await.unwrap_or(serde_json::Value::Null);
+            Ok((status, body))
+        })
+        .await
+        .map_err(|_| OmlxError::Unavailable(format!("{} timed out", self.base_url)))?
     }
 }
 
@@ -345,7 +349,7 @@ pub(crate) fn is_loopback_url(url: &str) -> bool {
 }
 
 fn is_loopback(host: &str) -> bool {
-    host == "localhost"
+    host.eq_ignore_ascii_case("localhost")
         || host
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback())
@@ -691,4 +695,286 @@ async fn download_once(
         .await
         .map_err(OmlxError::io("finish download"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn read_request_head(stream: &mut TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = stream.read(&mut tmp).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[tokio::test]
+    async fn offline_plain_http_refuses_non_loopback_and_allows_loopback() {
+        assert!(is_loopback_url("http://127.0.0.1:8000/health"));
+        assert!(is_loopback_url("http://LOCALHOST:8000/health"));
+        assert!(is_loopback_url("http://[::1]:8000/health"));
+        assert!(!is_loopback_url("http://remote-host.invalid:8000/health"));
+
+        // Refused before any TCP connect is attempted (zero phone-home).
+        let err = post_json(
+            "http://phone-home.invalid/v1/telemetry",
+            serde_json::json!({"ok": true}),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, OmlxError::InvalidInput(ref msg) if msg.contains("refusing an unencrypted download")),
+            "{err:?}"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_request_head(&mut stream).await;
+            let resp = "HTTP/1.1 202 Accepted\r\nRetry-After: 7\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(resp.as_bytes()).await;
+        });
+
+        let out = post_json(
+            &format!("http://{addr}/events"),
+            serde_json::json!({"event": "local"}),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.status, 202);
+        assert_eq!(out.retry_after, Some(Duration::from_secs(7)));
+    }
+
+    #[tokio::test]
+    async fn redirect_strips_bearer_across_authorities_and_refuses_remote_plain_http() {
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_srv = Arc::clone(&captured);
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = target.accept().await else {
+                    break;
+                };
+                let head = read_request_head(&mut stream).await;
+                captured_srv.lock().unwrap().push(head);
+                let body = r#"{"ok":true}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let captured_origin = Arc::clone(&captured);
+        tokio::spawn(async move {
+            for idx in 0..3 {
+                let Ok((mut stream, _)) = origin.accept().await else {
+                    break;
+                };
+                let head = read_request_head(&mut stream).await;
+                captured_origin.lock().unwrap().push(head);
+                let location = match idx {
+                    0 => "/same-host".to_string(),
+                    1 => format!("http://{target_addr}/cross-host"),
+                    _ => "http://evil.invalid/steal".to_string(),
+                };
+                let resp = format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        // Cross-authority redirect MUST strip Authorization: Bearer.
+        let start_url = format!("http://{origin_addr}/start");
+        let mut req = Request::get(&start_url);
+        req.bearer = Some("secret-token");
+        let resp = send(req).await.unwrap();
+        assert_eq!(resp.status, StatusCode::OK);
+
+        // Also verify loopback -> non-loopback plain HTTP redirect is refused!
+        let leak_url = format!("http://{origin_addr}/leak");
+        let mut leak_req = Request::get(&leak_url);
+        leak_req.bearer = Some("secret-token");
+        let err = send(leak_req).await.err().unwrap();
+        assert!(
+            matches!(err, OmlxError::InvalidInput(ref msg) if msg.contains("refusing an unencrypted download")),
+            "{err:?}"
+        );
+
+        let heads = captured.lock().unwrap();
+        let same_host = heads
+            .iter()
+            .find(|h| h.contains("/same-host"))
+            .expect("same-host request recorded");
+        assert!(
+            same_host.to_ascii_lowercase().contains("authorization: bearer secret-token"),
+            "same-host redirect should keep bearer: {same_host}"
+        );
+        let cross = heads
+            .iter()
+            .find(|h| h.contains("/cross-host"))
+            .expect("cross-host request recorded");
+        assert!(
+            !cross.to_ascii_lowercase().contains("authorization:"),
+            "bearer leaked across authorities: {cross}"
+        );
+    }
+
+    #[tokio::test]
+    async fn call_within_times_out_when_server_stalls_on_response_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_request_head(&mut stream).await;
+            // Send headers immediately, then stall mid-body past `limit`.
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n{\"status\":")
+                .await;
+            let _ = hold_rx.await;
+        });
+
+        let server = Server {
+            base_url: format!("http://{addr}"),
+            api_key: Some("k".into()),
+        };
+        let err = server
+            .call_within(Method::GET, "/health", None, Duration::from_millis(120))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, OmlxError::Unavailable(ref msg) if msg.contains("timed out")),
+            "{err:?}"
+        );
+        let _ = hold_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn download_with_retry_handles_503_stall_range_resume_and_401_permanent_fail() {
+        let payload = b"0123456789abcdef";
+        let mut hasher = Sha256::new().unwrap();
+        hasher.update(payload);
+        let digest = hasher.finish();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let script = Arc::new(Mutex::new(VecDeque::from([
+            "cut",
+            "503",
+            "full",
+            "401",
+        ])));
+        let seen_ranges = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let script_srv = Arc::clone(&script);
+        let ranges_srv = Arc::clone(&seen_ranges);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let head = read_request_head(&mut stream).await;
+                let range = head
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("range:").map(|v| v.trim().to_string()));
+                ranges_srv.lock().unwrap().push(range);
+                let action = script_srv.lock().unwrap().pop_front().unwrap_or("404");
+                match action {
+                    "cut" => {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.write_all(&payload[..6]).await;
+                    }
+                    "503" => {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 503 Busy\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                    "full" => {
+                        let rest = &payload[6..];
+                        let resp = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            rest.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.write_all(rest).await;
+                    }
+                    "401" => {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("weights.bin");
+        let fast = RetryPolicy {
+            max_attempts: 4,
+            first_backoff: Duration::from_millis(5),
+            growth: 1,
+            max_retry_after: Duration::from_millis(20),
+            integrity_refetches: 1,
+        };
+        let bytes_seen = Arc::new(Mutex::new(Vec::new()));
+        let bytes_cb = Arc::clone(&bytes_seen);
+        download_with_retry_policy(
+            &format!("http://{addr}/weights.bin"),
+            &dest,
+            Some(payload.len() as u64),
+            Some(&digest),
+            false,
+            &move |n| bytes_cb.lock().unwrap().push(n),
+            &fast,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+        assert_eq!(
+            *seen_ranges.lock().unwrap(),
+            vec![None, Some("bytes=6-".into()), Some("bytes=6-".into())]
+        );
+        assert_eq!(bytes_seen.lock().unwrap().last().copied(), Some(payload.len() as u64));
+
+        // 401 fails permanently on the first try without retrying.
+        let dest2 = dir.path().join("auth.bin");
+        let err = download_with_retry_policy(
+            &format!("http://{addr}/auth.bin"),
+            &dest2,
+            None,
+            None,
+            false,
+            &|_| {},
+            &fast,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, OmlxError::Unavailable(ref m) if m.contains("401")),
+            "{err:?}"
+        );
+        assert_eq!(seen_ranges.lock().unwrap().len(), 4);
+    }
 }

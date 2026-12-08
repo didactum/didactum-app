@@ -2339,3 +2339,880 @@ exit 0
 
     state.shutdown().await;
 }
+
+/* ---------------- 8-scenario fake-oMLX lifecycle matrix ---------------- */
+
+mod omlx_lifecycle_matrix {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::os::unix::fs::PermissionsExt;
+    use omlx::supervisor::HealOutcome;
+
+    #[derive(Clone)]
+    enum ChatBehavior {
+        Ok(&'static str),
+        Status(u16, String),
+        RejectImagesOnceThenOk(&'static str),
+        StreamAbortMidChunk,
+    }
+
+    struct FakeOmlxState {
+        required_bearer: Option<String>,
+        health_status: u16,
+        health_body: Value,
+        expose_status_endpoint: bool,
+        loaded_models: Vec<String>,
+        available_models: Vec<String>,
+        default_load_status: u16,
+        oom_models: Vec<String>,
+        load_507_until_unloaded: Vec<(String, String)>,
+        chat_queue: VecDeque<ChatBehavior>,
+        default_chat: ChatBehavior,
+        requests: Vec<(String, String, Option<String>, Value)>,
+    }
+
+    impl FakeOmlxState {
+        fn new(loaded: Vec<&str>, available: Vec<&str>) -> Self {
+            Self {
+                required_bearer: None,
+                health_status: 200,
+                health_body: json!({"status": "healthy"}),
+                expose_status_endpoint: true,
+                loaded_models: loaded.into_iter().map(str::to_string).collect(),
+                available_models: available.into_iter().map(str::to_string).collect(),
+                default_load_status: 200,
+                oom_models: Vec::new(),
+                load_507_until_unloaded: Vec::new(),
+                chat_queue: VecDeque::new(),
+                default_chat: ChatBehavior::Ok("Matrix response ready."),
+                requests: Vec::new(),
+            }
+        }
+    }
+
+    struct FakeOmlxServer {
+        url: String,
+        state: Arc<Mutex<FakeOmlxState>>,
+    }
+
+    impl FakeOmlxServer {
+        async fn start(initial: FakeOmlxState) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let state = Arc::new(Mutex::new(initial));
+            let shared = Arc::clone(&state);
+
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let st = Arc::clone(&shared);
+                    tokio::spawn(async move {
+                        let (method, path, auth, body) = read_req_with_auth(&mut stream).await;
+                        let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                        let action = {
+                            let mut s = st.lock().unwrap();
+                            s.requests.push((method.clone(), path.clone(), auth.clone(), parsed.clone()));
+                            let auth_ok = s
+                                .required_bearer
+                                .as_deref()
+                                .is_none_or(|k| auth.as_deref() == Some(&format!("Bearer {k}")));
+
+                            if method == "GET" && path == "/health" {
+                                RouteReply::Json(s.health_status, s.health_body.clone())
+                            } else if !auth_ok {
+                                RouteReply::Json(401, json!({"error": {"message": "invalid api key"}}))
+                            } else if method == "GET" && path == "/v1/models/status" {
+                                if !s.expose_status_endpoint {
+                                    RouteReply::Json(404, json!({"detail": "not found"}))
+                                } else {
+                                    let mut all = Vec::new();
+                                    for id in &s.loaded_models {
+                                        all.push(json!({"id": id, "loaded": true}));
+                                    }
+                                    for id in &s.available_models {
+                                        if !s.loaded_models.contains(id) {
+                                            all.push(json!({"id": id, "loaded": false}));
+                                        }
+                                    }
+                                    RouteReply::Json(200, json!({"models": all}))
+                                }
+                            } else if method == "GET" && path == "/v1/models" {
+                                let mut ids = s.loaded_models.clone();
+                                for id in &s.available_models {
+                                    if !ids.contains(id) {
+                                        ids.push(id.clone());
+                                    }
+                                }
+                                let data: Vec<Value> = ids.into_iter().map(|id| json!({"id": id})).collect();
+                                RouteReply::Json(200, json!({"object": "list", "data": data}))
+                            } else if method == "POST"
+                                && path.starts_with("/v1/models/")
+                                && path.ends_with("/unload")
+                            {
+                                let raw = &path["/v1/models/".len()..path.len() - "/unload".len()];
+                                let id = raw.replace("%2F", "/").replace("%2f", "/");
+                                s.loaded_models.retain(|m| m != &id);
+                                RouteReply::Json(200, json!({"status": "unloaded", "model": id}))
+                            } else if method == "POST"
+                                && path.starts_with("/v1/models/")
+                                && path.ends_with("/load")
+                            {
+                                let raw = &path["/v1/models/".len()..path.len() - "/load".len()];
+                                let id = raw.replace("%2F", "/").replace("%2f", "/");
+                                let known = s.loaded_models.contains(&id)
+                                    || s.available_models.contains(&id)
+                                    || s.oom_models.contains(&id)
+                                    || s.load_507_until_unloaded.iter().any(|(t, _)| t == &id);
+                                if !known {
+                                    RouteReply::Json(404, json!({"detail": format!("Model not found: {id}")}))
+                                } else if s.oom_models.contains(&id) {
+                                    RouteReply::Json(507, json!({"detail": "not enough memory on device"}))
+                                } else if let Some((_, blocker)) = s
+                                    .load_507_until_unloaded
+                                    .iter()
+                                    .find(|(target, blocker)| target == &id && s.loaded_models.contains(blocker))
+                                    .cloned()
+                                {
+                                    RouteReply::Json(
+                                        507,
+                                        json!({"detail": format!("unload {blocker} first")}),
+                                    )
+                                } else if s.default_load_status != 200 {
+                                    RouteReply::Json(s.default_load_status, json!({"detail": "load failed"}))
+                                } else {
+                                    if !s.loaded_models.contains(&id) {
+                                        s.loaded_models.push(id.clone());
+                                    }
+                                    RouteReply::Json(200, json!({"status": "loaded", "model": id}))
+                                }
+                            } else if method == "POST" && path == "/v1/chat/completions" {
+                                let behavior = s.chat_queue.pop_front().unwrap_or_else(|| s.default_chat.clone());
+                                match behavior {
+                                    ChatBehavior::Ok(text) => RouteReply::SseDone(text.to_string()),
+                                    ChatBehavior::Status(code, detail) => {
+                                        RouteReply::Json(code, json!({"error": {"message": detail}}))
+                                    }
+                                    ChatBehavior::RejectImagesOnceThenOk(text) => {
+                                        let has_img = parsed.to_string().contains("image_url");
+                                        if has_img {
+                                            RouteReply::Json(
+                                                400,
+                                                json!({"error": {"message": "This model does not support images"}}),
+                                            )
+                                        } else {
+                                            RouteReply::SseDone(text.to_string())
+                                        }
+                                    }
+                                    ChatBehavior::StreamAbortMidChunk => RouteReply::SseAbortMidChunk,
+                                }
+                            } else {
+                                RouteReply::Json(404, json!({"detail": "not found"}))
+                            }
+                        };
+
+                        match action {
+                            RouteReply::Json(code, body) => {
+                                let text = body.to_string();
+                                let resp = format!(
+                                    "HTTP/1.1 {code} Status\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                                    text.len()
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                            }
+                            RouteReply::SseDone(text) => {
+                                let sse = format!(
+                                    "{}{}{}",
+                                    sse_chunk(&json!({"choices":[{"delta":{"content": text}}]})),
+                                    sse_chunk(&json!({"choices":[{"delta":{},"finish_reason":"stop"}]})),
+                                    "data: [DONE]\n\n"
+                                );
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                                    sse.len()
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                            }
+                            RouteReply::SseAbortMidChunk => {
+                                let _ = stream
+                                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+                                    .await;
+                                let chunk = sse_chunk(&json!({"choices":[{"delta":{"content":"Starting explanation..."}}]}));
+                                let frame = format!("{:x}\r\n{chunk}\r\n", chunk.len());
+                                let _ = stream.write_all(frame.as_bytes()).await;
+                                let _ = stream.flush().await;
+                                // Drop TCP without `0\r\n\r\n` terminator to force mid-stream abort.
+                                drop(stream);
+                            }
+                        }
+                    });
+                }
+            });
+
+            Self { url, state }
+        }
+    }
+
+    enum RouteReply {
+        Json(u16, Value),
+        SseDone(String),
+        SseAbortMidChunk,
+    }
+
+    async fn read_req_with_auth(stream: &mut TcpStream) -> (String, String, Option<String>, Vec<u8>) {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let head_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            let n = stream.read(&mut tmp).await.unwrap_or(0);
+            if n == 0 {
+                return (String::new(), String::new(), None, Vec::new());
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+        let mut body = buf[head_end + 4..].to_vec();
+        let first = head.lines().next().unwrap_or("");
+        let mut parts = first.split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let path = parts.next().unwrap_or("").to_string();
+        let auth = head.lines().find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.eq_ignore_ascii_case("authorization")
+                .then(|| v.trim().to_string())
+        });
+        let content_len = head
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while body.len() < content_len {
+            let n = stream.read(&mut tmp).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        body.truncate(content_len);
+        (method, path, auth, body)
+    }
+
+    async fn init_external(dir: &TestDir, url: &str, key: Option<&str>) -> Arc<AppState> {
+        Arc::new(
+            AppState::init(AppStateConfig {
+                data_dir: dir.path().to_path_buf(),
+                extra_app_origins: Vec::new(),
+                external_omlx_url: Some(url.to_string()),
+                external_omlx_api_key: key.map(str::to_string),
+                omlx_binary_override: None,
+            })
+            .await
+            .expect("init AppState with external fake oMLX"),
+        )
+    }
+
+    async fn init_managed(dir: &TestDir, binary: PathBuf) -> Arc<AppState> {
+        Arc::new(
+            AppState::init(AppStateConfig {
+                data_dir: dir.path().to_path_buf(),
+                extra_app_origins: Vec::new(),
+                external_omlx_url: None,
+                external_omlx_api_key: None,
+                omlx_binary_override: Some(binary),
+            })
+            .await
+            .expect("init AppState with managed fake oMLX"),
+        )
+    }
+
+    fn write_fake_model(models_dir: &Path, relative: &str, model_type: &str) {
+        let dir = models_dir.join(relative);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), format!(r#"{{"model_type":"{model_type}"}}"#)).unwrap();
+        std::fs::write(dir.join("model.safetensors"), b"fake-weights-payload").unwrap();
+    }
+
+    fn write_managed_script(path: &Path, body: &str) {
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    async fn send_and_wait(
+        state: &Arc<AppState>,
+        conv_id: &str,
+        content: &str,
+        attachment_ids: Vec<String>,
+    ) -> Result<String, String> {
+        let mut rx = state.event_tx.subscribe();
+        dispatch_command(
+            state,
+            "send_chat_message",
+            json!({
+                "conversationId": conv_id,
+                "content": content,
+                "attachmentIds": attachment_ids,
+            }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+        timeout(Duration::from_secs(10), async {
+            let mut text = String::new();
+            loop {
+                match rx.recv().await.expect("broadcast event") {
+                    AppEvent::TutorEvent(TutorStreamEvent::TextDelta { conversation_id, delta })
+                        if conversation_id == conv_id =>
+                    {
+                        text.push_str(&delta);
+                    }
+                    AppEvent::TutorEvent(TutorStreamEvent::Done { conversation_id, .. })
+                        if conversation_id == conv_id =>
+                    {
+                        return Ok(text);
+                    }
+                    AppEvent::TutorEvent(TutorStreamEvent::Error { conversation_id, message })
+                        if conversation_id == conv_id =>
+                    {
+                        return Err(message);
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("chat turn did not finish within 10s")
+    }
+
+    static MANAGED_TEST_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+        std::sync::OnceLock::new();
+
+    fn managed_lock() -> &'static tokio::sync::Mutex<()> {
+        MANAGED_TEST_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
+    const MANAGED_LIFECYCLE_MOCK: &str = r#"#!/usr/bin/env python3
+import http.server, json, os, socketserver, sys, threading
+
+expiry = threading.Timer(60, os._exit, [3])
+expiry.daemon = True
+expiry.start()
+
+argv = sys.argv[1:]
+if argv[:2] == ["serve", "--help"]:
+    print("usage: omlx serve")
+    sys.exit(0)
+if argv[:2] != ["serve", "--headless"]:
+    sys.exit("unexpected args: %r" % argv)
+flags = dict(zip(argv[2::2], [argv[i + 1] if i + 1 < len(argv) else "" for i in range(2, len(argv), 2)]))
+host = flags["--host"]
+port = int(flags["--port"])
+base = flags["--base-path"]
+model_dir = flags["--model-dir"]
+key = os.environ["OMLX_API_KEY"]
+
+with open(os.path.join(base, "settings.json"), "w") as f:
+    json.dump({"version": 1, "auth": {"api_key": key}}, f)
+
+discovered = []
+for root_d, _, files in os.walk(model_dir):
+    if "config.json" in files:
+        rel = os.path.relpath(root_d, model_dir).replace("\\", "/")
+        discovered.append(rel)
+discovered.sort()
+state = {"loaded": discovered[:1]}
+with open(os.path.join(base, "launches.jsonl"), "a") as f:
+    f.write(json.dumps({
+        "pid": os.getpid(),
+        "offline": os.environ.get("HF_HUB_OFFLINE"),
+        "key": key,
+        "discovered": discovered,
+    }) + "\n")
+
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def reply(self, code, body, ct="application/json"):
+        data = body.encode() if isinstance(body, str) else json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ct)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+    def authed(self):
+        return self.headers.get("Authorization") == "Bearer " + key
+    def do_GET(self):
+        if self.path == "/health":
+            ready = os.path.exists(os.path.join(base, "ready"))
+            if ready:
+                default_m = state["loaded"][0] if state["loaded"] else None
+                self.reply(200, {"status": "healthy", "default_model": default_m})
+            else:
+                self.reply(503, {"status": "loading"})
+        elif not self.authed():
+            self.reply(401, {"detail": "unauthorized"})
+        elif self.path == "/v1/models/status":
+            self.reply(200, {"models": [{"id": m, "loaded": m in state["loaded"]} for m in discovered]})
+        elif self.path == "/v1/models":
+            self.reply(200, {"object": "list", "data": [{"id": m} for m in discovered]})
+        else:
+            self.reply(404, {})
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        _ = self.rfile.read(length) if length else b""
+        if not self.authed():
+            self.reply(401, {"detail": "unauthorized"})
+            return
+        if self.path == "/admin/api/reload":
+            self.reply(401, {"detail": "admin auth required"})
+            return
+        if self.path.startswith("/v1/models/") and self.path.endswith("/unload"):
+            mid = self.path[len("/v1/models/"):-len("/unload")].replace("%2F", "/").replace("%2f", "/")
+            state["loaded"] = [m for m in state["loaded"] if m != mid]
+            self.reply(200, {"status": "unloaded", "model": mid})
+            return
+        if self.path.startswith("/v1/models/") and self.path.endswith("/load"):
+            mid = self.path[len("/v1/models/"):-len("/load")].replace("%2F", "/").replace("%2f", "/")
+            if mid in discovered or any(m.rsplit("/", 1)[-1] == mid for m in discovered):
+                state["loaded"] = [mid]
+                self.reply(200, {"status": "loaded", "model": mid})
+            else:
+                self.reply(404, {"detail": f"Model not found: {mid}"})
+            return
+        if self.path == "/v1/chat/completions":
+            sse = (
+                'data: {"choices":[{"delta":{"content":"Managed cold-boot reply."}}]}\n\n'
+                'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+                'data: [DONE]\n\n'
+            )
+            self.reply(200, sse, ct="text/event-stream")
+            return
+        self.reply(404, {})
+
+class S(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+S((host, port), H).serve_forever()
+"#;
+
+    #[tokio::test]
+    async fn scenario_1_cold_boot_from_loading_to_ready_and_serves_chat() {
+        let _guard = managed_lock().lock().await;
+        let dir = TestDir::new("matrix-cold-boot");
+        let bin = dir.path().join("mock-omlx");
+        write_managed_script(&bin, MANAGED_LIFECYCLE_MOCK);
+        write_fake_model(&dir.path().join("models"), "lmstudio-community/gemma-4-12B-it-MLX-4bit", "gemma4");
+
+        let state = init_managed(&dir, bin).await;
+        let initial = call(&state, "omlx_status", json!({})).await;
+        assert_eq!(initial["installed"], true);
+        assert_eq!(initial["running"], false);
+
+        // Cold boot: `/health` initially returns 503 {"status":"loading"}.
+        let booting = call(&state, "omlx_start", json!({})).await;
+        assert_eq!(booting["running"], true);
+        assert_eq!(booting["loading"], true);
+        assert!(booting["lastError"].is_null());
+        // Minted key must never stay on disk in settings.json.
+        let disk_settings = std::fs::read_to_string(dir.path().join("omlx/settings.json")).unwrap();
+        assert!(!disk_settings.contains("didactum-"), "{disk_settings}");
+
+        // Model finishes loading into memory -> healthy + Gemma 4 active + chat succeeds.
+        std::fs::write(dir.path().join("omlx/ready"), "").unwrap();
+        let ready = call(&state, "omlx_status", json!({})).await;
+        assert_eq!(ready["running"], true);
+        assert_eq!(ready["loading"], false);
+        assert_eq!(ready["activeModel"], "lmstudio-community/gemma-4-12B-it-MLX-4bit");
+
+        let models = call(&state, "omlx_models", json!({})).await;
+        let gemma = models
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["repoId"] == "lmstudio-community/gemma-4-12B-it-MLX-4bit")
+            .unwrap();
+        assert_eq!(gemma["installed"], true);
+
+        let conv = call(&state, "create_conversation", json!({})).await;
+        let reply = send_and_wait(&state, conv["id"].as_str().unwrap(), "Hello", Vec::new())
+            .await
+            .expect("chat after cold boot");
+        assert_eq!(reply, "Managed cold-boot reply.");
+        state.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn scenario_2_model_mismatch_resolves_canonical_id_and_guards_stale_choice() {
+        let dir = TestDir::new("matrix-mismatch");
+        write_fake_model(&dir.path().join("models"), "local-only/missing-model", "mlx");
+        let srv = FakeOmlxServer::start(FakeOmlxState::new(
+            vec!["Inkling-2-Mini-oQ4e-mtp"],
+            vec!["lmstudio-community/gemma-4-12B-it-MLX-4bit"],
+        ))
+        .await;
+        let state = init_external(&dir, &srv.url, None).await;
+
+        // Selecting leaf ID resolves owner-prefixed server ID (`lmstudio-community/gemma-4-12B-it-MLX-4bit`).
+        let switched = call(
+            &state,
+            "omlx_set_active_model",
+            json!({ "modelId": "gemma-4-12B-it-MLX-4bit" }),
+        )
+        .await;
+        assert_eq!(switched["activeModel"], "lmstudio-community/gemma-4-12B-it-MLX-4bit");
+
+        // Stale activeModel in settings MUST NOT override the live served model in `get_settings` OR chat requests!
+        call(&state, "update_settings", json!({ "activeModel": "gone-model" })).await;
+        let settings = call(&state, "get_settings", json!({})).await;
+        assert_eq!(settings["activeModel"], "lmstudio-community/gemma-4-12B-it-MLX-4bit");
+
+        let conv = call(&state, "create_conversation", json!({})).await;
+        let conv_id = conv["id"].as_str().unwrap();
+        send_and_wait(&state, conv_id, "Explain gravity", Vec::new())
+            .await
+            .expect("turn must use resolved served model");
+        {
+            let st = srv.state.lock().unwrap();
+            let chat_req = st
+                .requests
+                .iter()
+                .rev()
+                .find(|(m, p, _, _)| m == "POST" && p == "/v1/chat/completions")
+                .expect("chat completion recorded");
+            assert_eq!(
+                chat_req.3["model"],
+                "lmstudio-community/gemma-4-12B-it-MLX-4bit"
+            );
+        }
+
+        // Invalid model-name guard rejects empty and control characters with InvalidInput / BadRequest.
+        assert!(matches!(
+            state.omlx.set_active_model("").await,
+            Err(omlx::OmlxError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            state.omlx.set_active_model("bad\nmodel").await,
+            Err(omlx::OmlxError::InvalidInput(_))
+        ));
+        let ctrl_err = dispatch_command(&state, "omlx_set_active_model", json!({ "modelId": "bad\nmodel" }))
+            .await
+            .unwrap_err();
+        assert_eq!(ctrl_err.code, protocol::ErrorCode::BadRequest, "{ctrl_err}");
+
+        // Model sitting only in Didactum's private models_dir (absent from external oMLX) surfaces actionable error.
+        let disjoint = dispatch_command(
+            &state,
+            "omlx_set_active_model",
+            json!({ "modelId": "missing-model" }),
+        )
+        .await
+        .unwrap_err();
+        assert!(disjoint.to_string().contains("external oMLX"), "{disjoint}");
+
+        // Chat completion 404 model mismatch surfaces clean error event without hanging.
+        srv.state
+            .lock()
+            .unwrap()
+            .chat_queue
+            .push_back(ChatBehavior::Status(404, "Model not found".into()));
+        let err = send_and_wait(&state, conv_id, "Trigger 404", Vec::new())
+            .await
+            .unwrap_err();
+        assert!(err.contains("404"), "{err}");
+        state.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn scenario_3_503_stall_stays_nonfatal_and_recovers_for_chat() {
+        let dir = TestDir::new("matrix-503");
+        let srv = FakeOmlxServer::start(FakeOmlxState::new(
+            vec!["gemma-4-12B-it-MLX-4bit"],
+            vec![],
+        ))
+        .await;
+        let state = init_external(&dir, &srv.url, None).await;
+
+        {
+            let mut s = srv.state.lock().unwrap();
+            s.health_status = 503;
+            s.health_body = json!({"status": "loading"});
+            s.chat_queue
+                .push_back(ChatBehavior::Status(503, "model still loading".into()));
+        }
+
+        let loading = call(&state, "omlx_status", json!({})).await;
+        assert_eq!(loading["running"], true);
+        assert_eq!(loading["loading"], true);
+        assert!(loading["lastError"].is_null(), "{loading}");
+
+        let conv = call(&state, "create_conversation", json!({})).await;
+        let conv_id = conv["id"].as_str().unwrap();
+        let err = send_and_wait(&state, conv_id, "Warming up", Vec::new())
+            .await
+            .unwrap_err();
+        assert!(err.contains("503"), "{err}");
+        assert!(!state.is_generating());
+
+        // Recovery once 503 stall clears.
+        {
+            let mut s = srv.state.lock().unwrap();
+            s.health_status = 200;
+            s.health_body = json!({"status": "healthy"});
+        }
+        let recovered = call(&state, "omlx_status", json!({})).await;
+        assert_eq!(recovered["loading"], false);
+        let reply = send_and_wait(&state, conv_id, "Now ready", Vec::new())
+            .await
+            .expect("chat recovers after 503");
+        assert_eq!(reply, "Matrix response ready.");
+        state.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn scenario_4_507_oom_auto_unloads_and_surfaces_persistent_oom() {
+        let dir = TestDir::new("matrix-oom");
+        let mut init = FakeOmlxState::new(vec!["model-a"], vec!["model-b", "model-c"]);
+        init.load_507_until_unloaded = vec![("model-b".into(), "model-a".into())];
+        init.oom_models = vec!["model-c".into()];
+        let srv = FakeOmlxServer::start(init).await;
+        let state = init_external(&dir, &srv.url, None).await;
+        let initial = call(&state, "omlx_status", json!({})).await;
+        assert_eq!(initial["loadedModels"], json!(["model-a"]));
+
+        // Switching to model-b hits 507, auto-unloads model-a, and succeeds on retry.
+        let switched = call(&state, "omlx_set_active_model", json!({ "modelId": "model-b" })).await;
+        assert_eq!(switched["activeModel"], "model-b");
+        assert_eq!(switched["loadedModels"], json!(["model-b"]));
+
+        // Persistent 507 on model-c surfaces memory error, records Oom507, and leaves activeModel intact.
+        let err = dispatch_command(&state, "omlx_set_active_model", json!({ "modelId": "model-c" }))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not enough memory"), "{err}");
+        assert!(
+            state
+                .omlx
+                .recent_logs()
+                .iter()
+                .any(|l| l.contains("HTTP 507")),
+            "expected Oom507 fault note in log ring"
+        );
+        assert_eq!(call(&state, "get_settings", json!({})).await["activeModel"], "model-b");
+
+        // Chat-time 507 also emits Error and clears active_turns.
+        srv.state
+            .lock()
+            .unwrap()
+            .chat_queue
+            .push_back(ChatBehavior::Status(507, "kv cache OOM".into()));
+        let conv = call(&state, "create_conversation", json!({})).await;
+        let chat_err = send_and_wait(&state, conv["id"].as_str().unwrap(), "Big prompt", Vec::new())
+            .await
+            .unwrap_err();
+        assert!(chat_err.contains("507"), "{chat_err}");
+        assert!(!state.is_generating());
+        state.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn scenario_5_remote_auth_and_offline_zero_phone_home() {
+        let dir = TestDir::new("matrix-auth");
+        let mut init = FakeOmlxState::new(vec!["gemma-4-12B-it-MLX-4bit"], vec![]);
+        init.required_bearer = Some("classroom-key-42".into());
+        let srv = FakeOmlxServer::start(init).await;
+
+        // Wrong API key surfaces Auth401 fault + rejects chat.
+        let bad_state = init_external(&dir, &srv.url, Some("wrong-key")).await;
+        let bad_status = call(&bad_state, "omlx_status", json!({})).await;
+        assert!(
+            bad_status["lastError"]
+                .as_str()
+                .is_some_and(|e| e.contains("API key")),
+            "{bad_status}"
+        );
+        assert!(bad_state
+            .omlx
+            .recent_logs()
+            .iter()
+            .any(|l| l.contains("HTTP 401")));
+        call(&bad_state, "update_settings", json!({ "activeModel": "gemma-4-12B-it-MLX-4bit" })).await;
+        let bad_conv = call(&bad_state, "create_conversation", json!({})).await;
+        let chat_err = send_and_wait(&bad_state, bad_conv["id"].as_str().unwrap(), "Auth?", Vec::new())
+            .await
+            .unwrap_err();
+        assert!(chat_err.contains("401"), "{chat_err}");
+        bad_state.shutdown().await;
+
+        // Matching API key succeeds across status, model load, and SSE chat.
+        let dir_ok = TestDir::new("matrix-auth-ok");
+        let ok_state = init_external(&dir_ok, &srv.url, Some("classroom-key-42")).await;
+        let ok_status = call(&ok_state, "omlx_status", json!({})).await;
+        assert!(ok_status["lastError"].is_null(), "{ok_status}");
+        let ok_conv = call(&ok_state, "create_conversation", json!({})).await;
+        let reply = send_and_wait(&ok_state, ok_conv["id"].as_str().unwrap(), "Hello", Vec::new())
+            .await
+            .expect("authenticated chat succeeds");
+        assert_eq!(reply, "Matrix response ready.");
+
+        // Standalone offline integrity (zero phone-home): non-loopback external heal & cloud providers stay blocked.
+        let mut remote_cfg = omlx::OmlxConfig::new(dir_ok.path().join("omlx"), dir_ok.path().join("models"));
+        remote_cfg.external_base_url = Some("http://phone-home.invalid:8000".into());
+        assert_eq!(
+            omlx::OmlxSupervisor::new(remote_cfg).heal_if_crashed().await,
+            HealOutcome::Offline
+        );
+        for cmd in ["omlx_check_update", "omlx_update"] {
+            let err = dispatch_command(&ok_state, cmd, json!({})).await.unwrap_err();
+            assert!(err.to_string().contains("Strict Offline Mode"), "{cmd}: {err}");
+        }
+        let upd = call(&ok_state, "app_update_check", json!({})).await;
+        assert_eq!(upd["blocked"], "offline_mode");
+        let cloud_err = dispatch_command(
+            &ok_state,
+            "set_inference_selection",
+            json!({ "provider": "agy" }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(cloud_err.code, protocol::ErrorCode::Forbidden);
+        ok_state.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn scenario_6_fallback_recovers_v1_models_and_vision_400_text_only() {
+        let dir = TestDir::new("matrix-fallback");
+        let mut init = FakeOmlxState::new(vec!["text-only-tutor"], vec![]);
+        init.expose_status_endpoint = false;
+        init.chat_queue
+            .push_back(ChatBehavior::RejectImagesOnceThenOk("Text-only fallback answer."));
+        init.default_chat = ChatBehavior::Ok("Text-only fallback answer.");
+        let srv = FakeOmlxServer::start(init).await;
+        let state = init_external(&dir, &srv.url, None).await;
+
+        // `/v1/models/status` returned 404 -> supervisor fell back to `/v1/models`.
+        let status = call(&state, "omlx_status", json!({})).await;
+        assert_eq!(status["loadedModels"], json!(["text-only-tutor"]));
+        assert_eq!(status["activeModel"], "text-only-tutor");
+
+        let conv = call(&state, "create_conversation", json!({})).await;
+        let conv_id = conv["id"].as_str().unwrap();
+        let png = make_valid_png_2x2();
+        let att = call(
+            &state,
+            "upload_attachment",
+            json!({
+                "conversationId": conv_id,
+                "filename": "diagram.png",
+                "mimeType": "image/png",
+                "dataBase64": base64::engine::general_purpose::STANDARD.encode(&png),
+            }),
+        )
+        .await;
+        let att_id = att["id"].as_str().unwrap().to_string();
+
+        let reply = send_and_wait(&state, conv_id, "Describe this", vec![att_id])
+            .await
+            .expect("vision 400 fallback succeeds text-only");
+        assert_eq!(reply, "Text-only fallback answer.");
+
+        let chat_reqs: Vec<Value> = srv
+            .state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|(m, p, _, _)| m == "POST" && p == "/v1/chat/completions")
+            .map(|(_, _, _, b)| b.clone())
+            .collect();
+        assert_eq!(chat_reqs.len(), 2);
+        assert!(chat_reqs[0].to_string().contains("image_url"));
+        assert!(!chat_reqs[1].to_string().contains("image_url"));
+        state.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn scenario_7_managed_restart_rotates_key_rescans_models_and_honors_offline() {
+        let _guard = managed_lock().lock().await;
+        let dir = TestDir::new("matrix-restart");
+        let bin = dir.path().join("mock-omlx");
+        write_managed_script(&bin, MANAGED_LIFECYCLE_MOCK);
+        std::fs::create_dir_all(dir.path().join("omlx")).unwrap();
+        std::fs::write(dir.path().join("omlx/ready"), "").unwrap();
+        let models_dir = dir.path().join("models");
+        write_fake_model(&models_dir, "inkling-local", "inkling");
+
+        let state = init_managed(&dir, bin).await;
+        call(&state, "omlx_start", json!({})).await;
+
+        // A new model arrives on disk; `/admin/api/reload` returns 401 -> restarts managed oMLX & rotates key.
+        write_fake_model(&models_dir, "lmstudio-community/gemma-4-12B-it-MLX-4bit", "gemma4");
+        let switched = call(
+            &state,
+            "omlx_set_active_model",
+            json!({ "modelId": "gemma-4-12B-it-MLX-4bit" }),
+        )
+        .await;
+        assert_eq!(switched["activeModel"], "lmstudio-community/gemma-4-12B-it-MLX-4bit");
+
+        // Offline toggle restarts with/without HF_HUB_OFFLINE.
+        let online = call(&state, "omlx_set_offline_mode", json!({ "offline": false })).await;
+        assert_eq!(online["offlineMode"], false);
+        let offline = call(&state, "omlx_set_offline_mode", json!({ "offline": true })).await;
+        assert_eq!(offline["offlineMode"], true);
+
+        // User stop stays stopped (heal_if_crashed returns UserStopped), then manual start relaunches.
+        let stopped = call(&state, "omlx_stop", json!({})).await;
+        assert_eq!(stopped["running"], false);
+        assert_eq!(state.omlx.heal_if_crashed().await, HealOutcome::UserStopped);
+        let restarted = call(&state, "omlx_start", json!({})).await;
+        assert_eq!(restarted["running"], true);
+
+        let launches: Vec<Value> = std::fs::read_to_string(dir.path().join("omlx/launches.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(launches.len(), 5, "{launches:?}");
+        assert_ne!(launches[0]["pid"], launches[1]["pid"]);
+        assert_ne!(launches[0]["key"], launches[1]["key"]);
+        assert_eq!(launches[2]["offline"], Value::Null);
+        assert_eq!(launches[3]["offline"], "1");
+        state.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn scenario_8_stream_abort_cleans_up_midstream_drop_and_recovers() {
+        let dir = TestDir::new("matrix-abort");
+        let mut init = FakeOmlxState::new(vec!["gemma-4-12B-it-MLX-4bit"], vec![]);
+        init.chat_queue.push_back(ChatBehavior::StreamAbortMidChunk);
+        let srv = FakeOmlxServer::start(init).await;
+        let state = init_external(&dir, &srv.url, None).await;
+        assert_eq!(
+            call(&state, "omlx_status", json!({})).await["activeModel"],
+            "gemma-4-12B-it-MLX-4bit"
+        );
+
+        let conv = call(&state, "create_conversation", json!({})).await;
+        let conv_id = conv["id"].as_str().unwrap();
+
+        let err = send_and_wait(&state, conv_id, "First attempt", Vec::new())
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("SSE stream read error") || err.contains("request"),
+            "{err}"
+        );
+        assert!(!state.is_generating(), "aborted turn must release active_turns");
+
+        // Next turn on the same conversation succeeds cleanly.
+        let reply = send_and_wait(&state, conv_id, "Retry attempt", Vec::new())
+            .await
+            .expect("conversation must recover after stream abort");
+        assert_eq!(reply, "Matrix response ready.");
+
+        state.shutdown().await;
+    }
+}

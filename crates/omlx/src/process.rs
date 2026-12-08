@@ -164,3 +164,50 @@ fn open_private_log(path: &Path) -> Result<std::fs::File> {
         .open(path)
         .map_err(OmlxError::io("open the oMLX log"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn managed_process_truncates_private_log_and_reaps_stubborn_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("logs/omlx.log");
+
+        // Child spawns a stubborn descendant in its group that ignores SIGTERM.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "trap '' TERM; /bin/sleep 60 & echo boot-line >&2; wait",
+        ]);
+        let mut proc = ManagedProcess::spawn(&cmd, &log, Duration::from_millis(200)).unwrap();
+        let (watchdog_pid, child_pid) = proc.pids();
+        assert!(watchdog_pid > 1 && child_pid > 1);
+        assert!(group_alive(child_pid as i32));
+        assert!(proc.exited().is_none());
+
+        let meta = std::fs::metadata(&log).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+
+        // Graceful shutdown closes stdin and escalates to SIGKILL on stubborn group members.
+        proc.shutdown(Duration::from_millis(200)).unwrap();
+        assert!(!group_alive(child_pid as i32));
+
+        // Second launch truncates the previous log and close_stdin() tears down via watchdog EOF.
+        std::fs::write(&log, "stale-previous-run\n").unwrap();
+        let mut cmd2 = Command::new("/bin/sh");
+        cmd2.args(["-c", "exec /bin/sleep 60"]);
+        let mut proc2 = ManagedProcess::spawn(&cmd2, &log, Duration::from_millis(100)).unwrap();
+        let (_, child_pid2) = proc2.pids();
+        let content = std::fs::read_to_string(&log).unwrap();
+        assert!(!content.contains("stale-previous-run"));
+        proc2.close_stdin();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while proc2.exited().is_none() {
+            assert!(Instant::now() < deadline, "watchdog did not exit after stdin close");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!group_alive(child_pid2 as i32));
+    }
+}

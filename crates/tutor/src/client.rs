@@ -1081,4 +1081,226 @@ mod tests {
         let (_, resp) = stream_content(&["日本<", "think>x</think>語"]);
         assert_eq!((resp.content.as_str(), resp.reasoning.as_str()), ("日本語", "x"));
     }
+
+    async fn read_http_req(stream: &mut tokio::net::TcpStream) -> (String, Value) {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 2048];
+        let head_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            let n = stream.read(&mut tmp).await.unwrap_or(0);
+            if n == 0 {
+                return (String::new(), Value::Null);
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+        let content_len = head
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        let mut body = buf[head_end + 4..].to_vec();
+        while body.len() < content_len {
+            let n = stream.read(&mut tmp).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        body.truncate(content_len);
+        let parsed = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        (head, parsed)
+    }
+
+    #[tokio::test]
+    async fn stream_chat_completion_enforces_auth_headers_and_surfaces_http_status_codes() {
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let responses = Arc::new(Mutex::new(VecDeque::from([
+            (401u16, r#"{"error":"bad key"}"#.to_string()),
+            (404, r#"{"error":"model mismatch"}"#.to_string()),
+            (503, r#"{"error":"loading model"}"#.to_string()),
+            (507, r#"{"detail":"out of memory"}"#.to_string()),
+            (
+                200,
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\n",
+                    "data: [DONE]\n\n"
+                )
+                .to_string(),
+            ),
+        ])));
+        let seen_heads = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let resp_srv = Arc::clone(&responses);
+        let heads_srv = Arc::clone(&seen_heads);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let (head, body) = read_http_req(&mut stream).await;
+                heads_srv.lock().unwrap().push((head, body));
+                let (code, payload) = resp_srv
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or((500, "{}".into()));
+                let ct = if code == 200 {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                };
+                let resp = format!(
+                    "HTTP/1.1 {code} Status\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cfg = InklingClientConfig::new(
+            format!("http://{addr}/v1/"),
+            "remote-key",
+            "lmstudio-community/gemma-4-12B-it-MLX-4bit",
+        )
+        .with_priority("background")
+        .with_affinity_key("session-7");
+        let client = InklingClient::new(cfg);
+        let msgs = [ChatCompletionMessage::user_text("hi")];
+        let cancel = CancelToken::new();
+
+        for (expected_code, snippet) in [
+            (401, "bad key"),
+            (404, "model mismatch"),
+            (503, "loading model"),
+            (507, "out of memory"),
+        ] {
+            let err = client
+                .stream_chat_completion(&msgs, &[], &cancel, |_| {})
+                .await
+                .unwrap_err();
+            assert_eq!(http_status_of(&err), Some(expected_code), "{err}");
+            assert!(err.to_string().contains(snippet), "{err}");
+        }
+
+        let resp = client
+            .stream_chat_completion(&msgs, &[], &cancel, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(resp.content, "OK");
+        assert_eq!(resp.usage.and_then(|u| u.completion_tokens), Some(2));
+
+        let heads = seen_heads.lock().unwrap();
+        let (first_head, first_body) = &heads[0];
+        let lower = first_head.to_ascii_lowercase();
+        assert!(lower.contains("post /v1/chat/completions "), "{first_head}");
+        assert!(lower.contains("authorization: bearer remote-key"), "{first_head}");
+        assert!(lower.contains("x-omlx-priority: background"), "{first_head}");
+        assert!(lower.contains("x-affinity-key: session-7"), "{first_head}");
+        assert_eq!(first_body["model"], "lmstudio-community/gemma-4-12B-it-MLX-4bit");
+    }
+
+    #[tokio::test]
+    async fn stream_chat_completion_handles_cancel_token_and_abrupt_stream_drops() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let msgs = [ChatCompletionMessage::user_text("stream")];
+
+        // 1. Pre-cancelled token returns Cancelled without connecting.
+        let pre = CancelToken::new();
+        pre.cancel();
+        let client = InklingClient::new(InklingClientConfig::new("http://127.0.0.1:1", "", "m"));
+        assert!(matches!(
+            client.stream_chat_completion(&msgs, &[], &pre, |_| {}).await,
+            Err(TutorError::Cancelled)
+        ));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let release = Arc::new(Notify::new());
+        let release_srv = Arc::clone(&release);
+        tokio::spawn(async move {
+            // Mode 0: send one chunked SSE delta, then stall until cancelled.
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let _ = read_http_req(&mut stream).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+                    .await;
+                let chunk = "data: {\"choices\":[{\"delta\":{\"content\":\"half \"}}]}\n\n";
+                let frame = format!("{:x}\r\n{chunk}\r\n", chunk.len());
+                let _ = stream.write_all(frame.as_bytes()).await;
+                let _ = stream.flush().await;
+                release_srv.notified().await;
+            }
+            // Mode 1: send one chunked SSE delta, then drop socket without chunk terminator.
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let _ = read_http_req(&mut stream).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+                    .await;
+                let chunk = "data: {\"choices\":[{\"delta\":{\"content\":\"cut\"}}]}\n\n";
+                let frame = format!("{:x}\r\n{chunk}\r\n", chunk.len());
+                let _ = stream.write_all(frame.as_bytes()).await;
+                let _ = stream.flush().await;
+                drop(stream);
+            }
+            // Mode 2: truncated SSE JSON line with Connection: close.
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let _ = read_http_req(&mut stream).await;
+                let body = "data: {\"choices\":[{\"delta\":";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = InklingClient::new(InklingClientConfig::new(
+            format!("http://{addr}"),
+            "",
+            "m",
+        ));
+
+        // 2. Cooperative mid-stream cancel aborts immediately after first delta.
+        let cancel = CancelToken::new();
+        let cancel_trigger = cancel.clone();
+        let res = client
+            .stream_chat_completion(&msgs, &[], &cancel, |_| cancel_trigger.cancel())
+            .await;
+        assert!(matches!(res, Err(TutorError::Cancelled)), "{res:?}");
+        release.notify_waiters();
+
+        // 3. Abrupt TCP drop on chunked stream surfaces Http SSE stream read error.
+        let drop_err = client
+            .stream_chat_completion(&msgs, &[], &CancelToken::new(), |_| {})
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(drop_err, TutorError::Http(ref m) if m.contains("SSE stream read error")),
+            "{drop_err:?}"
+        );
+
+        // 4. Truncated SSE JSON line surfaces Protocol error.
+        let proto_err = client
+            .stream_chat_completion(&msgs, &[], &CancelToken::new(), |_| {})
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(proto_err, TutorError::Protocol(ref m) if m.contains("malformed SSE JSON chunk")),
+            "{proto_err:?}"
+        );
+    }
 }
