@@ -1046,6 +1046,7 @@ describe('the Studio menu', () => {
         recommendedForHost: false,
         fitLabel: 'Fits comfortably',
         installed: true,
+        localPath: '/models/gemma-4-12B-it-MLX-4bit',
       },
       {
         id: 'Qwen4-35B-A3B-oQ4e-mtp',
@@ -1058,6 +1059,7 @@ describe('the Studio menu', () => {
         recommendedForHost: false,
         fitLabel: 'Needs 48 GB RAM',
         installed: true,
+        localPath: '/models/Qwen4-35B-A3B-oQ4e-mtp',
       },
     ];
     call.mockImplementation(async (cmd: string) => {
