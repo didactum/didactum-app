@@ -1487,8 +1487,10 @@ fn reject_unrenderable(report: &SanitizeReport) -> Result<(), String> {
 /// Keys a lesson-writing call may carry. A quote inside `html` only ends the string when what
 /// follows is one of these (or the end of the document), so inline JSON in a page stays inline.
 const LESSON_KEYS: &[&str] = &[
-    "title", "kind", "difficulty", "summary", "subject", "topic", "tags", "html", "version_note",
-    "explainer_id", "slide_id", "slide_html", "subject_color", "subject_icon", "name", "arguments",
+    "title", "slug", "kind", "difficulty", "summary", "subject", "topic", "tags", "html",
+    "version_note", "versionNote", "explainer_id", "explainerId", "slide_id", "slideId",
+    "slide_html", "slideHtml", "subject_color", "subjectColor", "subject_icon", "subjectIcon",
+    "name", "arguments",
 ];
 
 /// Repair the JSON slips models make around a large `html` string: unescaped quotes, raw
@@ -2426,7 +2428,7 @@ mod tests {
         let load = defs.iter().find(|d| d.function.name == TOOL_LOAD_SKILL).unwrap();
         assert_eq!(
             load.function.parameters["properties"]["skill_id"]["enum"],
-            json!(["list", "slideshow", "visual-explainer", "socratic-coach", "slide-to-lesson"])
+            json!(["list", "slideshow", "visual-explainer", "socratic-coach", "slide-to-lesson", "learning-game"])
         );
     }
 
@@ -2913,5 +2915,25 @@ mod tests {
         assert_eq!(listed["ok"], json!(true));
         let skill = execute_load_skill(&json!({"skill": "visual_explainer"})).unwrap();
         assert_eq!(skill["ok"], json!(true));
+    }
+
+    #[test]
+    fn repair_lesson_json_recovers_multiline_canvas_game_with_control_chars_and_js() {
+        // Reproduces the real-world HTML5 <canvas> game payload where a model emits raw newlines,
+        // tabs, JS regex escapes, unescaped quotes, and an embedded <didactum-quiz> JSON block.
+        let malformed = "{\n  \"title\": \"Equation Defender: Solution Arcade\",\n  \"kind\": \"lesson\",\n  \"summary\": \"Arcade game for linear equation solution types\",\n  \"html\": \"<!doctype html>\n<html><body>\n<section class=\"dk-wide dk-lab dk-game\">\n<div class=\"dk-game-hud\"><span class=\"dk-stat\">Score <b id=\"sc\">0</b></span></div>\n<canvas id=\"c\" class=\"dk-canvas\" tabindex=\"0\"></canvas>\n<script>\nconst re = /\\d+x/g;\nconst msg = 'don\\'t miss';\nconsole.log(\"wave 1\");\n</script>\n<didactum-quiz><script type=\"application/json\">[{\"q\":\"5x = 2(x+6)?\",\"options\":[\"One\",\"None\",\"Infinite\"],\"answer\":0,\"explanation\":\"3x=12 so x=4.\"}]</script></didactum-quiz>\n</section></body></html>\",\n  \"versionNote\": \"Initial arcade release\",\n  \"tags\": [\"algebra\", \"arcade-game\",],\n}";
+        assert!(serde_json::from_str::<Value>(malformed).is_err());
+
+        let repaired = repair_lesson_json(malformed);
+        let parsed: Value = serde_json::from_str(&repaired)
+            .unwrap_or_else(|e| panic!("repaired game JSON must parse cleanly: {e}\n{repaired}"));
+        assert_eq!(parsed["title"], json!("Equation Defender: Solution Arcade"));
+        assert_eq!(parsed["versionNote"], json!("Initial arcade release"));
+        let html = parsed["html"].as_str().expect("html string");
+        assert!(html.contains("dk-game-hud"));
+        assert!(html.contains("<didactum-quiz>"));
+
+        let (req, _) = parse_create_explainer_args(&parsed).expect("repaired game explainer must validate");
+        assert_eq!(req.kind, ExplainerKind::Lesson);
     }
 }

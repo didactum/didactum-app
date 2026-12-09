@@ -1065,5 +1065,14 @@ Object.defineProperty(window, 'DidactumKit', {
   configurable: true,
 });
 
+on(document, 'pointerdown', (e) => {
+  const c = (e.target as Element | null)?.closest?.('.dk-game canvas');
+  if (c instanceof HTMLElement) { c.tabIndex = c.tabIndex < 0 ? 0 : c.tabIndex; c.focus({ preventScroll: true }); }
+});
+on(document, 'keydown', (e) => {
+  const a = document.activeElement;
+  if (/^( |Arrow)/.test((e as KeyboardEvent).key) && a?.matches?.('canvas,.dk-game *') && !a.matches('input,textarea,select')) e.preventDefault();
+});
+
 // `math` is a common class name: leave an element that wraps its own markup alone.
 onReady(() => qsa(document, '.math,[data-math]').forEach((node) => !node.childElementCount && renderMath(node)));

@@ -47,6 +47,7 @@ The learner changes something and sees the idea respond. Design each lesson for 
 - **Chemistry, biology**: a reaction or molecule workbench with live atom balance and instant feedback.
 - **Computer science**: step, play and pause over visible memory and pointers.
 - **History, civics, economics, law**: a timeline or cause map, primary sources side by side, a case from the learner's own city.
+- **Games and creative vehicles**: when the learner asks for a game, feels bored, or wants a fresh angle, turn the concept into the core playable mechanic (arcade action, physics lander, puzzle-socket builder, detective case, resource sim, or boss battle) with one slim HUD bar so the stage fills the screen.
 Every lesson has one hands-on experiment, works under `html[data-theme="dark"]` and `html[data-theme="light"]`, keeps body text contrast at 7:1 or better and ends with a `<didactum-quiz>`.
 Lesson copy follows the same writing rules as chat: no taglines, no explanations of the controls, no emoji.
 

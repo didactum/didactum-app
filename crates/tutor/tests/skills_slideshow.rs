@@ -52,15 +52,20 @@ fn orbit_deck_args() -> Value {
 }
 
 #[test]
-fn the_registry_ships_four_skills_with_lookup_by_id() {
+fn the_registry_ships_builtin_skills_with_lookup_by_id() {
     let listed: Vec<&str> = all_skills().iter().map(|s| s.id).collect();
-    assert_eq!(listed, ["slideshow", "visual-explainer", "socratic-coach", "slide-to-lesson"]);
+    assert_eq!(listed, ["slideshow", "visual-explainer", "socratic-coach", "slide-to-lesson", "learning-game"]);
     assert_eq!(find_skill(" SlideShow ").map(|s| s.id), Some("slideshow"));
+    assert_eq!(find_skill("learning-game").map(|s| s.id), Some("learning-game"));
     assert!(find_skill("list").is_none() && find_skill("nope").is_none());
     let slideshow = find_skill("slideshow").unwrap();
     assert!(slideshow.instructions.contains("Eduardo De Bastiani"), "MIT attribution travels with the guide");
     for needle in ["One dominant element per slide", "data-build", "data-slide-id", "patch_explainer", "create_slideshow"] {
         assert!(slideshow.instructions.contains(needle), "slideshow guide misses {needle}");
+    }
+    let game = find_skill("learning-game").unwrap();
+    for needle in [".dk-game-hud", "requestAnimationFrame", "kind: \"lesson\""] {
+        assert!(game.instructions.contains(needle), "learning-game guide misses {needle}");
     }
 }
 
@@ -71,6 +76,7 @@ fn learner_messages_auto_activate_at_most_two_matching_skills() {
     assert_eq!(ids(&match_skills("Turn these slides into something I can study")), ["slide-to-lesson"]);
     assert_eq!(ids(&match_skills("Quiz me on the chain rule, I don\u{2019}t get it")), ["socratic-coach"]);
     assert_eq!(ids(&match_skills("Visualize an interactive simulation of a pendulum")), ["visual-explainer"]);
+    assert_eq!(ids(&match_skills("Make a true video game for linear equations")), ["learning-game"]);
     assert!(match_skills("What is entropy?").is_empty());
     assert!(match_skills("The deckhand tied a knot").is_empty(), "whole words only");
 
@@ -118,7 +124,7 @@ fn load_skill_lists_skills_and_returns_a_full_guide() {
     let list = execute_load_skill(&json!({ "skill_id": "list" })).unwrap();
     assert_eq!(list["ok"], true);
     let listed: Vec<&str> = list["skills"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap()).collect();
-    assert_eq!(listed, ["slideshow", "visual-explainer", "socratic-coach", "slide-to-lesson"]);
+    assert_eq!(listed, ["slideshow", "visual-explainer", "socratic-coach", "slide-to-lesson", "learning-game"]);
     assert!(list["skills"][0]["summary"].as_str().unwrap().contains("16:9"));
 
     let coach = execute_load_skill(&json!({ "skill_id": "socratic-coach" })).unwrap();
