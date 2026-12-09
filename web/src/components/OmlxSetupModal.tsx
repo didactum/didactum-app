@@ -70,6 +70,13 @@ export function OmlxSetupModal(props: {
   const cancellingRef = useRef(false);
   const activeOpRef = useRef(0);
   const mountedRef = useRef(true);
+  const alertRef = useRef<HTMLParagraphElement>(null);
+
+  useEffect(() => {
+    if (error) {
+      alertRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }
+  }, [error]);
 
   const effectiveOffline = status?.offlineMode ?? props.engines?.offlineMode ?? false;
   const effectiveEngines = props.engines ? { ...props.engines, offlineMode: effectiveOffline } : null;
@@ -262,7 +269,7 @@ export function OmlxSetupModal(props: {
         {/* Closing the drawer does not stop a transfer: show it when the drawer comes back. */}
         {busy === null && progress && !progress.done && bar(t('omlx.transfer'))}
         {(error ?? status?.lastError) && (
-          <p class="notice bad" role="alert">
+          <p ref={alertRef} class="notice bad" role="alert">
             <Icon name="alert" />
             <span>{error ?? status?.lastError}</span>
           </p>
@@ -515,12 +522,31 @@ export function OmlxSetupModal(props: {
               >
                 {busy === 'app-apply' ? t('update.restarting') : t('update.restart')}
               </button>
+            ) : appUpdate?.state === 'blocked' && appUpdate?.dmgPath ? (
+              <button
+                type="button"
+                class="button small primary"
+                disabled={busy !== null || kioskLocked}
+                onClick={() => void run('app-open-installer', async () => void (await call('app_update_open_installer')))}
+              >
+                {t('update.openInstaller')}
+              </button>
             ) : appUpdate?.state === 'available' ? (
               <button
                 type="button"
                 class="button small primary"
                 disabled={busy !== null}
-                onClick={() => void run('app-stage', async () => setAppUpdate(await call<AppUpdateStatus>('app_update_stage')))}
+                onClick={() =>
+                  void run('app-stage', async () => {
+                    try {
+                      setAppUpdate(await call<AppUpdateStatus>('app_update_stage'));
+                    } catch (reason) {
+                      const current = await call<AppUpdateStatus>('app_update_status').catch(() => null);
+                      if (mountedRef.current && current) setAppUpdate(current);
+                      throw reason;
+                    }
+                  })
+                }
               >
                 {busy === 'app-stage' ? t('omlx.downloading') : t('omlx.updateShort')}
               </button>
@@ -534,8 +560,14 @@ export function OmlxSetupModal(props: {
                     const checked = await call<AppUpdateStatus>('app_update_check');
                     if (mountedRef.current) setAppUpdate(checked);
                     if (checked.state === 'available') {
-                      const staged = await call<AppUpdateStatus>('app_update_stage');
-                      if (mountedRef.current) setAppUpdate(staged);
+                      try {
+                        const staged = await call<AppUpdateStatus>('app_update_stage');
+                        if (mountedRef.current) setAppUpdate(staged);
+                      } catch (reason) {
+                        const current = await call<AppUpdateStatus>('app_update_status').catch(() => null);
+                        if (mountedRef.current && current) setAppUpdate(current);
+                        throw reason;
+                      }
                     }
                   })
                 }

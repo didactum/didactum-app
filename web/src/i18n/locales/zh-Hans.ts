@@ -301,6 +301,7 @@ export const zhHans: Messages = {
   'update.whenAway': '退出或离开时自动安装',
   'update.restarting': '正在重新启动…',
   'update.restart': '立即重新启动',
+  'update.openInstaller': '打开安装程序',
 
   'kiosk.title': '展台模式',
   'kiosk.unlockTitle': '解锁展台模式',

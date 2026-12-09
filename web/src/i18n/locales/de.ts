@@ -301,6 +301,7 @@ export const de: Messages = {
   'update.whenAway': 'Wird beim Beenden oder in einer Pause installiert',
   'update.restarting': 'Neustart …',
   'update.restart': 'Jetzt neu starten',
+  'update.openInstaller': 'Installationsprogramm öffnen',
 
   'kiosk.title': 'Kioskmodus',
   'kiosk.unlockTitle': 'Kioskmodus entsperren',

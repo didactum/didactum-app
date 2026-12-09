@@ -481,6 +481,7 @@ pub fn run() {
             commands::app_update_check,
             commands::app_update_stage,
             commands::app_update_apply,
+            commands::app_update_open_installer,
             commands::app_update_set_source,
             commands::app_update_set_channel,
             commands::app_update_resume,

@@ -301,6 +301,7 @@ export const ko: Messages = {
   'update.whenAway': '종료하거나 자리를 비우면 설치됩니다',
   'update.restarting': '다시 시작하는 중…',
   'update.restart': '지금 다시 시작',
+  'update.openInstaller': '설치 프로그램 열기',
 
   'kiosk.title': '키오스크 모드',
   'kiosk.unlockTitle': '키오스크 모드 잠금 해제',

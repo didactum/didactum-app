@@ -314,6 +314,7 @@ export const en = {
   'update.whenAway': 'Installs when you quit or step away',
   'update.restarting': 'Restarting…',
   'update.restart': 'Restart now',
+  'update.openInstaller': 'Open installer',
   'update.liveApplied': 'Updated to Didactum v{version}.',
   'update.liveAppliedGeneric': 'Didactum updated.',
 

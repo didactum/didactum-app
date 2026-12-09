@@ -990,7 +990,8 @@ pub enum Blocked {
     ReadOnlyVolume,
     NeedsUserApplicationsFallback,
     KioskActive,
-    /// An ad-hoc build cannot prove who signed the next one, so it does not swap itself.
+    /// A build with neither a Developer ID team nor a pinned Ed25519 release key cannot prove
+    /// who signed the next native build, so it does not swap itself.
     UnsignedBuild,
 }
 
@@ -1230,14 +1231,18 @@ async fn stage_into(
     })
 }
 
-/// Without a pinned team, only the local unsigned override lets a native build replace this one.
+/// Native self-replacement requires a pinned cryptographic trust anchor — either a Developer ID
+/// team or a baked Ed25519 release key — unless a person explicitly opts a local source in.
 fn check_signing_policy(source: &UpdateSource, trust: &Trust) -> Result<(), Refusal> {
-    if trust.team_id.is_some() || (source.is_local() && trust.allow_unsigned_local) {
+    if trust.team_id.is_some()
+        || !trust.keys.is_empty()
+        || (source.is_local() && trust.allow_unsigned_local)
+    {
         return Ok(());
     }
     Err(Refusal {
         reason: Blocked::UnsignedBuild,
-        message: "This copy of Didactum is not signed with a Developer ID, so it will not replace \
+        message: "This copy of Didactum has no pinned release signing key, so it will not replace \
                   itself. Install the new version from its disk image."
             .into(),
     })
@@ -2037,6 +2042,15 @@ impl Updater {
     /// Forget a staged build that was swapped in, or whose folder vanished.
     pub fn clear(&self) {
         self.set(Phase::Idle, None);
+    }
+
+    /// Verified fallback disk image path held in `Phase::Installer`, if any.
+    pub fn installer_path(&self) -> Option<PathBuf> {
+        let guard = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
+        match &guard.0 {
+            Phase::Installer(_, path) => Some(path.clone()),
+            _ => None,
+        }
     }
 }
 

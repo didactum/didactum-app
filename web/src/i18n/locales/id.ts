@@ -301,6 +301,7 @@ export const id: Messages = {
   'update.whenAway': 'Dipasang saat Anda keluar atau beristirahat',
   'update.restarting': 'Memulai ulang…',
   'update.restart': 'Mulai ulang sekarang',
+  'update.openInstaller': 'Buka pemasang',
 
   'kiosk.title': 'Mode kios',
   'kiosk.unlockTitle': 'Buka mode kios',

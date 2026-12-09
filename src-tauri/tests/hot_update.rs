@@ -1467,18 +1467,37 @@ async fn a_native_build_signed_by_anyone_but_the_release_team_is_refused() {
     let refused = updater::verify_code_signature(foreign, &tools, &test_trust()).await.unwrap_err();
     assert!(refused.message.contains("failed to satisfy"), "{}", refused.message);
 
-    // An ad-hoc build never swaps itself; it offers the signed-for disk image instead.
-    let ad_hoc = Updater::with_hot_manager(tools.clone(), Arc::clone(&manager));
-    ad_hoc.set_trust(Trust { team_id: None, ..test_trust() });
-    ad_hoc.check_and_stage(Some(&setting), true, &exe).await.unwrap_err();
-    let status = ad_hoc.status();
-    assert_eq!(status.blocked, Some(updater::Blocked::UnsignedBuild));
-    assert_eq!(std::fs::read(status.dmg_path.unwrap()).unwrap(), b"disk image");
+    // An Ed25519-pinned ad-hoc build (like GitHub releases before Developer ID is set)
+    // verifies the manifest signature, tarball SHA-256, and ad-hoc code signature cleanly.
+    let ed25519_ad_hoc = Updater::with_hot_manager(tools.clone(), Arc::clone(&manager));
+    ed25519_ad_hoc.set_trust(Trust { team_id: None, ..test_trust() });
+    assert!(ed25519_ad_hoc.check_and_stage(Some(&setting), true, &exe).await.unwrap().is_some());
 
-    // ... unless the person opted their own local source in.
-    ad_hoc.set_trust(Trust { team_id: None, allow_unsigned_local: true, ..test_trust() });
-    ad_hoc.clear();
-    assert!(ad_hoc.check_and_stage(Some(&setting), true, &exe).await.unwrap().is_some());
+    // An unkeyed build (neither team_id nor baked Ed25519 keys) refuses to trust or swap itself
+    // unless the person explicitly opts an unsigned local source in.
+    let unkeyed = Updater::with_hot_manager(tools.clone(), Arc::clone(&manager));
+    unkeyed.set_trust(Trust { keys: Vec::new(), team_id: None, allow_unsigned_local: false });
+    assert!(unkeyed.check_and_stage(Some(&setting), true, &exe).await.is_err());
+
+    let local_dir = TempDir::new("unsigned-local-native");
+    let local_dist = local_dir.path().join("dist");
+    std::fs::create_dir_all(&local_dist).unwrap();
+    std::fs::copy(dist.join("Didactum.app.tar.gz"), local_dist.join("Didactum.app.tar.gz")).unwrap();
+    std::fs::write(
+        local_dist.join("latest.json"),
+        serde_json::to_string(&json!({
+            "version": "99.0.0", "sha256": sha256_hex(&bytes), "url": "Didactum.app.tar.gz",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let opted_in = Updater::with_hot_manager(tools.clone(), Arc::clone(&manager));
+    opted_in.set_trust(Trust { keys: Vec::new(), team_id: None, allow_unsigned_local: true });
+    assert!(opted_in
+        .check_and_stage(Some(&local_dist.display().to_string()), true, &exe)
+        .await
+        .unwrap()
+        .is_some());
 }
 
 /// The release script signs what the app verifies, and its Stable gate fails closed.

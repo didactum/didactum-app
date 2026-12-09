@@ -301,6 +301,7 @@ export const hi: Messages = {
   'update.whenAway': 'बंद करने या दूर जाने पर इंस्टॉल होगा',
   'update.restarting': 'फिर से शुरू हो रहा है…',
   'update.restart': 'अभी फिर से शुरू करें',
+  'update.openInstaller': 'इंस्टॉलर खोलें',
 
   'kiosk.title': 'कियोस्क मोड',
   'kiosk.unlockTitle': 'कियोस्क मोड अनलॉक करें',
