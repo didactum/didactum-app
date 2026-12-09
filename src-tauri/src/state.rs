@@ -441,22 +441,22 @@ impl AppState {
         omlx_cfg.external_api_key = config.external_omlx_api_key;
         omlx_cfg.binary_override = config.omlx_binary_override;
 
-        let mut auto_discovered = false;
-        if omlx_cfg.external_base_url.is_none() && omlx_cfg.binary_override.is_none() {
-            if let Some(found) = omlx::discover_running_omlx().await {
-                tracing::info!(
-                    base_url = %found.base_url,
-                    source = %found.source,
-                    "discovered running local oMLX server"
-                );
-                omlx_cfg.external_base_url = Some(found.base_url);
-                omlx_cfg.external_api_key = found.api_key;
-                omlx_cfg.external_source = Some(found.source);
-                auto_discovered = true;
-            }
+        let discovered_local =
+            if omlx_cfg.external_base_url.is_none() && omlx_cfg.binary_override.is_none() {
+                omlx::discover_running_omlx().await
+            } else {
+                None
+            };
+        let auto_discovered = discovered_local.is_some();
+        let mut omlx = OmlxSupervisor::new(omlx_cfg);
+        if let Some(found) = discovered_local {
+            tracing::info!(
+                base_url = %found.base_url,
+                source = %found.source,
+                "discovered running local oMLX server"
+            );
+            omlx = omlx.with_discovered_server(found);
         }
-
-        let omlx = OmlxSupervisor::new(omlx_cfg);
         omlx.set_external_api_key(
             machine_db
                 .get_setting(SETTING_OMLX_API_KEY)?

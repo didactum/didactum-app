@@ -341,6 +341,9 @@ struct State {
     ever_started: bool,
     /// The user stopped the server: the self-heal loop leaves it alone until `start`.
     stopped_by_user: bool,
+    /// Detached from an auto-discovered external oMLX in favor of Didactum's own managed engine
+    /// (e.g. to load weights that live only in Didactum's models folder); skip rediscovery.
+    prefer_managed: bool,
     /// A key the user entered for an external oMLX. Wins over every discovered key.
     user_api_key: Option<String>,
 }
@@ -459,6 +462,16 @@ impl OmlxSupervisor {
     #[doc(hidden)]
     pub fn with_discovery_candidates(mut self, candidates: Vec<DiscoveryCandidate>) -> Self {
         self.discovery_candidates = Some(candidates);
+        self
+    }
+
+    /// Seed an auto-discovered local oMLX server found at startup.
+    ///
+    /// Unlike `OmlxConfig::external_base_url`, a discovered server can be detached
+    /// automatically if it goes down or if the user switches to a model stored only
+    /// in Didactum's own models folder.
+    pub fn with_discovered_server(self, server: DiscoveredServer) -> Self {
+        self.state().discovered = Some(server);
         self
     }
 
@@ -1059,6 +1072,7 @@ impl OmlxSupervisor {
     pub async fn try_rediscover(&self) -> bool {
         if self.external_url().is_some()
             || self.state().process.is_some()
+            || self.state().prefer_managed
             || self.inner.config.binary_override.is_some()
             || discover::autodiscover_disabled()
         {
@@ -1076,6 +1090,7 @@ impl OmlxSupervisor {
         if self.configured_external_url().is_some()
             || state.discovered.is_some()
             || state.process.is_some()
+            || state.prefer_managed
         {
             return false;
         }
@@ -1090,6 +1105,7 @@ impl OmlxSupervisor {
         if self.inner.config.auto_discover
             && self.external_url().is_none()
             && self.state().process.is_none()
+            && !self.state().prefer_managed
             && self.inner.config.binary_override.is_none()
         {
             let _ = self.try_rediscover().await;
@@ -1290,157 +1306,179 @@ impl OmlxSupervisor {
         if model_id.is_empty() || model_id.chars().any(char::is_control) {
             return Err(OmlxError::InvalidInput("invalid model id".into()));
         }
-        // An external server is always asked: it may not have been probed yet.
-        let external = self.external_url().is_some();
-        if !external && is_qwen4_model(model_id, &self.inner.config.models_dir) {
-            if let Some(binary) = self.binary() {
-                let path = binary.path;
-                let ver = tokio::task::spawn_blocking(move || detect_omlx_version(&path))
-                    .await
-                    .ok()
-                    .flatten();
-                if ver
-                    .as_deref()
-                    .is_some_and(|v| compare_versions(v, QWEN4_MIN_OMLX_VERSION) == Ordering::Less)
-                {
-                    let hint = QWEN4_MIN_VERSION_HINT.to_string();
-                    self.state().last_error = Some(hint.clone());
-                    return Err(OmlxError::Unavailable(hint));
-                }
-            }
-        }
-        if !external && is_qwen4_model(model_id, &self.inner.config.models_dir) {
-            self.restart_to_trust_remote_code().await?;
-        }
-        if external && self.state().loaded_models.iter().any(|m| m == model_id) {
-            let mut state = self.state();
-            state.active_model = Some(model_id.to_string());
-            state.last_error = None;
-            drop(state);
-            return Ok(self.status());
-        }
-        // Auto-start managed oMLX if installed and currently stopped.
-        if !external && !self.status().running && self.binary().is_some() {
-            self.state().active_model = Some(model_id.to_string());
-            self.start().await?;
-        }
-        let reachable = external || self.status().running;
-        if let Some(server) = self.server().filter(|_| reachable) {
-            let to_unload = {
-                let state = self.state();
-                let mut others: Vec<String> = state
-                    .loaded_models
-                    .iter()
-                    .filter(|m| !m.is_empty() && m.as_str() != model_id)
-                    .cloned()
-                    .collect();
-                if let Some(active) = state
-                    .active_model
-                    .as_ref()
-                    .filter(|m| !m.is_empty() && m.as_str() != model_id)
-                {
-                    if !others.iter().any(|m| m == active) {
-                        others.push(active.clone());
+        for attempt in 0..2 {
+            // An external server is always asked: it may not have been probed yet.
+            let external = self.external_url().is_some();
+            if !external && is_qwen4_model(model_id, &self.inner.config.models_dir) {
+                if let Some(binary) = self.binary() {
+                    let path = binary.path;
+                    let ver = tokio::task::spawn_blocking(move || detect_omlx_version(&path))
+                        .await
+                        .ok()
+                        .flatten();
+                    if ver
+                        .as_deref()
+                        .is_some_and(|v| compare_versions(v, QWEN4_MIN_OMLX_VERSION) == Ordering::Less)
+                    {
+                        let hint = QWEN4_MIN_VERSION_HINT.to_string();
+                        self.state().last_error = Some(hint.clone());
+                        return Err(OmlxError::Unavailable(hint));
                     }
                 }
-                others
-            };
-
-            // Swap out previously loaded models on managed oMLX before loading the new one.
-            if !external {
-                for other in &to_unload {
-                    Self::best_effort_unload(&server, other).await;
-                }
             }
-
-            let mut target_id = Self::resolve_server_model_id(&server, model_id)
-                .await
-                .unwrap_or_else(|| model_id.to_string());
-            let mut answer = {
-                let path = format!("/v1/models/{}/load", encode_segment(&target_id));
-                server
-                    .call_within(Method::POST, &path, None, MODEL_LOAD_TIMEOUT)
-                    .await?
-            };
-            if answer.0 == 404 {
-                // Added after the server started: ask oMLX to rescan, re-resolve the canonical
-                // server ID (which may include an owner prefix), and retry once.
-                let _ = server.call(Method::POST, "/admin/api/reload", None).await;
-                if let Some(resolved) = Self::resolve_server_model_id(&server, model_id).await {
-                    target_id = resolved;
-                }
-                let path = format!("/v1/models/{}/load", encode_segment(&target_id));
-                answer = server
-                    .call_within(Method::POST, &path, None, MODEL_LOAD_TIMEOUT)
-                    .await?;
+            if !external && is_qwen4_model(model_id, &self.inner.config.models_dir) {
+                self.restart_to_trust_remote_code().await?;
             }
-            // If managed oMLX still returns 404 (e.g. /admin/api/reload required admin auth or was
-            // unsupported) while valid weights exist in Didactum's models_dir, restart managed oMLX
-            // so it rescans models_dir on startup, then retry loading.
-            if answer.0 == 404
-                && !external
-                && models_dir_has_model(&self.inner.config.models_dir, model_id)
-                && self.restart_to_rescan_models().await?
-            {
-                if let Some(restarted) = self.server() {
-                    if let Some(resolved) =
-                        Self::resolve_server_model_id(&restarted, model_id).await
+            if external && self.state().loaded_models.iter().any(|m| m == model_id) {
+                let mut state = self.state();
+                state.active_model = Some(model_id.to_string());
+                state.last_error = None;
+                drop(state);
+                return Ok(self.status());
+            }
+            // Auto-start managed oMLX if installed and currently stopped.
+            if !external && !self.status().running && self.binary().is_some() {
+                self.state().active_model = Some(model_id.to_string());
+                self.start().await?;
+            }
+            let reachable = external || self.status().running;
+            if let Some(server) = self.server().filter(|_| reachable) {
+                let to_unload = {
+                    let state = self.state();
+                    let mut others: Vec<String> = state
+                        .loaded_models
+                        .iter()
+                        .filter(|m| !m.is_empty() && m.as_str() != model_id)
+                        .cloned()
+                        .collect();
+                    if let Some(active) = state
+                        .active_model
+                        .as_ref()
+                        .filter(|m| !m.is_empty() && m.as_str() != model_id)
                     {
+                        if !others.iter().any(|m| m == active) {
+                            others.push(active.clone());
+                        }
+                    }
+                    others
+                };
+
+                // Swap out previously loaded models on managed oMLX before loading the new one.
+                if !external {
+                    for other in &to_unload {
+                        Self::best_effort_unload(&server, other).await;
+                    }
+                }
+
+                let mut target_id = Self::resolve_server_model_id(&server, model_id)
+                    .await
+                    .unwrap_or_else(|| model_id.to_string());
+                let mut answer = {
+                    let path = format!("/v1/models/{}/load", encode_segment(&target_id));
+                    server
+                        .call_within(Method::POST, &path, None, MODEL_LOAD_TIMEOUT)
+                        .await?
+                };
+                if answer.0 == 404 {
+                    // Added after the server started: ask oMLX to rescan, re-resolve the canonical
+                    // server ID (which may include an owner prefix), and retry once.
+                    let _ = server.call(Method::POST, "/admin/api/reload", None).await;
+                    if let Some(resolved) = Self::resolve_server_model_id(&server, model_id).await {
                         target_id = resolved;
                     }
                     let path = format!("/v1/models/{}/load", encode_segment(&target_id));
-                    answer = restarted
+                    answer = server
                         .call_within(Method::POST, &path, None, MODEL_LOAD_TIMEOUT)
                         .await?;
                 }
-            }
-            // HTTP 507 OOM auto-swap retry (even on external servers): unload all differing models.
-            if answer.0 == 507 && !to_unload.is_empty() {
-                let active_server = self.server().unwrap_or(server);
-                for other in &to_unload {
-                    Self::best_effort_unload(&active_server, other).await;
-                }
-                let path = format!("/v1/models/{}/load", encode_segment(&target_id));
-                answer = active_server
-                    .call_within(Method::POST, &path, None, MODEL_LOAD_TIMEOUT)
-                    .await?;
-            }
-            let (status, body) = answer;
-            let detail = body["detail"]
-                .as_str()
-                .or(body["error"]["message"].as_str())
-                .unwrap_or("no detail");
-            match status {
-                200 => {}
-                404 => {
-                    if external && models_dir_has_model(&self.inner.config.models_dir, model_id) {
-                        return Err(OmlxError::NotFound(format!(
-                            "Connected external oMLX has no model named {model_id}. Weights are in Didactum's folder ({}); add that folder to your external oMLX model paths or stop external oMLX to use Didactum's built-in engine.",
-                            self.inner.config.models_dir.display()
-                        )));
+                // If managed oMLX still returns 404 (e.g. /admin/api/reload required admin auth or was
+                // unsupported) while valid weights exist in Didactum's models_dir, restart managed oMLX
+                // so it rescans models_dir on startup, then retry loading.
+                if answer.0 == 404
+                    && !external
+                    && models_dir_has_model(&self.inner.config.models_dir, model_id)
+                    && self.restart_to_rescan_models().await?
+                {
+                    if let Some(restarted) = self.server() {
+                        if let Some(resolved) =
+                            Self::resolve_server_model_id(&restarted, model_id).await
+                        {
+                            target_id = resolved;
+                        }
+                        let path = format!("/v1/models/{}/load", encode_segment(&target_id));
+                        answer = restarted
+                            .call_within(Method::POST, &path, None, MODEL_LOAD_TIMEOUT)
+                            .await?;
                     }
-                    return Err(OmlxError::NotFound(format!(
-                        "oMLX has no model named {model_id}"
-                    )))
                 }
-                507 => {
-                    self.report(OmlxFault::Oom507);
-                    return Err(OmlxError::Unavailable(format!(
-                        "not enough memory to load {model_id}: {detail}"
-                    )))
+                // HTTP 507 OOM auto-swap retry (even on external servers): unload all differing models.
+                if answer.0 == 507 && !to_unload.is_empty() {
+                    let active_server = self.server().unwrap_or(server);
+                    for other in &to_unload {
+                        Self::best_effort_unload(&active_server, other).await;
+                    }
+                    let path = format!("/v1/models/{}/load", encode_segment(&target_id));
+                    answer = active_server
+                        .call_within(Method::POST, &path, None, MODEL_LOAD_TIMEOUT)
+                        .await?;
                 }
-                _ => {
-                    self.report(OmlxFault::Http(status));
-                    return Err(OmlxError::Unavailable(format!(
-                        "could not load {model_id} (HTTP {status}): {detail}"
-                    )))
+                let (status, body) = answer;
+                let detail = body["detail"]
+                    .as_str()
+                    .or(body["error"]["message"].as_str())
+                    .unwrap_or("no detail");
+                match status {
+                    200 => {}
+                    404 => {
+                        if external && models_dir_has_model(&self.inner.config.models_dir, model_id) {
+                            // When connected only via auto-discovery (not an explicitly configured
+                            // external URL), switch automatically to Didactum's built-in managed
+                            // oMLX so models stored in Didactum's folder work without manual setup.
+                            let auto_discovered = self.configured_external_url().is_none()
+                                && self.state().discovered.is_some();
+                            if attempt == 0 && auto_discovered && self.binary().is_some() {
+                                tracing::info!(
+                                    model_id,
+                                    "auto-discovered external oMLX lacks Didactum-local model; switching to managed oMLX"
+                                );
+                                let mut state = self.state();
+                                state.discovered = None;
+                                state.external_version = None;
+                                state.prefer_managed = true;
+                                state.clear_server();
+                                state.last_error = None;
+                                drop(state);
+                                continue;
+                            }
+                            return Err(OmlxError::NotFound(format!(
+                                "Connected external oMLX has no model named {model_id}. Weights are in Didactum's folder ({}); add that folder to your external oMLX model paths or stop external oMLX to use Didactum's built-in engine.",
+                                self.inner.config.models_dir.display()
+                            )));
+                        }
+                        return Err(OmlxError::NotFound(format!(
+                            "oMLX has no model named {model_id}"
+                        )))
+                    }
+                    507 => {
+                        self.report(OmlxFault::Oom507);
+                        return Err(OmlxError::Unavailable(format!(
+                            "not enough memory to load {model_id}: {detail}"
+                        )))
+                    }
+                    _ => {
+                        self.report(OmlxFault::Http(status));
+                        return Err(OmlxError::Unavailable(format!(
+                            "could not load {model_id} (HTTP {status}): {detail}"
+                        )))
+                    }
                 }
+                self.state().active_model = Some(target_id);
+            } else {
+                self.state().active_model = Some(model_id.to_string());
             }
-            self.state().active_model = Some(target_id);
-        } else {
-            self.state().active_model = Some(model_id.to_string());
+            return Ok(self.refresh_health().await);
         }
-        Ok(self.refresh_health().await)
+        unreachable!("set_active_model always returns within two attempts")
     }
 
     /// Download a repository into the models folder, reporting progress.

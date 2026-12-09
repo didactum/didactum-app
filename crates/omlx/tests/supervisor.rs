@@ -1357,3 +1357,87 @@ async fn a_key_the_user_enters_overrides_discovery() {
     supervisor.set_external_api_key(Some("   ".into()));
     assert_eq!(supervisor.api_key().as_deref(), Some("sk-old"));
 }
+
+#[tokio::test]
+async fn switching_to_didactum_local_model_detaches_discovered_external_and_starts_managed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let base = root.join("base");
+    let models = root.join("models");
+
+    // Seed a Didactum-local Qwen4 model folder that the external oMLX does NOT know about.
+    let qwen_dir = models.join("Qwen4-35B-A3B-oQ4e-mtp");
+    std::fs::create_dir_all(&qwen_dir).unwrap();
+    std::fs::write(qwen_dir.join("config.json"), r#"{"model_type":"qwen4"}"#).unwrap();
+    std::fs::write(qwen_dir.join("model.safetensors"), b"weights").unwrap();
+
+    // Install a Didactum-managed mock oMLX binary (version 0.8.6.2).
+    let cli = base.join("oMLX.app/Contents/MacOS/omlx-cli");
+    std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+    write_plist(&base.join("oMLX.app"), "0.8.6.2");
+    script(&cli, LEARNER_MOCK_OMLX);
+
+    // External auto-discovered oMLX serves only Inkling-2-Mini-4bit and 404s on Qwen4.
+    let external = Server::start().await;
+    external.json(
+        "/health",
+        json!({"status": "healthy", "default_model": "Inkling-2-Mini-4bit"}),
+    );
+    external.json(
+        "/v1/models/status",
+        json!({"models": [{"id": "Inkling-2-Mini-4bit", "loaded": true}]}),
+    );
+    external.json("/admin/api/reload", json!({"status": "ok"}));
+
+    let mut cfg = OmlxConfig::new(&base, &models);
+    cfg.port = 0;
+    cfg.auto_discover = true;
+    let discovered = omlx::DiscoveredServer {
+        base_url: external.url.clone(),
+        api_key: None,
+        source: "external oMLX (port 8000)".into(),
+    };
+    let sup = OmlxSupervisor::new(cfg)
+        .with_timeouts(Duration::from_secs(30), Duration::from_millis(500))
+        .with_discovered_server(discovered)
+        .with_discovery_candidates(vec![omlx::DiscoveryCandidate {
+            base_url: external.url.clone(),
+            source: "external oMLX (port 8000)".into(),
+            api_keys: vec![],
+        }]);
+
+    let initial = sup.refresh_health().await;
+    assert!(initial.running);
+    assert_eq!(initial.base_url.as_deref(), Some(external.url.as_str()));
+    assert_eq!(initial.active_model.as_deref(), Some("Inkling-2-Mini-4bit"));
+
+    // Selecting Qwen4 automatically detaches from the auto-discovered external server,
+    // launches Didactum's managed oMLX with remote-code consent + slab backend, and loads Qwen4.
+    let switched = sup.set_active_model("Qwen4-35B-A3B-oQ4e-mtp").await.unwrap();
+    assert!(switched.running && switched.last_error.is_none(), "{switched:?}");
+    assert_ne!(switched.base_url.as_deref(), Some(external.url.as_str()));
+    assert_eq!(switched.active_model.as_deref(), Some("Qwen4-35B-A3B-oQ4e-mtp"));
+    let all = launches(&base);
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(all[0]["trust_env"], "1");
+    assert_eq!(all[0]["ssd_backend"], "slab");
+
+    // Subsequent health polls must stay on managed oMLX and never re-attach to external.
+    let after_poll = sup.refresh_health().await;
+    assert_ne!(after_poll.base_url.as_deref(), Some(external.url.as_str()));
+    assert_eq!(after_poll.active_model.as_deref(), Some("Qwen4-35B-A3B-oQ4e-mtp"));
+    sup.stop().await.unwrap();
+
+    // By contrast, an explicitly configured external_base_url is never overridden automatically.
+    let mut explicit_cfg = OmlxConfig::new(&base, &models);
+    explicit_cfg.external_base_url = Some(external.url.clone());
+    let explicit_sup = OmlxSupervisor::new(explicit_cfg);
+    let err = explicit_sup
+        .set_active_model("Qwen4-35B-A3B-oQ4e-mtp")
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("Connected external oMLX has no model named"),
+        "{err}"
+    );
+}
