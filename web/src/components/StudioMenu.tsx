@@ -108,9 +108,38 @@ function Row(props: {
 
 const gigabytes = (value: number) => (value >= 100 ? `${Math.round(value)} GB` : `${value.toFixed(1)} GB`);
 
+function modelLeaf(id: string | null | undefined): string {
+  const trimmed = (id ?? '').trim();
+  if (!trimmed) return '';
+  const slash = trimmed.lastIndexOf('/');
+  return (slash >= 0 ? trimmed.slice(slash + 1) : trimmed).toLowerCase();
+}
+
+function sameLocalModel(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (!a || !b) return false;
+  return a === b || modelLeaf(a) === modelLeaf(b);
+}
+
+function ramHint(fitLabel: string | undefined): string | null {
+  const clean = (fitLabel ?? '').trim();
+  if (!clean) return null;
+  if (/^needs\s+\d+\s*gb\s+ram/i.test(clean)) return clean.split('·')[0].trim();
+  return null;
+}
+
+function readyOptionLabel(model: ModelCatalogItem): string {
+  const base = model.displayName || modelShortName(model.id) || model.id;
+  const hint = ramHint(model.fitLabel);
+  return hint ? `${base} · ${hint}` : base;
+}
+
 function downloadOptionLabel(model: ModelCatalogItem): string {
   const base = model.displayName || modelShortName(model.id) || model.id;
-  return model.sizeGb > 0 ? `${base} · ${gigabytes(model.sizeGb)}` : base;
+  const parts = [base];
+  if (model.sizeGb > 0) parts.push(gigabytes(model.sizeGb));
+  const hint = ramHint(model.fitLabel);
+  if (hint) parts.push(hint);
+  return parts.join(' · ');
 }
 
 /** Provider, model and effort. Only CLIs installed on this Mac appear; Kiosk Mode never hides them. */
@@ -234,22 +263,29 @@ function TutorPanel(props: {
       ),
     ),
   );
-  const readyLocalOptions: { id: string; label: string }[] =
+  const currentLocal = omlx?.activeModel || omlx?.loadedModels[0] || '';
+  const baseReadyOptions: { id: string; label: string }[] =
     localModels.length > 0
       ? localModels
           .filter((m) => m.installed)
-          .map((m) => ({ id: m.id, label: m.displayName || modelShortName(m.id) || m.id }))
+          .map((m) => ({ id: m.id, label: readyOptionLabel(m) }))
       : fallbackLocalIds.map((id) => ({ id, label: modelShortName(id) || id }));
+  const matchedReady = currentLocal ? baseReadyOptions.find((m) => sameLocalModel(m.id, currentLocal)) : undefined;
+  const readyLocalOptions: { id: string; label: string }[] =
+    currentLocal && !matchedReady
+      ? [{ id: currentLocal, label: modelShortName(currentLocal) || currentLocal }, ...baseReadyOptions]
+      : baseReadyOptions;
   const downloadableLocalOptions: { id: string; label: string }[] = localModels
     .filter((m) => !m.installed)
     .map((m) => ({ id: m.id, label: downloadOptionLabel(m) }));
   const hasLocalOptions = readyLocalOptions.length > 0 || downloadableLocalOptions.length > 0;
-  const currentLocal = omlx?.activeModel || omlx?.loadedModels[0] || '';
   const selectedLocalModel = downloadingModel
     ? downloadingModel.id
-    : readyLocalOptions.some((m) => m.id === currentLocal)
-      ? currentLocal
-      : (readyLocalOptions[0]?.id ?? '');
+    : matchedReady
+      ? matchedReady.id
+      : currentLocal
+        ? currentLocal
+        : (readyLocalOptions[0]?.id ?? '');
 
   return (
     <div class="studio-tutor" id="studio-tutor-panel">
