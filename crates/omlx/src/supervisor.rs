@@ -2254,12 +2254,12 @@ fn friendly_oom_message(model_id: &str, detail: &str) -> String {
     let sizes = extract_parenthesized_sizes(detail);
     if sizes.len() >= 2 {
         format!(
-            "Not enough free memory to load {display} (needs {}, {} available). Close other apps or choose a smaller model.",
+            "not enough memory to load {display} (needs {}, {} available). Close other apps or choose a smaller model.",
             sizes[0], sizes[1]
         )
     } else {
         format!(
-            "Not enough free memory to load {display}. Close other apps or choose a smaller model."
+            "not enough memory to load {display}. Close other apps or choose a smaller model."
         )
     }
 }
@@ -2378,7 +2378,7 @@ mod learner_tests {
         let msg = friendly_oom_message("mlx-community/Qwen4-35B-A3B-oQ4e-mtp", raw);
         assert_eq!(
             msg,
-            "Not enough free memory to load Qwen4-35B-A3B-oQ4e-mtp (needs 21.9 GB, 15.1 GB available). Close other apps or choose a smaller model."
+            "not enough memory to load Qwen4-35B-A3B-oQ4e-mtp (needs 21.9 GB, 15.1 GB available). Close other apps or choose a smaller model."
         );
         assert!(!msg.contains("memory_guard_tier"));
         assert!(!msg.contains("static cap"));
@@ -2386,7 +2386,7 @@ mod learner_tests {
         let fallback = friendly_oom_message("Qwen4-35B-A3B-oQ4e-mtp", "out of memory");
         assert_eq!(
             fallback,
-            "Not enough free memory to load Qwen4-35B-A3B-oQ4e-mtp. Close other apps or choose a smaller model."
+            "not enough memory to load Qwen4-35B-A3B-oQ4e-mtp. Close other apps or choose a smaller model."
         );
     }
 }
