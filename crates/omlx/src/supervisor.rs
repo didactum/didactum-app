@@ -1298,6 +1298,26 @@ impl OmlxSupervisor {
         }
     }
 
+    async fn best_effort_restore_previous(server: &Option<Server>, previously_loaded: &[String]) {
+        let Some(server) = server else {
+            return;
+        };
+        let Some(previous) = previously_loaded.first() else {
+            return;
+        };
+        let path = format!("/v1/models/{}/load", encode_segment(previous));
+        if let Err(error) = server
+            .call_within(Method::POST, &path, None, MODEL_LOAD_TIMEOUT)
+            .await
+        {
+            tracing::warn!(
+                model = previous,
+                %error,
+                "could not restore previous model after failed swap"
+            );
+        }
+    }
+
     /// Choose the model to serve. Auto-starts a stopped managed server when
     /// installed, unloads previously loaded models to avoid HTTP 507 OOM on
     /// constrained Macs, and loads `model_id`. When no binary is installed,
@@ -1455,18 +1475,32 @@ impl OmlxSupervisor {
                                 self.inner.config.models_dir.display()
                             )));
                         }
+                        if !external {
+                            Self::best_effort_restore_previous(&self.server(), &to_unload).await;
+                        }
                         return Err(OmlxError::NotFound(format!(
                             "oMLX has no model named {model_id}"
                         )))
                     }
                     507 => {
+                        tracing::warn!(
+                            model_id,
+                            detail,
+                            "oMLX HTTP 507 memory guard rejected model load"
+                        );
                         self.report(OmlxFault::Oom507);
-                        return Err(OmlxError::Unavailable(format!(
-                            "not enough memory to load {model_id}: {detail}"
+                        if !external {
+                            Self::best_effort_restore_previous(&self.server(), &to_unload).await;
+                        }
+                        return Err(OmlxError::Unavailable(friendly_oom_message(
+                            model_id, detail,
                         )))
                     }
                     _ => {
                         self.report(OmlxFault::Http(status));
+                        if !external {
+                            Self::best_effort_restore_previous(&self.server(), &to_unload).await;
+                        }
                         return Err(OmlxError::Unavailable(format!(
                             "could not load {model_id} (HTTP {status}): {detail}"
                         )))
@@ -2173,6 +2207,63 @@ fn encode_segment(segment: &str) -> String {
         .collect()
 }
 
+/// Extract parenthesized memory sizes like `(21.92GB)` or `(15.06 GiB)` from an oMLX 507 detail string.
+fn extract_parenthesized_sizes(detail: &str) -> Vec<String> {
+    let mut sizes = Vec::new();
+    let bytes = detail.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'(' {
+            if let Some(close_rel) = detail[i + 1..].find(')') {
+                let inner = detail[i + 1..i + 1 + close_rel].trim();
+                let lower = inner.to_ascii_lowercase();
+                let unit_len = if lower.ends_with("gib") || lower.ends_with("mib") {
+                    3
+                } else if lower.ends_with("gb") || lower.ends_with("mb") {
+                    2
+                } else {
+                    0
+                };
+                if unit_len > 0 {
+                    let num_part = inner[..inner.len() - unit_len].trim();
+                    if !num_part.is_empty()
+                        && num_part.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                    {
+                        if let Ok(val) = num_part.parse::<f64>() {
+                            let unit = if lower.ends_with("mb") || lower.ends_with("mib") {
+                                "MB"
+                            } else {
+                                "GB"
+                            };
+                            sizes.push(format!("{val:.1} {unit}"));
+                        }
+                    }
+                }
+                i += close_rel + 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    sizes
+}
+
+/// Translate oMLX's raw HTTP 507 memory-guard detail into a clear, jargon-free message for learners.
+fn friendly_oom_message(model_id: &str, detail: &str) -> String {
+    let display = model_id.rsplit('/').next().unwrap_or(model_id);
+    let sizes = extract_parenthesized_sizes(detail);
+    if sizes.len() >= 2 {
+        format!(
+            "not enough memory to load {display} (needs {}, {} available). Close other apps or choose a smaller model.",
+            sizes[0], sizes[1]
+        )
+    } else {
+        format!(
+            "not enough memory to load {display}. Close other apps or choose a smaller model."
+        )
+    }
+}
+
 #[cfg(test)]
 mod learner_tests {
     use super::*;
@@ -2279,5 +2370,23 @@ mod learner_tests {
         assert!(keep_note.is_file());
         assert!(slab_index.is_file());
         assert!(slab_bin.is_file());
+    }
+
+    #[test]
+    fn friendly_oom_message_strips_omlx_backend_jargon() {
+        let raw = "Model 'Qwen4-35B-A3B-oQ4e-mtp' (21.92GB) does not fit under the dynamic memory ceiling (15.06GB). Close other apps to free RAM (macOS and other apps leave oMLX 15.06GB of the 29.00GB static cap, and oMLX itself uses 211.38MB of that), raise memory_guard_tier (safe -> balanced -> aggressive), or use a smaller model.";
+        let msg = friendly_oom_message("mlx-community/Qwen4-35B-A3B-oQ4e-mtp", raw);
+        assert_eq!(
+            msg,
+            "not enough memory to load Qwen4-35B-A3B-oQ4e-mtp (needs 21.9 GB, 15.1 GB available). Close other apps or choose a smaller model."
+        );
+        assert!(!msg.contains("memory_guard_tier"));
+        assert!(!msg.contains("static cap"));
+
+        let fallback = friendly_oom_message("Qwen4-35B-A3B-oQ4e-mtp", "out of memory");
+        assert_eq!(
+            fallback,
+            "not enough memory to load Qwen4-35B-A3B-oQ4e-mtp. Close other apps or choose a smaller model."
+        );
     }
 }

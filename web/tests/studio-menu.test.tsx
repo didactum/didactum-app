@@ -1032,6 +1032,59 @@ describe('the Studio menu', () => {
     expect(action('settings')!.textContent).toContain('الإعدادات والتحديثات');
     expect(menu()!.style.insetInlineStart).toMatch(/px$/);
   });
+
+  it('keeps the active local model selected even when owner-prefixed or external and shows RAM requirements on oversized models', async () => {
+    const catalog: ModelCatalogItem[] = [
+      {
+        id: 'gemma-4-12B-it-MLX-4bit',
+        displayName: 'Gemma 4 12B · Compact (4-bit)',
+        repoId: 'lmstudio-community/gemma-4-12B-it-MLX-4bit',
+        family: 'gemma4',
+        sizeGb: 6.77,
+        minRamGb: 16,
+        supportsVision: true,
+        recommendedForHost: false,
+        fitLabel: 'Fits comfortably',
+        installed: true,
+        localPath: '/models/gemma-4-12B-it-MLX-4bit',
+      },
+      {
+        id: 'Qwen4-35B-A3B-oQ4e-mtp',
+        displayName: 'Qwen4 35B-A3B · High-Capacity VLM (4-bit)',
+        repoId: 'mlx-community/Qwen4-35B-A3B-oQ4e-mtp',
+        family: 'qwen4',
+        sizeGb: 35.2,
+        minRamGb: 48,
+        supportsVision: true,
+        recommendedForHost: false,
+        fitLabel: 'Needs 48 GB RAM',
+        installed: true,
+        localPath: '/models/Qwen4-35B-A3B-oQ4e-mtp',
+      },
+    ];
+    call.mockImplementation(async (cmd: string) => {
+      if (cmd === 'app_update_status') return { state: 'up_to_date', currentVersion: '0.4.10' };
+      if (cmd === 'omlx_models') return catalog;
+      return null;
+    });
+    await openMenu({
+      engines: fromAgyStatus(notInstalled()),
+      omlx: omlx({
+        running: true,
+        loading: false,
+        activeModel: 'Inkling-2-Mini-4bit',
+        loadedModels: ['Inkling-2-Mini-4bit'],
+      }),
+    });
+    await openTutor();
+    const localSelect = menu()!.querySelector<HTMLSelectElement>('select[aria-labelledby="studio-local-model-label"]')!;
+    expect(localSelect).not.toBeNull();
+    // Must show the actually-active Inkling model rather than falling back to Gemma 4 12B.
+    expect(localSelect.value).toBe('Inkling-2-Mini-4bit');
+    const optionTexts = [...localSelect.options].map((o) => o.textContent);
+    expect(optionTexts[0]).toBe('Inkling');
+    expect(optionTexts).toContain('Qwen4 35B-A3B · High-Capacity VLM (4-bit) · Needs 48 GB RAM');
+  });
 });
 
 /* ---- the engine model ---- */
