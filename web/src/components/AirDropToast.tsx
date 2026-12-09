@@ -1,5 +1,6 @@
-// Files that land by AirDrop (or "Open with Didactum") while the app is open. The queue outlives
-// any one lesson: a file that arrives mid-answer waits here, or is staged to follow the answer.
+// Files that land by AirDrop (or "Open with Didactum") while the app is open. A single file
+// offers one-click study; multiple files group into a multi-file inspection card so a batch
+// (e.g. a multi-page worksheet) can be inspected and studied together in one turn.
 
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { errorText } from '../api';
@@ -33,8 +34,24 @@ type Action = 'study' | 'queue' | 'interrupt';
 export function AirDropToast(props: AirDropToastProps) {
   const [staged, setStaged] = useState<AttachmentRecord[]>([]);
   const [working, setWorking] = useState<Set<string>>(new Set());
+  const [deselected, setDeselected] = useState<Set<string>>(new Set());
   const live = useRef(props);
   live.current = props;
+
+  // Prune deselected ids that are no longer present in arrivals.
+  useEffect(() => {
+    setDeselected((prev) => {
+      if (prev.size === 0) return prev;
+      const present = new Set(props.arrivals.map((a) => a.id));
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (present.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [props.arrivals]);
 
   // Staged files follow the lesson the moment it ends (or is interrupted).
   useEffect(() => {
@@ -43,66 +60,193 @@ export function AirDropToast(props: AirDropToastProps) {
     live.current.study(staged);
   }, [props.streaming, staged]);
 
-  const take = async (arrival: AirDropArrival, action: Action) => {
-    setWorking((all) => new Set(all).add(arrival.id));
+  const takeMany = async (batch: AirDropArrival[], action: Action) => {
+    if (batch.length === 0) return;
+    const ids = batch.map((a) => a.id);
+    setWorking((all) => {
+      const next = new Set(all);
+      for (const id of ids) next.add(id);
+      return next;
+    });
+    const records: AttachmentRecord[] = [];
+    const doneIds: string[] = [];
     try {
-      const record = await live.current.ingest(arrival);
-      live.current.onDone(arrival.id);
+      for (const arrival of batch) {
+        try {
+          const record = await live.current.ingest(arrival);
+          records.push(record);
+          doneIds.push(arrival.id);
+        } catch (error) {
+          notify(t('airdrop.unreadable', { file: arrival.filename, error: errorText(error) }), 'bad');
+        }
+      }
+      if (records.length === 0) return;
       if (action === 'study' && !live.current.streaming) {
-        live.current.study([record]);
+        for (const id of doneIds) live.current.onDone(id);
+        live.current.study(records);
       } else {
-        setStaged((all) => [...all, record]);
+        setStaged((all) => [...all, ...records]);
+        for (const id of doneIds) live.current.onDone(id);
         if (action === 'interrupt') await live.current.stop();
       }
-    } catch (error) {
-      notify(t('airdrop.unreadable', { file: arrival.filename, error: errorText(error) }), 'bad');
     } finally {
       setWorking((all) => {
         const next = new Set(all);
-        next.delete(arrival.id);
+        for (const id of ids) next.delete(id);
         return next;
       });
     }
   };
 
+  const toggleSelected = (id: string) =>
+    setDeselected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+
   if (props.arrivals.length === 0 && staged.length === 0) return null;
+
+  const isMulti = props.arrivals.length >= 2;
+  const selectedArrivals = props.arrivals.filter((a) => !deselected.has(a.id));
+  const anyBusy = props.arrivals.some((a) => working.has(a.id));
+  const totalBytes = props.arrivals.reduce((sum, a) => sum + a.sizeBytes, 0);
 
   return (
     <aside class="airdrop-queue" aria-label={t('airdrop.label')}>
-      {props.arrivals.map((arrival) => {
-        const busy = working.has(arrival.id);
-        return (
-          <div key={arrival.id} class="airdrop-card" role="status">
-            <Icon name="airdrop" size={18} />
-            <div class="airdrop-text">
-              <strong class="ellipsis">{arrival.filename}</strong>
-              <small>
-                {kindLabel(arrival.kind)} · {sizeLabel(arrival.sizeBytes)}
-                {arrival.viaAirdrop ? ' · AirDrop' : ''}
-              </small>
-            </div>
-            <div class="airdrop-actions">
-              {props.streaming ? (
-                <>
-                  <button type="button" class="button primary" disabled={busy} onClick={() => void take(arrival, 'queue')}>
-                    {t('airdrop.queue')}
-                  </button>
-                  <button type="button" class="button" disabled={busy} onClick={() => void take(arrival, 'interrupt')}>
-                    {t('airdrop.interrupt')}
-                  </button>
-                </>
-              ) : (
-                <button type="button" class="button primary" disabled={busy} onClick={() => void take(arrival, 'study')}>
-                  {t('airdrop.study')}
-                </button>
-              )}
-              <button type="button" class="button ghost" disabled={busy} onClick={() => props.onDone(arrival.id)}>
-                {t('common.dismiss')}
-              </button>
-            </div>
+      {isMulti ? (
+        <div class="airdrop-card airdrop-batch" role="region" aria-label={t('airdrop.batchTitle', { files: tn('count.file', props.arrivals.length) })}>
+          <Icon name="airdrop" size={18} />
+          <div class="airdrop-text">
+            <strong>{t('airdrop.batchTitle', { files: tn('count.file', props.arrivals.length) })}</strong>
+            <small>
+              {sizeLabel(totalBytes)}
+              {props.arrivals.some((a) => a.viaAirdrop) ? ' · AirDrop' : ''}
+            </small>
           </div>
-        );
-      })}
+          <ul class="airdrop-batch-list">
+            {props.arrivals.map((arrival) => {
+              const busy = working.has(arrival.id);
+              const checked = !deselected.has(arrival.id);
+              return (
+                <li key={arrival.id} class="airdrop-batch-row">
+                  <label class="airdrop-batch-pick">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={busy}
+                      onChange={() => toggleSelected(arrival.id)}
+                    />
+                    <span class="airdrop-text">
+                      <strong class="ellipsis">{arrival.filename}</strong>
+                      <small>
+                        {kindLabel(arrival.kind)} · {sizeLabel(arrival.sizeBytes)}
+                      </small>
+                    </span>
+                  </label>
+                  <div class="airdrop-row-actions">
+                    {props.streaming ? (
+                      <button type="button" class="button ghost small" disabled={busy} onClick={() => void takeMany([arrival], 'queue')}>
+                        {t('airdrop.queue')}
+                      </button>
+                    ) : (
+                      <button type="button" class="button ghost small" disabled={busy} onClick={() => void takeMany([arrival], 'study')}>
+                        {t('airdrop.study')}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      class="button ghost small"
+                      disabled={busy}
+                      aria-label={`${t('common.dismiss')} ${arrival.filename}`}
+                      onClick={() => props.onDone(arrival.id)}
+                    >
+                      ×
+                    </button>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+          <div class="airdrop-actions">
+            {props.streaming ? (
+              <>
+                <button
+                  type="button"
+                  class="button primary"
+                  disabled={anyBusy || selectedArrivals.length === 0}
+                  onClick={() => void takeMany(selectedArrivals, 'queue')}
+                >
+                  {t('airdrop.queueAll', { count: selectedArrivals.length })}
+                </button>
+                <button
+                  type="button"
+                  class="button"
+                  disabled={anyBusy || selectedArrivals.length === 0}
+                  onClick={() => void takeMany(selectedArrivals, 'interrupt')}
+                >
+                  {t('airdrop.interrupt')}
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                class="button primary"
+                disabled={anyBusy || selectedArrivals.length === 0}
+                onClick={() => void takeMany(selectedArrivals, 'study')}
+              >
+                {t('airdrop.studyAll', { count: selectedArrivals.length })}
+              </button>
+            )}
+            <button
+              type="button"
+              class="button ghost"
+              disabled={anyBusy}
+              onClick={() => {
+                for (const a of props.arrivals) props.onDone(a.id);
+              }}
+            >
+              {t('airdrop.dismissAll')}
+            </button>
+          </div>
+        </div>
+      ) : (
+        props.arrivals.map((arrival) => {
+          const busy = working.has(arrival.id);
+          return (
+            <div key={arrival.id} class="airdrop-card" role="status">
+              <Icon name="airdrop" size={18} />
+              <div class="airdrop-text">
+                <strong class="ellipsis">{arrival.filename}</strong>
+                <small>
+                  {kindLabel(arrival.kind)} · {sizeLabel(arrival.sizeBytes)}
+                  {arrival.viaAirdrop ? ' · AirDrop' : ''}
+                </small>
+              </div>
+              <div class="airdrop-actions">
+                {props.streaming ? (
+                  <>
+                    <button type="button" class="button primary" disabled={busy} onClick={() => void takeMany([arrival], 'queue')}>
+                      {t('airdrop.queue')}
+                    </button>
+                    <button type="button" class="button" disabled={busy} onClick={() => void takeMany([arrival], 'interrupt')}>
+                      {t('airdrop.interrupt')}
+                    </button>
+                  </>
+                ) : (
+                  <button type="button" class="button primary" disabled={busy} onClick={() => void takeMany([arrival], 'study')}>
+                    {t('airdrop.study')}
+                  </button>
+                )}
+                <button type="button" class="button ghost" disabled={busy} onClick={() => props.onDone(arrival.id)}>
+                  {t('common.dismiss')}
+                </button>
+              </div>
+            </div>
+          );
+        })
+      )}
       {staged.length > 0 && (
         <p class="airdrop-staged" role="status">
           {t('airdrop.staged', { files: tn('count.file', staged.length) })}

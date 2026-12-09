@@ -308,9 +308,10 @@ didactum-deck:hover .dk-hud, .dk-hud:focus-within { opacity: 1; }
 didactum-perspectives > [role='tabpanel'] { animation: dk-fade 0.2s ease-out; }
 @keyframes dk-fade { from { opacity: 0; transform: translateY(4px); } }
 
-.dk-canvas { display: block; width: 100%; touch-action: none; border-radius: 10px; background: var(--dk-bg); }
+.dk-canvas { display: block; width: 100%; max-width: 100%; height: auto; touch-action: none; border-radius: 10px; background: var(--dk-bg); }
 .dk-player-bar, .dk-hud-bar, .dk-game-hud { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin-top: 0.8rem; }
-.dk-game { padding: 0.75rem; }
+.dk-game { max-width: 100%; padding: 0.75rem; overflow: auto; }
+.dk-game canvas { display: block; width: 100%; max-width: 100%; height: auto; max-height: 74dvh; }
 .dk-game-hud { margin: 0 0 0.6rem; font-size: 0.88rem; }
 .dk-stat { padding: 0.15rem 0.55rem; border: 1px solid var(--dk-line); border-radius: 99px; background: var(--dk-bg); font-variant-numeric: tabular-nums; }
 .dk-player-bar input { flex: 1; accent-color: var(--dk-accent); }

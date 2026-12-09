@@ -111,4 +111,51 @@ describe('AirDrop queue', () => {
     expect(h.props().study).not.toHaveBeenCalled();
     expect(root.textContent).toContain('y.pdf');
   });
+
+  it('groups multiple AirDropped files into one multi-file inspection card and studies all selected in one turn', async () => {
+    const h = harness({
+      streaming: false,
+      arrivals: [
+        arrival('a1', 'page1.heic'),
+        arrival('a2', 'page2.heic'),
+        arrival('a3', 'rubric.pdf', 'pdf'),
+      ],
+    });
+
+    expect(root.textContent).toContain('3 files received');
+    expect(buttonNamed(/Study All \(3\)/)).toBeDefined();
+
+    // Uncheck page2.heic and study the remaining 2 together in a single call.
+    const boxes = [...root.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')];
+    expect(boxes).toHaveLength(3);
+    await click(boxes[1]);
+    expect(buttonNamed(/Study All \(2\)/)).toBeDefined();
+
+    await click(buttonNamed(/Study All \(2\)/));
+    expect(h.props().study).toHaveBeenCalledTimes(1);
+    expect(h.props().study).toHaveBeenCalledWith([
+      record('rec-a1', 'page1.heic'),
+      record('rec-a3', 'rubric.pdf'),
+    ]);
+    // Unchecked file remains available.
+    expect(root.textContent).toContain('page2.heic');
+  });
+
+  it('queues all multi-file AirDrop arrivals together during streaming and starts one combined turn on finish', async () => {
+    const h = harness({
+      streaming: true,
+      arrivals: [arrival('a1', 'slide1.png'), arrival('a2', 'slide2.png')],
+    });
+
+    await click(buttonNamed(/Queue All \(2\)/));
+    expect(h.props().study).not.toHaveBeenCalled();
+    expect(root.textContent).toContain('2 files will be studied when this answer finishes');
+
+    await act(async () => h.update({ streaming: false }));
+    expect(h.props().study).toHaveBeenCalledTimes(1);
+    expect(h.props().study).toHaveBeenCalledWith([
+      record('rec-a1', 'slide1.png'),
+      record('rec-a2', 'slide2.png'),
+    ]);
+  });
 });
