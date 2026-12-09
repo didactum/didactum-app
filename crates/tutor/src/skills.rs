@@ -427,6 +427,13 @@ const SLIDE_TO_LESSON: &str = r#"SLIDE-TO-LESSON CRAFT
 - Flag anything unreadable or ambiguous in the source as uncertain instead of guessing.
 - Link the pieces with `link_concepts` (deck to quiz: next_step)."#;
 
+const LEARNING_GAME: &str = r#"LEARNING GAME & CREATIVE VEHICLE CRAFT
+Build a playable game where the mechanic IS the concept, never trivia on a generic skin.
+- Match the vehicle to subject and energy: Arcade Action (defender/runner/catcher for algebra steps, classification, reflex); Physics/Trajectory (lander/slingshot/circuits for kinematics, vectors, waves); Puzzle-Socket Builder (snap equations/molecules/code for proofs, stoichiometry, syntax); Mystery/Detective (clue board/timeline for history, biology, debugging); Resource/Ecosystem Sim (balance variables for economics, ecology, civics); Boss-Battle Review (3 escalating waves + synthesis boss).
+- Full-stage viewport: put the stage above the fold (`>= 70%` viewport height) inside `<section class="dk-wide dk-lab dk-game">`. Use ONE slim horizontal `.dk-game-hud` bar (`Score · Wave · Lives · Streak` + `Mute` + `Restart`) above `<canvas class="dk-canvas">`. Never stack a 2x2 wall of stat cards above the canvas. Put `Play Again` and `R` shortcut right on the Game Over / Victory overlay inside the stage.
+- Tactile loop: `requestAnimationFrame` with clamped `dt <= 0.05`, DPR-scaled `<canvas tabindex="0">`, keyboard (`A`/`D`/arrows, `Space`, `1-3`, `R`) plus pointer/touch, `e.preventDefault()` on `Space`/arrows. Show hit flash, particles and streak callouts; optional soft `AudioContext` SFX on first user click/key with Mute. Use `--dk-*` tokens (`>= 7:1` contrast in Dark and Light).
+- Diagnostic loop: on a miss, show a 1-line counterexample (`2(x+6) = 2x+12, not 2x+6`), escalate 3 waves, place a 3-question `<didactum-quiz>` below, file as `kind: "lesson"`."#;
+
 /// Every built-in skill, in index order.
 pub const BUILTIN_SKILLS: &[AgentSkill] = &[
     AgentSkill {
@@ -518,6 +525,41 @@ pub const BUILTIN_SKILLS: &[AgentSkill] = &[
             "turn this",
         ],
         instructions: SLIDE_TO_LESSON,
+    },
+    AgentSkill {
+        id: "learning-game",
+        title: "Learning Game & Creative Vehicle",
+        summary: "playable arcade, puzzle, physics, detective and boss-battle games where the core mechanic teaches the concept",
+        triggers: &[
+            "video game",
+            "arcade",
+            "game",
+            "mini-game",
+            "minigame",
+            "boss battle",
+            "boss fight",
+            "quest",
+            "mission",
+            "escape room",
+            "detective",
+            "mystery",
+            "adventure",
+            "gamify",
+            "level up",
+            "high score",
+            "make it fun",
+            "more fun",
+            "something fun",
+            "bored",
+            "boring",
+            "play a",
+            "challenge me",
+            "turn this into a",
+            "different way",
+            "creative way",
+            "surprise me",
+        ],
+        instructions: LEARNING_GAME,
     },
 ];
 
@@ -649,7 +691,7 @@ mod tests {
         let ids: Vec<&str> = verified.all().iter().map(|s| s.id.as_str()).collect();
         assert_eq!(
             &ids[..BUILTIN_SKILLS.len()],
-            &["slideshow", "visual-explainer", "socratic-coach", "slide-to-lesson"],
+            &["slideshow", "visual-explainer", "socratic-coach", "slide-to-lesson", "learning-game"],
             "BUILTIN_SKILLS must stay first in deterministic order"
         );
         assert_eq!(&ids[BUILTIN_SKILLS.len()..], &["01-lab-report", "code-tracer"]);
@@ -697,7 +739,7 @@ mod tests {
             hot_skills.iter().map(|s| s.id.as_str()).collect::<Vec<_>>()
         );
 
-        for expected_id in ["lesson", "visual-explainer", "interactive-lab", "slideshow", "slide-to-lesson"] {
+        for expected_id in ["lesson", "visual-explainer", "interactive-lab", "slideshow", "slide-to-lesson", "learning-game"] {
             let spec = registry
                 .find(expected_id)
                 .unwrap_or_else(|| panic!("expected hot skill '{expected_id}' to be loaded"));
@@ -794,6 +836,28 @@ mod tests {
             slide_hits.contains(&"slideshow"),
             "expected 'slideshow' to activate for slideshow prompt, got {:?}",
             slide_hits
+        );
+
+        let game_hits: Vec<&str> = registry
+            .match_message("this is good. keep it. but make a new one that's a true video game.")
+            .into_iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert!(
+            game_hits.contains(&"learning-game"),
+            "expected 'learning-game' to activate for video game prompt, got {:?}",
+            game_hits
+        );
+
+        let creative_hits: Vec<&str> = registry
+            .match_message("I'm bored of flashcards, teach this a different way like a detective mystery")
+            .into_iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert!(
+            creative_hits.contains(&"learning-game"),
+            "expected 'learning-game' to activate for creative/boredom signals, got {:?}",
+            creative_hits
         );
     }
 }

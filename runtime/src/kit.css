@@ -309,9 +309,12 @@ didactum-perspectives > [role='tabpanel'] { animation: dk-fade 0.2s ease-out; }
 @keyframes dk-fade { from { opacity: 0; transform: translateY(4px); } }
 
 .dk-canvas { display: block; width: 100%; touch-action: none; border-radius: 10px; background: var(--dk-bg); }
-.dk-player-bar, .dk-hud-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin-top: 0.8rem; }
+.dk-player-bar, .dk-hud-bar, .dk-game-hud { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin-top: 0.8rem; }
+.dk-game { padding: 0.75rem; }
+.dk-game-hud { margin: 0 0 0.6rem; font-size: 0.88rem; }
+.dk-stat { padding: 0.15rem 0.55rem; border: 1px solid var(--dk-line); border-radius: 99px; background: var(--dk-bg); font-variant-numeric: tabular-nums; }
 .dk-player-bar input { flex: 1; accent-color: var(--dk-accent); }
-.dk-player-bar button { min-height: 2rem; padding: 0.3rem 0.6rem; font-size: 0.9rem; }
+.dk-player-bar button, .dk-game-hud button { min-height: 2rem; padding: 0.3rem 0.6rem; font-size: 0.9rem; }
 .dk-caption { margin-top: 0.6rem; margin-bottom: 0; min-height: 1.4em; }
 
 @media (max-width: 30rem) { .dk-row .dk-button { flex: 1 1 40%; } }
