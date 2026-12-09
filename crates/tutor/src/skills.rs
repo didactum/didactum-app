@@ -429,10 +429,10 @@ const SLIDE_TO_LESSON: &str = r#"SLIDE-TO-LESSON CRAFT
 
 const LEARNING_GAME: &str = r#"LEARNING GAME & CREATIVE VEHICLE CRAFT
 Build a playable game where the mechanic IS the concept, never trivia on a generic skin.
-- Match the vehicle to subject and energy: Arcade Action (defender/runner/catcher for algebra steps, classification, reflex); Physics/Trajectory (lander/slingshot/circuits for kinematics, vectors, waves); Puzzle-Socket Builder (snap equations/molecules/code for proofs, stoichiometry, syntax); Mystery/Detective (clue board/timeline for history, biology, debugging); Resource/Ecosystem Sim (balance variables for economics, ecology, civics); Boss-Battle Review (3 escalating waves + synthesis boss).
-- Full-stage viewport: put the stage above the fold (`>= 70%` viewport height) inside `<section class="dk-wide dk-lab dk-game">`. Use ONE slim horizontal `.dk-game-hud` bar (`Score · Wave · Lives · Streak` + `Mute` + `Restart`) above `<canvas class="dk-canvas">`. Never stack a 2x2 wall of stat cards above the canvas. Put `Play Again` and `R` shortcut right on the Game Over / Victory overlay inside the stage.
-- Tactile loop: `requestAnimationFrame` with clamped `dt <= 0.05`, DPR-scaled `<canvas tabindex="0">`, keyboard (`A`/`D`/arrows, `Space`, `1-3`, `R`) plus pointer/touch, `e.preventDefault()` on `Space`/arrows. Show hit flash, particles and streak callouts; optional soft `AudioContext` SFX on first user click/key with Mute. Use `--dk-*` tokens (`>= 7:1` contrast in Dark and Light).
-- Diagnostic loop: on a miss, show a 1-line counterexample (`2(x+6) = 2x+12, not 2x+6`), escalate 3 waves, place a 3-question `<didactum-quiz>` below, file as `kind: "lesson"`."#;
+- Match the vehicle to subject and energy: Arcade Action (defender/runner/catcher for algebra, classification, reflex); Physics/Trajectory (lander/slingshot/circuits for kinematics, vectors, waves); Puzzle-Socket Builder (snap equations/molecules/code for proofs, stoichiometry, syntax); Mystery/Detective (clue board/timeline for history, biology, debugging); Resource Sim (balance variables for economics, ecology, civics); Boss-Battle Review (3 waves + synthesis boss).
+- Full-stage responsive viewport: place the stage above the fold inside `<section class="dk-wide dk-lab dk-game">` with ONE slim `.dk-game-hud` bar (`Score · Wave · Lives · Streak` + `Mute` + `Restart`) above `<canvas class="dk-canvas">`. Size canvas from `canvas.parentElement.clientWidth` via `ResizeObserver` (`width: 100%`) and draw all sprites, text and centered `Play Again` (`R`) overlay from live `w, h`—never hard-code fixed widths like 900px.
+- Tactile loop: `requestAnimationFrame` (`dt <= 0.05`), DPR-scaled `<canvas tabindex="0">`, keyboard (`A`/`D`/arrows, `Space`, `1-3`, `R`) + pointer/touch, `e.preventDefault()` on `Space`/arrows, hit flash/particles, optional `AudioContext` SFX on user click/key with Mute, `--dk-*` tokens (`>= 7:1` contrast).
+- Diagnostic loop: on a miss, flash a 1-line counterexample (`2(x+6) = 2x+12, not 2x+6`), escalate 3 waves, place a 3-question `<didactum-quiz>` below, file as `kind: "lesson"`."#;
 
 /// Every built-in skill, in index order.
 pub const BUILTIN_SKILLS: &[AgentSkill] = &[
@@ -558,6 +558,11 @@ pub const BUILTIN_SKILLS: &[AgentSkill] = &[
             "different way",
             "creative way",
             "surprise me",
+            "worksheet",
+            "practice",
+            "boss",
+            "even better",
+            "more interactive",
         ],
         instructions: LEARNING_GAME,
     },

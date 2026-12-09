@@ -18,6 +18,8 @@ const linkLabel = (link: ExplainerLink) =>
   });
 
 const SANDBOX = 'allow-scripts allow-forms allow-modals allow-downloads';
+const ZOOM_STEPS = [0.75, 0.85, 1, 1.15, 1.3, 1.5] as const;
+const DEFAULT_ZOOM_IDX = 2;
 
 export interface StageTarget {
   idOrSlug: string;
@@ -60,7 +62,9 @@ export function ExplainerStage(props: ExplainerStageProps) {
   const [link, setLink] = useState<string | null>(null);
   const [organizing, setOrganizing] = useState(false);
   const [frameReady, setFrameReady] = useState(false);
+  const [zoomIdx, setZoomIdx] = useState<number>(DEFAULT_ZOOM_IDX);
   const frame = useRef<HTMLIFrameElement>(null);
+  const zoom = ZOOM_STEPS[zoomIdx];
   const host = useRef<ExplainerHost | null>(null);
   /** One per showing received: the frame must be rebuilt even if the token repeats. */
   const generation = useRef(0);
@@ -74,6 +78,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
   // Keep selected version in sync when the stage target is updated in-place (e.g. patched v1 -> v2).
   useEffect(() => {
     setVersion(props.target.version);
+    setZoomIdx(DEFAULT_ZOOM_IDX);
   }, [props.target.idOrSlug, props.target.version]);
 
   const adopt = useCallback((next: ExplainerDetail) => {
@@ -268,6 +273,38 @@ export function ExplainerStage(props: ExplainerStageProps) {
               <IconButton icon="pin" label={detail.pinned ? t('stage.unpin') : t('stage.pin')} pressed={detail.pinned} onClick={() => void togglePin()} />
               <IconButton icon="download" label={t('stage.export')} onClick={() => void exportHtml()} />
               <IconButton icon="reload" label={t('stage.restart')} onClick={() => setReload((n) => n + 1)} />
+              <div class="stage-zoom" role="group" aria-label={t('stage.zoomReset')}>
+                <button
+                  type="button"
+                  class="icon-button stage-zoom-btn"
+                  aria-label={t('stage.zoomOut')}
+                  title={t('stage.zoomOut')}
+                  disabled={zoomIdx <= 0}
+                  onClick={() => setZoomIdx((i) => Math.max(0, i - 1))}
+                >
+                  −
+                </button>
+                <button
+                  type="button"
+                  class="stage-zoom-pct"
+                  aria-label={t('stage.zoomReset')}
+                  title={t('stage.zoomReset')}
+                  disabled={zoomIdx === DEFAULT_ZOOM_IDX}
+                  onClick={() => setZoomIdx(DEFAULT_ZOOM_IDX)}
+                >
+                  {Math.round(zoom * 100)}%
+                </button>
+                <button
+                  type="button"
+                  class="icon-button stage-zoom-btn"
+                  aria-label={t('stage.zoomIn')}
+                  title={t('stage.zoomIn')}
+                  disabled={zoomIdx >= ZOOM_STEPS.length - 1}
+                  onClick={() => setZoomIdx((i) => Math.min(ZOOM_STEPS.length - 1, i + 1))}
+                >
+                  +
+                </button>
+              </div>
             </>
           )}
           <IconButton
@@ -380,18 +417,36 @@ export function ExplainerStage(props: ExplainerStageProps) {
             </button>
           </div>
         ) : showing ? (
-          <iframe
-            key={generation.current}
-            ref={frame}
-            class={frameReady ? 'is-ready' : undefined}
-            title={showing.explainer.title}
-            sandbox={SANDBOX}
-            allow="fullscreen"
-            allowFullScreen
-            src={showing.url}
-            referrerpolicy="no-referrer"
-            onLoad={() => setFrameReady(true)}
-          />
+          <div class={zoom !== 1 ? 'board-viewport is-zoomed' : 'board-viewport'}>
+            <div
+              class="board-surface"
+              style={
+                zoom === 1
+                  ? undefined
+                  : zoom < 1
+                    ? { width: `${100 / zoom}%`, height: `${100 / zoom}%`, transform: `scale(${zoom})`, transformOrigin: 'top left' }
+                    : { width: `${100 * zoom}%`, height: `${100 * zoom}%` }
+              }
+            >
+              <iframe
+                key={generation.current}
+                ref={frame}
+                class={frameReady ? 'is-ready' : undefined}
+                title={showing.explainer.title}
+                sandbox={SANDBOX}
+                allow="fullscreen"
+                allowFullScreen
+                src={showing.url}
+                referrerpolicy="no-referrer"
+                onLoad={() => setFrameReady(true)}
+                style={
+                  zoom > 1
+                    ? { width: `${100 / zoom}%`, height: `${100 / zoom}%`, transform: `scale(${zoom})`, transformOrigin: 'top left' }
+                    : undefined
+                }
+              />
+            </div>
+          </div>
         ) : (
           <div class="board-loading" role="status">
             {t('stage.loading')}

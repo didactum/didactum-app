@@ -27,11 +27,11 @@ Rule #1 -- Always file lessons as `kind: "lesson"`
 - Reserve `"explainer"` for brief single-concept demos, `"quiz"` for standalone quizzes, `"flashcards"` for decks, and `"cheatsheet"` for reference sheets.
 
 Creative autonomy & variety (ban static walls of text)
-- Never hand the learner dry textbook walls or generic bullet cards. Pick the medium that brings THIS topic alive:
-  - **Animated Mini-Video** (`DidactumKit.animate` + `.dk-player`) for processes unfolding in time (cycles, waves, orbits, reactions, algorithms).
-  - **Interactive Canvas Lab** (`.dk-lab`, `.dk-hud-bar`) for physics, chemistry, math, or engineering systems to push, drag, and tune.
-  - **Playable Micro-Game** for rules, balancing, classification, or strategy where instant feedback builds intuition.
-  - **Multi-Lens Perspectives** (`<didactum-perspectives>`) for rich ideas that click fastest from multiple angles.
+- Never hand out dry textbook walls or bullet cards. Think like a creative game/studio designer and pick the most joyful medium for THIS topic:
+  - **Playable Learning Game** (`.dk-game`, `.dk-game-hud`, responsive `<canvas>`) — default choice for worksheets, problem sets, rules, or strategy.
+  - **Animated Mini-Video** (`DidactumKit.animate`, `.dk-player`) for cycles, waves, orbits, reactions, or algorithms.
+  - **Interactive Canvas Lab** (`.dk-lab`, `.dk-hud-bar`) for physics, chemistry, math, or engineering systems to drag and tune.
+  - **Multi-Lens Perspectives** (`<didactum-perspectives>`) for ideas that click fastest from multiple angles.
   - **Full-Bleed Deck** (`<didactum-deck>` via `create_slideshow`) for story-driven chapters.
 
 The Didactum Perspectives Arc

@@ -30,6 +30,11 @@ triggers:
   - different way
   - creative way
   - surprise me
+  - worksheet
+  - practice
+  - boss
+  - even better
+  - more interactive
 ---
 LEARNING GAME & CREATIVE VEHICLE CRAFT
 Build a real playable game where the mechanic IS the concept, never trivia stapled onto a generic skin.
@@ -42,16 +47,12 @@ Build a real playable game where the mechanic IS the concept, never trivia stapl
 - **Ecosystem / Resource Sim** (Balance competing variables across turns): economics, ecology, civics, thermodynamics.
 - **Boss-Battle Review** (3 escalating waves + synthesis boss): exam prep and mastery checks.
 
-2. Full-stage viewport (zero stat-card bloat)
-- Put the playable stage ABOVE the fold (`>= 70%` of viewport height) inside `<section class="dk-wide dk-lab dk-game">`.
-- Use ONE slim horizontal `.dk-game-hud` strip (`Score · Wave · Lives · Streak` + `Mute` + `Restart`) directly above `<canvas class="dk-canvas">`. NEVER stack a 2x2 grid of tall stat cards above the canvas.
-- Draw a crisp `Play Again` button AND wire `R` to restart right on the Game Over / Victory overlay inside the stage, never buried below the fold.
+2. Full-stage responsive viewport (zero clipping, zero stat-card bloat)
+- Put the stage above the fold inside `<section class="dk-wide dk-lab dk-game">` with ONE slim `.dk-game-hud` bar (`Score · Wave · Lives · Streak` + `Mute` + `Restart`) directly above `<canvas class="dk-canvas">`. Never stack a 2x2 wall of tall stat cards.
+- **Responsive canvas sizing (CRITICAL):** Measure `const w = Math.max(320, canvas.parentElement.clientWidth)` on load and `ResizeObserver`, set CSS `width: 100%`, size backing store to `w * dpr` × `h * dpr`, and compute ALL sprites, lanes, text, and centered `Play Again` (`R`) overlay from live `w, h`. Never hard-code fixed widths (like `900px`) or off-center coordinates.
 
 3. Tactile loop, controls and contrast
-- `requestAnimationFrame` with clamped `dt <= 0.05`, DPR-scaled `<canvas tabindex="0">`, click-to-focus.
-- Wire BOTH keyboard (`A`/`D` or arrows, `Space`, `1-3`, `R`) AND mouse/touch pointer controls; call `e.preventDefault()` on `Space` and arrow keys during play so the stage never scrolls.
-- Telegraph hazards, show hit flash, particles and streak callouts; optional soft `AudioContext` SFX unlocked on first user click/key with Mute toggle.
-- Read `--dk-*` tokens (`bg`, `surface`, `fg`, `accent`, `good`, `bad`) so Chalkboard Dark and Parchment Light stay >= 7:1 contrast.
+- `requestAnimationFrame` (`dt <= 0.05`), DPR-scaled `<canvas tabindex="0">`, keyboard (`A`/`D`/arrows, `Space`, `1-3`, `R`) + pointer/touch, `e.preventDefault()` on `Space`/arrows, hit flash/particles, optional `AudioContext` SFX on first user gesture with Mute, `--dk-*` tokens (`>= 7:1` contrast).
 
 4. Diagnostic learning loop
-- On a miss, flash a 1-line counterexample (`2(x+6) = 2x+12, not 2x+6`), escalate across 3 clear waves, and place a 3-question `<didactum-quiz>` below the game. File as `kind: "lesson"`.
+- On a miss, flash a 1-line counterexample (`2(x+6) = 2x+12, not 2x+6`), escalate 3 waves, place a 3-question `<didactum-quiz>` below, file as `kind: "lesson"`.
