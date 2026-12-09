@@ -432,6 +432,7 @@ base = argv[argv.index("--base-path") + 1]
 with open(os.path.join(base, "launches.jsonl"), "a") as f:
     f.write(json.dumps({"args": argv, "trust_env": os.environ.get("OMLX_TRUST_REMOTE_CODE"),
                         "ane": os.environ.get("OMLX_QWEN35_ANE_COMPILE_CACHE"),
+                        "ssd_backend": os.environ.get("OMLX_SSD_CACHE_BACKEND"),
                         "offline": os.environ.get("HF_HUB_OFFLINE")}) + "\n")
 class H(http.server.BaseHTTPRequestHandler):
     def reply(self, body):
@@ -489,6 +490,7 @@ async fn qwen4_requires_omlx_080_and_runs_with_trust_env_and_learner_cache() {
     let first = &launches(&base)[0];
     assert_eq!(first["trust_env"], Value::Null);
     assert_eq!(first["ane"], "1");
+    assert_eq!(first["ssd_backend"], "slab");
     assert_eq!(first["offline"], "1");
     let args: Vec<&str> = first["args"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
     assert!(!args.contains(&"--trust-remote-code"), "{args:?}");

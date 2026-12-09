@@ -825,6 +825,11 @@ impl OmlxSupervisor {
         }
         // Cache the Neural Engine compile of Qwen3.5-family vision towers across launches.
         command.env("OMLX_QWEN35_ANE_COMPILE_CACHE", "1");
+        // Use the 16 KiB-aligned F_NOCACHE slab SSD cache backend (faster cold prefix
+        // restore and zero Unified Buffer Cache bloat on 16/24 GB MacBook Airs; ignored
+        // harmlessly by older oMLX builds).
+        command.env("OMLX_SSD_CACHE_BACKEND", "slab");
+        reclaim_legacy_safetensors_cache(&config.base_dir.join("cache"));
         let help = serve_help(&binary.path).await;
         command.args(learner_cache_args(
             &help,
@@ -2029,6 +2034,37 @@ fn hot_cache_size(total_ram_gb: f64) -> &'static str {
     }
 }
 
+/// After an upgrade to the slab SSD cache backend, remove orphaned legacy
+/// per-block `.safetensors` shards (`0/`..`f/`) so upgraded Macs do not keep
+/// up to 20 GB of unreachable prefix files on disk.
+///
+/// Only runs once `kv_slab_index.sqlite` exists, leaving legacy caches intact
+/// for users still running an older oMLX build.
+pub(crate) fn reclaim_legacy_safetensors_cache(cache_dir: &Path) {
+    if !cache_dir.join("kv_slab_index.sqlite").is_file() {
+        return;
+    }
+    for shard in [
+        "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f",
+    ] {
+        let dir = cache_dir.join(shard);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if path.is_file()
+                && (name.ends_with(".safetensors") || name.ends_with(".safetensors.tmp"))
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        let _ = std::fs::remove_dir(&dir);
+    }
+}
+
 fn choose_port(host: &str, preferred: u16) -> Result<u16> {
     let host = match host {
         "0.0.0.0" | "::" => Ipv4Addr::LOCALHOST.to_string(),
@@ -2173,5 +2209,37 @@ mod learner_tests {
         assert!(args("usage: omlx serve [--host HOST] [--port PORT]", 64.0).is_empty());
         // A flag named only as a prefix of another is not support.
         assert!(args("--hot-cache-max-size-mb N", 64.0).is_empty());
+    }
+
+    #[test]
+    fn reclaim_legacy_safetensors_cache_waits_until_slab_index_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        std::fs::create_dir_all(cache.join("0")).unwrap();
+        std::fs::create_dir_all(cache.join("a")).unwrap();
+        let legacy_a = cache.join("0/deadbeef.safetensors");
+        let legacy_tmp = cache.join("a/partial.safetensors.tmp");
+        let keep_note = cache.join("a/keep.txt");
+        std::fs::write(&legacy_a, b"old").unwrap();
+        std::fs::write(&legacy_tmp, b"tmp").unwrap();
+        std::fs::write(&keep_note, b"keep").unwrap();
+
+        // Without kv_slab_index.sqlite, older oMLX caches stay completely intact.
+        reclaim_legacy_safetensors_cache(&cache);
+        assert!(legacy_a.is_file());
+        assert!(legacy_tmp.is_file());
+
+        // Once the slab store has initialized, stale legacy shards are reclaimed.
+        let slab_index = cache.join("kv_slab_index.sqlite");
+        let slab_bin = cache.join("kv_slab.bin");
+        std::fs::write(&slab_index, b"sqlite").unwrap();
+        std::fs::write(&slab_bin, b"slab").unwrap();
+        reclaim_legacy_safetensors_cache(&cache);
+        assert!(!legacy_a.exists());
+        assert!(!legacy_tmp.exists());
+        assert!(!cache.join("0").exists());
+        assert!(keep_note.is_file());
+        assert!(slab_index.is_file());
+        assert!(slab_bin.is_file());
     }
 }
