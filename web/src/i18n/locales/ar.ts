@@ -303,6 +303,7 @@ export const ar: Messages = {
   'update.whenAway': 'يُثبَّت عند الإغلاق أو الابتعاد',
   'update.restarting': 'جارٍ إعادة التشغيل…',
   'update.restart': 'إعادة التشغيل الآن',
+  'update.openInstaller': 'فتح المثبّت',
 
   'kiosk.title': 'وضع الكشك',
   'kiosk.unlockTitle': 'فتح قفل وضع الكشك',

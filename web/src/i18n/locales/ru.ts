@@ -303,6 +303,7 @@ export const ru: Messages = {
   'update.whenAway': 'Установится при выходе или в перерыве',
   'update.restarting': 'Перезапуск…',
   'update.restart': 'Перезапустить сейчас',
+  'update.openInstaller': 'Открыть установщик',
 
   'kiosk.title': 'Режим киоска',
   'kiosk.unlockTitle': 'Разблокировать режим киоска',

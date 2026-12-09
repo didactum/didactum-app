@@ -301,6 +301,7 @@ export const fr: Messages = {
   'update.whenAway': 'S’installe à la fermeture ou pendant une pause',
   'update.restarting': 'Redémarrage…',
   'update.restart': 'Redémarrer maintenant',
+  'update.openInstaller': 'Ouvrir le programme d’installation',
 
   'kiosk.title': 'Mode kiosque',
   'kiosk.unlockTitle': 'Déverrouiller le mode kiosque',

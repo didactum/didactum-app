@@ -301,6 +301,7 @@ export const ja: Messages = {
   'update.whenAway': '終了時や離席中にインストールされます',
   'update.restarting': '再起動中…',
   'update.restart': '今すぐ再起動',
+  'update.openInstaller': 'インストーラーを開く',
 
   'kiosk.title': 'キオスクモード',
   'kiosk.unlockTitle': 'キオスクモードを解除',

@@ -301,6 +301,7 @@ export const es: Messages = {
   'update.whenAway': 'Se instala al salir o cuando te ausentes',
   'update.restarting': 'Reiniciando…',
   'update.restart': 'Reiniciar ahora',
+  'update.openInstaller': 'Abrir instalador',
 
   'kiosk.title': 'Modo quiosco',
   'kiosk.unlockTitle': 'Desbloquear el modo quiosco',

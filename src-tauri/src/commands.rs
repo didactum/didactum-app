@@ -99,6 +99,7 @@ pub async fn dispatch_command(
         "app_update_check" => cmd_app_update_check(state).await,
         "app_update_stage" => cmd_app_update_stage(state).await,
         "app_update_apply" => cmd_app_update_apply(state).await,
+        "app_update_open_installer" => cmd_app_update_open_installer(state).await,
         "app_update_set_source" => cmd_app_update_set_source(state, args).await,
         "app_update_set_channel" => cmd_app_update_set_channel(state, args).await,
         "app_update_resume" => Ok(json!({ "conversationId": state.take_resume_conversation() })),
@@ -1112,6 +1113,27 @@ pub fn apply_live_hot_update(
         notes: activated.notes.clone(),
     });
     Ok(activated)
+}
+
+/// Open the verified fallback disk image held by `Updater` (`Phase::Installer`) in Finder.
+async fn cmd_app_update_open_installer(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    refuse_while_kiosk_locked(state)?;
+    let path = state
+        .updater
+        .installer_path()
+        .filter(|p| p.is_file())
+        .ok_or_else(|| ApiError::not_found("no verified installer disk image is saved"))?;
+    let status = tokio::process::Command::new("/usr/bin/open")
+        .arg(&path)
+        .status()
+        .await
+        .map_err(|e| ApiError::internal(format!("could not open installer: {e}")))?;
+    if !status.success() {
+        return Err(ApiError::internal(format!(
+            "open installer exited with {status}"
+        )));
+    }
+    Ok(json!({ "opened": true, "path": path.display().to_string() }))
 }
 
 /// Applies the staged update.
@@ -3843,6 +3865,13 @@ pub async fn app_update_apply(
         app.exit(0);
     }
     Ok(result)
+}
+
+#[tauri::command]
+pub async fn app_update_open_installer(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Value, ApiError> {
+    dispatch_command(&state, "app_update_open_installer", json!({})).await
 }
 
 #[tauri::command]
