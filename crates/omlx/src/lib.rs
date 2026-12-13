@@ -12,13 +12,16 @@ mod process;
 pub mod remote;
 pub mod supervisor;
 
-pub use catalog::{import_local_model_dir, model_catalog, model_family, model_short_name};
+pub use catalog::{
+    import_local_model_dir, model_catalog, model_catalog_with_pressure, model_family,
+    model_short_name,
+};
 pub use discover::{
     api_keys_in_home, discover_running_omlx, env_configured_server, local_api_keys,
     probe_candidates, DiscoveredServer, DiscoveryCandidate,
 };
 pub use error::{OmlxError, Result};
-pub use hardware::{classify_hardware, probe_hardware};
+pub use hardware::{classify_hardware, memory_pressure, probe_hardware, swap_used_mb};
 pub use http::{post_json, PostOutcome};
 pub use installer::{
     compare_versions, detect_omlx_binary, detect_omlx_version, DetectedBinary, OmlxInstaller,

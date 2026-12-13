@@ -355,7 +355,12 @@ async fn cmd_omlx_status(state: &Arc<AppState>) -> Result<Value, ApiError> {
 fn cmd_omlx_models(state: &Arc<AppState>) -> Result<Value, ApiError> {
     let status = state.omlx.status();
     let external = state.omlx.is_external();
-    let mut models = omlx::model_catalog(&status.hardware, &state.models_dir);
+    let mut models = omlx::model_catalog_with_pressure(
+        &status.hardware,
+        &state.models_dir,
+        omlx::swap_used_mb(),
+        omlx::memory_pressure(),
+    );
 
     // When connected to an externally managed oMLX server, weights sitting in Didactum's
     // private models_dir are NOT automatically visible to that external server — only mark

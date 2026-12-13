@@ -468,10 +468,29 @@ impl OmlxSupervisor {
     /// Seed an auto-discovered local oMLX server found at startup.
     ///
     /// Unlike `OmlxConfig::external_base_url`, a discovered server can be detached
-    /// automatically if it goes down or if the user switches to a model stored only
-    /// in Didactum's own models folder.
+    /// automatically if it goes down, if the user switches to a model stored only
+    /// in Didactum's own models folder, or if Didactum has a newer managed oMLX
+    /// installed locally.
     pub fn with_discovered_server(self, server: DiscoveredServer) -> Self {
-        self.state().discovered = Some(server);
+        if let Some(managed_ver) = self.managed_binary_version() {
+            if is_stale_discovered_version(server.version.as_deref(), Some(&managed_ver)) {
+                tracing::info!(
+                    base_url = %server.base_url,
+                    external_version = ?server.version,
+                    managed_version = %managed_ver,
+                    "ignoring stale auto-discovered external oMLX in favor of newer Didactum-managed engine"
+                );
+                self.state().prefer_managed = true;
+                return self;
+            }
+        }
+        {
+            let mut state = self.state();
+            if state.external_version.is_none() {
+                state.external_version = server.version.clone();
+            }
+            state.discovered = Some(server);
+        }
         self
     }
 
@@ -636,6 +655,14 @@ impl OmlxSupervisor {
             base_url: self.base_url()?,
             api_key: self.api_key(),
         })
+    }
+
+    fn managed_binary_version(&self) -> Option<String> {
+        let binary = self.binary()?;
+        if !matches!(binary.source, "didactum-app" | "didactum-venv" | "override") {
+            return None;
+        }
+        detect_omlx_version_cached(&binary.path).or_else(|| detect_omlx_version(&binary.path))
     }
 
     fn binary(&self) -> Option<DetectedBinary> {
@@ -956,6 +983,11 @@ impl OmlxSupervisor {
             self.binary()
                 .and_then(|b| detect_omlx_version_cached(&b.path))
         };
+        let managed_version = if external && !configured_external {
+            self.managed_binary_version()
+        } else {
+            None
+        };
         let mut state = self.state();
         if state.generation != generation {
             return;
@@ -968,6 +1000,23 @@ impl OmlxSupervisor {
                 default_model,
                 version,
             } => {
+                if external
+                    && !configured_external
+                    && state.discovered.is_some()
+                    && is_stale_discovered_version(version.as_deref(), managed_version.as_deref())
+                {
+                    tracing::info!(
+                        external_version = ?version,
+                        managed_version = ?managed_version,
+                        "detaching stale auto-discovered external oMLX in favor of newer Didactum-managed engine"
+                    );
+                    state.discovered = None;
+                    state.external_version = None;
+                    state.prefer_managed = true;
+                    state.clear_server();
+                    state.last_error = None;
+                    return;
+                }
                 health_default_model = default_model;
                 if external && version.is_some() {
                     state.external_version = version;
@@ -1086,6 +1135,18 @@ impl OmlxSupervisor {
         let Some(server) = found else {
             return false;
         };
+        if let Some(managed_ver) = self.managed_binary_version() {
+            if is_stale_discovered_version(server.version.as_deref(), Some(&managed_ver)) {
+                tracing::info!(
+                    base_url = %server.base_url,
+                    external_version = ?server.version,
+                    managed_version = %managed_ver,
+                    "skipping stale auto-discovered external oMLX in favor of newer Didactum-managed engine"
+                );
+                self.state().prefer_managed = true;
+                return false;
+            }
+        }
         let mut state = self.state();
         if self.configured_external_url().is_some()
             || state.discovered.is_some()
@@ -1093,6 +1154,9 @@ impl OmlxSupervisor {
             || state.prefer_managed
         {
             return false;
+        }
+        if state.external_version.is_none() {
+            state.external_version = server.version.clone();
         }
         state.discovered = Some(server);
         state.last_error = None;
@@ -2248,15 +2312,47 @@ fn extract_parenthesized_sizes(detail: &str) -> Vec<String> {
     sizes
 }
 
+/// True when an auto-discovered external oMLX server reports a version strictly older
+/// than Didactum's own locally installed managed engine.
+pub(crate) fn is_stale_discovered_version(
+    discovered_version: Option<&str>,
+    managed_version: Option<&str>,
+) -> bool {
+    match (discovered_version, managed_version) {
+        (Some(ext), Some(managed)) => compare_versions(ext, managed) == Ordering::Less,
+        _ => false,
+    }
+}
+
+fn parse_size_gb(formatted: &str) -> Option<f64> {
+    let trimmed = formatted.trim();
+    if let Some(gb) = trimmed.strip_suffix(" GB") {
+        gb.trim().parse::<f64>().ok()
+    } else if let Some(mb) = trimmed.strip_suffix(" MB") {
+        mb.trim().parse::<f64>().ok().map(|v| v / 1024.0)
+    } else {
+        None
+    }
+}
+
 /// Translate oMLX's raw HTTP 507 memory-guard detail into a clear, jargon-free message for learners.
 fn friendly_oom_message(model_id: &str, detail: &str) -> String {
     let display = model_id.rsplit('/').next().unwrap_or(model_id);
     let sizes = extract_parenthesized_sizes(detail);
+    let is_ultra_compact = display.to_ascii_lowercase().contains("qwen3.5-4b");
     if sizes.len() >= 2 {
-        format!(
-            "not enough memory to load {display} (needs {}, {} available). Close other apps or choose a smaller model.",
-            sizes[0], sizes[1]
-        )
+        let low_headroom = parse_size_gb(&sizes[1]).is_some_and(|gb| gb < 5.0);
+        if low_headroom && !is_ultra_compact {
+            format!(
+                "not enough memory to load {display} (needs {}, {} available). Close other apps or try Qwen 3.5 4B (3.1 GB).",
+                sizes[0], sizes[1]
+            )
+        } else {
+            format!(
+                "not enough memory to load {display} (needs {}, {} available). Close other apps or choose a smaller model.",
+                sizes[0], sizes[1]
+            )
+        }
     } else {
         format!(
             "not enough memory to load {display}. Close other apps or choose a smaller model."
@@ -2388,5 +2484,22 @@ mod learner_tests {
             fallback,
             "not enough memory to load Qwen4-35B-A3B-oQ4e-mtp. Close other apps or choose a smaller model."
         );
+
+        let compact_raw = "Model 'gemma-4-12B-it-MLX-4bit' (6.59GB) does not fit under the dynamic memory ceiling (1.61GB). Close other apps to free RAM";
+        let compact_msg = friendly_oom_message("lmstudio-community/gemma-4-12B-it-MLX-4bit", compact_raw);
+        assert_eq!(
+            compact_msg,
+            "not enough memory to load gemma-4-12B-it-MLX-4bit (needs 6.6 GB, 1.6 GB available). Close other apps or try Qwen 3.5 4B (3.1 GB)."
+        );
+    }
+
+    #[test]
+    fn stale_discovered_version_compares_semver_cleanly() {
+        assert!(is_stale_discovered_version(Some("0.8.5"), Some("0.8.6.4")));
+        assert!(is_stale_discovered_version(Some("0.8.6.2"), Some("0.8.6.4")));
+        assert!(!is_stale_discovered_version(Some("0.8.6.4"), Some("0.8.6.4")));
+        assert!(!is_stale_discovered_version(Some("0.9.0"), Some("0.8.6.4")));
+        assert!(!is_stale_discovered_version(None, Some("0.8.6.4")));
+        assert!(!is_stale_discovered_version(Some("0.8.5"), None));
     }
 }
