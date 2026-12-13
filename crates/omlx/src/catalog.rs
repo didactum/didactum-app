@@ -13,9 +13,16 @@ use crate::hardware::{free_disk_bytes, TIER_BALANCED, TIER_COMPACT, TIER_HIGH, T
 
 /// RAM bracket edges (GiB). A "24 GB" Mac reports 24.0; the half-gigabyte slack keeps a
 /// machine that reports a hair under its marketing size in its own bracket.
+const BRACKET_16: f64 = 15.5;
 const BRACKET_24: f64 = 23.5;
 const BRACKET_36: f64 = 35.5;
 const BRACKET_48: f64 = 47.5;
+
+/// Swap usage threshold (MB) above which 16 GB compact Macs are likely to hit HTTP 507
+/// on 6+ GB models unless the learner closes other apps or picks the 3.1 GB model.
+pub const COMPACT_HIGH_SWAP_MB: u64 = 2048;
+/// Repo id of the ultra-compact 4-bit VLM recommended for 8 GB Macs and swap-constrained 16 GB Macs.
+pub const ULTRA_COMPACT_REPO_ID: &str = "mlx-community/Qwen3.5-4B-MLX-4bit";
 
 pub const GEMMA4_FAMILY: &str = "gemma4";
 pub const QWEN_FAMILY: &str = "qwen";
@@ -95,8 +102,18 @@ pub struct CatalogEntry {
     pub max_recommend_ram_gb: f64,
 }
 
-/// Repository ids and sizes were checked against huggingface.co on 2026-11-29 / 2026-12-06.
-pub const INKLING_CATALOG: [CatalogEntry; 6] = [
+/// Repository ids and sizes were checked against huggingface.co on 2026-11-29 / 2026-12-12.
+pub const INKLING_CATALOG: [CatalogEntry; 7] = [
+    CatalogEntry {
+        tier: TIER_COMPACT,
+        family: QWEN_FAMILY,
+        repo_id: ULTRA_COMPACT_REPO_ID,
+        display_name: "Qwen 3.5 4B · Ultra-Compact (4-bit)",
+        size_gb: 3.06,
+        min_ram_gb: 8,
+        min_recommend_ram_gb: 0.0,
+        max_recommend_ram_gb: BRACKET_16,
+    },
     CatalogEntry {
         tier: TIER_COMPACT,
         family: GEMMA4_FAMILY,
@@ -104,7 +121,7 @@ pub const INKLING_CATALOG: [CatalogEntry; 6] = [
         display_name: "Gemma 4 12B · Compact (4-bit)",
         size_gb: 6.77,
         min_ram_gb: 16,
-        min_recommend_ram_gb: 0.0,
+        min_recommend_ram_gb: BRACKET_16,
         max_recommend_ram_gb: BRACKET_24,
     },
     CatalogEntry {
@@ -174,8 +191,28 @@ pub struct LocalModel {
 /// Catalog entries (marked installed when present on disk) followed by any other
 /// local MLX model folders.
 pub fn model_catalog(hw: &HardwareProfile, models_dir: &Path) -> Vec<ModelCatalogItem> {
+    model_catalog_with_pressure(hw, models_dir, None, None)
+}
+
+/// Catalog entries annotated with live macOS swap / memory-pressure awareness.
+///
+/// On a 16 GB compact Mac experiencing heavy swap usage (`>= 2 GiB`) or non-normal
+/// memory pressure, 6+ GB models routinely trip oMLX's dynamic memory guard (HTTP 507)
+/// on load; warn before download and steer unloaded hosts toward Qwen 3.5 4B (3.1 GB).
+pub fn model_catalog_with_pressure(
+    hw: &HardwareProfile,
+    models_dir: &Path,
+    swap_used_mb: Option<u64>,
+    memory_pressure: Option<&str>,
+) -> Vec<ModelCatalogItem> {
     let mut local = scan_models_dir(models_dir);
     let mut items = Vec::with_capacity(INKLING_CATALOG.len() + local.len());
+    let compact_constrained = is_compact_memory_constrained(hw, swap_used_mb, memory_pressure);
+    let gemma4_installed = local.iter().any(|m| {
+        m.id == "gemma-4-12B-it-MLX-4bit"
+            || m.relative == "lmstudio-community/gemma-4-12B-it-MLX-4bit"
+    });
+    let prefer_ultra_compact = compact_constrained && !gemma4_installed;
 
     for entry in INKLING_CATALOG {
         let name = entry.repo_id.rsplit('/').next().unwrap_or(entry.repo_id);
@@ -183,10 +220,15 @@ pub fn model_catalog(hw: &HardwareProfile, models_dir: &Path) -> Vec<ModelCatalo
             .iter()
             .position(|m| m.id == name && (m.relative == name || m.relative == entry.repo_id))
             .map(|index| local.remove(index));
-        let recommended = hw.tier != TIER_UNSUPPORTED
-            && entry.max_recommend_ram_gb > entry.min_recommend_ram_gb
-            && hw.total_ram_gb >= entry.min_recommend_ram_gb
-            && hw.total_ram_gb < entry.max_recommend_ram_gb;
+        let recommended = if hw.tier == TIER_UNSUPPORTED {
+            false
+        } else if prefer_ultra_compact {
+            entry.repo_id == ULTRA_COMPACT_REPO_ID
+        } else {
+            entry.max_recommend_ram_gb > entry.min_recommend_ram_gb
+                && hw.total_ram_gb >= entry.min_recommend_ram_gb
+                && hw.total_ram_gb < entry.max_recommend_ram_gb
+        };
         items.push(ModelCatalogItem {
             id: name.to_string(),
             display_name: entry.display_name.to_string(),
@@ -202,6 +244,8 @@ pub fn model_catalog(hw: &HardwareProfile, models_dir: &Path) -> Vec<ModelCatalo
                 entry.min_ram_gb,
                 recommended,
                 found.is_some(),
+                swap_used_mb,
+                memory_pressure,
             ),
             installed: found.is_some(),
             local_path: found.map(|m| m.path.display().to_string()),
@@ -214,10 +258,31 @@ pub fn model_catalog(hw: &HardwareProfile, models_dir: &Path) -> Vec<ModelCatalo
             continue;
         }
         let mut item = local_item(&model);
-        item.fit_label = fit_label(hw, item.size_gb, item.min_ram_gb, false, true);
+        item.fit_label = fit_label(
+            hw,
+            item.size_gb,
+            item.min_ram_gb,
+            false,
+            true,
+            swap_used_mb,
+            memory_pressure,
+        );
         items.push(item);
     }
     items
+}
+
+fn is_compact_memory_constrained(
+    hw: &HardwareProfile,
+    swap_used_mb: Option<u64>,
+    memory_pressure: Option<&str>,
+) -> bool {
+    if hw.tier != TIER_COMPACT {
+        return false;
+    }
+    let high_swap = swap_used_mb.is_some_and(|mb| mb >= COMPACT_HIGH_SWAP_MB);
+    let high_pressure = matches!(memory_pressure, Some("warn" | "critical"));
+    high_swap || high_pressure
 }
 
 fn local_item(model: &LocalModel) -> ModelCatalogItem {
@@ -256,13 +321,26 @@ fn fit_label(
     min_ram_gb: u32,
     recommended: bool,
     installed: bool,
+    swap_used_mb: Option<u64>,
+    memory_pressure: Option<&str>,
 ) -> String {
     if hw.tier == TIER_UNSUPPORTED {
         return "Needs an Apple Silicon Mac on macOS 15 or later".to_string();
     }
     let short_of_ram = hw.total_ram_gb + 0.5 < f64::from(min_ram_gb);
     let budget_gb = hw.recommended_ram_budget_gb * (1u64 << 30) as f64 / 1e9;
-    let mut label = if recommended && short_of_ram {
+    let compact_constrained = is_compact_memory_constrained(hw, swap_used_mb, memory_pressure);
+    let mut label = if !installed && compact_constrained && size_gb >= 5.0 {
+        if let Some(mb) = swap_used_mb.filter(|mb| *mb >= COMPACT_HIGH_SWAP_MB) {
+            format!(
+                "Tight right now ({:.1} GB swap in use): close other apps or try Qwen 3.5 4B (3.1 GB)",
+                mb as f64 / 1024.0
+            )
+        } else {
+            "Tight right now (high memory pressure): close other apps or try Qwen 3.5 4B (3.1 GB)"
+                .to_string()
+        }
+    } else if recommended && short_of_ram {
         format!("Best option here, but tight below {min_ram_gb} GB RAM")
     } else if recommended {
         "Recommended for your Mac".to_string()

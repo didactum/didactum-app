@@ -21,6 +21,8 @@ pub struct DiscoveredServer {
     /// The key the server accepted, or the first candidate when it accepted none.
     pub api_key: Option<String>,
     pub source: String,
+    /// Server version reported by `/health`, when available.
+    pub version: Option<String>,
 }
 
 impl std::fmt::Debug for DiscoveredServer {
@@ -29,6 +31,7 @@ impl std::fmt::Debug for DiscoveredServer {
             .field("base_url", &self.base_url)
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .field("source", &self.source)
+            .field("version", &self.version)
             .finish()
     }
 }
@@ -101,12 +104,13 @@ pub async fn probe_candidates(candidates: &[DiscoveryCandidate]) -> Option<Disco
             base_url: base_url.clone(),
             api_key: cand.api_keys.first().cloned(),
         };
-        if looks_like_omlx(&server).await {
+        if let Some(version) = probe_omlx_endpoint(&server).await {
             let api_key = accepted_api_key(&base_url, &cand.api_keys).await;
             return Some(DiscoveredServer {
                 base_url,
                 api_key,
                 source: cand.source.clone(),
+                version,
             });
         }
     }
@@ -201,6 +205,7 @@ pub fn env_configured_server() -> Option<DiscoveredServer> {
                     base_url,
                     api_key,
                     source: source.to_string(),
+                    version: None,
                 });
             }
         }
@@ -231,15 +236,20 @@ fn normalize_base_url(raw: &str) -> String {
 
 /// Verify that an HTTP server on a candidate port actually speaks the oMLX /
 /// OpenAI models protocol (prevents false positives on unrelated local dev servers).
-async fn looks_like_omlx(server: &Server) -> bool {
+/// Returns `Some(version)` when recognized, where `version` is the `/health` version string if present.
+async fn probe_omlx_endpoint(server: &Server) -> Option<Option<String>> {
     let mut checked_openai_models = false;
-    // 1. Check `/health` first (fast and exposes `engine_pool` / `default_model` / `loading`).
+    // 1. Check `/health` first (fast and exposes `engine_pool` / `default_model` / `loading` / `version`).
     if let Ok((status, body)) = server
         .call_within(Method::GET, "/health", None, PROBE_TIMEOUT)
         .await
     {
+        let version = body
+            .get("version")
+            .and_then(Value::as_str)
+            .and_then(crate::installer::extract_semver);
         if is_omlx_health(status, &body) {
-            return true;
+            return Some(version);
         }
         // A generic `{ "status": "ok" }` might be another service; confirm via `/v1/models`.
         if status == 200 {
@@ -249,7 +259,7 @@ async fn looks_like_omlx(server: &Server) -> bool {
                 .await
             {
                 if is_openai_models_list(&models) {
-                    return true;
+                    return Some(version);
                 }
             }
         }
@@ -261,7 +271,7 @@ async fn looks_like_omlx(server: &Server) -> bool {
         .await
     {
         if body.get("models").and_then(Value::as_array).is_some() {
-            return true;
+            return Some(None);
         }
     }
     if !checked_openai_models {
@@ -270,12 +280,12 @@ async fn looks_like_omlx(server: &Server) -> bool {
             .await
         {
             if is_openai_models_list(&body) {
-                return true;
+                return Some(None);
             }
         }
     }
 
-    false
+    None
 }
 
 fn is_omlx_health(status: u16, body: &Value) -> bool {

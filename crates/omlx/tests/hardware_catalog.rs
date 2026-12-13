@@ -1,8 +1,8 @@
 use std::path::Path;
 
 use omlx::{
-    classify_hardware, import_local_model_dir, model_catalog, model_family, model_short_name,
-    OmlxError,
+    classify_hardware, import_local_model_dir, model_catalog, model_catalog_with_pressure,
+    model_family, model_short_name, OmlxError,
 };
 
 const GIB: u64 = 1 << 30;
@@ -11,6 +11,7 @@ const GIB: u64 = 1 << 30;
 fn every_ram_bracket_recommends_exactly_one_model() {
     let empty = tempfile::tempdir().unwrap();
     for (ram, expected) in [
+        (8, vec!["mlx-community/Qwen3.5-4B-MLX-4bit"]),
         (16, vec!["lmstudio-community/gemma-4-12B-it-MLX-4bit"]),
         (18, vec!["lmstudio-community/gemma-4-12B-it-MLX-4bit"]),
         (24, vec!["mlx-community/Inkling-2-Mini-oQ4e-mtp"]),
@@ -22,7 +23,7 @@ fn every_ram_bracket_recommends_exactly_one_model() {
     ] {
         let hw = classify_hardware("arm64", "26.1", ram * GIB, Some(0), 500 * GIB);
         let catalog = model_catalog(&hw, empty.path());
-        assert_eq!(catalog.len(), 6, "catalog must expose all 6 models");
+        assert_eq!(catalog.len(), 7, "catalog must expose all 7 models");
         let recommended: Vec<String> = catalog
             .iter()
             .filter(|m| m.recommended_for_host)
@@ -33,6 +34,16 @@ fn every_ram_bracket_recommends_exactly_one_model() {
             hw.recommended_ram_budget_gb,
             (ram as f64 * 6.5).round() / 10.0
         );
+        let qwen4b = catalog
+            .iter()
+            .find(|m| m.repo_id == "mlx-community/Qwen3.5-4B-MLX-4bit")
+            .expect("Qwen 3.5 4B must be in catalog");
+        assert_eq!(qwen4b.family, "qwen");
+        assert_eq!(qwen4b.size_gb, 3.06);
+        assert_eq!(qwen4b.min_ram_gb, 8);
+        assert!(qwen4b.supports_vision);
+        assert_eq!(qwen4b.recommended_for_host, ram < 16);
+
         let gemma4 = catalog
             .iter()
             .find(|m| m.repo_id == "lmstudio-community/gemma-4-12B-it-MLX-4bit")
@@ -41,7 +52,7 @@ fn every_ram_bracket_recommends_exactly_one_model() {
         assert_eq!(gemma4.size_gb, 6.77);
         assert_eq!(gemma4.min_ram_gb, 16);
         assert!(gemma4.supports_vision);
-        assert_eq!(gemma4.recommended_for_host, ram < 24);
+        assert_eq!(gemma4.recommended_for_host, (16..24).contains(&ram));
 
         let qwen35 = catalog
             .iter()
@@ -71,6 +82,39 @@ fn every_ram_bracket_recommends_exactly_one_model() {
     assert!(model_catalog(&intel, empty.path())
         .iter()
         .all(|m| !m.recommended_for_host));
+}
+
+#[test]
+fn compact_host_under_swap_pressure_recommends_ultra_compact_and_warns_before_download() {
+    let empty = tempfile::tempdir().unwrap();
+    let hw16 = classify_hardware("arm64", "27.0", 16 * GIB, Some(0), 90 * GIB);
+    let constrained = model_catalog_with_pressure(&hw16, empty.path(), Some(3802), Some("normal"));
+    let qwen4b = constrained
+        .iter()
+        .find(|m| m.repo_id == "mlx-community/Qwen3.5-4B-MLX-4bit")
+        .unwrap();
+    let gemma4 = constrained
+        .iter()
+        .find(|m| m.repo_id == "lmstudio-community/gemma-4-12B-it-MLX-4bit")
+        .unwrap();
+    let qwen9b = constrained
+        .iter()
+        .find(|m| m.repo_id == "mlx-community/Qwen3.5-9B-MLX-4bit")
+        .unwrap();
+    assert!(qwen4b.recommended_for_host);
+    assert!(!gemma4.recommended_for_host);
+    assert!(
+        gemma4.fit_label.contains("3.7 GB swap in use")
+            && gemma4.fit_label.contains("Qwen 3.5 4B"),
+        "got: {}",
+        gemma4.fit_label
+    );
+    assert!(
+        qwen9b.fit_label.contains("3.7 GB swap in use")
+            && qwen9b.fit_label.contains("Qwen 3.5 4B"),
+        "got: {}",
+        qwen9b.fit_label
+    );
 }
 
 #[test]

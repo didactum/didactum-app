@@ -1396,6 +1396,7 @@ async fn switching_to_didactum_local_model_detaches_discovered_external_and_star
         base_url: external.url.clone(),
         api_key: None,
         source: "external oMLX (port 8000)".into(),
+        version: None,
     };
     let sup = OmlxSupervisor::new(cfg)
         .with_timeouts(Duration::from_secs(30), Duration::from_millis(500))
@@ -1440,4 +1441,66 @@ async fn switching_to_didactum_local_model_detaches_discovered_external_and_star
         err.to_string().contains("Connected external oMLX has no model named"),
         "{err}"
     );
+}
+
+#[tokio::test]
+async fn stale_auto_discovered_external_omlx_is_ignored_when_newer_managed_binary_is_installed() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("omlx");
+    let models = dir.path().join("models");
+    let cli = base.join("oMLX.app/Contents/MacOS/omlx-cli");
+    std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+    write_plist(&base.join("oMLX.app"), "0.8.6.4");
+    script(&cli, LEARNER_MOCK_OMLX);
+
+    // Stale external oMLX 0.8.5 running on another port.
+    let stale_external = Server::start().await;
+    stale_external.json(
+        "/health",
+        json!({"status": "healthy", "version": "0.8.5", "default_model": "Inkling-2-Mini-4bit"}),
+    );
+    stale_external.json(
+        "/v1/models/status",
+        json!({"models": [{"id": "Inkling-2-Mini-4bit", "loaded": true}]}),
+    );
+
+    let mut cfg = OmlxConfig::new(&base, &models);
+    cfg.port = 0;
+    cfg.auto_discover = true;
+    let discovered = omlx::DiscoveredServer {
+        base_url: stale_external.url.clone(),
+        api_key: None,
+        source: "running oMLX (127.0.0.1:8000)".into(),
+        version: Some("0.8.5".into()),
+    };
+    let sup = OmlxSupervisor::new(cfg)
+        .with_timeouts(Duration::from_secs(30), Duration::from_millis(500))
+        .with_discovered_server(discovered)
+        .with_discovery_candidates(vec![omlx::DiscoveryCandidate {
+            base_url: stale_external.url.clone(),
+            source: "running oMLX (127.0.0.1:8000)".into(),
+            api_keys: vec![],
+        }]);
+
+    // Stale 0.8.5 external server is ignored at startup and not re-bound on refresh_health.
+    assert!(!sup.is_external());
+    let polled = sup.refresh_health().await;
+    assert!(!sup.is_external());
+    assert_ne!(polled.base_url.as_deref(), Some(stale_external.url.as_str()));
+
+    // Starting launches Didactum's newer managed 0.8.6.4 engine instead.
+    let started = sup.start().await.unwrap();
+    assert!(started.running);
+    assert_eq!(started.omlx_version.as_deref(), Some("0.8.6.4"));
+    assert_ne!(started.base_url.as_deref(), Some(stale_external.url.as_str()));
+    sup.stop().await.unwrap();
+
+    // Explicitly configured external URL is still respected even at 0.8.5.
+    let mut explicit_cfg = OmlxConfig::new(&base, &models);
+    explicit_cfg.external_base_url = Some(stale_external.url.clone());
+    let explicit_sup = OmlxSupervisor::new(explicit_cfg);
+    let explicit_status = explicit_sup.refresh_health().await;
+    assert!(explicit_sup.is_external());
+    assert!(explicit_status.running);
+    assert_eq!(explicit_status.omlx_version.as_deref(), Some("0.8.5"));
 }
