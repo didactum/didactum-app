@@ -784,19 +784,29 @@ fn extension_for_media_type(media_type: &str) -> &'static str {
     }
 }
 
+struct StagedAttachments {
+    dir: Option<PathBuf>,
+    files: Vec<(String, PathBuf)>,
+    allowed_reads: std::collections::HashSet<PathBuf>,
+}
+
 fn stage_agy_attachment_images(
     work_dir: &Path,
     images: &[tutor::ExternalImage],
-) -> Result<(Option<PathBuf>, Vec<(String, PathBuf)>, std::collections::HashSet<PathBuf>), String> {
+) -> Result<StagedAttachments, String> {
     if images.is_empty() {
-        return Ok((None, Vec::new(), std::collections::HashSet::new()));
+        return Ok(StagedAttachments {
+            dir: None,
+            files: Vec::new(),
+            allowed_reads: std::collections::HashSet::new(),
+        });
     }
     use base64::Engine as _;
     let att_dir = work_dir.join("attachments");
     std::fs::create_dir_all(&att_dir)
         .map_err(|e| format!("failed to create agy attachments dir: {e}"))?;
-    let mut staged = Vec::with_capacity(images.len());
-    let mut allowed = std::collections::HashSet::new();
+    let mut files = Vec::with_capacity(images.len());
+    let mut allowed_reads = std::collections::HashSet::new();
     for (idx, img) in images.iter().enumerate() {
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(img.base64_data.trim())
@@ -806,11 +816,15 @@ fn stage_agy_attachment_images(
         std::fs::write(&file_path, bytes)
             .map_err(|e| format!("failed to stage attachment image '{}': {e}", img.filename))?;
         let canonical = std::fs::canonicalize(&file_path).unwrap_or_else(|_| file_path.clone());
-        allowed.insert(file_path.clone());
-        allowed.insert(canonical.clone());
-        staged.push((img.filename.clone(), canonical));
+        allowed_reads.insert(file_path.clone());
+        allowed_reads.insert(canonical.clone());
+        files.push((img.filename.clone(), canonical));
     }
-    Ok((Some(att_dir), staged, allowed))
+    Ok(StagedAttachments {
+        dir: Some(att_dir),
+        files,
+        allowed_reads,
+    })
 }
 
 /// Builds the locked-down Layer 1 arguments passed to `agy`, resolving effort-suffixed models
@@ -917,10 +931,10 @@ where
     let work = TempWorkDir::create("agy").map_err(|e| {
         AgyChatError::ProcessFailed(format!("failed to create isolated agy workspace: {e}"))
     })?;
-    let (att_dir, staged_images, allowed_read_paths) =
-        stage_agy_attachment_images(work.path(), &req.images)
-            .map_err(AgyChatError::ProcessFailed)?;
-    let effective_prompt = if staged_images.is_empty() {
+    let staged = stage_agy_attachment_images(work.path(), &req.images)
+        .map_err(AgyChatError::ProcessFailed)?;
+    let allowed_read_paths = staged.allowed_reads;
+    let effective_prompt = if staged.files.is_empty() {
         req.prompt
     } else {
         let mut p = req.prompt;
@@ -928,12 +942,12 @@ where
         p.push_str(
             "Before answering, call `read_file` on each staged image below to visually read handwriting, diagrams, and equations directly (do NOT rely solely on OCR text):\n",
         );
-        for (label, path) in &staged_images {
+        for (label, path) in &staged.files {
             p.push_str(&format!("- {label}: {}\n", path.display()));
         }
         p
     };
-    let settings_json = build_kiosk_lockdown_settings(att_dir.as_deref());
+    let settings_json = build_kiosk_lockdown_settings(staged.dir.as_deref());
     let agy_args = build_agy_cli_args_with_settings(
         &req.model,
         &req.effort,
@@ -1641,11 +1655,11 @@ sleep 15
             media_type: "image/jpeg".into(),
             base64_data: base64::engine::general_purpose::STANDARD.encode(b"\xff\xd8\xff\xe0test"),
         };
-        let (att_dir, staged, allowed) =
-            stage_agy_attachment_images(tmp.path(), &[img]).expect("stage succeeds");
-        let att_dir = att_dir.expect("att dir created");
-        assert_eq!(staged.len(), 1);
-        let staged_path = &staged[0].1;
+        let staged = stage_agy_attachment_images(tmp.path(), &[img]).expect("stage succeeds");
+        let att_dir = staged.dir.expect("att dir created");
+        assert_eq!(staged.files.len(), 1);
+        let staged_path = &staged.files[0].1;
+        let allowed = staged.allowed_reads;
         assert!(staged_path.exists());
 
         let settings = build_kiosk_lockdown_settings(Some(&att_dir));
