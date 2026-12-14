@@ -506,6 +506,7 @@ function Studio(props: StudioProps) {
         airdropReceived: (arrival) =>
           setArrivals((all) => (all.some((a) => a.id === arrival.id) ? all : [...all, arrival])),
         airdropWarning: ({ message }) => notify(message, 'bad'),
+        phoneDropAttached: ({ attachment }) => chat.appendAttachment?.(attachment),
         castStatus: applyCastStatus,
         castFrame: () => {
           setCastFrameTick((n) => n + 1);
@@ -964,6 +965,7 @@ function Studio(props: StudioProps) {
               castActive={cast?.running === true}
               castDevice={cast?.connectedDevice}
               libraryEmpty={stats?.totalExplainers === 0}
+              phoneAttachAllowed={!(locked && !allowAirdrop)}
             />
             <div
               class="splitter"

@@ -156,6 +156,8 @@ pub async fn dispatch_command(
         "delete_conversation" => cmd_delete_conversation(state, args),
         "list_messages" => cmd_list_messages(state, args),
         "upload_attachment" => cmd_upload_attachment(state, args).await,
+        "phone_drop_start" => cmd_phone_drop_start(state, args).await,
+        "phone_drop_stop" => cmd_phone_drop_stop(state),
         "ingest_airdrop_file" => {
             let result = cmd_ingest_airdrop_file(state, args).await;
             if result.is_err() {
@@ -2422,6 +2424,19 @@ async fn store_attachment(
     mime_type: String,
     raw_bytes: Vec<u8>,
 ) -> Result<Value, ApiError> {
+    let record =
+        store_attachment_record(state, conversation_id, safe_filename, mime_type, raw_bytes)
+            .await?;
+    to_json(record)
+}
+
+pub(crate) async fn store_attachment_record(
+    state: &Arc<AppState>,
+    conversation_id: Option<String>,
+    safe_filename: String,
+    mime_type: String,
+    raw_bytes: Vec<u8>,
+) -> Result<protocol::AttachmentRecord, ApiError> {
     let blob_id = uuid::Uuid::new_v4().to_string();
     let blobs = state.blobs();
     let blob_id_clone = blob_id.clone();
@@ -2470,7 +2485,27 @@ async fn store_attachment(
         cache.insert(record.id.clone(), processed.image_data_uris);
     }
 
-    to_json(record)
+    Ok(record)
+}
+
+async fn cmd_phone_drop_start(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    if state.kiosk.is_active() && !state.kiosk.allow_airdrop() {
+        return Err(ApiError::new(
+            ErrorCode::Forbidden,
+            "Phone attach is turned off for this Kiosk session.",
+        ));
+    }
+    let conversation_id = opt_str(&args, "conversationId").map(str::to_string);
+    let session = state
+        .phone_drop
+        .start(Arc::clone(state), conversation_id)
+        .await?;
+    to_json(session)
+}
+
+fn cmd_phone_drop_stop(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    state.phone_drop.stop();
+    Ok(json!({ "ok": true }))
 }
 
 async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
@@ -2745,11 +2780,11 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                     .for_model(model.clone(), effort != "low");
                 let cancel_for_agy = cancel.clone();
                 let telemetry_state = Arc::clone(&bg_state);
-                tutor::run_external_turn_with_callbacks(
+                tutor::run_external_turn_multimodal(
                     req,
                     &host,
                     &turn_tx,
-                    move |system_prompt, user_prompt, on_event| async move {
+                    move |system_prompt, user_prompt, images, on_event| async move {
                         let prompt = format!("{system_prompt}{user_prompt}");
                         let refresh_state = Arc::clone(&telemetry_state);
                         run_cli_turn_with_reprobe(
@@ -2777,6 +2812,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                                     offline_mode: false,
                                     binary_path,
                                     available_raw_ids,
+                                    images: images.clone(),
                                 };
                                 let cancel = cancel_for_agy.clone();
                                 async move {
@@ -2803,11 +2839,11 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                     .for_model(format!("claude:{model}"), effort != "low");
                 let cancel_for_claude = cancel.clone();
                 let telemetry_state = Arc::clone(&bg_state);
-                tutor::run_external_turn_with_callbacks(
+                tutor::run_external_turn_multimodal(
                     req,
                     &host,
                     &turn_tx,
-                    move |system_prompt, user_prompt, on_event| async move {
+                    move |system_prompt, user_prompt, images, on_event| async move {
                         let trimmed_prompt = user_prompt.trim_start().to_string();
                         let refresh_state = Arc::clone(&telemetry_state);
                         run_cli_turn_with_reprobe(
@@ -2834,6 +2870,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                                         Some(r) => r.binary_path,
                                         None => binary_path.clone(),
                                     },
+                                    images: images.clone(),
                                 };
                                 let cancel = cancel_for_claude.clone();
                                 async move {
@@ -3537,7 +3574,7 @@ fn parse_rating(val: &Value) -> Result<FlashcardRating, ApiError> {
     ))
 }
 
-fn sanitize_filename(raw: &str) -> Result<String, ApiError> {
+pub(crate) fn sanitize_filename(raw: &str) -> Result<String, ApiError> {
     let base = Path::new(raw)
         .file_name()
         .and_then(|n| n.to_str())
@@ -3595,11 +3632,17 @@ fn build_processed_attachments(
         .iter()
         .zip(cached_uris)
         .map(|(rec, mut image_data_uris)| {
-            let kind = if rec.mime_type == "application/pdf"
-                || rec.filename.to_ascii_lowercase().ends_with(".pdf")
-            {
+            let lower_name = rec.filename.to_ascii_lowercase();
+            let kind = if rec.mime_type == "application/pdf" || lower_name.ends_with(".pdf") {
                 AttachmentKind::Pdf
-            } else if rec.mime_type.starts_with("image/") {
+            } else if rec.mime_type.starts_with("image/")
+                || lower_name.ends_with(".heic")
+                || lower_name.ends_with(".heif")
+                || lower_name.ends_with(".png")
+                || lower_name.ends_with(".jpg")
+                || lower_name.ends_with(".jpeg")
+                || lower_name.ends_with(".webp")
+            {
                 AttachmentKind::Image
             } else {
                 AttachmentKind::Text
@@ -4763,6 +4806,24 @@ pub async fn open_privacy_settings(
     pane: Option<String>,
 ) -> Result<Value, ApiError> {
     dispatch_command(&state, "open_privacy_settings", json!({ "pane": pane })).await
+}
+
+#[tauri::command]
+pub async fn phone_drop_start(
+    state: State<'_, Arc<AppState>>,
+    conversation_id: Option<String>,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "phone_drop_start",
+        json!({ "conversationId": conversation_id }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn phone_drop_stop(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "phone_drop_stop", json!({})).await
 }
 
 #[cfg(test)]

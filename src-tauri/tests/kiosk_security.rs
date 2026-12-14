@@ -496,6 +496,18 @@ fn airdrop_prompts_may_surface_over_the_lock_only_in_classroom_mode() {
     kiosk.set_allow_airdrop(false);
     assert!(!kiosk.allow_airdrop());
     assert_eq!(*pushed.lock().unwrap(), [true, false], "AppKit hears the current value and every change");
+
+    #[cfg(target_os = "macos")]
+    {
+        use didactum_desktop_lib::kiosk::native::window_level_for_airdrop;
+        let classroom_level = window_level_for_airdrop(true);
+        let exam_level = window_level_for_airdrop(false);
+        assert!(
+            classroom_level > 20 && classroom_level < 23,
+            "classroom kiosk level ({classroom_level}) must sit above Dock (20) and strictly below Notification Center (23)"
+        );
+        assert_eq!(exam_level, 23, "exam kiosk level stays at NSMainMenuWindowLevel - 1 (23)");
+    }
 }
 
 #[test]

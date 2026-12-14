@@ -2128,6 +2128,7 @@ async fn analyze_via_claude(
         effort: "low".to_string(),
         offline_mode: false,
         binary_path,
+        images: Vec::new(),
     };
     let resp = crate::claude_cli::stream_claude_chat_events(chat_req, &cancel, |_| {})
         .await
@@ -2163,6 +2164,7 @@ async fn analyze_via_agy(
         offline_mode: false,
         binary_path,
         available_raw_ids,
+        images: Vec::new(),
     };
     let resp = crate::agy::stream_agy_chat_events(chat_req, &cancel, |_| {})
         .await

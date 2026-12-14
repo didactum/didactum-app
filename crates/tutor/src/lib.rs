@@ -15,10 +15,11 @@ pub use client::{
     StreamTimeouts, StreamTiming, StreamUsage, ToolDefinition, ToolFunctionDef,
 };
 pub use engine::{
-    clear_text_only_endpoints, is_image_rejection_http_400, is_known_text_only_endpoint,
-    mark_text_only_endpoint, run_external_turn, run_external_turn_with_callbacks,
-    run_external_turn_with_system, strip_protocol_artifacts, ExplainerTagFilter, ExternalDelta,
-    ExternalTurnResult, TurnOutput, TurnRequest, TutorEngine,
+    clear_text_only_endpoints, extract_external_images, is_image_rejection_http_400,
+    is_known_text_only_endpoint, mark_text_only_endpoint, run_external_turn,
+    run_external_turn_multimodal, run_external_turn_with_callbacks, run_external_turn_with_system,
+    strip_protocol_artifacts, ExplainerTagFilter, ExternalDelta, ExternalImage, ExternalTurnResult,
+    TurnOutput, TurnRequest, TutorEngine,
 };
 pub use error::TutorError;
 pub use docx::{extract_docx_text, MAX_DOCX_INFLATED_BYTES};

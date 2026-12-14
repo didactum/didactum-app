@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
-import { recordCastTranscript } from '../api';
+import { errorText, recordCastTranscript, startPhoneDrop, stopPhoneDrop } from '../api';
 import type { Chat } from '../hooks/useChat';
 import { useVoiceInput } from '../hooks/useVoiceInput';
 import { ACCEPT } from '../lib/files';
@@ -7,7 +7,7 @@ import { CopyButton, Markdown } from '../lib/markdown';
 import { learnerError } from '../lib/format';
 import { type LiveTurn, type ToolActivity, turnActive, unsavedWork } from '../lib/stream';
 import { type MessageKey, t, tn, useLocale } from '../i18n';
-import type { AttachmentRecord, ChatMessage } from '../types';
+import type { AttachmentRecord, ChatMessage, PhoneDropSession } from '../types';
 import { Icon } from './Icons';
 import { notify } from './ui';
 
@@ -219,6 +219,8 @@ export function ChatPane(props: {
   castDevice?: string | null;
   /** Nothing in the library yet: "weakest topics" would be an empty promise. */
   libraryEmpty?: boolean;
+  /** False only in Exam Kiosk Mode when external wireless transfers are disallowed. */
+  phoneAttachAllowed?: boolean;
 }) {
   const { chat } = props;
   const locale = useLocale();
@@ -227,9 +229,66 @@ export function ChatPane(props: {
   const [away, setAway] = useState(false);
   const activeExplainer = props.activeExplainer && props.activeExplainer.id !== unlinked ? props.activeExplainer : null;
   const [dragging, setDragging] = useState(false);
+  const [attachMenu, setAttachMenu] = useState<'closed' | 'menu' | 'phone'>('closed');
+  const [phoneSession, setPhoneSession] = useState<PhoneDropSession | null>(null);
+  const attachWrap = useRef<HTMLSpanElement>(null);
+  const phoneDropActive = useRef(false);
   const scroller = useRef<HTMLDivElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
+
+  const closeAttachMenu = () => {
+    setAttachMenu('closed');
+    setPhoneSession(null);
+    if (phoneDropActive.current) {
+      phoneDropActive.current = false;
+      void Promise.resolve(stopPhoneDrop()).catch(() => {});
+    }
+  };
+
+  useEffect(() => {
+    if (attachMenu === 'closed') return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (attachWrap.current && !attachWrap.current.contains(e.target as Node)) {
+        closeAttachMenu();
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeAttachMenu();
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [attachMenu]);
+
+  useEffect(
+    () => () => {
+      if (phoneDropActive.current) {
+        phoneDropActive.current = false;
+        void Promise.resolve(stopPhoneDrop()).catch(() => {});
+      }
+    },
+    [],
+  );
+
+  const openPhoneDrop = async () => {
+    setAttachMenu('phone');
+    setPhoneSession(null);
+    try {
+      const session = await startPhoneDrop(chat.activeId);
+      phoneDropActive.current = true;
+      setPhoneSession(session);
+    } catch (error) {
+      closeAttachMenu();
+      notify(errorText(error), 'bad');
+    }
+  };
   const draftRef = useRef(chat.draft);
   draftRef.current = chat.draft;
   const pinned = useRef(true);
@@ -507,10 +566,68 @@ export function ChatPane(props: {
               }}
             />
             <span class="composer-tools">
-              <button type="button" class="button ghost" onClick={() => picker.current?.click()}>
-                <Icon name="attach" />
-                {t('chat.attach')}
-              </button>
+              <span class="attach-anchor" ref={attachWrap}>
+                <button
+                  type="button"
+                  class="button ghost"
+                  aria-haspopup={props.phoneAttachAllowed !== false ? 'menu' : undefined}
+                  aria-expanded={props.phoneAttachAllowed !== false ? attachMenu !== 'closed' : undefined}
+                  onClick={() => {
+                    if (props.phoneAttachAllowed === false) {
+                      picker.current?.click();
+                      return;
+                    }
+                    if (attachMenu !== 'closed') {
+                      closeAttachMenu();
+                    } else {
+                      setAttachMenu('menu');
+                    }
+                  }}
+                >
+                  <Icon name="attach" />
+                  {t('chat.attach')}
+                </button>
+                {attachMenu === 'menu' && (
+                  <div class="attach-popover" role="menu">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      class="attach-option"
+                      onClick={() => {
+                        closeAttachMenu();
+                        picker.current?.click();
+                      }}
+                    >
+                      <Icon name="attach" size={14} />
+                      <span>{t('chat.attachFile')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      class="attach-option"
+                      onClick={() => {
+                        void openPhoneDrop();
+                      }}
+                    >
+                      <Icon name="cast" size={14} />
+                      <span>{t('chat.attachPhone')}</span>
+                    </button>
+                  </div>
+                )}
+                {attachMenu === 'phone' && (
+                  <div class="attach-popover attach-qr" role="dialog" aria-label={t('chat.attachPhone')}>
+                    {phoneSession ? (
+                      <>
+                        <div class="attach-qr-svg" dangerouslySetInnerHTML={{ __html: phoneSession.qrSvg }} />
+                        <p class="attach-qr-hint">{t('chat.attachPhoneHint')}</p>
+                        <code class="attach-qr-url">{phoneSession.url}</code>
+                      </>
+                    ) : (
+                      <p class="attach-qr-hint">…</p>
+                    )}
+                  </div>
+                )}
+              </span>
               <button
                 type="button"
                 class={`button ghost ${voice.listening ? 'mic-active' : ''}`}
