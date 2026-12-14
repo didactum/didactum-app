@@ -1495,6 +1495,86 @@ button.tool-pill:hover {
   flex-shrink: 0;
 }
 
+.attach-anchor {
+  position: relative;
+  display: inline-flex;
+}
+
+.attach-popover {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  inset-inline-start: 0;
+  z-index: 40;
+  min-width: 172px;
+  padding: 5px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.attach-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+  text-align: start;
+  cursor: pointer;
+}
+
+.attach-option:hover,
+.attach-option:focus-visible {
+  background: var(--surface-2);
+  outline: none;
+}
+
+.attach-qr {
+  width: 210px;
+  padding: 12px;
+  align-items: center;
+  text-align: center;
+  gap: 8px;
+}
+
+.attach-qr-svg {
+  width: 156px;
+  height: 156px;
+  padding: 8px;
+  border-radius: 10px;
+  background: #ffffff;
+  display: grid;
+  place-items: center;
+}
+
+.attach-qr-svg svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.attach-qr-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.attach-qr-url {
+  font-size: 10.5px;
+  color: var(--muted);
+  word-break: break-all;
+  user-select: all;
+}
+
 .reasoning-toggle,
 .thinking-toggle {
   flex-wrap: nowrap;

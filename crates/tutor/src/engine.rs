@@ -430,14 +430,37 @@ impl TutorEngine {
                     return Err(TutorError::Cancelled);
                 }
 
-                let tool_name = tc.function.name.trim().to_string();
+                let mut tool_name = tc.function.name.trim().to_string();
+                let parsed_call = parse_call_arguments(&tool_name, &tc.function.arguments);
+                let parsed_call = match parsed_call {
+                    Ok(args_val) if tool_name == TOOL_CREATE_EXPLAINER => {
+                        if let Some((target_id, patch_args)) = maybe_upgrade_create_to_patch(
+                            &args_val,
+                            req.active_explainer.as_ref(),
+                            &req.history,
+                            &outline,
+                            &req.user_text,
+                        ) {
+                            debug!(
+                                conversation_id = %conv_id,
+                                explainer_id = %target_id,
+                                "upgrading create_explainer iteration to patch_explainer version bump"
+                            );
+                            tool_name = TOOL_PATCH_EXPLAINER.to_string();
+                            Ok(patch_args)
+                        } else {
+                            Ok(args_val)
+                        }
+                    }
+                    other => other,
+                };
                 let _ = event_tx.send(TutorStreamEvent::ToolStarted {
                     conversation_id: conv_id.clone(),
                     tool_id: tc.id.clone(),
                     name: tool_name.clone(),
                 });
 
-                let outcome = match parse_call_arguments(&tool_name, &tc.function.arguments) {
+                let outcome = match parsed_call {
                     Ok(args_val) => {
                         execute_tool(&tc.id, &tool_name, &args_val, host, locale).await
                     }
@@ -1665,7 +1688,8 @@ pub enum ExternalDelta {
 
 const EXTERNAL_EXPLAINER_PROTOCOL_NOTE: &str = "\n\n## Kiosk-Safe Didactum Study Studio Protocol\n\
 You are running inside Didactum's Kiosk-safe tutor runtime. Host OS, shell, filesystem, browser, \
-and MCP tools are disabled for safety — NEVER call any host, shell, file, browser, or MCP tools.\n\
+and MCP tools are disabled for safety — NEVER call any host, shell, file, browser, or MCP tools \
+(except `read_file` on an explicitly staged attachment path listed under Current Learner Message, if any).\n\
 However, **Didactum Study Studio tools ARE available and live** via XML tags executed directly \
 against the learner's local Didactum library:\n\
 1. **Didactum tools** — emit one or more `<didactum_tool>{\"name\":\"<tool_name>\",\"arguments\":{...}}</didactum_tool>` \
@@ -1680,7 +1704,11 @@ blocks anywhere in your reply. Multiple `<didactum_tool>` blocks may be emitted 
 `rename_topic` (`topic`, `new_name`, optional `subject`), `delete_topic` (`topic`, optional `subject`), and `list`.\n\
    - `create_explainer`, `create_slideshow`, `create_quiz`, `create_flashcards`, `update_explainer`, \
 `patch_explainer`, `link_concepts`, `log_mastery`, `search_library`, `save_learner_profile`.\n\
-2. **Interactive lessons & slideshows** — you may also emit `<explainer_json>...</explainer_json>` \
+2. **Interactive lessons & slideshows (version iterations!)** — when polishing, revising, or iterating \
+on the Currently open explainer or an explainer already created in this conversation, ALWAYS update it \
+in place to a new version via `<didactum_tool>{\"name\":\"patch_explainer\",\"arguments\":{\"explainer_id\":\"...\",\"version_note\":\"...\",\"title\":\"...\",\"summary\":\"...\",\"tags\":[...],\"html\":\"...\"}}</didactum_tool>` \
+(or include `\"explainer_id\"` and `\"version_note\"` inside `<explainer_json>...</explainer_json>`) — \
+NEVER create a duplicate v1 card for an iteration. For a genuinely new topic, emit `<explainer_json>...</explainer_json>` \
 containing a `create_explainer` JSON object (`title`, `kind`, `difficulty`, `summary`, `subject`, `topic`, `tags`, `html`), \
 and Didactum will extract and render it on the canvas automatically.\n\
 Answer directly in clear Markdown. NEVER wrap `<didactum_tool>` or `<explainer_json>` inside code fences; \
@@ -1688,6 +1716,265 @@ Didactum parses and executes them silently without leaking JSON into chat bubble
 Inside JSON strings escape every double quote, backslash and newline. You write your reply before \
 these actions run, so never say something was built, saved or put on the canvas: name what the \
 learner can try.";
+
+/// Normalized visual attachment image extracted from [`ProcessedAttachment::image_data_uris`] for
+/// multimodal external CLI providers (`claude` stream-json image blocks, `agy` isolated attachment
+/// staging).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalImage {
+    pub filename: String,
+    pub media_type: String,
+    pub base64_data: String,
+}
+
+/// Extracts all valid normalized base64 images (photos, converted HEICs, rendered scanned PDF
+/// pages) from `attachments` so external CLI backends can inspect them visually alongside OCR.
+pub fn extract_external_images(attachments: &[ProcessedAttachment]) -> Vec<ExternalImage> {
+    let mut out = Vec::new();
+    for att in attachments {
+        let total = att.image_data_uris.len();
+        for (idx, uri) in att.image_data_uris.iter().enumerate() {
+            let trimmed = uri.trim();
+            if !crate::media::is_valid_image_data_uri(trimmed) {
+                continue;
+            }
+            let Some(rest) = trimmed.strip_prefix("data:") else {
+                continue;
+            };
+            let Some((media_type, b64)) = rest.split_once(";base64,") else {
+                continue;
+            };
+            let label = if total > 1 {
+                format!("{} (page {})", att.filename, idx + 1)
+            } else {
+                att.filename.clone()
+            };
+            out.push(ExternalImage {
+                filename: label,
+                media_type: media_type.trim().to_string(),
+                base64_data: b64.trim().to_string(),
+            });
+        }
+    }
+    out
+}
+
+fn normalize_title_key(title: &str) -> String {
+    title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn title_content_tokens(title: &str) -> std::collections::HashSet<String> {
+    const STOP: &[&str] = &[
+        "a", "an", "and", "as", "at", "by", "for", "from", "guide", "in", "interactive", "into",
+        "is", "it", "lesson", "of", "on", "or", "study", "the", "to", "with",
+    ];
+    title
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .map(|w| w.to_ascii_lowercase())
+        .filter(|w| w.len() >= 3 && !STOP.contains(&w.as_str()))
+        .collect()
+}
+
+fn user_explicitly_wants_separate_copy(user_text: &str) -> bool {
+    let lower = user_text.to_ascii_lowercase();
+    [
+        "separate lesson",
+        "separate explainer",
+        "separate card",
+        "separate copy",
+        "make a copy",
+        "keep the original",
+        "keep both",
+        "brand new lesson",
+        "brand-new lesson",
+        "brand new explainer",
+        "brand-new explainer",
+        "don't overwrite",
+        "do not overwrite",
+        "instead of updating",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
+}
+
+fn user_signals_iteration(user_text: &str) -> bool {
+    let lower = user_text.to_ascii_lowercase();
+    [
+        "polish",
+        "revise",
+        "revision",
+        "update",
+        "tweak",
+        "improve",
+        "refine",
+        "rework",
+        "adjust",
+        "weave",
+        "balance",
+        "turn it into",
+        "make it",
+        "set it up as",
+        "change ",
+        "fix ",
+        "edit ",
+        "combine",
+        "merge",
+        "the original",
+        "this original",
+        "v2",
+        "version",
+        "cleaner",
+        "redesign",
+        "simplify",
+        "expand",
+        "weekly plan",
+        "daily plan",
+        "user interface",
+        "the ui",
+        "layout",
+    ]
+    .iter()
+    .any(|cue| lower.contains(cue))
+}
+
+fn kinds_compatible_for_versioning(existing_kind: &str, new_kind: Option<&str>) -> bool {
+    let Some(nk) = new_kind.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let a = existing_kind.to_ascii_lowercase();
+    let b = nk.to_ascii_lowercase();
+    if a == b {
+        return true;
+    }
+    // `lesson` and `explainer` are used interchangeably by LLMs during canvas iterations.
+    matches!((a.as_str(), b.as_str()), ("lesson", "explainer") | ("explainer", "lesson"))
+}
+
+fn titles_share_topic(existing_title: &str, new_title: &str) -> bool {
+    let a = title_content_tokens(existing_title);
+    let b = title_content_tokens(new_title);
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let overlap = a.intersection(&b).count();
+    let min_len = a.len().min(b.len());
+    overlap >= 2 || (min_len <= 2 && overlap >= 1) || (overlap * 2 >= min_len && overlap >= 1)
+}
+
+fn find_conversation_explainer<'a>(
+    active_explainer: Option<&'a ExplainerSummary>,
+    history: &[ChatMessage],
+    outline: &'a LibraryOutline,
+) -> Option<&'a ExplainerSummary> {
+    if let Some(active) = active_explainer {
+        return Some(active);
+    }
+    // Fall back to the most recent explainer created or updated in this conversation.
+    for msg in history.iter().rev() {
+        for tc in msg.tool_calls.iter().rev() {
+            if tc.ok {
+                if let Some(eid) = tc.explainer_id.as_deref() {
+                    if let Some(found) = outline.recent_explainers.iter().find(|e| e.id == eid) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Upgrades a `create_explainer` (or `<explainer_json>`) payload into `patch_explainer` when the
+/// turn is clearly iterating on an existing explainer (explicit `explainer_id`, exact title match
+/// in the library, or same-conversation iteration) so the library keeps clean version history
+/// (`v1 -> v2 -> v3`) instead of piling up duplicate `(v1)` cards.
+pub(crate) fn maybe_upgrade_create_to_patch(
+    args: &Value,
+    active_explainer: Option<&ExplainerSummary>,
+    history: &[ChatMessage],
+    outline: &LibraryOutline,
+    user_text: &str,
+) -> Option<(String, Value)> {
+    let obj = args.as_object()?;
+    let new_title = obj
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let new_kind = obj.get("kind").and_then(Value::as_str);
+
+    // 1. Explicit explainer_id inside the payload (e.g. `<explainer_json>` with `"explainer_id"`).
+    if let Some(explicit_id) = obj
+        .get("explainer_id")
+        .or_else(|| obj.get("explainerId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some((explicit_id.to_string(), build_patch_args_from_create(explicit_id, obj)));
+    }
+
+    if user_explicitly_wants_separate_copy(user_text) {
+        return None;
+    }
+
+    // 2. Exact normalized title match against active explainer or recent library items.
+    let norm_new = normalize_title_key(new_title);
+    if !norm_new.is_empty() {
+        if let Some(active) = active_explainer {
+            if normalize_title_key(&active.title) == norm_new
+                && kinds_compatible_for_versioning(active.kind.as_str(), new_kind)
+            {
+                return Some((active.id.clone(), build_patch_args_from_create(&active.id, obj)));
+            }
+        }
+        if let Some(existing) = outline.recent_explainers.iter().find(|e| {
+            normalize_title_key(&e.title) == norm_new
+                && kinds_compatible_for_versioning(e.kind.as_str(), new_kind)
+        }) {
+            return Some((existing.id.clone(), build_patch_args_from_create(&existing.id, obj)));
+        }
+    }
+
+    // 3. Same-conversation iteration on the open / most recently created explainer.
+    let target = find_conversation_explainer(active_explainer, history, outline)?;
+    if !kinds_compatible_for_versioning(target.kind.as_str(), new_kind) {
+        return None;
+    }
+    if user_signals_iteration(user_text) || titles_share_topic(&target.title, new_title) {
+        return Some((target.id.clone(), build_patch_args_from_create(&target.id, obj)));
+    }
+
+    None
+}
+
+fn build_patch_args_from_create(
+    explainer_id: &str,
+    obj: &serde_json::Map<String, Value>,
+) -> Value {
+    let mut patch = obj.clone();
+    patch.insert("explainer_id".to_string(), Value::String(explainer_id.to_string()));
+    let has_note = patch
+        .get("version_note")
+        .or_else(|| patch.get("versionNote"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_note {
+        let derived_note = patch
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(120).collect::<String>())
+            .unwrap_or_else(|| "Updated iteration".to_string());
+        patch.insert("version_note".to_string(), Value::String(derived_note));
+    }
+    Value::Object(patch)
+}
 
 const EXPLAINER_OPEN_TAG: &str = "<explainer_json>";
 const EXPLAINER_CLOSE_TAG: &str = "</explainer_json>";
@@ -2035,7 +2322,7 @@ fn build_external_prompt_parts(
     }
 
     let user_msg = build_user_message(user_text, attachments);
-    let user_body = match user_msg.content {
+    let mut user_body = match user_msg.content {
         Some(MessageContent::Text(t)) => t,
         Some(MessageContent::Parts(parts)) => parts
             .into_iter()
@@ -2047,6 +2334,20 @@ fn build_external_prompt_parts(
             .join("\n\n"),
         None => String::new(),
     };
+    let visual_names: Vec<&str> = attachments
+        .iter()
+        .filter(|att| !att.image_data_uris.is_empty())
+        .map(|att| att.filename.as_str())
+        .collect();
+    if !visual_names.is_empty() {
+        if !user_body.is_empty() {
+            user_body.push_str("\n\n");
+        }
+        user_body.push_str(&format!(
+            "[Visual attachment(s) provided directly: {} — inspect the actual image(s) for handwriting, diagrams, and equations rather than relying solely on OCR text.]",
+            visual_names.join(", ")
+        ));
+    }
 
     user_out.push_str("\n\n## Current Learner Message\n");
     user_out.push_str(user_body.trim());
@@ -2112,6 +2413,28 @@ where
     F: FnOnce(String, String, Box<dyn FnMut(ExternalDelta) + Send>) -> Fut,
     Fut: std::future::Future<Output = Result<ExternalTurnResult, TutorError>>,
 {
+    run_external_turn_multimodal(
+        req,
+        host,
+        event_tx,
+        move |system_part, user_part, _images, on_event| generate(system_part, user_part, on_event),
+    )
+    .await
+}
+
+/// Executes a multimodal tutor turn through an external CLI provider, passing normalized visual
+/// attachments ([`ExternalImage`]) alongside the system/user prompt parts so CLIs like `claude`
+/// and `agy` can inspect photos, handwriting, diagrams, and scanned PDFs directly.
+pub async fn run_external_turn_multimodal<F, Fut>(
+    req: TurnRequest,
+    host: &dyn TutorHost,
+    event_tx: &mpsc::UnboundedSender<TutorStreamEvent>,
+    generate: F,
+) -> Result<TurnOutput, TutorError>
+where
+    F: FnOnce(String, String, Vec<ExternalImage>, Box<dyn FnMut(ExternalDelta) + Send>) -> Fut,
+    Fut: std::future::Future<Output = Result<ExternalTurnResult, TutorError>>,
+{
     let conv_id = req.conversation_id.clone();
 
     if req.cancel.is_cancelled() {
@@ -2149,6 +2472,7 @@ where
         &req.user_text,
         &skills,
     );
+    let external_images = extract_external_images(&req.attachments);
     let (system_part, user_part) = build_external_prompt_parts(
         &system_prompt,
         &outline,
@@ -2189,7 +2513,7 @@ where
         }
     });
 
-    let ext_result = match generate(system_part, user_part, on_event).await {
+    let ext_result = match generate(system_part, user_part, external_images, on_event).await {
         Ok(res) => res,
         Err(err) => {
             if !matches!(err, TutorError::Cancelled) {
@@ -2235,7 +2559,7 @@ where
             return Err(TutorError::Cancelled);
         }
 
-        let (tool_id, tool_name, parsed_args) = match action {
+        let (tool_id, mut tool_name, mut parsed_args) = match action {
             ExternalAction::ExplainerJson(raw_block) => (
                 format!("ext-explainer-{}", idx + 1),
                 TOOL_CREATE_EXPLAINER.to_string(),
@@ -2250,6 +2574,26 @@ where
                 }
             }
         };
+
+        if tool_name == TOOL_CREATE_EXPLAINER {
+            if let Ok(ref args_val) = parsed_args {
+                if let Some((target_id, patch_args)) = maybe_upgrade_create_to_patch(
+                    args_val,
+                    req.active_explainer.as_ref(),
+                    &req.history,
+                    &outline,
+                    &req.user_text,
+                ) {
+                    debug!(
+                        conversation_id = %conv_id,
+                        explainer_id = %target_id,
+                        "upgrading external create_explainer iteration to patch_explainer version bump"
+                    );
+                    tool_name = TOOL_PATCH_EXPLAINER.to_string();
+                    parsed_args = Ok(patch_args);
+                }
+            }
+        }
 
         let _ = event_tx.send(TutorStreamEvent::ToolStarted {
             conversation_id: conv_id.clone(),
@@ -2789,6 +3133,183 @@ mod tests {
         .unwrap();
         assert_eq!(out.content, "The null space solves Ax = 0.");
         assert_eq!((out.tool_calls[0].ok, out.tool_calls[0].summary.as_str()), (false, "Not saved"));
+    }
+
+    #[test]
+    fn extract_external_images_parses_valid_data_uris_and_numbers_multipage_pdfs() {
+        let attachments = vec![
+            ProcessedAttachment {
+                filename: "IMG_1763.HEIC".into(),
+                mime_type: "image/jpeg".into(),
+                kind: AttachmentKind::Image,
+                sha256: "abc".into(),
+                byte_size: 128,
+                extracted_text: Some("OCR text".into()),
+                page_count: None,
+                image_data_uris: vec!["data:image/jpeg;base64,aGVsbG8=".into()],
+                normalized_bytes: None,
+            },
+            ProcessedAttachment {
+                filename: "notes.pdf".into(),
+                mime_type: "application/pdf".into(),
+                kind: AttachmentKind::Pdf,
+                sha256: "def".into(),
+                byte_size: 256,
+                extracted_text: None,
+                page_count: Some(2),
+                image_data_uris: vec![
+                    "data:image/jpeg;base64,cGFnZTE=".into(),
+                    "data:image/jpeg;base64,cGFnZTI=".into(),
+                ],
+                normalized_bytes: None,
+            },
+        ];
+        let imgs = extract_external_images(&attachments);
+        assert_eq!(imgs.len(), 3);
+        assert_eq!(imgs[0].filename, "IMG_1763.HEIC");
+        assert_eq!(imgs[0].media_type, "image/jpeg");
+        assert_eq!(imgs[0].base64_data, "aGVsbG8=");
+        assert_eq!(imgs[1].filename, "notes.pdf (page 1)");
+        assert_eq!(imgs[2].filename, "notes.pdf (page 2)");
+    }
+
+    #[test]
+    fn iteration_guard_versions_same_title_and_conversation_iterations_but_preserves_new_topics() {
+        let existing = ExplainerSummary {
+            id: "exp-1".into(),
+            slug: "daily-fitness-routine-planner".into(),
+            title: "Daily Fitness Routine Planner".into(),
+            kind: protocol::ExplainerKind::Lesson,
+            difficulty: protocol::Difficulty::Intermediate,
+            summary: "Daily plan".into(),
+            subject_id: None,
+            subject_name: None,
+            subject_color: None,
+            topic_id: None,
+            topic_name: None,
+            tags: vec!["fitness".into()],
+            pinned: false,
+            mastery_score: 0.0,
+            due_cards: 0,
+            current_version: 1,
+            created_at: 0,
+            updated_at: 0,
+            last_studied_at: None,
+        };
+        let outline = LibraryOutline {
+            subjects: Vec::new(),
+            recent_explainers: vec![existing.clone()],
+            stats: Default::default(),
+            syllabus: None,
+        };
+        let history = vec![ChatMessage {
+            id: "m1".into(),
+            conversation_id: "c1".into(),
+            role: "assistant".into(),
+            content: "Built it".into(),
+            reasoning: None,
+            tool_calls: vec![ToolCallRecord {
+                id: "t1".into(),
+                name: TOOL_CREATE_EXPLAINER.into(),
+                summary: "Created explainer \"Daily Fitness Routine Planner\" (v1)".into(),
+                explainer_id: Some("exp-1".into()),
+                ok: true,
+            }],
+            attachments: Vec::new(),
+            created_at: 0,
+        }];
+
+        // 1. Iterating on the conversation's explainer ("polish the scheduler...") upgrades to patch_explainer!
+        let iter_args = json!({
+            "title": "Weekly Fitness Scheduler & Ankle-Weight Form Guide",
+            "kind": "lesson",
+            "summary": "Balanced 7-day alternating-intensity plan",
+            "html": "<!doctype html><html><body>Weekly</body></html>"
+        });
+        let (target_id, patch) = maybe_upgrade_create_to_patch(
+            &iter_args,
+            None,
+            &history,
+            &outline,
+            "polish the scheduler user interface; weave the new into the original to balance out. set it up as a weekly plan.",
+        )
+        .expect("iteration in same conversation must upgrade to patch_explainer");
+        assert_eq!(target_id, "exp-1");
+        assert_eq!(patch["explainer_id"], "exp-1");
+        assert_eq!(patch["version_note"], "Balanced 7-day alternating-intensity plan");
+
+        // 2. Exact title match in library upgrades even without conversation history.
+        let dup_args = json!({
+            "title": "  daily   fitness routine planner ",
+            "kind": "explainer",
+            "summary": "Refreshed",
+            "html": "<!doctype html><html><body>v2</body></html>"
+        });
+        let (dup_id, _) =
+            maybe_upgrade_create_to_patch(&dup_args, None, &[], &outline, "here is an update")
+                .expect("exact normalized title match must version instead of duplicating");
+        assert_eq!(dup_id, "exp-1");
+
+        // 3. Explicit explainer_id inside <explainer_json> routes to patch_explainer.
+        let explicit_args = json!({
+            "explainer_id": "exp-99",
+            "title": "Anything",
+            "html": "<!doctype html><html><body>v2</body></html>"
+        });
+        let (exp_id, _) =
+            maybe_upgrade_create_to_patch(&explicit_args, None, &[], &outline, "go")
+                .expect("explicit explainer_id must upgrade to patch");
+        assert_eq!(exp_id, "exp-99");
+
+        // 4. Genuine new unrelated topic stays create_explainer.
+        let unrelated = json!({
+            "title": "Fourier Transforms Visualized",
+            "kind": "lesson",
+            "summary": "Frequency decomposition",
+            "html": "<!doctype html><html><body>Fourier</body></html>"
+        });
+        assert!(
+            maybe_upgrade_create_to_patch(
+                &unrelated,
+                Some(&existing),
+                &history,
+                &outline,
+                "Now teach me Fourier transforms"
+            )
+            .is_none(),
+            "unrelated new topic must create a new explainer"
+        );
+
+        // 5. Explicit request for a separate copy stays create_explainer.
+        assert!(
+            maybe_upgrade_create_to_patch(
+                &iter_args,
+                Some(&existing),
+                &history,
+                &outline,
+                "make a separate copy for my weekly plan and keep the original"
+            )
+            .is_none(),
+            "explicit separate copy request must not overwrite"
+        );
+
+        // 6. Switching kind (quiz alongside a lesson) stays create_explainer.
+        let quiz_args = json!({
+            "title": "Daily Fitness Routine Quiz",
+            "kind": "quiz",
+            "html": "<!doctype html><html><body>Quiz</body></html>"
+        });
+        assert!(
+            maybe_upgrade_create_to_patch(
+                &quiz_args,
+                Some(&existing),
+                &history,
+                &outline,
+                "quiz me on this"
+            )
+            .is_none(),
+            "quiz alongside a lesson must create a quiz, not overwrite the lesson"
+        );
     }
 
 }

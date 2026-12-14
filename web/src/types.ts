@@ -620,3 +620,14 @@ export interface CastSightState {
   vlmSkippedSemantic?: number;
   error: string | null;
 }
+
+export interface PhoneDropSession {
+  url: string;
+  qrSvg: string;
+  token: string;
+}
+
+export interface PhoneDropAttachedEvent {
+  conversationId?: string | null;
+  attachment: AttachmentRecord;
+}

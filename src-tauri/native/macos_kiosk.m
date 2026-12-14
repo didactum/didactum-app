@@ -21,6 +21,24 @@ static NSSet<NSString *> *g_airdrop_ui_ids = nil;
 static _Atomic int32_t g_airdrop_share_active = 0;
 static uint64_t g_airdrop_share_generation = 0;
 static const NSTimeInterval kAirDropShareTimeoutSec = 30.0;
+static _Atomic int32_t g_airdrop_receive_active = 0;
+static uint64_t g_airdrop_receive_generation = 0;
+static const NSTimeInterval kAirDropReceiveTimeoutSec = 30.0;
+
+/// Kiosk z-layer: in Classroom mode (AirDrop allowed), sit at `kCGDockWindowLevel + 1` (21) so
+/// macOS Notification Center's AirDrop Accept/Decline banner (layer 23) draws and receives clicks
+/// cleanly above Didactum while normal apps (0), floating panels (3) and the Dock (20) stay buried.
+/// In Exam mode (AirDrop blocked), sit at `NSMainMenuWindowLevel - 1` (23).
+int32_t didactum_kiosk_window_level_for_airdrop(int32_t allow_airdrop) {
+    if (allow_airdrop != 0) {
+        return (int32_t)CGWindowLevelForKey(kCGDockWindowLevelKey) + 1;
+    }
+    return (int32_t)(NSMainMenuWindowLevel - 1);
+}
+
+static NSWindowLevel didactum_kiosk_window_level(void) {
+    return (NSWindowLevel)didactum_kiosk_window_level_for_airdrop(atomic_load(&g_kiosk_allow_airdrop));
+}
 
 static BOOL g_has_saved_state = NO;
 static __weak NSWindow *g_main_window = nil;
@@ -128,7 +146,7 @@ static void didactum_rebuild_shields(NSWindow *mainWin) {
                 [notchShield setMovable:NO];
                 [notchShield setHidesOnDeactivate:NO];
                 [notchShield setReleasedWhenClosed:NO];
-                [notchShield setLevel:(NSMainMenuWindowLevel - 1)];
+                [notchShield setLevel:didactum_kiosk_window_level()];
                 [notchShield setCollectionBehavior:(NSWindowCollectionBehaviorCanJoinAllSpaces |
                                                     NSWindowCollectionBehaviorStationary |
                                                     NSWindowCollectionBehaviorIgnoresCycle)];
@@ -156,7 +174,7 @@ static void didactum_rebuild_shields(NSWindow *mainWin) {
         [shield setMovable:NO];
         [shield setHidesOnDeactivate:NO];
         [shield setReleasedWhenClosed:NO];
-        [shield setLevel:(NSMainMenuWindowLevel - 1)];
+        [shield setLevel:didactum_kiosk_window_level()];
         [shield setCollectionBehavior:(NSWindowCollectionBehaviorCanJoinAllSpaces |
                                        NSWindowCollectionBehaviorStationary |
                                        NSWindowCollectionBehaviorIgnoresCycle)];
@@ -214,18 +232,20 @@ static void didactum_reassert_kiosk_main_thread(void) {
     if (atomic_load(&g_kiosk_locked) == 0 || NSApp == nil) {
         return;
     }
+    atomic_store(&g_airdrop_receive_active, 0);
     [NSApp setPresentationOptions:didactum_kiosk_presentation_options()];
     didactum_activate_app();
 
+    NSWindowLevel level = didactum_kiosk_window_level();
     for (NSWindow *shield in g_shield_windows) {
-        [shield setLevel:(NSMainMenuWindowLevel - 1)];
+        [shield setLevel:level];
         [shield orderFrontRegardless];
     }
 
     NSWindow *mainWin = g_main_window;
     if (mainWin != nil) {
         didactum_kiosk_fit_window(mainWin);
-        [mainWin setLevel:(NSMainMenuWindowLevel - 1)];
+        [mainWin setLevel:level];
         [mainWin makeKeyAndOrderFront:nil];
     }
 
@@ -237,6 +257,39 @@ static void didactum_reassert_kiosk_main_thread(void) {
             [w makeKeyAndOrderFront:nil];
         }
     }
+}
+
+/// Temporarily lowers the kiosk main window to `NSNormalWindowLevel` when an allowlisted macOS
+/// AirDrop/notification helper takes focus (so layer-0 AirDrop sheets/dialogs render in front of
+/// Didactum), then restores the kiosk layer when Didactum becomes active again or after a bounded
+/// timeout.
+static void didactum_airdrop_yield_window_main_thread(void) {
+    if (atomic_load(&g_kiosk_locked) == 0 || atomic_load(&g_kiosk_allow_airdrop) == 0) {
+        return;
+    }
+    NSWindow *mainWin = g_main_window;
+    if (mainWin != nil) {
+        [mainWin setLevel:NSNormalWindowLevel];
+    }
+    atomic_store(&g_airdrop_receive_active, 1);
+    uint64_t generation = ++g_airdrop_receive_generation;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kAirDropReceiveTimeoutSec * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (generation != g_airdrop_receive_generation || atomic_load(&g_airdrop_receive_active) == 0) {
+            return;
+        }
+        if (atomic_load(&g_kiosk_locked) == 0) {
+            atomic_store(&g_airdrop_receive_active, 0);
+            return;
+        }
+        NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+        pid_t selfPid = [[NSRunningApplication currentApplication] processIdentifier];
+        if (front != nil && front.processIdentifier != selfPid &&
+            didactum_kiosk_may_yield_to(front.bundleIdentifier)) {
+            return;
+        }
+        didactum_reassert_kiosk_main_thread();
+    });
 }
 
 static void didactum_remove_observers(void) {
@@ -327,12 +380,32 @@ static void didactum_register_observers(void) {
                         pid_t selfPid = [[NSRunningApplication currentApplication] processIdentifier];
                         if (front != nil && front.processIdentifier != selfPid &&
                             didactum_kiosk_may_yield_to(front.bundleIdentifier)) {
+                            didactum_airdrop_yield_window_main_thread();
                             return;
                         }
                         didactum_reassert_kiosk_main_thread();
                     });
                 }];
     [g_nc_observers addObject:resignObs];
+
+    // Restore kiosk window level immediately when Didactum becomes active again after an AirDrop prompt.
+    id<NSObject> becomeActiveObs = [nc
+        addObserverForName:NSApplicationDidBecomeActiveNotification
+                    object:nil
+                     queue:mainQueue
+                usingBlock:^(__unused NSNotification *note) {
+                    if (atomic_load(&g_kiosk_locked) == 0) {
+                        return;
+                    }
+                    if (atomic_exchange(&g_airdrop_receive_active, 0) != 0 &&
+                        atomic_load(&g_airdrop_share_active) == 0) {
+                        NSWindow *mainWin = g_main_window;
+                        if (mainWin != nil) {
+                            [mainWin setLevel:didactum_kiosk_window_level()];
+                        }
+                    }
+                }];
+    [g_nc_observers addObject:becomeActiveObs];
 
     // Re-assert kiosk lock after system wake.
     id<NSObject> wakeObs = [wsNc
@@ -364,6 +437,7 @@ static void didactum_register_observers(void) {
                     pid_t selfPid = [[NSRunningApplication currentApplication] processIdentifier];
                     if (activated != nil && activated.processIdentifier != selfPid) {
                         if (didactum_kiosk_may_yield_to(activated.bundleIdentifier)) {
+                            didactum_airdrop_yield_window_main_thread();
                             return;
                         }
                         dispatch_async(dispatch_get_main_queue(), ^{
@@ -551,8 +625,9 @@ int32_t didactum_kiosk_enter(void *ns_window_ptr) {
         [win setMovable:NO];
         [win setCollectionBehavior:(NSWindowCollectionBehaviorCanJoinAllSpaces |
                                     NSWindowCollectionBehaviorStationary)];
-        // Level 23 (NSMainMenuWindowLevel - 1) so NSOpenPanel/NSSavePanel can sit at 24 above us.
-        [win setLevel:(NSMainMenuWindowLevel - 1)];
+        // Classroom mode sits at layer 21 (Dock + 1) so Notification Center's AirDrop banner (23)
+        // stays visible and clickable; Exam mode sits at layer 23 (NSMainMenuWindowLevel - 1).
+        [win setLevel:didactum_kiosk_window_level()];
 
         didactum_kiosk_fit_window(win);
         // HideDock | HideMenuBar settle on a later runloop pass; re-fit once they have, so
@@ -591,6 +666,7 @@ int32_t didactum_kiosk_exit(void *ns_window_ptr) {
     __block int32_t result = 0;
     didactum_run_on_main_sync(^{
         atomic_store(&g_kiosk_locked, 0);
+        atomic_store(&g_airdrop_receive_active, 0);
 
         didactum_remove_observers();
         didactum_clear_shields();
@@ -644,6 +720,16 @@ void didactum_kiosk_set_airdrop_policy(int32_t allow, const char *const *ids, si
     }
     didactum_run_on_main_sync(^{
         g_airdrop_ui_ids = frozen;
+        if (atomic_load(&g_kiosk_locked) != 0 && atomic_load(&g_airdrop_share_active) == 0) {
+            NSWindowLevel level = didactum_kiosk_window_level();
+            for (NSWindow *shield in g_shield_windows) {
+                [shield setLevel:level];
+            }
+            NSWindow *mainWin = g_main_window;
+            if (mainWin != nil && atomic_load(&g_airdrop_receive_active) == 0) {
+                [mainWin setLevel:level];
+            }
+        }
     });
 }
 
@@ -658,7 +744,7 @@ static void didactum_airdrop_share_finished_main_thread(void) {
     }
     NSWindow *mainWin = g_main_window;
     if (mainWin != nil) {
-        [mainWin setLevel:(NSMainMenuWindowLevel - 1)];
+        [mainWin setLevel:didactum_kiosk_window_level()];
     }
     didactum_reassert_kiosk_main_thread();
 }

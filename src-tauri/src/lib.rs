@@ -13,6 +13,7 @@ pub mod hot_update;
 pub mod kiosk;
 pub mod mcp_control;
 pub mod menu;
+pub mod phone_drop;
 pub mod profiles;
 pub mod state;
 pub mod telemetry;
@@ -560,6 +561,8 @@ pub fn run() {
             commands::cast_send_start,
             commands::cast_send_stop,
             commands::open_privacy_settings,
+            commands::phone_drop_start,
+            commands::phone_drop_stop,
             commands::telemetry_record_explainer,
             commands::telemetry_report_frontend_error,
         ])

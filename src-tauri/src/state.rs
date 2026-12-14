@@ -27,6 +27,7 @@ use crate::cast_sight::{CastSightEngine, CastSightState};
 use crate::claude_cli::{ClaudeCliManager, DEFAULT_CLAUDE_MODEL, PROVIDER_CLAUDE};
 use crate::hot_update::{HotBundleManager, HotProtocolResponse, HotStartupOutcome};
 use crate::kiosk::KioskManager;
+use crate::phone_drop::{PhoneDropAttachedEvent, PhoneDropServer};
 use crate::profiles::{ActiveProfile, ProfileManager};
 use crate::telemetry::Telemetry;
 use crate::updater::{Tools as UpdaterTools, Updater};
@@ -34,6 +35,7 @@ pub use crate::cast::{EVENT_CAST_FRAME, EVENT_CAST_STATUS, EVENT_DECK_COMMAND};
 pub use crate::cast_sender::EVENT_CAST_SEND_STATUS;
 pub use crate::cast_sight::EVENT_CAST_SIGHT_UPDATE;
 pub use crate::kiosk::{EVENT_KIOSK_STATUS, EVENT_KIOSK_UNLOCK_REQUESTED};
+pub use crate::phone_drop::EVENT_PHONE_DROP_ATTACHED;
 
 pub const EVENT_TUTOR: &str = "didactum:tutor-event";
 pub const EVENT_INSTALL_PROGRESS: &str = "didactum:install-progress";
@@ -109,6 +111,8 @@ pub enum AppEvent {
     CastSightUpdate(CastSightState),
     /// Remote presenter clicker command targeting the currently open `<didactum-deck>`.
     DeckCommand(DeckCommandEvent),
+    /// A file uploaded over local Wi-Fi via "Attach → From phone" landed and was stored.
+    PhoneDropAttached(PhoneDropAttachedEvent),
 }
 
 impl AppEvent {
@@ -131,6 +135,7 @@ impl AppEvent {
             Self::CastFrame(_) => EVENT_CAST_FRAME,
             Self::CastSightUpdate(_) => EVENT_CAST_SIGHT_UPDATE,
             Self::DeckCommand(_) => EVENT_DECK_COMMAND,
+            Self::PhoneDropAttached(_) => EVENT_PHONE_DROP_ATTACHED,
         }
     }
 
@@ -171,6 +176,7 @@ impl AppEvent {
             Self::CastFrame(f) => serde_json::to_value(f).unwrap_or_else(|_| json!({})),
             Self::CastSightUpdate(s) => serde_json::to_value(s).unwrap_or_else(|_| json!({})),
             Self::DeckCommand(c) => serde_json::to_value(c).unwrap_or_else(|_| json!({})),
+            Self::PhoneDropAttached(e) => serde_json::to_value(e).unwrap_or_else(|_| json!({})),
         }
     }
 
@@ -182,6 +188,7 @@ impl AppEvent {
                 | Self::ProfileSwitched(_)
                 | Self::CastFrame(_)
                 | Self::DeckCommand(_)
+                | Self::PhoneDropAttached(_)
         )
     }
 
@@ -368,6 +375,8 @@ pub struct AppState {
     pub cast_sender: Arc<CastSender>,
     /// Single-flight latest-frame-wins Proactive Teacher Sight engine.
     pub cast_sight: Arc<CastSightEngine>,
+    /// On-demand ephemeral LAN file drop ("Attach → From phone").
+    pub phone_drop: PhoneDropServer,
     /// When a learner last did something in Didactum (ms since the epoch).
     last_activity_ms: AtomicI64,
     /// Seconds since anyone touched the keyboard or mouse, from the OS (the macOS shim).
@@ -575,6 +584,7 @@ impl AppState {
             cast,
             cast_sender,
             cast_sight,
+            phone_drop: PhoneDropServer::new(),
             last_activity_ms: AtomicI64::new(now_ms()),
             system_idle_probe: OnceLock::new(),
             sleep_notify: tokio::sync::Notify::new(),
@@ -1035,6 +1045,7 @@ impl AppState {
         {
             watcher.abort();
         }
+        self.phone_drop.stop();
         self.cast_sender.stop().await;
         self.cast_sight.stop().await;
         self.cast.stop().await;

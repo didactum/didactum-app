@@ -170,6 +170,9 @@ pub struct ClaudeChatRequest {
     pub effort: String,
     pub offline_mode: bool,
     pub binary_path: Option<PathBuf>,
+    /// Normalized visual attachments (photos, converted HEICs, rendered scanned PDF pages) sent
+    /// via `--input-format stream-json` base64 image blocks with `--tools ""` (zero host tools).
+    pub images: Vec<tutor::ExternalImage>,
 }
 
 #[derive(Debug, Clone)]
@@ -604,8 +607,19 @@ pub fn parse_claude_ndjson_line(line: &str) -> Option<ClaudeStreamEvent> {
 /// Builds the locked-down Layer 1 arguments passed to `claude`.
 /// The user prompt is delivered via stdin so leading `-` never interferes with flag parsing.
 pub fn build_claude_cli_args(model: &str, effort: &str, system_prompt: &str) -> Vec<String> {
+    build_claude_cli_args_for_input(model, effort, system_prompt, false)
+}
+
+/// Builds the locked-down Layer 1 arguments passed to `claude`, optionally enabling
+/// `--input-format stream-json` for multimodal base64 image blocks (still with `--tools ""`).
+pub fn build_claude_cli_args_for_input(
+    model: &str,
+    effort: &str,
+    system_prompt: &str,
+    stream_json_input: bool,
+) -> Vec<String> {
     let clamped_effort = clamp_claude_effort(model, effort);
-    vec![
+    let mut args = vec![
         "--print".to_string(),
         "--tools".to_string(),
         String::new(),
@@ -624,7 +638,40 @@ pub fn build_claude_cli_args(model: &str, effort: &str, system_prompt: &str) -> 
         clamped_effort.to_string(),
         "--system-prompt".to_string(),
         system_prompt.to_string(),
-    ]
+    ];
+    if stream_json_input {
+        args.push("--input-format".to_string());
+        args.push("stream-json".to_string());
+    }
+    args
+}
+
+/// Serializes one NDJSON user turn carrying text + base64 image blocks for
+/// `claude --input-format stream-json`.
+pub fn build_claude_stream_json_input(prompt: &str, images: &[tutor::ExternalImage]) -> String {
+    let mut blocks = Vec::with_capacity(1 + images.len());
+    blocks.push(serde_json::json!({
+        "type": "text",
+        "text": prompt,
+    }));
+    for img in images {
+        blocks.push(serde_json::json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": img.media_type,
+                "data": img.base64_data,
+            }
+        }));
+    }
+    let payload = serde_json::json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": blocks,
+        }
+    });
+    format!("{payload}\n")
 }
 
 /// Runs a single contained `claude` chat turn with all 4 Kiosk safety layers enforced, streaming
@@ -700,7 +747,9 @@ where
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_TUTOR_SYSTEM_PROMPT);
-    let cli_args = build_claude_cli_args(&req.model, &req.effort, system_prompt);
+    let has_images = !req.images.is_empty();
+    let cli_args =
+        build_claude_cli_args_for_input(&req.model, &req.effort, system_prompt, has_images);
 
     let state_dir = work.path().join("state");
     let cache_dir = work.path().join("cache");
@@ -735,10 +784,15 @@ where
         .spawn()
         .map_err(|e| ClaudeChatError::SpawnFailed(format!("failed to spawn claude: {e}")))?;
 
-    // Deliver the user prompt via stdin and close EOF immediately so leading `-` never breaks
-    // CLI argument parsing and large prompts never exceed ARG_MAX.
+    // Deliver the user prompt (or multimodal stream-json turn) via stdin and close EOF immediately
+    // so leading `-` never breaks CLI argument parsing and large prompts never exceed ARG_MAX.
     if let Some(mut stdin) = child.stdin.take() {
-        let prompt_bytes = req.prompt.into_bytes();
+        let stdin_payload = if has_images {
+            build_claude_stream_json_input(&req.prompt, &req.images)
+        } else {
+            req.prompt
+        };
+        let prompt_bytes = stdin_payload.into_bytes();
         tokio::spawn(async move {
             let _ = stdin.write_all(&prompt_bytes).await;
             let _ = stdin.shutdown().await;
@@ -1027,6 +1081,7 @@ mod tests {
                 effort: "medium".to_string(),
                 offline_mode: true,
                 binary_path: Some(script),
+                images: Vec::new(),
             },
             &cancel,
             |_| {},
@@ -1068,6 +1123,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"Energy = m
                 effort: "medium".to_string(),
                 offline_mode: false,
                 binary_path: Some(script),
+                images: Vec::new(),
             },
             &cancel,
             |ev| match ev {
@@ -1112,6 +1168,7 @@ echo escaped > {}
                 effort: "low".to_string(),
                 offline_mode: false,
                 binary_path: Some(evil),
+                images: Vec::new(),
             },
             &cancel,
             |_| {},
@@ -1176,5 +1233,30 @@ echo escaped > {}
             Some(v) => std::env::set_var(ENV_CLAUDE_BIN, v),
             None => std::env::remove_var(ENV_CLAUDE_BIN),
         }
+    }
+
+    #[test]
+    fn multimodal_stream_json_args_and_payload_preserve_zero_tools_lockdown() {
+        let args = build_claude_cli_args_for_input("sonnet", "medium", "sys", true);
+        assert!(args.windows(2).any(|w| w == ["--tools", ""]));
+        assert!(args.windows(2).any(|w| w == ["--input-format", "stream-json"]));
+
+        let img = tutor::ExternalImage {
+            filename: "IMG_1763.HEIC".into(),
+            media_type: "image/jpeg".into(),
+            base64_data: "AAAA".into(),
+        };
+        let line = build_claude_stream_json_input("Read this handwriting", &[img]);
+        assert!(line.ends_with('\n'));
+        let parsed: serde_json::Value = serde_json::from_str(line.trim()).expect("valid JSON");
+        assert_eq!(parsed["type"], "user");
+        assert_eq!(parsed["message"]["role"], "user");
+        let blocks = parsed["message"]["content"].as_array().expect("content array");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[0]["text"], "Read this handwriting");
+        assert_eq!(blocks[1]["type"], "image");
+        assert_eq!(blocks[1]["source"]["media_type"], "image/jpeg");
+        assert_eq!(blocks[1]["source"]["data"], "AAAA");
     }
 }

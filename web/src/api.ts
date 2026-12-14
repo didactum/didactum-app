@@ -28,6 +28,8 @@ import type {
   KioskStatus,
   LibraryChanged,
   OmlxStatus,
+  PhoneDropAttachedEvent,
+  PhoneDropSession,
   ProfileSummary,
   ReasoningEffort,
 } from './types';
@@ -99,6 +101,12 @@ export const setInferenceSelection = (selection: {
   claudeModel?: string;
   claudeEffort?: ReasoningEffort;
 }): Promise<AgyStatus> => call<AgyStatus>('set_inference_selection', selection);
+
+export const startPhoneDrop = (conversationId?: string | null): Promise<PhoneDropSession> =>
+  call<PhoneDropSession>('phone_drop_start', conversationId ? { conversationId } : {});
+
+export const stopPhoneDrop = (): Promise<{ ok: boolean }> =>
+  call<{ ok: boolean }>('phone_drop_stop');
 
 export const getCastStatus = (): Promise<CastStatus> => call<CastStatus>('cast_status');
 
@@ -208,6 +216,7 @@ export const EVENTS = {
   castFrame: `${BRAND.MSG_PREFIX}cast-frame`,
   castSightUpdate: `${BRAND.MSG_PREFIX}cast-sight-update`,
   deckCommand: `${BRAND.MSG_PREFIX}deck-command`,
+  phoneDropAttached: `${BRAND.MSG_PREFIX}phone-drop-attached`,
 } as const;
 
 /** A native menu pick (`{ action: 'kiosk_toggle' }`) forwarded by the desktop shell. */
@@ -246,6 +255,8 @@ export interface EventHandlers {
   castSightUpdate?: (state: CastSightState) => void;
   /** Remote presenter clicker command targeting the currently open `<didactum-deck>`. */
   deckCommand?: (cmd: { action: DeckCommandAction }) => void;
+  /** A file uploaded over local Wi-Fi via "Attach → From phone" landed in the active composer. */
+  phoneDropAttached?: (event: PhoneDropAttachedEvent) => void;
   /** The stream dropped and came back, so events may have been missed. */
   reconnected?: () => void;
 }
@@ -271,6 +282,7 @@ export function subscribeEvents(handlers: EventHandlers): () => void {
     [EVENTS.castFrame, handlers.castFrame],
     [EVENTS.castSightUpdate, handlers.castSightUpdate],
     [EVENTS.deckCommand, handlers.deckCommand],
+    [EVENTS.phoneDropAttached, handlers.phoneDropAttached],
   ];
 
   if (isTauri()) {

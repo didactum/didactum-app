@@ -484,6 +484,13 @@ export function useChat(_tutorName = t('ai.tutor')) {
 
   const removeAttachment = useCallback((key: string) => setAttachments((all) => all.filter((a) => a.key !== key)), []);
 
+  const appendAttachment = useCallback((record: AttachmentRecord) => {
+    setAttachments((all) => {
+      if (all.some((a) => a.record?.id === record.id)) return all;
+      return [...all, { key: record.id, filename: record.filename, record }];
+    });
+  }, []);
+
   /** Puts a prompt in the composer for the student to read and send. */
   const prefill = useCallback((text: string) => {
     setDraft(text);
@@ -502,6 +509,7 @@ export function useChat(_tutorName = t('ai.tutor')) {
     cancelQueued,
     addFiles,
     ingestAirDrop,
+    appendAttachment,
     removeAttachment,
     focusRequest,
     prefill,
@@ -516,7 +524,8 @@ export function useChat(_tutorName = t('ai.tutor')) {
   };
 }
 
-export type Chat = Omit<ReturnType<typeof useChat>, 'queued' | 'cancelQueued'> & {
+export type Chat = Omit<ReturnType<typeof useChat>, 'queued' | 'cancelQueued' | 'appendAttachment'> & {
   queued?: QueuedFollowUp | null;
   cancelQueued?: () => void;
+  appendAttachment?: (record: AttachmentRecord) => void;
 };

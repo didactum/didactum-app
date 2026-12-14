@@ -196,6 +196,9 @@ pub struct AgyChatRequest {
     /// Raw model IDs discovered from `agy models` so `(model, effort)` resolves cleanly without
     /// ever passing a conflicting `--model <base>-<effort>` + `--effort <other>` pair.
     pub available_raw_ids: Vec<String>,
+    /// Normalized visual attachments staged inside the isolated per-turn Seatbelt workspace so
+    /// `agy` can inspect photos, handwriting, diagrams, and scanned PDFs via scoped `read_file`.
+    pub images: Vec<tutor::ExternalImage>,
 }
 
 #[derive(Debug, Clone)]
@@ -570,6 +573,16 @@ fn parse_usage_obj(val: &Value) -> AgyUsage {
 
 /// Parses a single NDJSON line emitted by `agy --output-format stream-json`.
 pub fn parse_ndjson_line(line: &str) -> Option<AgyStreamEvent> {
+    parse_ndjson_line_with_allowed_reads(line, &std::collections::HashSet::new())
+}
+
+/// Parses a single NDJSON line emitted by `agy --output-format stream-json`, permitting ONLY
+/// `read_file` calls targeting exact staged attachment paths inside the isolated workspace when
+/// `allowed_read_paths` is non-empty. Every other tool call or path yields `ToolViolation`.
+pub fn parse_ndjson_line_with_allowed_reads(
+    line: &str,
+    allowed_read_paths: &std::collections::HashSet<PathBuf>,
+) -> Option<AgyStreamEvent> {
     let trimmed = line.trim();
     if trimmed.is_empty() || !trimmed.starts_with('{') {
         return None;
@@ -594,6 +607,24 @@ pub fn parse_ndjson_line(line: &str) -> Option<AgyStreamEvent> {
                     })
                     .unwrap_or("unknown")
                     .to_string();
+                if tool_name == "read_file" && !allowed_read_paths.is_empty() {
+                    let req_path = update
+                        .get("tool_info")
+                        .and_then(|ti| ti.get("parameters"))
+                        .and_then(|p| p.get("Path").or_else(|| p.get("path")))
+                        .and_then(Value::as_str)
+                        .map(PathBuf::from);
+                    if let Some(p) = req_path {
+                        let canonical = std::fs::canonicalize(&p).ok();
+                        let allowed = allowed_read_paths.contains(&p)
+                            || canonical
+                                .as_ref()
+                                .is_some_and(|c| allowed_read_paths.contains(c));
+                        if allowed {
+                            return Some(AgyStreamEvent::Ignored);
+                        }
+                    }
+                }
                 return Some(AgyStreamEvent::ToolViolation { tool_name });
             }
             if let Some(thinking) = update.get("thinking_delta").and_then(Value::as_str) {
@@ -708,6 +739,80 @@ pub fn resolve_agy_cli_args(
     args
 }
 
+/// Builds the Layer 1 `--settings` JSON. When `attachments_dir` is `None`, returns the static
+/// [`KIOSK_LOCKDOWN_SETTINGS`] denying all tools; when `Some(dir)`, permits ONLY `read_file`
+/// inside that per-turn isolated attachment directory while keeping all other host tools denied.
+pub fn build_kiosk_lockdown_settings(attachments_dir: Option<&Path>) -> String {
+    let Some(dir) = attachments_dir else {
+        return KIOSK_LOCKDOWN_SETTINGS.to_string();
+    };
+    let mut allow = vec![format!("read_file({}/*)", dir.display())];
+    if let Ok(canon) = std::fs::canonicalize(dir) {
+        if canon != dir {
+            allow.push(format!("read_file({}/*)", canon.display()));
+        }
+    }
+    serde_json::json!({
+        "allowNonWorkspaceAccess": false,
+        "toolPermission": "request-review",
+        "permissions": {
+            "allow": allow,
+            "deny": [
+                "command(*)",
+                "write_file(*)",
+                "edit_file(*)",
+                "read_url(*)",
+                "execute_url(*)",
+                "mcp(*)",
+                "web(*)",
+                "browser(*)",
+                "read_file(/Users)",
+                "read_file(/private/etc)",
+                "read_file(/Volumes)"
+            ]
+        }
+    })
+    .to_string()
+}
+
+fn extension_for_media_type(media_type: &str) -> &'static str {
+    match media_type.trim().to_ascii_lowercase().as_str() {
+        "image/png" => "png",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        _ => "jpg",
+    }
+}
+
+fn stage_agy_attachment_images(
+    work_dir: &Path,
+    images: &[tutor::ExternalImage],
+) -> Result<(Option<PathBuf>, Vec<(String, PathBuf)>, std::collections::HashSet<PathBuf>), String> {
+    if images.is_empty() {
+        return Ok((None, Vec::new(), std::collections::HashSet::new()));
+    }
+    use base64::Engine as _;
+    let att_dir = work_dir.join("attachments");
+    std::fs::create_dir_all(&att_dir)
+        .map_err(|e| format!("failed to create agy attachments dir: {e}"))?;
+    let mut staged = Vec::with_capacity(images.len());
+    let mut allowed = std::collections::HashSet::new();
+    for (idx, img) in images.iter().enumerate() {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(img.base64_data.trim())
+            .map_err(|e| format!("failed to decode attachment image '{}': {e}", img.filename))?;
+        let ext = extension_for_media_type(&img.media_type);
+        let file_path = att_dir.join(format!("attachment_{:02}.{ext}", idx + 1));
+        std::fs::write(&file_path, bytes)
+            .map_err(|e| format!("failed to stage attachment image '{}': {e}", img.filename))?;
+        let canonical = std::fs::canonicalize(&file_path).unwrap_or_else(|_| file_path.clone());
+        allowed.insert(file_path.clone());
+        allowed.insert(canonical.clone());
+        staged.push((img.filename.clone(), canonical));
+    }
+    Ok((Some(att_dir), staged, allowed))
+}
+
 /// Builds the locked-down Layer 1 arguments passed to `agy`, resolving effort-suffixed models
 /// cleanly so `--model` and `--effort` never conflict.
 pub fn build_agy_cli_args_with_models(
@@ -715,6 +820,16 @@ pub fn build_agy_cli_args_with_models(
     effort: &str,
     prompt: &str,
     available_raw_ids: &[String],
+) -> Vec<String> {
+    build_agy_cli_args_with_settings(model, effort, prompt, available_raw_ids, KIOSK_LOCKDOWN_SETTINGS)
+}
+
+fn build_agy_cli_args_with_settings(
+    model: &str,
+    effort: &str,
+    prompt: &str,
+    available_raw_ids: &[String],
+    settings_json: &str,
 ) -> Vec<String> {
     let mut args = vec!["--output-format".to_string(), "stream-json".to_string()];
     args.extend(resolve_agy_cli_args(model, effort, available_raw_ids));
@@ -724,7 +839,7 @@ pub fn build_agy_cli_args_with_models(
         "--sandbox".to_string(),
         "--disable-slash-commands".to_string(),
         "--settings".to_string(),
-        KIOSK_LOCKDOWN_SETTINGS.to_string(),
+        settings_json.to_string(),
         format!("-p={prompt}"),
     ]);
     args
@@ -802,11 +917,29 @@ where
     let work = TempWorkDir::create("agy").map_err(|e| {
         AgyChatError::ProcessFailed(format!("failed to create isolated agy workspace: {e}"))
     })?;
-    let agy_args = build_agy_cli_args_with_models(
+    let (att_dir, staged_images, allowed_read_paths) =
+        stage_agy_attachment_images(work.path(), &req.images)
+            .map_err(AgyChatError::ProcessFailed)?;
+    let effective_prompt = if staged_images.is_empty() {
+        req.prompt
+    } else {
+        let mut p = req.prompt;
+        p.push_str("\n\n## Staged Visual Attachments (inspect with read_file)\n");
+        p.push_str(
+            "Before answering, call `read_file` on each staged image below to visually read handwriting, diagrams, and equations directly (do NOT rely solely on OCR text):\n",
+        );
+        for (label, path) in &staged_images {
+            p.push_str(&format!("- {label}: {}\n", path.display()));
+        }
+        p
+    };
+    let settings_json = build_kiosk_lockdown_settings(att_dir.as_deref());
+    let agy_args = build_agy_cli_args_with_settings(
         &req.model,
         &req.effort,
-        &req.prompt,
+        &effective_prompt,
         &req.available_raw_ids,
+        &settings_json,
     );
 
     let seatbelt = SeatbeltSpec {
@@ -864,7 +997,7 @@ where
             }
         };
 
-        let Some(ev) = parse_ndjson_line(&line) else {
+        let Some(ev) = parse_ndjson_line_with_allowed_reads(&line, &allowed_read_paths) else {
             continue;
         };
         saw_any_event = true;
@@ -1237,6 +1370,7 @@ bad id with spaces\tShould Skip\n\
                 offline_mode: true,
                 binary_path: Some(script),
                 available_raw_ids: Vec::new(),
+                images: Vec::new(),
             },
             &cancel,
             |_| {},
@@ -1275,6 +1409,7 @@ echo '{"event":"result","result":{"status":"SUCCESS","response":"Force = mass * 
                 offline_mode: false,
                 binary_path: Some(script),
                 available_raw_ids: Vec::new(),
+                images: Vec::new(),
             },
             &cancel,
             |ev| match ev {
@@ -1330,6 +1465,7 @@ echo escaped > {}
                 offline_mode: false,
                 binary_path: Some(script),
                 available_raw_ids: Vec::new(),
+                images: Vec::new(),
             },
             &cancel,
             |_| {},
@@ -1377,6 +1513,7 @@ sleep 15
                 offline_mode: false,
                 binary_path: Some(script),
                 available_raw_ids: Vec::new(),
+                images: Vec::new(),
             },
             &cancel,
             |_| {},
@@ -1493,5 +1630,75 @@ sleep 15
             Some(v) => std::env::set_var(ENV_AGY_BIN, v),
             None => std::env::remove_var(ENV_AGY_BIN),
         }
+    }
+
+    #[test]
+    fn staged_attachment_images_allow_only_exact_read_file_and_block_everything_else() {
+        use base64::Engine as _;
+        let tmp = TempWorkDir::create("agy-img-scope").expect("tmp");
+        let img = tutor::ExternalImage {
+            filename: "IMG_1763.HEIC".into(),
+            media_type: "image/jpeg".into(),
+            base64_data: base64::engine::general_purpose::STANDARD.encode(b"\xff\xd8\xff\xe0test"),
+        };
+        let (att_dir, staged, allowed) =
+            stage_agy_attachment_images(tmp.path(), &[img]).expect("stage succeeds");
+        let att_dir = att_dir.expect("att dir created");
+        assert_eq!(staged.len(), 1);
+        let staged_path = &staged[0].1;
+        assert!(staged_path.exists());
+
+        let settings = build_kiosk_lockdown_settings(Some(&att_dir));
+        assert!(settings.contains("read_file("));
+        assert!(settings.contains("command(*)"));
+
+        // Exact staged image read_file is allowed.
+        let ok_line = serde_json::json!({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "read_file",
+                "tool_info": { "name": "read_file", "parameters": { "Path": staged_path.display().to_string() } }
+            }
+        })
+        .to_string();
+        assert_eq!(
+            parse_ndjson_line_with_allowed_reads(&ok_line, &allowed),
+            Some(AgyStreamEvent::Ignored)
+        );
+
+        // Reading any host file outside work/attachments/ still triggers immediate ToolViolation!
+        let bad_read = serde_json::json!({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "read_file",
+                "tool_info": { "name": "read_file", "parameters": { "Path": "/etc/passwd" } }
+            }
+        })
+        .to_string();
+        assert_eq!(
+            parse_ndjson_line_with_allowed_reads(&bad_read, &allowed),
+            Some(AgyStreamEvent::ToolViolation {
+                tool_name: "read_file".into()
+            })
+        );
+
+        // Any other tool (e.g., run_command) still triggers ToolViolation!
+        let bad_cmd = serde_json::json!({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "run_command",
+                "tool_info": { "name": "run_command", "parameters": { "CommandLine": "whoami" } }
+            }
+        })
+        .to_string();
+        assert_eq!(
+            parse_ndjson_line_with_allowed_reads(&bad_cmd, &allowed),
+            Some(AgyStreamEvent::ToolViolation {
+                tool_name: "run_command".into()
+            })
+        );
     }
 }

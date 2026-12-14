@@ -4203,7 +4203,7 @@ fn spawn_ssdp_responder(
 
 /* ---------------- Networking & Helpers ---------------- */
 
-fn detect_lan_ipv4() -> Ipv4Addr {
+pub(crate) fn detect_lan_ipv4() -> Ipv4Addr {
     // Zero-packet routing-table probe to discover primary outbound IPv4 interface.
     if let Ok(sock) = StdUdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
         if sock.connect(SocketAddr::from((Ipv4Addr::new(8, 8, 8, 8), 80))).is_ok() {

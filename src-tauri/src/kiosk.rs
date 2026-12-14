@@ -46,6 +46,10 @@ pub const AIRDROP_UI_BUNDLE_IDS: &[&str] = &[
     "com.apple.notificationcenterui",
     "com.apple.SharingUIService",
     "com.apple.share.AirDrop.send",
+    "com.apple.sharingd",
+    "com.apple.sharing.ShareSheetUI",
+    "com.apple.AirDrop",
+    "com.apple.AirDropHelper",
 ];
 
 /// Whether a locked kiosk lets the app `bundle_id` stay in front.
@@ -921,6 +925,7 @@ pub mod native {
 
     extern "C" {
         fn didactum_kiosk_set_airdrop_policy(allow: i32, ids: *const *const c_char, count: usize);
+        fn didactum_kiosk_window_level_for_airdrop(allow_airdrop: i32) -> i32;
         fn didactum_share_file_via_airdrop(path_utf8: *const c_char) -> i32;
         fn didactum_kiosk_enter(ns_window_ptr: *mut c_void) -> i32;
         fn didactum_kiosk_exit(ns_window_ptr: *mut c_void) -> i32;
@@ -979,6 +984,13 @@ pub mod native {
             -4 => Err("An AirDrop share is already open.".into()),
             rc => Err(format!("AirDrop could not start (code {rc}).")),
         }
+    }
+
+    /// Returns the native `NSWindowLevel` used by Kiosk Mode (`21` in Classroom AirDrop mode so
+    /// macOS Notification Center's layer-23 banner stays visible; `23` in Exam mode).
+    pub fn window_level_for_airdrop(allow: bool) -> i32 {
+        // SAFETY: Pure CoreGraphics level lookup with no global state mutation.
+        unsafe { didactum_kiosk_window_level_for_airdrop(i32::from(allow)) }
     }
 
     pub fn is_locked() -> bool {
