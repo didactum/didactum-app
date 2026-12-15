@@ -37,6 +37,7 @@ import type {
   LearnerProfile,
   LibraryChanged,
   OmlxStatus,
+  PhoneDropAttachedEvent,
   ProfilesState,
   SearchHit,
   Settings,
@@ -164,6 +165,7 @@ function Studio(props: StudioProps) {
   const [learnersOpen, setLearnersOpen] = useState(false);
   const [arrivals, setArrivals] = useState<AirDropArrival[]>([]);
   const [allowAirdrop, setAllowAirdrop] = useState(true);
+  const [phoneDropCloseSeq, setPhoneDropCloseSeq] = useState(0);
   const [cast, setCast] = useState<CastStatus | null>(null);
   const [castStageOpen, setCastStageOpen] = useState(false);
   const [castFrameTick, setCastFrameTick] = useState(0);
@@ -457,7 +459,11 @@ function Studio(props: StudioProps) {
     };
   }, []);
 
-  const handlers = useRef({ tutor: chat.handleEvent, menu: (_action: string) => {} });
+  const handlers = useRef({
+    tutor: chat.handleEvent,
+    menu: (_action: string) => {},
+    phoneDrop: (_ev: PhoneDropAttachedEvent) => {},
+  });
   handlers.current.tutor = chat.handleEvent;
   useEffect(
     () =>
@@ -511,7 +517,7 @@ function Studio(props: StudioProps) {
         airdropReceived: (arrival) =>
           setArrivals((all) => (all.some((a) => a.id === arrival.id) ? all : [...all, arrival])),
         airdropWarning: ({ message }) => notify(message, 'bad'),
-        phoneDropAttached: ({ attachment }) => chat.appendAttachment?.(attachment),
+        phoneDropAttached: (ev) => handlers.current.phoneDrop(ev),
         castStatus: applyCastStatus,
         castFrame: () => {
           setCastFrameTick((n) => n + 1);
@@ -821,6 +827,22 @@ function Studio(props: StudioProps) {
   };
 
   const ready = cliActive ? !offlineMode : aiStatus(status).state === 'ready';
+  handlers.current.phoneDrop = (ev) => {
+    const sameChat = !ev.conversationId || ev.conversationId === chat.activeId;
+    if (!sameChat) return;
+    const busy = turnActive(chat.turn);
+    if (!busy && ready && chat.draft.trim() === '') {
+      setPhoneDropCloseSeq((n) => n + 1);
+      setMode('studio');
+      setFocus(false);
+      void chat.send('', {
+        conversationId: ev.conversationId ?? undefined,
+        attach: [ev.attachment],
+      });
+    } else {
+      chat.appendAttachment?.(ev.attachment);
+    }
+  };
   // `explainer` is whatever loaded last. While another one loads, or when it fails to open, the
   // chat must not keep pointing the tutor at the previous one.
   const onStage =
@@ -958,6 +980,7 @@ function Studio(props: StudioProps) {
               libraryEmpty={stats?.totalExplainers === 0}
               dueCount={stats?.dueFlashcards}
               phoneAttachAllowed={!(locked && !allowAirdrop)}
+              phoneDropCloseSeq={phoneDropCloseSeq}
             />
             <div
               class="splitter"

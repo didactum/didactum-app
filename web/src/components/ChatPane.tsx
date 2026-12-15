@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { errorText, recordCastTranscript, startPhoneDrop, stopPhoneDrop } from '../api';
 import type { Chat } from '../hooks/useChat';
 import { useVoiceInput } from '../hooks/useVoiceInput';
@@ -248,6 +248,8 @@ export function ChatPane(props: {
   dueCount?: number;
   /** False only in Exam Kiosk Mode when external wireless transfers are disallowed. */
   phoneAttachAllowed?: boolean;
+  /** Incremented when a PhoneDrop attachment auto-sends so the QR popover closes immediately. */
+  phoneDropCloseSeq?: number;
 }) {
   const { chat } = props;
   const locale = useLocale();
@@ -258,20 +260,28 @@ export function ChatPane(props: {
   const [dragging, setDragging] = useState(false);
   const [attachMenu, setAttachMenu] = useState<'closed' | 'menu' | 'phone'>('closed');
   const [phoneSession, setPhoneSession] = useState<PhoneDropSession | null>(null);
+  const attachMenuRef = useRef(attachMenu);
+  attachMenuRef.current = attachMenu;
   const attachWrap = useRef<HTMLSpanElement>(null);
   const phoneDropActive = useRef(false);
   const scroller = useRef<HTMLDivElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
 
-  const closeAttachMenu = () => {
+  const closeAttachMenu = useCallback(() => {
     setAttachMenu('closed');
     setPhoneSession(null);
     if (phoneDropActive.current) {
       phoneDropActive.current = false;
       void Promise.resolve(stopPhoneDrop()).catch(() => {});
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    if (props.phoneDropCloseSeq && attachMenuRef.current === 'phone') {
+      closeAttachMenu();
+    }
+  }, [props.phoneDropCloseSeq, closeAttachMenu]);
 
   useEffect(() => {
     if (attachMenu === 'closed') return;
