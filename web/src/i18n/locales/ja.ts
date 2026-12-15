@@ -293,7 +293,6 @@ export const ja: Messages = {
   'graph.emptyHint': '{tutor} がレッスンを作ってつなげるほど、あなたのアイデアマップがここに広がります。',
   'graph.node': '{title}、{subject}、習熟度 {value}%',
 
-  'airdrop.tip': 'AirDrop の写真：「ダウンロードに保存」を選ぶとすぐに学習できます。',
   'airdrop.photo': '写真',
   'airdrop.pdf': 'PDF',
   'airdrop.docx': 'Word 文書',

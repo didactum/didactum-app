@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, UNIX_EPOCH};
@@ -28,6 +28,8 @@ const TEMP_SUFFIXES: &[&str] = &["download", "part", "crdownload", "tmp"];
 pub const DEFAULT_SCAN_INTERVAL: Duration = Duration::from_millis(1500);
 pub const DEFAULT_SETTLE: Duration = Duration::from_millis(400);
 pub const AIRDROP_DIR_ENV: &str = "DIDACTUM_AIRDROP_DIR";
+/// Hard byte ceiling for peeking document titles during AirDrop registration.
+pub const TITLE_PEEK_BYTES: usize = 4096;
 
 #[derive(Debug, Clone)]
 pub struct AirDropConfig {
@@ -70,6 +72,8 @@ pub struct ReceivedFile {
     pub kind: &'static str,
     /// macOS tagged it as delivered by `sharingd` (AirDrop).
     pub via_airdrop: bool,
+    /// Document title peeked from PDF `/Title` or DOCX `docProps/core.xml` `<dc:title>`.
+    pub title: Option<String>,
 }
 
 impl ReceivedFile {
@@ -81,6 +85,7 @@ impl ReceivedFile {
             size_bytes: self.size_bytes,
             kind: self.kind.to_string(),
             via_airdrop: self.via_airdrop,
+            title: self.title.clone(),
         }
     }
 }
@@ -99,6 +104,7 @@ impl AirDropInbox {
             .canonicalize()
             .map_err(|e| format!("{}: {e}", path.display()))?;
         let (kind, size_bytes) = classify(&path)?;
+        let title = peek_document_title(&path, kind, size_bytes);
         let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
         let entry = files.entry(path.clone()).or_insert_with(|| ReceivedFile {
             id: uuid::Uuid::new_v4().to_string(),
@@ -107,9 +113,11 @@ impl AirDropInbox {
             path,
             size_bytes,
             kind,
+            title: title.clone(),
         });
         entry.size_bytes = size_bytes;
         entry.kind = kind;
+        entry.title = title;
         Ok(entry.clone())
     }
 
@@ -213,6 +221,392 @@ fn quarantined_by_airdrop(path: &Path) -> bool {
             let value = String::from_utf8_lossy(&out.stdout);
             value.contains("sharingd") || value.contains("AirDrop")
         })
+}
+
+/* ---------------- bounded document title peek (<= 4096 B) ---------------- */
+
+struct BoundedPeek<'a> {
+    file: &'a mut std::fs::File,
+    remaining: usize,
+}
+
+impl<'a> BoundedPeek<'a> {
+    fn new(file: &'a mut std::fs::File, budget: usize) -> Self {
+        Self { file, remaining: budget }
+    }
+
+    fn remaining(&self) -> usize {
+        self.remaining
+    }
+
+    fn read_at(&mut self, offset: u64, max_len: usize) -> Option<Vec<u8>> {
+        let take = max_len.min(self.remaining);
+        if take == 0 {
+            return None;
+        }
+        self.file.seek(SeekFrom::Start(offset)).ok()?;
+        let mut buf = Vec::with_capacity(take);
+        self.file.take(take as u64).read_to_end(&mut buf).ok()?;
+        self.remaining = self.remaining.saturating_sub(buf.len());
+        Some(buf)
+    }
+}
+
+fn normalize_title(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let truncated: String = collapsed.chars().take(200).collect();
+    Some(truncated.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn decode_pdf_bytes(raw: &[u8]) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
+            .collect();
+        return normalize_title(&String::from_utf16_lossy(&units));
+    }
+    if let Some(rest) = raw.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        return normalize_title(&String::from_utf16_lossy(&units));
+    }
+    match std::str::from_utf8(raw) {
+        Ok(s) => normalize_title(s),
+        Err(_) => {
+            let latin1: String = raw.iter().map(|&b| char::from(b)).collect();
+            normalize_title(&latin1)
+        }
+    }
+}
+
+fn parse_pdf_literal(bytes: &[u8], start: usize) -> Option<String> {
+    let mut i = start;
+    let mut depth = 1usize;
+    let mut out = Vec::new();
+    while i < bytes.len() && out.len() < 1024 {
+        let b = bytes[i];
+        i += 1;
+        if b == b'\\' {
+            let Some(&esc) = bytes.get(i) else {
+                break;
+            };
+            i += 1;
+            match esc {
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b't' => out.push(b'\t'),
+                b'b' => out.push(0x08),
+                b'f' => out.push(0x0c),
+                b'(' => out.push(b'('),
+                b')' => out.push(b')'),
+                b'\\' => out.push(b'\\'),
+                b'\r' => {
+                    if bytes.get(i) == Some(&b'\n') {
+                        i += 1;
+                    }
+                }
+                b'\n' => {}
+                b'0'..=b'7' => {
+                    let mut val = esc - b'0';
+                    for _ in 0..2 {
+                        if let Some(&d) = bytes.get(i) {
+                            if (b'0'..=b'7').contains(&d) {
+                                val = val.wrapping_mul(8).wrapping_add(d - b'0');
+                                i += 1;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    out.push(val);
+                }
+                other => out.push(other),
+            }
+            continue;
+        }
+        if b == b'(' {
+            depth += 1;
+            out.push(b);
+        } else if b == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return decode_pdf_bytes(&out);
+            }
+            out.push(b);
+        } else {
+            out.push(b);
+        }
+    }
+    None
+}
+
+fn parse_pdf_hex(bytes: &[u8], start: usize) -> Option<String> {
+    if bytes.get(start) == Some(&b'<') {
+        return None;
+    }
+    let mut nibbles = Vec::new();
+    let mut i = start;
+    while i < bytes.len() && nibbles.len() < 2048 {
+        let b = bytes[i];
+        i += 1;
+        if b == b'>' {
+            if nibbles.len() % 2 == 1 {
+                nibbles.push(0);
+            }
+            let raw: Vec<u8> = nibbles
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| (c[0] << 4) | c[1])
+                .collect();
+            return decode_pdf_bytes(&raw);
+        }
+        if let Some(v) = match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            b' ' | b'\t' | b'\r' | b'\n' | 0x0c | 0x00 => continue,
+            _ => return None,
+        } {
+            nibbles.push(v);
+        }
+    }
+    None
+}
+
+fn parse_pdf_title(bytes: &[u8]) -> Option<String> {
+    const KEY: &[u8] = b"/Title";
+    let mut offset = 0usize;
+    while offset + KEY.len() < bytes.len() {
+        let pos = bytes[offset..]
+            .windows(KEY.len())
+            .position(|w| w == KEY)?;
+        let mut i = offset + pos + KEY.len();
+        offset = i;
+        while matches!(bytes.get(i), Some(b' ' | b'\t' | b'\r' | b'\n' | 0x0c | 0x00)) {
+            i += 1;
+        }
+        let parsed = match bytes.get(i) {
+            Some(b'(') => parse_pdf_literal(bytes, i + 1),
+            Some(b'<') => parse_pdf_hex(bytes, i + 1),
+            _ => None,
+        };
+        if parsed.is_some() {
+            return parsed;
+        }
+    }
+    None
+}
+
+fn peek_pdf_title(peek: &mut BoundedPeek<'_>, size_bytes: u64) -> Option<String> {
+    if size_bytes <= TITLE_PEEK_BYTES as u64 {
+        let buf = peek.read_at(0, TITLE_PEEK_BYTES)?;
+        return parse_pdf_title(&buf);
+    }
+    let half = TITLE_PEEK_BYTES / 2;
+    let head = peek.read_at(0, half)?;
+    let tail = peek.read_at(size_bytes - half as u64, half)?;
+    parse_pdf_title(&tail).or_else(|| parse_pdf_title(&head))
+}
+
+fn u16_at(b: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?))
+}
+
+fn u32_at(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
+}
+
+fn extract_dc_title(xml: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(xml).ok()?;
+    let mut reader = quick_xml::Reader::from_str(text);
+    let mut in_title = false;
+    let mut out = String::new();
+    loop {
+        match reader.read_event().ok()? {
+            quick_xml::events::Event::Start(e) if e.local_name().as_ref() == "title" => {
+                in_title = true;
+                out.clear();
+            }
+            quick_xml::events::Event::End(e) if in_title && e.local_name().as_ref() == "title" => {
+                return normalize_title(&out);
+            }
+            quick_xml::events::Event::Text(t) if in_title => out.push_str(&t),
+            quick_xml::events::Event::CData(c) if in_title => out.push_str(&c),
+            quick_xml::events::Event::GeneralRef(r) if in_title => {
+                let ch = match r.resolve_char_ref() {
+                    Ok(Some(ch)) => Some(ch),
+                    _ => match &*r {
+                        "amp" => Some('&'),
+                        "lt" => Some('<'),
+                        "gt" => Some('>'),
+                        "quot" => Some('"'),
+                        "apos" => Some('\''),
+                        _ => None,
+                    },
+                };
+                out.extend(ch);
+            }
+            quick_xml::events::Event::Eof => return None,
+            _ => {}
+        }
+    }
+}
+
+fn inflate_zip_entry(method: u16, compressed: &[u8]) -> Option<Vec<u8>> {
+    match method {
+        0 => Some(compressed[..compressed.len().min(TITLE_PEEK_BYTES)].to_vec()),
+        8 => {
+            let mut out = Vec::new();
+            flate2::read::DeflateDecoder::new(compressed)
+                .take(TITLE_PEEK_BYTES as u64)
+                .read_to_end(&mut out)
+                .ok()?;
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn find_core_in_cdir(cdir: &[u8], count: u16) -> Option<(u16, usize, u64)> {
+    const CDIR_SIG: u32 = 0x0201_4b50;
+    let mut at = 0usize;
+    for _ in 0..count {
+        if u32_at(cdir, at) != Some(CDIR_SIG) {
+            return None;
+        }
+        let method = u16_at(cdir, at + 10)?;
+        let compressed = u32_at(cdir, at + 20)? as usize;
+        let name_len = usize::from(u16_at(cdir, at + 28)?);
+        let extra_len = usize::from(u16_at(cdir, at + 30)?);
+        let comment_len = usize::from(u16_at(cdir, at + 32)?);
+        let local_offset = u32_at(cdir, at + 42)? as u64;
+        let name = cdir.get(at + 46..at + 46 + name_len)?;
+        if name.eq_ignore_ascii_case(b"docProps/core.xml") {
+            return Some((method, compressed, local_offset));
+        }
+        at += 46 + name_len + extra_len + comment_len;
+    }
+    None
+}
+
+fn title_from_local_header(buf: &[u8], method: u16, compressed: usize) -> Option<String> {
+    const LOCAL_SIG: u32 = 0x0403_4b50;
+    if u32_at(buf, 0) != Some(LOCAL_SIG) {
+        return None;
+    }
+    let name_len = usize::from(u16_at(buf, 26)?);
+    let extra_len = usize::from(u16_at(buf, 28)?);
+    let start = 30 + name_len + extra_len;
+    let data = buf.get(start..start.checked_add(compressed)?)?;
+    let xml = inflate_zip_entry(method, data)?;
+    extract_dc_title(&xml)
+}
+
+fn peek_docx_title(peek: &mut BoundedPeek<'_>, size_bytes: u64) -> Option<String> {
+    const EOCD_SIG: u32 = 0x0605_4b50;
+    const LOCAL_SIG: u32 = 0x0403_4b50;
+
+    if size_bytes <= TITLE_PEEK_BYTES as u64 {
+        let buf = peek.read_at(0, TITLE_PEEK_BYTES)?;
+        if let Some(eocd) = (0..=buf.len().saturating_sub(22))
+            .rev()
+            .find(|&i| u32_at(&buf, i) == Some(EOCD_SIG))
+        {
+            let count = u16_at(&buf, eocd + 10)?;
+            let cdir_offset = u32_at(&buf, eocd + 16)? as usize;
+            if count != u16::MAX && cdir_offset < buf.len() {
+                if let Some((method, compressed, local_offset)) =
+                    find_core_in_cdir(&buf[cdir_offset..], count)
+                {
+                    if let Some(slice) = buf.get(local_offset as usize..) {
+                        return title_from_local_header(slice, method, compressed);
+                    }
+                }
+            }
+        }
+        let mut at = 0usize;
+        while u32_at(&buf, at) == Some(LOCAL_SIG) {
+            let method = u16_at(&buf, at + 8)?;
+            let compressed = u32_at(&buf, at + 18)? as usize;
+            let name_len = usize::from(u16_at(&buf, at + 26)?);
+            let extra_len = usize::from(u16_at(&buf, at + 28)?);
+            let name = buf.get(at + 30..at + 30 + name_len)?;
+            let next = at + 30 + name_len + extra_len + compressed;
+            if name.eq_ignore_ascii_case(b"docProps/core.xml") {
+                return title_from_local_header(&buf[at..], method, compressed);
+            }
+            if next <= at || next >= buf.len() {
+                break;
+            }
+            at = next;
+        }
+        return None;
+    }
+
+    let tail_len = (size_bytes as usize).min(512);
+    let tail_start = size_bytes - tail_len as u64;
+    let tail = peek.read_at(tail_start, tail_len)?;
+    let eocd = (0..=tail.len().saturating_sub(22))
+        .rev()
+        .find(|&i| u32_at(&tail, i) == Some(EOCD_SIG))?;
+    let count = u16_at(&tail, eocd + 10)?;
+    let cdir_size = u32_at(&tail, eocd + 12)? as usize;
+    let cdir_offset = u32_at(&tail, eocd + 16)? as u64;
+    if count == u16::MAX || cdir_offset == u32::MAX as u64 {
+        return None;
+    }
+
+    let owned_cdir;
+    let cdir_slice = if cdir_offset >= tail_start
+        && (cdir_offset - tail_start) as usize + cdir_size <= tail.len()
+    {
+        let start = (cdir_offset - tail_start) as usize;
+        &tail[start..start + cdir_size]
+    } else if cdir_size <= peek.remaining().saturating_sub(64) {
+        owned_cdir = peek.read_at(cdir_offset, cdir_size)?;
+        &owned_cdir
+    } else {
+        return None;
+    };
+
+    let (method, compressed, local_offset) = find_core_in_cdir(cdir_slice, count)?;
+    if compressed > peek.remaining() {
+        return None;
+    }
+    let local_buf = peek.read_at(local_offset, peek.remaining())?;
+    title_from_local_header(&local_buf, method, compressed)
+}
+
+/// Peeks a document's embedded title (`<= 4096` B total read budget) without failing registration.
+pub fn peek_document_title(path: &Path, kind: &str, size_bytes: u64) -> Option<String> {
+    if kind != "pdf" && kind != "docx" {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut peek = BoundedPeek::new(&mut file, TITLE_PEEK_BYTES);
+    match kind {
+        "pdf" => peek_pdf_title(&mut peek, size_bytes),
+        "docx" => peek_docx_title(&mut peek, size_bytes),
+        _ => None,
+    }
 }
 
 /* ---------------- the watcher ---------------- */
@@ -642,5 +1036,120 @@ mod tests {
             vec!["new_arrival.pdf"],
             "pre-existing files when folder first becomes readable must be seeded, not announced"
         );
+    }
+
+    fn build_test_zip(entries: &[(&str, u16, &[u8])]) -> Vec<u8> {
+        use std::io::Write;
+        let mut out = Vec::new();
+        let mut cdir = Vec::new();
+        for (name, method, raw) in entries {
+            let compressed = if *method == 8 {
+                let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+                enc.write_all(raw).unwrap();
+                enc.finish().unwrap()
+            } else {
+                raw.to_vec()
+            };
+            let offset = out.len() as u32;
+            let name_bytes = name.as_bytes();
+            let crc = 0u32;
+            // Local file header
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&method.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(&compressed);
+
+            // Central directory entry
+            cdir.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            cdir.extend_from_slice(&20u16.to_le_bytes());
+            cdir.extend_from_slice(&20u16.to_le_bytes());
+            cdir.extend_from_slice(&0u16.to_le_bytes());
+            cdir.extend_from_slice(&method.to_le_bytes());
+            cdir.extend_from_slice(&0u16.to_le_bytes());
+            cdir.extend_from_slice(&0u16.to_le_bytes());
+            cdir.extend_from_slice(&crc.to_le_bytes());
+            cdir.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+            cdir.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+            cdir.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            cdir.extend_from_slice(&0u16.to_le_bytes());
+            cdir.extend_from_slice(&0u16.to_le_bytes());
+            cdir.extend_from_slice(&0u16.to_le_bytes());
+            cdir.extend_from_slice(&0u16.to_le_bytes());
+            cdir.extend_from_slice(&0u32.to_le_bytes());
+            cdir.extend_from_slice(&offset.to_le_bytes());
+            cdir.extend_from_slice(name_bytes);
+        }
+        let cdir_offset = out.len() as u32;
+        let cdir_size = cdir.len() as u32;
+        out.extend_from_slice(&cdir);
+        // EOCD
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cdir_size.to_le_bytes());
+        out.extend_from_slice(&cdir_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn bounded_title_peek_extracts_pdf_and_docx_titles_within_4096_bytes() {
+        let dir = std::env::temp_dir().join(format!(
+            "didactum-airdrop-title-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let inbox = AirDropInbox::default();
+
+        // 1. Small PDF with literal /Title (with escaped parens).
+        let small_pdf = dir.join("small.pdf");
+        std::fs::write(
+            &small_pdf,
+            b"%PDF-1.7\n1 0 obj\n<< /Title (Calculus \\(Unit 2\\)) >>\nendobj\n%%EOF\n",
+        )
+        .unwrap();
+        let rec = inbox.register(&small_pdf).unwrap();
+        assert_eq!(rec.title.as_deref(), Some("Calculus (Unit 2)"));
+
+        // 2. Large (> 8 KB) PDF with UTF-16BE hex /Title near the trailer.
+        let large_pdf = dir.join("large.pdf");
+        let mut pdf_bytes = b"%PDF-1.7\n".to_vec();
+        pdf_bytes.extend(std::iter::repeat_n(b' ', 8192));
+        // UTF-16BE "Optics" -> FEFF 004F 0070 0074 0069 0063 0073
+        pdf_bytes.extend_from_slice(b"\n2 0 obj\n<< /Title <FEFF004F00700074006900630073> >>\nendobj\n%%EOF\n");
+        std::fs::write(&large_pdf, &pdf_bytes).unwrap();
+        let rec = inbox.register(&large_pdf).unwrap();
+        assert_eq!(rec.title.as_deref(), Some("Optics"));
+
+        // 3. Large (> 8 KB) DOCX with deflated docProps/core.xml <dc:title>.
+        let large_docx = dir.join("notes.docx");
+        let filler = vec![b'x'; 8192];
+        let core_xml = br#"<?xml version="1.0" encoding="UTF-8"?><cp:coreProperties xmlns:cp="cp" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Cell Biology &amp; Mitosis</dc:title></cp:coreProperties>"#;
+        let docx_bytes = build_test_zip(&[
+            ("word/document.xml", 0, &filler),
+            ("docProps/core.xml", 8, core_xml),
+        ]);
+        std::fs::write(&large_docx, &docx_bytes).unwrap();
+        let rec = inbox.register(&large_docx).unwrap();
+        assert_eq!(rec.title.as_deref(), Some("Cell Biology & Mitosis"));
+
+        // 4. PDF without /Title registers cleanly with title = None.
+        let untitled_pdf = dir.join("untitled.pdf");
+        std::fs::write(&untitled_pdf, b"%PDF-1.7\n1 0 obj\n<< /Author (Ada) >>\nendobj\n%%EOF\n").unwrap();
+        let rec = inbox.register(&untitled_pdf).unwrap();
+        assert_eq!(rec.title, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

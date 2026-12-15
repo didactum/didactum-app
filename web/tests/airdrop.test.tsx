@@ -158,4 +158,18 @@ describe('AirDrop queue', () => {
       record('rec-a2', 'slide2.png'),
     ]);
   });
+
+  it('displays the real document title instead of raw file size when title is present, and omits airdrop.tip', () => {
+    const titled: AirDropArrival = {
+      ...arrival('a1', 'lec04_final.pdf', 'pdf'),
+      sizeBytes: 512 * 1024,
+      title: 'Thermodynamics Lecture 4',
+    };
+    harness({ arrivals: [titled] });
+
+    expect(root.textContent).toContain('Thermodynamics Lecture 4');
+    expect(root.textContent).toContain('PDF');
+    expect(root.textContent).not.toContain('512 KB');
+    expect(root.querySelector('.airdrop-tip')).toBeNull();
+  });
 });

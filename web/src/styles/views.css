@@ -1082,8 +1082,7 @@ dialog::backdrop {
 }
 
 .airdrop-text small,
-.airdrop-staged,
-.airdrop-tip {
+.airdrop-staged {
   color: var(--ink-muted);
   font-size: 12px;
 }
@@ -1096,8 +1095,7 @@ dialog::backdrop {
   gap: 6px;
 }
 
-.airdrop-staged,
-.airdrop-tip {
+.airdrop-staged {
   margin: 0;
   padding: 0 4px;
 }

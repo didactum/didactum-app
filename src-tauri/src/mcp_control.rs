@@ -1169,9 +1169,18 @@ async fn handle_airdrop_drop(ctx: &Arc<McpContext>, body: &[u8]) -> HttpResponse
         return api_error_response(ApiError::bad_request("missing required string field 'path'"));
     };
 
-    let received = match ctx.state.airdrop.register(Path::new(path_str)) {
-        Ok(r) => r,
-        Err(msg) => return api_error_response(ApiError::bad_request(msg)),
+    let reg_state = Arc::clone(&ctx.state);
+    let reg_path = PathBuf::from(path_str);
+    let received = match tokio::task::spawn_blocking(move || reg_state.airdrop.register(&reg_path))
+        .await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(msg)) => return api_error_response(ApiError::bad_request(msg)),
+        Err(err) => {
+            return api_error_response(ApiError::internal(format!(
+                "airdrop register task failed: {err}"
+            )))
+        }
     };
     ctx.state.emit(received.event());
 
@@ -1183,6 +1192,7 @@ async fn handle_airdrop_drop(ctx: &Arc<McpContext>, body: &[u8]) -> HttpResponse
         "sizeBytes": received.size_bytes,
         "kind": received.kind,
         "viaAirdrop": received.via_airdrop,
+        "title": received.title,
     });
 
     if !ingest {

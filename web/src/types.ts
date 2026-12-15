@@ -411,6 +411,7 @@ export interface AirDropArrival {
   sizeBytes: number;
   kind: 'image' | 'pdf' | 'docx' | string;
   viaAirdrop?: boolean;
+  title?: string | null;
 }
 
 export type UpdateChannel = 'stable' | 'beta' | 'nightly';

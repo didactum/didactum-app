@@ -293,7 +293,6 @@ export const hi: Messages = {
   'graph.emptyHint': 'जैसे-जैसे {tutor} पाठ बनाकर जोड़ता है, आपके विचारों का मानचित्र यहाँ बढ़ता है।',
   'graph.node': '{title}, {subject}, महारत {value}%',
 
-  'airdrop.tip': 'AirDrop फ़ोटो: तुरंत पढ़ने के लिए “डाउनलोड्स में सहेजें” चुनें।',
   'airdrop.photo': 'फ़ोटो',
   'airdrop.pdf': 'PDF',
   'airdrop.docx': 'Word दस्तावेज़',

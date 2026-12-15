@@ -295,7 +295,6 @@ export const ru: Messages = {
   'graph.emptyHint': 'По мере того как {tutor} создаёт и связывает уроки, здесь растёт ваша карта идей.',
   'graph.node': '{title}, {subject}, освоение {value} %',
 
-  'airdrop.tip': 'Фото по AirDrop: выберите «Сохранить в Загрузки», чтобы сразу начать изучать.',
   'airdrop.photo': 'Фото',
   'airdrop.pdf': 'PDF',
   'airdrop.docx': 'Документ Word',
