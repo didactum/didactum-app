@@ -281,6 +281,8 @@ impl Calibration {
 mod tests {
     use super::*;
 
+    type Closer = (&'static str, fn(&mut Gates));
+
     fn open_gates() -> Gates {
         Gates {
             model_ready: true,
@@ -294,7 +296,7 @@ mod tests {
     #[test]
     fn model_tier_closes_on_each_gate() {
         assert_eq!(choose_tier(&open_gates()), Tier::Model);
-        let closed: [(&str, fn(&mut Gates)); 8] = [
+        let closed: [Closer; 8] = [
             ("cold", |g| g.model_ready = false),
             ("turn", |g| g.generating = true),
             ("sight", |g| g.sight_analyzing = true),
