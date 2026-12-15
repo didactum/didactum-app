@@ -154,13 +154,18 @@ describe('ConceptGraph Frontier Node and navigation', () => {
     const nodes = [
       summary({ id: 'n1', title: 'Algebra', masteryScore: 0.9, dueCards: 0 }),
       summary({ id: 'n2', title: 'Trigonometry', masteryScore: 0.4, dueCards: 1 }),
-      summary({ id: 'n3', title: 'Fourier', masteryScore: 0.1, dueCards: 0 }),
+      summary({ id: 'n3', title: 'Fourier', masteryScore: 0.1, dueCards: 2 }),
+      summary({ id: 'n4', title: 'Wavelets', masteryScore: 0.2, dueCards: 0 }),
+      summary({ id: 'n5', title: 'DSP', masteryScore: 0.2, dueCards: 0 }),
     ];
-    call.mockResolvedValue({ nodes, edges: [link('n1', 'n2'), link('n2', 'n3')] });
+    call.mockResolvedValue({
+      nodes,
+      edges: [link('n1', 'n2'), link('n2', 'n3'), link('n3', 'n4'), link('n3', 'n5')],
+    });
     render(<ConceptGraph revision={1} onOpen={() => {}} tutorName="Qwen" />, root);
     await flush();
 
-    // n2 has mastery < 0.7 with prerequisite parent n1 >= 0.7; n3's parent n2 is < 0.7.
+    // n3 has higher out-degree and lower mastery than n2, yet n2 wins because n3's prerequisite parent n2 is < 0.7.
     expect(root.querySelector('.legend-note')).toBeNull();
     const frontier = root.querySelectorAll('.node[data-frontier="true"]');
     expect(frontier.length).toBe(1);
