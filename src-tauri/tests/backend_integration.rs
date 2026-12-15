@@ -1072,7 +1072,7 @@ async fn learner_profile_ipc_merges_persists_and_is_shared_with_the_tutor_host()
     .unwrap();
     assert_eq!(updated["who"], "nursing student, Dallas");
     assert_eq!(updated["level"], "advanced");
-    assert_eq!(updated["location"], "Chicago, IL", "an unset bracket keeps its value");
+    assert_eq!(updated["location"], "unspecified", "an unset bracket keeps its value");
     assert_eq!(updated["configured"], true);
 
     dispatch_command(&state, "update_learner_profile", json!({ "who": 7 }))
@@ -1105,7 +1105,7 @@ async fn learner_profile_ipc_merges_persists_and_is_shared_with_the_tutor_host()
     let reset = dispatch_command(&state, "update_learner_profile", json!({ "who": "   " }))
         .await
         .unwrap();
-    assert_eq!(reset["who"], "student, late teen, Chicago");
+    assert_eq!(reset["who"], "a learner");
     state.shutdown().await;
 }
 

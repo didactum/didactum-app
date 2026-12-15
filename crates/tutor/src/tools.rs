@@ -915,7 +915,7 @@ pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
                     "language": { "type": "string", "description": "Language to answer in." },
                     "level": { "type": "string", "description": "e.g. beginner, intermediate, advanced." },
                     "location": { "type": "string", "description": "City and region where the learner lives." },
-                    "risk": { "type": "string", "description": "Risk appetite, e.g. \"medium, tell me the odds\"." },
+                    "risk": { "type": "string", "description": "Risk appetite, e.g. \"medium, balanced\"." },
                     "sources": { "type": "string", "description": "Preferred sources, e.g. \"official sites first\"." },
                     "use_case": { "type": "string", "description": "What the learner will use the answers for." },
                     "who": { "type": "string", "description": "Who the learner is, e.g. \"nursing student, 20, Dallas\"." }

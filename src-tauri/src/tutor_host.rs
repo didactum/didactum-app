@@ -39,7 +39,24 @@ pub fn load_learner_profile(db: &DidactumDb) -> LearnerProfile {
         .ok()
         .flatten()
         .and_then(|v| serde_json::from_value::<LearnerProfile>(v).ok())
+        .map(retire_legacy_defaults)
         .unwrap_or_default()
+}
+
+/// Profiles saved before the neutral defaults hold the old placeholder text verbatim; read it as
+/// the current default so a learner who never edited a bracket is not described as a Chicagoan.
+fn retire_legacy_defaults(mut profile: LearnerProfile) -> LearnerProfile {
+    let defaults = LearnerProfile::default();
+    for (slot, legacy, current) in [
+        (&mut profile.who, "student, late teen, Chicago", &defaults.who),
+        (&mut profile.location, "Chicago, IL", &defaults.location),
+        (&mut profile.risk, "medium, tell me the odds", &defaults.risk),
+    ] {
+        if slot == legacy {
+            *slot = current.clone();
+        }
+    }
+    profile
 }
 
 /// Collapse whitespace/newlines and cap each bracket; a blank bracket falls back to its default.

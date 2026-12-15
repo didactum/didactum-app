@@ -436,10 +436,10 @@ pub struct LearnerProfile {
 }
 
 fn default_who() -> String {
-    "student, late teen, Chicago".to_string()
+    "a learner".to_string()
 }
 fn default_location() -> String {
-    "Chicago, IL".to_string()
+    "unspecified".to_string()
 }
 fn default_use_case() -> String {
     "learning and building deep mastery".to_string()
@@ -457,7 +457,7 @@ fn default_hates() -> String {
     "generic answers, old info".to_string()
 }
 fn default_risk() -> String {
-    "medium, tell me the odds".to_string()
+    "medium, balanced".to_string()
 }
 fn default_language() -> String {
     crate::locale::DEFAULT_LOCALE.code.to_string()

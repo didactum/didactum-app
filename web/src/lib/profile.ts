@@ -18,8 +18,8 @@ export interface BracketField {
 }
 
 export const BRACKETS: BracketField[] = [
-  { key: 'who', label: 'bracket.who', hint: 'student, late teen, Chicago' },
-  { key: 'location', label: 'bracket.location', hint: 'Chicago, IL' },
+  { key: 'who', label: 'bracket.who', hint: 'a learner' },
+  { key: 'location', label: 'bracket.location', hint: 'unspecified' },
   { key: 'useCase', label: 'bracket.useCase', hint: 'learning and building deep mastery' },
   { key: 'level', label: 'bracket.level', hint: 'beginner', options: ['beginner', 'intermediate', 'advanced', 'expert'] },
   {
@@ -33,8 +33,8 @@ export const BRACKETS: BracketField[] = [
   {
     key: 'risk',
     label: 'bracket.risk',
-    hint: 'medium, tell me the odds',
-    options: ['low, play it safe', 'medium, tell me the odds', 'high, show me the edge'],
+    hint: 'medium, balanced',
+    options: ['low, play it safe', 'medium, balanced', 'high, show me the edge'],
   },
   {
     key: 'language',
