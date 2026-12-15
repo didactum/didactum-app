@@ -200,6 +200,10 @@ export const hi: Messages = {
   'library.pinnedHint': 'किसी व्याख्या को उसके हेडर से पिन करें ताकि वह पास रहे।',
   'library.emptyHint': '{tutor} के पाठ, क्विज़ और फ़्लैशकार्ड यहाँ दिखते हैं।',
   'library.ask': '{tutor} से पूछें',
+  'library.pulseDue': '{n} बाकी',
+  'library.pulseMastery': '{value}% महारत',
+  'library.pulseNext': 'अगला: {topic}',
+  'library.studiedWhen': 'अध्ययन {when}',
 
   'stage.label': 'व्याख्या कैनवास',
   'stage.opening': 'खुल रहा है…',
@@ -258,6 +262,13 @@ export const hi: Messages = {
   'review.showHint': 'संकेत दिखाएँ',
   'review.howWell': 'आपको कितना अच्छा याद था?',
   'review.showAnswer': 'उत्तर दिखाएँ',
+  'review.undo': 'पूर्ववत करें',
+  'review.undone': 'रेटिंग पूर्ववत की गई।',
+  'review.stuckNudge': 'इस सत्र में {n}× चूक',
+  'review.askTutorHook': '{tutor} से मेमोरी हुक पूछें',
+  'review.hookPrompt': 'मैं यह फ़्लैशकार्ड बार-बार भूल रहा हूँ (इस सत्र में {n} बार)।\n\nसामने: {front}\n\nपीछे: {back}\n\nइसे याद रखने के लिए एक छोटा मेमोरी हुक या मानसिक मॉडल दें।',
+  'review.drillMissed.one': '{n} छूटी हुई अवधारणा का अभ्यास करें',
+  'review.drillMissed.other': '{n} छूटी हुई अवधारणाओं का अभ्यास करें',
 
   'search.label': 'अपनी लाइब्रेरी में खोजें',
   'search.placeholder': 'पाठ, कार्ड, चैट और फ़ाइलें खोजें',
@@ -282,7 +293,6 @@ export const hi: Messages = {
   'graph.empty': 'अभी कोई अवधारणा नहीं',
   'graph.emptyHint': 'जैसे-जैसे {tutor} पाठ बनाकर जोड़ता है, आपके विचारों का मानचित्र यहाँ बढ़ता है।',
   'graph.node': '{title}, {subject}, महारत {value}%',
-  'graph.legend': 'नोड जितना भरा, महारत उतनी ज़्यादा।',
 
   'airdrop.tip': 'AirDrop फ़ोटो: तुरंत पढ़ने के लिए “डाउनलोड्स में सहेजें” चुनें।',
   'airdrop.photo': 'फ़ोटो',

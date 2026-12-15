@@ -202,6 +202,10 @@ export const ru: Messages = {
   'library.pinnedHint': 'Закрепите объяснение в его заголовке, чтобы оно было под рукой.',
   'library.emptyHint': 'Здесь появятся уроки, тесты и карточки от {tutor}.',
   'library.ask': 'Спросить {tutor}',
+  'library.pulseDue': '{n} к повторению',
+  'library.pulseMastery': 'Освоение {value}%',
+  'library.pulseNext': 'Далее: {topic}',
+  'library.studiedWhen': 'Изучено {when}',
 
   'stage.label': 'Холст объяснения',
   'stage.opening': 'Открываю…',
@@ -260,6 +264,13 @@ export const ru: Messages = {
   'review.showHint': 'Подсказка',
   'review.howWell': 'Насколько хорошо вы помнили?',
   'review.showAnswer': 'Показать ответ',
+  'review.undo': 'Отменить',
+  'review.undone': 'Оценка отменена.',
+  'review.stuckNudge': 'Ошибок за сессию: {n}',
+  'review.askTutorHook': 'Спросить {tutor} приём для запоминания',
+  'review.hookPrompt': 'Я снова ошибаюсь в этой карточке ({n} раз за сессию).\n\nЛицевая сторона: {front}\n\nОбратная сторона: {back}\n\nДай короткий приём запоминания или наглядную модель.',
+  'review.drillMissed.one': 'Отработать {n} сложное понятие',
+  'review.drillMissed.other': 'Отработать {n} сложных понятий',
 
   'search.label': 'Поиск по библиотеке',
   'search.placeholder': 'Ищите уроки, карточки, чаты и файлы',
@@ -284,7 +295,6 @@ export const ru: Messages = {
   'graph.empty': 'Понятий пока нет',
   'graph.emptyHint': 'По мере того как {tutor} создаёт и связывает уроки, здесь растёт ваша карта идей.',
   'graph.node': '{title}, {subject}, освоение {value} %',
-  'graph.legend': 'Чем полнее узел, тем выше освоение.',
 
   'airdrop.tip': 'Фото по AirDrop: выберите «Сохранить в Загрузки», чтобы сразу начать изучать.',
   'airdrop.photo': 'Фото',

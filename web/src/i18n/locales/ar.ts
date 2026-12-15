@@ -202,6 +202,10 @@ export const ar: Messages = {
   'library.pinnedHint': 'ثبّت شرحًا من ترويسته ليبقى قريبًا منك.',
   'library.emptyHint': 'تظهر هنا الدروس والاختبارات والبطاقات من {tutor}.',
   'library.ask': 'اسأل {tutor}',
+  'library.pulseDue': '{n} مستحق',
+  'library.pulseMastery': 'إتقان ‎{value}%',
+  'library.pulseNext': 'التالي: {topic}',
+  'library.studiedWhen': 'تمت دراسته {when}',
 
   'stage.label': 'لوحة الشرح',
   'stage.opening': 'جارٍ الفتح…',
@@ -260,6 +264,13 @@ export const ar: Messages = {
   'review.showHint': 'إظهار تلميح',
   'review.howWell': 'إلى أي حد تذكّرتها؟',
   'review.showAnswer': 'إظهار الإجابة',
+  'review.undo': 'تراجع',
+  'review.undone': 'تم التراجع عن التقييم.',
+  'review.stuckNudge': 'فاتت {n}× في هذه الجلسة',
+  'review.askTutorHook': 'اطلب من {tutor} رابطًا للذاكرة',
+  'review.hookPrompt': 'أكرّر نسيان هذه البطاقة ({n} مرات في هذه الجلسة).\n\nالوجه: {front}\n\nالظهر: {back}\n\nأعطني رابطًا سريعًا للذاكرة أو نموذجًا ذهنيًا لتثبيتها.',
+  'review.drillMissed.one': 'تدرّب على {n} مفهوم فائت',
+  'review.drillMissed.other': 'تدرّب على {n} مفاهيم فائتة',
 
   'search.label': 'البحث في مكتبتك',
   'search.placeholder': 'ابحث في الدروس والبطاقات والمحادثات والملفات',
@@ -284,7 +295,6 @@ export const ar: Messages = {
   'graph.empty': 'لا مفاهيم بعد',
   'graph.emptyHint': 'كلما أنشأ {tutor} دروسًا وربطها، تنمو هنا خريطة أفكارك.',
   'graph.node': '{title}، {subject}، الإتقان ‎{value}%',
-  'graph.legend': 'كلما امتلأت العقدة، ارتفع الإتقان.',
 
   'airdrop.tip': 'صور AirDrop: اختر «حفظ في التنزيلات» لتدرسها فورًا.',
   'airdrop.photo': 'صورة',

@@ -200,6 +200,10 @@ export const fr: Messages = {
   'library.pinnedHint': 'Épinglez une explication depuis son en-tête pour la garder à portée de main.',
   'library.emptyHint': 'Les leçons, quiz et cartes de {tutor} apparaissent ici.',
   'library.ask': 'Demander à {tutor}',
+  'library.pulseDue': '{n} à réviser',
+  'library.pulseMastery': '{value}% de maîtrise',
+  'library.pulseNext': 'Suivant : {topic}',
+  'library.studiedWhen': 'Étudié {when}',
 
   'stage.label': 'Canevas de l’explication',
   'stage.opening': 'Ouverture…',
@@ -258,6 +262,13 @@ export const fr: Messages = {
   'review.showHint': 'Afficher l’indice',
   'review.howWell': 'Vous en souveniez-vous bien ?',
   'review.showAnswer': 'Afficher la réponse',
+  'review.undo': 'Annuler',
+  'review.undone': 'Évaluation annulée.',
+  'review.stuckNudge': 'Manquée {n}× dans cette séance',
+  'review.askTutorHook': 'Demander un repère mnémotechnique à {tutor}',
+  'review.hookPrompt': 'Je continue de manquer cette carte ({n} fois dans cette séance).\n\nRecto : {front}\n\nVerso : {back}\n\nDonnez-moi un repère mnémotechnique ou modèle mental bref pour la retenir.',
+  'review.drillMissed.one': 'Travailler {n} notion manquée',
+  'review.drillMissed.other': 'Travailler {n} notions manquées',
 
   'search.label': 'Rechercher dans votre bibliothèque',
   'search.placeholder': 'Rechercher leçons, cartes, discussions et fichiers',
@@ -282,7 +293,6 @@ export const fr: Messages = {
   'graph.empty': 'Aucun concept pour l’instant',
   'graph.emptyHint': 'À mesure que {tutor} crée et relie des leçons, votre carte des idées grandit ici.',
   'graph.node': '{title}, {subject}, maîtrise {value} %',
-  'graph.legend': 'Plus un nœud est plein, plus la maîtrise est élevée.',
 
   'airdrop.tip': 'Photos AirDrop : choisissez Enregistrer dans Téléchargements pour les étudier tout de suite.',
   'airdrop.photo': 'Photo',

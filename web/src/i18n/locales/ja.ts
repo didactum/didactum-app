@@ -200,6 +200,10 @@ export const ja: Messages = {
   'library.pinnedHint': '解説のヘッダーからピン留めすると、すぐ開けます。',
   'library.emptyHint': '{tutor} のレッスン、クイズ、フラッシュカードがここに表示されます。',
   'library.ask': '{tutor} に聞く',
+  'library.pulseDue': '復習待ち {n}',
+  'library.pulseMastery': '習熟度 {value}%',
+  'library.pulseNext': '次: {topic}',
+  'library.studiedWhen': '学習 {when}',
 
   'stage.label': '解説キャンバス',
   'stage.opening': '開いています…',
@@ -258,6 +262,13 @@ export const ja: Messages = {
   'review.showHint': 'ヒントを表示',
   'review.howWell': 'どのくらい覚えていましたか？',
   'review.showAnswer': '答えを表示',
+  'review.undo': '元に戻す',
+  'review.undone': '評価を取り消しました。',
+  'review.stuckNudge': 'このセッションで {n} 回ミス',
+  'review.askTutorHook': '{tutor} に覚え方のコツを聞く',
+  'review.hookPrompt': 'このカードで何度もつまずいています（このセッションで {n} 回）。\n\n表: {front}\n\n裏: {back}\n\n定着する短い覚え方やイメージを教えてください。',
+  'review.drillMissed.one': '間違えた {n} 個の概念を練習',
+  'review.drillMissed.other': '間違えた {n} 個の概念を練習',
 
   'search.label': 'ライブラリを検索',
   'search.placeholder': 'レッスン・カード・チャット・ファイルを検索',
@@ -282,7 +293,6 @@ export const ja: Messages = {
   'graph.empty': '概念はまだありません',
   'graph.emptyHint': '{tutor} がレッスンを作ってつなげるほど、あなたのアイデアマップがここに広がります。',
   'graph.node': '{title}、{subject}、習熟度 {value}%',
-  'graph.legend': 'ノードが満ちているほど習熟度が高いことを示します。',
 
   'airdrop.tip': 'AirDrop の写真：「ダウンロードに保存」を選ぶとすぐに学習できます。',
   'airdrop.photo': '写真',

@@ -200,6 +200,10 @@ export const id: Messages = {
   'library.pinnedHint': 'Sematkan penjelasan dari kepalanya agar selalu dekat.',
   'library.emptyHint': 'Pelajaran, kuis, dan kartu dari {tutor} muncul di sini.',
   'library.ask': 'Tanya {tutor}',
+  'library.pulseDue': '{n} jatuh tempo',
+  'library.pulseMastery': '{value}% penguasaan',
+  'library.pulseNext': 'Berikutnya: {topic}',
+  'library.studiedWhen': 'Dipelajari {when}',
 
   'stage.label': 'Kanvas penjelasan',
   'stage.opening': 'Membuka…',
@@ -258,6 +262,13 @@ export const id: Messages = {
   'review.showHint': 'Tampilkan petunjuk',
   'review.howWell': 'Seberapa baik Anda mengingatnya?',
   'review.showAnswer': 'Tampilkan jawaban',
+  'review.undo': 'Urungkan',
+  'review.undone': 'Penilaian diurungkan.',
+  'review.stuckNudge': 'Salah {n}× di sesi ini',
+  'review.askTutorHook': 'Minta trik ingat ke {tutor}',
+  'review.hookPrompt': 'Saya terus salah pada kartu ini ({n} kali di sesi ini).\n\nDepan: {front}\n\nBelakang: {back}\n\nBeri satu pengait ingatan singkat atau model mental agar mudah diingat.',
+  'review.drillMissed.one': 'Latih {n} konsep yang terlewat',
+  'review.drillMissed.other': 'Latih {n} konsep yang terlewat',
 
   'search.label': 'Cari di perpustakaan Anda',
   'search.placeholder': 'Cari pelajaran, kartu, obrolan, dan berkas',
@@ -282,7 +293,6 @@ export const id: Messages = {
   'graph.empty': 'Belum ada konsep',
   'graph.emptyHint': 'Saat {tutor} membuat dan menghubungkan pelajaran, peta gagasan Anda tumbuh di sini.',
   'graph.node': '{title}, {subject}, penguasaan {value}%',
-  'graph.legend': 'Makin penuh simpulnya, makin tinggi penguasaannya.',
 
   'airdrop.tip': 'Foto AirDrop: pilih Simpan ke Unduhan agar bisa langsung dipelajari.',
   'airdrop.photo': 'Foto',
