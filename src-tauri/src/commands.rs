@@ -149,6 +149,7 @@ pub async fn dispatch_command(
 
         "list_due_flashcards" => cmd_list_due_flashcards(state, args),
         "rate_flashcard" => cmd_rate_flashcard(state, args),
+        "undo_flashcard_rating" => cmd_undo_flashcard_rating(state, args),
         "get_study_stats" => cmd_get_study_stats(state),
 
         "list_conversations" => cmd_list_conversations(state),
@@ -2348,8 +2349,29 @@ fn cmd_rate_flashcard(state: &Arc<AppState>, args: Value) -> Result<Value, ApiEr
         .get("rating")
         .ok_or_else(|| ApiError::bad_request("missing field 'rating'"))?;
     let rating = parse_rating(rating_val)?;
-    let card = state.db().rate_flashcard(card_id, rating)?;
+    let (card, prior) = state.db().rate_flashcard_with_snapshot(card_id, rating)?;
     crate::steward::after_rating(state, &card, rating);
+    let stats = state.db().get_study_stats()?;
+    state.emit(AppEvent::library_changed(
+        Some(card.explainer_id.clone()),
+        None,
+        None,
+    ));
+    Ok(json!({
+        "card": card,
+        "stats": stats,
+        "prior": prior,
+    }))
+}
+
+fn cmd_undo_flashcard_rating(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let snapshot_val = args
+        .get("snapshot")
+        .or_else(|| args.get("prior"))
+        .unwrap_or(&args);
+    let snapshot: db::FlashcardSnapshot = serde_json::from_value(snapshot_val.clone())
+        .map_err(|e| ApiError::bad_request(format!("invalid flashcard snapshot: {e}")))?;
+    let card = state.db().undo_flashcard_rating(&snapshot)?;
     let stats = state.db().get_study_stats()?;
     state.emit(AppEvent::library_changed(
         Some(card.explainer_id.clone()),
@@ -4447,6 +4469,19 @@ pub async fn rate_flashcard(
         &state,
         "rate_flashcard",
         json!({ "cardId": card_id, "rating": rating }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn undo_flashcard_rating(
+    state: State<'_, Arc<AppState>>,
+    snapshot: Value,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "undo_flashcard_rating",
+        json!({ "snapshot": snapshot }),
     )
     .await
 }

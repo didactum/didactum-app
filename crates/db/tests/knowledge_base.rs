@@ -788,3 +788,83 @@ fn due_flashcards_filter_by_subject_topic_and_explainer_in_sql() {
     // Filters combine: a topic outside the subject yields an empty deck.
     assert!(due(DueScope { subject: Some("Biology"), topic: Some("Memory"), ..Default::default() }).is_empty());
 }
+
+#[test]
+fn rate_flashcard_snapshot_and_transactional_undo_restore_exact_state() {
+    let db = DidactumDb::open_in_memory().expect("in-memory db");
+    let exp = db
+        .create_explainer(CreateExplainerInput {
+            title: "Eigenvalues".to_string(),
+            html_body: "<p>Av = λv</p>".to_string(),
+            ..Default::default()
+        })
+        .expect("create explainer");
+
+    // Seed parent explainer mastery from an earlier quiz attempt so undo proves it restores
+    // non-flashcard mastery and last_studied_at too.
+    let quiz = db
+        .record_quiz_attempt(&exp.summary.id, 3, 4, vec!["Degenerate case".into()])
+        .expect("record quiz");
+    let before_exp = db.get_explainer(&exp.summary.id).expect("explainer before");
+    assert!((before_exp.summary.mastery_score - 0.75).abs() < 1e-9);
+    assert_eq!(before_exp.summary.last_studied_at, Some(quiz.created_at));
+
+    let card = db
+        .add_flashcards(
+            &exp.summary.id,
+            vec![NewFlashcard {
+                front: "Det(A - λI) = ?".to_string(),
+                back: "0".to_string(),
+                hint: None,
+            }],
+        )
+        .expect("add card")
+        .pop()
+        .unwrap();
+
+    // First rating captures exact prior snapshot (including last_reviewed_at = None and quiz mastery).
+    let (rated, snap1) = db
+        .rate_flashcard_with_snapshot(&card.id, FlashcardRating::Good)
+        .expect("rate good");
+    assert_eq!(rated.repetitions, 1);
+    assert_eq!(rated.interval_days, 1);
+    assert!(rated.last_reviewed_at.is_some());
+
+    // Second rating (Again) modifies lapses, ease, and intervals further.
+    let (lapsed, snap2) = db
+        .rate_flashcard_with_snapshot(&card.id, FlashcardRating::Again)
+        .expect("rate again");
+    assert_eq!(lapsed.repetitions, 0);
+    assert_eq!(lapsed.lapses, 1);
+    assert!(lapsed.ease_factor < rated.ease_factor);
+
+    // Undo second rating restores exact first-rating state.
+    let after_undo2 = db.undo_flashcard_rating(&snap2).expect("undo 2");
+    assert_eq!(after_undo2.ease_factor, rated.ease_factor);
+    assert_eq!(after_undo2.interval_days, rated.interval_days);
+    assert_eq!(after_undo2.repetitions, rated.repetitions);
+    assert_eq!(after_undo2.lapses, rated.lapses);
+    assert_eq!(after_undo2.due_at, rated.due_at);
+    assert_eq!(after_undo2.last_reviewed_at, rated.last_reviewed_at);
+
+    // Undo first rating restores brand-new card (last_reviewed_at = None) and exact prior quiz mastery.
+    let after_undo1 = db.undo_flashcard_rating(&snap1).expect("undo 1");
+    assert_eq!(after_undo1.ease_factor, card.ease_factor);
+    assert_eq!(after_undo1.interval_days, card.interval_days);
+    assert_eq!(after_undo1.repetitions, card.repetitions);
+    assert_eq!(after_undo1.lapses, card.lapses);
+    assert_eq!(after_undo1.due_at, card.due_at);
+    assert_eq!(after_undo1.last_reviewed_at, None);
+
+    let restored_exp = db.get_explainer(&exp.summary.id).expect("explainer restored");
+    assert!((restored_exp.summary.mastery_score - 0.75).abs() < 1e-9);
+    assert_eq!(restored_exp.summary.last_studied_at, Some(quiz.created_at));
+
+    // Invalid snapshot (wrong explainer_id) is rejected without mutating card.
+    let mut bad = snap1.clone();
+    bad.explainer_id = "other-explainer".to_string();
+    assert!(matches!(
+        db.undo_flashcard_rating(&bad),
+        Err(DbError::InvalidInput(_))
+    ));
+}
