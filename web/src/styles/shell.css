@@ -977,18 +977,63 @@ button.tool-pill:hover {
   cursor: default;
 }
 
-.version {
-  display: flex;
+.version-stepper {
+  display: inline-flex;
   align-items: center;
-  gap: 4px;
   margin-inline-end: 4px;
   color: var(--ink-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
 
-.version select {
-  max-width: 110px;
-  padding: 2px 6px;
-  font-size: 12px;
+.version-stepper button {
+  padding: 2px 5px;
+  font-size: 9px;
+  color: inherit;
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+
+.version-stepper button:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.version-stepper button:not(:disabled):hover {
+  color: var(--ink);
+}
+
+.slash-menu {
+  display: flex;
+  flex-direction: column;
+  padding: 2px 0;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.slash-menu button {
+  display: flex;
+  gap: 10px;
+  align-items: baseline;
+  padding: 4px 8px;
+  text-align: start;
+  background: none;
+  border: 0;
+  border-radius: var(--radius-small);
+  color: var(--ink-muted);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.slash-menu button[aria-selected='true'] {
+  background: var(--card);
+  color: var(--ink);
+}
+
+.slash-menu b {
+  font-weight: 600;
+  color: var(--ink);
 }
 
 .stage-meta {

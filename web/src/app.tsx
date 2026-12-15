@@ -980,6 +980,7 @@ function Studio(props: StudioProps) {
               castActive={cast?.running === true}
               castDevice={cast?.connectedDevice}
               libraryEmpty={stats?.totalExplainers === 0}
+              dueCount={stats?.dueFlashcards}
               phoneAttachAllowed={!(locked && !allowAirdrop)}
             />
             <div

@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText, subscribeEvents } from '../api';
-import { createExplainerHost, type ExplainerHost, type Shortcut } from '../channel';
+import { createExplainerHost, type DeckState, type ExplainerHost, type Shortcut, type StageContext } from '../channel';
 import { t, tn } from '../i18n';
 import { difficultyLabel, learnerError } from '../lib/format';
 import { downloadText } from '../lib/files';
+import { setStageFocus } from '../lib/stageFocus';
 import { reportExplainer } from '../lib/telemetry';
 import type { ExplainerDetail, ExplainerLink, Showing, Skin, Subject, Theme } from '../types';
 import { Icon } from './Icons';
@@ -53,6 +54,33 @@ export interface ExplainerStageProps {
   crafting?: StageCraftingState | null;
 }
 
+/** `◀ v2 ▶`: steps through saved versions; the note of the version shown is its tooltip. */
+function VersionStepper(props: {
+  versions: ExplainerDetail['versions'];
+  shown: number;
+  current: number;
+  onPick: (version: number) => void;
+}) {
+  const ordered = [...props.versions].map((v) => v.version).sort((a, b) => a - b);
+  const at = Math.max(0, ordered.indexOf(props.shown));
+  const note = props.versions.find((v) => v.version === props.shown)?.note;
+  const step = (by: number) => props.onPick(ordered[Math.min(ordered.length - 1, Math.max(0, at + by))]);
+  const label = (n: number) => t('stage.versionGo', { n });
+  return (
+    <span class="version-stepper" role="group" aria-label={t('stage.versions')} title={note || t('stage.versions')}>
+      <button type="button" aria-label={label(ordered[at - 1] ?? props.shown)} disabled={at === 0} onClick={() => step(-1)}>
+        ◀
+      </button>
+      <span class="version-now" aria-live="polite">
+        v{props.shown}
+      </span>
+      <button type="button" aria-label={label(ordered[at + 1] ?? props.shown)} disabled={at === ordered.length - 1} onClick={() => step(1)}>
+        ▶
+      </button>
+    </span>
+  );
+}
+
 export function ExplainerStage(props: ExplainerStageProps) {
   const [showing, setShowing] = useState<Showing | null>(null);
   const [detail, setDetail] = useState<ExplainerDetail | null>(null);
@@ -75,6 +103,18 @@ export function ExplainerStage(props: ExplainerStageProps) {
   detailRef.current = detail;
   const versionRef = useRef(version);
   versionRef.current = version;
+  const live = useRef<{ deck: DeckState | null; widgets: StageContext }>({ deck: null, widgets: {} });
+  const publishFocus = useCallback(() => {
+    const d = detailRef.current;
+    if (!d) return;
+    const { deck, widgets } = live.current;
+    setStageFocus({
+      explainerId: d.id,
+      title: d.title,
+      ...(deck ? { slide: deck.slideIndex + 1, slideCount: deck.slideCount, slideTitle: deck.title || undefined } : {}),
+      ...widgets,
+    });
+  }, []);
 
   // Keep selected version in sync when the stage target is updated in-place (e.g. patched v1 -> v2).
   useEffect(() => {
@@ -145,7 +185,13 @@ export function ExplainerStage(props: ExplainerStageProps) {
       },
       onOpen: setLink,
       onShortcut: (shortcut) => latest.current.onShortcut(shortcut),
+      onStageContext: (widgets) => {
+        live.current.widgets = widgets;
+        publishFocus();
+      },
       onDeckState: (deckState) => {
+        live.current.deck = deckState;
+        publishFocus();
         void call('cast_update_deck_state', { deckState }).catch(() => {});
       },
       onReady: () => {
@@ -155,6 +201,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
       },
     });
     host.current = created;
+    live.current = { deck: null, widgets: {} };
     window.addEventListener('message', created.handleWindowMessage);
     const unsubDeckCmd = subscribeEvents({
       deckCommand: (cmd) => {
@@ -170,7 +217,13 @@ export function ExplainerStage(props: ExplainerStageProps) {
       host.current = null;
       void call('cast_update_deck_state', { deckState: null }).catch(() => {});
     };
-  }, [showing]);
+  }, [showing, publishFocus]);
+
+  // The title is known once the lesson loads; the page's own context follows it.
+  useEffect(() => {
+    if (showing && detail) publishFocus();
+  }, [showing, detail?.id, detail?.title, publishFocus]);
+  useEffect(() => () => setStageFocus(null), []);
 
   useEffect(() => host.current?.setTheme({ theme: props.theme, skin: props.skin ?? 'classic' }), [props.theme, props.skin]);
 
@@ -252,26 +305,12 @@ export function ExplainerStage(props: ExplainerStageProps) {
           {detail && (
             <>
               {detail.versions.length > 1 && (
-                <label class="version" title={t('stage.versions')}>
-                  <Icon name="history" />
-                  <select
-                    aria-label={t('stage.versions')}
-                    value={shownVersion}
-                    onChange={(e) => {
-                      const chosen = Number(e.currentTarget.value);
-                      setVersion(chosen === detail.currentVersion ? undefined : chosen);
-                    }}
-                  >
-                    {[...detail.versions]
-                      .sort((a, b) => b.version - a.version)
-                      .map((v) => (
-                        <option key={v.version} value={v.version}>
-                          v{v.version}
-                          {v.note ? ` · ${v.note.slice(0, 40)}` : ''}
-                        </option>
-                      ))}
-                  </select>
-                </label>
+                <VersionStepper
+                  versions={detail.versions}
+                  shown={shownVersion ?? detail.currentVersion}
+                  current={detail.currentVersion}
+                  onPick={(chosen) => setVersion(chosen === detail.currentVersion ? undefined : chosen)}
+                />
               )}
               <IconButton icon="pin" label={detail.pinned ? t('stage.unpin') : t('stage.pin')} pressed={detail.pinned} onClick={() => void togglePin()} />
               <IconButton icon="download" label={t('stage.export')} onClick={() => void exportHtml()} />

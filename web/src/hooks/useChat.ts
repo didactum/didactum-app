@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { t } from '../i18n';
 import { call, errorText } from '../api';
 import { notify } from '../components/ui';
+import { stageFocusFor } from '../lib/stageFocus';
 import { attachmentProblem, mimeTypeOf, toBase64 } from '../lib/files';
 import { type LiveTurn, newTurn, normalizeTutorEvent, reduceTurn, type TutorEvent, turnActive } from '../lib/stream';
 import type { AttachmentRecord, ChatMessage, Conversation } from '../types';
@@ -357,6 +358,7 @@ export function useChat(_tutorName = t('ai.tutor')) {
         }
         return { ...all, [id]: [...list, optimistic] };
       });
+      const stageFocus = stageFocusFor(options.activeExplainerId);
       closedTurns.current.delete(id);
       patchTurns((all) => ({ ...all, [id]: newTurn() }));
       if (options.fromComposer) {
@@ -371,6 +373,7 @@ export function useChat(_tutorName = t('ai.tutor')) {
           attachmentIds: ready.map((a) => a.id),
           activeExplainerId: options.activeExplainerId ?? undefined,
           ...(options.castDeckMode ? { castDeckMode: true } : {}),
+          ...(stageFocus ? { stageFocus } : {}),
         });
         setMessages((all) => ({
           ...all,

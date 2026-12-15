@@ -236,6 +236,23 @@ describe('chat composer', () => {
     expect(keys({ explainer: false, cast: false, library: false })).not.toContain('chat.starterWeak');
   });
 
+  it('offers live starters from the library and a `/` menu only at the start of the draft', async () => {
+    const keys = (c: Parameters<typeof startersFor>[0]) => startersFor(c).map((s) => s.key);
+    expect(keys({ explainer: false, cast: false, library: true, due: 4 })).toEqual(['chat.starterAttach', 'chat.starterDue', 'chat.starterWeak']);
+    expect(keys({ explainer: false, cast: false, library: false })).toEqual(['chat.starterAttach', 'chat.starterLearn']);
+
+    const chat = chatWith({ draft: '/si' });
+    pane(chat);
+    const items = [...root.querySelectorAll<HTMLButtonElement>('.slash-menu [role=option]')];
+    expect(items.map((i) => i.textContent)).toEqual(['/simplerExplain this more simply']);
+    await act(() => void items[0]!.click());
+    expect(chat.setDraft).toHaveBeenCalledWith('Explain this more simply');
+
+    render(null, root);
+    pane(chatWith({ draft: 'what is /si' }));
+    expect(root.querySelector('.slash-menu')).toBeNull();
+  });
+
   it('sends a starter at once when the tutor is ready, against the lesson on stage', async () => {
     const chat = chatWith();
     pane(chat, { activeExplainer: { id: 'e1', title: 'Waves' } });
@@ -396,5 +413,32 @@ describe('explainer stage', () => {
     await act(() => void root.querySelector<HTMLButtonElement>('.review-pill')!.click());
     expect(props.onReview).toHaveBeenCalledWith('e1');
     expect(root.querySelector('.review-pill')!.textContent).toBe('Review 3 cards');
+  });
+
+  it('steps through versions with compact buttons and shows the note as a tooltip', async () => {
+    const detail = {
+      id: 'e1', slug: 'waves', title: 'Waves', kind: 'lesson', difficulty: 'intermediate', summary: '', subjectId: null, subjectName: null,
+      subjectColor: null, topicId: null, topicName: null, tags: [], pinned: false, masteryScore: 0, currentVersion: 2, dueCards: 0,
+      createdAt: 0, updatedAt: 0, lastStudiedAt: null, state: {}, stateRevision: 0, store: {}, flashcards: [], links: [],
+      versions: [{ version: 1, note: 'first draft', createdAt: 0 }, { version: 2, note: 'added plot', createdAt: 0 }],
+    } as unknown as ExplainerDetail;
+    call.mockResolvedValue({ token: 't', explainer: detail, url: 'about:blank' });
+    render(
+      <ExplainerStage
+        target={{ idOrSlug: 'e1' }} theme="light" subjects={[]} libraryRevision={0} focus={false} tutorName="Qwen"
+        onToggleFocus={() => {}} onClose={() => {}} onLoaded={() => {}} onFilter={() => {}} onLibraryChanged={() => {}}
+        onAskTutor={() => {}} onRepair={() => {}} onShortcut={() => {}} onOpenLink={() => {}} onReview={() => {}}
+      />,
+      root,
+    );
+    await flush();
+    const stepper = root.querySelector<HTMLElement>('.version-stepper')!;
+    expect(stepper.title).toBe('added plot');
+    const [back, forward] = [...stepper.querySelectorAll<HTMLButtonElement>('button')];
+    expect(forward!.disabled).toBe(true);
+    await act(() => void back!.click());
+    await flush();
+    expect(stepper.querySelector('.version-now')!.textContent).toBe('v1');
+    expect(stepper.title).toBe('first draft');
   });
 });
