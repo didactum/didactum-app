@@ -246,7 +246,7 @@ describe('chat composer', () => {
     const items = [...root.querySelectorAll<HTMLButtonElement>('.slash-menu [role=option]')];
     expect(items.map((i) => i.textContent)).toEqual(['/simplerExplain this more simply']);
     await act(() => void items[0]!.click());
-    expect(chat.setDraft).toHaveBeenCalledWith('Explain this more simply');
+    expect((chat as { setDraft: unknown }).setDraft).toHaveBeenCalledWith('Explain this more simply');
 
     render(null, root);
     pane(chatWith({ draft: 'what is /si' }));
