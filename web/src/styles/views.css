@@ -457,6 +457,13 @@
   stroke-width: 3;
 }
 
+.node-frontier {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 2;
+  pointer-events: none;
+}
+
 .node:hover .node-body,
 .node:focus-visible .node-body {
   stroke-width: 5.5;
@@ -495,10 +502,6 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-}
-
-.legend-note {
-  flex-basis: 100%;
 }
 
 /* ---- search palette ---- */
