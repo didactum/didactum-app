@@ -114,6 +114,17 @@ const storeSlot = (el: Element, base: string, len: number): [string, number] => 
 const onReady = (fn: () => void) =>
   document.readyState === 'loading' ? document.addEventListener('DOMContentLoaded', fn, { once: true }) : fn();
 
+const APPEARANCE_EVENT = `${BRAND.MSG_PREFIX}appearance`;
+
+function observeAppearance(fn: () => void, defer: (fn: Cleanup) => void): void {
+  if (typeof MutationObserver === 'function') {
+    const mo = new MutationObserver(fn);
+    mo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'data-skin'] });
+    defer(() => mo.disconnect());
+  }
+  defer(on(window, APPEARANCE_EVENT, fn));
+}
+
 type Cleanup = () => void;
 type KitMount = (host: HTMLElement, defer: (fn: Cleanup) => void) => void;
 
@@ -473,7 +484,7 @@ function svg(tag: string, attrs: Record<string, string | number>, text?: string)
   return node;
 }
 
-function buildPlot(host: HTMLElement): void {
+function buildPlot(host: HTMLElement, defer: (fn: Cleanup) => void): void {
   const formula = attrOf(host, 'data-fn', 'fn') ?? '';
   const parameters = readParameters(readRaw(host, 'data-params', 'params'));
   const fn: Compiled = compileExpression(
@@ -583,6 +594,7 @@ function buildPlot(host: HTMLElement): void {
   });
 
   draw();
+  observeAppearance(draw, defer);
   host.replaceChildren(h('p', { class: 'dk-count dk-formula' }, `y = ${formula}`), chart, ...sliders);
 };
 
@@ -1024,9 +1036,7 @@ function animate(
     }
     bind(document, 'visibilitychange', () => document.hidden && playing && pause());
     cleanups.push(observeSize(canvas, () => (size(), render(0))));
-    const mo = new MutationObserver(() => render(0));
-    mo.observe(document.documentElement, { attributes: true });
-    cleanups.push(() => mo.disconnect());
+    observeAppearance(() => render(0), (fn) => cleanups.push(fn));
     size();
     playing = !reduced && (opts.autoplay ?? true) && !document.hidden;
     render(0);

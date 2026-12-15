@@ -24,7 +24,7 @@ import { useChat } from './hooks/useChat';
 import { detectLocale, hasChosenLocale, isRtl, type Locale, matchLocale, setLocale, t, tn, useLocale } from './i18n';
 import { activeCli, detectUnified, type Engines, fetchEngines, tutorName as engineTutorName } from './lib/engines';
 import { aiStatus } from './lib/format';
-import { applyTheme, readPref, storedTheme, writePref } from './lib/prefs';
+import { applySkin, applyTheme, parseSkin, readPref, storedSkin, storedTheme, writePref } from './lib/prefs';
 import { installErrorReporting } from './lib/telemetry';
 import { turnActive } from './lib/stream';
 import type {
@@ -40,6 +40,7 @@ import type {
   ProfilesState,
   SearchHit,
   Settings,
+  Skin,
   StudyStats,
   Subject,
   Theme,
@@ -138,6 +139,7 @@ function Studio(props: StudioProps) {
   const tutorName = engineTutorName(engines && { ...engines, offlineMode }, status);
   const chat = useChat(tutorName);
   const [theme, setTheme] = useState<Theme>(storedTheme);
+  const [skin, setSkin] = useState<Skin>(storedSkin);
   const [thinking, setThinking] = useState(false);
   const [subjects, setSubjects] = useState<Subject[]>([]);
   const [libraryReady, setLibraryReady] = useState(false);
@@ -366,6 +368,11 @@ function Studio(props: StudioProps) {
     call('update_settings', { theme: next }).catch((reason) => notify(errorText(reason), 'bad'));
   }, []);
 
+  const changeSkin = useCallback((next: Skin) => {
+    setSkin(next);
+    call('update_settings', { skin: next }).catch((reason) => notify(errorText(reason), 'bad'));
+  }, []);
+
   const changeThinking = useCallback((next: boolean) => {
     setThinking(next);
     call('update_settings', { thinkingEnabled: next }).catch((reason) => {
@@ -375,6 +382,7 @@ function Studio(props: StudioProps) {
   }, []);
 
   useEffect(() => applyTheme(theme), [theme]);
+  useEffect(() => applySkin(skin), [skin]);
   useEffect(() => writePref('rail', railCollapsed ? 'collapsed' : 'open'), [railCollapsed]);
   useEffect(() => writePref('chatWidth', String(chatWidth)), [chatWidth]);
 
@@ -421,6 +429,8 @@ function Studio(props: StudioProps) {
         if (lock) setKiosk(lock);
         setAllowAirdrop(settings.kioskAllowAirdrop !== false);
         if (settings.theme === 'light' || settings.theme === 'dark') setTheme(settings.theme);
+        const parsedSkin = parseSkin(settings.skin);
+        if (parsedSkin) setSkin(parsedSkin);
         setThinking(settings.thinkingEnabled === true);
         // Settings say which engine API the backend speaks; only then is it asked.
         detectUnified(settings);
@@ -912,12 +922,14 @@ function Studio(props: StudioProps) {
             omlx={status}
             progress={progress}
             theme={theme}
+            skin={skin}
             locked={locked}
             kioskAvailable={kiosk !== null}
             collapsed={railCollapsed}
             onEngines={setEngines}
             onOmlx={setStatus}
             onTheme={changeTheme}
+            onSkin={changeSkin}
             onLanguage={changeLanguage}
             onSwitchLearner={() => setLearnersOpen(true)}
             onLearningProfile={() => setProfileOpen(true)}
@@ -997,6 +1009,7 @@ function Studio(props: StudioProps) {
                 key={target.idOrSlug}
                 target={target}
                 theme={theme}
+                skin={skin}
                 subjects={subjects}
                 libraryRevision={revision}
                 refreshNonce={refreshNonce}
@@ -1087,10 +1100,8 @@ function Studio(props: StudioProps) {
           status={status}
           engines={engines}
           progress={progress}
-          theme={theme}
           onStatus={setStatus}
           onEngines={setEngines}
-          onTheme={changeTheme}
           onClearProgress={() => setProgress(null)}
           onClose={closeSetup}
         />

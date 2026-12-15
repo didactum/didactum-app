@@ -223,10 +223,8 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
           status={status}
           engines={agyEngines()}
           progress={null}
-          theme="dark"
           onStatus={onStatus}
           onEngines={onEngines}
-          onTheme={() => {}}
           onClearProgress={() => {}}
           onClose={() => {}}
         />,
@@ -271,10 +269,8 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
           status={status}
           engines={claudeEngines()}
           progress={null}
-          theme="dark"
           onStatus={() => {}}
           onEngines={onEngines}
-          onTheme={() => {}}
           onClearProgress={() => {}}
           onClose={() => {}}
         />,
@@ -307,10 +303,8 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
           status={status}
           engines={localEngines()}
           progress={null}
-          theme="dark"
           onStatus={() => {}}
           onEngines={() => {}}
-          onTheme={() => {}}
           onClearProgress={() => {}}
           onClose={() => {}}
         />,
@@ -339,10 +333,8 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
           status={status}
           engines={localEngines()}
           progress={null}
-          theme="dark"
           onStatus={() => {}}
           onEngines={() => {}}
-          onTheme={() => {}}
           onClearProgress={() => {}}
           onClose={() => {}}
         />,
@@ -360,8 +352,8 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
     expect(mainText).not.toMatch(/USB stick/i);
     expect(mainText).not.toMatch(/Endpoint:/i);
 
-    // Compact learner-friendly sections are present.
-    expect(mainText).toContain('Appearance');
+    // Duplicate Appearance section was consolidated into StudioMenu; learner-friendly sections remain.
+    expect(mainText).not.toContain('Appearance');
     expect(mainText).toContain('On-Device AI');
     expect(mainText).toContain('Privacy');
     expect(mainText).toContain('Stay completely offline');
@@ -381,10 +373,8 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
           status={status}
           engines={localEngines()}
           progress={null}
-          theme="dark"
           onStatus={() => {}}
           onEngines={() => {}}
-          onTheme={() => {}}
           onClearProgress={() => {}}
           onClose={() => {}}
         />,
@@ -434,10 +424,8 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
           status={status}
           engines={localEngines()}
           progress={null}
-          theme="dark"
           onStatus={() => {}}
           onEngines={() => {}}
-          onTheme={() => {}}
           onClearProgress={() => {}}
           onClose={() => {}}
         />,
@@ -534,10 +522,8 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
           status={status}
           engines={agyEngines()}
           progress={null}
-          theme="dark"
           onStatus={() => {}}
           onEngines={onEngines}
-          onTheme={() => {}}
           onClearProgress={() => {}}
           onClose={() => {}}
         />,
@@ -605,10 +591,8 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
           status={stoppedStatus}
           engines={localEngines()}
           progress={null}
-          theme="dark"
           onStatus={() => {}}
           onEngines={() => {}}
-          onTheme={() => {}}
           onClearProgress={() => {}}
           onClose={() => {}}
         />,
@@ -667,10 +651,8 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
           status={status}
           engines={localEngines()}
           progress={null}
-          theme="dark"
           onStatus={() => {}}
           onEngines={() => {}}
-          onTheme={() => {}}
           onClearProgress={() => {}}
           onClose={() => {}}
         />,

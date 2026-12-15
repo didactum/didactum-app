@@ -37,6 +37,7 @@ describe('explainer channel', () => {
     slug: 'waves',
     version: 3,
     theme: 'light',
+    skin: 'modern',
     state: { score: 1 },
     store: { step: 2 },
   };
@@ -68,7 +69,26 @@ describe('explainer channel', () => {
     expect(posted.map(([, origin]) => origin)).toEqual([APP, DEV]);
     expect(posted[0][0]).toMatchObject({ type: 'didactum:hello', v: 2, explainerId: 'exp1', version: 3 });
     expect(runtime.theme).toBe('light');
+    expect(runtime.skin).toBe('modern');
     expect(document.documentElement.getAttribute('data-theme')).toBe('light');
+    expect(document.documentElement.getAttribute('data-skin')).toBe('modern');
+  });
+
+  it('propagates { theme, skin } updates and emits didactum:appearance without reload', () => {
+    const port = connect();
+    const seen: any[] = [];
+    const onAppearance = (ev: Event) => seen.push((ev as CustomEvent).detail);
+    window.addEventListener('didactum:appearance', onAppearance);
+    try {
+      port.onmessage!({ data: { type: 'didactum:theme', theme: 'dark', skin: 'minimalist' } });
+      expect(runtime.theme).toBe('dark');
+      expect(runtime.skin).toBe('minimalist');
+      expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
+      expect(document.documentElement.getAttribute('data-skin')).toBe('minimalist');
+      expect(seen).toEqual([{ theme: 'dark', skin: 'minimalist' }]);
+    } finally {
+      window.removeEventListener('didactum:appearance', onAppearance);
+    }
   });
 
   it('accepts init only from the parent window at a configured origin', () => {

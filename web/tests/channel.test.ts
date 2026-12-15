@@ -43,6 +43,7 @@ function connect(overrides: { explainerId?: string; source?: object } = {}) {
     explainer: { id: 'exp1', state: { score: 1 }, stateRevision: 4, store: { step: '2', note: '"hi"' } },
     frameWindow: () => frame as unknown as Window,
     theme: () => 'light',
+    skin: () => 'modern',
     ...deps,
   });
   const page = new BrowserRuntime({
@@ -68,9 +69,21 @@ describe('explainer channel host', () => {
     expect(page.state).toEqual({ score: 1 });
     expect(page.store.all()).toEqual({ step: 2, note: 'hi' });
     expect(page.theme).toBe('light');
+    expect(page.skin).toBe('modern');
+    expect(document.documentElement.getAttribute('data-skin')).toBe('modern');
     expect(frame.postMessage.mock.calls[0]![1]).toBe('*');
+
+    // Backward-compatible string theme call still works.
     host.setTheme('dark');
     await vi.waitFor(() => expect(page.theme).toBe('dark'));
+    expect(page.skin).toBe('modern');
+
+    // Combined { theme, skin } update propagates without reloading the frame.
+    host.setTheme({ theme: 'light', skin: 'minimalist' });
+    await vi.waitFor(() => expect(page.skin).toBe('minimalist'));
+    expect(page.theme).toBe('light');
+    expect(document.documentElement.getAttribute('data-theme')).toBe('light');
+    expect(document.documentElement.getAttribute('data-skin')).toBe('minimalist');
   });
 
   it('persists store writes, runs actions for its own explainer and reports faults', async () => {

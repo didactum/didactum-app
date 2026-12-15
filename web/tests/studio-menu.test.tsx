@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../src/app';
 import { StudioMenu, type StudioMenuProps } from '../src/components/StudioMenu';
 import { setLocale } from '../src/i18n';
+import { applySkin, storedSkin } from '../src/lib/prefs';
 import {
   clampEffort,
   detectUnified,
@@ -167,6 +168,7 @@ afterEach(() => {
   render(null, root);
   root.remove();
   document.documentElement.removeAttribute('data-theme');
+  document.documentElement.removeAttribute('data-skin');
 });
 
 const flush = async (times = 4) => {
@@ -421,11 +423,13 @@ const props = (overrides: Partial<StudioMenuProps> = {}): StudioMenuProps => ({
   engines: fromAgyStatus(notInstalled()),
   omlx: omlx(),
   theme: 'dark',
+  skin: 'classic',
   locked: false,
   kioskAvailable: true,
   collapsed: false,
   onEngines: vi.fn(),
   onTheme: vi.fn(),
+  onSkin: vi.fn(),
   onLanguage: vi.fn(),
   onSwitchLearner: vi.fn(),
   onLearningProfile: vi.fn(),
@@ -469,6 +473,9 @@ describe('the Studio menu', () => {
     expect(action('ai-tutor')!.textContent).toContain('AI Tutor');
     expect(layer.querySelector<HTMLSelectElement>('select[aria-label="Language"]')!.options).toHaveLength(12);
     expect(layer.querySelector('.studio-theme [aria-pressed="true"]')!.getAttribute('aria-label')).toBe('Switch to Chalkboard Dark');
+    const skinButtons = buttons(layer.querySelector('.studio-skin')!);
+    expect(skinButtons.map((b) => b.textContent?.trim())).toEqual(['Classic', 'Modern', 'Minimalist']);
+    expect(skinButtons.find((b) => b.getAttribute('aria-pressed') === 'true')?.textContent?.trim()).toBe('Classic');
     expect(action('kiosk')!.textContent).toContain('Kiosk Mode');
     expect(action('kiosk')!.textContent).toContain('⌘⇧L');
     expect(action('share')!.textContent).toBe('Share Didactum (AirDrop)');
@@ -499,6 +506,11 @@ describe('the Studio menu', () => {
     await click(trigger());
     await click(button(/Switch to Parchment Light/, menu()!));
     expect(p.onTheme).toHaveBeenCalledWith('light');
+
+    await click(button(/^Modern$/, menu()!.querySelector('.studio-skin')!));
+    expect(p.onSkin).toHaveBeenCalledWith('modern');
+    await click(button(/^Minimalist$/, menu()!.querySelector('.studio-skin')!));
+    expect(p.onSkin).toHaveBeenCalledWith('minimalist');
 
     const language = menu()!.querySelector<HTMLSelectElement>('select[aria-label="Language"]')!;
     language.value = 'ar';
@@ -751,6 +763,11 @@ describe('the Studio menu', () => {
     expect(action('share')).toBeNull();
     expect(action('settings')!.hasAttribute('disabled')).toBe(true);
     expect(action('settings')!.title).toBe('Unlock Kiosk Mode to change settings');
+
+    await click(button(/^Modern$/, menu()!.querySelector('.studio-skin')!));
+    expect(p.onSkin).toHaveBeenCalledWith('modern');
+    expect(call).not.toHaveBeenCalledWith('kiosk_disable', expect.anything());
+
     await openTutor();
 
     call.mockResolvedValueOnce(agyStatus({ agyModel: 'gemini-4-neon-low', agyEffort: 'low' }));
@@ -1161,5 +1178,50 @@ describe('engines', () => {
     detectUnified({ claudeModel: 'sonnet' });
     expect((await fetchEngines())!.provider).toBe('claude');
     expect(call).toHaveBeenLastCalledWith('engines_status');
+  });
+});
+
+describe('studio skin persistence and flash-guard', () => {
+  it('stores and restores skin via localStorage flash-guard and App persists changes to backend', async () => {
+    const origStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    const mem = new Map<string, string>();
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: (k: string) => mem.get(k) ?? null,
+        setItem: (k: string, v: string) => void mem.set(k, String(v)),
+        removeItem: (k: string) => void mem.delete(k),
+        clear: () => mem.clear(),
+      },
+    });
+    try {
+      expect(storedSkin()).toBe('classic');
+      applySkin('minimalist');
+      expect(document.documentElement.dataset.skin).toBe('minimalist');
+      expect(storedSkin()).toBe('minimalist');
+
+      backend();
+      const baseImpl = call.getMockImplementation()!;
+      call.mockImplementation(async (cmd: string, args?: unknown) => {
+        if (cmd === 'get_settings') {
+          return { ...(await baseImpl(cmd, args)), skin: 'modern' };
+        }
+        return baseImpl(cmd, args);
+      });
+
+      await act(() => void render(<App />, root));
+      await flush(6);
+      expect(document.documentElement.dataset.skin).toBe('modern');
+      expect(storedSkin()).toBe('modern');
+
+      await click(trigger());
+      await click(button(/^Minimalist$/, menu()!.querySelector('.studio-skin')!));
+      expect(call).toHaveBeenCalledWith('update_settings', { skin: 'minimalist' });
+      expect(document.documentElement.dataset.skin).toBe('minimalist');
+      expect(storedSkin()).toBe('minimalist');
+    } finally {
+      if (origStorage) Object.defineProperty(globalThis, 'localStorage', origStorage);
+      else delete (globalThis as { localStorage?: Storage }).localStorage;
+    }
   });
 });

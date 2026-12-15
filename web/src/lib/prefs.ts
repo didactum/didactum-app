@@ -2,7 +2,7 @@
 // this copy only avoids a flash of the wrong board while they load.
 
 import { BRAND } from '../brand.generated';
-import type { Theme } from '../types';
+import type { Skin, Theme } from '../types';
 
 export function readPref(name: string): string | null {
   try {
@@ -25,4 +25,15 @@ export const storedTheme = (): Theme => (readPref('theme') === 'light' ? 'light'
 export function applyTheme(theme: Theme): void {
   document.documentElement.dataset.theme = theme;
   writePref('theme', theme);
+}
+
+export function parseSkin(value: unknown): Skin | null {
+  return value === 'classic' || value === 'modern' || value === 'minimalist' ? value : null;
+}
+
+export const storedSkin = (): Skin => parseSkin(readPref('skin')) ?? 'classic';
+
+export function applySkin(skin: Skin): void {
+  document.documentElement.dataset.skin = skin;
+  writePref('skin', skin);
 }

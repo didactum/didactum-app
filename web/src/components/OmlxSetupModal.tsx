@@ -29,7 +29,6 @@ import type {
   OmlxStatus,
   OmlxUpdateInfo,
   Settings,
-  Theme,
   UpdateChannel,
 } from '../types';
 import { Icon } from './Icons';
@@ -48,10 +47,8 @@ export function OmlxSetupModal(props: {
   status: OmlxStatus | null;
   engines?: Engines | null;
   progress: InstallProgress | null;
-  theme: Theme;
   onStatus: (status: OmlxStatus) => void;
   onEngines?: (next: Engines) => void;
-  onTheme: (theme: Theme) => void;
   onClearProgress: () => void;
   onClose: () => void;
 }) {
@@ -274,21 +271,6 @@ export function OmlxSetupModal(props: {
             <span>{error ?? status?.lastError}</span>
           </p>
         )}
-
-        <section>
-          <h3>{t('omlx.appearance')}</h3>
-          <div class="toggle">
-            <strong>{t('omlx.theme')}</strong>
-            <div class="segmented" role="group" aria-label={t('omlx.theme')}>
-              <button type="button" aria-pressed={props.theme === 'dark'} onClick={() => props.onTheme('dark')}>
-                {t('omlx.darkShort')}
-              </button>
-              <button type="button" aria-pressed={props.theme === 'light'} onClick={() => props.onTheme('light')}>
-                {t('omlx.lightShort')}
-              </button>
-            </div>
-          </div>
-        </section>
 
         <section>
           <h3>{t('omlx.onDeviceAi')}</h3>
