@@ -37,6 +37,45 @@ export function shortcutOf(key: unknown, mod: unknown, shift: unknown): Shortcut
   return k === 'k' ? 'search' : k === 'n' ? 'newChat' : k === '\\' ? 'sidebar' : null;
 }
 
+/** A bounded snapshot of the lesson page's own widgets; the app re-checks every field. */
+export interface StageContext {
+  step?: number;
+  stepCount?: number;
+  params?: Record<string, number>;
+  missedConcepts?: string[];
+}
+
+const PARAMS_HELD = 8;
+const MISSED_HELD = 8;
+
+export function cleanStageContext(raw: unknown): StageContext {
+  const s = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const out: StageContext = {};
+  const stepCount = Number(s.stepCount);
+  const step = Number(s.step);
+  if (Number.isInteger(stepCount) && stepCount > 0 && Number.isInteger(step) && step >= 1) {
+    out.stepCount = stepCount;
+    out.step = Math.min(step, stepCount);
+  }
+  if (s.params && typeof s.params === 'object' && !Array.isArray(s.params)) {
+    const params: Record<string, number> = {};
+    for (const [name, value] of Object.entries(s.params as object).slice(0, PARAMS_HELD)) {
+      if (typeof value === 'number' && Number.isFinite(value) && /^[A-Za-z_]\w{0,23}$/.test(name)) {
+        params[name] = +value.toPrecision(4);
+      }
+    }
+    if (Object.keys(params).length) out.params = params;
+  }
+  if (Array.isArray(s.missedConcepts)) {
+    const missed = s.missedConcepts
+      .filter((c): c is string => typeof c === 'string' && c.trim() !== '')
+      .slice(0, MISSED_HELD)
+      .map((c) => c.replace(/\s+/g, ' ').trim().slice(0, 80));
+    if (missed.length) out.missedConcepts = missed;
+  }
+  return out;
+}
+
 export type DeckCommandAction = 'next' | 'prev' | 'overview' | 'notes';
 
 export interface ChannelExplainer {
@@ -62,6 +101,8 @@ export interface ExplainerHostDeps {
   onShortcut?: (shortcut: Shortcut) => void;
   /** Compact live slideshow state pushed whenever the open `<didactum-deck>` changes slide/build. */
   onDeckState?: (state: DeckState | null) => void;
+  /** The page's own widgets moved: step, plot parameters, missed quiz concepts. */
+  onStageContext?: (context: StageContext) => void;
   /** The page said hello and got its port: it is up. Once per document. */
   onReady?: () => void;
 }
@@ -173,6 +214,9 @@ export function createExplainerHost(deps: ExplainerHostDeps): ExplainerHost {
         if (shortcut) deps.onShortcut?.(shortcut);
         break;
       }
+      case type('stage_context'):
+        deps.onStageContext?.(cleanStageContext(data.context));
+        break;
       case type('deck_state'): {
         const raw = data.state;
         if (raw === null) {

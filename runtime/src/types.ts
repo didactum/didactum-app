@@ -41,6 +41,14 @@ export interface DeckState {
   notes: string;
 }
 
+/** What the learner is looking at, merged from whichever widgets are on the page. */
+export interface StageContext {
+  step?: number;
+  stepCount?: number;
+  params?: Record<string, number>;
+  missedConcepts?: string[];
+}
+
 export type DeckCommandAction = 'next' | 'prev' | 'overview' | 'notes';
 
 export interface DidactumSdk {
@@ -58,4 +66,5 @@ export interface DidactumSdk {
   askTutor: (prompt: string, context?: Record<string, unknown>) => Promise<ActionResult>;
   reportFault: (message: string) => void;
   reportDeckState?: (state: DeckState | null) => void;
+  reportStageContext?: (patch: StageContext) => void;
 }

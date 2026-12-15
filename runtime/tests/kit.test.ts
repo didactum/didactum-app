@@ -128,6 +128,62 @@ describe('study kit', () => {
     ]);
   });
 
+  it('answers a quiz with 1-4, retries on Enter, and reports missed concepts as context', () => {
+    const contexts: any[] = [];
+    (window as any).Didactum.reportStageContext = (c: unknown) => contexts.push(c);
+    const quiz = mount(`<didactum-quiz><script type="application/json">[
+      {"q":"1+1?","options":["2","3"],"answer":0,"concept":"adding"},
+      {"q":"2+2?","options":["5","4"],"answer":1,"concept":"doubling"}
+    ]</script></didactum-quiz>`);
+    key(document.body, '2');
+    key(document.body, '2');
+    expect(reports).toEqual([
+      { kind: 'quiz_submit', score: 0.5, correctCount: 1, totalCount: 2, missedConcepts: ['adding'] },
+    ]);
+    expect(contexts.at(-1)).toEqual({ missedConcepts: ['adding'] });
+    key(document.body, 'Enter');
+    expect(quiz.querySelectorAll('button:disabled')).toHaveLength(0);
+  });
+
+  it('steps with the arrow that points forward in the reading direction', () => {
+    const contexts: any[] = [];
+    (window as any).Didactum.reportStageContext = (c: unknown) => contexts.push(c);
+    const stepper = mount(
+      '<didactum-stepper dir="rtl"><section data-title="One">a</section><section data-title="Two">b</section></didactum-stepper>',
+    );
+    const visible = () => [...stepper.querySelectorAll('section')].findIndex((s) => !s.hidden);
+    key(stepper, 'ArrowRight');
+    expect(visible()).toBe(0);
+    key(stepper, 'ArrowLeft');
+    expect(visible()).toBe(1);
+    expect(contexts.at(-1)).toEqual({ step: 2, stepCount: 2 });
+    key(stepper, 'ArrowRight');
+    expect(visible()).toBe(0);
+  });
+
+  it('offers Ask for a prose selection only, after a pause, and sends the quote with its heading', () => {
+    vi.useFakeTimers();
+    const page = mount('<main><h2>Waves</h2><p id="p">A wave carries energy without carrying matter.</p><button id="b">Press this button</button></main>');
+    const select = (node: Node) => {
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      range.getBoundingClientRect = () => ({ width: 100, height: 10, left: 0, top: 50 }) as DOMRect;
+      const selection = getSelection()!;
+      selection.removeAllRanges();
+      selection.addRange(range);
+      document.dispatchEvent(new Event('selectionchange'));
+    };
+    select(page.querySelector('#b')!);
+    vi.advanceTimersByTime(200);
+    expect(document.querySelector('.dk-ask-pill')).toBeNull();
+    select(page.querySelector('#p')!);
+    expect(document.querySelector('.dk-ask-pill')).toBeNull();
+    vi.advanceTimersByTime(200);
+    document.querySelector<HTMLButtonElement>('.dk-ask-pill')!.click();
+    expect(asked[0].context).toEqual({ quote: 'A wave carries energy without carrying matter.', heading: 'Waves' });
+    expect(document.querySelector('.dk-ask-pill')).toBeNull();
+  });
+
   it('shows broken data on the page and reports it as a fault', () => {
     const quiz = mount('<didactum-quiz data-questions="[{oops"></didactum-quiz>');
     expect(quiz.querySelector('[role="alert"]')).not.toBeNull();
@@ -160,6 +216,16 @@ describe('study kit', () => {
     slider.dispatchEvent(new Event('input'));
     expect(curve()).not.toBe(before);
     expect(faults).toEqual([]);
+  });
+
+  it('reads out (x, f(x)) under the pointer', () => {
+    const plot = mount(`<didactum-plot data-fn="2*x" data-xmin="0" data-xmax="10"></didactum-plot>`);
+    const svg = plot.querySelector('svg')!;
+    svg.getBoundingClientRect = () => ({ left: 0, width: 400 }) as DOMRect;
+    const event = new Event('pointermove', { bubbles: true });
+    Object.defineProperty(event, 'clientX', { value: 200 });
+    svg.dispatchEvent(event);
+    expect(plot.querySelector('.dk-readout')!.textContent).toBe('(5, 10)');
   });
 
   // The shapes real models emitted into historical Didactum blobs; every one must render, no fault.

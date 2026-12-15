@@ -219,17 +219,22 @@ function inlineQuestions(host: Element): any[] {
   });
 }
 
-function buildQuiz(host: HTMLElement): void {
+function buildQuiz(host: HTMLElement, defer: (fn: Cleanup) => void): void {
   let items = readItems(host, 'data-questions', ['questions', 'items']);
   if (!items.length) items = inlineQuestions(host);
   if (!items.length) throw new Error('no questions found');
   const questions = items.map(toQuestion);
+  let choiceSets: HTMLButtonElement[][] = [];
+  let finished = false;
   const render = () => {
     const missed: Question[] = [];
+    finished = false;
+    sdk()?.reportStageContext?.({ missedConcepts: [] });
     let answered = 0;
     const summary = h('div', { class: 'dk-summary', 'aria-live': 'polite' });
 
     const finish = () => {
+      finished = true;
       const totalCount = questions.length;
       const correctCount = totalCount - missed.length;
       const score = correctCount / totalCount;
@@ -264,7 +269,10 @@ function buildQuiz(host: HTMLElement): void {
           node.classList.add(right ? 'is-correct' : 'is-wrong');
           choices[question.answer].classList.add('is-correct');
           feedback.append(h('strong', {}, kitText(right ? 'correct' : 'notQuite')), ' ', rich('span', '', question.explanation));
-          if (!right) missed.push(question);
+          if (!right) {
+            missed.push(question);
+            sdk()?.reportStageContext?.({ missedConcepts: [...new Set(missed.map((m) => m.concept).filter(Boolean))] });
+          }
           if (++answered === questions.length) finish();
         });
         appendRichText(node, option);
@@ -279,7 +287,29 @@ function buildQuiz(host: HTMLElement): void {
       );
     });
     host.replaceChildren(...blocks, summary);
+    choiceSets = blocks.map((block) => qsa<HTMLButtonElement>(block, '.dk-option'));
   };
+  // 1-4 answer the open question; Enter or R retries a finished round.
+  const onKey = (event: KeyboardEvent) => {
+    if (hasMod(event)) return;
+    const n = Number(event.key);
+    if (!finished && n >= 1 && n <= 4) {
+      const pick = choiceSets.find((set) => !set[0]?.disabled)?.[n - 1];
+      if (pick) {
+        event.preventDefault();
+        pick.click();
+      }
+    } else if (finished && ((event.key === 'Enter' && !(event.target instanceof HTMLButtonElement)) || event.key.toLowerCase() === 'r')) {
+      event.preventDefault();
+      render();
+    }
+  };
+  defer(
+    on(document, 'keydown', (e) => {
+      const target = e.target as Element;
+      if (host.contains(target) || (isIdle(target) && isFirst(host) && !host.closest('didactum-deck'))) onKey(e as KeyboardEvent);
+    }),
+  );
   render();
 };
 
@@ -387,7 +417,7 @@ function buildFlashcards(host: HTMLElement, defer: (fn: Cleanup) => void): void 
 
 /* ---- stepper ---- */
 
-function buildStepper(host: HTMLElement): void {
+function buildStepper(host: HTMLElement, defer: (fn: Cleanup) => void): void {
   // Steps given as data: [{ title, content }].
   for (const item of readItems(host, 'data-steps', ['steps', 'items'])) {
     const section = h('section', { 'data-title': String(item?.title ?? '') });
@@ -417,6 +447,7 @@ function buildStepper(host: HTMLElement): void {
     const next = clamp(index, 0, steps.length - 1);
     if (next !== current) sdk()?.store?.set(key, next);
     current = next;
+    sdk()?.reportStageContext?.({ step: current + 1, stepCount: steps.length });
     steps.forEach((step, i) => (step.hidden = i !== current));
     dots.forEach((dot, i) => {
       if (i === current) dot.setAttribute('aria-current', 'step');
@@ -431,6 +462,23 @@ function buildStepper(host: HTMLElement): void {
 
   host.prepend(h('div', { class: 'dk-dots' }, ...dots), title);
   host.append(h('div', { class: 'dk-row' }, back, forward));
+  // Arrows follow the reading direction: in RTL the right arrow goes back.
+  defer(
+    on(document, 'keydown', (e) => {
+      const event = e as KeyboardEvent;
+      const target = event.target as Element;
+      if (hasMod(event) || event.defaultPrevented || (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight')) return;
+      if (!(host.contains(target) || (isIdle(target) && isFirst(host) && !host.closest('didactum-deck')))) return;
+      if (target.matches?.('input,select,textarea,[contenteditable]')) return;
+      const dir = host.closest('[dir]')?.getAttribute('dir');
+      const rtl = dir ? dir === 'rtl' : getComputedStyle(host).direction === 'rtl';
+      const forwardKey = rtl ? 'ArrowLeft' : 'ArrowRight';
+      event.preventDefault();
+      if (event.key === forwardKey) {
+        if (!forward.disabled) forward.click();
+      } else show(current - 1);
+    }),
+  );
   show(current);
 };
 
@@ -536,6 +584,37 @@ function buildPlot(host: HTMLElement, defer: (fn: Cleanup) => void): void {
     scope[p.name] = p.value;
   }
 
+  const report = () => sdk()?.reportStageContext?.({ params: Object.fromEntries(parameters.map((p) => [p.name, scope[p.name]])) });
+  const hover = svg('g', { class: 'dk-hover', visibility: 'hidden' });
+  const cross = svg('line', { class: 'dk-cross', y1: 0, y2: HEIGHT });
+  const point = svg('circle', { class: 'dk-point', r: 4 });
+  const readout = svg('text', { class: 'dk-readout', y: 24 });
+  hover.append(cross, point, readout);
+  let window_ = { y0: -1, y1: 1 };
+  const fmt = (v: number) => String(+v.toPrecision(4));
+  const track = (e: PointerEvent) => {
+    const box = chart.getBoundingClientRect();
+    if (!box.width) return;
+    const frac = clamp((e.clientX - box.left) / box.width, 0, 1);
+    const x = x0 + frac * (x1 - x0);
+    scope.x = x;
+    const y = fn(scope);
+    const sx = frac * WIDTH;
+    const { y0, y1 } = window_;
+    setAttrs(cross, { x1: sx, x2: sx });
+    const on_ = fin(y) && y >= y0 && y <= y1;
+    point.setAttribute('visibility', on_ ? 'visible' : 'hidden');
+    if (on_) setAttrs(point, { cx: sx, cy: HEIGHT - ((y - y0) / (y1 - y0)) * HEIGHT });
+    setAttrs(readout, { x: sx > WIDTH / 2 ? sx - 8 : sx + 8, 'text-anchor': sx > WIDTH / 2 ? 'end' : 'start' });
+    readout.textContent = `(${fmt(x)}, ${fin(y) ? fmt(y) : '—'})`;
+    hover.setAttribute('visibility', 'visible');
+  };
+  const untrack = () => hover.setAttribute('visibility', 'hidden');
+  chart.addEventListener('pointermove', track as EventListener);
+  chart.addEventListener('pointerdown', track as EventListener);
+  chart.addEventListener('pointerleave', untrack);
+  chart.addEventListener('pointercancel', untrack);
+
   const draw = () => {
     const ys = sample();
     include(ys);
@@ -550,6 +629,7 @@ function buildPlot(host: HTMLElement, defer: (fn: Cleanup) => void): void {
       y0 = mid - 1;
       y1 = mid + 1;
     }
+    window_ = { y0, y1 };
 
     const px = (x: number) => ((x - x0) / (x1 - x0)) * WIDTH;
     const py = (y: number) => HEIGHT - ((y - y0) / (y1 - y0)) * HEIGHT;
@@ -578,6 +658,7 @@ function buildPlot(host: HTMLElement, defer: (fn: Cleanup) => void): void {
       label(WIDTH - 4, HEIGHT - 4, x1, 'end'),
       label(WIDTH / 2, 12, y1, 'middle'),
       label(WIDTH / 2, HEIGHT - 4, y0, 'middle'),
+      hover,
     );
   };
 
@@ -589,12 +670,14 @@ function buildPlot(host: HTMLElement, defer: (fn: Cleanup) => void): void {
       scope[p.name] = Number(input.value);
       shown.textContent = input.value;
       draw();
+      report();
     });
     return h('label', { class: 'dk-slider' }, `${p.label} = `, shown, input);
   });
 
   draw();
   observeAppearance(draw, defer);
+  if (parameters.length) report();
   host.replaceChildren(h('p', { class: 'dk-count dk-formula' }, `y = ${formula}`), chart, ...sliders);
 };
 
@@ -1086,3 +1169,74 @@ on(document, 'keydown', (e) => {
 
 // `math` is a common class name: leave an element that wraps its own markup alone.
 onReady(() => qsa(document, '.math,[data-math]').forEach((node) => !node.childElementCount && renderMath(node)));
+
+/* ---- highlight to ask ---- */
+
+const ASK_MIN = 4;
+const ASK_MAX = 280;
+const ASK_DEBOUNCE_MS = 180;
+const NOT_PROSE = 'input,textarea,select,button,[contenteditable],[contenteditable] *,svg,canvas,.dk-option,.dk-card';
+
+/** The heading a passage sits under: the last one before it in document order. */
+function headingBefore(node: Node): string {
+  let found = '';
+  for (const heading of qsa(document, 'h1,h2,h3,h4,h5,h6')) {
+    if (!(heading.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING) && heading !== node) continue;
+    found = (heading.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 120);
+  }
+  return found;
+}
+
+function installHighlightAsk(): void {
+  let pill: HTMLButtonElement | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let quote = '';
+  let heading = '';
+
+  const hide = () => {
+    if (timer) clearTimeout(timer);
+    timer = null;
+    pill?.remove();
+    pill = null;
+  };
+
+  const consider = () => {
+    timer = null;
+    const selection = getSelection();
+    if (!selection || selection.isCollapsed || !selection.rangeCount || !sdk()?.askTutor) return hide();
+    const text = selection.toString().replace(/\s+/g, ' ').trim();
+    const range = selection.getRangeAt(0);
+    const host = range.commonAncestorContainer;
+    const element = host.nodeType === Node.ELEMENT_NODE ? (host as Element) : host.parentElement;
+    if (text.length < ASK_MIN || text.length > ASK_MAX || !element || element.closest(NOT_PROSE)) return hide();
+    const rect = range.getBoundingClientRect();
+    if (!rect.width && !rect.height) return hide();
+    quote = text;
+    heading = headingBefore(range.startContainer);
+    if (!pill) {
+      pill = button(kitText('ask'), 'dk-ask-pill', () => {
+        const context: Record<string, unknown> = { quote };
+        if (heading) context.heading = heading;
+        ask(heading ? `About “${quote}” (under “${heading}”)` : `About “${quote}”`, context);
+        hide();
+        getSelection()?.removeAllRanges();
+      });
+      // Pressing the pill must not collapse the selection it quotes.
+      pill.addEventListener('mousedown', (e) => e.preventDefault());
+      document.body.append(pill);
+    }
+    const width = pill.offsetWidth || 48;
+    pill.style.left = `${clamp(rect.left + rect.width / 2 - width / 2 + scrollX, 4, document.documentElement.scrollWidth - width - 4)}px`;
+    pill.style.top = `${Math.max(4, rect.top + scrollY - 34)}px`;
+  };
+
+  on(document, 'selectionchange', () => {
+    if (timer) clearTimeout(timer);
+    if (getSelection()?.isCollapsed) return hide();
+    timer = setTimeout(consider, ASK_DEBOUNCE_MS);
+  });
+  on(window, 'scroll', hide, { capture: true, passive: true });
+  on(document, 'keydown', (e) => (e as KeyboardEvent).key === 'Escape' && hide());
+}
+
+installHighlightAsk();

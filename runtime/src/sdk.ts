@@ -9,6 +9,7 @@ import type {
   DidactumSdk,
   IframeBootstrap,
   ProgressReport,
+  StageContext,
   StoreApi,
 } from './types.js';
 import { byteLength, generateId, toBoundedJson, validateStoreKey } from './utils.js';
@@ -17,6 +18,7 @@ const HELLO_EVERY_MS = 250;
 const HELLO_ATTEMPTS = 40;
 const STORE_EVERY_MS = 50;
 const STORE_BATCH = 500;
+const STAGE_EVERY_MS = 150;
 const ACTION_TIMEOUT_MS = 30_000;
 const ACTION_NAME_BYTES = 64;
 const ACTION_PAYLOAD_BYTES = 32 * 1024;
@@ -71,6 +73,8 @@ export class BrowserRuntime implements DidactumSdk {
   private _faults: string[] = [];
   private _deck: DeckState | null = null;
   private _deckDirty = false;
+  private _stage: StageContext = {};
+  private _stageTimer: ReturnType<typeof setTimeout> | null = null;
   private _listeners = new Set<(state: any) => void>();
   private _bindings: BindingController | null = null;
   private _cleanup: (() => void)[] = [];
@@ -201,7 +205,18 @@ export class BrowserRuntime implements DidactumSdk {
     this._deckDirty = !this._send({ type: type('deck_state'), state });
   }
 
+  /** Merges a bounded snapshot of what the learner is on; the app reads it when they ask. */
+  reportStageContext(patch: StageContext): void {
+    this._stage = { ...this._stage, ...patch };
+    this._stageTimer ??= setTimeout(() => {
+      this._stageTimer = null;
+      this._send({ type: type('stage_context'), context: this._stage });
+    }, STAGE_EVERY_MS);
+  }
+
   destroy(): void {
+    if (this._stageTimer) clearTimeout(this._stageTimer);
+    this._stageTimer = null;
     this._stopHello();
     if (this._storeTimer) clearTimeout(this._storeTimer);
     this._storeTimer = null;
@@ -280,6 +295,7 @@ export class BrowserRuntime implements DidactumSdk {
     if (this._deckDirty) {
       this._deckDirty = !this._send({ type: type('deck_state'), state: this._deck });
     }
+    if (Object.keys(this._stage).length) this._send({ type: type('stage_context'), context: this._stage });
     for (const [requestId, changes] of this._inflight) this._sendStore(requestId, changes);
     this._flushStore();
     for (const pending of this._actions.values()) {
