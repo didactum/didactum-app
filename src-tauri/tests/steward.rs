@@ -105,6 +105,7 @@ async fn calibration_fills_defaults_and_never_overrides_an_edited_level() {
     assert_eq!(stored["level"], "beginner");
 
     dispatch_command(&state, "update_learner_profile", json!({ "level": "expert" })).await.unwrap();
+    assert_eq!(didactum_desktop_lib::steward::effective_profile(&state.db()).level, "expert", "a saved calibration yields to an edit");
     quiz(&state, &id, 10, &[]).await;
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(didactum_desktop_lib::steward::effective_profile(&state.db()).level, "expert");
