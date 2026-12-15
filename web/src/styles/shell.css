@@ -1197,7 +1197,7 @@ button.tool-pill:hover {
   padding: 5px;
 }
 
-/* ---- Alive viewing-pane crafting stage & floating pill ---- */
+/* ---- Clean skin-harmonized drafting stage & floating pill ---- */
 
 .crafting-canvas {
   position: relative;
@@ -1210,76 +1210,69 @@ button.tool-pill:hover {
   padding: 32px 24px;
   background-color: var(--canvas);
   background-image:
-    radial-gradient(circle at 50% 42%, color-mix(in srgb, var(--accent) 12%, transparent), transparent 62%),
     repeating-linear-gradient(
       0deg,
       transparent 0,
       transparent 27px,
-      color-mix(in srgb, var(--line) 65%, transparent) 28px
+      color-mix(in srgb, var(--line) 55%, transparent) 28px
     ),
     repeating-linear-gradient(
       90deg,
       transparent 0,
       transparent 27px,
-      color-mix(in srgb, var(--line) 65%, transparent) 28px
+      color-mix(in srgb, var(--line) 55%, transparent) 28px
     );
 }
 
 .crafting-card {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  justify-items: center;
-  gap: 12px;
+  justify-items: stretch;
+  gap: 14px;
   margin: auto;
-  width: min(100%, 420px);
+  width: min(100%, 440px);
   max-width: 100%;
   min-width: 0;
   overflow-wrap: break-word;
-  padding: 28px 26px 24px;
-  border-radius: 14px;
-  background: color-mix(in srgb, var(--panel) 84%, transparent);
+  padding: 22px 24px;
+  border-radius: var(--radius);
+  background: var(--card);
   border: 1px solid var(--line-strong);
   box-shadow: var(--shadow);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
-  text-align: center;
+  text-align: start;
 }
 
-.crafting-orb {
-  position: relative;
+.crafting-card-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  min-width: 0;
+}
+
+.crafting-badge {
   display: grid;
   place-items: center;
-  width: 64px;
-  height: 64px;
-  margin-bottom: 2px;
-}
-
-.crafting-orb-ring {
-  position: absolute;
-  inset: 0;
-  border-radius: 50%;
-  border: 1.5px dashed color-mix(in srgb, var(--accent) 62%, transparent);
-  animation: crafting-orbit 14s linear infinite;
-}
-
-.crafting-orb-core {
-  display: grid;
-  place-items: center;
-  width: 44px;
-  height: 44px;
-  border-radius: 50%;
-  background: color-mix(in srgb, var(--accent) 18%, var(--card));
-  border: 1px solid color-mix(in srgb, var(--accent) 52%, var(--line));
+  flex: none;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius-small);
+  background: var(--accent-soft);
+  border: 1px solid var(--line);
   color: var(--accent);
-  box-shadow: 0 0 22px color-mix(in srgb, var(--accent) 26%, transparent);
-  animation: crafting-pulse 2.2s ease-in-out infinite;
+}
+
+.crafting-heading {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
 }
 
 .crafting-title {
   min-width: 0;
   max-width: 100%;
   overflow-wrap: break-word;
-  font-size: 20px;
+  font-size: 18px;
   color: var(--ink);
   letter-spacing: -0.01em;
 }
@@ -1287,33 +1280,68 @@ button.tool-pill:hover {
 .crafting-sub {
   min-width: 0;
   font-size: 13px;
-  line-height: 1.5;
+  line-height: 1.45;
   color: var(--ink-muted);
-  max-width: min(36ch, 100%);
   overflow-wrap: break-word;
 }
 
-.crafting-shimmer {
-  position: relative;
-  width: min(240px, 100%);
+.crafting-progress {
   height: 4px;
-  margin-top: 4px;
-  border-radius: 99px;
-  overflow: hidden;
-  background: var(--line);
 }
 
-.crafting-shimmer span {
-  display: block;
-  width: 42%;
-  height: 100%;
-  border-radius: inherit;
-  background: linear-gradient(90deg, transparent, var(--accent), transparent);
-  animation: crafting-sweep 1.7s ease-in-out infinite;
+.crafting-phases {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.crafting-phase {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--ink-muted);
+}
+
+.crafting-phase.is-active {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.crafting-phase.is-done {
+  color: var(--ink-muted);
+}
+
+.crafting-phase-mark {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  color: var(--good);
+}
+
+.crafting-phase-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--line-strong);
+}
+
+.crafting-phase.is-active .crafting-phase-dot {
+  background: var(--accent);
+}
+
+.crafting-phase-label {
+  min-width: 0;
+  overflow-wrap: break-word;
 }
 
 .crafting-quiet-action {
-  margin-top: 2px;
+  justify-self: start;
   color: var(--ink-muted);
 }
 
@@ -1343,14 +1371,12 @@ button.tool-pill:hover {
   overflow-wrap: break-word;
   padding: 6px 13px;
   border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--accent) 48%, var(--line-strong));
-  background: color-mix(in srgb, var(--panel) 84%, transparent);
+  border: 1px solid var(--line-strong);
+  background: var(--card);
   color: var(--ink);
   font-size: 12.5px;
   font-weight: 600;
-  box-shadow: 0 6px 20px rgba(4, 12, 9, 0.28);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
+  box-shadow: var(--shadow);
 }
 
 .stage-crafting-dot {
@@ -1359,52 +1385,12 @@ button.tool-pill:hover {
   height: 8px;
   border-radius: 50%;
   background: var(--accent);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 24%, transparent);
-  animation: crafting-pulse 1.5s ease-in-out infinite;
-}
-
-@keyframes crafting-orbit {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
-@keyframes crafting-pulse {
-  0%,
-  100% {
-    opacity: 0.72;
-    transform: scale(0.94);
-  }
-  50% {
-    opacity: 1;
-    transform: scale(1.04);
-  }
-}
-
-@keyframes crafting-sweep {
-  from {
-    transform: translateX(-110%);
-  }
-  to {
-    transform: translateX(250%);
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .board iframe {
     opacity: 1;
     transition: none;
-  }
-  .crafting-orb-ring,
-  .crafting-orb-core,
-  .crafting-shimmer span,
-  .stage-crafting-dot {
-    animation: none;
-  }
-  .crafting-shimmer span {
-    width: 100%;
-    transform: none;
-    opacity: 0.55;
   }
 }
 

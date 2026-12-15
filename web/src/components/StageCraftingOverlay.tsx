@@ -123,6 +123,40 @@ function craftingIcon(toolName?: string): IconName {
   return 'spark';
 }
 
+interface CraftingStep {
+  id: string;
+  label: string;
+  status: 'done' | 'active' | 'pending';
+}
+
+function craftingSteps(crafting: StageCraftingState, message: string): CraftingStep[] {
+  if (crafting.phase === 'patching') {
+    return [{ id: 'patching', label: message, status: 'active' }];
+  }
+  const buildLabel =
+    crafting.toolName && crafting.toolName !== SKILL_TOOL ? message : t('stage.crafting.lesson');
+  const thinkingDone = Boolean(crafting.toolName) || crafting.phase === 'building';
+  const skillActive = crafting.toolName === SKILL_TOOL && crafting.phase === 'thinking';
+  const buildingActive = crafting.phase === 'building';
+  return [
+    {
+      id: 'thinking',
+      label: t('stage.crafting.thinking'),
+      status: thinkingDone ? 'done' : 'active',
+    },
+    {
+      id: 'skill',
+      label: t('stage.crafting.skill'),
+      status: buildingActive ? 'done' : skillActive ? 'active' : 'pending',
+    },
+    {
+      id: 'building',
+      label: buildLabel,
+      status: buildingActive ? 'active' : 'pending',
+    },
+  ];
+}
+
 export interface StageCraftingOverlayProps {
   mode: 'stage' | 'pill';
   crafting: StageCraftingState;
@@ -151,6 +185,8 @@ export function StageCraftingOverlay(props: StageCraftingOverlayProps) {
       </div>
     );
   }
+
+  const steps = craftingSteps(crafting, message);
 
   return (
     <section
@@ -183,19 +219,37 @@ export function StageCraftingOverlay(props: StageCraftingOverlayProps) {
       <div class="board">
         <div class="crafting-canvas" role="status" aria-live="polite">
           <div class="crafting-card">
-            <div class="crafting-orb" aria-hidden="true">
-              <span class="crafting-orb-ring" />
-              <span class="crafting-orb-core">
-                <Icon name={craftingIcon(crafting.toolName)} size={22} />
+            <div class="crafting-card-head">
+              <span class="crafting-badge" aria-hidden="true">
+                <Icon name={craftingIcon(crafting.toolName)} size={18} />
               </span>
+              <div class="crafting-heading">
+                <h2 class="crafting-title" dir="auto">
+                  {message}
+                </h2>
+                <p class="crafting-sub">{t('stage.crafting.subtitle', { tutor: tutorName })}</p>
+              </div>
             </div>
-            <h2 class="crafting-title" dir="auto">
-              {message}
-            </h2>
-            <p class="crafting-sub">{t('stage.crafting.subtitle', { tutor: tutorName })}</p>
-            <div class="crafting-shimmer" aria-hidden="true">
+            <div class="progress indeterminate crafting-progress" aria-hidden="true">
               <span />
             </div>
+            <ol class="crafting-phases">
+              {steps.map((step) => (
+                <li
+                  key={step.id}
+                  class={`crafting-phase is-${step.status}`}
+                  data-step={step.id}
+                  data-status={step.status}
+                >
+                  <span class="crafting-phase-mark" aria-hidden="true">
+                    {step.status === 'done' ? <Icon name="check" size={12} /> : <span class="crafting-phase-dot" />}
+                  </span>
+                  <span class="crafting-phase-label" dir="auto">
+                    {step.label}
+                  </span>
+                </li>
+              ))}
+            </ol>
             {onBrowseLibrary && (
               <button
                 type="button"

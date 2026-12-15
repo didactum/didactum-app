@@ -357,10 +357,14 @@ describe('StageCraftingOverlay & ExplainerStage polish in App', () => {
     const stage = root.querySelector('[data-testid="stage-crafting-stage"]');
     expect(stage).not.toBeNull();
     expect(stage!.getAttribute('data-phase')).toBe('thinking');
+    expect(stage!.querySelector('[data-step="thinking"]')?.getAttribute('data-status')).toBe('active');
+    expect(stage!.querySelector('.crafting-orb')).toBeNull();
 
     // Tool progression upgrades phase to building.
     await emitTutor({ type: 'tool_started', conversation_id: 'conv-1', tool_id: 't-create', name: 'create_explainer' });
     expect(root.querySelector('[data-testid="stage-crafting-stage"]')?.getAttribute('data-phase')).toBe('building');
+    expect(root.querySelector('[data-step="thinking"]')?.getAttribute('data-status')).toBe('done');
+    expect(root.querySelector('[data-step="building"]')?.getAttribute('data-status')).toBe('active');
 
     // Quiet "Back to Library" action lets the learner browse while the tutor keeps building.
     const backBtn = root.querySelector<HTMLButtonElement>('button[data-action="back-to-library"]')!;
