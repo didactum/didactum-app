@@ -58,7 +58,7 @@ body,
   white-space: nowrap;
   text-overflow: ellipsis;
   text-align: center;
-  font-family: var(--serif);
+  font-family: var(--font-display);
   color: var(--ink-muted);
 }
 
@@ -94,8 +94,8 @@ body,
 }
 
 .wordmark {
-  font: 700 19px/1 var(--serif);
-  letter-spacing: -0.01em;
+  font: var(--heading-weight) 19px/1 var(--font-display);
+  letter-spacing: var(--heading-tracking);
 }
 
 .rail-search {
@@ -501,7 +501,7 @@ body,
 }
 
 .md h4 {
-  font: 700 14px/1.4 var(--serif);
+  font: 700 14px/1.4 var(--font-display);
 }
 
 .md p {
@@ -535,7 +535,7 @@ body,
   background: var(--panel);
   border-radius: var(--radius-small);
   color: var(--ink-muted);
-  font-family: var(--serif);
+  font-family: var(--font-display);
   font-style: italic;
 }
 
@@ -876,7 +876,7 @@ button.tool-pill:hover {
   border-radius: 14px;
   background: color-mix(in srgb, var(--canvas) 90%, transparent);
   color: var(--accent);
-  font: 700 15px var(--serif);
+  font: 700 15px var(--font-display);
   pointer-events: none;
 }
 
@@ -1060,15 +1060,17 @@ button.tool-pill:hover {
   display: grid;
   grid-template: minmax(0, 1fr) / minmax(0, 1fr);
   margin-bottom: 14px;
-  padding: 7px;
-  background: linear-gradient(165deg, var(--wood-lit), var(--wood) 35%, var(--wood-shade));
-  border-radius: 12px;
+  padding: var(--board-pad);
+  background: var(--board-frame);
+  border: var(--board-border);
+  border-radius: var(--radius);
   box-shadow: var(--shadow);
 }
 
 /* The ledge, with a stick of chalk resting on it. */
 .board::after {
   content: '';
+  display: var(--board-ledge);
   position: absolute;
   left: 18px;
   right: 18px;
@@ -1080,6 +1082,7 @@ button.tool-pill:hover {
 
 .board::before {
   content: '';
+  display: var(--board-ledge);
   position: absolute;
   right: 48px;
   bottom: -2px;
@@ -1097,7 +1100,7 @@ button.tool-pill:hover {
   min-width: 0;
   min-height: 0;
   overflow: hidden;
-  border-radius: 6px;
+  border-radius: var(--radius-small);
 }
 
 .board-viewport.is-zoomed {
@@ -1118,7 +1121,7 @@ button.tool-pill:hover {
   border-radius: 6px;
   background: var(--canvas);
   opacity: 0;
-  transition: opacity 180ms var(--ease);
+  transition: opacity var(--motion-base) var(--ease);
 }
 
 .board iframe.is-ready {
@@ -1614,7 +1617,7 @@ button.tool-pill:hover {
   padding-inline: 10px 8px;
   border-radius: var(--radius);
   color: var(--ink);
-  transition: background-color 140ms var(--ease);
+  transition: background-color var(--motion-fast) var(--ease);
 }
 
 .studio-anchor:hover,
@@ -1695,7 +1698,7 @@ button.tool-pill:hover {
 .studio-avatar.large {
   width: 36px;
   height: 36px;
-  font: 700 15px/1 var(--serif);
+  font: 700 15px/1 var(--font-display);
 }
 
 .rail-collapsed:not(.focused) .studio-anchor {
@@ -1713,10 +1716,10 @@ button.tool-pill:hover {
   padding: 6px;
   background: var(--panel);
   border: 1px solid var(--line-strong);
-  border-radius: 12px;
+  border-radius: var(--radius);
   box-shadow: var(--shadow);
   transform-origin: bottom left;
-  animation: studio-in 200ms var(--ease);
+  animation: studio-in var(--motion-slow) var(--ease);
 }
 
 [dir='rtl'] .studio-menu {
@@ -1739,7 +1742,7 @@ button.tool-pill:hover {
 
 .studio-learner strong {
   min-width: 0;
-  font: 700 15px/1.25 var(--serif);
+  font: 700 15px/1.25 var(--font-display);
 }
 
 .studio-learner-actions {
@@ -1762,7 +1765,7 @@ button.tool-pill:hover {
   background: var(--card);
   font-size: 12px;
   font-weight: 600;
-  transition: background-color 140ms var(--ease), border-color 140ms var(--ease);
+  transition: background-color var(--motion-fast) var(--ease), border-color var(--motion-fast) var(--ease);
 }
 
 .studio-chip:hover {
@@ -1792,7 +1795,7 @@ button.tool-pill:hover {
   border-radius: var(--radius-small);
   color: var(--ink);
   text-align: start;
-  transition: background-color 120ms var(--ease);
+  transition: background-color var(--motion-fast) var(--ease);
 }
 
 .studio-row > .icon:first-child,
@@ -1914,13 +1917,14 @@ button.studio-row:hover:not(:disabled) {
 
 .studio-prefs {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   padding: 8px 6px 6px;
 }
 
 .studio-language {
-  flex: 1;
+  flex: 1 1 140px;
 }
 
 .studio-theme {
@@ -1934,6 +1938,22 @@ button.studio-row:hover:not(:disabled) {
   width: 30px;
   height: 26px;
   padding: 0;
+}
+
+.studio-skin {
+  flex: 1 0 100%;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  padding: 2px;
+}
+
+.studio-skin button {
+  display: grid;
+  place-items: center;
+  min-width: 0;
+  height: 26px;
+  padding: 0 6px;
+  font-size: 11.5px;
 }
 
 .studio-update {

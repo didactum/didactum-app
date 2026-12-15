@@ -71,21 +71,21 @@ export function Icon({ name, size = 16, class: className }: { name: IconName; si
   );
 }
 
-/** The Didactum mark: a wood-framed chalkboard with a chalk D and its ledge. */
+/** The Didactum mark: adapts to Classic chalkboard, Modern badge, or Minimalist frame via tokens. */
 export function BrandMark({ size = 26 }: { size?: number }) {
   return (
-    <svg width={size} height={size} viewBox="0 0 32 32" aria-hidden="true">
-      <rect x="1" y="2" width="30" height="25" rx="4" fill="#6B4F37" />
-      <rect x="3.5" y="4.5" width="25" height="20" rx="2" fill="#15251F" />
+    <svg class="brand-mark" width={size} height={size} viewBox="0 0 32 32" aria-hidden="true">
+      <rect x="1" y="2" width="30" height="25" rx="4" fill="var(--mark-frame, #6B4F37)" />
+      <rect x="3.5" y="4.5" width="25" height="20" rx="2" fill="var(--mark-board, #15251F)" />
       <path
         d="M12 9.5v10M12 9.7c6.2-.6 9.4 1.6 9.3 4.9-.1 3.4-3.2 5.4-9.1 4.9"
         fill="none"
-        stroke="#F7D16C"
+        stroke="var(--mark-d, #F7D16C)"
         stroke-width="2.3"
         stroke-linecap="round"
       />
-      <rect x="4" y="27" width="24" height="2.4" rx="1.2" fill="#6B4F37" />
-      <rect x="19" y="25.6" width="6" height="1.6" rx="0.8" fill="#F5F1E8" />
+      <rect class="brand-mark-ledge" x="4" y="27" width="24" height="2.4" rx="1.2" fill="var(--mark-frame, #6B4F37)" />
+      <rect class="brand-mark-chalk" x="19" y="25.6" width="6" height="1.6" rx="0.8" fill="var(--mark-chalk, #F5F1E8)" />
     </svg>
   );
 }
