@@ -25,6 +25,7 @@ import { detectLocale, hasChosenLocale, isRtl, type Locale, matchLocale, setLoca
 import { activeCli, detectUnified, type Engines, fetchEngines, tutorName as engineTutorName } from './lib/engines';
 import { aiStatus } from './lib/format';
 import { applySkin, applyTheme, parseSkin, readPref, storedSkin, storedTheme, writePref } from './lib/prefs';
+import { stewardHint } from './lib/stewardHint';
 import { installErrorReporting } from './lib/telemetry';
 import { turnActive } from './lib/stream';
 import type {
@@ -967,7 +968,7 @@ function Studio(props: StudioProps) {
               chat={chat}
               aiReady={status === null || ready}
               tutorName={tutorName}
-              activeExplainer={onStage && { id: onStage.id, title: onStage.title }}
+              activeExplainer={onStage && { id: onStage.id, title: onStage.title, hint: stewardHint(onStage.store) }}
               onOpenExplainer={openExplainer}
               onSetupAi={locked ? undefined : openSetup}
               thinking={thinking}

@@ -1264,7 +1264,7 @@ impl TutorHost for AppTutorHost {
     }
 
     fn get_learner_profile(&self) -> BoxFuture<'_, Result<Option<LearnerProfile>, String>> {
-        Box::pin(async move { Ok(Some(load_learner_profile(&self.profile.db))) })
+        Box::pin(async move { Ok(Some(crate::steward::effective_profile(&self.profile.db))) })
     }
 
     fn save_learner_profile(

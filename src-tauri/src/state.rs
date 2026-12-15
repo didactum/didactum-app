@@ -24,6 +24,7 @@ use crate::airdrop::{AirDropConfig, AirDropInbox};
 use crate::cast::{CastFrameEvent, CastReceiver, CastStatus, DeckCommandEvent};
 use crate::cast_sender::{CastSendStatus, CastSender};
 use crate::cast_sight::{CastSightEngine, CastSightState};
+use crate::steward::StewardEngine;
 use crate::claude_cli::{ClaudeCliManager, DEFAULT_CLAUDE_MODEL, PROVIDER_CLAUDE};
 use crate::hot_update::{HotBundleManager, HotProtocolResponse, HotStartupOutcome};
 use crate::kiosk::KioskManager;
@@ -382,6 +383,8 @@ pub struct AppState {
     pub cast_sender: Arc<CastSender>,
     /// Single-flight latest-frame-wins Proactive Teacher Sight engine.
     pub cast_sight: Arc<CastSightEngine>,
+    /// Idle library steward: rescue cards, links and hints, written silently.
+    pub steward: StewardEngine,
     /// On-demand ephemeral LAN file drop ("Attach → From phone").
     pub phone_drop: PhoneDropServer,
     /// When a learner last did something in Didactum (ms since the epoch).
@@ -591,6 +594,7 @@ impl AppState {
             cast,
             cast_sender,
             cast_sight,
+            steward: StewardEngine::new(),
             phone_drop: PhoneDropServer::new(),
             last_activity_ms: AtomicI64::new(now_ms()),
             system_idle_probe: OnceLock::new(),
@@ -671,6 +675,7 @@ impl AppState {
         if let Some(prev) = prev {
             prev.cancel();
         }
+        self.steward.note_turn_started();
     }
 
     /// Drops the conversation's entry only while it is still `cancel`'s own: a finishing older
@@ -685,6 +690,7 @@ impl AppState {
             .is_some_and(|cur| cur.same_as(cancel))
         {
             turns.remove(conversation_id);
+            self.steward.note_turn_finished();
         }
     }
 
@@ -1067,6 +1073,7 @@ impl AppState {
         self.phone_drop.stop();
         self.cast_sender.stop().await;
         self.cast_sight.stop().await;
+        self.steward.stop().await;
         self.cast.stop().await;
         let tokens: Vec<CancelToken> = {
             let mut turns = self

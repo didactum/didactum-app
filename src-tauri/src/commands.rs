@@ -2208,6 +2208,14 @@ fn cmd_explainer_action(state: &Arc<AppState>, args: Value) -> Result<Value, Api
                 missed_concepts,
             )?;
             let detail = state.db().get_explainer(&attempt.explainer_id)?;
+            state.steward.submit(
+                state,
+                crate::steward::Job::Quiz {
+                    explainer_id: attempt.explainer_id.clone(),
+                    score: attempt.score,
+                    missed: attempt.missed_concepts.clone(),
+                },
+            );
             state.emit(AppEvent::library_changed(
                 Some(detail.summary.id.clone()),
                 Some(detail.summary.slug.clone()),
@@ -2238,6 +2246,7 @@ fn cmd_explainer_action(state: &Arc<AppState>, args: Value) -> Result<Value, Api
             if let Some(cid) = card_id {
                 match state.db().rate_flashcard(cid, rating) {
                     Ok(card) => {
+                        crate::steward::after_rating(state, &card, rating);
                         let stats = state.db().get_study_stats()?;
                         state.emit(AppEvent::library_changed(
                             Some(card.explainer_id.clone()),
@@ -2340,6 +2349,7 @@ fn cmd_rate_flashcard(state: &Arc<AppState>, args: Value) -> Result<Value, ApiEr
         .ok_or_else(|| ApiError::bad_request("missing field 'rating'"))?;
     let rating = parse_rating(rating_val)?;
     let card = state.db().rate_flashcard(card_id, rating)?;
+    crate::steward::after_rating(state, &card, rating);
     let stats = state.db().get_study_stats()?;
     state.emit(AppEvent::library_changed(
         Some(card.explainer_id.clone()),
