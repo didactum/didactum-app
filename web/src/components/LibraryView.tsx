@@ -1,12 +1,12 @@
 import { useEffect, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
 import { type MessageKey, t, tn } from '../i18n';
-import { type LibrarySort, relativeTime, searchQuery, sortExplainers } from '../lib/format';
-import type { ExplainerKind, ExplainerSummary, SearchQuery, Subject } from '../types';
+import { type LibrarySort, percent, relativeTime, searchQuery, sortExplainers } from '../lib/format';
+import type { ExplainerDetail, ExplainerKind, ExplainerSummary, SearchQuery, Subject } from '../types';
 import { Icon } from './Icons';
 import { type LibraryFilter, subjectColor } from './NavRail';
 import { SyllabusModal } from './SyllabusModal';
-import { EmptyState, KindBadge, MasteryRing, SubjectPill } from './ui';
+import { EmptyState, KindBadge, MasteryRing, notify, SubjectPill } from './ui';
 
 const KIND_TABS: [ExplainerKind | null, MessageKey][] = [
   [null, 'library.all'],
@@ -49,16 +49,54 @@ function titleFor(filter: LibraryFilter, subjects: Subject[]): string {
   return t(titles[filter.view] ?? 'library.yours');
 }
 
-function Card({ item, showKind, onOpen }: { item: ExplainerSummary; showKind: boolean; onOpen: (id: string) => void }) {
+function Card({
+  item,
+  showKind,
+  pinning,
+  onOpen,
+  onReview,
+  onTogglePin,
+}: {
+  item: ExplainerSummary;
+  showKind: boolean;
+  pinning: boolean;
+  onOpen: (id: string) => void;
+  onReview: (explainerId: string) => void;
+  onTogglePin: (item: ExplainerSummary) => void;
+}) {
   return (
     <li>
-      <button type="button" class="card" onClick={() => onOpen(item.id)}>
-        <span class="card-top">
+      <article class="card" onClick={() => onOpen(item.id)}>
+        <div class="card-top">
           <SubjectPill name={item.topicName ?? item.subjectName} color={item.subjectColor && subjectColor(item.subjectColor)} />
-          {item.pinned && <Icon name="pin" size={14} class="card-pin" />}
+          <button
+            type="button"
+            class="icon-button card-pin-btn"
+            aria-label={t(item.pinned ? 'stage.unpin' : 'stage.pin')}
+            title={t(item.pinned ? 'stage.unpin' : 'stage.pin')}
+            aria-pressed={item.pinned}
+            disabled={pinning}
+            onClick={(e) => {
+              e.stopPropagation();
+              onTogglePin(item);
+            }}
+          >
+            <Icon name="pin" size={14} class={item.pinned ? 'card-pin' : undefined} />
+          </button>
           <MasteryRing score={item.masteryScore} />
-        </span>
-        <span class="card-title" dir="auto">{item.title}</span>
+        </div>
+        <h2 class="card-title" dir="auto">
+          <button
+            type="button"
+            class="card-open"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpen(item.id);
+            }}
+          >
+            {item.title}
+          </button>
+        </h2>
         {item.summary && <span class="card-summary" dir="auto">{item.summary}</span>}
         <span class="card-tags">
           {item.tags.slice(0, 4).map((tag) => (
@@ -67,12 +105,27 @@ function Card({ item, showKind, onOpen }: { item: ExplainerSummary; showKind: bo
             </span>
           ))}
         </span>
-        <span class="card-foot">
+        <div class="card-foot">
           {showKind && <KindBadge kind={item.kind} />}
-          {item.dueCards > 0 && <span class="badge due">{t('nav.cardsDue', { cards: tn('count.card', item.dueCards) })}</span>}
-          <span class="card-when">{relativeTime(item.updatedAt)}</span>
-        </span>
-      </button>
+          {item.dueCards > 0 && (
+            <button
+              type="button"
+              class="badge due"
+              onClick={(e) => {
+                e.stopPropagation();
+                onReview(item.id);
+              }}
+            >
+              {t('nav.cardsDue', { cards: tn('count.card', item.dueCards) })}
+            </button>
+          )}
+          <span class="card-when">
+            {item.lastStudiedAt
+              ? t('library.studiedWhen', { when: relativeTime(item.lastStudiedAt) })
+              : relativeTime(item.updatedAt)}
+          </span>
+        </div>
+      </article>
     </li>
   );
 }
@@ -83,7 +136,7 @@ export function LibraryView(props: {
   revision: number;
   onFilter: (filter: LibraryFilter) => void;
   onOpen: (id: string) => void;
-  onReview: (scope: { subjectSlug?: string; topicId?: string }) => void;
+  onReview: (scope: { subjectSlug?: string; topicId?: string; explainerId?: string }) => void;
   /** A prompt seeded from the shelf the learner is standing in front of. */
   onStartLesson: (prompt: string) => void;
   onLibraryChanged?: () => void;
@@ -96,6 +149,7 @@ export function LibraryView(props: {
   const [error, setError] = useState<string | null>(null);
   const [retry, setRetry] = useState(0);
   const [syllabusOpen, setSyllabusOpen] = useState(false);
+  const [pinningId, setPinningId] = useState<string | null>(null);
   const fixedKind = KIND_VIEWS.some((k) => k === filter.view);
 
   useEffect(() => {
@@ -131,6 +185,38 @@ export function LibraryView(props: {
           ? t('app.teachSubject', { subject: subject.name })
           : t('app.teachMe');
   const due = shown.reduce((sum, item) => sum + item.dueCards, 0);
+  const avgMastery =
+    shown.length > 0 ? percent(shown.reduce((sum, item) => sum + item.masteryScore, 0) / shown.length) : 0;
+  const nextTarget =
+    shown.length > 0
+      ? [...shown].sort(
+          (a, b) =>
+            Number(a.masteryScore >= 0.7) - Number(b.masteryScore >= 0.7) ||
+            a.masteryScore - b.masteryScore ||
+            b.dueCards - a.dueCards ||
+            (a.lastStudiedAt ?? 0) - (b.lastStudiedAt ?? 0) ||
+            b.updatedAt - a.updatedAt,
+        )[0]!
+      : null;
+
+  const togglePin = async (item: ExplainerSummary) => {
+    if (pinningId === item.id) return;
+    setPinningId(item.id);
+    try {
+      const updated = await call<ExplainerDetail>('organize_explainer', {
+        explainerId: item.id,
+        pinned: !item.pinned,
+      });
+      setItems((prev) =>
+        prev ? prev.map((x) => (x.id === item.id ? { ...x, pinned: updated?.pinned ?? !item.pinned } : x)) : prev,
+      );
+      props.onLibraryChanged?.();
+    } catch (reason) {
+      notify(errorText(reason), 'bad');
+    } finally {
+      setPinningId((cur) => (cur === item.id ? null : cur));
+    }
+  };
 
   return (
     <section class="library" aria-label={t('nav.library')}>
@@ -152,7 +238,45 @@ export function LibraryView(props: {
           </nav>
         )}
         <div class="library-title">
-          <h1>{titleFor(filter, props.subjects)}</h1>
+          <div class="library-heading">
+            <h1>{titleFor(filter, props.subjects)}</h1>
+            {shown.length > 0 && (
+              <p class="study-pulse">
+                {due > 0 ? (
+                  <button
+                    type="button"
+                    class="pulse-link pulse-due"
+                    onClick={() => props.onReview({ subjectSlug: subject?.slug, topicId: filter.topicId })}
+                  >
+                    {t('library.pulseDue', { n: due })}
+                  </button>
+                ) : (
+                  <span class="pulse-stat">{t('library.pulseDue', { n: due })}</span>
+                )}
+                <span class="pulse-sep" aria-hidden="true">·</span>
+                {filter.view !== 'weak' ? (
+                  <button type="button" class="pulse-link pulse-weak" onClick={() => props.onFilter({ view: 'weak' })}>
+                    {t('library.pulseMastery', { value: avgMastery })}
+                  </button>
+                ) : (
+                  <span class="pulse-stat">{t('library.pulseMastery', { value: avgMastery })}</span>
+                )}
+                {nextTarget && (
+                  <>
+                    <span class="pulse-sep" aria-hidden="true">·</span>
+                    <button
+                      type="button"
+                      class="pulse-link pulse-next"
+                      title={nextTarget.title}
+                      onClick={() => props.onOpen(nextTarget.id)}
+                    >
+                      {t('library.pulseNext', { topic: nextTarget.title })}
+                    </button>
+                  </>
+                )}
+              </p>
+            )}
+          </div>
           <div class="panel-actions">
             <button type="button" class="button ghost" onClick={() => setSyllabusOpen(true)}>
               <Icon name="library" />
@@ -221,7 +345,15 @@ export function LibraryView(props: {
       ) : (
         <ul class="card-grid">
           {shown.map((item) => (
-            <Card key={item.id} item={item} showKind={!fixedKind && kind === null} onOpen={props.onOpen} />
+            <Card
+              key={item.id}
+              item={item}
+              showKind={!fixedKind && kind === null}
+              pinning={pinningId === item.id}
+              onOpen={props.onOpen}
+              onReview={(explainerId) => props.onReview({ explainerId })}
+              onTogglePin={(it) => void togglePin(it)}
+            />
           ))}
         </ul>
       )}
