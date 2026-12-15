@@ -130,6 +130,19 @@ export interface Flashcard {
   lastReviewedAt: number | null;
 }
 
+export interface FlashcardSnapshot {
+  cardId: string;
+  explainerId: string;
+  easeFactor: number;
+  intervalDays: number;
+  repetitions: number;
+  lapses: number;
+  dueAt: number;
+  lastReviewedAt: number | null;
+  explainerMasteryScore: number;
+  explainerLastStudiedAt: number | null;
+}
+
 export interface ExplainerDetail extends ExplainerSummary {
   state: unknown;
   stateRevision: number;
