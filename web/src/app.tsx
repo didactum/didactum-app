@@ -18,7 +18,6 @@ import { routeHit, SearchPalette } from './components/SearchPalette';
 import { deriveStageCrafting, StageCraftingOverlay } from './components/StageCraftingOverlay';
 import { StudioMenu } from './components/StudioMenu';
 import { IconButton, notify, Toasts } from './components/ui';
-import { hasSeenWalkthrough, WalkthroughModal } from './components/WalkthroughModal';
 import { consumeHotReloadState, useAppUpdate, useHotUpdateReload } from './hooks/useAppUpdate';
 import { useChat } from './hooks/useChat';
 import { detectLocale, hasChosenLocale, isRtl, type Locale, matchLocale, setLocale, t, tn, useLocale } from './i18n';
@@ -159,8 +158,6 @@ function Studio(props: StudioProps) {
   const [chatWidth, setChatWidth] = useState(() => clampChat(Number(readPref('chatWidth')) || 400));
   const [searching, setSearching] = useState(false);
   const [setup, setSetup] = useState<'first' | 'open' | null>(null);
-  const [walkthrough, setWalkthrough] = useState<'first' | 'open' | null>(null);
-  const [firstRunNeedsAi, setFirstRunNeedsAi] = useState(false);
   const [kiosk, setKiosk] = useState<KioskStatus | null>(props.kioskSeed);
   const [kioskDialog, setKioskDialog] = useState<'unlock' | 'setup' | null>(null);
   const [profileOpen, setProfileOpen] = useState(false);
@@ -442,10 +439,7 @@ function Studio(props: StudioProps) {
         const readyInEnvironment =
           cliReady || (omlx.running && Boolean(omlx.activeModel || omlx.loadedModels.length > 0));
         if (!settings.onboardingCompleted && !lock?.active) {
-          if (!hasSeenWalkthrough()) {
-            setFirstRunNeedsAi(!readyInEnvironment);
-            setWalkthrough('first');
-          } else if (!readyInEnvironment) {
+          if (!readyInEnvironment) {
             setSetup('first');
           } else {
             call('update_settings', { onboardingCompleted: true }).catch(() => {});
@@ -745,23 +739,6 @@ function Studio(props: StudioProps) {
     setSetup(null);
   };
 
-  const closeWalkthrough = () => {
-    if (walkthrough === 'first') {
-      call('update_settings', { onboardingCompleted: true }).catch((reason) => notify(errorText(reason), 'bad'));
-    }
-    setWalkthrough(null);
-  };
-
-  const finishWalkthrough = () => {
-    const openAiSetup = walkthrough === 'first' && firstRunNeedsAi && !locked;
-    setWalkthrough(null);
-    if (openAiSetup) {
-      setSetup('first');
-    } else if (walkthrough === 'first') {
-      call('update_settings', { onboardingCompleted: true }).catch((reason) => notify(errorText(reason), 'bad'));
-    }
-  };
-
   const askAboutCard = (card: Flashcard, customPrompt?: string) => {
     openExplainer(card.explainerId);
     sendOrPrefill(customPrompt ?? t('review.askPrompt', { front: card.front, back: card.back }), {
@@ -941,7 +918,6 @@ function Studio(props: StudioProps) {
             onToggleCast={!locked || allowAirdrop ? toggleCast : undefined}
             onOpenCastStage={!locked || allowAirdrop ? openCastStage : undefined}
             onShare={!locked || allowAirdrop ? shareApp : undefined}
-            onOpenWalkthrough={() => setWalkthrough('open')}
             onOpenSettings={openSetup}
           />
         }
@@ -1088,14 +1064,6 @@ function Studio(props: StudioProps) {
           onClose={() => setSearching(false)}
           onPick={pick}
           onAsk={askFromSearch}
-        />
-      )}
-      {walkthrough && (
-        <WalkthroughModal
-          firstRun={walkthrough === 'first'}
-          needsAiSetup={firstRunNeedsAi && !locked}
-          onClose={closeWalkthrough}
-          onFinish={finishWalkthrough}
         />
       )}
       {setup && !locked && (

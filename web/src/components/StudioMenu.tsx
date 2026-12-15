@@ -54,7 +54,6 @@ export interface StudioMenuProps {
   cast?: CastStatus | null;
   onToggleCast?: () => void;
   onOpenCastStage?: () => void;
-  onOpenWalkthrough?: () => void;
   onOpenSettings: () => void;
 }
 
@@ -762,16 +761,6 @@ export function StudioMenu(props: StudioMenuProps) {
           )}
 
           <div class="studio-group">
-            {props.onOpenWalkthrough && (
-              <Row
-                icon="spark"
-                action="walkthrough"
-                label="Quick Tour"
-                onClick={then(props.onOpenWalkthrough)}
-              >
-                <Icon name="chevron" size={13} class="studio-row-end" />
-              </Row>
-            )}
             <Row
               icon="settings"
               action="settings"
