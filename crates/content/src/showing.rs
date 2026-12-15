@@ -38,6 +38,7 @@ impl ShowingRegistry {
         Self::default()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn issue(
         &self,
         explainer_id: impl Into<String>,
