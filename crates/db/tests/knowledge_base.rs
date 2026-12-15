@@ -617,6 +617,8 @@ fn html_plain_text_and_offline_standalone_export_have_zero_external_urls() {
         raw_html,
         "body { font-family: sans-serif; }</style>",
         "window.__KIT_READY__ = true;</script>",
+        "dark",
+        "modern",
     );
 
     // Zero external URLs or external script/link tags.
@@ -626,7 +628,11 @@ fn html_plain_text_and_offline_standalone_export_have_zero_external_urls() {
     assert!(!lower.contains("<script src="), "exported HTML has external script src");
     assert!(!lower.contains("<link "), "exported HTML has external link tag");
 
-    // Inlined kit + localStorage shim + XSS-safe escaped JSON/tags.
+    // Inlined kit + localStorage shim + active appearance + XSS-safe escaped JSON/tags.
+    assert!(exported.contains("data-theme=\"dark\""));
+    assert!(exported.contains("data-skin=\"modern\""));
+    assert!(exported.contains("\"theme\":\"dark\""));
+    assert!(exported.contains("\"skin\":\"modern\""));
     assert!(exported.contains("window.__DIDACTUM__"));
     assert!(exported.contains("localStorage"));
     assert!(exported.contains("window.__KIT_READY__ = true;"));

@@ -247,6 +247,7 @@ async fn cmd_get_app_info(state: &Arc<AppState>) -> Result<Value, ApiError> {
         "runtimeVersion": content::active_runtime_version(runtime_override.as_ref()),
         "dataDir": state.data_dir.display().to_string(),
         "theme": settings.theme,
+        "skin": settings.skin,
         "studyStats": study_stats,
         "omlxStatus": omlx_status,
         "kioskStatus": state.kiosk.status(&state.machine_db)?,
@@ -279,6 +280,17 @@ async fn cmd_update_settings(state: &Arc<AppState>, args: Value) -> Result<Value
                 ApiError::bad_request("theme must be one of 'light', 'dark', or 'system'")
             })?;
         state.set_setting("theme", &Value::String(theme.to_string()))?;
+    }
+
+    if let Some(skin_val) = obj.get("skin") {
+        let skin = skin_val
+            .as_str()
+            .map(str::trim)
+            .filter(|s| matches!(*s, "classic" | "modern" | "minimalist"))
+            .ok_or_else(|| {
+                ApiError::bad_request("skin must be one of 'classic', 'modern', or 'minimalist'")
+            })?;
+        state.set_setting("skin", &Value::String(skin.to_string()))?;
     }
 
     if let Some(offline_val) = obj.get("offlineMode") {
@@ -1931,13 +1943,23 @@ fn cmd_open_explainer_showing(state: &Arc<AppState>, args: Value) -> Result<Valu
         .read_explainer_file(&detail.summary.id, version, "index.html")
         .map_err(content_error_to_api)?;
 
+    let settings = state.get_settings().ok();
     let theme = opt_str(&args, "theme")
         .map(str::to_string)
         .unwrap_or_else(|| {
-            state
-                .get_settings()
-                .map(|s| s.theme)
-                .unwrap_or_else(|_| "light".to_string())
+            settings
+                .as_ref()
+                .map(|s| s.theme.clone())
+                .unwrap_or_else(|| "light".to_string())
+        });
+    let skin = opt_str(&args, "skin")
+        .map(str::trim)
+        .filter(|s| matches!(*s, "classic" | "modern" | "minimalist"))
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            settings
+                .map(|s| s.skin)
+                .unwrap_or_else(|| "classic".to_string())
         });
 
     let showing = state.showings.issue(
@@ -1945,6 +1967,7 @@ fn cmd_open_explainer_showing(state: &Arc<AppState>, args: Value) -> Result<Valu
         &detail.summary.slug,
         version,
         theme,
+        skin,
         detail.state.clone(),
         detail.store.clone(),
     );
@@ -2084,7 +2107,15 @@ fn cmd_export_explainer_html(state: &Arc<AppState>, args: Value) -> Result<Value
     let kit_css = std::str::from_utf8(&kit_css_bytes).unwrap_or("");
     let kit_js = std::str::from_utf8(&kit_js_bytes).unwrap_or("");
 
-    let html = db::export_standalone_html(&detail, &raw_html, kit_css, kit_js);
+    let settings = state.get_settings().unwrap_or_default();
+    let html = db::export_standalone_html(
+        &detail,
+        &raw_html,
+        kit_css,
+        kit_js,
+        &settings.theme,
+        &settings.skin,
+    );
     let filename = format!("{}.html", detail.summary.slug);
     Ok(json!({
         "filename": filename,
@@ -3730,6 +3761,7 @@ pub async fn get_settings(state: State<'_, Arc<AppState>>) -> Result<Value, ApiE
 pub async fn update_settings(
     state: State<'_, Arc<AppState>>,
     theme: Option<String>,
+    skin: Option<String>,
     offline_mode: Option<bool>,
     active_model: Option<Value>,
     onboarding_completed: Option<bool>,
@@ -3753,6 +3785,9 @@ pub async fn update_settings(
     }
     if let Some(v) = theme {
         map.insert("theme".to_string(), Value::String(v));
+    }
+    if let Some(v) = skin {
+        map.insert("skin".to_string(), Value::String(v));
     }
     if let Some(v) = offline_mode {
         map.insert("offlineMode".to_string(), Value::Bool(v));
@@ -4255,11 +4290,12 @@ pub async fn open_explainer_showing(
     id_or_slug: String,
     version: Option<i64>,
     theme: Option<String>,
+    skin: Option<String>,
 ) -> Result<Value, ApiError> {
     dispatch_command(
         &state,
         "open_explainer_showing",
-        json!({ "idOrSlug": id_or_slug, "version": version, "theme": theme }),
+        json!({ "idOrSlug": id_or_slug, "version": version, "theme": theme, "skin": skin }),
     )
     .await
 }

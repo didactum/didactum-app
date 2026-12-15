@@ -209,6 +209,8 @@ impl AppEvent {
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     pub theme: String,
+    #[serde(default = "default_skin")]
+    pub skin: String,
     pub offline_mode: bool,
     pub active_model: Option<String>,
     pub onboarding_completed: bool,
@@ -242,6 +244,10 @@ pub struct AppSettings {
     pub omlx_api_key_set: bool,
 }
 
+fn default_skin() -> String {
+    "classic".to_string()
+}
+
 fn default_true() -> bool {
     true
 }
@@ -262,6 +268,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme: "light".to_string(),
+            skin: default_skin(),
             offline_mode: true,
             active_model: None,
             onboarding_completed: false,
@@ -789,7 +796,7 @@ impl AppState {
         self.profiles.active().blobs
     }
 
-    /// Settings are machine-wide except the learner's own (`theme`, `learner_profile`).
+    /// Settings are machine-wide except the learner's own (`theme`, `skin`, `learner_profile`).
     fn settings_db(&self, key: &str) -> DidactumDb {
         if crate::profiles::is_profile_setting(key) {
             self.db()
@@ -904,6 +911,12 @@ impl AppState {
             .filter(|t| matches!(t.as_str(), "light" | "dark" | "system"))
             .unwrap_or(defaults.theme);
 
+        let skin = self
+            .get_setting("skin")?
+            .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
+            .filter(|s| matches!(s.as_str(), "classic" | "modern" | "minimalist"))
+            .unwrap_or(defaults.skin);
+
         let offline_mode = self
             .get_setting("offline_mode")?
             .and_then(|v| v.as_bool())
@@ -975,6 +988,7 @@ impl AppState {
 
         Ok(AppSettings {
             theme,
+            skin,
             offline_mode,
             active_model,
             onboarding_completed,
@@ -1004,10 +1018,14 @@ impl AppState {
 
     /// Updates bootstrap state/store/version for all active showings of an explainer.
     pub fn refresh_showings_for_explainer(&self, detail: &ExplainerDetail) {
-        let theme = self
-            .get_settings()
-            .map(|s| s.theme)
-            .unwrap_or_else(|_| "light".to_string());
+        let settings = self.get_settings().ok();
+        let theme = settings
+            .as_ref()
+            .map(|s| s.theme.clone())
+            .unwrap_or_else(|| "light".to_string());
+        let skin = settings
+            .map(|s| s.skin)
+            .unwrap_or_else(|| "classic".to_string());
         let mut map = self
             .showing_tokens
             .lock()
@@ -1020,6 +1038,7 @@ impl AppState {
                 token,
                 detail.summary.current_version,
                 &theme,
+                &skin,
                 detail.state.clone(),
                 detail.store.clone(),
             )
@@ -1102,6 +1121,7 @@ mod settings_tests {
         }))
         .expect("pre-spine settings deserialize");
         assert!(old.telemetry_enabled && old.kiosk_allow_airdrop && !old.thinking_enabled);
+        assert_eq!(old.skin, "classic");
         assert_eq!(old.update_url, None);
         assert_eq!(old.engine_provider, "omlx");
         assert_eq!(old.agy_model, None);

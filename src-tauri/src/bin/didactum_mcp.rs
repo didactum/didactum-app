@@ -362,13 +362,14 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "didactum_settings",
-            "description": "Read current app settings (when called with no arguments) or update offlineMode, telemetryEnabled, theme, updateSource, thinkingEnabled, kioskAllowAirdrop, or onboardingCompleted.",
+            "description": "Read current app settings (when called with no arguments) or update offlineMode, telemetryEnabled, theme, skin, updateSource, thinkingEnabled, kioskAllowAirdrop, or onboardingCompleted.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "offlineMode": { "type": "boolean" },
                     "telemetryEnabled": { "type": "boolean" },
                     "theme": { "type": "string", "enum": ["light", "dark", "system"] },
+                    "skin": { "type": "string", "enum": ["classic", "modern", "minimalist"] },
                     "updateSource": { "type": ["string", "null"] },
                     "thinkingEnabled": { "type": "boolean" },
                     "kioskAllowAirdrop": { "type": "boolean" },

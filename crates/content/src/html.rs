@@ -519,6 +519,7 @@ mod tests {
             slug: "s".to_string(),
             version: 7,
             theme: "dark".to_string(),
+            skin: "classic".to_string(),
             state: serde_json::json!({ "note": "</SCRIPT>\u{2028}\u{2029}<!--" }),
             store: serde_json::json!({}),
             locale: None,

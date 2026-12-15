@@ -21,6 +21,7 @@ pub struct Showing {
     pub slug: String,
     pub version: i64,
     pub theme: String,
+    pub skin: String,
     pub state: Value,
     pub store: Value,
 }
@@ -43,6 +44,7 @@ impl ShowingRegistry {
         slug: impl Into<String>,
         version: i64,
         theme: impl Into<String>,
+        skin: impl Into<String>,
         state: Value,
         store: Value,
     ) -> Showing {
@@ -54,6 +56,7 @@ impl ShowingRegistry {
             slug: slug.into(),
             version,
             theme: theme.into(),
+            skin: skin.into(),
             state,
             store,
         };
@@ -85,6 +88,7 @@ impl ShowingRegistry {
         token: &str,
         version: i64,
         theme: impl Into<String>,
+        skin: impl Into<String>,
         state: Value,
         store: Value,
     ) -> bool {
@@ -94,6 +98,7 @@ impl ShowingRegistry {
         };
         showing.version = version;
         showing.theme = theme.into();
+        showing.skin = skin.into();
         showing.state = state;
         showing.store = store;
         true

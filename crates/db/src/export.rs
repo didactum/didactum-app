@@ -11,8 +11,12 @@ pub fn export_standalone_html(
     raw_html: &str,
     kit_css: &str,
     kit_js: &str,
+    theme: &str,
+    skin: &str,
 ) -> String {
-    let bootstrap_json = build_safe_bootstrap_json(detail);
+    let active_theme = normalize_theme(theme);
+    let active_skin = normalize_skin(skin);
+    let bootstrap_json = build_safe_bootstrap_json(detail, active_theme, active_skin);
     let safe_css = escape_style_end_tags(kit_css);
     let safe_kit_js = escape_script_end_tags(kit_js);
     let safe_title = escape_html_text(&detail.summary.title);
@@ -28,7 +32,7 @@ pub fn export_standalone_html(
          <script data-didactum-kit>\n{safe_kit_js}\n</script>"
     );
 
-    if let Some((insert_idx, _)) = find_head_open_end(raw_html) {
+    let assembled = if let Some((insert_idx, _)) = find_head_open_end(raw_html) {
         let mut out = String::with_capacity(raw_html.len() + injection.len() + 32);
         out.push_str(&raw_html[..insert_idx]);
         out.push('\n');
@@ -46,10 +50,55 @@ pub fn export_standalone_html(
         format!(
             "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<title>{safe_title}</title>\n{injection}\n</head>\n<body>\n{raw_html}\n</body>\n</html>"
         )
+    };
+    inject_html_appearance_attrs(&assembled, active_theme, active_skin)
+}
+
+fn normalize_theme(theme: &str) -> Option<&'static str> {
+    match theme.trim() {
+        "light" => Some("light"),
+        "dark" => Some("dark"),
+        _ => None,
     }
 }
 
-fn build_safe_bootstrap_json(detail: &ExplainerDetail) -> String {
+fn normalize_skin(skin: &str) -> &'static str {
+    match skin.trim() {
+        "modern" => "modern",
+        "minimalist" => "minimalist",
+        _ => "classic",
+    }
+}
+
+fn inject_html_appearance_attrs(html: &str, theme: Option<&str>, skin: &str) -> String {
+    let Some(start) = find_tag_start_ci(html, "<html") else {
+        return html.to_string();
+    };
+    let Some(rel_end) = html[start..].find('>') else {
+        return html.to_string();
+    };
+    let end = start + rel_end;
+    let tag_lower = html[start..end].to_ascii_lowercase();
+    let mut attrs = String::new();
+    if let Some(t) = theme {
+        if !tag_lower.contains("data-theme") {
+            attrs.push_str(&format!(" data-theme=\"{t}\""));
+        }
+    }
+    if !tag_lower.contains("data-skin") {
+        attrs.push_str(&format!(" data-skin=\"{skin}\""));
+    }
+    if attrs.is_empty() {
+        return html.to_string();
+    }
+    let mut out = String::with_capacity(html.len() + attrs.len());
+    out.push_str(&html[..end]);
+    out.push_str(&attrs);
+    out.push_str(&html[end..]);
+    out
+}
+
+fn build_safe_bootstrap_json(detail: &ExplainerDetail, theme: Option<&str>, skin: &str) -> String {
     let payload = serde_json::json!({
         "protocol": PROTOCOL_VERSION,
         "offline": true,
@@ -58,6 +107,8 @@ fn build_safe_bootstrap_json(detail: &ExplainerDetail) -> String {
         "title": detail.summary.title,
         "summary": detail.summary.summary,
         "version": detail.summary.current_version,
+        "theme": theme.unwrap_or(""),
+        "skin": skin,
         "state": detail.state,
         "store": detail.store,
     });
@@ -72,6 +123,14 @@ fn build_offline_shim(bootstrap_json: &str, prefix_json: &str, store_key: &str) 
         r#"(function() {{
   var boot = {bootstrap_json};
   window.__DIDACTUM__ = boot;
+  if (typeof document !== 'undefined' && document.documentElement) {{
+    if (boot && (boot.theme === 'light' || boot.theme === 'dark')) {{
+      document.documentElement.setAttribute('data-theme', boot.theme);
+    }}
+    if (boot && (boot.skin === 'classic' || boot.skin === 'modern' || boot.skin === 'minimalist')) {{
+      document.documentElement.setAttribute('data-skin', boot.skin);
+    }}
+  }}
   var prefix = {prefix_json};
   var mem = Object.create(null);
   var initialStore = (boot && boot.store && typeof boot.store === 'object') ? boot.store : {{}};
@@ -167,6 +226,7 @@ fn build_offline_shim(bootstrap_json: &str, prefix_json: &str, store_key: &str) 
       slug: boot.slug,
       version: boot.version,
       theme: boot.theme || '',
+      skin: boot.skin || 'classic',
       revision: 0,
       get state() {{ return currentState(); }},
       store: {{

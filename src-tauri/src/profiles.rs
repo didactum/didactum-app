@@ -28,7 +28,7 @@ const PROFILE_DB_FILE: &str = "didactum.db";
 const PROFILE_BLOBS_DIR: &str = "blobs";
 
 /// Settings that belong to one learner. Every other setting is machine-wide.
-pub const PROFILE_SETTINGS: &[&str] = &["theme", "learner_profile"];
+pub const PROFILE_SETTINGS: &[&str] = &["theme", "skin", "learner_profile"];
 
 /// Settings a single-learner install kept in its one database that are machine-wide now.
 const MACHINE_SETTINGS: &[&str] = &[

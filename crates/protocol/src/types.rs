@@ -541,6 +541,8 @@ pub struct IframeBootstrap {
     pub slug: String,
     pub version: i64,
     pub theme: String,
+    #[serde(default = "default_skin")]
+    pub skin: String,
     pub state: Value,
     pub store: Value,
     /// BCP 47 language tag the explainer should render in.
@@ -549,4 +551,8 @@ pub struct IframeBootstrap {
     /// Text direction, `ltr` or `rtl`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dir: Option<String>,
+}
+
+fn default_skin() -> String {
+    "classic".to_string()
 }
