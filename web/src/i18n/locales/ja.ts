@@ -502,6 +502,11 @@ export const ja: Messages = {
 
   'engine.title': 'チューターエンジン',
   'engine.localShort': 'ローカル',
+  'engine.custom': 'Other',
+  'engine.customTitle': 'Other Local / LAN Server',
+  'engine.customAddress': 'Server address',
+  'engine.customKey': 'API key (optional)',
+  'engine.customUse': 'Use this server',
   'engine.agy': 'agy',
   'engine.model': 'モデル',
   'engine.noModels': '利用可能な agy モデルがありません。',

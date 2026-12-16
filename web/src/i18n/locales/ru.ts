@@ -504,6 +504,11 @@ export const ru: Messages = {
 
   'engine.title': 'Движок репетитора',
   'engine.localShort': 'Локальный',
+  'engine.custom': 'Other',
+  'engine.customTitle': 'Other Local / LAN Server',
+  'engine.customAddress': 'Server address',
+  'engine.customKey': 'API key (optional)',
+  'engine.customUse': 'Use this server',
   'engine.agy': 'agy',
   'engine.model': 'Модель',
   'engine.noModels': 'Модели agy недоступны.',
