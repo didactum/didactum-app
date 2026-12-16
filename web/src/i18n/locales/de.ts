@@ -427,6 +427,7 @@ export const de: Messages = {
   'omlx.step2': '2. Modell auswählen',
   'omlx.readingCatalog': 'Modellkatalog wird gelesen …',
   'omlx.recommended': 'Empfohlen',
+  'omlx.needsRam': 'Benötigt {gb} GB RAM',
   'omlx.ramBadge': '{n} GB RAM',
   'omlx.download': 'Laden',
   'omlx.downloadingModel': '{name} wird geladen',

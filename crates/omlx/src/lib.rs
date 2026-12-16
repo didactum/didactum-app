@@ -13,7 +13,7 @@ pub mod remote;
 pub mod supervisor;
 
 pub use catalog::{
-    import_local_model_dir, model_catalog, model_catalog_with_pressure, model_family,
+    family_label, import_local_model_dir, model_catalog, model_catalog_with_pressure, model_family,
     model_short_name,
 };
 pub use discover::{

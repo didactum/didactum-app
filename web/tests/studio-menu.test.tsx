@@ -62,6 +62,7 @@ const omlx = (overrides: Partial<OmlxStatus> = {}): OmlxStatus => ({
   baseUrl: 'http://127.0.0.1:8000',
   activeModel: 'inkling-26b-oq4e',
   loadedModels: ['inkling-26b-oq4e'],
+  servedModelName: 'Inkling',
   hardware: {
     arch: 'arm64',
     isAppleSilicon: true,
@@ -542,10 +543,13 @@ describe('the Studio menu', () => {
         displayName: 'Gemma 4 12B · Compact (4-bit)',
         repoId: 'lmstudio-community/gemma-4-12B-it-MLX-4bit',
         family: 'gemma4',
+        shortName: 'Gemma 4',
+        familyLabel: 'Gemma 4',
         sizeGb: 6.77,
         minRamGb: 16,
         supportsVision: true,
         recommendedForHost: true,
+        shortOfRam: false,
         fitLabel: 'Recommended for your Mac',
         installed: true,
         localPath: '/models/gemma-4-12B-it-MLX-4bit',
@@ -555,10 +559,13 @@ describe('the Studio menu', () => {
         displayName: 'Qwen 3.5 9B · Compact (4-bit)',
         repoId: 'mlx-community/Qwen3.5-9B-MLX-4bit',
         family: 'qwen',
+        shortName: 'Qwen 3.5',
+        familyLabel: 'Qwen',
         sizeGb: 5.98,
         minRamGb: 16,
         supportsVision: true,
         recommendedForHost: false,
+        shortOfRam: false,
         fitLabel: 'Fits comfortably',
         installed: true,
         localPath: '/models/Qwen3.5-9B-MLX-4bit',
@@ -568,10 +575,13 @@ describe('the Studio menu', () => {
         displayName: 'Inkling 2 Mini · Compact (2.5-bit)',
         repoId: 'mlx-community/Inkling-2-Mini-oQ2.5e-mtp',
         family: 'inkling',
+        shortName: 'Inkling',
+        familyLabel: 'Inkling',
         sizeGb: 11.6,
         minRamGb: 16,
         supportsVision: true,
         recommendedForHost: false,
+        shortOfRam: false,
         fitLabel: 'Fits comfortably',
         installed: true,
         localPath: '/models/Inkling-2-Mini-oQ2.5e-mtp',
@@ -650,7 +660,7 @@ describe('the Studio menu', () => {
     expect(providerButtons()).toEqual(['Local', 'Antigravity']);
     const agyBtn = buttons(root.querySelector('.studio-providers')!).find((b) => b.textContent === 'Antigravity')!;
     expect(agyBtn.disabled).toBe(false);
-    const localSelect = menu()!.querySelector<HTMLSelectElement>('select[aria-labelledby="studio-local-model-label"]')!;
+    const localSelect = menu()!.querySelector<HTMLSelectElement>('.model-picker select')!;
     expect(localSelect).not.toBeNull();
     expect([...localSelect.options].map((o) => o.textContent)).toEqual([
       'Gemma 4 12B · Compact (4-bit)',
@@ -853,10 +863,13 @@ describe('the Studio menu', () => {
         displayName: 'Inkling 2 Mini · Balanced (4-bit)',
         repoId: 'mlx-community/Inkling-2-Mini-oQ4e-mtp',
         family: 'inkling',
+        shortName: 'Inkling',
+        familyLabel: 'Inkling',
         sizeGb: 16.9,
         minRamGb: 24,
         supportsVision: true,
         recommendedForHost: true,
+        shortOfRam: false,
         fitLabel: 'Loaded & ready on oMLX',
         installed: true,
         localPath: '/models/Inkling-2-Mini-oQ4e-mtp',
@@ -866,10 +879,13 @@ describe('the Studio menu', () => {
         displayName: 'Gemma 4 12B · Compact (4-bit)',
         repoId: 'lmstudio-community/gemma-4-12B-it-MLX-4bit',
         family: 'gemma4',
+        shortName: 'Gemma 4',
+        familyLabel: 'Gemma 4',
         sizeGb: 6.77,
         minRamGb: 16,
         supportsVision: true,
         recommendedForHost: false,
+        shortOfRam: false,
         fitLabel: 'Fits comfortably',
         installed: false,
         localPath: null,
@@ -879,10 +895,13 @@ describe('the Studio menu', () => {
         displayName: 'Qwen 3.5 9B · Compact (4-bit)',
         repoId: 'mlx-community/Qwen3.5-9B-MLX-4bit',
         family: 'qwen',
+        shortName: 'Qwen 3.5',
+        familyLabel: 'Qwen',
         sizeGb: 5.98,
         minRamGb: 16,
         supportsVision: true,
         recommendedForHost: false,
+        shortOfRam: false,
         fitLabel: 'Fits comfortably',
         installed: false,
         localPath: null,
@@ -892,10 +911,13 @@ describe('the Studio menu', () => {
         displayName: 'Inkling 2 Mini · Compact (2.5-bit)',
         repoId: 'mlx-community/Inkling-2-Mini-oQ2.5e-mtp',
         family: 'inkling',
+        shortName: 'Inkling',
+        familyLabel: 'Inkling',
         sizeGb: 11.6,
         minRamGb: 16,
         supportsVision: true,
         recommendedForHost: false,
+        shortOfRam: false,
         fitLabel: 'Fits comfortably',
         installed: false,
         localPath: null,
@@ -945,15 +967,15 @@ describe('the Studio menu', () => {
     });
     await openTutor();
 
-    const localSelect = menu()!.querySelector<HTMLSelectElement>('select[aria-labelledby="studio-local-model-label"]')!;
+    const localSelect = menu()!.querySelector<HTMLSelectElement>('.model-picker select')!;
     expect(localSelect).not.toBeNull();
     const groups = [...localSelect.querySelectorAll('optgroup')];
-    expect(groups.map((g) => g.label)).toEqual(['Ready', 'Available']);
+    expect(groups.map((g) => g.label)).toEqual(['Ready', 'Gemma 4', 'Qwen', 'Inkling']);
     const optionTexts = [...localSelect.options].map((o) => o.textContent);
     expect(optionTexts).toEqual([
       'Inkling 2 Mini · Balanced (4-bit)',
       'Gemma 4 12B · Compact (4-bit) · 6.8 GB',
-      'Qwen 3.5 9B · Compact (4-bit) · 6.0 GB',
+      'Qwen 3.5 9B · Compact (4-bit) · 6 GB',
       'Inkling 2 Mini · Compact (2.5-bit) · 11.6 GB',
     ]);
 
@@ -964,7 +986,7 @@ describe('the Studio menu', () => {
     expect(call).toHaveBeenCalledWith('omlx_download_model', {
       repoId: 'lmstudio-community/gemma-4-12B-it-MLX-4bit',
     });
-    const prog = menu()!.querySelector('[data-testid="studio-model-progress"]');
+    const prog = menu()!.querySelector('[data-testid="model-progress"]');
     expect(prog).not.toBeNull();
     expect(prog!.textContent).toContain('42%');
 
@@ -1057,10 +1079,13 @@ describe('the Studio menu', () => {
         displayName: 'Gemma 4 12B · Compact (4-bit)',
         repoId: 'lmstudio-community/gemma-4-12B-it-MLX-4bit',
         family: 'gemma4',
+        shortName: 'Gemma 4',
+        familyLabel: 'Gemma 4',
         sizeGb: 6.77,
         minRamGb: 16,
         supportsVision: true,
         recommendedForHost: false,
+        shortOfRam: false,
         fitLabel: 'Fits comfortably',
         installed: true,
         localPath: '/models/gemma-4-12B-it-MLX-4bit',
@@ -1070,10 +1095,13 @@ describe('the Studio menu', () => {
         displayName: 'Qwen4 35B-A3B · High-Capacity VLM (4-bit)',
         repoId: 'mlx-community/Qwen4-35B-A3B-oQ4e-mtp',
         family: 'qwen4',
+        shortName: 'Qwen4',
+        familyLabel: 'Qwen4',
         sizeGb: 35.2,
         minRamGb: 48,
         supportsVision: true,
         recommendedForHost: false,
+        shortOfRam: true,
         fitLabel: 'Needs 48 GB RAM',
         installed: true,
         localPath: '/models/Qwen4-35B-A3B-oQ4e-mtp',
@@ -1094,7 +1122,7 @@ describe('the Studio menu', () => {
       }),
     });
     await openTutor();
-    const localSelect = menu()!.querySelector<HTMLSelectElement>('select[aria-labelledby="studio-local-model-label"]')!;
+    const localSelect = menu()!.querySelector<HTMLSelectElement>('.model-picker select')!;
     expect(localSelect).not.toBeNull();
     // Must show the actually-active Inkling model rather than falling back to Gemma 4 12B.
     expect(localSelect.value).toBe('Inkling-2-Mini-4bit');
