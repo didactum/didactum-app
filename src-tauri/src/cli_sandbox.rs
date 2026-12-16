@@ -6,12 +6,116 @@ use std::path::{Path, PathBuf};
 use std::future::Future;
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncReadExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 use tokio::task::JoinHandle;
-use tutor::{CancelToken, StreamTiming};
+use protocol::{ApiError, ErrorCode};
+use tutor::{CancelToken, StreamTiming, TutorError};
 use tokio::sync::Mutex;
 use uuid::Uuid;
+
+/// Which external CLI tutor engine a turn runs on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliProvider {
+    Agy,
+    Claude,
+}
+
+impl CliProvider {
+    /// Binary name used in error text.
+    pub fn bin(self) -> &'static str {
+        match self {
+            Self::Agy => "agy",
+            Self::Claude => "claude",
+        }
+    }
+
+    fn product(self) -> &'static str {
+        match self {
+            Self::Agy => "agy",
+            Self::Claude => "Claude Code",
+        }
+    }
+}
+
+/// The one failure type for every external CLI tutor turn (Chat and Cast Sight, agy and Claude Code).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliChatError {
+    OfflineBlocked(CliProvider),
+    NotInstalled(CliProvider),
+    InvalidInput(CliProvider, String),
+    SecurityViolation { provider: CliProvider, tool_name: String },
+    Cancelled,
+    SpawnFailed(CliProvider, String),
+    ProcessFailed(CliProvider, String),
+}
+
+impl std::fmt::Display for CliChatError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OfflineBlocked(p) => write!(
+                f,
+                "Strict Offline Mode blocks cloud models like {}. Switch to local oMLX or turn off Strict Offline Mode.",
+                p.product()
+            ),
+            Self::NotInstalled(CliProvider::Agy) => {
+                write!(f, "The agy CLI is not installed on this Mac.")
+            }
+            Self::NotInstalled(CliProvider::Claude) => {
+                write!(f, "Claude Code CLI is not installed on this Mac.")
+            }
+            Self::InvalidInput(p, msg) => write!(f, "invalid {} input: {msg}", p.bin()),
+            Self::SecurityViolation { provider, tool_name } => write!(
+                f,
+                "Kiosk safety blocked an unexpected host tool call ('{tool_name}') from {} and terminated the turn.",
+                provider.product()
+            ),
+            Self::Cancelled => write!(f, "tutor turn cancelled"),
+            Self::SpawnFailed(p, msg) => write!(f, "failed to launch {}: {msg}", p.bin()),
+            Self::ProcessFailed(p, msg) => write!(f, "{} failed: {msg}", p.bin()),
+        }
+    }
+}
+
+impl std::error::Error for CliChatError {}
+
+impl CliChatError {
+    pub fn to_api_error(&self) -> ApiError {
+        match self {
+            Self::OfflineBlocked(_) | Self::SecurityViolation { .. } => {
+                ApiError::new(ErrorCode::Forbidden, self.to_string())
+            }
+            Self::NotInstalled(_) | Self::SpawnFailed(..) => ApiError::unavailable(self.to_string()),
+            Self::InvalidInput(..) => ApiError::bad_request(self.to_string()),
+            Self::Cancelled | Self::ProcessFailed(..) => ApiError::internal(self.to_string()),
+        }
+    }
+
+    pub fn to_tutor_error(&self) -> TutorError {
+        match self {
+            Self::Cancelled => TutorError::Cancelled,
+            Self::InvalidInput(_, msg) => TutorError::InvalidInput(msg.clone()),
+            _ => TutorError::Host(self.to_string()),
+        }
+    }
+
+    /// The spawn-failure detail, when the CLI could not be started at all.
+    pub fn spawn_failure(&self) -> Option<&str> {
+        match self {
+            Self::SpawnFailed(_, detail) => Some(detail),
+            _ => None,
+        }
+    }
+
+    /// Spawn failure or missing binary: what a re-probe retry that still fails ends as.
+    pub fn is_launch_failure(&self) -> bool {
+        matches!(self, Self::SpawnFailed(..) | Self::NotInstalled(_))
+    }
+
+    pub fn is_security_violation(&self) -> bool {
+        matches!(self, Self::SecurityViolation { .. })
+    }
+}
 
 pub const VALID_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 pub const DEFAULT_EFFORT: &str = "medium";
@@ -814,6 +918,368 @@ pub fn exit_failure(
     let spawn_failed =
         !saw_any_event && !produced_text && looks_like_sandbox_spawn_failure(exit_status, stderr_text);
     (detail, spawn_failed)
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// One Seatbelt profile builder and one streaming turn loop for every external CLI tutor.
+// ---------------------------------------------------------------------------------------------
+
+/// What differs between providers in the Layer 0 Seatbelt (SBPL) profile.
+pub struct SeatbeltProfile<'a> {
+    /// `(param ...)` name of the launched binary, e.g. `AGY`; the real target is `<param>_REAL`.
+    pub binary_param: &'a str,
+    /// `(param ...)` name of the optional install-prefix directory (Homebrew Cellar / package dir).
+    pub cellar_param: &'a str,
+    /// Also allow `/private/var/db/timezone` reads.
+    pub timezone_read: bool,
+    /// Extra `file-read-data` allow lines (each a full SBPL line ending in `\n`).
+    pub extra_reads: &'a str,
+    /// Extra `file-write*` allow lines.
+    pub extra_writes: &'a str,
+    /// Provider-specific protect/deny block, verbatim.
+    pub protect_block: &'a str,
+    /// Allow outbound and bind on the per-turn scratch workspace.
+    pub work_socket: bool,
+}
+
+/// Generates the Layer 0 macOS Seatbelt (SBPL) profile: deny all file data reads, file writes,
+/// process executions and network traffic by default, then allow only the minimal set the CLI
+/// needs to authenticate via Keychain, stream HTTPS responses and use its scratch workspace.
+pub fn build_seatbelt_profile(
+    binary_path: &Path,
+    canonical_binary: &Path,
+    p: &SeatbeltProfile<'_>,
+) -> String {
+    let bin = p.binary_param;
+    let cellar_read = if resolve_cellar_dir(binary_path, canonical_binary).is_some() {
+        format!("  (subpath (param \"{}\"))\n", p.cellar_param)
+    } else {
+        String::new()
+    };
+    let timezone = if p.timezone_read {
+        "  (subpath \"/private/var/db/timezone\")\n"
+    } else {
+        ""
+    };
+    let (work_net_out, work_net_in) = if p.work_socket {
+        ("\n  (subpath (param \"WORK\"))", "\n  (subpath (param \"WORK\"))")
+    } else {
+        ("", "")
+    };
+    let extra_reads = p.extra_reads;
+    let extra_writes = p.extra_writes;
+    let protect = p.protect_block;
+
+    format!(
+        r#"(version 1)
+(allow default)
+
+;; Layer 0: deny host file reads and writes by default
+(deny file-read-data file-write*)
+
+(allow file-read-data
+  (literal "/")
+  (literal (param "{bin}"))
+  (literal (param "{bin}_REAL"))
+{cellar_read}  (literal "/usr/bin/security")
+  (subpath "/System")
+  (subpath "/usr/lib")
+  (subpath "/usr/share")
+  (subpath "/dev")
+  (subpath "/private/var/db/mds")
+{timezone}  (subpath "/private/etc/ssl")
+  (literal "/private/etc/hosts")
+  (literal "/private/etc/resolv.conf")
+  (literal "/private/etc/localtime")
+  (subpath (string-append (param "HOME") "/Library/Keychains"))
+  (literal (string-append (param "HOME") "/Library/Preferences/com.apple.security.plist"))
+{extra_reads}  (subpath (param "WORK")))
+
+(allow file-write*
+  (literal "/dev/null")
+  (literal "/dev/tty")
+  (literal "/dev/dtracehelper")
+  (subpath (string-append (param "HOME") "/Library/Keychains"))
+{extra_writes}  (subpath (param "WORK")))
+
+{protect}
+;; Zero shell execution and zero browser launch
+(deny process-exec*)
+(allow process-exec*
+  (literal (param "{bin}"))
+  (literal (param "{bin}_REAL"))
+  (literal "/usr/bin/security"))
+
+;; Zero LAN or non-HTTPS outbound access; HTTPS + DNS + localhost bind only
+(deny network*)
+(allow network-outbound
+  (remote tcp "*:443")
+  (remote udp "*:443")
+  (remote udp "*:53")
+  (literal "/private/var/run/mDNSResponder"){work_net_out})
+(allow network-bind network-inbound
+  (local ip "localhost:*"){work_net_in})
+"#
+    )
+}
+
+/// One parsed stream line, provider-neutral.
+pub enum CliEvent<U> {
+    Thinking(String),
+    Text(String),
+    ToolViolation(String),
+    Result(CliResult<U>),
+    Skip,
+}
+
+/// The terminal event of a turn.
+pub struct CliResult<U> {
+    pub usage: U,
+    /// The provider reported a clean success.
+    pub ok: bool,
+    /// `Some(fallback detail)` when the provider reported the turn as failed.
+    pub failed: Option<String>,
+    pub error: Option<String>,
+    pub final_text: Option<String>,
+}
+
+/// How a provider launches: argv, Seatbelt, env and optional stdin payload.
+pub struct CliLaunch {
+    pub args: Vec<String>,
+    pub seatbelt: SeatbeltSpec<'static>,
+    pub env_allowlist: &'static [&'static str],
+    pub override_env: Vec<(&'static str, PathBuf)>,
+    /// `Some` pipes this to stdin and closes it; `None` gives the child a null stdin.
+    pub stdin_payload: Option<String>,
+}
+
+/// The provider-specific half of a turn; everything else is [`run_cli_turn`].
+pub trait CliEngine {
+    type Usage: Default;
+    const PROVIDER: CliProvider;
+
+    fn probe_binary(&self) -> Option<PathBuf>;
+    /// Stages inputs inside `work` and returns the launch description.
+    fn prepare(
+        &mut self,
+        work: &Path,
+        resolved: &ResolvedExec,
+        model: &str,
+        effort: &str,
+    ) -> Result<CliLaunch, String>;
+    fn parse_line(&self, line: &str) -> Option<CliEvent<Self::Usage>>;
+}
+
+/// Request fields every provider shares.
+pub struct CliTurnInput {
+    pub offline_mode: bool,
+    pub model: String,
+    pub effort: String,
+    pub binary_path: Option<PathBuf>,
+}
+
+pub struct CliTurnOutput<U> {
+    pub text: String,
+    pub reasoning: Option<String>,
+    pub usage: U,
+    pub timing: StreamTiming,
+}
+
+/// Runs a single contained CLI chat turn with all Kiosk safety layers enforced, streaming live
+/// reasoning and visible text deltas to `on_event`.
+pub async fn run_cli_turn<E, F>(
+    engine: &mut E,
+    input: CliTurnInput,
+    cancel: &CancelToken,
+    mut on_event: F,
+) -> Result<CliTurnOutput<E::Usage>, CliChatError>
+where
+    E: CliEngine,
+    F: FnMut(tutor::ExternalDelta) + Send,
+{
+    use tutor::ExternalDelta;
+    let provider = E::PROVIDER;
+    let name = provider.bin();
+
+    // Layer 3 — Strict Offline Mode Gate (0 subprocesses spawned).
+    if input.offline_mode {
+        return Err(CliChatError::OfflineBlocked(provider));
+    }
+    if cancel.is_cancelled() {
+        return Err(CliChatError::Cancelled);
+    }
+    if !is_valid_model_id(&input.model) {
+        return Err(CliChatError::InvalidInput(
+            provider,
+            format!("invalid {name} model id '{}'", input.model),
+        ));
+    }
+    if !is_valid_effort(&input.effort) {
+        return Err(CliChatError::InvalidInput(
+            provider,
+            format!(
+                "invalid {name} effort '{}' (expected one of: {})",
+                input.effort,
+                VALID_EFFORTS.join(", ")
+            ),
+        ));
+    }
+
+    let binary = match input.binary_path {
+        Some(path) if is_cached_binary_alive(path.to_str()) => path,
+        Some(path) => {
+            return Err(CliChatError::SpawnFailed(
+                provider,
+                format!("{name} binary '{}' is missing or not executable", path.display()),
+            ));
+        }
+        None => engine
+            .probe_binary()
+            .ok_or(CliChatError::NotInstalled(provider))?,
+    };
+    let resolved = resolve_exec_target(&binary);
+
+    let work = TempWorkDir::create(name).map_err(|e| {
+        CliChatError::ProcessFailed(provider, format!("failed to create isolated {name} workspace: {e}"))
+    })?;
+    let launch = engine
+        .prepare(work.path(), &resolved, &input.model, &input.effort)
+        .map_err(|e| CliChatError::ProcessFailed(provider, e))?;
+    let override_env: Vec<(&str, &OsStr)> = launch
+        .override_env
+        .iter()
+        .map(|(k, v)| (*k, v.as_os_str()))
+        .collect();
+    let mut cmd = build_contained_command(
+        &resolved,
+        work.path(),
+        &launch.args,
+        &launch.seatbelt,
+        launch.env_allowlist,
+        &override_env,
+    )
+    .map_err(|e| CliChatError::ProcessFailed(provider, e))?;
+    cmd.stdin(if launch.stdin_payload.is_some() {
+        std::process::Stdio::piped()
+    } else {
+        std::process::Stdio::null()
+    })
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped());
+
+    let started = Instant::now();
+    let mut child = cmd.spawn().map_err(|e| {
+        CliChatError::SpawnFailed(provider, format!("failed to spawn {name}: {e}"))
+    })?;
+
+    // Deliver the prompt via stdin and close EOF immediately so a leading `-` never breaks
+    // argument parsing and large prompts never exceed ARG_MAX.
+    if let (Some(mut stdin), Some(payload)) = (child.stdin.take(), launch.stdin_payload) {
+        let bytes = payload.into_bytes();
+        tokio::spawn(async move {
+            let _ = stdin.write_all(&bytes).await;
+            let _ = stdin.shutdown().await;
+        });
+    }
+
+    let stdout = child.stdout.take().ok_or_else(|| {
+        CliChatError::ProcessFailed(provider, format!("{name} stdout pipe unavailable"))
+    })?;
+    let stderr_task = spawn_stderr_collector(child.stderr.take());
+
+    let mut lines = BufReader::new(stdout).lines();
+    let mut acc = StreamAccumulator::new(started);
+    let mut saw_any_event = false;
+    let mut usage = E::Usage::default();
+    let mut result: Option<CliResult<()>> = None;
+
+    loop {
+        let line = match next_stream_line(&mut lines, cancel, &mut child, &stderr_task).await {
+            Ok(Some(l)) => l,
+            Ok(None) => break,
+            Err(StreamBreak::Cancelled) => return Err(CliChatError::Cancelled),
+            Err(StreamBreak::Read(e)) => {
+                return Err(CliChatError::ProcessFailed(
+                    provider,
+                    format!("failed reading {name} output stream: {e}"),
+                ));
+            }
+        };
+        let Some(ev) = engine.parse_line(&line) else {
+            continue;
+        };
+        saw_any_event = true;
+
+        match ev {
+            CliEvent::ToolViolation(tool_name) => {
+                // Layer 2 — Kill child immediately on ANY host tool call!
+                kill_and_reap(&mut child).await;
+                stderr_task.abort();
+                return Err(CliChatError::SecurityViolation { provider, tool_name });
+            }
+            CliEvent::Thinking(delta) => {
+                acc.push_thinking(&delta);
+                on_event(ExternalDelta::Thinking(delta));
+            }
+            CliEvent::Text(delta) => {
+                acc.push_text(&delta);
+                on_event(ExternalDelta::Text(delta));
+            }
+            CliEvent::Result(r) => {
+                usage = r.usage;
+                result = Some(CliResult {
+                    usage: (),
+                    ok: r.ok,
+                    failed: r.failed,
+                    error: r.error,
+                    final_text: r.final_text,
+                });
+            }
+            CliEvent::Skip => {}
+        }
+    }
+
+    let exit_status = child.wait().await.map_err(|e| {
+        CliChatError::ProcessFailed(provider, format!("failed waiting for {name}: {e}"))
+    })?;
+    let stderr_text = stderr_task.await.unwrap_or_default();
+
+    let status_is_ok = result.as_ref().is_some_and(|r| r.ok);
+    let (failed, error, final_text) = match result {
+        Some(r) => (r.failed, r.error, r.final_text),
+        None => (None, None, None),
+    };
+
+    if let Some(fallback) = failed {
+        let detail = error
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| (!stderr_text.is_empty()).then_some(stderr_text.clone()))
+            .unwrap_or(fallback);
+        return Err(CliChatError::ProcessFailed(provider, detail));
+    }
+
+    if !exit_status.success() && !status_is_ok {
+        let (detail, spawn_failed) =
+            exit_failure(exit_status, &stderr_text, saw_any_event, !acc.text.is_empty());
+        return Err(if spawn_failed {
+            CliChatError::SpawnFailed(provider, detail)
+        } else {
+            CliChatError::ProcessFailed(provider, detail)
+        });
+    }
+
+    if let Some(resp) = acc.adopt_final_text(final_text) {
+        on_event(ExternalDelta::Text(resp));
+    }
+
+    let (text, reasoning, timing) = acc.finish();
+    Ok(CliTurnOutput {
+        text,
+        reasoning,
+        usage,
+        timing,
+    })
 }
 
 #[cfg(test)]

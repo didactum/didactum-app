@@ -17,6 +17,7 @@ use tutor::{
 };
 
 use crate::state::{content_error_to_api, AppEvent, AppState};
+use crate::cli_sandbox::{CliChatError, CliProvider};
 use crate::updater;
 use crate::tutor_host::{load_learner_profile, store_learner_profile, AppTutorHost};
 
@@ -755,56 +756,10 @@ struct CliRefresh {
     available_raw_ids: Vec<String>,
 }
 
-/// What [`run_cli_turn_with_reprobe`] needs to know about a contained CLI's failure.
-trait CliTurnError: Send {
-    /// The spawn-failure detail, when the CLI could not be started at all.
-    fn spawn_failure(&self) -> Option<&str>;
-    /// Spawn failure or missing binary: what a re-probe retry that still fails ends as.
-    fn is_launch_failure(&self) -> bool;
-    fn is_security_violation(&self) -> bool;
-    fn into_tutor_error(self) -> tutor::TutorError;
-}
-
-impl CliTurnError for crate::agy::AgyChatError {
-    fn spawn_failure(&self) -> Option<&str> {
-        match self {
-            Self::SpawnFailed(detail) => Some(detail),
-            _ => None,
-        }
-    }
-    fn is_launch_failure(&self) -> bool {
-        matches!(self, Self::SpawnFailed(_) | Self::NotInstalled)
-    }
-    fn is_security_violation(&self) -> bool {
-        matches!(self, Self::SecurityViolation { .. })
-    }
-    fn into_tutor_error(self) -> tutor::TutorError {
-        self.to_tutor_error()
-    }
-}
-
-impl CliTurnError for crate::claude_cli::ClaudeChatError {
-    fn spawn_failure(&self) -> Option<&str> {
-        match self {
-            Self::SpawnFailed(detail) => Some(detail),
-            _ => None,
-        }
-    }
-    fn is_launch_failure(&self) -> bool {
-        matches!(self, Self::SpawnFailed(_) | Self::NotInstalled)
-    }
-    fn is_security_violation(&self) -> bool {
-        matches!(self, Self::SecurityViolation { .. })
-    }
-    fn into_tutor_error(self) -> tutor::TutorError {
-        self.to_tutor_error()
-    }
-}
-
 /// Runs one contained-CLI turn (`attempt(None, ..)`). A spawn failure before any visible text
 /// re-probes the CLI (`reprobe`) and retries once with the refreshed binary, recording the
 /// dependency healed or incident; a Kiosk `SecurityViolation` is recorded as `kiosk_error`.
-async fn run_cli_turn_with_reprobe<E, Reprobe, ReprobeFut, Attempt, AttemptFut>(
+async fn run_cli_turn_with_reprobe<Reprobe, ReprobeFut, Attempt, AttemptFut>(
     state: &Arc<AppState>,
     dependency: &'static str,
     display: &'static str,
@@ -813,11 +768,10 @@ async fn run_cli_turn_with_reprobe<E, Reprobe, ReprobeFut, Attempt, AttemptFut>(
     mut attempt: Attempt,
 ) -> Result<tutor::ExternalTurnResult, tutor::TutorError>
 where
-    E: CliTurnError,
     Reprobe: FnOnce() -> ReprobeFut,
     ReprobeFut: std::future::Future<Output = Option<CliRefresh>>,
     Attempt: FnMut(Option<CliRefresh>, Box<dyn FnMut(tutor::ExternalDelta) + Send>) -> AttemptFut,
-    AttemptFut: std::future::Future<Output = Result<tutor::ExternalTurnResult, E>>,
+    AttemptFut: std::future::Future<Output = Result<tutor::ExternalTurnResult, CliChatError>>,
 {
     let emitted_visible = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let sink = Arc::new(std::sync::Mutex::new(on_event));
@@ -871,8 +825,111 @@ where
                 .telemetry
                 .record_error("kiosk_error", serde_json::Map::new());
         }
-        err.into_tutor_error()
+        err.to_tutor_error()
     })
+}
+
+/// Everything one external-CLI chat turn needs besides the prompts.
+#[derive(Clone)]
+struct CliTurnConfig {
+    provider: CliProvider,
+    model: String,
+    effort: String,
+    binary_path: Option<std::path::PathBuf>,
+    available_raw_ids: Vec<String>,
+}
+
+/// The one chat dispatch for agy and Claude Code: re-probe-and-retry around a contained turn.
+async fn run_cli_provider_turn(
+    state: &Arc<AppState>,
+    cfg: CliTurnConfig,
+    system_prompt: String,
+    user_prompt: String,
+    images: Vec<tutor::ExternalImage>,
+    cancel: tutor::CancelToken,
+    on_event: Box<dyn FnMut(tutor::ExternalDelta) + Send>,
+) -> Result<tutor::ExternalTurnResult, tutor::TutorError> {
+    let provider = cfg.provider;
+    let (dependency, display) = match provider {
+        CliProvider::Agy => ("agy", "The agy CLI"),
+        CliProvider::Claude => ("claude", "Claude Code CLI"),
+    };
+    let refresh_state = Arc::clone(state);
+    run_cli_turn_with_reprobe(
+        state,
+        dependency,
+        display,
+        on_event,
+        || async move {
+            let (installed, binary_path, available_raw_ids) = match provider {
+                CliProvider::Agy => {
+                    refresh_state.agy.invalidate().await;
+                    let r = refresh_state.agy.refresh().await;
+                    (r.installed, r.binary_path.clone(), r.available_raw_model_ids())
+                }
+                CliProvider::Claude => {
+                    refresh_state.claude.invalidate().await;
+                    let r = refresh_state.claude.refresh().await;
+                    (r.installed, r.binary_path.clone(), Vec::new())
+                }
+            };
+            installed.then(|| CliRefresh {
+                binary_path: binary_path.as_deref().map(std::path::PathBuf::from),
+                available_raw_ids,
+            })
+        },
+        move |retry, emit| {
+            let (binary_path, available_raw_ids) = match retry {
+                Some(r) => (r.binary_path, r.available_raw_ids),
+                None => (cfg.binary_path.clone(), cfg.available_raw_ids.clone()),
+            };
+            let model = cfg.model.clone();
+            let effort = cfg.effort.clone();
+            let system_prompt = system_prompt.clone();
+            let user_prompt = user_prompt.clone();
+            let images = images.clone();
+            let cancel = cancel.clone();
+            async move {
+                match provider {
+                    CliProvider::Agy => {
+                        let req = crate::agy::AgyChatRequest {
+                            prompt: format!("{system_prompt}{user_prompt}"),
+                            model,
+                            effort,
+                            offline_mode: false,
+                            binary_path,
+                            available_raw_ids,
+                            images,
+                        };
+                        crate::agy::stream_agy_chat_events(req, &cancel, emit)
+                            .await
+                            .map(|resp| tutor::ExternalTurnResult {
+                                usage: Some(resp.usage.to_stream_usage()),
+                                timing: resp.timing,
+                            })
+                    }
+                    CliProvider::Claude => {
+                        let req = crate::claude_cli::ClaudeChatRequest {
+                            prompt: user_prompt.trim_start().to_string(),
+                            system_prompt: Some(system_prompt),
+                            model,
+                            effort,
+                            offline_mode: false,
+                            binary_path,
+                            images,
+                        };
+                        crate::claude_cli::stream_claude_chat_events(req, &cancel, emit)
+                            .await
+                            .map(|resp| tutor::ExternalTurnResult {
+                                usage: Some(resp.usage.to_stream_usage()),
+                                timing: resp.timing,
+                            })
+                    }
+                }
+            }
+        },
+    )
+    .await
 }
 
 async fn cmd_engines_status(state: &Arc<AppState>) -> Result<Value, ApiError> {
@@ -2596,16 +2653,12 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
             api_key: String,
             model: String,
         },
-        Agy {
+        Cli {
+            provider: CliProvider,
             model: String,
             effort: String,
             binary_path: Option<std::path::PathBuf>,
             available_raw_ids: Vec<String>,
-        },
-        Claude {
-            model: String,
-            effort: String,
-            binary_path: Option<std::path::PathBuf>,
         },
     }
 
@@ -2636,7 +2689,8 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         } else {
             crate::agy::DEFAULT_EFFORT.to_string()
         };
-        ChatBackend::Agy {
+        ChatBackend::Cli {
+            provider: CliProvider::Agy,
             model: agy_model,
             effort: agy_effort,
             binary_path: agy_status.binary_path.map(std::path::PathBuf::from),
@@ -2666,10 +2720,12 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         } else {
             crate::agy::DEFAULT_EFFORT.to_string()
         };
-        ChatBackend::Claude {
+        ChatBackend::Cli {
+            provider: CliProvider::Claude,
             model: claude_model,
             effort: claude_effort,
             binary_path: claude_status.binary_path.map(std::path::PathBuf::from),
+            available_raw_ids: Vec::new(),
         }
     } else {
         if state.omlx.base_url().is_none() {
@@ -2834,118 +2890,41 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                 let engine = TutorEngine::new(client);
                 engine.run_turn(req, &host, &turn_tx).await
             }
-            ChatBackend::Agy {
+            ChatBackend::Cli {
+                provider,
                 model,
                 effort,
                 binary_path,
                 available_raw_ids,
             } => {
+                let host_model = match provider {
+                    CliProvider::Agy => model.clone(),
+                    CliProvider::Claude => format!("claude:{model}"),
+                };
                 let host = AppTutorHost::for_profile(Arc::clone(&bg_state), profile)
-                    .for_model(model.clone(), effort != "low");
-                let cancel_for_agy = cancel.clone();
+                    .for_model(host_model, effort != "low");
+                let cli = CliTurnConfig {
+                    provider,
+                    model,
+                    effort,
+                    binary_path,
+                    available_raw_ids,
+                };
+                let cancel_for_cli = cancel.clone();
                 let telemetry_state = Arc::clone(&bg_state);
                 tutor::run_external_turn_multimodal(
                     req,
                     &host,
                     &turn_tx,
                     move |system_prompt, user_prompt, images, on_event| async move {
-                        let prompt = format!("{system_prompt}{user_prompt}");
-                        let refresh_state = Arc::clone(&telemetry_state);
-                        run_cli_turn_with_reprobe(
+                        run_cli_provider_turn(
                             &telemetry_state,
-                            "agy",
-                            "The agy CLI",
+                            cli,
+                            system_prompt,
+                            user_prompt,
+                            images,
+                            cancel_for_cli,
                             on_event,
-                            || async move {
-                                refresh_state.agy.invalidate().await;
-                                let refreshed = refresh_state.agy.refresh().await;
-                                refreshed.installed.then(|| CliRefresh {
-                                    binary_path: refreshed.binary_path.as_deref().map(std::path::PathBuf::from),
-                                    available_raw_ids: refreshed.available_raw_model_ids(),
-                                })
-                            },
-                            move |retry, emit| {
-                                let (binary_path, available_raw_ids) = match retry {
-                                    Some(r) => (r.binary_path, r.available_raw_ids),
-                                    None => (binary_path.clone(), available_raw_ids.clone()),
-                                };
-                                let req = crate::agy::AgyChatRequest {
-                                    prompt: prompt.clone(),
-                                    model: model.clone(),
-                                    effort: effort.clone(),
-                                    offline_mode: false,
-                                    binary_path,
-                                    available_raw_ids,
-                                    images: images.clone(),
-                                };
-                                let cancel = cancel_for_agy.clone();
-                                async move {
-                                    crate::agy::stream_agy_chat_events(req, &cancel, emit)
-                                        .await
-                                        .map(|resp| tutor::ExternalTurnResult {
-                                            usage: Some(resp.usage.to_stream_usage()),
-                                            timing: resp.timing,
-                                        })
-                                }
-                            },
-                        )
-                        .await
-                    },
-                )
-                .await
-            }
-            ChatBackend::Claude {
-                model,
-                effort,
-                binary_path,
-            } => {
-                let host = AppTutorHost::for_profile(Arc::clone(&bg_state), profile)
-                    .for_model(format!("claude:{model}"), effort != "low");
-                let cancel_for_claude = cancel.clone();
-                let telemetry_state = Arc::clone(&bg_state);
-                tutor::run_external_turn_multimodal(
-                    req,
-                    &host,
-                    &turn_tx,
-                    move |system_prompt, user_prompt, images, on_event| async move {
-                        let trimmed_prompt = user_prompt.trim_start().to_string();
-                        let refresh_state = Arc::clone(&telemetry_state);
-                        run_cli_turn_with_reprobe(
-                            &telemetry_state,
-                            "claude",
-                            "Claude Code CLI",
-                            on_event,
-                            || async move {
-                                refresh_state.claude.invalidate().await;
-                                let refreshed = refresh_state.claude.refresh().await;
-                                refreshed.installed.then(|| CliRefresh {
-                                    binary_path: refreshed.binary_path.as_deref().map(std::path::PathBuf::from),
-                                    available_raw_ids: Vec::new(),
-                                })
-                            },
-                            move |retry, emit| {
-                                let req = crate::claude_cli::ClaudeChatRequest {
-                                    prompt: trimmed_prompt.clone(),
-                                    system_prompt: Some(system_prompt.clone()),
-                                    model: model.clone(),
-                                    effort: effort.clone(),
-                                    offline_mode: false,
-                                    binary_path: match retry {
-                                        Some(r) => r.binary_path,
-                                        None => binary_path.clone(),
-                                    },
-                                    images: images.clone(),
-                                };
-                                let cancel = cancel_for_claude.clone();
-                                async move {
-                                    crate::claude_cli::stream_claude_chat_events(req, &cancel, emit)
-                                        .await
-                                        .map(|resp| tutor::ExternalTurnResult {
-                                            usage: Some(resp.usage.to_stream_usage()),
-                                            timing: resp.timing,
-                                        })
-                                }
-                            },
                         )
                         .await
                     },

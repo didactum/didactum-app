@@ -12,6 +12,7 @@
 //! - Maintains a compact rolling timeline of the last 8 factual observations (~150 tokens).
 //! - Honors Strict Offline Mode (never spawns cloud CLIs when offline; uses local oMLX seamlessly).
 
+use crate::cli_sandbox::{CliChatError, CliProvider};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
@@ -1948,7 +1949,7 @@ impl SightAnalyzer for AppSightAnalyzer {
                         .or(claude_status.default_model)
                         .unwrap_or_else(|| crate::claude_cli::DEFAULT_CLAUDE_MODEL.to_string());
                     let binary_path = claude_status.binary_path.map(PathBuf::from);
-                    return analyze_via_claude(model, binary_path, req, cancel).await;
+                    return analyze_via_cli(CliProvider::Claude, model, binary_path, Vec::new(), req, cancel).await;
                 }
                 if omlx_ready {
                     if let (Some(base_url), Some(model)) = (omlx_base_url, omlx_model) {
@@ -1968,7 +1969,7 @@ impl SightAnalyzer for AppSightAnalyzer {
                     let available_raw_ids = agy_status.available_raw_model_ids();
                     if let Some(model) = settings.agy_model.clone().or(agy_status.default_model) {
                         let binary_path = agy_status.binary_path.map(PathBuf::from);
-                        return analyze_via_agy(model, binary_path, available_raw_ids, req, cancel)
+                        return analyze_via_cli(CliProvider::Agy, model, binary_path, available_raw_ids, req, cancel)
                             .await;
                     }
                 }
@@ -2107,42 +2108,8 @@ async fn analyze_via_omlx(
     parse_sight_analysis_output(&resp.content)
 }
 
-async fn analyze_via_claude(
-    model: String,
-    binary_path: Option<PathBuf>,
-    req: SightAnalysisRequest,
-    cancel: CancelToken,
-) -> Result<SightAnalysisOutput, SightAnalyzeError> {
-    if cancel.is_cancelled() {
-        return Err(SightAnalyzeError::Cancelled);
-    }
-    if !has_non_visual_sight_context(&req) {
-        return Ok(text_only_no_ocr_fallback_output());
-    }
-    let system = build_sight_system_prompt(&req.language);
-    let user = build_sight_user_prompt(&req, req.ocr_text.as_deref());
-    let chat_req = crate::claude_cli::ClaudeChatRequest {
-        prompt: user,
-        system_prompt: Some(system),
-        model,
-        effort: "low".to_string(),
-        offline_mode: false,
-        binary_path,
-        images: Vec::new(),
-    };
-    let resp = crate::claude_cli::stream_claude_chat_events(chat_req, &cancel, |_| {})
-        .await
-        .map_err(|err| match err {
-            crate::claude_cli::ClaudeChatError::Cancelled => SightAnalyzeError::Cancelled,
-            crate::claude_cli::ClaudeChatError::OfflineBlocked => {
-                SightAnalyzeError::OfflineUnavailable(err.to_string())
-            }
-            other => SightAnalyzeError::Failed(other.to_string()),
-        })?;
-    parse_sight_analysis_output(&resp.text)
-}
-
-async fn analyze_via_agy(
+async fn analyze_via_cli(
+    provider: CliProvider,
     model: String,
     binary_path: Option<PathBuf>,
     available_raw_ids: Vec<String>,
@@ -2157,25 +2124,43 @@ async fn analyze_via_agy(
     }
     let system = build_sight_system_prompt(&req.language);
     let user = build_sight_user_prompt(&req, req.ocr_text.as_deref());
-    let chat_req = crate::agy::AgyChatRequest {
-        prompt: format!("{system}\n\n{user}"),
-        model,
-        effort: "low".to_string(),
-        offline_mode: false,
-        binary_path,
-        available_raw_ids,
-        images: Vec::new(),
-    };
-    let resp = crate::agy::stream_agy_chat_events(chat_req, &cancel, |_| {})
-        .await
-        .map_err(|err| match err {
-            crate::agy::AgyChatError::Cancelled => SightAnalyzeError::Cancelled,
-            crate::agy::AgyChatError::OfflineBlocked => {
-                SightAnalyzeError::OfflineUnavailable(err.to_string())
-            }
-            other => SightAnalyzeError::Failed(other.to_string()),
-        })?;
-    parse_sight_analysis_output(&resp.text)
+    let effort = "low".to_string();
+    let text = match provider {
+        CliProvider::Claude => {
+            let chat_req = crate::claude_cli::ClaudeChatRequest {
+                prompt: user,
+                system_prompt: Some(system),
+                model,
+                effort,
+                offline_mode: false,
+                binary_path,
+                images: Vec::new(),
+            };
+            crate::claude_cli::stream_claude_chat_events(chat_req, &cancel, |_| {})
+                .await
+                .map(|resp| resp.text)
+        }
+        CliProvider::Agy => {
+            let chat_req = crate::agy::AgyChatRequest {
+                prompt: format!("{system}\n\n{user}"),
+                model,
+                effort,
+                offline_mode: false,
+                binary_path,
+                available_raw_ids,
+                images: Vec::new(),
+            };
+            crate::agy::stream_agy_chat_events(chat_req, &cancel, |_| {})
+                .await
+                .map(|resp| resp.text)
+        }
+    }
+    .map_err(|err| match err {
+        CliChatError::Cancelled => SightAnalyzeError::Cancelled,
+        CliChatError::OfflineBlocked(_) => SightAnalyzeError::OfflineUnavailable(err.to_string()),
+        other => SightAnalyzeError::Failed(other.to_string()),
+    })?;
+    parse_sight_analysis_output(&text)
 }
 
 fn now_secs() -> i64 {

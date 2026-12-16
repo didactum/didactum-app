@@ -789,7 +789,7 @@ async fn live_real_agy_seatbelt_smoke_and_blocks_run_command() {
     .await;
 
     match cmd_res {
-        Err(didactum_desktop_lib::agy::AgyChatError::SecurityViolation { tool_name }) => {
+        Err(didactum_desktop_lib::cli_sandbox::CliChatError::SecurityViolation { tool_name, .. }) => {
             assert!(!tool_name.is_empty());
         }
         Ok(reply) => {
