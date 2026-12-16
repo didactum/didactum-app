@@ -2723,13 +2723,13 @@ mod tests {
             image_data_uris: vec![],
             normalized_bytes: None,
         };
-        let page2 = inspect_attachment(&[att.clone()], &json!({"page_from": 2, "page_to": 2})).unwrap();
+        let page2 = inspect_attachment(std::slice::from_ref(&att), &json!({"page_from": 2, "page_to": 2})).unwrap();
         let text = page2["text"].as_str().unwrap();
         assert!(text.contains("beta") && !text.contains("alpha") && !text.contains("delta"));
-        let hit = inspect_attachment(&[att.clone()], &json!({"query": "GAMMA"})).unwrap();
+        let hit = inspect_attachment(std::slice::from_ref(&att), &json!({"query": "GAMMA"})).unwrap();
         assert!(hit["text"].as_str().unwrap().contains("beta gamma"));
         assert!(inspect_attachment(&[], &json!({})).is_err());
-        assert!(inspect_attachment(&[att], &json!({"filename": "other.pdf"})).is_err());
+        assert!(inspect_attachment(std::slice::from_ref(&att), &json!({"filename": "other.pdf"})).is_err());
     }
 
     #[test]
