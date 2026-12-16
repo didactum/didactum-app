@@ -2460,23 +2460,10 @@ async fn cmd_ingest_airdrop_file(state: &Arc<AppState>, args: Value) -> Result<V
     .map_err(ApiError::bad_request)?;
 
     let filename = sanitize_filename(&received.filename)?;
-    let mime_type = airdrop_mime_type(&filename).to_string();
+    let mime_type = protocol::constants::files::mime_type(&filename)
+        .unwrap_or("application/octet-stream")
+        .to_string();
     store_attachment(state, conversation_id, filename, mime_type, bytes).await
-}
-
-fn airdrop_mime_type(filename: &str) -> &'static str {
-    let ext = filename
-        .rsplit_once('.')
-        .map(|(_, e)| e.to_ascii_lowercase())
-        .unwrap_or_default();
-    match ext.as_str() {
-        "pdf" => "application/pdf",
-        "docx" => tutor::DOCX_MIME,
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "heif" => "image/heif",
-        _ => "image/heic",
-    }
 }
 
 /// Writes the blob, extracts its text and images off the async threads, and records it.

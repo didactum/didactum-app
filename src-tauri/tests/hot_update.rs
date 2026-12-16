@@ -512,7 +512,7 @@ async fn stages_over_loopback_and_activates_live_with_zero_network_calls() {
 
     let js_resp = state.serve_hot_protocol("/web/assets/index-hot.js");
     assert_eq!(js_resp.status, 200);
-    assert!(js_resp.content_type.contains("application/javascript"));
+    assert!(js_resp.content_type.contains("text/javascript"));
     assert_eq!(js_resp.body, hot_entry_js);
 
     let css_resp = state.serve_hot_protocol("/web/assets/index-hot.css");

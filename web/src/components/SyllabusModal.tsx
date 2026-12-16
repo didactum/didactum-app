@@ -5,7 +5,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
 import { t, tn } from '../i18n';
-import { mimeTypeOf, toBase64 } from '../lib/files';
+import { acceptList, mimeTypeOf, toBase64 } from '../lib/files';
 import type { ReclassifyReport, Syllabus, SyllabusList } from '../types';
 import { Icon } from './Icons';
 import { IconButton, Modal, notify } from './ui';
@@ -13,7 +13,7 @@ import { IconButton, Modal, notify } from './ui';
 const counts = (subjects: number, units: number) =>
   t('syllabus.counts', { subjects: tn('count.subject', subjects), units: tn('count.unit', units) });
 
-export const SYLLABUS_ACCEPT = '.pdf,.docx,.txt,.md,.markdown,.png,.jpg,.jpeg,.heic,.heif,.webp,.tif,.tiff';
+export const SYLLABUS_ACCEPT = acceptList('pdf', 'docx', 'image', 'txt', 'md', 'markdown');
 
 export function SyllabusModal(props: { onClose: () => void; onLibraryChanged?: () => void }) {
   const [list, setList] = useState<SyllabusList | null>(null);
