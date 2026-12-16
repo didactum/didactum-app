@@ -762,9 +762,11 @@ function Studio(props: StudioProps) {
     }
   };
 
-  const askAboutCard = (card: Flashcard) => {
+  const askAboutCard = (card: Flashcard, customPrompt?: string) => {
     openExplainer(card.explainerId);
-    sendOrPrefill(t('review.askPrompt', { front: card.front, back: card.back }), { activeExplainerId: card.explainerId });
+    sendOrPrefill(customPrompt ?? t('review.askPrompt', { front: card.front, back: card.back }), {
+      activeExplainerId: card.explainerId,
+    });
   };
 
   const askTutor = (prompt: string, source: ExplainerDetail) => {

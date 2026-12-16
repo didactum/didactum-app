@@ -200,6 +200,10 @@ export const es: Messages = {
   'library.pinnedHint': 'Fija una explicación desde su cabecera para tenerla a mano.',
   'library.emptyHint': 'Aquí aparecen las lecciones, los cuestionarios y las tarjetas de {tutor}.',
   'library.ask': 'Preguntar a {tutor}',
+  'library.pulseDue': '{n} pendientes',
+  'library.pulseMastery': '{value}% dominio',
+  'library.pulseNext': 'Siguiente: {topic}',
+  'library.studiedWhen': 'Estudiado {when}',
 
   'stage.label': 'Lienzo de la explicación',
   'stage.opening': 'Abriendo…',
@@ -258,6 +262,13 @@ export const es: Messages = {
   'review.showHint': 'Ver pista',
   'review.howWell': '¿Qué tan bien lo recordabas?',
   'review.showAnswer': 'Ver respuesta',
+  'review.undo': 'Deshacer',
+  'review.undone': 'Calificación deshecha.',
+  'review.stuckNudge': 'Fallada {n}× en esta sesión',
+  'review.askTutorHook': 'Pedir un truco de memoria a {tutor}',
+  'review.hookPrompt': 'Sigo fallando esta tarjeta ({n} veces en esta sesión).\n\nFrente: {front}\n\nReverso: {back}\n\nDame un truco de memoria breve o modelo mental para recordarla.',
+  'review.drillMissed.one': 'Practicar {n} concepto fallado',
+  'review.drillMissed.other': 'Practicar {n} conceptos fallados',
 
   'search.label': 'Buscar en tu biblioteca',
   'search.placeholder': 'Busca lecciones, tarjetas, chats y archivos',
@@ -282,7 +293,6 @@ export const es: Messages = {
   'graph.empty': 'Aún no hay conceptos',
   'graph.emptyHint': 'A medida que {tutor} crea lecciones y las relaciona, tu mapa de ideas crece aquí.',
   'graph.node': '{title}, {subject}, dominio {value} %',
-  'graph.legend': 'Cuanto más lleno el nodo, mayor el dominio.',
 
   'airdrop.tip': 'Fotos por AirDrop: elige Guardar en Descargas para estudiarlas al momento.',
   'airdrop.photo': 'Foto',

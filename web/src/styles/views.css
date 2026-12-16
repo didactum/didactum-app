@@ -25,10 +25,43 @@
   gap: 10px;
 }
 
+.library-heading {
+  min-width: 0;
+}
+
 .library-title h1,
 .review-head h1 {
   font-size: 26px;
   letter-spacing: -0.015em;
+}
+
+.study-pulse {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 6px;
+  margin-top: 2px;
+  font-size: 13px;
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.pulse-link {
+  color: inherit;
+  text-align: start;
+}
+
+.pulse-link:hover {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.pulse-next {
+  max-width: 34ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .library-head .crumbs {
@@ -71,10 +104,11 @@
   border-radius: var(--radius-card);
   box-shadow: var(--card-shadow);
   text-align: start;
+  cursor: pointer;
   transition: transform var(--motion-base) var(--ease), border-color var(--motion-base) var(--ease), box-shadow var(--motion-base) var(--ease), background-color var(--motion-base) var(--ease);
 }
 
-button.card:hover {
+.card:not(.skeleton):hover {
   transform: translateY(var(--motion-lift));
   border-color: var(--card-border-hover);
   background: var(--card-hover);
@@ -93,6 +127,19 @@ button.card:hover {
   white-space: nowrap;
 }
 
+.card-pin-btn {
+  min-width: 24px;
+  height: 24px;
+  opacity: 0;
+  transition: opacity 140ms var(--ease);
+}
+
+.card-pin-btn[aria-pressed='true'],
+.card:hover .card-pin-btn,
+.card:focus-within .card-pin-btn {
+  opacity: 1;
+}
+
 .card-pin {
   color: var(--accent);
 }
@@ -101,6 +148,12 @@ button.card:hover {
   font: var(--heading-weight) 16.5px/1.3 var(--font-display);
   letter-spacing: var(--heading-tracking);
   overflow-wrap: anywhere;
+}
+
+.card-open {
+  display: block;
+  width: 100%;
+  text-align: start;
 }
 
 .card-summary {
@@ -287,6 +340,30 @@ button.card:hover {
   font-size: 12.5px;
 }
 
+.review-undo {
+  font-size: inherit;
+  color: var(--ink-muted);
+}
+
+.review-undo:hover:not(:disabled) {
+  color: var(--accent);
+}
+
+.review-rescue {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  font-size: 12.5px;
+  color: var(--ink-muted);
+}
+
+.review-rescue-note {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .celebrate {
   flex: 1;
   display: grid;
@@ -404,6 +481,13 @@ button.card:hover {
   stroke-width: 3;
 }
 
+.node-frontier {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 2;
+  pointer-events: none;
+}
+
 .node:hover .node-body,
 .node:focus-visible .node-body {
   stroke-width: 5.5;
@@ -442,10 +526,6 @@ button.card:hover {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-}
-
-.legend-note {
-  flex-basis: 100%;
 }
 
 /* ---- search palette ---- */

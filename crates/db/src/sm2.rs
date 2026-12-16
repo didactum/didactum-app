@@ -1,6 +1,7 @@
 use protocol::validation::slugify;
 use protocol::types::{Flashcard, FlashcardRating, QuizAttempt, StudyStats};
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 
 use crate::db::{new_id, now_secs, resolve_explainer_id, DidactumDb};
 use crate::error::DbError;
@@ -35,6 +36,22 @@ pub struct Sm2Step {
     pub repetitions: i64,
     pub lapses: i64,
     pub due_at: i64,
+}
+
+/// Prior SM-2 card state and parent explainer rollup captured before a rating, used for undo.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlashcardSnapshot {
+    pub card_id: String,
+    pub explainer_id: String,
+    pub ease_factor: f64,
+    pub interval_days: i64,
+    pub repetitions: i64,
+    pub lapses: i64,
+    pub due_at: i64,
+    pub last_reviewed_at: Option<i64>,
+    pub explainer_mastery_score: f64,
+    pub explainer_last_studied_at: Option<i64>,
 }
 
 fn sm2_ease_delta(quality: i32) -> f64 {
@@ -251,17 +268,76 @@ impl DidactumDb {
         flashcard_id: &str,
         rating: FlashcardRating,
     ) -> Result<Flashcard, DbError> {
+        self.rate_flashcard_with_snapshot(flashcard_id, rating)
+            .map(|(card, _)| card)
+    }
+
+    /// Applies an SM-2 rating to `flashcard_id`, returning the updated card alongside the exact
+    /// pre-rating snapshot needed to undo the transition transactionally.
+    pub fn rate_flashcard_with_snapshot(
+        &self,
+        flashcard_id: &str,
+        rating: FlashcardRating,
+    ) -> Result<(Flashcard, FlashcardSnapshot), DbError> {
         let now = now_secs();
-        self.write_tx(|tx| {
-            let (explainer_id, ease, interval, reps, lapses): (String, f64, i64, i64, i64) = tx
+        let snapshot = self.write_tx(|tx| {
+            let (
+                explainer_id,
+                ease,
+                interval,
+                reps,
+                lapses,
+                due_at,
+                last_reviewed_at,
+                explainer_mastery_score,
+                explainer_last_studied_at,
+            ): (
+                String,
+                f64,
+                i64,
+                i64,
+                i64,
+                i64,
+                Option<i64>,
+                f64,
+                Option<i64>,
+            ) = tx
                 .query_row(
-                    "SELECT explainer_id, ease_factor, interval_days, repetitions, lapses
-                     FROM flashcards WHERE id = ?1",
+                    "SELECT f.explainer_id, f.ease_factor, f.interval_days, f.repetitions, f.lapses,
+                            f.due_at, f.last_reviewed_at, e.mastery_score, e.last_studied_at
+                     FROM flashcards f
+                     JOIN explainers e ON e.id = f.explainer_id
+                     WHERE f.id = ?1",
                     params![flashcard_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                            row.get(6)?,
+                            row.get(7)?,
+                            row.get(8)?,
+                        ))
+                    },
                 )
                 .optional()?
                 .ok_or_else(|| DbError::NotFound(format!("flashcard '{flashcard_id}' not found")))?;
+
+            let snapshot = FlashcardSnapshot {
+                card_id: flashcard_id.to_string(),
+                explainer_id: explainer_id.clone(),
+                ease_factor: ease,
+                interval_days: interval,
+                repetitions: reps,
+                lapses,
+                due_at,
+                last_reviewed_at,
+                explainer_mastery_score,
+                explainer_last_studied_at,
+            };
 
             let step = compute_sm2(ease, interval, reps, lapses, rating, now);
             tx.execute(
@@ -313,10 +389,96 @@ impl DidactumDb {
                 params![avg_mastery, now, explainer_id],
             )?;
 
+            Ok(snapshot)
+        })?;
+
+        let card = self.read(|conn| load_flashcard(conn, flashcard_id))?;
+        Ok((card, snapshot))
+    }
+
+    /// Transactionally restores a flashcard's exact SM-2 state and parent explainer rollup
+    /// (`mastery_score` and `last_studied_at`) from a prior snapshot.
+    pub fn undo_flashcard_rating(
+        &self,
+        snapshot: &FlashcardSnapshot,
+    ) -> Result<Flashcard, DbError> {
+        if !snapshot.ease_factor.is_finite() || snapshot.ease_factor <= 0.0 {
+            return Err(DbError::InvalidInput(
+                "snapshot easeFactor must be finite and positive".to_string(),
+            ));
+        }
+        if snapshot.interval_days < 0 || snapshot.repetitions < 0 || snapshot.lapses < 0 {
+            return Err(DbError::InvalidInput(
+                "snapshot counts must be non-negative".to_string(),
+            ));
+        }
+        if !snapshot.explainer_mastery_score.is_finite()
+            || !(0.0..=1.0).contains(&snapshot.explainer_mastery_score)
+        {
+            return Err(DbError::InvalidInput(
+                "snapshot explainerMasteryScore must be between 0.0 and 1.0".to_string(),
+            ));
+        }
+
+        let now = now_secs();
+        self.write_tx(|tx| {
+            let actual_explainer_id: String = tx
+                .query_row(
+                    "SELECT explainer_id FROM flashcards WHERE id = ?1",
+                    params![snapshot.card_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    DbError::NotFound(format!("flashcard '{}' not found", snapshot.card_id))
+                })?;
+
+            if actual_explainer_id != snapshot.explainer_id {
+                return Err(DbError::InvalidInput(
+                    "snapshot explainerId does not match flashcard".to_string(),
+                ));
+            }
+
+            tx.execute(
+                "UPDATE flashcards
+                 SET ease_factor = ?1,
+                     interval_days = ?2,
+                     repetitions = ?3,
+                     lapses = ?4,
+                     due_at = ?5,
+                     last_reviewed_at = ?6,
+                     updated_at = ?7
+                 WHERE id = ?8",
+                params![
+                    snapshot.ease_factor,
+                    snapshot.interval_days,
+                    snapshot.repetitions,
+                    snapshot.lapses,
+                    snapshot.due_at,
+                    snapshot.last_reviewed_at,
+                    now,
+                    snapshot.card_id,
+                ],
+            )?;
+
+            tx.execute(
+                "UPDATE explainers
+                 SET mastery_score = ?1,
+                     last_studied_at = ?2,
+                     updated_at = ?3
+                 WHERE id = ?4",
+                params![
+                    snapshot.explainer_mastery_score,
+                    snapshot.explainer_last_studied_at,
+                    now,
+                    actual_explainer_id,
+                ],
+            )?;
+
             Ok(())
         })?;
 
-        self.read(|conn| load_flashcard(conn, flashcard_id))
+        self.read(|conn| load_flashcard(conn, &snapshot.card_id))
     }
 
     /// Records a quiz attempt and updates the parent explainer's `mastery_score` and `last_studied_at`.

@@ -201,6 +201,10 @@ export const en = {
   'library.pinnedHint': 'Pin an explainer from its header to keep it close.',
   'library.emptyHint': 'Lessons, quizzes and flashcards from {tutor} appear here.',
   'library.ask': 'Ask {tutor}',
+  'library.pulseDue': '{n} due',
+  'library.pulseMastery': '{value}% mastery',
+  'library.pulseNext': 'Next: {topic}',
+  'library.studiedWhen': 'Studied {when}',
 
   'stage.label': 'Explainer canvas',
   'stage.opening': 'Opening…',
@@ -271,6 +275,13 @@ export const en = {
   'review.showHint': 'Show hint',
   'review.howWell': 'How well did you remember it?',
   'review.showAnswer': 'Show answer',
+  'review.undo': 'Undo',
+  'review.undone': 'Rating undone.',
+  'review.stuckNudge': 'Missed {n}× this session',
+  'review.askTutorHook': 'Ask {tutor} for a memory hook',
+  'review.hookPrompt': 'I keep missing this flashcard ({n} times this session).\n\nFront: {front}\n\nBack: {back}\n\nGive me a brief memory hook or mental model so it sticks.',
+  'review.drillMissed.one': 'Drill {n} missed concept',
+  'review.drillMissed.other': 'Drill {n} missed concepts',
 
   'search.label': 'Search your library',
   'search.placeholder': 'Search lessons, cards, chats and files',
@@ -295,7 +306,6 @@ export const en = {
   'graph.empty': 'No concepts yet',
   'graph.emptyHint': 'As {tutor} builds lessons and links them, your map of ideas grows here.',
   'graph.node': '{title}, {subject}, mastery {value}%',
-  'graph.legend': 'A fuller node means higher mastery.',
 
   'airdrop.tip': 'AirDrop photos: choose Save to Downloads to study right away.',
   'airdrop.photo': 'Photo',

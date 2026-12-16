@@ -16,6 +16,61 @@ const RELATIONS: [LinkRelation, MessageKey][] = [
 
 const RADIUS = 20;
 
+/**
+ * Picks the single highest-leverage Frontier Node: `masteryScore < 0.7` whose prerequisite
+ * parents are all `>= 0.7`, breaking ties by downstream unlock count; otherwise the
+ * lowest-mastery connected node.
+ */
+export function pickFrontierNodeId(graph: Graph): string | null {
+  if (graph.nodes.length === 0) return null;
+  const byId = new Map(graph.nodes.map((n) => [n.id, n]));
+  const prereqParents = new Map<string, string[]>();
+  const outUnlock = new Map<string, number>();
+  const connected = new Set<string>();
+
+  for (const edge of graph.edges) {
+    if (!byId.has(edge.sourceId) || !byId.has(edge.targetId)) continue;
+    connected.add(edge.sourceId);
+    connected.add(edge.targetId);
+    const weight = edge.relation === 'prerequisite' || edge.relation === 'next_step' ? 2 : 1;
+    outUnlock.set(edge.sourceId, (outUnlock.get(edge.sourceId) ?? 0) + weight);
+    if (edge.relation === 'prerequisite') {
+      prereqParents.set(edge.targetId, [...(prereqParents.get(edge.targetId) ?? []), edge.sourceId]);
+    }
+  }
+
+  const frontier = graph.nodes.filter(
+    (n) =>
+      (n.masteryScore || 0) < 0.7 &&
+      (prereqParents.get(n.id) ?? []).every((pid) => (byId.get(pid)?.masteryScore ?? 0) >= 0.7),
+  );
+
+  if (frontier.length > 0) {
+    frontier.sort(
+      (a, b) =>
+        (outUnlock.get(b.id) ?? 0) - (outUnlock.get(a.id) ?? 0) ||
+        Number(connected.has(b.id)) - Number(connected.has(a.id)) ||
+        (b.dueCards ?? 0) - (a.dueCards ?? 0) ||
+        (a.masteryScore || 0) - (b.masteryScore || 0) ||
+        a.createdAt - b.createdAt ||
+        a.id.localeCompare(b.id),
+    );
+    return frontier[0]!.id;
+  }
+
+  const connectedNodes = graph.nodes.filter((n) => connected.has(n.id));
+  if (connectedNodes.length === 0) return null;
+  connectedNodes.sort(
+    (a, b) =>
+      (a.masteryScore || 0) - (b.masteryScore || 0) ||
+      (outUnlock.get(b.id) ?? 0) - (outUnlock.get(a.id) ?? 0) ||
+      (b.dueCards ?? 0) - (a.dueCards ?? 0) ||
+      a.createdAt - b.createdAt ||
+      a.id.localeCompare(b.id),
+  );
+  return connectedNodes[0]!.id;
+}
+
 /** Trims a link so its arrowhead stops at the node's edge. */
 function segment(a: Point, b: Point) {
   const length = Math.hypot(b.x - a.x, b.y - a.y) || 1;
@@ -48,6 +103,7 @@ export function ConceptGraph(props: { revision: number; onOpen: (id: string) => 
   }, [props.revision]);
 
   const layout = useMemo(() => (graph ? layoutGraph(graph) : null), [graph]);
+  const frontierId = useMemo(() => (graph ? pickFrontierNodeId(graph) : null), [graph]);
 
   const zoomBy = (factor: number) => setView((v) => ({ ...v, zoom: Math.min(4, Math.max(0.4, v.zoom * factor)) }));
   const resetView = () => setView({ zoom: 1, x: 0, y: 0 });
@@ -120,7 +176,37 @@ export function ConceptGraph(props: { revision: number; onOpen: (id: string) => 
             viewBox={`0 0 ${layout.width} ${layout.height}`}
             onWheel={(e) => {
               e.preventDefault();
-              zoomBy(Math.exp(-e.deltaY * 0.0015));
+              const box = e.currentTarget.getBoundingClientRect();
+              if (e.ctrlKey || e.metaKey) {
+                const factor = Math.exp(-e.deltaY * 0.006);
+                setView((v) => {
+                  const nextZoom = Math.min(4, Math.max(0.4, v.zoom * factor));
+                  if (box.width <= 0 || box.height <= 0) {
+                    return { ...v, zoom: nextZoom };
+                  }
+                  const scale = Math.max(layout.width / box.width, layout.height / box.height);
+                  const offsetX = (layout.width - box.width * scale) / 2;
+                  const offsetY = (layout.height - box.height * scale) / 2;
+                  const px = (e.clientX - box.left) * scale + offsetX;
+                  const py = (e.clientY - box.top) * scale + offsetY;
+                  const cx = layout.width / 2;
+                  const cy = layout.height / 2;
+                  const ratio = nextZoom / v.zoom;
+                  return {
+                    zoom: nextZoom,
+                    x: v.x + (px - cx - v.x) * (1 - ratio),
+                    y: v.y + (py - cy - v.y) * (1 - ratio),
+                  };
+                });
+                return;
+              }
+              const scale =
+                box.width > 0 && box.height > 0 ? Math.max(layout.width / box.width, layout.height / box.height) : 1;
+              setView((v) => ({
+                ...v,
+                x: v.x - e.deltaX * scale,
+                y: v.y - e.deltaY * scale,
+              }));
             }}
             onPointerDown={(e) => {
               if ((e.target as Element).closest('.node')) return;
@@ -172,10 +258,12 @@ export function ConceptGraph(props: { revision: number; onOpen: (id: string) => 
                   subject: node.subjectName ?? t('common.unfiled'),
                   value: percent(node.masteryScore),
                 });
+                const isFrontier = frontierId === node.id;
                 return (
                   <g
                     key={node.id}
-                    class={`node ${dim(node.id) ? 'dim' : ''}`}
+                    class={`node ${isFrontier ? 'frontier' : ''} ${dim(node.id) ? 'dim' : ''}`}
+                    data-frontier={isFrontier ? 'true' : undefined}
                     transform={`translate(${p.x} ${p.y})`}
                     tabIndex={0}
                     role="button"
@@ -189,10 +277,25 @@ export function ConceptGraph(props: { revision: number; onOpen: (id: string) => 
                     }}
                     onMouseEnter={() => setFocus(node.id)}
                     onMouseLeave={() => setFocus(null)}
-                    onFocus={() => setFocus(node.id)}
+                    onFocus={() => {
+                      setFocus(node.id);
+                      const margin = RADIUS + 36;
+                      setView((v) => {
+                        const vx = p.x * v.zoom + v.x + (layout.width / 2) * (1 - v.zoom);
+                        const vy = p.y * v.zoom + v.y + (layout.height / 2) * (1 - v.zoom);
+                        let dx = 0;
+                        let dy = 0;
+                        if (vx < margin) dx = margin - vx;
+                        else if (vx > layout.width - margin) dx = layout.width - margin - vx;
+                        if (vy < margin) dy = margin - vy;
+                        else if (vy > layout.height - margin) dy = layout.height - margin - vy;
+                        return dx === 0 && dy === 0 ? v : { ...v, x: v.x + dx, y: v.y + dy };
+                      });
+                    }}
                     onBlur={() => setFocus(null)}
                   >
                     <title>{label}</title>
+                    {isFrontier && <circle class="node-frontier" r={RADIUS + 5} style={{ stroke: 'var(--accent)' }} />}
                     <circle class="node-body" r={RADIUS} style={{ stroke: color }} />
                     <circle class="node-fill" r={(RADIUS - 4) * Math.sqrt(node.masteryScore || 0)} style={{ fill: color }} />
                     <text y={RADIUS + 16} text-anchor="middle">
@@ -219,7 +322,6 @@ export function ConceptGraph(props: { revision: number; onOpen: (id: string) => 
                 {t(label)}
               </span>
             ))}
-            <span class="legend-note">{t('graph.legend')}</span>
           </footer>
         </>
       )}

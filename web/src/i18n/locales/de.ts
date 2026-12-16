@@ -200,6 +200,10 @@ export const de: Messages = {
   'library.pinnedHint': 'Hefte eine Erklärung über ihre Kopfzeile an, um sie griffbereit zu haben.',
   'library.emptyHint': 'Lektionen, Quizze und Lernkarten von {tutor} erscheinen hier.',
   'library.ask': '{tutor} fragen',
+  'library.pulseDue': '{n} fällig',
+  'library.pulseMastery': '{value}% Beherrschung',
+  'library.pulseNext': 'Weiter: {topic}',
+  'library.studiedWhen': 'Gelernt {when}',
 
   'stage.label': 'Arbeitsfläche der Erklärung',
   'stage.opening': 'Wird geöffnet …',
@@ -258,6 +262,13 @@ export const de: Messages = {
   'review.showHint': 'Hinweis zeigen',
   'review.howWell': 'Wie gut wusstest du es?',
   'review.showAnswer': 'Antwort zeigen',
+  'review.undo': 'Rückgängig',
+  'review.undone': 'Bewertung rückgängig gemacht.',
+  'review.stuckNudge': '{n}× in dieser Sitzung verfehlt',
+  'review.askTutorHook': '{tutor} nach Eselsbrücke fragen',
+  'review.hookPrompt': 'Ich verfehle diese Lernkarte immer wieder ({n} Mal in dieser Sitzung).\n\nVorderseite: {front}\n\nRückseite: {back}\n\nGib mir eine kurze Eselsbrücke oder ein klares Denkmodell dafür.',
+  'review.drillMissed.one': '{n} verfehlten Begriff üben',
+  'review.drillMissed.other': '{n} verfehlte Begriffe üben',
 
   'search.label': 'Deine Bibliothek durchsuchen',
   'search.placeholder': 'Lektionen, Karten, Chats und Dateien durchsuchen',
@@ -282,7 +293,6 @@ export const de: Messages = {
   'graph.empty': 'Noch keine Begriffe',
   'graph.emptyHint': 'Während {tutor} Lektionen baut und verknüpft, wächst hier deine Ideenkarte.',
   'graph.node': '{title}, {subject}, Beherrschung {value} %',
-  'graph.legend': 'Je voller der Knoten, desto höher die Beherrschung.',
 
   'airdrop.tip': 'AirDrop-Fotos: Wähle „In Downloads sichern“, um sofort damit zu lernen.',
   'airdrop.photo': 'Foto',

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
 import { type MessageKey, t, tn } from '../i18n';
 import { Markdown } from '../lib/markdown';
-import type { Flashcard, FlashcardRating } from '../types';
+import type { Flashcard, FlashcardRating, FlashcardSnapshot } from '../types';
 import { Icon } from './Icons';
 import { EmptyState, notify, Progress } from './ui';
 
@@ -39,6 +39,13 @@ export function intervalLabel(days: number, rating: FlashcardRating): string {
 const typing = (target: EventTarget | null) =>
   target instanceof HTMLElement && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName));
 
+interface UndoEntry {
+  card: Flashcard;
+  rating: FlashcardRating;
+  prior?: FlashcardSnapshot;
+  wasNewMiss: boolean;
+}
+
 export function ReviewDeck(props: {
   subjectSlug?: string;
   topicId?: string;
@@ -47,12 +54,15 @@ export function ReviewDeck(props: {
   onExit: () => void;
   onOpenExplainer: (id: string) => void;
   /** Stuck on a card: hand its front and back to the tutor, against its own lesson. */
-  onAskTutor: (card: Flashcard) => void;
+  onAskTutor: (card: Flashcard, prompt?: string) => void;
   onRated: () => void;
 }) {
   const [queue, setQueue] = useState<Flashcard[] | null>(null);
   const [done, setDone] = useState(0);
   const [lapses, setLapses] = useState(0);
+  const [misses, setMisses] = useState<Record<string, number>>({});
+  const [missedCards, setMissedCards] = useState<Flashcard[]>([]);
+  const [history, setHistory] = useState<UndoEntry[]>([]);
   const [flipped, setFlipped] = useState(false);
   const [hinted, setHinted] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -65,6 +75,14 @@ export function ReviewDeck(props: {
     let stale = false;
     setError(null);
     setQueue(null);
+    setDone(0);
+    setLapses(0);
+    setMisses({});
+    setMissedCards([]);
+    setHistory([]);
+    setFlipped(false);
+    setHinted(false);
+    setNext('');
     const { subjectSlug, topicId, explainerId } = props;
     call<Flashcard[]>('list_due_flashcards', { subjectSlug, topicId, explainerId, limit: 200 }).then(
       // A backend that does not narrow by lesson still must not show another lesson's cards.
@@ -79,18 +97,33 @@ export function ReviewDeck(props: {
   useEffect(() => root.current?.focus(), []);
 
   const card = queue?.[0];
+  const lastUndo = history[history.length - 1];
+  const cardMisses = card ? (misses[card.id] ?? 0) : 0;
 
   const rate = async (rating: FlashcardRating) => {
     if (!card || saving) return;
     setSaving(true);
     try {
-      const { card: updated } = await call<{ card?: Flashcard }>('rate_flashcard', { cardId: card.id, rating });
+      const { card: updated, prior } = await call<{ card?: Flashcard; prior?: FlashcardSnapshot }>('rate_flashcard', {
+        cardId: card.id,
+        rating,
+      });
+      const nextCard = updated ?? card;
+      const wasNewMiss = rating === 'again' && !missedCards.some((c) => c.id === card.id);
+      setHistory((h) => [...h, { card, rating, prior, wasNewMiss }]);
       // A forgotten card comes round again before the session ends.
       if (rating === 'again') {
         setLapses((n) => n + 1);
-        setQueue((q) => [...q!.slice(1), card]);
+        setMisses((m) => ({ ...m, [card.id]: (m[card.id] ?? 0) + 1 }));
+        setMissedCards((list) =>
+          list.some((c) => c.id === card.id) ? list.map((c) => (c.id === card.id ? nextCard : c)) : [...list, nextCard],
+        );
+        setQueue((q) => [...q!.slice(1), nextCard]);
       } else {
         setDone((n) => n + 1);
+        setMissedCards((list) =>
+          list.some((c) => c.id === card.id) ? list.map((c) => (c.id === card.id ? nextCard : c)) : list,
+        );
         setQueue((q) => q!.slice(1));
       }
       setNext(
@@ -111,10 +144,81 @@ export function ReviewDeck(props: {
     }
   };
 
+  const undo = async () => {
+    const entry = history[history.length - 1];
+    if (!entry || saving) return;
+    setSaving(true);
+    try {
+      let restored = entry.card;
+      if (entry.prior) {
+        const res = await call<{ card?: Flashcard }>('undo_flashcard_rating', { snapshot: entry.prior });
+        if (res?.card) restored = res.card;
+      }
+      setHistory((h) => h.slice(0, -1));
+      if (entry.rating === 'again') {
+        setLapses((n) => Math.max(0, n - 1));
+        setMisses((m) => {
+          const remaining = (m[entry.card.id] ?? 1) - 1;
+          if (remaining <= 0) {
+            const copy = { ...m };
+            delete copy[entry.card.id];
+            return copy;
+          }
+          return { ...m, [entry.card.id]: remaining };
+        });
+        if (entry.wasNewMiss) {
+          setMissedCards((list) => list.filter((c) => c.id !== entry.card.id));
+        }
+        setQueue((q) => {
+          const cur = q ?? [];
+          const idx = cur.map((c) => c.id).lastIndexOf(entry.card.id);
+          const trimmed = idx >= 0 ? [...cur.slice(0, idx), ...cur.slice(idx + 1)] : cur;
+          return [restored, ...trimmed];
+        });
+      } else {
+        setDone((n) => Math.max(0, n - 1));
+        setQueue((q) => [restored, ...(q ?? [])]);
+      }
+      setFlipped(true);
+      setHinted(false);
+      setNext(t('review.undone'));
+      props.onRated();
+      root.current?.focus();
+    } catch (reason) {
+      notify(errorText(reason), 'bad');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const drillMissed = () => {
+    if (missedCards.length === 0) return;
+    setQueue(missedCards);
+    setDone(0);
+    setLapses(0);
+    setMisses({});
+    setMissedCards([]);
+    setHistory([]);
+    setFlipped(false);
+    setHinted(false);
+    setNext('');
+    root.current?.focus();
+  };
+
   const keys = useRef<(event: KeyboardEvent) => void>(() => {});
   keys.current = (event) => {
-    if (event.metaKey || event.ctrlKey || event.altKey || typing(event.target)) return;
+    if (event.altKey || typing(event.target)) return;
     if (document.querySelector('dialog[open]')) return;
+    const key = event.key.toLowerCase();
+    const mod = event.metaKey || event.ctrlKey;
+    if (key === 'z' && !event.shiftKey) {
+      if (history.length > 0) {
+        event.preventDefault();
+        void undo();
+      }
+      return;
+    }
+    if (mod) return;
     if (event.key === 'Escape') return props.onExit();
     if (!card) return;
     // Space on a focused button already clicks it.
@@ -122,9 +226,9 @@ export function ReviewDeck(props: {
     if ((event.key === ' ' || (event.key === 'Enter' && !flipped)) && !onButton) {
       event.preventDefault();
       setFlipped((f) => !f);
-    } else if (event.key.toLowerCase() === 'a') {
+    } else if (key === 'a') {
       props.onAskTutor(card);
-    } else if (event.key.toLowerCase() === 'h' && card.hint) {
+    } else if (key === 'h' && card.hint) {
       setHinted(true);
     } else if (flipped && /^[1-4]$/.test(event.key)) {
       void rate(RATINGS[Number(event.key) - 1]![0]);
@@ -184,6 +288,11 @@ export function ReviewDeck(props: {
             <button type="button" class="button primary" onClick={props.onExit}>
               {t('review.back')}
             </button>
+            {lapses > 0 && missedCards.length > 0 && (
+              <button type="button" class="button" onClick={drillMissed}>
+                {tn('review.drillMissed', missedCards.length)}
+              </button>
+            )}
             {done > 0 && (
               <button type="button" class="button" onClick={() => setAttempt((n) => n + 1)}>
                 {t('review.more')}
@@ -222,6 +331,26 @@ export function ReviewDeck(props: {
               </button>
             )}
           </div>
+          {cardMisses >= 2 && (
+            <div class="review-rescue" role="status">
+              <span class="review-rescue-note">
+                {t('review.stuckNudge', { n: cardMisses })}
+                {card.hint ? ` · ${card.hint}` : ''}
+              </span>
+              <button
+                type="button"
+                class="link"
+                onClick={() =>
+                  props.onAskTutor(
+                    card,
+                    t('review.hookPrompt', { n: cardMisses, front: card.front, back: card.back }),
+                  )
+                }
+              >
+                {t('review.askTutorHook', { tutor: props.tutorName })}
+              </button>
+            </div>
+          )}
           {flipped ? (
             <div class="rating-bar" role="group" aria-label={t('review.howWell')}>
               {RATINGS.map(([rating, label], i) => (
@@ -242,6 +371,14 @@ export function ReviewDeck(props: {
           )}
           <p class="next-review" aria-live="polite">
             {next}
+            {lastUndo && (
+              <>
+                {next ? ' · ' : ''}
+                <button type="button" class="link review-undo" disabled={saving} onClick={() => void undo()}>
+                  {t('review.undo')} <kbd>Z</kbd>
+                </button>
+              </>
+            )}
           </p>
         </div>
       )}

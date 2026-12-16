@@ -527,6 +527,7 @@ pub fn run() {
             commands::explainer_action,
             commands::list_due_flashcards,
             commands::rate_flashcard,
+            commands::undo_flashcard_rating,
             commands::get_study_stats,
             commands::list_conversations,
             commands::create_conversation,

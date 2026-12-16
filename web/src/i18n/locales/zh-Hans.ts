@@ -200,6 +200,10 @@ export const zhHans: Messages = {
   'library.pinnedHint': '在讲解的标题栏中置顶，方便随时查看。',
   'library.emptyHint': '{tutor} 生成的课程、测验和闪卡会显示在这里。',
   'library.ask': '问 {tutor}',
+  'library.pulseDue': '{n} 待复习',
+  'library.pulseMastery': '{value}% 掌握度',
+  'library.pulseNext': '下一个：{topic}',
+  'library.studiedWhen': '上次学习 {when}',
 
   'stage.label': '讲解画布',
   'stage.opening': '正在打开…',
@@ -258,6 +262,13 @@ export const zhHans: Messages = {
   'review.showHint': '显示提示',
   'review.howWell': '你记得有多牢？',
   'review.showAnswer': '显示答案',
+  'review.undo': '撤销',
+  'review.undone': '已撤销评分。',
+  'review.stuckNudge': '本次已错 {n} 次',
+  'review.askTutorHook': '请 {tutor} 给一个记忆技巧',
+  'review.hookPrompt': '这张卡片我总是答错（本次已错 {n} 次）。\n\n正面：{front}\n\n背面：{back}\n\n请给我一个简短的记忆钩子或心智模型，帮我记住它。',
+  'review.drillMissed.one': '强化练习 {n} 个错题概念',
+  'review.drillMissed.other': '强化练习 {n} 个错题概念',
 
   'search.label': '搜索你的资料库',
   'search.placeholder': '搜索课程、卡片、对话和文件',
@@ -282,7 +293,6 @@ export const zhHans: Messages = {
   'graph.empty': '还没有概念',
   'graph.emptyHint': '随着 {tutor} 制作并关联课程，你的知识地图会在这里不断生长。',
   'graph.node': '{title}，{subject}，掌握度 {value}%',
-  'graph.legend': '节点越饱满，掌握度越高。',
 
   'airdrop.tip': '隔空投送照片：选择“存储到下载”即可立即学习。',
   'airdrop.photo': '照片',

@@ -200,6 +200,10 @@ export const ko: Messages = {
   'library.pinnedHint': '설명의 머리글에서 고정하면 가까이 둘 수 있습니다.',
   'library.emptyHint': '{tutor}의 레슨, 퀴즈, 플래시카드가 여기에 표시됩니다.',
   'library.ask': '{tutor}에게 묻기',
+  'library.pulseDue': '복습 예정 {n}',
+  'library.pulseMastery': '숙련도 {value}%',
+  'library.pulseNext': '다음: {topic}',
+  'library.studiedWhen': '학습 {when}',
 
   'stage.label': '설명 캔버스',
   'stage.opening': '여는 중…',
@@ -258,6 +262,13 @@ export const ko: Messages = {
   'review.showHint': '힌트 보기',
   'review.howWell': '얼마나 잘 기억했나요?',
   'review.showAnswer': '정답 보기',
+  'review.undo': '실행 취소',
+  'review.undone': '평가를 되돌렸습니다.',
+  'review.stuckNudge': '이번 세션에서 {n}회 놓침',
+  'review.askTutorHook': '{tutor}에게 암기 팁 묻기',
+  'review.hookPrompt': '이 카드를 계속 틀리고 있습니다 (이번 세션에서 {n}회).\n\n앞면: {front}\n\n뒷면: {back}\n\n기억에 남는 짧은 연상 팁이나 핵심 모델을 알려주세요.',
+  'review.drillMissed.one': '틀린 개념 {n}개 다시 연습',
+  'review.drillMissed.other': '틀린 개념 {n}개 다시 연습',
 
   'search.label': '라이브러리 검색',
   'search.placeholder': '수업, 카드, 채팅, 파일 검색',
@@ -282,7 +293,6 @@ export const ko: Messages = {
   'graph.empty': '아직 개념이 없습니다',
   'graph.emptyHint': '{tutor}이(가) 수업을 만들고 연결할수록 생각의 지도가 여기서 자랍니다.',
   'graph.node': '{title}, {subject}, 숙련도 {value}%',
-  'graph.legend': '노드가 꽉 찰수록 숙련도가 높습니다.',
 
   'airdrop.tip': 'AirDrop 사진: 다운로드에 저장을 선택하면 바로 공부할 수 있습니다.',
   'airdrop.photo': '사진',
