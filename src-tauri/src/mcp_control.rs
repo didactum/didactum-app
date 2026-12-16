@@ -405,6 +405,8 @@ pub fn is_read_only_command(cmd: &str) -> bool {
             | "search_library"
             | "list_due_flashcards"
             | "list_practice_candidates"
+            | "list_open_misconceptions"
+            | "forge_trap_exam"
             | "get_study_stats"
             | "list_conversations"
             | "list_messages"

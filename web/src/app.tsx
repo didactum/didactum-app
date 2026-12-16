@@ -1139,8 +1139,8 @@ function Studio(props: StudioProps) {
                   sendOrPrefill(prompt, { activeExplainerId: source.id, diagnostic });
                 }}
                 onOpenLink={openExplainer}
-                onReview={(explainerId) => {
-                  setReviewScope({ explainerId });
+                onReview={(explainerId, trap) => {
+                  setReviewScope({ explainerId, trap });
                   setMode('review');
                 }}
                 onShortcut={(shortcut) => shortcutRef.current(shortcut)}

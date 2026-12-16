@@ -154,6 +154,13 @@ pub async fn dispatch_command(
 
         "list_due_flashcards" => cmd_list_due_flashcards(state, args),
         "list_practice_candidates" => cmd_list_practice_candidates(state, args),
+        "list_open_misconceptions" => to_json(
+            state
+                .db()
+                .list_open_misconceptions(opt_str(&args, "explainerId"))?,
+        ),
+        "forge_trap_exam" => cmd_forge_trap_exam(state, args),
+        "resolve_misconception" => cmd_resolve_misconception(state, args),
         "rate_flashcard" => cmd_rate_flashcard(state, args),
         "undo_flashcard_rating" => cmd_undo_flashcard_rating(state, args),
         "get_study_stats" => cmd_get_study_stats(state),
@@ -2417,6 +2424,22 @@ fn cmd_list_practice_candidates(state: &Arc<AppState>, args: Value) -> Result<Va
     to_json(state.db().list_practice_candidates(scope, limit)?)
 }
 
+fn cmd_forge_trap_exam(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let count = args.get("count").and_then(Value::as_u64).unwrap_or(10) as usize;
+    let seed = args.get("seed").and_then(Value::as_u64).unwrap_or(0);
+    to_json(
+        state
+            .db()
+            .forge_trap_exam(opt_str(&args, "explainerId"), count, seed)?,
+    )
+}
+
+fn cmd_resolve_misconception(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    state.db().resolve_misconception(req_str(&args, "id")?)?;
+    state.emit(AppEvent::library_changed(None, None, None));
+    Ok(json!({}))
+}
+
 fn cmd_rate_flashcard(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let card_id = req_str(&args, "cardId")?;
     let rating_val = args
@@ -4470,6 +4493,42 @@ pub async fn weakest_prerequisite(
     explainer_id: String,
 ) -> Result<Value, ApiError> {
     dispatch_command(&state, "weakest_prerequisite", json!({ "explainerId": explainer_id })).await
+}
+
+#[tauri::command]
+pub async fn list_open_misconceptions(
+    state: State<'_, Arc<AppState>>,
+    explainer_id: Option<String>,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "list_open_misconceptions",
+        json!({ "explainerId": explainer_id }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn forge_trap_exam(
+    state: State<'_, Arc<AppState>>,
+    explainer_id: Option<String>,
+    count: Option<usize>,
+    seed: Option<u64>,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "forge_trap_exam",
+        json!({ "explainerId": explainer_id, "count": count, "seed": seed }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn resolve_misconception(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<Value, ApiError> {
+    dispatch_command(&state, "resolve_misconception", json!({ "id": id })).await
 }
 
 #[tauri::command]

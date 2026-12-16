@@ -6,7 +6,7 @@ import { difficultyLabel, learnerError } from '../lib/format';
 import { downloadText } from '../lib/files';
 import { setStageFocus } from '../lib/stageFocus';
 import { reportExplainer } from '../lib/telemetry';
-import type { ExplainerDetail, ExplainerLink, Showing, Skin, Subject, Theme } from '../types';
+import type { ExplainerDetail, ExplainerLink, Misconception, Showing, Skin, Subject, Theme } from '../types';
 import { Icon } from './Icons';
 import { OrganizePopover } from './OrganizePopover';
 import { StageCraftingOverlay, type StageCraftingState } from './StageCraftingOverlay';
@@ -44,8 +44,8 @@ export interface ExplainerStageProps {
   onRepair: (prompt: string, explainer: ExplainerDetail, diagnostic: string) => void;
   /** Step to a linked concept. */
   onOpenLink: (idOrSlug: string) => void;
-  /** Review just this lesson's due cards. */
-  onReview: (explainerId: string) => void;
+  /** Review just this lesson's due cards, or with `trap`, open its Trap Check. */
+  onReview: (explainerId: string, trap?: number) => void;
   /** An app shortcut typed inside the lesson, where the app itself never sees the key. */
   onShortcut: (shortcut: Shortcut) => void;
   /** The loaded model's family (`Qwen4`), or `Tutor`. */
@@ -91,6 +91,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
   const [link, setLink] = useState<string | null>(null);
   const [organizing, setOrganizing] = useState(false);
   const [frameReady, setFrameReady] = useState(false);
+  const [traps, setTraps] = useState(0);
   const [zoomIdx, setZoomIdx] = useState<number>(DEFAULT_ZOOM_IDX);
   const frame = useRef<HTMLIFrameElement>(null);
   const zoom = ZOOM_STEPS[zoomIdx];
@@ -254,6 +255,21 @@ export function ExplainerStage(props: ExplainerStageProps) {
     };
   }, [props.libraryRevision, adopt]);
 
+  useEffect(() => {
+    setTraps(0);
+  }, [detail?.id]);
+  useEffect(() => {
+    if (!detail?.id) return;
+    let stale = false;
+    call<Misconception[]>('list_open_misconceptions', { explainerId: detail.id }).then(
+      (list) => !stale && setTraps(Array.isArray(list) ? list.length : 0),
+      () => {},
+    );
+    return () => {
+      stale = true;
+    };
+  }, [detail?.id, props.libraryRevision]);
+
   const togglePin = async () => {
     if (!detail) return;
     try {
@@ -372,6 +388,11 @@ export function ExplainerStage(props: ExplainerStageProps) {
           {detail.dueCards > 0 && (
             <button type="button" class="badge due review-pill" onClick={() => props.onReview(detail.id)}>
               {t('library.review', { cards: tn('count.card', detail.dueCards) })}
+            </button>
+          )}
+          {traps > 0 && (
+            <button type="button" class="badge due review-pill" onClick={() => props.onReview(detail.id, Date.now())}>
+              {t('trap.open', { n: traps })}
             </button>
           )}
           {detail.links.map((link) => (
