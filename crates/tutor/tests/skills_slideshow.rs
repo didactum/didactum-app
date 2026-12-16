@@ -482,7 +482,7 @@ async fn a_slideshow_turn_auto_loads_the_skill_compiles_the_deck_and_patches_one
         [
             ("Loaded skill \"visual-explainer\"", true),
             ("Created slideshow \"Hohmann Transfers\" (4 slides)", true),
-            ("Updated explainer \"Hohmann Transfers\" to v2", true),
+            ("Updated lesson \"Hohmann Transfers\" to v2", true),
         ]
     );
     assert_eq!(output.updated_explainer_ids, ["exp_1"]);

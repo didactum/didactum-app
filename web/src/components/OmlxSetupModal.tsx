@@ -578,8 +578,7 @@ export function OmlxSetupModal(props: {
                 <div class="version-row">
                   <p class="found">
                     <Icon name="check" />
-                    oMLX {versionLabel(status.omlxVersion) || t('omlx.detected')}
-                    {status.installSource ? ` (${status.installSource})` : ''}
+                    {t('omlx.onDeviceAi')} {versionLabel(status.omlxVersion) || t('omlx.detected')}
                   </p>
                   {!managedExternally && !status.offlineMode && (
                     <button

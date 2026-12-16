@@ -138,7 +138,7 @@ describe('chat plumbing and library links', () => {
     const messages = [
       {
         id: 'a', role: 'assistant', attachments: [], reasoning: null, content: 'Try [Fourier series](lesson:fourier) or [Nowhere](x).',
-        toolCalls: [tool('load_skill'), tool('search_library'), tool('log_mastery'), tool('create_quiz', { explainerId: 'e9' })],
+        toolCalls: [tool('load_skill'), tool('search_library'), tool('log_mastery'), tool('inspect_attachment'), tool('create_quiz', { explainerId: 'e9' })],
       },
     ];
     render(

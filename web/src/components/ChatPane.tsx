@@ -90,6 +90,8 @@ const TOOLS = new Set([
   'create_quiz',
   'create_flashcards',
   'create_slideshow',
+  'create_subject',
+  'inspect_attachment',
   'organize_library',
   'link_concepts',
   'search_library',
@@ -100,7 +102,7 @@ const TOOLS = new Set([
 ]);
 
 const runningLabel = (name: string): string =>
-  TOOLS.has(name) ? t(`chat.tool.${name}` as MessageKey) : t('chat.toolRunning', { name });
+  TOOLS.has(name) ? t(`chat.tool.${name}` as MessageKey) : t('chat.toolRunning');
 
 function Thinking({ text, live }: { text: string; live: boolean }) {
   return (
@@ -115,7 +117,7 @@ function Thinking({ text, live }: { text: string; live: boolean }) {
 }
 
 function ToolPill({ tool, onOpen }: { tool: ToolActivity; onOpen: (id: string) => void }) {
-  const label = tool.running ? runningLabel(tool.name) : tool.summary || tool.name;
+  const label = tool.running ? runningLabel(tool.name) : tool.summary || t('chat.toolRunning');
   const className = `tool-pill ${tool.running ? 'running' : 'ok'}`;
   const icon = <Icon name={tool.running ? 'tool' : 'check'} size={13} />;
   if (tool.explainerId && !tool.running) {
@@ -136,7 +138,7 @@ function ToolPill({ tool, onOpen }: { tool: ToolActivity; onOpen: (id: string) =
 }
 
 /** Lookups and bookkeeping the learner never asked to see: only their running state shows. */
-const PLUMBING = new Set(['load_skill', 'search_library', 'get_explainer', 'log_mastery', 'save_learner_profile']);
+const PLUMBING = new Set(['load_skill', 'search_library', 'get_explainer', 'log_mastery', 'save_learner_profile', 'inspect_attachment', 'create_subject']);
 
 /** Failed calls never show as pills: their detail is for the model, which may still retry. */
 const shown = (tool: ToolActivity) => tool.running || (tool.ok && !PLUMBING.has(tool.name));

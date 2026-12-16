@@ -638,7 +638,7 @@ describe('the Studio menu', () => {
     await rerender();
     await click(trigger());
     await openTutor();
-    expect(providerButtons()).toEqual(['Local', 'agy']);
+    expect(providerButtons()).toEqual(['Local', 'Antigravity']);
 
     // 1. Switch from agy -> Local.
     await click(button(/^Local$/, root.querySelector('.studio-providers')!));
@@ -647,8 +647,8 @@ describe('the Studio menu', () => {
     await rerender();
 
     // 2. agy button MUST remain visible & clickable, AND installed local models appear in <select>.
-    expect(providerButtons()).toEqual(['Local', 'agy']);
-    const agyBtn = buttons(root.querySelector('.studio-providers')!).find((b) => b.textContent === 'agy')!;
+    expect(providerButtons()).toEqual(['Local', 'Antigravity']);
+    const agyBtn = buttons(root.querySelector('.studio-providers')!).find((b) => b.textContent === 'Antigravity')!;
     expect(agyBtn.disabled).toBe(false);
     const localSelect = menu()!.querySelector<HTMLSelectElement>('select[aria-labelledby="studio-local-model-label"]')!;
     expect(localSelect).not.toBeNull();
@@ -667,7 +667,7 @@ describe('the Studio menu', () => {
     await rerender();
 
     // 4. Click agy right afterward -> switches cleanly back to agy!
-    await click(button(/^agy$/, root.querySelector('.studio-providers')!));
+    await click(button(/^Antigravity$/, root.querySelector('.studio-providers')!));
     expect(call).toHaveBeenCalledWith(
       'set_inference_selection',
       expect.objectContaining({ provider: 'agy' }),
@@ -711,8 +711,8 @@ describe('the Studio menu', () => {
     expect(currentEngines.agy?.installed).toBe(true);
     await rerender();
 
-    expect(providerButtons()).toEqual(['Local', 'agy']);
-    await click(button(/^agy$/, root.querySelector('.studio-providers')!));
+    expect(providerButtons()).toEqual(['Local', 'Antigravity']);
+    await click(button(/^Antigravity$/, root.querySelector('.studio-providers')!));
     expect(currentEngines.provider).toBe('agy');
   });
 
@@ -723,7 +723,7 @@ describe('the Studio menu', () => {
     expect(trigger().querySelector('.studio-anchor-engine')!.textContent).toBe('Gemini 4 Neon');
     await openTutor();
 
-    expect(providerButtons()).toEqual(['Local', 'agy']);
+    expect(providerButtons()).toEqual(['Local', 'Antigravity']);
     const model = menu()!.querySelector<HTMLSelectElement>('select[aria-labelledby="studio-model-label"]')!;
     expect([...model.options].map((o) => o.textContent)).toEqual([
       'Gemini 4 Neon',
@@ -782,7 +782,7 @@ describe('the Studio menu', () => {
     call.mockResolvedValue({ state: 'up_to_date', currentVersion: '0.1.2' });
     await openMenu({ engines: fromAgyStatus(agyStatus({ offlineMode: true })) });
     await openTutor();
-    const agy = buttons(root.querySelector('.studio-providers')!).find((b) => b.textContent === 'agy')!;
+    const agy = buttons(root.querySelector('.studio-providers')!).find((b) => b.textContent === 'Antigravity')!;
     expect(agy.disabled).toBe(true);
     expect(agy.title).toContain('Strict Offline Mode');
     expect(menu()!.textContent).toContain('Cloud tutors are off');

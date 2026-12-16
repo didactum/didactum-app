@@ -122,7 +122,7 @@ export function aiStatus(status: OmlxStatus | null): { state: AiState; label: st
 }
 
 /** Messages written for a developer. A learner gets nothing from them. */
-const INTERNAL = /\bline \d+|\bcolumn \d+|json|serde|panicked|tool error|\bexpected\b|\btool turns\b|::|[{}<>]/i;
+const INTERNAL = /\bline \d+|\bcolumn \d+|json|serde|panicked|tool error|\bexpected\b|\btool turns\b|\boMLX returned\b|::|[{}<>]/i;
 
 /** A backend error worth showing, or nothing. Plain advice such as "sign in" passes through. */
 export const learnerError = (error: string | null | undefined): string => (error && !INTERNAL.test(error) ? error : '');

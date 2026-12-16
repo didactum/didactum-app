@@ -370,6 +370,7 @@ describe('SensoryPresence UI', () => {
           { id: 't1', name: 'create_slideshow', summary: '', running: true, ok: true, explainerId: null },
           { id: 't2', name: 'load_skill', summary: '', running: true, ok: true, explainerId: null },
           { id: 't3', name: 'save_learner_profile', summary: '', running: true, ok: true, explainerId: null },
+          { id: 't4', name: 'inspect_attachment', summary: '', running: true, ok: true, explainerId: null },
         ],
         error: null,
       },
@@ -420,8 +421,8 @@ describe('SensoryPresence UI', () => {
     expect(pills).toContain('Building a slide deck…');
     expect(pills).toContain('Loading a teaching skill…');
     expect(pills).toContain('Saving your learning profile…');
-    expect(pills.join(' ')).not.toContain('Running create_slideshow');
-    expect(pills.join(' ')).not.toContain('Running load_skill');
+    expect(pills).toContain('Reading your file…');
+    expect(pills.join(' ')).not.toContain('_');
   });
 
   it('replays a clicked moment screenshot in CastStage and fires 1-tap Ask Tutor about this moment', async () => {

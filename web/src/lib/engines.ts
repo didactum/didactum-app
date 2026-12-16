@@ -238,7 +238,7 @@ export async function activateLocalModel(opts: {
 export function cliLabel(engines: Engines | null): string | null {
   const cli = activeCli(engines);
   if (!cli) return null;
-  return cli.models.find((m) => m.id === cli.model)?.label || (engines!.provider === 'claude' ? 'Claude' : 'agy');
+  return cli.models.find((m) => m.id === cli.model)?.label || (engines!.provider === 'claude' ? 'Claude' : 'Antigravity');
 }
 
 /** What the tutor is called in copy: the CLI model's clean name, or the local model's family. */
