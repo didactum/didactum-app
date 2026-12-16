@@ -82,6 +82,56 @@ pub struct SyllabusSummary {
     pub topic_count: i64,
 }
 
+/// How much of one syllabus unit (or subject) the learner's library holds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoverageUnit {
+    pub name: String,
+    pub lesson_count: i64,
+    pub avg_mastery: f64,
+    pub due_cards: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoverageSubject {
+    pub name: String,
+    pub lesson_count: i64,
+    pub avg_mastery: f64,
+    pub due_cards: i64,
+    pub units: Vec<CoverageUnit>,
+    /// Names of units with no lesson yet.
+    pub uncovered: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyllabusCoverage {
+    pub syllabus_id: String,
+    pub syllabus_name: String,
+    pub unit_count: i64,
+    pub covered_count: i64,
+    pub subjects: Vec<CoverageSubject>,
+}
+
+#[derive(Default)]
+struct Tally {
+    lessons: i64,
+    mastery: f64,
+    due: i64,
+}
+
+impl Tally {
+    fn add(&mut self, mastery: f64, due: i64) {
+        self.lessons += 1;
+        self.mastery += mastery;
+        self.due += due;
+    }
+    fn avg(&self) -> f64 {
+        if self.lessons == 0 { 0.0 } else { self.mastery / self.lessons as f64 }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReclassifiedExplainer {
@@ -831,6 +881,92 @@ impl DidactumDb {
         })
     }
 
+    /// Per-subject and per-unit lesson counts, mastery, due cards and uncovered units of the
+    /// active syllabus, matched by name, code or alias. `None` when no syllabus is active.
+    pub fn syllabus_coverage(&self) -> Result<Option<SyllabusCoverage>, DbError> {
+        let Some(syllabus) = self.active_syllabus()? else { return Ok(None) };
+        let now = now_secs();
+        let rows: Vec<(String, Option<String>, f64, i64)> = self.read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT s.name, t.name, e.mastery_score,
+                        (SELECT COUNT(*) FROM flashcards f WHERE f.explainer_id = e.id AND f.due_at <= ?1)
+                 FROM explainers e
+                 JOIN subjects s ON s.id = e.subject_id
+                 LEFT JOIN topics t ON t.id = e.topic_id",
+            )?;
+            let rows = stmt
+                .query_map(params![now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })?;
+        let mut subjects_tally: Vec<Tally> = syllabus.subjects.iter().map(|_| Tally::default()).collect();
+        let mut units_tally: Vec<Vec<Tally>> = syllabus
+            .subjects
+            .iter()
+            .map(|s| s.topics.iter().map(|_| Tally::default()).collect())
+            .collect();
+        for (subject_name, topic_name, mastery, due) in rows {
+            let key = match_key(&subject_name);
+            let Some(si) = syllabus
+                .subjects
+                .iter()
+                .position(|s| names_match(&key, &s.name, &s.code, &s.aliases))
+            else {
+                continue;
+            };
+            subjects_tally[si].add(mastery, due);
+            if let Some(topic_name) = topic_name {
+                let tkey = match_key(&topic_name);
+                if let Some(ti) = syllabus.subjects[si]
+                    .topics
+                    .iter()
+                    .position(|t| names_match(&tkey, &t.name, &t.code, &t.aliases))
+                {
+                    units_tally[si][ti].add(mastery, due);
+                }
+            }
+        }
+        let mut unit_count = 0;
+        let mut covered_count = 0;
+        let subjects = syllabus
+            .subjects
+            .iter()
+            .enumerate()
+            .map(|(si, subject)| {
+                let units: Vec<CoverageUnit> = subject
+                    .topics
+                    .iter()
+                    .zip(&units_tally[si])
+                    .map(|(t, tally)| CoverageUnit {
+                        name: t.name.clone(),
+                        lesson_count: tally.lessons,
+                        avg_mastery: tally.avg(),
+                        due_cards: tally.due,
+                    })
+                    .collect();
+                unit_count += units.len() as i64;
+                covered_count += units.iter().filter(|u| u.lesson_count > 0).count() as i64;
+                let uncovered = units.iter().filter(|u| u.lesson_count == 0).map(|u| u.name.clone()).collect();
+                let tally = &subjects_tally[si];
+                CoverageSubject {
+                    name: subject.name.clone(),
+                    lesson_count: tally.lessons,
+                    avg_mastery: tally.avg(),
+                    due_cards: tally.due,
+                    units,
+                    uncovered,
+                }
+            })
+            .collect();
+        Ok(Some(SyllabusCoverage {
+            syllabus_id: syllabus.id,
+            syllabus_name: syllabus.name,
+            unit_count,
+            covered_count,
+            subjects,
+        }))
+    }
+
     /// Makes `id` the active syllabus; `None` switches enforcement off.
     pub fn set_active_syllabus(&self, id: Option<&str>) -> Result<Option<Syllabus>, DbError> {
         let id = id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
@@ -1273,6 +1409,26 @@ mod tests {
     fn placement(db: &DidactumDb, id: &str) -> (Option<String>, Option<String>) {
         let s = db.get_explainer(id).unwrap().summary;
         (s.subject_name, s.topic_name)
+    }
+
+    #[test]
+    fn coverage_counts_filed_lessons_and_lists_uncovered_units() {
+        let db = DidactumDb::open_in_memory().unwrap();
+        let before = db.syllabus_coverage().unwrap().expect("standard syllabus is active");
+        assert!(before.unit_count > 0);
+        assert_eq!(before.covered_count, 0);
+        let subject = before.subjects.iter().find(|s| !s.units.is_empty()).unwrap().clone();
+        let unit = subject.units[0].name.clone();
+        lesson(&db, "First lesson", Some(&subject.name), Some(&unit));
+        let after = db.syllabus_coverage().unwrap().unwrap();
+        let s = after.subjects.iter().find(|s| s.name == subject.name).unwrap();
+        assert_eq!(s.lesson_count, 1);
+        assert_eq!(s.units[0].lesson_count, 1);
+        assert!(!s.uncovered.contains(&unit));
+        assert_eq!(s.uncovered.len(), subject.units.len() - 1);
+        assert_eq!(after.covered_count, 1);
+        db.set_active_syllabus(None).unwrap();
+        assert!(db.syllabus_coverage().unwrap().is_none());
     }
 
     #[test]

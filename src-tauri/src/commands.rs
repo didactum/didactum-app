@@ -130,6 +130,7 @@ pub async fn dispatch_command(
 
         "syllabus_list" => cmd_syllabus_list(state),
         "syllabus_get_active" => to_json(state.db().active_syllabus()?),
+        "get_syllabus_coverage" => to_json(state.db().syllabus_coverage()?),
         "syllabus_set_active" => cmd_syllabus_set_active(state, args),
         "syllabus_import_text" => cmd_syllabus_import_text(state, args),
         "syllabus_import_file" => cmd_syllabus_import_file(state, args).await,
@@ -4321,6 +4322,11 @@ pub async fn delete_topic(
 #[tauri::command]
 pub async fn syllabus_list(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
     dispatch_command(&state, "syllabus_list", json!({})).await
+}
+
+#[tauri::command]
+pub async fn get_syllabus_coverage(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "get_syllabus_coverage", json!({})).await
 }
 
 #[tauri::command]
