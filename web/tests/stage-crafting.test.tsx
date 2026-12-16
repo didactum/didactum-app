@@ -389,6 +389,9 @@ describe('StageCraftingOverlay & ExplainerStage polish in App', () => {
 
     await act(() => void iframe!.dispatchEvent(new Event('load')));
     expect(iframe!.classList.contains('is-ready')).toBe(true);
+    // The stage header alone names the lesson.
+    expect(root.querySelector('.stage-head h1')!.textContent).toBe('Gravity & Orbits');
+    expect(root.querySelector('.titlebar-title')!.textContent).toBe('');
   });
 
   it('floats a non-blocking crafting pill over an already-open ExplainerStage during patch_explainer', async () => {

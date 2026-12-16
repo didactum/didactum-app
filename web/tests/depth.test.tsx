@@ -416,7 +416,7 @@ describe('nav rail & concept graph quiet craft', () => {
 });
 
 describe('explainer stage', () => {
-  it('lists linked concepts and its due cards in the meta line, and steps through them', async () => {
+  it('keeps one header with due cards and one jump, and the rest in the lesson menu', async () => {
     const link = (relation: string, title: string, id: string) => ({ sourceId: 'e1', targetId: id, targetSlug: id, targetTitle: title, targetKind: 'lesson', targetMastery: 0, relation });
     const detail = {
       id: 'e1', slug: 'waves', title: 'Waves', kind: 'lesson', difficulty: "intermediate", summary: '', subjectId: null, subjectName: null,
@@ -435,9 +435,18 @@ describe('explainer stage', () => {
       root,
     );
     await flush();
-    const chips = [...root.querySelectorAll<HTMLButtonElement>('.stage-meta .link-chip')];
-    expect(chips.map((c) => c.textContent)).toEqual(['← Prereq: Sine', 'Next: Fourier →', 'Related: Sound']);
-    await act(() => void chips[1]!.click());
+    expect(root.querySelector('.stage-meta')).toBeNull();
+    const chips = () => [...root.querySelectorAll<HTMLButtonElement>('.stage-head .link-chip')];
+    // Low mastery: the jump offered is back to the groundwork, and it is the only one.
+    expect(chips().map((c) => c.textContent)).toEqual(['← Prereq: Sine']);
+    await act(() => void chips()[0]!.click());
+    expect(props.onOpenLink).toHaveBeenCalledWith('e0');
+    expect(root.querySelector('[aria-label="Export offline .html"]')).toBeNull();
+    await act(() => void root.querySelector<HTMLButtonElement>('.organize-toggle')!.click());
+    expect(root.querySelector('.organize [aria-label="Export offline .html"]')).not.toBeNull();
+    const more = [...root.querySelectorAll<HTMLButtonElement>('.lesson-links .link-chip')];
+    expect(more.map((c) => c.textContent)).toEqual(['Next: Fourier →', 'Related: Sound']);
+    await act(() => void more[0]!.click());
     expect(props.onOpenLink).toHaveBeenCalledWith('e2');
     await act(() => void root.querySelector<HTMLButtonElement>('.review-pill')!.click());
     expect(props.onReview).toHaveBeenCalledWith('e1');
@@ -461,7 +470,8 @@ describe('explainer stage', () => {
       root,
     );
     await flush();
-    const stepper = root.querySelector<HTMLElement>('.version-stepper')!;
+    await act(() => void root.querySelector<HTMLButtonElement>('.organize-toggle')!.click());
+    const stepper = root.querySelector<HTMLElement>('.organize .version-stepper')!;
     expect(stepper.title).toBe('added plot');
     const [back, forward] = [...stepper.querySelectorAll<HTMLButtonElement>('button')];
     expect(forward!.disabled).toBe(true);

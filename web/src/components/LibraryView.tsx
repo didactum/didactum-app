@@ -1,12 +1,12 @@
 import { useEffect, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
 import { type MessageKey, t, tn } from '../i18n';
-import { isFading, type LibrarySort, percent, relativeTime, searchQuery, sortExplainers } from '../lib/format';
+import { isFading, kindLabel, type LibrarySort, percent, relativeTime, searchQuery, sortExplainers } from '../lib/format';
 import type { ExplainerDetail, ExplainerSummary, Misconception, PracticeItem, SearchQuery, Subject } from '../types';
 import { Icon } from './Icons';
 import { type LibraryFilter, subjectColor } from './NavRail';
 import { SyllabusModal } from './SyllabusModal';
-import { EmptyState, KindBadge, MasteryRing, notify, SubjectPill } from './ui';
+import { EmptyState, MasteryRing, notify, SubjectPill } from './ui';
 
 /** One bar for what the shelf holds: each tab is a library view. */
 const KIND_TABS: [LibraryFilter['view'], MessageKey][] = [
@@ -102,7 +102,6 @@ function Card({
         </h2>
         {item.summary && <span class="card-summary" dir="auto">{item.summary}</span>}
         <div class="card-foot">
-          {showKind && <KindBadge kind={item.kind} />}
           {item.dueCards > 0 && (
             <button
               type="button"
@@ -115,11 +114,14 @@ function Card({
               {t('nav.cardsDue', { cards: tn('count.card', item.dueCards) })}
             </button>
           )}
-          {fading && <span class="badge">{t('library.fading')}</span>}
-          <span class="card-when">
-            {item.lastStudiedAt
-              ? t('library.studiedWhen', { when: relativeTime(item.lastStudiedAt) })
-              : relativeTime(item.updatedAt)}
+          <span class="card-meta">
+            {showKind && `${kindLabel(item.kind)} · `}
+            {fading && `${t('library.fading')} · `}
+            <span class="card-when">
+              {item.lastStudiedAt
+                ? t('library.studiedWhen', { when: relativeTime(item.lastStudiedAt) })
+                : relativeTime(item.updatedAt)}
+            </span>
           </span>
         </div>
       </article>

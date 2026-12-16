@@ -974,7 +974,7 @@ function Studio(props: StudioProps) {
       <header class="titlebar" data-tauri-drag-region>
         <IconButton icon="sidebar" label={t('app.toggleSidebar')} onClick={() => setRailCollapsed(!railCollapsed)} />
         <p class="titlebar-title" data-tauri-drag-region dir="auto">
-          {mode === 'review' ? t('app.review') : mode === 'graph' ? t('app.conceptGraph') : (onStage?.title ?? t('app.studio'))}
+          {mode === 'review' ? t('app.review') : mode === 'graph' ? t('app.conceptGraph') : target ? null : t('app.studio')}
         </p>
         {cast?.running && !viewingCastStage && (
           <button

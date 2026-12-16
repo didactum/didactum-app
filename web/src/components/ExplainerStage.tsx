@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preac
 import { call, errorText, subscribeEvents } from '../api';
 import { createExplainerHost, type DeckState, type ExplainerHost, type Shortcut, type StageContext } from '../channel';
 import { t, tn } from '../i18n';
-import { difficultyLabel, learnerError } from '../lib/format';
+import { learnerError } from '../lib/format';
 import { downloadText } from '../lib/files';
 import { setStageFocus } from '../lib/stageFocus';
 import { reportExplainer } from '../lib/telemetry';
@@ -10,13 +10,19 @@ import type { ExplainerDetail, ExplainerLink, Misconception, Showing, Skin, Subj
 import { Icon } from './Icons';
 import { OrganizePopover } from './OrganizePopover';
 import { StageCraftingOverlay, type StageCraftingState } from './StageCraftingOverlay';
-import { IconButton, KindBadge, MasteryRing, notify } from './ui';
+import { IconButton, MasteryRing, notify } from './ui';
 
 /** Never add allow-same-origin: the explainer is generated code. */
 const linkLabel = (link: ExplainerLink) =>
   t(link.relation === 'prerequisite' ? 'stage.linkPrereq' : link.relation === 'next_step' ? 'stage.linkNext' : 'stage.linkRelated', {
     title: link.targetTitle,
   });
+
+/** The one step worth offering: onward once the lesson is learned, back to the groundwork until then. */
+function primaryJump(detail: ExplainerDetail): ExplainerLink | undefined {
+  const order = detail.masteryScore >= 0.7 ? ['next_step', 'prerequisite'] : ['prerequisite', 'next_step'];
+  return order.map((relation) => detail.links.find((l) => l.relation === relation)).find(Boolean);
+}
 
 const SANDBOX = 'allow-scripts allow-forms allow-modals allow-downloads';
 const ZOOM_STEPS = [0.75, 0.85, 1, 1.15, 1.3, 1.5] as const;
@@ -294,6 +300,14 @@ export function ExplainerStage(props: ExplainerStageProps) {
   };
 
   const shownVersion = version ?? detail?.currentVersion;
+  const jump = detail ? primaryJump(detail) : undefined;
+  const moreLinks = detail?.links.filter((l) => l !== jump) ?? [];
+  const trigger = useRef<HTMLSpanElement>(null);
+  const closeMenu = () => {
+    // Keyboard users return to where they were; a click elsewhere keeps its own focus.
+    if (trigger.current?.contains(document.activeElement)) trigger.current.querySelector('button')?.focus();
+    setOrganizing(false);
+  };
 
   return (
     <section class="stage" aria-label={t('stage.label')}>
@@ -320,49 +334,109 @@ export function ExplainerStage(props: ExplainerStageProps) {
         <div class="stage-actions">
           {detail && (
             <>
-              {detail.versions.length > 1 && (
-                <VersionStepper
-                  versions={detail.versions}
-                  shown={shownVersion ?? detail.currentVersion}
-                  current={detail.currentVersion}
-                  onPick={(chosen) => setVersion(chosen === detail.currentVersion ? undefined : chosen)}
-                />
+              {detail.dueCards > 0 && (
+                <button type="button" class="badge due review-pill" onClick={() => props.onReview(detail.id)}>
+                  {t('library.review', { cards: tn('count.card', detail.dueCards) })}
+                </button>
               )}
-              <IconButton icon="pin" label={detail.pinned ? t('stage.unpin') : t('stage.pin')} pressed={detail.pinned} onClick={() => void togglePin()} />
-              <IconButton icon="download" label={t('stage.export')} onClick={() => void exportHtml()} />
-              <IconButton icon="reload" label={t('stage.restart')} onClick={() => setReload((n) => n + 1)} />
-              <div class="stage-zoom" role="group" aria-label={t('stage.zoomReset')}>
-                <button
-                  type="button"
-                  class="icon-button stage-zoom-btn"
-                  aria-label={t('stage.zoomOut')}
-                  title={t('stage.zoomOut')}
-                  disabled={zoomIdx <= 0}
-                  onClick={() => setZoomIdx((i) => Math.max(0, i - 1))}
-                >
-                  −
+              {traps > 0 && (
+                <button type="button" class="badge due review-pill" onClick={() => props.onReview(detail.id, Date.now())}>
+                  {t('trap.open', { n: traps })}
                 </button>
-                <button
-                  type="button"
-                  class="stage-zoom-pct"
-                  aria-label={t('stage.zoomReset')}
-                  title={t('stage.zoomReset')}
-                  disabled={zoomIdx === DEFAULT_ZOOM_IDX}
-                  onClick={() => setZoomIdx(DEFAULT_ZOOM_IDX)}
-                >
-                  {Math.round(zoom * 100)}%
+              )}
+              {jump && (
+                <button type="button" class="tag link-chip stage-jump" dir="auto" title={linkLabel(jump)} onClick={() => props.onOpenLink(jump.targetId)}>
+                  {linkLabel(jump)}
                 </button>
-                <button
-                  type="button"
-                  class="icon-button stage-zoom-btn"
-                  aria-label={t('stage.zoomIn')}
-                  title={t('stage.zoomIn')}
-                  disabled={zoomIdx >= ZOOM_STEPS.length - 1}
-                  onClick={() => setZoomIdx((i) => Math.min(ZOOM_STEPS.length - 1, i + 1))}
-                >
-                  +
-                </button>
-              </div>
+              )}
+              <span class="organize-anchor" ref={trigger}>
+                <IconButton
+                  icon="tag"
+                  label={t('stage.organize')}
+                  class="organize-toggle"
+                  pressed={organizing}
+                  onClick={() => setOrganizing(!organizing)}
+                />
+                {organizing && (
+                  <OrganizePopover
+                    explainer={detail}
+                    subjects={props.subjects}
+                    onClose={closeMenu}
+                    onSaved={(next) => {
+                      adopt(next);
+                      props.onLibraryChanged();
+                    }}
+                    onDeleted={() => {
+                      props.onLibraryChanged();
+                      props.onClose();
+                    }}
+                  >
+                    <div class="lesson-tools">
+                      <MasteryRing score={detail.masteryScore} size={28} />
+                      {detail.versions.length > 1 && (
+                        <VersionStepper
+                          versions={detail.versions}
+                          shown={shownVersion ?? detail.currentVersion}
+                          current={detail.currentVersion}
+                          onPick={(chosen) => setVersion(chosen === detail.currentVersion ? undefined : chosen)}
+                        />
+                      )}
+                      <span class="lesson-tools-gap" />
+                      <IconButton icon="pin" label={detail.pinned ? t('stage.unpin') : t('stage.pin')} pressed={detail.pinned} onClick={() => void togglePin()} />
+                      <IconButton icon="download" label={t('stage.export')} onClick={() => void exportHtml()} />
+                      <IconButton
+                        icon="reload"
+                        label={t('stage.restart')}
+                        onClick={() => {
+                          setReload((n) => n + 1);
+                          closeMenu();
+                        }}
+                      />
+                      <div class="stage-zoom" role="group" aria-label={t('stage.zoomReset')}>
+                        <button
+                          type="button"
+                          class="icon-button stage-zoom-btn"
+                          aria-label={t('stage.zoomOut')}
+                          title={t('stage.zoomOut')}
+                          disabled={zoomIdx <= 0}
+                          onClick={() => setZoomIdx((i) => Math.max(0, i - 1))}
+                        >
+                          −
+                        </button>
+                        <button
+                          type="button"
+                          class="stage-zoom-pct"
+                          aria-label={t('stage.zoomReset')}
+                          title={t('stage.zoomReset')}
+                          disabled={zoomIdx === DEFAULT_ZOOM_IDX}
+                          onClick={() => setZoomIdx(DEFAULT_ZOOM_IDX)}
+                        >
+                          {Math.round(zoom * 100)}%
+                        </button>
+                        <button
+                          type="button"
+                          class="icon-button stage-zoom-btn"
+                          aria-label={t('stage.zoomIn')}
+                          title={t('stage.zoomIn')}
+                          disabled={zoomIdx >= ZOOM_STEPS.length - 1}
+                          onClick={() => setZoomIdx((i) => Math.min(ZOOM_STEPS.length - 1, i + 1))}
+                        >
+                          +
+                        </button>
+                      </div>
+                    </div>
+                    {moreLinks.length > 0 && (
+                      <div class="lesson-links">
+                        {moreLinks.map((l) => (
+                          <button key={`${l.targetId}-${l.relation}`} type="button" class="tag link-chip" dir="auto" onClick={() => props.onOpenLink(l.targetId)}>
+                            {linkLabel(l)}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </OrganizePopover>
+                )}
+              </span>
             </>
           )}
           <IconButton
@@ -374,55 +448,6 @@ export function ExplainerStage(props: ExplainerStageProps) {
           <IconButton icon="close" label={t('stage.close')} onClick={props.onClose} />
         </div>
       </header>
-
-      {detail && (
-        <div class="stage-meta">
-          <MasteryRing score={detail.masteryScore} size={28} />
-          <KindBadge kind={detail.kind} />
-          <span class="badge">{difficultyLabel(detail.difficulty)}</span>
-          {detail.tags.map((tag) => (
-            <span key={tag} class="tag">
-              #{tag}
-            </span>
-          ))}
-          {detail.dueCards > 0 && (
-            <button type="button" class="badge due review-pill" onClick={() => props.onReview(detail.id)}>
-              {t('library.review', { cards: tn('count.card', detail.dueCards) })}
-            </button>
-          )}
-          {traps > 0 && (
-            <button type="button" class="badge due review-pill" onClick={() => props.onReview(detail.id, Date.now())}>
-              {t('trap.open', { n: traps })}
-            </button>
-          )}
-          {detail.links.map((link) => (
-            <button key={`${link.targetId}-${link.relation}`} type="button" class="tag link-chip" dir="auto" onClick={() => props.onOpenLink(link.targetId)}>
-              {linkLabel(link)}
-            </button>
-          ))}
-          <span class="organize-anchor">
-            <button type="button" class="button ghost small" aria-expanded={organizing} onClick={() => setOrganizing(!organizing)}>
-              <Icon name="tag" size={13} />
-              {t('stage.organize')}
-            </button>
-            {organizing && (
-              <OrganizePopover
-                explainer={detail}
-                subjects={props.subjects}
-                onClose={() => setOrganizing(false)}
-                onSaved={(next) => {
-                  adopt(next);
-                  props.onLibraryChanged();
-                }}
-                onDeleted={() => {
-                  props.onLibraryChanged();
-                  props.onClose();
-                }}
-              />
-            )}
-          </span>
-        </div>
-      )}
 
       {fault && detail && (
         <div class="notice glitch" role="alert">
