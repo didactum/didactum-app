@@ -1,15 +1,19 @@
-//! Small HTTP/1.1 client on hyper + rustls (ring). One connection per request:
-//! the callers make a handful of requests, not a stream of them.
+//! Small HTTP/1.1 client on hyper + rustls (ring). One process-wide connection pool, so
+//! repeat requests to a host skip the TCP and TLS handshakes.
 
 use std::future::Future;
 use std::path::Path;
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use http::{header, Method, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
-use hyper_util::rt::TokioIo;
+use hyper_util::client::legacy::connect::{Connected, Connection};
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -22,6 +26,7 @@ use crate::error::{OmlxError, Result};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_REDIRECTS: usize = 10;
 const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
 const USER_AGENT: &str = "didactum";
@@ -416,34 +421,66 @@ pub(crate) async fn send(request: Request<'_>) -> Result<Response> {
     Err(OmlxError::Unavailable("too many redirects".into()))
 }
 
-async fn send_once(
-    request: &Request<'_>,
-    target: &Target,
-    bearer: Option<&str>,
-) -> Result<Response> {
-    let unreachable = |e: &dyn std::fmt::Display| {
-        OmlxError::Unavailable(format!("cannot reach {}: {e}", target.authority))
-    };
-    let tcp = timeout(
-        CONNECT_TIMEOUT,
-        TcpStream::connect((target.host.as_str(), target.port)),
-    )
-    .await
-    .map_err(|e| unreachable(&e))?
-    .map_err(|e| unreachable(&e))?;
+trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
-    if !target.secure {
-        return exchange(tcp, request, target, bearer).await;
+impl Connection for Box<dyn Io> {
+    fn connected(&self) -> Connected {
+        Connected::new()
     }
-    let name = ServerName::try_from(target.host.clone()).map_err(|e| unreachable(&e))?;
-    let tls = tls_connector()?
-        .connect(name, tcp)
-        .await
-        .map_err(|e| unreachable(&e))?;
-    exchange(tls, request, target, bearer).await
 }
 
+type ConnectError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Dials plain TCP or TLS for the pool. The URL is already parsed and vetted by [`send`].
+#[derive(Clone)]
+struct Connector;
+
+impl tower_service::Service<Uri> for Connector {
+    type Response = TokioIo<Box<dyn Io>>;
+    type Error = ConnectError;
+    type Future =
+        Pin<Box<dyn Future<Output = std::result::Result<Self::Response, ConnectError>> + Send>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<std::result::Result<(), ConnectError>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        Box::pin(async move {
+            let target = parse(&uri.to_string())?;
+            let tcp = timeout(
+                CONNECT_TIMEOUT,
+                TcpStream::connect((target.host.as_str(), target.port)),
+            )
+            .await??;
+            let stream: Box<dyn Io> = if target.secure {
+                let name = ServerName::try_from(target.host.clone())?;
+                Box::new(tls_connector()?.connect(name, tcp).await?)
+            } else {
+                Box::new(tcp)
+            };
+            Ok(TokioIo::new(stream))
+        })
+    }
+}
+
+fn client() -> &'static Client<Connector, Full<Bytes>> {
+    static CLIENT: OnceLock<Client<Connector, Full<Bytes>>> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        Client::builder(TokioExecutor::new())
+            .pool_timer(TokioTimer::new())
+            .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+            .build(Connector)
+    })
+}
+
+/// Root certificates are loaded once per process.
 fn tls_connector() -> Result<TlsConnector> {
+    static TLS: OnceLock<TlsConnector> = OnceLock::new();
+    if let Some(connector) = TLS.get() {
+        return Ok(connector.clone());
+    }
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let config =
@@ -452,32 +489,23 @@ fn tls_connector() -> Result<TlsConnector> {
             .map_err(|e| OmlxError::Internal(format!("TLS setup: {e}")))?
             .with_root_certificates(roots)
             .with_no_client_auth();
-    Ok(TlsConnector::from(Arc::new(config)))
+    Ok(TLS
+        .get_or_init(|| TlsConnector::from(Arc::new(config)))
+        .clone())
 }
 
-async fn exchange<S>(
-    stream: S,
+async fn send_once(
     request: &Request<'_>,
     target: &Target,
     bearer: Option<&str>,
-) -> Result<Response>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let failed = |e: hyper::Error| {
-        OmlxError::Unavailable(format!("request to {} failed: {e}", target.authority))
-    };
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-        .await
-        .map_err(failed)?;
-    tokio::spawn(async move {
-        // Errors surface through the body or the response future.
-        let _ = connection.await;
-    });
-
+) -> Result<Response> {
+    let scheme = if target.secure { "https" } else { "http" };
     let mut builder = http::Request::builder()
         .method(request.method.clone())
-        .uri(&target.path_and_query)
+        .uri(format!(
+            "{scheme}://{}{}",
+            target.authority, target.path_and_query
+        ))
         .header(header::HOST, &target.authority)
         .header(header::USER_AGENT, USER_AGENT)
         .header(header::ACCEPT, "application/json, */*");
@@ -498,10 +526,20 @@ where
         .body(Full::new(body))
         .map_err(|e| OmlxError::InvalidInput(format!("bad request: {e}")))?;
 
-    let (parts, body) = sender
-        .send_request(message)
+    let (parts, body) = client()
+        .request(message)
         .await
-        .map_err(failed)?
+        .map_err(|e| {
+            let mut cause: &dyn std::error::Error = &e;
+            while let Some(source) = cause.source() {
+                cause = source;
+            }
+            OmlxError::Unavailable(if e.is_connect() {
+                format!("cannot reach {}: {cause}", target.authority)
+            } else {
+                format!("request to {} failed: {cause}", target.authority)
+            })
+        })?
         .into_parts();
     Ok(Response {
         status: parts.status,
@@ -836,6 +874,32 @@ mod tests {
             !cross.to_ascii_lowercase().contains("authorization:"),
             "bearer leaked across authorities: {cross}"
         );
+    }
+
+    #[tokio::test]
+    async fn repeat_calls_to_one_server_share_a_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            // One connection only: a second dial would never be answered.
+            let (mut stream, _) = listener.accept().await.unwrap();
+            while !read_request_head(&mut stream).await.is_empty() {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                    .await;
+            }
+        });
+        let server = Server {
+            base_url: format!("http://{addr}"),
+            api_key: None,
+        };
+        for _ in 0..2 {
+            let (status, _) = server
+                .call_within(Method::GET, "/health", None, Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert_eq!(status, 200);
+        }
     }
 
     #[tokio::test]

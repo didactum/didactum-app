@@ -9,6 +9,8 @@ use std::time::Duration;
 
 use http::Method;
 use serde_json::Value;
+use tokio::task::JoinSet;
+use tokio::time::{timeout_at, Instant};
 
 use crate::http::Server;
 
@@ -92,29 +94,59 @@ pub async fn discover_running_omlx() -> Option<DiscoveredServer> {
     probe_candidates(&candidates).await
 }
 
-/// Probe a list of candidate endpoints in priority order, returning the first
-/// one that proves itself to be an oMLX / OpenAI-compatible model server.
+/// Probe every candidate at once under one [`PROBE_TIMEOUT`], returning the first in
+/// priority (list) order that proves itself to be an oMLX / OpenAI-compatible model server.
 pub async fn probe_candidates(candidates: &[DiscoveryCandidate]) -> Option<DiscoveredServer> {
-    for cand in candidates {
-        let base_url = normalize_base_url(&cand.base_url);
-        if base_url.is_empty() {
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let mut probes = JoinSet::new();
+    for (rank, candidate) in candidates.iter().cloned().enumerate() {
+        probes.spawn(async move { (rank, probe_candidate(candidate, deadline).await) });
+    }
+    // `None` while a probe is still running.
+    let mut outcomes: Vec<Option<Option<DiscoveredServer>>> = vec![None; candidates.len()];
+    let mut next = 0;
+    while let Some(joined) = probes.join_next().await {
+        let Ok((rank, outcome)) = joined else {
             continue;
-        }
-        let server = Server {
-            base_url: base_url.clone(),
-            api_key: cand.api_keys.first().cloned(),
         };
-        if let Some(version) = probe_omlx_endpoint(&server).await {
-            let api_key = accepted_api_key(&base_url, &cand.api_keys).await;
-            return Some(DiscoveredServer {
-                base_url,
-                api_key,
-                source: cand.source.clone(),
-                version,
-            });
+        outcomes[rank] = Some(outcome);
+        // Answer as soon as every higher-priority candidate has been ruled out.
+        while let Some(Some(outcome)) = outcomes.get(next) {
+            if let Some(found) = outcome {
+                return Some(found.clone());
+            }
+            next += 1;
         }
     }
     None
+}
+
+async fn probe_candidate(
+    candidate: DiscoveryCandidate,
+    deadline: Instant,
+) -> Option<DiscoveredServer> {
+    let base_url = normalize_base_url(&candidate.base_url);
+    if base_url.is_empty() {
+        return None;
+    }
+    let server = Server {
+        base_url: base_url.clone(),
+        api_key: candidate.api_keys.first().cloned(),
+    };
+    let version = timeout_at(deadline, probe_omlx_endpoint(&server))
+        .await
+        .ok()
+        .flatten()?;
+    // A server already recognized is kept even if checking its keys runs out of time.
+    let api_key = timeout_at(deadline, accepted_api_key(&base_url, &candidate.api_keys))
+        .await
+        .unwrap_or_else(|_| candidate.api_keys.first().cloned());
+    Some(DiscoveredServer {
+        base_url,
+        api_key,
+        source: candidate.source,
+        version,
+    })
 }
 
 /// The first of `keys` (then no key at all) that `/v1/models` does not refuse.
@@ -478,6 +510,35 @@ mod tests {
         .await
         .expect("generic ok + OpenAI /v1/models list must match");
         assert_eq!(fallback.source, "openai-fallback");
+    }
+
+    #[tokio::test]
+    async fn stalled_ports_share_one_timeout_window_and_keep_priority() {
+        let mut held = Vec::new();
+        let mut candidates = Vec::new();
+        for rank in 0..3 {
+            // Bound but never accepted: the connection opens and nothing answers.
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            held.push(listener);
+            candidates.push(DiscoveryCandidate {
+                base_url: format!("http://127.0.0.1:{port}"),
+                api_keys: Vec::new(),
+                source: format!("stalled {rank}"),
+            });
+        }
+        let port = spawn_one_shot_http(vec![("/health", 200, r#"{"status":"healthy"}"#)]).await;
+        candidates.push(DiscoveryCandidate {
+            base_url: format!("http://127.0.0.1:{port}"),
+            api_keys: Vec::new(),
+            source: "healthy".to_string(),
+        });
+
+        let started = Instant::now();
+        let found = probe_candidates(&candidates).await.expect("healthy port");
+        let elapsed = started.elapsed();
+        assert_eq!(found.source, "healthy");
+        assert!(elapsed <= Duration::from_millis(750), "{elapsed:?}");
     }
 
     #[test]

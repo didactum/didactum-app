@@ -7,6 +7,7 @@ use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -365,6 +366,10 @@ struct Inner {
     state: Mutex<State>,
     /// Serialises start and restart. `stop` never waits for it.
     lifecycle: tokio::sync::Mutex<()>,
+    /// Held while [`OmlxSupervisor::refresh_health`] probes; the value is the last probe's result.
+    health_flight: tokio::sync::Mutex<Option<HealthFlight>>,
+    /// Probes finished so far.
+    health_epoch: AtomicU64,
     downloads: Mutex<HashSet<String>>,
     fault_observer: Mutex<Option<FaultObserver>>,
     log_ring: Arc<LogRing>,
@@ -395,6 +400,18 @@ pub struct OmlxSupervisor {
     heal_policy: HealPolicy,
 }
 
+/// What a health probe was asked about; callers asking the same thing share one probe.
+#[derive(Clone, PartialEq, Eq)]
+struct HealthKey {
+    generation: u64,
+    server: Option<(String, Option<String>)>,
+}
+
+struct HealthFlight {
+    key: HealthKey,
+    status: OmlxStatus,
+}
+
 enum Health {
     Ready {
         default_model: Option<String>,
@@ -407,6 +424,11 @@ enum Health {
 impl OmlxSupervisor {
     pub fn new(config: OmlxConfig) -> Self {
         let hardware = probe_hardware(&config.models_dir);
+        Self::with_hardware(config, hardware)
+    }
+
+    /// [`Self::new`] for a caller that has already probed this Mac, off the async runtime.
+    pub fn with_hardware(config: OmlxConfig, hardware: HardwareProfile) -> Self {
         let state = State {
             offline_mode: config.offline_mode,
             ..State::default()
@@ -417,6 +439,8 @@ impl OmlxSupervisor {
                 hardware,
                 state: Mutex::new(state),
                 lifecycle: tokio::sync::Mutex::new(()),
+                health_flight: tokio::sync::Mutex::new(None),
+                health_epoch: AtomicU64::new(0),
                 downloads: Mutex::new(HashSet::new()),
                 fault_observer: Mutex::new(None),
                 log_ring: Arc::new(LogRing::new()),
@@ -1163,8 +1187,32 @@ impl OmlxSupervisor {
         true
     }
 
-    /// Probe `/health` and update the state.
+    /// Probe `/health` and update the state. Callers that overlap share one probe.
     pub async fn refresh_health(&self) -> OmlxStatus {
+        // Read on its own line: the state lock must be free again for `server()`.
+        let generation = self.state().generation;
+        let key = HealthKey {
+            generation,
+            server: self.server().map(|s| (s.base_url, s.api_key)),
+        };
+        let seen = self.inner.health_epoch.load(AtomicOrdering::SeqCst);
+        let mut flight = self.inner.health_flight.lock().await;
+        if self.inner.health_epoch.load(AtomicOrdering::SeqCst) != seen {
+            if let Some(last) = flight.as_ref().filter(|last| last.key == key) {
+                return last.status.clone();
+            }
+        }
+        let status = self.probe_health().await;
+        *flight = Some(HealthFlight {
+            key,
+            status: status.clone(),
+        });
+        self.inner.health_epoch.fetch_add(1, AtomicOrdering::SeqCst);
+        status
+    }
+
+    /// An unshared probe, for callers that just changed what the server holds.
+    async fn probe_health(&self) -> OmlxStatus {
         self.reap();
         if self.inner.config.auto_discover
             && self.external_url().is_none()
@@ -1289,7 +1337,7 @@ impl OmlxSupervisor {
         if was_running {
             self.start().await?;
             if let Some(model) = prev_model {
-                let current = self.refresh_health().await;
+                let current = self.probe_health().await;
                 let present = current.loaded_models.iter().any(|m| m == &model)
                     || scan_models_dir(&self.inner.config.models_dir)
                         .iter()
@@ -1302,7 +1350,7 @@ impl OmlxSupervisor {
             }
         }
 
-        Ok(self.refresh_health().await)
+        Ok(self.probe_health().await)
     }
 
     async fn shut_down(&self, process: ManagedProcess) -> Result<()> {
@@ -1574,7 +1622,7 @@ impl OmlxSupervisor {
             } else {
                 self.state().active_model = Some(model_id.to_string());
             }
-            return Ok(self.refresh_health().await);
+            return Ok(self.probe_health().await);
         }
         unreachable!("set_active_model always returns within two attempts")
     }

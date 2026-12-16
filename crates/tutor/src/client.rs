@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use http::{header, Method, Request, StatusCode};
@@ -8,7 +8,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
-use hyper_util::rt::TokioExecutor;
+use hyper_util::rt::{TokioExecutor, TokioTimer};
 use protocol::constants::omlx_defaults;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -458,6 +458,21 @@ pub fn http_status_of(err: &TutorError) -> Option<u16> {
         .ok()
 }
 
+/// One pool for every client, so a new turn reuses the previous turn's connection.
+fn shared_http() -> Client<HttpConnector, Full<Bytes>> {
+    static HTTP: OnceLock<Client<HttpConnector, Full<Bytes>>> = OnceLock::new();
+    HTTP.get_or_init(|| {
+        let mut connector = HttpConnector::new();
+        connector.set_nodelay(true);
+        connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
+        Client::builder(TokioExecutor::new())
+            .pool_timer(TokioTimer::new())
+            .pool_idle_timeout(Duration::from_secs(30))
+            .build(connector)
+    })
+    .clone()
+}
+
 #[derive(Clone)]
 pub struct InklingClient {
     config: InklingClientConfig,
@@ -466,11 +481,10 @@ pub struct InklingClient {
 
 impl InklingClient {
     pub fn new(config: InklingClientConfig) -> Self {
-        let mut connector = HttpConnector::new();
-        connector.set_nodelay(true);
-        connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
-        let http = Client::builder(TokioExecutor::new()).build(connector);
-        Self { config, http }
+        Self {
+            config,
+            http: shared_http(),
+        }
     }
 
     pub fn config(&self) -> &InklingClientConfig {
