@@ -304,6 +304,8 @@ export const en = {
   'graph.drawing': 'Drawing your concepts…',
   'graph.empty': 'No concepts yet',
   'graph.emptyHint': 'As {tutor} builds lessons and links them, your map of ideas grows here.',
+  'graph.askPrompt': 'Help me understand “{title}” and how it connects to what I already know.',
+  'graph.askTutor': 'Ask {tutor}',
   'graph.node': '{title}, {subject}, mastery {value}%',
 
   'airdrop.photo': 'Photo',

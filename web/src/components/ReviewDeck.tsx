@@ -46,17 +46,14 @@ interface UndoEntry {
   wasNewMiss: boolean;
 }
 
-export function ReviewDeck(props: {
+export interface ReviewScope {
   subjectSlug?: string;
   topicId?: string;
   explainerId?: string;
-  tutorName: string;
-  onExit: () => void;
-  onOpenExplainer: (id: string) => void;
-  /** Stuck on a card: hand its front and back to the tutor, against its own lesson. */
-  onAskTutor: (card: Flashcard, prompt?: string) => void;
-  onRated: () => void;
-}) {
+}
+
+/** The learner's place in a review: held by the app so it outlives the deck's own mount. */
+export function useReviewSession(scope: ReviewScope, enabled = true) {
   const [queue, setQueue] = useState<Flashcard[] | null>(null);
   const [done, setDone] = useState(0);
   const [lapses, setLapses] = useState(0);
@@ -65,13 +62,12 @@ export function ReviewDeck(props: {
   const [history, setHistory] = useState<UndoEntry[]>([]);
   const [flipped, setFlipped] = useState(false);
   const [hinted, setHinted] = useState(false);
-  const [saving, setSaving] = useState(false);
   const [next, setNext] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
-  const root = useRef<HTMLElement>(null);
 
   useEffect(() => {
+    if (!enabled) return;
     let stale = false;
     setError(null);
     setQueue(null);
@@ -83,7 +79,7 @@ export function ReviewDeck(props: {
     setFlipped(false);
     setHinted(false);
     setNext('');
-    const { subjectSlug, topicId, explainerId } = props;
+    const { subjectSlug, topicId, explainerId } = scope;
     call<Flashcard[]>('list_due_flashcards', { subjectSlug, topicId, explainerId, limit: 200 }).then(
       // A backend that does not narrow by lesson still must not show another lesson's cards.
       (cards) => !stale && setQueue(explainerId ? cards.filter((c) => c.explainerId === explainerId) : cards),
@@ -92,7 +88,36 @@ export function ReviewDeck(props: {
     return () => {
       stale = true;
     };
-  }, [props.subjectSlug, props.topicId, props.explainerId, attempt]);
+  }, [enabled, scope.subjectSlug, scope.topicId, scope.explainerId, attempt]);
+
+  return {
+    queue, setQueue, done, setDone, lapses, setLapses, misses, setMisses, missedCards, setMissedCards,
+    history, setHistory, flipped, setFlipped, hinted, setHinted, next, setNext, error, attempt, setAttempt,
+  };
+}
+
+export type ReviewSession = ReturnType<typeof useReviewSession>;
+
+export function ReviewDeck(props: {
+  subjectSlug?: string;
+  topicId?: string;
+  explainerId?: string;
+  /** Hoisted session; the deck keeps its own when none is given. */
+  session?: ReviewSession;
+  tutorName: string;
+  onExit: () => void;
+  onOpenExplainer: (id: string) => void;
+  /** Stuck on a card: hand its front and back to the tutor, against its own lesson. */
+  onAskTutor: (card: Flashcard, prompt?: string) => void;
+  onRated: () => void;
+}) {
+  const own = useReviewSession(props, !props.session);
+  const {
+    queue, setQueue, done, setDone, lapses, setLapses, misses, setMisses, missedCards, setMissedCards,
+    history, setHistory, flipped, setFlipped, hinted, setHinted, next, setNext, error, setAttempt,
+  } = props.session ?? own;
+  const [saving, setSaving] = useState(false);
+  const root = useRef<HTMLElement>(null);
 
   useEffect(() => root.current?.focus(), []);
 

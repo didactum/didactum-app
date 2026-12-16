@@ -293,6 +293,8 @@ export const ru: Messages = {
   'graph.drawing': 'Рисую ваши понятия…',
   'graph.empty': 'Понятий пока нет',
   'graph.emptyHint': 'По мере того как {tutor} создаёт и связывает уроки, здесь растёт ваша карта идей.',
+  'graph.askPrompt': 'Помоги понять «{title}» и как это связано с тем, что я уже знаю.',
+  'graph.askTutor': 'Спросить {tutor}',
   'graph.node': '{title}, {subject}, освоение {value} %',
 
   'airdrop.photo': 'Фото',

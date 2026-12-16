@@ -291,6 +291,8 @@ export const ja: Messages = {
   'graph.drawing': '概念を描いています…',
   'graph.empty': '概念はまだありません',
   'graph.emptyHint': '{tutor} がレッスンを作ってつなげるほど、あなたのアイデアマップがここに広がります。',
+  'graph.askPrompt': '「{title}」と、既に知っていることとのつながりを理解させて。',
+  'graph.askTutor': '{tutor}に聞く',
   'graph.node': '{title}、{subject}、習熟度 {value}%',
 
   'airdrop.photo': '写真',

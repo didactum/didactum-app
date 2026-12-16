@@ -291,6 +291,8 @@ export const zhHans: Messages = {
   'graph.drawing': '正在绘制你的概念…',
   'graph.empty': '还没有概念',
   'graph.emptyHint': '随着 {tutor} 制作并关联课程，你的知识地图会在这里不断生长。',
+  'graph.askPrompt': '帮我理解“{title}”，以及它与我已掌握内容的联系。',
+  'graph.askTutor': '问 {tutor}',
   'graph.node': '{title}，{subject}，掌握度 {value}%',
 
   'airdrop.photo': '照片',

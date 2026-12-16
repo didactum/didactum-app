@@ -1318,3 +1318,11 @@ dialog::backdrop {
 .deck-meta {
   flex-wrap: wrap;
 }
+
+.graph-selection {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 8px 24px;
+  color: var(--ink-muted);
+}
