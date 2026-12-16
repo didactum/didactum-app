@@ -222,6 +222,14 @@ pub fn frontier_starter(title: &str) -> String {
     format!("I have {title} down. Show me the next idea that builds on it.")
 }
 
+/// A wrong belief seen this many times is worth a repair session of its own.
+pub const REPAIR_AT: i64 = 2;
+
+/// The prompt the Repair Lab leaves for a belief that keeps coming back.
+pub fn repair_starter(concept: &str, wrong_belief: &str) -> String {
+    format!("/teach-back {concept}: I keep thinking \"{wrong_belief}\". Test me until it sticks.")
+}
+
 /// The JSON a hint is stored as; the web reads `prompt`.
 pub fn hint_json(kind: &str, prompt: &str, now_secs: i64) -> String {
     serde_json::json!({ "kind": kind, "prompt": prompt, "at": now_secs }).to_string()

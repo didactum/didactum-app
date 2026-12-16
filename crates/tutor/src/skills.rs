@@ -744,7 +744,7 @@ mod tests {
             hot_skills.iter().map(|s| s.id.as_str()).collect::<Vec<_>>()
         );
 
-        for expected_id in ["lesson", "visual-explainer", "interactive-lab", "slideshow", "slide-to-lesson", "learning-game"] {
+        for expected_id in ["lesson", "visual-explainer", "interactive-lab", "slideshow", "slide-to-lesson", "learning-game", "teach-back"] {
             let spec = registry
                 .find(expected_id)
                 .unwrap_or_else(|| panic!("expected hot skill '{expected_id}' to be loaded"));
@@ -815,6 +815,13 @@ mod tests {
             "expected 'lesson' to activate for lesson prompt, got {:?}",
             lesson_hits
         );
+
+        let teach_back: Vec<&str> = registry
+            .match_message("/teach-back Heat: I keep thinking cold flows in")
+            .into_iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(teach_back.first(), Some(&"teach-back"), "got {teach_back:?}");
 
         let lab_hits: Vec<&str> = registry
             .match_message("build an animated mini-video simulation of orbits")
