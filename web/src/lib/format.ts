@@ -26,11 +26,23 @@ export function relativeTime(seconds: number | null, now = Date.now() / 1000): s
   return new Date(seconds * 1000).toLocaleDateString(getLocale(), { month: 'short', day: 'numeric' });
 }
 
-export type LibrarySort = 'recent' | 'mastery' | 'due';
+export type LibrarySort = 'recent' | 'mastery' | 'due' | 'fading';
 
-export function sortExplainers(items: ExplainerSummary[], sort: LibrarySort): ExplainerSummary[] {
+/** A lesson is slipping when recall is low or its latest quiz missed something. */
+export const isFading = (recall: number | undefined, missed: boolean): boolean =>
+  missed || (recall !== undefined && recall < 0.7);
+
+export function sortExplainers(
+  items: ExplainerSummary[],
+  sort: LibrarySort,
+  recall: Record<string, number> = {},
+  missed: ReadonlySet<string> = new Set(),
+): ExplainerSummary[] {
   const copy = [...items];
+  const rank = (item: ExplainerSummary) => Number(isFading(recall[item.id], missed.has(item.id)));
   if (sort === 'mastery') copy.sort((a, b) => a.masteryScore - b.masteryScore || b.updatedAt - a.updatedAt);
+  else if (sort === 'fading')
+    copy.sort((a, b) => rank(b) - rank(a) || (recall[a.id] ?? 2) - (recall[b.id] ?? 2) || b.updatedAt - a.updatedAt);
   else if (sort === 'due') copy.sort((a, b) => b.dueCards - a.dueCards || b.updatedAt - a.updatedAt);
   else copy.sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt);
   return copy;

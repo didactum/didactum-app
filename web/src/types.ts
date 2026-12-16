@@ -130,6 +130,11 @@ export interface Flashcard {
   lastReviewedAt: number | null;
 }
 
+/** A card in an off-schedule drill; a `missed:` id is a quiz concept with no card to rate. */
+export interface PracticeItem extends Flashcard {
+  missed: boolean;
+}
+
 export interface FlashcardSnapshot {
   cardId: string;
   explainerId: string;

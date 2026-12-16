@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
 import { type MessageKey, t, tn } from '../i18n';
 import { Markdown } from '../lib/markdown';
-import type { Flashcard, FlashcardRating, FlashcardSnapshot } from '../types';
+import type { Flashcard, FlashcardRating, FlashcardSnapshot, PracticeItem } from '../types';
 import { Icon } from './Icons';
 import { EmptyState, notify, Progress } from './ui';
 
@@ -47,6 +47,14 @@ function speak(text: string) {
 const typing = (target: EventTarget | null) =>
   target instanceof HTMLElement && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName));
 
+/** A drill has no schedule to tune: the card was recalled or it was not. */
+const PRACTICE_RATINGS: [FlashcardRating, MessageKey][] = [
+  ['again', 'rate.again'],
+  ['good', 'review.gotIt'],
+];
+
+const isConcept = (card: Flashcard) => card.id.startsWith('missed:');
+
 interface UndoEntry {
   card: Flashcard;
   rating: FlashcardRating;
@@ -73,6 +81,7 @@ export function useReviewSession(scope: ReviewScope, enabled = true) {
   const [next, setNext] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
+  const [practice, setPractice] = useState(false);
 
   useEffect(() => {
     if (!enabled) return;
@@ -87,6 +96,7 @@ export function useReviewSession(scope: ReviewScope, enabled = true) {
     setFlipped(false);
     setHinted(false);
     setNext('');
+    setPractice(false);
     const { subjectSlug, topicId, explainerId } = scope;
     call<Flashcard[]>('list_due_flashcards', { subjectSlug, topicId, explainerId, limit: 200 }).then(
       // A backend that does not narrow by lesson still must not show another lesson's cards.
@@ -101,6 +111,7 @@ export function useReviewSession(scope: ReviewScope, enabled = true) {
   return {
     queue, setQueue, done, setDone, lapses, setLapses, misses, setMisses, missedCards, setMissedCards,
     history, setHistory, flipped, setFlipped, hinted, setHinted, next, setNext, error, attempt, setAttempt,
+    practice, setPractice,
   };
 }
 
@@ -122,11 +133,12 @@ export function ReviewDeck(props: {
   const own = useReviewSession(props, !props.session);
   const {
     queue, setQueue, done, setDone, lapses, setLapses, misses, setMisses, missedCards, setMissedCards,
-    history, setHistory, flipped, setFlipped, hinted, setHinted, next, setNext, error, setAttempt,
+    history, setHistory, flipped, setFlipped, hinted, setHinted, next, setNext, error, setAttempt, practice, setPractice,
   } = props.session ?? own;
   const [saving, setSaving] = useState(false);
   const [recalling, setRecalling] = useState(false);
   const [typed, setTyped] = useState('');
+  const [offer, setOffer] = useState<Flashcard[]>([]);
   const root = useRef<HTMLElement>(null);
 
   useEffect(() => root.current?.focus(), []);
@@ -136,6 +148,29 @@ export function ReviewDeck(props: {
     setRecalling(false);
     setTyped('');
   }, [card?.id]);
+  const cleared = queue?.length === 0;
+  const { subjectSlug, topicId, explainerId } = props;
+  useEffect(() => {
+    setOffer([]);
+    if (!cleared) return;
+    let stale = false;
+    // A failed read leaves the finished deck as it is.
+    call<PracticeItem[]>('list_practice_candidates', { subjectSlug, topicId, explainerId }).then(
+      (items) => !stale && Array.isArray(items) && setOffer(items),
+      () => {},
+    );
+    return () => {
+      stale = true;
+    };
+  }, [cleared, subjectSlug, topicId, explainerId]);
+  const front = card && (isConcept(card) ? t('review.explainConcept', { concept: card.front }) : card.front);
+  const back = card && (card.back || t('review.checkLesson'));
+  const ratings = practice ? PRACTICE_RATINGS : RATINGS;
+  const askTutor = () => {
+    if (!card) return;
+    if (isConcept(card)) props.onAskTutor(card, t('review.conceptPrompt', { concept: card.front }));
+    else props.onAskTutor(card);
+  };
   const lastUndo = history[history.length - 1];
   const cardMisses = card ? (misses[card.id] ?? 0) : 0;
 
@@ -143,10 +178,11 @@ export function ReviewDeck(props: {
     if (!card || saving) return;
     setSaving(true);
     try {
-      const { card: updated, prior } = await call<{ card?: Flashcard; prior?: FlashcardSnapshot }>('rate_flashcard', {
-        cardId: card.id,
-        rating,
-      });
+      // A drill never pushes a card further out early; only forgetting is recorded.
+      const persists = !practice || (rating === 'again' && !isConcept(card));
+      const { card: updated, prior }: { card?: Flashcard; prior?: FlashcardSnapshot } = persists
+        ? await call<{ card?: Flashcard; prior?: FlashcardSnapshot }>('rate_flashcard', { cardId: card.id, rating })
+        : {};
       const nextCard = updated ?? card;
       const wasNewMiss = rating === 'again' && !missedCards.some((c) => c.id === card.id);
       setHistory((h) => [...h, { card, rating, prior, wasNewMiss }]);
@@ -168,7 +204,7 @@ export function ReviewDeck(props: {
       setNext(
         rating === 'again'
           ? t('review.comesBack')
-          : updated
+          : updated && !practice
             ? t('review.nextIn', { days: tn('count.day', updated.intervalDays) })
             : '',
       );
@@ -234,9 +270,8 @@ export function ReviewDeck(props: {
     }
   };
 
-  const drillMissed = () => {
-    if (missedCards.length === 0) return;
-    setQueue(missedCards);
+  const restart = (cards: Flashcard[]) => {
+    setQueue(cards);
     setDone(0);
     setLapses(0);
     setMisses({});
@@ -248,6 +283,15 @@ export function ReviewDeck(props: {
     setTyped('');
     setNext('');
     root.current?.focus();
+  };
+
+  const drillMissed = () => {
+    if (missedCards.length > 0) restart(missedCards);
+  };
+
+  const startPractice = () => {
+    setPractice(true);
+    restart(offer);
   };
 
   const keys = useRef<(event: KeyboardEvent) => void>(() => {});
@@ -275,13 +319,13 @@ export function ReviewDeck(props: {
       event.preventDefault();
       setRecalling(true);
     } else if (key === 's') {
-      speak(flipped ? card.back : card.front);
+      speak((flipped ? back : front)!);
     } else if (key === 'a') {
-      props.onAskTutor(card);
+      askTutor();
     } else if (key === 'h' && card.hint) {
       setHinted(true);
-    } else if (flipped && /^[1-4]$/.test(event.key)) {
-      void rate(RATINGS[Number(event.key) - 1]![0]);
+    } else if (flipped && ratings[Number(event.key) - 1]) {
+      void rate(ratings[Number(event.key) - 1]![0]);
     }
   };
   useEffect(() => {
@@ -295,7 +339,7 @@ export function ReviewDeck(props: {
   return (
     <section ref={root} class="review" aria-label={t('review.label')} tabIndex={-1}>
       <header class="review-head">
-        <h1>{t('app.review')}</h1>
+        <h1>{t(practice ? 'review.practiceTitle' : 'app.review')}</h1>
         {total > 0 && <Progress value={(done / total) * 100} label={t('review.progress', { done, total })} />}
         {total > 0 && (
           <span class="review-count">
@@ -326,7 +370,7 @@ export function ReviewDeck(props: {
             <path class="chalk-stroke late" pathLength={1} d="M28 126c48-9 101-9 146-2" />
             <path class="chalk-dust" d="M34 38v12M28 44h12M171 74v10M166 79h10M44 98v6M41 101h6" />
           </svg>
-          <h2>{t(done > 0 ? 'review.clear' : 'review.nothingDue')}</h2>
+          <h2>{t(practice ? 'review.practiceDone' : done > 0 ? 'review.clear' : 'review.nothingDue')}</h2>
           <p>
             {done > 0
               ? lapses
@@ -335,7 +379,12 @@ export function ReviewDeck(props: {
               : t('review.resting')}
           </p>
           <div class="row">
-            <button type="button" class="button primary" onClick={props.onExit}>
+            {!practice && offer.length > 0 && (
+              <button type="button" class="button primary" onClick={startPractice}>
+                {t('review.practice')}
+              </button>
+            )}
+            <button type="button" class={`button ${!practice && offer.length > 0 ? '' : 'primary'}`} onClick={props.onExit}>
               {t('review.back')}
             </button>
             {lapses > 0 && missedCards.length > 0 && (
@@ -360,11 +409,11 @@ export function ReviewDeck(props: {
             onClick={() => setFlipped(!flipped)}
           >
             <span class="face front" aria-hidden={flipped}>
-              <Markdown text={card.front} />
+              <Markdown text={front!} />
               {hinted && card.hint && <span class="hint">{card.hint}</span>}
             </span>
             <span class="face back" aria-hidden={!flipped}>
-              <Markdown text={card.back} />
+              <Markdown text={back!} />
               {typed.trim() && <span class="hint">{typed}</span>}
             </span>
           </button>
@@ -373,10 +422,10 @@ export function ReviewDeck(props: {
               <Icon name="link" size={13} />
               {card.explainerTitle ?? t('review.openSource')}
             </button>
-            <button type="button" class="link" onClick={() => props.onAskTutor(card)}>
+            <button type="button" class="link" onClick={askTutor}>
               {t('review.askTutor', { tutor: props.tutorName })} <kbd>A</kbd>
             </button>
-            <button type="button" class="link" onClick={() => speak(flipped ? card.back : card.front)}>
+            <button type="button" class="link" onClick={() => speak((flipped ? back : front)!)}>
               {t('review.speak')} <kbd>S</kbd>
             </button>
             {card.hint && !flipped && !hinted && (
@@ -407,11 +456,11 @@ export function ReviewDeck(props: {
           )}
           {flipped ? (
             <div class="rating-bar" role="group" aria-label={t('review.howWell')}>
-              {RATINGS.map(([rating, label], i) => (
+              {ratings.map(([rating, label], i) => (
                 <button key={rating} type="button" class={`rate rate-${rating}`} disabled={saving} onClick={() => void rate(rating)}>
                   <kbd>{i + 1}</kbd>
                   {t(label)}
-                  <span class="rate-next">· {intervalLabel(sm2Interval(card, rating), rating)}</span>
+                  {!practice && <span class="rate-next">· {intervalLabel(sm2Interval(card, rating), rating)}</span>}
                 </button>
               ))}
             </div>

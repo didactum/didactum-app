@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
 import { type MessageKey, t, tn } from '../i18n';
-import { type LibrarySort, percent, relativeTime, searchQuery, sortExplainers } from '../lib/format';
-import type { ExplainerDetail, ExplainerSummary, SearchQuery, Subject } from '../types';
+import { isFading, type LibrarySort, percent, relativeTime, searchQuery, sortExplainers } from '../lib/format';
+import type { ExplainerDetail, ExplainerSummary, PracticeItem, SearchQuery, Subject } from '../types';
 import { Icon } from './Icons';
 import { type LibraryFilter, subjectColor } from './NavRail';
 import { SyllabusModal } from './SyllabusModal';
@@ -21,6 +21,7 @@ const SORTS: [LibrarySort, MessageKey][] = [
   ['recent', 'library.recent'],
   ['mastery', 'library.mastery'],
   ['due', 'library.dueCards'],
+  ['fading', 'library.fading'],
 ];
 
 const KIND_VIEWS = ['lesson', 'quiz', 'flashcards'] as const;
@@ -56,9 +57,9 @@ function Card({
   onOpen,
   onReview,
   onTogglePin,
-  recall,
+  fading,
 }: {
-  recall?: number;
+  fading: boolean;
   item: ExplainerSummary;
   showKind: boolean;
   pinning: boolean;
@@ -114,7 +115,7 @@ function Card({
               {t('nav.cardsDue', { cards: tn('count.card', item.dueCards) })}
             </button>
           )}
-          {recall !== undefined && recall < 0.7 && <span class="badge">{t('library.fading')}</span>}
+          {fading && <span class="badge">{t('library.fading')}</span>}
           <span class="card-when">
             {item.lastStudiedAt
               ? t('library.studiedWhen', { when: relativeTime(item.lastStudiedAt) })
@@ -145,6 +146,7 @@ export function LibraryView(props: {
   const [retry, setRetry] = useState(0);
   const [syllabusOpen, setSyllabusOpen] = useState(false);
   const [recall, setRecall] = useState<Record<string, number>>({});
+  const [missed, setMissed] = useState<ReadonlySet<string>>(new Set());
   const [pinningId, setPinningId] = useState<string | null>(null);
   const fixedKind = KIND_VIEWS.some((k) => k === filter.view);
 
@@ -171,6 +173,11 @@ export function LibraryView(props: {
       (map) => !stale && setRecall(map),
       () => {},
     );
+    call<PracticeItem[]>('list_practice_candidates', { limit: 500 }).then(
+      (list) =>
+        !stale && Array.isArray(list) && setMissed(new Set(list.filter((x) => x.missed).map((x) => x.explainerId))),
+      () => {},
+    );
     return () => {
       stale = true;
     };
@@ -181,6 +188,8 @@ export function LibraryView(props: {
   const shown = sortExplainers(
     (items ?? []).filter((item) => filter.view !== 'weak' || item.masteryScore < 0.6),
     sort,
+    recall,
+    missed,
   );
   const topic = subject?.topics.find((x) => x.id === filter.topicId);
   const seed =
@@ -360,7 +369,7 @@ export function LibraryView(props: {
               item={item}
               showKind={!fixedKind}
               pinning={pinningId === item.id}
-              recall={recall[item.id]}
+              fading={isFading(recall[item.id], missed.has(item.id))}
               onOpen={props.onOpen}
               onReview={(explainerId) => props.onReview({ explainerId })}
               onTogglePin={(it) => void togglePin(it)}
