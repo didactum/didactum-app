@@ -196,6 +196,7 @@ async fn process(state: &Arc<AppState>, job: Job) {
                 None => {}
             }
             weave_related(&db, &explainer_id);
+            repair_lab(&db, &explainer_id);
             sweep(&db);
         }
         Job::Lapse { explainer_id, front, back } => {
@@ -332,6 +333,17 @@ async fn model_cards(state: &Arc<AppState>, title: &str, missed: &[String], text
 }
 
 /// A strong quiz: link the best next lesson, or leave a prompt that asks for one.
+/// Repair Lab: a wrong belief the learner keeps repeating on this lesson replaces the hint with a
+/// teach-back session aimed at that belief. Zero-model; the most repeated belief wins.
+fn repair_lab(db: &DidactumDb, explainer_id: &str) {
+    let Ok(open) = db.list_open_misconceptions(Some(explainer_id)) else {
+        return;
+    };
+    if let Some(m) = open.iter().find(|m| m.hits >= steward::REPAIR_AT) {
+        store_hint(db, &m.explainer_id, "repair", &steward::repair_starter(&m.concept, &m.wrong_belief));
+    }
+}
+
 fn frontier(db: &DidactumDb, explainer_id: &str) {
     let Ok(detail) = db.get_explainer(explainer_id) else {
         return;

@@ -108,6 +108,7 @@ impl TutorHost for MockHost {
                     total_quizzes_taken: 1,
                 }),
                 syllabus: None,
+                active_misconceptions: Vec::new(),
             })
         })
     }

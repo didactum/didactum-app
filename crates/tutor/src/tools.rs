@@ -30,6 +30,9 @@ pub struct LibraryOutline {
     /// The active canonical syllabus lessons must be filed under; `None` when switched off.
     #[serde(default)]
     pub syllabus: Option<SyllabusOutline>,
+    /// Open wrong beliefs, most repeated first; the prompt lists them as `[ACTIVE MISCONCEPTIONS]`.
+    #[serde(default)]
+    pub active_misconceptions: Vec<ActiveMisconception>,
 }
 
 /// The names the tutor may file under: the active syllabus' subjects and their units.
@@ -200,6 +203,28 @@ pub struct LogMasteryRequest {
     pub mastery_score: f64,
     pub notes: Option<String>,
     pub missed_concepts: Vec<String>,
+    /// Wrong beliefs the learner showed, each with the correction that repaired it. Persisted by the host.
+    #[serde(default)]
+    pub misconceptions: Vec<MisconceptionNote>,
+}
+
+/// One wrong belief the tutor saw, as `log_mastery` carries it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MisconceptionNote {
+    pub concept: String,
+    pub wrong_belief: String,
+    pub correction: String,
+}
+
+/// An open wrong belief as the system prompt lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveMisconception {
+    pub concept: String,
+    pub wrong_belief: String,
+    pub correction: String,
+    pub hits: i64,
 }
 
 /// What `save_learner_profile` carries: the three SETUP answers plus any bracket the learner
@@ -477,6 +502,7 @@ pub const TOOL_CREATE_FLASHCARDS: &str = "create_flashcards";
 pub const TOOL_CREATE_QUIZ: &str = "create_quiz";
 pub const TOOL_CREATE_SLIDESHOW: &str = "create_slideshow";
 pub const TOOL_GET_EXPLAINER: &str = "get_explainer";
+pub const TOOL_INSPECT_ATTACHMENT: &str = "inspect_attachment";
 pub const TOOL_LINK_CONCEPTS: &str = "link_concepts";
 pub const TOOL_LOAD_SKILL: &str = "load_skill";
 pub const TOOL_LOG_MASTERY: &str = "log_mastery";
@@ -491,7 +517,7 @@ pub const SLIDESHOW_TAG: &str = "slideshow";
 /// The most slides one `create_slideshow` call compiles.
 pub const MAX_SLIDES: usize = 40;
 
-/// Return all 12 Didactum tutor tool definitions in deterministic alphabetical order
+/// Return all 13 Didactum tutor tool definitions in deterministic alphabetical order
 /// with canonical sorted JSON schema keys for maximum oMLX SSD KV prefix cache hits.
 pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
     let skill_ids: Vec<&str> = std::iter::once("list").chain(all_skills().iter().map(|s| s.id)).collect();
@@ -736,6 +762,21 @@ pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
             }),
         ),
         ToolDefinition::function(
+            TOOL_INSPECT_ATTACHMENT,
+            "Read more of a file the learner attached this turn: a page range of a PDF, or lines matching a query. Use it when the inline excerpt is cut off or you need an exact quote.",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": [],
+                "properties": {
+                    "filename": { "type": "string", "description": "Attachment name; defaults to the first attachment." },
+                    "page_from": { "type": "integer", "minimum": 1 },
+                    "page_to": { "type": "integer", "minimum": 1 },
+                    "query": { "type": "string", "description": "Return the lines that contain this text, with context." }
+                }
+            }),
+        ),
+        ToolDefinition::function(
             TOOL_LINK_CONCEPTS,
             "Create a directed pedagogical relationship between two explainers in the knowledge graph.",
             json!({
@@ -779,6 +820,20 @@ pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
                         "minimum": 0.0,
                         "maximum": 1.0,
                         "description": "Mastery score between 0.0 (unfamiliar) and 1.0 (mastered)."
+                    },
+                    "misconceptions": {
+                        "type": "array",
+                        "description": "Wrong beliefs the learner showed, each with the correction that fixed it. Stored and raised again on later turns.",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["concept", "wrong_belief", "correction"],
+                            "properties": {
+                                "concept": { "type": "string" },
+                                "correction": { "type": "string" },
+                                "wrong_belief": { "type": "string" }
+                            }
+                        }
                     },
                     "missed_concepts": {
                         "type": "array",
@@ -2193,6 +2248,83 @@ pub fn parse_get_explainer_args(args: &Value) -> Result<String, String> {
         .to_string())
 }
 
+/// Largest slice of an attachment one `inspect_attachment` call returns.
+const INSPECT_ATTACHMENT_MAX_CHARS: usize = 6000;
+
+/// Answers `inspect_attachment` from the turn's already-extracted attachments. Pages come from
+/// the `--- Page N ---` markers the PDF extractor writes; `query` returns matching lines.
+pub fn inspect_attachment(attachments: &[crate::media::ProcessedAttachment], args: &Value) -> Result<Value, String> {
+    if attachments.is_empty() {
+        return Err("The learner attached no files this turn.".to_string());
+    }
+    let wanted = optional_trimmed(args, "filename");
+    let att = match &wanted {
+        Some(name) => attachments
+            .iter()
+            .find(|a| a.filename.eq_ignore_ascii_case(name))
+            .ok_or_else(|| {
+                let names: Vec<&str> = attachments.iter().map(|a| a.filename.as_str()).collect();
+                format!("No attachment named '{name}'. Attached: {}.", names.join(", "))
+            })?,
+        None => &attachments[0],
+    };
+    let text = att.extracted_text.as_deref().unwrap_or("").trim();
+    if text.is_empty() {
+        return Err(format!("'{}' has no readable text. Ask the learner to describe it or resend a clearer copy.", att.filename));
+    }
+    let page_from = args.get("page_from").and_then(Value::as_u64);
+    let page_to = args.get("page_to").and_then(Value::as_u64);
+    let query = optional_trimmed(args, "query").map(|q| q.to_lowercase());
+
+    let mut body = if page_from.is_some() || page_to.is_some() {
+        let from = page_from.unwrap_or(1);
+        let to = page_to.unwrap_or(u64::MAX).max(from);
+        let mut keep = false;
+        let mut out = Vec::new();
+        for line in text.lines() {
+            if let Some(n) = line
+                .strip_prefix("--- Page ")
+                .and_then(|r| r.strip_suffix(" ---"))
+                .and_then(|n| n.trim().parse::<u64>().ok())
+            {
+                keep = n >= from && n <= to;
+            }
+            if keep {
+                out.push(line);
+            }
+        }
+        if out.is_empty() {
+            return Err(format!("'{}' has no text on those pages.", att.filename));
+        }
+        out.join("\n")
+    } else {
+        text.to_string()
+    };
+    if let Some(q) = &query {
+        let lines: Vec<&str> = body.lines().collect();
+        let mut hits = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            if line.to_lowercase().contains(q.as_str()) {
+                let lo = i.saturating_sub(1);
+                let hi = (i + 2).min(lines.len());
+                hits.push(lines[lo..hi].join("\n"));
+            }
+        }
+        if hits.is_empty() {
+            return Err(format!("No line in '{}' contains '{q}'.", att.filename));
+        }
+        body = hits.join("\n...\n");
+    }
+    let total = body.chars().count();
+    let clipped: String = body.chars().take(INSPECT_ATTACHMENT_MAX_CHARS).collect();
+    Ok(json!({
+        "ok": true,
+        "filename": att.filename,
+        "text": clipped,
+        "truncated": total > INSPECT_ATTACHMENT_MAX_CHARS,
+    }))
+}
+
 pub fn parse_log_mastery_args(args: &Value) -> Result<LogMasteryRequest, String> {
     let explainer_id = required_nonempty_alias(args, &["explainer_id", "explainerId", "id"])?
         .trim()
@@ -2220,11 +2352,35 @@ pub fn parse_log_mastery_args(args: &Value) -> Result<LogMasteryRequest, String>
         })
         .unwrap_or_default();
 
+    let misconceptions = args
+        .get("misconceptions")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    let field = |keys: &[&str]| {
+                        keys.iter()
+                            .find_map(|k| v.get(*k).and_then(Value::as_str))
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                    };
+                    Some(MisconceptionNote {
+                        concept: field(&["concept"])?,
+                        wrong_belief: field(&["wrong_belief", "wrongBelief"])?,
+                        correction: field(&["correction"])?,
+                    })
+                })
+                .take(8)
+                .collect()
+        })
+        .unwrap_or_default();
+
     Ok(LogMasteryRequest {
         explainer_id,
         mastery_score: normalize_mastery_score(score),
         notes: optional_trimmed(args, "notes"),
         missed_concepts,
+        misconceptions,
     })
 }
 
@@ -2401,9 +2557,9 @@ mod tests {
     use protocol::locale::{resolve_locale, DEFAULT_LOCALE};
 
     #[test]
-    fn twelve_tool_schemas_are_sorted_and_complete() {
+    fn thirteen_tool_schemas_are_sorted_and_complete() {
         let defs = tutor_tool_definitions();
-        assert_eq!(defs.len(), 12);
+        assert_eq!(defs.len(), 13);
         let names: Vec<&str> = defs.iter().map(|d| d.function.name.as_str()).collect();
         assert_eq!(
             names,
@@ -2413,6 +2569,7 @@ mod tests {
                 "create_quiz",
                 "create_slideshow",
                 "get_explainer",
+                "inspect_attachment",
                 "link_concepts",
                 "load_skill",
                 "log_mastery",
@@ -2540,6 +2697,39 @@ mod tests {
         let (req, warnings) = parse_create_explainer_args(&wrapped).unwrap();
         assert!(req.html.contains(r#"[{"answer":1,"concept":"","explanation":"","options":["a","b"],"q":"Q?"}]"#));
         assert!(!warnings.is_empty());
+    }
+
+    #[test]
+    fn log_mastery_carries_misconceptions_and_inspect_attachment_pages_through() {
+        let req = parse_log_mastery_args(&json!({
+            "explainer_id": "e1", "mastery_score": 0.4,
+            "misconceptions": [
+                {"concept": "Heat", "wrong_belief": "cold flows in", "correction": "heat flows out"},
+                {"concept": "", "wrong_belief": "x", "correction": "y"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(req.misconceptions.len(), 1, "an entry missing a field is dropped");
+        assert_eq!(req.misconceptions[0].wrong_belief, "cold flows in");
+
+        let att = crate::media::ProcessedAttachment {
+            filename: "notes.pdf".into(),
+            mime_type: "application/pdf".into(),
+            kind: crate::media::AttachmentKind::Pdf,
+            sha256: String::new(),
+            byte_size: 1,
+            extracted_text: Some("--- Page 1 ---\nalpha\n--- Page 2 ---\nbeta gamma\n--- Page 3 ---\ndelta".into()),
+            page_count: Some(3),
+            image_data_uris: vec![],
+            normalized_bytes: None,
+        };
+        let page2 = inspect_attachment(std::slice::from_ref(&att), &json!({"page_from": 2, "page_to": 2})).unwrap();
+        let text = page2["text"].as_str().unwrap();
+        assert!(text.contains("beta") && !text.contains("alpha") && !text.contains("delta"));
+        let hit = inspect_attachment(std::slice::from_ref(&att), &json!({"query": "GAMMA"})).unwrap();
+        assert!(hit["text"].as_str().unwrap().contains("beta gamma"));
+        assert!(inspect_attachment(&[], &json!({})).is_err());
+        assert!(inspect_attachment(std::slice::from_ref(&att), &json!({"filename": "other.pdf"})).is_err());
     }
 
     #[test]
