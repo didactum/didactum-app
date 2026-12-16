@@ -74,6 +74,15 @@ function protocolConstants() {
   };
 }
 
+/** `tag -> bundle` for the elements the kit loads on demand, from constants.rs. */
+function lazyElements() {
+  const rust = readFileSync(join(ROOT, 'crates', 'protocol', 'src', 'constants.rs'), 'utf8');
+  const table = /LAZY_ELEMENTS: [^=]*= &\[([\s\S]*?)\n\];/.exec(rust)?.[1];
+  const rows = [...(table ?? '').matchAll(/\("([\w-]+)", "(\w+)"\)/g)];
+  if (!rows.length || rows.length !== table.split('(').length - 1) throw new Error('constants.rs: unreadable LAZY_ELEMENTS');
+  return Object.fromEntries(rows.map(([, tag, bundle]) => [tag, bundle]));
+}
+
 /** The study-material rows of the file registry in constants.rs. */
 function studyFiles() {
   const rust = readFileSync(join(ROOT, 'crates', 'protocol', 'src', 'constants.rs'), 'utf8');
@@ -112,7 +121,8 @@ function main() {
   writeFileSync(join(ROOT, 'runtime', 'src', 'brand.generated.ts'), brandTs);
   writeFileSync(
     join(ROOT, 'runtime', 'src', 'protocol.generated.ts'),
-    generatedTs('crates/protocol/src/constants.rs', 'PROTOCOL', protocolConstants()),
+    generatedTs('crates/protocol/src/constants.rs', 'PROTOCOL', protocolConstants()) +
+      `export const LAZY_ELEMENTS: Readonly<Record<string, string>> = ${JSON.stringify(lazyElements(), null, 2)};\n`,
   );
 
   run(process.execPath, ['build.mjs'], join(ROOT, 'runtime'));

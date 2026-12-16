@@ -12,6 +12,8 @@ export interface IframeBootstrap {
   /** BCP 47 language tag, when the app set one. */
   locale?: string;
   dir?: 'ltr' | 'rtl';
+  /** An exported file: no app behind the page, the store lives in `localStorage`. */
+  offline?: boolean;
 }
 
 export type ProgressReport =

@@ -189,7 +189,7 @@ function mountScratchpad(host: HTMLElement): void {
     paint();
   }, { 'aria-label': kitText('tryAgain') });
   // The tutor reads the working: the ink goes along as a small picture.
-  const ask = btn(kitText('ask'), 'dk-button', () => {
+  const ask = btn(kitText('ask'), 'dk-button dk-ask', () => {
     if (!strokes.length) return;
     const context: Record<string, unknown> = { strokes: strokes.length };
     const image = canvas.toDataURL?.('image/png') ?? '';

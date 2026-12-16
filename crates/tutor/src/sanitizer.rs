@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 
 use protocol::validation::slugify;
 
-use crate::tools::escape_script_json;
+use protocol::escape::escape_script_json;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
