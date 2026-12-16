@@ -10,18 +10,16 @@
 //!   `step_type == "tool"` event).
 
 use std::collections::HashMap;
-use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use protocol::{ApiError, ErrorCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tutor::{
-    CancelToken, ExternalDelta, PromptTokensDetails, StreamTiming, StreamUsage, TutorError,
+    CancelToken, ExternalDelta, PromptTokensDetails, StreamTiming, StreamUsage,
 };
 
 pub use crate::cli_sandbox::{
@@ -31,7 +29,7 @@ pub use crate::cli_sandbox::{
     resolve_exec_target, valid_efforts_vec, ResolvedExec, DEFAULT_EFFORT, VALID_EFFORTS,
 };
 use crate::cli_sandbox::{
-    build_contained_command, is_cached_binary_alive, kill_and_reap,
+    CliChatError, CliProvider, build_contained_command, is_cached_binary_alive, kill_and_reap,
     probe_binary_with, SeatbeltSpec, TempWorkDir,
     ABSENT_CACHE_TTL,
 };
@@ -207,57 +205,6 @@ pub struct AgyChatResponse {
     pub reasoning: Option<String>,
     pub usage: AgyUsage,
     pub timing: StreamTiming,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AgyChatError {
-    OfflineBlocked,
-    NotInstalled,
-    InvalidInput(String),
-    SecurityViolation { tool_name: String },
-    Cancelled,
-    SpawnFailed(String),
-    ProcessFailed(String),
-}
-
-impl fmt::Display for AgyChatError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::OfflineBlocked => write!(f, "{OFFLINE_FORBIDDEN_MSG}"),
-            Self::NotInstalled => write!(f, "The agy CLI is not installed on this Mac."),
-            Self::InvalidInput(msg) => write!(f, "invalid agy input: {msg}"),
-            Self::SecurityViolation { tool_name } => write!(
-                f,
-                "Kiosk safety blocked an unexpected host tool call ('{tool_name}') from agy and terminated the turn."
-            ),
-            Self::Cancelled => write!(f, "tutor turn cancelled"),
-            Self::SpawnFailed(msg) => write!(f, "failed to launch agy: {msg}"),
-            Self::ProcessFailed(msg) => write!(f, "agy failed: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for AgyChatError {}
-
-impl AgyChatError {
-    pub fn to_api_error(&self) -> ApiError {
-        match self {
-            Self::OfflineBlocked => ApiError::new(ErrorCode::Forbidden, self.to_string()),
-            Self::NotInstalled | Self::SpawnFailed(_) => ApiError::unavailable(self.to_string()),
-            Self::InvalidInput(_) => ApiError::bad_request(self.to_string()),
-            Self::SecurityViolation { .. } => ApiError::new(ErrorCode::Forbidden, self.to_string()),
-            Self::Cancelled => ApiError::internal(self.to_string()),
-            Self::ProcessFailed(_) => ApiError::internal(self.to_string()),
-        }
-    }
-
-    pub fn to_tutor_error(&self) -> TutorError {
-        match self {
-            Self::Cancelled => TutorError::Cancelled,
-            Self::InvalidInput(msg) => TutorError::InvalidInput(msg.clone()),
-            _ => TutorError::Host(self.to_string()),
-        }
-    }
 }
 
 /// Self-healing in-memory cache of `agy` discovery results scoped to an `AppState`.
@@ -871,7 +818,7 @@ pub async fn stream_agy_chat<F>(
     req: AgyChatRequest,
     cancel: &CancelToken,
     mut on_delta: F,
-) -> Result<AgyChatResponse, AgyChatError>
+) -> Result<AgyChatResponse, CliChatError>
 where
     F: FnMut(String) + Send,
 {
@@ -889,27 +836,27 @@ pub async fn stream_agy_chat_events<F>(
     req: AgyChatRequest,
     cancel: &CancelToken,
     mut on_event: F,
-) -> Result<AgyChatResponse, AgyChatError>
+) -> Result<AgyChatResponse, CliChatError>
 where
     F: FnMut(ExternalDelta) + Send,
 {
     // Layer 3 — Strict Offline Mode Gate (0 subprocesses spawned).
     if req.offline_mode {
-        return Err(AgyChatError::OfflineBlocked);
+        return Err(CliChatError::OfflineBlocked(CliProvider::Agy));
     }
 
     if cancel.is_cancelled() {
-        return Err(AgyChatError::Cancelled);
+        return Err(CliChatError::Cancelled);
     }
 
     if !is_valid_model_id(&req.model) {
-        return Err(AgyChatError::InvalidInput(format!(
+        return Err(CliChatError::InvalidInput(CliProvider::Agy, format!(
             "invalid agy model id '{}'",
             req.model
         )));
     }
     if !is_valid_effort(&req.effort) {
-        return Err(AgyChatError::InvalidInput(format!(
+        return Err(CliChatError::InvalidInput(CliProvider::Agy, format!(
             "invalid agy effort '{}' (expected one of: {})",
             req.effort,
             VALID_EFFORTS.join(", ")
@@ -919,20 +866,20 @@ where
     let binary = match req.binary_path {
         Some(path) if is_cached_binary_alive(path.to_str()) => path,
         Some(path) => {
-            return Err(AgyChatError::SpawnFailed(format!(
+            return Err(CliChatError::SpawnFailed(CliProvider::Agy, format!(
                 "agy binary '{}' is missing or not executable",
                 path.display()
             )));
         }
-        None => probe_agy_binary().ok_or(AgyChatError::NotInstalled)?,
+        None => probe_agy_binary().ok_or(CliChatError::NotInstalled(CliProvider::Agy))?,
     };
     let resolved = resolve_agy_exec(&binary);
 
     let work = TempWorkDir::create("agy").map_err(|e| {
-        AgyChatError::ProcessFailed(format!("failed to create isolated agy workspace: {e}"))
+        CliChatError::ProcessFailed(CliProvider::Agy, format!("failed to create isolated agy workspace: {e}"))
     })?;
     let staged = stage_agy_attachment_images(work.path(), &req.images)
-        .map_err(AgyChatError::ProcessFailed)?;
+        .map_err(|e| CliChatError::ProcessFailed(CliProvider::Agy, e))?;
     let allowed_read_paths = staged.allowed_reads;
     let effective_prompt = if staged.files.is_empty() {
         req.prompt
@@ -973,7 +920,7 @@ where
         AGY_ENV_ALLOWLIST,
         &[],
     )
-    .map_err(AgyChatError::ProcessFailed)?;
+    .map_err(|e| CliChatError::ProcessFailed(CliProvider::Agy, e))?;
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -981,12 +928,12 @@ where
     let started = Instant::now();
     let mut child = cmd
         .spawn()
-        .map_err(|e| AgyChatError::SpawnFailed(format!("failed to spawn agy: {e}")))?;
+        .map_err(|e| CliChatError::SpawnFailed(CliProvider::Agy, format!("failed to spawn agy: {e}")))?;
 
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| AgyChatError::ProcessFailed("agy stdout pipe unavailable".to_string()))?;
+        .ok_or_else(|| CliChatError::ProcessFailed(CliProvider::Agy, "agy stdout pipe unavailable".to_string()))?;
     let stderr = child.stderr.take();
 
     let stderr_task = spawn_stderr_collector(stderr);
@@ -1003,9 +950,9 @@ where
         let line = match next_stream_line(&mut lines, cancel, &mut child, &stderr_task).await {
             Ok(Some(l)) => l,
             Ok(None) => break,
-            Err(StreamBreak::Cancelled) => return Err(AgyChatError::Cancelled),
+            Err(StreamBreak::Cancelled) => return Err(CliChatError::Cancelled),
             Err(StreamBreak::Read(e)) => {
-                return Err(AgyChatError::ProcessFailed(format!(
+                return Err(CliChatError::ProcessFailed(CliProvider::Agy, format!(
                     "failed reading agy output stream: {e}"
                 )));
             }
@@ -1021,7 +968,7 @@ where
                 // Layer 2 — Kill child immediately on ANY host tool call!
                 kill_and_reap(&mut child).await;
                 stderr_task.abort();
-                return Err(AgyChatError::SecurityViolation { tool_name });
+                return Err(CliChatError::SecurityViolation { provider: CliProvider::Agy, tool_name });
             }
             AgyStreamEvent::ThinkingDelta(delta) => {
                 acc.push_thinking(&delta);
@@ -1049,7 +996,7 @@ where
     let exit_status = child
         .wait()
         .await
-        .map_err(|e| AgyChatError::ProcessFailed(format!("failed waiting for agy: {e}")))?;
+        .map_err(|e| CliChatError::ProcessFailed(CliProvider::Agy, format!("failed waiting for agy: {e}")))?;
     let stderr_text = stderr_task.await.unwrap_or_default();
 
     let status_is_ok = result_status
@@ -1062,7 +1009,7 @@ where
                 .filter(|s| !s.trim().is_empty())
                 .or_else(|| (!stderr_text.is_empty()).then_some(stderr_text.clone()))
                 .unwrap_or_else(|| format!("status {st}"));
-            return Err(AgyChatError::ProcessFailed(detail));
+            return Err(CliChatError::ProcessFailed(CliProvider::Agy, detail));
         }
     }
 
@@ -1070,9 +1017,9 @@ where
         let (detail, spawn_failed) =
             exit_failure(exit_status, &stderr_text, saw_any_event, !acc.text.is_empty());
         return Err(if spawn_failed {
-            AgyChatError::SpawnFailed(detail)
+            CliChatError::SpawnFailed(CliProvider::Agy, detail)
         } else {
-            AgyChatError::ProcessFailed(detail)
+            CliChatError::ProcessFailed(CliProvider::Agy, detail)
         });
     }
 
@@ -1392,7 +1339,7 @@ bad id with spaces\tShould Skip\n\
         .await
         .expect_err("offline mode must block agy");
 
-        assert_eq!(err, AgyChatError::OfflineBlocked);
+        assert_eq!(err, CliChatError::OfflineBlocked(CliProvider::Agy));
         assert!(!sentinel.exists(), "no subprocess may be spawned while offline");
     }
 
@@ -1489,7 +1436,8 @@ echo escaped > {}
 
         assert_eq!(
             err,
-            AgyChatError::SecurityViolation {
+            CliChatError::SecurityViolation {
+                provider: CliProvider::Agy,
                 tool_name: "run_command".to_string()
             }
         );
@@ -1535,7 +1483,7 @@ sleep 15
         .await
         .expect_err("cancel must abort");
 
-        assert_eq!(err, AgyChatError::Cancelled);
+        assert_eq!(err, CliChatError::Cancelled);
         assert!(started.elapsed() < Duration::from_secs(3));
     }
 

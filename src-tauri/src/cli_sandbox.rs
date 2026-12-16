@@ -9,9 +9,113 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, BufReader, Lines};
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 use tokio::task::JoinHandle;
-use tutor::{CancelToken, StreamTiming};
+use protocol::{ApiError, ErrorCode};
+use tutor::{CancelToken, StreamTiming, TutorError};
 use tokio::sync::Mutex;
 use uuid::Uuid;
+
+/// Which external CLI tutor engine a turn runs on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliProvider {
+    Agy,
+    Claude,
+}
+
+impl CliProvider {
+    /// Binary name used in error text.
+    pub fn bin(self) -> &'static str {
+        match self {
+            Self::Agy => "agy",
+            Self::Claude => "claude",
+        }
+    }
+
+    fn product(self) -> &'static str {
+        match self {
+            Self::Agy => "agy",
+            Self::Claude => "Claude Code",
+        }
+    }
+}
+
+/// The one failure type for every external CLI tutor turn (Chat and Cast Sight, agy and Claude Code).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliChatError {
+    OfflineBlocked(CliProvider),
+    NotInstalled(CliProvider),
+    InvalidInput(CliProvider, String),
+    SecurityViolation { provider: CliProvider, tool_name: String },
+    Cancelled,
+    SpawnFailed(CliProvider, String),
+    ProcessFailed(CliProvider, String),
+}
+
+impl std::fmt::Display for CliChatError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OfflineBlocked(p) => write!(
+                f,
+                "Strict Offline Mode blocks cloud models like {}. Switch to local oMLX or turn off Strict Offline Mode.",
+                p.product()
+            ),
+            Self::NotInstalled(CliProvider::Agy) => {
+                write!(f, "The agy CLI is not installed on this Mac.")
+            }
+            Self::NotInstalled(CliProvider::Claude) => {
+                write!(f, "Claude Code CLI is not installed on this Mac.")
+            }
+            Self::InvalidInput(p, msg) => write!(f, "invalid {} input: {msg}", p.bin()),
+            Self::SecurityViolation { provider, tool_name } => write!(
+                f,
+                "Kiosk safety blocked an unexpected host tool call ('{tool_name}') from {} and terminated the turn.",
+                provider.product()
+            ),
+            Self::Cancelled => write!(f, "tutor turn cancelled"),
+            Self::SpawnFailed(p, msg) => write!(f, "failed to launch {}: {msg}", p.bin()),
+            Self::ProcessFailed(p, msg) => write!(f, "{} failed: {msg}", p.bin()),
+        }
+    }
+}
+
+impl std::error::Error for CliChatError {}
+
+impl CliChatError {
+    pub fn to_api_error(&self) -> ApiError {
+        match self {
+            Self::OfflineBlocked(_) | Self::SecurityViolation { .. } => {
+                ApiError::new(ErrorCode::Forbidden, self.to_string())
+            }
+            Self::NotInstalled(_) | Self::SpawnFailed(..) => ApiError::unavailable(self.to_string()),
+            Self::InvalidInput(..) => ApiError::bad_request(self.to_string()),
+            Self::Cancelled | Self::ProcessFailed(..) => ApiError::internal(self.to_string()),
+        }
+    }
+
+    pub fn to_tutor_error(&self) -> TutorError {
+        match self {
+            Self::Cancelled => TutorError::Cancelled,
+            Self::InvalidInput(_, msg) => TutorError::InvalidInput(msg.clone()),
+            _ => TutorError::Host(self.to_string()),
+        }
+    }
+
+    /// The spawn-failure detail, when the CLI could not be started at all.
+    pub fn spawn_failure(&self) -> Option<&str> {
+        match self {
+            Self::SpawnFailed(_, detail) => Some(detail),
+            _ => None,
+        }
+    }
+
+    /// Spawn failure or missing binary: what a re-probe retry that still fails ends as.
+    pub fn is_launch_failure(&self) -> bool {
+        matches!(self, Self::SpawnFailed(..) | Self::NotInstalled(_))
+    }
+
+    pub fn is_security_violation(&self) -> bool {
+        matches!(self, Self::SecurityViolation { .. })
+    }
+}
 
 pub const VALID_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 pub const DEFAULT_EFFORT: &str = "medium";

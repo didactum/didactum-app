@@ -12,18 +12,16 @@
 //! - Layer 2: NDJSON stream tool-violation kill switch (kills the child PID immediately on any
 //!   `tool_use` content block).
 
-use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use protocol::{ApiError, ErrorCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tutor::{
-    CancelToken, ExternalDelta, PromptTokensDetails, StreamTiming, StreamUsage, TutorError,
+    CancelToken, ExternalDelta, PromptTokensDetails, StreamTiming, StreamUsage,
 };
 
 pub use crate::cli_sandbox::{
@@ -33,7 +31,7 @@ pub use crate::cli_sandbox::{
     resolve_exec_target, valid_efforts_vec, ResolvedExec, VALID_EFFORTS,
 };
 use crate::cli_sandbox::{
-    build_contained_command, is_cached_binary_alive, kill_and_reap,
+    CliChatError, CliProvider, build_contained_command, is_cached_binary_alive, kill_and_reap,
     probe_binary_with, SeatbeltSpec, TempWorkDir,
     ABSENT_CACHE_TTL,
 };
@@ -181,57 +179,6 @@ pub struct ClaudeChatResponse {
     pub reasoning: Option<String>,
     pub usage: ClaudeUsage,
     pub timing: StreamTiming,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ClaudeChatError {
-    OfflineBlocked,
-    NotInstalled,
-    InvalidInput(String),
-    SecurityViolation { tool_name: String },
-    Cancelled,
-    SpawnFailed(String),
-    ProcessFailed(String),
-}
-
-impl fmt::Display for ClaudeChatError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::OfflineBlocked => write!(f, "{OFFLINE_FORBIDDEN_MSG}"),
-            Self::NotInstalled => write!(f, "Claude Code CLI is not installed on this Mac."),
-            Self::InvalidInput(msg) => write!(f, "invalid claude input: {msg}"),
-            Self::SecurityViolation { tool_name } => write!(
-                f,
-                "Kiosk safety blocked an unexpected host tool call ('{tool_name}') from Claude Code and terminated the turn."
-            ),
-            Self::Cancelled => write!(f, "tutor turn cancelled"),
-            Self::SpawnFailed(msg) => write!(f, "failed to launch claude: {msg}"),
-            Self::ProcessFailed(msg) => write!(f, "claude failed: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for ClaudeChatError {}
-
-impl ClaudeChatError {
-    pub fn to_api_error(&self) -> ApiError {
-        match self {
-            Self::OfflineBlocked => ApiError::new(ErrorCode::Forbidden, self.to_string()),
-            Self::NotInstalled | Self::SpawnFailed(_) => ApiError::unavailable(self.to_string()),
-            Self::InvalidInput(_) => ApiError::bad_request(self.to_string()),
-            Self::SecurityViolation { .. } => ApiError::new(ErrorCode::Forbidden, self.to_string()),
-            Self::Cancelled => ApiError::internal(self.to_string()),
-            Self::ProcessFailed(_) => ApiError::internal(self.to_string()),
-        }
-    }
-
-    pub fn to_tutor_error(&self) -> TutorError {
-        match self {
-            Self::Cancelled => TutorError::Cancelled,
-            Self::InvalidInput(msg) => TutorError::InvalidInput(msg.clone()),
-            _ => TutorError::Host(self.to_string()),
-        }
-    }
 }
 
 /// Self-healing in-memory cache of Claude Code CLI discovery results scoped to an `AppState`.
@@ -680,7 +627,7 @@ pub async fn stream_claude_chat<F>(
     req: ClaudeChatRequest,
     cancel: &CancelToken,
     mut on_delta: F,
-) -> Result<ClaudeChatResponse, ClaudeChatError>
+) -> Result<ClaudeChatResponse, CliChatError>
 where
     F: FnMut(String) + Send,
 {
@@ -699,27 +646,27 @@ pub async fn stream_claude_chat_events<F>(
     req: ClaudeChatRequest,
     cancel: &CancelToken,
     mut on_event: F,
-) -> Result<ClaudeChatResponse, ClaudeChatError>
+) -> Result<ClaudeChatResponse, CliChatError>
 where
     F: FnMut(ExternalDelta) + Send,
 {
     // Layer 3 — Strict Offline Mode Gate (0 subprocesses spawned).
     if req.offline_mode {
-        return Err(ClaudeChatError::OfflineBlocked);
+        return Err(CliChatError::OfflineBlocked(CliProvider::Claude));
     }
 
     if cancel.is_cancelled() {
-        return Err(ClaudeChatError::Cancelled);
+        return Err(CliChatError::Cancelled);
     }
 
     if !is_valid_model_id(&req.model) {
-        return Err(ClaudeChatError::InvalidInput(format!(
+        return Err(CliChatError::InvalidInput(CliProvider::Claude, format!(
             "invalid claude model id '{}'",
             req.model
         )));
     }
     if !is_valid_effort(&req.effort) {
-        return Err(ClaudeChatError::InvalidInput(format!(
+        return Err(CliChatError::InvalidInput(CliProvider::Claude, format!(
             "invalid claude effort '{}' (expected one of: {})",
             req.effort,
             VALID_EFFORTS.join(", ")
@@ -729,17 +676,17 @@ where
     let binary = match req.binary_path {
         Some(path) if is_cached_binary_alive(path.to_str()) => path,
         Some(path) => {
-            return Err(ClaudeChatError::SpawnFailed(format!(
+            return Err(CliChatError::SpawnFailed(CliProvider::Claude, format!(
                 "claude binary '{}' is missing or not executable",
                 path.display()
             )));
         }
-        None => probe_claude_binary().ok_or(ClaudeChatError::NotInstalled)?,
+        None => probe_claude_binary().ok_or(CliChatError::NotInstalled(CliProvider::Claude))?,
     };
     let resolved = resolve_exec_target(&binary);
 
     let work = TempWorkDir::create("claude").map_err(|e| {
-        ClaudeChatError::ProcessFailed(format!("failed to create isolated claude workspace: {e}"))
+        CliChatError::ProcessFailed(CliProvider::Claude, format!("failed to create isolated claude workspace: {e}"))
     })?;
     let system_prompt = req
         .system_prompt
@@ -774,7 +721,7 @@ where
             ("XDG_CACHE_HOME", cache_dir.as_os_str()),
         ],
     )
-    .map_err(ClaudeChatError::ProcessFailed)?;
+    .map_err(|e| CliChatError::ProcessFailed(CliProvider::Claude, e))?;
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -782,7 +729,7 @@ where
     let started = Instant::now();
     let mut child = cmd
         .spawn()
-        .map_err(|e| ClaudeChatError::SpawnFailed(format!("failed to spawn claude: {e}")))?;
+        .map_err(|e| CliChatError::SpawnFailed(CliProvider::Claude, format!("failed to spawn claude: {e}")))?;
 
     // Deliver the user prompt (or multimodal stream-json turn) via stdin and close EOF immediately
     // so leading `-` never breaks CLI argument parsing and large prompts never exceed ARG_MAX.
@@ -800,7 +747,7 @@ where
     }
 
     let stdout = child.stdout.take().ok_or_else(|| {
-        ClaudeChatError::ProcessFailed("claude stdout pipe unavailable".to_string())
+        CliChatError::ProcessFailed(CliProvider::Claude, "claude stdout pipe unavailable".to_string())
     })?;
     let stderr = child.stderr.take();
 
@@ -819,9 +766,9 @@ where
         let line = match next_stream_line(&mut lines, cancel, &mut child, &stderr_task).await {
             Ok(Some(l)) => l,
             Ok(None) => break,
-            Err(StreamBreak::Cancelled) => return Err(ClaudeChatError::Cancelled),
+            Err(StreamBreak::Cancelled) => return Err(CliChatError::Cancelled),
             Err(StreamBreak::Read(e)) => {
-                return Err(ClaudeChatError::ProcessFailed(format!(
+                return Err(CliChatError::ProcessFailed(CliProvider::Claude, format!(
                     "failed reading claude output stream: {e}"
                 )));
             }
@@ -837,7 +784,7 @@ where
                 // Layer 2 — Kill child immediately on ANY host tool_use block!
                 kill_and_reap(&mut child).await;
                 stderr_task.abort();
-                return Err(ClaudeChatError::SecurityViolation { tool_name });
+                return Err(CliChatError::SecurityViolation { provider: CliProvider::Claude, tool_name });
             }
             ClaudeStreamEvent::ThinkingDelta(delta) => {
                 acc.push_thinking(&delta);
@@ -867,7 +814,7 @@ where
     let exit_status = child
         .wait()
         .await
-        .map_err(|e| ClaudeChatError::ProcessFailed(format!("failed waiting for claude: {e}")))?;
+        .map_err(|e| CliChatError::ProcessFailed(CliProvider::Claude, format!("failed waiting for claude: {e}")))?;
     let stderr_text = stderr_task.await.unwrap_or_default();
 
     let status_is_ok = !result_is_error
@@ -884,16 +831,16 @@ where
                     .clone()
                     .unwrap_or_else(|| "unknown error".to_string())
             });
-        return Err(ClaudeChatError::ProcessFailed(detail));
+        return Err(CliChatError::ProcessFailed(CliProvider::Claude, detail));
     }
 
     if !exit_status.success() && !status_is_ok {
         let (detail, spawn_failed) =
             exit_failure(exit_status, &stderr_text, saw_any_event, !acc.text.is_empty());
         return Err(if spawn_failed {
-            ClaudeChatError::SpawnFailed(detail)
+            CliChatError::SpawnFailed(CliProvider::Claude, detail)
         } else {
-            ClaudeChatError::ProcessFailed(detail)
+            CliChatError::ProcessFailed(CliProvider::Claude, detail)
         });
     }
 
@@ -1089,7 +1036,7 @@ mod tests {
         .await
         .expect_err("offline mode must block claude");
 
-        assert_eq!(err, ClaudeChatError::OfflineBlocked);
+        assert_eq!(err, CliChatError::OfflineBlocked(CliProvider::Claude));
         assert!(!sentinel.exists(), "no subprocess may be spawned while offline");
     }
 
@@ -1178,7 +1125,8 @@ echo escaped > {}
 
         assert_eq!(
             err,
-            ClaudeChatError::SecurityViolation {
+            CliChatError::SecurityViolation {
+                provider: CliProvider::Claude,
                 tool_name: "Bash".to_string()
             }
         );
