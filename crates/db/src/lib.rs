@@ -4,6 +4,7 @@ pub mod error;
 pub mod explainers;
 pub mod export;
 pub mod html_text;
+pub mod misconceptions;
 pub mod search;
 pub mod sm2;
 pub mod starters;
@@ -26,3 +27,6 @@ pub use syllabus::{
 pub use telemetry::{TelemetryRow, TELEMETRY_QUEUE_CAP};
 pub use sm2::{compute_sm2, DueScope, FlashcardSnapshot, NewFlashcard, Sm2Step, EASE_FLOOR, MAX_INTERVAL_DAYS};
 pub use starters::{FLAGSHIP_STARTER_SLUG, STARTER_SEEDED_KEY};
+pub use misconceptions::{
+    retrievability, Misconception, StageCard, TrapOption, TrapQuestion, WeakPrerequisite,
+};
