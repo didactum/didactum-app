@@ -22,7 +22,7 @@ pub use engine::{
     is_known_text_only_endpoint, mark_text_only_endpoint, run_external_turn,
     run_external_turn_multimodal, run_external_turn_with_callbacks, run_external_turn_with_system,
     strip_protocol_artifacts, ExplainerTagFilter, ExternalDelta, ExternalImage, ExternalTurnResult,
-    TurnOutput, TurnRequest, TutorEngine,
+    EndpointRecovery, TurnOutput, TurnRequest, TutorEngine,
 };
 pub use error::TutorError;
 pub use reply_json::{extract_json_object, strip_code_fence, strip_think_blocks};

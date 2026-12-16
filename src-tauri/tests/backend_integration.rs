@@ -2957,7 +2957,7 @@ S((host, port), H).serve_forever()
     }
 
     #[tokio::test]
-    async fn scenario_3_503_stall_stays_nonfatal_and_recovers_for_chat() {
+    async fn scenario_3_503_stall_stays_nonfatal_and_the_turn_waits_it_out() {
         let dir = TestDir::new("matrix-503");
         let srv = FakeOmlxServer::start(FakeOmlxState::new(
             vec!["gemma-4-12B-it-MLX-4bit"],
@@ -2979,26 +2979,21 @@ S((host, port), H).serve_forever()
         assert_eq!(loading["loading"], true);
         assert!(loading["lastError"].is_null(), "{loading}");
 
+        // A message sent mid-load waits for the server and resends past the 503.
         let conv = call(&state, "create_conversation", json!({})).await;
         let conv_id = conv["id"].as_str().unwrap();
-        let err = send_and_wait(&state, conv_id, "Warming up", Vec::new())
-            .await
-            .unwrap_err();
-        assert!(err.contains("503"), "{err}");
-        assert!(!state.is_generating());
-
-        // Recovery once 503 stall clears.
-        {
-            let mut s = srv.state.lock().unwrap();
+        let fake = Arc::clone(&srv.state);
+        let loaded = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let mut s = fake.lock().unwrap();
             s.health_status = 200;
             s.health_body = json!({"status": "healthy"});
-        }
-        let recovered = call(&state, "omlx_status", json!({})).await;
-        assert_eq!(recovered["loading"], false);
-        let reply = send_and_wait(&state, conv_id, "Now ready", Vec::new())
+        });
+        let reply = send_and_wait(&state, conv_id, "Warming up", Vec::new())
             .await
-            .expect("chat recovers after 503");
+            .expect("the turn outlasts the 503");
         assert_eq!(reply, "Matrix response ready.");
+        loaded.await.unwrap();
         state.shutdown().await;
     }
 

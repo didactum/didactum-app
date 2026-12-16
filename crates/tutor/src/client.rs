@@ -446,6 +446,13 @@ fn timed_out(what: &str, after: Duration) -> TutorError {
 }
 
 /// The status oMLX answered with, when `err` is a non-200 answer (not a transport failure).
+/// The server could not take the request yet: still loading (503) or not accepting
+/// connections. Nothing was generated, so sending it again is safe.
+pub(crate) fn is_unready_error(err: &TutorError) -> bool {
+    let unreachable = matches!(err, TutorError::Http(m) if m.starts_with("request to "));
+    unreachable || http_status_of(err) == Some(503)
+}
+
 pub fn http_status_of(err: &TutorError) -> Option<u16> {
     let TutorError::Http(message) = err else {
         return None;
@@ -489,6 +496,14 @@ impl InklingClient {
 
     pub fn config(&self) -> &InklingClientConfig {
         &self.config
+    }
+
+    /// The same client aimed at a server that came back on a new port or key.
+    pub fn with_endpoint(&self, base_url: String, api_key: String) -> Self {
+        let mut client = self.clone();
+        client.config.base_url = base_url;
+        client.config.api_key = api_key;
+        client
     }
 
     /// The same endpoint and connection pool with the thinking pass switched off.

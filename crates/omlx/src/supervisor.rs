@@ -149,6 +149,9 @@ impl HealTracker {
     }
 }
 
+/// How long [`OmlxSupervisor::await_ready`] waits on a server it does not run that refuses
+/// connections.
+const EXTERNAL_GRACE: Duration = Duration::from_secs(5);
 /// Lines kept in [`LogRing`].
 pub const LOG_RING_LINES: usize = 30;
 /// A raw line is cut here before it is kept; the diagnostics scrubber cuts further.
@@ -374,6 +377,9 @@ struct Inner {
     fault_observer: Mutex<Option<FaultObserver>>,
     log_ring: Arc<LogRing>,
     heal: Mutex<HealTracker>,
+    /// Held while a server is brought up and its model reloaded, so a turn can wait for both
+    /// and one crash is restarted once. Taken before `lifecycle`, never after.
+    recovery: tokio::sync::Mutex<()>,
 }
 
 impl Drop for Inner {
@@ -445,6 +451,7 @@ impl OmlxSupervisor {
                 fault_observer: Mutex::new(None),
                 log_ring: Arc::new(LogRing::new()),
                 heal: Mutex::new(HealTracker::default()),
+                recovery: tokio::sync::Mutex::new(()),
             }),
             startup_timeout: Duration::from_secs(180),
             stop_grace: Duration::from_secs(3),
@@ -618,8 +625,15 @@ impl OmlxSupervisor {
             .map(|d| d.base_url.clone())
     }
 
-    /// Server root, without `/v1`. `None` while nothing is running.
+    /// Server root, without `/v1`. `None` while nothing is running, including a managed
+    /// server that has just exited.
     pub fn base_url(&self) -> Option<String> {
+        self.reap();
+        self.current_url()
+    }
+
+    /// [`Self::base_url`] without noticing an exit, for callers that do that themselves.
+    fn current_url(&self) -> Option<String> {
         if let Some(url) = self.external_url() {
             return Some(url);
         }
@@ -676,7 +690,7 @@ impl OmlxSupervisor {
 
     fn server(&self) -> Option<Server> {
         Some(Server {
-            base_url: self.base_url()?,
+            base_url: self.current_url()?,
             api_key: self.api_key(),
         })
     }
@@ -705,7 +719,7 @@ impl OmlxSupervisor {
         let configured_external = self.configured_external_url().is_some();
         let external = self.external_url().is_some();
         let binary = if external { None } else { self.binary() };
-        let base_url = self.base_url();
+        let base_url = self.current_url();
         let mut hardware = self.inner.hardware.clone();
         let free = free_disk_bytes(&self.inner.config.models_dir);
         hardware.free_disk_gb = (free as f64 / 1e8).round() / 10.0;
@@ -934,6 +948,12 @@ impl OmlxSupervisor {
                 if state.generation != generation {
                     return Err(cancelled());
                 }
+                if state.process.is_none() {
+                    let why = state.last_error.clone();
+                    return Err(OmlxError::Unavailable(
+                        why.unwrap_or_else(|| "oMLX exited while starting".into()),
+                    ));
+                }
                 let exit = state.process.as_mut().and_then(ManagedProcess::exited);
                 if let Some(status) = &exit {
                     let launched_at = state.launched_at.take();
@@ -1159,7 +1179,9 @@ impl OmlxSupervisor {
         let Some(server) = found else {
             return false;
         };
-        if let Some(managed_ver) = self.managed_binary_version() {
+        let this = self.clone();
+        let managed = tokio::task::spawn_blocking(move || this.managed_binary_version()).await;
+        if let Some(managed_ver) = managed.ok().flatten() {
             if is_stale_discovered_version(server.version.as_deref(), Some(&managed_ver)) {
                 tracing::info!(
                     base_url = %server.base_url,
@@ -1848,6 +1870,16 @@ impl OmlxSupervisor {
             }
             state.generation
         };
+        let _recovery = self.inner.recovery.lock().await;
+        {
+            let state = self.state();
+            if state.stopped_by_user || state.generation != generation {
+                return HealOutcome::UserStopped;
+            }
+            if state.process.is_some() {
+                return HealOutcome::Healthy;
+            }
+        }
         // The crash leaves `active_model` intact; the relaunch may re-pick a default over it.
         let prev_active = self.state().active_model.clone();
 
@@ -1956,6 +1988,7 @@ impl OmlxSupervisor {
                 return Ok(false);
             }
         }
+        let _recovery = self.inner.recovery.lock().await;
         if self.status().running {
             return Ok(false);
         }
@@ -1966,6 +1999,80 @@ impl OmlxSupervisor {
         self.start().await?;
         self.reload_model(generation, prev).await;
         Ok(true)
+    }
+
+    /// Whether a turn can go straight out: a server is up and nothing is starting or loading.
+    pub fn is_serving(&self) -> bool {
+        let up = self.base_url().is_some();
+        up && !self.state().loading && self.inner.recovery.try_lock().is_ok()
+    }
+
+    /// Wait up to `limit` for a server that can take a turn: restart one that crashed or was
+    /// never warmed, let a start and its model reload finish, and sit out `loading`.
+    /// `false` when there is nothing to wait for or `limit` passed.
+    pub async fn await_ready(&self, limit: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + limit;
+        tokio::time::timeout_at(deadline, self.ready_or_hopeless())
+            .await
+            .unwrap_or(false)
+    }
+
+    async fn ready_or_hopeless(&self) -> bool {
+        let mut unreachable_since = None;
+        loop {
+            // Detached, so a caller that gives up never cancels a launch halfway.
+            let this = self.clone();
+            let _ = tokio::spawn(async move { this.recover().await }).await;
+            let generation = self.state().generation;
+            let Some(server) = self.server() else {
+                return false;
+            };
+            match probe(&server).await {
+                Health::Ready {
+                    default_model,
+                    version,
+                } => {
+                    // Records that loading is over, and the models a turn chooses from.
+                    let stale = {
+                        let state = self.state();
+                        state.loading || state.loaded_models.is_empty()
+                    };
+                    if stale {
+                        let health = Health::Ready {
+                            default_model,
+                            version,
+                        };
+                        self.apply(generation, &server, health).await;
+                    }
+                    return true;
+                }
+                Health::Loading => unreachable_since = None,
+                // It answers, just not on `/health`.
+                Health::Down(_) if server.call(Method::GET, "/health", None).await.is_ok() => {
+                    return true;
+                }
+                // A server of ours that is alive will listen. Anyone else's gets a short grace.
+                Health::Down(_) => {
+                    let since = *unreachable_since.get_or_insert_with(Instant::now);
+                    if self.state().process.is_none() && since.elapsed() >= EXTERNAL_GRACE {
+                        return false;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// Bring a server up if none is, after any start or reload already under way.
+    async fn recover(&self) {
+        drop(self.inner.recovery.lock().await);
+        drop(self.inner.lifecycle.lock().await);
+        // A crash goes through the circuit breaker; only a never-started server starts afresh.
+        if self.heal_if_crashed().await == HealOutcome::NotManaged {
+            if let Err(error) = self.ensure_started().await {
+                tracing::warn!(%error, "could not start oMLX for a turn");
+            }
+        }
     }
 
     async fn reattach_external(&self, url: &str) -> HealOutcome {

@@ -1,3 +1,7 @@
+use std::future::Future;
+use std::pin::Pin;
+use std::time::Duration;
+
 use protocol::constants::limits;
 use protocol::locale::{resolve_locale, Locale};
 use protocol::types::{ChatMessage, ExplainerKind, ExplainerSummary, ToolCallRecord, TutorStreamEvent};
@@ -8,8 +12,8 @@ use uuid::Uuid;
 
 use crate::reply_json::strip_code_fence;
 use crate::client::{
-    http_status_of, CancelToken, ChatCompletionMessage, InklingClient, MessageContent, StreamDelta,
-    StreamTiming, StreamUsage, ToolDefinition,
+    http_status_of, is_unready_error, CancelToken, ChatCompletionMessage, InklingClient,
+    MessageContent, StreamDelta, StreamTiming, StreamUsage, ToolDefinition,
 };
 use crate::error::TutorError;
 use crate::media::{AttachmentKind, ProcessedAttachment};
@@ -66,8 +70,23 @@ pub struct TurnOutput {
     pub updated_explainer_ids: Vec<String>,
 }
 
+/// Waits for the model server to be able to take a request and returns its current base URL
+/// and key, or `None` when it cannot be brought back.
+pub type EndpointRecovery = Box<
+    dyn Fn() -> Pin<Box<dyn Future<Output = Option<(String, String)>> + Send>> + Send + Sync,
+>;
+
+/// Pauses before each resend of a request the server was not ready for.
+const UNREADY_BACKOFF: [Duration; 4] = [
+    Duration::from_millis(200),
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+    Duration::from_secs(8),
+];
+
 pub struct TutorEngine {
     client: InklingClient,
+    recovery: Option<EndpointRecovery>,
     max_turns: usize,
     tools: Vec<ToolDefinition>,
 }
@@ -76,6 +95,7 @@ impl TutorEngine {
     pub fn new(client: InklingClient) -> Self {
         Self {
             client,
+            recovery: None,
             max_turns: limits::MAX_TOOL_TURNS,
             tools: tutor_tool_definitions(),
         }
@@ -83,6 +103,12 @@ impl TutorEngine {
 
     pub fn with_max_turns(mut self, max_turns: usize) -> Self {
         self.max_turns = max_turns.max(1);
+        self
+    }
+
+    /// Resend a request that failed before its first token once `recovery` has the server back.
+    pub fn with_endpoint_recovery(mut self, recovery: EndpointRecovery) -> Self {
+        self.recovery = Some(recovery);
         self
     }
 
@@ -164,7 +190,7 @@ impl TutorEngine {
         // If this (base_url, model) endpoint already told us it runs text-only (e.g. a cluster
         // text head), strip image_url parts up-front so we never waste a multi-MB upload + HTTP
         // 400 round-trip on subsequent turns.
-        let endpoint_base_url = self.client.config().base_url.clone();
+        let mut endpoint_base_url = self.client.config().base_url.clone();
         let endpoint_model = self.client.config().model.clone();
         let mut retried_text_only_after_vision_400 = false;
         if is_known_text_only_endpoint(&endpoint_base_url, &endpoint_model)
@@ -199,37 +225,70 @@ impl TutorEngine {
 
             debug!(conversation_id = %conv_id, turn = turn + 1, "starting Inkling stream turn");
 
-            let conv_for_cb = conv_id.clone();
             let mut emitted_visible_this_attempt = false;
-            let mut stream_filter = ProtocolArtifactFilter::new();
-            let first_attempt = client
-                .stream_chat_completion(&messages, &self.tools, &req.cancel, |delta| match delta {
-                    StreamDelta::Thinking(chunk) => {
-                        let _ = event_tx.send(TutorStreamEvent::ThinkingDelta {
-                            conversation_id: conv_for_cb.clone(),
-                            delta: chunk,
-                        });
-                    }
-                    StreamDelta::Text(chunk) => {
-                        let clean = stream_filter.push(&chunk);
-                        if !clean.is_empty() {
-                            emitted_visible_this_attempt = true;
-                            let _ = event_tx.send(TutorStreamEvent::TextDelta {
+            let mut unready_retries = 0;
+            let first_attempt = loop {
+                let conv_for_cb = conv_id.clone();
+                let mut emitted_thinking = false;
+                let mut stream_filter = ProtocolArtifactFilter::new();
+                let attempt = client
+                    .stream_chat_completion(&messages, &self.tools, &req.cancel, |delta| match delta {
+                        StreamDelta::Thinking(chunk) => {
+                            emitted_thinking = true;
+                            let _ = event_tx.send(TutorStreamEvent::ThinkingDelta {
                                 conversation_id: conv_for_cb.clone(),
-                                delta: clean,
+                                delta: chunk,
                             });
                         }
+                        StreamDelta::Text(chunk) => {
+                            let clean = stream_filter.push(&chunk);
+                            if !clean.is_empty() {
+                                emitted_visible_this_attempt = true;
+                                let _ = event_tx.send(TutorStreamEvent::TextDelta {
+                                    conversation_id: conv_for_cb.clone(),
+                                    delta: clean,
+                                });
+                            }
+                        }
+                    })
+                    .await;
+                let tail = stream_filter.finish();
+                if attempt.is_ok() && !tail.is_empty() {
+                    emitted_visible_this_attempt = true;
+                    let _ = event_tx.send(TutorStreamEvent::TextDelta {
+                        conversation_id: conv_id.clone(),
+                        delta: tail,
+                    });
+                }
+                let resend = match (&attempt, &self.recovery, UNREADY_BACKOFF.get(unready_retries)) {
+                    (Err(err), Some(recovery), Some(pause))
+                        if is_unready_error(err)
+                            && !emitted_thinking
+                            && !emitted_visible_this_attempt =>
+                    {
+                        tokio::select! {
+                            biased;
+                            () = req.cancel.cancelled() => None,
+                            endpoint = async {
+                                tokio::time::sleep(*pause).await;
+                                recovery().await
+                            } => endpoint,
+                        }
                     }
-                })
-                .await;
-            let tail = stream_filter.finish();
-            if first_attempt.is_ok() && !tail.is_empty() {
-                emitted_visible_this_attempt = true;
-                let _ = event_tx.send(TutorStreamEvent::TextDelta {
-                    conversation_id: conv_id.clone(),
-                    delta: tail,
-                });
-            }
+                    _ => None,
+                };
+                let Some((base_url, api_key)) = resend else {
+                    // Stop pressed while waiting is a stop, not the server's error.
+                    break match attempt {
+                        Err(_) if req.cancel.is_cancelled() => Err(TutorError::Cancelled),
+                        other => other,
+                    };
+                };
+                unready_retries += 1;
+                warn!(conversation_id = %conv_id, retry = unready_retries, "model server was not ready; sending again");
+                client = client.with_endpoint(base_url.clone(), api_key);
+                endpoint_base_url = base_url;
+            };
 
             let resp = match first_attempt {
                 Ok(r) => r,
