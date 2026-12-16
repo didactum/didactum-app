@@ -87,6 +87,13 @@ describe('<didactum-lab>', () => {
     expect(reports).toHaveLength(1);
   });
 
+  it('grades a balance only when the learner reaches it', () => {
+    const lab = mount('reaction', { reactants: ['C', 'O2'], products: ['CO2'], sabotage: { part: 'CO2', with: 'CO' } });
+    press(lab, 'Fix the broken lab');
+    part(lab, 'CO2');
+    expect(reports).toHaveLength(1);
+  });
+
   it('flies the declared formulas and reports a sabotaged one as the fault', () => {
     const lab = mount('physics', {
       params: { v: { min: 0, max: 20, value: 10 } },

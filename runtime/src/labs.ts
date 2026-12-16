@@ -29,6 +29,9 @@ const word = (key: string): string => ROWS[pageLocale()].split('|')[WORDS.indexO
 // Sits on the kit's `.dk-lab` card and its `--dk-*` tokens, so every skin and theme applies.
 const CSS = `
 didactum-lab svg{display:block;width:100%;height:auto;margin-inline:auto}
+svg.dk-lab-stage{max-width:40rem}
+didactum-lab .dk-stat:empty{display:none}
+didactum-lab table.dk-lab-tally{display:table;width:auto;margin:.8rem auto 0;font-variant-numeric:tabular-nums}
 didactum-lab input[type=range]{width:100%;min-height:2.75rem;accent-color:var(--dk-accent)}
 .dk-lab-code,.dk-lab-stage,.dk-lab-formulas,.dk-lab-memory,.dk-lab-out,.dk-lab-species{direction:ltr;unicode-bidi:isolate}
 .dk-lab-part{min-height:2.75rem;padding:.3rem .6rem;border:1px solid transparent;border-radius:8px;background:none;color:var(--dk-fg);font:inherit;font-weight:400;text-align:start}
@@ -111,7 +114,7 @@ interface Lab {
 }
 
 /** A labelled range input that shows its value. */
-function slider(name: string, label: string, min: number, max: number, value: number, onInput: (v: number) => void): HTMLElement {
+function slider(name: string, label: Child[], min: number, max: number, value: number, onInput: (v: number) => void): HTMLElement {
   const out = h('output', {}, fmt(value));
   const input = h('input', { type: 'range', min, max, step: (max - min) / 200 || 1, 'data-name': name }) as HTMLInputElement;
   input.value = String(value);
@@ -119,7 +122,7 @@ function slider(name: string, label: string, min: number, max: number, value: nu
     out.textContent = fmt(Number(input.value));
     onInput(Number(input.value));
   });
-  return h('label', { class: 'dk-slider' }, `${label} `, out, input);
+  return h('label', { class: 'dk-slider' }, ...label, ' ', out, input);
 }
 
 /* ---- physics ---- */
@@ -166,13 +169,19 @@ function physics({ spec, faults, saved, save, hunting, cleanup }: Context): Lab 
   const target = spec.target ? { x: Number(spec.target.x), y: Number(spec.target.y), r: Math.abs(Number(spec.target.r)) || 1 } : null;
   let view: number[] = Array.isArray(spec.view) ? spec.view.map(Number) : [];
   if (view.length !== 4) {
-    const seen = [...path(), ...(target ? [target] : []), { x: 0, y: 0 }];
+    const rim = target ? [-1, 1].map((d) => ({ x: target.x + d * target.r, y: target.y + d * target.r })) : [];
+    const seen = [...path(), ...rim, { x: 0, y: 0 }];
     const xs = seen.map((p) => p.x);
     const ys = seen.map((p) => p.y);
     const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
     const px = (x1 - x0) * 0.2 || 1;
     const py = (y1 - y0) * 0.2 || 1;
     view = [x0 - px, x1 + px, y0 - py, y1 + py];
+    // Metres against metres keep their true shape; wildly different axes keep their own scales.
+    const [w, ht] = [view[1] - view[0], view[3] - view[2]];
+    const skew = w / ht / (480 / 260);
+    if (skew > 1 && skew < 6) view[3] = view[2] + ht * skew;
+    else if (skew < 1 && skew > 1 / 6) view[1] = view[0] + w / skew;
   }
   const [x0, x1, y0, y1] = view;
   need(x1 > x0 && y1 > y0, 'view is [xmin, xmax, ymin, ymax]');
@@ -249,7 +258,7 @@ function physics({ spec, faults, saved, save, hunting, cleanup }: Context): Lab 
   });
 
   const sliders = params.map((p) =>
-    slider(p.name, p.label, p.min, p.max, p.value, (v) => {
+    slider(p.name, [p.label], p.min, p.max, p.value, (v) => {
       scope[p.name] = v;
       save(Object.fromEntries(params.map((q) => [q.name, scope[q.name]])));
       sdk()?.reportStageContext?.({ params: Object.fromEntries(params.map((q) => [q.name, scope[q.name]])) });
@@ -450,7 +459,7 @@ function reaction({ spec, faults, saved, save, grade, hunting }: Context): Lab {
   let reported = false;
 
   const equation = h('div', { class: 'dk-lab-species' });
-  const tally = h('table', { class: 'dk-lab-memory' });
+  const tally = h('table', { class: 'dk-lab-tally' });
   const verdict = h('p', { class: 'dk-summary dk-right', 'aria-live': 'polite' });
   const result = h('p', { class: 'dk-lab-yield dk-count' });
   const name = (f: string): string => (fault?.part === f ? fault.with : f);
@@ -461,6 +470,10 @@ function reaction({ spec, faults, saved, save, grade, hunting }: Context): Lab {
         coef[i] += by;
         save(coef);
         draw();
+        if (verdict.textContent && !hunting() && !reported) {
+          reported = true;
+          grade(1, 1);
+        }
         equation.querySelector<HTMLElement>(`[aria-label="${f} ${by > 0 ? '+' : ''}${by}"]`)?.focus();
       };
       const control = (by: number) => {
@@ -498,10 +511,6 @@ function reaction({ spec, faults, saved, save, grade, hunting }: Context): Lab {
     );
     const balanced = elements.every((el) => a.get(el) === b.get(el));
     verdict.textContent = balanced ? word('balanced') : '';
-    if (balanced && !fault && !hunting() && !reported) {
-      reported = true;
-      grade(1, 1);
-    }
     result.replaceChildren();
     if (balanced && stock && !fault) {
       const amount = (f: string) => Math.max(0, Number(stock[f]) || 0);
@@ -518,7 +527,7 @@ function reaction({ spec, faults, saved, save, grade, hunting }: Context): Lab {
 
   const supply = stock
     ? left.map((f) =>
-        slider(f, f, 0, Math.max(12, Number(stock[f]) || 0), Number(stock[f]) || 0, (v) => {
+        slider(f, pretty(f), 0, Math.max(12, Number(stock[f]) || 0), Number(stock[f]) || 0, (v) => {
           stock[f] = v;
           draw();
         }),
@@ -642,7 +651,7 @@ function nodes({ spec, faults, saved, save, hunting }: Context): Lab {
   const sliders = all
     .filter((n) => n.expr === null && n.max > n.min)
     .map((n) =>
-      slider(n.id, n.label, n.min, n.max, n.value, (v) => {
+      slider(n.id, [n.label], n.min, n.max, n.value, (v) => {
         n.value = v;
         const values = Object.fromEntries(all.filter((m) => m.expr === null).map((m) => [m.id, m.value]));
         save(values);

@@ -2109,11 +2109,16 @@ fn cmd_export_explainer_html(state: &Arc<AppState>, args: Value) -> Result<Value
     let kit_js = std::str::from_utf8(&kit_js_bytes).unwrap_or("");
 
     let settings = state.get_settings().unwrap_or_default();
-    let html = db::export_standalone_html(
+    let siblings = [
+        ("solve", std::str::from_utf8(content::SOLVE_JS).unwrap_or("")),
+        ("labs", std::str::from_utf8(content::LABS_JS).unwrap_or("")),
+    ];
+    let html = db::export_standalone_html_with_siblings(
         &detail,
         &raw_html,
         kit_css,
         kit_js,
+        &siblings,
         &settings.theme,
         &settings.skin,
     );
