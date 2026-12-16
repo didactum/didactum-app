@@ -78,7 +78,7 @@ pub async fn dispatch_command(
         "update_settings" => cmd_update_settings(state, args).await,
 
         "omlx_status" => cmd_omlx_status(state).await,
-        "omlx_models" => cmd_omlx_models(state),
+        "omlx_models" => cmd_omlx_models(state).await,
         "omlx_install" => cmd_omlx_install(state, args).await,
         "omlx_start" => cmd_omlx_start(state).await,
         "omlx_stop" => cmd_omlx_stop(state).await,
@@ -382,14 +382,19 @@ async fn cmd_omlx_status(state: &Arc<AppState>) -> Result<Value, ApiError> {
     to_json(status)
 }
 
-fn cmd_omlx_models(state: &Arc<AppState>) -> Result<Value, ApiError> {
+async fn cmd_omlx_models(state: &Arc<AppState>) -> Result<Value, ApiError> {
     let status = state.omlx.status();
     let external = state.omlx.is_external();
+    // `sysctl` blocks.
+    let (swap, pressure) =
+        tokio::task::spawn_blocking(|| (omlx::swap_used_mb(), omlx::memory_pressure()))
+            .await
+            .map_err(|e| ApiError::internal(format!("memory probe failed: {e}")))?;
     let mut models = omlx::model_catalog_with_pressure(
         &status.hardware,
         &state.models_dir,
-        omlx::swap_used_mb(),
-        omlx::memory_pressure(),
+        swap,
+        pressure,
     );
 
     // When connected to an externally managed oMLX server, weights sitting in Didactum's
@@ -2794,6 +2799,9 @@ fn cmd_phone_drop_stop(state: &Arc<AppState>) -> Result<Value, ApiError> {
     Ok(json!({ "ok": true }))
 }
 
+/// The longest a turn waits for the local engine to come up or finish loading.
+const OMLX_READY_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let conversation_id = req_str(&args, "conversationId")?.to_string();
     let content = args
@@ -2908,11 +2916,9 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
             available_raw_ids: Vec::new(),
         }
     } else {
-        if state.omlx.base_url().is_none() {
-            // Installed but not yet up (first turn after launch) starts here; a crash heals.
-            if !matches!(state.omlx.ensure_started().await, Ok(true)) {
-                let _ = state.omlx.heal_if_crashed().await;
-            }
+        // Starting, reloading or just crashed: the turn waits instead of failing.
+        if !state.omlx.is_serving() {
+            state.omlx.await_ready(OMLX_READY_WAIT).await;
         }
         let base_url = state.omlx.base_url().ok_or_else(|| {
             ApiError::unavailable(
@@ -3070,7 +3076,16 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                     .with_affinity_key(format!("didactum-{bg_conv_id}"))
                     .with_thinking(thinking_enabled);
                 let client = InklingClient::new(client_cfg);
-                let engine = TutorEngine::new(client);
+                let omlx = bg_state.omlx.clone();
+                let engine = TutorEngine::new(client).with_endpoint_recovery(Box::new(move || {
+                    let omlx = omlx.clone();
+                    Box::pin(async move {
+                        if !omlx.await_ready(OMLX_READY_WAIT).await {
+                            return None;
+                        }
+                        Some((omlx.base_url()?, omlx.api_key().unwrap_or_default()))
+                    })
+                }));
                 engine.run_turn(req, &host, &turn_tx).await
             }
             ChatBackend::Cli {

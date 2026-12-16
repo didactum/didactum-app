@@ -557,7 +557,10 @@ impl AppState {
                 source = %found.source,
                 "discovered running local oMLX server"
             );
-            omlx = omlx.with_discovered_server(found);
+            // May run `omlx --version`.
+            omlx = tokio::task::spawn_blocking(move || omlx.with_discovered_server(found))
+                .await
+                .map_err(|e| ApiError::internal(format!("oMLX probe failed: {e}")))?;
         }
         omlx.set_external_api_key(
             machine_db

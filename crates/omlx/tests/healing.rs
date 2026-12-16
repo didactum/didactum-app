@@ -409,6 +409,43 @@ async fn a_crashed_server_heals_three_times_then_the_circuit_opens() {
     assert_eq!(crashes, 4);
 }
 
+#[tokio::test]
+async fn a_turn_right_after_a_crash_gets_a_live_server_from_one_restart() {
+    let root = tempfile::tempdir().unwrap();
+    // One restart allowed: a second one for the same crash would trip the circuit.
+    let supervisor = managed(root.path()).with_heal_policy(HealPolicy {
+        max_restarts: 1,
+        backoff: vec![Duration::ZERO],
+        ..HealPolicy::default()
+    });
+    let faults = record_faults(&supervisor);
+    supervisor.start().await.unwrap();
+    let before = omlx_pid(&supervisor);
+    let dead = supervisor.base_url().unwrap();
+
+    kill(before);
+    until("the dead server is no longer offered", || {
+        supervisor.base_url().is_none_or(|url| url != dead)
+    })
+    .await;
+
+    // The turn and the heal loop notice the same crash.
+    let (ready, _) = tokio::join!(
+        supervisor.await_ready(Duration::from_secs(20)),
+        supervisor.heal_if_crashed()
+    );
+    assert!(ready);
+    assert_ne!(omlx_pid(&supervisor), before);
+    let faults = faults.lock().unwrap().clone();
+    assert!(faults.contains(&OmlxFault::SelfHealed { attempt: 1 }), "{faults:?}");
+    assert!(
+        !faults.iter().any(|f| matches!(f, OmlxFault::HealCircuitOpen { .. })),
+        "{faults:?}"
+    );
+    supervisor.stop().await.unwrap();
+    assert!(!supervisor.await_ready(Duration::from_secs(20)).await, "a user stop stays stopped");
+}
+
 fn loads(root: &Path) -> String {
     std::fs::read_to_string(root.join("base/loads.log")).unwrap_or_default()
 }
