@@ -1,3 +1,4 @@
+pub mod archive;
 pub mod chat;
 pub mod db;
 pub mod error;
@@ -10,6 +11,7 @@ pub mod syllabus;
 pub mod taxonomy;
 pub mod telemetry;
 
+pub use archive::{Archive, ArchiveBlob, MergeReport, ARCHIVE_EXTENSION, ARCHIVE_FORMAT};
 pub use chat::{AppendMessageInput, SaveAttachmentInput};
 pub use db::DidactumDb;
 pub use error::DbError;

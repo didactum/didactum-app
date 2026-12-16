@@ -87,6 +87,12 @@ impl DidactumDb {
         Ok(())
     }
 
+    pub(crate) fn writer_lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, DbError> {
+        self.writer
+            .lock()
+            .map_err(|_| DbError::Conflict("database writer lock poisoned".to_string()))
+    }
+
     pub(crate) fn read<T>(
         &self,
         f: impl FnOnce(&Connection) -> Result<T, DbError>,

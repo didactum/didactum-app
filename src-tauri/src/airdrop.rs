@@ -21,12 +21,14 @@ use tokio::task::JoinHandle;
 use crate::state::AppEvent;
 
 /// What the watcher and "Open with Didactum" accept.
-pub const ALLOWED_EXTENSIONS: &[&str] = &["heic", "heif", "png", "jpg", "jpeg", "pdf", "docx"];
+pub const ALLOWED_EXTENSIONS: &[&str] = &["heic", "heif", "png", "jpg", "jpeg", "pdf", "docx", db::ARCHIVE_EXTENSION];
 /// Names browsers and `sharingd` give files that are still being written.
 const TEMP_SUFFIXES: &[&str] = &["download", "part", "crdownload", "tmp"];
 
 pub const DEFAULT_SCAN_INTERVAL: Duration = Duration::from_millis(1500);
 pub const DEFAULT_SETTLE: Duration = Duration::from_millis(400);
+/// A learner archive carries their media, so it may exceed a single study file.
+const ARCHIVE_BYTES: u64 = 1 << 30;
 pub const AIRDROP_DIR_ENV: &str = "DIDACTUM_AIRDROP_DIR";
 /// Hard byte ceiling for peeking document titles during AirDrop registration.
 pub const TITLE_PEEK_BYTES: usize = 4096;
@@ -158,6 +160,7 @@ fn kind_for_extension(ext: &str) -> Option<&'static str> {
         "heic" | "heif" | "png" | "jpg" | "jpeg" => Some("image"),
         "pdf" => Some("pdf"),
         "docx" => Some("docx"),
+        db::ARCHIVE_EXTENSION => Some("archive"),
         _ => None,
     }
 }
@@ -169,7 +172,9 @@ pub fn kind_for_magic(head: &[u8]) -> Option<&'static str> {
     ];
     let heif = head.get(4..8) == Some(b"ftyp")
         && head.get(8..12).is_some_and(|brand| HEIF_BRANDS.contains(&brand));
-    if head.starts_with(b"%PDF-") {
+    if head.starts_with(br#"{"format":"didactum-archive""#) {
+        Some("archive")
+    } else if head.starts_with(b"%PDF-") {
         Some("pdf")
     } else if head.starts_with(b"PK\x03\x04") {
         Some("docx")
@@ -185,17 +190,18 @@ pub fn classify(path: &Path) -> Result<(&'static str, u64), String> {
     let name = file_name(path);
     let ext = extension(&name).unwrap_or_default();
     let Some(by_name) = kind_for_extension(&ext) else {
-        return Err(format!("{name}: only photos, PDFs and Word documents can be studied"));
+        return Err(format!("{name}: only photos, PDFs, Word documents and learner archives can be received"));
     };
     let meta = std::fs::metadata(path).map_err(|e| format!("{name}: {e}"))?;
     if !meta.is_file() {
         return Err(format!("{name} is not a file"));
     }
     let size = meta.len();
-    if size == 0 || size > limits::ATTACHMENT_BYTES {
+    let ceiling = if by_name == "archive" { ARCHIVE_BYTES } else { limits::ATTACHMENT_BYTES };
+    if size == 0 || size > ceiling {
         return Err(format!("{name}: size {size} bytes is outside what can be studied"));
     }
-    let mut head = [0u8; 16];
+    let mut head = [0u8; 32];
     let read = std::fs::File::open(path)
         .and_then(|mut f| f.read(&mut head))
         .map_err(|e| format!("{name}: {e}"))?;
