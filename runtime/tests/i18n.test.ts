@@ -54,6 +54,7 @@ describe('study kit languages', () => {
     expect(quiz.querySelector('.dk-question')!.getAttribute('aria-label')).toBe('السؤال 1');
     [...quiz.querySelectorAll('button')].find((b) => b.textContent === '3')!.click();
     expect(quiz.textContent).toContain('ليس تمامًا.');
+    [...quiz.querySelectorAll('button')].find((b) => b.textContent === '2')!.click();
     expect(quiz.textContent).toContain('أجبت عن 0 من 1');
     expect([...quiz.querySelectorAll('button')].some((b) => b.textContent === 'حاول مرة أخرى')).toBe(true);
 

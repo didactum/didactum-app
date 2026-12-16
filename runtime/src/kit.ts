@@ -265,14 +265,20 @@ function buildQuiz(host: HTMLElement, defer: (fn: Cleanup) => void): void {
       const choices = question.options.map((option, choice) => {
         const node = button('', 'dk-option', () => {
           const right = choice === question.answer;
-          for (const other of choices) other.disabled = true;
           node.classList.add(right ? 'is-correct' : 'is-wrong');
-          choices[question.answer].classList.add('is-correct');
-          feedback.append(h('strong', {}, kitText(right ? 'correct' : 'notQuite')), ' ', rich('span', '', question.explanation));
+          feedback.replaceChildren();
           if (!right) {
-            missed.push(question);
-            sdk()?.reportStageContext?.({ missedConcepts: [...new Set(missed.map((m) => m.concept).filter(Boolean))] });
+            // A wrong tap closes only that option; the learner reasons through the rest.
+            node.disabled = true;
+            feedback.append(h('strong', {}, kitText('notQuite')));
+            if (!missed.includes(question)) {
+              missed.push(question);
+              sdk()?.reportStageContext?.({ missedConcepts: [...new Set(missed.map((m) => m.concept).filter(Boolean))] });
+            }
+            return;
           }
+          for (const other of choices) other.disabled = true;
+          feedback.append(h('strong', {}, kitText('correct')), ' ', rich('span', '', question.explanation));
           if (++answered === questions.length) finish();
         });
         appendRichText(node, option);
@@ -294,8 +300,8 @@ function buildQuiz(host: HTMLElement, defer: (fn: Cleanup) => void): void {
     if (hasMod(event)) return;
     const n = Number(event.key);
     if (!finished && n >= 1 && n <= 4) {
-      const pick = choiceSets.find((set) => !set[0]?.disabled)?.[n - 1];
-      if (pick) {
+      const pick = choiceSets.find((set) => set.some((c) => !c.disabled))?.[n - 1];
+      if (pick && !pick.disabled) {
         event.preventDefault();
         pick.click();
       }
@@ -490,6 +496,14 @@ function buildOrder(host: HTMLElement, steps: HTMLElement[]): void {
   // A fixed rotation keeps the shuffle stable across renders and never equals the answer.
   let order = items.map((_, k) => items[(k + 1) % items.length]);
   if (items.length < 2) order = items;
+  const pos = qsa(document, host.localName).indexOf(host);
+  const key = pos > 0 ? `order-${pos + 1}` : 'order';
+  const saved = sdk()?.store?.get(key) as { order?: unknown; solved?: unknown } | undefined;
+  const savedOrder = saved?.order;
+  if (Array.isArray(savedOrder) && savedOrder.length === items.length && items.every((it) => savedOrder.includes(it.i))) {
+    order = savedOrder.map((i) => items[i as number]);
+  }
+  const persist = (solved: boolean) => sdk()?.store?.set(key, { order: order.map((item) => item.i), solved });
   const list = h('ol', { class: 'dk-order' });
   const verdict = h('p', { class: 'dk-feedback', 'aria-live': 'polite' });
   const draw = () => {
@@ -510,6 +524,7 @@ function buildOrder(host: HTMLElement, steps: HTMLElement[]): void {
     if (to < 0 || to >= order.length) return;
     [order[pos], order[to]] = [order[to], order[pos]];
     verdict.textContent = '';
+    persist(false);
     draw();
   };
   const check = button(kitText('finish'), 'dk-button', () => {
@@ -518,10 +533,15 @@ function buildOrder(host: HTMLElement, steps: HTMLElement[]): void {
     if (right) {
       report({ kind: 'step_complete', step: steps.length, total: steps.length });
       check.disabled = true;
+      persist(true);
     }
   });
   host.replaceChildren(list, h('div', { class: 'dk-row' }, check), verdict);
   draw();
+  if (saved?.solved === true && order.every((item, p) => item.i === p)) {
+    check.disabled = true;
+    verdict.textContent = kitText('correct');
+  }
 }
 
 /* ---- plot ---- */
