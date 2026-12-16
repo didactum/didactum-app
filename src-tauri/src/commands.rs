@@ -142,6 +142,10 @@ pub async fn dispatch_command(
         "organize_explainer" => cmd_organize_explainer(state, args),
         "delete_explainer" => cmd_delete_explainer(state, args),
         "list_concept_graph" => cmd_list_concept_graph(state, args),
+        "list_retrievability" => to_json(state.db().retrievability_by_explainer()?),
+        "weakest_prerequisite" => {
+            to_json(state.db().weakest_prerequisite(req_str(&args, "explainerId")?)?)
+        }
         "export_explainer_html" => cmd_export_explainer_html(state, args),
         "search_library" => cmd_search_library(state, args),
         "explainer_store_patch" => cmd_explainer_store_patch(state, args),
@@ -4474,6 +4478,19 @@ pub async fn list_concept_graph(
     subject: Option<String>,
 ) -> Result<Value, ApiError> {
     dispatch_command(&state, "list_concept_graph", json!({ "subject": subject })).await
+}
+
+#[tauri::command]
+pub async fn list_retrievability(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "list_retrievability", json!({})).await
+}
+
+#[tauri::command]
+pub async fn weakest_prerequisite(
+    state: State<'_, Arc<AppState>>,
+    explainer_id: String,
+) -> Result<Value, ApiError> {
+    dispatch_command(&state, "weakest_prerequisite", json!({ "explainerId": explainer_id })).await
 }
 
 #[tauri::command]

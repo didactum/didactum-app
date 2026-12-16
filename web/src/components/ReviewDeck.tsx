@@ -36,6 +36,14 @@ export function intervalLabel(days: number, rating: FlashcardRating): string {
   return t('review.intervalDays', { n: days });
 }
 
+/** Reads the visible face aloud with the system voice; a second press stops it. */
+function speak(text: string) {
+  const synth = typeof window !== 'undefined' ? window.speechSynthesis : undefined;
+  if (!synth) return;
+  if (synth.speaking) return synth.cancel();
+  synth.speak(new SpeechSynthesisUtterance(text.replace(/[`*_#>$\\]/g, '')));
+}
+
 const typing = (target: EventTarget | null) =>
   target instanceof HTMLElement && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName));
 
@@ -117,11 +125,17 @@ export function ReviewDeck(props: {
     history, setHistory, flipped, setFlipped, hinted, setHinted, next, setNext, error, setAttempt,
   } = props.session ?? own;
   const [saving, setSaving] = useState(false);
+  const [recalling, setRecalling] = useState(false);
+  const [typed, setTyped] = useState('');
   const root = useRef<HTMLElement>(null);
 
   useEffect(() => root.current?.focus(), []);
 
   const card = queue?.[0];
+  useEffect(() => {
+    setRecalling(false);
+    setTyped('');
+  }, [card?.id]);
   const lastUndo = history[history.length - 1];
   const cardMisses = card ? (misses[card.id] ?? 0) : 0;
 
@@ -160,6 +174,8 @@ export function ReviewDeck(props: {
       );
       setFlipped(false);
       setHinted(false);
+      setRecalling(false);
+      setTyped('');
       props.onRated();
       root.current?.focus();
     } catch (reason) {
@@ -206,6 +222,8 @@ export function ReviewDeck(props: {
       }
       setFlipped(true);
       setHinted(false);
+      setRecalling(false);
+      setTyped('');
       setNext(t('review.undone'));
       props.onRated();
       root.current?.focus();
@@ -226,6 +244,8 @@ export function ReviewDeck(props: {
     setHistory([]);
     setFlipped(false);
     setHinted(false);
+    setRecalling(false);
+    setTyped('');
     setNext('');
     root.current?.focus();
   };
@@ -251,6 +271,11 @@ export function ReviewDeck(props: {
     if ((event.key === ' ' || (event.key === 'Enter' && !flipped)) && !onButton) {
       event.preventDefault();
       setFlipped((f) => !f);
+    } else if (key === 't' && !flipped) {
+      event.preventDefault();
+      setRecalling(true);
+    } else if (key === 's') {
+      speak(flipped ? card.back : card.front);
     } else if (key === 'a') {
       props.onAskTutor(card);
     } else if (key === 'h' && card.hint) {
@@ -340,6 +365,7 @@ export function ReviewDeck(props: {
             </span>
             <span class="face back" aria-hidden={!flipped}>
               <Markdown text={card.back} />
+              {typed.trim() && <span class="hint">{typed}</span>}
             </span>
           </button>
           <div class="deck-meta">
@@ -349,6 +375,9 @@ export function ReviewDeck(props: {
             </button>
             <button type="button" class="link" onClick={() => props.onAskTutor(card)}>
               {t('review.askTutor', { tutor: props.tutorName })} <kbd>A</kbd>
+            </button>
+            <button type="button" class="link" onClick={() => speak(flipped ? card.back : card.front)}>
+              {t('review.speak')} <kbd>S</kbd>
             </button>
             {card.hint && !flipped && !hinted && (
               <button type="button" class="link" onClick={() => setHinted(true)}>
@@ -386,6 +415,24 @@ export function ReviewDeck(props: {
                 </button>
               ))}
             </div>
+          ) : recalling ? (
+            <form
+              class="rating-bar"
+              onSubmit={(event) => {
+                event.preventDefault();
+                setFlipped(true);
+              }}
+            >
+              <input
+                class="input"
+                // biome-ignore lint/a11y/noAutofocus: typing is the point of pressing T
+                autoFocus
+                value={typed}
+                placeholder={t('review.recall')}
+                aria-label={t('review.recall')}
+                onInput={(event) => setTyped((event.target as HTMLInputElement).value)}
+              />
+            </form>
           ) : (
             <div class="rating-bar">
               <button type="button" class="button primary wide" onClick={() => setFlipped(true)}>
