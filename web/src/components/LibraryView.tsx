@@ -56,7 +56,9 @@ function Card({
   onOpen,
   onReview,
   onTogglePin,
+  recall,
 }: {
+  recall?: number;
   item: ExplainerSummary;
   showKind: boolean;
   pinning: boolean;
@@ -112,6 +114,7 @@ function Card({
               {t('nav.cardsDue', { cards: tn('count.card', item.dueCards) })}
             </button>
           )}
+          {recall !== undefined && recall < 0.7 && <span class="badge">{t('library.fading')}</span>}
           <span class="card-when">
             {item.lastStudiedAt
               ? t('library.studiedWhen', { when: relativeTime(item.lastStudiedAt) })
@@ -141,6 +144,7 @@ export function LibraryView(props: {
   const [error, setError] = useState<string | null>(null);
   const [retry, setRetry] = useState(0);
   const [syllabusOpen, setSyllabusOpen] = useState(false);
+  const [recall, setRecall] = useState<Record<string, number>>({});
   const [pinningId, setPinningId] = useState<string | null>(null);
   const fixedKind = KIND_VIEWS.some((k) => k === filter.view);
 
@@ -159,6 +163,18 @@ export function LibraryView(props: {
       stale = true;
     };
   }, [filter.view, filter.subjectId, filter.topicId, props.revision, props.subjects, retry]);
+
+  // The pulse is a refinement: a failed read leaves the cards without it.
+  useEffect(() => {
+    let stale = false;
+    call<Record<string, number>>('list_retrievability').then(
+      (map) => !stale && setRecall(map),
+      () => {},
+    );
+    return () => {
+      stale = true;
+    };
+  }, [props.revision]);
 
   const subject = props.subjects.find((s) => s.id === filter.subjectId);
   // Weakest: things the student has touched or can be tested on, lowest first.
@@ -344,6 +360,7 @@ export function LibraryView(props: {
               item={item}
               showKind={!fixedKind}
               pinning={pinningId === item.id}
+              recall={recall[item.id]}
               onOpen={props.onOpen}
               onReview={(explainerId) => props.onReview({ explainerId })}
               onTogglePin={(it) => void togglePin(it)}
