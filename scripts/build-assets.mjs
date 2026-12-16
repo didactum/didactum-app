@@ -10,7 +10,7 @@ import { gzipSync } from 'node:zlib';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const ASSETS = join(ROOT, 'assets');
-const OUTPUTS = ['runtime.js', 'kit.js', 'kit.css'];
+const OUTPUTS = ['runtime.js', 'kit.js', 'kit.css', 'solve.js', 'labs.js'];
 
 function parseBrandToml(raw) {
   const out = {};
@@ -98,7 +98,7 @@ function main() {
   for (const name of readdirSync(ASSETS)) {
     if (name.endsWith('.map') || name.endsWith('.gz')) rmSync(join(ASSETS, name), { force: true });
   }
-  // One version over all three files: they are cached as immutable under it.
+  // One version over every output file: they are cached as immutable under it.
   const versionHash = createHash('sha256');
   const files = OUTPUTS.map((name) => {
     const bytes = readFileSync(join(ASSETS, name));
