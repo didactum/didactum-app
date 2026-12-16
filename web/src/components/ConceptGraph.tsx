@@ -116,6 +116,20 @@ export function ConceptGraph(props: {
     };
   }, [props.revision]);
 
+  const [gap, setGap] = useState<{ explainerId: string; title: string } | null>(null);
+  useEffect(() => {
+    let stale = false;
+    setGap(null);
+    if (!selected) return;
+    call<{ explainerId: string; title: string } | null>('weakest_prerequisite', { explainerId: selected }).then(
+      (weak) => !stale && setGap(weak),
+      () => {},
+    );
+    return () => {
+      stale = true;
+    };
+  }, [selected, props.revision]);
+
   const selectedNode = graph?.nodes.find((n) => n.id === selected) ?? null;
   const layout = useMemo(() => (graph ? layoutGraph(graph) : null), [graph]);
   const frontierId = useMemo(() => (graph ? pickFrontierNodeId(graph) : null), [graph]);
@@ -330,6 +344,11 @@ export function ConceptGraph(props: {
               <button type="button" class="link" onClick={() => props.onOpen(selectedNode.id)}>
                 {t('review.openSource')}
               </button>
+              {gap && (
+                <button type="button" class="link" onClick={() => props.onOpen(gap.explainerId)}>
+                  {t('graph.backtrack', { title: gap.title })}
+                </button>
+              )}
               {props.onAskTutor && (
                 <button type="button" class="link" onClick={() => props.onAskTutor?.(selectedNode)}>
                   {t('graph.askTutor', { tutor: props.tutorName })}

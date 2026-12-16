@@ -529,6 +529,8 @@ pub fn run() {
             commands::organize_explainer,
             commands::delete_explainer,
             commands::list_concept_graph,
+            commands::list_retrievability,
+            commands::weakest_prerequisite,
             commands::export_explainer_html,
             commands::search_library,
             commands::explainer_store_patch,

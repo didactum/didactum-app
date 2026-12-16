@@ -251,6 +251,24 @@ impl DidactumDb {
         })
     }
 
+    /// Live retrievability per explainer, for every explainer that has cards.
+    pub fn retrievability_by_explainer(&self) -> Result<HashMap<String, f64>, DbError> {
+        let now = now_secs();
+        self.read(|conn| {
+            let mut stmt = conn.prepare("SELECT explainer_id, interval_days, last_reviewed_at FROM flashcards")?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, retrievability(r.get(1)?, r.get(2)?, now))))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut sums: HashMap<String, (f64, u32)> = HashMap::new();
+            for (id, r) in rows {
+                let e = sums.entry(id).or_insert((0.0, 0));
+                e.0 += r;
+                e.1 += 1;
+            }
+            Ok(sums.into_iter().map(|(id, (sum, n))| (id, sum / f64::from(n))).collect())
+        })
+    }
+
     /// Walks `prerequisite` links out from an explainer (breadth first, cycle safe) and returns the
     /// prerequisite with the lowest live retrievability if it is below the backtrack threshold.
     /// Ties go to the nearer one.

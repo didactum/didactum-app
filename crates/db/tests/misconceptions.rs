@@ -57,6 +57,19 @@ fn backtracking_finds_the_weakest_prerequisite_and_survives_cycles() {
 }
 
 #[test]
+fn retrievability_map_covers_only_explainers_with_cards() {
+    let db = DidactumDb::open_in_memory().expect("db");
+    let (with, without) = (lesson(&db, "With"), lesson(&db, "Without"));
+    let cards = db
+        .add_flashcards(&with, vec![NewFlashcard { front: "q".into(), back: "a".into(), hint: None }])
+        .expect("cards");
+    db.rate_flashcard(&cards[0].id, FlashcardRating::Easy).expect("rate");
+    let map = db.retrievability_by_explainer().expect("map");
+    assert!(map[&with] > 0.9);
+    assert!(!map.contains_key(&without));
+}
+
+#[test]
 fn trap_exam_is_deterministic_and_marks_the_correction() {
     let db = DidactumDb::open_in_memory().expect("db");
     let e = lesson(&db, "Mechanics");

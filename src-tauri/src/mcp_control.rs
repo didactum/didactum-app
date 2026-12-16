@@ -400,6 +400,8 @@ pub fn is_read_only_command(cmd: &str) -> bool {
             | "list_explainers"
             | "get_explainer"
             | "list_concept_graph"
+            | "list_retrievability"
+            | "weakest_prerequisite"
             | "search_library"
             | "list_due_flashcards"
             | "get_study_stats"
