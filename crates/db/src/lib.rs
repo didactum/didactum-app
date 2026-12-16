@@ -20,6 +20,7 @@ pub use export::{export_standalone_html, export_standalone_html_with_siblings};
 pub use html_text::extract_plain_text;
 pub use search::{build_fts_match, parse_search_query, MasteryBand, ParsedSearchQuery};
 pub use syllabus::{
+    CoverageSubject, CoverageUnit, SyllabusCoverage,
     looks_like_prompt_echo, match_key, parse_syllabus_outline, standard_syllabus, ReclassifiedExplainer,
     ReclassifyReport, Syllabus, SyllabusSubject, SyllabusSummary, SyllabusTopic, MAX_SYLLABUS_TEXT_BYTES,
     STANDARD_SYLLABUS_NAME,

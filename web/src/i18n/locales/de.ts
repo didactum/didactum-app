@@ -477,6 +477,7 @@ export const de: Messages = {
   'profiles.add': 'Lernende hinzufügen',
   'profiles.unlockToDelete': 'Entsperre den Kioskmodus, um Lernende zu löschen.',
   'syllabus.title': 'Lehrplan',
+  'syllabus.coverage': 'Lehrplan {covered}/{total}',
   'syllabus.reading': 'Lehrplan wird gelesen…',
   'syllabus.choose': 'Lehrplan wählen',
   'syllabus.builtIn': 'Integriert',

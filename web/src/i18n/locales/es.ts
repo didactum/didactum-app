@@ -477,6 +477,7 @@ export const es: Messages = {
   'profiles.add': 'Añadir estudiante',
   'profiles.unlockToDelete': 'Desbloquea el modo quiosco para eliminar a un estudiante.',
   'syllabus.title': 'Plan de estudios',
+  'syllabus.coverage': 'Plan de estudios {covered}/{total}',
   'syllabus.reading': 'Leyendo tu plan de estudios…',
   'syllabus.choose': 'Elige un plan de estudios',
   'syllabus.builtIn': 'Integrado',

@@ -479,6 +479,7 @@ export const ru: Messages = {
   'profiles.add': 'Добавить ученика',
   'profiles.unlockToDelete': 'Чтобы удалить ученика, разблокируйте режим киоска.',
   'syllabus.title': 'Программа',
+  'syllabus.coverage': 'Программа {covered}/{total}',
   'syllabus.reading': 'Читаем вашу программу…',
   'syllabus.choose': 'Выберите программу',
   'syllabus.builtIn': 'Встроенная',

@@ -492,6 +492,7 @@ export const en = {
   'profiles.add': 'Add Learner',
   'profiles.unlockToDelete': 'Unlock Kiosk Mode to delete a learner.',
   'syllabus.title': 'Syllabus',
+  'syllabus.coverage': 'Syllabus {covered}/{total}',
   'syllabus.reading': 'Reading your syllabus…',
   'syllabus.choose': 'Choose a syllabus',
   'syllabus.builtIn': 'Built in',

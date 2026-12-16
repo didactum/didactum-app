@@ -477,6 +477,7 @@ export const id: Messages = {
   'profiles.add': 'Tambah pelajar',
   'profiles.unlockToDelete': 'Buka kunci mode kios untuk menghapus pelajar.',
   'syllabus.title': 'Silabus',
+  'syllabus.coverage': 'Silabus {covered}/{total}',
   'syllabus.reading': 'Membaca silabusmu…',
   'syllabus.choose': 'Pilih silabus',
   'syllabus.builtIn': 'Bawaan',

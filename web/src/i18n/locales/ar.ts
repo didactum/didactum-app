@@ -479,6 +479,7 @@ export const ar: Messages = {
   'profiles.add': 'إضافة متعلم',
   'profiles.unlockToDelete': 'افتح قفل وضع الكشك لحذف متعلم.',
   'syllabus.title': 'المنهج',
+  'syllabus.coverage': 'المنهج {covered}/{total}',
   'syllabus.reading': 'جارٍ قراءة منهجك…',
   'syllabus.choose': 'اختر منهجًا',
   'syllabus.builtIn': 'مدمج',

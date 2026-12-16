@@ -477,6 +477,7 @@ export const ko: Messages = {
   'profiles.add': '학습자 추가',
   'profiles.unlockToDelete': '학습자를 삭제하려면 키오스크 모드 잠금을 해제하세요.',
   'syllabus.title': '교육과정',
+  'syllabus.coverage': '교육과정 {covered}/{total}',
   'syllabus.reading': '교육과정을 불러오는 중…',
   'syllabus.choose': '교육과정 선택',
   'syllabus.builtIn': '기본 제공',

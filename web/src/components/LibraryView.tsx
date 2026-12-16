@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
 import { type MessageKey, t, tn } from '../i18n';
+import { coverageKey, useSyllabusCoverage } from '../lib/coverage';
 import { isFading, kindLabel, type LibrarySort, percent, relativeTime, searchQuery, sortExplainers } from '../lib/format';
 import type { ExplainerDetail, ExplainerSummary, Misconception, PracticeItem, SearchQuery, Subject } from '../types';
 import { Icon } from './Icons';
@@ -151,6 +152,7 @@ export function LibraryView(props: {
   const [missed, setMissed] = useState<ReadonlySet<string>>(new Set());
   const [traps, setTraps] = useState<Misconception[]>([]);
   const [pinningId, setPinningId] = useState<string | null>(null);
+  const coverage = useSyllabusCoverage(props.revision);
   const fixedKind = KIND_VIEWS.some((k) => k === filter.view);
 
   useEffect(() => {
@@ -199,6 +201,11 @@ export function LibraryView(props: {
     missed,
   );
   const topic = subject?.topics.find((x) => x.id === filter.topicId);
+  const subjectCoverage =
+    subject && coverage ? coverage.subjects.find((c) => coverageKey(c.name) === coverageKey(subject.name)) : undefined;
+  const coverTotal = subjectCoverage ? subjectCoverage.units.length : (coverage?.unitCount ?? 0);
+  const coverCovered = subjectCoverage ? coverTotal - subjectCoverage.uncovered.length : (coverage?.coveredCount ?? 0);
+  const uncoveredUnits = filter.topicId ? [] : (subjectCoverage?.uncovered ?? []);
   const seed =
     filter.view === 'weak'
       ? t('app.quizWeak')
@@ -286,6 +293,14 @@ export function LibraryView(props: {
                 ) : (
                   <span class="pulse-stat">{t('library.pulseMastery', { value: avgMastery })}</span>
                 )}
+                {coverTotal > 0 && (
+                  <>
+                    <span class="pulse-sep" aria-hidden="true">·</span>
+                    <span class="pulse-stat pulse-coverage">
+                      {t('syllabus.coverage', { covered: coverCovered, total: coverTotal })}
+                    </span>
+                  </>
+                )}
                 {trapCount > 0 && (
                   <>
                     <span class="pulse-sep" aria-hidden="true">·</span>
@@ -355,6 +370,22 @@ export function LibraryView(props: {
           </div>
         </div>
       </header>
+
+      {uncoveredUnits.length > 0 && subject && (
+        <ul class="unit-launch" aria-label={t('syllabus.title')}>
+          {uncoveredUnits.map((unit) => (
+            <li key={unit}>
+              <button
+                type="button"
+                class="button ghost small"
+                onClick={() => props.onStartLesson(t('app.teachTopic', { topic: unit, subject: subject.name }))}
+              >
+                {unit}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
 
       {error ? (
         <EmptyState title={t('library.loadFailed')}>

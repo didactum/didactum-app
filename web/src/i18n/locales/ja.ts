@@ -477,6 +477,7 @@ export const ja: Messages = {
   'profiles.add': '学習者を追加',
   'profiles.unlockToDelete': '学習者を削除するにはキオスクモードのロックを解除してください。',
   'syllabus.title': 'シラバス',
+  'syllabus.coverage': 'シラバス {covered}/{total}',
   'syllabus.reading': 'シラバスを読み込んでいます…',
   'syllabus.choose': 'シラバスを選択',
   'syllabus.builtIn': '組み込み',

@@ -519,6 +519,7 @@ pub fn run() {
             commands::delete_topic,
             commands::syllabus_list,
             commands::syllabus_get_active,
+            commands::get_syllabus_coverage,
             commands::syllabus_set_active,
             commands::syllabus_import_text,
             commands::syllabus_import_file,
