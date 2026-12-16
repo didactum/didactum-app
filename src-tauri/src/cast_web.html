@@ -130,6 +130,7 @@
       es = new EventSource('/api/cast/events' + authQuery());
       const onStop = () => stopCasting(false, 'Casting stopped');
       es.addEventListener('stop', onStop); es.addEventListener('ended', onStop);
+      es.onopen = () => showCue(null);
       es.addEventListener('coach_cue', (ev) => { try { showCue(JSON.parse(ev.data)); } catch (_) {} });
       es.onmessage = (ev) => { try { const d = JSON.parse(ev.data); if (d && (d.type === 'stop' || d.type === 'ended')) onStop(); } catch (_) {} };
     } catch (_) {}

@@ -101,7 +101,7 @@ const SSDP_PORT: u16 = 1900;
 const CAST_WEB_HTML: &str = include_str!("cast_web.html");
 
 /// Teacher Sight's note as the casting device shows it (`coach_cue` on `/api/cast/events`).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CoachCue {
     pub seq: u64,
@@ -1728,7 +1728,11 @@ impl CastReceiver {
 
     /// Sends Teacher Sight's latest note down to the casting device; `None` takes it away.
     pub fn publish_coach_cue(&self, cue: Option<CoachCue>) {
-        self.coach_cue_tx.send_replace(cue);
+        self.coach_cue_tx.send_if_modified(|current| {
+            let changed = *current != cue;
+            *current = cue;
+            changed
+        });
     }
 
     /// Validates and broadcasts a remote presenter clicker command (`next | prev | overview | notes`)
@@ -3712,9 +3716,9 @@ async fn pump_cast_sse_events(
     if !send_chunk_or_stop(&tx, format_deck_event(&initial), &mut shutdown_rx).await {
         return;
     }
-    // Also on reconnect, so a sender never keeps a note that was dismissed while it was away.
+    // A sender clears its card on every (re)connect, so only a standing note needs sending.
     let cue = cue_rx.borrow_and_update().clone();
-    if !send_chunk_or_stop(&tx, format_cue_event(&cue), &mut shutdown_rx).await {
+    if cue.is_some() && !send_chunk_or_stop(&tx, format_cue_event(&cue), &mut shutdown_rx).await {
         return;
     }
 

@@ -1155,7 +1155,7 @@ async fn misconception_reaches_the_casting_device_and_is_saved_once() {
     .await
     .unwrap();
     let mut seen = String::new();
-    read_sse_until(&mut sse, &mut seen, "event: coach_cue\ndata: null").await;
+    read_sse_until(&mut sse, &mut seen, "event: deck").await;
 
     let engine = Arc::clone(&state.cast_sight);
     engine
