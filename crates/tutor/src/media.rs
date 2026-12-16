@@ -75,7 +75,6 @@ pub struct PdfExtraction {
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod macos_ffi {
-    use base64::Engine as _;
     use std::ffi::{c_char, c_void, CStr};
 
     use std::ffi::CString;
