@@ -544,6 +544,7 @@ export const ko: Messages = {
   'cast.copyUrl': '링크 복사',
   'cast.urlCopied': '캐스트 링크를 복사했습니다',
   'cast.askPrompt': '현재 캐스트 화면에 표시된 내용을 설명하고 핵심 개념을 차근차근 알려주세요.',
+  'cast.askMisconceptionPrompt': '저는 “{belief}”라고 알고 있었어요. 반례를 하나 주고 제가 직접 고치게 해 주세요.',
   'cast.deckPrompt': '현재 캐스트 중인 슬라이드를 인터랙티브 Didactum 학습 레슨과 플래시카드로 만들어 주세요.',
   'cast.backToLive': '라이브로 돌아가기',
   'cast.viewingSnapshot': '스냅샷 #{seq} 보는 중',

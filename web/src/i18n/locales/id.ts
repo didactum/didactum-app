@@ -544,6 +544,7 @@ export const id: Messages = {
   'cast.copyUrl': 'Salin tautan',
   'cast.urlCopied': 'Tautan cast disalin',
   'cast.askPrompt': 'Jelaskan apa yang sedang ditampilkan di layar cast dan bantu saya memahami konsep utamanya.',
+  'cast.askMisconceptionPrompt': 'Saya kira begini: “{belief}”. Beri saya contoh penyangkal dan biarkan saya memperbaikinya sendiri.',
   'cast.deckPrompt': 'Ubah slide yang sedang dikirim menjadi pelajaran interaktif Didactum beserta kartu belajar.',
   'cast.backToLive': 'Kembali ke Langsung',
   'cast.viewingSnapshot': 'Melihat tangkapan #{seq}',

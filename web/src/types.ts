@@ -601,6 +601,7 @@ export interface SightFeedback {
   observation: string;
   suggestedPrompt: string | null;
   topic: string | null;
+  wrongBelief?: string | null;
 }
 
 export interface SightBeat {

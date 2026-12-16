@@ -559,6 +559,7 @@ export const en = {
   'cast.copyUrl': 'Copy link',
   'cast.urlCopied': 'Cast link copied',
   'cast.askPrompt': 'Explain what is currently shown on the cast screen and walk me through the key concepts.',
+  'cast.askMisconceptionPrompt': 'I had this down as: “{belief}”. Give me a counterexample and let me fix it myself.',
   'cast.deckPrompt': 'Turn the slides currently being cast into an interactive Didactum study lesson and flashcards.',
   'cast.backToLive': 'Back to Live',
   'cast.viewingSnapshot': 'Viewing snapshot #{seq}',

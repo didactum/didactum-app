@@ -546,6 +546,7 @@ export const ar: Messages = {
   'cast.copyUrl': 'نسخ الرابط',
   'cast.urlCopied': 'تم نسخ رابط البث',
   'cast.askPrompt': 'اشرح ما يظهر حاليًا على شاشة البث وساعدني على فهم المفاهيم الأساسية.',
+  'cast.askMisconceptionPrompt': 'كنت أظن أن: «{belief}». أعطني مثالًا مضادًا ودعني أصحح الفكرة بنفسي.',
   'cast.deckPrompt': 'حوّل الشرائح المعروضة في البث إلى درس تفاعلي في Didactum مع بطاقات مراجعة.',
   'cast.backToLive': 'العودة للبث المباشر',
   'cast.viewingSnapshot': 'عرض اللقطة #{seq}',

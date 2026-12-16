@@ -544,6 +544,7 @@ export const hi: Messages = {
   'cast.copyUrl': 'लिंक कॉपी करें',
   'cast.urlCopied': 'कास्ट लिंक कॉपी हो गया',
   'cast.askPrompt': 'कास्ट स्क्रीन पर अभी जो दिख रहा है उसे समझाएँ और मुख्य अवधारणाएँ क्रम से बताएँ।',
+  'cast.askMisconceptionPrompt': 'मेरी समझ यह थी: “{belief}”। मुझे एक प्रति-उदाहरण दीजिए और गलती मुझे खुद सुधारने दीजिए।',
   'cast.deckPrompt': 'अभी कास्ट की जा रही स्लाइड्स को एक इंटरैक्टिव Didactum पाठ और फ़्लैशकार्ड्स में बदलें।',
   'cast.backToLive': 'लाइव पर लौटें',
   'cast.viewingSnapshot': 'स्नैपशॉट #{seq} देख रहे हैं',

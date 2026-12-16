@@ -558,6 +558,44 @@ describe('CastStage unified Receive + Send UI', () => {
     expect(onStop).not.toHaveBeenCalled();
   });
 
+  it('Ask Tutor on a misconception asks to be tested on the recorded wrong belief', async () => {
+    getCastSightStatus.mockResolvedValue({
+      ...watchingSight,
+      currentFeedback: {
+        snapshotId: 's1',
+        seq: 1,
+        capturedAt: 1700000000,
+        analyzedAt: 1700000000,
+        deviceName: 'Sephira iPad',
+        verdict: 'misconception',
+        headline: 'Check the sign',
+        feedback: 'Look at step two.',
+        observation: 'Moved 3 across',
+        suggestedPrompt: 'What happens next?',
+        topic: 'Linear equations',
+        wrongBelief: 'A term keeps its sign',
+      },
+    });
+    const onAsk = vi.fn();
+    await act(async () => {
+      render(
+        <CastStage
+          status={liveStatus}
+          frameTick={1}
+          tutorName="Sage"
+          onStop={() => {}}
+          onAskAboutScreen={onAsk}
+          onBuildDeck={() => {}}
+        />,
+        root,
+      );
+    });
+    await act(async () => void (await settle()));
+    const ask = [...root.querySelectorAll('.cast-sight-chips button')][0] as HTMLButtonElement;
+    await act(async () => ask.click());
+    expect(onAsk).toHaveBeenCalledWith(expect.stringContaining('A term keeps its sign'));
+  });
+
   it('calls onStop with double-click protection on Stop Casting and close X', async () => {
     let resolveStop!: () => void;
     const onStop = vi.fn(

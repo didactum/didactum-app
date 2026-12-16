@@ -544,6 +544,7 @@ export const zhHans: Messages = {
   'cast.copyUrl': '复制链接',
   'cast.urlCopied': '投屏链接已复制',
   'cast.askPrompt': '请讲解当前投屏画面展示的内容，并带我梳理其中的核心概念。',
+  'cast.askMisconceptionPrompt': '我原来以为：“{belief}”。给我一个反例，让我自己改正。',
   'cast.deckPrompt': '将当前投屏的幻灯片制作成互动式 Didactum 课程和记忆卡片。',
   'cast.backToLive': '返回实时画面',
   'cast.viewingSnapshot': '正在查看快照 #{seq}',

@@ -544,6 +544,7 @@ export const de: Messages = {
   'cast.copyUrl': 'Link kopieren',
   'cast.urlCopied': 'Cast-Link kopiert',
   'cast.askPrompt': 'Erkläre, was aktuell auf dem übertragenen Bildschirm zu sehen ist, und führe mich durch die wichtigsten Konzepte.',
+  'cast.askMisconceptionPrompt': 'Ich dachte: „{belief}“. Gib mir ein Gegenbeispiel und lass mich den Fehler selbst korrigieren.',
   'cast.deckPrompt': 'Verwandle die aktuell übertragenen Folien in eine interaktive Didactum-Lektion mit Lernkarten.',
   'cast.backToLive': 'Zurück zu Live',
   'cast.viewingSnapshot': 'Schnappschuss #{seq}',
