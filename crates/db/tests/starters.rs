@@ -22,10 +22,12 @@ fn fresh_database_seeds_three_lessons_cards_and_links_once() {
     assert!(db.list_concept_graph(None).unwrap().edges.len() >= 2);
     db.get_explainer(FLAGSHIP_STARTER_SLUG).unwrap();
 
-    // A deleted starter stays deleted across the next launch.
-    db.delete_explainer(FLAGSHIP_STARTER_SLUG).unwrap();
+    // Emptying the shelf does not bring the starters back at the next launch.
+    for slug in [FLAGSHIP_STARTER_SLUG, "slope-and-derivatives", "balancing-chemical-equations"] {
+        db.delete_explainer(slug).unwrap();
+    }
     assert!(!db.seed_starter_lessons(|_, _, _| Ok(())).unwrap());
-    assert_eq!(db.get_study_stats().unwrap().total_explainers, 2);
+    assert_eq!(db.get_study_stats().unwrap().total_explainers, 0);
 }
 
 #[test]
