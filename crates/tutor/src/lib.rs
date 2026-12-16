@@ -4,6 +4,7 @@ pub mod engine;
 pub mod error;
 pub mod media;
 pub mod prompt;
+pub mod reply_json;
 pub mod sanitizer;
 pub mod skills;
 pub mod steward;
@@ -24,6 +25,7 @@ pub use engine::{
     TurnOutput, TurnRequest, TutorEngine,
 };
 pub use error::TutorError;
+pub use reply_json::{extract_json_object, strip_code_fence, strip_think_blocks};
 pub use docx::{extract_docx_text, MAX_DOCX_INFLATED_BYTES};
 pub use media::{
     extract_pdf, frame_luma_grid, is_docx, normalize_image_to_jpeg, ocr_image_lines,

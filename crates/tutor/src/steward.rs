@@ -5,6 +5,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::reply_json::extract_json_object;
+
 /// Token ceiling for every Steward model call.
 pub const MAX_TOKENS: u32 = 350;
 /// Quiet time after a tutor turn ends before the Steward may call a model.
@@ -186,12 +188,9 @@ pub fn rescue_user_prompt(title: &str, concepts: &[String], lesson_text: &str) -
     format!("Lesson: {title}\nMissed concepts: {}\nLesson text: {excerpt}", concepts.join("; "))
 }
 
-/// Cards from a model reply; tolerates code fences and prose around the JSON.
+/// Cards from a model reply.
 pub fn parse_cards(reply: &str) -> Vec<CardDraft> {
-    let (Some(start), Some(end)) = (reply.find('{'), reply.rfind('}')) else {
-        return Vec::new();
-    };
-    let Ok(value) = serde_json::from_str::<Value>(&reply[start..=end]) else {
+    let Some(value) = extract_json_object(reply) else {
         return Vec::new();
     };
     let field = |card: &Value, key: &str| card.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);

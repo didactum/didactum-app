@@ -6,6 +6,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
+use crate::reply_json::strip_code_fence;
 use crate::client::{
     http_status_of, CancelToken, ChatCompletionMessage, InklingClient, MessageContent, StreamDelta,
     StreamTiming, StreamUsage, ToolDefinition,
@@ -958,14 +959,8 @@ fn parse_tool_arguments(raw: &str) -> Result<Value, String> {
     let first_try = serde_json::from_str::<Value>(trimmed);
     let parsed = match first_try {
         Ok(val) => val,
-        Err(first_err) => {
-            if let Some(unfenced) = strip_json_code_fence(trimmed) {
-                serde_json::from_str::<Value>(unfenced)
-                    .map_err(|_| first_err.to_string())?
-            } else {
-                return Err(first_err.to_string());
-            }
-        }
+        Err(first_err) => serde_json::from_str::<Value>(strip_code_fence(trimmed))
+            .map_err(|_| first_err.to_string())?,
     };
 
     if !parsed.is_object() {
@@ -1064,13 +1059,6 @@ fn assistant_history_text(msg: &ChatMessage) -> String {
         text.push_str("(The canvas build in this reply failed. Nothing was saved.)");
     }
     text
-}
-
-fn strip_json_code_fence(input: &str) -> Option<&str> {
-    let rest = input.strip_prefix("```")?;
-    let after_lang = rest.find('\n').map(|idx| &rest[idx + 1..])?;
-    let body = after_lang.trim_end().strip_suffix("```")?;
-    Some(body.trim())
 }
 
 /// Run a parse that sanitizes model HTML, and hand the host what the sanitizer did.

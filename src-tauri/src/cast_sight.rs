@@ -26,7 +26,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{broadcast, watch, Notify};
 use tokio::task::JoinHandle;
-use tutor::{CancelToken, ChatCompletionMessage, InklingClient, InklingClientConfig, TutorError};
+use tutor::{
+    extract_json_object, strip_code_fence, strip_think_blocks, CancelToken, ChatCompletionMessage,
+    TutorError,
+};
+
+use crate::background::{self, Endpoint, Job, YieldSignal};
 
 use crate::cast::{
     CastReceiver, CastSnapshot, CastTranscriptEvent, CoachCue, MAJOR_SCENE_JUMP_BITS,
@@ -1864,7 +1869,10 @@ async fn run_sight_worker(
                 }
             }
             Err(SightAnalyzeError::Cancelled) => {
-                // Cancelled cleanly (preempted or paused). Loop immediately.
+                // Preempted, paused or yielded to a tutor turn: a manual look still happens after.
+                if forced && ctx.analyzer.should_yield() {
+                    ctx.force_analyze.store(true, Ordering::SeqCst);
+                }
             }
             Err(SightAnalyzeError::BackendBusy) => {
                 tokio::select! {
@@ -1966,14 +1974,14 @@ pub fn build_sight_user_prompt(req: &SightAnalysisRequest, ocr_text: Option<&str
 /// fences first, and gracefully falling back to plain prose if a small model skips JSON.
 pub fn parse_sight_analysis_output(raw: &str) -> Result<SightAnalysisOutput, SightAnalyzeError> {
     let cleaned = strip_think_blocks(raw);
-    let trimmed = strip_code_fences(&cleaned);
+    let trimmed = strip_code_fence(&cleaned);
     if trimmed.is_empty() {
         return Err(SightAnalyzeError::Failed(
             "empty response from sight analyzer".to_string(),
         ));
     }
 
-    if let Some(val) = try_parse_json_object(&trimmed) {
+    if let Some(val) = extract_json_object(raw) {
         let verdict = val
             .get("verdict")
             .and_then(Value::as_str)
@@ -2042,7 +2050,7 @@ pub fn parse_sight_analysis_output(raw: &str) -> Result<SightAnalysisOutput, Sig
     }
 
     // Clean plain-text prose fallback for smaller models that omit JSON framing.
-    let collapsed = collapse_whitespace(&trimmed);
+    let collapsed = collapse_whitespace(trimmed);
     if collapsed.is_empty() {
         return Err(SightAnalyzeError::Failed(
             "empty prose response from sight analyzer".to_string(),
@@ -2062,62 +2070,6 @@ pub fn parse_sight_analysis_output(raw: &str) -> Result<SightAnalysisOutput, Sig
         topic: None,
         misconception: None,
     })
-}
-
-fn strip_think_blocks(raw: &str) -> String {
-    let mut out = raw.to_string();
-    for (open, close) in [
-        ("<think>", "</think>"),
-        ("<thought>", "</thought>"),
-        ("<|thought|>", "<|/thought|>"),
-    ] {
-        while let Some(start) = out.find(open) {
-            if let Some(end_rel) = out[start + open.len()..].find(close) {
-                let end = start + open.len() + end_rel + close.len();
-                out.replace_range(start..end, " ");
-            } else {
-                out.truncate(start);
-                break;
-            }
-        }
-        // Strip any stray closing tag whose opening tag lived in the prompt template.
-        if let Some(end_idx) = out.find(close) {
-            out = out[end_idx + close.len()..].to_string();
-        }
-    }
-    out
-}
-
-fn strip_code_fences(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("```") {
-        let after_lang = rest
-            .find('\n')
-            .map(|idx| &rest[idx + 1..])
-            .unwrap_or(rest);
-        let body = after_lang
-            .rfind("```")
-            .map(|idx| &after_lang[..idx])
-            .unwrap_or(after_lang);
-        body.trim().to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-fn try_parse_json_object(text: &str) -> Option<Value> {
-    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(text) {
-        return Some(Value::Object(map));
-    }
-    let start = text.find('{')?;
-    let end = text.rfind('}')?;
-    if end <= start {
-        return None;
-    }
-    match serde_json::from_str::<Value>(&text[start..=end]).ok()? {
-        Value::Object(map) => Some(Value::Object(map)),
-        _ => None,
-    }
 }
 
 fn pick_str(val: &Value, keys: &[&str]) -> Option<String> {
@@ -2240,7 +2192,7 @@ impl SightAnalyzer for AppSightAnalyzer {
             if settings.offline_mode {
                 if let (Some(base_url), Some(model)) = (omlx_base_url, omlx_model) {
                     let api_key = state.omlx.api_key().unwrap_or_default();
-                    return analyze_via_omlx(base_url, api_key, model, req, cancel).await;
+                    return analyze_via_omlx(base_url, api_key, model, req, cancel, YieldSignal::tutor_turns(&state)).await;
                 }
                 return Err(SightAnalyzeError::OfflineUnavailable(
                     "Start local AI (oMLX) to use Teacher Sight in Strict Offline Mode."
@@ -2253,7 +2205,7 @@ impl SightAnalyzer for AppSightAnalyzer {
             if settings.engine_provider == crate::agy::PROVIDER_OMLX {
                 if let (Some(base_url), Some(model)) = (omlx_base_url, omlx_model) {
                     let api_key = state.omlx.api_key().unwrap_or_default();
-                    return analyze_via_omlx(base_url, api_key, model, req, cancel).await;
+                    return analyze_via_omlx(base_url, api_key, model, req, cancel, YieldSignal::tutor_turns(&state)).await;
                 }
                 return Err(SightAnalyzeError::OfflineUnavailable(
                     "Start local AI (oMLX) or switch Tutor Engine to enable Teacher Sight."
@@ -2275,7 +2227,7 @@ impl SightAnalyzer for AppSightAnalyzer {
                 if omlx_ready {
                     if let (Some(base_url), Some(model)) = (omlx_base_url, omlx_model) {
                         let api_key = state.omlx.api_key().unwrap_or_default();
-                        return analyze_via_omlx(base_url, api_key, model, req, cancel).await;
+                        return analyze_via_omlx(base_url, api_key, model, req, cancel, YieldSignal::tutor_turns(&state)).await;
                     }
                 }
                 return Err(SightAnalyzeError::OfflineUnavailable(
@@ -2297,7 +2249,7 @@ impl SightAnalyzer for AppSightAnalyzer {
                 if omlx_ready {
                     if let (Some(base_url), Some(model)) = (omlx_base_url, omlx_model) {
                         let api_key = state.omlx.api_key().unwrap_or_default();
-                        return analyze_via_omlx(base_url, api_key, model, req, cancel).await;
+                        return analyze_via_omlx(base_url, api_key, model, req, cancel, YieldSignal::tutor_turns(&state)).await;
                     }
                 }
                 return Err(SightAnalyzeError::OfflineUnavailable(
@@ -2308,7 +2260,7 @@ impl SightAnalyzer for AppSightAnalyzer {
             // Unspecified/fallback provider: use local oMLX if ready.
             if let (Some(base_url), Some(model)) = (omlx_base_url, omlx_model) {
                 let api_key = state.omlx.api_key().unwrap_or_default();
-                return analyze_via_omlx(base_url, api_key, model, req, cancel).await;
+                return analyze_via_omlx(base_url, api_key, model, req, cancel, YieldSignal::tutor_turns(&state)).await;
             }
 
             Err(SightAnalyzeError::OfflineUnavailable(
@@ -2338,12 +2290,13 @@ fn text_only_no_ocr_fallback_output() -> SightAnalysisOutput {
     }
 }
 
-async fn analyze_via_omlx(
+pub(crate) async fn analyze_via_omlx(
     base_url: String,
     api_key: String,
     model: String,
     req: SightAnalysisRequest,
     cancel: CancelToken,
+    mut signal: YieldSignal,
 ) -> Result<SightAnalysisOutput, SightAnalyzeError> {
     if cancel.is_cancelled() {
         return Err(SightAnalyzeError::Cancelled);
@@ -2352,13 +2305,12 @@ async fn analyze_via_omlx(
     let system = build_sight_system_prompt(&req.language);
     let user = build_sight_user_prompt(&req, req.ocr_text.as_deref());
 
-    let mut cfg = InklingClientConfig::new(base_url.clone(), api_key, model.clone())
-        .with_thinking(false)
-        .with_priority("background")
-        .with_affinity_key("didactum-cast-sight");
-    cfg.max_tokens = SIGHT_MAX_TOKENS;
-    cfg.temperature = SIGHT_TEMPERATURE;
-    let client = InklingClient::new(cfg);
+    let endpoint = Endpoint { base_url: base_url.clone(), api_key, model: model.clone() };
+    let job = Job {
+        affinity_key: "didactum-cast-sight",
+        max_tokens: SIGHT_MAX_TOKENS,
+        temperature: SIGHT_TEMPERATURE,
+    };
 
     let known_text_only = tutor::is_known_text_only_endpoint(&base_url, &model);
     if !known_text_only {
@@ -2389,11 +2341,8 @@ async fn analyze_via_omlx(
             ChatCompletionMessage::user_multimodal(user.clone(), &[data_uri]),
         ];
 
-        match client
-            .stream_chat_completion(&multimodal_messages, &[], &cancel, |_| {})
-            .await
-        {
-            Ok(resp) => return parse_sight_analysis_output(&resp.content),
+        match background::complete(&endpoint, job, &multimodal_messages, &mut signal, &cancel).await {
+            Ok(reply) => return parse_sight_analysis_output(&reply),
             Err(TutorError::Cancelled) => return Err(SightAnalyzeError::Cancelled),
             Err(err) if tutor::is_image_rejection_http_400(&err) => {
                 tracing::warn!(
@@ -2419,15 +2368,14 @@ async fn analyze_via_omlx(
         ChatCompletionMessage::system(system),
         ChatCompletionMessage::user_text(user),
     ];
-    let resp = client
-        .stream_chat_completion(&text_only_messages, &[], &cancel, |_| {})
+    let reply = background::complete(&endpoint, job, &text_only_messages, &mut signal, &cancel)
         .await
         .map_err(|err| match err {
             TutorError::Cancelled => SightAnalyzeError::Cancelled,
             other => SightAnalyzeError::Failed(other.to_string()),
         })?;
 
-    parse_sight_analysis_output(&resp.content)
+    parse_sight_analysis_output(&reply)
 }
 
 async fn analyze_via_cli(
@@ -2575,6 +2523,7 @@ mod omlx_fallback_tests {
             model.clone(),
             make_req(Some("Solve x^2 - 4 = 0")),
             CancelToken::new(),
+            YieldSignal::never(),
         )
         .await
         .expect("cluster HTTP 400 must recover via OCR text-only fallback");
@@ -2589,6 +2538,7 @@ mod omlx_fallback_tests {
             model.clone(),
             make_req(Some("x = 2 or x = -2")),
             CancelToken::new(),
+            YieldSignal::never(),
         )
         .await
         .expect("cached text-only sight call must succeed directly");
@@ -2596,7 +2546,7 @@ mod omlx_fallback_tests {
         assert_eq!(total_hits.load(Ordering::SeqCst), 3);
 
         // Call 3: text-only endpoint with empty OCR returns a non-error Observing fallback (0 extra hits).
-        let out3 = analyze_via_omlx(base_url, String::new(), model, make_req(None), CancelToken::new())
+        let out3 = analyze_via_omlx(base_url, String::new(), model, make_req(None), CancelToken::new(), YieldSignal::never())
             .await
             .expect("empty OCR on text-only model must not pause Sight on error");
         assert_eq!(out3.verdict, SightVerdict::Observing);

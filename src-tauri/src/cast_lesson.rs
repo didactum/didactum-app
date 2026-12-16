@@ -10,8 +10,9 @@ use db::{CreateExplainerInput, DbError, DidactumDb, Misconception, NewFlashcard}
 use protocol::validation::slugify;
 use protocol::{Difficulty, ExplainerKind};
 use serde::Deserialize;
-use tutor::{CancelToken, ChatCompletionMessage, InklingClient, InklingClientConfig};
+use tutor::{extract_json_object, CancelToken, ChatCompletionMessage, TutorError};
 
+use crate::background::{self, Endpoint, Job, YieldSignal};
 use crate::cast_sight::{CastRecap, MisconceptionNote};
 use crate::state::{AppEvent, AppState};
 
@@ -19,6 +20,8 @@ const RECAP_TAG: &str = "cast-recap";
 const RECAP_IMAGE_MAX_DIM: u32 = 1024;
 const MAX_RECAP_CARDS: usize = 8;
 const ENRICH_MAX_TOKENS: u32 = 900;
+/// Tries before a recap stays as captured; each tutor turn that interrupts one uses it up.
+const ENRICH_ATTEMPTS: u32 = 5;
 
 /// Tag of lessons this module wrote; only those are rewritten as new beliefs arrive.
 const CAST_LESSON_TAG: &str = "cast-notes";
@@ -294,7 +297,8 @@ struct EnrichedCard {
     back: String,
 }
 
-/// Only local oMLX is asked, so this is safe in Strict Offline Mode.
+/// Only local oMLX is asked, so this is safe in Strict Offline Mode. It waits for the tutor to be
+/// idle and starts over after yielding to a turn.
 fn spawn_enrichment(
     state: &Arc<AppState>,
     db: DidactumDb,
@@ -303,22 +307,15 @@ fn spawn_enrichment(
     title: String,
     recap: CastRecap,
 ) {
-    let (Some(base_url), Some(model)) = (state.omlx.base_url(), state.resolve_active_model()) else {
+    let Some(endpoint) = Endpoint::local(state) else {
         return;
     };
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
     };
-    let api_key = state.omlx.api_key().unwrap_or_default();
     let language = crate::tutor_host::load_learner_profile(&db).language;
     let state = Arc::clone(state);
     runtime.spawn(async move {
-        let mut cfg = InklingClientConfig::new(base_url, api_key, model)
-            .with_thinking(false)
-            .with_priority("background")
-            .with_affinity_key("didactum-cast-recap");
-        cfg.max_tokens = ENRICH_MAX_TOKENS;
-        cfg.temperature = 0.2;
         let mut seen = String::new();
         for note in &recap.notes {
             seen.push_str(&format!("Screen: {} {}\n", note.observation, note.feedback));
@@ -340,12 +337,23 @@ fn spawn_enrichment(
             )),
             ChatCompletionMessage::user_text(seen),
         ];
-        let reply = InklingClient::new(cfg)
-            .stream_chat_completion(&messages, &[], &CancelToken::new(), |_| {})
-            .await;
+        let job = Job {
+            affinity_key: "didactum-cast-recap",
+            max_tokens: ENRICH_MAX_TOKENS,
+            temperature: 0.2,
+        };
+        let mut reply = Err(TutorError::Cancelled);
+        for _ in 0..ENRICH_ATTEMPTS {
+            YieldSignal::tutor_turns(&state).idle().await;
+            let mut signal = YieldSignal::tutor_turns(&state);
+            reply = background::complete(&endpoint, job, &messages, &mut signal, &CancelToken::new()).await;
+            if !matches!(reply, Err(TutorError::Cancelled)) {
+                break;
+            }
+        }
         let applied = reply
             .map_err(|e| e.to_string())
-            .and_then(|r| apply_enrichment(&state, &db, &blobs, &id, &title, &recap, &r.content));
+            .and_then(|r| apply_enrichment(&state, &db, &blobs, &id, &title, &recap, &r));
         if let Err(error) = applied {
             tracing::debug!(%error, "cast recap kept without local model enrichment");
         }
@@ -362,12 +370,8 @@ fn apply_enrichment(
     reply: &str,
 ) -> Result<(), String> {
     let err = |e: DbError| e.to_string();
-    let json = reply
-        .find('{')
-        .zip(reply.rfind('}'))
-        .and_then(|(a, b)| reply.get(a..=b))
-        .ok_or("no JSON object in the reply")?;
-    let found: Enrichment = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    let json = extract_json_object(reply).ok_or("no JSON object in the reply")?;
+    let found: Enrichment = serde_json::from_value(json).map_err(|e| e.to_string())?;
     let detail = db.get_explainer(id).map_err(err)?;
     let mut taken: Vec<String> = starter_cards(title, recap).into_iter().map(|c| c.front).collect();
     let pairs = found.cards.into_iter().map(|c| (c.front, c.back)).collect();
