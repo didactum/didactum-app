@@ -5,6 +5,7 @@ import { useVoiceInput } from '../hooks/useVoiceInput';
 import { ACCEPT } from '../lib/files';
 import { CopyButton, Markdown } from '../lib/markdown';
 import { learnerError } from '../lib/format';
+import { LAB_STARTER_SLUG, SOLVE_STARTER_SLUG } from '../lib/starters';
 import { type LiveTurn, type ToolActivity, turnActive, unsavedWork } from '../lib/stream';
 import { type MessageKey, t, tn, useLocale } from '../i18n';
 import type { AttachmentRecord, ChatMessage, PhoneDropSession } from '../types';
@@ -20,10 +21,34 @@ interface Starter {
   prompt?: MessageKey;
   attach?: boolean;
   castDeckMode?: boolean;
+  /** Opens this bundled lesson. */
+  lesson?: string;
+  review?: boolean;
+  syllabus?: boolean;
 }
 
 /** What is worth offering depends on what the learner is looking at. */
-export function startersFor(context: { explainer: boolean; cast: boolean; library: boolean; hint?: string; due?: number }): Starter[] {
+export function startersFor(context: {
+  explainer: boolean;
+  cast: boolean;
+  library: boolean;
+  hint?: string;
+  due?: number;
+  /** No tutor running: only what works without one. */
+  offline?: boolean;
+  /** Bundled lessons still in the library. */
+  lessons?: string[];
+}): Starter[] {
+  const due: Starter[] = (context.due ?? 0) > 0 ? [{ key: 'chat.starterDue', review: true }] : [];
+  if (context.offline) {
+    const has = (slug: string) => context.lessons?.includes(slug) === true;
+    return [
+      ...(has(LAB_STARTER_SLUG) ? [{ key: 'chat.starterLab', lesson: LAB_STARTER_SLUG } as Starter] : []),
+      ...(has(SOLVE_STARTER_SLUG) ? [{ key: 'chat.starterSolve', lesson: SOLVE_STARTER_SLUG } as Starter] : []),
+      ...due,
+      { key: 'syllabus.import', syllabus: true },
+    ];
+  }
   if (context.explainer) {
     const warm: Starter[] = context.hint ? [{ key: 'chat.starterQuiz', text: context.hint }] : [];
     return [...warm, { key: 'chat.starterQuiz' }, { key: 'chat.starterCards' }, { key: 'chat.starterSimplify' }];
@@ -36,17 +61,12 @@ export function startersFor(context: { explainer: boolean; cast: boolean; librar
   }
   return [
     { key: 'chat.starterAttach', attach: true },
-    ...(context.library
-      ? [
-          ...((context.due ?? 0) > 0 ? [{ key: 'chat.starterDue' } as Starter] : []),
-          { key: 'chat.starterWeak' } as Starter,
-        ]
-      : [{ key: 'chat.starterLearn' } as Starter]),
+    ...(context.library ? [...due, { key: 'chat.starterWeak' } as Starter] : [{ key: 'chat.starterLearn' } as Starter]),
   ];
 }
 
 /** `/` at the very start of the composer lists these; each sends its sentence in the learner's language. */
-export const SLASH_COMMANDS: { name: string; key: MessageKey }[] = [
+export const SLASH_COMMANDS: { name: string; key: MessageKey; draft?: string }[] = [
   { name: 'check', key: 'chat.cmd.check' },
   { name: 'source', key: 'chat.cmd.source' },
   { name: 'simpler', key: 'chat.cmd.simpler' },
@@ -54,6 +74,8 @@ export const SLASH_COMMANDS: { name: string; key: MessageKey }[] = [
   { name: 'game', key: 'chat.cmd.game' },
   { name: 'quiz', key: 'chat.cmd.quiz' },
   { name: 'cards', key: 'chat.cmd.cards' },
+  // Sent as the command itself: it is what loads the skill in every language.
+  { name: 'teach-back', key: 'chat.cmd.teachBack', draft: '/teach-back ' },
 ];
 
 /** The commands matching a draft that is only `/word`, else none. */
@@ -249,6 +271,10 @@ export function ChatPane(props: {
   libraryEmpty?: boolean;
   /** Flashcards due now; offers a review starter. */
   dueCount?: number;
+  onReview?: () => void;
+  onSyllabus?: () => void;
+  /** Bundled lessons still in the library, offered while no tutor is running. */
+  offlineLessons?: string[];
   /** False only in Exam Kiosk Mode when external wireless transfers are disallowed. */
   phoneAttachAllowed?: boolean;
   /** Incremented when a PhoneDrop attachment auto-sends so the QR popover closes immediately. */
@@ -388,7 +414,7 @@ export function ChatPane(props: {
   const [slashAt, setSlashAt] = useState(0);
   useEffect(() => setSlashAt(0), [chat.draft]);
   const chooseSlash = (command: (typeof SLASH_COMMANDS)[number]) => {
-    chat.setDraft(t(command.key));
+    chat.setDraft(command.draft ?? t(command.key));
     input.current?.focus();
   };
 
@@ -410,9 +436,11 @@ export function ChatPane(props: {
   const lastAsked = () => [...chat.messages].reverse().find((m) => m.role === 'user')?.content;
   const startWith = (starter: Starter) => {
     if (starter.attach) return picker.current?.click();
+    if (starter.lesson) return props.onOpenExplainer(starter.lesson);
+    if (starter.review) return props.onReview?.();
+    if (starter.syllabus) return props.onSyllabus?.();
     const prompt = starter.text ?? t(starter.prompt ?? starter.key);
     if (props.aiReady && !busy) void chat.send(prompt, { activeExplainerId: activeExplainer?.id, castDeckMode: starter.castDeckMode });
-    else if (!props.aiReady && props.onSetupAi) props.onSetupAi();
     else chat.prefill(prompt);
   };
 
@@ -446,12 +474,12 @@ export function ChatPane(props: {
         {empty ? (
           <div class="chat-empty">
             <h1>{t('chat.emptyTitle')}</h1>
-            <p>{t('chat.emptyBody')}</p>
+            {props.aiReady && <p>{t('chat.emptyBody')}</p>}
             <ul>
-              {startersFor({ explainer: activeExplainer !== null, cast: props.castActive === true, library: !props.libraryEmpty, hint: activeExplainer?.hint, due: props.dueCount }).map((starter) => (
+              {startersFor({ explainer: activeExplainer !== null, cast: props.castActive === true, library: !props.libraryEmpty, hint: activeExplainer?.hint, due: props.dueCount, offline: !props.aiReady, lessons: props.offlineLessons }).map((starter) => (
                 <li key={starter.text ?? starter.key}>
                   <button type="button" onClick={() => startWith(starter)}>
-                    <Icon name={starter.attach ? 'attach' : 'spark'} />
+                    <Icon name={starter.attach ? 'attach' : starter.review ? 'flashcards' : starter.syllabus ? 'library' : 'spark'} />
                     <span>{starter.text ?? t(starter.key)}</span>
                   </button>
                 </li>

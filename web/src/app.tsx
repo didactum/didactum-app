@@ -12,7 +12,8 @@ import { LearnerProfileModal } from './components/LearnerProfileModal';
 import { LibraryView } from './components/LibraryView';
 import { type LibraryFilter, NavRail } from './components/NavRail';
 import { OmlxSetupModal } from './components/OmlxSetupModal';
-import { FLAGSHIP_STARTER_SLUG } from './lib/starters';
+import { SyllabusModal } from './components/SyllabusModal';
+import { FLAGSHIP_STARTER_SLUG, LAB_STARTER_SLUG, SOLVE_STARTER_SLUG } from './lib/starters';
 import { ProfileSwitcher } from './components/ProfileSwitcher';
 import { type ReviewScope, ReviewDeck, useReviewSession } from './components/ReviewDeck';
 import { routeHit, SearchPalette } from './components/SearchPalette';
@@ -161,7 +162,9 @@ function Studio(props: StudioProps) {
   const [railCollapsed, setRailCollapsed] = useState(() => readPref('rail') === 'collapsed');
   const [chatWidth, setChatWidth] = useState(() => clampChat(Number(readPref('chatWidth')) || 400));
   const [searching, setSearching] = useState(false);
-  const [setup, setSetup] = useState<'first' | 'open' | null>(null);
+  const [setup, setSetup] = useState(false);
+  const [syllabusOpen, setSyllabusOpen] = useState(false);
+  const [offlineLessons, setOfflineLessons] = useState<string[]>([]);
   const [kiosk, setKiosk] = useState<KioskStatus | null>(props.kioskSeed);
   const [kioskDialog, setKioskDialog] = useState<'unlock' | 'setup' | null>(null);
   const [profileOpen, setProfileOpen] = useState(false);
@@ -392,7 +395,7 @@ function Studio(props: StudioProps) {
   const applyKiosk = useCallback((next: KioskStatus) => {
     setKiosk(next);
     // Whatever was open for configuring the lock, or the AI engine, must not outlive the lock.
-    if (next.active) setSetup(null);
+    if (next.active) setSetup(false);
     setKioskDialog((open) => (open === 'unlock' && !next.active ? null : open === 'setup' && next.active ? null : open));
   }, []);
 
@@ -403,7 +406,7 @@ function Studio(props: StudioProps) {
   }, [kiosk]);
 
   const openSetup = useCallback(() => {
-    if (!lockedRef.current) setSetup('open');
+    if (!lockedRef.current) setSetup(true);
   }, []);
 
   useEffect(() => {
@@ -435,23 +438,22 @@ function Studio(props: StudioProps) {
         const parsedSkin = parseSkin(settings.skin);
         if (parsedSkin) setSkin(parsedSkin);
         setThinking(settings.thinkingEnabled === true);
+        // First boot lands in a lesson; setting up a tutor waits until the learner asks. A deleted starter is skipped.
+        if (!settings.onboardingCompleted && !lock?.active) {
+          call('update_settings', { onboardingCompleted: true }).catch(() => {});
+          call('get_explainer', { idOrSlug: FLAGSHIP_STARTER_SLUG }).then(
+            () => {
+              // Never over something the learner has already opened.
+              if (!cancelled && targetRef.current === null && modeRef.current === 'studio') openExplainer(FLAGSHIP_STARTER_SLUG);
+            },
+            () => {},
+          );
+        }
         // Settings say which engine API the backend speaks; only then is it asked.
         detectUnified(settings);
         const found = await fetchEngines().catch(() => null);
         if (cancelled) return;
         if (found) setEngines(found);
-        const cliReady = activeCli(found) !== null && !omlx.offlineMode;
-        const readyInEnvironment =
-          cliReady || (omlx.running && Boolean(omlx.activeModel || omlx.loadedModels.length > 0));
-        if (!settings.onboardingCompleted && !lock?.active) {
-          if (!readyInEnvironment) {
-            setSetup('first');
-          } else {
-            call('update_settings', { onboardingCompleted: true }).catch(() => {});
-          }
-        } else if (readyInEnvironment && !settings.onboardingCompleted) {
-          call('update_settings', { onboardingCompleted: true }).catch(() => {});
-        }
       },
       (reason) => {
         if (!cancelled) notify(errorText(reason), 'bad');
@@ -461,6 +463,21 @@ function Studio(props: StudioProps) {
       cancelled = true;
     };
   }, []);
+
+  useEffect(() => {
+    let stale = false;
+    Promise.all(
+      [LAB_STARTER_SLUG, SOLVE_STARTER_SLUG].map((slug) =>
+        call('get_explainer', { idOrSlug: slug }).then(
+          () => slug,
+          () => null,
+        ),
+      ),
+    ).then((found) => !stale && setOfflineLessons(found.filter((slug): slug is string => slug !== null)));
+    return () => {
+      stale = true;
+    };
+  }, [revision]);
 
   const handlers = useRef({
     tutor: chat.handleEvent,
@@ -745,17 +762,6 @@ function Studio(props: StudioProps) {
     sendOrPrefill(`${t('app.teachMe')}${query}`);
   };
 
-  const closeSetup = () => {
-    if (setup === 'first') {
-      call('update_settings', { onboardingCompleted: true }).catch((reason) => notify(errorText(reason), 'bad'));
-    }
-    setSetup(null);
-    // No tutor yet: land on the bundled lesson, not an empty shelf. A deleted starter is skipped.
-    if (setup === 'first') {
-      call('get_explainer', { idOrSlug: FLAGSHIP_STARTER_SLUG }).then(() => openExplainer(FLAGSHIP_STARTER_SLUG), () => {});
-    }
-  };
-
   const askAboutCard = (card: Flashcard, customPrompt?: string) => {
     sendOrPrefill(customPrompt ?? t('review.askPrompt', { front: card.front, back: card.back }), {
       activeExplainerId: card.explainerId,
@@ -976,6 +982,9 @@ function Studio(props: StudioProps) {
               castDevice={cast?.connectedDevice}
               libraryEmpty={stats?.totalExplainers === 0}
               dueCount={stats?.dueFlashcards}
+              onReview={() => applyFilter({ view: 'due' })}
+              onSyllabus={() => setSyllabusOpen(true)}
+              offlineLessons={offlineLessons}
               phoneAttachAllowed={!(locked && !allowAirdrop)}
               phoneDropCloseSeq={phoneDropCloseSeq}
             />
@@ -1111,16 +1120,16 @@ function Studio(props: StudioProps) {
       )}
       {setup && !locked && (
         <OmlxSetupModal
-          firstRun={setup === 'first'}
           status={status}
           engines={engines}
           progress={progress}
           onStatus={setStatus}
           onEngines={setEngines}
           onClearProgress={() => setProgress(null)}
-          onClose={closeSetup}
+          onClose={() => setSetup(false)}
         />
       )}
+      {syllabusOpen && <SyllabusModal onClose={() => setSyllabusOpen(false)} onLibraryChanged={reloadLibraryNow} />}
       {learnersOpen && props.profiles && (
         <ProfileSwitcher
           state={props.profiles}
