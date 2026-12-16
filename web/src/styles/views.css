@@ -364,6 +364,58 @@
   overflow-wrap: anywhere;
 }
 
+.trap-concept {
+  text-align: center;
+  font: 22px/1.4 var(--font-display);
+}
+
+.trap-ask,
+.trap-verdict {
+  text-align: center;
+  color: var(--ink-muted);
+  font-size: 13px;
+}
+
+.trap-verdict {
+  min-height: 20px;
+}
+
+.trap-options {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.trap-option {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 12px 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: var(--card);
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.trap-option:hover:not(:disabled) {
+  background: var(--card-hover);
+  border-color: var(--accent);
+}
+
+.trap-option.is-right {
+  border-color: var(--good);
+  color: var(--good);
+}
+
+.trap-option.is-wrong {
+  border-color: var(--bad);
+  color: var(--bad);
+}
+
 .celebrate {
   flex: 1;
   display: grid;

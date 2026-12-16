@@ -2,7 +2,7 @@ import { useEffect, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
 import { type MessageKey, t, tn } from '../i18n';
 import { isFading, type LibrarySort, percent, relativeTime, searchQuery, sortExplainers } from '../lib/format';
-import type { ExplainerDetail, ExplainerSummary, PracticeItem, SearchQuery, Subject } from '../types';
+import type { ExplainerDetail, ExplainerSummary, Misconception, PracticeItem, SearchQuery, Subject } from '../types';
 import { Icon } from './Icons';
 import { type LibraryFilter, subjectColor } from './NavRail';
 import { SyllabusModal } from './SyllabusModal';
@@ -133,7 +133,7 @@ export function LibraryView(props: {
   revision: number;
   onFilter: (filter: LibraryFilter) => void;
   onOpen: (id: string) => void;
-  onReview: (scope: { subjectSlug?: string; topicId?: string; explainerId?: string }) => void;
+  onReview: (scope: { subjectSlug?: string; topicId?: string; explainerId?: string; trap?: number }) => void;
   /** A prompt seeded from the shelf the learner is standing in front of. */
   onStartLesson: (prompt: string) => void;
   onLibraryChanged?: () => void;
@@ -147,6 +147,7 @@ export function LibraryView(props: {
   const [syllabusOpen, setSyllabusOpen] = useState(false);
   const [recall, setRecall] = useState<Record<string, number>>({});
   const [missed, setMissed] = useState<ReadonlySet<string>>(new Set());
+  const [traps, setTraps] = useState<Misconception[]>([]);
   const [pinningId, setPinningId] = useState<string | null>(null);
   const fixedKind = KIND_VIEWS.some((k) => k === filter.view);
 
@@ -178,6 +179,10 @@ export function LibraryView(props: {
         !stale && Array.isArray(list) && setMissed(new Set(list.filter((x) => x.missed).map((x) => x.explainerId))),
       () => {},
     );
+    call<Misconception[]>('list_open_misconceptions').then(
+      (list) => !stale && Array.isArray(list) && setTraps(list),
+      () => {},
+    );
     return () => {
       stale = true;
     };
@@ -203,6 +208,8 @@ export function LibraryView(props: {
   const due = shown.reduce((sum, item) => sum + item.dueCards, 0);
   const avgMastery =
     shown.length > 0 ? percent(shown.reduce((sum, item) => sum + item.masteryScore, 0) / shown.length) : 0;
+  // The whole shelf counts every open trap; a subject counts those of its lessons.
+  const trapCount = subject ? traps.filter((x) => shown.some((item) => item.id === x.explainerId)).length : traps.length;
   const nextTarget =
     shown.length > 0
       ? [...shown].sort(
@@ -276,6 +283,18 @@ export function LibraryView(props: {
                   </button>
                 ) : (
                   <span class="pulse-stat">{t('library.pulseMastery', { value: avgMastery })}</span>
+                )}
+                {trapCount > 0 && (
+                  <>
+                    <span class="pulse-sep" aria-hidden="true">·</span>
+                    <button
+                      type="button"
+                      class="pulse-link pulse-traps"
+                      onClick={() => props.onReview({ subjectSlug: subject?.slug, topicId: filter.topicId, trap: Date.now() })}
+                    >
+                      {t('trap.open', { n: trapCount })}
+                    </button>
+                  </>
                 )}
                 {nextTarget && (
                   <>

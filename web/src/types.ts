@@ -135,6 +135,28 @@ export interface PracticeItem extends Flashcard {
   missed: boolean;
 }
 
+/** A recorded wrong belief that is still open. */
+export interface Misconception {
+  id: string;
+  explainerId: string;
+  concept: string;
+  wrongBelief: string;
+  correction: string;
+  hits: number;
+  lastHitAt: number;
+  resolvedAt: number | null;
+}
+
+/** One Trap Check question: the correction among recorded wrong beliefs. */
+export interface TrapQuestion {
+  misconceptionId: string;
+  explainerId: string;
+  concept: string;
+  /** `isTrap` marks the learner's own wrong belief. */
+  options: { text: string; isTrap: boolean }[];
+  correctIndex: number;
+}
+
 export interface FlashcardSnapshot {
   cardId: string;
   explainerId: string;

@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
 import { type MessageKey, t, tn } from '../i18n';
+import { searchQuery } from '../lib/format';
 import { Markdown } from '../lib/markdown';
-import type { Flashcard, FlashcardRating, FlashcardSnapshot, PracticeItem } from '../types';
+import type { ExplainerSummary, Flashcard, FlashcardRating, FlashcardSnapshot, PracticeItem, TrapQuestion } from '../types';
 import { Icon } from './Icons';
 import { EmptyState, notify, Progress } from './ui';
 
@@ -66,6 +67,29 @@ export interface ReviewScope {
   subjectSlug?: string;
   topicId?: string;
   explainerId?: string;
+  /** Open straight into a Trap Check; a new value asks again. */
+  trap?: number;
+}
+
+interface TrapRound {
+  questions: TrapQuestion[];
+  at: number;
+  picked: number | null;
+  cleared: number;
+  /** Opened from a lesson or the Library, so finishing goes back there. */
+  direct: boolean;
+}
+
+/** The Trap Check for a scope. A subject or topic is narrowed to its own lessons. */
+async function forgeTraps({ subjectSlug, topicId, explainerId }: ReviewScope): Promise<TrapQuestion[]> {
+  const questions = await call<TrapQuestion[]>('forge_trap_exam', { explainerId, count: 50, seed: Date.now() });
+  if (!Array.isArray(questions)) return [];
+  if (explainerId || (!subjectSlug && !topicId) || questions.length === 0) return questions;
+  const lessons = await call<ExplainerSummary[]>('list_explainers', {
+    query: searchQuery({ subject: subjectSlug, topic: topicId, limit: 500 }),
+  });
+  const ids = new Set(lessons.map((lesson) => lesson.id));
+  return questions.filter((q) => ids.has(q.explainerId));
 }
 
 /** The learner's place in a review: held by the app so it outlives the deck's own mount. */
@@ -82,6 +106,8 @@ export function useReviewSession(scope: ReviewScope, enabled = true) {
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [practice, setPractice] = useState(false);
+  const [trap, setTrap] = useState<TrapRound | null>(null);
+  const [wantTrap, setWantTrap] = useState(false);
 
   useEffect(() => {
     if (!enabled) return;
@@ -97,6 +123,8 @@ export function useReviewSession(scope: ReviewScope, enabled = true) {
     setHinted(false);
     setNext('');
     setPractice(false);
+    setTrap(null);
+    setWantTrap(false);
     const { subjectSlug, topicId, explainerId } = scope;
     call<Flashcard[]>('list_due_flashcards', { subjectSlug, topicId, explainerId, limit: 200 }).then(
       // A backend that does not narrow by lesson still must not show another lesson's cards.
@@ -108,10 +136,15 @@ export function useReviewSession(scope: ReviewScope, enabled = true) {
     };
   }, [enabled, scope.subjectSlug, scope.topicId, scope.explainerId, attempt]);
 
+  // Declared after the reset above, so a fresh session still opens into the check.
+  useEffect(() => {
+    if (enabled && scope.trap) setWantTrap(true);
+  }, [enabled, scope.trap]);
+
   return {
     queue, setQueue, done, setDone, lapses, setLapses, misses, setMisses, missedCards, setMissedCards,
     history, setHistory, flipped, setFlipped, hinted, setHinted, next, setNext, error, attempt, setAttempt,
-    practice, setPractice,
+    practice, setPractice, trap, setTrap, wantTrap, setWantTrap,
   };
 }
 
@@ -121,6 +154,7 @@ export function ReviewDeck(props: {
   subjectSlug?: string;
   topicId?: string;
   explainerId?: string;
+  trap?: number;
   /** Hoisted session; the deck keeps its own when none is given. */
   session?: ReviewSession;
   tutorName: string;
@@ -134,6 +168,7 @@ export function ReviewDeck(props: {
   const {
     queue, setQueue, done, setDone, lapses, setLapses, misses, setMisses, missedCards, setMissedCards,
     history, setHistory, flipped, setFlipped, hinted, setHinted, next, setNext, error, setAttempt, practice, setPractice,
+    trap, setTrap, wantTrap, setWantTrap,
   } = props.session ?? own;
   const [saving, setSaving] = useState(false);
   const [recalling, setRecalling] = useState(false);
@@ -163,6 +198,74 @@ export function ReviewDeck(props: {
       stale = true;
     };
   }, [cleared, subjectSlug, topicId, explainerId]);
+  const [traps, setTraps] = useState<TrapQuestion[]>([]);
+  const inTrap = trap !== null;
+  useEffect(() => {
+    setTraps([]);
+    if (inTrap) return;
+    let stale = false;
+    // A failed read leaves the deck without the check.
+    forgeTraps({ subjectSlug, topicId, explainerId }).then(
+      (questions) => {
+        if (stale) return;
+        setTraps(questions);
+        // Nothing to check: a request from outside lapses instead of firing later.
+        if (questions.length === 0) setWantTrap(false);
+      },
+      () => {},
+    );
+    return () => {
+      stale = true;
+    };
+  }, [inTrap, subjectSlug, topicId, explainerId]);
+
+  const startTraps = (direct: boolean) => {
+    setTrap({ questions: traps, at: 0, picked: null, cleared: 0, direct });
+    root.current?.focus();
+  };
+  // Asked for from outside: a finished round is replaced, a running one is kept.
+  useEffect(() => {
+    if (!wantTrap) return;
+    if (trap && trap.at < trap.questions.length) return setWantTrap(false);
+    if (trap) return setTrap(null);
+    if (traps.length === 0) return;
+    setWantTrap(false);
+    startTraps(true);
+  }, [wantTrap, trap, traps]);
+
+  const question = trap?.questions[trap.at];
+  const answered = trap?.picked ?? null;
+  const pickTrap = async (index: number) => {
+    if (!trap || !question || answered !== null || saving || !question.options[index]) return;
+    const right = index === question.correctIndex;
+    if (right) {
+      setSaving(true);
+      try {
+        await call('resolve_misconception', { id: question.misconceptionId });
+        props.onRated();
+      } catch (reason) {
+        notify(errorText(reason), 'bad');
+        return;
+      } finally {
+        setSaving(false);
+      }
+    }
+    setTrap({ ...trap, picked: index, cleared: trap.cleared + (right ? 1 : 0) });
+  };
+  const nextTrap = () => {
+    if (!trap) return;
+    setTrap({ ...trap, at: trap.at + 1, picked: null });
+    root.current?.focus();
+  };
+  const askCounterexample = () => {
+    if (!question || answered === null) return;
+    // Only the lesson and the belief travel: the tutor must not be handed the correction to quote.
+    props.onAskTutor(
+      { id: `trap:${question.misconceptionId}`, explainerId: question.explainerId } as Flashcard,
+      t('trap.prompt', { concept: question.concept, belief: question.options[answered]!.text }),
+    );
+  };
+
   const front = card && (isConcept(card) ? t('review.explainConcept', { concept: card.front }) : card.front);
   const back = card && (card.back || t('review.checkLesson'));
   const ratings = practice ? PRACTICE_RATINGS : RATINGS;
@@ -299,6 +402,16 @@ export function ReviewDeck(props: {
     if (event.altKey || typing(event.target)) return;
     if (document.querySelector('dialog[open]')) return;
     const key = event.key.toLowerCase();
+    if (trap) {
+      if (event.metaKey || event.ctrlKey) return;
+      if (event.key === 'Escape') return props.onExit();
+      if (answered === null) void pickTrap(Number(event.key) - 1);
+      else if ((event.key === 'Enter' || event.key === ' ') && !(event.target instanceof HTMLButtonElement)) {
+        event.preventDefault();
+        nextTrap();
+      }
+      return;
+    }
     const mod = event.metaKey || event.ctrlKey;
     if (key === 'z' && !event.shiftKey) {
       if (history.length > 0) {
@@ -334,17 +447,28 @@ export function ReviewDeck(props: {
     return () => document.removeEventListener('keydown', listener);
   }, []);
 
-  const total = done + (queue?.length ?? 0);
+  const total = trap ? trap.questions.length : done + (queue?.length ?? 0);
+  const passed = trap ? trap.at : done;
 
   return (
     <section ref={root} class="review" aria-label={t('review.label')} tabIndex={-1}>
       <header class="review-head">
-        <h1>{t(practice ? 'review.practiceTitle' : 'app.review')}</h1>
-        {total > 0 && <Progress value={(done / total) * 100} label={t('review.progress', { done, total })} />}
+        <h1>{t(trap ? 'trap.title' : practice ? 'review.practiceTitle' : 'app.review')}</h1>
+        {total > 0 && (
+          <Progress
+            value={(passed / total) * 100}
+            label={trap ? t('trap.title') : t('review.progress', { done, total })}
+          />
+        )}
         {total > 0 && (
           <span class="review-count">
-            {done} / {total}
+            {passed} / {total}
           </span>
+        )}
+        {!trap && traps.length > 0 && (
+          <button type="button" class="button small trap-open" onClick={() => startTraps(false)}>
+            {t('trap.open', { n: traps.length })}
+          </button>
         )}
         <button type="button" class="button ghost" onClick={props.onExit}>
           {t('review.end')}
@@ -352,7 +476,73 @@ export function ReviewDeck(props: {
         </button>
       </header>
 
-      {error ? (
+      {trap && question ? (
+        <div class="deck trap">
+          <h2 class="trap-concept" dir="auto">
+            {question.concept}
+          </h2>
+          <p class="trap-ask">{t('trap.ask')}</p>
+          <ol class="trap-options">
+            {question.options.map((option, i) => (
+              <li key={`${question.misconceptionId}-${i}`}>
+                <button
+                  type="button"
+                  class={`trap-option ${answered === i ? (i === question.correctIndex ? 'is-right' : 'is-wrong') : ''}`}
+                  disabled={answered !== null || saving}
+                  onClick={() => void pickTrap(i)}
+                >
+                  <kbd>{i + 1}</kbd>
+                  <Markdown text={option.text} />
+                </button>
+              </li>
+            ))}
+          </ol>
+          <div class="deck-meta">
+            <button type="button" class="link" onClick={() => props.onOpenExplainer(question.explainerId)}>
+              <Icon name="link" size={13} />
+              {t('review.openSource')}
+            </button>
+          </div>
+          <p class="trap-verdict" role="status">
+            {answered !== null &&
+              t(answered === question.correctIndex ? 'trap.right' : question.options[answered]!.isTrap ? 'trap.caught' : 'trap.wrong')}
+          </p>
+          {answered !== null && (
+            <div class="rating-bar">
+              {answered !== question.correctIndex && (
+                <button type="button" class="button" onClick={askCounterexample}>
+                  {t('trap.counter', { tutor: props.tutorName })}
+                </button>
+              )}
+              <button type="button" class="button primary" onClick={nextTrap}>
+                {t('trap.next')}
+              </button>
+            </div>
+          )}
+        </div>
+      ) : trap ? (
+        <div class="celebrate" role="status">
+          <h2>{t('trap.summary', { cleared: trap.cleared, total })}</h2>
+          <div class="row">
+            {trap.direct ? (
+              <>
+                <button type="button" class="button primary" onClick={props.onExit}>
+                  {t('trap.done')}
+                </button>
+                {!!queue?.length && (
+                  <button type="button" class="button" onClick={() => setTrap(null)}>
+                    {t('trap.cards')}
+                  </button>
+                )}
+              </>
+            ) : (
+              <button type="button" class="button primary" onClick={() => setTrap(null)}>
+                {t('trap.back')}
+              </button>
+            )}
+          </div>
+        </div>
+      ) : error ? (
         <EmptyState title={t('review.loadFailed')}>
           <p>{error}</p>
           <button type="button" class="button" onClick={() => setAttempt((n) => n + 1)}>
