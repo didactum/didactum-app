@@ -387,6 +387,115 @@ fn open_profile(data_dir: &Path, id: &str) -> Result<ActiveProfile, ApiError> {
     })
 }
 
+/* ---------------- portable archives and folder sync ---------------- */
+
+/// Largest archive read into memory.
+const MAX_ARCHIVE_BYTES: u64 = 1 << 30;
+const SNAPSHOTS_KEPT: usize = 5;
+
+/// `Maya.didactum-archive`: what an exported learner is called on disk.
+pub fn archive_file_name(learner: &str) -> String {
+    format!("{}.{}", protocol::validation::slugify(learner), db::ARCHIVE_EXTENSION)
+}
+
+fn trim_snapshots(dir: &Path) {
+    let Ok(read) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<_> = read.flatten().map(|e| e.path()).collect();
+    files.sort();
+    let excess = files.len().saturating_sub(SNAPSHOTS_KEPT);
+    for old in files.into_iter().take(excess) {
+        let _ = std::fs::remove_file(old);
+    }
+}
+
+fn read_archive(path: &Path) -> Result<db::Archive, ApiError> {
+    let meta = std::fs::metadata(path).map_err(|e| io_err("failed to read", path, e))?;
+    if meta.len() > MAX_ARCHIVE_BYTES {
+        return Err(ApiError::bad_request("That archive is too large to merge."));
+    }
+    let bytes = std::fs::read(path).map_err(|e| io_err("failed to read", path, e))?;
+    Ok(db::Archive::from_bytes(&bytes)?)
+}
+
+/// Merges an archive into a learner, saving a rollback copy of their database first.
+pub fn merge_archive(
+    learner_db: &DidactumDb,
+    blobs_root: &Path,
+    snapshot_dir: &Path,
+    archive: &db::Archive,
+) -> Result<db::MergeReport, ApiError> {
+    let report = learner_db.merge_archive(archive, Some(blobs_root), Some(snapshot_dir))?;
+    trim_snapshots(snapshot_dir);
+    Ok(report)
+}
+
+#[derive(Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncReport {
+    pub merge: db::MergeReport,
+    /// Archives from other Macs that were merged.
+    pub archives_merged: u32,
+    /// Files in the folder that were not a readable archive of this learner.
+    pub archives_skipped: u32,
+    pub written: String,
+}
+
+/// Merges every other Mac's archive of this learner found in `folder`, then writes this Mac's
+/// own archive back so the next Mac can do the same.
+pub fn sync_folder(
+    learner_db: &DidactumDb,
+    blobs_root: &Path,
+    snapshot_dir: &Path,
+    learner: &str,
+    machine_id: &str,
+    folder: &Path,
+) -> Result<SyncReport, ApiError> {
+    std::fs::create_dir_all(folder).map_err(|e| io_err("failed to create", folder, e))?;
+    let own_name = format!(
+        "{}-{}.{}",
+        protocol::validation::slugify(learner),
+        machine_id.chars().take(8).collect::<String>(),
+        db::ARCHIVE_EXTENSION
+    );
+    let mut theirs: Vec<PathBuf> = std::fs::read_dir(folder)
+        .map_err(|e| io_err("failed to read", folder, e))?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n != own_name && !n.starts_with('.') && n.ends_with(&format!(".{}", db::ARCHIVE_EXTENSION))
+            })
+        })
+        .collect();
+    theirs.sort();
+
+    let mut report = SyncReport::default();
+    let mut incoming = Vec::new();
+    for path in theirs {
+        match read_archive(&path) {
+            Ok(a) if a.learner.trim().eq_ignore_ascii_case(learner.trim()) => incoming.push(a),
+            _ => report.archives_skipped += 1,
+        }
+    }
+    if !incoming.is_empty() {
+        report.merge.snapshot = Some(learner_db.snapshot_to(snapshot_dir)?.display().to_string());
+        trim_snapshots(snapshot_dir);
+    }
+    for archive in &incoming {
+        let one = learner_db.merge_archive(archive, Some(blobs_root), None)?;
+        report.merge.absorb(&one);
+        report.archives_merged += 1;
+    }
+
+    let bytes = learner_db.export_archive(learner, Some(blobs_root))?.to_bytes()?;
+    let target = folder.join(&own_name);
+    let tmp = folder.join(format!(".{own_name}.tmp"));
+    std::fs::write(&tmp, bytes).map_err(|e| io_err("failed to write", &tmp, e))?;
+    std::fs::rename(&tmp, &target).map_err(|e| io_err("failed to write", &target, e))?;
+    report.written = target.display().to_string();
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -453,5 +562,39 @@ mod tests {
         assert!(normalize_color("red").is_err());
         assert!(valid_id("default") && valid_id(&uuid::Uuid::new_v4().to_string()));
         assert!(!valid_id("../machine") && !valid_id(""));
+    }
+
+    #[test]
+    fn two_macs_sync_through_a_shared_folder_without_losing_either_side() {
+        use db::{CreateExplainerInput, NewFlashcard};
+        let root = temp_dir("sync");
+        let folder = root.join("cloud");
+        let mac = |name: &str| {
+            let d = DidactumDb::open_in_memory().unwrap();
+            let blobs = root.join(name).join("blobs");
+            std::fs::create_dir_all(&blobs).unwrap();
+            (d, blobs, root.join(name).join("snapshots"))
+        };
+        let (home, home_blobs, home_snaps) = mac("home");
+        let (school, school_blobs, school_snaps) = mac("school");
+        for (d, b, quiz) in [(&home, &home_blobs, (1, 2)), (&school, &school_blobs, (2, 2))] {
+            let title = if quiz.0 == 1 { "Waves" } else { "Optics" };
+            d.create_explainer(CreateExplainerInput { title: title.into(), html_body: "<p>x</p>".into(), ..Default::default() }).unwrap();
+            let slug = protocol::validation::slugify(title);
+            d.add_flashcards(&slug, vec![NewFlashcard { front: format!("{title}?"), back: "yes".into(), hint: None }]).unwrap();
+            d.record_quiz_attempt(&slug, quiz.0, quiz.1, vec![]).unwrap();
+            std::fs::write(b.join(format!("{slug}.txt")), title).unwrap();
+        }
+        sync_folder(&home, &home_blobs, &home_snaps, "Maya", "aaaaaaaa", &folder).unwrap();
+        let school_report = sync_folder(&school, &school_blobs, &school_snaps, "maya", "bbbbbbbb", &folder).unwrap();
+        assert_eq!((school_report.archives_merged, school_report.merge.lessons_added), (1, 1));
+        let home_report = sync_folder(&home, &home_blobs, &home_snaps, "Maya", "aaaaaaaa", &folder).unwrap();
+        assert_eq!((home_report.archives_merged, home_report.merge.quiz_attempts_added), (1, 1));
+
+        let (h, s) = (home.export_archive("Maya", Some(&home_blobs)).unwrap(), school.export_archive("Maya", Some(&school_blobs)).unwrap());
+        assert_eq!(serde_json::to_value(&h).unwrap(), serde_json::to_value(&s).unwrap());
+        assert_eq!((h.explainers.len(), h.flashcards.len(), h.quiz_attempts.len(), h.blobs.len()), (2, 2, 2, 2));
+        assert!(std::fs::read_dir(&home_snaps).unwrap().count() >= 1, "a rollback copy was saved before merging");
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

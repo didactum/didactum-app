@@ -109,6 +109,23 @@ pub struct MergeReport {
     pub snapshot: Option<String>,
 }
 
+impl MergeReport {
+    /// Adds another merge's counts to this one.
+    pub fn absorb(&mut self, o: &Self) {
+        self.lessons_added += o.lessons_added;
+        self.lessons_updated += o.lessons_updated;
+        self.lessons_kept_newer += o.lessons_kept_newer;
+        self.versions_added += o.versions_added;
+        self.flashcards_added += o.flashcards_added;
+        self.flashcards_merged += o.flashcards_merged;
+        self.quiz_attempts_added += o.quiz_attempts_added;
+        self.quiz_attempts_preserved += o.quiz_attempts_preserved;
+        self.links_added += o.links_added;
+        self.blobs_added += o.blobs_added;
+        self.blobs_kept_local += o.blobs_kept_local;
+    }
+}
+
 fn sql_to_json(v: ValueRef<'_>) -> Value {
     match v {
         ValueRef::Null => Value::Null,
