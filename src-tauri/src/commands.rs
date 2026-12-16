@@ -2,6 +2,7 @@ use std::path::Path;
 use std::sync::{Arc, PoisonError};
 
 use base64::Engine as _;
+use protocol::constants::files::FileKind;
 use db::{AppendMessageInput, DbError, OrganizeExplainerInput, SaveAttachmentInput};
 use omlx::{OmlxInstaller, ProgressSink};
 use protocol::{
@@ -2720,14 +2721,8 @@ fn source_pages(kind: AttachmentKind, bytes: &[u8], extracted: String) -> (Vec<S
         AttachmentKind::Pdf => match tutor::extract_pdf(bytes, SOURCE_MAX_PAGES, 6) {
             Ok(pdf) if pdf.page_count > 0 => {
                 let count = pdf.page_count.min(i64::from(SOURCE_MAX_PAGES));
-                let mut pages = vec![String::new(); usize::try_from(count).unwrap_or(1)];
-                for page in pdf.pages {
-                    let slot = usize::try_from(page.page - 1).ok();
-                    if let Some(slot) = slot.and_then(|i| pages.get_mut(i)) {
-                        *slot = page.text;
-                    }
-                }
-                (pages, true)
+                let count = usize::try_from(count).unwrap_or(1);
+                (tutor::pdf_page_slots(count, &pdf.pages), true)
             }
             _ => (vec![extracted], false),
         },
@@ -2735,7 +2730,9 @@ fn source_pages(kind: AttachmentKind, bytes: &[u8], extracted: String) -> (Vec<S
 }
 
 fn render_source_page(filename: &str, bytes: &[u8], page: u32) -> Option<Vec<u8>> {
-    if filename.to_ascii_lowercase().ends_with(".pdf") || bytes.starts_with(b"%PDF-") {
+    if tutor::classify_attachment(filename, "") == Some(AttachmentKind::Pdf)
+        || tutor::sniff_file_kind(bytes) == Some(FileKind::Pdf)
+    {
         tutor::render_pdf_page(bytes, page).ok()
     } else if page == 1 {
         tutor::normalize_image_to_jpeg(bytes, 2048).ok()
@@ -2780,11 +2777,7 @@ async fn source_page_attachment(state: &Arc<AppState>, source: &Value) -> Option
     .flatten()?;
 
     let image_data_uris = image
-        .map(|jpeg| {
-            use base64::Engine as _;
-            let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg.as_slice());
-            vec![format!("data:image/jpeg;base64,{b64}")]
-        })
+        .map(|jpeg| vec![tutor::data_uri("image/jpeg", &jpeg)])
         .unwrap_or_default();
     let filename = format!("{} (page {number} of {total}, open on screen)", record.filename);
     Some(ProcessedAttachment {
@@ -3800,8 +3793,7 @@ async fn build_cast_sight_attachments(
                 });
                 let sha256 = hex::encode(Sha256::digest(&jpeg_bytes));
                 let byte_size = jpeg_bytes.len();
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes);
-                let data_uri = format!("data:image/jpeg;base64,{b64}");
+                let data_uri = tutor::data_uri("image/jpeg", &jpeg_bytes);
                 Some(ProcessedAttachment {
                     filename: format!("cast-snapshot-{}.jpg", snap.seq),
                     mime_type: "image/jpeg".to_string(),
@@ -3928,21 +3920,7 @@ async fn build_processed_attachments(
 }
 
 fn attachment_kind(rec: &protocol::AttachmentRecord) -> AttachmentKind {
-    let lower_name = rec.filename.to_ascii_lowercase();
-    if rec.mime_type == "application/pdf" || lower_name.ends_with(".pdf") {
-        AttachmentKind::Pdf
-    } else if rec.mime_type.starts_with("image/")
-        || lower_name.ends_with(".heic")
-        || lower_name.ends_with(".heif")
-        || lower_name.ends_with(".png")
-        || lower_name.ends_with(".jpg")
-        || lower_name.ends_with(".jpeg")
-        || lower_name.ends_with(".webp")
-    {
-        AttachmentKind::Image
-    } else {
-        AttachmentKind::Text
-    }
+    tutor::classify_attachment(&rec.filename, &rec.mime_type).unwrap_or(AttachmentKind::Text)
 }
 
 async fn processed_attachment_for(

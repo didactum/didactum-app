@@ -211,3 +211,51 @@ async fn a_pdf_is_parsed_once_however_it_is_opened_flipped_and_asked_about() {
     drop(state);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A 2x2 24-bit BMP: a format AirDrop takes, with no extension or MIME type to go by.
+fn tiny_bmp() -> Vec<u8> {
+    let mut bmp = b"BM".to_vec();
+    for field in [70u32, 0, 54, 40, 2, 2] {
+        bmp.extend_from_slice(&field.to_le_bytes());
+    }
+    bmp.extend_from_slice(&[1, 0, 24, 0]);
+    for field in [0u32, 16, 2835, 2835, 0, 0] {
+        bmp.extend_from_slice(&field.to_le_bytes());
+    }
+    bmp.extend_from_slice(&[0, 0, 255, 0, 255, 0, 0, 0, 255, 0, 0, 255, 255, 255, 0, 0]);
+    bmp
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn an_image_is_studied_and_cast_whatever_its_container() {
+    let dir = std::env::temp_dir().join(format!("didactum-source-{}", uuid::Uuid::new_v4().simple()));
+    let state = Arc::new(
+        AppState::init(AppStateConfig {
+            data_dir: dir.clone(),
+            extra_app_origins: Vec::new(),
+            external_omlx_url: Some("http://127.0.0.1:9".to_string()),
+            external_omlx_api_key: None,
+            omlx_binary_override: None,
+        })
+        .await
+        .unwrap(),
+    );
+    let record = dispatch_command(
+        &state,
+        "upload_attachment",
+        json!({ "filename": "scan", "dataBase64": base64::engine::general_purpose::STANDARD.encode(tiny_bmp()) }),
+    )
+    .await
+    .expect("an image without an extension uploads");
+    let shown = dispatch_command(&state, "open_attachment_showing", json!({ "attachmentId": record["id"] }))
+        .await
+        .unwrap();
+    assert_eq!(shown["kind"], "image");
+
+    state.cast.ingest_frame("iPad", Some("image/bmp"), tiny_bmp()).expect("a BMP frame is cast");
+    assert_eq!(state.cast.latest_frame().expect("live frame").mime_type, "image/jpeg");
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}

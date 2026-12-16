@@ -147,28 +147,6 @@ pub fn is_candidate_name(name: &str) -> bool {
         && files::study_kind(name).is_some()
 }
 
-/// What the first bytes say the file is.
-pub fn kind_for_magic(head: &[u8]) -> Option<&'static str> {
-    const HEIF_BRANDS: &[&[u8]] = &[
-        b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"hevm", b"hevs", b"mif1", b"msf1",
-    ];
-    let heif = head.get(4..8) == Some(b"ftyp")
-        && head.get(8..12).is_some_and(|brand| HEIF_BRANDS.contains(&brand));
-    let image = [&b"\x89PNG\r\n\x1a\n"[..], &[0xFF, 0xD8, 0xFF], b"GIF8", b"II*\0", b"MM\0*", b"BM"]
-        .iter()
-        .any(|magic| head.starts_with(magic))
-        || (head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP"));
-    if head.starts_with(b"%PDF-") {
-        Some("pdf")
-    } else if head.starts_with(b"PK\x03\x04") {
-        Some("docx")
-    } else if heif || image {
-        Some("image")
-    } else {
-        None
-    }
-}
-
 /// Text has no magic number: no NUL bytes, and UTF-8 up to a character cut at the end.
 fn looks_like_text(head: &[u8]) -> bool {
     !head.contains(&0) && std::str::from_utf8(head).map_or_else(|e| e.error_len().is_none(), |_| true)
@@ -199,9 +177,10 @@ pub fn classify(path: &Path) -> Result<(&'static str, u64), String> {
         .and_then(|mut f| f.read(&mut head))
         .map_err(|e| format!("{name}: {e}"))?;
     let head = &head[..read];
+    let sniffed = tutor::sniff_file_kind(head);
     let matches = match by_name {
-        "text" => looks_like_text(head) && !head.starts_with(b"%PDF-"),
-        _ => kind_for_magic(head) == Some(by_name),
+        "text" => looks_like_text(head) && sniffed != Some(FileKind::Pdf),
+        _ => sniffed == files::study_kind(&name),
     };
     if matches {
         Ok((by_name, size))
@@ -804,13 +783,6 @@ mod tests {
 
     #[test]
     fn magic_bytes_decide_the_kind() {
-        assert_eq!(kind_for_magic(b"%PDF-1.7\n"), Some("pdf"));
-        assert_eq!(kind_for_magic(b"PK\x03\x04\x14\x00"), Some("docx"));
-        assert_eq!(kind_for_magic(b"\x89PNG\r\n\x1a\n...."), Some("image"));
-        assert_eq!(kind_for_magic(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image"));
-        assert_eq!(kind_for_magic(b"\0\0\0\x18ftypheic\0\0\0\0"), Some("image"));
-        assert_eq!(kind_for_magic(b"\0\0\0\x18ftypisom\0\0\0\0"), None, "an mp4 is not a photo");
-        assert_eq!(kind_for_magic(b"hello"), None);
     }
 
     #[test]

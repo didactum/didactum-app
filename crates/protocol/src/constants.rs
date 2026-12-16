@@ -152,6 +152,32 @@ pub mod files {
         row(name).map(|(_, content_type, _)| content_type.split(';').next().unwrap_or(content_type))
     }
 
+    /// The image MIME type the first bytes declare, whatever the file is called.
+    pub fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+        const MAGIC: &[(&[u8], &str)] = &[
+            (b"\x89PNG\r\n\x1a\n", "image/png"),
+            (&[0xFF, 0xD8, 0xFF], "image/jpeg"),
+            (b"GIF8", "image/gif"),
+            (b"II*\0", "image/tiff"),
+            (b"MM\0*", "image/tiff"),
+            (b"BM", "image/bmp"),
+        ];
+        if let Some((_, mime)) = MAGIC.iter().find(|(magic, _)| bytes.starts_with(magic)) {
+            return Some(mime);
+        }
+        if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+            return Some("image/webp");
+        }
+        if bytes.get(4..8) != Some(b"ftyp") {
+            return None;
+        }
+        match bytes.get(8..12)? {
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"heim" | b"heis" | b"hevm" | b"hevs" => Some("image/heic"),
+            b"mif1" | b"msf1" => Some("image/heif"),
+            _ => None,
+        }
+    }
+
     /// The kind of study material `name` is, if any.
     pub fn study_kind(name: &str) -> Option<FileKind> {
         row(name).map(|(_, _, kind)| *kind).filter(|kind| *kind != FileKind::Asset)

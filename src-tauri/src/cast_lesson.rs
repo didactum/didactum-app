@@ -4,7 +4,6 @@
 
 use std::sync::Arc;
 
-use base64::Engine as _;
 use content::BlobStore;
 use db::{CreateExplainerInput, DbError, DidactumDb, Misconception, NewFlashcard};
 use protocol::validation::slugify;
@@ -200,9 +199,8 @@ fn recap_html(title: &str, recap: &CastRecap, summary: Option<&str>) -> String {
             .or(snap.ocr_text.as_deref())
             .unwrap_or_default();
         body.push_str(&format!(
-            "<figure><img src=\"data:{};base64,{}\" alt=\"{}\"><figcaption dir=\"auto\">{}</figcaption></figure>\n",
-            esc(mime),
-            base64::engine::general_purpose::STANDARD.encode(&bytes),
+            "<figure><img src=\"{}\" alt=\"{}\"><figcaption dir=\"auto\">{}</figcaption></figure>\n",
+            esc(&tutor::data_uri(mime, &bytes)),
             esc(caption),
             esc(caption)
         ));
