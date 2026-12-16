@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -300,6 +300,61 @@ impl AppSettings {
 /// Machine setting holding the key a learner entered for an external oMLX.
 pub const SETTING_OMLX_API_KEY: &str = "omlx_api_key";
 
+/// Attachment id -> recovered page images, bounded with least-recently-used eviction.
+#[derive(Default)]
+pub struct VisionCache {
+    map: HashMap<String, Vec<String>>,
+    order: VecDeque<String>,
+}
+
+impl VisionCache {
+    pub const CAPACITY: usize = 24;
+
+    pub fn get(&self, id: &str) -> Option<&Vec<String>> {
+        self.map.get(id)
+    }
+
+    /// Reads an entry and marks it most recently used.
+    pub fn get_recent(&mut self, id: &str) -> Option<Vec<String>> {
+        let hit = self.map.get(id).cloned()?;
+        self.touch(id);
+        Some(hit)
+    }
+
+    pub fn insert(&mut self, id: String, uris: Vec<String>) {
+        if self.map.insert(id.clone(), uris).is_none() {
+            while self.map.len() > Self::CAPACITY {
+                match self.order.pop_front() {
+                    Some(old) if old != id => {
+                        self.map.remove(&old);
+                    }
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        }
+        self.touch(&id);
+    }
+
+    pub fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    fn touch(&mut self, id: &str) {
+        self.order.retain(|k| k != id);
+        self.order.push_back(id.to_string());
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AppStateConfig {
     pub data_dir: PathBuf,
@@ -375,7 +430,9 @@ pub struct AppState {
     pub telemetry: Telemetry,
     pub event_tx: broadcast::Sender<AppEvent>,
     pub active_turns: Mutex<HashMap<String, CancelToken>>,
-    pub vision_cache: Mutex<HashMap<String, Vec<String>>>,
+    pub vision_cache: Mutex<VisionCache>,
+    /// One gate per attachment id so concurrent turns share a single OCR/PDF extraction.
+    pub attachment_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     showing_tokens: Mutex<HashMap<String, Vec<String>>>,
     /// Files announced to the UI; touched only by the AirDrop watcher and `ingest_airdrop_file`.
     pub airdrop: Arc<AirDropInbox>,
@@ -590,7 +647,8 @@ impl AppState {
             telemetry,
             event_tx,
             active_turns: Mutex::new(HashMap::new()),
-            vision_cache: Mutex::new(HashMap::new()),
+            vision_cache: Mutex::new(VisionCache::default()),
+            attachment_gates: Mutex::new(HashMap::new()),
             showing_tokens: Mutex::new(HashMap::new()),
             airdrop: Arc::new(AirDropInbox::default()),
             airdrop_watcher: Mutex::new(None),
