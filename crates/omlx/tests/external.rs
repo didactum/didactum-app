@@ -123,3 +123,24 @@ async fn late_rediscovery_picks_up_server_started_after_launch() {
         Some("Qwen4-35B-A3B-oQ4e-mtp")
     );
 }
+
+#[tokio::test]
+async fn overlapping_health_refreshes_share_one_probe() {
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start().await;
+    server.json("/health", json!({"status": "healthy"}));
+    let mut config = OmlxConfig::new(root.path().join("omlx"), root.path().join("models"));
+    config.external_base_url = Some(server.url.clone());
+    let supervisor = OmlxSupervisor::new(config);
+
+    let (a, b, c, d) = tokio::join!(
+        supervisor.refresh_health(),
+        supervisor.refresh_health(),
+        supervisor.refresh_health(),
+        supervisor.refresh_health(),
+    );
+    assert!([a, b, c, d].iter().all(|status| status.running));
+    let heads = server.heads.lock().unwrap();
+    let probes = heads.iter().filter(|h| h.starts_with("get /health ")).count();
+    assert_eq!(probes, 1);
+}

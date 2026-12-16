@@ -486,6 +486,8 @@ pub trait DiscoveredCli: Clone {
 ///   read ([`is_cached_binary_alive`]) and re-probes when an upgrade removed or swapped it.
 pub struct CliDiscoveryCache<T> {
     cache: Mutex<Option<(T, Instant)>>,
+    /// Held while a probe runs, so overlapping callers share it instead of spawning their own.
+    probe: Mutex<()>,
     absent_ttl: Duration,
     label: &'static str,
 }
@@ -494,6 +496,7 @@ impl<T: DiscoveredCli> CliDiscoveryCache<T> {
     pub fn with_absent_ttl(label: &'static str, absent_ttl: Duration) -> Self {
         Self {
             cache: Mutex::new(None),
+            probe: Mutex::new(()),
             absent_ttl,
             label,
         }
@@ -508,31 +511,48 @@ impl<T: DiscoveredCli> CliDiscoveryCache<T> {
         F: FnOnce() -> Fut,
         Fut: Future<Output = T>,
     {
-        {
-            let mut guard = self.cache.lock().await;
-            if let Some((cached, discovered_at)) = guard.as_ref() {
-                if !cached.installed() {
-                    if discovered_at.elapsed() < self.absent_ttl {
-                        return cached.clone();
-                    }
-                    // Absent TTL expired: drop the stale miss and re-probe.
-                    *guard = None;
-                } else if is_cached_binary_alive(cached.binary_path()) {
-                    return cached.clone();
-                } else {
-                    tracing::info!(
-                        binary_path = ?cached.binary_path(),
-                        "cached {} binary missing or unexecutable; re-probing",
-                        self.label
-                    );
-                    *guard = None;
-                }
-            }
+        if let Some(cached) = self.fresh().await {
+            return cached;
         }
-        self.refresh(discover).await
+        let _flight = self.probe.lock().await;
+        // Whoever held the lock may have just answered.
+        if let Some(cached) = self.fresh().await {
+            return cached;
+        }
+        self.discover_and_store(discover).await
     }
 
     pub async fn refresh<F, Fut>(&self, discover: F) -> T
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = T>,
+    {
+        let _probe = self.probe.lock().await;
+        self.discover_and_store(discover).await
+    }
+
+    /// The cached result, unless it has gone stale (which drops it).
+    async fn fresh(&self) -> Option<T> {
+        let mut guard = self.cache.lock().await;
+        let (cached, discovered_at) = guard.as_ref()?;
+        if !cached.installed() {
+            if discovered_at.elapsed() < self.absent_ttl {
+                return Some(cached.clone());
+            }
+        } else if is_cached_binary_alive(cached.binary_path()) {
+            return Some(cached.clone());
+        } else {
+            tracing::info!(
+                binary_path = ?cached.binary_path(),
+                "cached {} binary missing or unexecutable; re-probing",
+                self.label
+            );
+        }
+        *guard = None;
+        None
+    }
+
+    async fn discover_and_store<F, Fut>(&self, discover: F) -> T
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = T>,
@@ -1296,6 +1316,37 @@ mod tests {
         perms.set_mode(0o755);
         std::fs::set_permissions(&path, perms).expect("chmod +x");
         path
+    }
+
+    #[derive(Clone)]
+    struct Absent;
+
+    impl DiscoveredCli for Absent {
+        fn installed(&self) -> bool {
+            false
+        }
+
+        fn binary_path(&self) -> Option<&str> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_status_callers_share_one_discovery() {
+        let cache = CliDiscoveryCache::with_absent_ttl("stub", Duration::from_secs(60));
+        let runs = std::sync::atomic::AtomicUsize::new(0);
+        let discover = || async {
+            runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Absent
+        };
+        tokio::join!(
+            cache.status(discover),
+            cache.status(discover),
+            cache.status(discover),
+            cache.status(discover),
+        );
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

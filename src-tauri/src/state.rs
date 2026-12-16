@@ -533,14 +533,22 @@ impl AppState {
         omlx_cfg.external_api_key = config.external_omlx_api_key;
         omlx_cfg.binary_override = config.omlx_binary_override;
 
-        let discovered_local =
-            if omlx_cfg.external_base_url.is_none() && omlx_cfg.binary_override.is_none() {
+        // `sw_vers`, `uname` and `sysctl` block, so they run beside the port probe.
+        let hardware_dir = omlx_cfg.models_dir.clone();
+        let hardware = tokio::task::spawn_blocking(move || omlx::probe_hardware(&hardware_dir));
+        let discover =
+            omlx_cfg.external_base_url.is_none() && omlx_cfg.binary_override.is_none();
+        let (hardware, discovered_local) = tokio::join!(hardware, async {
+            if discover {
                 omlx::discover_running_omlx().await
             } else {
                 None
-            };
+            }
+        });
+        let hardware =
+            hardware.map_err(|e| ApiError::internal(format!("hardware probe failed: {e}")))?;
         let auto_discovered = discovered_local.is_some();
-        let mut omlx = OmlxSupervisor::new(omlx_cfg);
+        let mut omlx = OmlxSupervisor::with_hardware(omlx_cfg, hardware);
         if let Some(found) = discovered_local {
             tracing::info!(
                 base_url = %found.base_url,
@@ -565,14 +573,19 @@ impl AppState {
                 observer.record_omlx_crash_report(fault, &omlx_log.snapshot());
             }));
         }
-        if auto_discovered {
-            let _ = omlx.refresh_health().await;
-        }
         omlx.restore_active_model(
             machine_db
                 .get_setting("active_model")?
                 .and_then(|v| v.as_str().map(str::to_string)),
         );
+        // Discovery has already proven the server is there: its model list loads behind the
+        // window, and the first status request joins this probe.
+        if auto_discovered {
+            let omlx = omlx.clone();
+            tokio::spawn(async move {
+                omlx.refresh_health().await;
+            });
+        }
         let (event_tx, _) = broadcast::channel(512);
         let kiosk = KioskManager::new();
         kiosk.set_allow_airdrop(
