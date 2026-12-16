@@ -52,6 +52,10 @@ export interface ExplainerStageProps {
   onOpenLink: (idOrSlug: string) => void;
   /** Review just this lesson's due cards, or with `trap`, open its Trap Check. */
   onReview: (explainerId: string, trap?: number) => void;
+  /** A review waiting where the learner left it. */
+  resume?: { left: number; run: () => void };
+  /** Set when the lesson was opened from the Concept Graph. */
+  onBackToGraph?: () => void;
   /** An app shortcut typed inside the lesson, where the app itself never sees the key. */
   onShortcut: (shortcut: Shortcut) => void;
   /** The loaded model's family (`Qwen4`), or `Tutor`. */
@@ -313,6 +317,14 @@ export function ExplainerStage(props: ExplainerStageProps) {
     <section class="stage" aria-label={t('stage.label')}>
       <header class="stage-head">
         <div class="crumbs">
+          {props.onBackToGraph && (
+            <>
+              <button type="button" class="stage-back" onClick={props.onBackToGraph}>
+                {t('graph.back')}
+              </button>
+              <Icon name="chevron" size={12} />
+            </>
+          )}
           {detail?.subjectId && (
             <>
               <button type="button" onClick={() => props.onFilter(detail.subjectId!)}>
@@ -332,9 +344,14 @@ export function ExplainerStage(props: ExplainerStageProps) {
           <h1 class="ellipsis" dir="auto">{detail?.title ?? t('stage.opening')}</h1>
         </div>
         <div class="stage-actions">
+          {props.resume && (
+            <button type="button" class="badge due review-pill" onClick={props.resume.run}>
+              {t('review.resume', { n: props.resume.left })}
+            </button>
+          )}
           {detail && (
             <>
-              {detail.dueCards > 0 && (
+              {!props.resume && detail.dueCards > 0 && (
                 <button type="button" class="badge due review-pill" onClick={() => props.onReview(detail.id)}>
                   {t('library.review', { cards: tn('count.card', detail.dueCards) })}
                 </button>

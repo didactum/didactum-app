@@ -6,7 +6,6 @@ import { isFading, kindLabel, type LibrarySort, percent, relativeTime, searchQue
 import type { ExplainerDetail, ExplainerSummary, Misconception, PracticeItem, SearchQuery, Subject } from '../types';
 import { Icon } from './Icons';
 import { type LibraryFilter, subjectColor } from './NavRail';
-import { SyllabusModal } from './SyllabusModal';
 import { EmptyState, MasteryRing, notify, SubjectPill } from './ui';
 
 /** One bar for what the shelf holds: each tab is a library view. */
@@ -140,6 +139,8 @@ export function LibraryView(props: {
   /** A prompt seeded from the shelf the learner is standing in front of. */
   onStartLesson: (prompt: string) => void;
   onLibraryChanged?: () => void;
+  /** Opens the app's one Syllabus drawer. */
+  onSyllabus?: () => void;
   tutorName: string;
 }) {
   const { filter } = props;
@@ -147,7 +148,6 @@ export function LibraryView(props: {
   const [items, setItems] = useState<ExplainerSummary[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [retry, setRetry] = useState(0);
-  const [syllabusOpen, setSyllabusOpen] = useState(false);
   const [recall, setRecall] = useState<Record<string, number>>({});
   const [missed, setMissed] = useState<ReadonlySet<string>>(new Set());
   const [traps, setTraps] = useState<Misconception[]>([]);
@@ -330,10 +330,12 @@ export function LibraryView(props: {
             )}
           </div>
           <div class="panel-actions">
-            <button type="button" class="button ghost" onClick={() => setSyllabusOpen(true)}>
-              <Icon name="library" />
-              {t('syllabus.title')}
-            </button>
+            {props.onSyllabus && (
+              <button type="button" class="button ghost" onClick={props.onSyllabus}>
+                <Icon name="library" />
+                {t('syllabus.title')}
+              </button>
+            )}
             {due > 0 && (
               <button type="button" class="button primary" onClick={() => props.onReview({ subjectSlug: subject?.slug, topicId: filter.topicId })}>
                 <Icon name="flashcards" />
@@ -342,12 +344,6 @@ export function LibraryView(props: {
             )}
           </div>
         </div>
-        {syllabusOpen && (
-          <SyllabusModal
-            onClose={() => setSyllabusOpen(false)}
-            onLibraryChanged={props.onLibraryChanged}
-          />
-        )}
         <div class="filter-bar">
           <div class="segmented" role="group" aria-label={t('library.kind')}>
             {KIND_TABS.map(([view, label]) => (

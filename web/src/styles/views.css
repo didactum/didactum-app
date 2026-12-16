@@ -1404,3 +1404,50 @@ dialog::backdrop {
   background: transparent;
 }
 
+
+/* ---- typed recall ---- */
+.reveal-bar {
+  grid-auto-columns: minmax(0, 2fr) minmax(0, 1fr);
+}
+
+.recall-bar {
+  grid-auto-columns: minmax(0, 1fr) auto;
+}
+
+.recall-check {
+  display: grid;
+  gap: 8px;
+  max-width: 100%;
+  font: 14px/1.5 var(--font-ui, inherit);
+  overflow-wrap: anywhere;
+}
+
+.recall-row {
+  display: grid;
+  gap: 2px;
+}
+
+.recall-label {
+  color: var(--ink-muted);
+  font-size: 12px;
+}
+
+.recall-check mark {
+  background: transparent;
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 3px;
+}
+
+.recall-extra {
+  color: var(--bad);
+  text-decoration-style: wavy;
+}
+
+.recall-missed {
+  color: var(--accent);
+}
+
+.graph-mastery {
+  font-variant-numeric: tabular-nums;
+}

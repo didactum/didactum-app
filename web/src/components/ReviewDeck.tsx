@@ -3,6 +3,7 @@ import { call, errorText } from '../api';
 import { type MessageKey, t, tn } from '../i18n';
 import { searchQuery } from '../lib/format';
 import { Markdown } from '../lib/markdown';
+import { diffRecall, type RecallWord } from '../lib/recall';
 import type { ExplainerSummary, Flashcard, FlashcardRating, FlashcardSnapshot, PracticeItem, TrapQuestion } from '../types';
 import { Icon } from './Icons';
 import { EmptyState, notify, Progress } from './ui';
@@ -56,6 +57,29 @@ const PRACTICE_RATINGS: [FlashcardRating, MessageKey][] = [
 
 const isConcept = (card: Flashcard) => card.id.startsWith('missed:');
 
+/** What the learner typed beside what the card says, with the words that differ marked. */
+function RecallCheck({ typed, expected }: { typed: string; expected: string }) {
+  // A concept card has no written answer to compare against.
+  if (!expected) return <span class="recall-check">{typed}</span>;
+  const diff = diffRecall(typed, expected);
+  const row = (label: MessageKey, words: RecallWord[], mark: string) => (
+    <span class="recall-row">
+      <span class="recall-label">{t(label)}</span>
+      <span dir="auto">
+        {words.map((w, i) => (
+          <span key={i}>{w.same ? w.text : <mark class={mark}>{w.text}</mark>}{w.gap}</span>
+        ))}
+      </span>
+    </span>
+  );
+  return (
+    <span class="recall-check">
+      {row('review.youTyped', diff.typed, 'recall-extra')}
+      {row('review.expected', diff.expected, 'recall-missed')}
+    </span>
+  );
+}
+
 interface UndoEntry {
   card: Flashcard;
   rating: FlashcardRating;
@@ -108,9 +132,10 @@ export function useReviewSession(scope: ReviewScope, enabled = true) {
   const [practice, setPractice] = useState(false);
   const [trap, setTrap] = useState<TrapRound | null>(null);
   const [wantTrap, setWantTrap] = useState(false);
+  /** Typed recall for one card; kept here so a trip to the lesson does not wipe it. */
+  const [draft, setDraft] = useState<{ id: string; text: string } | null>(null);
 
   useEffect(() => {
-    if (!enabled) return;
     let stale = false;
     setError(null);
     setQueue(null);
@@ -125,6 +150,8 @@ export function useReviewSession(scope: ReviewScope, enabled = true) {
     setPractice(false);
     setTrap(null);
     setWantTrap(false);
+    setDraft(null);
+    if (!enabled) return;
     const { subjectSlug, topicId, explainerId } = scope;
     call<Flashcard[]>('list_due_flashcards', { subjectSlug, topicId, explainerId, limit: 200 }).then(
       // A backend that does not narrow by lesson still must not show another lesson's cards.
@@ -144,11 +171,17 @@ export function useReviewSession(scope: ReviewScope, enabled = true) {
   return {
     queue, setQueue, done, setDone, lapses, setLapses, misses, setMisses, missedCards, setMissedCards,
     history, setHistory, flipped, setFlipped, hinted, setHinted, next, setNext, error, attempt, setAttempt,
-    practice, setPractice, trap, setTrap, wantTrap, setWantTrap,
+    practice, setPractice, trap, setTrap, wantTrap, setWantTrap, draft, setDraft,
   };
 }
 
 export type ReviewSession = ReturnType<typeof useReviewSession>;
+
+/** Questions or cards still waiting in a session; zero when there is nothing to come back to. */
+export function reviewLeft({ trap, queue }: Pick<ReviewSession, 'trap' | 'queue'>): number {
+  if (trap && trap.at < trap.questions.length) return trap.questions.length - trap.at;
+  return queue?.length ?? 0;
+}
 
 export function ReviewDeck(props: {
   subjectSlug?: string;
@@ -162,27 +195,29 @@ export function ReviewDeck(props: {
   onOpenExplainer: (id: string) => void;
   /** Stuck on a card: hand its front and back to the tutor, against its own lesson. */
   onAskTutor: (card: Flashcard, prompt?: string) => void;
-  onRated: () => void;
+  /** `cardId` is set when that card was scheduled forward and is no longer due. */
+  onRated: (cardId?: string) => void;
 }) {
   const own = useReviewSession(props, !props.session);
   const {
     queue, setQueue, done, setDone, lapses, setLapses, misses, setMisses, missedCards, setMissedCards,
     history, setHistory, flipped, setFlipped, hinted, setHinted, next, setNext, error, setAttempt, practice, setPractice,
-    trap, setTrap, wantTrap, setWantTrap,
+    trap, setTrap, wantTrap, setWantTrap, draft, setDraft,
   } = props.session ?? own;
   const [saving, setSaving] = useState(false);
-  const [recalling, setRecalling] = useState(false);
-  const [typed, setTyped] = useState('');
   const [offer, setOffer] = useState<Flashcard[]>([]);
   const root = useRef<HTMLElement>(null);
 
   useEffect(() => root.current?.focus(), []);
 
   const card = queue?.[0];
-  useEffect(() => {
-    setRecalling(false);
-    setTyped('');
-  }, [card?.id]);
+  const recalling = !!card && draft?.id === card.id;
+  const typed = recalling ? draft.text : '';
+  const startRecall = () => {
+    if (!card) return;
+    setFlipped(false);
+    setDraft({ id: card.id, text: typed });
+  };
   const cleared = queue?.length === 0;
   const { subjectSlug, topicId, explainerId } = props;
   useEffect(() => {
@@ -274,6 +309,12 @@ export function ReviewDeck(props: {
     if (isConcept(card)) props.onAskTutor(card, t('review.conceptPrompt', { concept: card.front }));
     else props.onAskTutor(card);
   };
+  const checkExplanation = () => {
+    if (!card) return;
+    // Nothing written yet: the explanation is what gets checked, so ask for it first.
+    if (!typed.trim()) return startRecall();
+    props.onAskTutor(card, t('review.checkPrompt', { concept: card.front, answer: typed.trim() }));
+  };
   const lastUndo = history[history.length - 1];
   const cardMisses = card ? (misses[card.id] ?? 0) : 0;
 
@@ -313,9 +354,8 @@ export function ReviewDeck(props: {
       );
       setFlipped(false);
       setHinted(false);
-      setRecalling(false);
-      setTyped('');
-      props.onRated();
+      setDraft(null);
+      props.onRated(persists && rating !== 'again' ? card.id : undefined);
       root.current?.focus();
     } catch (reason) {
       notify(errorText(reason), 'bad');
@@ -361,8 +401,7 @@ export function ReviewDeck(props: {
       }
       setFlipped(true);
       setHinted(false);
-      setRecalling(false);
-      setTyped('');
+      setDraft(null);
       setNext(t('review.undone'));
       props.onRated();
       root.current?.focus();
@@ -382,8 +421,7 @@ export function ReviewDeck(props: {
     setHistory([]);
     setFlipped(false);
     setHinted(false);
-    setRecalling(false);
-    setTyped('');
+    setDraft(null);
     setNext('');
     root.current?.focus();
   };
@@ -430,7 +468,7 @@ export function ReviewDeck(props: {
       setFlipped((f) => !f);
     } else if (key === 't' && !flipped) {
       event.preventDefault();
-      setRecalling(true);
+      startRecall();
     } else if (key === 's') {
       speak((flipped ? back : front)!);
     } else if (key === 'a') {
@@ -604,7 +642,7 @@ export function ReviewDeck(props: {
             </span>
             <span class="face back" aria-hidden={!flipped}>
               <Markdown text={back!} />
-              {typed.trim() && <span class="hint">{typed}</span>}
+              {typed.trim() && <RecallCheck typed={typed} expected={card.back} />}
             </span>
           </button>
           <div class="deck-meta">
@@ -618,6 +656,11 @@ export function ReviewDeck(props: {
             <button type="button" class="link" onClick={() => speak((flipped ? back : front)!)}>
               {t('review.speak')} <kbd>S</kbd>
             </button>
+            {isConcept(card) && (
+              <button type="button" class="link" onClick={checkExplanation}>
+                {t('review.checkMine')}
+              </button>
+            )}
             {card.hint && !flipped && !hinted && (
               <button type="button" class="link" onClick={() => setHinted(true)}>
                 {t('review.showHint')} <kbd>H</kbd>
@@ -656,7 +699,7 @@ export function ReviewDeck(props: {
             </div>
           ) : recalling ? (
             <form
-              class="rating-bar"
+              class="rating-bar recall-bar"
               onSubmit={(event) => {
                 event.preventDefault();
                 setFlipped(true);
@@ -669,14 +712,21 @@ export function ReviewDeck(props: {
                 value={typed}
                 placeholder={t('review.recall')}
                 aria-label={t('review.recall')}
-                onInput={(event) => setTyped((event.target as HTMLInputElement).value)}
+                onInput={(event) => setDraft({ id: card.id, text: (event.target as HTMLInputElement).value })}
               />
+              <button type="submit" class="button primary">
+                {t('review.showAnswer')}
+              </button>
             </form>
           ) : (
-            <div class="rating-bar">
+            <div class="rating-bar reveal-bar">
               <button type="button" class="button primary wide" onClick={() => setFlipped(true)}>
                 {t('review.showAnswer')}
                 <kbd>Space</kbd>
+              </button>
+              <button type="button" class="button" onClick={startRecall}>
+                {t('review.typeAnswer')}
+                <kbd>T</kbd>
               </button>
             </div>
           )}
