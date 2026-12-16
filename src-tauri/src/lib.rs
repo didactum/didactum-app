@@ -1,6 +1,7 @@
 pub mod agy;
 pub mod airdrop;
 pub mod airplay_bridge;
+mod background;
 pub mod cast;
 pub mod cast_sender;
 pub mod cast_lesson;

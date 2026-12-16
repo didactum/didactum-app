@@ -443,6 +443,8 @@ pub struct AppState {
     pub telemetry: Telemetry,
     pub event_tx: broadcast::Sender<AppEvent>,
     pub active_turns: Mutex<HashMap<String, CancelToken>>,
+    /// Ticks as each tutor turn starts, so background model work yields at once.
+    pub(crate) turn_started: tokio::sync::watch::Sender<u64>,
     pub vision_cache: Mutex<VisionCache>,
     /// One gate per attachment id so concurrent turns share a single OCR/PDF extraction.
     pub attachment_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -678,6 +680,7 @@ impl AppState {
             telemetry,
             event_tx,
             active_turns: Mutex::new(HashMap::new()),
+            turn_started: tokio::sync::watch::Sender::new(0),
             vision_cache: Mutex::new(VisionCache::default()),
             attachment_gates: Mutex::new(HashMap::new()),
             showing_tokens: Mutex::new(HashMap::new()),
@@ -767,7 +770,7 @@ impl AppState {
         if let Some(prev) = prev {
             prev.cancel();
         }
-        self.steward.note_turn_started();
+        self.turn_started.send_modify(|n| *n += 1);
     }
 
     /// Drops the conversation's entry only while it is still `cancel`'s own: a finishing older
