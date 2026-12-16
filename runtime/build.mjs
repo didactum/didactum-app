@@ -11,6 +11,8 @@ mkdirSync(outdir, { recursive: true });
 for (const [entry, name] of [
   ['index.ts', 'runtime.js'],
   ['kit.ts', 'kit.js'],
+  ['solve.ts', 'solve.js'],
+  ['labs.ts', 'labs.js'],
   ['kit.css', 'kit.css'],
 ]) {
   await build({

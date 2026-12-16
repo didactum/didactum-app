@@ -14,6 +14,26 @@ pub fn export_standalone_html(
     theme: &str,
     skin: &str,
 ) -> String {
+    export_standalone_html_with_siblings(detail, raw_html, kit_css, kit_js, &[], theme, skin)
+}
+
+/// Lazy sibling bundles a page can need: `(name, tags that need it)`.
+pub const LAZY_SIBLING_TAGS: [(&str, &[&str]); 2] = [
+    ("solve", &["<didactum-solve", "<didactum-scratchpad"]),
+    ("labs", &["<didactum-lab"]),
+];
+
+/// Like [`export_standalone_html`], inlining each `(name, js)` sibling the page's tags need,
+/// so the export runs the same active elements with no network.
+pub fn export_standalone_html_with_siblings(
+    detail: &ExplainerDetail,
+    raw_html: &str,
+    kit_css: &str,
+    kit_js: &str,
+    siblings: &[(&str, &str)],
+    theme: &str,
+    skin: &str,
+) -> String {
     let active_theme = normalize_theme(theme);
     let active_skin = normalize_skin(skin);
     let bootstrap_json = build_safe_bootstrap_json(detail, active_theme, active_skin);
@@ -25,11 +45,25 @@ pub fn export_standalone_html(
 
     let shim_script = build_offline_shim(&bootstrap_json, &prefix_json, STORE_KEY);
 
+    let lower = raw_html.to_ascii_lowercase();
+    let mut lazy = String::new();
+    for (name, js) in siblings {
+        let needed = LAZY_SIBLING_TAGS
+            .iter()
+            .any(|(n, tags)| n == name && tags.iter().any(|t| lower.contains(t)));
+        if needed {
+            lazy.push_str(&format!(
+                "\n<script data-didactum-kit data-didactum-lazy=\"{name}\">\n{}\n</script>",
+                escape_script_end_tags(js)
+            ));
+        }
+    }
+
     let injection = format!(
         "<meta charset=\"utf-8\">\n\
          <style data-didactum-kit>\n{safe_css}\n</style>\n\
          <script data-didactum-offline>\n{shim_script}\n</script>\n\
-         <script data-didactum-kit>\n{safe_kit_js}\n</script>"
+         <script data-didactum-kit>\n{safe_kit_js}\n</script>{lazy}"
     );
 
     let assembled = if let Some((insert_idx, _)) = find_head_open_end(raw_html) {

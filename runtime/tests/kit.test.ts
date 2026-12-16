@@ -111,6 +111,45 @@ describe('study kit', () => {
     expect(deck.querySelector('.dk-hint')?.textContent).toBe('Think small');
   });
 
+  it('order-mode stepper reports only when the learner sequences the steps correctly', () => {
+    const root = mount(
+      '<didactum-stepper data-mode="order"><section data-title="A">a</section><section data-title="B">b</section><section data-title="C">c</section></didactum-stepper>',
+    );
+    const names = () => [...root.querySelectorAll('.dk-order-item span')].map((n) => n.textContent);
+    expect(names()).not.toEqual(['A', 'B', 'C']);
+    press(root, 'Finish');
+    expect(reports).toEqual([]);
+    for (let guard = 0; guard < 6 && names().join() !== 'A,B,C'; guard++) {
+      const items = [...root.querySelectorAll('.dk-order-item')];
+      const wrong = names().findIndex((n, i) => n !== 'ABC'[i]);
+      const from = names().indexOf('ABC'[wrong]);
+      for (let k = from; k > wrong; k--) (items[k].querySelectorAll('button')[0] as HTMLButtonElement).click();
+    }
+    press(root, 'Finish');
+    expect(reports).toEqual([{ kind: 'step_complete', step: 3, total: 3 }]);
+  });
+
+  it('solve checks numerically within tolerance and scratchpad persists ink', async () => {
+    (HTMLCanvasElement.prototype as any).getContext = () => null;
+    await import('../src/solve.js');
+    const solve = mount('<didactum-solve data-answer="3.14" data-tolerance="0.01" data-concept="pi">Pi?</didactum-solve>');
+    const input = solve.querySelector('input') as HTMLInputElement;
+    input.value = '3,2';
+    press(solve, 'Finish');
+    expect(reports.at(-1)).toMatchObject({ kind: 'quiz_submit', score: 0, missedConcepts: ['pi'] });
+    input.value = '3.145';
+    press(solve, 'Finish');
+    expect(reports.at(-1)).toMatchObject({ kind: 'quiz_submit', score: 1, missedConcepts: [] });
+
+    const pad = mount('<didactum-scratchpad></didactum-scratchpad>');
+    const canvas = pad.querySelector('canvas')!;
+    canvas.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    canvas.dispatchEvent(new Event('pointerup', { bubbles: true }));
+    expect((stored.ink as unknown[]).length).toBe(1);
+    press(pad, '✕');
+    expect(stored.ink).toEqual([]);
+  });
+
   it('resumes and persists the stepper position', () => {
     stored.step = 1;
     const stepper = mount(
