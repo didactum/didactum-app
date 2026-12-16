@@ -594,6 +594,8 @@ export const en = {
   'cast.chromebookHint': 'Open this link in any browser:',
   'cast.showQr': 'Show QR code / PIN',
   'cast.hideQr': 'Hide QR code / PIN',
+  'cast.recapOpen': 'Open',
+  'cast.recapSaved': 'Cast session saved',
   'cast.stopCasting': 'Stop Casting',
   'cast.stopping': 'Stopping…',
   'cast.teacherWatching': 'Teacher watching',

@@ -490,6 +490,8 @@ export interface LibraryChanged {
   explainerId?: string;
   slug?: string;
   version?: number;
+  /** The explainer is the recap of a Cast session that just ended. */
+  castRecap?: boolean;
 }
 
 export type AirPlayTrustPolicy = 'lan_peers' | 'paired_only' | 'disabled';

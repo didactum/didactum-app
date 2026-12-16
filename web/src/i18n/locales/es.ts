@@ -593,6 +593,8 @@ export const es: Messages = {
   'cast.chromebookHint': 'Abre este enlace en cualquier navegador:',
   'cast.showQr': 'Mostrar código QR / PIN',
   'cast.hideQr': 'Ocultar código QR / PIN',
+  'cast.recapOpen': 'Abrir',
+  'cast.recapSaved': 'Sesión de Cast guardada',
   'cast.stopCasting': 'Detener transmisión',
   'cast.stopping': 'Deteniendo…',
   'cast.teacherWatching': 'El tutor está mirando',

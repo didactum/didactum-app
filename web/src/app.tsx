@@ -515,6 +515,20 @@ function Studio(props: StudioProps) {
         libraryChanged: (payload?: LibraryChanged) => {
           scheduleLibraryReload();
           const idOrSlug = payload?.explainerId || payload?.slug;
+          if (idOrSlug && payload?.castRecap) {
+            notify(t('cast.recapSaved'), 'note', [
+              { label: t('cast.recapOpen'), run: () => openExplainer(idOrSlug) },
+              {
+                label: t('app.review'),
+                run: () => {
+                  setCastStageOpen(false);
+                  castStageOpenRef.current = false;
+                  setReviewScope({ explainerId: idOrSlug });
+                  setMode('review');
+                },
+              },
+            ]);
+          }
           if (idOrSlug && typeof payload?.version === 'number') {
             const companionDeck = currentToolRef.current === 'create_flashcards' && turnPrimaryOpenedRef.current;
             if (!companionDeck) {
@@ -577,7 +591,7 @@ function Studio(props: StudioProps) {
           }, () => {});
         },
       }),
-    [applyCastStatus, autoOpenExplainer, scheduleLibraryReload, refreshStatus, applyKiosk],
+    [applyCastStatus, autoOpenExplainer, openExplainer, scheduleLibraryReload, refreshStatus, applyKiosk],
   );
 
   // Loading finishes without an event, so poll while it lasts.

@@ -593,6 +593,8 @@ export const hi: Messages = {
   'cast.chromebookHint': 'किसी भी ब्राउज़र में यह लिंक खोलें:',
   'cast.showQr': 'QR कोड / PIN दिखाएँ',
   'cast.hideQr': 'QR कोड / PIN छिपाएँ',
+  'cast.recapOpen': 'खोलें',
+  'cast.recapSaved': 'Cast सत्र सहेजा गया',
   'cast.stopCasting': 'कास्टिंग बंद करें',
   'cast.stopping': 'बंद हो रहा है…',
   'cast.teacherWatching': 'शिक्षक देख रहे हैं',
