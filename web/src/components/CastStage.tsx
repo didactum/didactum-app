@@ -1004,7 +1004,11 @@ export function CastStage(props: CastStageProps) {
                   type="button"
                   class="button small primary"
                   onClick={() =>
-                    props.onAskAboutScreen(feedback.suggestedPrompt ?? t('cast.askPrompt'))
+                    props.onAskAboutScreen(
+                      feedback.wrongBelief
+                        ? t('cast.askMisconceptionPrompt', { belief: feedback.wrongBelief })
+                        : (feedback.suggestedPrompt ?? t('cast.askPrompt')),
+                    )
                   }
                 >
                   <Icon name="spark" size={13} />

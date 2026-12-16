@@ -9,11 +9,12 @@ use didactum_desktop_lib::cast::{
 use didactum_desktop_lib::cast_sight::{
     build_sight_user_prompt, ocr_jaccard, parse_sight_analysis_output, should_skip_vlm_semantic,
     AppSightAnalyzer, AudioChunk, AudioGate, AudioGateEvent, AudioTranscriber,
-    AudioTranscriberError, BoxFuture, CastSightEngine, PlatformAudioTranscriber, SensoryTimeline,
+    AudioTranscriberError, BoxFuture, CastSightEngine, MisconceptionNote,
+    PlatformAudioTranscriber, SensoryTimeline,
     SightAnalysisOutput, SightAnalysisRequest, SightAnalyzeError, SightAnalyzer, SightBeat,
     SightStatus, SightVerdict, AUDIO_SOURCE_CAST_SENDER, MAX_TIMELINE_BEATS,
 };
-use didactum_desktop_lib::commands::dispatch_command;
+use didactum_desktop_lib::commands::{cast_build_deck_prompt, dispatch_command};
 use didactum_desktop_lib::state::{AppState, AppStateConfig};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -234,6 +235,7 @@ impl SightAnalyzer for MockAnalyzer {
                             observation: format!("Observed work on frame #{seq}"),
                             suggested_prompt: Some(format!("Walk me through step {seq}")),
                             topic: Some("Algebra".to_string()),
+                            misconception: None,
                         })
                     }
                 }
@@ -245,6 +247,7 @@ impl SightAnalyzer for MockAnalyzer {
                     observation: format!("Observed work on frame #{seq}"),
                     suggested_prompt: Some(format!("Walk me through step {seq}")),
                     topic: Some("Algebra".to_string()),
+                    misconception: None,
                 })
             };
 
@@ -1086,4 +1089,111 @@ async fn failing_analyzer_with_voice_utterance_runs_once_and_does_not_hot_loop()
 
     engine.stop().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Feeds a fixed model reply through the real parser and the real library persistence.
+struct ScriptedReplyAnalyzer {
+    reply: &'static str,
+    app: AppSightAnalyzer,
+}
+
+impl SightAnalyzer for ScriptedReplyAnalyzer {
+    fn extract_ocr<'a>(&'a self, _image_bytes: Vec<u8>) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async { None })
+    }
+
+    fn persist_misconception(&self, note: &MisconceptionNote) -> Result<(), String> {
+        self.app.persist_misconception(note)
+    }
+
+    fn analyze<'a>(
+        &'a self,
+        _req: SightAnalysisRequest,
+        _cancel: CancelToken,
+    ) -> BoxFuture<'a, Result<SightAnalysisOutput, SightAnalyzeError>> {
+        Box::pin(async move { parse_sight_analysis_output(self.reply) })
+    }
+}
+
+async fn read_sse_until(stream: &mut tokio::net::TcpStream, seen: &mut String, needle: &str) {
+    let mut chunk = [0u8; 2048];
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !seen.contains(needle) {
+            let n = stream.read(&mut chunk).await.expect("read sse");
+            assert!(n > 0, "sse closed before {needle:?}: {seen}");
+            seen.push_str(&String::from_utf8_lossy(&chunk[..n]));
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no {needle:?} on sse: {seen}"));
+}
+
+#[tokio::test]
+async fn misconception_reaches_the_casting_device_and_is_saved_once() {
+    init_test_env();
+    let app_dir = temp_dir("copilot");
+    let state = Arc::new(
+        AppState::init(AppStateConfig {
+            data_dir: app_dir.clone(),
+            extra_app_origins: Vec::new(),
+            external_omlx_url: None,
+            external_omlx_api_key: None,
+            omlx_binary_override: None,
+        })
+        .await
+        .expect("app state"),
+    );
+    let receiver = Arc::clone(&state.cast);
+    let port = receiver.start(Some(0)).await.expect("start cast").port.expect("port");
+    let token = receiver.status().session_token.expect("session token");
+    let mut sse = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect sse");
+    sse.write_all(
+        format!("GET /api/cast/events?token={token} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut seen = String::new();
+    read_sse_until(&mut sse, &mut seen, "event: deck").await;
+
+    let engine = Arc::clone(&state.cast_sight);
+    engine
+        .start(Arc::new(ScriptedReplyAnalyzer {
+            reply: r#"{"verdict":"misconception","headline":"Check the sign","feedback":"Look at step two.","observation":"Moved 3 across","topic":"Linear <Equations>","concept":"Moving terms","wrongBelief":"A term keeps its sign when it crosses","correction":"Its sign flips"}"#,
+            app: AppSightAnalyzer::new(Arc::downgrade(&state)),
+        }))
+        .await;
+    for seq in [1, 2] {
+        receiver.publish_settled_snapshot(write_synthetic_snapshot_with_tile(&app_dir, seq, 64, 255));
+        wait_for(Duration::from_secs(2), || engine.status().last_analyzed_seq == seq).await;
+    }
+
+    read_sse_until(&mut sse, &mut seen, "\"headline\":\"Check the sign\"").await;
+
+    // The same mistake on the next frame adds no second record or hit.
+    let saved = state.db().list_open_misconceptions(None).expect("list");
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    assert_eq!(saved[0].hits, 1);
+    assert_eq!(saved[0].wrong_belief, "A term keeps its sign when it crosses");
+    let lesson = state.db().get_explainer(&saved[0].explainer_id).expect("lesson");
+    assert_eq!(lesson.summary.title, "Linear <Equations>");
+    let page = state
+        .blobs()
+        .read_explainer_file(&lesson.summary.id, lesson.summary.current_version, "index.html")
+        .expect("lesson page");
+    let page = String::from_utf8_lossy(&page.bytes);
+    assert!(page.contains("Its sign flips") && !page.contains("<Equations>"), "{page}");
+
+    let deck = cast_build_deck_prompt("iPad", 1, &[], &engine.sensory_observations(), None);
+    assert!(deck.contains("A term keeps its sign when it crosses"), "{deck}");
+    assert!(deck.contains("tempting choice"), "{deck}");
+
+    seen.clear();
+    engine.dismiss();
+    read_sse_until(&mut sse, &mut seen, "event: coach_cue\ndata: null").await;
+
+    engine.stop().await;
+    receiver.stop().await;
+    let _ = std::fs::remove_dir_all(&app_dir);
 }

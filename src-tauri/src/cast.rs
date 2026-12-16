@@ -100,6 +100,16 @@ const SSDP_PORT: u16 = 1900;
 
 const CAST_WEB_HTML: &str = include_str!("cast_web.html");
 
+/// Teacher Sight's note as the casting device shows it (`coach_cue` on `/api/cast/events`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoachCue {
+    pub seq: u64,
+    pub verdict: crate::cast_sight::SightVerdict,
+    pub headline: String,
+    pub feedback: String,
+}
+
 /// Compact live state broadcast by an open `<didactum-deck>` for the phone wireless clicker
 /// and speaker-notes teleprompter over `/api/cast/events` SSE.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -562,6 +572,7 @@ pub struct CastReceiver {
     transcript_tx: broadcast::Sender<CastTranscriptEvent>,
     deck_state_tx: watch::Sender<Option<DeckState>>,
     _deck_state_keepalive: watch::Receiver<Option<DeckState>>,
+    coach_cue_tx: watch::Sender<Option<CoachCue>>,
     tokio_handle: Mutex<Option<tokio::runtime::Handle>>,
 }
 
@@ -594,6 +605,7 @@ impl CastReceiver {
         let (live_frame_tx, live_frame_rx) = watch::channel(None);
         let (transcript_tx, _) = broadcast::channel(64);
         let (deck_state_tx, deck_state_rx) = watch::channel(None);
+        let (coach_cue_tx, _) = watch::channel(None);
         let trusted_devices_path = tls_dir
             .parent()
             .unwrap_or(tls_dir.as_path())
@@ -657,6 +669,7 @@ impl CastReceiver {
             transcript_tx,
             deck_state_tx,
             _deck_state_keepalive: deck_state_rx,
+            coach_cue_tx,
             tokio_handle: Mutex::new(tokio::runtime::Handle::try_current().ok()),
         }
     }
@@ -1447,6 +1460,7 @@ impl CastReceiver {
         };
         self.live_frame_tx.send_replace(None);
         self.latest_settled_tx.send_replace(None);
+        self.publish_coach_cue(None);
         let _ = self.event_tx.send(AppEvent::CastStatus(status.clone()));
         status
     }
@@ -1712,6 +1726,15 @@ impl CastReceiver {
         self.deck_state_tx.subscribe()
     }
 
+    /// Sends Teacher Sight's latest note down to the casting device; `None` takes it away.
+    pub fn publish_coach_cue(&self, cue: Option<CoachCue>) {
+        self.coach_cue_tx.send_if_modified(|current| {
+            let changed = *current != cue;
+            *current = cue;
+            changed
+        });
+    }
+
     /// Validates and broadcasts a remote presenter clicker command (`next | prev | overview | notes`)
     /// via `AppEvent::DeckCommand` so the open `<didactum-deck>` advances live.
     pub fn dispatch_deck_command(&self, action: &str) -> Result<DeckCommandEvent, ApiError> {
@@ -1905,6 +1928,7 @@ impl CastReceiver {
     /// browser Stop Casting, WebRTC DataChannel stop, or DIAL DELETE), clearing the active frame
     /// buffer and emitting an updated `CastStatus` so the receiver UI returns to Ready immediately.
     pub fn handle_sender_disconnected(&self) {
+        self.publish_coach_cue(None);
         let status = {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             guard.connected_device = None;
@@ -2914,6 +2938,7 @@ async fn handle_lan_request(
                 active_tasks.spawn(pump_cast_sse_events(
                     tx,
                     deck_rx,
+                    receiver.coach_cue_tx.subscribe(),
                     sse_stop_rx,
                     shutdown_rx,
                     sse_guard,
@@ -3664,6 +3689,7 @@ async fn send_chunk_or_stop(
 async fn pump_cast_sse_events(
     tx: mpsc::Sender<Bytes>,
     mut deck_rx: watch::Receiver<Option<DeckState>>,
+    mut cue_rx: watch::Receiver<Option<CoachCue>>,
     mut sse_stop_rx: watch::Receiver<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
     _sse_guard: SseClientGuard,
@@ -3675,6 +3701,11 @@ async fn pump_cast_sse_events(
         Bytes::from(format!("event: deck\ndata: {data}\n\n"))
     };
 
+    let format_cue_event = |cue: &Option<CoachCue>| -> Bytes {
+        let data = serde_json::to_string(cue).unwrap_or_else(|_| "null".to_string());
+        Bytes::from(format!("event: coach_cue\ndata: {data}\n\n"))
+    };
+
     if *sse_stop_rx.borrow() {
         let _ = timeout(STOP_SSE_FLUSH_TIMEOUT, tx.send(SSE_STOP_EVENT)).await;
         return;
@@ -3683,6 +3714,11 @@ async fn pump_cast_sse_events(
     // Immediately push current live deck state upon SSE connect.
     let initial = deck_rx.borrow_and_update().clone();
     if !send_chunk_or_stop(&tx, format_deck_event(&initial), &mut shutdown_rx).await {
+        return;
+    }
+    // A sender clears its card on every (re)connect, so only a standing note needs sending.
+    let cue = cue_rx.borrow_and_update().clone();
+    if cue.is_some() && !send_chunk_or_stop(&tx, format_cue_event(&cue), &mut shutdown_rx).await {
         return;
     }
 
@@ -3707,6 +3743,15 @@ async fn pump_cast_sse_events(
                 }
                 let next = deck_rx.borrow_and_update().clone();
                 if !send_chunk_or_stop(&tx, format_deck_event(&next), &mut shutdown_rx).await {
+                    break;
+                }
+            }
+            res = cue_rx.changed() => {
+                if res.is_err() {
+                    break;
+                }
+                let next = cue_rx.borrow_and_update().clone();
+                if !send_chunk_or_stop(&tx, format_cue_event(&next), &mut shutdown_rx).await {
                     break;
                 }
             }

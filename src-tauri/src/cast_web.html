@@ -16,6 +16,8 @@
   button { width:100%; border:0; border-radius:14px; padding:16px 20px; font-size:17px; font-weight:700; cursor:pointer; } button:active { transform:scale(.98); }
   .btn-primary { background:var(--accent); color:var(--on-accent); } .btn-stop { background:#ef4444; color:#fff; margin-top:20px; }
   .status { margin:12px 0 0; min-height:20px; font-size:13.5px; color:var(--muted); line-height:1.4; } .status.ok { color:var(--good); } .status.err { color:var(--bad); }
+  .cue { display:block; margin-top:20px; padding:14px 16px; border:1px solid var(--line); border-radius:14px; background:var(--card); color:var(--ink); text-align:start; font-weight:400; font-size:14px; line-height:1.45; } .cue strong { display:block; font-size:16px; margin-bottom:4px; }
+  .cue.nudge, .cue.misconception { border-color:var(--accent); } .cue.milestone { border-color:var(--good); }
   .https-link { font-size:13px; color:var(--accent); text-decoration:underline; } .hidden { display:none !important; }
 </style>
 </head>
@@ -29,6 +31,7 @@
   </section>
   <section id="live-view" class="hidden">
     <div class="live-head"><span class="dot" aria-hidden="true"></span><h1 id="live-title">Casting to Didactum</h1></div>
+    <button id="cue" class="cue hidden" type="button" aria-live="polite"><strong id="cue-head" dir="auto"></strong><span id="cue-text" dir="auto"></span></button>
     <button id="btn-stop" class="btn-stop" type="button">Stop Casting</button>
   </section>
   <input id="cam-input" type="file" accept="image/*" capture="environment" hidden><video id="video" playsinline muted autoplay style="position:fixed;width:1px;height:1px;opacity:0.01;pointer-events:none;left:0;top:0;"></video><canvas id="canvas" hidden></canvas>
@@ -46,6 +49,8 @@
   let displayName = 'Didactum', trustToken = '', sessionToken = '', stream = null, es = null;
   let timer = null, vfc = null, sending = false, live = false, lastSent = 0, lastMotion = 0, prevLuma = null;
   const currLuma = new Uint8Array(576);
+  const cueEl = $('cue'), cueHead = $('cue-head'), cueText = $('cue-text');
+  let cue = null, pipWin = null, pipVideo = null;
   const readStore = (k) => { try { return localStorage.getItem(k) || ''; } catch (_) { return ''; } };
   const writeStore = (k, v) => { try { v ? localStorage.setItem(k, v) : localStorage.removeItem(k); } catch (_) {} };
   const getPin = () => (pinEl.value || '').replace(/\D/g, '').slice(0, 6);
@@ -56,6 +61,68 @@
   const authHeaders = (extra) => { const h = Object.assign({ 'X-Cast-Device': deviceName() }, extra || {}); if (trustToken || sessionToken) h['X-Cast-Token'] = trustToken || sessionToken; if (getPin().length === 6) h['X-Cast-Pin'] = getPin(); return h; };
   const authQuery = () => (trustToken || sessionToken) ? ('?token=' + encodeURIComponent(trustToken || sessionToken)) : (getPin().length === 6 ? ('?pin=' + encodeURIComponent(getPin())) : '');
   const clearAuth = () => { trustToken = ''; sessionToken = ''; writeStore(TRUST_KEY, ''); writeStore(LEGACY_KEY, ''); pinWrap.classList.remove('hidden'); if (es) { try { es.close(); } catch (_) {} es = null; } };
+  // The note also floats over other apps: tapping it opens Picture in Picture.
+  const paintDocPip = () => {
+    if (!pipWin || !cue) return;
+    const doc = pipWin.document, head = doc.createElement('strong'), text = doc.createElement('p');
+    head.textContent = cue.headline; text.textContent = cue.feedback; head.dir = text.dir = 'auto';
+    doc.body.replaceChildren(head, text);
+  };
+  const paintCanvasPip = () => {
+    if (!pipVideo || !cue) return;
+    const c = pipVideo.cueCanvas, g = c.getContext('2d');
+    g.fillStyle = '#1d3129'; g.fillRect(0, 0, c.width, c.height); g.fillStyle = '#f5f1e8'; g.textBaseline = 'top';
+    let y = 24;
+    const wrap = (str, font, step) => {
+      g.font = font;
+      let line = '';
+      // Break between words, or between characters for scripts written without spaces.
+      for (const part of str.match(/[\u3040-\u30ff\u3400-\u9fff]|[^\s\u3040-\u30ff\u3400-\u9fff]+\s*|\s+/g) || []) {
+        if (line && g.measureText(line + part).width > c.width - 48) { g.fillText(line, 24, y); y += step; line = ''; }
+        line += part;
+      }
+      g.fillText(line, 24, y); y += step;
+    };
+    wrap(cue.headline, '700 34px sans-serif', 44);
+    y += 8;
+    wrap(cue.feedback, '26px sans-serif', 36);
+  };
+  const closePip = () => {
+    if (pipWin) { try { pipWin.close(); } catch (_) {} pipWin = null; }
+    if (pipVideo) {
+      if (document.pictureInPictureElement === pipVideo) document.exitPictureInPicture().catch(() => {});
+      pipVideo.srcObject.getTracks().forEach((t) => t.stop()); pipVideo.remove(); pipVideo = null;
+    }
+  };
+  const openPip = async () => {
+    try {
+      if (window.documentPictureInPicture) {
+        pipWin = await window.documentPictureInPicture.requestWindow({ width: 360, height: 220 });
+        pipWin.document.body.style.cssText = 'margin:0;padding:14px 16px;background:#1d3129;color:#f5f1e8;font:14px/1.45 system-ui,sans-serif';
+        pipWin.addEventListener('pagehide', () => { pipWin = null; });
+        paintDocPip();
+      } else if (!pipVideo) {
+        const c = Object.assign(document.createElement('canvas'), { width: 640, height: 360 });
+        pipVideo = Object.assign(document.createElement('video'), { muted: true, playsInline: true, cueCanvas: c });
+        pipVideo.style.cssText = 'position:fixed;width:1px;height:1px;opacity:0.01;pointer-events:none;';
+        document.body.appendChild(pipVideo);
+        paintCanvasPip();
+        pipVideo.srcObject = c.captureStream();
+        const playing = pipVideo.play();
+        paintCanvasPip();
+        await playing;
+        await pipVideo.requestPictureInPicture();
+      }
+    } catch (_) {}
+  };
+  const showCue = (next) => {
+    cue = next && next.headline ? next : null;
+    cueEl.className = 'cue' + (cue ? ' ' + cue.verdict : ' hidden');
+    if (!cue) { closePip(); return; }
+    cueHead.textContent = cue.headline; cueText.textContent = cue.feedback;
+    paintDocPip(); paintCanvasPip();
+  };
+  cueEl.onclick = () => { void openPip(); };
   const connectEvents = () => {
     if (!hasAuth() || typeof EventSource !== 'function') return;
     if (es) { try { es.close(); } catch (_) {} es = null; }
@@ -63,6 +130,8 @@
       es = new EventSource('/api/cast/events' + authQuery());
       const onStop = () => stopCasting(false, 'Casting stopped');
       es.addEventListener('stop', onStop); es.addEventListener('ended', onStop);
+      es.onopen = () => showCue(null);
+      es.addEventListener('coach_cue', (ev) => { try { showCue(JSON.parse(ev.data)); } catch (_) {} });
       es.onmessage = (ev) => { try { const d = JSON.parse(ev.data); if (d && (d.type === 'stop' || d.type === 'ended')) onStop(); } catch (_) {} };
     } catch (_) {}
   };
@@ -106,7 +175,7 @@
   };
   const stopCasting = (notify, msg) => {
     const wasLive = live || Boolean(stream);
-    stopMedia(); setLiveUi(false);
+    stopMedia(); setLiveUi(false); showCue(null);
     if (notify && wasLive) notifyDisconnect(false);
     setStatus(msg || 'Casting stopped', '');
   };

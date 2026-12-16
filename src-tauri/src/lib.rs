@@ -3,6 +3,7 @@ pub mod airdrop;
 pub mod airplay_bridge;
 pub mod cast;
 pub mod cast_sender;
+pub mod cast_lesson;
 pub mod cast_sight;
 pub mod steward;
 pub mod cast_webrtc;

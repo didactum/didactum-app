@@ -548,6 +548,7 @@ export const ja: Messages = {
   'cast.copyUrl': 'リンクをコピー',
   'cast.urlCopied': 'キャストリンクをコピーしました',
   'cast.askPrompt': 'キャスト画面に現在表示されている内容を解説し、重要なポイントを順を追って教えてください。',
+  'cast.askMisconceptionPrompt': '「{belief}」と思っていました。反例を1つ出して、自分で直させてください。',
   'cast.deckPrompt': '現在キャスト中のスライドをもとに、インタラクティブなDidactumレッスンと単語帳を作成してください。',
   'cast.backToLive': 'ライブに戻る',
   'cast.viewingSnapshot': 'スナップショット #{seq} を表示中',
