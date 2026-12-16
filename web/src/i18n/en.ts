@@ -211,7 +211,7 @@ export const en = {
   'stage.versions': 'Version history',
   'stage.pin': 'Pin',
   'stage.unpin': 'Unpin',
-  'stage.export': 'Export offline .html',
+  'stage.export': 'Export offline lesson',
   'stage.restart': 'Restart lesson',
   'stage.zoomOut': 'Zoom out',
   'stage.zoomIn': 'Zoom in',
@@ -436,7 +436,7 @@ export const en = {
   'omlx.detected': 'detected',
   'omlx.checkUpdate': 'Check for Update',
   'omlx.upToDate': 'Local AI is up to date.',
-  'omlx.offlineNoCheck': 'Turn off Strict Offline Mode to check for updates',
+  'omlx.offlineNoCheck': 'Turn off Offline Mode to check for updates',
   'omlx.updated': 'Local AI is updated.',
   'omlx.updateTo': 'Update local AI to {version}',
   'omlx.updateElsewhere':
@@ -560,7 +560,7 @@ export const en = {
   'engine.effort.high': 'High',
   'engine.effort.xhigh': 'XHigh',
   'engine.effort.max': 'Max',
-  'engine.offlineBlocked': 'Strict Offline Mode is on. Turn it off in Settings & Updates to use Antigravity or Claude.',
+  'engine.offlineBlocked': 'Offline Mode is on. Turn it off in Settings & Updates to use Antigravity or Claude.',
   'engine.familyOther': 'Other',
 
   'engine.claude': 'Claude',

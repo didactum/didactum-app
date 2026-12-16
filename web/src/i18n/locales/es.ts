@@ -210,7 +210,7 @@ export const es: Messages = {
   'stage.versions': 'Historial de versiones',
   'stage.pin': 'Fijar',
   'stage.unpin': 'Dejar de fijar',
-  'stage.export': 'Exportar .html sin conexión',
+  'stage.export': 'Exportar lección sin conexión',
   'stage.restart': 'Reiniciar la lección',
   'stage.zoomOut': 'Alejar',
   'stage.zoomIn': 'Acercar',
@@ -421,7 +421,7 @@ export const es: Messages = {
   'omlx.detected': 'detectado',
   'omlx.checkUpdate': 'Buscar actualización',
   'omlx.upToDate': 'La IA local está actualizada.',
-  'omlx.offlineNoCheck': 'Desactiva el modo estricto sin conexión para buscar actualizaciones',
+  'omlx.offlineNoCheck': 'Desactiva el modo sin conexión para buscar actualizaciones',
   'omlx.updated': 'La IA local se ha actualizado.',
   'omlx.updateTo': 'Actualizar la IA local a {version}',
   'omlx.updateElsewhere':

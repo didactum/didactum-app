@@ -65,6 +65,10 @@ describe('study kit', () => {
     press(quiz, '2');
     expect(reports).toEqual([]);
     press(quiz, '5');
+    // A wrong tap closes only that option and never reveals the answer.
+    expect(quiz.querySelectorAll('.dk-question')[1].querySelector('.is-correct')).toBeNull();
+    expect(reports).toEqual([]);
+    press(quiz, '4');
     expect(reports).toEqual([
       { kind: 'quiz_submit', score: 0.5, correctCount: 1, totalCount: 2, missedConcepts: ['doubling'] },
     ]);
@@ -127,6 +131,12 @@ describe('study kit', () => {
     }
     press(root, 'Finish');
     expect(reports).toEqual([{ kind: 'step_complete', step: 3, total: 3 }]);
+    expect(stored.order).toEqual({ order: [0, 1, 2], solved: true });
+    const again = mount(
+      '<didactum-stepper data-mode="order"><section data-title="A">a</section><section data-title="B">b</section><section data-title="C">c</section></didactum-stepper>',
+    );
+    expect([...again.querySelectorAll('.dk-order-item span')].map((n) => n.textContent)).toEqual(['A', 'B', 'C']);
+    expect(again.querySelector<HTMLButtonElement>('.dk-row button')?.disabled).toBe(true);
   });
 
   it('solve checks numerically within tolerance and scratchpad persists ink', async () => {
@@ -137,9 +147,20 @@ describe('study kit', () => {
     input.value = '3,2';
     press(solve, 'Finish');
     expect(reports.at(-1)).toMatchObject({ kind: 'quiz_submit', score: 0, missedConcepts: ['pi'] });
+    expect(solve.querySelector('.dk-ask')?.hasAttribute('hidden')).toBe(true);
+    for (let i = 0; i < 2; i++) press(solve, 'Finish');
+    const askBtn = solve.querySelector<HTMLButtonElement>('.dk-ask')!;
+    expect(askBtn.hidden).toBe(false);
+    askBtn.click();
+    expect(asked.at(-1)?.prompt).toContain('Pi?');
+    expect(stored.solve).toMatchObject({ attempts: 3, solved: false });
     input.value = '3.145';
     press(solve, 'Finish');
     expect(reports.at(-1)).toMatchObject({ kind: 'quiz_submit', score: 1, missedConcepts: [] });
+
+    expect(stored.solve).toMatchObject({ attempts: 3, solved: true });
+    const reopened = mount('<didactum-solve data-answer="3.14" data-tolerance="0.01">Pi?</didactum-solve>');
+    expect(reopened.querySelector('input')?.disabled).toBe(true);
 
     const pad = mount('<didactum-scratchpad></didactum-scratchpad>');
     const canvas = pad.querySelector('canvas')!;
@@ -175,6 +196,7 @@ describe('study kit', () => {
       {"q":"2+2?","options":["5","4"],"answer":1,"concept":"doubling"}
     ]</script></didactum-quiz>`);
     key(document.body, '2');
+    key(document.body, '1');
     key(document.body, '2');
     expect(reports).toEqual([
       { kind: 'quiz_submit', score: 0.5, correctCount: 1, totalCount: 2, missedConcepts: ['adding'] },

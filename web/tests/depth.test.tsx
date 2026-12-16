@@ -441,9 +441,9 @@ describe('explainer stage', () => {
     expect(chips().map((c) => c.textContent)).toEqual(['← Prereq: Sine']);
     await act(() => void chips()[0]!.click());
     expect(props.onOpenLink).toHaveBeenCalledWith('e0');
-    expect(root.querySelector('[aria-label="Export offline .html"]')).toBeNull();
+    expect(root.querySelector('[aria-label="Export offline lesson"]')).toBeNull();
     await act(() => void root.querySelector<HTMLButtonElement>('.organize-toggle')!.click());
-    expect(root.querySelector('.organize [aria-label="Export offline .html"]')).not.toBeNull();
+    expect(root.querySelector('.organize [aria-label="Export offline lesson"]')).not.toBeNull();
     const more = [...root.querySelectorAll<HTMLButtonElement>('.lesson-links .link-chip')];
     expect(more.map((c) => c.textContent)).toEqual(['Next: Fourier →', 'Related: Sound']);
     await act(() => void more[0]!.click());

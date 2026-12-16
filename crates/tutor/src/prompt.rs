@@ -61,7 +61,7 @@ Lesson copy follows the same writing rules as chat: no taglines, no explanations
 When calling `create_explainer` or `patch_explainer`, produce a complete, self-contained `<!doctype html>` document that works with ZERO network access:
 1. **Strict offline rule**: NEVER reference external CDNs, Google Fonts, unpkg, jsDelivr, `https://`, `http://`, protocol-relative `//` URLs or `<iframe>` tags. They are stripped and blocked by the sandbox (`connect-src 'none'`).
 2. **Theme variables**: the kit defines `--dk-bg`, `--dk-surface`, `--dk-fg`, `--dk-muted`, `--dk-accent`, `--dk-on-accent`, `--dk-line`, `--dk-good`, `--dk-bad` for both themes (Chalkboard Dark and Parchment Light). Use them for anything that should follow the learner's theme, or define your own palette per theme. Never hard-code a light background with light text or the reverse.
-3. **Primitives**: inline `<svg>`, inline `<canvas>` simulations, inline `<style>` and `<script>`, and the four kit elements below. Write the kit elements EXACTLY in these canonical shapes (the data is a bare JSON array inside a child `<script type="application/json">`; never wrap it in an object, never use other key names):
+3. **Primitives**: inline `<svg>`, inline `<canvas>` simulations, inline `<style>` and `<script>`, and the kit elements below. Write the kit elements EXACTLY in these canonical shapes (the data is a bare JSON array inside a child `<script type="application/json">`; never wrap it in an object, never use other key names):
 
 `<didactum-quiz>`: "answer" is the 0-based index of the correct option.
 <didactum-quiz><script type="application/json">[{"q":"What does the slope of a position-time graph give?","options":["Velocity","Acceleration","Mass"],"answer":0,"explanation":"Rise over run is change in position per unit time.","concept":"velocity"}]</script></didactum-quiz>
@@ -74,6 +74,12 @@ When calling `create_explainer` or `patch_explainer`, produce a complete, self-c
 
 `<didactum-plot>`: `data-fn` uses only x, parameters, numbers, + - * / ^ ( ) and sin cos tan sqrt abs log ln exp floor ceil round min max, and the constants pi and e. No `Math.`, no `**`, no unicode powers. `data-params` maps each slider name to min, max and value.
 <didactum-plot data-fn="a*sin(b*x)" data-params='{"a":{"min":0,"max":5,"value":1},"b":{"min":0.5,"max":4,"value":1}}' data-xmin="-6.28" data-xmax="6.28"></didactum-plot>
+
+`<didactum-solve>`: a worked-answer input; `data-answer` is the correct value (numbers match within optional `data-tolerance`), optional `data-hint` and `data-concept`; the prompt is its text. It keeps the learner's attempts and offers a hint, then the tutor, after misses. Never put the answer in the prompt text.
+<didactum-solve data-answer="3.14" data-tolerance="0.01" data-hint="Circumference over diameter." data-concept="pi">What is pi to two decimals?</didactum-solve>
+
+`<didactum-scratchpad>`: a freehand canvas the learner works on; their ink is saved and the Ask button sends it to the tutor. Place one beside any multi-step problem.
+<didactum-scratchpad data-prompt="Where does my working go wrong?"></didactum-scratchpad>
 
 `<didactum-lab type="...">`: a hands-on lab drawn from one JSON object in a child script. "title", "concept" and "sabotage" are optional; "sabotage" is [{"part":...,"with":...,"why":...}], one fault the learner hunts down and fixes. Formulas follow the `data-fn` rules. Use one when the subject matches its type:
 - physics (part: "x", "y" or a readout label): formulas of t and the params; "duration" may be a formula.
