@@ -15,6 +15,22 @@ const kindLabel = (kind: string) => t(KIND_LABEL[kind as keyof typeof KIND_LABEL
 const sizeLabel = (bytes: number): string =>
   bytes >= 1024 * 1024 ? `${(bytes / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
 
+const arrivalTitle = (arrival: AirDropArrival): string => arrival.title?.trim() || arrival.filename;
+
+function arrivalMeta(arrival: AirDropArrival, includeAirdrop = false): string {
+  const title = arrival.title?.trim();
+  const detail = title
+    ? title.toLowerCase() !== arrival.filename.toLowerCase()
+      ? arrival.filename
+      : ''
+    : sizeLabel(arrival.sizeBytes);
+  return [
+    kindLabel(arrival.kind),
+    ...(detail ? [detail] : []),
+    ...(includeAirdrop && arrival.viaAirdrop ? ['AirDrop'] : []),
+  ].join(' · ');
+}
+
 export interface AirDropToastProps {
   arrivals: AirDropArrival[];
   /** The tutor is answering in the open chat. */
@@ -129,6 +145,7 @@ export function AirDropToast(props: AirDropToastProps) {
             {props.arrivals.map((arrival) => {
               const busy = working.has(arrival.id);
               const checked = !deselected.has(arrival.id);
+              const displayName = arrivalTitle(arrival);
               return (
                 <li key={arrival.id} class="airdrop-batch-row">
                   <label class="airdrop-batch-pick">
@@ -139,10 +156,8 @@ export function AirDropToast(props: AirDropToastProps) {
                       onChange={() => toggleSelected(arrival.id)}
                     />
                     <span class="airdrop-text">
-                      <strong class="ellipsis">{arrival.filename}</strong>
-                      <small>
-                        {kindLabel(arrival.kind)} · {sizeLabel(arrival.sizeBytes)}
-                      </small>
+                      <strong class="ellipsis">{displayName}</strong>
+                      <small>{arrivalMeta(arrival)}</small>
                     </span>
                   </label>
                   <div class="airdrop-row-actions">
@@ -159,7 +174,7 @@ export function AirDropToast(props: AirDropToastProps) {
                       type="button"
                       class="button ghost small"
                       disabled={busy}
-                      aria-label={`${t('common.dismiss')} ${arrival.filename}`}
+                      aria-label={`${t('common.dismiss')} ${displayName}`}
                       onClick={() => props.onDone(arrival.id)}
                     >
                       ×
@@ -218,11 +233,8 @@ export function AirDropToast(props: AirDropToastProps) {
             <div key={arrival.id} class="airdrop-card" role="status">
               <Icon name="airdrop" size={18} />
               <div class="airdrop-text">
-                <strong class="ellipsis">{arrival.filename}</strong>
-                <small>
-                  {kindLabel(arrival.kind)} · {sizeLabel(arrival.sizeBytes)}
-                  {arrival.viaAirdrop ? ' · AirDrop' : ''}
-                </small>
+                <strong class="ellipsis">{arrivalTitle(arrival)}</strong>
+                <small>{arrivalMeta(arrival, true)}</small>
               </div>
               <div class="airdrop-actions">
                 {props.streaming ? (
@@ -252,7 +264,6 @@ export function AirDropToast(props: AirDropToastProps) {
           {t('airdrop.staged', { files: tn('count.file', staged.length) })}
         </p>
       )}
-      <p class="airdrop-tip">{t('airdrop.tip')}</p>
     </aside>
   );
 }

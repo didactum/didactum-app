@@ -18,7 +18,6 @@ import { routeHit, SearchPalette } from './components/SearchPalette';
 import { deriveStageCrafting, StageCraftingOverlay } from './components/StageCraftingOverlay';
 import { StudioMenu } from './components/StudioMenu';
 import { IconButton, notify, Toasts } from './components/ui';
-import { hasSeenWalkthrough, WalkthroughModal } from './components/WalkthroughModal';
 import { consumeHotReloadState, useAppUpdate, useHotUpdateReload } from './hooks/useAppUpdate';
 import { useChat } from './hooks/useChat';
 import { detectLocale, hasChosenLocale, isRtl, type Locale, matchLocale, setLocale, t, tn, useLocale } from './i18n';
@@ -38,6 +37,7 @@ import type {
   LearnerProfile,
   LibraryChanged,
   OmlxStatus,
+  PhoneDropAttachedEvent,
   ProfilesState,
   SearchHit,
   Settings,
@@ -159,14 +159,13 @@ function Studio(props: StudioProps) {
   const [chatWidth, setChatWidth] = useState(() => clampChat(Number(readPref('chatWidth')) || 400));
   const [searching, setSearching] = useState(false);
   const [setup, setSetup] = useState<'first' | 'open' | null>(null);
-  const [walkthrough, setWalkthrough] = useState<'first' | 'open' | null>(null);
-  const [firstRunNeedsAi, setFirstRunNeedsAi] = useState(false);
   const [kiosk, setKiosk] = useState<KioskStatus | null>(props.kioskSeed);
   const [kioskDialog, setKioskDialog] = useState<'unlock' | 'setup' | null>(null);
   const [profileOpen, setProfileOpen] = useState(false);
   const [learnersOpen, setLearnersOpen] = useState(false);
   const [arrivals, setArrivals] = useState<AirDropArrival[]>([]);
   const [allowAirdrop, setAllowAirdrop] = useState(true);
+  const [phoneDropCloseSeq, setPhoneDropCloseSeq] = useState(0);
   const [cast, setCast] = useState<CastStatus | null>(null);
   const [castStageOpen, setCastStageOpen] = useState(false);
   const [castFrameTick, setCastFrameTick] = useState(0);
@@ -442,10 +441,7 @@ function Studio(props: StudioProps) {
         const readyInEnvironment =
           cliReady || (omlx.running && Boolean(omlx.activeModel || omlx.loadedModels.length > 0));
         if (!settings.onboardingCompleted && !lock?.active) {
-          if (!hasSeenWalkthrough()) {
-            setFirstRunNeedsAi(!readyInEnvironment);
-            setWalkthrough('first');
-          } else if (!readyInEnvironment) {
+          if (!readyInEnvironment) {
             setSetup('first');
           } else {
             call('update_settings', { onboardingCompleted: true }).catch(() => {});
@@ -463,7 +459,11 @@ function Studio(props: StudioProps) {
     };
   }, []);
 
-  const handlers = useRef({ tutor: chat.handleEvent, menu: (_action: string) => {} });
+  const handlers = useRef({
+    tutor: chat.handleEvent,
+    menu: (_action: string) => {},
+    phoneDrop: (_ev: PhoneDropAttachedEvent) => {},
+  });
   handlers.current.tutor = chat.handleEvent;
   useEffect(
     () =>
@@ -517,7 +517,7 @@ function Studio(props: StudioProps) {
         airdropReceived: (arrival) =>
           setArrivals((all) => (all.some((a) => a.id === arrival.id) ? all : [...all, arrival])),
         airdropWarning: ({ message }) => notify(message, 'bad'),
-        phoneDropAttached: ({ attachment }) => chat.appendAttachment?.(attachment),
+        phoneDropAttached: (ev) => handlers.current.phoneDrop(ev),
         castStatus: applyCastStatus,
         castFrame: () => {
           setCastFrameTick((n) => n + 1);
@@ -745,23 +745,6 @@ function Studio(props: StudioProps) {
     setSetup(null);
   };
 
-  const closeWalkthrough = () => {
-    if (walkthrough === 'first') {
-      call('update_settings', { onboardingCompleted: true }).catch((reason) => notify(errorText(reason), 'bad'));
-    }
-    setWalkthrough(null);
-  };
-
-  const finishWalkthrough = () => {
-    const openAiSetup = walkthrough === 'first' && firstRunNeedsAi && !locked;
-    setWalkthrough(null);
-    if (openAiSetup) {
-      setSetup('first');
-    } else if (walkthrough === 'first') {
-      call('update_settings', { onboardingCompleted: true }).catch((reason) => notify(errorText(reason), 'bad'));
-    }
-  };
-
   const askAboutCard = (card: Flashcard, customPrompt?: string) => {
     openExplainer(card.explainerId);
     sendOrPrefill(customPrompt ?? t('review.askPrompt', { front: card.front, back: card.back }), {
@@ -844,6 +827,22 @@ function Studio(props: StudioProps) {
   };
 
   const ready = cliActive ? !offlineMode : aiStatus(status).state === 'ready';
+  handlers.current.phoneDrop = (ev) => {
+    const sameChat = !ev.conversationId || ev.conversationId === chat.activeId;
+    if (!sameChat) return;
+    const busy = turnActive(chat.turn);
+    if (!busy && ready && chat.draft.trim() === '') {
+      setPhoneDropCloseSeq((n) => n + 1);
+      setMode('studio');
+      setFocus(false);
+      void chat.send('', {
+        conversationId: ev.conversationId ?? undefined,
+        attach: [ev.attachment],
+      });
+    } else {
+      chat.appendAttachment?.(ev.attachment);
+    }
+  };
   // `explainer` is whatever loaded last. While another one loads, or when it fails to open, the
   // chat must not keep pointing the tutor at the previous one.
   const onStage =
@@ -941,7 +940,6 @@ function Studio(props: StudioProps) {
             onToggleCast={!locked || allowAirdrop ? toggleCast : undefined}
             onOpenCastStage={!locked || allowAirdrop ? openCastStage : undefined}
             onShare={!locked || allowAirdrop ? shareApp : undefined}
-            onOpenWalkthrough={() => setWalkthrough('open')}
             onOpenSettings={openSetup}
           />
         }
@@ -982,6 +980,7 @@ function Studio(props: StudioProps) {
               libraryEmpty={stats?.totalExplainers === 0}
               dueCount={stats?.dueFlashcards}
               phoneAttachAllowed={!(locked && !allowAirdrop)}
+              phoneDropCloseSeq={phoneDropCloseSeq}
             />
             <div
               class="splitter"
@@ -1088,14 +1087,6 @@ function Studio(props: StudioProps) {
           onClose={() => setSearching(false)}
           onPick={pick}
           onAsk={askFromSearch}
-        />
-      )}
-      {walkthrough && (
-        <WalkthroughModal
-          firstRun={walkthrough === 'first'}
-          needsAiSetup={firstRunNeedsAi && !locked}
-          onClose={closeWalkthrough}
-          onFinish={finishWalkthrough}
         />
       )}
       {setup && !locked && (

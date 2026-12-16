@@ -293,7 +293,6 @@ export const de: Messages = {
   'graph.emptyHint': 'Während {tutor} Lektionen baut und verknüpft, wächst hier deine Ideenkarte.',
   'graph.node': '{title}, {subject}, Beherrschung {value} %',
 
-  'airdrop.tip': 'AirDrop-Fotos: Wähle „In Downloads sichern“, um sofort damit zu lernen.',
   'airdrop.photo': 'Foto',
   'airdrop.pdf': 'PDF',
   'airdrop.docx': 'Word-Dokument',

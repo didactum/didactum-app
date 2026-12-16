@@ -83,6 +83,7 @@ pub enum AppEvent {
         size_bytes: u64,
         kind: String,
         via_airdrop: bool,
+        title: Option<String>,
     },
     /// The AirDrop watcher cannot do its job (for example, no access to Downloads).
     AirDropWarning {
@@ -155,6 +156,7 @@ impl AppEvent {
                 size_bytes,
                 kind,
                 via_airdrop,
+                title,
             } => json!({
                 "id": id,
                 "path": path,
@@ -162,6 +164,7 @@ impl AppEvent {
                 "sizeBytes": size_bytes,
                 "kind": kind,
                 "viaAirdrop": via_airdrop,
+                "title": title,
             }),
             Self::AirDropWarning { message } => json!({ "message": message }),
             Self::AppUpdateReady { version, notes } => json!({ "version": version, "notes": notes }),

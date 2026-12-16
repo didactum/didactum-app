@@ -293,7 +293,6 @@ export const es: Messages = {
   'graph.emptyHint': 'A medida que {tutor} crea lecciones y las relaciona, tu mapa de ideas crece aquí.',
   'graph.node': '{title}, {subject}, dominio {value} %',
 
-  'airdrop.tip': 'Fotos por AirDrop: elige Guardar en Descargas para estudiarlas al momento.',
   'airdrop.photo': 'Foto',
   'airdrop.pdf': 'PDF',
   'airdrop.docx': 'Documento de Word',

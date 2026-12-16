@@ -306,7 +306,6 @@ export const en = {
   'graph.emptyHint': 'As {tutor} builds lessons and links them, your map of ideas grows here.',
   'graph.node': '{title}, {subject}, mastery {value}%',
 
-  'airdrop.tip': 'AirDrop photos: choose Save to Downloads to study right away.',
   'airdrop.photo': 'Photo',
   'airdrop.pdf': 'PDF',
   'airdrop.docx': 'Word document',

@@ -293,7 +293,6 @@ export const id: Messages = {
   'graph.emptyHint': 'Saat {tutor} membuat dan menghubungkan pelajaran, peta gagasan Anda tumbuh di sini.',
   'graph.node': '{title}, {subject}, penguasaan {value}%',
 
-  'airdrop.tip': 'Foto AirDrop: pilih Simpan ke Unduhan agar bisa langsung dipelajari.',
   'airdrop.photo': 'Foto',
   'airdrop.pdf': 'PDF',
   'airdrop.docx': 'Dokumen Word',

@@ -293,7 +293,6 @@ export const zhHans: Messages = {
   'graph.emptyHint': '随着 {tutor} 制作并关联课程，你的知识地图会在这里不断生长。',
   'graph.node': '{title}，{subject}，掌握度 {value}%',
 
-  'airdrop.tip': '隔空投送照片：选择“存储到下载”即可立即学习。',
   'airdrop.photo': '照片',
   'airdrop.pdf': 'PDF',
   'airdrop.docx': 'Word 文档',

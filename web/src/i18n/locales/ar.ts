@@ -295,7 +295,6 @@ export const ar: Messages = {
   'graph.emptyHint': 'كلما أنشأ {tutor} دروسًا وربطها، تنمو هنا خريطة أفكارك.',
   'graph.node': '{title}، {subject}، الإتقان ‎{value}%',
 
-  'airdrop.tip': 'صور AirDrop: اختر «حفظ في التنزيلات» لتدرسها فورًا.',
   'airdrop.photo': 'صورة',
   'airdrop.pdf': 'PDF',
   'airdrop.docx': 'مستند Word',

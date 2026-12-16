@@ -293,7 +293,6 @@ export const ko: Messages = {
   'graph.emptyHint': '{tutor}이(가) 수업을 만들고 연결할수록 생각의 지도가 여기서 자랍니다.',
   'graph.node': '{title}, {subject}, 숙련도 {value}%',
 
-  'airdrop.tip': 'AirDrop 사진: 다운로드에 저장을 선택하면 바로 공부할 수 있습니다.',
   'airdrop.photo': '사진',
   'airdrop.pdf': 'PDF',
   'airdrop.docx': 'Word 문서',

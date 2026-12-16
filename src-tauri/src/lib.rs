@@ -600,10 +600,11 @@ pub fn run() {
         RunEvent::Opened { urls } => {
             if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
                 for path in urls.iter().filter_map(|url| url.to_file_path().ok()) {
-                    match state.airdrop.register(&path) {
-                        Ok(received) => state.emit(received.event()),
-                        Err(message) => state.emit(AppEvent::AirDropWarning { message }),
-                    }
+                    let st = Arc::clone(&state);
+                    tauri::async_runtime::spawn_blocking(move || match st.airdrop.register(&path) {
+                        Ok(received) => st.emit(received.event()),
+                        Err(message) => st.emit(AppEvent::AirDropWarning { message }),
+                    });
                 }
             }
         }
