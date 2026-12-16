@@ -380,6 +380,16 @@ fn open_profile(data_dir: &Path, id: &str) -> Result<ActiveProfile, ApiError> {
     let dir = data_dir.join("profiles").join(id);
     let db = DidactumDb::open(&dir.join(PROFILE_DB_FILE))?;
     let blobs = Arc::new(BlobStore::open(dir.join(PROFILE_BLOBS_DIR)).map_err(content_error_to_api)?);
+    // A failed seed leaves an empty shelf, never a failed launch.
+    let seeded = db.seed_starter_lessons(|explainer_id, version, html| {
+        blobs
+            .write_explainer_files(explainer_id, version, &[("index.html".to_string(), html.as_bytes().to_vec())])
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    });
+    if let Err(e) = seeded {
+        eprintln!("starter lessons were not seeded: {e}");
+    }
     Ok(ActiveProfile {
         id: id.to_string(),
         db,

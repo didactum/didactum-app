@@ -293,6 +293,8 @@ export const ar: Messages = {
   'graph.drawing': 'جارٍ رسم مفاهيمك…',
   'graph.empty': 'لا مفاهيم بعد',
   'graph.emptyHint': 'كلما أنشأ {tutor} دروسًا وربطها، تنمو هنا خريطة أفكارك.',
+  'graph.askPrompt': 'ساعدني على فهم «{title}» وصلته بما أعرفه.',
+  'graph.askTutor': 'اسأل {tutor}',
   'graph.node': '{title}، {subject}، الإتقان ‎{value}%',
 
   'airdrop.photo': 'صورة',

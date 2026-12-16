@@ -291,6 +291,8 @@ export const id: Messages = {
   'graph.drawing': 'Menggambar konsep Anda…',
   'graph.empty': 'Belum ada konsep',
   'graph.emptyHint': 'Saat {tutor} membuat dan menghubungkan pelajaran, peta gagasan Anda tumbuh di sini.',
+  'graph.askPrompt': 'Bantu aku memahami “{title}” dan kaitannya dengan yang sudah kuketahui.',
+  'graph.askTutor': 'Tanya {tutor}',
   'graph.node': '{title}, {subject}, penguasaan {value}%',
 
   'airdrop.photo': 'Foto',

@@ -12,8 +12,9 @@ import { LearnerProfileModal } from './components/LearnerProfileModal';
 import { LibraryView } from './components/LibraryView';
 import { type LibraryFilter, NavRail } from './components/NavRail';
 import { OmlxSetupModal } from './components/OmlxSetupModal';
+import { FLAGSHIP_STARTER_SLUG } from './lib/starters';
 import { ProfileSwitcher } from './components/ProfileSwitcher';
-import { ReviewDeck } from './components/ReviewDeck';
+import { type ReviewScope, ReviewDeck, useReviewSession } from './components/ReviewDeck';
 import { routeHit, SearchPalette } from './components/SearchPalette';
 import { deriveStageCrafting, StageCraftingOverlay } from './components/StageCraftingOverlay';
 import { StudioMenu } from './components/StudioMenu';
@@ -150,7 +151,9 @@ function Studio(props: StudioProps) {
   const [progress, setProgress] = useState<InstallProgress | null>(null);
   const [mode, setMode] = useState<Mode>('studio');
   const [filter, setFilter] = useState<LibraryFilter>({ view: 'all' });
-  const [reviewScope, setReviewScope] = useState<{ subjectSlug?: string; topicId?: string; explainerId?: string }>({});
+  const [reviewScope, setReviewScope] = useState<ReviewScope | null>(null);
+  // The learner's place in a review lives here, so asking the tutor or opening a lesson never loses it.
+  const reviewSession = useReviewSession(reviewScope ?? {}, reviewScope !== null);
   const [target, setTarget] = useState<StageTarget | null>(null);
   const [explainer, setExplainer] = useState<ExplainerDetail | null>(null);
   const [craftingDismissed, setCraftingDismissed] = useState(false);
@@ -697,10 +700,14 @@ function Studio(props: StudioProps) {
     (next: LibraryFilter) => {
       setFocus(false);
       if (next.view === 'due') {
-        setReviewScope({});
+        setReviewScope((scope) => scope ?? {});
         setMode('review');
       } else if (next.view === 'graph') {
         setMode('graph');
+      } else if (modeRef.current === 'graph' && next.view === 'all' && next.subjectId) {
+        // A subject picked in the rail narrows the map instead of leaving it.
+        setFilter({ ...next, view: 'graph' });
+        return;
       } else {
         setMode('studio');
         closeExplainer();
@@ -743,13 +750,20 @@ function Studio(props: StudioProps) {
       call('update_settings', { onboardingCompleted: true }).catch((reason) => notify(errorText(reason), 'bad'));
     }
     setSetup(null);
+    // No tutor yet: land on the bundled lesson, not an empty shelf. A deleted starter is skipped.
+    if (setup === 'first') {
+      call('get_explainer', { idOrSlug: FLAGSHIP_STARTER_SLUG }).then(() => openExplainer(FLAGSHIP_STARTER_SLUG), () => {});
+    }
   };
 
   const askAboutCard = (card: Flashcard, customPrompt?: string) => {
-    openExplainer(card.explainerId);
     sendOrPrefill(customPrompt ?? t('review.askPrompt', { front: card.front, back: card.back }), {
       activeExplainerId: card.explainerId,
     });
+  };
+
+  const askAboutNode = (node: { id: string; title: string }) => {
+    sendOrPrefill(t('graph.askPrompt', { title: node.title }), { activeExplainerId: node.id });
   };
 
   const askTutor = (prompt: string, source: ExplainerDetail) => {
@@ -946,23 +960,6 @@ function Studio(props: StudioProps) {
       />
 
       <main class="workspace">
-        {mode === 'review' ? (
-          <ReviewDeck
-            {...reviewScope}
-            tutorName={tutorName}
-            onExit={() => {
-              setMode('studio');
-              // Back where the learner was: only the review pseudo-views have nowhere to land.
-              setFilter((f) => (f.view === 'due' || f.view === 'graph' ? { view: 'all' } : f));
-              reloadLibraryNow();
-            }}
-            onOpenExplainer={openExplainer}
-            onAskTutor={askAboutCard}
-            onRated={reloadLibraryNow}
-          />
-        ) : mode === 'graph' ? (
-          <ConceptGraph revision={revision} onOpen={openExplainer} tutorName={tutorName} />
-        ) : (
           <div class="studio" style={{ '--chat-width': `${chatWidth}px` }}>
             <ChatPane
               chat={chat}
@@ -1007,7 +1004,31 @@ function Studio(props: StudioProps) {
                 setChatWidth(clampChat(rtl ? rect.right - e.clientX : e.clientX - rect.left));
               }}
             />
-            {target ? (
+            {mode === 'review' ? (
+              <ReviewDeck
+                {...(reviewScope ?? {})}
+                session={reviewSession}
+                tutorName={tutorName}
+                onExit={() => {
+                  setReviewScope(null);
+                  setMode('studio');
+                  // Back where the learner was: only the review pseudo-views have nowhere to land.
+                  setFilter((f) => (f.view === 'due' || f.view === 'graph' ? { view: 'all' } : f));
+                  reloadLibraryNow();
+                }}
+                onOpenExplainer={openExplainer}
+                onAskTutor={askAboutCard}
+                onRated={reloadLibraryNow}
+              />
+            ) : mode === 'graph' ? (
+              <ConceptGraph
+                revision={revision}
+                subjectId={filter.view === 'graph' ? filter.subjectId : undefined}
+                onOpen={openExplainer}
+                onAskTutor={askAboutNode}
+                tutorName={tutorName}
+              />
+            ) : target ? (
               <ExplainerStage
                 key={target.idOrSlug}
                 target={target}
@@ -1077,7 +1098,6 @@ function Studio(props: StudioProps) {
               />
             )}
           </div>
-        )}
       </main>
 
       {searching && (

@@ -2540,11 +2540,6 @@ pub(crate) async fn store_attachment_record(
             .vision_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if cache.len() >= 24 {
-            if let Some(evict_key) = cache.keys().next().cloned() {
-                cache.remove(&evict_key);
-            }
-        }
         cache.insert(record.id.clone(), processed.image_data_uris);
     }
 
@@ -2687,7 +2682,10 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         }
     } else {
         if state.omlx.base_url().is_none() {
-            let _ = state.omlx.heal_if_crashed().await;
+            // Installed but not yet up (first turn after launch) starts here; a crash heals.
+            if !matches!(state.omlx.ensure_started().await, Ok(true)) {
+                let _ = state.omlx.heal_if_crashed().await;
+            }
         }
         let base_url = state.omlx.base_url().ok_or_else(|| {
             ApiError::unavailable(
@@ -2719,7 +2717,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
     })?;
 
     let mut processed_attachments =
-        build_processed_attachments(state, &profile.blobs, &user_message.attachments);
+        build_processed_attachments(state, &profile.blobs, &user_message.attachments).await;
     let mut turn_user_text = content.clone();
     let has_voice = state.cast_sight.has_recent_utterances();
     let explicit_deck_mode = args
@@ -3700,80 +3698,123 @@ fn resolve_active_model(state: &Arc<AppState>) -> Result<String, ApiError> {
         .ok_or_else(|| ApiError::unavailable("No local model is loaded in oMLX yet."))
 }
 
-fn build_processed_attachments(
+async fn build_processed_attachments(
     state: &Arc<AppState>,
-    blobs: &content::BlobStore,
+    blobs: &Arc<content::BlobStore>,
     records: &[protocol::AttachmentRecord],
 ) -> Vec<ProcessedAttachment> {
-    // Snapshot cache hits under a brief lock, then release before any disk I/O or OCR/PDF work.
-    let cached_uris: Vec<Vec<String>> = {
-        let cache = state
+    let mut out = Vec::with_capacity(records.len());
+    for rec in records {
+        // Brief lock: a hit also refreshes the entry's recency.
+        let cached = state
             .vision_cache
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        records
-            .iter()
-            .map(|rec| cache.get(&rec.id).cloned().unwrap_or_default())
-            .collect()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_recent(&rec.id)
+            .unwrap_or_default();
+        out.push(processed_attachment_for(state, blobs, rec, cached).await);
+    }
+    out
+}
+
+async fn processed_attachment_for(
+    state: &Arc<AppState>,
+    blobs: &Arc<content::BlobStore>,
+    rec: &protocol::AttachmentRecord,
+    mut image_data_uris: Vec<String>,
+) -> ProcessedAttachment {
+    let lower_name = rec.filename.to_ascii_lowercase();
+    let kind = if rec.mime_type == "application/pdf" || lower_name.ends_with(".pdf") {
+        AttachmentKind::Pdf
+    } else if rec.mime_type.starts_with("image/")
+        || lower_name.ends_with(".heic")
+        || lower_name.ends_with(".heif")
+        || lower_name.ends_with(".png")
+        || lower_name.ends_with(".jpg")
+        || lower_name.ends_with(".jpeg")
+        || lower_name.ends_with(".webp")
+    {
+        AttachmentKind::Image
+    } else {
+        AttachmentKind::Text
     };
 
-    records
-        .iter()
-        .zip(cached_uris)
-        .map(|(rec, mut image_data_uris)| {
-            let lower_name = rec.filename.to_ascii_lowercase();
-            let kind = if rec.mime_type == "application/pdf" || lower_name.ends_with(".pdf") {
-                AttachmentKind::Pdf
-            } else if rec.mime_type.starts_with("image/")
-                || lower_name.ends_with(".heic")
-                || lower_name.ends_with(".heif")
-                || lower_name.ends_with(".png")
-                || lower_name.ends_with(".jpg")
-                || lower_name.ends_with(".jpeg")
-                || lower_name.ends_with(".webp")
-            {
-                AttachmentKind::Image
-            } else {
-                AttachmentKind::Text
+    let mut extracted_text = rec.extracted_text.clone();
+    let needs_recovery = |uris: &[String], text: &Option<String>| {
+        matches!(kind, AttachmentKind::Image | AttachmentKind::Pdf)
+            && (uris.is_empty() || (matches!(kind, AttachmentKind::Image) && text.is_none()))
+    };
+    // Recover vision pages (and on-device OCR text for legacy image rows) from disk after restart.
+    if needs_recovery(&image_data_uris, &extracted_text) {
+        if let Some((blob_id, fname)) = rec
+            .storage_path
+            .strip_prefix("attachments/")
+            .and_then(|rest| rest.split_once('/'))
+        {
+            // One extraction per attachment: concurrent turns wait here, then hit the cache.
+            let gate = {
+                let mut gates = state
+                    .attachment_gates
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                Arc::clone(gates.entry(rec.id.clone()).or_default())
             };
-
-            let mut extracted_text = rec.extracted_text.clone();
-            // Recover vision pages (and on-device OCR text for legacy image rows) from disk after restart.
-            if (image_data_uris.is_empty()
-                || (matches!(kind, AttachmentKind::Image) && extracted_text.is_none()))
-                && matches!(kind, AttachmentKind::Image | AttachmentKind::Pdf)
-            {
-                if let Some(rest) = rec.storage_path.strip_prefix("attachments/") {
-                    if let Some((blob_id, fname)) = rest.split_once('/') {
-                        if let Ok(blob) = blobs.read_attachment(blob_id, fname) {
-                            if let Ok(reproc) =
-                                tutor::process_attachment(&rec.filename, &rec.mime_type, &blob.bytes)
-                            {
-                                if image_data_uris.is_empty() {
-                                    image_data_uris = reproc.image_data_uris;
-                                }
-                                if extracted_text.is_none() {
-                                    extracted_text = reproc.extracted_text;
-                                }
-                            }
-                        }
+            let guard = gate.lock().await;
+            if image_data_uris.is_empty() {
+                if let Some(hit) = state
+                    .vision_cache
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get_recent(&rec.id)
+                {
+                    image_data_uris = hit;
+                }
+            }
+            if needs_recovery(&image_data_uris, &extracted_text) {
+                let blobs = Arc::clone(blobs);
+                let (blob_id, fname) = (blob_id.to_string(), fname.to_string());
+                let (name, mime) = (rec.filename.clone(), rec.mime_type.clone());
+                let reproc = tokio::task::spawn_blocking(move || {
+                    let blob = blobs.read_attachment(&blob_id, &fname).ok()?;
+                    tutor::process_attachment(&name, &mime, &blob.bytes).ok()
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(reproc) = reproc {
+                    if image_data_uris.is_empty() && !reproc.image_data_uris.is_empty() {
+                        image_data_uris = reproc.image_data_uris;
+                        state
+                            .vision_cache
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(rec.id.clone(), image_data_uris.clone());
+                    }
+                    if extracted_text.is_none() {
+                        extracted_text = reproc.extracted_text;
                     }
                 }
             }
+            drop(guard);
+            state
+                .attachment_gates
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&rec.id);
+        }
+    }
 
-            ProcessedAttachment {
-                filename: rec.filename.clone(),
-                mime_type: rec.mime_type.clone(),
-                kind,
-                sha256: rec.sha256.clone(),
-                byte_size: rec.byte_size.max(0) as usize,
-                extracted_text,
-                page_count: rec.page_count,
-                image_data_uris,
-                normalized_bytes: None,
-            }
-        })
-        .collect()
+    ProcessedAttachment {
+        filename: rec.filename.clone(),
+        mime_type: rec.mime_type.clone(),
+        kind,
+        sha256: rec.sha256.clone(),
+        byte_size: rec.byte_size.max(0) as usize,
+        extracted_text,
+        page_count: rec.page_count,
+        image_data_uris,
+        normalized_bytes: None,
+    }
 }
 
 fn derive_conversation_title(user_text: &str) -> Option<String> {

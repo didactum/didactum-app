@@ -7,11 +7,12 @@ use protocol::types::{FlashcardRating, SearchQuery};
 use rusqlite::Connection;
 
 /// The shipped migrations, oldest first: `MIGRATIONS[..n]` is exactly a schema-`n` database.
-const MIGRATIONS: [&str; 4] = [
+const MIGRATIONS: [&str; 5] = [
     include_str!("../migrations/001_init.sql"),
     include_str!("../migrations/002_telemetry_queue.sql"),
     include_str!("../migrations/003_syllabus.sql"),
     include_str!("../migrations/004_telemetry_diagnostics.sql"),
+    include_str!("../migrations/005_misconceptions.sql"),
 ];
 
 const SEED_V1: &str = "
@@ -117,7 +118,7 @@ fn assert_upgraded(path: &Path, from: usize) {
     drop(db);
 
     let conn = raw(path);
-    assert_eq!(int(&conn, "PRAGMA user_version"), 4);
+    assert_eq!(int(&conn, "PRAGMA user_version"), 5);
     // A v3 learner's own syllabus survives; older ones get the built-in one, once.
     assert_eq!(int(&conn, "SELECT COUNT(*) FROM syllabi"), 1);
     assert_eq!(int(&conn, "SELECT COUNT(*) FROM syllabi WHERE id = 'mine'"), i64::from(from >= 3));
@@ -125,8 +126,8 @@ fn assert_upgraded(path: &Path, from: usize) {
 }
 
 #[test]
-fn every_shipped_schema_upgrades_to_v4_with_data_intact() {
-    for from in 1..=3 {
+fn every_shipped_schema_upgrades_to_v5_with_data_intact() {
+    for from in 1..=4 {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("didactum.db");
         fixture(&path, from);
@@ -162,7 +163,7 @@ fn cut_points(wal: &[u8]) -> Vec<usize> {
 
 #[test]
 fn power_loss_during_upgrade_leaves_a_whole_schema_version_that_still_upgrades() {
-    for from in 1..=3 {
+    for from in 1..=4 {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("didactum.db");
         fixture(&path, from);
@@ -174,7 +175,7 @@ fn power_loss_during_upgrade_leaves_a_whole_schema_version_that_still_upgrades()
         drop(live);
 
         // The object list each whole version has, to compare the survivors against.
-        let schemas: Vec<Vec<String>> = (from..=4)
+        let schemas: Vec<Vec<String>> = (from..=5)
             .map(|v| {
                 let conn = Connection::open_in_memory().expect("mem");
                 MIGRATIONS[..v].iter().for_each(|sql| conn.execute_batch(sql).expect("migration"));
