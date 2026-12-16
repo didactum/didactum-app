@@ -665,6 +665,12 @@ describe('study kit', () => {
         ctrl.seek(1);
         expect(states[1]).toMatchObject({ t: 1, progress: 0.1, playing: false });
         expect(host.querySelector('.dk-caption')!.textContent).toBe('Start');
+
+        // Appearance changes repaint canvas at current time without resetting animation state.
+        document.documentElement.setAttribute('data-skin', 'modern');
+        window.dispatchEvent(new CustomEvent('didactum:appearance', { detail: { theme: 'dark', skin: 'modern' } }));
+        expect(states.length).toBeGreaterThanOrEqual(3);
+        expect(states[states.length - 1]).toMatchObject({ t: 1, progress: 0.1, playing: false });
         ctrl.destroy();
       } finally {
         rafSpy.mockRestore();
@@ -949,7 +955,17 @@ describe('study kit', () => {
         const curveBefore = doc.querySelector('didactum-plot .dk-curve')?.getAttribute('d');
         slider.value = '3';
         slider.dispatchEvent(new win.Event('input'));
-        expect(doc.querySelector('didactum-plot .dk-curve')?.getAttribute('d')).not.toBe(curveBefore);
+        const curveAfterSlider = doc.querySelector('didactum-plot .dk-curve')?.getAttribute('d');
+        expect(curveAfterSlider).not.toBe(curveBefore);
+
+        // Live theme/skin switch repaints <didactum-plot> SVG without losing slider state.
+        const curveElBefore = doc.querySelector('didactum-plot .dk-curve');
+        doc.documentElement.setAttribute('data-skin', 'modern');
+        win.dispatchEvent(new win.CustomEvent('didactum:appearance', { detail: { theme: 'dark', skin: 'modern' } }));
+        const curveElAfter = doc.querySelector('didactum-plot .dk-curve');
+        expect(curveElAfter).not.toBe(curveElBefore);
+        expect(curveElAfter?.getAttribute('d')).toBe(curveAfterSlider);
+        expect(slider.value).toBe('3');
 
         expect(doc.querySelector('.math sup')?.textContent).toBe('2');
 

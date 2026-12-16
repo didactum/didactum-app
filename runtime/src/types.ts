@@ -6,6 +6,7 @@ export interface IframeBootstrap {
   slug: string;
   version: number;
   theme: string;
+  skin?: string;
   state: unknown;
   store: Record<string, unknown>;
   /** BCP 47 language tag, when the app set one. */
@@ -47,6 +48,7 @@ export interface DidactumSdk {
   readonly slug: string;
   readonly version: number;
   readonly theme: string;
+  readonly skin: string;
   readonly revision: number;
   readonly state: any;
   readonly store: StoreApi;

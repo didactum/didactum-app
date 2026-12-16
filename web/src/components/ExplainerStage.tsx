@@ -5,7 +5,7 @@ import { t, tn } from '../i18n';
 import { difficultyLabel, learnerError } from '../lib/format';
 import { downloadText } from '../lib/files';
 import { reportExplainer } from '../lib/telemetry';
-import type { ExplainerDetail, ExplainerLink, Showing, Subject, Theme } from '../types';
+import type { ExplainerDetail, ExplainerLink, Showing, Skin, Subject, Theme } from '../types';
 import { Icon } from './Icons';
 import { OrganizePopover } from './OrganizePopover';
 import { StageCraftingOverlay, type StageCraftingState } from './StageCraftingOverlay';
@@ -29,6 +29,7 @@ export interface StageTarget {
 export interface ExplainerStageProps {
   target: StageTarget;
   theme: Theme;
+  skin?: Skin;
   subjects: Subject[];
   libraryRevision: number;
   refreshNonce?: number;
@@ -96,6 +97,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
       idOrSlug: props.target.idOrSlug,
       version,
       theme: latest.current.theme,
+      skin: latest.current.skin ?? 'classic',
     }).then(
       (next) => {
         if (stale) return;
@@ -122,6 +124,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
       explainer,
       frameWindow: () => frame.current?.contentWindow,
       theme: () => latest.current.theme,
+      skin: () => latest.current.skin ?? 'classic',
       patchStore: async (explainerId, changes) => {
         const response = await call<{ store?: Record<string, unknown> }>('explainer_store_patch', { explainerId, changes });
         // A page that reloads itself must boot with what it just saved.
@@ -169,7 +172,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
     };
   }, [showing]);
 
-  useEffect(() => host.current?.setTheme(props.theme), [props.theme]);
+  useEffect(() => host.current?.setTheme({ theme: props.theme, skin: props.skin ?? 'classic' }), [props.theme, props.skin]);
 
   // Library changes refresh the header. Only a new version reloads the frame: anything
   // else would throw away a half-finished quiz.

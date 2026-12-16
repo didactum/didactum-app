@@ -5,7 +5,7 @@
 // on is fixed here, never read from its messages.
 
 import { BRAND } from './brand.generated';
-import type { Theme } from './types';
+import type { Skin, Theme } from './types';
 
 const type = (name: string): string => `${BRAND.MSG_PREFIX}${name}`;
 
@@ -46,10 +46,13 @@ export interface ChannelExplainer {
   store: Record<string, unknown>;
 }
 
+export type AppearanceUpdate = Theme | { theme?: Theme; skin?: Skin };
+
 export interface ExplainerHostDeps {
   explainer: ChannelExplainer;
   frameWindow: () => Window | null | undefined;
   theme: () => Theme;
+  skin?: () => Skin;
   patchStore: (explainerId: string, changes: StoreChange[]) => Promise<unknown>;
   runAction: (explainerId: string, name: string, payload: unknown) => Promise<unknown>;
   onAction?: (name: string, payload: unknown) => void;
@@ -66,7 +69,8 @@ export interface ExplainerHostDeps {
 export interface ExplainerHost {
   /** Feed every `message` event of the app window here. */
   handleWindowMessage: (event: MessageEvent) => void;
-  setTheme: (theme: Theme) => void;
+  setTheme: (appearance: AppearanceUpdate) => void;
+  setSkin: (skin: Skin) => void;
   /** Forward a remote presenter clicker action into the sandboxed `<didactum-deck>`. */
   sendDeckCommand: (action: DeckCommandAction) => void;
   dispose: () => void;
@@ -214,14 +218,33 @@ export function createExplainerHost(deps: ExplainerHostDeps): ExplainerHost {
       const { state, stateRevision, store } = deps.explainer;
       // The sandboxed page has an opaque origin, which only '*' can address.
       frame.postMessage(
-        { type: type('init'), theme: deps.theme(), revision: stateRevision, state, store: decodeStore(store) },
+        {
+          type: type('init'),
+          theme: deps.theme(),
+          skin: deps.skin?.() ?? 'classic',
+          revision: stateRevision,
+          state,
+          store: decodeStore(store),
+        },
         '*',
         [channel.port2],
       );
       deps.onReady?.();
     },
-    setTheme(theme) {
-      if (port) send(port, { type: type('theme'), theme });
+    setTheme(appearance) {
+      if (!port) return;
+      if (typeof appearance === 'string') {
+        send(port, { type: type('theme'), theme: appearance });
+        return;
+      }
+      send(port, {
+        type: type('theme'),
+        ...(appearance.theme ? { theme: appearance.theme } : {}),
+        ...(appearance.skin ? { skin: appearance.skin } : {}),
+      });
+    },
+    setSkin(skin) {
+      if (port) send(port, { type: type('theme'), skin });
     },
     sendDeckCommand(action) {
       if (port) send(port, { type: type('deck_cmd'), action });

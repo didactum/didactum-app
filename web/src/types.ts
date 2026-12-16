@@ -7,6 +7,7 @@ export type LinkRelation = 'prerequisite' | 'related' | 'next_step' | 'deep_dive
 export type SearchScope = 'all' | 'explainers' | 'flashcards' | 'messages' | 'attachments';
 export type FlashcardRating = 'again' | 'hard' | 'good' | 'easy';
 export type Theme = 'dark' | 'light';
+export type Skin = 'classic' | 'modern' | 'minimalist';
 export type EngineProvider = 'omlx' | 'agy' | 'claude';
 export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 export type AgyEffort = ReasoningEffort;
@@ -372,6 +373,7 @@ export interface EnginesStatus {
 
 export interface Settings {
   theme: Theme | string;
+  skin?: Skin | string;
   offlineMode: boolean;
   activeModel: string | null;
   onboardingCompleted: boolean;
@@ -456,6 +458,7 @@ export interface AppInfo {
   runtimeVersion: string;
   dataDir: string;
   theme: Theme | string;
+  skin?: Skin | string;
   studyStats: StudyStats;
   omlxStatus: OmlxStatus;
   kioskStatus: KioskStatus;

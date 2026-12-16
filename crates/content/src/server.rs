@@ -562,6 +562,7 @@ fn html_page(context: &Context, host: &str, showing: Showing, blob: &StoredBlob)
         slug: showing.slug,
         version: showing.version,
         theme: showing.theme,
+        skin: showing.skin,
         state: showing.state,
         store: showing.store,
         locale: Some(locale.code.to_string()),

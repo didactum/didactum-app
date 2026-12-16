@@ -1427,7 +1427,7 @@ async fn learners_are_fully_partitioned_and_switching_back_finds_everything_inta
 
     call(&state, "create_conversation", json!({ "title": "Maya's fractions" })).await;
     write_explainer(&state, "Fractions", "fractions").await;
-    call(&state, "update_settings", json!({ "theme": "dark" })).await;
+    call(&state, "update_settings", json!({ "theme": "dark", "skin": "modern" })).await;
     call(&state, "update_learner_profile", json!({ "language": "ar" })).await;
     call(&state, "syllabus_import_text", json!({ "name": "Maya's Year 7", "text": "Maths\n- Fractions" })).await;
     let showing = call(&state, "open_explainer_showing", json!({ "idOrSlug": "fractions" })).await;
@@ -1447,6 +1447,7 @@ async fn learners_are_fully_partitioned_and_switching_back_finds_everything_inta
     assert_eq!(count(&state, "list_conversations").await, 0);
     assert_eq!(count(&state, "list_explainers").await, 0);
     assert_eq!(call(&state, "get_settings", json!({})).await["theme"], "light");
+    assert_eq!(call(&state, "get_settings", json!({})).await["skin"], "classic");
     assert_eq!(state.showings.locale().code, "en", "the language is the learner's own");
     assert_eq!(call(&state, "syllabus_get_active", json!({})).await["name"], "Standard Syllabus");
     assert_eq!(get(&maya_url).await, 404, "Maya's open lesson must not be served to Leo");
@@ -1464,10 +1465,24 @@ async fn learners_are_fully_partitioned_and_switching_back_finds_everything_inta
     assert_eq!(explainers.as_array().unwrap().len(), 1);
     assert_eq!(explainers[0]["slug"], "fractions");
     assert_eq!(call(&state, "get_settings", json!({})).await["theme"], "dark");
+    assert_eq!(call(&state, "get_settings", json!({})).await["skin"], "modern");
+    dispatch_command(&state, "update_settings", json!({ "skin": "neon" }))
+        .await
+        .unwrap_err();
     assert_eq!(state.showings.locale().dir(), "rtl", "Maya's Arabic comes back with her");
     assert_eq!(call(&state, "syllabus_get_active", json!({})).await["name"], "Maya's Year 7");
     let again = call(&state, "open_explainer_showing", json!({ "idOrSlug": "fractions" })).await;
-    assert_eq!(get(again["url"].as_str().unwrap()).await, 200, "same port, Maya's files again");
+    let again_url = again["url"].as_str().unwrap();
+    let stripped = again_url.strip_prefix("http://").unwrap();
+    let (host_port, path) = stripped.split_once('/').unwrap();
+    let (status, _headers, showing_bytes) = http_call(host_port, "GET", &format!("/{path}"), None).await;
+    let showing_body = String::from_utf8_lossy(&showing_bytes);
+    assert_eq!(status, 200, "same port, Maya's files again");
+    assert!(showing_body.contains("\"skin\":\"modern\""), "bootstrap carries skin: {showing_body}");
+    let exported = call(&state, "export_explainer_html", json!({ "idOrSlug": "fractions", "explainerId": again["explainer"]["id"] })).await;
+    let exported_html = exported["html"].as_str().unwrap();
+    assert!(exported_html.contains("data-theme=\"dark\""));
+    assert!(exported_html.contains("data-skin=\"modern\""));
 
     // The registry survives a restart, active learner included.
     state.shutdown().await;

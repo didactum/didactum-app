@@ -120,6 +120,7 @@ async fn serves_a_showing_with_bootstrap_and_offline_csp() {
         "waves",
         2,
         "dark",
+        "modern",
         json!({ "x": "</script>" }),
         json!({ "step": 3 }),
     );
@@ -187,11 +188,11 @@ async fn serves_a_showing_with_bootstrap_and_offline_csp() {
     // A new version moves the token with it; revoking kills it.
     assert!(server
         .registry
-        .update_bootstrap(&showing.token, 3, "light", json!({}), json!({})));
+        .update_bootstrap(&showing.token, 3, "light", "minimalist", json!({}), json!({})));
     assert_eq!(get(port, &format!("{base}/")).await.status, 404);
     server
         .registry
-        .update_bootstrap(&showing.token, 2, "light", json!({}), json!({}));
+        .update_bootstrap(&showing.token, 2, "light", "minimalist", json!({}), json!({}));
     assert_eq!(get(port, &format!("{base}/")).await.status, 200);
     assert_eq!(server.registry.revoke_explainer("exp1"), 1);
     assert_eq!(get(port, &format!("{base}/")).await.status, 404);
@@ -206,7 +207,7 @@ async fn serves_ranges_and_blocks_traversal() {
     let port = server.port;
     let showing = server
         .registry
-        .issue("exp1", "waves", 2, "dark", json!({}), json!({}));
+        .issue("exp1", "waves", 2, "dark", "classic", json!({}), json!({}));
     let base = format!("/s/{}/v/2", showing.token);
     let clip = format!("{base}/media/clip%20one.bin");
 

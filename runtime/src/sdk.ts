@@ -55,6 +55,7 @@ export class BrowserRuntime implements DidactumSdk {
   private _boot: IframeBootstrap;
   private _version: number;
   private _theme = '';
+  private _skin = 'classic';
   private _state: unknown;
   private _revision = 0;
   private _doc = generateId('doc');
@@ -82,6 +83,7 @@ export class BrowserRuntime implements DidactumSdk {
       slug: boot?.slug ?? '',
       version: typeof boot?.version === 'number' ? boot.version : 1,
       theme: boot?.theme ?? '',
+      skin: boot?.skin ?? 'classic',
       state: boot?.state ?? {},
       store: asRecord(boot?.store),
     };
@@ -89,6 +91,7 @@ export class BrowserRuntime implements DidactumSdk {
     this._state = this._boot.state;
     this._replaceStore(this._boot.store);
     this._applyTheme(this._boot.theme);
+    this._applySkin(this._boot.skin ?? 'classic');
 
     installStoragePolyfill();
     this._cleanup.push(
@@ -116,6 +119,10 @@ export class BrowserRuntime implements DidactumSdk {
 
   get theme(): string {
     return this._theme;
+  }
+
+  get skin(): string {
+    return this._skin;
   }
 
   get revision(): number {
@@ -296,6 +303,7 @@ export class BrowserRuntime implements DidactumSdk {
     switch (data.type) {
       case type('state'):
       case type('theme'):
+      case type('appearance'):
         this._update(data);
         break;
       case type('changed'):
@@ -318,7 +326,28 @@ export class BrowserRuntime implements DidactumSdk {
   }
 
   private _update(data: Record<string, unknown>): void {
-    if (typeof data.theme === 'string') this._applyTheme(data.theme);
+    let appearanceChanged = false;
+    if (typeof data.theme === 'string') {
+      appearanceChanged = this._applyTheme(data.theme) || appearanceChanged;
+    } else if (data.theme && typeof data.theme === 'object') {
+      const appearance = data.theme as { theme?: unknown; skin?: unknown };
+      if (typeof appearance.theme === 'string') {
+        appearanceChanged = this._applyTheme(appearance.theme) || appearanceChanged;
+      }
+      if (typeof appearance.skin === 'string') {
+        appearanceChanged = this._applySkin(appearance.skin) || appearanceChanged;
+      }
+    }
+    if (typeof data.skin === 'string') {
+      appearanceChanged = this._applySkin(data.skin) || appearanceChanged;
+    }
+    if (appearanceChanged) {
+      window.dispatchEvent(
+        new CustomEvent(type('appearance'), {
+          detail: { theme: this._theme, skin: this._skin },
+        }),
+      );
+    }
     if (typeof data.revision === 'number') this._revision = data.revision;
     if (data.state !== undefined) this._state = data.state;
     if (data.store !== undefined) this._replaceStore(asRecord(data.store));
@@ -429,10 +458,20 @@ export class BrowserRuntime implements DidactumSdk {
     }
   }
 
-  private _applyTheme(theme: string): void {
-    if (theme !== 'light' && theme !== 'dark') return;
+  private _applyTheme(theme: string): boolean {
+    if (theme !== 'light' && theme !== 'dark') return false;
+    const changed = this._theme !== theme;
     this._theme = theme;
     document.documentElement.setAttribute('data-theme', theme);
+    return changed;
+  }
+
+  private _applySkin(skin: string): boolean {
+    if (skin !== 'classic' && skin !== 'modern' && skin !== 'minimalist') return false;
+    const changed = this._skin !== skin;
+    this._skin = skin;
+    document.documentElement.setAttribute('data-skin', skin);
+    return changed;
   }
 
   private _bindingView(): Record<string, any> {

@@ -22,7 +22,7 @@ import {
   type Selection,
 } from '../lib/engines';
 import { modelShortName } from '../lib/format';
-import type { AgyEffort, CastStatus, InstallProgress, ModelCatalogItem, OmlxStatus, ProfilesState, Theme } from '../types';
+import type { AgyEffort, CastStatus, InstallProgress, ModelCatalogItem, OmlxStatus, ProfilesState, Skin, Theme } from '../types';
 import { Icon, type IconName } from './Icons';
 import { profileColor } from './ProfileSwitcher';
 import { notify, Progress } from './ui';
@@ -33,6 +33,7 @@ export interface StudioMenuProps {
   omlx: OmlxStatus | null;
   progress?: InstallProgress | null;
   theme: Theme;
+  skin?: Skin;
   /** Kiosk Mode is on: everything here still works; only Settings & Updates waits for the educator. */
   locked: boolean;
   /** Kiosk Mode is available on this Mac (its status has loaded). */
@@ -42,6 +43,7 @@ export interface StudioMenuProps {
   onEngines: (next: Engines) => void;
   onOmlx?: (next: OmlxStatus) => void;
   onTheme: (theme: Theme) => void;
+  onSkin?: (skin: Skin) => void;
   onLanguage: (locale: Locale) => void;
   onSwitchLearner: () => void;
   onLearningProfile: () => void;
@@ -693,6 +695,24 @@ export function StudioMenu(props: StudioMenuProps) {
               >
                 <Icon name="moon" size={14} />
               </button>
+            </div>
+            <div class="segmented studio-skin" role="group" aria-label={t('studio.skin')}>
+              {(
+                [
+                  ['classic', 'studio.skinClassic'],
+                  ['modern', 'studio.skinModern'],
+                  ['minimalist', 'studio.skinMinimalist'],
+                ] as const
+              ).map(([id, labelKey]) => (
+                <button
+                  key={id}
+                  type="button"
+                  aria-pressed={(props.skin ?? 'classic') === id}
+                  onClick={() => props.onSkin?.(id)}
+                >
+                  <span class="ellipsis">{t(labelKey)}</span>
+                </button>
+              ))}
             </div>
           </div>
 
