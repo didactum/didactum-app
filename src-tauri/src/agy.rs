@@ -9,14 +9,13 @@
 //! - Layer 2: NDJSON stream tool-violation kill switch (kills the child PID immediately on any
 //!   `step_type == "tool"` event).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tutor::{
     CancelToken, ExternalDelta, PromptTokensDetails, StreamTiming, StreamUsage,
@@ -29,9 +28,9 @@ pub use crate::cli_sandbox::{
     resolve_exec_target, valid_efforts_vec, ResolvedExec, DEFAULT_EFFORT, VALID_EFFORTS,
 };
 use crate::cli_sandbox::{
-    CliChatError, CliProvider, build_contained_command, is_cached_binary_alive, kill_and_reap,
-    probe_binary_with, SeatbeltSpec, TempWorkDir,
-    ABSENT_CACHE_TTL,
+    build_seatbelt_profile as cli_build_seatbelt_profile, run_cli_turn, CliChatError, CliEngine,
+    CliEvent, CliLaunch, CliProvider, CliResult, CliTurnInput, SeatbeltProfile,
+    probe_binary_with, SeatbeltSpec, ABSENT_CACHE_TTL,
 };
 
 pub const PROVIDER_OMLX: &str = "omlx";
@@ -417,80 +416,28 @@ pub async fn discover_agy() -> AgyStatus {
     }
 }
 
-/// Generates the Layer 0 macOS Seatbelt (SBPL) profile for running `agy` in Kiosk Mode.
-///
-/// The profile denies all file data reads, file writes, process executions, and network traffic
-/// by default, then allows only the minimal set needed by `agy` to authenticate via Keychain,
-/// stream HTTPS responses, and use its per-call empty scratch workspace.
+/// Layer 0 Seatbelt profile for `agy`: only its Keychain, antigravity-cli state and the per-call
+/// scratch workspace are reachable; history, settings and its binaries are protected.
 pub fn build_seatbelt_profile(binary_path: &Path, canonical_binary: &Path) -> String {
-    let has_cellar = resolve_cellar_dir(binary_path, canonical_binary).is_some();
-    let cellar_read = if has_cellar {
-        "  (subpath (param \"AGY_CELLAR\"))\n"
-    } else {
-        ""
-    };
-
-    format!(
-        r#"(version 1)
-(allow default)
-
-;; Layer 0: deny host file reads and writes by default
-(deny file-read-data file-write*)
-
-(allow file-read-data
-  (literal "/")
-  (literal (param "AGY"))
-  (literal (param "AGY_REAL"))
-{cellar_read}  (literal "/usr/bin/security")
-  (subpath "/System")
-  (subpath "/usr/lib")
-  (subpath "/usr/share")
-  (subpath "/dev")
-  (subpath "/private/var/db/mds")
-  (subpath "/private/etc/ssl")
-  (literal "/private/etc/hosts")
-  (literal "/private/etc/resolv.conf")
-  (literal "/private/etc/localtime")
-  (subpath (string-append (param "HOME") "/Library/Keychains"))
-  (literal (string-append (param "HOME") "/Library/Preferences/com.apple.security.plist"))
-  (subpath (string-append (param "HOME") "/.gemini/antigravity-cli"))
-  (subpath (string-append (param "HOME") "/.gemini/config/projects"))
-  (subpath (param "WORK")))
-
-(allow file-write*
-  (literal "/dev/null")
-  (literal "/dev/tty")
-  (literal "/dev/dtracehelper")
-  (subpath (string-append (param "HOME") "/Library/Keychains"))
-  (subpath (string-append (param "HOME") "/.gemini/antigravity-cli"))
-  (subpath (string-append (param "HOME") "/.gemini/config/projects"))
-  (subpath (param "WORK")))
-
-;; Protect agy history, settings, binaries, and builtins from tampering or exfiltration
+    cli_build_seatbelt_profile(
+        binary_path,
+        canonical_binary,
+        &SeatbeltProfile {
+            binary_param: "AGY",
+            cellar_param: "AGY_CELLAR",
+            timezone_read: false,
+            extra_reads: "  (subpath (string-append (param \"HOME\") \"/.gemini/antigravity-cli\"))\n  (subpath (string-append (param \"HOME\") \"/.gemini/config/projects\"))\n",
+            extra_writes: "  (subpath (string-append (param \"HOME\") \"/.gemini/antigravity-cli\"))\n  (subpath (string-append (param \"HOME\") \"/.gemini/config/projects\"))\n",
+            protect_block: ";; Protect agy history, settings, binaries, and builtins from tampering or exfiltration
 (deny file-read-data file-write*
-  (literal (string-append (param "HOME") "/.gemini/antigravity-cli/history.jsonl")))
+  (literal (string-append (param \"HOME\") \"/.gemini/antigravity-cli/history.jsonl\")))
 (deny file-write*
-  (literal (string-append (param "HOME") "/.gemini/antigravity-cli/settings.json"))
-  (subpath (string-append (param "HOME") "/.gemini/antigravity-cli/bin"))
-  (subpath (string-append (param "HOME") "/.gemini/antigravity-cli/builtin")))
-
-;; Zero shell execution and zero browser launch
-(deny process-exec*)
-(allow process-exec*
-  (literal (param "AGY"))
-  (literal (param "AGY_REAL"))
-  (literal "/usr/bin/security"))
-
-;; Zero LAN or non-HTTPS outbound access; HTTPS + DNS + localhost bind only
-(deny network*)
-(allow network-outbound
-  (remote tcp "*:443")
-  (remote udp "*:443")
-  (remote udp "*:53")
-  (literal "/private/var/run/mDNSResponder"))
-(allow network-bind network-inbound
-  (local ip "localhost:*"))
-"#
+  (literal (string-append (param \"HOME\") \"/.gemini/antigravity-cli/settings.json\"))
+  (subpath (string-append (param \"HOME\") \"/.gemini/antigravity-cli/bin\"))
+  (subpath (string-append (param \"HOME\") \"/.gemini/antigravity-cli/builtin\")))
+",
+            work_socket: false,
+        },
     )
 }
 
@@ -830,215 +777,130 @@ where
     .await
 }
 
+struct AgyEngine {
+    prompt: String,
+    images: Vec<tutor::ExternalImage>,
+    available_raw_ids: Vec<String>,
+    allowed_reads: HashSet<PathBuf>,
+}
+
+impl CliEngine for AgyEngine {
+    type Usage = AgyUsage;
+    const PROVIDER: CliProvider = CliProvider::Agy;
+
+    fn probe_binary(&self) -> Option<PathBuf> {
+        probe_agy_binary()
+    }
+
+    fn prepare(
+        &mut self,
+        work: &Path,
+        resolved: &ResolvedExec,
+        model: &str,
+        effort: &str,
+    ) -> Result<CliLaunch, String> {
+        let staged = stage_agy_attachment_images(work, &self.images)?;
+        self.allowed_reads = staged.allowed_reads;
+        let mut prompt = std::mem::take(&mut self.prompt);
+        if !staged.files.is_empty() {
+            prompt.push_str("\n\n## Staged Visual Attachments (inspect with read_file)\n");
+            prompt.push_str(
+                "Before answering, call `read_file` on each staged image below to visually read handwriting, diagrams, and equations directly (do NOT rely solely on OCR text):\n",
+            );
+            for (label, path) in &staged.files {
+                prompt.push_str(&format!("- {label}: {}\n", path.display()));
+            }
+        }
+        let settings_json = build_kiosk_lockdown_settings(staged.dir.as_deref());
+        Ok(CliLaunch {
+            args: build_agy_cli_args_with_settings(
+                model,
+                effort,
+                &prompt,
+                &self.available_raw_ids,
+                &settings_json,
+            ),
+            seatbelt: SeatbeltSpec {
+                profile_filename: ".didactum-seatbelt.sb",
+                profile_body: build_seatbelt_profile(&resolved.raw_path, &resolved.exec_path),
+                binary_param: "AGY",
+                real_binary_param: "AGY_REAL",
+                cellar_param: "AGY_CELLAR",
+                legacy_no_seatbelt_env: ENV_NO_SEATBELT,
+                bin_override_env: ENV_AGY_BIN,
+            },
+            env_allowlist: AGY_ENV_ALLOWLIST,
+            override_env: Vec::new(),
+            stdin_payload: None,
+        })
+    }
+
+    fn parse_line(&self, line: &str) -> Option<CliEvent<AgyUsage>> {
+        Some(match parse_ndjson_line_with_allowed_reads(line, &self.allowed_reads)? {
+            AgyStreamEvent::ToolViolation { tool_name } => CliEvent::ToolViolation(tool_name),
+            AgyStreamEvent::ThinkingDelta(d) => CliEvent::Thinking(d),
+            AgyStreamEvent::TextDelta(d) => CliEvent::Text(d),
+            AgyStreamEvent::Result {
+                status,
+                response,
+                usage,
+                error,
+            } => {
+                let ok = status.eq_ignore_ascii_case("SUCCESS");
+                CliEvent::Result(CliResult {
+                    usage,
+                    ok,
+                    failed: (!ok).then(|| format!("status {status}")),
+                    error,
+                    final_text: response,
+                })
+            }
+            AgyStreamEvent::Init | AgyStreamEvent::Ignored => CliEvent::Skip,
+        })
+    }
+}
+
 /// Runs a single contained `agy` chat turn with all 4 Kiosk safety layers enforced, streaming BOTH
 /// live reasoning deltas (`ExternalDelta::Thinking`) and visible text deltas (`ExternalDelta::Text`).
 pub async fn stream_agy_chat_events<F>(
     req: AgyChatRequest,
     cancel: &CancelToken,
-    mut on_event: F,
+    on_event: F,
 ) -> Result<AgyChatResponse, CliChatError>
 where
     F: FnMut(ExternalDelta) + Send,
 {
-    // Layer 3 — Strict Offline Mode Gate (0 subprocesses spawned).
-    if req.offline_mode {
-        return Err(CliChatError::OfflineBlocked(CliProvider::Agy));
-    }
-
-    if cancel.is_cancelled() {
-        return Err(CliChatError::Cancelled);
-    }
-
-    if !is_valid_model_id(&req.model) {
-        return Err(CliChatError::InvalidInput(CliProvider::Agy, format!(
-            "invalid agy model id '{}'",
-            req.model
-        )));
-    }
-    if !is_valid_effort(&req.effort) {
-        return Err(CliChatError::InvalidInput(CliProvider::Agy, format!(
-            "invalid agy effort '{}' (expected one of: {})",
-            req.effort,
-            VALID_EFFORTS.join(", ")
-        )));
-    }
-
-    let binary = match req.binary_path {
-        Some(path) if is_cached_binary_alive(path.to_str()) => path,
-        Some(path) => {
-            return Err(CliChatError::SpawnFailed(CliProvider::Agy, format!(
-                "agy binary '{}' is missing or not executable",
-                path.display()
-            )));
-        }
-        None => probe_agy_binary().ok_or(CliChatError::NotInstalled(CliProvider::Agy))?,
+    let mut engine = AgyEngine {
+        prompt: req.prompt,
+        images: req.images,
+        available_raw_ids: req.available_raw_ids,
+        allowed_reads: HashSet::new(),
     };
-    let resolved = resolve_agy_exec(&binary);
-
-    let work = TempWorkDir::create("agy").map_err(|e| {
-        CliChatError::ProcessFailed(CliProvider::Agy, format!("failed to create isolated agy workspace: {e}"))
-    })?;
-    let staged = stage_agy_attachment_images(work.path(), &req.images)
-        .map_err(|e| CliChatError::ProcessFailed(CliProvider::Agy, e))?;
-    let allowed_read_paths = staged.allowed_reads;
-    let effective_prompt = if staged.files.is_empty() {
-        req.prompt
-    } else {
-        let mut p = req.prompt;
-        p.push_str("\n\n## Staged Visual Attachments (inspect with read_file)\n");
-        p.push_str(
-            "Before answering, call `read_file` on each staged image below to visually read handwriting, diagrams, and equations directly (do NOT rely solely on OCR text):\n",
-        );
-        for (label, path) in &staged.files {
-            p.push_str(&format!("- {label}: {}\n", path.display()));
-        }
-        p
-    };
-    let settings_json = build_kiosk_lockdown_settings(staged.dir.as_deref());
-    let agy_args = build_agy_cli_args_with_settings(
-        &req.model,
-        &req.effort,
-        &effective_prompt,
-        &req.available_raw_ids,
-        &settings_json,
-    );
-
-    let seatbelt = SeatbeltSpec {
-        profile_filename: ".didactum-seatbelt.sb",
-        profile_body: build_seatbelt_profile(&resolved.raw_path, &resolved.exec_path),
-        binary_param: "AGY",
-        real_binary_param: "AGY_REAL",
-        cellar_param: "AGY_CELLAR",
-        legacy_no_seatbelt_env: ENV_NO_SEATBELT,
-        bin_override_env: ENV_AGY_BIN,
-    };
-    let mut cmd = build_contained_command(
-        &resolved,
-        work.path(),
-        &agy_args,
-        &seatbelt,
-        AGY_ENV_ALLOWLIST,
-        &[],
+    let out = run_cli_turn(
+        &mut engine,
+        CliTurnInput {
+            offline_mode: req.offline_mode,
+            model: req.model,
+            effort: req.effort,
+            binary_path: req.binary_path,
+        },
+        cancel,
+        on_event,
     )
-    .map_err(|e| CliChatError::ProcessFailed(CliProvider::Agy, e))?;
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let started = Instant::now();
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| CliChatError::SpawnFailed(CliProvider::Agy, format!("failed to spawn agy: {e}")))?;
-
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| CliChatError::ProcessFailed(CliProvider::Agy, "agy stdout pipe unavailable".to_string()))?;
-    let stderr = child.stderr.take();
-
-    let stderr_task = spawn_stderr_collector(stderr);
-
-    let mut lines = BufReader::new(stdout).lines();
-    let mut acc = StreamAccumulator::new(started);
-    let mut saw_any_event = false;
-    let mut usage = AgyUsage::default();
-    let mut result_status: Option<String> = None;
-    let mut result_response: Option<String> = None;
-    let mut result_error: Option<String> = None;
-
-    loop {
-        let line = match next_stream_line(&mut lines, cancel, &mut child, &stderr_task).await {
-            Ok(Some(l)) => l,
-            Ok(None) => break,
-            Err(StreamBreak::Cancelled) => return Err(CliChatError::Cancelled),
-            Err(StreamBreak::Read(e)) => {
-                return Err(CliChatError::ProcessFailed(CliProvider::Agy, format!(
-                    "failed reading agy output stream: {e}"
-                )));
-            }
-        };
-
-        let Some(ev) = parse_ndjson_line_with_allowed_reads(&line, &allowed_read_paths) else {
-            continue;
-        };
-        saw_any_event = true;
-
-        match ev {
-            AgyStreamEvent::ToolViolation { tool_name } => {
-                // Layer 2 — Kill child immediately on ANY host tool call!
-                kill_and_reap(&mut child).await;
-                stderr_task.abort();
-                return Err(CliChatError::SecurityViolation { provider: CliProvider::Agy, tool_name });
-            }
-            AgyStreamEvent::ThinkingDelta(delta) => {
-                acc.push_thinking(&delta);
-                on_event(ExternalDelta::Thinking(delta));
-            }
-            AgyStreamEvent::TextDelta(delta) => {
-                acc.push_text(&delta);
-                on_event(ExternalDelta::Text(delta));
-            }
-            AgyStreamEvent::Result {
-                status,
-                response,
-                usage: res_usage,
-                error,
-            } => {
-                result_status = Some(status);
-                result_response = response;
-                usage = res_usage;
-                result_error = error;
-            }
-            AgyStreamEvent::Init | AgyStreamEvent::Ignored => {}
-        }
-    }
-
-    let exit_status = child
-        .wait()
-        .await
-        .map_err(|e| CliChatError::ProcessFailed(CliProvider::Agy, format!("failed waiting for agy: {e}")))?;
-    let stderr_text = stderr_task.await.unwrap_or_default();
-
-    let status_is_ok = result_status
-        .as_deref()
-        .is_some_and(|s| s.eq_ignore_ascii_case("SUCCESS"));
-
-    if let Some(ref st) = result_status {
-        if !status_is_ok {
-            let detail = result_error
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| (!stderr_text.is_empty()).then_some(stderr_text.clone()))
-                .unwrap_or_else(|| format!("status {st}"));
-            return Err(CliChatError::ProcessFailed(CliProvider::Agy, detail));
-        }
-    }
-
-    if !exit_status.success() && !status_is_ok {
-        let (detail, spawn_failed) =
-            exit_failure(exit_status, &stderr_text, saw_any_event, !acc.text.is_empty());
-        return Err(if spawn_failed {
-            CliChatError::SpawnFailed(CliProvider::Agy, detail)
-        } else {
-            CliChatError::ProcessFailed(CliProvider::Agy, detail)
-        });
-    }
-
-    if let Some(resp) = acc.adopt_final_text(result_response) {
-        on_event(ExternalDelta::Text(resp));
-    }
-
-    let (text, reasoning, timing) = acc.finish();
+    .await?;
     Ok(AgyChatResponse {
-        text,
-        reasoning,
-        usage,
-        timing,
+        text: out.text,
+        reasoning: out.reasoning,
+        usage: out.usage,
+        timing: out.timing,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
+    use crate::cli_sandbox::TempWorkDir;
     use std::ffi::OsString;
     use std::os::unix::fs::PermissionsExt;
 

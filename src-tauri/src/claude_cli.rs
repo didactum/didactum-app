@@ -14,11 +14,10 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tutor::{
     CancelToken, ExternalDelta, PromptTokensDetails, StreamTiming, StreamUsage,
@@ -31,9 +30,9 @@ pub use crate::cli_sandbox::{
     resolve_exec_target, valid_efforts_vec, ResolvedExec, VALID_EFFORTS,
 };
 use crate::cli_sandbox::{
-    CliChatError, CliProvider, build_contained_command, is_cached_binary_alive, kill_and_reap,
-    probe_binary_with, SeatbeltSpec, TempWorkDir,
-    ABSENT_CACHE_TTL,
+    build_seatbelt_profile as cli_build_seatbelt_profile, run_cli_turn, CliChatError, CliEngine,
+    CliEvent, CliLaunch, CliProvider, CliResult, CliTurnInput, SeatbeltProfile,
+    probe_binary_with, SeatbeltSpec, ABSENT_CACHE_TTL,
 };
 
 pub const PROVIDER_CLAUDE: &str = "claude";
@@ -326,79 +325,26 @@ pub async fn discover_claude_cli() -> ClaudeCliStatus {
     }
 }
 
-/// Generates the Layer 0 macOS Seatbelt (SBPL) profile for running `claude` in Kiosk Mode.
-///
-/// Denies host file reads/writes, `process-exec*`, and non-HTTPS network access by default,
-/// protects `$HOME/.claude/projects` and `$HOME/.claude/history.jsonl` from reads and writes,
-/// and permits only the minimal paths needed by Claude Code to authenticate via Keychain and
-/// stream HTTPS responses from its per-call isolated scratch workspace.
+/// Layer 0 Seatbelt profile for `claude`: protects `$HOME/.claude/projects` and
+/// `$HOME/.claude/history.jsonl` and permits only what Claude Code needs to authenticate via
+/// Keychain and stream HTTPS responses from its per-call isolated scratch workspace.
 pub fn build_claude_seatbelt_profile(binary_path: &Path, canonical_binary: &Path) -> String {
-    let has_pkg = resolve_cellar_dir(binary_path, canonical_binary).is_some();
-    let pkg_read = if has_pkg {
-        "  (subpath (param \"CLAUDE_PKG\"))\n"
-    } else {
-        ""
-    };
-
-    format!(
-        r#"(version 1)
-(allow default)
-
-;; Layer 0: deny host file reads and writes by default
-(deny file-read-data file-write*)
-
-(allow file-read-data
-  (literal "/")
-  (literal (param "CLAUDE"))
-  (literal (param "CLAUDE_REAL"))
-{pkg_read}  (literal "/usr/bin/security")
-  (subpath "/System")
-  (subpath "/usr/lib")
-  (subpath "/usr/share")
-  (subpath "/dev")
-  (subpath "/private/var/db/mds")
-  (subpath "/private/var/db/timezone")
-  (subpath "/private/etc/ssl")
-  (literal "/private/etc/hosts")
-  (literal "/private/etc/resolv.conf")
-  (literal "/private/etc/localtime")
-  (subpath (string-append (param "HOME") "/Library/Keychains"))
-  (literal (string-append (param "HOME") "/Library/Preferences/com.apple.security.plist"))
-  (subpath (string-append (param "HOME") "/.claude"))
-  (literal (string-append (param "HOME") "/.claude.json"))
-  (subpath (param "WORK")))
-
-(allow file-write*
-  (literal "/dev/null")
-  (literal "/dev/tty")
-  (literal "/dev/dtracehelper")
-  (subpath (string-append (param "HOME") "/Library/Keychains"))
-  (subpath (param "WORK")))
-
-;; Protect Claude projects and history from exfiltration or tampering
+    cli_build_seatbelt_profile(
+        binary_path,
+        canonical_binary,
+        &SeatbeltProfile {
+            binary_param: "CLAUDE",
+            cellar_param: "CLAUDE_PKG",
+            timezone_read: true,
+            extra_reads: "  (subpath (string-append (param \"HOME\") \"/.claude\"))\n  (literal (string-append (param \"HOME\") \"/.claude.json\"))\n",
+            extra_writes: "",
+            protect_block: ";; Protect Claude projects and history from exfiltration or tampering
 (deny file-read-data file-write*
-  (subpath (string-append (param "HOME") "/.claude/projects"))
-  (literal (string-append (param "HOME") "/.claude/history.jsonl")))
-
-;; Zero shell execution and zero browser launch
-(deny process-exec*)
-(allow process-exec*
-  (literal (param "CLAUDE"))
-  (literal (param "CLAUDE_REAL"))
-  (literal "/usr/bin/security"))
-
-;; Zero LAN or non-HTTPS outbound access; HTTPS + DNS + localhost/WORK socket only
-(deny network*)
-(allow network-outbound
-  (remote tcp "*:443")
-  (remote udp "*:443")
-  (remote udp "*:53")
-  (literal "/private/var/run/mDNSResponder")
-  (subpath (param "WORK")))
-(allow network-bind network-inbound
-  (local ip "localhost:*")
-  (subpath (param "WORK")))
-"#
+  (subpath (string-append (param \"HOME\") \"/.claude/projects\"))
+  (literal (string-append (param \"HOME\") \"/.claude/history.jsonl\")))
+",
+            work_socket: true,
+        },
     )
 }
 
@@ -639,227 +585,126 @@ where
     .await
 }
 
+struct ClaudeEngine {
+    prompt: String,
+    system_prompt: Option<String>,
+    images: Vec<tutor::ExternalImage>,
+}
+
+impl CliEngine for ClaudeEngine {
+    type Usage = ClaudeUsage;
+    const PROVIDER: CliProvider = CliProvider::Claude;
+
+    fn probe_binary(&self) -> Option<PathBuf> {
+        probe_claude_binary()
+    }
+
+    fn prepare(
+        &mut self,
+        work: &Path,
+        resolved: &ResolvedExec,
+        model: &str,
+        effort: &str,
+    ) -> Result<CliLaunch, String> {
+        let system_prompt = self
+            .system_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_TUTOR_SYSTEM_PROMPT);
+        let has_images = !self.images.is_empty();
+        let args = build_claude_cli_args_for_input(model, effort, system_prompt, has_images);
+        let prompt = std::mem::take(&mut self.prompt);
+        let stdin_payload = if has_images {
+            build_claude_stream_json_input(&prompt, &self.images)
+        } else {
+            prompt
+        };
+        Ok(CliLaunch {
+            args,
+            seatbelt: SeatbeltSpec {
+                profile_filename: ".didactum-claude-seatbelt.sb",
+                profile_body: build_claude_seatbelt_profile(&resolved.raw_path, &resolved.exec_path),
+                binary_param: "CLAUDE",
+                real_binary_param: "CLAUDE_REAL",
+                cellar_param: "CLAUDE_PKG",
+                legacy_no_seatbelt_env: ENV_CLAUDE_NO_SEATBELT,
+                bin_override_env: ENV_CLAUDE_BIN,
+            },
+            env_allowlist: CLAUDE_ENV_ALLOWLIST,
+            override_env: vec![
+                ("CLAUDE_CODE_TMPDIR", work.to_path_buf()),
+                ("XDG_STATE_HOME", work.join("state")),
+                ("XDG_CACHE_HOME", work.join("cache")),
+            ],
+            stdin_payload: Some(stdin_payload),
+        })
+    }
+
+    fn parse_line(&self, line: &str) -> Option<CliEvent<ClaudeUsage>> {
+        Some(match parse_claude_ndjson_line(line)? {
+            ClaudeStreamEvent::ToolViolation { tool_name } => CliEvent::ToolViolation(tool_name),
+            ClaudeStreamEvent::ThinkingDelta(d) => CliEvent::Thinking(d),
+            ClaudeStreamEvent::TextDelta(d) => CliEvent::Text(d),
+            ClaudeStreamEvent::Result {
+                is_error,
+                subtype,
+                result_text,
+                usage,
+                error,
+            } => CliEvent::Result(CliResult {
+                usage,
+                ok: !is_error && subtype.eq_ignore_ascii_case("success"),
+                failed: is_error.then(|| subtype.clone()),
+                error,
+                final_text: result_text,
+            }),
+            ClaudeStreamEvent::Init | ClaudeStreamEvent::Ignored => CliEvent::Skip,
+        })
+    }
+}
+
 /// Runs a single contained `claude` chat turn with all 4 Kiosk safety layers enforced, streaming
 /// BOTH live reasoning deltas (`ExternalDelta::Thinking`) and visible text deltas
 /// (`ExternalDelta::Text`).
 pub async fn stream_claude_chat_events<F>(
     req: ClaudeChatRequest,
     cancel: &CancelToken,
-    mut on_event: F,
+    on_event: F,
 ) -> Result<ClaudeChatResponse, CliChatError>
 where
     F: FnMut(ExternalDelta) + Send,
 {
-    // Layer 3 — Strict Offline Mode Gate (0 subprocesses spawned).
-    if req.offline_mode {
-        return Err(CliChatError::OfflineBlocked(CliProvider::Claude));
-    }
-
-    if cancel.is_cancelled() {
-        return Err(CliChatError::Cancelled);
-    }
-
-    if !is_valid_model_id(&req.model) {
-        return Err(CliChatError::InvalidInput(CliProvider::Claude, format!(
-            "invalid claude model id '{}'",
-            req.model
-        )));
-    }
-    if !is_valid_effort(&req.effort) {
-        return Err(CliChatError::InvalidInput(CliProvider::Claude, format!(
-            "invalid claude effort '{}' (expected one of: {})",
-            req.effort,
-            VALID_EFFORTS.join(", ")
-        )));
-    }
-
-    let binary = match req.binary_path {
-        Some(path) if is_cached_binary_alive(path.to_str()) => path,
-        Some(path) => {
-            return Err(CliChatError::SpawnFailed(CliProvider::Claude, format!(
-                "claude binary '{}' is missing or not executable",
-                path.display()
-            )));
-        }
-        None => probe_claude_binary().ok_or(CliChatError::NotInstalled(CliProvider::Claude))?,
+    let mut engine = ClaudeEngine {
+        prompt: req.prompt,
+        system_prompt: req.system_prompt,
+        images: req.images,
     };
-    let resolved = resolve_exec_target(&binary);
-
-    let work = TempWorkDir::create("claude").map_err(|e| {
-        CliChatError::ProcessFailed(CliProvider::Claude, format!("failed to create isolated claude workspace: {e}"))
-    })?;
-    let system_prompt = req
-        .system_prompt
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_TUTOR_SYSTEM_PROMPT);
-    let has_images = !req.images.is_empty();
-    let cli_args =
-        build_claude_cli_args_for_input(&req.model, &req.effort, system_prompt, has_images);
-
-    let state_dir = work.path().join("state");
-    let cache_dir = work.path().join("cache");
-    let seatbelt = SeatbeltSpec {
-        profile_filename: ".didactum-claude-seatbelt.sb",
-        profile_body: build_claude_seatbelt_profile(&resolved.raw_path, &resolved.exec_path),
-        binary_param: "CLAUDE",
-        real_binary_param: "CLAUDE_REAL",
-        cellar_param: "CLAUDE_PKG",
-        legacy_no_seatbelt_env: ENV_CLAUDE_NO_SEATBELT,
-        bin_override_env: ENV_CLAUDE_BIN,
-    };
-    let mut cmd = build_contained_command(
-        &resolved,
-        work.path(),
-        &cli_args,
-        &seatbelt,
-        CLAUDE_ENV_ALLOWLIST,
-        &[
-            ("CLAUDE_CODE_TMPDIR", work.path().as_os_str()),
-            ("XDG_STATE_HOME", state_dir.as_os_str()),
-            ("XDG_CACHE_HOME", cache_dir.as_os_str()),
-        ],
+    let out = run_cli_turn(
+        &mut engine,
+        CliTurnInput {
+            offline_mode: req.offline_mode,
+            model: req.model,
+            effort: req.effort,
+            binary_path: req.binary_path,
+        },
+        cancel,
+        on_event,
     )
-    .map_err(|e| CliChatError::ProcessFailed(CliProvider::Claude, e))?;
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let started = Instant::now();
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| CliChatError::SpawnFailed(CliProvider::Claude, format!("failed to spawn claude: {e}")))?;
-
-    // Deliver the user prompt (or multimodal stream-json turn) via stdin and close EOF immediately
-    // so leading `-` never breaks CLI argument parsing and large prompts never exceed ARG_MAX.
-    if let Some(mut stdin) = child.stdin.take() {
-        let stdin_payload = if has_images {
-            build_claude_stream_json_input(&req.prompt, &req.images)
-        } else {
-            req.prompt
-        };
-        let prompt_bytes = stdin_payload.into_bytes();
-        tokio::spawn(async move {
-            let _ = stdin.write_all(&prompt_bytes).await;
-            let _ = stdin.shutdown().await;
-        });
-    }
-
-    let stdout = child.stdout.take().ok_or_else(|| {
-        CliChatError::ProcessFailed(CliProvider::Claude, "claude stdout pipe unavailable".to_string())
-    })?;
-    let stderr = child.stderr.take();
-
-    let stderr_task = spawn_stderr_collector(stderr);
-
-    let mut lines = BufReader::new(stdout).lines();
-    let mut acc = StreamAccumulator::new(started);
-    let mut saw_any_event = false;
-    let mut usage = ClaudeUsage::default();
-    let mut result_is_error = false;
-    let mut result_subtype: Option<String> = None;
-    let mut result_text: Option<String> = None;
-    let mut result_error: Option<String> = None;
-
-    loop {
-        let line = match next_stream_line(&mut lines, cancel, &mut child, &stderr_task).await {
-            Ok(Some(l)) => l,
-            Ok(None) => break,
-            Err(StreamBreak::Cancelled) => return Err(CliChatError::Cancelled),
-            Err(StreamBreak::Read(e)) => {
-                return Err(CliChatError::ProcessFailed(CliProvider::Claude, format!(
-                    "failed reading claude output stream: {e}"
-                )));
-            }
-        };
-
-        let Some(ev) = parse_claude_ndjson_line(&line) else {
-            continue;
-        };
-        saw_any_event = true;
-
-        match ev {
-            ClaudeStreamEvent::ToolViolation { tool_name } => {
-                // Layer 2 — Kill child immediately on ANY host tool_use block!
-                kill_and_reap(&mut child).await;
-                stderr_task.abort();
-                return Err(CliChatError::SecurityViolation { provider: CliProvider::Claude, tool_name });
-            }
-            ClaudeStreamEvent::ThinkingDelta(delta) => {
-                acc.push_thinking(&delta);
-                on_event(ExternalDelta::Thinking(delta));
-            }
-            ClaudeStreamEvent::TextDelta(delta) => {
-                acc.push_text(&delta);
-                on_event(ExternalDelta::Text(delta));
-            }
-            ClaudeStreamEvent::Result {
-                is_error,
-                subtype,
-                result_text: res_text,
-                usage: res_usage,
-                error,
-            } => {
-                result_is_error = is_error;
-                result_subtype = Some(subtype);
-                result_text = res_text;
-                usage = res_usage;
-                result_error = error;
-            }
-            ClaudeStreamEvent::Init | ClaudeStreamEvent::Ignored => {}
-        }
-    }
-
-    let exit_status = child
-        .wait()
-        .await
-        .map_err(|e| CliChatError::ProcessFailed(CliProvider::Claude, format!("failed waiting for claude: {e}")))?;
-    let stderr_text = stderr_task.await.unwrap_or_default();
-
-    let status_is_ok = !result_is_error
-        && result_subtype
-            .as_deref()
-            .is_some_and(|s| s.eq_ignore_ascii_case("success"));
-
-    if result_is_error {
-        let detail = result_error
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| (!stderr_text.is_empty()).then_some(stderr_text.clone()))
-            .unwrap_or_else(|| {
-                result_subtype
-                    .clone()
-                    .unwrap_or_else(|| "unknown error".to_string())
-            });
-        return Err(CliChatError::ProcessFailed(CliProvider::Claude, detail));
-    }
-
-    if !exit_status.success() && !status_is_ok {
-        let (detail, spawn_failed) =
-            exit_failure(exit_status, &stderr_text, saw_any_event, !acc.text.is_empty());
-        return Err(if spawn_failed {
-            CliChatError::SpawnFailed(CliProvider::Claude, detail)
-        } else {
-            CliChatError::ProcessFailed(CliProvider::Claude, detail)
-        });
-    }
-
-    if let Some(resp) = acc.adopt_final_text(result_text) {
-        on_event(ExternalDelta::Text(resp));
-    }
-
-    let (text, reasoning, timing) = acc.finish();
+    .await?;
     Ok(ClaudeChatResponse {
-        text,
-        reasoning,
-        usage,
-        timing,
+        text: out.text,
+        reasoning: out.reasoning,
+        usage: out.usage,
+        timing: out.timing,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
+    use crate::cli_sandbox::TempWorkDir;
     use std::ffi::OsString;
     use std::os::unix::fs::PermissionsExt;
 
