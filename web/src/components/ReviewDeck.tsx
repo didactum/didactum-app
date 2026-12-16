@@ -174,6 +174,8 @@ export function ReviewDeck(props: {
       );
       setFlipped(false);
       setHinted(false);
+      setRecalling(false);
+      setTyped('');
       props.onRated();
       root.current?.focus();
     } catch (reason) {
@@ -220,6 +222,8 @@ export function ReviewDeck(props: {
       }
       setFlipped(true);
       setHinted(false);
+      setRecalling(false);
+      setTyped('');
       setNext(t('review.undone'));
       props.onRated();
       root.current?.focus();
@@ -240,6 +244,8 @@ export function ReviewDeck(props: {
     setHistory([]);
     setFlipped(false);
     setHinted(false);
+    setRecalling(false);
+    setTyped('');
     setNext('');
     root.current?.focus();
   };
