@@ -126,15 +126,16 @@ function scanLeaks(label, text) {
 }
 
 /**
- * Every commit a push could publish: all refs except local `archive/*` backups, which are never
- * pushed. Scans messages, identities and the lines each commit adds.
+ * Every commit reachable from HEAD (this branch/PR/tag). Scanning `--all` pulls in unrelated
+ * unmerged remote PR branches fetched by `actions/checkout` (`fetch-depth: 0`), letting one bad
+ * feature branch poison `main` and every sibling PR.
  */
 function scanHistory(scanAll) {
   let log;
   try {
     log = execFileSync(
       'git',
-      ['log', '--exclude=refs/heads/archive/*', '--all', '-p', '--no-color', '--no-ext-diff',
+      ['log', 'HEAD', '-p', '--no-color', '--no-ext-diff',
         '--format=@@commit %H%n%an <%ae>%n%cn <%ce>%n%B'],
       { cwd: ROOT, encoding: 'utf8', maxBuffer: 1 << 30, stdio: ['ignore', 'pipe', 'ignore'] },
     );
