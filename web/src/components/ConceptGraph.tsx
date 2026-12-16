@@ -1,10 +1,11 @@
+import type { MutableRef } from 'preact/hooks';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
-import { type MessageKey, t } from '../i18n';
+import { type MessageKey, t, tn } from '../i18n';
 import { coverageKey, useSyllabusCoverage } from '../lib/coverage';
 import { percent } from '../lib/format';
 import { layoutGraph, type Point } from '../lib/graph';
-import type { ConceptGraph as Graph, LinkRelation, SyllabusCoverage } from '../types';
+import type { ConceptGraph as Graph, LinkRelation, Misconception, SyllabusCoverage } from '../types';
 import { IconButton, EmptyState } from './ui';
 import { subjectColor } from './NavRail';
 
@@ -119,6 +120,12 @@ function segment(a: Point, b: Point) {
   return { x1: a.x + ux * (RADIUS + 3), y1: a.y + uy * (RADIUS + 3), x2: b.x - ux * (RADIUS + 6), y2: b.y - uy * (RADIUS + 6) };
 }
 
+/** Where the learner was on the map, so coming back from a lesson lands on the same node. */
+export interface GraphMemory {
+  selected: string | null;
+  view: { zoom: number; x: number; y: number };
+}
+
 export function ConceptGraph(props: {
   revision: number;
   /** Narrows the map to one subject, in step with the rail. */
@@ -127,10 +134,13 @@ export function ConceptGraph(props: {
   onAskTutor?: (node: { id: string; title: string }) => void;
   /** Starts a lesson on a syllabus unit with nothing studied yet. */
   onStudyUnit?: (prompt: string) => void;
+  /** Review one lesson's due cards, or with `trap`, open its Trap Check. */
+  onReview?: (explainerId: string, trap?: number) => void;
+  memory?: MutableRef<GraphMemory | null>;
   tutorName: string;
 }) {
   const [full, setGraph] = useState<Graph | null>(null);
-  const [selected, setSelected] = useState<string | null>(null);
+  const [selected, setSelected] = useState<string | null>(props.memory?.current?.selected ?? null);
   const coverage = useSyllabusCoverage(props.revision);
   const graph = useMemo<Graph | null>(() => {
     if (!full) return full;
@@ -143,7 +153,10 @@ export function ConceptGraph(props: {
     return withUncoveredUnits(base, coverage, props.subjectId ? 8 : MAX_UNCOVERED_PER_SUBJECT);
   }, [full, props.subjectId, coverage]);
   const [error, setError] = useState<string | null>(null);
-  const [view, setView] = useState({ zoom: 1, x: 0, y: 0 });
+  const [view, setView] = useState(props.memory?.current?.view ?? { zoom: 1, x: 0, y: 0 });
+  useEffect(() => {
+    if (props.memory) props.memory.current = { selected, view };
+  }, [props.memory, selected, view]);
   const [focus, setFocus] = useState<string | null>(null);
   const drag = useRef<{ x: number; y: number } | null>(null);
 
@@ -170,6 +183,20 @@ export function ConceptGraph(props: {
     if (!selected || isUncovered(selected)) return;
     call<{ explainerId: string; title: string } | null>('weakest_prerequisite', { explainerId: selected }).then(
       (weak) => !stale && setGap(weak),
+      () => {},
+    );
+    return () => {
+      stale = true;
+    };
+  }, [selected, props.revision]);
+
+  const [traps, setTraps] = useState(0);
+  useEffect(() => {
+    let stale = false;
+    setTraps(0);
+    if (!selected || isUncovered(selected)) return;
+    call<Misconception[]>('list_open_misconceptions', { explainerId: selected }).then(
+      (list) => !stale && setTraps(Array.isArray(list) ? list.length : 0),
       () => {},
     );
     return () => {
@@ -404,6 +431,19 @@ export function ConceptGraph(props: {
           {selectedNode && (
             <div class="graph-selection" role="status">
               <span class="ellipsis" dir="auto">{selectedNode.title}</span>
+              {!isUncovered(selectedNode.id) && (
+                <span class="graph-mastery">{t('library.pulseMastery', { value: percent(selectedNode.masteryScore) })}</span>
+              )}
+              {props.onReview && !isUncovered(selectedNode.id) && selectedNode.dueCards > 0 && (
+                <button type="button" class="link" onClick={() => props.onReview!(selectedNode.id)}>
+                  {t('library.review', { cards: tn('count.card', selectedNode.dueCards) })}
+                </button>
+              )}
+              {props.onReview && traps > 0 && (
+                <button type="button" class="link" onClick={() => props.onReview!(selectedNode.id, Date.now())}>
+                  {t('trap.open', { n: traps })}
+                </button>
+              )}
               {!isUncovered(selectedNode.id) && (
                 <button type="button" class="link" onClick={() => props.onOpen(selectedNode.id)}>
                   {t('review.openSource')}

@@ -3287,3 +3287,8 @@ button.studio-row:hover:not(:disabled) {
   min-width: 0;
   color: inherit;
 }
+
+.stage .crumbs .stage-back {
+  max-width: none;
+  color: var(--accent);
+}

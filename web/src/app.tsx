@@ -4,7 +4,7 @@ import { askedByClick, type Shortcut } from './channel';
 import { AirDropToast } from './components/AirDropToast';
 import { CastStage } from './components/CastStage';
 import { ChatPane } from './components/ChatPane';
-import { ConceptGraph } from './components/ConceptGraph';
+import { ConceptGraph, type GraphMemory } from './components/ConceptGraph';
 import { ExplainerStage, type StageTarget } from './components/ExplainerStage';
 import { Icon } from './components/Icons';
 import { KioskModal } from './components/KioskModal';
@@ -15,7 +15,7 @@ import { OmlxSetupModal } from './components/OmlxSetupModal';
 import { SyllabusModal } from './components/SyllabusModal';
 import { FLAGSHIP_STARTER_SLUG, LAB_STARTER_SLUG, SOLVE_STARTER_SLUG } from './lib/starters';
 import { ProfileSwitcher } from './components/ProfileSwitcher';
-import { type ReviewScope, ReviewDeck, useReviewSession } from './components/ReviewDeck';
+import { type ReviewScope, ReviewDeck, reviewLeft, useReviewSession } from './components/ReviewDeck';
 import { routeHit, SearchPalette } from './components/SearchPalette';
 import { deriveStageCrafting, StageCraftingOverlay } from './components/StageCraftingOverlay';
 import { SourceWorkbench } from './components/SourceWorkbench';
@@ -172,6 +172,13 @@ function Studio(props: StudioProps) {
   const [reviewScope, setReviewScope] = useState<ReviewScope | null>(null);
   // The learner's place in a review lives here, so asking the tutor or opening a lesson never loses it.
   const reviewSession = useReviewSession(reviewScope ?? {}, reviewScope !== null);
+  /** A second review started while one is paused, so the paused queue is left alone. */
+  const [sideScope, setSideScope] = useState<ReviewScope | null>(null);
+  const sideSession = useReviewSession(sideScope ?? {}, sideScope !== null);
+  /** Where ending a review lands. */
+  const reviewReturn = useRef<Mode>('studio');
+  const [fromGraph, setFromGraph] = useState(false);
+  const graphMemory = useRef<GraphMemory | null>(null);
   const [target, setTarget] = useState<StageTarget | null>(null);
   const [explainer, setExplainer] = useState<ExplainerDetail | null>(null);
   /** A learner's file on the Stage; never beside a lesson. */
@@ -337,6 +344,7 @@ function Studio(props: StudioProps) {
     setExplainer(null);
     setSource(null);
     setFocus(false);
+    setFromGraph(false);
   }, []);
 
   const openSource = useCallback(
@@ -387,6 +395,33 @@ function Studio(props: StudioProps) {
     castStageOpenRef.current = true;
     setUnreadCoachNotes(0);
   }, [closeExplainer]);
+
+  const startReviewRef = useRef<(scope: ReviewScope) => void>(() => {});
+  startReviewRef.current = (scope) => {
+    if (modeRef.current !== 'review') reviewReturn.current = modeRef.current;
+    const paused = reviewScope !== null && reviewLeft(reviewSession) > 0;
+    const same =
+      reviewScope !== null &&
+      scope.subjectSlug === reviewScope.subjectSlug &&
+      scope.topicId === reviewScope.topicId &&
+      scope.explainerId === reviewScope.explainerId;
+    if (!paused) {
+      setSideScope(null);
+      setReviewScope(scope);
+      // The same scope again still means a fresh read.
+      reviewSession.setAttempt((n) => n + 1);
+    } else if (same && !scope.trap) {
+      setSideScope(null);
+    } else {
+      setSideScope(scope);
+      sideSession.setAttempt((n) => n + 1);
+    }
+    setCastStageOpen(false);
+    castStageOpenRef.current = false;
+    setMode('review');
+    modeRef.current = 'review';
+  };
+  const startReview = useCallback((scope: ReviewScope) => startReviewRef.current(scope), []);
 
   /** Fast, Kiosk-safe full live refresh of the active view (Ctrl+R / Cmd+R / View -> Refresh View). */
   const refreshView = useCallback(() => {
@@ -553,15 +588,7 @@ function Studio(props: StudioProps) {
           if (idOrSlug && payload?.castRecap) {
             notify(t('cast.recapSaved'), 'note', [
               { label: t('cast.recapOpen'), run: () => openExplainer(idOrSlug) },
-              {
-                label: t('app.review'),
-                run: () => {
-                  setCastStageOpen(false);
-                  castStageOpenRef.current = false;
-                  setReviewScope({ explainerId: idOrSlug });
-                  setMode('review');
-                },
-              },
+              { label: t('app.review'), run: () => startReview({ explainerId: idOrSlug }) },
             ]);
           }
           if (idOrSlug && typeof payload?.version === 'number') {
@@ -669,6 +696,7 @@ function Studio(props: StudioProps) {
       } else if (hotState.castStageOpen) {
         setCastStageOpen(true);
       }
+      if (hotState.mode === 'review') setReviewScope((scope) => scope ?? {});
       if (hotState.mode !== 'studio') setMode(hotState.mode);
       if (hotState.draft) chat.setDraft(hotState.draft);
       notify(
@@ -812,10 +840,17 @@ function Studio(props: StudioProps) {
     };
   }, [newChat, refreshView, toggleKiosk]);
 
+  const sideLeft = sideScope ? reviewLeft(sideSession) : 0;
+  const sideLeftRef = useRef(sideLeft);
+  sideLeftRef.current = sideLeft;
+
   const applyFilter = useCallback(
     (next: LibraryFilter) => {
       setFocus(false);
+      setFromGraph(false);
       if (next.view === 'due') {
+        reviewReturn.current = 'studio';
+        if (!sideLeftRef.current) setSideScope(null);
         setReviewScope((scope) => scope ?? {});
         setMode('review');
       } else if (next.view === 'graph') {
@@ -841,6 +876,7 @@ function Studio(props: StudioProps) {
   const openChat = (conversationId: string, explainerId?: string | null, lessonToo = true) => {
     setMode('studio');
     setFocus(false);
+    setFromGraph(false);
     void chat.select(conversationId);
     const lesson = explainerId ?? chat.conversations.find((c) => c.id === conversationId)?.activeExplainerId;
     if (lesson && lessonToo) call('get_explainer', { idOrSlug: lesson }).then(() => openExplainer(lesson), () => {});
@@ -848,6 +884,7 @@ function Studio(props: StudioProps) {
 
   const pick = (hit: SearchHit) => {
     setSearching(false);
+    setFromGraph(false);
     const route = routeHit(hit);
     if (route?.to === 'source') {
       if (route.conversationId) openChat(route.conversationId, null, false);
@@ -1009,6 +1046,30 @@ function Studio(props: StudioProps) {
     }
   }, [viewingCastStage, unreadCoachNotes]);
 
+  const resumeLeft = sideLeft || (reviewScope ? reviewLeft(reviewSession) : 0);
+  const resumeReview = () => {
+    if (!sideLeft) setSideScope(null);
+    setFocus(false);
+    setMode('review');
+  };
+  const reviewing = sideScope ?? reviewScope;
+  const endReview = () => {
+    if (sideScope) setSideScope(null);
+    else setReviewScope(null);
+    setMode(reviewReturn.current);
+    // Back where the learner was: only the review pseudo-views have nowhere to land.
+    if (reviewReturn.current !== 'graph') {
+      setFilter((f) => (f.view === 'due' || f.view === 'graph' ? { view: 'all' } : f));
+    }
+    reloadLibraryNow();
+  };
+  /** A card scheduled in one review is no longer due in the paused one. */
+  const rated = (cardId?: string) => {
+    const other = sideScope ? reviewSession : sideSession;
+    if (cardId) other.setQueue((q) => q && q.filter((c) => c.id !== cardId));
+    reloadLibraryNow();
+  };
+
   return (
     <div class={`app ${railCollapsed ? 'rail-collapsed' : ''} ${focused ? 'focused' : ''} ${locked ? 'kiosk' : ''}`}>
       <header class="titlebar" data-tauri-drag-region>
@@ -1135,25 +1196,25 @@ function Studio(props: StudioProps) {
             />
             {mode === 'review' ? (
               <ReviewDeck
-                {...(reviewScope ?? {})}
-                session={reviewSession}
+                key={sideScope ? 'side' : 'main'}
+                {...(reviewing ?? {})}
+                session={sideScope ? sideSession : reviewSession}
                 tutorName={tutorName}
-                onExit={() => {
-                  setReviewScope(null);
-                  setMode('studio');
-                  // Back where the learner was: only the review pseudo-views have nowhere to land.
-                  setFilter((f) => (f.view === 'due' || f.view === 'graph' ? { view: 'all' } : f));
-                  reloadLibraryNow();
-                }}
+                onExit={endReview}
                 onOpenExplainer={openExplainer}
                 onAskTutor={askAboutCard}
-                onRated={reloadLibraryNow}
+                onRated={rated}
               />
             ) : mode === 'graph' ? (
               <ConceptGraph
                 revision={revision}
                 subjectId={filter.view === 'graph' ? filter.subjectId : undefined}
-                onOpen={openExplainer}
+                onOpen={(id) => {
+                  setFromGraph(true);
+                  openExplainer(id);
+                }}
+                onReview={(explainerId, trap) => startReview({ explainerId, trap })}
+                memory={graphMemory}
                 onAskTutor={askAboutNode}
                 onStudyUnit={(prompt) => sendOrPrefill(prompt)}
                 tutorName={tutorName}
@@ -1181,10 +1242,17 @@ function Studio(props: StudioProps) {
                   sendOrPrefill(prompt, { activeExplainerId: source.id, diagnostic });
                 }}
                 onOpenLink={openExplainer}
-                onReview={(explainerId, trap) => {
-                  setReviewScope({ explainerId, trap });
-                  setMode('review');
-                }}
+                onReview={(explainerId, trap) => startReview({ explainerId, trap })}
+                resume={resumeLeft > 0 ? { left: resumeLeft, run: resumeReview } : undefined}
+                onBackToGraph={
+                  fromGraph
+                    ? () => {
+                        setFocus(false);
+                        setFromGraph(false);
+                        setMode('graph');
+                      }
+                    : undefined
+                }
                 onShortcut={(shortcut) => shortcutRef.current(shortcut)}
               />
             ) : source ? (
@@ -1226,10 +1294,8 @@ function Studio(props: StudioProps) {
                 revision={revision}
                 onFilter={applyFilter}
                 onOpen={openExplainer}
-                onReview={(scope) => {
-                  setReviewScope(scope);
-                  setMode('review');
-                }}
+                onReview={startReview}
+                onSyllabus={() => setSyllabusOpen(true)}
                 onStartLesson={chat.prefill}
                 onLibraryChanged={reloadLibraryNow}
                 tutorName={tutorName}
