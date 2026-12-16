@@ -279,10 +279,16 @@ export interface ModelCatalogItem {
   displayName: string;
   repoId: string;
   family: string;
+  /** What the tutor is called when this model serves (`Gemma 4`), else the folder name. */
+  shortName: string;
+  /** The family's brand name for grouping; empty for any other family. */
+  familyLabel: string;
   sizeGb: number;
   minRamGb: number;
   supportsVision: boolean;
   recommendedForHost: boolean;
+  /** This Mac has less memory than `minRamGb`. */
+  shortOfRam: boolean;
   fitLabel: string;
   installed: boolean;
   localPath: string | null;
@@ -300,6 +306,8 @@ export interface OmlxStatus {
   baseUrl: string | null;
   activeModel: string | null;
   loadedModels: string[];
+  /** Short name of the served model, from the backend's own naming. */
+  servedModelName?: string | null;
   hardware: HardwareProfile;
   lastError: string | null;
 }

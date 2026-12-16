@@ -3,7 +3,7 @@
 
 import { call } from '../api';
 import type { AgyEffort, AgyStatus, ModelCatalogItem, OmlxStatus, Settings } from '../types';
-import { aiStatus, modelShortName, servedModel, tutorDisplayName, type AiState } from './format';
+import { aiStatus, tutorDisplayName, type AiState } from './format';
 
 export type Provider = 'omlx' | 'agy' | 'claude';
 export type CliProvider = Exclude<Provider, 'omlx'>;
@@ -252,6 +252,6 @@ export function engineSummary(engines: Engines | null, omlx: OmlxStatus | null):
   const cli = cliLabel(engines);
   if (cli) return { state: engines!.offlineMode ? 'offline' : 'ready', label: cli, title: cli };
   const ai = aiStatus(omlx);
-  const short = modelShortName(servedModel(omlx));
+  const short = omlx?.servedModelName;
   return { state: ai.state, label: ai.state === 'ready' && short ? short : ai.label, title: ai.label };
 }
