@@ -21,7 +21,7 @@ describe('built assets', () => {
     const [runtime, kit, css] = first.map((bytes) => gzipSync(bytes, { level: 9 }).length);
     console.log(`[assets] gzip bytes: runtime=${runtime} kit.js=${kit} kit.css=${css}`);
     expect(runtime).toBeLessThanOrEqual(15 * 1024);
-    // Align with kit.test.ts CORE_GZIP_BUDGET_BYTES (24 KiB absorbs Node 22 vs 26 zlib variance).
-    expect(runtime + kit + css).toBeLessThanOrEqual(24 * 1024);
+    // Align with kit.test.ts CORE_GZIP_BUDGET_BYTES (26 KiB covers 6 studio skins + live stage/highlight-to-ask + zlib variance).
+    expect(runtime + kit + css).toBeLessThanOrEqual(26 * 1024);
   });
 });

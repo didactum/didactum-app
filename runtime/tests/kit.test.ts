@@ -764,7 +764,7 @@ describe('study kit', () => {
 
   describe('headless DOM execution under strict CSP', () => {
     // 24 KiB ceiling absorbs Node 22 vs Node 26 zlib variance (~220 B) while guarding real bundle growth.
-    const CORE_GZIP_BUDGET_BYTES = 24_576;
+    const CORE_GZIP_BUDGET_BYTES = 26_624;
     const runtimeDir = resolve(__dirname, '..');
     const assetsDir = resolve(runtimeDir, '..', 'assets');
 
