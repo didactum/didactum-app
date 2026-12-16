@@ -11,6 +11,7 @@ const INIT_SQL: &str = include_str!("../migrations/001_init.sql");
 const TELEMETRY_QUEUE_SQL: &str = include_str!("../migrations/002_telemetry_queue.sql");
 const SYLLABUS_SQL: &str = include_str!("../migrations/003_syllabus.sql");
 const TELEMETRY_DIAGNOSTICS_SQL: &str = include_str!("../migrations/004_telemetry_diagnostics.sql");
+const MISCONCEPTIONS_SQL: &str = include_str!("../migrations/005_misconceptions.sql");
 
 /// Thread-safe handle to Didactum's local SQLite + FTS5 knowledge database.
 ///
@@ -136,7 +137,7 @@ fn configure_reader(conn: &Connection) -> Result<(), DbError> {
 /// commit together, so a crash or a failed statement leaves the previous version whole. A newer
 /// schema is left alone: the updater may roll back to an older build.
 fn apply_migrations(conn: &Connection) -> Result<(), DbError> {
-    let steps = [INIT_SQL, TELEMETRY_QUEUE_SQL, SYLLABUS_SQL, TELEMETRY_DIAGNOSTICS_SQL];
+    let steps = [INIT_SQL, TELEMETRY_QUEUE_SQL, SYLLABUS_SQL, TELEMETRY_DIAGNOSTICS_SQL, MISCONCEPTIONS_SQL];
     for (version, sql) in (1_i64..).zip(steps) {
         if user_version(conn)? >= version {
             continue;
