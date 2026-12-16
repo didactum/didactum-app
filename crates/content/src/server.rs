@@ -489,11 +489,10 @@ fn shared_asset(name: &str, context: &Context) -> Response {
             Some((ov.kit_js, "text/javascript; charset=utf-8"))
         } else if name == format!("kit.{ver}.css") {
             Some((ov.kit_css, "text/css; charset=utf-8"))
-        } else if let Some(bytes) = lazy_sibling(name, &ver) {
-            // A hot update that predates a sibling keeps serving the embedded one.
-            Some((Arc::new(bytes.to_vec()), "text/javascript; charset=utf-8"))
         } else {
-            None
+            // A hot update that predates a sibling keeps serving the embedded one.
+            lazy_sibling(name, &ver)
+                .map(|bytes| (Arc::new(bytes.to_vec()), "text/javascript; charset=utf-8"))
         };
         return match found {
             Some((bytes, content_type)) => Response::new(200, (*bytes).clone())
