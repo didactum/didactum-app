@@ -10,7 +10,7 @@ import { type LiveTurn, type ToolActivity, turnActive, unsavedWork } from '../li
 import { type MessageKey, t, tn, useLocale } from '../i18n';
 import type { AttachmentRecord, ChatMessage, PhoneDropSession } from '../types';
 import { Icon } from './Icons';
-import { useStageFocus } from '../lib/stageFocus';
+import { useSourceFocus, useStageFocus } from '../lib/stageFocus';
 import { notify } from './ui';
 
 interface Starter {
@@ -159,13 +159,34 @@ function Unsaved({ tools, onRetry }: { tools: ToolActivity[]; onRetry?: () => vo
   );
 }
 
-function Chip({ record, filename, onRemove }: { record: AttachmentRecord | null; filename: string; onRemove?: () => void }) {
-  return (
-    <span class={`chip ${record ? '' : 'uploading'}`}>
+function Chip({
+  record,
+  filename,
+  onOpen,
+  onRemove,
+}: {
+  record: AttachmentRecord | null;
+  filename: string;
+  onOpen?: (attachmentId: string) => void;
+  onRemove?: () => void;
+}) {
+  const body = (
+    <>
       <Icon name="file" size={13} />
       <span class="ellipsis">{filename}</span>
       {record?.pageCount ? <span class="chip-meta">{tn('count.page', record.pageCount)}</span> : null}
       {!record && <span class="chip-meta">{t('chat.reading')}</span>}
+    </>
+  );
+  return (
+    <span class={`chip ${record ? '' : 'uploading'}`}>
+      {record && onOpen ? (
+        <button type="button" class="chip-open" title={t('source.open', { name: filename })} onClick={() => onOpen(record.id)}>
+          {body}
+        </button>
+      ) : (
+        body
+      )}
       {onRemove && (
         <button type="button" aria-label={t('chat.remove', { name: filename })} onClick={onRemove}>
           <Icon name="close" size={12} />
@@ -180,8 +201,10 @@ function Message({
   onOpen,
   tutorName,
   onRetry,
+  onOpenAttachment,
 }: {
   message: ChatMessage;
+  onOpenAttachment?: (attachmentId: string) => void;
   onOpen: (id: string) => void;
   tutorName: string;
   /** Only the newest reply can be asked for again. */
@@ -193,7 +216,7 @@ function Message({
         {message.attachments.length > 0 && (
           <div class="chips">
             {message.attachments.map((a) => (
-              <Chip key={a.id} record={a} filename={a.filename} />
+              <Chip key={a.id} record={a} filename={a.filename} onOpen={onOpenAttachment} />
             ))}
           </div>
         )}
@@ -256,6 +279,8 @@ export function ChatPane(props: {
   tutorName: string;
   activeExplainer: { id: string; title: string; hint?: string } | null;
   onOpenExplainer: (id: string) => void;
+  /** Opens one of the learner's files on the Stage. */
+  onOpenAttachment?: (attachmentId: string) => void;
   /** Absent while Kiosk Mode is locked: the engine is not the learner's to configure. */
   onSetupAi?: () => void;
   /** Deep Reasoning: the model thinks before answering. Quick (off) answers sooner. */
@@ -412,6 +437,11 @@ export function ChatPane(props: {
     : stageNow?.step
       ? t('chat.stageStep', { n: stageNow.step })
       : null;
+  // The same "ask without this" rule as a lesson: the × holds until another file or page shows.
+  const sourceNow = useSourceFocus();
+  const sourceKey = sourceNow && `${sourceNow.attachmentId}:${sourceNow.page}`;
+  const source = sourceKey === unlinked ? null : sourceNow;
+  const sourcePage = source ? { attachmentId: source.attachmentId, page: source.page } : undefined;
   const slash = slashMatches(chat.draft);
   const [slashAt, setSlashAt] = useState(0);
   useEffect(() => setSlashAt(0), [chat.draft]);
@@ -423,7 +453,7 @@ export function ChatPane(props: {
   const submit = () => {
     if (!canSend && !canQueue) return;
     pinned.current = true;
-    void chat.send(chat.draft, { activeExplainerId: activeExplainer?.id, fromComposer: true });
+    void chat.send(chat.draft, { activeExplainerId: activeExplainer?.id, fromComposer: true, sourcePage });
     setUnlinked(null);
   };
 
@@ -495,8 +525,9 @@ export function ChatPane(props: {
                 key={m.id}
                 message={m}
                 onOpen={props.onOpenExplainer}
+                onOpenAttachment={props.onOpenAttachment}
                 tutorName={props.tutorName}
-                onRetry={!chat.turn && i === chat.messages.length - 1 ? () => chat.retry(activeExplainer?.id) : undefined}
+                onRetry={!chat.turn && i === chat.messages.length - 1 ? () => chat.retry(activeExplainer?.id, sourcePage) : undefined}
               />
             ))}
             {chat.turn && (
@@ -504,7 +535,7 @@ export function ChatPane(props: {
                 turn={chat.turn}
                 onOpen={props.onOpenExplainer}
                 tutorName={props.tutorName}
-                onRetry={() => chat.retry(activeExplainer?.id)}
+                onRetry={() => chat.retry(activeExplainer?.id, sourcePage)}
               />
             )}
             {chat.turn?.status === 'error' && (
@@ -514,7 +545,7 @@ export function ChatPane(props: {
                   {t('chat.failed', { tutor: props.tutorName, error: learnerError(chat.turn.error) }).trim()}
                   {/oMLX returned HTTP 40[13]\b/.test(chat.turn.error ?? '') && <> {t('chat.omlxKeyHint')}</>}
                 </p>
-                <button type="button" class="button" onClick={() => chat.retry(activeExplainer?.id)}>
+                <button type="button" class="button" onClick={() => chat.retry(activeExplainer?.id, sourcePage)}>
                   {t('common.tryAgain')}
                 </button>
               </div>
@@ -571,11 +602,36 @@ export function ChatPane(props: {
           {chat.attachments.length > 0 && (
             <div class="chips">
               {chat.attachments.map((a) => (
-                <Chip key={a.key} record={a.record} filename={a.filename} onRemove={() => chat.removeAttachment(a.key)} />
+                <Chip
+                  key={a.key}
+                  record={a.record}
+                  filename={a.filename}
+                  onOpen={props.onOpenAttachment}
+                  onRemove={() => chat.removeAttachment(a.key)}
+                />
               ))}
             </div>
           )}
-          {activeExplainer ? (
+          {source ? (
+            <p class="composer-context">
+              <Icon name="link" size={12} />
+              <span class="ellipsis">
+                {t('chat.askingAt', { title: source.filename, at: t('chat.stagePage', { n: source.page }) })}
+              </span>
+              <button
+                type="button"
+                class="context-clear"
+                aria-label={t('chat.unlink', { title: source.filename })}
+                title={t('chat.unlink', { title: source.filename })}
+                onClick={() => {
+                  setUnlinked(sourceKey);
+                  input.current?.focus();
+                }}
+              >
+                <Icon name="close" size={11} />
+              </button>
+            </p>
+          ) : activeExplainer ? (
             <p class="composer-context">
               <Icon name="link" size={12} />
               <span class="ellipsis">

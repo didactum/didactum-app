@@ -289,6 +289,8 @@ describe('zero-click PhoneDrop auto-send in App', () => {
           return [];
         case 'create_conversation':
           return conv;
+        case 'open_attachment_showing':
+          return { attachment: phoneAttachment, kind: 'image', pages: [''], pageImageBase: null };
         case 'send_chat_message':
           return {
             userMessage: {
