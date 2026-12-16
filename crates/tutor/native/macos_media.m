@@ -307,6 +307,37 @@ int32_t didactum_normalize_image_to_jpeg(
     }
 }
 
+// One page as an RGB JPEG (150 dpi, 2048 px cap), for the on-screen document viewer.
+int32_t didactum_render_pdf_page(
+    const uint8_t *data,
+    size_t len,
+    uint32_t page_index,
+    char **out_base64
+) {
+    if (data == NULL || len == 0 || out_base64 == NULL) {
+        return -1;
+    }
+    *out_base64 = NULL;
+
+    @autoreleasepool {
+        PDFDocument *doc = [[PDFDocument alloc] initWithData:[NSData dataWithBytes:data length:len]];
+        if (doc == nil || (NSUInteger)page_index >= [doc pageCount]) {
+            return -2;
+        }
+        CGImageRef image = didactum_rasterize_pdf_page([doc pageAtIndex:page_index], 150.0, 2048.0);
+        if (image == NULL) {
+            return -3;
+        }
+        NSData *jpeg = didactum_encode_cgimage_to_rgb_jpeg(image, 0.82);
+        CGImageRelease(image);
+        const char *b64 = [[jpeg base64EncodedStringWithOptions:0] UTF8String];
+        if (b64 == NULL || (*out_base64 = strdup(b64)) == NULL) {
+            return -4;
+        }
+        return 0;
+    }
+}
+
 int32_t didactum_extract_pdf(
     const uint8_t *data,
     size_t len,

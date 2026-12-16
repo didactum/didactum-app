@@ -5,6 +5,7 @@ import { notify } from '../components/ui';
 import { stageFocusFor } from '../lib/stageFocus';
 import { attachmentProblem, mimeTypeOf, toBase64 } from '../lib/files';
 import { type LiveTurn, newTurn, normalizeTutorEvent, reduceTurn, type TutorEvent, turnActive } from '../lib/stream';
+import type { SourcePage } from '../lib/stageFocus';
 import type { AttachmentRecord, ChatMessage, Conversation } from '../types';
 
 export interface PendingAttachment {
@@ -20,6 +21,7 @@ export interface QueuedFollowUp {
   attach?: AttachmentRecord[];
   castDeckMode?: boolean;
   diagnostic?: string;
+  sourcePage?: SourcePage;
 }
 
 interface SendOptions {
@@ -30,6 +32,8 @@ interface SendOptions {
   castDeckMode?: boolean;
   /** Sent with the turn, never shown: the page error behind an Auto-Fix request. */
   diagnostic?: string;
+  /** The page on the Stage: the tutor reads it with this turn. */
+  sourcePage?: SourcePage;
 }
 
 const SETTLE_TRIES = 6;
@@ -193,6 +197,7 @@ export function useChat(_tutorName = t('ai.tutor')) {
       attach: item.attach,
       castDeckMode: item.castDeckMode,
       diagnostic: item.diagnostic,
+      sourcePage: item.sourcePage,
     });
     return true;
   }, []);
@@ -339,6 +344,7 @@ export function useChat(_tutorName = t('ai.tutor')) {
           attach: ready,
           castDeckMode: options.castDeckMode,
           diagnostic: options.diagnostic,
+          sourcePage: options.sourcePage,
         };
         queuedRef.current = next;
         setQueued(next);
@@ -381,6 +387,7 @@ export function useChat(_tutorName = t('ai.tutor')) {
           ...(options.castDeckMode ? { castDeckMode: true } : {}),
           ...(options.diagnostic ? { diagnostic: options.diagnostic } : {}),
           ...(stageFocus ? { stageFocus } : {}),
+          ...(options.sourcePage ? { sourcePage: options.sourcePage } : {}),
         });
         setMessages((all) => ({
           ...all,
@@ -396,7 +403,7 @@ export function useChat(_tutorName = t('ai.tutor')) {
 
   /** Asks the last question again, with its attachments. */
   const retry = useCallback(
-    (activeExplainerId?: string | null) => {
+    (activeExplainerId?: string | null, sourcePage?: SourcePage) => {
       const id = activeRef.current;
       const last = id ? [...(messages[id] ?? [])].reverse().find((m) => m.role === 'user') : undefined;
       if (!id || !last) return;
@@ -404,7 +411,7 @@ export function useChat(_tutorName = t('ai.tutor')) {
       if (last.id.startsWith('local-')) {
         setMessages((all) => ({ ...all, [id]: (all[id] ?? []).filter((m) => m.id !== last.id) }));
       }
-      void send(last.content, { activeExplainerId, attach: last.attachments });
+      void send(last.content, { activeExplainerId, attach: last.attachments, sourcePage });
     },
     [messages, send],
   );

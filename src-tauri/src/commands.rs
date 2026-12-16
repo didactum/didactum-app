@@ -171,6 +171,7 @@ pub async fn dispatch_command(
         "delete_conversation" => cmd_delete_conversation(state, args),
         "list_messages" => cmd_list_messages(state, args),
         "upload_attachment" => cmd_upload_attachment(state, args).await,
+        "open_attachment_showing" => cmd_open_attachment_showing(state, args).await,
         "phone_drop_start" => cmd_phone_drop_start(state, args).await,
         "phone_drop_stop" => cmd_phone_drop_stop(state),
         "ingest_airdrop_file" => {
@@ -2631,6 +2632,148 @@ pub(crate) async fn store_attachment_record(
     Ok(record)
 }
 
+/// Opens a stored file on the Stage: the text of each page, and where its page images are served.
+async fn cmd_open_attachment_showing(
+    state: &Arc<AppState>,
+    args: Value,
+) -> Result<Value, ApiError> {
+    let id = req_str(&args, "attachmentId")?;
+    let record = state.db().get_attachment(id)?;
+    let kind = attachment_kind(&record);
+    let (blob_id, filename) = record
+        .storage_path
+        .strip_prefix("attachments/")
+        .and_then(|rest| rest.split_once('/'))
+        .ok_or_else(|| ApiError::not_found("That file is no longer stored."))?;
+    let (blobs, blob_id, fname) = (state.blobs(), blob_id.to_string(), filename.to_string());
+    let extracted = record.extracted_text.clone().unwrap_or_default();
+    let (pages, images, blob_id) = tokio::task::spawn_blocking(move || {
+        let blob = blobs.read_attachment(&blob_id, &fname)?;
+        let (pages, images) = source_pages(kind, &blob.bytes, extracted);
+        Ok::<_, content::ContentError>((pages, images, blob_id))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("file open task failed: {e}")))?
+    .map_err(content_error_to_api)?;
+
+    state.showings.set_page_renderer(Arc::new(render_source_page));
+    // Tokens are keyed by the blob, which is what the server reads.
+    let shown = state.showings.issue_attachment(&blob_id, filename, pages);
+    let page_image_base =
+        images.then(|| format!("{}/a/{}/p/", state.content_origin, shown.token));
+    Ok(json!({
+        "attachment": record,
+        "kind": match kind {
+            AttachmentKind::Pdf => "pdf",
+            AttachmentKind::Image => "image",
+            AttachmentKind::Text => "text",
+        },
+        "pages": shown.pages.as_ref(),
+        "pageImageBase": page_image_base,
+    }))
+}
+
+/// Longest document the Stage pages through.
+const SOURCE_MAX_PAGES: u32 = 300;
+/// A text file or Word document breaks into pages of about one screen.
+const SOURCE_PAGE_LINES: usize = 60;
+const SOURCE_PAGE_CHARS: usize = 3500;
+
+fn paginate_text(text: &str) -> Vec<String> {
+    let mut pages = Vec::new();
+    let (mut page, mut lines, mut chars) = (String::new(), 0, 0);
+    for line in text.split_inclusive('\n') {
+        let length = line.chars().count();
+        if lines > 0 && (lines >= SOURCE_PAGE_LINES || chars + length > SOURCE_PAGE_CHARS) {
+            pages.push(std::mem::take(&mut page));
+            (lines, chars) = (0, 0);
+        }
+        page.push_str(line);
+        lines += 1;
+        chars += length;
+    }
+    pages.push(page);
+    pages
+}
+
+/// Each page's text, and whether the pages also have images.
+fn source_pages(kind: AttachmentKind, bytes: &[u8], extracted: String) -> (Vec<String>, bool) {
+    match kind {
+        AttachmentKind::Text => (paginate_text(&extracted), false),
+        AttachmentKind::Image => (vec![extracted], true),
+        AttachmentKind::Pdf => match tutor::extract_pdf(bytes, SOURCE_MAX_PAGES, 6) {
+            Ok(pdf) if pdf.page_count > 0 => {
+                let count = pdf.page_count.min(i64::from(SOURCE_MAX_PAGES));
+                let mut pages = vec![String::new(); usize::try_from(count).unwrap_or(1)];
+                for page in pdf.pages {
+                    let slot = usize::try_from(page.page - 1).ok();
+                    if let Some(slot) = slot.and_then(|i| pages.get_mut(i)) {
+                        *slot = page.text;
+                    }
+                }
+                (pages, true)
+            }
+            _ => (vec![extracted], false),
+        },
+    }
+}
+
+fn render_source_page(filename: &str, bytes: &[u8], page: u32) -> Option<Vec<u8>> {
+    if filename.to_ascii_lowercase().ends_with(".pdf") || bytes.starts_with(b"%PDF-") {
+        tutor::render_pdf_page(bytes, page).ok()
+    } else if page == 1 {
+        tutor::normalize_image_to_jpeg(bytes, 2048).ok()
+    } else {
+        None
+    }
+}
+
+/// The page the learner has on the Stage, as an attachment of this turn only. The text and image
+/// are read from the stored file, so the tutor sees the page itself (handwriting included).
+async fn source_page_attachment(state: &Arc<AppState>, source: &Value) -> Option<ProcessedAttachment> {
+    let id = source.get("attachmentId")?.as_str()?;
+    let number = u32::try_from(source.get("page")?.as_u64()?).ok().filter(|p| *p > 0)?;
+    let record = state.db().get_attachment(id).ok()?;
+    let kind = attachment_kind(&record);
+    let (blob_id, fname) = record.storage_path.strip_prefix("attachments/")?.split_once('/')?;
+    let (blobs, blob_id, fname) = (state.blobs(), blob_id.to_string(), fname.to_string());
+    let extracted = record.extracted_text.clone().unwrap_or_default();
+    let shown = state.showings.attachment(&blob_id).map(|s| s.pages);
+    let (text, image, total) = tokio::task::spawn_blocking(move || {
+        let blob = blobs.read_attachment(&blob_id, &fname).ok()?;
+        let pages = shown.unwrap_or_else(|| Arc::new(source_pages(kind, &blob.bytes, extracted).0));
+        let text = pages.get(number as usize - 1)?.clone();
+        let image = match kind {
+            AttachmentKind::Text => None,
+            _ => render_source_page(&fname, &blob.bytes, number),
+        };
+        Some((text, image, pages.len()))
+    })
+    .await
+    .ok()
+    .flatten()?;
+
+    let image_data_uris = image
+        .map(|jpeg| {
+            use base64::Engine as _;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg);
+            vec![format!("data:image/jpeg;base64,{b64}")]
+        })
+        .unwrap_or_default();
+    let filename = format!("{} (page {number} of {total}, open on screen)", record.filename);
+    Some(ProcessedAttachment {
+        filename,
+        mime_type: record.mime_type,
+        kind,
+        sha256: record.sha256,
+        byte_size: record.byte_size.max(0) as usize,
+        extracted_text: (!text.trim().is_empty()).then_some(text),
+        page_count: None,
+        image_data_uris,
+        normalized_bytes: None,
+    })
+}
+
 async fn cmd_phone_drop_start(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     if state.kiosk.is_active() && !state.kiosk.allow_airdrop() {
         return Err(ApiError::new(
@@ -2871,6 +3014,9 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         } else {
             format!("{note}\n\n{turn_user_text}")
         };
+    }
+    if let Some(source) = args.get("sourcePage").filter(|v| !v.is_null()) {
+        processed_attachments.extend(source_page_attachment(state, source).await);
     }
     if let Some(note) = diagnostic_note(opt_str(&args, "diagnostic")) {
         turn_user_text = format!("{note}\n\n{turn_user_text}");
@@ -3745,14 +3891,9 @@ async fn build_processed_attachments(
     out
 }
 
-async fn processed_attachment_for(
-    state: &Arc<AppState>,
-    blobs: &Arc<content::BlobStore>,
-    rec: &protocol::AttachmentRecord,
-    mut image_data_uris: Vec<String>,
-) -> ProcessedAttachment {
+fn attachment_kind(rec: &protocol::AttachmentRecord) -> AttachmentKind {
     let lower_name = rec.filename.to_ascii_lowercase();
-    let kind = if rec.mime_type == "application/pdf" || lower_name.ends_with(".pdf") {
+    if rec.mime_type == "application/pdf" || lower_name.ends_with(".pdf") {
         AttachmentKind::Pdf
     } else if rec.mime_type.starts_with("image/")
         || lower_name.ends_with(".heic")
@@ -3765,7 +3906,16 @@ async fn processed_attachment_for(
         AttachmentKind::Image
     } else {
         AttachmentKind::Text
-    };
+    }
+}
+
+async fn processed_attachment_for(
+    state: &Arc<AppState>,
+    blobs: &Arc<content::BlobStore>,
+    rec: &protocol::AttachmentRecord,
+    mut image_data_uris: Vec<String>,
+) -> ProcessedAttachment {
+    let kind = attachment_kind(rec);
 
     let mut extracted_text = rec.extracted_text.clone();
     let needs_recovery = |uris: &[String], text: &Option<String>| {
@@ -4723,6 +4873,19 @@ pub async fn upload_attachment(
 }
 
 #[tauri::command]
+pub async fn open_attachment_showing(
+    state: State<'_, Arc<AppState>>,
+    attachment_id: String,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "open_attachment_showing",
+        json!({ "attachmentId": attachment_id }),
+    )
+    .await
+}
+
+#[tauri::command]
 pub async fn telemetry_record_explainer(
     state: State<'_, Arc<AppState>>,
     explainer_kind: String,
@@ -4817,12 +4980,17 @@ pub async fn share_app_via_airdrop(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn send_chat_message(
     state: State<'_, Arc<AppState>>,
     conversation_id: String,
     content: String,
     attachment_ids: Option<Vec<String>>,
     active_explainer_id: Option<String>,
+    cast_deck_mode: Option<bool>,
+    diagnostic: Option<String>,
+    stage_focus: Option<String>,
+    source_page: Option<Value>,
 ) -> Result<Value, ApiError> {
     dispatch_command(
         &state,
@@ -4832,6 +5000,10 @@ pub async fn send_chat_message(
             "content": content,
             "attachmentIds": attachment_ids,
             "activeExplainerId": active_explainer_id,
+            "castDeckMode": cast_deck_mode,
+            "diagnostic": diagnostic,
+            "stageFocus": stage_focus,
+            "sourcePage": source_page,
         }),
     )
     .await

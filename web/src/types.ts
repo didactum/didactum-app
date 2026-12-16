@@ -277,6 +277,15 @@ export interface AttachmentRecord {
   createdAt: number;
 }
 
+export interface SourceShowing {
+  attachment: AttachmentRecord;
+  kind: 'pdf' | 'image' | 'text';
+  /** Each page's text, in order. */
+  pages: string[];
+  /** Page `n` is the image at this address followed by `n`; absent when there is only text. */
+  pageImageBase: string | null;
+}
+
 export interface ChatMessage {
   id: string;
   conversationId: string;

@@ -397,6 +397,7 @@ fn respond(request: &Request, context: &Context) -> Response {
 
     match segments.as_slice() {
         [root, name] if *root == asset_root => shared_asset(name, context),
+        ["a", token, "p", page] => attachment_page(context, token, page),
         ["s", token, "v", version, rest @ ..] => {
             let Some(showing) = context
                 .registry
@@ -537,6 +538,42 @@ fn shared_asset(name: &str, context: &Context) -> Response {
             .with("Content-Security-Policy", fallback_sandbox_csp(app_origins)),
         None => Response::error(404, app_origins),
     }
+}
+
+/// One page of an open student file as an image. The stored bytes are never served as they are,
+/// and a renderer's output goes out only as a raster image type.
+fn attachment_page(context: &Context, token: &str, page: &str) -> Response {
+    let origins = &context.app_origins;
+    let missing = || Response::error(404, origins);
+    let (Some(shown), Some(render)) = (
+        context.registry.resolve_attachment(token),
+        context.registry.page_renderer(),
+    ) else {
+        return missing();
+    };
+    let Some(page) = page.parse::<u32>().ok().filter(|p| *p > 0) else {
+        return missing();
+    };
+    let Ok(blob) = context
+        .store
+        .get()
+        .read_attachment(&shown.blob_id, &shown.filename)
+    else {
+        return missing();
+    };
+    let Some(image) = render(&shown.filename, &blob.bytes, page) else {
+        return missing();
+    };
+    let content_type = match image.as_slice() {
+        [0xFF, 0xD8, 0xFF, ..] => "image/jpeg",
+        [0x89, b'P', b'N', b'G', ..] => "image/png",
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => "image/webp",
+        _ => return missing(),
+    };
+    Response::new(200, image)
+        .with("Content-Type", content_type)
+        .with("Cache-Control", "private, max-age=3600")
+        .with("Content-Security-Policy", fallback_sandbox_csp(origins))
 }
 
 fn explainer_file(

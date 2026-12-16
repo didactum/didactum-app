@@ -3228,3 +3228,62 @@ button.studio-row:hover:not(:disabled) {
   box-shadow: none;
 }
 
+
+/* A learner's own file on the Stage. */
+.source-prev svg {
+  transform: scaleX(-1);
+}
+[dir='rtl'] .source-prev svg {
+  transform: none;
+}
+[dir='rtl'] .source-next svg {
+  transform: scaleX(-1);
+}
+.source-count {
+  color: var(--ink-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.source-page {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+.source-page img {
+  display: block;
+  width: 100%;
+  max-width: 900px;
+  height: auto;
+  margin-inline: auto;
+}
+.source-page pre {
+  max-width: 900px;
+  margin: 0 auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.source-desk {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-block: 8px 12px;
+}
+.source-desk textarea {
+  resize: vertical;
+  max-height: 40vh;
+}
+.source-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.chip button.chip-open {
+  display: inline-flex;
+  align-items: center;
+  gap: inherit;
+  min-width: 0;
+  color: inherit;
+}

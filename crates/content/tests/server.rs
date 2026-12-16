@@ -256,3 +256,29 @@ async fn serves_ranges_and_blocks_traversal() {
     assert_eq!(get(port, &format!("{base}/media/")).await.status, 404);
     assert_eq!(get(port, "/s/not-a-token/v/2/").await.status, 404);
 }
+
+#[tokio::test]
+async fn an_open_file_serves_page_images_only_by_its_token() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = BlobStore::open(tmp.path().join("store")).unwrap().with_keep_free(0);
+    store.write_attachment("blob1", "page.svg", b"<svg onload=alert(1)>").unwrap();
+    let mut server = ContentServerHandle::spawn(Arc::new(store), Vec::new()).await.unwrap();
+    let port = server.port;
+    // Page 1 renders to a JPEG; page 2 hands the stored bytes straight back.
+    server.registry.set_page_renderer(Arc::new(|_: &str, bytes: &[u8], page: u32| match page {
+        1 => Some(vec![0xFF, 0xD8, 0xFF, 0xD9]),
+        2 => Some(bytes.to_vec()),
+        _ => None,
+    }));
+    let token = server.registry.issue_attachment("blob1", "page.svg", vec![String::new()]).token;
+
+    let page = get(port, &format!("/a/{token}/p/1")).await;
+    assert_eq!((page.status, page.header("content-type")), (200, Some("image/jpeg")));
+    assert_eq!(get(port, &format!("/a/{token}/p/2")).await.status, 404, "never a non-raster body");
+    assert_eq!(get(port, &format!("/a/{token}/p/0")).await.status, 404);
+    assert_eq!(get(port, "/a/guess/p/1").await.status, 404);
+
+    server.registry.revoke_all();
+    assert_eq!(get(port, &format!("/a/{token}/p/1")).await.status, 404);
+    server.shutdown().await;
+}
