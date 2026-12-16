@@ -4974,6 +4974,7 @@ pub async fn share_app_via_airdrop(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn send_chat_message(
     state: State<'_, Arc<AppState>>,
     conversation_id: String,
