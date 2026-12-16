@@ -477,11 +477,27 @@ impl TutorHost for AppTutorHost {
                     None
                 }
             };
+            let active_misconceptions = match self.profile.db.list_open_misconceptions(None) {
+                Ok(open) => open
+                    .into_iter()
+                    .map(|m| tutor::ActiveMisconception {
+                        concept: m.concept,
+                        wrong_belief: m.wrong_belief,
+                        correction: m.correction,
+                        hits: m.hits,
+                    })
+                    .collect(),
+                Err(err) => {
+                    tracing::warn!(error = %err, "could not read open misconceptions");
+                    Vec::new()
+                }
+            };
             Ok(LibraryOutline {
                 subjects,
                 recent_explainers,
                 stats,
                 syllabus,
+                active_misconceptions,
             })
         })
     }
@@ -1244,6 +1260,12 @@ impl TutorHost for AppTutorHost {
                 .db
                 .log_mastery(&req.explainer_id, req.mastery_score)
                 .map_err(|e| TutorError::Host(e.to_string()))?;
+            for note in &req.misconceptions {
+                self.profile
+                    .db
+                    .record_misconception(&req.explainer_id, &note.concept, &note.wrong_belief, &note.correction)
+                    .map_err(|e| TutorError::Host(e.to_string()))?;
+            }
             let detail = self
                 .profile
                 .db

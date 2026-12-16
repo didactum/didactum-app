@@ -44,6 +44,7 @@ pub use skills::{
     MAX_HOT_SKILL_INSTRUCTIONS_CHARS,
 };
 pub use tools::{
+    ActiveMisconception, MisconceptionNote,
     compile_flashcards_html, compile_quiz_html, compile_slideshow_html, execute_load_skill,
     execute_load_skill_with_registry,
     parse_create_slideshow_args, resolve_slide_patch, slide_patch_target, tutor_tool_definitions,
