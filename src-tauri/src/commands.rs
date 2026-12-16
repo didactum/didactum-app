@@ -2606,14 +2606,15 @@ pub(crate) async fn store_attachment_record(
 
     let fname_for_proc = safe_filename.clone();
     let mime_for_proc = mime_type.clone();
-    let processed = tokio::task::spawn_blocking(move || {
-        tutor::process_attachment(&fname_for_proc, &mime_for_proc, &raw_bytes)
+    let (processed, pages) = tokio::task::spawn_blocking(move || {
+        tutor::process_attachment_pages(&fname_for_proc, &mime_for_proc, &raw_bytes)
     })
     .await
     .map_err(|e| ApiError::internal(format!("attachment processing task failed: {e}")))?
     .map_err(|e| ApiError::bad_request(e.to_string()))?;
 
     let storage_path = format!("attachments/{blob_id}/{safe_filename}");
+    let record_name = safe_filename.clone();
     let record = state.db().save_attachment(SaveAttachmentInput {
         conversation_id,
         message_id: None,
@@ -2625,6 +2626,11 @@ pub(crate) async fn store_attachment_record(
         extracted_text: processed.extracted_text,
         page_count: processed.page_count,
     })?;
+
+    // A PDF read in full keeps its page text for the Stage, so opening it parses nothing again.
+    if !pages.is_empty() {
+        state.showings.issue_attachment(&blob_id, &record_name, pages);
+    }
 
     if !processed.image_data_uris.is_empty() {
         let mut cache = state
@@ -2652,7 +2658,12 @@ async fn cmd_open_attachment_showing(
         .ok_or_else(|| ApiError::not_found("That file is no longer stored."))?;
     let (blobs, blob_id, fname) = (state.blobs(), blob_id.to_string(), filename.to_string());
     let extracted = record.extracted_text.clone().unwrap_or_default();
+    // A file already shown keeps its page text: reopening reads and parses nothing.
+    let known = state.showings.attachment(&blob_id).map(|shown| shown.pages);
     let (pages, images, blob_id) = tokio::task::spawn_blocking(move || {
+        if let Some(pages) = known {
+            return Ok((pages.as_ref().clone(), !matches!(kind, AttachmentKind::Text), blob_id));
+        }
         let blob = blobs.read_attachment(&blob_id, &fname)?;
         let (pages, images) = source_pages(kind, &blob.bytes, extracted);
         Ok::<_, content::ContentError>((pages, images, blob_id))
@@ -2744,13 +2755,23 @@ async fn source_page_attachment(state: &Arc<AppState>, source: &Value) -> Option
     let (blobs, blob_id, fname) = (state.blobs(), blob_id.to_string(), fname.to_string());
     let extracted = record.extracted_text.clone().unwrap_or_default();
     let shown = state.showings.attachment(&blob_id).map(|s| s.pages);
+    let registry = Arc::clone(&state.showings);
     let (text, image, total) = tokio::task::spawn_blocking(move || {
-        let blob = blobs.read_attachment(&blob_id, &fname).ok()?;
-        let pages = shown.unwrap_or_else(|| Arc::new(source_pages(kind, &blob.bytes, extracted).0));
+        let pages = match shown {
+            Some(pages) => pages,
+            None => {
+                let blob = blobs.read_attachment(&blob_id, &fname).ok()?;
+                Arc::new(source_pages(kind, &blob.bytes, extracted).0)
+            }
+        };
         let text = pages.get(number as usize - 1)?.clone();
+        // The page image the Stage already fetched is the one the tutor sees.
         let image = match kind {
             AttachmentKind::Text => None,
-            _ => render_source_page(&fname, &blob.bytes, number),
+            _ => registry.render_page(&blob_id, number, || {
+                let blob = blobs.read_attachment(&blob_id, &fname).ok()?;
+                render_source_page(&fname, &blob.bytes, number)
+            }),
         };
         Some((text, image, pages.len()))
     })
@@ -2761,7 +2782,7 @@ async fn source_page_attachment(state: &Arc<AppState>, source: &Value) -> Option
     let image_data_uris = image
         .map(|jpeg| {
             use base64::Engine as _;
-            let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg);
+            let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg.as_slice());
             vec![format!("data:image/jpeg;base64,{b64}")]
         })
         .unwrap_or_default();

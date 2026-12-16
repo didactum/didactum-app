@@ -554,14 +554,11 @@ fn attachment_page(context: &Context, token: &str, page: &str) -> Response {
     let Some(page) = page.parse::<u32>().ok().filter(|p| *p > 0) else {
         return missing();
     };
-    let Ok(blob) = context
-        .store
-        .get()
-        .read_attachment(&shown.blob_id, &shown.filename)
-    else {
-        return missing();
-    };
-    let Some(image) = render(&shown.filename, &blob.bytes, page) else {
+    let store = context.store.get();
+    let Some(image) = context.registry.render_page(&shown.blob_id, page, || {
+        let blob = store.read_attachment(&shown.blob_id, &shown.filename).ok()?;
+        render(&shown.filename, &blob.bytes, page)
+    }) else {
         return missing();
     };
     let content_type = match image.as_slice() {
@@ -570,7 +567,7 @@ fn attachment_page(context: &Context, token: &str, page: &str) -> Response {
         [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => "image/webp",
         _ => return missing(),
     };
-    Response::new(200, image)
+    Response::new(200, image.to_vec())
         .with("Content-Type", content_type)
         .with("Cache-Control", "private, max-age=3600")
         .with("Content-Security-Policy", fallback_sandbox_csp(origins))

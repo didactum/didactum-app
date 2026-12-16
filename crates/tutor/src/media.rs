@@ -75,7 +75,6 @@ pub struct PdfExtraction {
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod macos_ffi {
-    use base64::Engine as _;
     use std::ffi::{c_char, c_void, CStr};
 
     use std::ffi::CString;
@@ -103,7 +102,8 @@ mod macos_ffi {
             data: *const u8,
             len: usize,
             page_index: u32,
-            out_base64: *mut *mut c_char,
+            out_ptr: *mut *mut u8,
+            out_len: *mut usize,
         ) -> i32;
         fn didactum_ocr_image(data: *const u8, len: usize, out_utf8: *mut *mut c_char) -> i32;
 
@@ -260,19 +260,21 @@ mod macos_ffi {
             .checked_sub(1)
             .filter(|_| !bytes.is_empty())
             .ok_or_else(|| TutorError::Media("no such PDF page".to_string()))?;
-        let mut out: *mut c_char = std::ptr::null_mut();
-        // SAFETY: `bytes` is a valid slice; `out` receives a `malloc`ed NUL-terminated string,
+        let mut out: *mut u8 = std::ptr::null_mut();
+        let mut out_len: usize = 0;
+        // SAFETY: `bytes` is a valid slice; `out` receives a `malloc`ed buffer of `out_len` bytes,
         // freed below with `didactum_free_buf`.
-        let rc = unsafe { didactum_render_pdf_page(bytes.as_ptr(), bytes.len(), index, &mut out) };
+        let rc = unsafe {
+            didactum_render_pdf_page(bytes.as_ptr(), bytes.len(), index, &mut out, &mut out_len)
+        };
         if rc != 0 || out.is_null() {
             return Err(TutorError::Media(format!("PDF page render failed (rc={rc})")));
         }
-        // SAFETY: `out` is a valid NUL-terminated C string from the call above.
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(unsafe { CStr::from_ptr(out) }.to_bytes());
+        // SAFETY: `out` points to `out_len` initialised bytes from the call above.
+        let jpeg = unsafe { std::slice::from_raw_parts(out, out_len) }.to_vec();
         // SAFETY: freeing the buffer allocated by `didactum_render_pdf_page`.
         unsafe { didactum_free_buf(out.cast()) };
-        decoded.map_err(|e| TutorError::Media(format!("PDF page encoding error: {e}")))
+        Ok(jpeg)
     }
 
     pub fn extract_pdf(
@@ -600,6 +602,7 @@ pub fn extract_pdf(
     max_pages: u32,
     max_ocr_pages: u32,
 ) -> Result<PdfExtraction, TutorError> {
+    PDF_EXTRACTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(target_os = "macos")]
     {
         macos_ffi::extract_pdf(bytes, max_pages, max_ocr_pages)
@@ -671,6 +674,30 @@ pub fn process_attachment(
     filename: &str,
     mime_type: &str,
     bytes: &[u8],
+) -> Result<ProcessedAttachment, TutorError> {
+    process_attachment_pages(filename, mime_type, bytes).map(|(processed, _)| processed)
+}
+
+/// How many times a PDF has been parsed in this process.
+pub static PDF_EXTRACTIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// [`process_attachment`], plus the text of each page when the file is a PDF read in full
+/// (empty otherwise), so the document viewer never parses the same file again.
+pub fn process_attachment_pages(
+    filename: &str,
+    mime_type: &str,
+    bytes: &[u8],
+) -> Result<(ProcessedAttachment, Vec<String>), TutorError> {
+    let mut pages = Vec::new();
+    let processed = process_attachment_into(filename, mime_type, bytes, &mut pages)?;
+    Ok((processed, pages))
+}
+
+fn process_attachment_into(
+    filename: &str,
+    mime_type: &str,
+    bytes: &[u8],
+    pages_out: &mut Vec<String>,
 ) -> Result<ProcessedAttachment, TutorError> {
     if bytes.is_empty() {
         return Err(TutorError::InvalidInput(format!(
@@ -762,6 +789,15 @@ pub fn process_attachment(
         }
         AttachmentKind::Pdf => {
             let extracted = extract_pdf(bytes, DEFAULT_PDF_MAX_PAGES, DEFAULT_PDF_MAX_OCR_PAGES)?;
+            if extracted.page_count > 0 && extracted.page_count <= i64::from(DEFAULT_PDF_MAX_PAGES) {
+                let mut pages = vec![String::new(); extracted.page_count as usize];
+                for page in &extracted.pages {
+                    if let Some(slot) = usize::try_from(page.page - 1).ok().and_then(|i| pages.get_mut(i)) {
+                        slot.clone_from(&page.text);
+                    }
+                }
+                *pages_out = pages;
+            }
             let text = if extracted.text.trim().is_empty() {
                 None
             } else {

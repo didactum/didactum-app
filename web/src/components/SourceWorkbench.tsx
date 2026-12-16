@@ -42,6 +42,15 @@ export function SourceWorkbench(props: {
     setImageFailed(false);
   }, [scratchKey]);
 
+  // The neighbours load while this page is read, so a flip lands on a cached image.
+  const imageBase = shown?.pageImageBase;
+  useEffect(() => {
+    if (!imageBase) return;
+    for (const n of [page + 1, page - 1]) {
+      if (n >= 1 && n <= total) new Image().src = `${imageBase}${n}`;
+    }
+  }, [imageBase, page, total]);
+
   const filename = shown?.attachment.filename;
   useEffect(() => {
     if (filename) setSourceFocus({ attachmentId, page, filename, pages: total });

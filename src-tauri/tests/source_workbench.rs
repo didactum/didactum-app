@@ -111,3 +111,103 @@ async fn a_stored_file_opens_in_pages_and_the_tutor_reads_the_page_in_view() {
     drop(state);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+fn two_page_pdf() -> Vec<u8> {
+    let stream = |text: &str| format!("BT /F1 18 Tf 72 720 Td ({text}) Tj ET\n");
+    let (a, b) = (stream("first-page"), stream("second-page"));
+    let objects = [
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+        "2 0 obj\n<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>\nendobj\n".to_string(),
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>\nendobj\n".to_string(),
+        format!("4 0 obj\n<< /Length {} >>\nstream\n{a}endstream\nendobj\n", a.len()),
+        "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_string(),
+        "6 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 7 0 R >>\nendobj\n".to_string(),
+        format!("7 0 obj\n<< /Length {} >>\nstream\n{b}endstream\nendobj\n", b.len()),
+    ];
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for object in &objects {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(object.as_bytes());
+    }
+    let xref = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    for offset in offsets {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).as_bytes(),
+    );
+    pdf
+}
+
+async fn http_status(origin: &str, path: &str) -> String {
+    let host = origin.trim_start_matches("http://");
+    let mut sock = tokio::net::TcpStream::connect(host).await.unwrap();
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    sock.write_all(request.as_bytes()).await.unwrap();
+    let mut reply = Vec::new();
+    sock.read_to_end(&mut reply).await.unwrap();
+    String::from_utf8_lossy(&reply[..reply.len().min(40)]).into_owned()
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_pdf_is_parsed_once_however_it_is_opened_flipped_and_asked_about() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (url, mut asked) = omlx().await;
+    let dir = std::env::temp_dir().join(format!("didactum-source-{}", uuid::Uuid::new_v4().simple()));
+    let state = Arc::new(
+        AppState::init(AppStateConfig {
+            data_dir: dir.clone(),
+            extra_app_origins: Vec::new(),
+            external_omlx_url: Some(url),
+            external_omlx_api_key: None,
+            omlx_binary_override: None,
+        })
+        .await
+        .unwrap(),
+    );
+    let run = |cmd: &'static str, args: Value| {
+        let state = Arc::clone(&state);
+        async move { dispatch_command(&state, cmd, args).await.unwrap() }
+    };
+    run("update_settings", json!({ "activeModel": "mock" })).await;
+    let before = tutor::PDF_EXTRACTIONS.load(Relaxed);
+    let record = run(
+        "upload_attachment",
+        json!({
+            "filename": "two.pdf",
+            "mimeType": "application/pdf",
+            "dataBase64": base64::engine::general_purpose::STANDARD.encode(two_page_pdf()),
+        }),
+    )
+    .await;
+    assert_eq!(tutor::PDF_EXTRACTIONS.load(Relaxed), before + 1, "storing reads the PDF once");
+
+    for _ in 0..2 {
+        let shown = run("open_attachment_showing", json!({ "attachmentId": record["id"] })).await;
+        assert!(shown["pages"][1].as_str().unwrap().contains("second-page"));
+        let base = shown["pageImageBase"].as_str().unwrap().to_string();
+        let (origin, path) = base.split_at(base.find("/a/").unwrap());
+        for page in [1, 2, 1] {
+            assert!(http_status(origin, &format!("{path}{page}")).await.contains(" 200 "));
+        }
+    }
+    let conversation = run("create_conversation", json!({})).await;
+    run(
+        "send_chat_message",
+        json!({
+            "conversationId": conversation["id"],
+            "content": "Help me with page 2.",
+            "sourcePage": { "attachmentId": record["id"], "page": 2 },
+        }),
+    )
+    .await;
+    let request = tokio::time::timeout(Duration::from_secs(10), asked.recv()).await.unwrap().unwrap();
+    assert!(request.contains("second-page"));
+    assert_eq!(tutor::PDF_EXTRACTIONS.load(Relaxed), before + 1, "open, flip and ask parse nothing again");
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
