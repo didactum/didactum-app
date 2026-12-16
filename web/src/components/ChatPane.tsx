@@ -9,6 +9,7 @@ import { type LiveTurn, type ToolActivity, turnActive, unsavedWork } from '../li
 import { type MessageKey, t, tn, useLocale } from '../i18n';
 import type { AttachmentRecord, ChatMessage, PhoneDropSession } from '../types';
 import { Icon } from './Icons';
+import { useStageFocus } from '../lib/stageFocus';
 import { notify } from './ui';
 
 interface Starter {
@@ -22,7 +23,7 @@ interface Starter {
 }
 
 /** What is worth offering depends on what the learner is looking at. */
-export function startersFor(context: { explainer: boolean; cast: boolean; library: boolean; hint?: string }): Starter[] {
+export function startersFor(context: { explainer: boolean; cast: boolean; library: boolean; hint?: string; due?: number }): Starter[] {
   if (context.explainer) {
     const warm: Starter[] = context.hint ? [{ key: 'chat.starterQuiz', text: context.hint }] : [];
     return [...warm, { key: 'chat.starterQuiz' }, { key: 'chat.starterCards' }, { key: 'chat.starterSimplify' }];
@@ -35,9 +36,30 @@ export function startersFor(context: { explainer: boolean; cast: boolean; librar
   }
   return [
     { key: 'chat.starterAttach', attach: true },
-    { key: 'chat.starterFourier' },
-    ...(context.library ? [{ key: 'chat.starterWeak' } as Starter] : []),
+    ...(context.library
+      ? [
+          ...((context.due ?? 0) > 0 ? [{ key: 'chat.starterDue' } as Starter] : []),
+          { key: 'chat.starterWeak' } as Starter,
+        ]
+      : [{ key: 'chat.starterLearn' } as Starter]),
   ];
+}
+
+/** `/` at the very start of the composer lists these; each sends its sentence in the learner's language. */
+export const SLASH_COMMANDS: { name: string; key: MessageKey }[] = [
+  { name: 'check', key: 'chat.cmd.check' },
+  { name: 'source', key: 'chat.cmd.source' },
+  { name: 'simpler', key: 'chat.cmd.simpler' },
+  { name: 'both-sides', key: 'chat.cmd.bothSides' },
+  { name: 'game', key: 'chat.cmd.game' },
+  { name: 'quiz', key: 'chat.cmd.quiz' },
+  { name: 'cards', key: 'chat.cmd.cards' },
+];
+
+/** The commands matching a draft that is only `/word`, else none. */
+export function slashMatches(draft: string): typeof SLASH_COMMANDS {
+  const m = /^\/([a-z-]*)$/i.exec(draft);
+  return m ? SLASH_COMMANDS.filter((c) => c.name.startsWith(m[1].toLowerCase())) : [];
 }
 
 const TOOLS = new Set([
@@ -222,6 +244,8 @@ export function ChatPane(props: {
   castDevice?: string | null;
   /** Nothing in the library yet: "weakest topics" would be an empty promise. */
   libraryEmpty?: boolean;
+  /** Flashcards due now; offers a review starter. */
+  dueCount?: number;
   /** False only in Exam Kiosk Mode when external wireless transfers are disallowed. */
   phoneAttachAllowed?: boolean;
 }) {
@@ -340,6 +364,21 @@ export function ChatPane(props: {
     el.style.height = `${Math.min(el.scrollHeight + 2, 180)}px`;
   }, [chat.draft]);
 
+  const stageFocus = useStageFocus();
+  const stageNow = activeExplainer && stageFocus?.explainerId === activeExplainer.id ? stageFocus : null;
+  const stageAt = stageNow?.slide
+    ? t('chat.stageSlide', { n: stageNow.slide })
+    : stageNow?.step
+      ? t('chat.stageStep', { n: stageNow.step })
+      : null;
+  const slash = slashMatches(chat.draft);
+  const [slashAt, setSlashAt] = useState(0);
+  useEffect(() => setSlashAt(0), [chat.draft]);
+  const chooseSlash = (command: (typeof SLASH_COMMANDS)[number]) => {
+    chat.setDraft(t(command.key));
+    input.current?.focus();
+  };
+
   const submit = () => {
     if (!canSend && !canQueue) return;
     pinned.current = true;
@@ -395,7 +434,7 @@ export function ChatPane(props: {
             <h1>{t('chat.emptyTitle')}</h1>
             <p>{t('chat.emptyBody')}</p>
             <ul>
-              {startersFor({ explainer: activeExplainer !== null, cast: props.castActive === true, library: !props.libraryEmpty, hint: activeExplainer?.hint }).map((starter) => (
+              {startersFor({ explainer: activeExplainer !== null, cast: props.castActive === true, library: !props.libraryEmpty, hint: activeExplainer?.hint, due: props.dueCount }).map((starter) => (
                 <li key={starter.text ?? starter.key}>
                   <button type="button" onClick={() => startWith(starter)}>
                     <Icon name={starter.attach ? 'attach' : 'spark'} />
@@ -495,7 +534,9 @@ export function ChatPane(props: {
           {activeExplainer ? (
             <p class="composer-context">
               <Icon name="link" size={12} />
-              <span class="ellipsis">{t('chat.asking', { title: activeExplainer.title })}</span>
+              <span class="ellipsis">
+                {stageAt ? t('chat.askingAt', { title: activeExplainer.title, at: stageAt }) : t('chat.asking', { title: activeExplainer.title })}
+              </span>
               <button
                 type="button"
                 class="context-clear"
@@ -525,8 +566,26 @@ export function ChatPane(props: {
               <span>{voice.interim}</span>
             </p>
           )}
+          {slash.length > 0 && (
+            <div class="slash-menu" role="listbox" id="slash-menu">
+              {slash.map((command, i) => (
+                <button
+                  key={command.name}
+                  type="button"
+                  role="option"
+                  aria-selected={i === slashAt}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => chooseSlash(command)}
+                >
+                  <b>/{command.name}</b>
+                  <span class="ellipsis">{t(command.key)}</span>
+                </button>
+              ))}
+            </div>
+          )}
           <textarea
             ref={input}
+            aria-controls={slash.length > 0 ? 'slash-menu' : undefined}
             rows={1}
             value={chat.draft}
             aria-label={t('chat.message', { tutor: props.tutorName })}
@@ -534,6 +593,24 @@ export function ChatPane(props: {
             dir="auto"
             onInput={(e) => chat.setDraft(e.currentTarget.value)}
             onKeyDown={(e) => {
+              if (slash.length > 0 && !e.isComposing) {
+                const move = e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : 0;
+                if (move) {
+                  e.preventDefault();
+                  setSlashAt((slashAt + move + slash.length) % slash.length);
+                  return;
+                }
+                if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') {
+                  e.preventDefault();
+                  chooseSlash(slash[slashAt] ?? slash[0]);
+                  return;
+                }
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  chat.setDraft('');
+                  return;
+                }
+              }
               if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
                 e.preventDefault();
                 submit();

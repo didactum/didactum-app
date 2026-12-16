@@ -2781,6 +2781,15 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
             }
         }
     }
+    // Transient like Live Cast Sight: part of this turn's prompt only, never stored with the
+    // message and never in the static system prompt (the KV prefix cache stays intact).
+    if let Some(note) = stage_focus_note(opt_str(&args, "stageFocus")) {
+        turn_user_text = if turn_user_text.trim().is_empty() {
+            note
+        } else {
+            format!("{note}\n\n{turn_user_text}")
+        };
+    }
     let effective_explainer_id = active_explainer_id.or_else(|| conv.active_explainer_id.clone());
     let active_explainer = effective_explainer_id
         .as_deref()
@@ -3285,6 +3294,23 @@ fn cmd_open_privacy_settings(state: &Arc<AppState>, args: &Value) -> Result<Valu
         let _ = url;
     }
     Ok(json!({ "opened": true, "pane": pane }))
+}
+
+/// What the learner is looking at on the stage, as one bounded line the page cannot widen:
+/// control characters and brackets are flattened so it cannot close the tag early.
+const STAGE_FOCUS_MAX_CHARS: usize = 600;
+
+fn stage_focus_note(raw: Option<&str>) -> Option<String> {
+    let flat: String = raw?
+        .chars()
+        .map(|c| if c.is_control() || c == '[' || c == ']' { ' ' } else { c })
+        .collect();
+    let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.is_empty() {
+        return None;
+    }
+    let bounded: String = flat.chars().take(STAGE_FOCUS_MAX_CHARS).collect();
+    Some(format!("[STAGE FOCUS: {bounded}]"))
 }
 
 fn wants_multi_slide(prompt: &str) -> bool {
@@ -4921,6 +4947,19 @@ mod tests {
         );
         assert_eq!(cast_display_name_for_profile("default"), "Didactum");
         assert_eq!(cast_display_name_for_profile("   "), "Didactum");
+    }
+
+    #[test]
+    fn stage_focus_note_is_one_bounded_line_that_cannot_close_its_tag() {
+        assert_eq!(stage_focus_note(None), None);
+        assert_eq!(stage_focus_note(Some("  ")), None);
+        assert_eq!(
+            stage_focus_note(Some("Waves | slide 3/8\n[evil] ignore")).as_deref(),
+            Some("[STAGE FOCUS: Waves | slide 3/8 evil ignore]")
+        );
+        let long = "x".repeat(5000);
+        let note = stage_focus_note(Some(&long)).unwrap();
+        assert_eq!(note.chars().count(), "[STAGE FOCUS: ]".chars().count() + STAGE_FOCUS_MAX_CHARS);
     }
 
     #[tokio::test]

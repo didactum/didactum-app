@@ -16,6 +16,7 @@ function connect(overrides: { explainerId?: string; source?: object } = {}) {
     onAction: vi.fn(),
     onFault: vi.fn(),
     onDeckState: vi.fn(),
+    onStageContext: vi.fn(),
     onShortcut: vi.fn(),
   };
   let host: ExplainerHost;
@@ -108,6 +109,16 @@ describe('explainer channel host', () => {
     expect(askedByClick(true, 1_000)).toBe(false);
     expect(askedByClick(false, 60_000)).toBe(false);
     expect(askedByClick(undefined, 60_000)).toBe(false);
+  });
+
+  it('hands the host a bounded, re-checked stage context', async () => {
+    const { page, deps } = connect();
+    const { onStageContext } = deps;
+    await vi.waitFor(() => expect(page.revision).toBe(4));
+    page.reportStageContext({ step: 9, stepCount: 3, params: { a: 1.23456789, 'bad name': 2 }, missedConcepts: ['  waves ', 5 as any] });
+    await vi.waitFor(() =>
+      expect(onStageContext).toHaveBeenCalledWith({ step: 3, stepCount: 3, params: { a: 1.235 }, missedConcepts: ['waves'] }),
+    );
   });
 
   it('relays live deck state to the host and remote deck commands back into the frame', async () => {

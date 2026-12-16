@@ -319,6 +319,11 @@ didactum-plot svg { display: block; width: 100%; border: var(--dk-card-border); 
 .dk-axis { stroke: var(--dk-line); }
 .dk-curve { fill: none; stroke: var(--dk-accent); stroke-width: 2.5; stroke-linejoin: round; }
 .dk-tick { fill: var(--dk-muted); font-size: 10px; }
+didactum-plot svg { touch-action: pan-y; }
+.dk-cross { stroke: var(--dk-muted); stroke-dasharray: 3 3; }
+.dk-point { fill: var(--dk-accent); }
+.dk-readout { fill: var(--dk-fg); font-size: 11px; font-variant-numeric: tabular-nums; }
+.dk-ask-pill { position: absolute; z-index: 2147483000; min-height: 0; padding: 0.2rem 0.6rem; font: inherit; font-size: 0.8rem; background: var(--dk-accent); color: var(--dk-on-accent); border: 0; border-radius: 999px; cursor: pointer; }
 .dk-slider { display: block; margin-top: 0.6rem; }
 .dk-slider input { width: 100%; accent-color: var(--dk-accent); }
 
