@@ -561,11 +561,8 @@ fn attachment_page(context: &Context, token: &str, page: &str) -> Response {
     }) else {
         return missing();
     };
-    let content_type = match image.as_slice() {
-        [0xFF, 0xD8, 0xFF, ..] => "image/jpeg",
-        [0x89, b'P', b'N', b'G', ..] => "image/png",
-        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => "image/webp",
-        _ => return missing(),
+    let Some(content_type) = protocol::constants::files::sniff_image_mime(&image) else {
+        return missing();
     };
     Response::new(200, image.to_vec())
         .with("Content-Type", content_type)

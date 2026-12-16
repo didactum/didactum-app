@@ -55,6 +55,7 @@ pub const ENV_CAST_SETTLE_MS: &str = "DIDACTUM_CAST_SETTLE_MS";
 pub const ENV_AIRPLAY_BRIDGE_BIN: &str = "DIDACTUM_AIRPLAY_BRIDGE_BIN";
 
 pub const MAX_CAST_BODY_BYTES: usize = 4 * 1024 * 1024;
+const CAST_FRAME_MAX_DIM: u32 = 2048;
 pub const MAX_CAST_SNAPSHOTS: usize = 24;
 /// Default cap of maximally distinct keyframes selected for Cast-to-Interactive-Deck.
 pub const DEFAULT_DECK_MAX_SNAPSHOTS: usize = 12;
@@ -2011,8 +2012,15 @@ impl CastReceiver {
                 "frame exceeds 4 MB cap",
             ));
         }
-        let mime_type = detect_image_mime(&bytes, content_type)
-            .ok_or_else(|| ApiError::bad_request("unsupported image payload; expected JPEG or PNG"))?;
+        let unsupported = || ApiError::bad_request("unsupported image payload");
+        let mut mime_type = frame_mime(&bytes, content_type).ok_or_else(unsupported)?;
+        let mut bytes = bytes;
+        // The live view, dimensions and snapshots take JPEG, PNG and WebP; the rest become JPEG.
+        if !matches!(mime_type, "image/jpeg" | "image/png" | "image/webp") {
+            bytes = tutor::normalize_image_to_jpeg(&bytes, CAST_FRAME_MAX_DIM)
+                .map_err(|_| unsupported())?;
+            mime_type = protocol::constants::files::sniff_image_mime(&bytes).unwrap_or(mime_type);
+        }
         let (parsed_w, parsed_h) = parse_image_dimensions(&bytes);
         let width = width_override.or(parsed_w);
         let height = height_override.or(parsed_h);
@@ -4389,15 +4397,10 @@ fn query_param(query: &str, key: &str) -> Option<String> {
 
 /* ---------------- Image Sniffing, Dimensions & Fast 64-bit Perceptual dHash ---------------- */
 
-fn detect_image_mime(bytes: &[u8], content_type: Option<&str>) -> Option<&'static str> {
-    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
-        return Some("image/jpeg");
-    }
-    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
-        return Some("image/png");
-    }
-    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return Some("image/webp");
+/// The type of a cast frame: what its bytes say, else what the sender declared.
+fn frame_mime(bytes: &[u8], content_type: Option<&str>) -> Option<&'static str> {
+    if let Some(mime) = protocol::constants::files::sniff_image_mime(bytes) {
+        return Some(mime);
     }
     let ct = content_type?.split(';').next()?.trim().to_ascii_lowercase();
     match ct.as_str() {

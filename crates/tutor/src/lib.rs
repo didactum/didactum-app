@@ -28,7 +28,7 @@ pub use error::TutorError;
 pub use reply_json::{extract_json_object, strip_code_fence, strip_think_blocks};
 pub use docx::{extract_docx_text, MAX_DOCX_INFLATED_BYTES};
 pub use media::{
-    extract_pdf, frame_luma_grid, is_docx, normalize_image_to_jpeg, ocr_image_lines,
+    classify_attachment, data_uri, pdf_page_slots, sniff_file_kind, extract_pdf, frame_luma_grid, is_docx, normalize_image_to_jpeg, ocr_image_lines,
     ocr_image_text, process_attachment, process_attachment_pages, render_pdf_page, PDF_EXTRACTIONS, speak, speech_recognition_available, stop_speaking,
     voice_count, AttachmentKind, OcrLineBox, PdfExtraction, PdfPage, ProcessedAttachment,
     DOCX_MIME,

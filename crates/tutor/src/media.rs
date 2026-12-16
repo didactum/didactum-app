@@ -505,6 +505,27 @@ fn decode_png_luma_16x16(bytes: &[u8]) -> Option<[u8; 256]> {
     Some(grid)
 }
 
+/// A `data:` URI for an already base64-encoded payload.
+fn base64_data_uri(mime: &str, b64: &str) -> String {
+    format!("data:{mime};base64,{b64}")
+}
+
+/// `bytes` as a `data:` URI.
+pub fn data_uri(mime: &str, bytes: &[u8]) -> String {
+    base64_data_uri(mime, &base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+/// The text of each of `count` pages, placed by page number. Pages outside the range are dropped.
+pub fn pdf_page_slots(count: usize, pages: &[PdfPage]) -> Vec<String> {
+    let mut slots = vec![String::new(); count];
+    for page in pages {
+        if let Some(slot) = usize::try_from(page.page - 1).ok().and_then(|i| slots.get_mut(i)) {
+            slot.clone_from(&page.text);
+        }
+    }
+    slots
+}
+
 /// Returns `true` when `uri` is a well-formed `data:image/<subtype>;base64,<payload>` URI
 /// carrying a non-empty, decodable base64 image payload.
 pub fn is_valid_image_data_uri(uri: &str) -> bool {
@@ -755,8 +776,7 @@ fn process_attachment_into(
                 (mime, bytes.to_vec())
             };
 
-            let b64 = base64::engine::general_purpose::STANDARD.encode(&normalized);
-            let data_uri = format!("data:{out_mime};base64,{b64}");
+            let data_uri = data_uri(&out_mime, &normalized);
             let image_data_uris = if is_valid_image_data_uri(&data_uri) {
                 vec![data_uri]
             } else {
@@ -790,13 +810,7 @@ fn process_attachment_into(
         AttachmentKind::Pdf => {
             let extracted = extract_pdf(bytes, DEFAULT_PDF_MAX_PAGES, DEFAULT_PDF_MAX_OCR_PAGES)?;
             if extracted.page_count > 0 && extracted.page_count <= i64::from(DEFAULT_PDF_MAX_PAGES) {
-                let mut pages = vec![String::new(); extracted.page_count as usize];
-                for page in &extracted.pages {
-                    if let Some(slot) = usize::try_from(page.page - 1).ok().and_then(|i| pages.get_mut(i)) {
-                        slot.clone_from(&page.text);
-                    }
-                }
-                *pages_out = pages;
+                *pages_out = pdf_page_slots(extracted.page_count as usize, &extracted.pages);
             }
             let text = if extracted.text.trim().is_empty() {
                 None
@@ -814,7 +828,7 @@ fn process_attachment_into(
                     if trimmed.is_empty() {
                         return None;
                     }
-                    let uri = format!("data:image/jpeg;base64,{trimmed}");
+                    let uri = base64_data_uri("image/jpeg", trimmed);
                     is_valid_image_data_uri(&uri).then_some(uri)
                 })
                 .collect();
@@ -872,11 +886,8 @@ pub fn is_docx(filename: &str, mime_type: &str) -> bool {
         || mime_type.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(DOCX_MIME)
 }
 
-fn detect_attachment_kind(
-    filename: &str,
-    mime_type: &str,
-    bytes: &[u8],
-) -> Result<AttachmentKind, TutorError> {
+/// What a file's name and declared type say it is. `None` when neither says.
+pub fn classify_attachment(filename: &str, mime_type: &str) -> Option<AttachmentKind> {
     let mime = mime_type
         .split(';')
         .next()
@@ -885,24 +896,52 @@ fn detect_attachment_kind(
         .to_ascii_lowercase();
     let kind = files::study_kind(filename);
 
-    if mime == "application/pdf" || kind == Some(FileKind::Pdf) || bytes.starts_with(b"%PDF-") {
-        return Ok(AttachmentKind::Pdf);
-    }
-
-    if mime.starts_with("image/") || kind == Some(FileKind::Image) {
-        return Ok(AttachmentKind::Image);
-    }
-
-    if mime.starts_with("text/")
+    if mime == "application/pdf" || kind == Some(FileKind::Pdf) {
+        Some(AttachmentKind::Pdf)
+    } else if mime.starts_with("image/") || kind == Some(FileKind::Image) {
+        Some(AttachmentKind::Image)
+    } else if mime.starts_with("text/")
         || files::TEXT_MIME_ALIASES.contains(&mime.as_str())
         || kind == Some(FileKind::Text)
+        || is_docx(filename, mime_type)
     {
-        return Ok(AttachmentKind::Text);
+        Some(AttachmentKind::Text)
+    } else {
+        None
+    }
+}
+
+/// The kind of study material the first bytes declare. Text has no magic number.
+pub fn sniff_file_kind(head: &[u8]) -> Option<FileKind> {
+    if head.starts_with(b"%PDF-") {
+        Some(FileKind::Pdf)
+    } else if head.starts_with(b"PK\x03\x04") {
+        Some(FileKind::Docx)
+    } else {
+        files::sniff_image_mime(head).map(|_| FileKind::Image)
+    }
+}
+
+fn detect_attachment_kind(
+    filename: &str,
+    mime_type: &str,
+    bytes: &[u8],
+) -> Result<AttachmentKind, TutorError> {
+    let sniffed = sniff_file_kind(bytes);
+    if sniffed == Some(FileKind::Pdf) {
+        return Ok(AttachmentKind::Pdf);
+    }
+    if let Some(kind) = classify_attachment(filename, mime_type) {
+        return Ok(kind);
     }
 
     // Fallback: sniff clean UTF-8 without NUL bytes for generic octet-stream text files.
     if !bytes.contains(&0u8) && std::str::from_utf8(bytes).is_ok() {
         return Ok(AttachmentKind::Text);
+    }
+    // A photo that lost its name and type on the way here.
+    if sniffed == Some(FileKind::Image) {
+        return Ok(AttachmentKind::Image);
     }
 
     Err(TutorError::InvalidInput(format!(
@@ -1195,5 +1234,16 @@ mod tests {
             Some("# Euler's Identity\n\n$e^{i\\pi} + 1 = 0$\n")
         );
         assert_eq!(processed.sha256.len(), 64);
+    }
+
+    #[test]
+    fn magic_bytes_name_study_material_and_nothing_else() {
+        assert_eq!(sniff_file_kind(b"%PDF-1.7\n"), Some(FileKind::Pdf));
+        assert_eq!(sniff_file_kind(b"PK\x03\x04\x14\x00"), Some(FileKind::Docx));
+        assert_eq!(sniff_file_kind(b"\x89PNG\r\n\x1a\n...."), Some(FileKind::Image));
+        assert_eq!(sniff_file_kind(&[0xFF, 0xD8, 0xFF, 0xE0]), Some(FileKind::Image));
+        assert_eq!(sniff_file_kind(b"\0\0\0\x18ftypheic\0\0\0\0"), Some(FileKind::Image));
+        assert_eq!(sniff_file_kind(b"\0\0\0\x18ftypisom\0\0\0\0"), None, "an mp4 is not a photo");
+        assert_eq!(sniff_file_kind(b"hello"), None);
     }
 }

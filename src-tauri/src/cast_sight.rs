@@ -19,7 +19,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{broadcast, watch, Notify};
@@ -2262,8 +2261,7 @@ pub(crate) async fn analyze_via_omlx(
                         Err(_) => (mime, raw_bytes),
                     }
                 };
-            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            format!("data:{out_mime};base64,{b64}")
+            tutor::data_uri(&out_mime, &bytes)
         })
         .await
         .map_err(|e| SightAnalyzeError::Failed(format!("image prep failed: {e}")))?;
