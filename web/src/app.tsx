@@ -644,6 +644,9 @@ function Studio(props: StudioProps) {
   chatIdRef.current = chat.activeId;
   const draftRef = useRef(chat.draft);
   draftRef.current = chat.draft;
+  /** Switching chats drops attachments, so a message being written stays where it is. */
+  const composingRef = useRef(false);
+  composingRef.current = chat.draft !== '' || chat.attachments.length > 0;
   useEffect(() => {
     if (!profileId) return;
     let stale = false;
@@ -654,7 +657,7 @@ function Studio(props: StudioProps) {
       const relaunched = await boot.conversation;
       if (saved.conversationId && !relaunched) {
         const list = await call<{ id: string }[]>('list_conversations').catch(() => []);
-        if (!stale && !chatIdRef.current && list?.some((c) => c.id === saved.conversationId)) {
+        if (!stale && !chatIdRef.current && !composingRef.current && list?.some((c) => c.id === saved.conversationId)) {
           void chat.select(saved.conversationId);
         }
       }
