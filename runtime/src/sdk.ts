@@ -78,6 +78,9 @@ export class BrowserRuntime implements DidactumSdk {
   private _listeners = new Set<(state: any) => void>();
   private _bindings: BindingController | null = null;
   private _cleanup: (() => void)[] = [];
+  /** Where an exported file keeps its store; null when the app hosts the page. */
+  private _saved: string | null = null;
+  private _openWindow: typeof window.open | undefined;
 
   constructor(boot?: Partial<IframeBootstrap>) {
     this._boot = {
@@ -98,15 +101,20 @@ export class BrowserRuntime implements DidactumSdk {
     this._applySkin(this._boot.skin ?? 'classic');
 
     installStoragePolyfill();
+    if (boot?.offline === true) {
+      // Hardening replaces window.open; an exported file still opens its own links.
+      this._openWindow = window.open?.bind(window);
+      this._loadSaved();
+    }
     this._cleanup.push(
       installSandboxHardening(
         (url) => this._open(url),
         (message) => this.reportFault(message),
       ),
     );
-    this._listen();
+    if (this._saved === null) this._listen();
     this._startBindings();
-    this._startHello();
+    if (this._saved === null) this._startHello();
   }
 
   get id(): string {
@@ -179,6 +187,8 @@ export class BrowserRuntime implements DidactumSdk {
         reject(new Error('The app did not answer'));
       }, ACTION_TIMEOUT_MS);
       this._actions.set(requestId, { frame, sent: this._send(frame), timer, resolve, reject });
+      // An exported file has no app to hand progress to: accept it so the page carries on.
+      if (this._saved !== null) this._answer({ requestId, ok: true, result: { offline: true } });
     });
   }
 
@@ -187,6 +197,7 @@ export class BrowserRuntime implements DidactumSdk {
   }
 
   askTutor(prompt: string, context?: Record<string, unknown>): Promise<ActionResult> {
+    if (this._saved !== null) return Promise.reject(new Error('The tutor is not available in an exported page'));
     return this.action('ask_tutor', {
       prompt: String(prompt).slice(0, PROMPT_CHARS),
       ...(context ? { context } : {}),
@@ -195,6 +206,7 @@ export class BrowserRuntime implements DidactumSdk {
 
   reportFault(message: string): void {
     const text = String(message || 'Unknown fault').slice(0, FAULT_CHARS);
+    if (this._saved !== null) return console.warn(text);
     if (!this._send({ type: type('fault'), message: text }) && this._faults.length < FAULTS_HELD) {
       this._faults.push(text);
     }
@@ -440,9 +452,46 @@ export class BrowserRuntime implements DidactumSdk {
     if (json !== null && !view.has(key) && view.size >= PROTOCOL.limits.storeKeys) {
       throw new Error('The store is full');
     }
-    this._unsent.set(key, json);
+    if (this._saved !== null) this._save(key, json);
+    else this._unsent.set(key, json);
     this._notify();
     this._scheduleStore();
+  }
+
+  /** The store the file was exported with, then what the learner changed since. */
+  private _loadSaved(): void {
+    const prefix = (this._saved = `${BRAND.STORAGE_KEY_PREFIX}export.${this.slug}.`);
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const name = localStorage.key(i);
+        if (!name?.startsWith(prefix)) continue;
+        try {
+          this._keep(name.slice(prefix.length), localStorage.getItem(name)!);
+        } catch {
+          // Not ours to read; the exported value stands.
+        }
+      }
+    } catch {
+      // Storage refused: the page still works from the exported values.
+    }
+  }
+
+  /** Written at once, so a reload right after a change keeps it. */
+  private _save(key: string, json: string | null): void {
+    // A delete is saved as null, or the exported value would return on reload.
+    const text = json ?? 'null';
+    this._keep(key, text);
+    try {
+      localStorage.setItem(this._saved + key, text);
+    } catch {
+      // Full or refused: the value lasts as long as the page does.
+    }
+  }
+
+  private _keep(key: string, json: string): void {
+    const value: unknown = JSON.parse(json);
+    if (value === null) this._confirmed.delete(key);
+    else this._confirmed.set(key, value);
   }
 
   private _scheduleStore(): void {
@@ -470,7 +519,8 @@ export class BrowserRuntime implements DidactumSdk {
 
   private _open(url: string): void {
     if (url.length <= URL_CHARS && /^(https?:|mailto:|tel:|sms:)/i.test(url.trim())) {
-      this._send({ type: type('open'), url });
+      if (this._saved !== null) this._openWindow?.(url, '_blank', 'noopener,noreferrer');
+      else this._send({ type: type('open'), url });
     }
   }
 

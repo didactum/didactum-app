@@ -7,6 +7,7 @@ use std::sync::Arc;
 use base64::Engine as _;
 use content::BlobStore;
 use db::{CreateExplainerInput, DbError, DidactumDb, Misconception, NewFlashcard};
+use protocol::escape::escape_html as esc;
 use protocol::validation::slugify;
 use protocol::{Difficulty, ExplainerKind};
 use serde::Deserialize;
@@ -115,13 +116,6 @@ fn lesson_html(title: &str, rows: &[(&str, &str, &str)]) -> String {
         ));
     }
     page(&title, &body)
-}
-
-fn esc(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
 }
 
 /// `title` and `body` are already escaped.

@@ -2180,8 +2180,10 @@ fn cmd_export_explainer_html(state: &Arc<AppState>, args: Value) -> Result<Value
     let raw_html = String::from_utf8_lossy(&blob.bytes);
     let runtime_override = state.runtime_override();
     let kit_css_bytes = content::active_kit_css(runtime_override.as_ref());
+    let runtime_js_bytes = content::active_runtime_js(runtime_override.as_ref());
     let kit_js_bytes = content::active_kit_js(runtime_override.as_ref());
     let kit_css = std::str::from_utf8(&kit_css_bytes).unwrap_or("");
+    let runtime_js = std::str::from_utf8(&runtime_js_bytes).unwrap_or("");
     let kit_js = std::str::from_utf8(&kit_js_bytes).unwrap_or("");
 
     let settings = state.get_settings().unwrap_or_default();
@@ -2189,14 +2191,15 @@ fn cmd_export_explainer_html(state: &Arc<AppState>, args: Value) -> Result<Value
         ("solve", std::str::from_utf8(content::SOLVE_JS).unwrap_or("")),
         ("labs", std::str::from_utf8(content::LABS_JS).unwrap_or("")),
     ];
-    let html = db::export_standalone_html_with_siblings(
+    let html = db::export_standalone_html(
         &detail,
         &raw_html,
-        kit_css,
-        kit_js,
-        &siblings,
-        &settings.theme,
-        &settings.skin,
+        &db::ExportAssets { kit_css, runtime_js, kit_js, siblings: &siblings },
+        &db::ExportAppearance {
+            theme: &settings.theme,
+            skin: &settings.skin,
+            locale: state.showings.locale(),
+        },
     );
     let filename = format!("{}.html", detail.summary.slug);
     Ok(json!({

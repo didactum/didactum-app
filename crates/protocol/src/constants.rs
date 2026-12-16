@@ -1,5 +1,12 @@
 pub const PROTOCOL_VERSION: u32 = 2;
-pub const STORE_KEY: &str = "_page";
+
+/// `(tag, bundle)`: the elements a sibling of the Study Kit owns. A page that never uses one never
+/// loads its bundle. `scripts/build-assets.mjs` generates the kit's copy, so keep one row per line.
+pub const LAZY_ELEMENTS: &[(&str, &str)] = &[
+    ("didactum-solve", "solve"),
+    ("didactum-scratchpad", "solve"),
+    ("didactum-lab", "labs"),
+];
 
 /// Strict offline sandbox flags — no `allow-same-origin`, no popups escaping sandbox.
 pub const SANDBOX_FLAGS: &str = "allow-scripts allow-forms allow-modals allow-downloads";

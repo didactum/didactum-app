@@ -1,3 +1,4 @@
+use protocol::escape::{escape_html, escape_script_json};
 use protocol::{brand, IframeBootstrap};
 
 pub const HELD_MOST: usize = 64 * 1024;
@@ -18,16 +19,9 @@ pub fn build_bootstrap_tags(
     content_origin: &str,
 ) -> String {
     let raw_json = serde_json::to_string(bootstrap).expect("serialize bootstrap");
-    // Keeps state text from closing the script element or breaking the JS literal.
-    let safe_json = raw_json
-        .replace('<', "\\u003c")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029");
+    let safe_json = escape_script_json(&raw_json);
     let safe_ver = sanitize_runtime_version(runtime_version);
-    let origin = content_origin
-        .replace('&', "&amp;")
-        .replace('"', "&quot;")
-        .replace('<', "&lt;");
+    let origin = escape_html(content_origin);
     let base = format!("{origin}{}", brand::RUNTIME_PATH_PREFIX);
     format!(
         "<script>window.{}={safe_json};</script>\

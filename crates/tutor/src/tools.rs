@@ -1,4 +1,5 @@
 use std::future::Future;
+use protocol::escape::{escape_html, escape_script_json};
 use std::pin::Pin;
 
 use protocol::constants::limits;
@@ -1482,22 +1483,6 @@ pub fn resolve_slide_patch(args: &Value, current_html: &str) -> Result<Value, St
         map.insert("html".to_string(), Value::String(html));
     }
     Ok(resolved)
-}
-
-pub fn escape_html(input: &str) -> String {
-    input
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
-}
-
-pub fn escape_script_json(raw_json: &str) -> String {
-    raw_json
-        .replace('<', "\\u003c")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
 }
 
 /// Study Kit markup that cannot render is refused BEFORE anything is saved, so the model sees

@@ -6,6 +6,7 @@ import { BRAND } from './brand.generated.js';
 import { compileExpression, isReservedName, type Compiled, type Scope } from './expression.js';
 import { kitText } from './i18n.js';
 import { appendRichText, renderMath } from './math.js';
+import { LAZY_ELEMENTS } from './protocol.generated.js';
 import type { DidactumSdk, ProgressReport } from './types.js';
 
 const sdk = (): Partial<DidactumSdk> | undefined => (window as any).Didactum;
@@ -1225,15 +1226,10 @@ function animate(
 /* ---- lazy siblings ---- */
 
 // Tags owned by sibling bundles. A page that never uses them never downloads them.
-const LAZY: Record<string, string> = {
-  'didactum-solve': 'solve',
-  'didactum-scratchpad': 'solve',
-  'didactum-lab': 'labs',
-};
 const kitSrc = (document.currentScript as HTMLScriptElement | null)?.src ?? '';
 
 onReady(() => {
-  for (const name of new Set(Object.keys(LAZY).filter((tag) => qs(document, tag)).map((tag) => LAZY[tag]))) {
+  for (const name of new Set(Object.keys(LAZY_ELEMENTS).filter((tag) => qs(document, tag)).map((tag) => LAZY_ELEMENTS[tag]))) {
     // Exports inline the sibling next to the kit; the live page fetches it from the kit's own folder.
     if (qs(document, `script[data-didactum-lazy="${name}"]`) || !/\/kit\.[\w.-]+\.js(\?|$)/.test(kitSrc)) continue;
     const script = h('script', { src: kitSrc.replace(/\/kit\./, `/${name}.`), 'data-didactum-lazy': name });
