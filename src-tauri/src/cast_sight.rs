@@ -12,10 +12,8 @@
 //! - Maintains a compact rolling timeline of the last 8 factual observations (~150 tokens).
 //! - Honors Strict Offline Mode (never spawns cloud CLIs when offline; uses local oMLX seamlessly).
 
-use crate::cli_sandbox::{CliChatError, CliProvider};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -2183,89 +2181,27 @@ impl SightAnalyzer for AppSightAnalyzer {
             let settings = state
                 .get_settings()
                 .map_err(|e| SightAnalyzeError::Failed(e.to_string()))?;
-
-            let omlx_base_url = state.omlx.base_url();
-            let omlx_model = state.resolve_active_model();
-            let omlx_ready = omlx_base_url.is_some() && omlx_model.is_some();
-
-            // Strict Offline Mode: NEVER spawn cloud CLIs (`claude` or `agy`).
-            if settings.offline_mode {
-                if let (Some(base_url), Some(model)) = (omlx_base_url, omlx_model) {
-                    let api_key = state.omlx.api_key().unwrap_or_default();
-                    return analyze_via_omlx(base_url, api_key, model, req, cancel, YieldSignal::tutor_turns(&state)).await;
+            let backend = crate::commands::resolve_engine_backend(
+                &state,
+                &settings,
+                crate::commands::EngineSurface::Sight,
+            )
+            .await
+            .map_err(|e| SightAnalyzeError::OfflineUnavailable(e.message))?;
+            match backend {
+                crate::commands::EngineBackend::Omlx {
+                    base_url,
+                    api_key,
+                    model,
+                } => {
+                    analyze_via_omlx(base_url, api_key, model, req, cancel, YieldSignal::tutor_turns(&state))
+                        .await
                 }
-                return Err(SightAnalyzeError::OfflineUnavailable(
-                    "Start local AI (oMLX) to use Teacher Sight in Strict Offline Mode."
-                        .to_string(),
-                ));
+                crate::commands::EngineBackend::Cli(mut cfg) => {
+                    cfg.effort = "low".to_string();
+                    analyze_via_cli(&state, cfg, req, cancel).await
+                }
             }
-
-            // Online mode: respect the learner's explicitly selected engine_provider instead of
-            // letting a background oMLX server hijack Claude/agy selections.
-            if settings.engine_provider == crate::agy::PROVIDER_OMLX {
-                if let (Some(base_url), Some(model)) = (omlx_base_url, omlx_model) {
-                    let api_key = state.omlx.api_key().unwrap_or_default();
-                    return analyze_via_omlx(base_url, api_key, model, req, cancel, YieldSignal::tutor_turns(&state)).await;
-                }
-                return Err(SightAnalyzeError::OfflineUnavailable(
-                    "Start local AI (oMLX) or switch Tutor Engine to enable Teacher Sight."
-                        .to_string(),
-                ));
-            }
-
-            if settings.engine_provider == crate::claude_cli::PROVIDER_CLAUDE {
-                let claude_status = state.claude.status().await;
-                if claude_status.installed {
-                    let model = settings
-                        .claude_model
-                        .clone()
-                        .or(claude_status.default_model)
-                        .unwrap_or_else(|| crate::claude_cli::DEFAULT_CLAUDE_MODEL.to_string());
-                    let binary_path = claude_status.binary_path.map(PathBuf::from);
-                    return analyze_via_cli(CliProvider::Claude, model, binary_path, Vec::new(), req, cancel).await;
-                }
-                if omlx_ready {
-                    if let (Some(base_url), Some(model)) = (omlx_base_url, omlx_model) {
-                        let api_key = state.omlx.api_key().unwrap_or_default();
-                        return analyze_via_omlx(base_url, api_key, model, req, cancel, YieldSignal::tutor_turns(&state)).await;
-                    }
-                }
-                return Err(SightAnalyzeError::OfflineUnavailable(
-                    "Claude Code CLI is not installed and local oMLX is not running."
-                        .to_string(),
-                ));
-            }
-
-            if settings.engine_provider == crate::agy::PROVIDER_AGY {
-                let agy_status = state.agy.status().await;
-                if agy_status.installed {
-                    let available_raw_ids = agy_status.available_raw_model_ids();
-                    if let Some(model) = settings.agy_model.clone().or(agy_status.default_model) {
-                        let binary_path = agy_status.binary_path.map(PathBuf::from);
-                        return analyze_via_cli(CliProvider::Agy, model, binary_path, available_raw_ids, req, cancel)
-                            .await;
-                    }
-                }
-                if omlx_ready {
-                    if let (Some(base_url), Some(model)) = (omlx_base_url, omlx_model) {
-                        let api_key = state.omlx.api_key().unwrap_or_default();
-                        return analyze_via_omlx(base_url, api_key, model, req, cancel, YieldSignal::tutor_turns(&state)).await;
-                    }
-                }
-                return Err(SightAnalyzeError::OfflineUnavailable(
-                    "The agy CLI is not installed and local oMLX is not running.".to_string(),
-                ));
-            }
-
-            // Unspecified/fallback provider: use local oMLX if ready.
-            if let (Some(base_url), Some(model)) = (omlx_base_url, omlx_model) {
-                let api_key = state.omlx.api_key().unwrap_or_default();
-                return analyze_via_omlx(base_url, api_key, model, req, cancel, YieldSignal::tutor_turns(&state)).await;
-            }
-
-            Err(SightAnalyzeError::OfflineUnavailable(
-                "No AI engine is ready for Teacher Sight.".to_string(),
-            ))
         })
     }
 }
@@ -2379,10 +2315,8 @@ pub(crate) async fn analyze_via_omlx(
 }
 
 async fn analyze_via_cli(
-    provider: CliProvider,
-    model: String,
-    binary_path: Option<PathBuf>,
-    available_raw_ids: Vec<String>,
+    state: &Arc<AppState>,
+    cfg: crate::commands::CliTurnConfig,
     req: SightAnalysisRequest,
     cancel: CancelToken,
 ) -> Result<SightAnalysisOutput, SightAnalyzeError> {
@@ -2394,42 +2328,27 @@ async fn analyze_via_cli(
     }
     let system = build_sight_system_prompt(&req.language);
     let user = build_sight_user_prompt(&req, req.ocr_text.as_deref());
-    let effort = "low".to_string();
-    let text = match provider {
-        CliProvider::Claude => {
-            let chat_req = crate::claude_cli::ClaudeChatRequest {
-                prompt: user,
-                system_prompt: Some(system),
-                model,
-                effort,
-                offline_mode: false,
-                binary_path,
-                images: Vec::new(),
-            };
-            crate::claude_cli::stream_claude_chat_events(chat_req, &cancel, |_| {})
-                .await
-                .map(|resp| resp.text)
-        }
-        CliProvider::Agy => {
-            let chat_req = crate::agy::AgyChatRequest {
-                prompt: format!("{system}\n\n{user}"),
-                model,
-                effort,
-                offline_mode: false,
-                binary_path,
-                available_raw_ids,
-                images: Vec::new(),
-            };
-            crate::agy::stream_agy_chat_events(chat_req, &cancel, |_| {})
-                .await
-                .map(|resp| resp.text)
-        }
-    }
+    let text = Arc::new(Mutex::new(String::new()));
+    let sink = Arc::clone(&text);
+    crate::commands::run_cli_provider_turn(
+        state,
+        cfg,
+        format!("{system}\n\n"),
+        user,
+        Vec::new(),
+        cancel,
+        Box::new(move |ev| {
+            if let tutor::ExternalDelta::Text(t) = ev {
+                sink.lock().unwrap_or_else(PoisonError::into_inner).push_str(&t);
+            }
+        }),
+    )
+    .await
     .map_err(|err| match err {
-        CliChatError::Cancelled => SightAnalyzeError::Cancelled,
-        CliChatError::OfflineBlocked(_) => SightAnalyzeError::OfflineUnavailable(err.to_string()),
+        TutorError::Cancelled => SightAnalyzeError::Cancelled,
         other => SightAnalyzeError::Failed(other.to_string()),
     })?;
+    let text = text.lock().unwrap_or_else(PoisonError::into_inner).clone();
     parse_sight_analysis_output(&text)
 }
 

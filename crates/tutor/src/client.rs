@@ -783,11 +783,12 @@ impl ThinkSplitter {
     }
 }
 
-/// Length of the longest suffix of `buf` that is a proper prefix of `tag`.
-fn partial_tag_suffix(buf: &str, tag: &str) -> usize {
+/// Length of the longest suffix of `text` that is a proper prefix of `tag`, on a char boundary:
+/// the bytes a streaming splitter holds back until the next chunk shows whether a tag is opening.
+pub(crate) fn partial_tag_suffix(text: &str, tag: &str) -> usize {
     (1..tag.len())
         .rev()
-        .find(|&n| n <= buf.len() && buf.is_char_boundary(buf.len() - n) && buf.ends_with(&tag[..n]))
+        .find(|&n| n <= text.len() && text.is_char_boundary(text.len() - n) && text.ends_with(&tag[..n]))
         .unwrap_or(0)
 }
 
