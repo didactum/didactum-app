@@ -282,3 +282,23 @@ async fn an_open_file_serves_page_images_only_by_its_token() {
     assert_eq!(get(port, &format!("/a/{token}/p/1")).await.status, 404);
     server.shutdown().await;
 }
+
+#[test]
+fn a_page_renders_once_however_often_it_is_asked_for() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let registry = content::ShowingRegistry::new();
+    let renders = AtomicUsize::new(0);
+    let render = || {
+        renders.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        Some(vec![0xFF, 0xD8, 0xFF, 0xD9])
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| assert!(registry.render_page("blob", 3, render).is_some()));
+        }
+    });
+    assert!(registry.render_page("blob", 3, || panic!("cached")).is_some());
+    assert_eq!(renders.load(Ordering::SeqCst), 1);
+    assert!(registry.render_page("blob", 4, || None).is_none(), "a failed render is not kept");
+}

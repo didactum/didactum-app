@@ -103,7 +103,8 @@ mod macos_ffi {
             data: *const u8,
             len: usize,
             page_index: u32,
-            out_base64: *mut *mut c_char,
+            out_ptr: *mut *mut u8,
+            out_len: *mut usize,
         ) -> i32;
         fn didactum_ocr_image(data: *const u8, len: usize, out_utf8: *mut *mut c_char) -> i32;
 
@@ -260,19 +261,21 @@ mod macos_ffi {
             .checked_sub(1)
             .filter(|_| !bytes.is_empty())
             .ok_or_else(|| TutorError::Media("no such PDF page".to_string()))?;
-        let mut out: *mut c_char = std::ptr::null_mut();
-        // SAFETY: `bytes` is a valid slice; `out` receives a `malloc`ed NUL-terminated string,
+        let mut out: *mut u8 = std::ptr::null_mut();
+        let mut out_len: usize = 0;
+        // SAFETY: `bytes` is a valid slice; `out` receives a `malloc`ed buffer of `out_len` bytes,
         // freed below with `didactum_free_buf`.
-        let rc = unsafe { didactum_render_pdf_page(bytes.as_ptr(), bytes.len(), index, &mut out) };
+        let rc = unsafe {
+            didactum_render_pdf_page(bytes.as_ptr(), bytes.len(), index, &mut out, &mut out_len)
+        };
         if rc != 0 || out.is_null() {
             return Err(TutorError::Media(format!("PDF page render failed (rc={rc})")));
         }
-        // SAFETY: `out` is a valid NUL-terminated C string from the call above.
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(unsafe { CStr::from_ptr(out) }.to_bytes());
+        // SAFETY: `out` points to `out_len` initialised bytes from the call above.
+        let jpeg = unsafe { std::slice::from_raw_parts(out, out_len) }.to_vec();
         // SAFETY: freeing the buffer allocated by `didactum_render_pdf_page`.
         unsafe { didactum_free_buf(out.cast()) };
-        decoded.map_err(|e| TutorError::Media(format!("PDF page encoding error: {e}")))
+        Ok(jpeg)
     }
 
     pub fn extract_pdf(

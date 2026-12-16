@@ -312,12 +312,14 @@ int32_t didactum_render_pdf_page(
     const uint8_t *data,
     size_t len,
     uint32_t page_index,
-    char **out_base64
+    uint8_t **out_ptr,
+    size_t *out_len
 ) {
-    if (data == NULL || len == 0 || out_base64 == NULL) {
+    if (data == NULL || len == 0 || out_ptr == NULL || out_len == NULL) {
         return -1;
     }
-    *out_base64 = NULL;
+    *out_ptr = NULL;
+    *out_len = 0;
 
     @autoreleasepool {
         PDFDocument *doc = [[PDFDocument alloc] initWithData:[NSData dataWithBytes:data length:len]];
@@ -330,10 +332,16 @@ int32_t didactum_render_pdf_page(
         }
         NSData *jpeg = didactum_encode_cgimage_to_rgb_jpeg(image, 0.82);
         CGImageRelease(image);
-        const char *b64 = [[jpeg base64EncodedStringWithOptions:0] UTF8String];
-        if (b64 == NULL || (*out_base64 = strdup(b64)) == NULL) {
+        if (jpeg == nil || jpeg.length == 0) {
             return -4;
         }
+        uint8_t *buf = (uint8_t *)malloc(jpeg.length);
+        if (buf == NULL) {
+            return -5;
+        }
+        memcpy(buf, jpeg.bytes, jpeg.length);
+        *out_ptr = buf;
+        *out_len = jpeg.length;
         return 0;
     }
 }

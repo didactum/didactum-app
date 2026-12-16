@@ -3,7 +3,7 @@
 //! There is deliberately no idle expiry: this is a local desktop app and an explainer may
 //! stay open for hours. A token dies when its explainer is revoked or the app exits.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -40,6 +40,20 @@ pub struct AttachmentShowing {
 /// Turns a stored file (`filename`, bytes, page counted from 1) into one page image.
 pub type PageRenderer = Arc<dyn Fn(&str, &[u8], u32) -> Option<Vec<u8>> + Send + Sync>;
 
+/// Rendered pages kept at once: a few screens either side of the one being read.
+const RENDERED_PAGES_KEPT: usize = 24;
+
+type Rendered = Option<Arc<Vec<u8>>>;
+type PageKey = (String, u32);
+
+/// Rendered page images, newest last, and the renders under way. One render per page at a time:
+/// a second asker for the same page waits for the first and takes its bytes.
+#[derive(Default)]
+struct RenderedPages {
+    kept: VecDeque<(PageKey, Arc<Vec<u8>>)>,
+    in_flight: HashMap<PageKey, Arc<OnceLock<Rendered>>>,
+}
+
 #[derive(Default)]
 pub struct ShowingRegistry {
     showings: Mutex<HashMap<String, Showing>>,
@@ -48,6 +62,7 @@ pub struct ShowingRegistry {
     /// Keyed by blob id: reopening a file keeps its token.
     attachments: Mutex<HashMap<String, AttachmentShowing>>,
     renderer: OnceLock<PageRenderer>,
+    rendered: Mutex<RenderedPages>,
 }
 
 impl std::fmt::Debug for ShowingRegistry {
@@ -126,6 +141,38 @@ impl ShowingRegistry {
 
     pub fn page_renderer(&self) -> Option<PageRenderer> {
         self.renderer.get().cloned()
+    }
+
+    /// One page image of an open file, from the cache when it was rendered before. `render` runs
+    /// only on a miss, and only once per page however many askers arrive together.
+    pub fn render_page(
+        &self,
+        blob_id: &str,
+        page: u32,
+        render: impl FnOnce() -> Option<Vec<u8>>,
+    ) -> Option<Arc<Vec<u8>>> {
+        let key = (blob_id.to_string(), page);
+        let cell = {
+            let mut pages = self.rendered.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(at) = pages.kept.iter().position(|(k, _)| *k == key) {
+                let hit = pages.kept.remove(at)?;
+                let image = Arc::clone(&hit.1);
+                pages.kept.push_back(hit);
+                return Some(image);
+            }
+            Arc::clone(pages.in_flight.entry(key.clone()).or_default())
+        };
+        let image = cell.get_or_init(|| render().map(Arc::new)).clone();
+        let mut pages = self.rendered.lock().unwrap_or_else(PoisonError::into_inner);
+        if pages.in_flight.remove(&key).is_some() {
+            if let Some(image) = &image {
+                pages.kept.push_back((key, Arc::clone(image)));
+                while pages.kept.len() > RENDERED_PAGES_KEPT {
+                    pages.kept.pop_front();
+                }
+            }
+        }
+        image
     }
 
     /// Sets the language every explainer page boots with from now on (any tag or name).
