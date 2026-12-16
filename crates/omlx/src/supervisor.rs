@@ -1800,6 +1800,8 @@ impl OmlxSupervisor {
             }
             state.generation
         };
+        // The crash leaves `active_model` intact; the relaunch may re-pick a default over it.
+        let prev_active = self.state().active_model.clone();
 
         let admission = self
             .inner
@@ -1837,6 +1839,7 @@ impl OmlxSupervisor {
         }
         match self.launch(generation).await {
             Ok(()) => {
+                self.reload_model(generation, prev_active).await;
                 self.report(OmlxFault::SelfHealed { attempt });
                 HealOutcome::Healed { attempt }
             }
@@ -1851,6 +1854,70 @@ impl OmlxSupervisor {
                 HealOutcome::Failed(why)
             }
         }
+    }
+
+    /// Load `model` into the running server and make it active again, so a restart does not
+    /// leave the learner's weights cold. Best effort: a failure is logged, not raised.
+    async fn reload_model(&self, generation: u64, model: Option<String>) {
+        let Some(model) = model.filter(|m| !m.trim().is_empty()) else {
+            return;
+        };
+        let Some(server) = self.server() else {
+            return;
+        };
+        let path = format!("/v1/models/{}/load", encode_segment(&model));
+        match server
+            .call_within(Method::POST, &path, None, MODEL_LOAD_TIMEOUT)
+            .await
+        {
+            Ok((200, _)) => {
+                let mut state = self.state();
+                if state.generation == generation {
+                    state.active_model = Some(model.clone());
+                    if !state.loaded_models.iter().any(|m| m == &model) {
+                        state.loaded_models.push(model);
+                    }
+                }
+            }
+            Ok((status, _)) => {
+                tracing::warn!(model = %model, status, "could not reload the active model");
+            }
+            Err(error) => {
+                tracing::warn!(model = %model, %error, "could not reload the active model");
+            }
+        }
+    }
+
+    /// Remember the learner's stored model before the server is up, so a first start loads it.
+    pub fn restore_active_model(&self, model: Option<String>) {
+        let mut state = self.state();
+        if state.active_model.as_deref().is_none_or(|m| m.trim().is_empty()) {
+            state.active_model = model.filter(|m| !m.trim().is_empty());
+        }
+    }
+
+    /// Start an installed managed server that is not running and was not stopped by the
+    /// user, then load the remembered model. Returns whether a start happened.
+    pub async fn ensure_started(&self) -> Result<bool> {
+        if self.external_url().is_some() || self.binary().is_none() {
+            return Ok(false);
+        }
+        {
+            let state = self.state();
+            if state.stopped_by_user || state.discovered.is_some() {
+                return Ok(false);
+            }
+        }
+        if self.status().running {
+            return Ok(false);
+        }
+        let (generation, prev) = {
+            let state = self.state();
+            (state.generation, state.active_model.clone())
+        };
+        self.start().await?;
+        self.reload_model(generation, prev).await;
+        Ok(true)
     }
 
     async fn reattach_external(&self, url: &str) -> HealOutcome {

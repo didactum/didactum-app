@@ -555,6 +555,11 @@ impl AppState {
         if auto_discovered {
             let _ = omlx.refresh_health().await;
         }
+        omlx.restore_active_model(
+            machine_db
+                .get_setting("active_model")?
+                .and_then(|v| v.as_str().map(str::to_string)),
+        );
         let (event_tx, _) = broadcast::channel(512);
         let kiosk = KioskManager::new();
         kiosk.set_allow_airdrop(
