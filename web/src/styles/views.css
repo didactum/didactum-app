@@ -1118,8 +1118,8 @@ dialog::backdrop {
   gap: 8px;
   padding: 5px 8px;
   border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--bg);
+  border-radius: var(--radius-small);
+  background: var(--canvas);
 }
 
 .airdrop-batch-pick {
