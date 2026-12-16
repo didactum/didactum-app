@@ -1,32 +1,31 @@
-// Study material the tutor can read (mirrors the classification in crates/tutor/src/media.rs).
+// Study material the tutor can read, from the file registry in crates/protocol.
 
 import { t } from '../i18n';
+import { FILES } from './files.generated';
 
 export const ATTACHMENT_BYTES = 64 * 1024 * 1024;
 
-const EXTENSIONS = [
-  'pdf', 'docx', 'png', 'jpg', 'jpeg', 'heic', 'heif', 'webp', 'gif', 'tif', 'tiff', 'bmp',
-  'md', 'markdown', 'txt', 'csv', 'json', 'jsonl', 'html', 'css', 'xml', 'yaml', 'yml', 'toml', 'tex',
-  'py', 'js', 'ts', 'tsx', 'jsx', 'rs', 'go', 'java', 'kt', 'swift', 'c', 'h', 'cpp', 'hpp', 'cs',
-  'rb', 'php', 'sh', 'sql', 'r', 'jl', 'm', 'lua', 'scala', 'hs', 'ml', 'ipynb',
-];
-
-export const ACCEPT = EXTENSIONS.map((e) => `.${e}`).join(',');
+const TYPES = new Map<string, { mime: string; kind: string }>(Object.entries(FILES.types));
+const TEXT_MIMES: readonly string[] = FILES.textMimeAliases;
 
 const extensionOf = (name: string) => name.slice(name.lastIndexOf('.') + 1).toLowerCase();
+const typeOf = (name: string) => (name.includes('.') ? TYPES.get(extensionOf(name)) : undefined);
 
-const MIME_BY_EXTENSION: Record<string, string> = {
-  pdf: 'application/pdf',
-  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-  heic: 'image/heic',
-  heif: 'image/heif',
-  md: 'text/markdown',
-  markdown: 'text/markdown',
-};
+/** The `accept` list for a file picker: everything studyable, or only the named kinds and extensions. */
+export const acceptList = (...only: string[]): string =>
+  [...TYPES]
+    .filter(([ext, { kind }]) => only.length === 0 || only.includes(ext) || only.includes(kind))
+    .map(([ext]) => `.${ext}`)
+    .join(',');
+
+export const ACCEPT = acceptList();
 
 /** Why this file cannot be attached, or null. */
 export function attachmentProblem(file: { name: string; size: number; type: string }): string | null {
-  if (!EXTENSIONS.includes(extensionOf(file.name)) && !/^(image|text)\//.test(file.type)) {
+  if (!typeOf(file.name) &&
+    !/^(image|text)\//.test(file.type) &&
+    !TEXT_MIMES.includes(file.type) &&
+    !Object.values(FILES.types).some(({ mime }) => mime === file.type)) {
     return t('file.unsupported', { file: file.name });
   }
   if (file.size > ATTACHMENT_BYTES) return t('file.tooLarge', { file: file.name });
@@ -35,7 +34,7 @@ export function attachmentProblem(file: { name: string; size: number; type: stri
 }
 
 export const mimeTypeOf = (file: { name: string; type: string }): string =>
-  file.type || MIME_BY_EXTENSION[extensionOf(file.name)] || 'text/plain';
+  typeOf(file.name)?.mime || file.type || 'text/plain';
 
 export async function toBase64(file: Blob): Promise<string> {
   const bytes = new Uint8Array(await file.arrayBuffer());

@@ -292,6 +292,11 @@ async fn handle_request(
 }
 
 fn build_upload_page(token: &str) -> String {
+    use protocol::constants::files::{FileKind, FILE_TYPES};
+    let accept = FILE_TYPES
+        .iter()
+        .filter(|(_, _, kind)| *kind != FileKind::Asset)
+        .fold("image/*".to_string(), |list, (ext, _, _)| format!("{list},.{ext}"));
     format!(
         r#"<!doctype html>
 <html lang="en">
@@ -323,7 +328,7 @@ fn build_upload_page(token: &str) -> String {
   <p>Pick photos, PDFs, or notes from this device. They appear right in your chat.</p>
   <label class="pick">
     Choose photos or files
-    <input id="f" type="file" multiple accept="image/*,.heic,.heif,.pdf,.docx,.txt,.md,.csv">
+    <input id="f" type="file" multiple accept="{accept}">
   </label>
   <ul id="list"></ul>
 </main>

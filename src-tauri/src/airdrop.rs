@@ -14,14 +14,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, UNIX_EPOCH};
 
+use protocol::constants::files::{self, FileKind};
 use protocol::constants::limits;
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
+use tutor::zip;
 
 use crate::state::AppEvent;
 
-/// What the watcher and "Open with Didactum" accept.
-pub const ALLOWED_EXTENSIONS: &[&str] = &["heic", "heif", "png", "jpg", "jpeg", "pdf", "docx"];
 /// Names browsers and `sharingd` give files that are still being written.
 const TEMP_SUFFIXES: &[&str] = &["download", "part", "crdownload", "tmp"];
 
@@ -68,7 +68,7 @@ pub struct ReceivedFile {
     pub path: PathBuf,
     pub filename: String,
     pub size_bytes: u64,
-    /// `image`, `pdf` or `docx`.
+    /// `image`, `pdf`, `docx` or `text`.
     pub kind: &'static str,
     /// macOS tagged it as delivered by `sharingd` (AirDrop).
     pub via_airdrop: bool,
@@ -142,24 +142,9 @@ fn extension(name: &str) -> Option<String> {
 
 /// Whether a directory entry's name is worth a stat: visible, finished, and a type we read.
 pub fn is_candidate_name(name: &str) -> bool {
-    if name.starts_with('.') {
-        return false;
-    }
-    match extension(name) {
-        Some(ext) => {
-            !TEMP_SUFFIXES.contains(&ext.as_str()) && ALLOWED_EXTENSIONS.contains(&ext.as_str())
-        }
-        None => false,
-    }
-}
-
-fn kind_for_extension(ext: &str) -> Option<&'static str> {
-    match ext {
-        "heic" | "heif" | "png" | "jpg" | "jpeg" => Some("image"),
-        "pdf" => Some("pdf"),
-        "docx" => Some("docx"),
-        _ => None,
-    }
+    !name.starts_with('.')
+        && !extension(name).is_some_and(|ext| TEMP_SUFFIXES.contains(&ext.as_str()))
+        && files::study_kind(name).is_some()
 }
 
 /// What the first bytes say the file is.
@@ -169,23 +154,37 @@ pub fn kind_for_magic(head: &[u8]) -> Option<&'static str> {
     ];
     let heif = head.get(4..8) == Some(b"ftyp")
         && head.get(8..12).is_some_and(|brand| HEIF_BRANDS.contains(&brand));
+    let image = [&b"\x89PNG\r\n\x1a\n"[..], &[0xFF, 0xD8, 0xFF], b"GIF8", b"II*\0", b"MM\0*", b"BM"]
+        .iter()
+        .any(|magic| head.starts_with(magic))
+        || (head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP"));
     if head.starts_with(b"%PDF-") {
         Some("pdf")
     } else if head.starts_with(b"PK\x03\x04") {
         Some("docx")
-    } else if heif || head.starts_with(b"\x89PNG\r\n\x1a\n") || head.starts_with(&[0xFF, 0xD8, 0xFF]) {
+    } else if heif || image {
         Some("image")
     } else {
         None
     }
 }
 
+/// Text has no magic number: no NUL bytes, and UTF-8 up to a character cut at the end.
+fn looks_like_text(head: &[u8]) -> bool {
+    !head.contains(&0) && std::str::from_utf8(head).map_or_else(|e| e.error_len().is_none(), |_| true)
+}
+
 /// The file's kind and size, when its name, size and first bytes all agree it is study material.
 pub fn classify(path: &Path) -> Result<(&'static str, u64), String> {
     let name = file_name(path);
     let ext = extension(&name).unwrap_or_default();
-    let Some(by_name) = kind_for_extension(&ext) else {
-        return Err(format!("{name}: only photos, PDFs and Word documents can be studied"));
+    let by_name = match files::study_kind(&name) {
+        Some(FileKind::Image) => "image",
+        Some(FileKind::Pdf) => "pdf",
+        Some(FileKind::Docx) => "docx",
+        // Every download is a candidate, so text and code count only when AirDrop sent them.
+        Some(FileKind::Text) if quarantined_by_airdrop(path) => "text",
+        _ => return Err(format!("{name}: this file cannot be studied")),
     };
     let meta = std::fs::metadata(path).map_err(|e| format!("{name}: {e}"))?;
     if !meta.is_file() {
@@ -199,9 +198,15 @@ pub fn classify(path: &Path) -> Result<(&'static str, u64), String> {
     let read = std::fs::File::open(path)
         .and_then(|mut f| f.read(&mut head))
         .map_err(|e| format!("{name}: {e}"))?;
-    match kind_for_magic(&head[..read]) {
-        Some(by_bytes) if by_bytes == by_name => Ok((by_name, size)),
-        _ => Err(format!("{name}: its contents are not a {ext} file")),
+    let head = &head[..read];
+    let matches = match by_name {
+        "text" => looks_like_text(head) && !head.starts_with(b"%PDF-"),
+        _ => kind_for_magic(head) == Some(by_name),
+    };
+    if matches {
+        Ok((by_name, size))
+    } else {
+        Err(format!("{name}: its contents are not a {ext} file"))
     }
 }
 
@@ -233,10 +238,6 @@ struct BoundedPeek<'a> {
 impl<'a> BoundedPeek<'a> {
     fn new(file: &'a mut std::fs::File, budget: usize) -> Self {
         Self { file, remaining: budget }
-    }
-
-    fn remaining(&self) -> usize {
-        self.remaining
     }
 
     fn read_at(&mut self, offset: u64, max_len: usize) -> Option<Vec<u8>> {
@@ -426,14 +427,6 @@ fn peek_pdf_title(peek: &mut BoundedPeek<'_>, size_bytes: u64) -> Option<String>
     parse_pdf_title(&tail).or_else(|| parse_pdf_title(&head))
 }
 
-fn u16_at(b: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?))
-}
-
-fn u32_at(b: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
-}
-
 fn extract_dc_title(xml: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(xml).ok()?;
     let mut reader = quick_xml::Reader::from_str(text);
@@ -450,149 +443,34 @@ fn extract_dc_title(xml: &[u8]) -> Option<String> {
             }
             quick_xml::events::Event::Text(t) if in_title => out.push_str(&t),
             quick_xml::events::Event::CData(c) if in_title => out.push_str(&c),
-            quick_xml::events::Event::GeneralRef(r) if in_title => {
-                let ch = match r.resolve_char_ref() {
-                    Ok(Some(ch)) => Some(ch),
-                    _ => match &*r {
-                        "amp" => Some('&'),
-                        "lt" => Some('<'),
-                        "gt" => Some('>'),
-                        "quot" => Some('"'),
-                        "apos" => Some('\''),
-                        _ => None,
-                    },
-                };
-                out.extend(ch);
-            }
+            quick_xml::events::Event::GeneralRef(r) if in_title => out.extend(zip::xml_ref_char(&r)),
             quick_xml::events::Event::Eof => return None,
             _ => {}
         }
     }
 }
 
-fn inflate_zip_entry(method: u16, compressed: &[u8]) -> Option<Vec<u8>> {
-    match method {
-        0 => Some(compressed[..compressed.len().min(TITLE_PEEK_BYTES)].to_vec()),
-        8 => {
-            let mut out = Vec::new();
-            flate2::read::DeflateDecoder::new(compressed)
-                .take(TITLE_PEEK_BYTES as u64)
-                .read_to_end(&mut out)
-                .ok()?;
-            Some(out)
-        }
-        _ => None,
-    }
-}
-
-fn find_core_in_cdir(cdir: &[u8], count: u16) -> Option<(u16, usize, u64)> {
-    const CDIR_SIG: u32 = 0x0201_4b50;
-    let mut at = 0usize;
-    for _ in 0..count {
-        if u32_at(cdir, at) != Some(CDIR_SIG) {
-            return None;
-        }
-        let method = u16_at(cdir, at + 10)?;
-        let compressed = u32_at(cdir, at + 20)? as usize;
-        let name_len = usize::from(u16_at(cdir, at + 28)?);
-        let extra_len = usize::from(u16_at(cdir, at + 30)?);
-        let comment_len = usize::from(u16_at(cdir, at + 32)?);
-        let local_offset = u32_at(cdir, at + 42)? as u64;
-        let name = cdir.get(at + 46..at + 46 + name_len)?;
-        if name.eq_ignore_ascii_case(b"docProps/core.xml") {
-            return Some((method, compressed, local_offset));
-        }
-        at += 46 + name_len + extra_len + comment_len;
-    }
-    None
-}
-
-fn title_from_local_header(buf: &[u8], method: u16, compressed: usize) -> Option<String> {
-    const LOCAL_SIG: u32 = 0x0403_4b50;
-    if u32_at(buf, 0) != Some(LOCAL_SIG) {
-        return None;
-    }
-    let name_len = usize::from(u16_at(buf, 26)?);
-    let extra_len = usize::from(u16_at(buf, 28)?);
-    let start = 30 + name_len + extra_len;
-    let data = buf.get(start..start.checked_add(compressed)?)?;
-    let xml = inflate_zip_entry(method, data)?;
-    extract_dc_title(&xml)
-}
-
 fn peek_docx_title(peek: &mut BoundedPeek<'_>, size_bytes: u64) -> Option<String> {
-    const EOCD_SIG: u32 = 0x0605_4b50;
-    const LOCAL_SIG: u32 = 0x0403_4b50;
-
-    if size_bytes <= TITLE_PEEK_BYTES as u64 {
-        let buf = peek.read_at(0, TITLE_PEEK_BYTES)?;
-        if let Some(eocd) = (0..=buf.len().saturating_sub(22))
-            .rev()
-            .find(|&i| u32_at(&buf, i) == Some(EOCD_SIG))
-        {
-            let count = u16_at(&buf, eocd + 10)?;
-            let cdir_offset = u32_at(&buf, eocd + 16)? as usize;
-            if count != u16::MAX && cdir_offset < buf.len() {
-                if let Some((method, compressed, local_offset)) =
-                    find_core_in_cdir(&buf[cdir_offset..], count)
-                {
-                    if let Some(slice) = buf.get(local_offset as usize..) {
-                        return title_from_local_header(slice, method, compressed);
-                    }
-                }
-            }
-        }
-        let mut at = 0usize;
-        while u32_at(&buf, at) == Some(LOCAL_SIG) {
-            let method = u16_at(&buf, at + 8)?;
-            let compressed = u32_at(&buf, at + 18)? as usize;
-            let name_len = usize::from(u16_at(&buf, at + 26)?);
-            let extra_len = usize::from(u16_at(&buf, at + 28)?);
-            let name = buf.get(at + 30..at + 30 + name_len)?;
-            let next = at + 30 + name_len + extra_len + compressed;
-            if name.eq_ignore_ascii_case(b"docProps/core.xml") {
-                return title_from_local_header(&buf[at..], method, compressed);
-            }
-            if next <= at || next >= buf.len() {
-                break;
-            }
-            at = next;
-        }
-        return None;
-    }
-
-    let tail_len = (size_bytes as usize).min(512);
+    // A small file is read whole; a large one gives up its tail, then only what is needed.
+    let tail_len = if size_bytes <= TITLE_PEEK_BYTES as u64 { size_bytes as usize } else { 512 };
     let tail_start = size_bytes - tail_len as u64;
     let tail = peek.read_at(tail_start, tail_len)?;
-    let eocd = (0..=tail.len().saturating_sub(22))
-        .rev()
-        .find(|&i| u32_at(&tail, i) == Some(EOCD_SIG))?;
-    let count = u16_at(&tail, eocd + 10)?;
-    let cdir_size = u32_at(&tail, eocd + 12)? as usize;
-    let cdir_offset = u32_at(&tail, eocd + 16)? as u64;
-    if count == u16::MAX || cdir_offset == u32::MAX as u64 {
-        return None;
-    }
-
-    let owned_cdir;
-    let cdir_slice = if cdir_offset >= tail_start
-        && (cdir_offset - tail_start) as usize + cdir_size <= tail.len()
-    {
-        let start = (cdir_offset - tail_start) as usize;
-        &tail[start..start + cdir_size]
-    } else if cdir_size <= peek.remaining().saturating_sub(64) {
-        owned_cdir = peek.read_at(cdir_offset, cdir_size)?;
-        &owned_cdir
-    } else {
-        return None;
+    let end = zip::end_record(&tail).ok()?;
+    let mut bytes_at = |offset: u64, len: usize| match offset.checked_sub(tail_start) {
+        Some(start) => tail.get(start as usize..).map(<[u8]>::to_vec),
+        None => peek.read_at(offset, len),
     };
 
-    let (method, compressed, local_offset) = find_core_in_cdir(cdir_slice, count)?;
-    if compressed > peek.remaining() {
-        return None;
-    }
-    let local_buf = peek.read_at(local_offset, peek.remaining())?;
-    title_from_local_header(&local_buf, method, compressed)
+    let cdir = bytes_at(end.offset, end.size)?;
+    let entry = zip::central_directory(&cdir, end.count)
+        .ok()?
+        .into_iter()
+        .find(|e| e.name.eq_ignore_ascii_case("docProps/core.xml"))?;
+    let local = bytes_at(entry.local_offset, TITLE_PEEK_BYTES)?;
+    let data = zip::entry_data(&local, &entry).ok()?;
+    let mut xml = zip::inflate(entry.method, data, TITLE_PEEK_BYTES as u64).ok()?;
+    xml.truncate(TITLE_PEEK_BYTES);
+    extract_dc_title(&xml)
 }
 
 /// Peeks a document's embedded title (`<= 4096` B total read budget) without failing registration.
@@ -1036,6 +914,24 @@ mod tests {
             vec!["new_arrival.pdf"],
             "pre-existing files when folder first becomes readable must be seeded, not announced"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn code_in_downloads_is_studied_only_when_airdrop_sent_it() {
+        let dir = std::env::temp_dir().join(format!("didactum-airdrop-code-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("lab.py");
+        std::fs::write(&file, "print('hi')\n").unwrap();
+        assert!(classify(&file).is_err(), "an ordinary download is left alone");
+        let tagged = std::process::Command::new("/usr/bin/xattr")
+            .args(["-w", "com.apple.quarantine", "0081;0;sharingd;"])
+            .arg(&file)
+            .status()
+            .unwrap();
+        assert!(tagged.success());
+        assert_eq!(classify(&file).map(|(kind, _)| kind), Ok("text"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn build_test_zip(entries: &[(&str, u16, &[u8])]) -> Vec<u8> {

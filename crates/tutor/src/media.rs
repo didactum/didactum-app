@@ -1,4 +1,5 @@
 use base64::Engine as _;
+use protocol::constants::files::{self, FileKind};
 use protocol::constants::limits;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -10,7 +11,7 @@ pub const DEFAULT_IMAGE_MAX_DIM: u32 = 2048;
 pub const DEFAULT_PDF_MAX_PAGES: u32 = 40;
 pub const DEFAULT_PDF_MAX_OCR_PAGES: u32 = 6;
 pub const MAX_EXTRACTED_TEXT_BYTES: usize = 64 * 1024;
-pub const DOCX_MIME: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+pub use protocol::constants::files::DOCX_MIME;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -679,16 +680,10 @@ pub fn process_attachment(
                 let mime = if candidate.starts_with("image/") {
                     candidate
                 } else {
-                    match extension_of(filename).as_str() {
-                        "png" => "image/png",
-                        "webp" => "image/webp",
-                        "gif" => "image/gif",
-                        "heic" | "heif" => "image/heic",
-                        "tif" | "tiff" => "image/tiff",
-                        "bmp" => "image/bmp",
-                        _ => "image/jpeg",
-                    }
-                    .to_string()
+                    files::mime_type(filename)
+                        .filter(|mime| mime.starts_with("image/"))
+                        .unwrap_or("image/jpeg")
+                        .to_string()
                 };
                 (mime, bytes.to_vec())
             };
@@ -771,10 +766,12 @@ pub fn process_attachment(
                 )));
             }
             let decoded = String::from_utf8_lossy(bytes);
-            let normalized_mime = if mime_type.trim().is_empty() {
-                infer_text_mime(filename).to_string()
-            } else {
-                mime_type.trim().to_ascii_lowercase()
+            // The registry outranks the sender: browsers call a `.ts` file `video/mp2t`.
+            let declared = mime_type.trim().to_ascii_lowercase();
+            let normalized_mime = match files::mime_type(filename) {
+                Some(mime) if files::study_kind(filename) == Some(FileKind::Text) => mime.to_string(),
+                _ if declared.is_empty() => "text/plain".to_string(),
+                _ => declared,
             };
             let text = truncate_utf8_with_notice(decoded.as_ref(), MAX_EXTRACTED_TEXT_BYTES);
 
@@ -793,18 +790,9 @@ pub fn process_attachment(
     }
 }
 
-fn extension_of(filename: &str) -> String {
-    filename
-        .rsplit('.')
-        .next()
-        .filter(|_| filename.contains('.'))
-        .unwrap_or("")
-        .to_ascii_lowercase()
-}
-
 /// A Word document, by name or declared type. Its text comes from [`extract_docx_text`].
 pub fn is_docx(filename: &str, mime_type: &str) -> bool {
-    extension_of(filename) == "docx"
+    files::study_kind(filename) == Some(FileKind::Docx)
         || mime_type.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(DOCX_MIME)
 }
 
@@ -819,82 +807,19 @@ fn detect_attachment_kind(
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    let ext = filename
-        .rsplit('.')
-        .next()
-        .filter(|_| filename.contains('.'))
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let kind = files::study_kind(filename);
 
-    if mime == "application/pdf" || ext == "pdf" || bytes.starts_with(b"%PDF-") {
+    if mime == "application/pdf" || kind == Some(FileKind::Pdf) || bytes.starts_with(b"%PDF-") {
         return Ok(AttachmentKind::Pdf);
     }
 
-    if mime.starts_with("image/")
-        || matches!(
-            ext.as_str(),
-            "png" | "jpg" | "jpeg" | "heic" | "heif" | "webp" | "tif" | "tiff" | "gif" | "bmp"
-        )
-    {
+    if mime.starts_with("image/") || kind == Some(FileKind::Image) {
         return Ok(AttachmentKind::Image);
     }
 
     if mime.starts_with("text/")
-        || matches!(
-            mime.as_str(),
-            "application/json"
-                | "application/xml"
-                | "application/javascript"
-                | "application/typescript"
-                | "application/x-yaml"
-                | "application/toml"
-                | "application/sql"
-        )
-        || matches!(
-            ext.as_str(),
-            "txt"
-                | "md"
-                | "markdown"
-                | "csv"
-                | "tsv"
-                | "json"
-                | "jsonl"
-                | "yaml"
-                | "yml"
-                | "toml"
-                | "xml"
-                | "html"
-                | "htm"
-                | "css"
-                | "js"
-                | "mjs"
-                | "cjs"
-                | "ts"
-                | "tsx"
-                | "jsx"
-                | "rs"
-                | "py"
-                | "rb"
-                | "go"
-                | "java"
-                | "kt"
-                | "swift"
-                | "c"
-                | "h"
-                | "cc"
-                | "cpp"
-                | "hpp"
-                | "m"
-                | "mm"
-                | "sh"
-                | "bash"
-                | "zsh"
-                | "sql"
-                | "tex"
-                | "r"
-                | "jl"
-                | "log"
-        )
+        || files::TEXT_MIME_ALIASES.contains(&mime.as_str())
+        || kind == Some(FileKind::Text)
     {
         return Ok(AttachmentKind::Text);
     }
@@ -907,24 +832,6 @@ fn detect_attachment_kind(
     Err(TutorError::InvalidInput(format!(
         "unsupported attachment type for '{filename}' (mime='{mime_type}')"
     )))
-}
-
-fn infer_text_mime(filename: &str) -> &'static str {
-    let ext = filename
-        .rsplit('.')
-        .next()
-        .filter(|_| filename.contains('.'))
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    match ext.as_str() {
-        "md" | "markdown" => "text/markdown",
-        "csv" => "text/csv",
-        "json" | "jsonl" => "application/json",
-        "html" | "htm" => "text/html",
-        "css" => "text/css",
-        "xml" => "application/xml",
-        _ => "text/plain",
-    }
 }
 
 fn truncate_utf8_with_notice(input: &str, max_bytes: usize) -> String {
@@ -1178,6 +1085,12 @@ mod tests {
             detect_attachment_kind("IMG_0001.HEIC", "", TINY_HEIC).unwrap(),
             AttachmentKind::Image
         );
+    }
+
+    #[test]
+    fn a_text_file_is_named_by_its_extension_not_by_the_sender() {
+        let out = process_attachment("main.ts", "video/mp2t", b"let x = 1;").unwrap();
+        assert_eq!((out.kind, out.mime_type.as_str()), (AttachmentKind::Text, "text/plain"));
     }
 
     #[test]

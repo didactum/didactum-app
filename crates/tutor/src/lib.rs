@@ -8,6 +8,7 @@ pub mod sanitizer;
 pub mod skills;
 pub mod steward;
 pub mod tools;
+pub mod zip;
 
 pub use client::{
     canonicalize_json, http_status_of, to_canonical_json_string, AssistantToolCall, CancelToken,

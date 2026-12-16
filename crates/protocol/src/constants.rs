@@ -28,3 +28,132 @@ pub mod omlx_defaults {
     pub const DEFAULT_MAX_TOKENS: u32 = 24_576;
     pub const DEFAULT_TEMPERATURE: f32 = 0.6;
 }
+
+/// The one registry of file types: what is study material, and the MIME type of everything the
+/// app reads or serves. `scripts/build-assets.mjs` generates `web/src/lib/files.generated.ts`
+/// from it, so keep one row per line.
+pub mod files {
+    pub const DOCX_MIME: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+
+    /// How a file is studied. `Asset` files are served, never studied.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum FileKind {
+        Image,
+        Pdf,
+        Docx,
+        Text,
+        Asset,
+    }
+
+    /// Declared types, beyond `text/*`, that are read as text.
+    pub const TEXT_MIME_ALIASES: &[&str] = &[
+        "application/json",
+        "application/xml",
+        "application/javascript",
+        "application/typescript",
+        "application/x-yaml",
+        "application/toml",
+        "application/sql",
+    ];
+
+    /// `(extension, Content-Type, kind)`.
+    #[rustfmt::skip]
+    pub const FILE_TYPES: &[(&str, &str, FileKind)] = &[
+        ("png", "image/png", FileKind::Image),
+        ("jpg", "image/jpeg", FileKind::Image),
+        ("jpeg", "image/jpeg", FileKind::Image),
+        ("heic", "image/heic", FileKind::Image),
+        ("heif", "image/heif", FileKind::Image),
+        ("webp", "image/webp", FileKind::Image),
+        ("gif", "image/gif", FileKind::Image),
+        ("tif", "image/tiff", FileKind::Image),
+        ("tiff", "image/tiff", FileKind::Image),
+        ("bmp", "image/bmp", FileKind::Image),
+        ("pdf", "application/pdf", FileKind::Pdf),
+        ("docx", DOCX_MIME, FileKind::Docx),
+        ("md", "text/markdown; charset=utf-8", FileKind::Text),
+        ("markdown", "text/markdown; charset=utf-8", FileKind::Text),
+        ("csv", "text/csv; charset=utf-8", FileKind::Text),
+        ("tsv", "text/tab-separated-values; charset=utf-8", FileKind::Text),
+        ("json", "application/json; charset=utf-8", FileKind::Text),
+        ("jsonl", "application/json; charset=utf-8", FileKind::Text),
+        ("ipynb", "application/json; charset=utf-8", FileKind::Text),
+        ("html", "text/html; charset=utf-8", FileKind::Text),
+        ("htm", "text/html; charset=utf-8", FileKind::Text),
+        ("css", "text/css; charset=utf-8", FileKind::Text),
+        ("xml", "application/xml; charset=utf-8", FileKind::Text),
+        ("js", "text/javascript; charset=utf-8", FileKind::Text),
+        ("mjs", "text/javascript; charset=utf-8", FileKind::Text),
+        ("cjs", "text/javascript; charset=utf-8", FileKind::Text),
+        ("txt", "text/plain; charset=utf-8", FileKind::Text),
+        ("yaml", "text/plain; charset=utf-8", FileKind::Text),
+        ("yml", "text/plain; charset=utf-8", FileKind::Text),
+        ("toml", "text/plain; charset=utf-8", FileKind::Text),
+        ("tex", "text/plain; charset=utf-8", FileKind::Text),
+        ("py", "text/plain; charset=utf-8", FileKind::Text),
+        ("ts", "text/plain; charset=utf-8", FileKind::Text),
+        ("tsx", "text/plain; charset=utf-8", FileKind::Text),
+        ("jsx", "text/plain; charset=utf-8", FileKind::Text),
+        ("rs", "text/plain; charset=utf-8", FileKind::Text),
+        ("go", "text/plain; charset=utf-8", FileKind::Text),
+        ("java", "text/plain; charset=utf-8", FileKind::Text),
+        ("kt", "text/plain; charset=utf-8", FileKind::Text),
+        ("swift", "text/plain; charset=utf-8", FileKind::Text),
+        ("c", "text/plain; charset=utf-8", FileKind::Text),
+        ("h", "text/plain; charset=utf-8", FileKind::Text),
+        ("cc", "text/plain; charset=utf-8", FileKind::Text),
+        ("cpp", "text/plain; charset=utf-8", FileKind::Text),
+        ("hpp", "text/plain; charset=utf-8", FileKind::Text),
+        ("m", "text/plain; charset=utf-8", FileKind::Text),
+        ("mm", "text/plain; charset=utf-8", FileKind::Text),
+        ("cs", "text/plain; charset=utf-8", FileKind::Text),
+        ("rb", "text/plain; charset=utf-8", FileKind::Text),
+        ("php", "text/plain; charset=utf-8", FileKind::Text),
+        ("sh", "text/plain; charset=utf-8", FileKind::Text),
+        ("bash", "text/plain; charset=utf-8", FileKind::Text),
+        ("zsh", "text/plain; charset=utf-8", FileKind::Text),
+        ("sql", "text/plain; charset=utf-8", FileKind::Text),
+        ("r", "text/plain; charset=utf-8", FileKind::Text),
+        ("jl", "text/plain; charset=utf-8", FileKind::Text),
+        ("lua", "text/plain; charset=utf-8", FileKind::Text),
+        ("scala", "text/plain; charset=utf-8", FileKind::Text),
+        ("hs", "text/plain; charset=utf-8", FileKind::Text),
+        ("ml", "text/plain; charset=utf-8", FileKind::Text),
+        ("log", "text/plain; charset=utf-8", FileKind::Text),
+        ("svg", "image/svg+xml", FileKind::Asset),
+        ("avif", "image/avif", FileKind::Asset),
+        ("ico", "image/x-icon", FileKind::Asset),
+        ("woff", "font/woff", FileKind::Asset),
+        ("woff2", "font/woff2", FileKind::Asset),
+        ("ttf", "font/ttf", FileKind::Asset),
+        ("otf", "font/otf", FileKind::Asset),
+        ("mp3", "audio/mpeg", FileKind::Asset),
+        ("m4a", "audio/mp4", FileKind::Asset),
+        ("wav", "audio/wav", FileKind::Asset),
+        ("ogg", "audio/ogg", FileKind::Asset),
+        ("mp4", "video/mp4", FileKind::Asset),
+        ("webm", "video/webm", FileKind::Asset),
+        ("wasm", "application/wasm", FileKind::Asset),
+    ];
+
+    fn row(name: &str) -> Option<&'static (&'static str, &'static str, FileKind)> {
+        let file = name.rsplit(['/', '\\']).next().unwrap_or(name);
+        let (_, ext) = file.rsplit_once('.')?;
+        FILE_TYPES.iter().find(|(e, _, _)| ext.eq_ignore_ascii_case(e))
+    }
+
+    /// The `Content-Type` to serve `name` with.
+    pub fn content_type(name: &str) -> &'static str {
+        row(name).map_or("application/octet-stream", |(_, content_type, _)| content_type)
+    }
+
+    /// The bare MIME type of `name`, when its extension is registered.
+    pub fn mime_type(name: &str) -> Option<&'static str> {
+        row(name).map(|(_, content_type, _)| content_type.split(';').next().unwrap_or(content_type))
+    }
+
+    /// The kind of study material `name` is, if any.
+    pub fn study_kind(name: &str) -> Option<FileKind> {
+        row(name).map(|(_, _, kind)| *kind).filter(|kind| *kind != FileKind::Asset)
+    }
+}
