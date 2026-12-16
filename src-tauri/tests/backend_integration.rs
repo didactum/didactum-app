@@ -269,7 +269,7 @@ async fn spawn_mock_omlx_serving(model_id: &'static str) -> (String, Arc<Mutex<V
                             "subject": "Mathematics",
                             "topic": "Fourier Analysis",
                             "tags": ["fourier", "harmonics"],
-                            "html": "<!doctype html><html><head><title>Fourier</title></head><body><h1>Fourier Harmonic Synthesis</h1><p>Superposition of orthogonal sine harmonics.</p></body></html>",
+                            "html": "<!doctype html><html><head><title>Fourier</title></head><body><h1>Fourier Harmonic Synthesis</h1><p>Superposition of orthogonal sine harmonics.</p><didactum-lab type=\"nodes\"></didactum-lab></body></html>",
                             "version_note": "Initial lesson"
                         })
                         .to_string();
@@ -734,6 +734,7 @@ async fn full_command_dispatcher_and_tutor_round_trip() {
     assert!(html.contains("<script data-didactum-offline>"));
     assert!(html.contains("<script data-didactum-kit>"));
     assert!(!html.contains("http://127.0.0.1"));
+    assert!(html.contains("data-didactum-lazy=\"labs\""), "lab pages export with their bundle");
 
     // 7.5. patch_explainer updates active showing to v2 & link_concepts populates concept graph
     {

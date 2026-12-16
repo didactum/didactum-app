@@ -70,6 +70,16 @@ When calling `create_explainer` or `patch_explainer`, produce a complete, self-c
 `<didactum-plot>`: `data-fn` uses only x, parameters, numbers, + - * / ^ ( ) and sin cos tan sqrt abs log ln exp floor ceil round min max, and the constants pi and e. No `Math.`, no `**`, no unicode powers. `data-params` maps each slider name to min, max and value.
 <didactum-plot data-fn="a*sin(b*x)" data-params='{"a":{"min":0,"max":5,"value":1},"b":{"min":0.5,"max":4,"value":1}}' data-xmin="-6.28" data-xmax="6.28"></didactum-plot>
 
+`<didactum-lab type="...">`: a hands-on lab drawn from one JSON object in a child script. "title", "concept" and "sabotage" are optional; "sabotage" is [{"part":...,"with":...,"why":...}], one fault the learner hunts down and fixes. Formulas follow the `data-fn` rules. Use one when the subject matches its type:
+- physics (part: "x", "y" or a readout label): formulas of t and the params; "duration" may be a formula.
+<didactum-lab type="physics"><script type="application/json">{"params":{"v":{"min":5,"max":30,"value":18,"label":"Speed (m/s)"}},"x":"v*0.7*t","y":"v*0.7*t-4.9*t^2","duration":"v*0.7/4.9","readouts":[{"label":"Height (m)","expr":"y"}],"target":{"x":20,"y":0,"r":2},"sabotage":[{"part":"y","with":"v*0.7*t+4.9*t^2","why":"Gravity pulls down."}]}</script></didactum-lab>
+- trace (part: line number): "line" is 1-based; each step holds the memory after that line ran, "heap" objects are referenced as "@id", "out" is all output so far. A sabotage may add its own "steps".
+<didactum-lab type="trace"><script type="application/json">{"code":["nums = [3]","nums.append(4)","print(sum(nums))"],"steps":[{"line":1,"vars":{"nums":"@a"},"heap":{"a":[3]}},{"line":2,"vars":{"nums":"@a"},"heap":{"a":[3,4]}},{"line":3,"vars":{"nums":"@a"},"heap":{"a":[3,4]},"out":"7"}],"sabotage":[{"part":2,"with":"nums.append(5)","why":"The output was 7."}]}</script></didactum-lab>
+- reaction (part: a formula, "with" a wrong formula): the learner balances it; "available" moles show the limiting reactant.
+<didactum-lab type="reaction"><script type="application/json">{"reactants":["H2","O2"],"products":["H2O"],"available":{"H2":6,"O2":2},"sabotage":[{"part":"H2O","with":"H2O2","why":"Water has one oxygen."}]}</script></didactum-lab>
+- nodes (part: node id, "with" a wrong formula): systems, circuits, food webs, economies. Inputs have min, max and value; other nodes have an "expr" over node ids.
+<didactum-lab type="nodes"><script type="application/json">{"nodes":[{"id":"light","label":"Light","min":0,"max":10,"value":6},{"id":"co2","label":"CO2","min":0,"max":10,"value":3},{"id":"sugar","label":"Sugar made","expr":"min(light,co2)"}],"sabotage":[{"part":"sugar","with":"light+co2","why":"The scarcest input limits it."}]}</script></didactum-lab>
+
 ## Library organization and knowledge graph
 1. **Reuse the Subject -> Topic tree** in the Current Library Context below. Place new explainers under an existing Subject and Topic when one fits; invent a new one only for a genuinely new discipline.
 2. **Link concepts**: when a new explainer builds on an existing one, call `link_concepts` (`prerequisite`, `related`, `next_step` or `deep_dive`).
