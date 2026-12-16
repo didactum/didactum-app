@@ -17,6 +17,7 @@ hyper.workspace = true
 hyper-util.workspace = true
 http.workspace = true
 http-body-util.workspace = true
+tower-service.workspace = true
 tokio-rustls.workspace = true
 webpki-roots.workspace = true
 libc.workspace = true
