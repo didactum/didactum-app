@@ -570,7 +570,7 @@ async fn pause_resume_foreground_yield_and_strict_offline_mode_safety() {
             extra_app_origins: Vec::new(),
             external_omlx_url: None,
             external_omlx_api_key: None,
-            omlx_binary_override: None,
+            omlx_binary_override: Some(app_dir.join("no-omlx")),
         })
         .await
         .expect("init AppState"),
