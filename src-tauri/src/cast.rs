@@ -2359,6 +2359,30 @@ fn ensure_tls_identity(tls_dir: &Path, lan_ip: &str) -> Result<(Vec<u8>, Vec<u8>
         }
     }
 
+    first_usable_identity(|| mint_tls_identity(tls_dir, &ip_str))
+}
+
+/// LibreSSL drops a leading zero byte from about one EC key in 256 and rustls rejects the
+/// result, so mint again until the pair loads.
+fn first_usable_identity(
+    mut mint: impl FnMut() -> Result<(Vec<u8>, Vec<u8>), String>,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let mut rejected = String::new();
+    for _ in 0..4 {
+        let (cert_der, key_der) = mint()?;
+        match build_tls_acceptor(&cert_der, &key_der) {
+            Ok(_) => return Ok((cert_der, key_der)),
+            Err(err) => rejected = err,
+        }
+    }
+    Err(rejected)
+}
+
+fn mint_tls_identity(tls_dir: &Path, ip_str: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let cert_path = tls_dir.join("cert.der");
+    let key_path = tls_dir.join("key.der");
+    let san_path = tls_dir.join("san_ip.txt");
+
     std::fs::create_dir_all(tls_dir)
         .map_err(|e| format!("failed to create cast_tls dir {}: {e}", tls_dir.display()))?;
 
@@ -5097,6 +5121,23 @@ fn qr_penalty(grid: &[bool], size: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unloadable_tls_key_is_minted_again() {
+        let dir = std::env::temp_dir().join(format!("didactum-tls-{}", uuid::Uuid::new_v4()));
+        let mut attempts = 0;
+        let (cert, key) = first_usable_identity(|| {
+            attempts += 1;
+            let (cert, mut key) = mint_tls_identity(&dir, "127.0.0.1")?;
+            if attempts == 1 {
+                key.pop();
+            }
+            Ok((cert, key))
+        })
+        .expect("a later mint loads");
+        assert!(build_tls_acceptor(&cert, &key).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn qr_format_bits_match_iso_spec_for_level_l_mask_0() {
