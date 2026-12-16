@@ -3264,3 +3264,79 @@ async fn external_omlx_api_key_persists_redacted_and_kiosk_locked() {
     assert_eq!(state.omlx.api_key().as_deref(), Some("sk-entered"));
     state.shutdown().await;
 }
+
+#[test]
+fn vision_cache_evicts_least_recently_used_first() {
+    use didactum_desktop_lib::state::VisionCache;
+    let mut cache = VisionCache::default();
+    for i in 0..VisionCache::CAPACITY {
+        cache.insert(format!("a{i}"), vec![format!("u{i}")]);
+    }
+    // Reading a0 makes a1 the oldest.
+    assert!(cache.get_recent("a0").is_some());
+    cache.insert("fresh".into(), vec!["f".into()]);
+    assert_eq!(cache.len(), VisionCache::CAPACITY);
+    assert!(cache.get("a0").is_some());
+    assert!(cache.get("a1").is_none());
+    assert!(cache.get("fresh").is_some());
+}
+
+#[tokio::test]
+async fn send_recovers_dropped_vision_cache_off_the_runtime_and_writes_it_back() {
+    let dir = TestDir::new("vision-recover");
+    let (mock_url, recorded_reqs) = spawn_mock_omlx().await;
+    let state = init_state(&dir, Some(mock_url)).await;
+    dispatch_command(&state, "update_settings", json!({ "onboardingCompleted": true, "activeModel": "inkling-mock" }))
+        .await
+        .unwrap();
+    let conv = dispatch_command(&state, "create_conversation", json!({}))
+        .await
+        .unwrap();
+    let conv_id = conv["id"].as_str().unwrap().to_string();
+    let png_att = dispatch_command(
+        &state,
+        "upload_attachment",
+        json!({
+            "conversationId": conv_id,
+            "filename": "waveform.png",
+            "mimeType": "image/png",
+            "dataBase64": base64::engine::general_purpose::STANDARD.encode(make_valid_png_2x2()),
+        }),
+    )
+    .await
+    .unwrap();
+    let id = png_att["id"].as_str().unwrap().to_string();
+
+    // A restart (or eviction) loses the cache; the turn must rebuild it from the blob on disk.
+    state.vision_cache.lock().unwrap().clear();
+    let mut events_rx = state.event_tx.subscribe();
+    dispatch_command(
+        &state,
+        "send_chat_message",
+        json!({ "conversationId": conv_id, "content": "Describe this plot", "attachmentIds": [id] }),
+    )
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(10), async {
+        loop {
+            match events_rx.recv().await.unwrap() {
+                AppEvent::TutorEvent(TutorStreamEvent::Done { .. }) => break,
+                AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }) => {
+                    panic!("unexpected tutor error: {message}")
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for Done");
+
+    {
+        let cache = state.vision_cache.lock().unwrap();
+        let cached = cache.get(&id).expect("cache written back on miss");
+        assert!(cached[0].starts_with("data:image/jpeg;base64,"));
+    }
+    let first = serde_json::to_string(&recorded_reqs.lock().unwrap()[0]).unwrap();
+    assert!(first.contains("data:image/jpeg;base64,"));
+    assert!(state.attachment_gates.lock().unwrap().is_empty());
+}
