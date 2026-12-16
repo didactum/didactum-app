@@ -404,6 +404,7 @@ pub fn is_read_only_command(cmd: &str) -> bool {
             | "weakest_prerequisite"
             | "search_library"
             | "list_due_flashcards"
+            | "list_practice_candidates"
             | "get_study_stats"
             | "list_conversations"
             | "list_messages"

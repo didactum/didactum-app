@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use protocol::validation::slugify;
 use protocol::types::{Flashcard, FlashcardRating, QuizAttempt, StudyStats};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -26,6 +28,36 @@ pub struct DueScope<'a> {
     pub explainer: Option<&'a str>,
     pub subject: Option<&'a str>,
     pub topic: Option<&'a str>,
+}
+
+const SCOPE_JOINS: &str = "LEFT JOIN subjects s ON s.id = e.subject_id
+                 LEFT JOIN topics t ON t.id = e.topic_id";
+const SCOPE_FILTER: &str = "(?2 IS NULL OR e.id = ?2)
+                   AND (?3 IS NULL OR s.id = ?3 OR lower(s.name) = lower(?3) OR s.slug = ?4)
+                   AND (?5 IS NULL OR t.id = ?5 OR lower(t.name) = lower(?5) OR t.slug = ?6)";
+
+/// A [`DueScope`] with blanks dropped, ready to bind to [`SCOPE_FILTER`].
+struct ScopeArgs {
+    explainer: Option<String>,
+    subject: Option<String>,
+    subject_slug: Option<String>,
+    topic: Option<String>,
+    topic_slug: Option<String>,
+}
+
+impl ScopeArgs {
+    fn new(scope: DueScope<'_>) -> Self {
+        let clean = |v: Option<&str>| v.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let subject = clean(scope.subject);
+        let topic = clean(scope.topic);
+        Self {
+            explainer: clean(scope.explainer),
+            subject_slug: subject.as_deref().map(slugify),
+            topic_slug: topic.as_deref().map(slugify),
+            subject,
+            topic,
+        }
+    }
 }
 
 /// Computed next state for a single SM-2 review step.
@@ -225,39 +257,65 @@ impl DidactumDb {
         scope: DueScope<'_>,
         limit: Option<usize>,
     ) -> Result<Vec<Flashcard>, DbError> {
-        let now = now_secs();
         let cap = limit.unwrap_or(100).clamp(1, 500) as i64;
-        let clean = |v: Option<&str>| v.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-        let subject = clean(scope.subject);
-        let topic = clean(scope.topic);
+        self.query_cards(scope, Some(now_secs()), cap)
+    }
+
+    /// Every card in scope, due or not.
+    pub(crate) fn list_cards_scoped(&self, scope: DueScope<'_>) -> Result<Vec<Flashcard>, DbError> {
+        self.query_cards(scope, None, -1)
+    }
+
+    fn query_cards(
+        &self,
+        scope: DueScope<'_>,
+        due_by: Option<i64>,
+        cap: i64,
+    ) -> Result<Vec<Flashcard>, DbError> {
+        let ScopeArgs { explainer, subject, subject_slug, topic, topic_slug } = ScopeArgs::new(scope);
         self.read(|conn| {
-            let explainer_id = clean(scope.explainer)
+            let explainer_id = explainer
                 .map(|s| resolve_explainer_id(conn, &s))
                 .transpose()?;
-            let subject_slug = subject.as_deref().map(slugify);
-            let topic_slug = topic.as_deref().map(slugify);
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "SELECT f.id, f.explainer_id, e.title, f.front, f.back, f.hint,
                         f.ease_factor, f.interval_days, f.repetitions, f.lapses,
                         f.due_at, f.last_reviewed_at
                  FROM flashcards f
                  JOIN explainers e ON e.id = f.explainer_id
-                 LEFT JOIN subjects s ON s.id = e.subject_id
-                 LEFT JOIN topics t ON t.id = e.topic_id
-                 WHERE f.due_at <= ?1
-                   AND (?2 IS NULL OR f.explainer_id = ?2)
-                   AND (?3 IS NULL OR s.id = ?3 OR lower(s.name) = lower(?3) OR s.slug = ?4)
-                   AND (?5 IS NULL OR t.id = ?5 OR lower(t.name) = lower(?5) OR t.slug = ?6)
+                 {SCOPE_JOINS}
+                 WHERE (?1 IS NULL OR f.due_at <= ?1) AND {SCOPE_FILTER}
                  ORDER BY f.due_at ASC, f.created_at ASC, f.rowid ASC
-                 LIMIT ?7",
-            )?;
+                 LIMIT ?7"
+            ))?;
             let rows = stmt
                 .query_map(
-                    params![now, explainer_id, subject, subject_slug, topic, topic_slug, cap],
+                    params![due_by, explainer_id, subject, subject_slug, topic, topic_slug, cap],
                     row_to_flashcard,
                 )?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
+        })
+    }
+
+    /// Ids of the explainers a scope covers, with or without cards.
+    pub(crate) fn scoped_explainer_ids(&self, scope: DueScope<'_>) -> Result<HashSet<String>, DbError> {
+        let ScopeArgs { explainer, subject, subject_slug, topic, topic_slug } = ScopeArgs::new(scope);
+        self.read(|conn| {
+            let explainer_id = explainer
+                .map(|s| resolve_explainer_id(conn, &s))
+                .transpose()?;
+            // `?1` is unused here; binding it keeps the numbering shared with the card query.
+            let mut stmt = conn.prepare(&format!(
+                "SELECT e.id FROM explainers e {SCOPE_JOINS} WHERE ?1 IS NULL AND {SCOPE_FILTER}"
+            ))?;
+            let ids = stmt
+                .query_map(
+                    params![None::<i64>, explainer_id, subject, subject_slug, topic, topic_slug],
+                    |r| r.get(0),
+                )?
+                .collect::<Result<HashSet<String>, _>>()?;
+            Ok(ids)
         })
     }
 
