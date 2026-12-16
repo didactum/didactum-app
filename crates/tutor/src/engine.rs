@@ -2270,7 +2270,7 @@ fn normalize_external_tool_invocation(name: &str, args: Value) -> (String, Value
                 if missing_note {
                     obj.insert(
                         "version_note".to_string(),
-                        Value::String("Updated explainer".to_string()),
+                        Value::String("Updated lesson".to_string()),
                     );
                 }
             }

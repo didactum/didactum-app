@@ -1792,7 +1792,7 @@ pub fn parse_patch_explainer_args_tallied(
     })?;
     let version_note = optional_trimmed_alias(args, &["version_note", "versionNote", "note"])
         .map(|s| truncate_chars(&s, 240))
-        .unwrap_or_else(|| "Updated explainer".to_string());
+        .unwrap_or_else(|| "Updated lesson".to_string());
     let title = optional_trimmed(args, "title").map(|s| truncate_chars(&s, limits::TITLE_MAX));
     let summary = optional_trimmed(args, "summary").map(|s| truncate_chars(&s, limits::SUMMARY_MAX));
     let difficulty = optional_str(args, "difficulty").map(Difficulty::parse);
@@ -3077,7 +3077,7 @@ mod tests {
         .expect("patch with id alias, null tags, and omitted version_note must parse");
         assert_eq!(patch.explainer_id, "exp-1");
         assert_eq!(patch.tags, None);
-        assert_eq!(patch.version_note, "Updated explainer");
+        assert_eq!(patch.version_note, "Updated lesson");
 
         // 2. create_quiz accepts q/options/answer letter and omitted explanation.
         let quiz = parse_create_quiz_args(
