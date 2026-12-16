@@ -449,3 +449,19 @@ didactum-perspectives > [role='tabpanel'] { animation: dk-fade var(--dk-motion) 
 
 @media (max-width: 30rem) { .dk-row .dk-button { flex: 1 1 40%; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }
+
+.dk-order{list-style:none;margin:0;padding:0;display:grid;gap:.4rem}
+.dk-order-item{display:flex;align-items:center;gap:.4rem}
+.dk-order-item>span{flex:1}
+.dk-input{flex:1;min-width:0;padding:.45rem .6rem;border:1px solid var(--dk-line);border-radius:6px;background:var(--dk-surface);color:var(--dk-fg);font:inherit}
+.dk-ink{width:100%;max-width:480px;aspect-ratio:12/7;touch-action:none;border:1px solid var(--dk-line);border-radius:8px;background:var(--dk-surface);cursor:crosshair}
+.dk-target{fill:none;stroke:var(--dk-muted);stroke-width:2;stroke-dasharray:3 3}
+.dk-target.dk-hit{stroke:var(--dk-good);stroke-dasharray:none}
+
+@media print{
+  :root{--dk-bg:#fff;--dk-surface:#fff;--dk-fg:#000;--dk-muted:#333;--dk-accent:#000;--dk-line:#999}
+  body{background:#fff;color:#000}
+  .dk-ask-pill,.dk-row,.dk-dots,.dk-slider input,didactum-scratchpad .dk-row{display:none!important}
+  didactum-stepper>section[hidden],didactum-stepper>[hidden]{display:block!important}
+  .dk-ink,didactum-quiz,didactum-flashcards,didactum-plot,didactum-stepper,didactum-solve{break-inside:avoid}
+}

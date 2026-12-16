@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use db::{
-    export_standalone_html, extract_plain_text, parse_search_query, AppendMessageInput,
+    export_standalone_html, export_standalone_html_with_siblings, extract_plain_text, parse_search_query, AppendMessageInput,
     CreateExplainerInput, DbError, DidactumDb, MasteryBand, NewFlashcard, OrganizeExplainerInput,
     SaveAttachmentInput, EASE_FLOOR,
 };
@@ -639,6 +639,26 @@ fn html_plain_text_and_offline_standalone_export_have_zero_external_urls() {
     assert!(exported.contains("font-family: sans-serif;"));
     assert!(!exported.contains("</script><script>alert(1)"));
     assert!(exported.contains("\\u003c/script>"));
+}
+
+#[test]
+fn export_inlines_only_the_lazy_siblings_the_page_uses() {
+    let db = DidactumDb::open_in_memory().expect("in-memory db");
+    let detail = db
+        .create_explainer(CreateExplainerInput {
+            title: "Solve".to_string(),
+            html_body: "<p>x</p>".to_string(),
+            ..Default::default()
+        })
+        .expect("create explainer");
+    let siblings = [("solve", "window.__SOLVE__=1;"), ("labs", "window.__LABS__=1;")];
+    let run = |html: &str| {
+        export_standalone_html_with_siblings(&detail, html, "", "window.__KIT__=1;", &siblings, "dark", "modern")
+    };
+    let used = run("<html><head></head><body><didactum-scratchpad></didactum-scratchpad></body></html>");
+    assert!(used.contains("window.__SOLVE__=1;") && !used.contains("window.__LABS__=1;"));
+    let plain = run("<html><head></head><body><p>hi</p></body></html>");
+    assert!(!plain.contains("window.__SOLVE__=1;") && !plain.contains("window.__LABS__=1;"));
 }
 
 #[test]
