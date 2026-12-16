@@ -75,13 +75,13 @@ const hit = (over: Partial<SearchHit>): SearchHit => ({
 });
 
 describe('search', () => {
-  it('sends a chat or file hit to its conversation even when it also names a lesson', () => {
+  it('sends a chat hit to its conversation and a file hit to the Stage, even when it names a lesson', () => {
     expect(routeHit(hit({ hitType: 'message', conversationId: 'c1', explainerId: 'e1' }))).toEqual({
       to: 'chat',
       conversationId: 'c1',
       explainerId: 'e1',
     });
-    expect(routeHit(hit({ hitType: 'attachment', conversationId: 'c2', explainerId: 'e1' }))?.to).toBe('chat');
+    expect(routeHit(hit({ hitType: 'attachment', conversationId: 'c2', explainerId: 'e1' }))?.to).toBe('source');
     expect(routeHit(hit({ hitType: 'flashcard', explainerId: 'e1' }))).toEqual({ to: 'explainer', id: 'e1' });
     expect(routeHit(hit({ hitType: 'explainer', id: 'e9' }))).toEqual({ to: 'explainer', id: 'e9' });
   });

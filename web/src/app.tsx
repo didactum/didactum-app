@@ -18,6 +18,7 @@ import { ProfileSwitcher } from './components/ProfileSwitcher';
 import { type ReviewScope, ReviewDeck, useReviewSession } from './components/ReviewDeck';
 import { routeHit, SearchPalette } from './components/SearchPalette';
 import { deriveStageCrafting, StageCraftingOverlay } from './components/StageCraftingOverlay';
+import { SourceWorkbench } from './components/SourceWorkbench';
 import { StudioMenu } from './components/StudioMenu';
 import { IconButton, notify, Toasts } from './components/ui';
 import { consumeHotReloadState, useAppUpdate, useHotUpdateReload } from './hooks/useAppUpdate';
@@ -26,6 +27,7 @@ import { detectLocale, hasChosenLocale, isRtl, type Locale, matchLocale, setLoca
 import { activeCli, detectUnified, type Engines, fetchEngines, tutorName as engineTutorName } from './lib/engines';
 import { aiStatus } from './lib/format';
 import { applySkin, applyTheme, parseSkin, readPref, storedSkin, storedTheme, writePref } from './lib/prefs';
+import type { SourcePage } from './lib/stageFocus';
 import { stewardHint } from './lib/stewardHint';
 import { installErrorReporting } from './lib/telemetry';
 import { turnActive } from './lib/stream';
@@ -172,6 +174,8 @@ function Studio(props: StudioProps) {
   const reviewSession = useReviewSession(reviewScope ?? {}, reviewScope !== null);
   const [target, setTarget] = useState<StageTarget | null>(null);
   const [explainer, setExplainer] = useState<ExplainerDetail | null>(null);
+  /** A learner's file on the Stage; never beside a lesson. */
+  const [source, setSource] = useState<string | null>(null);
   const [craftingDismissed, setCraftingDismissed] = useState(false);
   const [focus, setFocus] = useState(false);
   const [railCollapsed, setRailCollapsed] = useState(() => readPref('rail') === 'collapsed');
@@ -206,6 +210,8 @@ function Studio(props: StudioProps) {
   targetRef.current = target;
   const explainerRef = useRef(explainer);
   explainerRef.current = explainer;
+  const sourceRef = useRef(source);
+  sourceRef.current = source;
   const castStageOpenRef = useRef(castStageOpen);
   castStageOpenRef.current = castStageOpen;
   const isStreaming = turnActive(chat.turn);
@@ -292,6 +298,7 @@ function Studio(props: StudioProps) {
     modeRef.current = 'studio';
     setCastStageOpen(false);
     castStageOpenRef.current = false;
+    setSource(null);
     setTarget((current) => {
       if (current && current.idOrSlug === idOrSlug && current.version === version) return current;
       const next: StageTarget = version === undefined ? { idOrSlug } : { idOrSlug, version };
@@ -328,8 +335,21 @@ function Studio(props: StudioProps) {
     explainerRef.current = null;
     setTarget(null);
     setExplainer(null);
+    setSource(null);
     setFocus(false);
   }, []);
+
+  const openSource = useCallback(
+    (attachmentId: string) => {
+      setMode('studio');
+      modeRef.current = 'studio';
+      setCastStageOpen(false);
+      castStageOpenRef.current = false;
+      closeExplainer();
+      setSource(attachmentId);
+    },
+    [closeExplainer],
+  );
 
   const handleExplainerLoaded = useCallback((next: ExplainerDetail) => {
     explainerRef.current = next;
@@ -459,7 +479,7 @@ function Studio(props: StudioProps) {
           call('get_explainer', { idOrSlug: FLAGSHIP_STARTER_SLUG }).then(
             () => {
               // Never over something the learner has already opened.
-              if (!cancelled && targetRef.current === null && modeRef.current === 'studio') openExplainer(FLAGSHIP_STARTER_SLUG);
+              if (!cancelled && targetRef.current === null && !sourceRef.current && modeRef.current === 'studio') openExplainer(FLAGSHIP_STARTER_SLUG);
             },
             () => {},
           );
@@ -574,7 +594,7 @@ function Studio(props: StudioProps) {
           // Only auto-open CastStage on the initial idle -> connected transition when idle in Studio.
           const isInitialConnect = !castWasConnectedRef.current;
           castWasConnectedRef.current = true;
-          if (isInitialConnect && modeRef.current === 'studio' && targetRef.current === null) {
+          if (isInitialConnect && modeRef.current === 'studio' && targetRef.current === null && !sourceRef.current) {
             setCastStageOpen(true);
             setUnreadCoachNotes(0);
           }
@@ -694,7 +714,7 @@ function Studio(props: StudioProps) {
       }
       if (saved.explainerId) {
         const found = await call('get_explainer', { idOrSlug: saved.explainerId }).then(Boolean, () => false);
-        if (!stale && found && !targetRef.current && modeRef.current === 'studio') openExplainer(saved.explainerId);
+        if (!stale && found && !targetRef.current && !sourceRef.current && modeRef.current === 'studio') openExplainer(saved.explainerId);
       }
       if (!stale && saved.draft && !draftRef.current) chat.setDraft(saved.draft);
     };
@@ -818,17 +838,21 @@ function Studio(props: StudioProps) {
    * Opens a past chat on the lesson it was about, so the composer's "Asking about" line is the
    * truth and the next message does not quietly re-point the chat. A lesson that is gone is skipped.
    */
-  const openChat = (conversationId: string, explainerId?: string | null) => {
+  const openChat = (conversationId: string, explainerId?: string | null, lessonToo = true) => {
     setMode('studio');
     setFocus(false);
     void chat.select(conversationId);
     const lesson = explainerId ?? chat.conversations.find((c) => c.id === conversationId)?.activeExplainerId;
-    if (lesson) call('get_explainer', { idOrSlug: lesson }).then(() => openExplainer(lesson), () => {});
+    if (lesson && lessonToo) call('get_explainer', { idOrSlug: lesson }).then(() => openExplainer(lesson), () => {});
   };
 
   const pick = (hit: SearchHit) => {
     setSearching(false);
     const route = routeHit(hit);
+    if (route?.to === 'source') {
+      if (route.conversationId) openChat(route.conversationId, null, false);
+      return openSource(route.attachmentId);
+    }
     if (route?.to === 'chat') return openChat(route.conversationId, route.explainerId);
     if (route) return openExplainer(route.id);
     notify(t('app.fileGone'));
@@ -862,6 +886,15 @@ function Studio(props: StudioProps) {
     } else {
       chat.prefill(prompt);
     }
+  };
+
+  const askAboutSource = (prompt: string, sourcePage: SourcePage) => {
+    setFocus(false);
+    const busy = turnActive(chat.turn);
+    const engineReady = cliActive ? !offlineMode : aiStatus(status).state === 'ready';
+    // Waiting in the composer, the next send still carries the page on the Stage.
+    if (!busy && engineReady) void chat.send(prompt, { sourcePage });
+    else chat.prefill(prompt);
   };
 
   const shareApp = () => {
@@ -926,6 +959,13 @@ function Studio(props: StudioProps) {
   };
 
   const ready = cliActive ? !offlineMode : aiStatus(status).state === 'ready';
+  // With no tutor running there is nothing to send a new file to: it opens to be worked on.
+  const arrived = useRef(new Set<string>());
+  useEffect(() => {
+    const fresh = chat.attachments.flatMap((a) => (a.record && !arrived.current.has(a.record.id) ? [a.record.id] : []));
+    for (const id of fresh) arrived.current.add(id);
+    if (fresh[0] && status !== null && !ready) openSource(fresh[0]);
+  }, [chat.attachments]);
   handlers.current.phoneDrop = (ev) => {
     const sameChat = !ev.conversationId || ev.conversationId === chat.activeId;
     if (!sameChat) return;
@@ -947,8 +987,8 @@ function Studio(props: StudioProps) {
   const onStage =
     target && explainer && (explainer.id === target.idOrSlug || explainer.slug === target.idOrSlug) ? explainer : null;
 
-  const viewingCastStage = mode === 'studio' && target === null && castStageOpen && cast?.running === true;
-  const focused = focus && mode === 'studio' && (target !== null || viewingCastStage);
+  const viewingCastStage = mode === 'studio' && target === null && source === null && castStageOpen && cast?.running === true;
+  const focused = focus && mode === 'studio' && (target !== null || source !== null || viewingCastStage);
   let latestUserPrompt: string | undefined;
   for (let i = chat.messages.length - 1; i >= 0; i--) {
     if (chat.messages[i]!.role === 'user') {
@@ -1002,7 +1042,7 @@ function Studio(props: StudioProps) {
       <NavRail
         collapsed={railCollapsed}
         filter={filter}
-        libraryActive={mode === 'studio' ? target === null : mode === 'graph' ? filter.view === 'graph' : filter.view === 'due'}
+        libraryActive={mode === 'studio' ? target === null && source === null : mode === 'graph' ? filter.view === 'graph' : filter.view === 'due'}
         dueCount={stats?.dueFlashcards ?? 0}
         subjects={subjects}
         conversations={chat.conversations}
@@ -1052,6 +1092,7 @@ function Studio(props: StudioProps) {
               tutorName={tutorName}
               activeExplainer={onStage && { id: onStage.id, title: onStage.title, hint: stewardHint(onStage.store) }}
               onOpenExplainer={openExplainer}
+              onOpenAttachment={openSource}
               onSetupAi={locked ? undefined : openSetup}
               thinking={thinking}
               onThinking={changeThinking}
@@ -1144,6 +1185,14 @@ function Studio(props: StudioProps) {
                   setMode('review');
                 }}
                 onShortcut={(shortcut) => shortcutRef.current(shortcut)}
+              />
+            ) : source ? (
+              <SourceWorkbench
+                key={source}
+                attachmentId={source}
+                tutorName={tutorName}
+                onAsk={askAboutSource}
+                onClose={closeExplainer}
               />
             ) : castStageOpen && cast?.running ? (
               <CastStage
