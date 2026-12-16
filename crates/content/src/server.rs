@@ -23,7 +23,7 @@ use crate::showing::{Showing, ShowingRegistry};
 use crate::store::{BlobStore, StoreSlot, StoredBlob};
 use crate::{
     new_runtime_override_slot, read_runtime_override, write_runtime_override,
-    RuntimeAssetsOverride, RuntimeAssetsSlot, KIT_CSS, KIT_JS, RUNTIME_JS, RUNTIME_VERSION,
+    RuntimeAssetsOverride, RuntimeAssetsSlot, KIT_CSS, KIT_JS, LABS_JS, RUNTIME_JS, RUNTIME_VERSION, SOLVE_JS,
 };
 
 const MAX_HEAD_BYTES: usize = 16 * 1024;
@@ -466,6 +466,17 @@ fn percent_decode(segment: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// The embedded lazy sibling (`solve`, `labs`) that `name` asks for under version `ver`.
+fn lazy_sibling(name: &str, ver: &str) -> Option<&'static [u8]> {
+    if name == format!("solve.{ver}.js") {
+        Some(SOLVE_JS)
+    } else if name == format!("labs.{ver}.js") {
+        Some(LABS_JS)
+    } else {
+        None
+    }
+}
+
 /// The embedded or hot-swapped runtime and study kit. Only the active version exists,
 /// so a cached entry can never hold the wrong bytes.
 fn shared_asset(name: &str, context: &Context) -> Response {
@@ -478,6 +489,9 @@ fn shared_asset(name: &str, context: &Context) -> Response {
             Some((ov.kit_js, "text/javascript; charset=utf-8"))
         } else if name == format!("kit.{ver}.css") {
             Some((ov.kit_css, "text/css; charset=utf-8"))
+        } else if let Some(bytes) = lazy_sibling(name, &ver) {
+            // A hot update that predates a sibling keeps serving the embedded one.
+            Some((Arc::new(bytes.to_vec()), "text/javascript; charset=utf-8"))
         } else {
             None
         };
@@ -490,7 +504,17 @@ fn shared_asset(name: &str, context: &Context) -> Response {
         };
     }
 
-    let assets: [(String, &[u8], &str); 3] = [
+    let assets: [(String, &[u8], &str); 5] = [
+        (
+            format!("solve.{RUNTIME_VERSION}.js"),
+            SOLVE_JS,
+            "text/javascript; charset=utf-8",
+        ),
+        (
+            format!("labs.{RUNTIME_VERSION}.js"),
+            LABS_JS,
+            "text/javascript; charset=utf-8",
+        ),
         (
             format!("runtime.{RUNTIME_VERSION}.js"),
             RUNTIME_JS,

@@ -426,6 +426,7 @@ function buildStepper(host: HTMLElement, defer: (fn: Cleanup) => void): void {
   }
   const steps = qsa<HTMLElement>(host, ':scope > section, :scope > [data-title], :scope > article, :scope > step');
   if (!steps.length) throw new Error('needs <section> children');
+  if (attrOf(host, 'data-mode') === 'order') return buildOrder(host, steps);
   const stepTitle = (step: HTMLElement, index: number) =>
     attrOf(step, 'data-title', 'title') || kitText('step', { n: index + 1 });
   const [key, initial] = storeSlot(host, 'step', steps.length);
@@ -481,6 +482,47 @@ function buildStepper(host: HTMLElement, defer: (fn: Cleanup) => void): void {
   );
   show(current);
 };
+
+/** `data-mode="order"`: the steps arrive shuffled and the learner puts them in sequence. */
+function buildOrder(host: HTMLElement, steps: HTMLElement[]): void {
+  const label = (step: HTMLElement, i: number) => attrOf(step, 'data-title', 'title') || text(step) || kitText('step', { n: i + 1 });
+  const items = steps.map((step, i) => ({ i, label: label(step, i) }));
+  // A fixed rotation keeps the shuffle stable across renders and never equals the answer.
+  let order = items.map((_, k) => items[(k + 1) % items.length]);
+  if (items.length < 2) order = items;
+  const list = h('ol', { class: 'dk-order' });
+  const verdict = h('p', { class: 'dk-feedback', 'aria-live': 'polite' });
+  const draw = () => {
+    list.replaceChildren(
+      ...order.map((item, pos) =>
+        h(
+          'li',
+          { class: 'dk-order-item' },
+          h('span', {}, item.label),
+          button('↑', 'dk-button dk-quiet', () => move(pos, -1), { 'aria-label': kitText('previous'), ...(pos === 0 ? { disabled: '' } : {}) }),
+          button('↓', 'dk-button dk-quiet', () => move(pos, 1), { 'aria-label': kitText('next'), ...(pos === order.length - 1 ? { disabled: '' } : {}) }),
+        ),
+      ),
+    );
+  };
+  const move = (pos: number, by: number) => {
+    const to = pos + by;
+    if (to < 0 || to >= order.length) return;
+    [order[pos], order[to]] = [order[to], order[pos]];
+    verdict.textContent = '';
+    draw();
+  };
+  const check = button(kitText('finish'), 'dk-button', () => {
+    const right = order.every((item, pos) => item.i === pos);
+    verdict.textContent = kitText(right ? 'correct' : 'notQuite');
+    if (right) {
+      report({ kind: 'step_complete', step: steps.length, total: steps.length });
+      check.disabled = true;
+    }
+  });
+  host.replaceChildren(list, h('div', { class: 'dk-row' }, check), verdict);
+  draw();
+}
 
 /* ---- plot ---- */
 
@@ -584,7 +626,25 @@ function buildPlot(host: HTMLElement, defer: (fn: Cleanup) => void): void {
     scope[p.name] = p.value;
   }
 
-  const report = () => sdk()?.reportStageContext?.({ params: Object.fromEntries(parameters.map((p) => [p.name, scope[p.name]])) });
+  // `data-target="x,y"`: a point the learner steers the curve through with the sliders.
+  const target = (read('target') ?? '').split(',').map(toNumber);
+  const hasTarget = target.length === 2 && target.every(fin);
+  const hit = hasTarget ? svg('circle', { class: 'dk-target', r: 7 }) : null;
+  let reached = false;
+  const aim = () => {
+    if (!hit) return;
+    const [tx, ty] = target;
+    const { y0, y1 } = window_;
+    setAttrs(hit, { cx: ((tx - x0) / (x1 - x0)) * WIDTH, cy: HEIGHT - ((ty - y0) / (y1 - y0)) * HEIGHT });
+    scope.x = tx;
+    const tol = Math.abs(toNumber(read('tolerance')) || (y1 - y0) * 0.03);
+    const now = Math.abs(fn(scope) - ty) <= tol;
+    hit.classList.toggle('dk-hit', now);
+    if (now && !reached) report_progress();
+    reached = now;
+  };
+  const report_progress = () => report({ kind: 'step_complete', step: 1, total: 1 });
+  const reportParams = () => sdk()?.reportStageContext?.({ params: Object.fromEntries(parameters.map((p) => [p.name, scope[p.name]])) });
   const hover = svg('g', { class: 'dk-hover', visibility: 'hidden' });
   const cross = svg('line', { class: 'dk-cross', y1: 0, y2: HEIGHT });
   const point = svg('circle', { class: 'dk-point', r: 4 });
@@ -658,8 +718,10 @@ function buildPlot(host: HTMLElement, defer: (fn: Cleanup) => void): void {
       label(WIDTH - 4, HEIGHT - 4, x1, 'end'),
       label(WIDTH / 2, 12, y1, 'middle'),
       label(WIDTH / 2, HEIGHT - 4, y0, 'middle'),
+      ...(hit ? [hit] : []),
       hover,
     );
+    aim();
   };
 
   const sliders = parameters.map((p) => {
@@ -670,14 +732,14 @@ function buildPlot(host: HTMLElement, defer: (fn: Cleanup) => void): void {
       scope[p.name] = Number(input.value);
       shown.textContent = input.value;
       draw();
-      report();
+      reportParams();
     });
     return h('label', { class: 'dk-slider' }, `${p.label} = `, shown, input);
   });
 
   draw();
   observeAppearance(draw, defer);
-  if (parameters.length) report();
+  if (parameters.length) reportParams();
   host.replaceChildren(h('p', { class: 'dk-count dk-formula' }, `y = ${formula}`), chart, ...sliders);
 };
 
@@ -1139,6 +1201,25 @@ function animate(
     },
   };
 }
+
+/* ---- lazy siblings ---- */
+
+// Tags owned by sibling bundles. A page that never uses them never downloads them.
+const LAZY: Record<string, string> = {
+  'didactum-solve': 'solve',
+  'didactum-scratchpad': 'solve',
+  'didactum-lab': 'labs',
+};
+const kitSrc = (document.currentScript as HTMLScriptElement | null)?.src ?? '';
+
+onReady(() => {
+  for (const name of new Set(Object.keys(LAZY).filter((tag) => qs(document, tag)).map((tag) => LAZY[tag]))) {
+    // Exports inline the sibling next to the kit; the live page fetches it from the kit's own folder.
+    if (qs(document, `script[data-didactum-lazy="${name}"]`) || !/\/kit\.[\w.-]+\.js(\?|$)/.test(kitSrc)) continue;
+    const script = h('script', { src: kitSrc.replace(/\/kit\./, `/${name}.`), 'data-didactum-lazy': name });
+    document.head.append(script);
+  }
+});
 
 /* ---- registration ---- */
 
