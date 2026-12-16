@@ -846,16 +846,16 @@ where
 
 /// Everything one external-CLI chat turn needs besides the prompts.
 #[derive(Clone)]
-struct CliTurnConfig {
-    provider: CliProvider,
-    model: String,
-    effort: String,
-    binary_path: Option<std::path::PathBuf>,
-    available_raw_ids: Vec<String>,
+pub(crate) struct CliTurnConfig {
+    pub(crate) provider: CliProvider,
+    pub(crate) model: String,
+    pub(crate) effort: String,
+    pub(crate) binary_path: Option<std::path::PathBuf>,
+    pub(crate) available_raw_ids: Vec<String>,
 }
 
 /// The one chat dispatch for agy and Claude Code: re-probe-and-retry around a contained turn.
-async fn run_cli_provider_turn(
+pub(crate) async fn run_cli_provider_turn(
     state: &Arc<AppState>,
     cfg: CliTurnConfig,
     system_prompt: String,
@@ -2823,6 +2823,131 @@ fn cmd_phone_drop_stop(state: &Arc<AppState>) -> Result<Value, ApiError> {
 /// The longest a turn waits for the local engine to come up or finish loading.
 const OMLX_READY_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Which surface asks for an engine: Chat fails loudly when its chosen CLI is missing, Sight
+/// falls back to a ready local engine and is never blocked by a cloud choice in Strict Offline Mode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EngineSurface {
+    Chat,
+    Sight,
+}
+
+/// The engine one turn runs on, resolved once for Chat and Teacher Sight alike.
+pub(crate) enum EngineBackend {
+    Omlx {
+        base_url: String,
+        api_key: String,
+        model: String,
+    },
+    Cli(CliTurnConfig),
+}
+
+async fn resolve_omlx_backend(state: &Arc<AppState>) -> Result<EngineBackend, ApiError> {
+    // Starting, reloading or just crashed: the turn waits instead of failing.
+    if !state.omlx.is_serving() {
+        state.omlx.await_ready(OMLX_READY_WAIT).await;
+    }
+    let base_url = state.omlx.base_url().ok_or_else(|| {
+        ApiError::unavailable(
+            "oMLX is not running. Start oMLX or configure DIDACTUM_OMLX_URL before chatting.",
+        )
+    })?;
+    let api_key = state.omlx.api_key().unwrap_or_default();
+    let model = resolve_active_model(state)?;
+    Ok(EngineBackend::Omlx {
+        base_url,
+        api_key,
+        model,
+    })
+}
+
+/// The one provider resolver: Strict Offline Mode blocks cloud CLIs before anything spawns and the
+/// local engine is awaited through cold starts.
+pub(crate) async fn resolve_engine_backend(
+    state: &Arc<AppState>,
+    settings: &crate::state::AppSettings,
+    surface: EngineSurface,
+) -> Result<EngineBackend, ApiError> {
+    let provider = if settings.engine_provider == crate::agy::PROVIDER_AGY {
+        Some(CliProvider::Agy)
+    } else if settings.engine_provider == crate::claude_cli::PROVIDER_CLAUDE {
+        Some(CliProvider::Claude)
+    } else {
+        None
+    };
+    let Some(provider) = provider else {
+        return resolve_omlx_backend(state).await;
+    };
+    if settings.offline_mode {
+        if surface == EngineSurface::Sight {
+            return resolve_omlx_backend(state).await;
+        }
+        return Err(ApiError::new(
+            ErrorCode::Forbidden,
+            match provider {
+                CliProvider::Agy => crate::agy::OFFLINE_FORBIDDEN_MSG,
+                CliProvider::Claude => crate::claude_cli::OFFLINE_FORBIDDEN_MSG,
+            },
+        ));
+    }
+    let cli = match provider {
+        CliProvider::Agy => {
+            let status = state.agy.status().await;
+            if !status.installed {
+                Err("The agy CLI is not installed on this Mac.")
+            } else {
+                let available_raw_ids = status.available_raw_model_ids();
+                match settings.agy_model.clone().or(status.default_model) {
+                    None => Err("No agy model is available. Refresh models and try again."),
+                    Some(model) => Ok(CliTurnConfig {
+                        provider,
+                        model,
+                        effort: if crate::agy::is_valid_effort(&settings.agy_effort) {
+                            settings.agy_effort.clone()
+                        } else {
+                            crate::agy::DEFAULT_EFFORT.to_string()
+                        },
+                        binary_path: status.binary_path.map(std::path::PathBuf::from),
+                        available_raw_ids,
+                    }),
+                }
+            }
+        }
+        CliProvider::Claude => {
+            let status = state.claude.status().await;
+            if !status.installed {
+                Err("Claude Code CLI is not installed on this Mac.")
+            } else {
+                Ok(CliTurnConfig {
+                    provider,
+                    model: settings
+                        .claude_model
+                        .clone()
+                        .or(status.default_model)
+                        .unwrap_or_else(|| crate::claude_cli::DEFAULT_CLAUDE_MODEL.to_string()),
+                    effort: if crate::agy::is_valid_effort(&settings.claude_effort) {
+                        settings.claude_effort.clone()
+                    } else {
+                        crate::agy::DEFAULT_EFFORT.to_string()
+                    },
+                    binary_path: status.binary_path.map(std::path::PathBuf::from),
+                    available_raw_ids: Vec::new(),
+                })
+            }
+        }
+    };
+    match cli {
+        Ok(cfg) => Ok(EngineBackend::Cli(cfg)),
+        Err(msg) => {
+            if surface == EngineSurface::Sight && state.omlx.base_url().is_some() {
+                if let Ok(local) = resolve_omlx_backend(state).await {
+                    return Ok(local);
+                }
+            }
+            Err(ApiError::unavailable(msg))
+        }
+    }
+}
+
 async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let conversation_id = req_str(&args, "conversationId")?.to_string();
     let content = args
@@ -2856,104 +2981,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
     let settings = state.get_settings()?;
     let thinking_enabled = settings.thinking_enabled;
 
-    enum ChatBackend {
-        Omlx {
-            base_url: String,
-            api_key: String,
-            model: String,
-        },
-        Cli {
-            provider: CliProvider,
-            model: String,
-            effort: String,
-            binary_path: Option<std::path::PathBuf>,
-            available_raw_ids: Vec<String>,
-        },
-    }
-
-    let backend = if settings.engine_provider == crate::agy::PROVIDER_AGY {
-        // Layer 3 — Strict Offline Mode blocks cloud models before anything spawns.
-        if settings.offline_mode {
-            return Err(ApiError::new(
-                ErrorCode::Forbidden,
-                crate::agy::OFFLINE_FORBIDDEN_MSG,
-            ));
-        }
-        let agy_status = state.agy.status().await;
-        if !agy_status.installed {
-            return Err(ApiError::unavailable(
-                "The agy CLI is not installed on this Mac.",
-            ));
-        }
-        let available_raw_ids = agy_status.available_raw_model_ids();
-        let agy_model = settings
-            .agy_model
-            .clone()
-            .or(agy_status.default_model)
-            .ok_or_else(|| {
-                ApiError::unavailable("No agy model is available. Refresh models and try again.")
-            })?;
-        let agy_effort = if crate::agy::is_valid_effort(&settings.agy_effort) {
-            settings.agy_effort.clone()
-        } else {
-            crate::agy::DEFAULT_EFFORT.to_string()
-        };
-        ChatBackend::Cli {
-            provider: CliProvider::Agy,
-            model: agy_model,
-            effort: agy_effort,
-            binary_path: agy_status.binary_path.map(std::path::PathBuf::from),
-            available_raw_ids,
-        }
-    } else if settings.engine_provider == crate::claude_cli::PROVIDER_CLAUDE {
-        // Layer 3 — Strict Offline Mode blocks cloud models before anything spawns.
-        if settings.offline_mode {
-            return Err(ApiError::new(
-                ErrorCode::Forbidden,
-                crate::claude_cli::OFFLINE_FORBIDDEN_MSG,
-            ));
-        }
-        let claude_status = state.claude.status().await;
-        if !claude_status.installed {
-            return Err(ApiError::unavailable(
-                "Claude Code CLI is not installed on this Mac.",
-            ));
-        }
-        let claude_model = settings
-            .claude_model
-            .clone()
-            .or(claude_status.default_model)
-            .unwrap_or_else(|| crate::claude_cli::DEFAULT_CLAUDE_MODEL.to_string());
-        let claude_effort = if crate::agy::is_valid_effort(&settings.claude_effort) {
-            settings.claude_effort.clone()
-        } else {
-            crate::agy::DEFAULT_EFFORT.to_string()
-        };
-        ChatBackend::Cli {
-            provider: CliProvider::Claude,
-            model: claude_model,
-            effort: claude_effort,
-            binary_path: claude_status.binary_path.map(std::path::PathBuf::from),
-            available_raw_ids: Vec::new(),
-        }
-    } else {
-        // Starting, reloading or just crashed: the turn waits instead of failing.
-        if !state.omlx.is_serving() {
-            state.omlx.await_ready(OMLX_READY_WAIT).await;
-        }
-        let base_url = state.omlx.base_url().ok_or_else(|| {
-            ApiError::unavailable(
-                "oMLX is not running. Start oMLX or configure DIDACTUM_OMLX_URL before chatting.",
-            )
-        })?;
-        let api_key = state.omlx.api_key().unwrap_or_default();
-        let model = resolve_active_model(state)?;
-        ChatBackend::Omlx {
-            base_url,
-            api_key,
-            model,
-        }
-    };
+    let backend = resolve_engine_backend(state, &settings, EngineSurface::Chat).await?;
 
     let history = db.list_messages(&conversation_id)?;
 
@@ -3086,7 +3114,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         };
 
         let result = match backend {
-            ChatBackend::Omlx {
+            EngineBackend::Omlx {
                 base_url,
                 api_key,
                 model,
@@ -3109,26 +3137,14 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                 }));
                 engine.run_turn(req, &host, &turn_tx).await
             }
-            ChatBackend::Cli {
-                provider,
-                model,
-                effort,
-                binary_path,
-                available_raw_ids,
-            } => {
+            EngineBackend::Cli(cli) => {
+                let (provider, model, effort) = (cli.provider, cli.model.clone(), cli.effort.clone());
                 let host_model = match provider {
                     CliProvider::Agy => model.clone(),
                     CliProvider::Claude => format!("claude:{model}"),
                 };
                 let host = AppTutorHost::for_profile(Arc::clone(&bg_state), profile)
                     .for_model(host_model, effort != "low");
-                let cli = CliTurnConfig {
-                    provider,
-                    model,
-                    effort,
-                    binary_path,
-                    available_raw_ids,
-                };
                 let cancel_for_cli = cancel.clone();
                 let telemetry_state = Arc::clone(&bg_state);
                 tutor::run_external_turn_multimodal(
