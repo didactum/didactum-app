@@ -2601,14 +2601,15 @@ pub(crate) async fn store_attachment_record(
 
     let fname_for_proc = safe_filename.clone();
     let mime_for_proc = mime_type.clone();
-    let processed = tokio::task::spawn_blocking(move || {
-        tutor::process_attachment(&fname_for_proc, &mime_for_proc, &raw_bytes)
+    let (processed, pages) = tokio::task::spawn_blocking(move || {
+        tutor::process_attachment_pages(&fname_for_proc, &mime_for_proc, &raw_bytes)
     })
     .await
     .map_err(|e| ApiError::internal(format!("attachment processing task failed: {e}")))?
     .map_err(|e| ApiError::bad_request(e.to_string()))?;
 
     let storage_path = format!("attachments/{blob_id}/{safe_filename}");
+    let record_name = safe_filename.clone();
     let record = state.db().save_attachment(SaveAttachmentInput {
         conversation_id,
         message_id: None,
@@ -2620,6 +2621,11 @@ pub(crate) async fn store_attachment_record(
         extracted_text: processed.extracted_text,
         page_count: processed.page_count,
     })?;
+
+    // A PDF read in full keeps its page text for the Stage, so opening it parses nothing again.
+    if !pages.is_empty() {
+        state.showings.issue_attachment(&blob_id, &record_name, pages);
+    }
 
     if !processed.image_data_uris.is_empty() {
         let mut cache = state

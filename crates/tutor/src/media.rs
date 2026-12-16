@@ -602,6 +602,7 @@ pub fn extract_pdf(
     max_pages: u32,
     max_ocr_pages: u32,
 ) -> Result<PdfExtraction, TutorError> {
+    PDF_EXTRACTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(target_os = "macos")]
     {
         macos_ffi::extract_pdf(bytes, max_pages, max_ocr_pages)
@@ -673,6 +674,30 @@ pub fn process_attachment(
     filename: &str,
     mime_type: &str,
     bytes: &[u8],
+) -> Result<ProcessedAttachment, TutorError> {
+    process_attachment_pages(filename, mime_type, bytes).map(|(processed, _)| processed)
+}
+
+/// How many times a PDF has been parsed in this process.
+pub static PDF_EXTRACTIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// [`process_attachment`], plus the text of each page when the file is a PDF read in full
+/// (empty otherwise), so the document viewer never parses the same file again.
+pub fn process_attachment_pages(
+    filename: &str,
+    mime_type: &str,
+    bytes: &[u8],
+) -> Result<(ProcessedAttachment, Vec<String>), TutorError> {
+    let mut pages = Vec::new();
+    let processed = process_attachment_into(filename, mime_type, bytes, &mut pages)?;
+    Ok((processed, pages))
+}
+
+fn process_attachment_into(
+    filename: &str,
+    mime_type: &str,
+    bytes: &[u8],
+    pages_out: &mut Vec<String>,
 ) -> Result<ProcessedAttachment, TutorError> {
     if bytes.is_empty() {
         return Err(TutorError::InvalidInput(format!(
@@ -764,6 +789,15 @@ pub fn process_attachment(
         }
         AttachmentKind::Pdf => {
             let extracted = extract_pdf(bytes, DEFAULT_PDF_MAX_PAGES, DEFAULT_PDF_MAX_OCR_PAGES)?;
+            if extracted.page_count > 0 && extracted.page_count <= i64::from(DEFAULT_PDF_MAX_PAGES) {
+                let mut pages = vec![String::new(); extracted.page_count as usize];
+                for page in &extracted.pages {
+                    if let Some(slot) = usize::try_from(page.page - 1).ok().and_then(|i| pages.get_mut(i)) {
+                        slot.clone_from(&page.text);
+                    }
+                }
+                *pages_out = pages;
+            }
             let text = if extracted.text.trim().is_empty() {
                 None
             } else {
