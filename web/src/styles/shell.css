@@ -902,18 +902,18 @@ button.tool-pill:hover {
 .stage-head {
   flex: none;
   display: flex;
-  flex-wrap: wrap;
   justify-content: flex-end;
   align-items: center;
   gap: 10px;
-  min-height: 34px;
+  height: 40px;
+  position: relative;
 }
 
 .crumbs {
   display: flex;
   align-items: center;
   gap: 5px;
-  flex: 1 1 260px;
+  flex: 1 1 0;
   min-width: 0;
   color: var(--ink-muted);
   font-size: 12px;
@@ -940,8 +940,37 @@ button.tool-pill:hover {
 
 .stage-actions {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 2px;
+}
+
+.stage-actions .review-pill {
+  white-space: nowrap;
+}
+
+.stage-actions .stage-jump {
+  max-width: min(220px, 24cqi);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.lesson-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.lesson-tools-gap {
+  flex: 1;
+}
+
+.lesson-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .stage-zoom {
@@ -1043,19 +1072,6 @@ button.tool-pill:hover {
   color: var(--ink);
 }
 
-.stage-meta {
-  flex: none;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  padding: 3px 0 7px;
-}
-
-.organize-anchor {
-  position: relative;
-}
-
 .popover {
   position: absolute;
   top: calc(100% + 6px);
@@ -1063,6 +1079,8 @@ button.tool-pill:hover {
   inset-inline-start: auto;
   z-index: 20;
   width: min(300px, calc(100cqi - 16px));
+  max-height: calc(100vh - 110px);
+  overflow-y: auto;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 10px;
@@ -1185,18 +1203,8 @@ button.tool-pill:hover {
 }
 
 .focused .stage-head {
-  min-height: 28px;
+  height: 32px;
   gap: 8px;
-}
-
-.focused .stage-meta {
-  padding: 1px 0 4px;
-  gap: 6px;
-}
-
-.focused .stage-meta .mastery-ring {
-  width: 22px;
-  height: 22px;
 }
 
 .focused .board {
@@ -1446,9 +1454,6 @@ button.tool-pill:hover {
 /* ---- narrow windows ---- */
 
 @container (max-width: 460px) {
-  .stage .crumbs {
-    flex-basis: 100%;
-  }
   .stage .crumbs button,
   .stage .crumbs button + .icon {
     display: none;
@@ -3162,3 +3167,64 @@ button.studio-row:hover:not(:disabled) {
   color: var(--ink);
   border-color: var(--line-strong);
 }
+
+/* ---- skins on the stage: Classic is the framed board ---- */
+
+/* Modern floats the board in open space. */
+:root[data-skin='modern'] .stage {
+  padding-block: 10px 0;
+  padding-inline: 14px 18px;
+}
+
+:root[data-skin='modern'] .stage-head {
+  padding-inline: 4px;
+  margin-bottom: 4px;
+}
+
+:root[data-skin='modern'] .stage-actions {
+  gap: 6px;
+}
+
+:root[data-skin='modern'] .board {
+  margin-bottom: 18px;
+}
+
+:root[data-skin='modern'] .popover {
+  gap: 12px;
+  padding: 16px;
+}
+
+/* Minimalist runs the lesson to the edges: hairlines, no box. */
+:root[data-skin='minimalist'] .titlebar {
+  border-bottom-color: transparent;
+}
+
+:root[data-skin='minimalist'] .stage {
+  padding: 0;
+}
+
+:root[data-skin='minimalist'] .stage-head {
+  padding-inline: 12px 8px;
+}
+
+:root[data-skin='minimalist'] .board {
+  margin: 0;
+  border-width: 1px 0 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+:root[data-skin='minimalist'] .board :is(iframe, .empty, .board-loading) {
+  border-radius: 0;
+}
+
+:root[data-skin='minimalist'] :is(.stage-jump, .stage-actions .review-pill, .lesson-links .link-chip) {
+  padding-inline: 4px;
+  border-color: transparent;
+  background: transparent;
+}
+
+:root[data-skin='minimalist'] .popover {
+  box-shadow: none;
+}
+

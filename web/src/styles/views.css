@@ -182,8 +182,9 @@
   margin-top: auto;
 }
 
-.card-when {
+.card-meta {
   margin-inline-start: auto;
+  text-align: end;
   font-size: 11.5px;
   color: var(--ink-muted);
 }
@@ -1342,3 +1343,51 @@ dialog::backdrop {
   padding: 8px 24px;
   color: var(--ink-muted);
 }
+
+/* ---- skins on cards and review ---- */
+
+:root[data-skin='modern'] .library {
+  padding-block: 24px 32px;
+  padding-inline: 24px 28px;
+}
+
+:root[data-skin='modern'] .card {
+  gap: 10px;
+}
+
+:root[data-skin='modern'] .deck {
+  gap: 20px;
+  padding-top: 32px;
+}
+
+:root[data-skin='modern'] .rating-bar {
+  gap: 12px;
+}
+
+/* Minimalist: a ruled list of cards, a flashcard with no frame. */
+:root[data-skin='minimalist'] .card {
+  gap: 6px;
+  padding-inline: 2px;
+  background: transparent;
+}
+
+:root[data-skin='minimalist'] .card:not(.skeleton):hover {
+  background: var(--card-hover);
+}
+
+:root[data-skin='minimalist'] .card-grid {
+  column-gap: 20px;
+}
+
+:root[data-skin='minimalist'] .face {
+  border-width: 1px 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+:root[data-skin='minimalist'] .rate {
+  border-width: 0 0 1px;
+  border-radius: 0;
+  background: transparent;
+}
+
