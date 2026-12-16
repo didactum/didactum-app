@@ -292,6 +292,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def do_POST(self):
+        if self.path.endswith("/load"):
+            with open(os.path.join(flags["--base-path"], "loads.log"), "a") as f:
+                f.write(self.path + "\n")
+            self.reply(200, {})
+        else:
+            self.reply(404, {})
+
     def do_GET(self):
         if self.path == "/health":
             self.reply(200, {"status": "healthy"})
@@ -399,6 +407,31 @@ async fn a_crashed_server_heals_three_times_then_the_circuit_opens() {
         .filter(|f| matches!(f, OmlxFault::CrashExit { .. }))
         .count();
     assert_eq!(crashes, 4);
+}
+
+fn loads(root: &Path) -> String {
+    std::fs::read_to_string(root.join("base/loads.log")).unwrap_or_default()
+}
+
+#[tokio::test]
+async fn a_healed_server_reloads_the_model_the_learner_was_on() {
+    let root = tempfile::tempdir().unwrap();
+    let supervisor = managed(root.path());
+    supervisor.restore_active_model(Some("learner-model".into()));
+    assert!(supervisor.ensure_started().await.unwrap());
+    assert_eq!(loads(root.path()), "/v1/models/learner-model/load\n");
+    assert_eq!(supervisor.status().active_model.as_deref(), Some("learner-model"));
+
+    crash(&supervisor).await;
+    assert!(matches!(supervisor.heal_if_crashed().await, HealOutcome::Healed { .. }));
+    assert_eq!(
+        loads(root.path()),
+        "/v1/models/learner-model/load\n/v1/models/learner-model/load\n"
+    );
+    assert_eq!(supervisor.status().active_model.as_deref(), Some("learner-model"));
+
+    supervisor.stop().await.unwrap();
+    assert!(!supervisor.ensure_started().await.unwrap(), "a user stop stays stopped");
 }
 
 #[tokio::test]
