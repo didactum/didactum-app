@@ -1127,7 +1127,7 @@ async fn execute_tool(
                     record: ToolCallRecord {
                         id: tool_id.to_string(),
                         name: tool_name.to_string(),
-                        summary: format!("Created explainer \"{}\" (v{})", res.title, res.version),
+                        summary: format!("Created lesson \"{}\" (v{})", res.title, res.version),
                         explainer_id: Some(res.explainer_id.clone()),
                         ok: true,
                     },
@@ -1169,7 +1169,7 @@ async fn execute_tool(
                         record: ToolCallRecord {
                             id: tool_id.to_string(),
                             name: tool_name.to_string(),
-                            summary: format!("Updated explainer \"{}\" to v{}", res.title, res.version),
+                            summary: format!("Updated lesson \"{}\" to v{}", res.title, res.version),
                             explainer_id: Some(res.explainer_id.clone()),
                             ok: true,
                         },
@@ -1297,7 +1297,7 @@ async fn execute_tool(
                         record: ToolCallRecord {
                             id: tool_id.to_string(),
                             name: tool_name.to_string(),
-                            summary: format!("Created {count} SM-2 flashcards"),
+                            summary: format!("Created {count} flashcards"),
                             explainer_id: Some(res.explainer_id),
                             ok: true,
                         },

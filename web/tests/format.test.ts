@@ -56,3 +56,11 @@ describe('tutor branding follows the model that is actually loaded', () => {
     expect(groups.map((g) => g.label)).toEqual(['Gemma 4', 'Qwen', 'Qwen4', 'Inkling', 'Other MLX models']);
   });
 });
+
+describe('engine errors', () => {
+  it('keeps the raw status of the local server off screen', async () => {
+    const { learnerError } = await import('../src/lib/format');
+    expect(learnerError('oMLX returned HTTP 401: {"detail":"x"}')).toBe('');
+    expect(learnerError('oMLX returned HTTP 401: Unauthorized')).toBe('');
+  });
+});

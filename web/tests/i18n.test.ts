@@ -23,6 +23,15 @@ describe('dictionaries', () => {
   });
 });
 
+describe('learner copy', () => {
+  it('names no engine, config file or internal term in any language', () => {
+    for (const { code } of LANGUAGES) {
+      const copy = Object.values(DICTIONARIES[code]).join('\n');
+      expect(copy, code).not.toMatch(/omlx|\bagy\b|\buv\b|explainer|settings\.json|auth\.api_key/i);
+    }
+  });
+});
+
 describe('locale', () => {
   it('maps system tags and stored names onto the twelve', () => {
     expect(detectLocale(['pt-BR', 'en-US'])).toBe('pt');

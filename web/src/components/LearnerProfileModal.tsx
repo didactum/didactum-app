@@ -1,10 +1,10 @@
-// "My Profile": the brackets the tutor reads on every turn. You change the brackets, never the tutor.
+// "My Profile": how the learner wants to be taught.
 
 import { useEffect, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
 import { t } from '../i18n';
 import { isGenericTutor } from '../lib/format';
-import { BRACKETS, bracketPreview, editableProfile, profilePayload } from '../lib/profile';
+import { editableProfile, PREFERENCES, profilePayload } from '../lib/profile';
 import type { LearnerProfile } from '../types';
 import { Icon } from './Icons';
 import { IconButton, Modal, notify } from './ui';
@@ -49,7 +49,7 @@ export function LearnerProfileModal(props: {
     }
   };
 
-  const dirty = draft !== null && saved !== null && BRACKETS.some(({ key }) => draft[key] !== saved[key]);
+  const dirty = draft !== null && saved !== null && PREFERENCES.some(({ key }) => draft[key] !== saved[key]);
 
   return (
     <Modal label={t('profile.title')} class="drawer" onClose={props.onClose}>
@@ -79,46 +79,45 @@ export function LearnerProfileModal(props: {
                 if (dirty && !busy) void save(draft, 'profile.saved');
               }}
             >
-              {BRACKETS.map((field) => (
-                <label key={field.key} class="field">
-                  <span>{t(field.label)}</span>
-                  {field.choices ? (
-                    <select
-                      value={draft[field.key] || field.hint}
-                      onChange={(e) => setDraft({ ...draft, [field.key]: e.currentTarget.value })}
-                    >
-                      {field.choices.map((choice) => (
-                        <option key={choice.value} value={choice.value} lang={choice.value}>
-                          {choice.label}
-                        </option>
-                      ))}
-                    </select>
-                  ) : (
-                    <input
-                      value={draft[field.key]}
-                      placeholder={field.hint}
-                      maxLength={240}
-                      dir="auto"
-                      list={field.options ? `bracket-${field.key}` : undefined}
-                      onInput={(e) => setDraft({ ...draft, [field.key]: e.currentTarget.value })}
-                    />
-                  )}
-                  {field.options && (
-                    <datalist id={`bracket-${field.key}`}>
-                      {field.options.map((option) => (
-                        <option key={option} value={option} />
-                      ))}
-                    </datalist>
-                  )}
-                </label>
-              ))}
+              {PREFERENCES.map((field) => {
+                const value = draft[field.key];
+                const set = (next: string) => setDraft({ ...draft, [field.key]: next });
+                return (
+                  <label key={field.key} class="field">
+                    <span>{t(field.label)}</span>
+                    {field.choices ? (
+                      <select value={value || field.fallback} onChange={(e) => set(e.currentTarget.value)}>
+                        {/* Something the learner told the tutor in their own words stays selectable. */}
+                        {value && !field.choices.some((c) => c.value === value) && <option value={value}>{value}</option>}
+                        {field.choices.map((choice) => (
+                          <option key={choice.value} value={choice.value} lang={choice.label ? choice.value : undefined}>
+                            {choice.name ? t(choice.name) : choice.label}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        value={value === field.fallback ? '' : value}
+                        placeholder={t('profile.goalExample')}
+                        maxLength={240}
+                        dir="auto"
+                        onInput={(e) => set(e.currentTarget.value)}
+                      />
+                    )}
+                  </label>
+                );
+              })}
               <div class="panel-actions">
                 <button
                   type="button"
                   class="button ghost"
                   disabled={busy}
-                  title={t('profile.resetTitle')}
-                  onClick={() => void save({ ...draft, ...Object.fromEntries(BRACKETS.filter((f) => !f.choices).map((f) => [f.key, ''])) }, 'profile.resetDone')}
+                  onClick={() =>
+                    void save(
+                      { ...draft, who: '', location: '', useCase: '', level: '', answerLength: '', sources: '', hates: '', risk: '' },
+                      'profile.resetDone',
+                    )
+                  }
                 >
                   {t('profile.reset')}
                 </button>
@@ -127,23 +126,6 @@ export function LearnerProfileModal(props: {
                 </button>
               </div>
             </form>
-
-            <section class="bracket-preview" aria-label={t('profile.preview')}>
-              <h3>{t('profile.reads')}</h3>
-              <dl>
-                {bracketPreview(draft).map((row) => (
-                  <div key={row.key}>
-                    <dt>{row.label}</dt>
-                    <dd class={row.blank ? 'blank' : undefined} dir="auto">
-                      <span class="bracket">[</span>
-                      {row.value}
-                      <span class="bracket">]</span>
-                    </dd>
-                  </div>
-                ))}
-              </dl>
-              {!draft.configured && <p class="rail-hint">{t('profile.notSaved')}</p>}
-            </section>
           </>
         )}
       </div>

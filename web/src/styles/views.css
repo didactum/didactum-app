@@ -988,42 +988,6 @@ dialog::backdrop {
   gap: 12px;
 }
 
-.bracket-preview {
-  padding: 12px 14px;
-  border-radius: var(--radius);
-  background: var(--card);
-}
-
-.bracket-preview dl {
-  display: grid;
-  gap: 6px;
-}
-
-.bracket-preview dl > div {
-  display: grid;
-  grid-template-columns: 9.5em minmax(0, 1fr);
-  gap: 10px;
-}
-
-.bracket-preview dt {
-  font-size: 12px;
-  color: var(--ink-muted);
-}
-
-.bracket-preview dd {
-  overflow-wrap: anywhere;
-}
-
-.bracket-preview dd.blank {
-  color: var(--ink-muted);
-}
-
-.bracket {
-  color: var(--accent);
-  font-weight: 700;
-  padding-inline: 2px;
-}
-
 /* ---- local AI: updates ---- */
 
 .version-row {
