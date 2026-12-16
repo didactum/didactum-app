@@ -599,6 +599,8 @@ export const ar: Messages = {
   'cast.chromebookHint': 'افتح هذا الرابط في أي متصفح:',
   'cast.showQr': 'إظهار رمز QR / PIN',
   'cast.hideQr': 'إخفاء رمز QR / PIN',
+  'cast.recapOpen': 'فتح',
+  'cast.recapSaved': 'حُفظت جلسة البث',
   'cast.stopCasting': 'إيقاف البث',
   'cast.stopping': 'جارٍ الإيقاف…',
   'cast.teacherWatching': 'المعلّم يتابع',

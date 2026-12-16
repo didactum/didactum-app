@@ -597,6 +597,8 @@ export const zhHans: Messages = {
   'cast.chromebookHint': '在任意浏览器中打开此链接：',
   'cast.showQr': '显示二维码 / PIN 码',
   'cast.hideQr': '隐藏二维码 / PIN 码',
+  'cast.recapOpen': '打开',
+  'cast.recapSaved': '投屏记录已保存',
   'cast.stopCasting': '停止投屏',
   'cast.stopping': '正在停止…',
   'cast.teacherWatching': '导师正在观看',

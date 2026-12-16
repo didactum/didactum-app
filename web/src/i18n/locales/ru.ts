@@ -599,6 +599,8 @@ export const ru: Messages = {
   'cast.chromebookHint': 'Откройте эту ссылку в любом браузере:',
   'cast.showQr': 'Показать QR-код / PIN',
   'cast.hideQr': 'Скрыть QR-код / PIN',
+  'cast.recapOpen': 'Открыть',
+  'cast.recapSaved': 'Сеанс Cast сохранён',
   'cast.stopCasting': 'Остановить трансляцию',
   'cast.stopping': 'Остановка…',
   'cast.teacherWatching': 'Тьютор наблюдает',

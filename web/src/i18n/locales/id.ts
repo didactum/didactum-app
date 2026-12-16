@@ -597,6 +597,8 @@ export const id: Messages = {
   'cast.chromebookHint': 'Buka tautan ini di browser mana saja:',
   'cast.showQr': 'Tampilkan kode QR / PIN',
   'cast.hideQr': 'Sembunyikan kode QR / PIN',
+  'cast.recapOpen': 'Buka',
+  'cast.recapSaved': 'Sesi Cast disimpan',
   'cast.stopCasting': 'Hentikan Cast',
   'cast.stopping': 'Menghentikan…',
   'cast.teacherWatching': 'Pengajar memantau',

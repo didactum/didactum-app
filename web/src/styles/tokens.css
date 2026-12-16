@@ -709,6 +709,16 @@ button.badge.due:hover {
   color: var(--bad);
 }
 
+.toast-action {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-weight: 600;
+  color: var(--accent);
+  cursor: pointer;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

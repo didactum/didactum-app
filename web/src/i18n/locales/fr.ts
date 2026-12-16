@@ -597,6 +597,8 @@ export const fr: Messages = {
   'cast.chromebookHint': 'Ouvrez ce lien dans n’importe quel navigateur :',
   'cast.showQr': 'Afficher le code QR / PIN',
   'cast.hideQr': 'Masquer le code QR / PIN',
+  'cast.recapOpen': 'Ouvrir',
+  'cast.recapSaved': 'Session Cast enregistrée',
   'cast.stopCasting': 'Arrêter la diffusion',
   'cast.stopping': 'Arrêt…',
   'cast.teacherWatching': 'Le tuteur observe',

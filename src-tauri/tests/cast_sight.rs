@@ -9,13 +9,13 @@ use didactum_desktop_lib::cast::{
 use didactum_desktop_lib::cast_sight::{
     build_sight_user_prompt, ocr_jaccard, parse_sight_analysis_output, should_skip_vlm_semantic,
     AppSightAnalyzer, AudioChunk, AudioGate, AudioGateEvent, AudioTranscriber,
-    AudioTranscriberError, BoxFuture, CastSightEngine, MisconceptionNote,
+    AudioTranscriberError, BoxFuture, CastRecap, CastSightEngine, MisconceptionNote,
     PlatformAudioTranscriber, SensoryTimeline,
     SightAnalysisOutput, SightAnalysisRequest, SightAnalyzeError, SightAnalyzer, SightBeat,
     SightStatus, SightVerdict, AUDIO_SOURCE_CAST_SENDER, MAX_TIMELINE_BEATS,
 };
 use didactum_desktop_lib::commands::{cast_build_deck_prompt, dispatch_command};
-use didactum_desktop_lib::state::{AppState, AppStateConfig};
+use didactum_desktop_lib::state::{AppEvent, AppState, AppStateConfig};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -716,6 +716,10 @@ async fn semantic_ocr_gating_skips_vlm_on_unchanged_ocr_and_fires_on_change() {
 }
 
 async fn spawn_header_capturing_omlx_mock() -> (String, Arc<Mutex<Vec<(String, String)>>>, tokio::task::JoinHandle<()>) {
+    spawn_omlx_mock(r#"{"verdict":"on_track","headline":"Good step","feedback":"Your algebra looks clean.","observation":"Solved step 1."}"#).await
+}
+
+async fn spawn_omlx_mock(reply: &'static str) -> (String, Arc<Mutex<Vec<(String, String)>>>, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock omlx");
     let addr = listener.local_addr().expect("mock omlx addr");
     let captured: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -784,9 +788,9 @@ async fn spawn_header_capturing_omlx_mock() -> (String, Arc<Mutex<Vec<(String, S
                             );
                             let _ = stream.write_all(resp.as_bytes()).await;
                         } else {
-                            let sse = concat!(
-                                "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"verdict\\\":\\\"on_track\\\",\\\"headline\\\":\\\"Good step\\\",\\\"feedback\\\":\\\"Your algebra looks clean.\\\",\\\"observation\\\":\\\"Solved step 1.\\\"}\"}}]}\n\n",
-                                "data: [DONE]\n\n"
+                            let sse = format!(
+                                "data: {}\n\ndata: [DONE]\n\n",
+                                json!({"choices": [{"delta": {"content": reply}}]})
                             );
                             let resp = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -1106,6 +1110,10 @@ impl SightAnalyzer for ScriptedReplyAnalyzer {
         self.app.persist_misconception(note)
     }
 
+    fn persist_recap(&self, recap: &CastRecap) -> Result<(), String> {
+        self.app.persist_recap(recap)
+    }
+
     fn analyze<'a>(
         &'a self,
         _req: SightAnalysisRequest,
@@ -1195,5 +1203,121 @@ async fn misconception_reaches_the_casting_device_and_is_saved_once() {
 
     engine.stop().await;
     receiver.stop().await;
+    let _ = std::fs::remove_dir_all(&app_dir);
+}
+
+const RECAP_SIGHT_REPLY: &str = r#"{"verdict":"on_track","headline":"Nice start","feedback":"Both sides lose 3.","observation":"Solving x + 3 = 7","suggestedPrompt":"Why subtract 3?","topic":"Linear equations"}"#;
+
+/// Casts one slide at a running app and waits for Teacher Sight to read it.
+async fn cast_one_slide(external_omlx_url: Option<String>) -> (Arc<AppState>, PathBuf) {
+    init_test_env();
+    let app_dir = temp_dir("recap");
+    let state = Arc::new(
+        AppState::init(AppStateConfig {
+            data_dir: app_dir.clone(),
+            extra_app_origins: Vec::new(),
+            external_omlx_url,
+            external_omlx_api_key: None,
+            omlx_binary_override: None,
+        })
+        .await
+        .expect("app state"),
+    );
+    state.cast.start(Some(0)).await.expect("start cast");
+    state
+        .cast_sight
+        .start(Arc::new(ScriptedReplyAnalyzer {
+            reply: RECAP_SIGHT_REPLY,
+            app: AppSightAnalyzer::new(Arc::downgrade(&state)),
+        }))
+        .await;
+    state
+        .cast
+        .ingest_frame("iPad", Some("image/png"), make_slide_bytes(7))
+        .expect("frame");
+    wait_for(Duration::from_secs(5), || state.cast_sight.status().last_analyzed_seq > 0).await;
+    (state, app_dir)
+}
+
+/// `(recap lessons, card fronts of the first)` in the active learner's Library.
+fn recaps(state: &AppState) -> (Vec<String>, Vec<String>) {
+    let db = state.db();
+    let ids: Vec<String> = db
+        .list_explainers(&Default::default())
+        .expect("library")
+        .into_iter()
+        .filter(|e| e.tags.iter().any(|t| t == "cast-recap"))
+        .map(|e| e.id)
+        .collect();
+    let fronts = ids.first().map_or_else(Vec::new, |id| {
+        db.list_due_flashcards(Some(id), None)
+            .expect("cards")
+            .into_iter()
+            .map(|c| c.front)
+            .collect()
+    });
+    (ids, fronts)
+}
+
+#[tokio::test]
+async fn cast_sight_stop_saves_one_recap_lesson_with_flashcards() {
+    let (state, app_dir) = cast_one_slide(None).await;
+    let mut events = state.event_tx.subscribe();
+
+    dispatch_command(&state, "cast_stop", json!({})).await.expect("stop");
+    dispatch_command(&state, "cast_stop", json!({})).await.expect("stop again");
+
+    let (ids, fronts) = recaps(&state);
+    assert_eq!(ids.len(), 1);
+    assert_eq!(fronts, vec!["Why subtract 3?".to_string()]);
+    let page = state
+        .blobs()
+        .read_explainer_file(&ids[0], 1, "index.html")
+        .expect("recap page");
+    let page = String::from_utf8_lossy(&page.bytes);
+    assert!(page.contains("src=\"data:image/") && page.contains("Solving x + 3 = 7"), "{page}");
+    let announced = std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+        matches!(event, AppEvent::LibraryChanged(change)
+            if change.cast_recap && change.explainer_id.as_deref() == Some(ids[0].as_str()))
+    });
+    assert!(announced, "the app is told about the recap");
+    state.shutdown().await;
+    let _ = std::fs::remove_dir_all(&app_dir);
+}
+
+#[tokio::test]
+async fn cast_sight_sender_disconnect_saves_a_recap_and_warm_omlx_enriches_it() {
+    let (mock_url, _, server) = spawn_omlx_mock(
+        r#"{"summary":"You isolated x.","cards":[{"front":"What is x?","back":"4"}]}"#,
+    )
+    .await;
+    let (state, app_dir) = cast_one_slide(Some(mock_url)).await;
+    dispatch_command(&state, "update_settings", json!({ "activeModel": "mock-vlm" }))
+        .await
+        .expect("set model");
+
+    state.cast.handle_sender_disconnected();
+
+    wait_for(Duration::from_secs(5), || recaps(&state).1.len() == 2).await;
+    dispatch_command(&state, "cast_stop", json!({})).await.expect("stop");
+    assert_eq!(recaps(&state).0.len(), 1);
+    state.shutdown().await;
+    server.abort();
+    let _ = std::fs::remove_dir_all(&app_dir);
+}
+
+#[tokio::test]
+async fn cast_sight_profile_switch_saves_the_recap_to_the_learner_being_left() {
+    let (state, app_dir) = cast_one_slide(None).await;
+    let first = state.profiles.list().active_profile_id;
+
+    dispatch_command(&state, "profiles_create", json!({ "name": "Sam", "switchTo": true }))
+        .await
+        .expect("switch learner");
+    assert!(recaps(&state).0.is_empty(), "the new learner gets none of it");
+    state.switch_profile(&first).expect("switch back");
+
+    assert_eq!(recaps(&state).0.len(), 1);
+    state.shutdown().await;
     let _ = std::fs::remove_dir_all(&app_dir);
 }

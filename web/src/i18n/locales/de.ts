@@ -597,6 +597,8 @@ export const de: Messages = {
   'cast.chromebookHint': 'Öffne diesen Link in einem beliebigen Browser:',
   'cast.showQr': 'QR-Code / PIN anzeigen',
   'cast.hideQr': 'QR-Code / PIN ausblenden',
+  'cast.recapOpen': 'Öffnen',
+  'cast.recapSaved': 'Cast-Sitzung gespeichert',
   'cast.stopCasting': 'Cast beenden',
   'cast.stopping': 'Wird beendet…',
   'cast.teacherWatching': 'Tutor schaut zu',

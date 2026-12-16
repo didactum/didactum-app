@@ -597,6 +597,8 @@ export const ko: Messages = {
   'cast.chromebookHint': '아무 브라우저에서나 이 링크를 여세요:',
   'cast.showQr': 'QR 코드 / PIN 보기',
   'cast.hideQr': 'QR 코드 / PIN 숨기기',
+  'cast.recapOpen': '열기',
+  'cast.recapSaved': 'Cast 세션을 저장했습니다',
   'cast.stopCasting': '캐스트 중지',
   'cast.stopping': '중지 중…',
   'cast.teacherWatching': '튜터가 지켜보는 중',

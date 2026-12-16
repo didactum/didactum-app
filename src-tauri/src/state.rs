@@ -65,6 +65,9 @@ pub struct LibraryChangedPayload {
     pub slug: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<i64>,
+    /// The explainer is the recap of a Cast session that just ended.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cast_recap: bool,
 }
 
 /// Unified event envelope broadcast to both Tauri windows and headless SSE subscribers.
@@ -205,6 +208,16 @@ impl AppEvent {
             explainer_id,
             slug,
             version,
+            cast_recap: false,
+        })
+    }
+
+    pub fn cast_recap(explainer_id: String, slug: String) -> Self {
+        Self::LibraryChanged(LibraryChangedPayload {
+            explainer_id: Some(explainer_id),
+            slug: Some(slug),
+            version: None,
+            cast_recap: true,
         })
     }
 }
@@ -942,6 +955,8 @@ impl AppState {
         for token in tokens {
             token.cancel();
         }
+        // A cast still running belongs to the learner being left.
+        self.cast_sight.save_recap_now();
         let blobs = Arc::clone(&next.blobs);
         let summary = self.profiles.activate(next)?;
         self.store_slot.replace(blobs);

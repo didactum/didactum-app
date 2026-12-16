@@ -13,13 +13,19 @@ export interface Toast {
   id: number;
   message: string;
   tone: 'note' | 'bad';
+  actions?: ToastAction[];
+}
+
+export interface ToastAction {
+  label: string;
+  run: () => void;
 }
 
 let nextToast = 1;
 let publish: (toast: Toast) => void = () => {};
 
-export function notify(message: string, tone: Toast['tone'] = 'note'): void {
-  publish({ id: nextToast++, message, tone });
+export function notify(message: string, tone: Toast['tone'] = 'note', actions?: ToastAction[]): void {
+  publish({ id: nextToast++, message, tone, actions });
 }
 
 export function Toasts() {
@@ -31,7 +37,7 @@ export function Toasts() {
       const id = setTimeout(() => {
         timers.delete(id);
         setToasts((all) => all.filter((t) => t.id !== toast.id));
-      }, toast.tone === 'bad' ? 8000 : 4000);
+      }, toast.actions ? 15000 : toast.tone === 'bad' ? 8000 : 4000);
       timers.add(id);
     };
     publish = handler;
@@ -47,6 +53,19 @@ export function Toasts() {
         <div key={t.id} class={`toast toast-${t.tone}`} role={t.tone === 'bad' ? 'alert' : 'status'}>
           <Icon name={t.tone === 'bad' ? 'alert' : 'check'} />
           <span>{t.message}</span>
+          {t.actions?.map((action) => (
+            <button
+              key={action.label}
+              type="button"
+              class="toast-action"
+              onClick={() => {
+                setToasts((all) => all.filter((other) => other.id !== t.id));
+                action.run();
+              }}
+            >
+              {action.label}
+            </button>
+          ))}
         </div>
       ))}
     </div>

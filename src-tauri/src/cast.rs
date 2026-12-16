@@ -573,6 +573,7 @@ pub struct CastReceiver {
     deck_state_tx: watch::Sender<Option<DeckState>>,
     _deck_state_keepalive: watch::Receiver<Option<DeckState>>,
     coach_cue_tx: watch::Sender<Option<CoachCue>>,
+    sender_gone_tx: watch::Sender<u64>,
     tokio_handle: Mutex<Option<tokio::runtime::Handle>>,
 }
 
@@ -670,6 +671,7 @@ impl CastReceiver {
             deck_state_tx,
             _deck_state_keepalive: deck_state_rx,
             coach_cue_tx,
+            sender_gone_tx: watch::channel(0).0,
             tokio_handle: Mutex::new(tokio::runtime::Handle::try_current().ok()),
         }
     }
@@ -1924,6 +1926,11 @@ impl CastReceiver {
         false
     }
 
+    /// Changes each time a casting device disconnects while the receiver stays up.
+    pub fn subscribe_sender_gone(&self) -> watch::Receiver<u64> {
+        self.sender_gone_tx.subscribe()
+    }
+
     /// Resets live sender state cleanly when a casting device disconnects (AirPlay Bye/EOF,
     /// browser Stop Casting, WebRTC DataChannel stop, or DIAL DELETE), clearing the active frame
     /// buffer and emitting an updated `CastStatus` so the receiver UI returns to Ready immediately.
@@ -1939,6 +1946,7 @@ impl CastReceiver {
         };
         self.live_frame_tx.send_replace(None);
         let _ = self.event_tx.send(AppEvent::CastStatus(status));
+        self.sender_gone_tx.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     fn mark_disconnected(&self) {

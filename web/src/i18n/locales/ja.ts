@@ -597,6 +597,8 @@ export const ja: Messages = {
   'cast.chromebookHint': '任意のブラウザでこのリンクを開きます：',
   'cast.showQr': 'QRコード / PIN を表示',
   'cast.hideQr': 'QRコード / PIN を隠す',
+  'cast.recapOpen': '開く',
+  'cast.recapSaved': 'Cast セッションを保存しました',
   'cast.stopCasting': 'キャストを停止',
   'cast.stopping': '停止中…',
   'cast.teacherWatching': 'チューターが視聴中',
