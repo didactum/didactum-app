@@ -6,6 +6,7 @@ pub mod media;
 pub mod prompt;
 pub mod sanitizer;
 pub mod skills;
+pub mod steward;
 pub mod tools;
 
 pub use client::{

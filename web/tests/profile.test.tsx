@@ -15,14 +15,14 @@ vi.mock('../src/api', () => ({
 
 const profile: LearnerProfile = {
   configured: false,
-  who: 'student, late teen, Chicago',
-  location: 'Chicago, IL',
+  who: 'a learner',
+  location: 'unspecified',
   useCase: 'learning and building deep mastery',
   level: 'beginner',
   answerLength: 'short, 5 lines max',
   sources: 'official sites first',
   hates: 'generic answers, old info',
-  risk: 'medium, tell me the odds',
+  risk: 'medium, balanced',
   language: 'English',
 };
 
@@ -46,7 +46,7 @@ afterEach(() => {
 describe('learner profile', () => {
   it('previews blank brackets as the default the tutor falls back to', () => {
     const rows = bracketPreview({ ...profile, who: '  ', level: 'advanced' });
-    expect(rows.find((r) => r.key === 'who')).toMatchObject({ value: 'student, late teen, Chicago', blank: true });
+    expect(rows.find((r) => r.key === 'who')).toMatchObject({ value: 'a learner', blank: true });
     expect(rows.find((r) => r.key === 'level')).toMatchObject({ value: 'advanced', blank: false });
   });
 
@@ -65,13 +65,13 @@ describe('learner profile', () => {
     await act(() => new Promise((r) => setTimeout(r, 0)));
     expect(call).toHaveBeenCalledWith('update_learner_profile', {
       who: 'nursing student, Dallas',
-      location: 'Chicago, IL',
+      location: 'unspecified',
       useCase: 'learning and building deep mastery',
       level: 'beginner',
       answerLength: 'short, 5 lines max',
       sources: 'official sites first',
       hates: 'generic answers, old info',
-      risk: 'medium, tell me the odds',
+      risk: 'medium, balanced',
       // The language is stored as one of the twelve codes, whatever name it was saved under.
       language: 'en',
       configured: true,

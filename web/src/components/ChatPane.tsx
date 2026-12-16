@@ -13,6 +13,8 @@ import { notify } from './ui';
 
 interface Starter {
   key: MessageKey;
+  /** A prompt the Steward left on the lesson: label and message in one. */
+  text?: string;
   /** What is sent when it differs from the label. */
   prompt?: MessageKey;
   attach?: boolean;
@@ -20,9 +22,10 @@ interface Starter {
 }
 
 /** What is worth offering depends on what the learner is looking at. */
-export function startersFor(context: { explainer: boolean; cast: boolean; library: boolean }): Starter[] {
+export function startersFor(context: { explainer: boolean; cast: boolean; library: boolean; hint?: string }): Starter[] {
   if (context.explainer) {
-    return [{ key: 'chat.starterQuiz' }, { key: 'chat.starterCards' }, { key: 'chat.starterSimplify' }];
+    const warm: Starter[] = context.hint ? [{ key: 'chat.starterQuiz', text: context.hint }] : [];
+    return [...warm, { key: 'chat.starterQuiz' }, { key: 'chat.starterCards' }, { key: 'chat.starterSimplify' }];
   }
   if (context.cast) {
     return [
@@ -202,7 +205,7 @@ export function ChatPane(props: {
   aiReady: boolean;
   /** What to call the tutor in copy: the loaded model's family, or `Tutor`. */
   tutorName: string;
-  activeExplainer: { id: string; title: string } | null;
+  activeExplainer: { id: string; title: string; hint?: string } | null;
   onOpenExplainer: (id: string) => void;
   /** Absent while Kiosk Mode is locked: the engine is not the learner's to configure. */
   onSetupAi?: () => void;
@@ -355,7 +358,7 @@ export function ChatPane(props: {
   const lastAsked = () => [...chat.messages].reverse().find((m) => m.role === 'user')?.content;
   const startWith = (starter: Starter) => {
     if (starter.attach) return picker.current?.click();
-    const prompt = t(starter.prompt ?? starter.key);
+    const prompt = starter.text ?? t(starter.prompt ?? starter.key);
     if (props.aiReady && !busy) void chat.send(prompt, { activeExplainerId: activeExplainer?.id, castDeckMode: starter.castDeckMode });
     else chat.prefill(prompt);
   };
@@ -392,11 +395,11 @@ export function ChatPane(props: {
             <h1>{t('chat.emptyTitle')}</h1>
             <p>{t('chat.emptyBody')}</p>
             <ul>
-              {startersFor({ explainer: activeExplainer !== null, cast: props.castActive === true, library: !props.libraryEmpty }).map((starter) => (
-                <li key={starter.key}>
+              {startersFor({ explainer: activeExplainer !== null, cast: props.castActive === true, library: !props.libraryEmpty, hint: activeExplainer?.hint }).map((starter) => (
+                <li key={starter.text ?? starter.key}>
                   <button type="button" onClick={() => startWith(starter)}>
                     <Icon name={starter.attach ? 'attach' : 'spark'} />
-                    <span>{t(starter.key)}</span>
+                    <span>{starter.text ?? t(starter.key)}</span>
                   </button>
                 </li>
               ))}

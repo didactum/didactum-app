@@ -4,6 +4,7 @@ pub mod airplay_bridge;
 pub mod cast;
 pub mod cast_sender;
 pub mod cast_sight;
+pub mod steward;
 pub mod cast_webrtc;
 pub mod claude_cli;
 pub mod cli_sandbox;
@@ -308,6 +309,7 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let _ = tokio::join!(prewarm_state.agy.status(), prewarm_state.claude.status());
             });
+            tauri::async_runtime::block_on(async { state.steward.schedule_sweep(&state) });
             // From here on a Rust panic is written to machine.db before the process dies.
             telemetry::install_panic_hook(state.telemetry.clone(), Some(state.omlx.log_ring()));
 

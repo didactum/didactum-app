@@ -63,6 +63,7 @@ impl HeadlessServer {
             .push(format!("http://localhost:{port}"));
 
         let state = Arc::new(AppState::init(config).await?);
+        state.steward.schedule_sweep(&state);
         // Headless watches only an explicit folder, never a real Downloads.
         if let Some(airdrop) = crate::airdrop::AirDropConfig::from_env_override() {
             state.start_airdrop_watcher(airdrop);
