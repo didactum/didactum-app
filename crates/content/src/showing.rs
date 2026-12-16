@@ -4,7 +4,7 @@
 //! stay open for hours. A token dies when its explainer is revoked or the app exits.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -26,11 +26,34 @@ pub struct Showing {
     pub store: Value,
 }
 
-#[derive(Debug, Default)]
+/// A student's file currently open on screen. Its token reaches rendered page images only.
+#[derive(Debug, Clone)]
+pub struct AttachmentShowing {
+    pub token: String,
+    /// The blob store directory holding the file.
+    pub blob_id: String,
+    pub filename: String,
+    /// The text of each page, in order.
+    pub pages: Arc<Vec<String>>,
+}
+
+/// Turns a stored file (`filename`, bytes, page counted from 1) into one page image.
+pub type PageRenderer = Arc<dyn Fn(&str, &[u8], u32) -> Option<Vec<u8>> + Send + Sync>;
+
+#[derive(Default)]
 pub struct ShowingRegistry {
     showings: Mutex<HashMap<String, Showing>>,
     /// The learner's language; every page load boots with it. `None` until set.
     locale: Mutex<Option<Locale>>,
+    /// Keyed by blob id: reopening a file keeps its token.
+    attachments: Mutex<HashMap<String, AttachmentShowing>>,
+    renderer: OnceLock<PageRenderer>,
+}
+
+impl std::fmt::Debug for ShowingRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShowingRegistry").finish_non_exhaustive()
+    }
 }
 
 impl ShowingRegistry {
@@ -49,10 +72,8 @@ impl ShowingRegistry {
         state: Value,
         store: Value,
     ) -> Showing {
-        let mut raw = [0u8; TOKEN_BYTES];
-        rand::thread_rng().fill_bytes(&mut raw);
         let showing = Showing {
-            token: URL_SAFE_NO_PAD.encode(raw),
+            token: new_token(),
             explainer_id: explainer_id.into(),
             slug: slug.into(),
             version,
@@ -64,6 +85,47 @@ impl ShowingRegistry {
         self.lock()
             .insert(showing.token.clone(), showing.clone());
         showing
+    }
+
+    pub fn issue_attachment(
+        &self,
+        blob_id: &str,
+        filename: &str,
+        pages: Vec<String>,
+    ) -> AttachmentShowing {
+        let mut open = self.lock_attachments();
+        let token = open
+            .get(blob_id)
+            .map_or_else(new_token, |shown| shown.token.clone());
+        let shown = AttachmentShowing {
+            token,
+            blob_id: blob_id.to_string(),
+            filename: filename.to_string(),
+            pages: Arc::new(pages),
+        };
+        open.insert(blob_id.to_string(), shown.clone());
+        shown
+    }
+
+    /// The open file stored under this blob id, if it has been shown.
+    pub fn attachment(&self, blob_id: &str) -> Option<AttachmentShowing> {
+        self.lock_attachments().get(blob_id).cloned()
+    }
+
+    pub fn resolve_attachment(&self, token: &str) -> Option<AttachmentShowing> {
+        self.lock_attachments()
+            .values()
+            .find(|shown| shown.token == token)
+            .cloned()
+    }
+
+    /// Installs the page renderer; the first one stays.
+    pub fn set_page_renderer(&self, renderer: PageRenderer) {
+        let _ = self.renderer.set(renderer);
+    }
+
+    pub fn page_renderer(&self) -> Option<PageRenderer> {
+        self.renderer.get().cloned()
     }
 
     /// Sets the language every explainer page boots with from now on (any tag or name).
@@ -115,13 +177,24 @@ impl ShowingRegistry {
 
     /// Revokes every token, for when the files behind them stop being the learner's.
     pub fn revoke_all(&self) -> usize {
+        self.lock_attachments().clear();
         let mut showings = self.lock();
         let count = showings.len();
         showings.clear();
         count
     }
 
+    fn lock_attachments(&self) -> MutexGuard<'_, HashMap<String, AttachmentShowing>> {
+        self.attachments.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn lock(&self) -> MutexGuard<'_, HashMap<String, Showing>> {
         self.showings.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+fn new_token() -> String {
+    let mut raw = [0u8; TOKEN_BYTES];
+    rand::thread_rng().fill_bytes(&mut raw);
+    URL_SAFE_NO_PAD.encode(raw)
 }

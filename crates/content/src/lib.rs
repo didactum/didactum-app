@@ -20,7 +20,7 @@ pub use html::{
     HtmlTagInjector, HELD_MOST,
 };
 pub use server::ContentServerHandle;
-pub use showing::{Showing, ShowingRegistry};
+pub use showing::{AttachmentShowing, PageRenderer, Showing, ShowingRegistry};
 pub use range::{
     accept_ranges_header, evaluate_range, if_range_matches, parse_range, RangeOutcome, RangeSpec,
 };

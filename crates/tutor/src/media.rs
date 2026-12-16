@@ -75,6 +75,7 @@ pub struct PdfExtraction {
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod macos_ffi {
+    use base64::Engine as _;
     use std::ffi::{c_char, c_void, CStr};
 
     use std::ffi::CString;
@@ -98,6 +99,12 @@ mod macos_ffi {
             out_json_utf8: *mut *mut c_char,
         ) -> i32;
 
+        fn didactum_render_pdf_page(
+            data: *const u8,
+            len: usize,
+            page_index: u32,
+            out_base64: *mut *mut c_char,
+        ) -> i32;
         fn didactum_ocr_image(data: *const u8, len: usize, out_utf8: *mut *mut c_char) -> i32;
 
         fn didactum_frame_luma_grid(data: *const u8, len: usize, out_16x16: *mut u8) -> i32;
@@ -246,6 +253,26 @@ mod macos_ffi {
     pub fn stop_speaking() {
         // SAFETY: no arguments; stops the shared synthesizer.
         unsafe { didactum_speak_stop() };
+    }
+
+    pub fn render_pdf_page(bytes: &[u8], page: u32) -> Result<Vec<u8>, TutorError> {
+        let index = page
+            .checked_sub(1)
+            .filter(|_| !bytes.is_empty())
+            .ok_or_else(|| TutorError::Media("no such PDF page".to_string()))?;
+        let mut out: *mut c_char = std::ptr::null_mut();
+        // SAFETY: `bytes` is a valid slice; `out` receives a `malloc`ed NUL-terminated string,
+        // freed below with `didactum_free_buf`.
+        let rc = unsafe { didactum_render_pdf_page(bytes.as_ptr(), bytes.len(), index, &mut out) };
+        if rc != 0 || out.is_null() {
+            return Err(TutorError::Media(format!("PDF page render failed (rc={rc})")));
+        }
+        // SAFETY: `out` is a valid NUL-terminated C string from the call above.
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(unsafe { CStr::from_ptr(out) }.to_bytes());
+        // SAFETY: freeing the buffer allocated by `didactum_render_pdf_page`.
+        unsafe { didactum_free_buf(out.cast()) };
+        decoded.map_err(|e| TutorError::Media(format!("PDF page encoding error: {e}")))
     }
 
     pub fn extract_pdf(
@@ -550,6 +577,19 @@ pub fn ocr_image_text(bytes: &[u8]) -> Result<String, TutorError> {
     {
         let _ = bytes;
         Err(TutorError::Media("reading text from photos needs macOS".to_string()))
+    }
+}
+
+/// Render one PDF page (counted from 1) to a JPEG.
+pub fn render_pdf_page(bytes: &[u8], page: u32) -> Result<Vec<u8>, TutorError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_ffi::render_pdf_page(bytes, page)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (bytes, page);
+        Err(TutorError::Media("showing PDF pages needs macOS".to_string()))
     }
 }
 
@@ -1024,6 +1064,8 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_pdfkit_extracts_single_page_pdf_text() {
+        let page = render_pdf_page(&make_minimal_pdf("Page image"), 1).expect("renders");
+        assert!(page.starts_with(&[0xFF, 0xD8, 0xFF]) && render_pdf_page(&page, 1).is_err());
         let phrase = "Didactum offline quantum wave mechanics chapter one notes for active study";
         let pdf = make_minimal_pdf(phrase);
         let processed = process_attachment("lecture.pdf", "application/pdf", &pdf)

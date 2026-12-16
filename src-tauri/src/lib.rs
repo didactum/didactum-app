@@ -550,6 +550,7 @@ pub fn run() {
             commands::delete_conversation,
             commands::list_messages,
             commands::upload_attachment,
+            commands::open_attachment_showing,
             commands::ingest_airdrop_file,
             commands::share_app_via_airdrop,
             commands::send_chat_message,

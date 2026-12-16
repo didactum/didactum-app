@@ -29,7 +29,7 @@ pub use reply_json::{extract_json_object, strip_code_fence, strip_think_blocks};
 pub use docx::{extract_docx_text, MAX_DOCX_INFLATED_BYTES};
 pub use media::{
     extract_pdf, frame_luma_grid, is_docx, normalize_image_to_jpeg, ocr_image_lines,
-    ocr_image_text, process_attachment, speak, speech_recognition_available, stop_speaking,
+    ocr_image_text, process_attachment, render_pdf_page, speak, speech_recognition_available, stop_speaking,
     voice_count, AttachmentKind, OcrLineBox, PdfExtraction, PdfPage, ProcessedAttachment,
     DOCX_MIME,
 };
