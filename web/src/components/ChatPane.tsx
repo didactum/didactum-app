@@ -409,6 +409,7 @@ export function ChatPane(props: {
     if (starter.attach) return picker.current?.click();
     const prompt = starter.text ?? t(starter.prompt ?? starter.key);
     if (props.aiReady && !busy) void chat.send(prompt, { activeExplainerId: activeExplainer?.id, castDeckMode: starter.castDeckMode });
+    else if (!props.aiReady && props.onSetupAi) props.onSetupAi();
     else chat.prefill(prompt);
   };
 

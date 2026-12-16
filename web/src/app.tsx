@@ -12,6 +12,7 @@ import { LearnerProfileModal } from './components/LearnerProfileModal';
 import { LibraryView } from './components/LibraryView';
 import { type LibraryFilter, NavRail } from './components/NavRail';
 import { OmlxSetupModal } from './components/OmlxSetupModal';
+import { FLAGSHIP_STARTER_SLUG } from './lib/starters';
 import { ProfileSwitcher } from './components/ProfileSwitcher';
 import { ReviewDeck } from './components/ReviewDeck';
 import { routeHit, SearchPalette } from './components/SearchPalette';
@@ -743,6 +744,10 @@ function Studio(props: StudioProps) {
       call('update_settings', { onboardingCompleted: true }).catch((reason) => notify(errorText(reason), 'bad'));
     }
     setSetup(null);
+    // No tutor yet: land on the bundled lesson, not an empty shelf. A deleted starter is skipped.
+    if (setup === 'first') {
+      call('get_explainer', { idOrSlug: FLAGSHIP_STARTER_SLUG }).then(() => openExplainer(FLAGSHIP_STARTER_SLUG), () => {});
+    }
   };
 
   const askAboutCard = (card: Flashcard, customPrompt?: string) => {
