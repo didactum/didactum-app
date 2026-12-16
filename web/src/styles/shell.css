@@ -640,6 +640,13 @@ body,
   text-underline-offset: 3px;
 }
 
+button.md-link.open {
+  font: inherit;
+  color: var(--accent);
+  text-decoration: underline;
+  cursor: pointer;
+}
+
 .md-table {
   overflow-x: auto;
 }

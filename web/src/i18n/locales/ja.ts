@@ -220,6 +220,7 @@ export const ja: Messages = {
   'stage.organize': '整理',
   'stage.glitch': '不具合を検出',
   'stage.autofix': '{tutor} で自動修正',
+  'stage.autofixAsk': '「{title}」を修正して。',
   'stage.external': 'このページは Didactum の外へリンクしています：{link}',
   'stage.copyLink': 'リンクをコピー',
   'stage.linkCopied': 'リンクをコピーしました',

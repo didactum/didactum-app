@@ -2788,6 +2788,9 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
             format!("{note}\n\n{turn_user_text}")
         };
     }
+    if let Some(note) = diagnostic_note(opt_str(&args, "diagnostic")) {
+        turn_user_text = format!("{note}\n\n{turn_user_text}");
+    }
     let effective_explainer_id = active_explainer_id.or_else(|| conv.active_explainer_id.clone());
     let active_explainer = effective_explainer_id
         .as_deref()
@@ -3297,6 +3300,19 @@ fn cmd_open_privacy_settings(state: &Arc<AppState>, args: &Value) -> Result<Valu
 /// What the learner is looking at on the stage, as one bounded line the page cannot widen:
 /// control characters and brackets are flattened so it cannot close the tag early.
 const STAGE_FOCUS_MAX_CHARS: usize = 600;
+
+/// A page error from Auto-Fix: part of this turn's prompt only, so the chat shows a short request
+/// while the tutor still reads the trace.
+const DIAGNOSTIC_MAX_CHARS: usize = 4000;
+
+fn diagnostic_note(raw: Option<&str>) -> Option<String> {
+    let text = raw?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let bounded: String = text.chars().filter(|c| *c != '`').take(DIAGNOSTIC_MAX_CHARS).collect();
+    Some(format!("[PAGE ERROR to fix (read it, find the cause, save a new version):\n{bounded}\n]"))
+}
 
 fn stage_focus_note(raw: Option<&str>) -> Option<String> {
     let flat: String = raw?

@@ -221,6 +221,7 @@ export const en = {
   'stage.organize': 'Organize',
   'stage.glitch': 'Glitch detected',
   'stage.autofix': 'Auto-Fix with {tutor}',
+  'stage.autofixAsk': 'Fix “{title}”.',
   'stage.external': 'This page links outside Didactum: {link}',
   'stage.copyLink': 'Copy link',
   'stage.linkCopied': 'Link copied',

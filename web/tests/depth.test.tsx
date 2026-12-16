@@ -108,22 +108,51 @@ describe('search', () => {
     expect(onAsk).toHaveBeenCalledWith('photosynthesis');
   });
 
-  it('shows no ask row for an empty query and marks quoted subject facets pressed', async () => {
+  it('filters with plain-language chips and sends their tokens, never writing them into the box', async () => {
     call.mockResolvedValue([]);
     const subjects = [{ id: 's1', slug: 'signal processing', name: 'Signals', topics: [] }] as never;
     render(<SearchPalette subjects={subjects} tutorName="Qwen" onClose={() => {}} onPick={vi.fn()} onAsk={vi.fn()} />, root);
     await flush();
     expect(root.querySelector('#hit-ask')).toBeNull();
-    const input = root.querySelector('input')!;
-    await act(async () => {
-      input.value = 'sub:"signal processing" ';
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-    });
-    await act(() => void root.querySelector<HTMLButtonElement>('.facet')!.click());
-    const chips = [...root.querySelectorAll('.facets.subjects .facet')];
-    expect(chips[0]!.getAttribute('aria-pressed')).toBe('true');
-    expect(root.querySelector('.facet')!.getAttribute('aria-pressed')).toBe('true');
-    expect([...root.querySelectorAll('.facet')].some((b) => b.textContent === 'is:pinned')).toBe(true);
+    const chip = (label: string) => [...root.querySelectorAll<HTMLButtonElement>('.facet')].find((b) => b.textContent === label)!;
+    await act(() => void chip('Pinned').click());
+    await act(() => void chip('Subject').click());
+    await act(() => void chip('Signals').click());
+    await flush();
+    await act(() => void chip('Subject').click());
+    expect(root.querySelector('input')!.value).toBe('');
+    expect(chip('Pinned').getAttribute('aria-pressed')).toBe('true');
+    expect(chip('Signals').getAttribute('aria-pressed')).toBe('true');
+    expect(root.textContent).not.toMatch(/is:pinned|kind:|sub:/);
+    const last = call.mock.calls.at(-1)![1] as { query: { q: string } };
+    expect(last.query.q).toBe('is:pinned sub:"signal processing"');
+  });
+});
+
+describe('chat plumbing and library links', () => {
+  const tool = (name: string, over = {}) => ({ id: name, name, running: false, ok: true, summary: `did ${name}`, explainerId: null, ...over });
+  it('hides settled lookups, keeps artifact pills, and opens a mentioned lesson from its link', async () => {
+    const item = { id: 'e7', slug: 'fourier', title: 'Fourier series', kind: 'lesson' };
+    call.mockResolvedValue([item]);
+    const onOpen = vi.fn();
+    const messages = [
+      {
+        id: 'a', role: 'assistant', attachments: [], reasoning: null, content: 'Try [Fourier series](lesson:fourier) or [Nowhere](x).',
+        toolCalls: [tool('load_skill'), tool('search_library'), tool('log_mastery'), tool('create_quiz', { explainerId: 'e9' })],
+      },
+    ];
+    render(
+      <ChatPane
+        chat={{ messages, turn: null, queued: null, attachments: [], draft: '', conversations: [], activeId: 'c', focusRequest: 0, setDraft: vi.fn(), prefill: vi.fn(), send: vi.fn(), stop: vi.fn(), retry: vi.fn(), addFiles: vi.fn(), removeAttachment: vi.fn() } as never}
+        aiReady tutorName="Qwen" activeExplainer={null} onOpenExplainer={onOpen} thinking={false} onThinking={() => {}}
+      />,
+      root,
+    );
+    await flush();
+    expect([...root.querySelectorAll('.tool-pill')].map((p) => p.textContent)).toEqual(['did create_quiz']);
+    await act(() => void root.querySelector<HTMLButtonElement>('button.md-link')!.click());
+    expect(onOpen).toHaveBeenCalledWith('e7');
+    expect(root.querySelectorAll('span.md-link').length).toBe(1);
   });
 });
 

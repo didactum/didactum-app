@@ -19,6 +19,7 @@ export interface QueuedFollowUp {
   activeExplainerId?: string | null;
   attach?: AttachmentRecord[];
   castDeckMode?: boolean;
+  diagnostic?: string;
 }
 
 interface SendOptions {
@@ -27,6 +28,8 @@ interface SendOptions {
   fromComposer?: boolean;
   attach?: AttachmentRecord[];
   castDeckMode?: boolean;
+  /** Sent with the turn, never shown: the page error behind an Auto-Fix request. */
+  diagnostic?: string;
 }
 
 const SETTLE_TRIES = 6;
@@ -189,6 +192,7 @@ export function useChat(_tutorName = t('ai.tutor')) {
       activeExplainerId: item.activeExplainerId,
       attach: item.attach,
       castDeckMode: item.castDeckMode,
+      diagnostic: item.diagnostic,
     });
     return true;
   }, []);
@@ -334,6 +338,7 @@ export function useChat(_tutorName = t('ai.tutor')) {
           activeExplainerId: options.activeExplainerId,
           attach: ready,
           castDeckMode: options.castDeckMode,
+          diagnostic: options.diagnostic,
         };
         queuedRef.current = next;
         setQueued(next);
@@ -374,6 +379,7 @@ export function useChat(_tutorName = t('ai.tutor')) {
           attachmentIds: ready.map((a) => a.id),
           activeExplainerId: options.activeExplainerId ?? undefined,
           ...(options.castDeckMode ? { castDeckMode: true } : {}),
+          ...(options.diagnostic ? { diagnostic: options.diagnostic } : {}),
           ...(stageFocus ? { stageFocus } : {}),
         });
         setMessages((all) => ({
