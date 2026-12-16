@@ -1,4 +1,4 @@
-use db::{retrievability, CreateExplainerInput, DidactumDb, NewFlashcard, StageCard};
+use db::{retrievability, CreateExplainerInput, DidactumDb, DueScope, NewFlashcard, StageCard};
 use protocol::types::{FlashcardRating, LinkRelation};
 
 fn lesson(db: &DidactumDb, title: &str) -> String {
@@ -88,4 +88,63 @@ fn trap_exam_is_deterministic_and_marks_the_correction() {
     }
     db.resolve_misconception(&open[0].id).expect("resolve");
     assert_eq!(db.list_open_misconceptions(Some(&e)).expect("list").len(), 1);
+}
+
+/// Outcome guard: with nothing due there is still something to recall.
+#[test]
+fn practice_covers_lapses_and_missed_concepts_when_nothing_is_due() {
+    let db = DidactumDb::open_in_memory().expect("db");
+    let optics = lesson(&db, "Optics");
+    let tides = lesson(&db, "Tides");
+    let card = |front: &str| NewFlashcard { front: front.into(), back: "A".into(), hint: None };
+    let cards = db
+        .add_flashcards(&optics, vec![card("Solid card"), card("Lapsed card")])
+        .expect("cards");
+    db.rate_flashcard(&cards[0].id, FlashcardRating::Good).expect("rate");
+    db.rate_flashcard(&cards[1].id, FlashcardRating::Again).expect("rate");
+    assert!(db.list_due_flashcards(None, None).expect("due").is_empty());
+
+    db.record_misconception(&optics, "Refraction", "Light speeds up", "Light slows down")
+        .expect("misconception");
+    db.record_quiz_attempt(&tides, 0, 1, vec!["Neap tide".into()]).expect("quiz");
+    db.record_quiz_attempt(&tides, 1, 1, vec![]).expect("retake clears the miss");
+    db.record_quiz_attempt(&optics, 1, 2, vec!["refraction".into()]).expect("quiz");
+
+    let all = db.list_practice_candidates(DueScope::default(), None).expect("practice");
+    let fronts: Vec<(&str, &str, bool)> = all
+        .iter()
+        .map(|i| (i.card.front.as_str(), i.card.back.as_str(), i.missed))
+        .collect();
+    assert_eq!(fronts, [("refraction", "Light slows down", true), ("Lapsed card", "A", false)]);
+
+    let scoped = DueScope { explainer: Some(&tides), ..DueScope::default() };
+    assert!(db.list_practice_candidates(scoped, None).expect("scoped").is_empty());
+}
+
+#[test]
+fn practice_picks_fading_cards_and_falls_back_to_the_weakest() {
+    let db = DidactumDb::open_in_memory().expect("db");
+    let e = lesson(&db, "Optics");
+    let card = |front: &str| NewFlashcard { front: front.into(), back: "A".into(), hint: None };
+    let cards = db.add_flashcards(&e, vec![card("Fresh"), card("Old")]).expect("cards");
+    let mut snapshots = Vec::new();
+    for c in &cards {
+        snapshots.push(db.rate_flashcard_with_snapshot(&c.id, FlashcardRating::Good).expect("rate").1);
+    }
+    let fronts = || -> Vec<String> {
+        db.list_practice_candidates(DueScope::default(), None)
+            .expect("practice")
+            .into_iter()
+            .map(|i| i.card.front)
+            .collect()
+    };
+    // Nothing fading or lapsed: the whole reviewed deck is still on offer.
+    assert_eq!(fronts().len(), 2);
+
+    let mut old = snapshots.remove(1);
+    old.repetitions = 1;
+    old.interval_days = 1;
+    old.last_reviewed_at = Some(old.due_at - 30 * 86_400);
+    db.undo_flashcard_rating(&old).expect("age the card");
+    assert_eq!(fronts(), ["Old"]);
 }

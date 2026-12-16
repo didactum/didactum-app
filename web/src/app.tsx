@@ -123,6 +123,21 @@ export function App() {
   );
 }
 
+/** Where this learner was on this Mac, so a cold launch opens there. */
+interface LastSession {
+  conversationId?: string | null;
+  explainerId?: string | null;
+  draft?: string;
+}
+
+function readLastSession(profileId: string): LastSession {
+  try {
+    return (JSON.parse(readPref(`session:${profileId}`) ?? 'null') as LastSession | null) ?? {};
+  } catch {
+    return {};
+  }
+}
+
 interface StudioProps {
   profiles: ProfilesState | null;
   onProfiles: (next: ProfilesState) => void;
@@ -622,6 +637,7 @@ function Studio(props: StudioProps) {
   });
 
   // Restore full study session state after a live hot reload or silent native relaunch.
+  const resumed = useRef<{ hot: boolean; conversation: Promise<boolean> }>();
   useEffect(() => {
     const hotState = consumeHotReloadState();
     if (hotState) {
@@ -641,13 +657,62 @@ function Studio(props: StudioProps) {
           : t('update.liveAppliedGeneric'),
       );
     }
-    call<{ conversationId: string | null }>('app_update_resume').then(
+    const conversation = call<{ conversationId: string | null }>('app_update_resume').then(
       ({ conversationId }) => {
         if (conversationId && !hotState?.conversationId) void chat.select(conversationId);
+        return Boolean(conversationId);
       },
-      () => {},
+      () => false,
     );
+    resumed.current = { hot: Boolean(hotState), conversation };
   }, [chat.select, chat.setDraft, openExplainer]);
+
+  // A normal cold launch reopens the last chat and lesson. Anything the learner opened first wins,
+  // and nothing is written until the old place has been read.
+  const profileId = props.profiles?.activeProfileId;
+  const [sessionProfile, setSessionProfile] = useState<string | null>(null);
+  const chatIdRef = useRef(chat.activeId);
+  chatIdRef.current = chat.activeId;
+  const draftRef = useRef(chat.draft);
+  draftRef.current = chat.draft;
+  /** Switching chats drops attachments, so a message being written stays where it is. */
+  const composingRef = useRef(false);
+  composingRef.current = chat.draft !== '' || chat.attachments.length > 0;
+  useEffect(() => {
+    if (!profileId) return;
+    let stale = false;
+    const saved = readLastSession(profileId);
+    const restore = async () => {
+      const boot = resumed.current;
+      if (!boot || boot.hot) return;
+      const relaunched = await boot.conversation;
+      if (saved.conversationId && !relaunched) {
+        const list = await call<{ id: string }[]>('list_conversations').catch(() => []);
+        if (!stale && !chatIdRef.current && !composingRef.current && list?.some((c) => c.id === saved.conversationId)) {
+          void chat.select(saved.conversationId);
+        }
+      }
+      if (saved.explainerId) {
+        const found = await call('get_explainer', { idOrSlug: saved.explainerId }).then(Boolean, () => false);
+        if (!stale && found && !targetRef.current && modeRef.current === 'studio') openExplainer(saved.explainerId);
+      }
+      if (!stale && saved.draft && !draftRef.current) chat.setDraft(saved.draft);
+    };
+    void restore().then(() => !stale && setSessionProfile(profileId));
+    return () => {
+      stale = true;
+    };
+  }, [profileId, chat.select, chat.setDraft, openExplainer]);
+
+  useEffect(() => {
+    if (!sessionProfile) return;
+    const session: LastSession = {
+      conversationId: chat.activeId,
+      explainerId: target?.idOrSlug ?? null,
+      draft: chat.draft,
+    };
+    writePref(`session:${sessionProfile}`, JSON.stringify(session));
+  }, [sessionProfile, chat.activeId, target?.idOrSlug, chat.draft]);
 
   const newChat = useCallback(() => {
     setMode('studio');

@@ -9,11 +9,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::{new_id, now_secs, resolve_explainer_id, DidactumDb};
 use crate::error::DbError;
-use crate::sm2::SECONDS_PER_DAY;
+use crate::sm2::{DueScope, SECONDS_PER_DAY};
 
 /// A prerequisite whose live retrievability is below this is worth revisiting first.
 const BACKTRACK_BELOW: f64 = 0.7;
 const TRAP_OPTIONS_MAX: usize = 4;
+/// Quiz misses older than this no longer count as recent.
+const MISSED_WINDOW_DAYS: i64 = 30;
+/// About five minutes of recall.
+const PRACTICE_DEFAULT: usize = 20;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -63,6 +67,17 @@ pub struct TrapQuestion {
     pub concept: String,
     pub options: Vec<TrapOption>,
     pub correct_index: usize,
+}
+
+/// One thing to practise when nothing needs scheduling.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PracticeItem {
+    /// A stored card, or for a missed concept with no card, a `missed:` card that is never rated.
+    #[serde(flatten)]
+    pub card: Flashcard,
+    /// The concept was missed on the lesson's latest quiz.
+    pub missed: bool,
 }
 
 /// Probability of recalling a card now: `0.9` at its due date, decaying as `0.9^(elapsed/interval)`.
@@ -267,6 +282,104 @@ impl DidactumDb {
             }
             Ok(sums.into_iter().map(|(id, (sum, n))| (id, sum / f64::from(n))).collect())
         })
+    }
+
+    /// A drill that does not depend on the schedule: concepts missed on each lesson's latest
+    /// recent quiz, then cards that are fading (retrievability below the threshold) or have
+    /// lapsed, weakest first. When there is none of either, the weakest reviewed cards.
+    pub fn list_practice_candidates(
+        &self,
+        scope: DueScope<'_>,
+        limit: Option<usize>,
+    ) -> Result<Vec<PracticeItem>, DbError> {
+        let now = now_secs();
+        let cap = limit.unwrap_or(PRACTICE_DEFAULT).clamp(1, 500);
+        let cards = self.list_cards_scoped(scope)?;
+        let (misses, corrections) = self.read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT q.explainer_id, e.title, q.missed_concepts_json, q.created_at
+                 FROM quiz_attempts q
+                 JOIN explainers e ON e.id = q.explainer_id
+                 WHERE q.created_at >= ?1
+                   AND q.rowid = (SELECT l.rowid FROM quiz_attempts l
+                                  WHERE l.explainer_id = q.explainer_id
+                                  ORDER BY l.created_at DESC, l.rowid DESC LIMIT 1)
+                 ORDER BY q.created_at DESC, q.rowid DESC",
+            )?;
+            let misses = stmt
+                .query_map(params![now - MISSED_WINDOW_DAYS * SECONDS_PER_DAY], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut stmt = conn.prepare(
+                "SELECT explainer_id, concept, correction FROM misconceptions WHERE resolved_at IS NULL",
+            )?;
+            let corrections = stmt
+                .query_map([], |r| {
+                    Ok(((r.get::<_, String>(0)?, r.get::<_, String>(1)?.to_lowercase()), r.get(2)?))
+                })?
+                .collect::<Result<HashMap<(String, String), String>, _>>()?;
+            Ok((misses, corrections))
+        })?;
+
+        let in_scope = self.scoped_explainer_ids(scope)?;
+        let mut out: Vec<PracticeItem> = Vec::new();
+        let mut taken = HashSet::new();
+        for (explainer_id, title, json, at) in misses {
+            if !in_scope.contains(&explainer_id) {
+                continue;
+            }
+            let concepts: Vec<String> = serde_json::from_str(&json).unwrap_or_default();
+            for concept in concepts.iter().map(|c| c.trim()).filter(|c| !c.is_empty()) {
+                let needle = concept.to_lowercase();
+                let own = cards.iter().find(|c| {
+                    c.explainer_id == explainer_id && c.front.to_lowercase().contains(&needle)
+                });
+                let card = match own {
+                    Some(card) => card.clone(),
+                    None => Flashcard {
+                        id: format!("missed:{explainer_id}:{needle}"),
+                        explainer_id: explainer_id.clone(),
+                        explainer_title: Some(title.clone()),
+                        front: concept.to_string(),
+                        back: corrections
+                            .get(&(explainer_id.clone(), needle.clone()))
+                            .cloned()
+                            .unwrap_or_default(),
+                        hint: None,
+                        ease_factor: 2.5,
+                        interval_days: 0,
+                        repetitions: 0,
+                        lapses: 0,
+                        due_at: at,
+                        last_reviewed_at: None,
+                    },
+                };
+                if taken.insert(card.id.clone()) {
+                    out.push(PracticeItem { card, missed: true });
+                }
+            }
+        }
+
+        let recall = |c: &Flashcard| retrievability(c.interval_days, c.last_reviewed_at, now);
+        let mut rest: Vec<&Flashcard> = cards.iter().filter(|c| !taken.contains(&c.id)).collect();
+        rest.sort_by(|a, b| recall(a).total_cmp(&recall(b)).then(b.lapses.cmp(&a.lapses)));
+        let mut weak: Vec<&Flashcard> = rest
+            .iter()
+            .copied()
+            .filter(|c| c.lapses >= 1 || (c.last_reviewed_at.is_some() && recall(c) < BACKTRACK_BELOW))
+            .collect();
+        if out.is_empty() && weak.is_empty() {
+            weak = rest.into_iter().filter(|c| c.last_reviewed_at.is_some()).collect();
+        }
+        out.extend(weak.into_iter().map(|c| PracticeItem { card: c.clone(), missed: false }));
+        out.truncate(cap);
+        Ok(out)
     }
 
     /// Walks `prerequisite` links out from an explainer (breadth first, cycle safe) and returns the

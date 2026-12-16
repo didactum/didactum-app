@@ -537,6 +537,7 @@ pub fn run() {
             commands::explainer_store_patch,
             commands::explainer_action,
             commands::list_due_flashcards,
+            commands::list_practice_candidates,
             commands::rate_flashcard,
             commands::undo_flashcard_rating,
             commands::get_study_stats,

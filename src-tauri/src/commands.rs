@@ -153,6 +153,7 @@ pub async fn dispatch_command(
         "explainer_action" => cmd_explainer_action(state, args),
 
         "list_due_flashcards" => cmd_list_due_flashcards(state, args),
+        "list_practice_candidates" => cmd_list_practice_candidates(state, args),
         "rate_flashcard" => cmd_rate_flashcard(state, args),
         "undo_flashcard_rating" => cmd_undo_flashcard_rating(state, args),
         "get_study_stats" => cmd_get_study_stats(state),
@@ -2393,20 +2394,27 @@ fn cmd_explainer_action(state: &Arc<AppState>, args: Value) -> Result<Value, Api
 
 /* ---------------- flashcards & stats ---------------- */
 
-fn cmd_list_due_flashcards(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+fn card_scope(args: &Value) -> (db::DueScope<'_>, Option<usize>) {
     let limit = args
         .get("limit")
         .and_then(Value::as_u64)
         .map(|n| n as usize);
-    let cards = state.db().list_due_flashcards_scoped(
-        db::DueScope {
-            explainer: opt_str(&args, "explainerId").or_else(|| opt_str(&args, "explainer_id")),
-            subject: opt_str(&args, "subjectSlug"),
-            topic: opt_str(&args, "topicId").or_else(|| opt_str(&args, "topic_id")),
-        },
-        limit,
-    )?;
-    to_json(cards)
+    let scope = db::DueScope {
+        explainer: opt_str(args, "explainerId").or_else(|| opt_str(args, "explainer_id")),
+        subject: opt_str(args, "subjectSlug"),
+        topic: opt_str(args, "topicId").or_else(|| opt_str(args, "topic_id")),
+    };
+    (scope, limit)
+}
+
+fn cmd_list_due_flashcards(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let (scope, limit) = card_scope(&args);
+    to_json(state.db().list_due_flashcards_scoped(scope, limit)?)
+}
+
+fn cmd_list_practice_candidates(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let (scope, limit) = card_scope(&args);
+    to_json(state.db().list_practice_candidates(scope, limit)?)
 }
 
 fn cmd_rate_flashcard(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
@@ -4525,6 +4533,27 @@ pub async fn list_due_flashcards(
     dispatch_command(
         &state,
         "list_due_flashcards",
+        json!({
+            "subjectSlug": subject_slug,
+            "topicId": topic_id,
+            "explainerId": explainer_id,
+            "limit": limit,
+        }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn list_practice_candidates(
+    state: State<'_, Arc<AppState>>,
+    subject_slug: Option<String>,
+    topic_id: Option<String>,
+    explainer_id: Option<String>,
+    limit: Option<usize>,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "list_practice_candidates",
         json!({
             "subjectSlug": subject_slug,
             "topicId": topic_id,
