@@ -3,12 +3,40 @@
 
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
+import { toBase64 } from '../lib/files';
+import { readPref, writePref } from '../lib/prefs';
 import { t } from '../i18n';
-import type { ProfilesReply, ProfilesState, ProfileSummary } from '../types';
+import type { ArchiveMergeReport, ArchiveSyncReport, ProfilesReply, ProfilesState, ProfileSummary } from '../types';
 import { Icon } from './Icons';
 import { ConfirmButton, IconButton, Modal, notify } from './ui';
 
 export const PROFILE_COLORS = ['#4f46e5', '#e11d48', '#16a34a', '#d97706', '#0ea5e9', '#9333ea', '#db2777'];
+
+/** One line on what a merge brought in; a newer copy already here is said, not overwritten. */
+export function mergeSummary(report: ArchiveMergeReport): string {
+  const line = t('profiles.merged', {
+    added: report.lessonsAdded,
+    updated: report.lessonsUpdated,
+    cards: report.flashcardsAdded + report.flashcardsMerged,
+    attempts: report.quizAttemptsAdded + report.quizAttemptsPreserved,
+  });
+  return report.lessonsKeptNewer > 0 ? `${line} ${t('profiles.keptNewer', { n: report.lessonsKeptNewer })}` : line;
+}
+
+const SYNC_FOLDER_KEY = 'syncFolder';
+const SYNC_PLACEHOLDER = '~/Library/Mobile Documents/com~apple~CloudDocs/Didactum';
+
+function saveArchive(filename: string, base64: string) {
+  const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+  const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+}
 
 /** Profile colours come from a file on disk; only plain hex reaches the page. */
 export const profileColor = (color: string): string => (/^#[0-9a-f]{6}$/i.test(color) ? color : PROFILE_COLORS[0]);
@@ -100,6 +128,9 @@ export interface ProfileSwitcherProps {
 export function ProfileSwitcher(props: ProfileSwitcherProps) {
   const [adding, setAdding] = useState(false);
   const [editing, setEditing] = useState<string | null>(null);
+  const [syncing, setSyncing] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const picker = useRef<HTMLInputElement>(null);
   const { state } = props;
   const only = state.profiles.length <= 1;
 
@@ -127,6 +158,38 @@ export function ProfileSwitcher(props: ProfileSwitcherProps) {
       notify(errorText(error), 'bad');
     }
   };
+
+  const guarded = async (work: () => Promise<void>) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await work();
+    } catch (error) {
+      notify(errorText(error), 'bad');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const exportArchive = () =>
+    guarded(async () => {
+      const file = await call<{ filename: string; data: string }>('profile_archive_export');
+      saveArchive(file.filename, file.data);
+    });
+
+  const importArchive = (file: File) =>
+    guarded(async () => {
+      const report = await call<ArchiveMergeReport>('profile_archive_merge', { data: await toBase64(file) });
+      notify(mergeSummary(report));
+    });
+
+  const syncFolder = (folder: string) =>
+    guarded(async () => {
+      const reply = await call<ArchiveSyncReport>('profile_sync_folder', { folder });
+      writePref(SYNC_FOLDER_KEY, folder);
+      setSyncing(null);
+      notify(t('profiles.synced', { merged: reply.archivesMerged, summary: mergeSummary(reply.merge) }));
+    });
 
   return (
     <Modal label={t('profiles.title')} class="panel-dialog" onClose={props.onClose}>
@@ -203,6 +266,52 @@ export function ProfileSwitcher(props: ProfileSwitcherProps) {
               <span>{t('profiles.add')}</span>
             </button>
           </div>
+        )}
+        <div class="panel-actions start">
+          <button type="button" class="button ghost small" disabled={busy} onClick={() => void exportArchive()}>
+            {t('profiles.export')}
+          </button>
+          <button type="button" class="button ghost small" disabled={busy} onClick={() => picker.current?.click()}>
+            {t('profiles.import')}
+          </button>
+          <button
+            type="button"
+            class="button ghost small"
+            disabled={busy}
+            onClick={() => setSyncing(syncing === null ? (readPref(SYNC_FOLDER_KEY) ?? '') : null)}
+          >
+            {t('profiles.sync')}
+          </button>
+          <input
+            ref={picker}
+            type="file"
+            hidden
+            accept=".didactum-archive"
+            onChange={(e) => {
+              const file = e.currentTarget.files?.[0];
+              e.currentTarget.value = '';
+              if (file) void importArchive(file);
+            }}
+          />
+        </div>
+        {syncing !== null && (
+          <form
+            class="profile-form-inline"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (syncing.trim()) void syncFolder(syncing.trim());
+            }}
+          >
+            <input
+              aria-label={t('profiles.syncPath')}
+              placeholder={SYNC_PLACEHOLDER}
+              value={syncing}
+              onInput={(e) => setSyncing(e.currentTarget.value)}
+            />
+            <button type="submit" class="button primary" disabled={busy || !syncing.trim()}>
+              {t('profiles.syncNow')}
+            </button>
+          </form>
         )}
         {props.locked && !only && <p class="field-note">{t('profiles.unlockToDelete')}</p>}
       </div>
