@@ -27,13 +27,15 @@ use tokio::sync::{broadcast, watch, Notify};
 use tokio::task::JoinHandle;
 use tutor::{CancelToken, ChatCompletionMessage, InklingClient, InklingClientConfig, TutorError};
 
-use crate::cast::{CastReceiver, CastSnapshot, CastTranscriptEvent, MAJOR_SCENE_JUMP_BITS};
+use crate::cast::{
+    CastReceiver, CastSnapshot, CastTranscriptEvent, CoachCue, MAJOR_SCENE_JUMP_BITS,
+};
 use crate::state::{AppEvent, AppState};
 
 pub const EVENT_CAST_SIGHT_UPDATE: &str = "didactum:cast-sight-update";
 pub const MAX_TIMELINE_BEATS: usize = 8;
 pub const MAX_AUDIO_UTTERANCES: usize = 16;
-pub const SIGHT_MAX_TOKENS: u32 = 220;
+pub const SIGHT_MAX_TOKENS: u32 = 340;
 pub const SIGHT_TEMPERATURE: f32 = 0.2;
 
 pub const SEMANTIC_SKIP_MAX_CHANGE_SCORE: u32 = 12;
@@ -107,6 +109,18 @@ pub struct SightFeedback {
     pub observation: String,
     pub suggested_prompt: Option<String>,
     pub topic: Option<String>,
+    /// The mistaken belief on screen, when the verdict is a misconception.
+    #[serde(default)]
+    pub wrong_belief: Option<String>,
+}
+
+/// A wrong belief Teacher Sight saw, with what is true instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MisconceptionNote {
+    pub topic: String,
+    pub concept: String,
+    pub wrong_belief: String,
+    pub correction: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -420,6 +434,7 @@ pub struct SensoryTimeline {
     beats: Vec<SightBeat>,
     utterances: Vec<AudioUtterance>,
     next_utterance_seq: u64,
+    misconceptions: Vec<(i64, MisconceptionNote)>,
     ocr_by_snapshot: HashMap<String, String>,
     ocr_order: Vec<String>,
 }
@@ -447,6 +462,14 @@ impl SensoryTimeline {
             while self.beats.len() > MAX_TIMELINE_BEATS {
                 self.beats.remove(0);
             }
+        }
+    }
+
+    /// Keeps one note per topic and concept, so re-reading the same screen adds nothing.
+    pub fn push_misconception(&mut self, captured_at: i64, note: MisconceptionNote) {
+        self.misconceptions.push((captured_at, note));
+        while self.misconceptions.len() > MAX_TIMELINE_BEATS {
+            self.misconceptions.remove(0);
         }
     }
 
@@ -569,6 +592,7 @@ impl SensoryTimeline {
         self.beats.clear();
         self.utterances.clear();
         self.next_utterance_seq = 0;
+        self.misconceptions.clear();
         self.ocr_by_snapshot.clear();
         self.ocr_order.clear();
     }
@@ -616,12 +640,13 @@ pub fn should_skip_vlm_semantic(
         && ocr_jaccard(prev, curr) > SEMANTIC_SKIP_MIN_OCR_JACCARD
 }
 
-/// Compact serializable entry exported from [`SensoryTimeline`] (visual beats + spoken utterances)
+/// Compact serializable entry exported from [`SensoryTimeline`] (beats, utterances, misconceptions)
 /// for full-session Cast-to-Interactive-Deck synthesis.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SensoryObservation {
-    /// `"visual"` (Teacher Sight frame beat) or `"voice"` (spoken think-aloud utterance).
+    /// `"visual"` (Teacher Sight frame beat), `"voice"` (spoken think-aloud utterance) or
+    /// `"misconception"` (a wrong belief and its correction).
     pub source: String,
     pub seq: u64,
     pub captured_at: i64,
@@ -690,6 +715,7 @@ pub struct SightAnalysisOutput {
     pub observation: String,
     pub suggested_prompt: Option<String>,
     pub topic: Option<String>,
+    pub misconception: Option<MisconceptionNote>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -726,6 +752,11 @@ pub trait SightAnalyzer: Send + Sync {
     /// yields cleanly instead of contending for local GPU resources.
     fn should_yield(&self) -> bool {
         false
+    }
+
+    /// Saves a wrong belief to the learner's library so it can be revisited.
+    fn persist_misconception(&self, _note: &MisconceptionNote) -> Result<(), String> {
+        Ok(())
     }
 
     /// Preferred language of the active learner (e.g. `"English"`, `"Spanish"`, `"ja"`).
@@ -882,6 +913,9 @@ impl CastSightEngine {
         analyzer: Option<Arc<dyn SightAnalyzer>>,
     ) -> CastSightState {
         self.enabled_flag.store(enabled, Ordering::SeqCst);
+        if !enabled {
+            self.receiver.publish_coach_cue(None);
+        }
         let next = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             guard.enabled = enabled;
@@ -945,6 +979,7 @@ impl CastSightEngine {
             guard.current_feedback = None;
             guard.clone()
         };
+        self.receiver.publish_coach_cue(None);
         self.emit_state(next.clone());
         next
     }
@@ -977,6 +1012,7 @@ impl CastSightEngine {
             }
             guard.clone()
         };
+        self.receiver.publish_coach_cue(None);
         self.emit_state(next.clone());
         next
     }
@@ -1061,6 +1097,17 @@ impl CastSightEngine {
                     text: utt.text.clone(),
                 });
             }
+        }
+        for (i, (captured_at, note)) in timeline.misconceptions.iter().enumerate() {
+            observations.push(SensoryObservation {
+                source: "misconception".to_string(),
+                seq: i as u64 + 1,
+                captured_at: *captured_at,
+                text: format!(
+                    "{}: learner believes \"{}\"; correct: \"{}\"",
+                    note.concept, note.wrong_belief, note.correction
+                ),
+            });
         }
         observations.sort_by_key(|o| (o.captured_at, o.seq));
         observations
@@ -1187,6 +1234,8 @@ async fn run_sight_worker(
     let mut pending_snap: Option<CastSnapshot> = settled_rx.borrow_and_update().clone();
     let mut last_vlm_ocr: Option<String> = None;
     let mut last_analyzed_voice_seq: u64 = 0;
+    // Topic + concept pairs already saved this cast session.
+    let mut saved_misconceptions: HashSet<(String, String)> = HashSet::new();
 
     loop {
         if *stop_rx.borrow() {
@@ -1529,7 +1578,33 @@ async fn run_sight_worker(
                     observation: output.observation,
                     suggested_prompt: output.suggested_prompt,
                     topic: output.topic,
+                    wrong_belief: output.misconception.as_ref().map(|m| m.wrong_belief.clone()),
                 };
+                if let Some(note) = output.misconception {
+                    let key = (note.topic.to_lowercase(), note.concept.to_lowercase());
+                    if !saved_misconceptions.contains(&key) {
+                        match ctx.analyzer.persist_misconception(&note) {
+                            Ok(()) => {
+                                saved_misconceptions.insert(key);
+                                ctx.sensory
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .push_misconception(snap.captured_at, note);
+                            }
+                            Err(err) => {
+                                tracing::warn!(error = %err, "failed to save cast misconception");
+                            }
+                        }
+                    }
+                }
+                if ctx.enabled_flag.load(Ordering::SeqCst) {
+                    ctx.receiver.publish_coach_cue(Some(CoachCue {
+                        seq: feedback.seq,
+                        verdict: feedback.verdict,
+                        headline: feedback.headline.clone(),
+                        feedback: feedback.feedback.clone(),
+                    }));
+                }
                 ctx.last_attempted_seq.fetch_max(snap.seq, Ordering::SeqCst);
                 let is_paused_now = ctx.paused_flag.load(Ordering::SeqCst);
                 let is_enabled_now = ctx.enabled_flag.load(Ordering::SeqCst);
@@ -1621,7 +1696,8 @@ pub fn build_sight_system_prompt(language: &str) -> String {
         "You are Didactum's live Teacher Sight coach quietly watching the learner's cast screen.\n\
          Respond ONLY with a single compact JSON object (no markdown fences, no extra prose) using these exact keys:\n\
          {{\"verdict\":\"on_track|nudge|misconception|milestone|observing\",\"headline\":\"<=12 words\",\"feedback\":\"2-3 crisp encouraging teacher sentences directly addressing what is on screen right now\",\"observation\":\"1 short factual sentence for rolling memory\",\"suggestedPrompt\":\"1 short follow-up question the learner can tap\",\"topic\":\"short subject/topic or null\"}}\n\
-         Write headline, feedback, observation, suggestedPrompt, and topic in {lang}.\n\
+         Only when the screen shows a genuine wrong belief (verdict misconception), also include \"concept\":\"2-5 words\", \"wrongBelief\":\"the mistaken idea, 1 sentence\" and \"correction\":\"what is true instead, 1 sentence\".\n\
+         Write every value except verdict in {lang}.\n\
          Be warm, concrete, and specific to the visible work on screen. Never invent unseen content."
     )
 }
@@ -1696,7 +1772,8 @@ pub fn parse_sight_analysis_output(raw: &str) -> Result<SightAnalysisOutput, Sig
             &val,
             &["suggestedPrompt", "suggested_prompt", "followUp", "prompt"],
         );
-        let topic = pick_str(&val, &["topic", "subject"]);
+        let topic = pick_str(&val, &["topic", "subject"])
+            .filter(|t| !t.eq_ignore_ascii_case("null"));
 
         let final_feedback = if !feedback.is_empty() {
             feedback
@@ -1724,6 +1801,18 @@ pub fn parse_sight_analysis_output(raw: &str) -> Result<SightAnalysisOutput, Sig
             first_sentence(&final_feedback).to_string()
         };
 
+        let misconception = (verdict == SightVerdict::Misconception)
+            .then(|| {
+                let concept = pick_str(&val, &["concept"]).or_else(|| topic.clone())?;
+                Some(MisconceptionNote {
+                    topic: topic.clone().unwrap_or_else(|| concept.clone()),
+                    concept,
+                    wrong_belief: pick_str(&val, &["wrongBelief", "wrong_belief"])?,
+                    correction: pick_str(&val, &["correction"])?,
+                })
+            })
+            .flatten();
+
         return Ok(SightAnalysisOutput {
             verdict,
             headline: final_headline,
@@ -1731,6 +1820,7 @@ pub fn parse_sight_analysis_output(raw: &str) -> Result<SightAnalysisOutput, Sig
             observation: final_observation,
             suggested_prompt,
             topic,
+            misconception,
         });
     }
 
@@ -1753,6 +1843,7 @@ pub fn parse_sight_analysis_output(raw: &str) -> Result<SightAnalysisOutput, Sig
         observation,
         suggested_prompt: None,
         topic: None,
+        misconception: None,
     })
 }
 
@@ -1883,6 +1974,13 @@ impl AppSightAnalyzer {
 }
 
 impl SightAnalyzer for AppSightAnalyzer {
+    fn persist_misconception(&self, note: &MisconceptionNote) -> Result<(), String> {
+        let Some(state) = self.state.upgrade() else {
+            return Ok(());
+        };
+        crate::cast_lesson::save_misconception(&state, note)
+    }
+
     fn should_yield(&self) -> bool {
         self.state
             .upgrade()
@@ -2012,6 +2110,7 @@ fn text_only_no_ocr_fallback_output() -> SightAnalysisOutput {
         observation: "Screen visible without readable OCR text while using text-only AI.".to_string(),
         suggested_prompt: None,
         topic: None,
+        misconception: None,
     }
 }
 

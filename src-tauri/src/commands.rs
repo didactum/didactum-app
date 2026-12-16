@@ -3429,6 +3429,11 @@ pub fn cast_build_deck_prompt(
          3. Build `create_flashcards` (SM-2) for key definitions, formulas, and takeaways.\n\
          4. Call `link_concepts` to connect the slideshow deck, quiz, and flashcards.\n",
     );
+    if timeline.iter().any(|obs| obs.source == "misconception") {
+        out.push_str(
+            "For every [misconception] entry above, add a quiz question that offers the learner's wrong belief as a tempting choice and explains the correction.\n",
+        );
+    }
     out
 }
 
