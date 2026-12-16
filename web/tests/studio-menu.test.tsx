@@ -784,7 +784,7 @@ describe('the Studio menu', () => {
     await openTutor();
     const agy = buttons(root.querySelector('.studio-providers')!).find((b) => b.textContent === 'Antigravity')!;
     expect(agy.disabled).toBe(true);
-    expect(agy.title).toContain('Strict Offline Mode');
+    expect(agy.title).toContain('Offline Mode');
     expect(menu()!.textContent).toContain('Cloud tutors are off');
     expect(menu()!.querySelector('.studio-efforts')).toBeNull();
   });
