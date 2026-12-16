@@ -155,6 +155,38 @@ pub fn sanitize_explainer_html(html: &str) -> SanitizeReport {
                 continue;
             }
 
+            if tag_name.eq_ignore_ascii_case("base") || tag_name.eq_ignore_ascii_case("embed") {
+                if tag_name.eq_ignore_ascii_case("base") {
+                    report.stripped_external_links += 1;
+                } else {
+                    report.stripped_iframes += 1;
+                }
+                report.warnings.push(format!("stripped <{}> tag", tag_name.to_ascii_lowercase()));
+                i = tag_end;
+                continue;
+            }
+
+            if tag_name.eq_ignore_ascii_case("object") {
+                report.stripped_iframes += 1;
+                report.warnings.push("stripped <object> tag".to_string());
+                i = if self_closing {
+                    tag_end
+                } else {
+                    find_closing_raw_tag_optional(html, tag_end, "object").unwrap_or(tag_end)
+                };
+                continue;
+            }
+
+            if tag_name.eq_ignore_ascii_case("meta")
+                && find_attr_value(attrs_str, "http-equiv")
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("refresh"))
+            {
+                report.stripped_external_links += 1;
+                report.warnings.push("stripped <meta http-equiv=refresh> tag".to_string());
+                i = tag_end;
+                continue;
+            }
+
             if tag_name.eq_ignore_ascii_case("iframe") {
                 let raw_end = if self_closing {
                     tag_end
@@ -166,7 +198,11 @@ pub fn sanitize_explainer_html(html: &str) -> SanitizeReport {
                 i = raw_end;
                 continue;
             }
-        } else if is_closing_tag_named(tag_slice, "iframe") {
+        } else if is_closing_tag_named(tag_slice, "iframe")
+            || is_closing_tag_named(tag_slice, "object")
+            || is_closing_tag_named(tag_slice, "base")
+            || is_closing_tag_named(tag_slice, "embed")
+        {
             // Drop any stray closing </iframe> tag.
             i = tag_end;
             continue;
@@ -333,13 +369,38 @@ fn find_attr_value(attrs: &str, target_name: &str) -> Option<String> {
     None
 }
 
+/// A URL as the browser will read it: entities decoded, the blanks it ignores removed, lowercased.
+fn normalize_url(raw: &str) -> String {
+    let named = ["&colon;", "&sol;", "&tab;", "&newline;"]
+        .iter()
+        .zip([":", "/", "", ""])
+        .fold(raw.to_string(), |acc, (from, to)| {
+            let mut out = String::with_capacity(acc.len());
+            let mut rest = acc.as_str();
+            while let Some(at) = rest.to_ascii_lowercase().find(from) {
+                out.push_str(&rest[..at]);
+                out.push_str(to);
+                rest = &rest[at + from.len()..];
+            }
+            out.push_str(rest);
+            out
+        });
+    decode_numeric_refs(&decode_entities(&named))
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+/// True for anything that is not a same-origin path: protocol-relative or any scheme except an
+/// inline `data:` / `blob:` payload.
 fn is_external_url(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.starts_with("//") {
+    let url = normalize_url(raw);
+    if url.starts_with("//") {
         return true;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("ftp://")
+    let scheme = url.split(['/', '#', '?']).next().unwrap_or("");
+    scheme.contains(':') && !url.starts_with("data:") && !url.starts_with("blob:")
 }
 
 fn find_closing_raw_tag(html: &str, from: usize, tag_name: &str) -> usize {
@@ -1570,11 +1631,7 @@ fn is_unsafe_attr(name: &str, value: &str) -> bool {
         return true;
     }
     // Judge what the browser will see: entities decoded, then the blanks it ignores removed.
-    let decoded: String = decode_numeric_refs(&decode_entities(value))
-        .chars()
-        .filter(|c| !c.is_whitespace() && !c.is_control())
-        .collect::<String>()
-        .to_ascii_lowercase();
+    let decoded = normalize_url(value);
     if URL_ATTRS.contains(&name.as_str()) {
         let scheme = decoded.split(['/', '#', '?']).next().unwrap_or("");
         return decoded.starts_with("//") || (scheme.contains(':') && !decoded.starts_with("data:image/"));
@@ -1711,6 +1768,30 @@ mod tests {
         assert!(report.html.contains("<didactum-stepper><section data-title=\"One\">a</section></didactum-stepper>"));
         assert!(report.html.contains("<didactum-plot data-fn=\"sin(x)\"></didactum-plot>"));
         assert!(report.html.contains("inline script stays intact even mentioning <iframe>"));
+    }
+
+    #[test]
+    fn obfuscated_external_loads_and_network_embeds_are_stripped() {
+        let doc = |head: &str| format!("<!doctype html><html><head>{head}</head><body><p>ok</p></body></html>");
+        let cases = [
+            r#"<script src="&#104;ttps://evil.example/a.js"></script>"#,
+            r#"<script src="ht&#x09;tps://evil.example/a.js"></script>"#,
+            r#"<script src="&#x2F;&#x2F;evil.example/a.js"></script>"#,
+            r#"<link rel="stylesheet" href="HTTPS&colon;//evil.example/a.css">"#,
+            r#"<link rel="stylesheet" href="&#104;ttp://evil.example/a.css">"#,
+            r#"<meta http-equiv="refresh" content="0;url=https://evil.example">"#,
+            r#"<base href="https://evil.example/">"#,
+            r#"<object data="https://evil.example/x.swf"></object>"#,
+            r#"<embed src="https://evil.example/x">"#,
+        ];
+        for head in cases {
+            let report = sanitize_explainer_html(&doc(head));
+            assert!(!report.html.contains("evil.example"), "{head} -> {}", report.html);
+            assert!(report.total_stripped() > 0, "{head}");
+        }
+        let local = sanitize_explainer_html(&doc(r#"<script src="app.js"></script><meta charset="utf-8"><meta name="viewport" content="width=device-width"><link rel="icon" href="data:image/png;base64,AAAA">"#));
+        assert_eq!(local.total_stripped(), 0);
+        assert!(local.html.contains(r#"<script src="app.js">"#) && local.html.contains("viewport"));
     }
 
     #[test]

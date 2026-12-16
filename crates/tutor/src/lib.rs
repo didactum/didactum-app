@@ -25,9 +25,10 @@ pub use engine::{
 pub use error::TutorError;
 pub use docx::{extract_docx_text, MAX_DOCX_INFLATED_BYTES};
 pub use media::{
-    extract_pdf, frame_luma_grid, is_docx, normalize_image_to_jpeg, ocr_image_text,
-    process_attachment, speech_recognition_available, AttachmentKind, PdfExtraction,
-    ProcessedAttachment, DOCX_MIME,
+    extract_pdf, frame_luma_grid, is_docx, normalize_image_to_jpeg, ocr_image_lines,
+    ocr_image_text, process_attachment, speak, speech_recognition_available, stop_speaking,
+    voice_count, AttachmentKind, OcrLineBox, PdfExtraction, PdfPage, ProcessedAttachment,
+    DOCX_MIME,
 };
 pub use prompt::{
     build_system_prompt, build_system_prompt_for_turn, build_system_prompt_for_turn_with_registry,
