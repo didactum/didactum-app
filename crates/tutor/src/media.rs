@@ -35,6 +35,31 @@ pub struct ProcessedAttachment {
     pub normalized_bytes: Option<Vec<u8>>,
 }
 
+/// One recognized line of text with its box, normalized to 0..1 from the top-left of the image.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OcrLineBox {
+    pub text: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub confidence: f64,
+}
+
+/// One PDF page. `ocr` is true when the text came from Vision (the page had no usable text layer);
+/// only those pages carry `lines`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PdfPage {
+    pub page: i64,
+    pub text: String,
+    #[serde(default)]
+    pub ocr: bool,
+    #[serde(default)]
+    pub lines: Vec<OcrLineBox>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PdfExtraction {
@@ -42,6 +67,8 @@ pub struct PdfExtraction {
     pub text: String,
     #[serde(default)]
     pub rendered_pages_b64: Vec<String>,
+    #[serde(default)]
+    pub pages: Vec<PdfPage>,
 }
 
 #[cfg(target_os = "macos")]
@@ -49,7 +76,9 @@ pub struct PdfExtraction {
 mod macos_ffi {
     use std::ffi::{c_char, c_void, CStr};
 
-    use super::{PdfExtraction, TutorError};
+    use std::ffi::CString;
+
+    use super::{OcrLineBox, PdfExtraction, TutorError};
 
     extern "C" {
         fn didactum_normalize_image_to_jpeg(
@@ -73,6 +102,14 @@ mod macos_ffi {
         fn didactum_frame_luma_grid(data: *const u8, len: usize, out_16x16: *mut u8) -> i32;
 
         fn didactum_speech_available() -> i32;
+
+        fn didactum_ocr_image_lines(data: *const u8, len: usize, out_json_utf8: *mut *mut c_char) -> i32;
+
+        fn didactum_voice_count(lang_utf8: *const c_char) -> i32;
+
+        fn didactum_speak(text_utf8: *const c_char, lang_utf8: *const c_char, rate: f32) -> i32;
+
+        fn didactum_speak_stop();
 
         fn didactum_free_buf(ptr: *mut c_void);
     }
@@ -162,6 +199,52 @@ mod macos_ffi {
         // SAFETY: freeing buffer allocated by `didactum_ocr_image`.
         unsafe { didactum_free_buf(out.cast()) };
         Ok(text)
+    }
+
+    pub fn ocr_image_lines(bytes: &[u8]) -> Result<Vec<OcrLineBox>, TutorError> {
+        if bytes.is_empty() {
+            return Err(TutorError::Media("empty image payload".to_string()));
+        }
+        let mut out: *mut c_char = std::ptr::null_mut();
+        // SAFETY: `bytes` is a valid slice; `out` receives a NUL-terminated UTF-8 buffer
+        // allocated via `malloc`, which we free via `didactum_free_buf`.
+        let rc = unsafe { didactum_ocr_image_lines(bytes.as_ptr(), bytes.len(), &mut out) };
+        if rc != 0 || out.is_null() {
+            if !out.is_null() {
+                // SAFETY: `out` was allocated by `didactum_ocr_image_lines`.
+                unsafe { didactum_free_buf(out.cast()) };
+            }
+            return Err(TutorError::Media(format!("macOS Vision OCR failed (rc={rc})")));
+        }
+        // SAFETY: `out` is a valid NUL-terminated C string from `didactum_ocr_image_lines`.
+        let json = unsafe { CStr::from_ptr(out) }.to_string_lossy().into_owned();
+        // SAFETY: freeing buffer allocated by `didactum_ocr_image_lines`.
+        unsafe { didactum_free_buf(out.cast()) };
+        serde_json::from_str(&json).map_err(|e| TutorError::Media(format!("OCR JSON parse error: {e}")))
+    }
+
+    pub fn voice_count(lang: &str) -> usize {
+        let Ok(lang) = CString::new(lang) else { return 0 };
+        // SAFETY: `lang` is a valid NUL-terminated string for the duration of the call.
+        usize::try_from(unsafe { didactum_voice_count(lang.as_ptr()) }).unwrap_or(0)
+    }
+
+    pub fn speak(text: &str, lang: Option<&str>, rate: f32) -> bool {
+        let Ok(text) = CString::new(text) else { return false };
+        let lang = lang.and_then(|l| CString::new(l).ok());
+        // SAFETY: both strings outlive the call; a null language selects the system default voice.
+        unsafe {
+            didactum_speak(
+                text.as_ptr(),
+                lang.as_ref().map_or(std::ptr::null(), |l| l.as_ptr()),
+                rate,
+            ) == 0
+        }
+    }
+
+    pub fn stop_speaking() {
+        // SAFETY: no arguments; stops the shared synthesizer.
+        unsafe { didactum_speak_stop() };
     }
 
     pub fn extract_pdf(
@@ -490,8 +573,55 @@ pub fn extract_pdf(
             page_count: 0,
             text: String::new(),
             rendered_pages_b64: Vec::new(),
+            pages: Vec::new(),
         })
     }
+}
+
+/// Recognized lines of a photo with their boxes (normalized 0..1, top-left origin), in reading order.
+pub fn ocr_image_lines(bytes: &[u8]) -> Result<Vec<OcrLineBox>, TutorError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_ffi::ocr_image_lines(bytes)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = bytes;
+        Err(TutorError::Media("reading text from photos needs macOS".to_string()))
+    }
+}
+
+/// Installed system voices whose language starts with `lang` (`"en"`, `"fr-CA"`; empty counts all).
+pub fn voice_count(lang: &str) -> usize {
+    #[cfg(target_os = "macos")]
+    {
+        macos_ffi::voice_count(lang)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = lang;
+        0
+    }
+}
+
+/// Read `text` aloud with the system voice for `lang` (BCP-47), replacing anything already
+/// speaking. `rate` of 0 keeps the system default. False when no voice fits or off macOS.
+pub fn speak(text: &str, lang: Option<&str>, rate: f32) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos_ffi::speak(text, lang, rate)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (text, lang, rate);
+        false
+    }
+}
+
+/// Stop speech started by [`speak`].
+pub fn stop_speaking() {
+    #[cfg(target_os = "macos")]
+    macos_ffi::stop_speaking();
 }
 
 /// Process a user-uploaded attachment (image, PDF, or text/markdown/code/CSV/JSON)
@@ -919,6 +1049,44 @@ mod tests {
             .as_bytes(),
         );
         pdf
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn scanned_pdf_pages_are_ocrd_one_by_one_with_line_boxes() {
+        let pdf = include_bytes!("../tests/fixtures/scanned_two_pages.pdf");
+        let out = extract_pdf(pdf, 10, 6).expect("PDFKit + Vision");
+        assert_eq!(out.page_count, 2);
+        assert_eq!(out.pages.len(), 2);
+        assert!(out.pages.iter().all(|p| p.ocr && p.lines.len() >= 2), "{:?}", out.pages);
+        assert!(out.pages[0].text.contains("Photosynthesis"), "{}", out.pages[0].text);
+        assert!(out.pages[1].text.contains("Mitochondria"), "{}", out.pages[1].text);
+        assert_eq!(out.rendered_pages_b64.len(), 2);
+        assert!(out.text.contains("--- Page 2 ---"));
+
+        // The OCR page budget is honored: page 2 is left unread, not silently dropped.
+        let capped = extract_pdf(pdf, 10, 1).expect("capped");
+        assert_eq!(capped.pages.len(), 2);
+        assert!(capped.pages[0].ocr && !capped.pages[1].ocr && capped.pages[1].lines.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn photo_ocr_returns_top_left_line_boxes_in_reading_order() {
+        let lines = ocr_image_lines(include_bytes!("../tests/fixtures/two_lines.png")).expect("Vision");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].text.contains("Photosynthesis") && lines[1].text.contains("chemical"));
+        assert!(lines[0].y < lines[1].y, "top-left origin: first line sits above the second");
+        assert!(lines.iter().all(|l| l.width > 0.2 && l.x + l.width <= 1.01 && l.y + l.height <= 1.01));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn speech_synthesis_rejects_blank_text_and_unknown_language() {
+        assert!(!speak("   ", None, 0.0));
+        assert!(!speak("hello", Some("xx-ZZ"), 0.0));
+        assert!(voice_count("en") > 0);
+        stop_speaking();
     }
 
     #[cfg(target_os = "macos")]

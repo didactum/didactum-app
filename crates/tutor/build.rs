@@ -18,6 +18,7 @@ fn main() {
             "CoreGraphics",
             "AppKit",
             "Speech",
+            "AVFoundation",
         ] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }

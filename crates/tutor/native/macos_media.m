@@ -1,3 +1,4 @@
+#import <AVFoundation/AVFoundation.h>
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
@@ -149,6 +150,60 @@ static CGImageRef didactum_rasterize_pdf_page(PDFPage *page, CGFloat dpi, CGFloa
     return image;
 }
 
+/// One entry per recognized line: text, confidence and a bounding box normalized to 0...1 with a
+/// top-left origin (Vision reports bottom-left), in reading order.
+static NSArray<NSDictionary *> *didactum_run_vision_ocr_lines(CGImageRef cgImage) {
+    if (cgImage == NULL) {
+        return @[];
+    }
+
+    VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] init];
+    request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+    request.usesLanguageCorrection = YES;
+
+    VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:cgImage options:@{}];
+    NSError *error = nil;
+    BOOL ok = [handler performRequests:@[request] error:&error];
+    if (!ok || error != nil) {
+        return @[];
+    }
+
+    NSMutableArray<NSDictionary *> *lines = [NSMutableArray array];
+    for (VNRecognizedTextObservation *obs in request.results) {
+        NSArray<VNRecognizedText *> *candidates = [obs topCandidates:1];
+        if (candidates.count == 0 || candidates[0].string.length == 0) {
+            continue;
+        }
+        CGRect box = obs.boundingBox;
+        [lines addObject:@{
+            @"text": candidates[0].string,
+            @"x": @(box.origin.x),
+            @"y": @(1.0 - box.origin.y - box.size.height),
+            @"width": @(box.size.width),
+            @"height": @(box.size.height),
+            @"confidence": @(candidates[0].confidence),
+        }];
+    }
+
+    [lines sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        double ay = [a[@"y"] doubleValue], by = [b[@"y"] doubleValue];
+        double tolerance = MIN([a[@"height"] doubleValue], [b[@"height"] doubleValue]) * 0.5;
+        if (fabs(ay - by) > tolerance) {
+            return ay < by ? NSOrderedAscending : NSOrderedDescending;
+        }
+        return [a[@"x"] doubleValue] <= [b[@"x"] doubleValue] ? NSOrderedAscending : NSOrderedDescending;
+    }];
+    return lines;
+}
+
+static NSString *didactum_lines_text(NSArray<NSDictionary *> *lines) {
+    NSMutableArray<NSString *> *texts = [NSMutableArray arrayWithCapacity:lines.count];
+    for (NSDictionary *line in lines) {
+        [texts addObject:line[@"text"]];
+    }
+    return [texts componentsJoinedByString:@"\n"];
+}
+
 static NSString *didactum_run_vision_ocr(CGImageRef cgImage) {
     if (cgImage == NULL) {
         return @"";
@@ -285,43 +340,58 @@ int32_t didactum_extract_pdf(
         NSUInteger ocrUsed = 0;
         NSCharacterSet *ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
 
+        NSMutableArray<NSDictionary *> *pages = [NSMutableArray arrayWithCapacity:limitPages];
+
         for (NSUInteger i = 0; i < limitPages; i++) {
-            PDFPage *page = [doc pageAtIndex:i];
-            if (page == nil) {
-                continue;
-            }
+            @autoreleasepool {
+                PDFPage *page = [doc pageAtIndex:i];
+                if (page == nil) {
+                    continue;
+                }
 
-            NSString *rawText = [page string];
-            NSString *trimmed = (rawText != nil) ? [rawText stringByTrimmingCharactersInSet:ws] : @"";
-            NSString *pageText = trimmed;
+                NSString *rawText = [page string];
+                NSString *trimmed = (rawText != nil) ? [rawText stringByTrimmingCharactersInSet:ws] : @"";
+                NSString *pageText = trimmed;
+                NSArray<NSDictionary *> *lines = @[];
+                BOOL usedOcr = NO;
 
-            if (trimmed.length < 40 && ocrUsed < (NSUInteger)max_ocr_pages) {
-                CGImageRef cgImage = didactum_rasterize_pdf_page(page, 150.0, 2048.0);
-                if (cgImage != NULL) {
-                    NSString *ocrText = [didactum_run_vision_ocr(cgImage) stringByTrimmingCharactersInSet:ws];
-                    if (ocrText.length > pageText.length) {
-                        pageText = ocrText;
-                    }
-
-                    NSData *jpegData = didactum_encode_cgimage_to_rgb_jpeg(cgImage, 0.82);
-                    CGImageRelease(cgImage);
-
-                    if (jpegData != nil && jpegData.length > 0) {
-                        NSString *b64 = [jpegData base64EncodedStringWithOptions:0];
-                        if (b64 != nil && b64.length > 0) {
-                            [renderedPagesB64 addObject:b64];
+                if (trimmed.length < 40 && ocrUsed < (NSUInteger)max_ocr_pages) {
+                    CGImageRef cgImage = didactum_rasterize_pdf_page(page, 150.0, 2048.0);
+                    if (cgImage != NULL) {
+                        NSArray<NSDictionary *> *found = didactum_run_vision_ocr_lines(cgImage);
+                        NSString *ocrText = [didactum_lines_text(found) stringByTrimmingCharactersInSet:ws];
+                        if (ocrText.length > pageText.length) {
+                            pageText = ocrText;
+                            lines = found;
+                            usedOcr = YES;
                         }
-                    }
-                    ocrUsed += 1;
-                }
-            }
 
-            if (pageText.length > 0) {
-                if (limitPages > 1) {
-                    [pageChunks addObject:[NSString stringWithFormat:@"--- Page %lu ---\n%@", (unsigned long)(i + 1), pageText]];
-                } else {
-                    [pageChunks addObject:pageText];
+                        NSData *jpegData = didactum_encode_cgimage_to_rgb_jpeg(cgImage, 0.82);
+                        CGImageRelease(cgImage);
+
+                        if (jpegData != nil && jpegData.length > 0) {
+                            NSString *b64 = [jpegData base64EncodedStringWithOptions:0];
+                            if (b64 != nil && b64.length > 0) {
+                                [renderedPagesB64 addObject:b64];
+                            }
+                        }
+                        ocrUsed += 1;
+                    }
                 }
+
+                if (pageText.length > 0) {
+                    if (limitPages > 1) {
+                        [pageChunks addObject:[NSString stringWithFormat:@"--- Page %lu ---\n%@", (unsigned long)(i + 1), pageText]];
+                    } else {
+                        [pageChunks addObject:pageText];
+                    }
+                }
+                [pages addObject:@{
+                    @"page": @(i + 1),
+                    @"text": pageText ?: @"",
+                    @"ocr": @(usedOcr),
+                    @"lines": lines,
+                }];
             }
         }
 
@@ -330,6 +400,7 @@ int32_t didactum_extract_pdf(
             @"pageCount": @(pageCount),
             @"text": combinedText ?: @"",
             @"renderedPagesB64": renderedPagesB64,
+            @"pages": pages,
         };
 
         NSError *jsonError = nil;
@@ -390,6 +461,111 @@ int32_t didactum_ocr_image(const uint8_t *data, size_t len, char **out_utf8) {
         buf[textLen] = '\0';
         *out_utf8 = buf;
         return 0;
+    }
+}
+
+/// Vision OCR of a photo as a JSON array of line boxes (see `didactum_run_vision_ocr_lines`).
+int32_t didactum_ocr_image_lines(const uint8_t *data, size_t len, char **out_json_utf8) {
+    if (data == NULL || len == 0 || out_json_utf8 == NULL) {
+        return -1;
+    }
+    *out_json_utf8 = NULL;
+
+    @autoreleasepool {
+        NSData *inputData = [NSData dataWithBytes:data length:len];
+        CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)inputData, NULL);
+        if (source == NULL || CGImageSourceGetCount(source) == 0) {
+            if (source != NULL) {
+                CFRelease(source);
+            }
+            return -2;
+        }
+        NSDictionary *thumbOpts = @{
+            (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+            (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
+            (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(4096),
+        };
+        CGImageRef image = CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)thumbOpts);
+        CFRelease(source);
+        if (image == NULL) {
+            return -3;
+        }
+        NSArray<NSDictionary *> *lines = didactum_run_vision_ocr_lines(image);
+        CGImageRelease(image);
+
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:lines options:0 error:nil];
+        if (jsonData == nil) {
+            return -5;
+        }
+        char *buf = (char *)malloc(jsonData.length + 1);
+        if (buf == NULL) {
+            return -4;
+        }
+        memcpy(buf, jsonData.bytes, jsonData.length);
+        buf[jsonData.length] = '\0';
+        *out_json_utf8 = buf;
+        return 0;
+    }
+}
+
+static AVSpeechSynthesizer *didactum_synth(void) {
+    static AVSpeechSynthesizer *synth = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        synth = [[AVSpeechSynthesizer alloc] init];
+    });
+    return synth;
+}
+
+/// Number of installed system voices for a BCP-47 language prefix (NULL or "" counts all).
+int32_t didactum_voice_count(const char *lang_utf8) {
+    @autoreleasepool {
+        NSString *prefix = (lang_utf8 != NULL) ? [NSString stringWithUTF8String:lang_utf8] : @"";
+        int32_t count = 0;
+        for (AVSpeechSynthesisVoice *voice in [AVSpeechSynthesisVoice speechVoices]) {
+            if (prefix.length == 0 || [voice.language hasPrefix:prefix]) {
+                count += 1;
+            }
+        }
+        return count;
+    }
+}
+
+/// Speak `text_utf8` with the best installed voice for `lang_utf8` (BCP-47, may be NULL), replacing
+/// anything already speaking. Returns 0 when speech started.
+int32_t didactum_speak(const char *text_utf8, const char *lang_utf8, float rate) {
+    if (text_utf8 == NULL) {
+        return -1;
+    }
+    @autoreleasepool {
+        NSString *text = [NSString stringWithUTF8String:text_utf8];
+        if (text == nil || [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].length == 0) {
+            return -1;
+        }
+        AVSpeechUtterance *utterance = [AVSpeechUtterance speechUtteranceWithString:text];
+        NSString *lang = (lang_utf8 != NULL) ? [NSString stringWithUTF8String:lang_utf8] : @"";
+        if (lang.length > 0) {
+            AVSpeechSynthesisVoice *voice = [AVSpeechSynthesisVoice voiceWithLanguage:lang];
+            if (voice == nil) {
+                return -2;
+            }
+            utterance.voice = voice;
+        }
+        if (rate > 0.0f) {
+            utterance.rate = MIN(MAX(rate, AVSpeechUtteranceMinimumSpeechRate), AVSpeechUtteranceMaximumSpeechRate);
+        }
+        AVSpeechSynthesizer *synth = didactum_synth();
+        if (synth.speaking) {
+            [synth stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
+        }
+        [synth speakUtterance:utterance];
+        return 0;
+    }
+}
+
+void didactum_speak_stop(void) {
+    @autoreleasepool {
+        [didactum_synth() stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
     }
 }
 
