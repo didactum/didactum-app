@@ -79,8 +79,22 @@ function segment(a: Point, b: Point) {
   return { x1: a.x + ux * (RADIUS + 3), y1: a.y + uy * (RADIUS + 3), x2: b.x - ux * (RADIUS + 6), y2: b.y - uy * (RADIUS + 6) };
 }
 
-export function ConceptGraph(props: { revision: number; onOpen: (id: string) => void; tutorName: string }) {
-  const [graph, setGraph] = useState<Graph | null>(null);
+export function ConceptGraph(props: {
+  revision: number;
+  /** Narrows the map to one subject, in step with the rail. */
+  subjectId?: string;
+  onOpen: (id: string) => void;
+  onAskTutor?: (node: { id: string; title: string }) => void;
+  tutorName: string;
+}) {
+  const [full, setGraph] = useState<Graph | null>(null);
+  const [selected, setSelected] = useState<string | null>(null);
+  const graph = useMemo<Graph | null>(() => {
+    if (!full || !props.subjectId) return full;
+    const nodes = full.nodes.filter((n) => n.subjectId === props.subjectId);
+    const ids = new Set(nodes.map((n) => n.id));
+    return { nodes, edges: full.edges.filter((e) => ids.has(e.sourceId) && ids.has(e.targetId)) };
+  }, [full, props.subjectId]);
   const [error, setError] = useState<string | null>(null);
   const [view, setView] = useState({ zoom: 1, x: 0, y: 0 });
   const [focus, setFocus] = useState<string | null>(null);
@@ -102,6 +116,7 @@ export function ConceptGraph(props: { revision: number; onOpen: (id: string) => 
     };
   }, [props.revision]);
 
+  const selectedNode = graph?.nodes.find((n) => n.id === selected) ?? null;
   const layout = useMemo(() => (graph ? layoutGraph(graph) : null), [graph]);
   const frontierId = useMemo(() => (graph ? pickFrontierNodeId(graph) : null), [graph]);
 
@@ -138,9 +153,10 @@ export function ConceptGraph(props: { revision: number; onOpen: (id: string) => 
         } else if (e.key === '0') {
           e.preventDefault();
           resetView();
-        } else if (e.key === 'Escape' && focus !== null) {
+        } else if (e.key === 'Escape' && (focus !== null || selected !== null)) {
           e.preventDefault();
           setFocus(null);
+          setSelected(null);
         }
       }}
     >
@@ -268,7 +284,8 @@ export function ConceptGraph(props: { revision: number; onOpen: (id: string) => 
                     tabIndex={0}
                     role="button"
                     aria-label={label}
-                    onClick={() => props.onOpen(node.id)}
+                    onClick={() => setSelected(node.id)}
+                    onDblClick={() => props.onOpen(node.id)}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault();
@@ -279,6 +296,7 @@ export function ConceptGraph(props: { revision: number; onOpen: (id: string) => 
                     onMouseLeave={() => setFocus(null)}
                     onFocus={() => {
                       setFocus(node.id);
+                      setSelected(node.id);
                       const margin = RADIUS + 36;
                       setView((v) => {
                         const vx = p.x * v.zoom + v.x + (layout.width / 2) * (1 - v.zoom);
@@ -306,6 +324,19 @@ export function ConceptGraph(props: { revision: number; onOpen: (id: string) => 
               })}
             </g>
           </svg>
+          {selectedNode && (
+            <div class="graph-selection" role="status">
+              <span class="ellipsis" dir="auto">{selectedNode.title}</span>
+              <button type="button" class="link" onClick={() => props.onOpen(selectedNode.id)}>
+                {t('review.openSource')}
+              </button>
+              {props.onAskTutor && (
+                <button type="button" class="link" onClick={() => props.onAskTutor?.(selectedNode)}>
+                  {t('graph.askTutor', { tutor: props.tutorName })}
+                </button>
+              )}
+            </div>
+          )}
           <footer class="legend">
             {[...subjects].map(([name, color]) => (
               <span key={name} class="subject-pill">

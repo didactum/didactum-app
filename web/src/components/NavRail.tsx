@@ -17,12 +17,8 @@ export interface LibraryFilter {
 const VIEWS: [SmartView, MessageKey, IconName][] = [
   ['all', 'nav.all', 'library'],
   ['due', 'nav.due', 'due'],
-  ['lesson', 'nav.lessons', 'lesson'],
-  ['quiz', 'nav.quizzes', 'quiz'],
-  ['flashcards', 'nav.flashcards', 'flashcards'],
-  ['weak', 'nav.weak', 'weak'],
-  ['pinned', 'nav.pinned', 'pin'],
   ['graph', 'nav.graph', 'graph'],
+  ['pinned', 'nav.pinned', 'pin'],
 ];
 
 /** Subject colours are free text in the database; only plain hex reaches the page. */

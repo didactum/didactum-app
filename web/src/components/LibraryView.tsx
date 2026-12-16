@@ -2,19 +2,19 @@ import { useEffect, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
 import { type MessageKey, t, tn } from '../i18n';
 import { type LibrarySort, percent, relativeTime, searchQuery, sortExplainers } from '../lib/format';
-import type { ExplainerDetail, ExplainerKind, ExplainerSummary, SearchQuery, Subject } from '../types';
+import type { ExplainerDetail, ExplainerSummary, SearchQuery, Subject } from '../types';
 import { Icon } from './Icons';
 import { type LibraryFilter, subjectColor } from './NavRail';
 import { SyllabusModal } from './SyllabusModal';
 import { EmptyState, KindBadge, MasteryRing, notify, SubjectPill } from './ui';
 
-const KIND_TABS: [ExplainerKind | null, MessageKey][] = [
-  [null, 'library.all'],
+/** One bar for what the shelf holds: each tab is a library view. */
+const KIND_TABS: [LibraryFilter['view'], MessageKey][] = [
+  ['all', 'library.all'],
   ['lesson', 'nav.lessons'],
   ['quiz', 'nav.quizzes'],
   ['flashcards', 'nav.flashcards'],
-  ['explainer', 'library.explainers'],
-  ['cheatsheet', 'library.cheatsheets'],
+  ['weak', 'nav.weak'],
 ];
 
 const SORTS: [LibrarySort, MessageKey][] = [
@@ -25,12 +25,12 @@ const SORTS: [LibrarySort, MessageKey][] = [
 
 const KIND_VIEWS = ['lesson', 'quiz', 'flashcards'] as const;
 
-function queryFor(filter: LibraryFilter, kind: ExplainerKind | null): SearchQuery {
+function queryFor(filter: LibraryFilter): SearchQuery {
   const viewKind = KIND_VIEWS.find((k) => k === filter.view);
   return searchQuery({
     subject: filter.subjectId,
     topic: filter.topicId,
-    kind: viewKind ?? kind ?? undefined,
+    kind: viewKind,
     pinnedOnly: filter.view === 'pinned',
     limit: 500,
   });
@@ -98,13 +98,6 @@ function Card({
           </button>
         </h2>
         {item.summary && <span class="card-summary" dir="auto">{item.summary}</span>}
-        <span class="card-tags">
-          {item.tags.slice(0, 4).map((tag) => (
-            <span key={tag} class="tag">
-              #{tag}
-            </span>
-          ))}
-        </span>
         <div class="card-foot">
           {showKind && <KindBadge kind={item.kind} />}
           {item.dueCards > 0 && (
@@ -143,7 +136,6 @@ export function LibraryView(props: {
   tutorName: string;
 }) {
   const { filter } = props;
-  const [kind, setKind] = useState<ExplainerKind | null>(null);
   const [sort, setSort] = useState<LibrarySort>('recent');
   const [items, setItems] = useState<ExplainerSummary[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -153,21 +145,20 @@ export function LibraryView(props: {
   const fixedKind = KIND_VIEWS.some((k) => k === filter.view);
 
   useEffect(() => {
-    setKind(null);
     setSort(filter.view === 'weak' ? 'mastery' : 'recent');
   }, [filter.view, filter.subjectId, filter.topicId]);
 
   useEffect(() => {
     let stale = false;
     setError(null);
-    call<ExplainerSummary[]>('list_explainers', { query: queryFor(filter, kind) }).then(
+    call<ExplainerSummary[]>('list_explainers', { query: queryFor(filter) }).then(
       (list) => !stale && setItems(list),
       (reason) => !stale && setError(errorText(reason)),
     );
     return () => {
       stale = true;
     };
-  }, [filter.view, filter.subjectId, filter.topicId, kind, props.revision, props.subjects, retry]);
+  }, [filter.view, filter.subjectId, filter.topicId, props.revision, props.subjects, retry]);
 
   const subject = props.subjects.find((s) => s.id === filter.subjectId);
   // Weakest: things the student has touched or can be tested on, lowest first.
@@ -297,15 +288,18 @@ export function LibraryView(props: {
           />
         )}
         <div class="filter-bar">
-          {!fixedKind && (
-            <div class="segmented" role="group" aria-label={t('library.kind')}>
-              {KIND_TABS.map(([value, label]) => (
-                <button key={label} type="button" aria-pressed={kind === value} onClick={() => setKind(value)}>
-                  {t(label)}
-                </button>
-              ))}
-            </div>
-          )}
+          <div class="segmented" role="group" aria-label={t('library.kind')}>
+            {KIND_TABS.map(([view, label]) => (
+              <button
+                key={view}
+                type="button"
+                aria-pressed={filter.view === view}
+                onClick={() => props.onFilter({ view, subjectId: filter.subjectId, topicId: filter.topicId })}
+              >
+                {t(label)}
+              </button>
+            ))}
+          </div>
           <div class="segmented sort" role="group" aria-label={t('library.sortBy')}>
             {SORTS.map(([value, label]) => (
               <button key={value} type="button" aria-pressed={sort === value} onClick={() => setSort(value)}>
@@ -348,7 +342,7 @@ export function LibraryView(props: {
             <Card
               key={item.id}
               item={item}
-              showKind={!fixedKind && kind === null}
+              showKind={!fixedKind}
               pinning={pinningId === item.id}
               onOpen={props.onOpen}
               onReview={(explainerId) => props.onReview({ explainerId })}

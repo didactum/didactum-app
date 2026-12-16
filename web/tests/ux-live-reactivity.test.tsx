@@ -518,4 +518,67 @@ describe('UX live reactivity', () => {
     expect(menuCmds).toContain('omlx_status');
     expect(menuCmds).toContain('open_explainer_showing');
   });
+
+  it('keeps the chat docked and the review queue intact while asking the tutor from a card or the graph', async () => {
+    const card = (id: string) => ({
+      id,
+      explainerId: 'exp-1',
+      explainerTitle: 'Gravity & Orbits',
+      front: `front ${id}`,
+      back: 'back',
+      hint: null,
+      easeFactor: 2.5,
+      intervalDays: 0,
+      repetitions: 0,
+      lapses: 0,
+      dueAt: 0,
+      lastReviewedAt: null,
+    });
+    const base = call.getMockImplementation()!;
+    call.mockImplementation(async (cmd: string, args: Record<string, unknown> = {}) => {
+      if (cmd === 'list_due_flashcards') return [card('c1'), card('c2'), card('c3')];
+      if (cmd === 'list_concept_graph') return { nodes: [], edges: [] };
+      if (cmd === 'rate_flashcard') return { card: card(String(args.cardId)), prior: undefined };
+      if (cmd === 'send_chat_message') return { userMessage: messagesDb.get('conv-1')![0] };
+      return base(cmd, args);
+    });
+    await act(() => void render(<App />, root));
+    await settle();
+
+    const railLabels = [...root.querySelectorAll('.rail-list')[0]!.querySelectorAll('.rail-item')].map((b) => b.textContent);
+    expect(railLabels.length).toBe(4);
+
+    const railItem = (name: string) =>
+      [...root.querySelectorAll<HTMLButtonElement>('.rail-item')].find((b) => b.textContent?.includes(name))!;
+    await act(() => void railItem('Due Today').click());
+    await settle();
+    expect(root.querySelector('.studio .chat')).not.toBeNull();
+    expect(root.querySelector('.studio .review')).not.toBeNull();
+    const count = () => root.querySelector('.review-count')?.textContent;
+    expect(count()).toBe('0 / 3');
+
+    // Rate one card, then ask the tutor: the place is kept and the deck never unmounts.
+    const deck = root.querySelector('.review');
+    await act(() => void root.querySelector<HTMLButtonElement>('.flashcard')!.click());
+    await act(() => void root.querySelector<HTMLButtonElement>('.rate-good')!.click());
+    await settle();
+    expect(count()).toBe('1 / 3');
+    await act(() => void [...root.querySelectorAll<HTMLButtonElement>('.deck-meta .link')].find((b) => b.textContent?.includes('Ask'))!.click());
+    await settle();
+    expect(root.querySelector('.review')).toBe(deck);
+    expect(count()).toBe('1 / 3');
+
+    // Opening the source lesson and coming back resumes the same session.
+    await act(() => void root.querySelector<HTMLButtonElement>('.deck-meta .link')!.click());
+    await settle();
+    expect(root.querySelector('.review')).toBeNull();
+    await act(() => void railItem('Due Today').click());
+    await settle();
+    expect(count()).toBe('1 / 3');
+
+    await act(() => void railItem('Concept Graph').click());
+    await settle();
+    expect(root.querySelector('.studio .chat')).not.toBeNull();
+    expect(root.querySelector('.studio .graph')).not.toBeNull();
+  });
 });

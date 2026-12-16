@@ -291,6 +291,8 @@ export const ko: Messages = {
   'graph.drawing': '개념을 그리는 중…',
   'graph.empty': '아직 개념이 없습니다',
   'graph.emptyHint': '{tutor}이(가) 수업을 만들고 연결할수록 생각의 지도가 여기서 자랍니다.',
+  'graph.askPrompt': '“{title}”와 내가 아는 내용의 연결을 이해하도록 도와줘.',
+  'graph.askTutor': '{tutor}에게 묻기',
   'graph.node': '{title}, {subject}, 숙련도 {value}%',
 
   'airdrop.photo': '사진',

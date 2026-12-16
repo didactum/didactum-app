@@ -291,6 +291,8 @@ export const de: Messages = {
   'graph.drawing': 'Deine Begriffe werden gezeichnet …',
   'graph.empty': 'Noch keine Begriffe',
   'graph.emptyHint': 'Während {tutor} Lektionen baut und verknüpft, wächst hier deine Ideenkarte.',
+  'graph.askPrompt': 'Hilf mir, „{title}“ zu verstehen und wie es mit meinem Wissen zusammenhängt.',
+  'graph.askTutor': '{tutor} fragen',
   'graph.node': '{title}, {subject}, Beherrschung {value} %',
 
   'airdrop.photo': 'Foto',

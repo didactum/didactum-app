@@ -291,6 +291,8 @@ export const hi: Messages = {
   'graph.drawing': 'आपकी अवधारणाएँ बन रही हैं…',
   'graph.empty': 'अभी कोई अवधारणा नहीं',
   'graph.emptyHint': 'जैसे-जैसे {tutor} पाठ बनाकर जोड़ता है, आपके विचारों का मानचित्र यहाँ बढ़ता है।',
+  'graph.askPrompt': '“{title}” को और यह मेरे जाने हुए से कैसे जुड़ता है, समझने में मदद करो।',
+  'graph.askTutor': '{tutor} से पूछें',
   'graph.node': '{title}, {subject}, महारत {value}%',
 
   'airdrop.photo': 'फ़ोटो',
