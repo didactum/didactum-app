@@ -502,6 +502,11 @@ export const fr: Messages = {
 
   'engine.title': 'Moteur du tuteur',
   'engine.localShort': 'Local',
+  'engine.custom': 'Other',
+  'engine.customTitle': 'Other Local / LAN Server',
+  'engine.customAddress': 'Server address',
+  'engine.customKey': 'API key (optional)',
+  'engine.customUse': 'Use this server',
   'engine.agy': 'agy',
   'engine.model': 'Modèle',
   'engine.noModels': 'Aucun modèle agy disponible.',

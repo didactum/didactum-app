@@ -502,6 +502,11 @@ export const zhHans: Messages = {
 
   'engine.title': '导师引擎',
   'engine.localShort': '本地',
+  'engine.custom': 'Other',
+  'engine.customTitle': 'Other Local / LAN Server',
+  'engine.customAddress': 'Server address',
+  'engine.customKey': 'API key (optional)',
+  'engine.customUse': 'Use this server',
   'engine.agy': 'agy',
   'engine.model': '模型',
   'engine.noModels': '没有可用的 agy 模型。',

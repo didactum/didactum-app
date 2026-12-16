@@ -1915,6 +1915,18 @@ button.studio-row:hover:not(:disabled) {
 }
 
 /* Native selects keep the platform's keyboard and screen-reader behaviour; only the face is ours. */
+.studio-input {
+  grid-column: 1 / -1;
+  min-width: 0;
+  padding-block: 5px;
+  font-size: 12.5px;
+}
+
+.studio-field > .studio-select,
+.studio-field > .button {
+  grid-column: 1 / -1;
+}
+
 .studio-select {
   position: relative;
   display: flex;

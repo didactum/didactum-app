@@ -21,7 +21,7 @@ import { IconButton, notify, Toasts } from './components/ui';
 import { consumeHotReloadState, useAppUpdate, useHotUpdateReload } from './hooks/useAppUpdate';
 import { useChat } from './hooks/useChat';
 import { detectLocale, hasChosenLocale, isRtl, type Locale, matchLocale, setLocale, t, tn, useLocale } from './i18n';
-import { activeCli, detectUnified, type Engines, fetchEngines, tutorName as engineTutorName } from './lib/engines';
+import { activeCli, customReady, detectUnified, type Engines, fetchEngines, tutorName as engineTutorName } from './lib/engines';
 import { aiStatus } from './lib/format';
 import { applySkin, applyTheme, parseSkin, readPref, storedSkin, storedTheme, writePref } from './lib/prefs';
 import { stewardHint } from './lib/stewardHint';
@@ -137,6 +137,7 @@ function Studio(props: StudioProps) {
   const offlineMode = status?.offlineMode ?? engines?.offlineMode ?? true;
   // A cloud CLI (agy or Claude) answers instead of the local model.
   const cliActive = activeCli(engines) !== null;
+  const customActive = customReady(engines);
   const tutorName = engineTutorName(engines && { ...engines, offlineMode }, status);
   const chat = useChat(tutorName);
   const [theme, setTheme] = useState<Theme>(storedTheme);
@@ -437,7 +438,7 @@ function Studio(props: StudioProps) {
         const found = await fetchEngines().catch(() => null);
         if (cancelled) return;
         if (found) setEngines(found);
-        const cliReady = activeCli(found) !== null && !omlx.offlineMode;
+        const cliReady = (activeCli(found) !== null && !omlx.offlineMode) || customReady(found);
         const readyInEnvironment =
           cliReady || (omlx.running && Boolean(omlx.activeModel || omlx.loadedModels.length > 0));
         if (!settings.onboardingCompleted && !lock?.active) {
@@ -757,7 +758,7 @@ function Studio(props: StudioProps) {
     // Anything short of a click inside the explainer leaves the prompt waiting in the composer.
     const clicked = askedByClick(navigator.userActivation?.isActive, performance.now() - ownInput.current);
     const busy = chat.turn?.status === 'streaming' || chat.turn?.status === 'stopping';
-    const engineReady = cliActive ? !offlineMode : aiStatus(status).state === 'ready';
+    const engineReady = customActive || (cliActive ? !offlineMode : aiStatus(status).state === 'ready');
     if (clicked && !busy && engineReady) {
       void chat.send(prompt, { activeExplainerId: source.id });
     } else {
@@ -808,7 +809,7 @@ function Studio(props: StudioProps) {
   const sendOrPrefill = useCallback(
     (prompt: string, options?: { castDeckMode?: boolean; activeExplainerId?: string }) => {
       const busy = chat.turn?.status === 'streaming' || chat.turn?.status === 'stopping';
-      const engineReady = cliActive ? !offlineMode : aiStatus(status).state === 'ready';
+      const engineReady = customActive || (cliActive ? !offlineMode : aiStatus(status).state === 'ready');
       if (!busy && engineReady) {
         void chat.send(prompt, options);
       } else {
@@ -826,7 +827,7 @@ function Studio(props: StudioProps) {
     });
   };
 
-  const ready = cliActive ? !offlineMode : aiStatus(status).state === 'ready';
+  const ready = customActive || (cliActive ? !offlineMode : aiStatus(status).state === 'ready');
   handlers.current.phoneDrop = (ev) => {
     const sameChat = !ev.conversationId || ev.conversationId === chat.activeId;
     if (!sameChat) return;

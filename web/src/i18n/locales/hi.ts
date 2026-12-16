@@ -502,6 +502,11 @@ export const hi: Messages = {
 
   'engine.title': 'ट्यूटर इंजन',
   'engine.localShort': 'लोकल',
+  'engine.custom': 'Other',
+  'engine.customTitle': 'Other Local / LAN Server',
+  'engine.customAddress': 'Server address',
+  'engine.customKey': 'API key (optional)',
+  'engine.customUse': 'Use this server',
   'engine.agy': 'agy',
   'engine.model': 'मॉडल',
   'engine.noModels': 'कोई agy मॉडल उपलब्ध नहीं है।',

@@ -504,6 +504,11 @@ export const ar: Messages = {
 
   'engine.title': 'محرك المعلم',
   'engine.localShort': 'محلي',
+  'engine.custom': 'Other',
+  'engine.customTitle': 'Other Local / LAN Server',
+  'engine.customAddress': 'Server address',
+  'engine.customKey': 'API key (optional)',
+  'engine.customUse': 'Use this server',
   'engine.agy': 'agy',
   'engine.model': 'النموذج',
   'engine.noModels': 'لا تتوفر نماذج agy.',

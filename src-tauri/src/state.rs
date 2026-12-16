@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast;
 use tutor::CancelToken;
 
-use crate::agy::{AgyManager, DEFAULT_EFFORT, PROVIDER_AGY, PROVIDER_OMLX};
+use crate::agy::{AgyManager, DEFAULT_EFFORT, PROVIDER_AGY, PROVIDER_CUSTOM, PROVIDER_OMLX};
 use crate::airdrop::{AirDropConfig, AirDropInbox};
 use crate::cast::{CastFrameEvent, CastReceiver, CastStatus, DeckCommandEvent};
 use crate::cast_sender::{CastSendStatus, CastSender};
@@ -246,6 +246,15 @@ pub struct AppSettings {
     /// The learner entered a key for an external oMLX. The key itself never leaves the backend.
     #[serde(default)]
     pub omlx_api_key_set: bool,
+    /// Endpoint of an Ollama, LM Studio, llama.cpp, MLX-LM or other OpenAI-compatible server.
+    #[serde(default)]
+    pub custom_endpoint_url: Option<String>,
+    /// Model id served by that endpoint.
+    #[serde(default)]
+    pub custom_model: Option<String>,
+    /// A key is stored for the endpoint. The key itself never leaves the backend.
+    #[serde(default)]
+    pub custom_api_key_set: bool,
 }
 
 fn default_skin() -> String {
@@ -286,6 +295,9 @@ impl Default for AppSettings {
             claude_model: default_claude_model(),
             claude_effort: default_agy_effort(),
             omlx_api_key_set: false,
+            custom_endpoint_url: None,
+            custom_model: None,
+            custom_api_key_set: false,
         }
     }
 }
@@ -299,6 +311,27 @@ impl AppSettings {
 
 /// Machine setting holding the key a learner entered for an external oMLX.
 pub const SETTING_OMLX_API_KEY: &str = "omlx_api_key";
+/// Machine settings of the custom OpenAI-compatible engine.
+pub const SETTING_CUSTOM_URL: &str = "custom_endpoint_url";
+pub const SETTING_CUSTOM_MODEL: &str = "custom_model";
+pub const SETTING_CUSTOM_API_KEY: &str = "custom_api_key";
+
+pub const OFFLINE_CUSTOM_MSG: &str =
+    "Strict Offline Mode only allows servers on this Mac. Turn it off to use a server on your network.";
+
+/// Normalizes a learner-entered endpoint to `scheme://host[:port]` (a trailing `/v1` is dropped)
+/// and refuses one that Strict Offline Mode forbids: only loopback hosts pass while it is on.
+pub fn validate_custom_endpoint(raw: &str, offline_mode: bool) -> Result<String, ApiError> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let url = trimmed.strip_suffix("/v1").unwrap_or(trimmed).trim_end_matches('/');
+    if !(url.starts_with("http://") || url.starts_with("https://")) || url.len() < 9 || url.contains(char::is_whitespace) {
+        return Err(ApiError::bad_request("Enter the server address, like http://192.0.2.20:1234."));
+    }
+    if offline_mode && !omlx::is_loopback_url(url) {
+        return Err(ApiError::new(ErrorCode::Forbidden, OFFLINE_CUSTOM_MSG));
+    }
+    Ok(url.to_string())
+}
 
 #[derive(Debug, Clone)]
 pub struct AppStateConfig {
@@ -969,7 +1002,7 @@ impl AppState {
         let engine_provider = self
             .get_setting("engine_provider")?
             .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
-            .filter(|p| matches!(p.as_str(), PROVIDER_OMLX | PROVIDER_AGY | PROVIDER_CLAUDE))
+            .filter(|p| matches!(p.as_str(), PROVIDER_OMLX | PROVIDER_AGY | PROVIDER_CLAUDE | PROVIDER_CUSTOM))
             .unwrap_or(defaults.engine_provider);
 
         let agy_model = self
@@ -1011,6 +1044,18 @@ impl AppState {
             claude_model,
             claude_effort,
             omlx_api_key_set: self.omlx.has_user_api_key(),
+            custom_endpoint_url: self
+                .get_setting(SETTING_CUSTOM_URL)?
+                .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
+                .filter(|s| !s.is_empty()),
+            custom_model: self
+                .get_setting(SETTING_CUSTOM_MODEL)?
+                .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
+                .filter(|s| !s.is_empty()),
+            custom_api_key_set: self
+                .get_setting(SETTING_CUSTOM_API_KEY)?
+                .and_then(|v| v.as_str().map(|k| !k.trim().is_empty()))
+                .unwrap_or(false),
         })
     }
 
@@ -1121,7 +1166,22 @@ pub fn content_error_to_api(err: ContentError) -> ApiError {
 
 #[cfg(test)]
 mod settings_tests {
-    use super::AppSettings;
+    use super::{validate_custom_endpoint, AppSettings};
+
+    #[test]
+    fn strict_offline_mode_allows_only_loopback_custom_endpoints() {
+        assert_eq!(
+            validate_custom_endpoint(" http://127.0.0.1:11434/v1/ ", true).unwrap(),
+            "http://127.0.0.1:11434"
+        );
+        assert!(validate_custom_endpoint("http://192.0.2.20:1234", true).is_err());
+        assert!(validate_custom_endpoint("http://localhost@10.0.0.5:80", true).is_err());
+        assert_eq!(
+            validate_custom_endpoint("http://192.0.2.20:1234", false).unwrap(),
+            "http://192.0.2.20:1234"
+        );
+        assert!(validate_custom_endpoint("llama.local", false).is_err());
+    }
 
     #[test]
     fn telemetry_never_leaves_in_offline_mode_and_old_settings_still_load() {
