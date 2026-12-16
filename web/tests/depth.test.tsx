@@ -289,16 +289,6 @@ describe('chat composer', () => {
     expect((chat as any).send).toHaveBeenCalledWith('Quiz me on this', expect.objectContaining({ activeExplainerId: 'e1' }));
   });
 
-  it('opens engine setup instead of leaving an unsendable draft when a starter is clicked before any model runs', async () => {
-    const chat = chatWith();
-    const onSetupAi = vi.fn();
-    pane(chat, { aiReady: false, onSetupAi });
-    await act(() => void root.querySelectorAll<HTMLButtonElement>('.chat-empty li button')[1]!.click());
-    expect(onSetupAi).toHaveBeenCalledTimes(1);
-    expect((chat as any).prefill).not.toHaveBeenCalled();
-    expect((chat as any).send).not.toHaveBeenCalled();
-  });
-
   it('shows live dictation, reports a denied microphone, and unlinks the lesson for one question', async () => {
     Object.assign(voice, { listening: true, interim: 'what is a eigen' });
     const chat = chatWith({ draft: 'hi', messages: [{ id: 'm', role: 'user', content: 'x', attachments: [], toolCalls: [] }] });

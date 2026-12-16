@@ -1,4 +1,4 @@
-// First-run setup and the learner-first Settings drawer. Nothing here is required to study:
+// The learner-first Settings drawer. Nothing here is required to study:
 // the library, search and review all work without a model.
 
 import { useEffect, useRef, useState } from 'preact/hooks';
@@ -10,12 +10,10 @@ import {
   activeCli,
   cliLabel,
   type Engines,
-  tutorName as engineTutorName,
 } from '../lib/engines';
 import {
   aiStatus,
   groupModelsByFamily,
-  isGenericTutor,
   managedExternally as isManagedExternally,
   modelShortName,
   servedModel,
@@ -43,7 +41,6 @@ const CHANNELS = [
 const gigabytes = (value: number) => `${value >= 100 ? Math.round(value) : Math.round(value * 10) / 10} GB`;
 
 export function OmlxSetupModal(props: {
-  firstRun: boolean;
   status: OmlxStatus | null;
   engines?: Engines | null;
   progress: InstallProgress | null;
@@ -80,7 +77,6 @@ export function OmlxSetupModal(props: {
   const cli = activeCli(effectiveEngines);
   // True only when Didactum itself is actually using local on-device AI (not agy or Claude).
   const localActive = cli === null;
-  const tutorName = engineTutorName(effectiveEngines, status);
 
   const refresh = async () => {
     try {
@@ -208,9 +204,6 @@ export function OmlxSetupModal(props: {
   };
 
   const headerSubtitle = (() => {
-    if (props.firstRun) {
-      return t('omlx.private', { tutor: isGenericTutor(tutorName) ? t('omlx.yourTutor') : tutorName });
-    }
     if (cli && effectiveEngines) {
       const provider = effectiveEngines.provider === 'claude' ? t('engine.claude') : t('engine.agy');
       const model = cliLabel(effectiveEngines) ?? provider;
@@ -249,20 +242,13 @@ export function OmlxSetupModal(props: {
     <Modal label={t('omlx.label')} class="drawer" onClose={props.onClose}>
       <header class="drawer-head">
         <div>
-          <h2>{t(props.firstRun ? 'omlx.setUp' : 'omlx.settings')}</h2>
+          <h2>{t('omlx.settings')}</h2>
           <p>{headerSubtitle}</p>
         </div>
         <IconButton icon="close" label={t('common.close')} onClick={props.onClose} />
       </header>
 
       <div class="drawer-body">
-        {props.firstRun && (
-          <button type="button" class="button ghost wide" onClick={props.onClose}>
-            <Icon name="library" />
-            {t('omlx.explore')}
-          </button>
-        )}
-
         {/* Closing the drawer does not stop a transfer: show it when the drawer comes back. */}
         {busy === null && progress && !progress.done && bar(t('omlx.transfer'))}
         {(error ?? status?.lastError) && (

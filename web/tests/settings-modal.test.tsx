@@ -219,7 +219,6 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
     await act(() => {
       render(
         <OmlxSetupModal
-          firstRun={false}
           status={status}
           engines={agyEngines()}
           progress={null}
@@ -265,7 +264,6 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
     await act(() => {
       render(
         <OmlxSetupModal
-          firstRun={false}
           status={status}
           engines={claudeEngines()}
           progress={null}
@@ -299,7 +297,6 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
     await act(() => {
       render(
         <OmlxSetupModal
-          firstRun={false}
           status={status}
           engines={localEngines()}
           progress={null}
@@ -329,7 +326,6 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
     await act(() => {
       render(
         <OmlxSetupModal
-          firstRun={false}
           status={status}
           engines={localEngines()}
           progress={null}
@@ -369,7 +365,6 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
     await act(() => {
       render(
         <OmlxSetupModal
-          firstRun={false}
           status={status}
           engines={localEngines()}
           progress={null}
@@ -420,7 +415,6 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
     await act(() => {
       render(
         <OmlxSetupModal
-          firstRun={false}
           status={status}
           engines={localEngines()}
           progress={null}
@@ -518,7 +512,6 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
     await act(() => {
       render(
         <OmlxSetupModal
-          firstRun={false}
           status={status}
           engines={agyEngines()}
           progress={null}
@@ -587,7 +580,6 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
     await act(() => {
       render(
         <OmlxSetupModal
-          firstRun={false}
           status={stoppedStatus}
           engines={localEngines()}
           progress={null}
@@ -647,7 +639,6 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
     await act(() => {
       render(
         <OmlxSetupModal
-          firstRun={false}
           status={status}
           engines={localEngines()}
           progress={null}
