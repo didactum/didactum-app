@@ -6,6 +6,7 @@ pub mod export;
 pub mod html_text;
 pub mod search;
 pub mod sm2;
+pub mod starters;
 pub mod syllabus;
 pub mod taxonomy;
 pub mod telemetry;
@@ -24,3 +25,4 @@ pub use syllabus::{
 };
 pub use telemetry::{TelemetryRow, TELEMETRY_QUEUE_CAP};
 pub use sm2::{compute_sm2, DueScope, FlashcardSnapshot, NewFlashcard, Sm2Step, EASE_FLOOR, MAX_INTERVAL_DAYS};
+pub use starters::{FLAGSHIP_STARTER_SLUG, STARTER_SEEDED_KEY};
