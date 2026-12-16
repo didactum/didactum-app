@@ -477,6 +477,7 @@ export const pt: Messages = {
   'profiles.add': 'Adicionar estudante',
   'profiles.unlockToDelete': 'Desbloqueie o modo quiosque para excluir um estudante.',
   'syllabus.title': 'Currículo',
+  'syllabus.coverage': 'Currículo {covered}/{total}',
   'syllabus.reading': 'Lendo seu currículo…',
   'syllabus.choose': 'Escolha um currículo',
   'syllabus.builtIn': 'Integrado',

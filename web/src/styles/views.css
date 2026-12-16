@@ -46,6 +46,19 @@
   font-variant-numeric: tabular-nums;
 }
 
+.unit-launch {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 0 14px;
+  padding: 0;
+  list-style: none;
+}
+
+.node-uncovered .node-body {
+  stroke-dasharray: 4 4;
+}
+
 .pulse-link {
   color: inherit;
   text-align: start;

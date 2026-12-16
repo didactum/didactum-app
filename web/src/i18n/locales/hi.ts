@@ -477,6 +477,7 @@ export const hi: Messages = {
   'profiles.add': 'शिक्षार्थी जोड़ें',
   'profiles.unlockToDelete': 'किसी शिक्षार्थी को हटाने के लिए कियोस्क मोड अनलॉक करें।',
   'syllabus.title': 'पाठ्यक्रम',
+  'syllabus.coverage': 'पाठ्यक्रम {covered}/{total}',
   'syllabus.reading': 'आपका पाठ्यक्रम पढ़ा जा रहा है…',
   'syllabus.choose': 'पाठ्यक्रम चुनें',
   'syllabus.builtIn': 'अंतर्निहित',

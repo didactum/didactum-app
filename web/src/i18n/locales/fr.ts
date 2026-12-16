@@ -477,6 +477,7 @@ export const fr: Messages = {
   'profiles.add': 'Ajouter un élève',
   'profiles.unlockToDelete': 'Déverrouillez le mode kiosque pour supprimer un élève.',
   'syllabus.title': 'Programme',
+  'syllabus.coverage': 'Programme {covered}/{total}',
   'syllabus.reading': 'Lecture de votre programme…',
   'syllabus.choose': 'Choisir un programme',
   'syllabus.builtIn': 'Intégré',

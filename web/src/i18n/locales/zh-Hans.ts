@@ -477,6 +477,7 @@ export const zhHans: Messages = {
   'profiles.add': '添加学习者',
   'profiles.unlockToDelete': '解锁展台模式后才能删除学习者。',
   'syllabus.title': '教学大纲',
+  'syllabus.coverage': '教学大纲 {covered}/{total}',
   'syllabus.reading': '正在读取教学大纲…',
   'syllabus.choose': '选择教学大纲',
   'syllabus.builtIn': '内置',

@@ -66,6 +66,30 @@ export interface SyllabusSummary {
   topicCount: number;
 }
 
+export interface CoverageUnit {
+  name: string;
+  lessonCount: number;
+  avgMastery: number;
+  dueCards: number;
+}
+
+export interface CoverageSubject {
+  name: string;
+  lessonCount: number;
+  avgMastery: number;
+  dueCards: number;
+  units: CoverageUnit[];
+  uncovered: string[];
+}
+
+export interface SyllabusCoverage {
+  syllabusId: string;
+  syllabusName: string;
+  unitCount: number;
+  coveredCount: number;
+  subjects: CoverageSubject[];
+}
+
 export interface SyllabusList {
   syllabi: SyllabusSummary[];
   pendingUndoBatchId: string | null;

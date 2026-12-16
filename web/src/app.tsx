@@ -1114,6 +1114,7 @@ function Studio(props: StudioProps) {
                 subjectId={filter.view === 'graph' ? filter.subjectId : undefined}
                 onOpen={openExplainer}
                 onAskTutor={askAboutNode}
+                onStudyUnit={(prompt) => sendOrPrefill(prompt)}
                 tutorName={tutorName}
               />
             ) : target ? (
