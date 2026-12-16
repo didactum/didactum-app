@@ -222,6 +222,7 @@ export const ar: Messages = {
   'stage.organize': 'تنظيم',
   'stage.glitch': 'تم اكتشاف خلل',
   'stage.autofix': 'إصلاح مع {tutor}',
+  'stage.autofixAsk': 'أصلح «{title}».',
   'stage.external': 'هذه الصفحة تشير إلى خارج Didactum: {link}',
   'stage.copyLink': 'نسخ الرابط',
   'stage.linkCopied': 'تم نسخ الرابط',

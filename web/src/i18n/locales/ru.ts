@@ -222,6 +222,7 @@ export const ru: Messages = {
   'stage.organize': 'Упорядочить',
   'stage.glitch': 'Обнаружен сбой',
   'stage.autofix': 'Исправить с {tutor}',
+  'stage.autofixAsk': 'Исправь «{title}».',
   'stage.external': 'Эта страница ведёт за пределы Didactum: {link}',
   'stage.copyLink': 'Копировать ссылку',
   'stage.linkCopied': 'Ссылка скопирована',

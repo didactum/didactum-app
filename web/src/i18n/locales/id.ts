@@ -220,6 +220,7 @@ export const id: Messages = {
   'stage.organize': 'Atur',
   'stage.glitch': 'Gangguan terdeteksi',
   'stage.autofix': 'Perbaiki dengan {tutor}',
+  'stage.autofixAsk': 'Perbaiki “{title}”.',
   'stage.external': 'Halaman ini menautkan ke luar Didactum: {link}',
   'stage.copyLink': 'Salin tautan',
   'stage.linkCopied': 'Tautan disalin',

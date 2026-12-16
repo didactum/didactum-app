@@ -220,6 +220,7 @@ export const pt: Messages = {
   'stage.organize': 'Organizar',
   'stage.glitch': 'Falha detectada',
   'stage.autofix': 'Corrigir com {tutor}',
+  'stage.autofixAsk': 'Corrija “{title}”.',
   'stage.external': 'Esta página leva para fora do Didactum: {link}',
   'stage.copyLink': 'Copiar link',
   'stage.linkCopied': 'Link copiado',

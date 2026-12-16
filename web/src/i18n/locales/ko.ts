@@ -220,6 +220,7 @@ export const ko: Messages = {
   'stage.organize': '정리',
   'stage.glitch': '오류 감지됨',
   'stage.autofix': '{tutor}로 자동 수정',
+  'stage.autofixAsk': '“{title}” 수정해 줘.',
   'stage.external': '이 페이지는 Didactum 밖으로 연결됩니다: {link}',
   'stage.copyLink': '링크 복사',
   'stage.linkCopied': '링크를 복사했습니다',

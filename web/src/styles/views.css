@@ -591,7 +591,7 @@ dialog::backdrop {
   padding: 2px 8px;
   border-radius: 5px;
   border: 1px solid var(--line-strong);
-  font: 11.5px var(--mono);
+  font-size: 12px;
   color: var(--ink-muted);
 }
 

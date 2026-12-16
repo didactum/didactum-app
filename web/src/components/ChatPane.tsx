@@ -113,8 +113,11 @@ function ToolPill({ tool, onOpen }: { tool: ToolActivity; onOpen: (id: string) =
   );
 }
 
+/** Lookups and bookkeeping the learner never asked to see: only their running state shows. */
+const PLUMBING = new Set(['load_skill', 'search_library', 'get_explainer', 'log_mastery', 'save_learner_profile']);
+
 /** Failed calls never show as pills: their detail is for the model, which may still retry. */
-const shown = (tool: ToolActivity) => tool.running || tool.ok;
+const shown = (tool: ToolActivity) => tool.running || (tool.ok && !PLUMBING.has(tool.name));
 
 function Unsaved({ tools, onRetry }: { tools: ToolActivity[]; onRetry?: () => void }) {
   const kind = unsavedWork(tools);
@@ -182,7 +185,7 @@ function Message({
       {tools.filter(shown).map((t) => (
         <ToolPill key={t.id} tool={t} onOpen={onOpen} />
       ))}
-      <Markdown text={message.content} copyable />
+      <Markdown text={message.content} copyable onOpen={onOpen} />
       {message.content && <CopyButton text={message.content} class="msg-copy" />}
       <Unsaved tools={tools} onRetry={onRetry} />
     </article>
@@ -207,7 +210,7 @@ function Live({
       {turn.tools.filter(shown).map((t) => (
         <ToolPill key={t.id} tool={t} onOpen={onOpen} />
       ))}
-      {turn.text && <Markdown text={turn.text} copyable />}
+      {turn.text && <Markdown text={turn.text} copyable onOpen={onOpen} />}
       {active && !turn.text && !turn.thinking && !turn.tools.some((t) => t.running) && (
         <p class="chat-waiting">
           <span />

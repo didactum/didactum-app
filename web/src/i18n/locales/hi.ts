@@ -220,6 +220,7 @@ export const hi: Messages = {
   'stage.organize': 'व्यवस्थित करें',
   'stage.glitch': 'गड़बड़ी मिली',
   'stage.autofix': '{tutor} से ठीक कराएँ',
+  'stage.autofixAsk': '“{title}” को ठीक करो।',
   'stage.external': 'यह पेज Didactum के बाहर ले जाता है: {link}',
   'stage.copyLink': 'लिंक कॉपी करें',
   'stage.linkCopied': 'लिंक कॉपी हुआ',

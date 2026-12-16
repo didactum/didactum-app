@@ -220,6 +220,7 @@ export const zhHans: Messages = {
   'stage.organize': '整理',
   'stage.glitch': '检测到故障',
   'stage.autofix': '让 {tutor} 自动修复',
+  'stage.autofixAsk': '修复“{title}”。',
   'stage.external': '此页面链接到 Didactum 之外：{link}',
   'stage.copyLink': '复制链接',
   'stage.linkCopied': '链接已复制',

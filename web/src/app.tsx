@@ -806,7 +806,7 @@ function Studio(props: StudioProps) {
   }, [applyCastStatus]);
 
   const sendOrPrefill = useCallback(
-    (prompt: string, options?: { castDeckMode?: boolean; activeExplainerId?: string }) => {
+    (prompt: string, options?: { castDeckMode?: boolean; activeExplainerId?: string; diagnostic?: string }) => {
       const busy = chat.turn?.status === 'streaming' || chat.turn?.status === 'stopping';
       const engineReady = cliActive ? !offlineMode : aiStatus(status).state === 'ready';
       if (!busy && engineReady) {
@@ -1025,9 +1025,9 @@ function Studio(props: StudioProps) {
                 onFilter={(subjectId, topicId) => applyFilter({ view: 'all', subjectId, topicId })}
                 onLibraryChanged={reloadLibraryNow}
                 onAskTutor={askTutor}
-                onRepair={(prompt, source) => {
+                onRepair={(prompt, source, diagnostic) => {
                   setFocus(false);
-                  sendOrPrefill(prompt, { activeExplainerId: source.id });
+                  sendOrPrefill(prompt, { activeExplainerId: source.id, diagnostic });
                 }}
                 onOpenLink={openExplainer}
                 onReview={(explainerId) => {

@@ -41,7 +41,7 @@ export interface ExplainerStageProps {
   onFilter: (subjectId: string, topicId?: string) => void;
   onLibraryChanged: () => void;
   onAskTutor: (prompt: string, explainer: ExplainerDetail) => void;
-  onRepair: (prompt: string, explainer: ExplainerDetail) => void;
+  onRepair: (prompt: string, explainer: ExplainerDetail, diagnostic: string) => void;
   /** Step to a linked concept. */
   onOpenLink: (idOrSlug: string) => void;
   /** Review just this lesson's due cards. */
@@ -415,8 +415,9 @@ export function ExplainerStage(props: ExplainerStageProps) {
             onClick={() => {
               setFault(null);
               props.onRepair(
-                `The explainer "${detail.title}" (version ${detail.currentVersion}) raised this error in the page:\n\n\`\`\`\n${fault.replace(/`/g, "'")}\n\`\`\`\n\nRead it, fix the cause, and save a new version.`,
+                t('stage.autofixAsk', { title: detail.title }),
                 detail,
+                `"${detail.title}" (version ${detail.currentVersion}): ${fault}`,
               );
             }}
           >
