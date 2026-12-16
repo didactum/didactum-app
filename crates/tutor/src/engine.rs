@@ -462,18 +462,14 @@ impl TutorEngine {
                     conversation_id: conv_id,
                     message_id: message_id.clone(),
                 });
-                return Ok(TurnOutput {
+                return Ok(finalize_turn(
                     message_id,
-                    content: without_false_claims(accumulated_text, &all_tool_records),
-                    reasoning: if accumulated_reasoning.is_empty() {
-                        None
-                    } else {
-                        Some(accumulated_reasoning)
-                    },
-                    tool_calls: all_tool_records,
-                    turns_used: turn + 1,
+                    accumulated_text,
+                    accumulated_reasoning,
+                    all_tool_records,
+                    turn + 1,
                     updated_explainer_ids,
-                });
+                ));
             }
 
             messages.push(ChatCompletionMessage::assistant(
@@ -492,28 +488,12 @@ impl TutorEngine {
 
                 let mut tool_name = tc.function.name.trim().to_string();
                 let parsed_call = parse_call_arguments(&tool_name, &tc.function.arguments);
-                let parsed_call = match parsed_call {
-                    Ok(args_val) if tool_name == TOOL_CREATE_EXPLAINER => {
-                        if let Some((target_id, patch_args)) = maybe_upgrade_create_to_patch(
-                            &args_val,
-                            req.active_explainer.as_ref(),
-                            &req.history,
-                            &outline,
-                            &req.user_text,
-                        ) {
-                            debug!(
-                                conversation_id = %conv_id,
-                                explainer_id = %target_id,
-                                "upgrading create_explainer iteration to patch_explainer version bump"
-                            );
-                            tool_name = TOOL_PATCH_EXPLAINER.to_string();
-                            Ok(patch_args)
-                        } else {
-                            Ok(args_val)
-                        }
-                    }
-                    other => other,
-                };
+                let parsed_call = parsed_call.map(|args_val| {
+                    let (name, args) =
+                        upgrade_tool_call(&conv_id, std::mem::take(&mut tool_name), args_val, &req, &outline);
+                    tool_name = name;
+                    args
+                });
                 let _ = event_tx.send(TutorStreamEvent::ToolStarted {
                     conversation_id: conv_id.clone(),
                     tool_id: tc.id.clone(),
@@ -549,29 +529,7 @@ impl TutorEngine {
                     }
                 };
 
-                all_tool_records.push(outcome.record.clone());
-                let _ = event_tx.send(TutorStreamEvent::ToolFinished {
-                    conversation_id: conv_id.clone(),
-                    record: outcome.record,
-                });
-
-                if let Some((explainer_id, slug, version)) = outcome.updated_explainer {
-                    if !updated_explainer_ids.contains(&explainer_id) {
-                        updated_explainer_ids.push(explainer_id.clone());
-                    }
-                    let _ = event_tx.send(TutorStreamEvent::ExplainerUpdated {
-                        conversation_id: conv_id.clone(),
-                        explainer_id,
-                        slug,
-                        version,
-                    });
-                }
-
-                if outcome.library_changed {
-                    let _ = event_tx.send(TutorStreamEvent::LibraryChanged {
-                        conversation_id: conv_id.clone(),
-                    });
-                }
+                publish_tool_outcome(event_tx, &conv_id, &outcome, &mut all_tool_records, &mut updated_explainer_ids);
 
                 messages.push(ChatCompletionMessage::tool_result(
                     tc.id,
@@ -614,6 +572,88 @@ struct ToolOutcome {
     record: ToolCallRecord,
     updated_explainer: Option<(String, String, i64)>,
     library_changed: bool,
+}
+
+/// The one place a tool call is retargeted: a `create_explainer` that iterates on an existing
+/// explainer becomes a `patch_explainer` version bump. Returns the (possibly new) tool name and args.
+fn upgrade_tool_call(
+    conv_id: &str,
+    tool_name: String,
+    args: Value,
+    req: &TurnRequest,
+    outline: &LibraryOutline,
+) -> (String, Value) {
+    if tool_name != TOOL_CREATE_EXPLAINER {
+        return (tool_name, args);
+    }
+    match maybe_upgrade_create_to_patch(
+        &args,
+        req.active_explainer.as_ref(),
+        &req.history,
+        outline,
+        &req.user_text,
+    ) {
+        Some((target_id, patch_args)) => {
+            debug!(
+                conversation_id = %conv_id,
+                explainer_id = %target_id,
+                "upgrading create_explainer iteration to patch_explainer version bump"
+            );
+            (TOOL_PATCH_EXPLAINER.to_string(), patch_args)
+        }
+        None => (tool_name, args),
+    }
+}
+
+/// The one place a finished tool call is published: its record, the explainer it touched and
+/// any library change reach the learner's stream, and the turn's running tallies.
+fn publish_tool_outcome(
+    event_tx: &mpsc::UnboundedSender<TutorStreamEvent>,
+    conv_id: &str,
+    outcome: &ToolOutcome,
+    all_tool_records: &mut Vec<ToolCallRecord>,
+    updated_explainer_ids: &mut Vec<String>,
+) {
+    all_tool_records.push(outcome.record.clone());
+    let _ = event_tx.send(TutorStreamEvent::ToolFinished {
+        conversation_id: conv_id.to_string(),
+        record: outcome.record.clone(),
+    });
+    if let Some((explainer_id, slug, version)) = outcome.updated_explainer.clone() {
+        if !updated_explainer_ids.contains(&explainer_id) {
+            updated_explainer_ids.push(explainer_id.clone());
+        }
+        let _ = event_tx.send(TutorStreamEvent::ExplainerUpdated {
+            conversation_id: conv_id.to_string(),
+            explainer_id,
+            slug,
+            version,
+        });
+    }
+    if outcome.library_changed {
+        let _ = event_tx.send(TutorStreamEvent::LibraryChanged {
+            conversation_id: conv_id.to_string(),
+        });
+    }
+}
+
+/// The one turn finalizer: claims of saved work the tools did not do are stripped from the text.
+fn finalize_turn(
+    message_id: String,
+    content: String,
+    reasoning: String,
+    tool_calls: Vec<ToolCallRecord>,
+    turns_used: usize,
+    updated_explainer_ids: Vec<String>,
+) -> TurnOutput {
+    TurnOutput {
+        message_id,
+        content: without_false_claims(content, &tool_calls),
+        reasoning: (!reasoning.is_empty()).then_some(reasoning),
+        tool_calls,
+        turns_used,
+        updated_explainer_ids,
+    }
 }
 
 static TEXT_ONLY_ENDPOINTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(String, String)>>> =
@@ -2141,8 +2181,8 @@ impl ExternalActionFilter {
                         continue;
                     }
 
-                    let keep = trailing_tag_prefix_len(&self.pending, EXPLAINER_OPEN_TAG)
-                        .max(trailing_tag_prefix_len(&self.pending, DIDACTUM_TOOL_OPEN_TAG));
+                    let keep = crate::client::partial_tag_suffix(&self.pending, EXPLAINER_OPEN_TAG)
+                        .max(crate::client::partial_tag_suffix(&self.pending, DIDACTUM_TOOL_OPEN_TAG));
                     let flush_len = self.pending.len().saturating_sub(keep);
                     if flush_len > 0 {
                         let visible_part = self.pending[..flush_len].to_string();
@@ -2164,7 +2204,7 @@ impl ExternalActionFilter {
                         self.active_tag = None;
                         continue;
                     }
-                    let keep = trailing_tag_prefix_len(&self.pending, close_tag);
+                    let keep = crate::client::partial_tag_suffix(&self.pending, close_tag);
                     let consume_len = self.pending.len().saturating_sub(keep);
                     if consume_len > 0 {
                         self.current_block.push_str(&self.pending[..consume_len]);
@@ -2331,17 +2371,6 @@ fn normalize_external_tool_invocation(name: &str, args: Value) -> (String, Value
         return (TOOL_ORGANIZE_LIBRARY.to_string(), org);
     }
     (trimmed.to_string(), args)
-}
-
-fn trailing_tag_prefix_len(text: &str, tag: &str) -> usize {
-    let max_check = text.len().min(tag.len().saturating_sub(1));
-    for len in (1..=max_check).rev() {
-        let start = text.len() - len;
-        if text.is_char_boundary(start) && tag.starts_with(&text[start..]) {
-            return len;
-        }
-    }
-    0
 }
 
 fn build_external_prompt_parts(
@@ -2641,25 +2670,12 @@ where
             }
         };
 
-        if tool_name == TOOL_CREATE_EXPLAINER {
-            if let Ok(ref args_val) = parsed_args {
-                if let Some((target_id, patch_args)) = maybe_upgrade_create_to_patch(
-                    args_val,
-                    req.active_explainer.as_ref(),
-                    &req.history,
-                    &outline,
-                    &req.user_text,
-                ) {
-                    debug!(
-                        conversation_id = %conv_id,
-                        explainer_id = %target_id,
-                        "upgrading external create_explainer iteration to patch_explainer version bump"
-                    );
-                    tool_name = TOOL_PATCH_EXPLAINER.to_string();
-                    parsed_args = Ok(patch_args);
-                }
-            }
-        }
+        parsed_args = parsed_args.map(|args_val| {
+            let (name, args) =
+                upgrade_tool_call(&conv_id, std::mem::take(&mut tool_name), args_val, &req, &outline);
+            tool_name = name;
+            args
+        });
 
         let _ = event_tx.send(TutorStreamEvent::ToolStarted {
             conversation_id: conv_id.clone(),
@@ -2675,28 +2691,7 @@ where
             }
         };
 
-        all_tool_records.push(outcome.record.clone());
-        let _ = event_tx.send(TutorStreamEvent::ToolFinished {
-            conversation_id: conv_id.clone(),
-            record: outcome.record,
-        });
-
-        if let Some((explainer_id, slug, version)) = outcome.updated_explainer {
-            if !updated_explainer_ids.contains(&explainer_id) {
-                updated_explainer_ids.push(explainer_id.clone());
-            }
-            let _ = event_tx.send(TutorStreamEvent::ExplainerUpdated {
-                conversation_id: conv_id.clone(),
-                explainer_id,
-                slug,
-                version,
-            });
-        }
-        if outcome.library_changed {
-            let _ = event_tx.send(TutorStreamEvent::LibraryChanged {
-                conversation_id: conv_id.clone(),
-            });
-        }
+        publish_tool_outcome(event_tx, &conv_id, &outcome, &mut all_tool_records, &mut updated_explainer_ids);
     }
 
     host.record_inference(InferenceSample {
@@ -2729,18 +2724,14 @@ where
         message_id: message_id.clone(),
     });
 
-    Ok(TurnOutput {
+    Ok(finalize_turn(
         message_id,
-        content: without_false_claims(content, &all_tool_records),
-        reasoning: if accumulated_reasoning.is_empty() {
-            None
-        } else {
-            Some(accumulated_reasoning)
-        },
-        tool_calls: all_tool_records,
-        turns_used: 1,
+        content,
+        accumulated_reasoning,
+        all_tool_records,
+        1,
         updated_explainer_ids,
-    })
+    ))
 }
 
 #[cfg(test)]
