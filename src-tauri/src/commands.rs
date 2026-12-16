@@ -2687,7 +2687,10 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         }
     } else {
         if state.omlx.base_url().is_none() {
-            let _ = state.omlx.heal_if_crashed().await;
+            // Installed but not yet up (first turn after launch) starts here; a crash heals.
+            if !matches!(state.omlx.ensure_started().await, Ok(true)) {
+                let _ = state.omlx.heal_if_crashed().await;
+            }
         }
         let base_url = state.omlx.base_url().ok_or_else(|| {
             ApiError::unavailable(

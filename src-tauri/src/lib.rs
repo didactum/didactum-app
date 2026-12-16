@@ -392,6 +392,14 @@ pub fn run() {
                 ));
             }
 
+            // Warm an installed managed oMLX so the first message finds it up.
+            let warm_omlx = state.omlx.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(error) = warm_omlx.ensure_started().await {
+                    tracing::warn!(%error, "could not warm oMLX at launch");
+                }
+            });
+
             // Self-heal managed oMLX crashes (bounded circuit breaker) and re-attach external oMLX.
             let heal_omlx = state.omlx.clone();
             tauri::async_runtime::spawn(async move {
