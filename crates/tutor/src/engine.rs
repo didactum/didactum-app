@@ -16,12 +16,12 @@ use crate::prompt::{build_system_prompt_for_turn_with_registry, push_explainer_o
 use crate::tools::{
     execute_load_skill_with_registry, parse_create_explainer_args_tallied, parse_create_flashcards_args,
     parse_create_quiz_args, parse_create_slideshow_args_tallied, parse_get_explainer_args,
-    parse_link_concepts_args, parse_log_mastery_args, parse_organize_library_args,
+    inspect_attachment, parse_link_concepts_args, parse_log_mastery_args, parse_organize_library_args,
     parse_patch_explainer_args_tallied, parse_save_learner_profile_args, parse_search_library_args,
     repair_lesson_json, resolve_slide_patch, slide_patch_target, tutor_tool_definitions, InferenceSample,
     LibraryOutline, OrganizeLibraryResult, SanitizerTally, TurnFault, TutorHost,
     TOOL_CREATE_EXPLAINER, TOOL_CREATE_FLASHCARDS, TOOL_CREATE_QUIZ, TOOL_CREATE_SLIDESHOW,
-    TOOL_GET_EXPLAINER, TOOL_LINK_CONCEPTS, TOOL_LOAD_SKILL, TOOL_LOG_MASTERY,
+    TOOL_GET_EXPLAINER, TOOL_INSPECT_ATTACHMENT, TOOL_LINK_CONCEPTS, TOOL_LOAD_SKILL, TOOL_LOG_MASTERY,
     TOOL_ORGANIZE_LIBRARY, TOOL_PATCH_EXPLAINER, TOOL_SAVE_LEARNER_PROFILE, TOOL_SEARCH_LIBRARY,
 };
 
@@ -462,7 +462,7 @@ impl TutorEngine {
 
                 let outcome = match parsed_call {
                     Ok(args_val) => {
-                        execute_tool(&tc.id, &tool_name, &args_val, host, locale).await
+                        execute_tool(&tc.id, &tool_name, &args_val, host, locale, &req.attachments).await
                     }
                     Err(parse_err) if truncated => {
                         warn!(conversation_id = %conv_id, tool = %tool_name, "tool call cut off by the token limit");
@@ -1089,8 +1089,27 @@ async fn execute_tool(
     args: &Value,
     host: &dyn TutorHost,
     locale: Locale,
+    attachments: &[ProcessedAttachment],
 ) -> ToolOutcome {
     match tool_name {
+        TOOL_INSPECT_ATTACHMENT => match inspect_attachment(attachments, args) {
+            Ok(result) => ToolOutcome {
+                compact_json: result.to_string(),
+                record: ToolCallRecord {
+                    id: tool_id.to_string(),
+                    name: tool_name.to_string(),
+                    summary: format!(
+                        "Read {}",
+                        result.get("filename").and_then(Value::as_str).unwrap_or("attachment")
+                    ),
+                    explainer_id: None,
+                    ok: true,
+                },
+                updated_explainer: None,
+                library_changed: false,
+            },
+            Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
+        },
         TOOL_CREATE_EXPLAINER => match tallied(host, |t| parse_create_explainer_args_tallied(args, t)) {
             Ok((req, warnings)) => match host.create_explainer(req).await {
                 Ok(res) => ToolOutcome {
@@ -2602,7 +2621,7 @@ where
         });
 
         let outcome = match parsed_args {
-            Ok(args_val) => execute_tool(&tool_id, &tool_name, &args_val, host, locale).await,
+            Ok(args_val) => execute_tool(&tool_id, &tool_name, &args_val, host, locale, &req.attachments).await,
             Err(parse_err) => {
                 host.record_turn_fault(TurnFault::MalformedToolJson, 0);
                 tool_error_outcome(&tool_id, &tool_name, &parse_err)
@@ -2791,13 +2810,14 @@ mod tests {
             &json!({"who": "nurse", "location": "Dallas", "use_case": "boards"}),
             &Quiet,
             protocol::locale::DEFAULT_LOCALE,
+            &[],
         )
         .await;
         let v: Value = serde_json::from_str(&ok.compact_json).unwrap();
         assert_eq!((v["ok"].clone(), v["profile"]["location"].clone()), (json!(true), json!("Dallas")));
         assert!(ok.record.ok && !ok.library_changed);
 
-        let missing = execute_tool("t2", TOOL_SAVE_LEARNER_PROFILE, &json!({"who": "nurse"}), &Quiet, protocol::locale::DEFAULT_LOCALE).await;
+        let missing = execute_tool("t2", TOOL_SAVE_LEARNER_PROFILE, &json!({"who": "nurse"}), &Quiet, protocol::locale::DEFAULT_LOCALE, &[]).await;
         assert!(!missing.record.ok);
         assert!(missing.compact_json.contains("location"), "{}", missing.compact_json);
     }
@@ -3023,21 +3043,21 @@ mod tests {
         }
 
         let locale = protocol::locale::DEFAULT_LOCALE;
-        let listed = execute_tool("t1", TOOL_ORGANIZE_LIBRARY, &json!({"action": "list"}), &OrgHost, locale).await;
+        let listed = execute_tool("t1", TOOL_ORGANIZE_LIBRARY, &json!({"action": "list"}), &OrgHost, locale, &[]).await;
         assert_eq!(listed.record.summary, "Listed 1 subject and 1 item");
         assert!(!listed.library_changed);
         let listed_json: Value = serde_json::from_str(&listed.compact_json).unwrap();
         assert_eq!((listed_json["ok"].clone(), listed_json["action"].clone()), (json!(true), json!("list")));
 
-        let reclass = execute_tool("t2", TOOL_ORGANIZE_LIBRARY, &json!({"action": "update_item", "explainer_id": "e1", "kind": "lesson"}), &OrgHost, locale).await;
+        let reclass = execute_tool("t2", TOOL_ORGANIZE_LIBRARY, &json!({"action": "update_item", "explainer_id": "e1", "kind": "lesson"}), &OrgHost, locale, &[]).await;
         assert_eq!(reclass.record.summary, "Reclassified 'Stoichiometry' as lesson");
         assert!(reclass.library_changed);
 
-        let deleted = execute_tool("t3", TOOL_ORGANIZE_LIBRARY, &json!({"action": "delete_item", "explainer_id": "e1"}), &OrgHost, locale).await;
+        let deleted = execute_tool("t3", TOOL_ORGANIZE_LIBRARY, &json!({"action": "delete_item", "explainer_id": "e1"}), &OrgHost, locale, &[]).await;
         assert_eq!(deleted.record.summary, "Deleted 'Old Draft'");
         assert!(deleted.library_changed);
 
-        let renamed_sub = execute_tool("t4", TOOL_ORGANIZE_LIBRARY, &json!({"action": "rename_subject", "subject": "Chem", "new_name": "Chemistry"}), &OrgHost, locale).await;
+        let renamed_sub = execute_tool("t4", TOOL_ORGANIZE_LIBRARY, &json!({"action": "rename_subject", "subject": "Chem", "new_name": "Chemistry"}), &OrgHost, locale, &[]).await;
         assert_eq!(renamed_sub.record.summary, "Renamed subject 'Chem' -> 'Chemistry'");
         assert!(renamed_sub.library_changed);
     }
@@ -3201,6 +3221,7 @@ mod tests {
             recent_explainers: vec![existing.clone()],
             stats: Default::default(),
             syllabus: None,
+            active_misconceptions: Vec::new(),
         };
         let history = vec![ChatMessage {
             id: "m1".into(),

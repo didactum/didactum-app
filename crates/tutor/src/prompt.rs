@@ -2,7 +2,12 @@ use protocol::locale::{resolve_locale, Locale};
 use protocol::types::{ExplainerSummary, LearnerProfile};
 
 use crate::skills::{push_skill_index, SkillRegistry};
-use crate::tools::{LibraryOutline, SyllabusOutline};
+use crate::tools::{ActiveMisconception, LibraryOutline, SyllabusOutline};
+
+const MAX_PROMPT_MISCONCEPTIONS: usize = 6;
+const MAX_PROMPT_BRIDGES: usize = 5;
+/// A lesson counts as mastered from this score.
+const BRIDGE_MASTERY: f64 = 0.8;
 
 /// Static core kept byte-identical across turns and sessions so oMLX's SSD KV prefix cache
 /// achieves maximum reuse. Everything that varies (learner profile, library) comes after it.
@@ -258,7 +263,43 @@ pub fn build_system_prompt_with_profile(
         ));
     }
 
+    push_misconceptions(&mut prompt, &outline.active_misconceptions);
+    push_analogy_bridges(&mut prompt, &outline.recent_explainers);
+
     prompt
+}
+
+/// Wrong beliefs this learner still holds. The tutor probes them with a counterexample before
+/// teaching on, then clears them with `log_mastery`.
+fn push_misconceptions(prompt: &mut String, open: &[ActiveMisconception]) {
+    if open.is_empty() {
+        return;
+    }
+    prompt.push_str("\n[ACTIVE MISCONCEPTIONS]\n");
+    for m in open.iter().take(MAX_PROMPT_MISCONCEPTIONS) {
+        prompt.push_str(&format!(
+            "- {}: believes \"{}\" (seen {}x). Correction: {}\n",
+            m.concept, m.wrong_belief, m.hits, m.correction
+        ));
+    }
+    prompt.push_str("Raise one of these when the topic touches it, with a counterexample, before building on it.\n");
+}
+
+/// Mastered lessons the tutor can build a new analogy on.
+fn push_analogy_bridges(prompt: &mut String, recent: &[ExplainerSummary]) {
+    let mastered: Vec<&ExplainerSummary> = recent
+        .iter()
+        .filter(|e| e.mastery_score >= BRIDGE_MASTERY)
+        .take(MAX_PROMPT_BRIDGES)
+        .collect();
+    if mastered.is_empty() {
+        return;
+    }
+    prompt.push_str("\n[MASTERED ANALOGY BRIDGES]\n");
+    for e in mastered {
+        prompt.push_str(&format!("- \"{}\" ({:.0}%)\n", e.title, e.mastery_score * 100.0));
+    }
+    prompt.push_str("When a new idea resembles one of these, explain it through that lesson.\n");
 }
 
 /// Formats one library item line carrying its concrete `explainer_id` (plus `subject_id` /
@@ -324,6 +365,51 @@ mod tests {
         let at = |needle: &str| with.find(needle).unwrap_or_else(|| panic!("missing {needle}"));
         assert!(at("[LEARNER PROFILE]") < at("[ACTIVE SYLLABUS]"));
         assert!(at("- Physics: Optics & Waves") < at("## Current Library Context"));
+    }
+
+    #[test]
+    fn open_misconceptions_and_mastered_lessons_follow_the_library_snapshot() {
+        let summary = |title: &str, mastery: f64| ExplainerSummary {
+            id: title.into(),
+            slug: title.to_lowercase(),
+            title: title.into(),
+            kind: protocol::ExplainerKind::Lesson,
+            difficulty: protocol::Difficulty::Intermediate,
+            summary: String::new(),
+            subject_id: None,
+            subject_name: None,
+            subject_color: None,
+            topic_id: None,
+            topic_name: None,
+            tags: vec![],
+            pinned: false,
+            mastery_score: mastery,
+            due_cards: 0,
+            current_version: 1,
+            created_at: 0,
+            updated_at: 0,
+            last_studied_at: None,
+        };
+        let mastered = summary("Pulleys", 0.9);
+        let weak = summary("Torque", 0.3);
+        let outline = LibraryOutline {
+            recent_explainers: vec![weak, mastered],
+            active_misconceptions: vec![ActiveMisconception {
+                concept: "Heat".into(),
+                wrong_belief: "cold flows in".into(),
+                correction: "heat flows out".into(),
+                hits: 2,
+            }],
+            ..Default::default()
+        };
+        let prompt = build_system_prompt(&outline, None);
+        let at = |n: &str| prompt.find(n).unwrap_or_else(|| panic!("missing {n}"));
+        assert!(at("## Current Library Context") < at("[ACTIVE MISCONCEPTIONS]"));
+        assert!(prompt.contains("Heat: believes \"cold flows in\" (seen 2x). Correction: heat flows out"));
+        let bridges = &prompt[at("[MASTERED ANALOGY BRIDGES]")..];
+        assert!(bridges.contains("\"Pulleys\"") && !bridges.contains("\"Torque\""));
+        let none = build_system_prompt(&LibraryOutline::default(), None);
+        assert!(!none.contains("[ACTIVE MISCONCEPTIONS]") && !none.contains("[MASTERED ANALOGY BRIDGES]"));
     }
 
     #[test]
