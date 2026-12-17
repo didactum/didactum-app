@@ -89,7 +89,7 @@ const localMessage = (conversationId: string, role: string, content: string, ext
 });
 
 /** `tutorName` is only copy (`Qwen4 is still answering`); it never reaches the backend. */
-export function useChat(_tutorName = t('ai.tutor'), aiReady = true) {
+export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promise<Conversation[] | undefined>) {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Record<string, ChatMessage[]>>({});
@@ -196,7 +196,14 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true) {
     }
   }, [refresh, dropTurn]);
 
-  useEffect(() => void refreshConversations(), [refreshConversations]);
+  useEffect(() => {
+    if (!seed) return void refreshConversations();
+    void seed.then((list) => {
+      if (!list) void refreshConversations();
+      // A conversation created meanwhile is newer than the snapshot.
+      else setConversations((current) => (current.length ? current : list));
+    });
+  }, [refreshConversations]);
 
   const clearQueued = useCallback((onlyForId?: string) => {
     if (onlyForId && queuedRef.current?.conversationId !== onlyForId) return;

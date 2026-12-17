@@ -1504,3 +1504,16 @@ async fn stale_auto_discovered_external_omlx_is_ignored_when_newer_managed_binar
     assert!(explicit_status.running);
     assert_eq!(explicit_status.omlx_version.as_deref(), Some("0.8.5"));
 }
+
+#[tokio::test]
+async fn startup_probe_is_not_repeated_until_the_warm_up_ends() {
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::start().await;
+    let (supervisor, _faults, _root) = discovered_external(&server, home.path(), &[]).await;
+    supervisor.note_startup_probe();
+
+    assert!(!supervisor.refresh_health().await.running);
+
+    supervisor.ensure_started().await.unwrap();
+    assert!(supervisor.refresh_health().await.running);
+}

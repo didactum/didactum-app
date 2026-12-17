@@ -569,6 +569,9 @@ impl AppState {
                 .await
                 .map_err(|e| ApiError::internal(format!("oMLX probe failed: {e}")))?;
         }
+        if discover {
+            omlx.note_startup_probe();
+        }
         omlx.set_external_api_key(
             machine_db
                 .get_setting(SETTING_OMLX_API_KEY)?

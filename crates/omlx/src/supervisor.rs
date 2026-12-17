@@ -259,6 +259,9 @@ const KEY_REJECTED: &str = "oMLX rejected the API key";
 pub const EXTERNAL_KEY_REJECTED: &str = "oMLX rejected the API key. Enter the key your oMLX expects in Settings \u{2192} On-Device AI \u{2192} oMLX API key; oMLX keeps it in ~/.omlx/settings.json (auth.api_key).";
 /// The longest one health refresh may take, every step included.
 const PROBE_DEADLINE: Duration = Duration::from_secs(8);
+/// Longest a startup probe stands in for new ones when no warm-up ends the window first.
+const STARTUP_WINDOW: Duration = Duration::from_secs(15);
+const SERVE_HELP_CACHE: &str = "serve-help.json";
 const MODEL_LOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const QWEN4_MIN_OMLX_VERSION: &str = "0.8.0";
 const QWEN4_MIN_VERSION_HINT: &str =
@@ -371,6 +374,8 @@ struct Inner {
     config: OmlxConfig,
     hardware: HardwareProfile,
     state: Mutex<State>,
+    /// Set when startup has just looked for a running server; see [`STARTUP_WINDOW`].
+    startup_probed: Mutex<Option<Instant>>,
     /// Serialises start and restart. `stop` never waits for it.
     lifecycle: tokio::sync::Mutex<()>,
     /// Held while [`OmlxSupervisor::refresh_health`] probes; the value is the last probe's result.
@@ -450,6 +455,7 @@ impl OmlxSupervisor {
                 config,
                 hardware,
                 state: Mutex::new(state),
+                startup_probed: Mutex::new(None),
                 lifecycle: tokio::sync::Mutex::new(()),
                 health_flight: tokio::sync::Mutex::new(None),
                 health_epoch: AtomicU64::new(0),
@@ -502,6 +508,24 @@ impl OmlxSupervisor {
     pub fn with_heal_policy(mut self, policy: HealPolicy) -> Self {
         self.heal_policy = policy;
         self
+    }
+
+    /// Startup has just probed for a running server, so health checks neither repeat that
+    /// probe nor wait on `omlx --version` until the launch warm-up ends.
+    pub fn note_startup_probe(&self) {
+        *self.startup_probed() = Some(Instant::now());
+    }
+
+    fn startup_probed(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
+        self.inner
+            .startup_probed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn starting_up(&self) -> bool {
+        self.startup_probed()
+            .is_some_and(|at| at.elapsed() < STARTUP_WINDOW)
     }
 
     /// Override the loopback candidate list probed by `try_rediscover` (for tests).
@@ -922,8 +946,10 @@ impl OmlxSupervisor {
         // restore and zero Unified Buffer Cache bloat on 16/24 GB MacBook Airs; ignored
         // harmlessly by older oMLX builds).
         command.env("OMLX_SSD_CACHE_BACKEND", "slab");
-        reclaim_legacy_safetensors_cache(&config.base_dir.join("cache"));
-        let help = serve_help(&binary.path).await;
+        // Up to 20 GB of dead shards: swept behind the launch, never in its way.
+        let cache_dir = config.base_dir.join("cache");
+        tokio::task::spawn_blocking(move || reclaim_legacy_safetensors_cache(&cache_dir));
+        let help = serve_help(&binary.path, &config.base_dir.join(SERVE_HELP_CACHE)).await;
         command.args(learner_cache_args(
             &help,
             &config.base_dir,
@@ -1260,7 +1286,9 @@ impl OmlxSupervisor {
         // One budget for every step, so a wedged port never stalls a caller for their sum.
         let deadline = tokio::time::Instant::now() + self.probe_deadline;
         self.reap();
+        let starting_up = self.starting_up();
         if self.inner.config.auto_discover
+            && !starting_up
             && self.external_url().is_none()
             && self.state().process.is_none()
             && !self.state().prefer_managed
@@ -1273,7 +1301,10 @@ impl OmlxSupervisor {
                 if detect_omlx_version_cached(&binary.path).is_none() {
                     let path = binary.path;
                     let task = tokio::task::spawn_blocking(move || detect_omlx_version(&path));
-                    let _ = timeout_at(deadline, task).await;
+                    // During launch the version fills in behind the caller.
+                    if !starting_up {
+                        let _ = timeout_at(deadline, task).await;
+                    }
                 }
             }
         }
@@ -2026,6 +2057,12 @@ impl OmlxSupervisor {
     /// Start an installed managed server that is not running and was not stopped by the
     /// user, then load the remembered model. Returns whether a start happened.
     pub async fn ensure_started(&self) -> Result<bool> {
+        let started = self.warm().await;
+        *self.startup_probed() = None;
+        started
+    }
+
+    async fn warm(&self) -> Result<bool> {
         if self.external_url().is_some() || self.binary().is_none() {
             return Ok(false);
         }
@@ -2373,19 +2410,24 @@ fn dir_looks_like_qwen4(dir: &Path) -> bool {
     raw.to_ascii_lowercase().contains("qwen4")
 }
 
-/// `omlx serve --help`, or empty when it cannot be read. Cached per binary and mtime:
-/// a Python CLI takes about a second to print it.
-async fn serve_help(binary: &Path) -> String {
-    use std::collections::HashMap;
-    use std::sync::OnceLock;
-    type Key = (PathBuf, Option<std::time::SystemTime>);
-    static CACHE: OnceLock<Mutex<HashMap<Key, String>>> = OnceLock::new();
-
-    let mtime = std::fs::metadata(binary).and_then(|m| m.modified()).ok();
-    let key = (binary.to_path_buf(), mtime);
-    let cache = CACHE.get_or_init(Default::default);
-    if let Some(help) = cache.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
-        return help.clone();
+/// `omlx serve --help`, or empty when it cannot be read. Kept on disk per binary path,
+/// mtime and version: a Python CLI takes seconds to print it, on every cold launch.
+async fn serve_help(binary: &Path, cache: &Path) -> String {
+    let mtime = std::fs::metadata(binary)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos().to_string());
+    // A wrapper script keeps its mtime across an upgrade of what it wraps.
+    let key = serde_json::json!([binary, mtime, detect_omlx_version_cached(binary)]);
+    let saved = std::fs::read(cache)
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok());
+    if let Some(help) = saved
+        .filter(|saved| saved["key"] == key)
+        .and_then(|saved| saved["help"].as_str().map(str::to_string))
+    {
+        return help;
     }
     let mut cmd = tokio::process::Command::new(binary);
     cmd.args(["serve", "--help"])
@@ -2393,18 +2435,22 @@ async fn serve_help(binary: &Path) -> String {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let help = match tokio::time::timeout(Duration::from_secs(10), cmd.output()).await {
-        Ok(Ok(output)) => format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        ),
+    let output = match tokio::time::timeout(Duration::from_secs(10), cmd.output()).await {
+        Ok(Ok(output)) => output,
         _ => return String::new(),
     };
-    cache
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(key, help.clone());
+    let help = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // A broken install is asked again next time.
+    if output.status.success() {
+        let record = serde_json::json!({ "key": key, "help": help });
+        if let Err(error) = std::fs::write(cache, record.to_string()) {
+            tracing::debug!(%error, "could not save the oMLX flag list");
+        }
+    }
     help
 }
 
@@ -2637,6 +2683,34 @@ fn friendly_oom_message(model_id: &str, detail: &str) -> String {
 #[cfg(test)]
 mod learner_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_help_is_asked_once_per_binary_across_launches() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (binary, cache, calls) = (
+            dir.path().join("omlx"),
+            dir.path().join("help.json"),
+            dir.path().join("calls"),
+        );
+        let script = format!("#!/bin/sh\necho x >> '{}'\necho --hot-cache-max-size\n", calls.display());
+        std::fs::write(&binary, script).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let spawned = || std::fs::read_to_string(&calls).unwrap().lines().count();
+
+        for _ in 0..2 {
+            assert!(serve_help(&binary, &cache).await.contains("--hot-cache-max-size"));
+        }
+        assert_eq!(spawned(), 1);
+
+        // An upgrade moves the mtime: ask the new binary.
+        let file = std::fs::File::options().append(true).open(&binary).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000)).unwrap();
+        drop(file);
+        serve_help(&binary, &cache).await;
+        assert_eq!(spawned(), 2);
+    }
 
     #[test]
     fn the_heal_circuit_reopens_once_the_oldest_restart_leaves_the_window() {
