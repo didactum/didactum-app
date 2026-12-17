@@ -685,10 +685,8 @@ impl HtmlDocument {
         )
     }
 
-    /// Strips any `<!doctype ...>` declarations outside comments/raw elements and prepends one
-    /// canonical `<!doctype html>`.
-    pub fn normalize_doctype(self) -> Self {
-        let html = self.html;
+    /// Strips any `<!doctype ...>` declarations outside comments/raw elements.
+    fn strip_doctypes(html: &str) -> String {
         let bytes = html.as_bytes();
         let len = bytes.len();
         let mut out = String::with_capacity(len + 16);
@@ -701,24 +699,24 @@ impl HtmlDocument {
                 continue;
             }
             if html[i..].starts_with("<!--") {
-                let end = comment_end(&html, i);
+                let end = comment_end(html, i);
                 out.push_str(&html[i..end]);
                 i = end;
                 continue;
             }
             if i + 1 < len && bytes[i + 1] == b'!' {
-                let end = find_tag_end(&html, i);
+                let end = find_tag_end(html, i);
                 if !is_doctype(&html[i..end]) {
                     out.push_str(&html[i..end]);
                 }
                 i = end;
                 continue;
             }
-            let tag_end = find_tag_end(&html, i);
+            let tag_end = find_tag_end(html, i);
             let tag = &html[i..tag_end];
             if let Some((name, _, self_closing)) = parse_start_tag(tag) {
                 if !self_closing && (name.eq_ignore_ascii_case("script") || name.eq_ignore_ascii_case("style")) {
-                    let raw_end = raw_element_bounds(&html, tag_end, name).1;
+                    let raw_end = raw_element_bounds(html, tag_end, name).1;
                     out.push_str(&html[i..raw_end]);
                     i = raw_end;
                     continue;
@@ -727,8 +725,15 @@ impl HtmlDocument {
             out.push_str(tag);
             i = tag_end;
         }
+        out
+    }
+
+    /// Strips any `<!doctype ...>` declarations outside comments/raw elements and prepends one
+    /// canonical `<!doctype html>`.
+    pub fn normalize_doctype(self) -> Self {
+        let stripped = Self::strip_doctypes(&self.html);
         Self {
-            html: format!("<!doctype html>\n{}", out.trim()),
+            html: format!("<!doctype html>\n{}", stripped.trim()),
         }
     }
 
@@ -766,15 +771,19 @@ impl HtmlDocument {
         };
 
         if let Some(idx) = body_start {
-            if html_end.is_some() {
-                self.html.insert_str(idx, &head_block);
-            } else {
-                self.html = format!("<!doctype html>\n<html>\n{head_block}{}\n</html>", self.html.trim());
+            self.html.insert_str(idx, &head_block);
+            if html_end.is_none() {
+                let stripped = Self::strip_doctypes(&self.html);
+                *self = Self::from_html(format!(
+                    "<!doctype html>\n<html>\n{}\n</html>",
+                    stripped.trim()
+                ));
             }
         } else if let Some(idx) = html_end {
             self.html.insert_str(idx, &format!("\n{head_block}"));
         } else {
-            *self = Self::compose(fallback_title, head_tags, &self.html);
+            let clean = Self::strip_doctypes(&self.html);
+            *self = Self::compose(fallback_title, head_tags, clean.trim());
         }
     }
 
@@ -858,7 +867,9 @@ impl HtmlDocument {
             if !span.is_end && span.name_lower == "meta" {
                 let attrs = parse_attrs(span.attrs_raw);
                 let is_csp = attr_value(&attrs, &["http-equiv"])
-                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("content-security-policy"));
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("content-security-policy"))
+                    && attr_value(&attrs, &["content"])
+                        .is_some_and(|c| decode_entities(c).contains("connect-src 'none'"));
                 if is_csp {
                     target = Some((span.start, span.end, span.name_raw.to_string(), attrs));
                     return false;
@@ -1376,6 +1387,26 @@ mod tests {
         assert!(out.contains("<script>U</script><script data-didactum-offline>boot();</script>"), "{out}");
         assert!(out.contains("const s = \"<head></body><script data-didactum-offline>connect-src 'none'\";"), "{out}");
         assert!(out.contains("<p>connect-src 'none'</p><script>F</script></body>"), "{out}");
+    }
+
+    #[test]
+    fn ensure_head_and_csp_rewrite_handle_body_only_doctype_and_multiple_csp_meta() {
+        let mut doc = HtmlDocument::from_html("<!doctype html>\n<body><p>hi</p></body>");
+        doc.ensure_head_and_insert("T", "<meta charset=\"utf-8\">");
+        let assembled = doc.into_html();
+        assert_eq!(assembled.matches("<!doctype").count(), 1, "{assembled}");
+        assert!(assembled.starts_with("<!doctype html>\n<html>\n<head>"), "{assembled}");
+
+        let mut csp_doc = HtmlDocument::from_html(concat!(
+            "<html><head>",
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self'\">",
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"connect-src 'none'\">",
+            "</head><body></body></html>"
+        ));
+        assert!(csp_doc.rewrite_csp_connect_src("http://127.0.0.1:9000"));
+        assert!(csp_doc
+            .as_str()
+            .contains("content=\"connect-src http://127.0.0.1:9000\""), "{}", csp_doc.as_str());
     }
 
     #[test]

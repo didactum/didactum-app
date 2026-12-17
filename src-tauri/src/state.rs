@@ -1200,10 +1200,10 @@ impl AppState {
         let theme = settings
             .as_ref()
             .map(|s| s.theme.clone())
-            .unwrap_or_else(|| "light".to_string());
+            .unwrap_or_else(|| protocol::markup::DEFAULT_THEME.to_string());
         let skin = settings
             .map(|s| s.skin)
-            .unwrap_or_else(|| "classic".to_string());
+            .unwrap_or_else(protocol::markup::default_skin);
         let mut map = self
             .showing_tokens
             .lock()
