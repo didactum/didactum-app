@@ -307,6 +307,8 @@ export const ar: Messages = {
   'review.stuckNudge': 'فاتت {n}× في هذه الجلسة',
   'review.askTutorHook': 'اطلب من {tutor} رابطًا للذاكرة',
   'review.hookPrompt': 'أكرّر نسيان هذه البطاقة ({n} مرات في هذه الجلسة).\n\nالوجه: {front}\n\nالظهر: {back}\n\nأعطني رابطًا سريعًا للذاكرة أو نموذجًا ذهنيًا لتثبيتها.',
+  'review.hookHintPrompt': 'أكرّر نسيان هذه البطاقة ({n} مرات في هذه الجلسة).\n\nالوجه: {front}\n\nأعطني رابطًا سريعًا للذاكرة أو تلميحًا دون كشف الإجابة.',
+  'review.openLesson': 'افتح الدرس',
   'review.drillMissed.one': 'تدرّب على {n} مفهوم فائت',
   'review.drillMissed.other': 'تدرّب على {n} مفاهيم فائتة',
 
@@ -335,6 +337,8 @@ export const ar: Messages = {
   'graph.askPrompt': 'ساعدني على فهم «{title}» وصلته بما أعرفه.',
   'graph.askTutor': 'اسأل {tutor}',
   'graph.node': '{title}، {subject}، الإتقان ‎{value}%',
+  'graph.focusFrontier': 'التالي: {title}',
+  'graph.allSubjects': 'كل المواد',
 
   'airdrop.photo': 'صورة',
   'airdrop.pdf': 'PDF',
@@ -703,7 +707,8 @@ export const ar: Messages = {
   'chat.queued': 'في الانتظار: «{preview}»',
   'chat.cancelQueued': 'إلغاء المتابعة المنتظرة',
   'review.askTutor': 'اسأل {tutor}',
-  'review.askPrompt': 'أنا عالق في هذه البطاقة.\n\nالوجه: {front}\n\nالظهر: {back}\n\nساعدني على فهمها حقًا.',
+  'review.askPrompt': 'أحاول استذكار هذه البطاقة دون النظر للإجابة.\n\nالوجه: {front}\n\nأعطني تلميحًا سقراطيًا دون كشف الإجابة.',
+  'review.askAttemptPrompt': 'أعمل على هذه البطاقة دون النظر للإجابة.\n\nالوجه: {front}\n\nمحاولتي: {attempt}\n\nأعطني تلميحًا سقراطيًا عمّا أصبتُ فيه أو أغفلته دون كشف الإجابة.',
   'review.intervalSoon': 'أقل من يوم',
   'review.intervalDays': '{n} ي',
   'review.intervalMonths': '{n} ش',
