@@ -732,4 +732,9 @@ export const id: Messages = {
   'exam.dotAnswered': 'Pertanyaan {n}, sudah dijawab',
   'exam.dotOpen': 'Pertanyaan {n}, belum dijawab',
   'exam.nextOpen': 'Belum dijawab berikutnya',
+  'stage.listen': 'Dengarkan',
+  'stage.stopListen': 'Hentikan pemutaran',
+  'source.readAloud': 'Bacakan halaman',
+  'source.stopReadAloud': 'Hentikan bacaan',
+  'chat.stopSpeaking': 'Hentikan suara',
 };

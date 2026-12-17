@@ -733,6 +733,11 @@ export const en = {
   'exam.dotAnswered': 'Question {n}, answered',
   'exam.dotOpen': 'Question {n}, not answered',
   'exam.nextOpen': 'Next unanswered',
+  'stage.listen': 'Listen',
+  'stage.stopListen': 'Stop listening',
+  'source.readAloud': 'Read page aloud',
+  'source.stopReadAloud': 'Stop reading',
+  'chat.stopSpeaking': 'Stop speaking',
 } as const;
 
 export type MessageKey = keyof typeof en;

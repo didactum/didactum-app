@@ -732,4 +732,9 @@ export const pt: Messages = {
   'exam.dotAnswered': 'Pergunta {n}, respondida',
   'exam.dotOpen': 'Pergunta {n}, sem resposta',
   'exam.nextOpen': 'Próxima sem resposta',
+  'stage.listen': 'Ouvir',
+  'stage.stopListen': 'Parar de ouvir',
+  'source.readAloud': 'Ler página em voz alta',
+  'source.stopReadAloud': 'Parar leitura',
+  'chat.stopSpeaking': 'Parar fala',
 };

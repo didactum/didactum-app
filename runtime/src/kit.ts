@@ -105,12 +105,22 @@ const isIdle = (target: EventTarget | null): boolean => target === document.body
 
 const clamp = (v: number, lo: number, hi: number): number => Math.min(Math.max(v, lo), hi);
 
+const store = () => sdk()?.store;
 const storeSlot = (el: Element, base: string, len: number): [string, number] => {
   const pos = qsa(document, el.localName).indexOf(el);
   const key = pos > 0 ? `${base}-${pos + 1}` : base;
-  const saved = sdk()?.store?.get(key);
+  const saved = store()?.get(key);
   return [key, Number.isInteger(saved) ? clamp(saved as number, 0, len - 1) : 0];
 };
+const bindKey = (host: HTMLElement, defer: (fn: Cleanup) => void, fn: (e: KeyboardEvent) => void, deck = false) =>
+  defer(
+    on(document, 'keydown', (e) => {
+      const target = e.target as Element;
+      if (host.contains(target) || (isIdle(target) && isFirst(host) && (deck || !host.closest('didactum-deck')))) {
+        fn(e as KeyboardEvent);
+      }
+    }),
+  );
 
 const onReady = (fn: () => void) =>
   document.readyState === 'loading' ? document.addEventListener('DOMContentLoaded', fn, { once: true }) : fn();
@@ -228,6 +238,7 @@ function buildQuiz(host: HTMLElement, defer: (fn: Cleanup) => void): void {
   let finished = false;
   const render = () => {
     const missed: Question[] = [];
+    const concepts = () => [...new Set(missed.map((m) => m.concept).filter(Boolean))];
     finished = false;
     sdk()?.reportStageContext?.({ missedConcepts: [] });
     let answered = 0;
@@ -238,7 +249,7 @@ function buildQuiz(host: HTMLElement, defer: (fn: Cleanup) => void): void {
       const totalCount = questions.length;
       const correctCount = totalCount - missed.length;
       const score = correctCount / totalCount;
-      const missedConcepts = [...new Set(missed.map((m) => m.concept).filter(Boolean))];
+      const missedConcepts = concepts();
       const actions = [button(kitText('tryAgain'), missed.length ? 'dk-button dk-quiet' : 'dk-button', render)];
       if (missed.length) {
         actions.push(
@@ -273,7 +284,7 @@ function buildQuiz(host: HTMLElement, defer: (fn: Cleanup) => void): void {
             feedback.append(h('strong', {}, kitText('notQuite')));
             if (!missed.includes(question)) {
               missed.push(question);
-              sdk()?.reportStageContext?.({ missedConcepts: [...new Set(missed.map((m) => m.concept).filter(Boolean))] });
+              sdk()?.reportStageContext?.({ missedConcepts: concepts() });
             }
             return;
           }
@@ -310,12 +321,7 @@ function buildQuiz(host: HTMLElement, defer: (fn: Cleanup) => void): void {
       render();
     }
   };
-  defer(
-    on(document, 'keydown', (e) => {
-      const target = e.target as Element;
-      if (host.contains(target) || (isIdle(target) && isFirst(host) && !host.closest('didactum-deck'))) onKey(e as KeyboardEvent);
-    }),
-  );
+  bindKey(host, defer, onKey);
   render();
 };
 
@@ -409,14 +415,7 @@ function buildFlashcards(host: HTMLElement, defer: (fn: Cleanup) => void): void 
     }
   };
   // With nothing focused, the keys drive the first deck on the page (a slideshow owns them).
-  defer(
-    on(document, 'keydown', (e) => {
-      const target = e.target as Element;
-      if (host.contains(target) || (isIdle(target) && isFirst(host) && !host.closest('didactum-deck'))) {
-        onKey(e as KeyboardEvent);
-      }
-    }),
-  );
+  bindKey(host, defer, onKey);
   host.tabIndex = -1;
   draw(false);
 }
@@ -452,7 +451,7 @@ function buildStepper(host: HTMLElement, defer: (fn: Cleanup) => void): void {
 
   const show = (index: number) => {
     const next = clamp(index, 0, steps.length - 1);
-    if (next !== current) sdk()?.store?.set(key, next);
+    if (next !== current) store()?.set(key, next);
     current = next;
     sdk()?.reportStageContext?.({ step: current + 1, stepCount: steps.length });
     steps.forEach((step, i) => (step.hidden = i !== current));
@@ -470,22 +469,18 @@ function buildStepper(host: HTMLElement, defer: (fn: Cleanup) => void): void {
   host.prepend(h('div', { class: 'dk-dots' }, ...dots), title);
   host.append(h('div', { class: 'dk-row' }, back, forward));
   // Arrows follow the reading direction: in RTL the right arrow goes back.
-  defer(
-    on(document, 'keydown', (e) => {
-      const event = e as KeyboardEvent;
-      const target = event.target as Element;
-      if (hasMod(event) || event.defaultPrevented || (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight')) return;
-      if (!(host.contains(target) || (isIdle(target) && isFirst(host) && !host.closest('didactum-deck')))) return;
-      if (target.matches?.('input,select,textarea,[contenteditable]')) return;
-      const dir = host.closest('[dir]')?.getAttribute('dir');
-      const rtl = dir ? dir === 'rtl' : getComputedStyle(host).direction === 'rtl';
-      const forwardKey = rtl ? 'ArrowLeft' : 'ArrowRight';
-      event.preventDefault();
-      if (event.key === forwardKey) {
-        if (!forward.disabled) forward.click();
-      } else show(current - 1);
-    }),
-  );
+  bindKey(host, defer, (event) => {
+    const target = event.target as Element;
+    if (hasMod(event) || event.defaultPrevented || (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight')) return;
+    if (target.matches?.('input,select,textarea,[contenteditable]')) return;
+    const dir = host.closest('[dir]')?.getAttribute('dir');
+    const rtl = dir ? dir === 'rtl' : getComputedStyle(host).direction === 'rtl';
+    const forwardKey = rtl ? 'ArrowLeft' : 'ArrowRight';
+    event.preventDefault();
+    if (event.key === forwardKey) {
+      if (!forward.disabled) forward.click();
+    } else show(current - 1);
+  });
   show(current);
 };
 
@@ -498,12 +493,12 @@ function buildOrder(host: HTMLElement, steps: HTMLElement[]): void {
   if (items.length < 2) order = items;
   const pos = qsa(document, host.localName).indexOf(host);
   const key = pos > 0 ? `order-${pos + 1}` : 'order';
-  const saved = sdk()?.store?.get(key) as { order?: unknown; solved?: unknown } | undefined;
+  const saved = store()?.get(key) as { order?: unknown; solved?: unknown } | undefined;
   const savedOrder = saved?.order;
   if (Array.isArray(savedOrder) && savedOrder.length === items.length && items.every((it) => savedOrder.includes(it.i))) {
     order = savedOrder.map((i) => items[i as number]);
   }
-  const persist = (solved: boolean) => sdk()?.store?.set(key, { order: order.map((item) => item.i), solved });
+  const persist = (solved: boolean) => store()?.set(key, { order: order.map((item) => item.i), solved });
   const list = h('ol', { class: 'dk-order' });
   const verdict = h('p', { class: 'dk-feedback', 'aria-live': 'polite' });
   const draw = () => {
@@ -690,10 +685,8 @@ function buildPlot(host: HTMLElement, defer: (fn: Cleanup) => void): void {
     hover.setAttribute('visibility', 'visible');
   };
   const untrack = () => hover.setAttribute('visibility', 'hidden');
-  chart.addEventListener('pointermove', track as EventListener);
-  chart.addEventListener('pointerdown', track as EventListener);
-  chart.addEventListener('pointerleave', untrack);
-  chart.addEventListener('pointercancel', untrack);
+  for (const ev of ['pointermove', 'pointerdown']) on(chart, ev, track as EventListener);
+  for (const ev of ['pointerleave', 'pointercancel']) on(chart, ev, untrack);
 
   const draw = () => {
     const ys = sample();
@@ -819,9 +812,7 @@ function buildDeck(host: HTMLElement, defer: (fn: Cleanup) => void): void {
     if (host.classList.contains('is-expanded')) return expand(false);
     if (document.fullscreenElement) return void document.exitFullscreen?.()?.catch?.(() => {});
     try {
-      const p = host.requestFullscreen?.();
-      if (p?.catch) p.catch(() => expand(true));
-      else if (!p) expand(true);
+      Promise.resolve(host.requestFullscreen!()).catch(() => expand(true));
     } catch {
       expand(true);
     }
@@ -900,7 +891,7 @@ function buildDeck(host: HTMLElement, defer: (fn: Cleanup) => void): void {
         notes: noteText,
       });
     }
-    if (moved) sdk()?.store?.set('deck', at);
+    if (moved) store()?.set('deck', at);
     scheduleStepReport(at);
   };
   const next = () => (step < steps[at] ? show(at, step + 1) : at < n - 1 && show(at + 1, 0));
@@ -959,12 +950,7 @@ function buildDeck(host: HTMLElement, defer: (fn: Cleanup) => void): void {
     act();
   };
 
-  defer(
-    on(document, 'keydown', (e) => {
-      const target = e.target as Element;
-      if (host.contains(target) || (isIdle(target) && owner())) onKey(e as KeyboardEvent);
-    }),
-  );
+  bindKey(host, defer, onKey, true);
   defer(
     on(window, 'hashchange', () => {
       const wanted = owner() && parse(location.hash);
@@ -997,7 +983,7 @@ function buildDeck(host: HTMLElement, defer: (fn: Cleanup) => void): void {
   defer(observeSize(host, fit));
   fit();
 
-  const saved = sdk()?.store?.get('deck');
+  const saved = store()?.get('deck');
   at = -1;
   show(...((owner() && parse(location.hash)) || [Number.isInteger(saved) ? saved : 0, 0]));
 };
@@ -1031,7 +1017,7 @@ function buildPerspectives(host: HTMLElement): void {
       tabs[i].tabIndex = on ? 0 : -1;
     });
     if (changed) {
-      sdk()?.store?.set(key, current);
+      store()?.set(key, current);
       window.dispatchEvent(new Event('resize'));
     }
     if (focus) tabs[current].focus();
@@ -1199,12 +1185,13 @@ function animate(
       if (scrubber) bind(scrubber, 'input', () => seek(Number(scrubber!.value)));
       if (speedBtn) bind(speedBtn, 'click', () => setSpeed(SPEEDS[(SPEEDS.indexOf(speed) + 1) % 3]));
     }
+    const repaint = () => render(0);
     bind(document, 'visibilitychange', () => document.hidden && playing && pause());
-    cleanups.push(observeSize(canvas, () => (size(), render(0))));
-    observeAppearance(() => render(0), (fn) => cleanups.push(fn));
+    cleanups.push(observeSize(canvas, () => (size(), repaint())));
+    observeAppearance(repaint, (fn) => cleanups.push(fn));
     size();
     playing = !reduced && (opts.autoplay ?? true) && !document.hidden;
-    render(0);
+    repaint();
     if (playing) raf = requestAnimationFrame(tick);
   }
 
@@ -1228,11 +1215,11 @@ function animate(
 const kitSrc = (document.currentScript as HTMLScriptElement | null)?.src ?? '';
 
 onReady(() => {
+  if (!/\/kit\.[\w.-]+\.js(\?|$)/.test(kitSrc)) return;
   for (const name of new Set(Object.keys(LAZY_ELEMENTS).filter((tag) => qs(document, tag)).map((tag) => LAZY_ELEMENTS[tag]))) {
-    // Exports inline the sibling next to the kit; the live page fetches it from the kit's own folder.
-    if (qs(document, `script[data-didactum-lazy="${name}"]`) || !/\/kit\.[\w.-]+\.js(\?|$)/.test(kitSrc)) continue;
-    const script = h('script', { src: kitSrc.replace(/\/kit\./, `/${name}.`), 'data-didactum-lazy': name });
-    document.head.append(script);
+    if (!qs(document, `script[data-didactum-lazy="${name}"]`)) {
+      document.head.append(h('script', { src: kitSrc.replace(/\/kit\./, `/${name}.`), 'data-didactum-lazy': name }));
+    }
   }
 });
 
@@ -1271,7 +1258,7 @@ onReady(() => qsa(document, '.math,[data-math]').forEach((node) => !node.childEl
 const ASK_MIN = 4;
 const ASK_MAX = 280;
 const ASK_DEBOUNCE_MS = 180;
-const NOT_PROSE = 'input,textarea,select,button,[contenteditable],[contenteditable] *,svg,canvas,.dk-option,.dk-card';
+const NOT_PROSE = 'input,textarea,select,button,[contenteditable],svg,canvas,.dk-option,.dk-card';
 
 /** The heading a passage sits under: the last one before it in document order. */
 function headingBefore(node: Node): string {

@@ -732,4 +732,9 @@ export const hi: Messages = {
   'exam.dotAnswered': 'प्रश्न {n}, उत्तर दिया',
   'exam.dotOpen': 'प्रश्न {n}, उत्तर नहीं दिया',
   'exam.nextOpen': 'अगला अनुत्तरित',
+  'stage.listen': 'सुनें',
+  'stage.stopListen': 'सुनना बंद करें',
+  'source.readAloud': 'पृष्ठ ज़ोर से पढ़ें',
+  'source.stopReadAloud': 'पढ़ना बंद करें',
+  'chat.stopSpeaking': 'बोलना रोकें',
 };

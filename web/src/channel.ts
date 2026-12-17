@@ -11,6 +11,10 @@ const type = (name: string): string => `${BRAND.MSG_PREFIX}${name}`;
 
 const FAULT_CHARS = 300;
 const URL_CHARS = 16_384;
+export const READABLE_TEXT_CHARS = 4000;
+
+export const cleanReadableText = (raw: unknown): string =>
+  typeof raw === 'string' ? raw.replace(/\s+/g, ' ').trim().slice(0, READABLE_TEXT_CHARS) : '';
 
 export type StoreChange = [string, string | null];
 
@@ -103,6 +107,8 @@ export interface ExplainerHostDeps {
   onDeckState?: (state: DeckState | null) => void;
   /** The page's own widgets moved: step, plot parameters, missed quiz concepts. */
   onStageContext?: (context: StageContext) => void;
+  /** Bounded visible prose from the active non-deck lesson section or stepper. */
+  onReadableText?: (text: string) => void;
   /** The page said hello and got its port: it is up. Once per document. */
   onReady?: () => void;
 }
@@ -114,6 +120,8 @@ export interface ExplainerHost {
   setSkin: (skin: Skin) => void;
   /** Forward a remote presenter clicker action into the sandboxed `<didactum-deck>`. */
   sendDeckCommand: (action: DeckCommandAction) => void;
+  /** Ask the page for a fresh snapshot of its visible readable text. */
+  requestReadableText: () => void;
   dispose: () => void;
 }
 
@@ -217,6 +225,9 @@ export function createExplainerHost(deps: ExplainerHostDeps): ExplainerHost {
       case type('stage_context'):
         deps.onStageContext?.(cleanStageContext(data.context));
         break;
+      case type('readable_text'):
+        deps.onReadableText?.(cleanReadableText(data.text));
+        break;
       case type('deck_state'): {
         const raw = data.state;
         if (raw === null) {
@@ -292,6 +303,9 @@ export function createExplainerHost(deps: ExplainerHostDeps): ExplainerHost {
     },
     sendDeckCommand(action) {
       if (port) send(port, { type: type('deck_cmd'), action });
+    },
+    requestReadableText() {
+      if (port) send(port, { type: type('read_text') });
     },
     dispose() {
       disposed = true;

@@ -732,4 +732,9 @@ export const ko: Messages = {
   'exam.dotAnswered': '{n}번 문제, 답함',
   'exam.dotOpen': '{n}번 문제, 답하지 않음',
   'exam.nextOpen': '다음 미답변 문제',
+  'stage.listen': '듣기',
+  'stage.stopListen': '듣기 중지',
+  'source.readAloud': '페이지 소리 내어 읽기',
+  'source.stopReadAloud': '읽기 중지',
+  'chat.stopSpeaking': '말하기 중지',
 };

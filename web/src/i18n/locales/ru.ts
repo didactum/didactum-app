@@ -734,4 +734,9 @@ export const ru: Messages = {
   'exam.dotAnswered': 'Вопрос {n}, отвечен',
   'exam.dotOpen': 'Вопрос {n}, без ответа',
   'exam.nextOpen': 'Следующий без ответа',
+  'stage.listen': 'Слушать',
+  'stage.stopListen': 'Остановить прослушивание',
+  'source.readAloud': 'Прочитать страницу вслух',
+  'source.stopReadAloud': 'Остановить чтение',
+  'chat.stopSpeaking': 'Остановить озвучку',
 };

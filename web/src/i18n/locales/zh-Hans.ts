@@ -732,4 +732,9 @@ export const zhHans: Messages = {
   'exam.dotAnswered': '第 {n} 题，已作答',
   'exam.dotOpen': '第 {n} 题，未作答',
   'exam.nextOpen': '下一道未作答题',
+  'stage.listen': '朗读课程',
+  'stage.stopListen': '停止朗读',
+  'source.readAloud': '朗读本页',
+  'source.stopReadAloud': '停止朗读',
+  'chat.stopSpeaking': '停止朗读',
 };
