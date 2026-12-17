@@ -5,9 +5,9 @@ use protocol::validation::slugify;
 
 use protocol::quiz;
 use protocol::markup::{
-    attr_value, closing_tag_name, comment_end, decode_entities, find_closing_raw_tag_positions,
-    find_tag_end, parse_attrs, parse_json, parse_start_tag, raw_element_bounds,
-    strip_document_fence, Attr,
+    attr_value, closing_tag_name, comment_end, contains_start_tag, decode_entities, emit_attrs,
+    find_closing_raw_tag_positions, find_tag_end, is_doctype, parse_attrs, parse_json,
+    parse_start_tag, raw_element_bounds, strip_document_fence, Attr, HtmlDocument,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,7 +83,7 @@ pub fn sanitize_explainer_html(html: &str) -> SanitizeReport {
         // models repeat them, and exactly one is put back below.
         if i + 1 < len && matches!(bytes[i + 1], b'!' | b'?') {
             let end = find_tag_end(html, i);
-            if is_doctype_ci(&html[i..end]) {
+            if is_doctype(&html[i..end]) {
                 doctypes_dropped += 1;
             } else {
                 out.push_str(&html[i..end]);
@@ -219,11 +219,13 @@ pub fn sanitize_explainer_html(html: &str) -> SanitizeReport {
     }
 
     let trimmed = out.trim();
-    let document = if contains_start_tag_ci(trimmed, "html") {
-        format!("<!doctype html>\n{trimmed}")
+    let document = if contains_start_tag(trimmed, "html") {
+        HtmlDocument::from_html(trimmed)
+            .normalize_doctype()
+            .into_html()
     } else {
         report.wrapped_fragment = true;
-        wrap_html_fragment(trimmed)
+        HtmlDocument::wrap_fragment(trimmed).into_html()
     };
 
     let kit = normalize_and_validate_study_kit(&document);
@@ -361,38 +363,6 @@ fn css_import_is_external(stmt: &str) -> bool {
     is_external_url(url_candidate)
 }
 
-fn contains_start_tag_ci(html: &str, target: &str) -> bool {
-    let bytes = html.as_bytes();
-    let len = bytes.len();
-    let tlen = target.len();
-    let mut i = 0usize;
-
-    while i + 1 + tlen < len {
-        if bytes[i] == b'<' && bytes[i + 1..i + 1 + tlen].eq_ignore_ascii_case(target.as_bytes()) {
-            let next = bytes[i + 1 + tlen];
-            if next == b'>' || next.is_ascii_whitespace() || next == b'/' {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-/// `<!doctype ...>` in any case. Byte-wise, so multibyte text never lands on a char boundary.
-fn is_doctype_ci(declaration: &str) -> bool {
-    declaration
-        .as_bytes()
-        .get(..9)
-        .is_some_and(|b| b.eq_ignore_ascii_case(b"<!doctype"))
-}
-
-fn wrap_html_fragment(fragment: &str) -> String {
-    format!(
-        "<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Didactum Explainer</title>\n</head>\n<body>\n{fragment}\n</body>\n</html>\n"
-    )
-}
-
 // ---------------------------------------------------------------------------------------------
 // Study Kit normalizer + validator
 // ---------------------------------------------------------------------------------------------
@@ -507,23 +477,6 @@ pub fn normalize_and_validate_study_kit(html: &str) -> StudyKitValidation {
 
     result.html = out;
     result
-}
-
-fn emit_attrs(attrs: &[Attr]) -> String {
-    let mut out = String::new();
-    for attr in attrs {
-        out.push(' ');
-        out.push_str(&attr.name);
-        if let Some(value) = &attr.value {
-            // Single quotes keep JSON readable; a value holding both kinds gets `&quot;`.
-            if value.contains('"') && !value.contains('\'') {
-                out.push_str(&format!("='{value}'"));
-            } else {
-                out.push_str(&format!("=\"{}\"", value.replace('"', "&quot;")));
-            }
-        }
-    }
-    out
 }
 
 fn without(attrs: Vec<Attr>, names: &[&str]) -> Vec<Attr> {
