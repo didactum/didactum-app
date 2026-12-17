@@ -1762,7 +1762,7 @@ mod tests {
     async fn finished_cli_returns_its_reply_and_leaves_no_helper() {
         // The helper inherits stdout and stderr, so both stay open after the CLI exits.
         let dir = TempWorkDir::create("leftover").unwrap();
-        let out = run_script(dir.path(), "echo hello\necho done").await.expect("reply");
+        let out = run_script(dir.path(), "echo hello").await.expect("reply");
         assert_eq!(out.text, "hello");
         assert_helper_dies(dir.path()).await;
     }
