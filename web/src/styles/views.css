@@ -69,15 +69,20 @@
   transform: rotate(90deg);
 }
 
+/* The exam screen lists its units bare; the Library folds them under a summary. */
+ul.unit-launch,
 .unit-launch ul {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+  padding: 0;
+  list-style: none;
+}
+
+.unit-launch ul {
   max-height: 160px;
   margin: 4px 0 0;
-  padding: 0;
   overflow-y: auto;
-  list-style: none;
 }
 
 .node-uncovered .node-body {
