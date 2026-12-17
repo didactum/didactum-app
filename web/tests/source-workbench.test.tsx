@@ -15,6 +15,7 @@ vi.mock('../src/api', async (original) => ({
 }));
 
 import { App } from '../src/app';
+import { setLocale } from '../src/i18n';
 
 const root = document.body.appendChild(document.createElement('div'));
 afterEach(() => render(null, root));
@@ -67,7 +68,21 @@ describe('source document workbench', () => {
 
     await click('.source-next');
     expect(image()).toBe('http://127.0.0.1:1/a/t/p/2');
+    // Focus Mode toggle works from SourceWorkbench header.
+    const focusBtn = root.querySelector<HTMLButtonElement>('.source .stage-actions button[aria-label="Focus Mode"]')!;
+    expect(focusBtn).not.toBeNull();
+    await click(focusBtn);
+    expect(root.querySelector('.app')?.classList.contains('focused')).toBe(true);
+    expect(focusBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(focusBtn.getAttribute('aria-label')).toBe('Leave Focus Mode');
+    await click(focusBtn);
+    expect(root.querySelector('.app')?.classList.contains('focused')).toBe(false);
+
+    // Step-check scratchpad stays collapsed until the learner invokes step-checking.
+    expect(root.querySelector('.source-desk textarea')).toBeNull();
+    await click(buttonNamed('Check my step'));
     const pad = root.querySelector<HTMLTextAreaElement>('.source-desk textarea')!;
+    expect(pad).not.toBeNull();
     await act(() => {
       pad.value = 'x = 4';
       pad.dispatchEvent(new Event('input', { bubbles: true }));
@@ -135,7 +150,7 @@ describe('source document workbench', () => {
       filename: 'thermo.pptx',
       mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
       byteSize: 128,
-      pageCount: 2,
+      pageCount: 3,
       createdAt: 0,
     };
     const answers: Record<string, unknown> = {
@@ -153,7 +168,7 @@ describe('source document workbench', () => {
       open_attachment_showing: {
         attachment: deckRecord,
         kind: 'pptx',
-        pages: ['First Law\ndU = Q - W\n\n--- Speaker notes ---\nClarify sign convention.', 'Adiabatic Process\nQ = 0'],
+        pages: ['First Law\ndU = Q - W\n\n--- Speaker notes ---\nClarify sign convention.', 'Adiabatic Process\nQ = 0', ''],
         pageImageBase: null,
       },
     };
@@ -197,13 +212,27 @@ describe('source document workbench', () => {
     expect(call).toHaveBeenCalledWith('upload_attachment', expect.objectContaining({ filename: 'thermo.pptx' }));
     expect(call).not.toHaveBeenCalledWith('upload_attachment', expect.objectContaining({ filename: 'clip.mp4' }));
     await click('.composer .chip-open');
+    expect(root.querySelector('.source-slide')?.getAttribute('style')).toBeNull();
+    expect(root.querySelector('.source-notes')?.getAttribute('style')).toBeNull();
     expect(root.querySelector('.source-slide')?.textContent).toContain('First Law');
+    expect(root.querySelector('.source-notes')?.textContent).toContain('Speaker notes');
     expect(root.querySelector('.source-notes')?.textContent).toContain('Clarify sign convention.');
     expect(root.querySelector('.composer-context')?.textContent).toContain('Slide 1');
+
+    await act(() => void setLocale('es'));
+    await settle();
+    expect(root.querySelector('.source-notes')?.getAttribute('aria-label')).toBe('Notas del orador');
+    expect(root.querySelector('.source-notes-label')?.textContent).toBe('Notas del orador');
 
     await click('.source-next');
     expect(root.querySelector('.source-slide')?.textContent).toContain('Adiabatic Process');
     expect(root.querySelector('.source-notes')).toBeNull();
-    expect(root.querySelector('.composer-context')?.textContent).toContain('Slide 2');
+    expect(root.querySelector('.composer-context')?.textContent).toContain('Diapositiva 2');
+
+    await click('.source-next');
+    expect(root.querySelector('.source-slide-empty')?.textContent).toBe('Diapositiva vacía');
+    await act(() => void setLocale('en'));
+    await settle();
+    expect(root.querySelector('.source-slide-empty')?.textContent).toBe('Empty slide');
   });
 });

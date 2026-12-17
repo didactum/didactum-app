@@ -736,5 +736,7 @@ export const de: Messages = {
   'stage.stopListen': 'Wiedergabe stoppen',
   'source.readAloud': 'Seite vorlesen',
   'source.stopReadAloud': 'Vorlesen stoppen',
+  'source.speakerNotes': 'Vortragsnotizen',
+  'source.emptySlide': 'Leere Folie',
   'chat.stopSpeaking': 'Sprachausgabe stoppen',
 };

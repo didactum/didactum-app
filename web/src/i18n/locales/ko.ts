@@ -736,5 +736,7 @@ export const ko: Messages = {
   'stage.stopListen': '듣기 중지',
   'source.readAloud': '페이지 소리 내어 읽기',
   'source.stopReadAloud': '읽기 중지',
+  'source.speakerNotes': '발표자 노트',
+  'source.emptySlide': '빈 슬라이드',
   'chat.stopSpeaking': '말하기 중지',
 };

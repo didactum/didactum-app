@@ -738,5 +738,7 @@ export const ar: Messages = {
   'stage.stopListen': 'إيقاف الاستماع',
   'source.readAloud': 'قراءة الصفحة بصوت عالٍ',
   'source.stopReadAloud': 'إيقاف القراءة',
+  'source.speakerNotes': 'ملاحظات المتحدث',
+  'source.emptySlide': 'شريحة فارغة',
   'chat.stopSpeaking': 'إيقاف النطق',
 };

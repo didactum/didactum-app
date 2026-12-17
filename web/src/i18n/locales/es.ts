@@ -736,5 +736,7 @@ export const es: Messages = {
   'stage.stopListen': 'Dejar de escuchar',
   'source.readAloud': 'Leer página en voz alta',
   'source.stopReadAloud': 'Detener lectura',
+  'source.speakerNotes': 'Notas del orador',
+  'source.emptySlide': 'Diapositiva vacía',
   'chat.stopSpeaking': 'Detener voz',
 };

@@ -736,5 +736,7 @@ export const id: Messages = {
   'stage.stopListen': 'Hentikan pemutaran',
   'source.readAloud': 'Bacakan halaman',
   'source.stopReadAloud': 'Hentikan bacaan',
+  'source.speakerNotes': 'Catatan pembicara',
+  'source.emptySlide': 'Slide kosong',
   'chat.stopSpeaking': 'Hentikan suara',
 };

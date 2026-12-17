@@ -736,5 +736,7 @@ export const hi: Messages = {
   'stage.stopListen': 'सुनना बंद करें',
   'source.readAloud': 'पृष्ठ ज़ोर से पढ़ें',
   'source.stopReadAloud': 'पढ़ना बंद करें',
+  'source.speakerNotes': 'वक्ता के नोट्स',
+  'source.emptySlide': 'खाली स्लाइड',
   'chat.stopSpeaking': 'बोलना रोकें',
 };
