@@ -116,4 +116,44 @@ describe('Practice exam', () => {
     await act(() => root.querySelector<HTMLButtonElement>('.card-check')!.click());
     expect(onAskTutor.mock.calls[0]![1]).toContain('they conduct');
   });
+
+  it('offers to write questions when the paper is empty and a repair lesson from the weakest topics, without answers', async () => {
+    const onStartLesson = vi.fn();
+    const mount = () =>
+      act(() =>
+        void render(
+          <ReviewDeck subjectSlug="physics" exam={1} tutorName="Tutor" onStartLesson={onStartLesson} onExit={() => {}} onOpenExplainer={() => {}} onAskTutor={() => {}} onRated={() => {}} />,
+          root,
+        ),
+      );
+    call.mockImplementation(async () => []);
+    await mount();
+    await flush();
+    await click('Write exam questions');
+    expect(onStartLesson).toHaveBeenCalledTimes(1);
+
+    onStartLesson.mockReset();
+    render(null, root);
+    call.mockImplementation(async (cmd: string) => {
+      if (cmd === 'forge_subject_exam') return [question('q1', ['Moon', 'Wind'])];
+      if (cmd === 'submit_subject_exam') {
+        return {
+          correct: 0,
+          total: 1,
+          topics: [{ name: 'Tides', correct: 0, total: 1 }, { name: 'Light', correct: 1, total: 1 }],
+          misses: [{ id: 'q1', explainerId: 'q1', concept: 'Tides', prompt: 'q1?', picked: 'Wind' }],
+        };
+      }
+      return [];
+    });
+    await mount();
+    await flush();
+    await click('Wind');
+    await click('Finish exam');
+    await click('Build repair lesson');
+    const prompt = onStartLesson.mock.calls[0]![0] as string;
+    expect(prompt).toContain('Tides');
+    expect(prompt).not.toContain('Light');
+    expect(prompt).not.toContain('Moon');
+  });
 });
