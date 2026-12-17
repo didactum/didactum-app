@@ -178,7 +178,9 @@ fn create_slideshow_compiles_json_into_a_verified_deck() {
     assert_eq!(parse_create_slideshow_args(&dupes, DEFAULT_LOCALE).unwrap().slide_ids, ["a", "a-2", "slide-3"]);
     let bad = json!({ "title": "T", "slides": [{ "title": "Q", "quiz": { "q": "?", "options": ["x", "y"], "answer": 2 } }] });
     let err = parse_create_slideshow_args(&bad, DEFAULT_LOCALE).unwrap_err();
-    assert!(err.contains("slides[0].quiz answer 2 is out of range"), "{err}");
+    assert!(err.contains("slides[0].quiz has answer 2 but only 2 options"), "{err}");
+    let lettered = json!({ "title": "T", "slides": [{ "title": "Q", "quiz": { "prompt": "?", "choices": [{"text": "x"}, {"text": "y"}], "answer": "B" } }] });
+    assert!(parse_create_slideshow_args(&lettered, DEFAULT_LOCALE).unwrap().request.html.contains("\"answer\":1"));
     assert!(parse_create_slideshow_args(&json!({ "title": "T", "slides": [] }), DEFAULT_LOCALE).is_err());
     let too_many: Vec<Value> = (0..=MAX_SLIDES).map(|n| json!({ "title": format!("S{n}") })).collect();
     assert!(parse_create_slideshow_args(&json!({ "title": "T", "slides": too_many }), DEFAULT_LOCALE).is_err());

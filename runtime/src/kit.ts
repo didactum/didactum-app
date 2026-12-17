@@ -169,35 +169,34 @@ interface Question {
   concept: string;
 }
 
+/** The first non-empty string (or number) among `keys`: models mix key spellings. */
+function firstText(raw: any, keys: readonly string[]): string | undefined {
+  for (const key of keys) {
+    const v = raw?.[key];
+    const t = typeof v === 'string' || typeof v === 'number' ? String(v).trim() : '';
+    if (t) return t;
+  }
+}
+
 /** The index an `answer`-ish value points at: a 0-based number, option text, or a letter. */
 function answerIndex(raw: unknown, options: string[]): number {
   if (typeof raw === 'number') return raw;
   const wanted = String(raw ?? '').trim();
-  const byText = options.findIndex((o) => o.trim() === wanted);
-  return byText >= 0
-    ? byText
-    : /^\d+$/.test(wanted)
-      ? +wanted
-      : /^[A-Za-z]$/.test(wanted)
-        ? wanted.toUpperCase().charCodeAt(0) - 65
-        : -1;
+  const byText = options.findIndex((o) => o.toLowerCase() === wanted.toLowerCase());
+  return byText >= 0 ? byText : /^\d+$/.test(wanted) ? +wanted : /^[A-Za-z]$/.test(wanted) ? wanted.toUpperCase().charCodeAt(0) - 65 : -1;
 }
 
 function toQuestion(raw: any, index: number): Question {
-  const rawOptions = raw?.options ?? raw?.choices;
-  const options = isArr(rawOptions) ? rawOptions.map(String) : [];
-  const prompt = raw?.q ?? raw?.prompt ?? raw?.question;
-  const answer = answerIndex(raw?.answer ?? raw?.correctIndex ?? raw?.correct_index ?? raw?.correct, options);
-  if (typeof prompt !== 'string' || options.length < 2 || !options[answer]) {
+  const rawOptions = raw?.options ?? raw?.choices ?? raw?.answers;
+  const options = isArr(rawOptions) ? rawOptions.map((o) => firstText(o, ['text', 'label', 'value']) ?? String(o)) : [];
+  const prompt = firstText(raw, ['q', 'prompt', 'question', 'text']);
+  const key = ['answer', 'correctIndex', 'correct_index', 'correct', 'correctAnswer'].find((k) => raw?.[k] !== undefined);
+  let answer = key ? answerIndex(raw[key], options) : -1;
+  if (!options[answer]) answer = (rawOptions ?? []).findIndex((o: any) => o?.correct === true || o?.isCorrect === true);
+  if (!prompt || options.length < 2 || !options[answer]) {
     throw new Error(`question ${index + 1} needs q, options and a matching answer`);
   }
-  return {
-    q: prompt,
-    options,
-    answer,
-    explanation: String(raw.explanation ?? ''),
-    concept: String(raw.concept ?? ''),
-  };
+  return { q: prompt, options, answer, explanation: firstText(raw, ['explanation', 'why']) ?? '', concept: firstText(raw, ['concept', 'topic']) ?? '' };
 }
 
 /** `<question>` with `<choice>` children, for pages that wrote markup instead of JSON. */
@@ -221,7 +220,7 @@ function inlineQuestions(host: Element): any[] {
 }
 
 function buildQuiz(host: HTMLElement, defer: (fn: Cleanup) => void): void {
-  let items = readItems(host, 'data-questions', ['questions', 'items']);
+  let items = readItems(host, 'data-questions', ['questions', 'items', 'quiz']);
   if (!items.length) items = inlineQuestions(host);
   if (!items.length) throw new Error('no questions found');
   const questions = items.map(toQuestion);
@@ -334,12 +333,12 @@ function buildFlashcards(host: HTMLElement, defer: (fn: Cleanup) => void): void 
   }
   if (!items.length) throw new Error('no cards found');
   const cards = items.map((raw: any, index) => {
-    const front = raw?.front ?? raw?.question ?? raw?.term;
-    const back = raw?.back ?? raw?.answer ?? raw?.definition;
-    if (typeof front !== 'string' || typeof back !== 'string') {
+    const front = firstText(raw, ['front', 'question', 'term', 'q', 'prompt']);
+    const back = firstText(raw, ['back', 'answer', 'definition', 'a', 'explanation']);
+    if (front === undefined || back === undefined) {
       throw new Error(`card ${index + 1} needs front and back`);
     }
-    return { id: String(raw.id ?? index), front, back, hint: String(raw.hint ?? '') };
+    return { id: String(raw.id ?? index), front, back, hint: firstText(raw, ['hint']) ?? '' };
   });
   let queue = [...cards];
   let flipped = false;

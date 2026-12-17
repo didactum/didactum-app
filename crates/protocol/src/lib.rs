@@ -4,6 +4,8 @@ pub mod constants;
 pub mod error;
 pub mod escape;
 pub mod locale;
+pub mod markup;
+pub mod quiz;
 pub mod types;
 pub mod validation;
 
