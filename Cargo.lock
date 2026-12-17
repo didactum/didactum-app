@@ -4893,7 +4893,7 @@ dependencies = [
  "http",
  "http-body-util",
  "hyper",
- "hyper-util",
+ "omlx",
  "protocol",
  "quick-xml",
  "serde",

@@ -6,7 +6,7 @@ pub mod discover;
 mod download;
 pub mod error;
 pub mod hardware;
-mod http;
+pub mod http;
 pub mod installer;
 mod process;
 pub mod remote;
