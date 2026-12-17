@@ -75,56 +75,22 @@ export function createMemoryStorage(): Storage {
 
 export function installStoragePolyfill(): void {
   if (typeof window === 'undefined') return;
-
-  try {
-    let localOk = false;
+  for (const name of ['localStorage', 'sessionStorage'] as const) {
     try {
-      const testKey = '__test_local_storage__';
-      window.localStorage.setItem(testKey, '1');
-      window.localStorage.removeItem(testKey);
-      localOk = true;
+      const k = `__test_${name}__`;
+      (window as any)[name].setItem(k, '1');
+      (window as any)[name].removeItem(k);
     } catch {
-      localOk = false;
-    }
-    if (!localOk) {
       const poly = createMemoryStorage();
       try {
-        Object.defineProperty(window, 'localStorage', {
-          value: poly,
-          writable: true,
-          configurable: true,
-        });
+        Object.defineProperty(window, name, { value: poly, writable: true, configurable: true });
       } catch {
-        (window as any).localStorage = poly;
+        try {
+          (window as any)[name] = poly;
+        } catch {
+          // Sandbox restriction, ignore
+        }
       }
     }
-  } catch {
-    // Sandbox restriction, ignore
-  }
-
-  try {
-    let sessionOk = false;
-    try {
-      const testKey = '__test_session_storage__';
-      window.sessionStorage.setItem(testKey, '1');
-      window.sessionStorage.removeItem(testKey);
-      sessionOk = true;
-    } catch {
-      sessionOk = false;
-    }
-    if (!sessionOk) {
-      const poly = createMemoryStorage();
-      try {
-        Object.defineProperty(window, 'sessionStorage', {
-          value: poly,
-          writable: true,
-          configurable: true,
-        });
-      } catch {
-        (window as any).sessionStorage = poly;
-      }
-    }
-  } catch {
-    // Sandbox restriction, ignore
   }
 }

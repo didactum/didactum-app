@@ -16,27 +16,24 @@ export function initBindings(
   let lastState: Record<string, any> = {};
 
   function syncElement(el: Element, state: Record<string, any>): void {
-    if (el.hasAttribute(BIND_ATTR)) {
-      const path = el.getAttribute(BIND_ATTR);
-      if (path) {
-        const val = getByPath(state, path);
-        if (el instanceof HTMLInputElement) {
-          if (el.type === 'checkbox') {
-            el.checked = Boolean(val);
-          } else if (el.type === 'radio') {
-            el.checked = String(val) === el.value;
-          } else {
-            if (!userEdited.has(el) && (typeof document === 'undefined' || document.activeElement !== el)) {
-              el.value = val !== undefined && val !== null ? String(val) : '';
-            }
-          }
-        } else if (el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) {
-          if (!userEdited.has(el) && (typeof document === 'undefined' || document.activeElement !== el)) {
-            el.value = val !== undefined && val !== null ? String(val) : '';
-          }
-        } else {
-          el.textContent = val !== undefined && val !== null ? String(val) : '';
+    const path = el.getAttribute(BIND_ATTR);
+    if (path) {
+      const val = getByPath(state, path);
+      const str = val != null ? String(val) : '';
+      if (el instanceof HTMLInputElement && el.type === 'checkbox') {
+        el.checked = Boolean(val);
+      } else if (el instanceof HTMLInputElement && el.type === 'radio') {
+        el.checked = str === el.value;
+      } else if (
+        el instanceof HTMLInputElement ||
+        el instanceof HTMLTextAreaElement ||
+        el instanceof HTMLSelectElement
+      ) {
+        if (!userEdited.has(el) && (typeof document === 'undefined' || document.activeElement !== el)) {
+          el.value = str;
         }
+      } else {
+        el.textContent = str;
       }
     }
 
@@ -44,19 +41,10 @@ export function initBindings(
       const rawPath = el.getAttribute(SHOW_ATTR);
       if (rawPath) {
         const invert = rawPath.startsWith('!');
-        const path = invert ? rawPath.slice(1).trim() : rawPath.trim();
-        const val = getByPath(state, path);
-        const shouldShow = invert ? !val : Boolean(val);
-        const htmlEl = el as HTMLElement;
-        if (htmlEl.style) {
-          if (shouldShow) {
-            if (htmlEl.style.display === 'none') {
-              htmlEl.style.display = '';
-            }
-          } else {
-            htmlEl.style.display = 'none';
-          }
-        }
+        const val = getByPath(state, (invert ? rawPath.slice(1) : rawPath).trim());
+        const show = invert ? !val : Boolean(val);
+        const s = (el as HTMLElement).style;
+        if (s && (!show || s.display === 'none')) s.display = show ? '' : 'none';
       }
     }
   }
@@ -83,35 +71,30 @@ export function initBindings(
 
     userEdited.add(target);
 
-    if (onStoreSet) {
-      const prefix = 'store.';
-      if (path.startsWith(prefix)) {
-        const storeKey = path.slice(prefix.length);
-        let val: any;
-        if (target instanceof HTMLInputElement) {
-          if (target.type === 'checkbox') val = target.checked;
-          else if (target.type === 'number') val = target.valueAsNumber;
-          else val = target.value;
-        } else if (target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) {
-          val = target.value;
-        }
-        try {
-          onStoreSet(storeKey, val);
-        } catch {
-          // Ignore store errors from direct typing
-        }
-      }
+    if (onStoreSet && path.startsWith('store.')) {
+      const val =
+        target instanceof HTMLInputElement
+          ? target.type === 'checkbox'
+            ? target.checked
+            : target.type === 'number'
+              ? target.valueAsNumber
+              : target.value
+          : (target as HTMLSelectElement).value;
+      try {
+        onStoreSet(path.slice(6), val);
+      } catch {}
     }
   }
 
-  if (typeof document !== 'undefined') {
-    try {
-      document.addEventListener('input', handleInputEvent, true);
-      document.addEventListener('change', handleInputEvent, true);
-    } catch {
-      // Ignore
+  const listen = (add: boolean) => {
+    if (typeof document === 'undefined') return;
+    for (const ev of ['input', 'change']) {
+      try {
+        document[add ? 'addEventListener' : 'removeEventListener'](ev, handleInputEvent, true);
+      } catch {}
     }
-  }
+  };
+  listen(true);
 
   let observer: MutationObserver | null = null;
   if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined') {
@@ -120,18 +103,12 @@ export function initBindings(
         const state = getState() || lastState;
         for (const mut of mutations) {
           if (mut.type === 'childList') {
-            for (let i = 0; i < mut.addedNodes.length; i++) {
-              const node = mut.addedNodes[i];
+            for (const node of mut.addedNodes) {
               if (node instanceof Element) {
                 syncElement(node, state);
                 try {
-                  const children = node.querySelectorAll(`[${BIND_ATTR}], [${SHOW_ATTR}]`);
-                  for (let j = 0; j < children.length; j++) {
-                    syncElement(children[j], state);
-                  }
-                } catch {
-                  // Ignore
-                }
+                  for (const child of node.querySelectorAll(`[${BIND_ATTR}], [${SHOW_ATTR}]`)) syncElement(child, state);
+                } catch {}
               }
             }
           } else if (mut.type === 'attributes' && mut.target instanceof Element) {
@@ -149,30 +126,15 @@ export function initBindings(
           attributeFilter: [BIND_ATTR, SHOW_ATTR],
         });
       }
-    } catch {
-      // Observer failed to initialize, ignore
-    }
+    } catch {}
   }
 
   return {
     update,
     destroy() {
-      if (observer) {
-        try {
-          observer.disconnect();
-        } catch {
-          // Ignore
-        }
-        observer = null;
-      }
-      if (typeof document !== 'undefined') {
-        try {
-          document.removeEventListener('input', handleInputEvent, true);
-          document.removeEventListener('change', handleInputEvent, true);
-        } catch {
-          // Ignore
-        }
-      }
+      try { observer?.disconnect(); } catch {}
+      observer = null;
+      listen(false);
     },
   };
 }
