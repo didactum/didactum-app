@@ -392,9 +392,9 @@ impl AudioTranscriber for PlatformAudioTranscriber {
 
     fn transcribe<'a>(
         &'a self,
-        _samples: Vec<f32>,
-        _sample_rate_hz: u32,
-        _language: String,
+        samples: Vec<f32>,
+        sample_rate_hz: u32,
+        language: String,
     ) -> BoxFuture<'a, Result<String, AudioTranscriberError>> {
         Box::pin(async move {
             if !self.is_available() {
@@ -403,10 +403,11 @@ impl AudioTranscriber for PlatformAudioTranscriber {
                         .to_string(),
                 ));
             }
-            Err(AudioTranscriberError::Unavailable(
-                "Direct PCM transcription delegates to the Web Speech Think-Aloud bridge."
-                    .to_string(),
-            ))
+            // The recognizer blocks until it has heard the whole clip.
+            tokio::task::spawn_blocking(move || tutor::transcribe_pcm(&samples, sample_rate_hz, &language))
+                .await
+                .map_err(|e| AudioTranscriberError::Failed(e.to_string()))?
+                .map_err(AudioTranscriberError::Failed)
         })
     }
 }

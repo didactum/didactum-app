@@ -117,7 +117,21 @@ mod macos_ffi {
 
         fn didactum_speak(text_utf8: *const c_char, lang_utf8: *const c_char, rate: f32) -> i32;
 
-        fn didactum_speak_stop();
+        fn didactum_speak_stop() -> i32;
+
+        fn didactum_dictation_start(lang_utf8: *const c_char) -> i32;
+
+        fn didactum_dictation_stop();
+
+        fn didactum_transcribe_pcm(
+            samples: *const f32,
+            count: usize,
+            sample_rate: u32,
+            lang_utf8: *const c_char,
+            out_utf8: *mut *mut c_char,
+        ) -> i32;
+
+        fn didactum_dictation_poll(out_json_utf8: *mut *mut c_char) -> i32;
 
         fn didactum_free_buf(ptr: *mut c_void);
     }
@@ -250,9 +264,52 @@ mod macos_ffi {
         }
     }
 
-    pub fn stop_speaking() {
+    pub fn stop_speaking() -> bool {
         // SAFETY: no arguments; stops the shared synthesizer.
-        unsafe { didactum_speak_stop() };
+        unsafe { didactum_speak_stop() == 1 }
+    }
+
+    pub fn dictation_start(lang: Option<&str>) -> bool {
+        let lang = lang.and_then(|l| CString::new(l).ok());
+        // SAFETY: the string outlives the call; null selects the system language. The native side
+        // refuses (-1) in any process without the Info.plist speech and microphone usage strings.
+        unsafe { didactum_dictation_start(lang.as_ref().map_or(std::ptr::null(), |l| l.as_ptr())) == 0 }
+    }
+
+    pub fn transcribe_pcm(samples: &[f32], sample_rate: u32, lang: &str) -> Result<String, i32> {
+        let lang = CString::new(lang).map_err(|_| -3)?;
+        let mut out: *mut c_char = std::ptr::null_mut();
+        // SAFETY: `samples` and `lang` outlive the call; `out` receives a malloc'ed string freed below.
+        let rc = unsafe {
+            didactum_transcribe_pcm(samples.as_ptr(), samples.len(), sample_rate, lang.as_ptr(), &mut out)
+        };
+        if rc != 0 || out.is_null() {
+            return Err(if rc == 0 { -4 } else { rc });
+        }
+        // SAFETY: valid NUL-terminated string from `didactum_transcribe_pcm`.
+        let text = unsafe { CStr::from_ptr(out) }.to_string_lossy().into_owned();
+        // SAFETY: freeing the buffer allocated by `didactum_transcribe_pcm`.
+        unsafe { didactum_free_buf(out.cast()) };
+        Ok(text)
+    }
+
+    pub fn dictation_stop() {
+        // SAFETY: no arguments; tears down the capture session if one exists.
+        unsafe { didactum_dictation_stop() };
+    }
+
+    pub fn dictation_poll() -> Option<super::DictationSnapshot> {
+        let mut out: *mut c_char = std::ptr::null_mut();
+        // SAFETY: `out` receives a malloc'ed NUL-terminated buffer freed below.
+        let rc = unsafe { didactum_dictation_poll(&mut out) };
+        if rc != 0 || out.is_null() {
+            return None;
+        }
+        // SAFETY: `out` is a valid NUL-terminated string from `didactum_dictation_poll`.
+        let json = unsafe { CStr::from_ptr(out) }.to_string_lossy().into_owned();
+        // SAFETY: freeing the buffer allocated by `didactum_dictation_poll`.
+        unsafe { didactum_free_buf(out.cast()) };
+        serde_json::from_str(&json).ok()
     }
 
     pub fn render_pdf_page(bytes: &[u8], page: u32) -> Result<Vec<u8>, TutorError> {
@@ -683,10 +740,80 @@ pub fn speak(text: &str, lang: Option<&str>, rate: f32) -> bool {
     }
 }
 
-/// Stop speech started by [`speak`].
-pub fn stop_speaking() {
+/// Stop speech started by [`speak`]. True when something was speaking.
+pub fn stop_speaking() -> bool {
     #[cfg(target_os = "macos")]
-    macos_ffi::stop_speaking();
+    {
+        macos_ffi::stop_speaking()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// One reading of the on-device dictation session. `seq` rises with every change; `text` is the
+/// whole transcript so far (interim until `final`); `state` is `starting`, `listening`, `ended`,
+/// `idle` or `error`, with a short machine `error` code (`not-allowed`, `audio-capture`,
+/// `language-not-supported`, `no-speech`) when it ends badly.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DictationSnapshot {
+    pub seq: u64,
+    pub text: String,
+    #[serde(rename = "final")]
+    pub is_final: bool,
+    pub state: String,
+    pub error: String,
+}
+
+/// Start on-device dictation in `lang` (BCP-47). False off macOS and in any process that lacks the
+/// speech and microphone usage strings, where it never touches the permission system.
+pub fn dictation_start(lang: Option<&str>) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos_ffi::dictation_start(lang)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = lang;
+        false
+    }
+}
+
+/// Transcribe recorded mono PCM on-device. `Err` carries a short reason a caller can show or log.
+pub fn transcribe_pcm(samples: &[f32], sample_rate_hz: u32, lang: &str) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_ffi::transcribe_pcm(samples, sample_rate_hz, lang).map_err(|rc| match rc {
+            -1 => "on-device speech recognition is unavailable in this process".to_string(),
+            -2 => format!("no on-device speech model for '{lang}'"),
+            -3 => "no audio to transcribe".to_string(),
+            _ => "on-device transcription failed".to_string(),
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (samples, sample_rate_hz, lang);
+        Err("on-device speech recognition needs macOS".to_string())
+    }
+}
+
+/// End the dictation session and release the microphone.
+pub fn dictation_stop() {
+    #[cfg(target_os = "macos")]
+    macos_ffi::dictation_stop();
+}
+
+/// The current dictation reading; an idle snapshot when nothing runs.
+pub fn dictation_poll() -> DictationSnapshot {
+    #[cfg(target_os = "macos")]
+    {
+        macos_ffi::dictation_poll().unwrap_or_default()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        DictationSnapshot::default()
+    }
 }
 
 /// Process a user-uploaded attachment (image, PDF, or text/markdown/code/CSV/JSON)
@@ -1109,6 +1236,13 @@ mod tests {
         assert!(!speak("hello", Some("xx-ZZ"), 0.0));
         assert!(voice_count("en") > 0);
         stop_speaking();
+    }
+
+    #[test]
+    fn dictation_refuses_in_an_unbundled_process_without_touching_permissions() {
+        assert!(!dictation_start(Some("en-US")));
+        assert!(!matches!(dictation_poll().state.as_str(), "starting" | "listening"));
+        dictation_stop();
     }
 
     #[cfg(target_os = "macos")]
