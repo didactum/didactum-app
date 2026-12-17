@@ -430,6 +430,47 @@
   color: var(--bad);
 }
 
+.trap-option.is-picked {
+  border-color: var(--accent);
+  background: var(--card-hover);
+}
+
+.exam-result {
+  align-content: start;
+}
+
+.exam-result h2 {
+  text-align: center;
+  font-size: 30px;
+}
+
+.exam-topics,
+.exam-misses {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.exam-topics li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+}
+
+.exam-misses li {
+  padding: 12px 0;
+  border-top: 1px solid var(--line-strong);
+  overflow-wrap: anywhere;
+}
+
+.exam-picked {
+  color: var(--ink-muted);
+  font-size: 13px;
+}
+
 .celebrate {
   flex: 1;
   display: grid;

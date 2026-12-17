@@ -404,7 +404,8 @@ function Studio(props: StudioProps) {
       reviewScope !== null &&
       scope.subjectSlug === reviewScope.subjectSlug &&
       scope.topicId === reviewScope.topicId &&
-      scope.explainerId === reviewScope.explainerId;
+      scope.explainerId === reviewScope.explainerId &&
+      !scope.exam === !reviewScope.exam;
     if (!paused) {
       setSideScope(null);
       setReviewScope(scope);

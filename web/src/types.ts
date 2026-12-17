@@ -181,6 +181,25 @@ export interface TrapQuestion {
   correctIndex: number;
 }
 
+/** One practice exam question; nothing in it says which option is right. */
+export interface ExamQuestion {
+  id: string;
+  explainerId: string;
+  explainerTitle: string;
+  concept: string;
+  /** Empty for an open misconception: which statement about `concept` holds up. */
+  prompt: string;
+  options: string[];
+}
+
+export interface ExamResult {
+  correct: number;
+  total: number;
+  /** Weakest first. */
+  topics: { name: string; correct: number; total: number }[];
+  misses: { id: string; explainerId: string; concept: string; prompt: string; picked: string }[];
+}
+
 export interface FlashcardSnapshot {
   cardId: string;
   explainerId: string;

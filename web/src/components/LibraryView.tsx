@@ -135,7 +135,7 @@ export function LibraryView(props: {
   revision: number;
   onFilter: (filter: LibraryFilter) => void;
   onOpen: (id: string) => void;
-  onReview: (scope: { subjectSlug?: string; topicId?: string; explainerId?: string; trap?: number }) => void;
+  onReview: (scope: { subjectSlug?: string; topicId?: string; explainerId?: string; trap?: number; exam?: number }) => void;
   /** A prompt seeded from the shelf the learner is standing in front of. */
   onStartLesson: (prompt: string) => void;
   onLibraryChanged?: () => void;
@@ -334,6 +334,16 @@ export function LibraryView(props: {
               <button type="button" class="button ghost" onClick={props.onSyllabus}>
                 <Icon name="library" />
                 {t('syllabus.title')}
+              </button>
+            )}
+            {shown.length > 0 && (
+              <button
+                type="button"
+                class="button"
+                onClick={() => props.onReview({ subjectSlug: subject?.slug, topicId: filter.topicId, exam: Date.now() })}
+              >
+                <Icon name="check" />
+                {t('library.exam')}
               </button>
             )}
             {due > 0 && (

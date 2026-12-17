@@ -1,4 +1,4 @@
-use db::{retrievability, CreateExplainerInput, DidactumDb, DueScope, NewFlashcard, StageCard};
+use db::{retrievability, CreateExplainerInput, ExamAnswer, DidactumDb, DueScope, NewFlashcard, StageCard};
 use protocol::types::{FlashcardRating, LinkRelation};
 
 fn lesson(db: &DidactumDb, title: &str) -> String {
@@ -147,4 +147,61 @@ fn practice_picks_fading_cards_and_falls_back_to_the_weakest() {
     old.last_reviewed_at = Some(old.due_at - 30 * 86_400);
     db.undo_flashcard_rating(&old).expect("age the card");
     assert_eq!(fronts(), ["Old"]);
+}
+
+/// Critical path: an exam mixes lessons, never says which option is right, and is graded and logged.
+#[test]
+fn forge_subject_exam_interleaves_grades_and_logs_without_spoilers() {
+    let db = DidactumDb::open_in_memory().expect("db");
+    let (waves, optics) = (lesson(&db, "Waves"), lesson(&db, "Optics"));
+    let quiz = |name: &str| {
+        let items: Vec<String> = (1..=3)
+            .map(|n| format!(r#"{{"q":"{name} {n}?","options":["right {name} {n}","wrong {name} {n}"],"answer":0,"concept":"{name}{n}"}}"#))
+            .collect();
+        format!(r#"<p>x</p><didactum-quiz data-title="t"><script type="application/json">[{}]</script></didactum-quiz>"#, items.join(","))
+    };
+    let (waves_html, optics_html) = (quiz("w"), quiz("o"));
+    let read = |id: &str, _| Some(if id == waves { waves_html.clone() } else { optics_html.clone() });
+    db.record_misconception(&optics, "Lens", "Lenses add light", "Lenses bend light").expect("trap");
+
+    let all = DueScope::default();
+    let exam = db.forge_subject_exam(all, 50, 7, read).expect("forge");
+    assert_eq!(exam, db.forge_subject_exam(all, 50, 7, read).expect("same seed"));
+    assert_eq!(exam.len(), 7);
+    assert!(exam.windows(2).all(|w| w[0].explainer_id != w[1].explainer_id), "interleaved");
+    assert!(!serde_json::to_string(&exam).expect("json").contains("answer"));
+
+    // Every waves question right; every optics pick wrong.
+    let answers: Vec<ExamAnswer> = exam
+        .iter()
+        .map(|q| {
+            let want = if q.explainer_id == waves { "right" } else if q.prompt.is_empty() { "Lenses add" } else { "wrong" };
+            let choice = q.options.iter().find(|o| o.starts_with(want)).expect("option").clone();
+            ExamAnswer { id: q.id.clone(), choice }
+        })
+        .collect();
+    let (result, attempts) = db.submit_subject_exam(all, &answers, read).expect("grade");
+    assert_eq!((result.correct, result.total), (3, 7));
+    let topics: Vec<_> = result.topics.iter().map(|t| (t.name.as_str(), t.correct, t.total)).collect();
+    assert_eq!(topics, [("Optics", 0, 4), ("Waves", 3, 3)]);
+    assert!(!serde_json::to_string(&result).expect("json").contains("right o"), "no spoilers");
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(db.get_study_stats().expect("stats").total_quizzes_taken, 2);
+    let open = db.list_open_misconceptions(Some(&optics)).expect("open");
+    assert_eq!(open.len(), 4);
+    assert_eq!(open.iter().find(|m| m.concept == "Lens").map(|m| m.hits), Some(2));
+
+    // The misses come back once each, and answering them right clears them.
+    let again = db.forge_subject_exam(all, 50, 8, read).expect("again");
+    assert_eq!(again.len(), 7);
+    let fixed: Vec<ExamAnswer> = again
+        .iter()
+        .filter(|q| q.explainer_id == optics)
+        .map(|q| {
+            let choice = q.options.iter().find(|o| o.starts_with("right") || *o == "Lenses bend light").expect("option");
+            ExamAnswer { id: q.id.clone(), choice: choice.clone() }
+        })
+        .collect();
+    db.submit_subject_exam(all, &fixed, read).expect("grade again");
+    assert!(db.list_open_misconceptions(None).expect("open").is_empty());
 }
