@@ -5,6 +5,7 @@ mod background;
 pub mod cast;
 pub mod cast_sender;
 pub mod cast_lesson;
+pub mod cast_study;
 pub mod cast_sight;
 pub mod steward;
 pub mod cast_webrtc;
@@ -574,6 +575,7 @@ pub fn run() {
             commands::cast_reset_trusted_devices,
             commands::cast_set_airplay_policy,
             commands::cast_update_deck_state,
+            commands::cast_share_lesson,
             commands::cast_sight_status,
             commands::cast_sight_pause,
             commands::cast_sight_analyze_now,

@@ -212,6 +212,7 @@ export const id: Messages = {
   'stage.versions': 'Riwayat versi',
   'stage.pin': 'Sematkan',
   'stage.unpin': 'Lepas sematan',
+  'stage.shareLive': 'Bagikan langsung',
   'stage.export': 'Ekspor .html luring',
   'stage.restart': 'Mulai ulang pelajaran',
   'stage.zoomOut': 'Perkecil',

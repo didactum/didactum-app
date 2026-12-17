@@ -204,6 +204,7 @@ pub async fn dispatch_command(
         "cast_reset_trusted_devices" => cmd_cast_reset_trusted_devices(state),
         "cast_set_airplay_policy" => cmd_cast_set_airplay_policy(state, args).await,
         "cast_update_deck_state" => cmd_cast_update_deck_state(state, args),
+        "cast_share_lesson" => cmd_cast_share_lesson(state, args).await,
         "cast_sight_status" => cmd_cast_sight_status(state),
         "cast_sight_pause" => cmd_cast_sight_pause(state, args),
         "cast_sight_analyze_now" => cmd_cast_sight_analyze_now(state).await,
@@ -2214,15 +2215,24 @@ fn cmd_list_concept_graph(state: &Arc<AppState>, args: Value) -> Result<Value, A
 fn cmd_export_explainer_html(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let explainer_id = req_str(&args, "explainerId")?;
     let detail = state.db().get_explainer(explainer_id)?;
+    let raw_html = explainer_source(state, &detail.summary.id, detail.summary.current_version)?;
+    let html = standalone_html(state, &detail, &raw_html);
+    let filename = format!("{}.html", detail.summary.slug);
+    Ok(json!({
+        "filename": filename,
+        "html": html,
+    }))
+}
+
+fn explainer_source(state: &Arc<AppState>, explainer_id: &str, version: i64) -> Result<String, ApiError> {
     let blob = state
         .blobs()
-        .read_explainer_file(
-            &detail.summary.id,
-            detail.summary.current_version,
-            "index.html",
-        )
+        .read_explainer_file(explainer_id, version, "index.html")
         .map_err(content_error_to_api)?;
-    let raw_html = String::from_utf8_lossy(&blob.bytes);
+    Ok(String::from_utf8_lossy(&blob.bytes).into_owned())
+}
+
+fn standalone_html(state: &Arc<AppState>, detail: &protocol::ExplainerDetail, raw_html: &str) -> String {
     let runtime_override = state.runtime_override();
     let kit_css_bytes = content::active_kit_css(runtime_override.as_ref());
     let runtime_js_bytes = content::active_runtime_js(runtime_override.as_ref());
@@ -2236,21 +2246,16 @@ fn cmd_export_explainer_html(state: &Arc<AppState>, args: Value) -> Result<Value
         ("solve", std::str::from_utf8(content::SOLVE_JS).unwrap_or("")),
         ("labs", std::str::from_utf8(content::LABS_JS).unwrap_or("")),
     ];
-    let html = db::export_standalone_html(
-        &detail,
-        &raw_html,
+    db::export_standalone_html(
+        detail,
+        raw_html,
         &db::ExportAssets { kit_css, runtime_js, kit_js, siblings: &siblings },
         &db::ExportAppearance {
             theme: &settings.theme,
             skin: &settings.skin,
             locale: state.showings.locale(),
         },
-    );
-    let filename = format!("{}.html", detail.summary.slug);
-    Ok(json!({
-        "filename": filename,
-        "html": html,
-    }))
+    )
 }
 
 fn cmd_search_library(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
@@ -3356,6 +3361,52 @@ async fn cmd_cast_start(state: &Arc<AppState>, args: Value) -> Result<Value, Api
     to_json(status)
 }
 
+/// Publishes a lesson to `/study`, starting the cast when needed. With `refresh`, only the lesson
+/// already shared is updated (the Stage calls this whenever it shows a lesson).
+async fn cmd_cast_share_lesson(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let explainer_id = req_str(&args, "explainerId")?;
+    let refresh = args.get("refresh").and_then(Value::as_bool).unwrap_or(false);
+    let mut detail = state.db().get_explainer(explainer_id)?;
+    if refresh && state.cast.study_explainer_id().as_deref() != Some(detail.summary.id.as_str()) {
+        return to_json(state.cast.status());
+    }
+    if !state.cast.status().running {
+        cmd_cast_start(state, json!({})).await?;
+    }
+    // Followers see the version on the Stage, and none of the learner's own progress.
+    if let Some(version) = args.get("version").and_then(Value::as_i64) {
+        detail.summary.current_version = version;
+    }
+    detail.state = json!({});
+    detail.store = json!({});
+    let source = explainer_source(state, &detail.summary.id, detail.summary.current_version)?;
+    let exported = standalone_html(state, &detail, &crate::cast_study::seal_lesson(&source));
+    state.cast.publish_study(
+        &detail.summary.id,
+        &detail.summary.title,
+        &format!("{}.html", detail.summary.slug),
+        crate::cast_study::with_unseal(&exported),
+    )?;
+    update_study_position(state, &args)?;
+    to_json(state.cast.status())
+}
+
+fn update_study_position(state: &Arc<AppState>, args: &Value) -> Result<(), ApiError> {
+    if let (Some(id), Some(deck)) = (opt_str(args, "explainerId"), deck_state_arg(args)?) {
+        state.cast.update_study_position(id, &deck);
+    }
+    Ok(())
+}
+
+fn deck_state_arg(args: &Value) -> Result<Option<crate::cast::DeckState>, ApiError> {
+    match args.get("deckState") {
+        None | Some(Value::Null) => Ok(None),
+        Some(val) => serde_json::from_value(val.clone())
+            .map(Some)
+            .map_err(|e| ApiError::bad_request(format!("invalid deckState: {e}"))),
+    }
+}
+
 async fn cmd_cast_stop(state: &Arc<AppState>) -> Result<Value, ApiError> {
     state.cast_sight.stop().await;
     let status = state.cast.stop().await;
@@ -3415,14 +3466,9 @@ fn cmd_cast_reset_trusted_devices(state: &Arc<AppState>) -> Result<Value, ApiErr
 }
 
 fn cmd_cast_update_deck_state(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
-    let deck_state = match args.get("deckState") {
-        None | Some(Value::Null) => None,
-        Some(val) => Some(
-            serde_json::from_value::<crate::cast::DeckState>(val.clone())
-                .map_err(|e| ApiError::bad_request(format!("invalid deckState: {e}")))?,
-        ),
-    };
+    let deck_state = deck_state_arg(&args)?;
     state.cast.update_deck_state(deck_state.clone());
+    update_study_position(state, &args)?;
     Ok(json!({ "ok": true, "deckState": deck_state }))
 }
 
@@ -5307,8 +5353,30 @@ pub async fn cast_set_airplay_policy(
 pub async fn cast_update_deck_state(
     state: State<'_, Arc<AppState>>,
     deck_state: Option<crate::cast::DeckState>,
+    explainer_id: Option<String>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_update_deck_state", json!({ "deckState": deck_state })).await
+    dispatch_command(
+        &state,
+        "cast_update_deck_state",
+        json!({ "deckState": deck_state, "explainerId": explainer_id }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn cast_share_lesson(
+    state: State<'_, Arc<AppState>>,
+    explainer_id: String,
+    version: Option<i64>,
+    deck_state: Option<crate::cast::DeckState>,
+    refresh: Option<bool>,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "cast_share_lesson",
+        json!({ "explainerId": explainer_id, "version": version, "deckState": deck_state, "refresh": refresh }),
+    )
+    .await
 }
 
 #[tauri::command]

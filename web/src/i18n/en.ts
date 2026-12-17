@@ -213,6 +213,7 @@ export const en = {
   'stage.versions': 'Version history',
   'stage.pin': 'Pin',
   'stage.unpin': 'Unpin',
+  'stage.shareLive': 'Share live',
   'stage.export': 'Export offline lesson',
   'stage.restart': 'Restart lesson',
   'stage.zoomOut': 'Zoom out',

@@ -212,6 +212,7 @@ export const es: Messages = {
   'stage.versions': 'Historial de versiones',
   'stage.pin': 'Fijar',
   'stage.unpin': 'Dejar de fijar',
+  'stage.shareLive': 'Compartir en directo',
   'stage.export': 'Exportar lección sin conexión',
   'stage.restart': 'Reiniciar la lección',
   'stage.zoomOut': 'Alejar',

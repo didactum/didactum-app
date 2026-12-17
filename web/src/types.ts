@@ -600,6 +600,8 @@ export interface CastStatus {
   activeVersion?: string;
   trustedDeviceCount?: number;
   airplayPolicy?: AirPlayTrustPolicy;
+  /** The lesson followers can open at `/study`. */
+  study?: { explainerId: string; title: string; url: string; qrSvg: string } | null;
 }
 
 export interface CastFrameEvent {

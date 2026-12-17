@@ -212,6 +212,7 @@ export const zhHans: Messages = {
   'stage.versions': '版本历史',
   'stage.pin': '置顶',
   'stage.unpin': '取消置顶',
+  'stage.shareLive': '实时分享',
   'stage.export': '导出离线 .html',
   'stage.restart': '重新开始课程',
   'stage.zoomOut': '缩小',

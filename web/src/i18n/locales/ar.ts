@@ -214,6 +214,7 @@ export const ar: Messages = {
   'stage.versions': 'سجل الإصدارات',
   'stage.pin': 'تثبيت',
   'stage.unpin': 'إلغاء التثبيت',
+  'stage.shareLive': 'مشاركة مباشرة',
   'stage.export': 'تصدير ملف ‎.html‏ للاستخدام دون اتصال',
   'stage.restart': 'إعادة تشغيل الدرس',
   'stage.zoomOut': 'تصغير',

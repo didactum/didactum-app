@@ -6,7 +6,7 @@ import { learnerError } from '../lib/format';
 import { downloadText } from '../lib/files';
 import { setStageFocus } from '../lib/stageFocus';
 import { reportExplainer } from '../lib/telemetry';
-import type { ExplainerDetail, ExplainerLink, Misconception, Showing, Skin, Subject, Theme } from '../types';
+import type { CastStatus, ExplainerDetail, ExplainerLink, Misconception, Showing, Skin, Subject, Theme } from '../types';
 import { Icon } from './Icons';
 import { OrganizePopover } from './OrganizePopover';
 import { StageCraftingOverlay, type StageCraftingState } from './StageCraftingOverlay';
@@ -99,6 +99,8 @@ export interface ExplainerStageProps {
   onBackToGraph?: () => void;
   /** An app shortcut typed inside the lesson, where the app itself never sees the key. */
   onShortcut: (shortcut: Shortcut) => void;
+  /** The lesson is live at the Cast server's `/study`; the status carries its link. */
+  onShared?: (status: CastStatus) => void;
   /** The loaded model's family (`Qwen4`), or `Tutor`. */
   tutorName: string;
   /** Live crafting state while the tutor builds or patches on the board. */
@@ -244,7 +246,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
       onDeckState: (deckState) => {
         live.current.deck = deckState;
         publishFocus();
-        void call('cast_update_deck_state', { deckState }).catch(() => {});
+        void call('cast_update_deck_state', { deckState, explainerId: explainer.id }).catch(() => {});
       },
       onReady: () => {
         if (rendered) return;
@@ -270,6 +272,13 @@ export function ExplainerStage(props: ExplainerStageProps) {
       void call('cast_update_deck_state', { deckState: null }).catch(() => {});
     };
   }, [showing, publishFocus]);
+
+  // A shared lesson follows what the Stage shows, so a new version reaches the followers too.
+  useEffect(() => {
+    if (!showing) return;
+    const { id, currentVersion } = showing.explainer;
+    void call('cast_share_lesson', { explainerId: id, version: versionRef.current ?? currentVersion, refresh: true }).catch(() => {});
+  }, [showing]);
 
   // The title is known once the lesson loads; the page's own context follows it.
   useEffect(() => {
@@ -345,6 +354,20 @@ export function ExplainerStage(props: ExplainerStageProps) {
   };
 
   const shownVersion = version ?? detail?.currentVersion;
+
+  const shareLive = async () => {
+    if (!detail) return;
+    try {
+      const status = await call<CastStatus>('cast_share_lesson', {
+        explainerId: detail.id,
+        version: shownVersion,
+        deckState: live.current.deck,
+      });
+      props.onShared?.(status);
+    } catch (reason) {
+      notify(errorText(reason), 'bad');
+    }
+  };
   const jump = detail ? primaryJump(detail) : undefined;
   const moreLinks = detail?.links.filter((l) => l !== jump) ?? [];
   const trigger = useRef<HTMLSpanElement>(null);
@@ -418,6 +441,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
                 )}
                 <ZoomControl index={zoomIdx} onChange={setZoomIdx} />
                 <IconButton icon="pin" label={detail.pinned ? t('stage.unpin') : t('stage.pin')} pressed={detail.pinned} onClick={() => void togglePin()} />
+                <IconButton icon="cast" label={t('stage.shareLive')} onClick={() => void shareLive()} />
                 <IconButton icon="download" label={t('stage.export')} onClick={() => void exportHtml()} />
                 <IconButton icon="reload" label={t('stage.restart')} onClick={() => setReload((n) => n + 1)} />
               </span>

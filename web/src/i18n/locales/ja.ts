@@ -212,6 +212,7 @@ export const ja: Messages = {
   'stage.versions': 'バージョン履歴',
   'stage.pin': 'ピン留め',
   'stage.unpin': 'ピン留めを外す',
+  'stage.shareLive': 'ライブ共有',
   'stage.export': 'オフライン用 .html を書き出す',
   'stage.restart': 'レッスンを最初から',
   'stage.zoomOut': '縮小',

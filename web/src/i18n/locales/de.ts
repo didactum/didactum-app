@@ -212,6 +212,7 @@ export const de: Messages = {
   'stage.versions': 'Versionsverlauf',
   'stage.pin': 'Anheften',
   'stage.unpin': 'Loslösen',
+  'stage.shareLive': 'Live teilen',
   'stage.export': 'Als Offline-.html exportieren',
   'stage.restart': 'Lektion neu starten',
   'stage.zoomOut': 'Verkleinern',

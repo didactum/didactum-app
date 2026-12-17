@@ -31,6 +31,7 @@ export interface CastStageProps {
   onToggleSight?: (enabled: boolean, intervalSecs?: number) => void;
   onAskAboutScreen: (prompt?: string) => void;
   onBuildDeck: () => void;
+  onOpenLesson?: (explainerId: string) => void;
   initialMode?: 'receive' | 'send';
 }
 
@@ -496,10 +497,9 @@ export function CastStage(props: CastStageProps) {
     props.onAskAboutScreen(t('cast.askMomentPrompt', { seq, observation }));
   };
 
-  const handleCopyUrl = async () => {
-    if (!status.url) return;
+  const handleCopyUrl = async (url: string) => {
     try {
-      await navigator.clipboard.writeText(status.url);
+      await navigator.clipboard.writeText(url);
       setCopied(true);
       notify(t('cast.urlCopied'));
       if (copiedTimerRef.current !== null) clearTimeout(copiedTimerRef.current);
@@ -873,6 +873,29 @@ export function CastStage(props: CastStageProps) {
               data-live-frame-url={liveFrameBaseUrl}
             />
           </div>
+        ) : status.study ? (
+          <div class="cast-pair-card">
+            <button type="button" class="button ghost cast-target-badge" onClick={() => props.onOpenLesson?.(status.study!.explainerId)}>
+              <span style={{ display: 'flex', transform: 'scaleX(-1)' }}>
+                <Icon name="chevron" size={16} />
+              </span>
+              <h2 dir="auto">{status.study.title}</h2>
+            </button>
+            <div
+              class="cast-qr-large"
+              // Safe: deterministic inline SVG generated locally by src-tauri/src/cast.rs.
+              dangerouslySetInnerHTML={{ __html: status.study.qrSvg }}
+            />
+            <button type="button" class="cast-url-button" title={status.study.url} onClick={() => void handleCopyUrl(status.study!.url)}>
+              <code dir="ltr" class="ellipsis">
+                {status.study.url.replace(/^https?:\/\//, '')}
+              </code>
+              <span class="cast-url-copy-label">
+                <Icon name={copied ? 'check' : 'copy'} size={13} />
+                <span>{t('cast.copyUrl')}</span>
+              </span>
+            </button>
+          </div>
         ) : (
           <div class="cast-pair-card">
             <div class="cast-target-badge">
@@ -894,7 +917,7 @@ export function CastStage(props: CastStageProps) {
                     type="button"
                     class="cast-url-button"
                     title={status.url}
-                    onClick={() => void handleCopyUrl()}
+                    onClick={() => void handleCopyUrl(status.url!)}
                   >
                     <code dir="ltr" class="ellipsis">
                       {shortUrl}
