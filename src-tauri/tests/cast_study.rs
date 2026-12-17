@@ -96,6 +96,10 @@ async fn followers_get_a_sealed_lesson_and_only_the_slide_position() {
     let id = lesson(&host, "tides", LESSON).await;
     let other = lesson(&host, "optics", "<!doctype html><html><body>other</body></html>").await;
 
+    // The presenter's own saved work on the lesson.
+    let saved = json!({ "explainerId": id, "changes": [["notebook", "\"PROGRESS-SECRET\""]] });
+    dispatch_command(&state, "explainer_store_patch", saved).await.expect("store");
+
     let status = dispatch_command(&state, "cast_share_lesson", json!({ "explainerId": id }))
         .await
         .expect("share");
@@ -113,7 +117,7 @@ async fn followers_get_a_sealed_lesson_and_only_the_slide_position() {
     assert_eq!(code, 200);
     assert!(page.contains("content-security-policy: sandbox allow-scripts"));
     assert!(page.contains(&format!("connect-src http://127.0.0.1:{port} ")));
-    for secret in ["NOTE-SECRET", "EXPLAIN-SECRET", "SOLVE-SECRET", r#""answer":0"#] {
+    for secret in ["PROGRESS-SECRET", "NOTE-SECRET", "EXPLAIN-SECRET", "SOLVE-SECRET", r#""answer":0"#] {
         assert!(!page.contains(secret), "{secret} reached the follower");
     }
     // The answers are still there for the kit to mark with.
