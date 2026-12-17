@@ -214,6 +214,7 @@ export const en = {
   'stage.pin': 'Pin',
   'stage.unpin': 'Unpin',
   'stage.shareLive': 'Share live',
+  'stage.stopShare': 'Stop live share',
   'stage.export': 'Export offline lesson',
   'stage.restart': 'Restart lesson',
   'stage.zoomOut': 'Zoom out',

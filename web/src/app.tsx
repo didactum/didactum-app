@@ -343,7 +343,10 @@ function Studio(props: StudioProps) {
     [openExplainer],
   );
 
+  const [shareOpen, setShareOpen] = useState(false);
+
   const closeExplainer = useCallback(() => {
+    setShareOpen(false);
     targetRef.current = null;
     explainerRef.current = null;
     setTarget(null);
@@ -383,6 +386,7 @@ function Studio(props: StudioProps) {
   const applyCastStatus = useCallback((next: CastStatus | null) => {
     setCast(next);
     if (!next?.running) {
+      setShareOpen(false);
       setCastStageOpen(false);
       castStageOpenRef.current = false;
       castWasConnectedRef.current = false;
@@ -1081,6 +1085,9 @@ function Studio(props: StudioProps) {
     }
   }, [viewingCastStage, unreadCoachNotes]);
 
+  // With a lesson on the Stage and a live share, the pill opens the share beside it.
+  const sharePill = mode === 'studio' && target !== null && source === null && Boolean(cast?.study);
+
   const resumeLeft = sideLeft || (reviewScope ? reviewLeft(reviewSession) : 0);
   const resumeReview = () => {
     if (!sideLeft) setSideScope(null);
@@ -1116,8 +1123,9 @@ function Studio(props: StudioProps) {
           <button
             type="button"
             class={`cast-presence-pill ${unreadCoachNotes > 0 ? 'has-notes' : ''}`}
-            onClick={openCastStage}
-            title={t('cast.openStage')}
+            onClick={sharePill ? () => setShareOpen((open) => !open) : openCastStage}
+            aria-expanded={sharePill ? shareOpen : undefined}
+            title={sharePill ? t('stage.shareLive') : t('cast.openStage')}
           >
             <span class="cast-dot" />
             <span>
@@ -1313,10 +1321,10 @@ function Studio(props: StudioProps) {
                     : undefined
                 }
                 onShortcut={(shortcut) => shortcutRef.current(shortcut)}
-                onShared={(status) => {
-                  applyCastStatus(status);
-                  openCastStage();
-                }}
+                study={cast?.running ? cast.study : null}
+                shareOpen={shareOpen}
+                onShareOpen={setShareOpen}
+                onShared={applyCastStatus}
               />
             ) : castStageOpen && cast?.running ? (
               <CastStage

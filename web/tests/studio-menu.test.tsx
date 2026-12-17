@@ -397,6 +397,7 @@ describe('the learning-first shell', () => {
     expect(stage).not.toBeNull();
     expect(stage.classList.contains('live')).toBe(true);
 
+    await click(stage.querySelector<HTMLButtonElement>('.cast-sight-toggle')!);
     // Build Deck explicitly passes castDeckMode: true so non-English prompts trigger deck synthesis.
     const buildDeckBtn = button(/Build Deck/i, stage);
     expect(buildDeckBtn).toBeTruthy();

@@ -2622,7 +2622,7 @@ button.studio-row:hover:not(:disabled) {
   overflow-y: auto;
   overflow-wrap: break-word;
   margin: 0 clamp(10px, 3vw, 16px) 10px;
-  padding: 12px 14px;
+  padding: 6px 10px;
   border-radius: var(--radius-card);
   border: 1px solid var(--line);
   background: var(--card);
@@ -2635,7 +2635,7 @@ button.studio-row:hover:not(:disabled) {
   border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
 }
 
-.cast-sight-head {
+.cast-sight-strip {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2643,11 +2643,46 @@ button.studio-row:hover:not(:disabled) {
   flex-wrap: wrap;
 }
 
-.cast-sight-status-group {
-  display: inline-flex;
+.cast-sight-toggle {
+  display: flex;
+  flex: 1 1 200px;
   align-items: center;
   gap: 8px;
   min-width: 0;
+  text-align: start;
+}
+
+.cast-sight-toggle[aria-expanded='true'] .icon[data-icon='chevron'] {
+  transform: rotate(90deg);
+}
+
+.cast-sight-peek {
+  min-width: 0;
+  font-size: 13px;
+  color: var(--ink);
+}
+
+.cast-sight-panel {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+
+.cast-back .icon[data-icon='chevron'] {
+  transform: scaleX(-1);
+}
+
+[dir='rtl'] .cast-back .icon[data-icon='chevron'] {
+  transform: none;
+}
+
+.share-popover {
+  justify-items: center;
+}
+
+.share-popover .share-stop {
+  justify-self: stretch;
+  justify-content: center;
 }
 
 .cast-sight-badge {
