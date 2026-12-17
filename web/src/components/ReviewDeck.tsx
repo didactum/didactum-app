@@ -1,3 +1,4 @@
+import { coverageKey, useSyllabusCoverage } from '../lib/coverage';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
 import { type MessageKey, t, tn, useLocale } from '../i18n';
@@ -215,6 +216,29 @@ export function reviewLeft({ trap, queue, exam }: Pick<ReviewSession, 'trap' | '
   return queue?.length ?? 0;
 }
 
+/** Syllabus units with no lesson yet, each one click from a lesson request. */
+function UncoveredUnits(props: { subjectName: string; revision: number; onStartLesson: (prompt: string) => void }) {
+  const coverage = useSyllabusCoverage(props.revision);
+  const key = coverageKey(props.subjectName);
+  const units = coverage?.subjects.find((c) => coverageKey(c.name) === key)?.uncovered ?? [];
+  if (!units.length) return null;
+  return (
+    <ul class="unit-launch" aria-label={t('syllabus.title')}>
+      {units.map((unit) => (
+        <li key={unit}>
+          <button
+            type="button"
+            class="button ghost small"
+            onClick={() => props.onStartLesson(t('app.teachTopic', { topic: unit, subject: props.subjectName }))}
+          >
+            {unit}
+          </button>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 export function ReviewDeck(props: {
   subjectSlug?: string;
   topicId?: string;
@@ -224,6 +248,9 @@ export function ReviewDeck(props: {
   /** Hoisted session; the deck keeps its own when none is given. */
   session?: ReviewSession;
   tutorName: string;
+  /** For the syllabus units an empty exam can start lessons on. */
+  subjectName?: string;
+  revision?: number;
   /** Hands the tutor a lesson request; absent when it cannot be sent. */
   onStartLesson?: (prompt: string) => void;
   onExit: () => void;
@@ -720,6 +747,9 @@ export function ReviewDeck(props: {
             <button type="button" class="button primary" onClick={writeExam}>
               {t('exam.write')}
             </button>
+          )}
+          {props.onStartLesson && props.subjectName && !props.topicId && (
+            <UncoveredUnits subjectName={props.subjectName} revision={props.revision ?? 0} onStartLesson={props.onStartLesson} />
           )}
           <button type="button" class={`button ${props.onStartLesson ? '' : 'primary'}`} onClick={props.onExit}>
             {t('trap.done')}

@@ -1208,6 +1208,8 @@ function Studio(props: StudioProps) {
                 {...(reviewing ?? {})}
                 session={sideScope ? sideSession : reviewSession}
                 tutorName={tutorName}
+                subjectName={subjects.find((s) => s.slug === reviewing?.subjectSlug)?.name}
+                revision={revision}
                 onExit={endReview}
                 onOpenExplainer={openExplainer}
                 onAskTutor={askAboutCard}

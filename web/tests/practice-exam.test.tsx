@@ -122,13 +122,19 @@ describe('Practice exam', () => {
     const mount = () =>
       act(() =>
         void render(
-          <ReviewDeck subjectSlug="physics" exam={1} tutorName="Tutor" onStartLesson={onStartLesson} onExit={() => {}} onOpenExplainer={() => {}} onAskTutor={() => {}} onRated={() => {}} />,
+          <ReviewDeck subjectSlug="physics" subjectName="Physics" exam={1} tutorName="Tutor" onStartLesson={onStartLesson} onExit={() => {}} onOpenExplainer={() => {}} onAskTutor={() => {}} onRated={() => {}} />,
           root,
         ),
       );
-    call.mockImplementation(async () => []);
+    call.mockImplementation(async (cmd: string) =>
+      cmd === 'get_syllabus_coverage' ? { unitCount: 2, coveredCount: 1, subjects: [{ name: 'Physics', units: ['Waves', 'Optics'], uncovered: ['Optics'] }] } : [],
+    );
     await mount();
     await flush();
+    await flush();
+    await click('Optics');
+    expect(onStartLesson.mock.calls[0]![0]).toContain('Optics');
+    onStartLesson.mockReset();
     await click('Write exam questions');
     expect(onStartLesson).toHaveBeenCalledTimes(1);
 
