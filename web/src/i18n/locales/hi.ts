@@ -205,6 +205,8 @@ export const hi: Messages = {
   'library.pulseDue': '{n} बाकी',
   'library.pulseMastery': '{value}% महारत',
   'library.pulseNext': 'अगला: {topic}',
+  'library.practice': 'अभ्यास करें',
+  'library.nextUnits': 'अगली बाकी इकाइयाँ ({n})',
   'library.studiedWhen': 'अध्ययन {when}',
 
   'stage.label': 'पाठ कैनवास',

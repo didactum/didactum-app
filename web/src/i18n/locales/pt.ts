@@ -205,6 +205,8 @@ export const pt: Messages = {
   'library.pulseDue': '{n} para revisar',
   'library.pulseMastery': '{value}% domínio',
   'library.pulseNext': 'Próximo: {topic}',
+  'library.practice': 'Praticar',
+  'library.nextUnits': 'Próximas unidades por estudar ({n})',
   'library.studiedWhen': 'Estudado {when}',
 
   'stage.label': 'Tela da aula',

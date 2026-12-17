@@ -205,6 +205,8 @@ export const fr: Messages = {
   'library.pulseDue': '{n} à réviser',
   'library.pulseMastery': '{value}% de maîtrise',
   'library.pulseNext': 'Suivant : {topic}',
+  'library.practice': 'S’entraîner',
+  'library.nextUnits': 'Prochaines unités à couvrir ({n})',
   'library.studiedWhen': 'Étudié {when}',
 
   'stage.label': 'Espace de la leçon',

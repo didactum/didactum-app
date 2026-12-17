@@ -205,6 +205,8 @@ export const id: Messages = {
   'library.pulseDue': '{n} jatuh tempo',
   'library.pulseMastery': '{value}% penguasaan',
   'library.pulseNext': 'Berikutnya: {topic}',
+  'library.practice': 'Latihan',
+  'library.nextUnits': 'Unit berikutnya yang belum dipelajari ({n})',
   'library.studiedWhen': 'Dipelajari {when}',
 
   'stage.label': 'Kanvas pelajaran',

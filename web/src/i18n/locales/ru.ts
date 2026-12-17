@@ -207,6 +207,8 @@ export const ru: Messages = {
   'library.pulseDue': '{n} к повторению',
   'library.pulseMastery': 'Освоение {value}%',
   'library.pulseNext': 'Далее: {topic}',
+  'library.practice': 'Тренироваться',
+  'library.nextUnits': 'Следующие непройденные разделы ({n})',
   'library.studiedWhen': 'Изучено {when}',
 
   'stage.label': 'Поле урока',

@@ -205,6 +205,8 @@ export const ko: Messages = {
   'library.pulseDue': '복습 예정 {n}',
   'library.pulseMastery': '숙련도 {value}%',
   'library.pulseNext': '다음: {topic}',
+  'library.practice': '연습',
+  'library.nextUnits': '다음 미학습 단원 ({n})',
   'library.studiedWhen': '학습 {when}',
 
   'stage.label': '수업 캔버스',
