@@ -5146,7 +5146,7 @@ mod tests {
         let orphan = dir.join("cast-00002-orphan.jpg");
         std::fs::write(&kept, b"k").unwrap();
         std::fs::write(&orphan, b"o").unwrap();
-        assert_eq!(super::sweep_orphan_snapshots(&dir, &[kept.clone()]), 1);
+        assert_eq!(super::sweep_orphan_snapshots(&dir, std::slice::from_ref(&kept)), 1);
         assert!(kept.exists() && !orphan.exists());
     }
 
