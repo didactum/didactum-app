@@ -107,6 +107,21 @@ function Row(props: {
   );
 }
 
+const MCP_CLIENT_CONFIG = JSON.stringify(
+  { mcpServers: { didactum: { command: '/Applications/Didactum.app/Contents/MacOS/didactum_mcp' } } },
+  null,
+  2,
+);
+
+async function copyMcpConfig() {
+  try {
+    await navigator.clipboard.writeText(MCP_CLIENT_CONFIG);
+    notify(t('chat.copied'));
+  } catch {
+    notify('Copy failed', 'bad');
+  }
+}
+
 const gigabytes = (value: number) => (value >= 100 ? `${Math.round(value)} GB` : `${value.toFixed(1)} GB`);
 
 function modelLeaf(id: string | null | undefined): string {
@@ -744,6 +759,15 @@ export function StudioMenu(props: StudioMenuProps) {
                   </span>
                 )}
               </Row>
+            )}
+            {!props.locked && (
+              <Row
+                icon="copy"
+                action="copy-mcp"
+                label="Copy MCP config"
+                title="Add your study history to Claude Desktop, Cursor or any MCP client"
+                onClick={then(() => void copyMcpConfig())}
+              />
             )}
             {props.onShare && (
               <Row icon="airdrop" action="share" label={t('nav.share')} title={t('nav.shareTitle')} onClick={then(props.onShare)} />
