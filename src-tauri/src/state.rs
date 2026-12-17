@@ -233,7 +233,7 @@ impl AppEvent {
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     pub theme: String,
-    #[serde(default = "default_skin")]
+    #[serde(default = "protocol::markup::default_skin")]
     pub skin: String,
     pub offline_mode: bool,
     pub active_model: Option<String>,
@@ -268,10 +268,6 @@ pub struct AppSettings {
     pub omlx_api_key_set: bool,
 }
 
-fn default_skin() -> String {
-    "classic".to_string()
-}
-
 fn default_true() -> bool {
     true
 }
@@ -291,8 +287,8 @@ fn default_claude_model() -> Option<String> {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            theme: "light".to_string(),
-            skin: default_skin(),
+            theme: protocol::markup::DEFAULT_THEME.to_string(),
+            skin: protocol::markup::default_skin(),
             offline_mode: true,
             active_model: None,
             onboarding_completed: false,
@@ -1032,14 +1028,14 @@ impl AppState {
         let defaults = AppSettings::default();
         let theme = self
             .get_setting("theme")?
-            .and_then(|v| v.as_str().map(str::to_string))
-            .filter(|t| matches!(t.as_str(), "light" | "dark" | "system"))
+            .and_then(|v| v.as_str().and_then(protocol::markup::validate_theme))
+            .map(str::to_string)
             .unwrap_or(defaults.theme);
 
         let skin = self
             .get_setting("skin")?
-            .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
-            .filter(|s| matches!(s.as_str(), "classic" | "modern" | "minimalist"))
+            .and_then(|v| v.as_str().and_then(protocol::markup::validate_skin))
+            .map(str::to_string)
             .unwrap_or(defaults.skin);
 
         let offline_mode = self
@@ -1204,10 +1200,10 @@ impl AppState {
         let theme = settings
             .as_ref()
             .map(|s| s.theme.clone())
-            .unwrap_or_else(|| "light".to_string());
+            .unwrap_or_else(|| protocol::markup::DEFAULT_THEME.to_string());
         let skin = settings
             .map(|s| s.skin)
-            .unwrap_or_else(|| "classic".to_string());
+            .unwrap_or_else(protocol::markup::default_skin);
         let mut map = self
             .showing_tokens
             .lock()

@@ -4,7 +4,7 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use protocol::markup::{
     comment_end, decode_entities, element_end, find_tag_end, is_void_element, parse_attrs,
-    parse_start_tag, raw_element_bounds, Attr,
+    parse_start_tag, push_start_tag, raw_element_bounds, Attr, HtmlDocument,
 };
 use protocol::quiz::{normalize_question, quiz_items, QuizQuestion};
 use serde::{Deserialize, Serialize};
@@ -152,27 +152,11 @@ fn seal_quiz(attrs: &[Attr], inner: &str) -> String {
     STANDARD.encode(serde_json::Value::Array(questions).to_string())
 }
 
-fn push_start_tag(out: &mut String, name: &str, attrs: &[Attr]) {
-    out.push('<');
-    out.push_str(name);
-    for attr in attrs {
-        out.push(' ');
-        out.push_str(&attr.name);
-        if let Some(value) = &attr.value {
-            out.push_str("=\"");
-            out.push_str(&value.replace('"', "&quot;"));
-            out.push('"');
-        }
-    }
-    out.push('>');
-}
-
 /// Adds the unsealing script to an exported page, ahead of the kit.
 pub fn with_unseal(exported: &str) -> String {
-    match exported.find("<script data-didactum-offline>") {
-        Some(at) => format!("{}{UNSEAL}{}", &exported[..at], &exported[at..]),
-        None => exported.to_string(),
-    }
+    let mut doc = HtmlDocument::from_html(exported);
+    doc.insert_before_script_attr("data-didactum-offline", UNSEAL);
+    doc.into_html()
 }
 
 /// The page served to a follower: it may talk to `host` (this server) and nothing else.
@@ -182,12 +166,9 @@ pub fn live_page(share: &StudyShare, host: &str) -> Option<String> {
     if host.is_empty() || !host.chars().all(plain) {
         return None;
     }
-    let page = share.page.replacen(
-        "connect-src 'none'",
-        &format!("connect-src http://{host} https://{host}"),
-        1,
-    );
+    let mut doc = HtmlDocument::from_html(&share.page);
+    doc.rewrite_csp_connect_src(&format!("http://{host} https://{host}"));
     let follow = FOLLOW.replace("__REVISION__", &share.revision.to_string());
-    let at = page.rfind("</body>").unwrap_or(page.len());
-    Some(format!("{}{follow}{}", &page[..at], &page[at..]))
+    doc.append_to_body(&follow);
+    Some(doc.into_html())
 }
