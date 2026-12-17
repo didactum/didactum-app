@@ -205,6 +205,8 @@ export const ja: Messages = {
   'library.pulseDue': '復習待ち {n}',
   'library.pulseMastery': '習熟度 {value}%',
   'library.pulseNext': '次: {topic}',
+  'library.practice': '練習',
+  'library.nextUnits': '次の未学習単元（{n}）',
   'library.studiedWhen': '学習 {when}',
 
   'stage.label': 'レッスンキャンバス',

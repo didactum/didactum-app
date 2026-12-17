@@ -205,6 +205,8 @@ export const zhHans: Messages = {
   'library.pulseDue': '{n} 待复习',
   'library.pulseMastery': '{value}% 掌握度',
   'library.pulseNext': '下一个：{topic}',
+  'library.practice': '练习',
+  'library.nextUnits': '待学单元（{n}）',
   'library.studiedWhen': '上次学习 {when}',
 
   'stage.label': '课程画布',

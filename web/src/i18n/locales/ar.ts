@@ -207,6 +207,8 @@ export const ar: Messages = {
   'library.pulseDue': '{n} مستحق',
   'library.pulseMastery': 'إتقان ‎{value}%',
   'library.pulseNext': 'التالي: {topic}',
+  'library.practice': 'تدرّب',
+  'library.nextUnits': 'الوحدات التالية غير المغطاة ({n})',
   'library.studiedWhen': 'تمت دراسته {when}',
 
   'stage.label': 'مساحة الدرس',

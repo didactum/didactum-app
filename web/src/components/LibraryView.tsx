@@ -8,8 +8,8 @@ import { Icon } from './Icons';
 import { type LibraryFilter, subjectColor } from './NavRail';
 import { EmptyState, MasteryRing, notify, SubjectPill } from './ui';
 
-/** One bar for what the shelf holds: each tab is a library view. */
-const KIND_TABS: [LibraryFilter['view'], MessageKey][] = [
+/** What the shelf holds: each option is a library view. */
+const KIND_VIEW_OPTIONS: [LibraryFilter['view'], MessageKey][] = [
   ['all', 'library.all'],
   ['lesson', 'nav.lessons'],
   ['quiz', 'nav.quizzes'],
@@ -50,8 +50,30 @@ function titleFor(filter: LibraryFilter, subjects: Subject[]): string {
   return t(titles[filter.view] ?? 'library.yours');
 }
 
+/** A topic's (or topicless subject's) first lesson carries its quizzes and decks; position follows the best-sorted member. */
+function cluster(items: ExplainerSummary[]): { item: ExplainerSummary; companions: ExplainerSummary[] }[] {
+  const shelf = (item: ExplainerSummary) => item.topicId ?? item.subjectId;
+  const isCompanion = (item: ExplainerSummary) => item.kind === 'quiz' || item.kind === 'flashcards';
+  const leads = new Map<string, ExplainerSummary>();
+  for (const item of items) {
+    const key = shelf(item);
+    if (key && item.kind === 'lesson' && !leads.has(key)) leads.set(key, item);
+  }
+  const leadOf = (item: ExplainerSummary) => (isCompanion(item) ? (leads.get(shelf(item) ?? '') ?? item) : item);
+  const groups = new Map<ExplainerSummary, ExplainerSummary[]>();
+  for (const item of items) {
+    const lead = leadOf(item);
+    const companions = groups.get(lead) ?? [];
+    if (lead !== item) companions.push(item);
+    groups.set(lead, companions);
+  }
+  return [...groups].map(([item, companions]) => ({ item, companions }));
+}
+
 function Card({
   item,
+  companions,
+  showTopic,
   showKind,
   pinning,
   onOpen,
@@ -61,6 +83,8 @@ function Card({
 }: {
   fading: boolean;
   item: ExplainerSummary;
+  companions: ExplainerSummary[];
+  showTopic: boolean;
   showKind: boolean;
   pinning: boolean;
   onOpen: (id: string) => void;
@@ -71,7 +95,9 @@ function Card({
     <li>
       <article class="card" onClick={() => onOpen(item.id)}>
         <div class="card-top">
-          <SubjectPill name={item.topicName ?? item.subjectName} color={item.subjectColor && subjectColor(item.subjectColor)} />
+          {showTopic && (
+            <SubjectPill name={item.topicName ?? item.subjectName} color={item.subjectColor && subjectColor(item.subjectColor)} />
+          )}
           <button
             type="button"
             class="icon-button card-pin-btn"
@@ -101,6 +127,45 @@ function Card({
           </button>
         </h2>
         {item.summary && <span class="card-summary" dir="auto">{item.summary}</span>}
+        {companions.length > 0 && (
+          <ul class="card-companions">
+            {companions.map((companion) => {
+              const deck = companion.kind === 'flashcards';
+              const alone = companions.filter((c) => c.kind === companion.kind).length === 1;
+              const verb = t(deck ? 'library.practice' : 'kind.quiz');
+              return (
+                <li key={companion.id}>
+                  <button
+                    type="button"
+                    class="button small"
+                    title={companion.title}
+                    aria-label={`${verb}: ${companion.title}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (deck && companion.dueCards > 0) onReview(companion.id);
+                      else onOpen(companion.id);
+                    }}
+                  >
+                    <Icon name={companion.kind} size={13} />
+                    <span dir="auto">{alone ? verb : companion.title}</span>
+                  </button>
+                  {companion.dueCards > 0 && (
+                    <button
+                      type="button"
+                      class="badge due"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onReview(companion.id);
+                      }}
+                    >
+                      {t('nav.cardsDue', { cards: tn('count.card', companion.dueCards) })}
+                    </button>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        )}
         <div class="card-foot">
           {item.dueCards > 0 && (
             <button
@@ -231,6 +296,12 @@ export function LibraryView(props: {
         )[0]!
       : null;
 
+  const isFadingItem = (item: ExplainerSummary) => isFading(recall[item.id], missed.has(item.id));
+  const clusters = filter.view === 'all' ? cluster(shown) : shown.map((item) => ({ item, companions: [] }));
+  // Coverage counts a whole subject, so a single topic's shelf leaves it out.
+  const showCoverage = shown.length > 0 && !filter.topicId && coverTotal > 0;
+  const coverageText = t('syllabus.coverage', { covered: coverCovered, total: coverTotal });
+
   const togglePin = async (item: ExplainerSummary) => {
     if (pinningId === item.id) return;
     setPinningId(item.id);
@@ -293,12 +364,16 @@ export function LibraryView(props: {
                 ) : (
                   <span class="pulse-stat">{t('library.pulseMastery', { value: avgMastery })}</span>
                 )}
-                {coverTotal > 0 && (
+                {showCoverage && (
                   <>
                     <span class="pulse-sep" aria-hidden="true">·</span>
-                    <span class="pulse-stat pulse-coverage">
-                      {t('syllabus.coverage', { covered: coverCovered, total: coverTotal })}
-                    </span>
+                    {props.onSyllabus ? (
+                      <button type="button" class="pulse-link pulse-coverage" onClick={props.onSyllabus}>
+                        {coverageText}
+                      </button>
+                    ) : (
+                      <span class="pulse-stat pulse-coverage">{coverageText}</span>
+                    )}
                   </>
                 )}
                 {trapCount > 0 && (
@@ -330,7 +405,7 @@ export function LibraryView(props: {
             )}
           </div>
           <div class="panel-actions">
-            {props.onSyllabus && (
+            {props.onSyllabus && !showCoverage && !filter.topicId && (
               <button type="button" class="button ghost" onClick={props.onSyllabus}>
                 <Icon name="library" />
                 {t('syllabus.title')}
@@ -346,51 +421,57 @@ export function LibraryView(props: {
                 {t('library.exam')}
               </button>
             )}
-            {due > 0 && (
-              <button type="button" class="button primary" onClick={() => props.onReview({ subjectSlug: subject?.slug, topicId: filter.topicId })}>
-                <Icon name="flashcards" />
-                {t('library.review', { cards: tn('count.card', due) })}
-              </button>
-            )}
           </div>
         </div>
         <div class="filter-bar">
-          <div class="segmented" role="group" aria-label={t('library.kind')}>
-            {KIND_TABS.map(([view, label]) => (
-              <button
-                key={view}
-                type="button"
-                aria-pressed={filter.view === view}
-                onClick={() => props.onFilter({ view, subjectId: filter.subjectId, topicId: filter.topicId })}
-              >
+          <select
+            aria-label={t('library.kind')}
+            value={filter.view}
+            onChange={(e) =>
+              props.onFilter({
+                view: e.currentTarget.value as LibraryFilter['view'],
+                subjectId: filter.subjectId,
+                topicId: filter.topicId,
+              })
+            }
+          >
+            {KIND_VIEW_OPTIONS.map(([view, label]) => (
+              <option key={view} value={view}>
                 {t(label)}
-              </button>
+              </option>
             ))}
-          </div>
-          <div class="segmented sort" role="group" aria-label={t('library.sortBy')}>
+            {filter.view === 'pinned' && <option value="pinned">{t('nav.pinned')}</option>}
+          </select>
+          <select aria-label={t('library.sortBy')} value={sort} onChange={(e) => setSort(e.currentTarget.value as LibrarySort)}>
             {SORTS.map(([value, label]) => (
-              <button key={value} type="button" aria-pressed={sort === value} onClick={() => setSort(value)}>
+              <option key={value} value={value}>
                 {t(label)}
-              </button>
+              </option>
             ))}
-          </div>
+          </select>
         </div>
       </header>
 
       {uncoveredUnits.length > 0 && subject && (
-        <ul class="unit-launch" aria-label={t('syllabus.title')}>
-          {uncoveredUnits.map((unit) => (
-            <li key={unit}>
-              <button
-                type="button"
-                class="button ghost small"
-                onClick={() => props.onStartLesson(t('app.teachTopic', { topic: unit, subject: subject.name }))}
-              >
-                {unit}
-              </button>
-            </li>
-          ))}
-        </ul>
+        <details key={subject.id} class="unit-launch">
+          <summary>
+            <Icon name="chevron" size={12} />
+            {t('library.nextUnits', { n: uncoveredUnits.length })}
+          </summary>
+          <ul aria-label={t('syllabus.title')}>
+            {uncoveredUnits.map((unit) => (
+              <li key={unit}>
+                <button
+                  type="button"
+                  class="button ghost small"
+                  onClick={() => props.onStartLesson(t('app.teachTopic', { topic: unit, subject: subject.name }))}
+                >
+                  {unit}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </details>
       )}
 
       {error ? (
@@ -421,13 +502,15 @@ export function LibraryView(props: {
         </EmptyState>
       ) : (
         <ul class="card-grid">
-          {shown.map((item) => (
+          {clusters.map(({ item, companions }) => (
             <Card
               key={item.id}
               item={item}
+              companions={companions}
+              showTopic={!filter.topicId}
               showKind={!fixedKind}
               pinning={pinningId === item.id}
-              fading={isFading(recall[item.id], missed.has(item.id))}
+              fading={[item, ...companions].some(isFadingItem)}
               onOpen={props.onOpen}
               onReview={(explainerId) => props.onReview({ explainerId })}
               onTogglePin={(it) => void togglePin(it)}
