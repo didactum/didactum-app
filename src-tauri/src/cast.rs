@@ -6693,6 +6693,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mode_file = dir.join("dnssd-mode");
         let pid_file = dir.join("dnssd-airplay.pid");
+        let crash_log = dir.join("dnssd-crash.log");
         std::fs::write(&mode_file, "stay").unwrap();
 
         // Point sidecar override to a missing path so AirPlay uses Photo Bonjour (dns-sd) directly.
@@ -6701,7 +6702,7 @@ mod tests {
         let dnssd_script = format!(
             "#!/bin/sh\n\
              MODE=$(cat \"{mode}\" 2>/dev/null || echo stay)\n\
-             if [ \"$MODE\" = \"crash\" ]; then exit 1; fi\n\
+             if [ \"$MODE\" = \"crash\" ]; then echo \"CRASH\" >> \"{crash}\"; exit 1; fi\n\
              case \"$*\" in\n\
                *_airplay._tcp*) echo \"$$\" > \"{pid}\" ;;\n\
              esac\n\
@@ -6709,6 +6710,7 @@ mod tests {
              /bin/sleep 30 & SPID=$!\n\
              wait \"$SPID\"\n",
             mode = mode_file.display(),
+            crash = crash_log.display(),
             pid = pid_file.display(),
         );
         std::fs::write(&mock_dnssd, dnssd_script).unwrap();
@@ -6756,11 +6758,32 @@ mod tests {
                     }
                 }
             }
-            if emitted_false && !receiver.status().airplay_ready {
+            let crashes = std::fs::read_to_string(&crash_log)
+                .unwrap_or_default()
+                .lines()
+                .count();
+            if emitted_false && crashes >= (MAX_DNSSD_RESTART_ATTEMPTS as usize) * 2 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        while let Ok(ev) = rx.try_recv() {
+            if let AppEvent::CastStatus(st) = ev {
+                if !st.airplay_ready {
+                    emitted_false = true;
+                }
+            }
+        }
+        let crashes = std::fs::read_to_string(&crash_log)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(
+            crashes,
+            (MAX_DNSSD_RESTART_ATTEMPTS as usize) * 2,
+            "dns-sd restarts must stop at bounded MAX_DNSSD_RESTART_ATTEMPTS"
+        );
         assert!(
             emitted_false && !receiver.status().airplay_ready,
             "persistent dns-sd failure must update airplay_ready=false and emit CastStatus within 5s"
