@@ -173,16 +173,9 @@ interface Question {
 function firstText(raw: any, keys: readonly string[]): string | undefined {
   for (const key of keys) {
     const v = raw?.[key];
-    if (typeof v === 'number') return String(v);
-    if (typeof v === 'string' && v.trim()) return v.trim();
+    const t = typeof v === 'string' || typeof v === 'number' ? String(v).trim() : '';
+    if (t) return t;
   }
-  return undefined;
-}
-
-/** An option is a string, a number, or an object carrying its text. */
-function optionText(raw: any): string {
-  if (raw && typeof raw === 'object') return firstText(raw, ['text', 'label', 'value', 'option', 'content', 'choice']) ?? '';
-  return raw === null || raw === undefined ? '' : String(raw).trim();
 }
 
 /** The index an `answer`-ish value points at: a 0-based number, option text, or a letter. */
@@ -190,41 +183,20 @@ function answerIndex(raw: unknown, options: string[]): number {
   if (typeof raw === 'number') return raw;
   const wanted = String(raw ?? '').trim();
   const byText = options.findIndex((o) => o.toLowerCase() === wanted.toLowerCase());
-  return byText >= 0
-    ? byText
-    : /^\d+$/.test(wanted)
-      ? +wanted
-      : /^[A-Za-z]$/.test(wanted)
-        ? wanted.toUpperCase().charCodeAt(0) - 65
-        : -1;
+  return byText >= 0 ? byText : /^\d+$/.test(wanted) ? +wanted : /^[A-Za-z]$/.test(wanted) ? wanted.toUpperCase().charCodeAt(0) - 65 : -1;
 }
 
-const ANSWER_KEYS = ['answer', 'correctIndex', 'correct_index', 'correct', 'correctAnswer', 'correct_answer', 'answerIndex'];
-
 function toQuestion(raw: any, index: number): Question {
-  const rawOptions = ['options', 'choices', 'answers'].map((k) => raw?.[k]).find(isArr);
-  const options: string[] = [];
-  let flagged = -1;
-  for (const o of rawOptions ?? []) {
-    const t = optionText(o);
-    if (!t) continue;
-    if (o?.correct === true || o?.isCorrect === true) flagged = options.length;
-    options.push(t);
-  }
+  const rawOptions = raw?.options ?? raw?.choices ?? raw?.answers;
+  const options = isArr(rawOptions) ? rawOptions.map((o) => firstText(o, ['text', 'label', 'value']) ?? String(o)) : [];
   const prompt = firstText(raw, ['q', 'prompt', 'question', 'text']);
-  const key = ANSWER_KEYS.find((k) => raw?.[k] !== undefined);
+  const key = ['answer', 'correctIndex', 'correct_index', 'correct', 'correctAnswer'].find((k) => raw?.[k] !== undefined);
   let answer = key ? answerIndex(raw[key], options) : -1;
-  if (!options[answer]) answer = flagged;
+  if (!options[answer]) answer = (rawOptions ?? []).findIndex((o: any) => o?.correct === true || o?.isCorrect === true);
   if (!prompt || options.length < 2 || !options[answer]) {
     throw new Error(`question ${index + 1} needs q, options and a matching answer`);
   }
-  return {
-    q: prompt,
-    options,
-    answer,
-    explanation: firstText(raw, ['explanation', 'rationale', 'why']) ?? '',
-    concept: firstText(raw, ['concept', 'topic', 'tag']) ?? '',
-  };
+  return { q: prompt, options, answer, explanation: firstText(raw, ['explanation', 'why']) ?? '', concept: firstText(raw, ['concept', 'topic']) ?? '' };
 }
 
 /** `<question>` with `<choice>` children, for pages that wrote markup instead of JSON. */
