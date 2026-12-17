@@ -89,7 +89,7 @@ const localMessage = (conversationId: string, role: string, content: string, ext
 });
 
 /** `tutorName` is only copy (`Qwen4 is still answering`); it never reaches the backend. */
-export function useChat(_tutorName = t('ai.tutor')) {
+export function useChat(_tutorName = t('ai.tutor'), aiReady = true) {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Record<string, ChatMessage[]>>({});
@@ -107,6 +107,8 @@ export function useChat(_tutorName = t('ai.tutor')) {
   const settling = useRef(new Set<string>());
   activeRef.current = activeId;
   queuedRef.current = queued;
+  const aiReadyRef = useRef(aiReady);
+  aiReadyRef.current = aiReady;
   // Deltas arrive 60-150+ times a second; they render once per frame, never one by one.
   const pendingDeltas = useRef(new Map<string, PendingDeltas>());
   /** Conversations whose turn was dropped (done, stopped, deleted): a late delta must not reopen one. */
@@ -219,6 +221,12 @@ export function useChat(_tutorName = t('ai.tutor')) {
     });
     return true;
   }, []);
+
+  // The tutor turning ready sends whatever was staged while it was down.
+  useEffect(() => {
+    const id = activeRef.current;
+    if (aiReady && id && !turnActive(turnsRef.current[id])) flushQueued(id);
+  }, [aiReady, flushQueued, activeId]);
 
   const select = useCallback(
     async (id: string | null) => {
@@ -354,7 +362,8 @@ export function useChat(_tutorName = t('ai.tutor')) {
           return;
         }
       }
-      if (turnActive(turnsRef.current[id])) {
+      // With no tutor running a question waits in the queued chip and goes out the moment one is ready.
+      if (!aiReadyRef.current || turnActive(turnsRef.current[id])) {
         const next: QueuedFollowUp = {
           conversationId: id,
           text: content,

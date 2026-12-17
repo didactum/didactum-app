@@ -136,6 +136,8 @@ export const de: Messages = {
   'chat.omlxKeyHint': 'Trage deinen API-Schlüssel unter Einstellungen → KI auf dem Gerät ein.',
   'chat.aiDown': 'Die lokale KI läuft nicht. Deine Bibliothek funktioniert weiterhin offline.',
   'chat.setUp': 'Einrichten',
+  'chat.setUpModel': '{model} einrichten',
+  'chat.settingUp': '{model} wird eingerichtet',
   'chat.asking': 'Frage zu „{title}“',
   'chat.message': 'Nachricht an {tutor}',
   'chat.placeholder': 'Frag etwas oder zieh Folien und Notizen hierher …',

@@ -136,6 +136,8 @@ export const ja: Messages = {
   'chat.omlxKeyHint': '「設定 → オンデバイス AI」で API キーを入力してください。',
   'chat.aiDown': 'ローカル AI が動いていません。ライブラリはオフラインでも使えます。',
   'chat.setUp': '設定する',
+  'chat.setUpModel': '{model} を設定する',
+  'chat.settingUp': '{model} を設定中',
   'chat.asking': '「{title}」について質問中',
   'chat.message': '{tutor} へのメッセージ',
   'chat.placeholder': '質問するか、スライドやノートをドロップ…',

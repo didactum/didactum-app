@@ -234,6 +234,30 @@ export async function activateLocalModel(opts: {
   return { targetId, status: nextStatus ?? null };
 }
 
+/** The catalog model matched to this Mac, or null when none is (the full drawer then decides). */
+export function hardwareModel(models: ModelCatalogItem[] | null | undefined): ModelCatalogItem | null {
+  const matched = (Array.isArray(models) ? models : []).filter((m) => m.recommendedForHost);
+  return matched.find((m) => m.installed) ?? matched[0] ?? null;
+}
+
+/** One tap: install oMLX, fetch and activate the Mac's model, start the server. */
+export async function provisionTutor(opts: {
+  model: ModelCatalogItem;
+  installed: boolean;
+  engines?: Engines | null;
+  onOmlx?: (next: OmlxStatus) => void;
+  onEngines?: (next: Engines) => void;
+}): Promise<OmlxStatus> {
+  if (!opts.installed) {
+    const installed = await call<OmlxStatus>('omlx_install');
+    opts.onOmlx?.(installed);
+  }
+  await activateLocalModel({ modelId: opts.model.id, model: opts.model, engines: opts.engines, onOmlx: opts.onOmlx, onEngines: opts.onEngines });
+  const started = await call<OmlxStatus>('omlx_start');
+  opts.onOmlx?.(started);
+  return started;
+}
+
 /** The selected CLI model's clean name (`Gemini 4 Neon`, `Claude Sonnet`). */
 export function cliLabel(engines: Engines | null): string | null {
   const cli = activeCli(engines);

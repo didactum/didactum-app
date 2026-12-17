@@ -138,6 +138,8 @@ export const ru: Messages = {
   'chat.omlxKeyHint': 'Добавьте ключ API в разделе «Настройки» → «ИИ на устройстве».',
   'chat.aiDown': 'Локальный ИИ не запущен. Библиотека по-прежнему работает офлайн.',
   'chat.setUp': 'Настроить',
+  'chat.setUpModel': 'Настроить {model}',
+  'chat.settingUp': 'Настройка {model}',
   'chat.asking': 'Вопрос о «{title}»',
   'chat.message': 'Сообщение для {tutor}',
   'chat.placeholder': 'Задайте вопрос или перетащите слайды и конспекты…',

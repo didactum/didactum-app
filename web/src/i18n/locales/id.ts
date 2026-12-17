@@ -136,6 +136,8 @@ export const id: Messages = {
   'chat.omlxKeyHint': 'Tambahkan kunci API di Pengaturan → AI di perangkat.',
   'chat.aiDown': 'AI lokal tidak berjalan. Perpustakaan Anda tetap bisa dipakai secara luring.',
   'chat.setUp': 'Siapkan',
+  'chat.setUpModel': 'Siapkan {model}',
+  'chat.settingUp': 'Menyiapkan {model}',
   'chat.asking': 'Bertanya tentang “{title}”',
   'chat.message': 'Pesan untuk {tutor}',
   'chat.placeholder': 'Bertanya, atau seret slide dan catatan ke sini…',
