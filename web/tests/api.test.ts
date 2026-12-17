@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { call } from '../src/api';
+import { call, EVENTS, subscribeEvents } from '../src/api';
 
 const invoke = vi.hoisted(() => vi.fn(async () => 'from-tauri'));
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
@@ -28,5 +28,25 @@ describe('command transport', () => {
     vi.stubGlobal('window', { __TAURI_INTERNALS__: {} });
     await expect(call('get_explainer', { idOrSlug: 'waves' })).resolves.toBe('from-tauri');
     expect(invoke).toHaveBeenCalledWith('get_explainer', { idOrSlug: 'waves' });
+  });
+});
+
+describe('event bus lag', () => {
+  it('reloads through reconnected when the backend reports dropped events', () => {
+    const listeners = new Map<string, (e: unknown) => void>();
+    class FakeSource {
+      onopen: (() => void) | null = null;
+      addEventListener(name: string, fn: (e: unknown) => void) {
+        listeners.set(name, fn);
+      }
+      close() {}
+    }
+    vi.stubGlobal('EventSource', FakeSource);
+    const reconnected = vi.fn();
+    const stop = subscribeEvents({ reconnected });
+    listeners.get(EVENTS.resync)?.({ data: '{}' });
+    expect(reconnected).toHaveBeenCalledTimes(1);
+    stop();
+    vi.unstubAllGlobals();
   });
 });

@@ -14,7 +14,7 @@ use tokio::time::timeout;
 
 use crate::commands;
 use crate::mcp_control::{ControlMode, McpControlConfig, McpControlServer};
-use crate::state::{AppState, AppStateConfig};
+use crate::state::{AppEvent, AppState, AppStateConfig};
 
 /// Maximum HTTP request header size (32 KiB).
 const MAX_HEAD_BYTES: usize = 32 * 1024;
@@ -513,7 +513,7 @@ async fn serve_sse(stream: &mut TcpStream, ctx: &Arc<ServerContext>) {
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                    let note = format!(": lagged {n}\n\n");
+                    let note = format!(": lagged {n}\n\n{}", resync_frame());
                     if write_sse_chunk(stream, note.as_bytes()).await.is_err() {
                         break;
                     }
@@ -524,6 +524,12 @@ async fn serve_sse(stream: &mut TcpStream, ctx: &Arc<ServerContext>) {
     }
     let _ = stream.write_all(b"0\r\n\r\n").await;
     let _ = stream.flush().await;
+}
+
+/// The frame that tells a reader which missed events to reload.
+fn resync_frame() -> String {
+    let ev = AppEvent::Resync;
+    format!("event: {}\ndata: {}\n\n", ev.name(), ev.payload())
 }
 
 async fn write_sse_chunk(stream: &mut TcpStream, data: &[u8]) -> std::io::Result<()> {
@@ -667,4 +673,13 @@ fn percent_decode_path(input: &str) -> Option<String> {
         out.push(decoded);
     }
     String::from_utf8(out).ok()
+}
+
+#[cfg(test)]
+mod resync_tests {
+    #[test]
+    fn lag_frame_names_the_resync_event() {
+        let frame = super::resync_frame();
+        assert!(frame.starts_with("event: didactum:resync\n"), "{frame}");
+    }
 }

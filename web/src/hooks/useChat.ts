@@ -176,6 +176,24 @@ export function useChat(_tutorName = t('ai.tutor')) {
     await Promise.all(tasks);
   }, [refreshConversations]);
 
+  /** After dropped events: a turn the backend already finished (reply persisted) is swapped for it. */
+  const resync = useCallback(async () => {
+    await refresh();
+    for (const [id, turn] of Object.entries(turnsRef.current)) {
+      if (!turnActive(turn)) continue;
+      try {
+        const list = await call<ChatMessage[]>('list_messages', { conversationId: id });
+        if (!mountedRef.current || !turnActive(turnsRef.current[id])) continue;
+        if (list[list.length - 1]?.role === 'assistant') {
+          setMessages((all) => ({ ...all, [id]: list }));
+          dropTurn(id);
+        }
+      } catch {
+        // The streamed turn stays on screen.
+      }
+    }
+  }, [refresh, dropTurn]);
+
   useEffect(() => void refreshConversations(), [refreshConversations]);
 
   const clearQueued = useCallback((onlyForId?: string) => {
@@ -537,6 +555,7 @@ export function useChat(_tutorName = t('ai.tutor')) {
     remove,
     handleEvent,
     refresh,
+    resync,
     refreshConversations,
   };
 }

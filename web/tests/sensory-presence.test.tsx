@@ -398,6 +398,7 @@ describe('SensoryPresence UI', () => {
       stop: async () => {},
       handleEvent: () => null,
       refresh: async () => {},
+      resync: async () => {},
       refreshConversations: async () => {},
     };
 

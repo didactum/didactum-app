@@ -54,15 +54,96 @@ struct RenderedPages {
     in_flight: HashMap<PageKey, Arc<OnceLock<Rendered>>>,
 }
 
-#[derive(Default)]
+/// Showings kept at once; the least recently resolved one goes first.
+pub const MAX_SHOWINGS: usize = 64;
+/// Open files kept at once.
+pub const MAX_ATTACHMENTS: usize = 32;
+
+/// A map that drops its least recently used entry past `cap`. Reading or writing an entry makes it the
+/// newest, so the showing in front of the learner is never the one evicted.
+struct Lru<V> {
+    cap: usize,
+    tick: u64,
+    map: HashMap<String, (u64, V)>,
+}
+
+impl<V> Lru<V> {
+    fn new(cap: usize) -> Self {
+        Self { cap, tick: 0, map: HashMap::new() }
+    }
+
+    fn next(&mut self) -> u64 {
+        self.tick += 1;
+        self.tick
+    }
+
+    fn insert(&mut self, key: String, value: V) {
+        let tick = self.next();
+        self.map.insert(key, (tick, value));
+        while self.map.len() > self.cap {
+            let Some(oldest) = self
+                .map
+                .iter()
+                .min_by_key(|(_, (t, _))| *t)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.map.remove(&oldest);
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<&V> {
+        let tick = self.next();
+        let entry = self.map.get_mut(key)?;
+        entry.0 = tick;
+        Some(&entry.1)
+    }
+
+    fn get_mut(&mut self, key: &str) -> Option<&mut V> {
+        let tick = self.next();
+        let entry = self.map.get_mut(key)?;
+        entry.0 = tick;
+        Some(&mut entry.1)
+    }
+
+    fn values(&self) -> impl Iterator<Item = &V> {
+        self.map.values().map(|(_, v)| v)
+    }
+
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&V) -> bool) {
+        self.map.retain(|_, (_, v)| keep(v));
+    }
+}
+
+impl<V> Default for Lru<V> {
+    fn default() -> Self {
+        Self::new(usize::MAX)
+    }
+}
+
 pub struct ShowingRegistry {
-    showings: Mutex<HashMap<String, Showing>>,
+    showings: Mutex<Lru<Showing>>,
     /// The learner's language; every page load boots with it. `None` until set.
     locale: Mutex<Option<Locale>>,
     /// Keyed by blob id: reopening a file keeps its token.
-    attachments: Mutex<HashMap<String, AttachmentShowing>>,
+    attachments: Mutex<Lru<AttachmentShowing>>,
     renderer: OnceLock<PageRenderer>,
     rendered: Mutex<RenderedPages>,
+}
+
+impl Default for ShowingRegistry {
+    fn default() -> Self {
+        Self::with_caps(MAX_SHOWINGS, MAX_ATTACHMENTS)
+    }
 }
 
 impl std::fmt::Debug for ShowingRegistry {
@@ -74,6 +155,21 @@ impl std::fmt::Debug for ShowingRegistry {
 impl ShowingRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_caps(showings: usize, attachments: usize) -> Self {
+        Self {
+            showings: Mutex::new(Lru::new(showings)),
+            locale: Mutex::default(),
+            attachments: Mutex::new(Lru::new(attachments)),
+            renderer: OnceLock::new(),
+            rendered: Mutex::default(),
+        }
+    }
+
+    /// Whether this token is still held (the app drops its own bookkeeping for evicted ones).
+    pub fn is_live(&self, token: &str) -> bool {
+        self.lock().map.contains_key(token)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -128,10 +224,13 @@ impl ShowingRegistry {
     }
 
     pub fn resolve_attachment(&self, token: &str) -> Option<AttachmentShowing> {
-        self.lock_attachments()
+        let mut open = self.lock_attachments();
+        let key = open
             .values()
-            .find(|shown| shown.token == token)
-            .cloned()
+            .find(|shown| shown.token == token)?
+            .blob_id
+            .clone();
+        open.get(&key).cloned()
     }
 
     /// Installs the page renderer; the first one stays.
@@ -218,7 +317,7 @@ impl ShowingRegistry {
     pub fn revoke_explainer(&self, explainer_id: &str) -> usize {
         let mut showings = self.lock();
         let before = showings.len();
-        showings.retain(|_, s| s.explainer_id != explainer_id);
+        showings.retain(|s| s.explainer_id != explainer_id);
         before - showings.len()
     }
 
@@ -231,11 +330,11 @@ impl ShowingRegistry {
         count
     }
 
-    fn lock_attachments(&self) -> MutexGuard<'_, HashMap<String, AttachmentShowing>> {
+    fn lock_attachments(&self) -> MutexGuard<'_, Lru<AttachmentShowing>> {
         self.attachments.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, Showing>> {
+    fn lock(&self) -> MutexGuard<'_, Lru<Showing>> {
         self.showings.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -244,4 +343,38 @@ fn new_token() -> String {
     let mut raw = [0u8; TOKEN_BYTES];
     rand::thread_rng().fill_bytes(&mut raw);
     URL_SAFE_NO_PAD.encode(raw)
+}
+
+#[cfg(test)]
+mod lru_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn issue(reg: &ShowingRegistry, n: usize) -> Showing {
+        reg.issue(format!("e{n}"), "s", 1, "light", "classic", json!({}), json!({}))
+    }
+
+    #[test]
+    fn showings_are_bounded_and_the_one_in_use_survives() {
+        let reg = ShowingRegistry::with_caps(3, 2);
+        let open = issue(&reg, 0);
+        for n in 1..10 {
+            assert!(reg.resolve(&open.token).is_some(), "open showing evicted at {n}");
+            issue(&reg, n);
+        }
+        assert!(reg.resolve(&open.token).is_some());
+        assert_eq!(reg.lock().len(), 3);
+    }
+
+    #[test]
+    fn attachments_are_bounded_and_reopening_keeps_the_token() {
+        let reg = ShowingRegistry::with_caps(3, 2);
+        let first = reg.issue_attachment("a", "a.pdf", vec![]);
+        reg.issue_attachment("b", "b.pdf", vec![]);
+        assert_eq!(reg.issue_attachment("a", "a.pdf", vec![]).token, first.token);
+        reg.issue_attachment("c", "c.pdf", vec![]);
+        assert!(reg.attachment("a").is_some());
+        assert!(reg.attachment("b").is_none());
+        assert_eq!(reg.lock_attachments().len(), 2);
+    }
 }

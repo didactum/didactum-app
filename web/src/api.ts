@@ -217,6 +217,7 @@ export const EVENTS = {
   castSightUpdate: `${BRAND.MSG_PREFIX}cast-sight-update`,
   deckCommand: `${BRAND.MSG_PREFIX}deck-command`,
   phoneDropAttached: `${BRAND.MSG_PREFIX}phone-drop-attached`,
+  resync: `${BRAND.MSG_PREFIX}resync`,
 } as const;
 
 /** A native menu pick (`{ action: 'kiosk_toggle' }`) forwarded by the desktop shell. */
@@ -283,6 +284,7 @@ export function subscribeEvents(handlers: EventHandlers): () => void {
     [EVENTS.castSightUpdate, handlers.castSightUpdate],
     [EVENTS.deckCommand, handlers.deckCommand],
     [EVENTS.phoneDropAttached, handlers.phoneDropAttached],
+    [EVENTS.resync, handlers.reconnected && (() => handlers.reconnected?.())],
   ];
 
   if (isTauri()) {
