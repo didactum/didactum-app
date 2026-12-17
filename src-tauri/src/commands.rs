@@ -5167,6 +5167,7 @@ pub async fn export_explainer_html(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn import_flashcard_deck(
     state: State<'_, Arc<AppState>>,
     filename: Option<String>,
