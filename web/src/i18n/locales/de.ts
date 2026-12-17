@@ -732,4 +732,12 @@ export const de: Messages = {
   'exam.dotAnswered': 'Frage {n}, beantwortet',
   'exam.dotOpen': 'Frage {n}, offen',
   'exam.nextOpen': 'Nächste offene Frage',
+  'airdrop.apkg': 'Anki-Stapel',
+  'deck.detectedApkg': 'Anki-Stapel · {file}',
+  'deck.detectedCards': 'Lernkarten-Stapel · {file} ({cards})',
+  'deck.importStudy': 'Importieren & lernen',
+  'deck.attachInstead': 'An Chat anhängen',
+  'deck.imported': '{title} importiert ({cards})',
+  'deck.exportApkg': '.apkg exportieren',
+  'deck.exportTsv': '.tsv exportieren',
 };

@@ -732,4 +732,12 @@ export const ja: Messages = {
   'exam.dotAnswered': '問題{n}、回答済み',
   'exam.dotOpen': '問題{n}、未回答',
   'exam.nextOpen': '次の未回答へ',
+  'airdrop.apkg': 'Anki デッキ',
+  'deck.detectedApkg': 'Anki デッキ · {file}',
+  'deck.detectedCards': 'フラッシュカード · {file} ({cards})',
+  'deck.importStudy': '読み込んで学習',
+  'deck.attachInstead': 'チャットに添付',
+  'deck.imported': '{title} を読み込みました（{cards}）',
+  'deck.exportApkg': '.apkg を書き出す',
+  'deck.exportTsv': '.tsv を書き出す',
 };

@@ -49,6 +49,10 @@ export const FILES = {
       "mime": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
       "kind": "docx"
     },
+    "apkg": {
+      "mime": "application/vnd.anki.apkg",
+      "kind": "deck"
+    },
     "md": {
       "mime": "text/markdown",
       "kind": "text"

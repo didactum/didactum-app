@@ -1,5 +1,6 @@
 pub mod chat;
 pub mod db;
+pub mod decks;
 pub mod error;
 pub mod explainers;
 pub mod export;
@@ -14,6 +15,11 @@ pub mod telemetry;
 
 pub use chat::{AppendMessageInput, SaveAttachmentInput};
 pub use db::DidactumDb;
+pub use decks::{
+    build_apkg_bytes, build_tsv_bytes, parse_apkg_deck, parse_delimited_deck, strip_anki_html,
+    DeckExportFormat, DeckImportFormat, ExportedDeck, ParsedDeck, MAX_APKG_BYTES,
+    MAX_APKG_INFLATED_BYTES, MAX_IMPORTED_CARDS,
+};
 pub use error::DbError;
 pub use explainers::{ConceptGraph, CreateExplainerInput, OrganizeExplainerInput};
 pub use export::{export_standalone_html, ExportAppearance, ExportAssets};

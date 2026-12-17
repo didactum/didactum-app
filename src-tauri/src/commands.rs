@@ -151,6 +151,8 @@ pub async fn dispatch_command(
             to_json(state.db().weakest_prerequisite(req_str(&args, "explainerId")?)?)
         }
         "export_explainer_html" => cmd_export_explainer_html(state, args),
+        "import_flashcard_deck" => cmd_import_flashcard_deck(state, args).await,
+        "export_flashcard_deck" => cmd_export_flashcard_deck(state, args).await,
         "search_library" => cmd_search_library(state, args),
         "explainer_store_patch" => cmd_explainer_store_patch(state, args),
         "explainer_action" => cmd_explainer_action(state, args),
@@ -2273,6 +2275,110 @@ fn cmd_export_explainer_html(state: &Arc<AppState>, args: Value) -> Result<Value
         "filename": filename,
         "html": html,
     }))
+}
+
+async fn cmd_import_flashcard_deck(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let title = opt_str(&args, "title").map(str::to_string);
+    let subject = opt_str(&args, "subject").map(str::to_string);
+    let topic = opt_str(&args, "topic").map(str::to_string);
+
+    let (filename, bytes) = if let Some(raw_path) = opt_str(&args, "path") {
+        let path = std::path::PathBuf::from(raw_path);
+        let received = state.airdrop.get(&path).ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::Forbidden,
+                "Only files Didactum announced as received can be imported this way.",
+            )
+        })?;
+        let source = received.path.clone();
+        let bytes = tokio::task::spawn_blocking(move || {
+            crate::airdrop::classify_with_origin(&source, false)?;
+            std::fs::read(&source).map_err(|e| format!("{}: {e}", source.display()))
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("deck read task failed: {e}")))?
+        .map_err(ApiError::bad_request)?;
+        (sanitize_filename(&received.filename)?, bytes)
+    } else {
+        let filename = sanitize_filename(req_str(&args, "filename")?)?;
+        let bytes = if let Some(b64) = opt_str(&args, "dataBase64") {
+            decode_base64_payload(b64)?
+        } else if let Some(text) = opt_str(&args, "text") {
+            if text.len() > protocol::constants::limits::ATTACHMENT_BYTES as usize {
+                return Err(ApiError::bad_request("flashcard file exceeds size limit"));
+            }
+            text.as_bytes().to_vec()
+        } else {
+            return Err(ApiError::bad_request(
+                "missing field 'dataBase64', 'text', or 'path'",
+            ));
+        };
+        (filename, bytes)
+    };
+
+    let db = state.db();
+    let blobs = state.blobs();
+    let locale = state.showings.locale();
+    let detail = tokio::task::spawn_blocking(move || -> Result<protocol::ExplainerDetail, ApiError> {
+        let detail = db.import_flashcard_deck(
+            &filename,
+            &bytes,
+            title.as_deref(),
+            subject.as_deref(),
+            topic.as_deref(),
+        )?;
+        let cards: Vec<tutor::FlashcardInput> = detail
+            .flashcards
+            .iter()
+            .map(|c| tutor::FlashcardInput {
+                front: c.front.clone(),
+                back: c.back.clone(),
+                hint: c.hint.clone(),
+            })
+            .collect();
+        let html = tutor::sanitize_explainer_html(&tutor::compile_flashcards_html(
+            &detail.summary.title,
+            &cards,
+            locale,
+        ))
+        .html;
+        if let Err(err) = blobs.write_explainer_files(
+            &detail.summary.id,
+            detail.summary.current_version,
+            &[("index.html".to_string(), html.into_bytes())],
+        ) {
+            let _ = db.delete_explainer(&detail.summary.id);
+            return Err(content_error_to_api(err));
+        }
+        Ok(detail)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("deck import task failed: {e}")))??;
+
+    state.announce_lesson(&detail);
+    to_json(detail)
+}
+
+async fn cmd_export_flashcard_deck(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let explainer_id = req_str(&args, "explainerId")?.to_string();
+    let format = db::DeckExportFormat::parse(opt_str(&args, "format").unwrap_or("apkg"))?;
+    let db = state.db();
+    let exported = tokio::task::spawn_blocking(move || db.export_flashcard_deck(&explainer_id, format))
+        .await
+        .map_err(|e| ApiError::internal(format!("deck export task failed: {e}")))??;
+
+    let data_base64 = base64::engine::general_purpose::STANDARD.encode(&exported.bytes);
+    let mut out = json!({
+        "filename": exported.filename,
+        "mimeType": exported.mime_type,
+        "dataBase64": data_base64,
+    });
+    if format == db::DeckExportFormat::Tsv {
+        if let Ok(text) = String::from_utf8(exported.bytes) {
+            out["text"] = Value::String(text);
+        }
+    }
+    Ok(out)
 }
 
 fn explainer_source(state: &Arc<AppState>, explainer_id: &str, version: i64) -> Result<String, ApiError> {
@@ -5056,6 +5162,48 @@ pub async fn export_explainer_html(
         &state,
         "export_explainer_html",
         json!({ "explainerId": explainer_id }),
+    )
+    .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn import_flashcard_deck(
+    state: State<'_, Arc<AppState>>,
+    filename: Option<String>,
+    data_base64: Option<String>,
+    text: Option<String>,
+    path: Option<String>,
+    title: Option<String>,
+    subject: Option<String>,
+    topic: Option<String>,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "import_flashcard_deck",
+        json!({
+            "filename": filename,
+            "dataBase64": data_base64,
+            "text": text,
+            "path": path,
+            "title": title,
+            "subject": subject,
+            "topic": topic,
+        }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn export_flashcard_deck(
+    state: State<'_, Arc<AppState>>,
+    explainer_id: String,
+    format: Option<String>,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "export_flashcard_deck",
+        json!({ "explainerId": explainer_id, "format": format }),
     )
     .await
 }

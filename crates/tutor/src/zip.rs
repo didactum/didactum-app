@@ -1,7 +1,7 @@
 //! The bounded ZIP reader behind `.docx` text extraction and AirDrop title peeks. It parses
 //! records from whatever bytes the caller has read, so a caller with a read budget keeps it.
 
-use std::io::Read;
+use std::io::{Read, Write};
 
 use quick_xml::events::BytesRef;
 
@@ -103,6 +103,123 @@ pub fn inflate(method: u16, data: &[u8], limit: u64) -> Result<Vec<u8>, String> 
     Ok(out)
 }
 
+/// Lists every entry in a ZIP archive from its central directory.
+pub fn list_entries(archive: &[u8]) -> Result<Vec<Entry>, &'static str> {
+    if !archive.starts_with(b"PK\x03\x04") {
+        return Err("missing ZIP signature");
+    }
+    let end = end_record(archive)?;
+    let offset = usize::try_from(end.offset).map_err(|_| "central directory offset overflow")?;
+    let cdir = archive
+        .get(offset..offset.checked_add(end.size).ok_or("central directory size overflow")?)
+        .ok_or("central directory runs past the end of the file")?;
+    central_directory(cdir, end.count)
+}
+
+/// Reads and inflates one ZIP entry, enforcing `budget` against both header and decoded bytes.
+pub fn read_entry_bounded(archive: &[u8], entry: &Entry, budget: u64) -> Result<Vec<u8>, String> {
+    if entry.inflated > budget {
+        return Err(format!("entry '{}' exceeds {} byte limit", entry.name, budget));
+    }
+    let local = usize::try_from(entry.local_offset)
+        .ok()
+        .and_then(|at| archive.get(at..))
+        .ok_or_else(|| "bad local file header".to_string())?;
+    let data = entry_data(local, entry).map_err(str::to_string)?;
+    let out = inflate(entry.method, data, budget)?;
+    if out.len() as u64 > budget {
+        return Err(format!("entry '{}' exceeds {} byte limit", entry.name, budget));
+    }
+    Ok(out)
+}
+
+/// IEEE 802.3 CRC-32 checksum used by ZIP headers.
+pub fn crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Packs `(name, bytes)` entries into a standard 32-bit ZIP archive (stored or deflated).
+pub fn write_zip(entries: &[(&str, &[u8])], deflate: bool) -> Result<Vec<u8>, String> {
+    if entries.len() > usize::from(u16::MAX - 1) {
+        return Err("too many ZIP entries".to_string());
+    }
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (name, data) in entries {
+        let name_bytes = name.as_bytes();
+        let name_len = u16::try_from(name_bytes.len())
+            .map_err(|_| format!("ZIP entry name too long: {name}"))?;
+        let raw_len = u32::try_from(data.len())
+            .map_err(|_| format!("ZIP entry '{name}' exceeds 4 GiB limit"))?;
+        let body = if deflate {
+            let mut enc =
+                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+            enc.write_all(data)
+                .map_err(|e| format!("deflate error in '{name}': {e}"))?;
+            enc.finish()
+                .map_err(|e| format!("deflate error in '{name}': {e}"))?
+        } else {
+            data.to_vec()
+        };
+        let comp_len = u32::try_from(body.len())
+            .map_err(|_| format!("ZIP entry '{name}' compressed size exceeds 4 GiB limit"))?;
+        let offset = u32::try_from(out.len())
+            .map_err(|_| "ZIP archive exceeds 4 GiB limit".to_string())?;
+        let method: u16 = if deflate { 8 } else { 0 };
+        let crc = crc32(data);
+
+        let mut common = Vec::with_capacity(26);
+        common.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        common.extend_from_slice(&0u16.to_le_bytes()); // flags
+        common.extend_from_slice(&method.to_le_bytes());
+        common.extend_from_slice(&0u32.to_le_bytes()); // dos time + date
+        common.extend_from_slice(&crc.to_le_bytes());
+        common.extend_from_slice(&comp_len.to_le_bytes());
+        common.extend_from_slice(&raw_len.to_le_bytes());
+        common.extend_from_slice(&name_len.to_le_bytes());
+        common.extend_from_slice(&0u16.to_le_bytes()); // extra len
+
+        out.extend_from_slice(&LOCAL_SIG.to_le_bytes());
+        out.extend_from_slice(&common);
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(&body);
+
+        central.extend_from_slice(&CDIR_SIG.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        central.extend_from_slice(&common);
+        central.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        central.extend_from_slice(&0u16.to_le_bytes()); // disk start
+        central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        central.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name_bytes);
+    }
+
+    let cdir_offset = u32::try_from(out.len())
+        .map_err(|_| "ZIP archive exceeds 4 GiB limit".to_string())?;
+    let cdir_size = u32::try_from(central.len())
+        .map_err(|_| "ZIP central directory exceeds 4 GiB limit".to_string())?;
+    let count = entries.len() as u16;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&EOCD_SIG.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // disk number
+    out.extend_from_slice(&0u16.to_le_bytes()); // cdir start disk
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cdir_size.to_le_bytes());
+    out.extend_from_slice(&cdir_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+    Ok(out)
+}
+
 /// The character an XML reference such as `&amp;` or `&#8322;` stands for.
 pub fn xml_ref_char(r: &BytesRef<'_>) -> Option<char> {
     match r.resolve_char_ref() {
@@ -115,5 +232,21 @@ pub fn xml_ref_char(r: &BytesRef<'_>) -> Option<char> {
             "apos" => Some('\''),
             _ => None,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_and_bounded_read_round_trips_and_blocks_zip_bombs() {
+        let payload = b"alpha\tbeta\ngamma\tdelta\n".repeat(40);
+        let archive = write_zip(&[("deck.tsv", &payload), ("media", b"{}")], true).unwrap();
+        let entries = list_entries(&archive).unwrap();
+        assert_eq!(entries.len(), 2);
+        let decoded = read_entry_bounded(&archive, &entries[0], payload.len() as u64).unwrap();
+        assert_eq!(decoded, payload);
+        assert!(read_entry_bounded(&archive, &entries[0], (payload.len() - 1) as u64).is_err());
     }
 }

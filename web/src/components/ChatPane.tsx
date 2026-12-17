@@ -1,15 +1,15 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
-import { errorText, recordCastTranscript, startPhoneDrop, stopPhoneDrop } from '../api';
+import { call, errorText, recordCastTranscript, startPhoneDrop, stopPhoneDrop } from '../api';
 import type { Chat } from '../hooks/useChat';
 import { useVoiceInput } from '../hooks/useVoiceInput';
 import { ReadAloud } from './ReadAloud';
-import { ACCEPT } from '../lib/files';
+import { ACCEPT, attachmentProblem, detectDeckCandidate, readFileText, toBase64 } from '../lib/files';
 import { CopyButton, Markdown } from '../lib/markdown';
 import { learnerError } from '../lib/format';
 import { LAB_STARTER_SLUG, SOLVE_STARTER_SLUG } from '../lib/starters';
 import { type LiveTurn, type ToolActivity, turnActive, unsavedWork } from '../lib/stream';
 import { type MessageKey, t, tn, useLocale } from '../i18n';
-import type { AttachmentRecord, ChatMessage, InstallProgress, PhoneDropSession } from '../types';
+import type { AttachmentRecord, ChatMessage, ExplainerDetail, InstallProgress, PhoneDropSession } from '../types';
 import { Icon } from './Icons';
 import { useSourceFocus, useStageFocus } from '../lib/stageFocus';
 import { notify, Progress } from './ui';
@@ -310,6 +310,8 @@ export function ChatPane(props: {
   phoneAttachAllowed?: boolean;
   /** Incremented when a PhoneDrop attachment auto-sends so the QR popover closes immediately. */
   phoneDropCloseSeq?: number;
+  /** Jumps straight into ReviewDeck or Library after importing a dropped `.apkg` / `.tsv` / `.csv` deck. */
+  onImportedDeck?: (deck: ExplainerDetail) => void;
 }) {
   const { chat } = props;
   const locale = useLocale();
@@ -318,6 +320,9 @@ export function ChatPane(props: {
   const [away, setAway] = useState(false);
   const activeExplainer = props.activeExplainer && props.activeExplainer.id !== unlinked ? props.activeExplainer : null;
   const [dragging, setDragging] = useState(false);
+  const [detectedDecks, setDetectedDecks] = useState<
+    { key: string; file: File; format: 'apkg' | 'tsv' | 'csv'; cardCount?: number; importing?: boolean }[]
+  >([]);
   const [attachMenu, setAttachMenu] = useState<'closed' | 'menu' | 'phone'>('closed');
   const [phoneSession, setPhoneSession] = useState<PhoneDropSession | null>(null);
   const attachMenuRef = useRef(attachMenu);
@@ -482,6 +487,64 @@ export function ChatPane(props: {
 
   const empty = chat.messages.length === 0 && !chat.turn;
 
+  const handleIncomingFiles = useCallback(
+    async (files: Iterable<File>) => {
+      const regular: File[] = [];
+      for (const file of files) {
+        if (/\.apkg$/i.test(file.name)) {
+          const problem = attachmentProblem(file);
+          if (problem) {
+            notify(problem, 'bad');
+            continue;
+          }
+          const hit = detectDeckCandidate(file);
+          if (hit) {
+            setDetectedDecks((all) => [...all, { key: crypto.randomUUID(), file, format: hit.format }]);
+            continue;
+          }
+        } else if (/\.(tsv|csv)$/i.test(file.name) && file.size > 0 && file.size <= 2 * 1024 * 1024) {
+          const problem = attachmentProblem(file);
+          if (problem) {
+            notify(problem, 'bad');
+            continue;
+          }
+          try {
+            const text = await readFileText(file);
+            const hit = detectDeckCandidate(file, text);
+            if (hit) {
+              setDetectedDecks((all) => [
+                ...all,
+                { key: crypto.randomUUID(), file, format: hit.format, cardCount: hit.cardCount },
+              ]);
+              continue;
+            }
+          } catch {
+            // Fall back to regular file attachment if reading fails.
+          }
+        }
+        regular.push(file);
+      }
+      if (regular.length > 0) void chat.addFiles(regular);
+    },
+    [chat],
+  );
+
+  const importDetectedDeck = async (item: { key: string; file: File; format: 'apkg' | 'tsv' | 'csv' }) => {
+    setDetectedDecks((all) => all.map((d) => (d.key === item.key ? { ...d, importing: true } : d)));
+    try {
+      const detail = await call<ExplainerDetail>('import_flashcard_deck', {
+        filename: item.file.name,
+        dataBase64: await toBase64(item.file),
+      });
+      setDetectedDecks((all) => all.filter((d) => d.key !== item.key));
+      notify(t('deck.imported', { title: detail.title, cards: tn('count.card', detail.flashcards.length) }));
+      props.onImportedDeck?.(detail);
+    } catch (error) {
+      setDetectedDecks((all) => all.map((d) => (d.key === item.key ? { ...d, importing: false } : d)));
+      notify(errorText(error), 'bad');
+    }
+  };
+
   return (
     <section
       class={`chat ${dragging ? 'dragging' : ''}`}
@@ -495,7 +558,7 @@ export function ChatPane(props: {
       onDrop={(e) => {
         e.preventDefault();
         setDragging(false);
-        if (e.dataTransfer?.files.length) void chat.addFiles(Array.from(e.dataTransfer.files));
+        if (e.dataTransfer?.files.length) void handleIncomingFiles(Array.from(e.dataTransfer.files));
       }}
     >
       <div
@@ -564,6 +627,46 @@ export function ChatPane(props: {
       </div>
 
       <div class="composer-wrap">
+        {detectedDecks.map((deck) => (
+          <div key={deck.key} class="notice setup deck-detect" role="status">
+            <Icon name="flashcards" />
+            <p>
+              {deck.cardCount !== undefined
+                ? t('deck.detectedCards', { file: deck.file.name, cards: tn('count.card', deck.cardCount) })
+                : t('deck.detectedApkg', { file: deck.file.name })}
+            </p>
+            <button
+              type="button"
+              class="button primary small"
+              disabled={deck.importing}
+              onClick={() => void importDetectedDeck(deck)}
+            >
+              {t('deck.importStudy')}
+            </button>
+            {deck.format !== 'apkg' && (
+              <button
+                type="button"
+                class="button ghost small"
+                disabled={deck.importing}
+                onClick={() => {
+                  setDetectedDecks((all) => all.filter((d) => d.key !== deck.key));
+                  void chat.addFiles([deck.file]);
+                }}
+              >
+                {t('deck.attachInstead')}
+              </button>
+            )}
+            <button
+              type="button"
+              class="context-clear"
+              aria-label={t('common.dismiss')}
+              disabled={deck.importing}
+              onClick={() => setDetectedDecks((all) => all.filter((d) => d.key !== deck.key))}
+            >
+              <Icon name="close" size={12} />
+            </button>
+          </div>
+        ))}
         {!props.aiReady &&
           (props.onSetupAi ? (
             <button
@@ -749,7 +852,7 @@ export function ChatPane(props: {
               const files = Array.from(e.clipboardData?.files ?? []);
               if (!files.length) return;
               e.preventDefault();
-              void chat.addFiles(files);
+              void handleIncomingFiles(files);
             }}
           />
           <div class="composer-bar">
@@ -760,7 +863,7 @@ export function ChatPane(props: {
               hidden
               accept={ACCEPT}
               onChange={(e) => {
-                void chat.addFiles(Array.from(e.currentTarget.files ?? []));
+                void handleIncomingFiles(Array.from(e.currentTarget.files ?? []));
                 e.currentTarget.value = '';
               }}
             />

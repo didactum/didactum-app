@@ -3,7 +3,7 @@ import { call, errorText, subscribeEvents } from '../api';
 import { createExplainerHost, type DeckState, type ExplainerHost, type Shortcut, type StageContext } from '../channel';
 import { t, tn } from '../i18n';
 import { learnerError } from '../lib/format';
-import { downloadText } from '../lib/files';
+import { downloadBase64, downloadText } from '../lib/files';
 import { setStageFocus } from '../lib/stageFocus';
 import { reportExplainer } from '../lib/telemetry';
 import type { CastStatus, ExplainerDetail, ExplainerLink, Misconception, Showing, Skin, Subject, Theme } from '../types';
@@ -434,6 +434,21 @@ export function ExplainerStage(props: ExplainerStageProps) {
     }
   };
 
+  const exportDeck = async (format: 'apkg' | 'tsv') => {
+    if (!detail) return;
+    try {
+      const { filename, mimeType, dataBase64 } = await call<{
+        filename: string;
+        mimeType: string;
+        dataBase64: string;
+      }>('export_flashcard_deck', { explainerId: detail.id, format });
+      downloadBase64(filename, dataBase64, mimeType);
+      notify(t('stage.exported', { file: filename }));
+    } catch (reason) {
+      notify(errorText(reason), 'bad');
+    }
+  };
+
   const shownVersion = version ?? detail?.currentVersion;
 
   const sharing = Boolean(props.study && props.shareOpen);
@@ -540,6 +555,28 @@ export function ExplainerStage(props: ExplainerStageProps) {
                   )}
                 </span>
                 <IconButton icon="download" label={t('stage.export')} onClick={() => void exportHtml()} />
+                {(detail.kind === 'flashcards' || detail.flashcards.length > 0) && (
+                  <>
+                    <button
+                      type="button"
+                      class="button ghost small"
+                      aria-label={t('deck.exportApkg')}
+                      title={t('deck.exportApkg')}
+                      onClick={() => void exportDeck('apkg')}
+                    >
+                      .apkg
+                    </button>
+                    <button
+                      type="button"
+                      class="button ghost small"
+                      aria-label={t('deck.exportTsv')}
+                      title={t('deck.exportTsv')}
+                      onClick={() => void exportDeck('tsv')}
+                    >
+                      .tsv
+                    </button>
+                  </>
+                )}
                 <IconButton icon="reload" label={t('stage.restart')} onClick={() => setReload((n) => n + 1)} />
               </span>
               <span class="organize-anchor" ref={trigger}>

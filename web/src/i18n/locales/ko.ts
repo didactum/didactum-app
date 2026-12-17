@@ -732,4 +732,12 @@ export const ko: Messages = {
   'exam.dotAnswered': '{n}번 문제, 답함',
   'exam.dotOpen': '{n}번 문제, 답하지 않음',
   'exam.nextOpen': '다음 미답변 문제',
+  'airdrop.apkg': 'Anki 덱',
+  'deck.detectedApkg': 'Anki 덱 · {file}',
+  'deck.detectedCards': '플래시카드 덱 · {file} ({cards})',
+  'deck.importStudy': '가져와서 학습',
+  'deck.attachInstead': '채팅에 첨부',
+  'deck.imported': '{title} 가져옴 ({cards})',
+  'deck.exportApkg': '.apkg 내보내기',
+  'deck.exportTsv': '.tsv 내보내기',
 };

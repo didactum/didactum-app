@@ -733,6 +733,14 @@ export const en = {
   'exam.dotAnswered': 'Question {n}, answered',
   'exam.dotOpen': 'Question {n}, not answered',
   'exam.nextOpen': 'Next unanswered',
+  'airdrop.apkg': 'Anki deck',
+  'deck.detectedApkg': 'Anki deck · {file}',
+  'deck.detectedCards': 'Flashcard deck · {file} ({cards})',
+  'deck.importStudy': 'Import & Study',
+  'deck.attachInstead': 'Attach to chat',
+  'deck.imported': 'Imported {title} ({cards})',
+  'deck.exportApkg': 'Export .apkg',
+  'deck.exportTsv': 'Export .tsv',
 } as const;
 
 export type MessageKey = keyof typeof en;
