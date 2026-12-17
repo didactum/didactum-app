@@ -224,6 +224,8 @@ export function ReviewDeck(props: {
   /** Hoisted session; the deck keeps its own when none is given. */
   session?: ReviewSession;
   tutorName: string;
+  /** Hands the tutor a lesson request; absent when it cannot be sent. */
+  onStartLesson?: (prompt: string) => void;
   onExit: () => void;
   onOpenExplainer: (id: string) => void;
   /** Stuck on a card: hand its front and back to the tutor, against its own lesson. */
@@ -411,6 +413,12 @@ export function ReviewDeck(props: {
       { id: `exam:${miss.id}`, explainerId: miss.explainerId } as Flashcard,
       t('trap.prompt', { concept: miss.concept, belief: miss.picked }),
     );
+
+  // Weakest topics first; the prompt carries topic names only, never a question or its answer.
+  const repairTopics = exam?.result?.topics.filter((topic) => topic.correct < topic.total).slice(0, 3) ?? [];
+  const repairLesson = () =>
+    props.onStartLesson?.(t('exam.repairPrompt', { topics: repairTopics.map((topic) => topic.name).join(', ') }));
+  const writeExam = () => props.onStartLesson?.(t('exam.writePrompt', { scope: props.subjectSlug ?? props.topicId ?? '' }));
 
   const front = card && (isConcept(card) ? t('review.explainConcept', { concept: card.front }) : card.front);
   const back = card && (card.back || t('review.checkLesson'));
@@ -683,6 +691,11 @@ export function ReviewDeck(props: {
             <button type="button" class={`button ${examDrill.length ? '' : 'primary'}`} onClick={props.onExit}>
               {t('trap.done')}
             </button>
+            {props.onStartLesson && repairTopics.length > 0 && (
+              <button type="button" class="button" onClick={repairLesson}>
+                {t('exam.repair')}
+              </button>
+            )}
             {examDrill.length > 0 && (
               <button type="button" class="button primary" onClick={drillExam}>
                 {tn('review.drillMissed', examDrill.length)}
@@ -703,7 +716,12 @@ export function ReviewDeck(props: {
         </div>
       ) : exam && !item ? (
         <EmptyState title={t('exam.empty')}>
-          <button type="button" class="button primary" onClick={props.onExit}>
+          {props.onStartLesson && (
+            <button type="button" class="button primary" onClick={writeExam}>
+              {t('exam.write')}
+            </button>
+          )}
+          <button type="button" class={`button ${props.onStartLesson ? '' : 'primary'}`} onClick={props.onExit}>
             {t('trap.done')}
           </button>
         </EmptyState>

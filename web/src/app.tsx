@@ -1211,6 +1211,14 @@ function Studio(props: StudioProps) {
                 onExit={endReview}
                 onOpenExplainer={openExplainer}
                 onAskTutor={askAboutCard}
+                onStartLesson={
+                  (cliActive ? !offlineMode : aiStatus(status).state === 'ready')
+                    ? (prompt) => {
+                        endReview();
+                        sendOrPrefill(prompt);
+                      }
+                    : undefined
+                }
                 onRated={rated}
               />
             ) : mode === 'graph' ? (
