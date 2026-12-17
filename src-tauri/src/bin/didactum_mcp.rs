@@ -311,6 +311,14 @@ fn require_ok(reply: HttpReply) -> Result<Value, String> {
 /* ---------------- MCP tool definitions ---------------- */
 
 fn tool_definitions() -> Value {
+    let mut tools = tool_definitions_live();
+    if let Some(list) = tools.as_array_mut() {
+        list.extend(study_tool_definitions());
+    }
+    tools
+}
+
+fn tool_definitions_live() -> Value {
     json!([
         {
             "name": "didactum_state",
@@ -526,11 +534,271 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+/* ---------------- Offline study memory (read-only SQLite) ---------------- */
+
+/// What every external agent is told at `initialize`: Didactum teaches, it does not hand over answers.
+const TUTOR_INSTRUCTIONS: &str = "\
+Didactum is a learner's private study memory. Use it to teach, never to hand over answers.\n\
+- Diagnose before explaining: ask what the learner thinks, then probe the gap with one question at a time.\n\
+- Never give the answer to a flashcard, quiz question or open misconception. Give a hint, a smaller step, or a counter-example, and let the learner conclude.\n\
+- Reveal a solution only after the learner has made a real attempt, and then explain why it works.\n\
+- Start from what the learner already covered: call get_study_stats, list_due_flashcards, list_open_misconceptions and get_syllabus_coverage to choose the next question.\n\
+- Flashcard backs and misconception corrections are withheld on purpose. Do not ask for or reconstruct them.\n\
+- Keep every reply short and end with a question the learner can answer.";
+
+const STUDY_TOOLS: &[&str] = &[
+    "search_library",
+    "get_explainer",
+    "list_due_flashcards",
+    "list_open_misconceptions",
+    "get_syllabus_coverage",
+    "get_study_stats",
+    "list_conversations",
+];
+
+fn study_tool_definitions() -> Vec<Value> {
+    let none = json!({ "type": "object", "properties": {}, "additionalProperties": false });
+    let limit = json!({ "type": "integer", "minimum": 1, "maximum": 500 });
+    vec![
+        json!({
+            "name": "search_library",
+            "description": "Search the learner's lessons, flashcards, tutor messages and attachments. Works offline, even when Didactum is closed.",
+            "inputSchema": { "type": "object", "properties": {
+                "query": { "type": "string" },
+                "scope": { "type": "string", "enum": ["all", "explainers", "flashcards", "messages", "attachments"] },
+                "subject": { "type": "string" }, "topic": { "type": "string" },
+                "dueOnly": { "type": "boolean" }, "limit": limit
+            }, "required": ["query"], "additionalProperties": false }
+        }),
+        json!({
+            "name": "get_explainer",
+            "description": "One lesson by id or slug: summary, mastery, prerequisite links, card fronts and recent quiz scores. Card answers are withheld.",
+            "inputSchema": { "type": "object", "properties": { "id": { "type": "string" } },
+                "required": ["id"], "additionalProperties": false }
+        }),
+        json!({
+            "name": "list_due_flashcards",
+            "description": "Flashcards due for review, fronts and hints only. Quiz the learner; never reveal the back.",
+            "inputSchema": { "type": "object", "properties": { "explainerId": { "type": "string" }, "limit": limit },
+                "additionalProperties": false }
+        }),
+        json!({
+            "name": "list_open_misconceptions",
+            "description": "Unresolved misconceptions, most repeated first: the concept and the learner's wrong belief. Diagnose it with questions; the correction is withheld.",
+            "inputSchema": { "type": "object", "properties": { "explainerId": { "type": "string" } },
+                "additionalProperties": false }
+        }),
+        json!({
+            "name": "get_syllabus_coverage",
+            "description": "Coverage of the active syllabus: lessons, mastery and due cards per subject and unit, and which units are still uncovered.",
+            "inputSchema": none.clone()
+        }),
+        json!({
+            "name": "get_study_stats",
+            "description": "Totals: lessons, subjects, flashcards, due cards, average mastery and quizzes taken.",
+            "inputSchema": none
+        }),
+        json!({
+            "name": "list_conversations",
+            "description": "Past tutor conversations, most recent first.",
+            "inputSchema": { "type": "object", "properties": { "limit": limit }, "additionalProperties": false }
+        }),
+    ]
+}
+
+fn study_data_dir(opts: &CliOptions) -> PathBuf {
+    opts.control_file
+        .as_ref()
+        .and_then(|p| p.parent())
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| default_control_file_path().parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn open_study_db(opts: &CliOptions) -> Result<db::DidactumDb, String> {
+    let dir = study_data_dir(opts);
+    let path = didactum_desktop_lib::profiles::active_profile_db_path(&dir).ok_or_else(|| {
+        format!(
+            "no Didactum study library found in {}. Open Didactum once to create it.",
+            dir.display()
+        )
+    })?;
+    db::DidactumDb::open_read_only(&path).map_err(|e| format!("could not open the study library: {e}"))
+}
+
+fn to_json<T: serde::Serialize>(v: &T) -> Result<Value, String> {
+    serde_json::to_value(v).map_err(|e| e.to_string())
+}
+
+/// Removes fields that would hand the learner the answer.
+fn strip_spoilers(v: &mut Value) {
+    match v {
+        Value::Object(m) => {
+            m.remove("back");
+            m.remove("correction");
+            for child in m.values_mut() {
+                strip_spoilers(child);
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(strip_spoilers),
+        _ => {}
+    }
+}
+
+fn arg_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn arg_limit(args: &Value) -> Option<usize> {
+    args.get("limit").and_then(Value::as_u64).map(|n| n as usize)
+}
+
+fn run_study_tool(opts: &CliOptions, name: &str, args: &Value) -> Result<Value, String> {
+    let db = open_study_db(opts)?;
+    let e = |err: db::DbError| err.to_string();
+    let mut out = match name {
+        "search_library" => {
+            let q = arg_str(args, "query").ok_or("search_library requires a non-empty 'query'")?;
+            let scope = match arg_str(args, "scope") {
+                Some(s) => Some(
+                    serde_json::from_value::<protocol::SearchScope>(json!(s))
+                        .map_err(|_| format!("invalid scope '{s}'"))?,
+                ),
+                None => None,
+            };
+            let query = protocol::SearchQuery {
+                q: q.to_string(),
+                scope,
+                subject: arg_str(args, "subject").map(str::to_string),
+                topic: arg_str(args, "topic").map(str::to_string),
+                due_only: args.get("dueOnly").and_then(Value::as_bool).unwrap_or(false),
+                limit: arg_limit(args),
+                ..protocol::SearchQuery::default()
+            };
+            let mut hits = to_json(&db.search(&query).map_err(e)?)?;
+            if let Some(list) = hits.as_array_mut() {
+                for hit in list {
+                    if hit.get("hitType").and_then(Value::as_str) == Some("flashcard") {
+                        if let Some(m) = hit.as_object_mut() {
+                            m.remove("snippet");
+                        }
+                    }
+                }
+            }
+            hits
+        }
+        "get_explainer" => {
+            let id = arg_str(args, "id").ok_or("get_explainer requires 'id'")?;
+            let mut d = to_json(&db.get_explainer(id).map_err(e)?)?;
+            if let Some(m) = d.as_object_mut() {
+                m.remove("state");
+                m.remove("store");
+            }
+            d
+        }
+        "list_due_flashcards" => to_json(
+            &db.list_due_flashcards(arg_str(args, "explainerId"), arg_limit(args)).map_err(e)?,
+        )?,
+        "list_open_misconceptions" => {
+            to_json(&db.list_open_misconceptions(arg_str(args, "explainerId")).map_err(e)?)?
+        }
+        "get_syllabus_coverage" => match db.syllabus_coverage().map_err(e)? {
+            Some(c) => to_json(&c)?,
+            None => json!({ "syllabus": null }),
+        },
+        "get_study_stats" => to_json(&db.get_study_stats().map_err(e)?)?,
+        "list_conversations" => to_json(&db.list_conversations(arg_limit(args)).map_err(e)?)?,
+        _ => return Err(format!("unknown tool '{name}'")),
+    };
+    strip_spoilers(&mut out);
+    Ok(out)
+}
+
+const STATIC_RESOURCES: &[(&str, &str, &str, &str)] = &[
+    ("didactum://study/stats", "Study stats", "Lessons, cards, mastery and quizzes taken", "get_study_stats"),
+    ("didactum://study/due-flashcards", "Due flashcards", "Cards due for review, fronts only", "list_due_flashcards"),
+    ("didactum://study/misconceptions", "Open misconceptions", "Unresolved wrong beliefs to diagnose", "list_open_misconceptions"),
+    ("didactum://study/syllabus-coverage", "Syllabus coverage", "Covered and uncovered syllabus units", "get_syllabus_coverage"),
+    ("didactum://study/conversations", "Tutor conversations", "Past tutor conversations", "list_conversations"),
+];
+
+fn resources_list(opts: &CliOptions) -> Value {
+    let mut items: Vec<Value> = STATIC_RESOURCES
+        .iter()
+        .map(|(uri, name, description, _)| {
+            json!({ "uri": uri, "name": name, "description": description, "mimeType": "application/json" })
+        })
+        .collect();
+    if let Ok(db) = open_study_db(opts) {
+        let filter = protocol::SearchQuery { limit: Some(200), ..protocol::SearchQuery::default() };
+        if let Ok(list) = db.list_explainers(&filter) {
+            items.extend(list.iter().map(|x| {
+                json!({
+                    "uri": format!("didactum://explainer/{}", x.id),
+                    "name": x.title,
+                    "description": x.summary,
+                    "mimeType": "application/json"
+                })
+            }));
+        }
+    }
+    json!({ "resources": items })
+}
+
+fn resource_read(opts: &CliOptions, uri: &str) -> Result<Value, String> {
+    let value = if let Some(id) = uri.strip_prefix("didactum://explainer/") {
+        run_study_tool(opts, "get_explainer", &json!({ "id": id }))?
+    } else {
+        let tool = STATIC_RESOURCES
+            .iter()
+            .find(|(u, ..)| *u == uri)
+            .map(|(.., t)| *t)
+            .ok_or_else(|| format!("unknown resource '{uri}'"))?;
+        run_study_tool(opts, tool, &json!({}))?
+    };
+    let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+    Ok(json!({ "contents": [{ "uri": uri, "mimeType": "application/json", "text": text }] }))
+}
+
+fn prompts_list() -> Value {
+    json!({ "prompts": [
+        { "name": "socratic_tutor", "description": "Teach from the learner's own study history without giving answers away." },
+        { "name": "diagnose_misconception", "description": "Probe one open misconception with questions.",
+          "arguments": [{ "name": "concept", "description": "Concept to probe; defaults to the most repeated misconception.", "required": false }] },
+        { "name": "quiz_me", "description": "Quiz the learner on cards that are due, one question at a time." }
+    ] })
+}
+
+fn prompt_get(name: &str, args: &Value) -> Result<Value, String> {
+    let body = match name {
+        "socratic_tutor" => format!(
+            "{TUTOR_INSTRUCTIONS}\n\nLook at my study history, pick the single most useful thing to work on, and open with one question."
+        ),
+        "diagnose_misconception" => {
+            let target = arg_str(args, "concept")
+                .map(|c| format!("the concept \"{c}\""))
+                .unwrap_or_else(|| "my most repeated open misconception".to_string());
+            format!(
+                "{TUTOR_INSTRUCTIONS}\n\nUse list_open_misconceptions and work on {target}. Ask me one question that exposes what I believe, then follow my answer. Do not state the correct idea until I have reached it."
+            )
+        }
+        "quiz_me" => format!(
+            "{TUTOR_INSTRUCTIONS}\n\nUse list_due_flashcards. Ask me the front of one card at a time, wait for my answer, and give a hint if I miss. Tell me if I was right only after I answer."
+        ),
+        other => return Err(format!("unknown prompt '{other}'")),
+    };
+    Ok(json!({ "messages": [{ "role": "user", "content": { "type": "text", "text": body } }] }))
+}
+
 async fn execute_tool(
     opts: &CliOptions,
     name: &str,
     args: Value,
 ) -> Result<Result<Value, String>, (i64, String)> {
+    if STUDY_TOOLS.contains(&name) {
+        return Ok(run_study_tool(opts, name, &args));
+    }
     let known = matches!(
         name,
         "didactum_state"
@@ -965,16 +1233,32 @@ async fn handle_rpc(opts: &CliOptions, msg: Value) -> Option<Value> {
             json!({
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {
-                    "tools": {}
+                    "tools": {},
+                    "resources": {},
+                    "prompts": {}
                 },
                 "serverInfo": {
                     "name": SERVER_NAME,
                     "version": SERVER_VERSION
-                }
+                },
+                "instructions": TUTOR_INSTRUCTIONS
             }),
         ),
         "ping" => jsonrpc_ok(id, json!({})),
         "tools/list" => jsonrpc_ok(id, json!({ "tools": tool_definitions() })),
+        "resources/list" => jsonrpc_ok(id, resources_list(opts)),
+        "resources/read" => match resource_read(opts, params.get("uri").and_then(Value::as_str).unwrap_or("")) {
+            Ok(v) => jsonrpc_ok(id, v),
+            Err(m) => jsonrpc_err(id, -32602, m),
+        },
+        "prompts/list" => jsonrpc_ok(id, prompts_list()),
+        "prompts/get" => match prompt_get(
+            params.get("name").and_then(Value::as_str).unwrap_or(""),
+            params.get("arguments").unwrap_or(&Value::Null),
+        ) {
+            Ok(v) => jsonrpc_ok(id, v),
+            Err(m) => jsonrpc_err(id, -32602, m),
+        },
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return Some(jsonrpc_err(id, -32602, "tools/call missing 'name'"));
