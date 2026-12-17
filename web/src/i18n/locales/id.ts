@@ -205,6 +205,8 @@ export const id: Messages = {
   'library.pulseDue': '{n} jatuh tempo',
   'library.pulseMastery': '{value}% penguasaan',
   'library.pulseNext': 'Berikutnya: {topic}',
+  'library.practice': 'Latihan',
+  'library.nextUnits': 'Unit berikutnya yang belum dipelajari ({n})',
   'library.studiedWhen': 'Dipelajari {when}',
 
   'stage.label': 'Kanvas pelajaran',
@@ -213,6 +215,7 @@ export const id: Messages = {
   'stage.pin': 'Sematkan',
   'stage.unpin': 'Lepas sematan',
   'stage.shareLive': 'Bagikan langsung',
+  'stage.stopShare': 'Hentikan berbagi langsung',
   'stage.export': 'Ekspor .html luring',
   'stage.restart': 'Mulai ulang pelajaran',
   'stage.zoomOut': 'Perkecil',

@@ -205,6 +205,8 @@ export const hi: Messages = {
   'library.pulseDue': '{n} बाकी',
   'library.pulseMastery': '{value}% महारत',
   'library.pulseNext': 'अगला: {topic}',
+  'library.practice': 'अभ्यास करें',
+  'library.nextUnits': 'अगली बाकी इकाइयाँ ({n})',
   'library.studiedWhen': 'अध्ययन {when}',
 
   'stage.label': 'पाठ कैनवास',
@@ -213,6 +215,7 @@ export const hi: Messages = {
   'stage.pin': 'पिन करें',
   'stage.unpin': 'पिन हटाएँ',
   'stage.shareLive': 'लाइव साझा करें',
+  'stage.stopShare': 'लाइव साझा करना बंद करें',
   'stage.export': 'ऑफ़लाइन .html निर्यात करें',
   'stage.restart': 'पाठ फिर शुरू करें',
   'stage.zoomOut': 'ज़ूम आउट',

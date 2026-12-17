@@ -400,6 +400,11 @@ describe('CastStage unified Receive + Send UI', () => {
     // Mode toggle is hidden during live receive to keep stage ultra-clean.
     expect(root.querySelector('.cast-mode-toggle')).toBeNull();
 
+    // Coach detail is folded into one strip until asked for.
+    expect(root.querySelector('.cast-sight-strip')?.textContent).toContain('Double-check the denominator');
+    expect(root.querySelector('.cast-sight-panel')).toBeNull();
+    await act(() => void root.querySelector<HTMLButtonElement>('.cast-sight-toggle')!.click());
+
     // 2. Coaching actions work cleanly.
     const askBtn = [...root.querySelectorAll<HTMLButtonElement>('.cast-sight-chips button')].find((b) =>
       b.textContent?.includes('Ask Athena'),
@@ -580,6 +585,7 @@ describe('CastStage unified Receive + Send UI', () => {
       );
     });
     await act(async () => void (await settle()));
+    await act(() => void root.querySelector<HTMLButtonElement>('.cast-sight-toggle')!.click());
     const ask = [...root.querySelectorAll('.cast-sight-chips button')][0] as HTMLButtonElement;
     await act(async () => ask.click());
     expect(onAsk).toHaveBeenCalledWith(expect.stringContaining('A term keeps its sign'));
@@ -695,6 +701,53 @@ describe('CastStage unified Receive + Send UI', () => {
     await settle();
     expect(root.querySelector('.cast-presence-pill')).toBeNull();
     expect(root.querySelector('.cast-stage')).toBeNull();
+  });
+
+  it('in App, Share live and the Casting pill work beside the lesson without closing it', async () => {
+    const lesson = {
+      id: 'e1', slug: 'tides', title: 'Tides', kind: 'lesson', difficulty: 'intermediate', tags: [], versions: [],
+      links: [], flashcards: [], store: {}, currentVersion: 1, masteryScore: 0, dueCards: 0,
+    };
+    const study = { explainerId: 'e1', title: 'Tides', url: 'http://192.0.2.2:49200/study?key=abc', qrSvg: '<svg></svg>' };
+    const base = call.getMockImplementation()!;
+    call.mockImplementation(async (cmd: string, args?: { refresh?: boolean }) => {
+      if (cmd === 'open_explainer_showing') return { token: 't', url: 'about:blank', explainer: lesson };
+      if (cmd === 'cast_share_lesson') return args?.refresh ? {} : { ...waitingStatus, study };
+      if (cmd === 'cast_unshare_lesson') return { ...waitingStatus, study: null };
+      return base(cmd, args);
+    });
+    await act(() => void render(<App />, root));
+    await settle();
+    // The tutor puts a lesson on the Stage.
+    await act(async () => {
+      for (const sub of [...subscribers]) {
+        sub.tutorEvent?.({ type: 'explainer_updated', conversation_id: 'conv-1', explainerId: 'e1', slug: 'tides', title: 'Tides', version: 1 });
+      }
+    });
+    await settle();
+    const frame = root.querySelector('.stage iframe');
+    expect(frame).not.toBeNull();
+    const click = async (selector: string) => {
+      await act(() => void root.querySelector<HTMLButtonElement>(selector)!.click());
+      await settle();
+    };
+
+    await click('[aria-label="Share live"]');
+    expect(root.querySelector('.share-popover')?.textContent).toContain('192.0.2.2:49200/study');
+    expect(root.querySelector('.stage iframe')).toBe(frame);
+    expect(root.querySelector('.cast-stage')).toBeNull();
+
+    await click('.cast-presence-pill');
+    expect(root.querySelector('.share-popover')).toBeNull();
+    await click('.cast-presence-pill');
+    expect(root.querySelector('.share-popover')).not.toBeNull();
+    expect(root.querySelector('.stage iframe')).toBe(frame);
+
+    await click('.share-stop');
+    expect(call).toHaveBeenCalledWith('cast_unshare_lesson', { explainerId: 'e1' });
+    expect(stopCast).not.toHaveBeenCalled();
+    expect(root.querySelector('.share-popover')).toBeNull();
+    expect(root.querySelector('.stage iframe')).toBe(frame);
   });
 
   it('renders .cast-pair-card and .cast-url-button cleanly with very long profile names and URLs without losing elements', async () => {

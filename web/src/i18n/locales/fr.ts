@@ -205,6 +205,8 @@ export const fr: Messages = {
   'library.pulseDue': '{n} à réviser',
   'library.pulseMastery': '{value}% de maîtrise',
   'library.pulseNext': 'Suivant : {topic}',
+  'library.practice': 'S’entraîner',
+  'library.nextUnits': 'Prochaines unités à couvrir ({n})',
   'library.studiedWhen': 'Étudié {when}',
 
   'stage.label': 'Espace de la leçon',
@@ -213,6 +215,7 @@ export const fr: Messages = {
   'stage.pin': 'Épingler',
   'stage.unpin': 'Désépingler',
   'stage.shareLive': 'Partager en direct',
+  'stage.stopShare': 'Arrêter le partage en direct',
   'stage.export': 'Exporter en .html hors ligne',
   'stage.restart': 'Recommencer la leçon',
   'stage.zoomOut': 'Dézoomer',

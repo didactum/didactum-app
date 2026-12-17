@@ -207,6 +207,8 @@ export const ar: Messages = {
   'library.pulseDue': '{n} مستحق',
   'library.pulseMastery': 'إتقان ‎{value}%',
   'library.pulseNext': 'التالي: {topic}',
+  'library.practice': 'تدرّب',
+  'library.nextUnits': 'الوحدات التالية غير المغطاة ({n})',
   'library.studiedWhen': 'تمت دراسته {when}',
 
   'stage.label': 'مساحة الدرس',
@@ -215,6 +217,7 @@ export const ar: Messages = {
   'stage.pin': 'تثبيت',
   'stage.unpin': 'إلغاء التثبيت',
   'stage.shareLive': 'مشاركة مباشرة',
+  'stage.stopShare': 'إيقاف المشاركة المباشرة',
   'stage.export': 'تصدير ملف ‎.html‏ للاستخدام دون اتصال',
   'stage.restart': 'إعادة تشغيل الدرس',
   'stage.zoomOut': 'تصغير',

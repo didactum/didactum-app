@@ -207,6 +207,8 @@ export const ru: Messages = {
   'library.pulseDue': '{n} к повторению',
   'library.pulseMastery': 'Освоение {value}%',
   'library.pulseNext': 'Далее: {topic}',
+  'library.practice': 'Тренироваться',
+  'library.nextUnits': 'Следующие непройденные разделы ({n})',
   'library.studiedWhen': 'Изучено {when}',
 
   'stage.label': 'Поле урока',
@@ -215,6 +217,7 @@ export const ru: Messages = {
   'stage.pin': 'Закрепить',
   'stage.unpin': 'Открепить',
   'stage.shareLive': 'Поделиться вживую',
+  'stage.stopShare': 'Остановить трансляцию',
   'stage.export': 'Экспорт в офлайн-.html',
   'stage.restart': 'Начать урок заново',
   'stage.zoomOut': 'Уменьшить',

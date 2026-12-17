@@ -139,6 +139,33 @@ describe('LibraryView Study Pulse and non-nested card actions', () => {
   });
 });
 
+describe('LibraryView topic clusters', () => {
+  it('keeps a topic quiz and deck one click away on its lesson card', async () => {
+    const items = [
+      summary({ id: 'l', dueCards: 0 }),
+      summary({ id: 'q', kind: 'quiz', title: 'Wave check', dueCards: 0 }),
+      summary({ id: 'd', kind: 'flashcards', title: 'Wave deck', dueCards: 3 }),
+      summary({ id: 'x', kind: 'quiz', title: 'Lens check', topicId: 't2', dueCards: 0 }),
+    ];
+    call.mockImplementation(async (cmd: string) => (cmd === 'list_explainers' ? items : {}));
+    const onOpen = vi.fn();
+    const onReview = vi.fn();
+    render(
+      <LibraryView filter={{ view: 'all' }} subjects={[]} revision={0} onFilter={() => {}} onOpen={onOpen}
+        onReview={onReview} onStartLesson={() => {}} tutorName="Qwen" />,
+      root,
+    );
+    await flush();
+    // A quiz whose topic has no lesson keeps its own card.
+    expect(root.querySelectorAll('.card').length).toBe(2);
+    const action = (label: string) => root.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`)!;
+    await act(() => void action('Quiz: Wave check').click());
+    expect(onOpen.mock.calls).toEqual([['q']]);
+    await act(() => void action('Practice: Wave deck').click());
+    expect(onReview.mock.calls).toEqual([[{ explainerId: 'd' }]]);
+  });
+});
+
 describe('ConceptGraph Frontier Node and navigation', () => {
   const link = (sourceId: string, targetId: string, relation: ExplainerLink['relation'] = 'prerequisite'): ExplainerLink => ({
     sourceId,

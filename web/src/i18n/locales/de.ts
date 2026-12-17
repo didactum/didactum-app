@@ -205,6 +205,8 @@ export const de: Messages = {
   'library.pulseDue': '{n} fällig',
   'library.pulseMastery': '{value}% Beherrschung',
   'library.pulseNext': 'Weiter: {topic}',
+  'library.practice': 'Üben',
+  'library.nextUnits': 'Nächste offene Einheiten ({n})',
   'library.studiedWhen': 'Gelernt {when}',
 
   'stage.label': 'Lektionsfläche',
@@ -213,6 +215,7 @@ export const de: Messages = {
   'stage.pin': 'Anheften',
   'stage.unpin': 'Loslösen',
   'stage.shareLive': 'Live teilen',
+  'stage.stopShare': 'Live-Teilen beenden',
   'stage.export': 'Als Offline-.html exportieren',
   'stage.restart': 'Lektion neu starten',
   'stage.zoomOut': 'Verkleinern',

@@ -205,6 +205,7 @@ pub async fn dispatch_command(
         "cast_set_airplay_policy" => cmd_cast_set_airplay_policy(state, args).await,
         "cast_update_deck_state" => cmd_cast_update_deck_state(state, args),
         "cast_share_lesson" => cmd_cast_share_lesson(state, args).await,
+        "cast_unshare_lesson" => cmd_cast_unshare_lesson(state, args),
         "cast_sight_status" => cmd_cast_sight_status(state),
         "cast_sight_pause" => cmd_cast_sight_pause(state, args),
         "cast_sight_analyze_now" => cmd_cast_sight_analyze_now(state).await,
@@ -3465,6 +3466,12 @@ async fn cmd_cast_share_lesson(state: &Arc<AppState>, args: Value) -> Result<Val
     to_json(state.cast.status())
 }
 
+/// Withdraws the lesson from `/study`; the cast and anything mirrored to it keep running.
+fn cmd_cast_unshare_lesson(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    state.cast.unpublish_study(req_str(&args, "explainerId")?);
+    to_json(state.cast.status())
+}
+
 fn update_study_position(state: &Arc<AppState>, args: &Value) -> Result<(), ApiError> {
     if let (Some(id), Some(deck)) = (opt_str(args, "explainerId"), deck_state_arg(args)?) {
         state.cast.update_study_position(id, &deck);
@@ -5451,6 +5458,14 @@ pub async fn cast_share_lesson(
         json!({ "explainerId": explainer_id, "version": version, "deckState": deck_state, "refresh": refresh }),
     )
     .await
+}
+
+#[tauri::command]
+pub async fn cast_unshare_lesson(
+    state: State<'_, Arc<AppState>>,
+    explainer_id: String,
+) -> Result<Value, ApiError> {
+    dispatch_command(&state, "cast_unshare_lesson", json!({ "explainerId": explainer_id })).await
 }
 
 #[tauri::command]

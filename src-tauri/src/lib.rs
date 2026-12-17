@@ -576,6 +576,7 @@ pub fn run() {
             commands::cast_set_airplay_policy,
             commands::cast_update_deck_state,
             commands::cast_share_lesson,
+            commands::cast_unshare_lesson,
             commands::cast_sight_status,
             commands::cast_sight_pause,
             commands::cast_sight_analyze_now,

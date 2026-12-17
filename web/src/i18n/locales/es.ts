@@ -205,6 +205,8 @@ export const es: Messages = {
   'library.pulseDue': '{n} pendientes',
   'library.pulseMastery': '{value}% dominio',
   'library.pulseNext': 'Siguiente: {topic}',
+  'library.practice': 'Practicar',
+  'library.nextUnits': 'Próximas unidades pendientes ({n})',
   'library.studiedWhen': 'Estudiado {when}',
 
   'stage.label': 'Lienzo de la lección',
@@ -213,6 +215,7 @@ export const es: Messages = {
   'stage.pin': 'Fijar',
   'stage.unpin': 'Dejar de fijar',
   'stage.shareLive': 'Compartir en directo',
+  'stage.stopShare': 'Dejar de compartir en directo',
   'stage.export': 'Exportar lección sin conexión',
   'stage.restart': 'Reiniciar la lección',
   'stage.zoomOut': 'Alejar',

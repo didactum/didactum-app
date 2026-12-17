@@ -205,6 +205,8 @@ export const pt: Messages = {
   'library.pulseDue': '{n} para revisar',
   'library.pulseMastery': '{value}% domínio',
   'library.pulseNext': 'Próximo: {topic}',
+  'library.practice': 'Praticar',
+  'library.nextUnits': 'Próximas unidades por estudar ({n})',
   'library.studiedWhen': 'Estudado {when}',
 
   'stage.label': 'Tela da aula',
@@ -213,6 +215,7 @@ export const pt: Messages = {
   'stage.pin': 'Fixar',
   'stage.unpin': 'Desafixar',
   'stage.shareLive': 'Compartilhar ao vivo',
+  'stage.stopShare': 'Parar compartilhamento ao vivo',
   'stage.export': 'Exportar .html offline',
   'stage.restart': 'Reiniciar a aula',
   'stage.zoomOut': 'Diminuir zoom',

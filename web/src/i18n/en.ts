@@ -206,6 +206,8 @@ export const en = {
   'library.pulseDue': '{n} due',
   'library.pulseMastery': '{value}% mastery',
   'library.pulseNext': 'Next: {topic}',
+  'library.practice': 'Practice',
+  'library.nextUnits': 'Next uncovered units ({n})',
   'library.studiedWhen': 'Studied {when}',
 
   'stage.label': 'Lesson canvas',
@@ -214,6 +216,7 @@ export const en = {
   'stage.pin': 'Pin',
   'stage.unpin': 'Unpin',
   'stage.shareLive': 'Share live',
+  'stage.stopShare': 'Stop live share',
   'stage.export': 'Export offline lesson',
   'stage.restart': 'Restart lesson',
   'stage.zoomOut': 'Zoom out',

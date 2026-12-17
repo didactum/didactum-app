@@ -205,6 +205,8 @@ export const ko: Messages = {
   'library.pulseDue': '복습 예정 {n}',
   'library.pulseMastery': '숙련도 {value}%',
   'library.pulseNext': '다음: {topic}',
+  'library.practice': '연습',
+  'library.nextUnits': '다음 미학습 단원 ({n})',
   'library.studiedWhen': '학습 {when}',
 
   'stage.label': '수업 캔버스',
@@ -213,6 +215,7 @@ export const ko: Messages = {
   'stage.pin': '고정',
   'stage.unpin': '고정 해제',
   'stage.shareLive': '실시간 공유',
+  'stage.stopShare': '실시간 공유 중지',
   'stage.export': '오프라인 .html 내보내기',
   'stage.restart': '수업 다시 시작',
   'stage.zoomOut': '축소',

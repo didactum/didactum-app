@@ -67,6 +67,7 @@ describe('syllabus coverage surfaces', () => {
       name === 'get_syllabus_coverage' ? coverage : name === 'list_explainers' ? [lesson] : name === 'list_open_misconceptions' || name === 'list_practice_candidates' ? [] : {},
     );
     const onStartLesson = vi.fn();
+    const onSyllabus = vi.fn();
     const subjects = [{ id: 's1', slug: 'physics', name: 'Physics', color: '#6EE7B7', icon: 'book', sortOrder: 0, explainerCount: 1, topics: [] }] as unknown as Subject[];
     act(() => {
       render(
@@ -78,6 +79,7 @@ describe('syllabus coverage surfaces', () => {
           onOpen={() => {}}
           onReview={() => {}}
           onStartLesson={onStartLesson}
+          onSyllabus={onSyllabus}
           tutorName="Tutor"
         />,
         root,
@@ -85,6 +87,9 @@ describe('syllabus coverage surfaces', () => {
     });
     await act(async () => void (await new Promise((r) => setTimeout(r, 120))));
     expect(root.textContent).toContain('Syllabus 1/3');
+    expect(root.querySelectorAll('.library-head :is(button, select)').length).toBeLessThanOrEqual(9);
+    await act(async () => void root.querySelector<HTMLButtonElement>('.pulse-coverage')!.click());
+    expect(onSyllabus).toHaveBeenCalled();
     const unit = [...root.querySelectorAll('.unit-launch button')].find((b) => b.textContent === 'Optics') as HTMLElement;
     await act(async () => void unit.click());
     expect(onStartLesson).toHaveBeenCalledWith('Teach me about Optics (Physics)');

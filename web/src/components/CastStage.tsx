@@ -57,6 +57,7 @@ export function CastStage(props: CastStageProps) {
   const [selectedBeat, setSelectedBeat] = useState<SightBeat | null>(null);
   const [copied, setCopied] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const [sightOpen, setSightOpen] = useState(false);
   const [sight, setSight] = useState<CastSightState | null>(null);
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
 
@@ -875,10 +876,8 @@ export function CastStage(props: CastStageProps) {
           </div>
         ) : status.study ? (
           <div class="cast-pair-card">
-            <button type="button" class="button ghost cast-target-badge" onClick={() => props.onOpenLesson?.(status.study!.explainerId)}>
-              <span style={{ display: 'flex', transform: 'scaleX(-1)' }}>
-                <Icon name="chevron" size={16} />
-              </span>
+            <button type="button" class="button ghost cast-target-badge cast-back" onClick={() => props.onOpenLesson?.(status.study!.explainerId)}>
+              <Icon name="chevron" size={16} />
               <h2 dir="auto">{status.study.title}</h2>
             </button>
             <div
@@ -956,129 +955,156 @@ export function CastStage(props: CastStageProps) {
           class={`cast-sight-card ${isAnalyzing ? 'analyzing' : ''}`}
           aria-label={t('cast.sightCoach')}
         >
-          <div class="cast-sight-head">
-            <span class={`cast-sight-badge ${statusBadgeClass}`}>
-              <span class="cast-sight-dot" />
-              <span>{statusBadgeText}</span>
-            </span>
-            <div class="cast-sight-controls">
-              <button
-                type="button"
-                class="button small ghost"
-                onClick={() => void handleToggleSightPause()}
-              >
-                {sightStatus === 'paused' ? t('cast.sightResume') : t('cast.sightPause')}
-              </button>
-              <button
-                type="button"
-                class="button small ghost"
-                disabled={isAnalyzing}
-                onClick={() => void handleCheckNow()}
-              >
-                {t('cast.sightCheckNow')}
-              </button>
-            </div>
-          </div>
-
-          {feedback && (
-            <div class="cast-sight-body">
-              <div class="cast-sight-meta">
-                <span class={`cast-sight-verdict ${feedback.verdict}`}>
-                  {verdictLabel(feedback.verdict)}
+          <div class="cast-sight-strip">
+            <button
+              type="button"
+              class="cast-sight-toggle"
+              aria-expanded={sightOpen}
+              onClick={() => setSightOpen((open) => !open)}
+            >
+              <Icon name="chevron" size={12} />
+              <span class={`cast-sight-badge ${statusBadgeClass}`}>
+                <span class="cast-sight-dot" />
+                <span>{statusBadgeText}</span>
+              </span>
+              {!sightOpen && feedback && (
+                <>
+                  <span class={`cast-sight-verdict ${feedback.verdict}`}>{verdictLabel(feedback.verdict)}</span>
+                  <span class="cast-sight-peek ellipsis" dir="auto">
+                    {feedback.headline}
+                  </span>
+                </>
+              )}
+              {!sightOpen && !feedback && sight?.error && (
+                <span class="cast-sight-peek ellipsis" dir="auto">
+                  {sight.error}
                 </span>
-                {feedback.topic && <span class="cast-sight-topic">{feedback.topic}</span>}
-              </div>
-              <h3 class="cast-sight-headline" dir="auto">
-                {feedback.headline}
-              </h3>
-              <p class="cast-sight-feedback" dir="auto">
-                {feedback.feedback}
-              </p>
-              <div class="cast-sight-chips">
+              )}
+            </button>
+            {sightOpen && (
+              <div class="cast-sight-controls">
                 <button
                   type="button"
-                  class="button small primary"
-                  onClick={() =>
-                    props.onAskAboutScreen(
-                      feedback.wrongBelief
-                        ? t('cast.askMisconceptionPrompt', { belief: feedback.wrongBelief })
-                        : (feedback.suggestedPrompt ?? t('cast.askPrompt')),
-                    )
-                  }
+                  class="button small ghost"
+                  onClick={() => void handleToggleSightPause()}
                 >
-                  <Icon name="spark" size={13} />
-                  <span>{t('cast.askTutor', { tutor: props.tutorName })}</span>
+                  {sightStatus === 'paused' ? t('cast.sightResume') : t('cast.sightPause')}
                 </button>
-                <button type="button" class="button small" onClick={props.onBuildDeck}>
-                  <Icon name="lesson" size={13} />
-                  <span>{t('cast.buildDeckShort')}</span>
+                <button
+                  type="button"
+                  class="button small ghost"
+                  disabled={isAnalyzing}
+                  onClick={() => void handleCheckNow()}
+                >
+                  {t('cast.sightCheckNow')}
                 </button>
-                <ReadAloud class="button small ghost" text={`${feedback.headline}. ${feedback.feedback}`} />
               </div>
-            </div>
-          )}
+            )}
+          </div>
 
-          {!feedback && sight?.error && (
-            <p class="cast-sight-error" dir="auto">
-              {sight.error}
-            </p>
-          )}
-
-          {latestUtterance && (
-            <div class="cast-voice-strip" role="status" aria-live="polite">
-              <Icon name="mic" size={12} />
-              <strong>{t('cast.voiceHeard')}:</strong>
-              <span class="ellipsis" dir="auto">
-                “{latestUtterance.text}”
-              </span>
-            </div>
-          )}
-
-          {timeline.length > 0 && (
-            <div class="cast-moment-wrap">
-              <span class="cast-moment-label">
-                {t('cast.momentTimeline', { count: timeline.length })}
-              </span>
-              <div class="cast-moment-chips" role="list">
-                {[...timeline].reverse().map((beat) => {
-                  const snapMatch =
-                    (beat.snapshotId
-                      ? snapshots.find((s) => s.id === beat.snapshotId)
-                      : undefined) ?? snapshots.find((s) => s.seq === beat.seq);
-                  const active = Boolean(
-                    (snapMatch && selectedId === snapMatch.id) ||
-                      (!snapMatch && selectedBeat?.seq === beat.seq),
-                  );
-                  return (
-                    <button
-                      key={`${beat.seq}-${beat.capturedAt}`}
-                      type="button"
-                      role="listitem"
-                      class={`cast-moment-chip ${active ? 'active' : ''}`}
-                      onClick={() => handleSelectMoment(beat)}
-                      title={beat.observation}
-                    >
-                      <span class={`cast-moment-dot ${beat.verdict}`} />
-                      <span class="cast-sight-timeline-seq">#{beat.seq}</span>
-                      <span class="cast-moment-text" dir="auto">
-                        {beat.observation}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-              {selectedBeat && !selectedSnap && (
-                <div class="cast-moment-actions">
+          {sightOpen && (
+            <div class="cast-sight-panel">
+            {feedback && (
+              <div class="cast-sight-body">
+                <div class="cast-sight-meta">
+                  <span class={`cast-sight-verdict ${feedback.verdict}`}>
+                    {verdictLabel(feedback.verdict)}
+                  </span>
+                  {feedback.topic && <span class="cast-sight-topic">{feedback.topic}</span>}
+                </div>
+                <h3 class="cast-sight-headline" dir="auto">
+                  {feedback.headline}
+                </h3>
+                <p class="cast-sight-feedback" dir="auto">
+                  {feedback.feedback}
+                </p>
+                <div class="cast-sight-chips">
                   <button
                     type="button"
                     class="button small primary"
-                    onClick={() => handleAskSelectedMoment(null, selectedBeat)}
+                    onClick={() =>
+                      props.onAskAboutScreen(
+                        feedback.wrongBelief
+                          ? t('cast.askMisconceptionPrompt', { belief: feedback.wrongBelief })
+                          : (feedback.suggestedPrompt ?? t('cast.askPrompt')),
+                      )
+                    }
                   >
-                    <Icon name="spark" size={12} />
-                    <span>{t('cast.askMoment', { tutor: props.tutorName })}</span>
+                    <Icon name="spark" size={13} />
+                    <span>{t('cast.askTutor', { tutor: props.tutorName })}</span>
                   </button>
+                  <button type="button" class="button small" onClick={props.onBuildDeck}>
+                    <Icon name="lesson" size={13} />
+                    <span>{t('cast.buildDeckShort')}</span>
+                  </button>
+                  <ReadAloud class="button small ghost" text={`${feedback.headline}. ${feedback.feedback}`} />
                 </div>
-              )}
+              </div>
+            )}
+
+            {!feedback && sight?.error && (
+              <p class="cast-sight-error" dir="auto">
+                {sight.error}
+              </p>
+            )}
+
+            {latestUtterance && (
+              <div class="cast-voice-strip" role="status" aria-live="polite">
+                <Icon name="mic" size={12} />
+                <strong>{t('cast.voiceHeard')}:</strong>
+                <span class="ellipsis" dir="auto">
+                  “{latestUtterance.text}”
+                </span>
+              </div>
+            )}
+
+            {timeline.length > 0 && (
+              <div class="cast-moment-wrap">
+                <span class="cast-moment-label">
+                  {t('cast.momentTimeline', { count: timeline.length })}
+                </span>
+                <div class="cast-moment-chips" role="list">
+                  {[...timeline].reverse().map((beat) => {
+                    const snapMatch =
+                      (beat.snapshotId
+                        ? snapshots.find((s) => s.id === beat.snapshotId)
+                        : undefined) ?? snapshots.find((s) => s.seq === beat.seq);
+                    const active = Boolean(
+                      (snapMatch && selectedId === snapMatch.id) ||
+                        (!snapMatch && selectedBeat?.seq === beat.seq),
+                    );
+                    return (
+                      <button
+                        key={`${beat.seq}-${beat.capturedAt}`}
+                        type="button"
+                        role="listitem"
+                        class={`cast-moment-chip ${active ? 'active' : ''}`}
+                        onClick={() => handleSelectMoment(beat)}
+                        title={beat.observation}
+                      >
+                        <span class={`cast-moment-dot ${beat.verdict}`} />
+                        <span class="cast-sight-timeline-seq">#{beat.seq}</span>
+                        <span class="cast-moment-text" dir="auto">
+                          {beat.observation}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+                {selectedBeat && !selectedSnap && (
+                  <div class="cast-moment-actions">
+                    <button
+                      type="button"
+                      class="button small primary"
+                      onClick={() => handleAskSelectedMoment(null, selectedBeat)}
+                    >
+                      <Icon name="spark" size={12} />
+                      <span>{t('cast.askMoment', { tutor: props.tutorName })}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
             </div>
           )}
         </section>
