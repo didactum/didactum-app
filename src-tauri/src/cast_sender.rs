@@ -4,9 +4,11 @@
 //! and tears down immediately when stopped locally or remotely via `/api/cast/events` SSE.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -1002,7 +1004,12 @@ impl Drop for TempFileGuard {
     }
 }
 
-type FrameCapturer = Arc<dyn Fn() -> Result<Vec<u8>, String> + Send + Sync>;
+type Frame = Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send>>;
+type FrameCapturer = Arc<dyn Fn() -> Frame + Send + Sync>;
+
+/// Longest one screen grab may take before the cast stops with an error.
+#[cfg(target_os = "macos")]
+const CAPTURE_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn default_screen_capturer(source: &str) -> FrameCapturer {
     let _mode = source.to_string();
@@ -1012,37 +1019,45 @@ fn default_screen_capturer(source: &str) -> FrameCapturer {
     ));
     let guard = Arc::new(TempFileGuard(tmp_path.clone()));
     Arc::new(move || {
-        let _keep_guard = Arc::clone(&guard);
-        #[cfg(target_os = "macos")]
-        {
-            let status = std::process::Command::new("/usr/sbin/screencapture")
-                .args(["-x", "-t", "jpg", "-C"])
-                .arg(&tmp_path)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map_err(|e| format!("Failed to run screencapture: {e}"))?;
-            if !status.success() {
-                return Err(
-                    "Screen capture failed — grant Screen Recording permission in System Settings."
-                        .to_string(),
-                );
-            }
-            let raw = std::fs::read(&tmp_path)
-                .map_err(|e| format!("Failed to read captured screen frame: {e}"))?;
-            if raw.is_empty() {
-                return Err("Captured screen frame was empty.".to_string());
-            }
-            tutor::normalize_image_to_jpeg(&raw, MAX_FRAME_DIM)
-                .map_err(|e| format!("Failed to normalize screen frame: {e}"))
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = &tmp_path;
-            Err("Screen casting from this device requires macOS.".to_string())
-        }
+        let guard = Arc::clone(&guard);
+        Box::pin(capture_screen(guard))
     })
+}
+
+#[cfg(target_os = "macos")]
+async fn capture_screen(file: Arc<TempFileGuard>) -> Result<Vec<u8>, String> {
+    let mut command = tokio::process::Command::new("/usr/sbin/screencapture");
+    command
+        .args(["-x", "-t", "jpg", "-C"])
+        .arg(&file.0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let status = crate::cli_sandbox::status_within(command, CAPTURE_TIMEOUT)
+        .await
+        .map_err(|e| format!("Failed to run screencapture: {e}"))?;
+    if !status.success() {
+        return Err(
+            "Screen capture failed — grant Screen Recording permission in System Settings."
+                .to_string(),
+        );
+    }
+    tokio::task::spawn_blocking(move || {
+        let raw = std::fs::read(&file.0)
+            .map_err(|e| format!("Failed to read captured screen frame: {e}"))?;
+        if raw.is_empty() {
+            return Err("Captured screen frame was empty.".to_string());
+        }
+        tutor::normalize_image_to_jpeg(&raw, MAX_FRAME_DIM)
+            .map_err(|e| format!("Failed to normalize screen frame: {e}"))
+    })
+    .await
+    .map_err(|e| format!("Failed to normalize screen frame: {e}"))?
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn capture_screen(_file: Arc<TempFileGuard>) -> Result<Vec<u8>, String> {
+    Err("Screen casting from this device requires macOS.".to_string())
 }
 
 struct ActiveSender {
@@ -1577,15 +1592,15 @@ async fn run_send_loop(
         let captured = tokio::select! {
             _ = stop_rx.changed() => break,
             _ = sse_stop_rx.changed() => { remote_stopped = true; break; }
-            res = tokio::task::spawn_blocking(move || cap()) => res,
+            res = cap() => res,
         };
         let jpeg_bytes = match captured {
-            Ok(Ok(bytes)) if !bytes.is_empty() => bytes,
-            Ok(Err(err)) => {
+            Ok(bytes) if !bytes.is_empty() => bytes,
+            Err(err) => {
                 final_error = Some(err);
                 break;
             }
-            Ok(Ok(_)) => {
+            Ok(_) => {
                 // Empty capture: retry on next tick.
                 tokio::select! {
                     _ = stop_rx.changed() => break,
@@ -1593,7 +1608,6 @@ async fn run_send_loop(
                     _ = tokio::time::sleep(IDLE_FRAME_INTERVAL) => continue,
                 }
             }
-            Err(_) => break,
         };
 
         let hash: [u8; 32] = Sha256::digest(&jpeg_bytes).into();
@@ -1825,7 +1839,7 @@ mod tests {
         let cap_count = Arc::clone(&captures);
         let capturer: FrameCapturer = Arc::new(move || {
             cap_count.fetch_add(1, Ordering::SeqCst);
-            Ok(minimal_jpeg_with_tag(1))
+            Box::pin(async { Ok(minimal_jpeg_with_tag(1)) })
         });
 
         // 1. Non-401 error (500) during no-PIN verify must fail closed and never start sending.
@@ -1925,7 +1939,7 @@ Lookup Didactum Sephira._didactum-cast._tcp.local
         let counter_cb = Arc::clone(&counter);
         let capturer: FrameCapturer = Arc::new(move || {
             let n = counter_cb.fetch_add(1, Ordering::SeqCst) as u8;
-            Ok(minimal_jpeg_with_tag(n))
+            Box::pin(async move { Ok(minimal_jpeg_with_tag(n)) })
         });
 
         // 1. Calling start without PIN returns clean needsPin: true (not sending).

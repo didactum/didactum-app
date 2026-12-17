@@ -610,7 +610,16 @@ impl AppState {
         crate::updater::write_boot_ok(&config.data_dir);
 
         let hot_updates = Arc::new(HotBundleManager::new(&config.data_dir));
-        match hot_updates.startup_sync(crate::updater::current_version(), &runtime_override) {
+        let startup = {
+            let (hot_updates, slot) = (Arc::clone(&hot_updates), runtime_override.clone());
+            tokio::task::spawn_blocking(move || {
+                hot_updates.startup_sync(crate::updater::current_version(), &slot)
+            })
+        };
+        match startup
+            .await
+            .map_err(|e| ApiError::internal(format!("hot update startup failed: {e}")))?
+        {
             HotStartupOutcome::None => {}
             HotStartupOutcome::Loaded {
                 version,

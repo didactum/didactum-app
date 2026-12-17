@@ -233,7 +233,8 @@ fn relaunch_into(handle: &tauri::AppHandle, state: &Arc<AppState>, applied: &com
 /// or if that fails, a plain shutdown.
 async fn finish(state: &Arc<AppState>) {
     if state.updater.ready_live().is_some() {
-        if let Err(error) = commands::apply_live_hot_update(state, updater::Trigger::Quit) {
+        if let Err(error) = commands::apply_live_hot_update_off_worker(state, updater::Trigger::Quit).await
+        {
             tracing::warn!(%error, "live hot update not activated on quit");
         }
     }
@@ -311,7 +312,6 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let _ = tokio::join!(prewarm_state.agy.status(), prewarm_state.claude.status());
             });
-            tauri::async_runtime::block_on(async { state.steward.schedule_sweep(&state) });
             // From here on a Rust panic is written to machine.db before the process dies.
             telemetry::install_panic_hook(state.telemetry.clone(), Some(state.omlx.log_ring()));
 
@@ -373,13 +373,14 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             wire_macos_kiosk(app, &state);
 
-            // Its own task: a lesson being generated never delays an AirDropped file.
-            if let Some(config) = airdrop::AirDropConfig::from_env() {
-                let watcher_state = Arc::clone(&state);
-                tauri::async_runtime::block_on(async move {
-                    watcher_state.start_airdrop_watcher(config);
-                });
-            }
+            // Both only start tasks, so one hop into the runtime covers them. The AirDrop
+            // watcher is its own task: a lesson being generated never delays a dropped file.
+            tauri::async_runtime::block_on(async {
+                state.steward.schedule_sweep(&state);
+                if let Some(config) = airdrop::AirDropConfig::from_env() {
+                    Arc::clone(&state).start_airdrop_watcher(config);
+                }
+            });
 
             // Stage updates quietly while the learner studies; they go in on quit, on sleep,
             // or once nobody has touched the Mac for a while.
