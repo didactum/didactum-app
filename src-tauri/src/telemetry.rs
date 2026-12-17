@@ -109,6 +109,8 @@ pub const ERROR_CATEGORIES: &[&str] = &[
     "omlx_oom_507",
     "omlx_auth_401",
     "omlx_http_error",
+    "omlx_self_healed",
+    "omlx_heal_circuit_open",
     "tutor_stream_error",
     "tutor_tool_malformed_json",
     "tutor_max_turns",
@@ -186,6 +188,8 @@ fn fields(source: Source) -> &'static [(&'static str, Rule)] {
             ("http_status", Rule::Int(0, 599)),
             ("uptime_s", Rule::Int(0, 31_536_000)),
             ("turn_index", Rule::Int(0, 10_000)),
+            ("attempt", Rule::Int(0, 10_000)),
+            ("restarts", Rule::Int(0, 10_000)),
             ("app_version", Rule::Version),
             ("omlx_version", Rule::Version),
             ("install_id", Rule::InstallId),
@@ -1622,5 +1626,111 @@ mod tests {
         );
         assert_eq!(diagnostics_endpoint_for(Some("https://collector.example/ingest")), None);
         assert_eq!(diagnostics_endpoint_for(None), None);
+    }
+
+    #[test]
+    fn every_omlx_fault_turn_fault_and_crate_error_category_passes_sanitization() {
+        let fake = Fake::answering(204, None);
+        let telemetry = setup(true, false, &fake);
+
+        let sample_omlx = OmlxFault::StartupTimeout;
+        match sample_omlx {
+            OmlxFault::CrashExit { .. }
+            | OmlxFault::StartupTimeout
+            | OmlxFault::Oom507
+            | OmlxFault::Auth401
+            | OmlxFault::Http(_)
+            | OmlxFault::SelfHealed { .. }
+            | OmlxFault::HealCircuitOpen { .. } => {}
+        }
+        let omlx_faults = [
+            (
+                OmlxFault::CrashExit { exit_code: Some(1), signal: Some(9), uptime_s: Some(42) },
+                "omlx_crash_exit",
+                None,
+            ),
+            (OmlxFault::StartupTimeout, "omlx_startup_timeout", None),
+            (OmlxFault::Oom507, "omlx_oom_507", Some(("http_status", json!(507)))),
+            (OmlxFault::Auth401, "omlx_auth_401", Some(("http_status", json!(401)))),
+            (OmlxFault::Http(502), "omlx_http_error", Some(("http_status", json!(502)))),
+            (OmlxFault::SelfHealed { attempt: 2 }, "omlx_self_healed", Some(("attempt", json!(2)))),
+            (OmlxFault::HealCircuitOpen { restarts: 3 }, "omlx_heal_circuit_open", Some(("restarts", json!(3)))),
+        ];
+        for (fault, expected_category, expected_field) in omlx_faults {
+            let before = telemetry.db.telemetry_queue_len().unwrap();
+            telemetry.record_omlx_fault(fault);
+            let rows = telemetry.db.peek_telemetry(50).unwrap();
+            assert_eq!(rows.len() as i64, before + 1, "OmlxFault::{fault:?} must not be dropped");
+            let payload: Value = serde_json::from_str(&rows.last().unwrap().payload_json).unwrap();
+            assert_eq!(payload["category"], expected_category);
+            if let Some((key, val)) = expected_field {
+                assert_eq!(payload[key], val, "field {key} on {expected_category}");
+            }
+            let raw = payload.as_object().unwrap();
+            assert!(sanitize(Source::Error, raw).is_some(), "{expected_category} must sanitize");
+        }
+
+        let sample_turn = TurnFault::MaxTurns;
+        match sample_turn {
+            TurnFault::Stream { .. } | TurnFault::MalformedToolJson | TurnFault::MaxTurns => {}
+        }
+        let turn_faults = [
+            (TurnFault::Stream { http_status: Some(507) }, "omlx_oom_507"),
+            (TurnFault::Stream { http_status: Some(401) }, "omlx_auth_401"),
+            (TurnFault::Stream { http_status: Some(403) }, "omlx_auth_401"),
+            (TurnFault::Stream { http_status: Some(503) }, "omlx_http_error"),
+            (TurnFault::Stream { http_status: None }, "tutor_stream_error"),
+            (TurnFault::MalformedToolJson, "tutor_tool_malformed_json"),
+            (TurnFault::MaxTurns, "tutor_max_turns"),
+        ];
+        for (fault, expected_category) in turn_faults {
+            let before = telemetry.db.telemetry_queue_len().unwrap();
+            telemetry.record_turn_fault(fault, 4);
+            let rows = telemetry.db.peek_telemetry(50).unwrap();
+            assert_eq!(rows.len() as i64, before + 1, "TurnFault::{fault:?} must not be dropped");
+            let payload: Value = serde_json::from_str(&rows.last().unwrap().payload_json).unwrap();
+            assert_eq!((payload["category"].as_str(), &payload["turn_index"]), (Some(expected_category), &json!(4)));
+            assert!(sanitize(Source::Error, payload.as_object().unwrap()).is_some());
+        }
+
+        let crate_error_cases: &[(&str, Value)] = &[
+            ("omlx_crash_exit", json!({ "exit_code": 1, "uptime_s": 5 })),
+            ("omlx_startup_timeout", json!({})),
+            ("omlx_oom_507", json!({ "http_status": 507 })),
+            ("omlx_auth_401", json!({ "http_status": 401 })),
+            ("omlx_http_error", json!({ "http_status": 500 })),
+            ("omlx_self_healed", json!({ "attempt": 1 })),
+            ("omlx_heal_circuit_open", json!({ "restarts": 3 })),
+            ("tutor_stream_error", json!({ "turn_index": 0 })),
+            ("tutor_tool_malformed_json", json!({ "turn_index": 1 })),
+            ("tutor_max_turns", json!({ "turn_index": 8 })),
+            ("updater_error", json!({})),
+            ("airdrop_error", json!({})),
+            ("db_error", json!({})),
+            ("rust_panic", json!({ "uptime_s": 10 })),
+            ("frontend_error", json!({ "uptime_s": 10 })),
+            ("kiosk_error", json!({})),
+            ("dependency_healed", json!({ "dependency": "agy", "recovery": "reprobe" })),
+            ("dependency_incident", json!({ "dependency": "claude", "kind": "unavailable" })),
+            ("hot_update_rollback", json!({ "kind": "unconfirmed_boot" })),
+        ];
+        for (category, extra) in crate_error_cases {
+            let mut raw = extra.as_object().unwrap().clone();
+            raw.insert("category".into(), json!(category));
+            let sanitized = sanitize(Source::Error, &raw)
+                .unwrap_or_else(|| panic!("category {category} dropped by sanitize"));
+            for (k, v) in extra.as_object().unwrap() {
+                assert_eq!(sanitized.get(k), Some(v), "field {k} dropped for {category}");
+            }
+            let before = telemetry.db.telemetry_queue_len().unwrap();
+            telemetry.record_error(category, extra.as_object().unwrap().clone());
+            assert_eq!(telemetry.db.telemetry_queue_len().unwrap(), before + 1, "record_error({category}) dropped");
+        }
+        for category in ERROR_CATEGORIES {
+            assert!(
+                crate_error_cases.iter().any(|(c, _)| c == category),
+                "ERROR_CATEGORIES entry {category} missing from test coverage"
+            );
+        }
     }
 }
