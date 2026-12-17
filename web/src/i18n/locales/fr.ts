@@ -668,6 +668,8 @@ export const fr: Messages = {
   'chat.starterSlides': 'Transforme ces diapos en paquet',
   'chat.starterDue': 'Réviser mes cartes à revoir',
   'chat.starterLab': 'Répare un labo cassé',
+  'chat.starterGame': 'Joue à un jeu d’apprentissage',
+  'chat.starterDeck': 'Parcours un diaporama interactif',
   'chat.starterSolve': 'Résous un problème à la main',
   'chat.starterLearn': 'Apprends-moi quelque chose de nouveau',
   'chat.stageSlide': 'Diapositive {n}',

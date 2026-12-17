@@ -668,6 +668,8 @@ export const pt: Messages = {
   'chat.starterSlides': 'Transforme estes slides em um baralho',
   'chat.starterDue': 'Revisar meus cartões pendentes',
   'chat.starterLab': 'Conserte um laboratório quebrado',
+  'chat.starterGame': 'Jogue um jogo educativo',
+  'chat.starterDeck': 'Percorra um baralho de slides',
   'chat.starterSolve': 'Resolva um problema à mão',
   'chat.starterLearn': 'Ensine-me algo novo',
   'chat.stageSlide': 'Slide {n}',

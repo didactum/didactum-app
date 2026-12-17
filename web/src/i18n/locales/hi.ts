@@ -668,6 +668,8 @@ export const hi: Messages = {
   'chat.starterSlides': 'इन स्लाइड्स को डेक में बदलें',
   'chat.starterDue': 'मेरे बाकी फ़्लैशकार्ड दोहराओ',
   'chat.starterLab': 'ख़राब लैब ठीक करें',
+  'chat.starterGame': 'एक लर्निंग गेम खेलें',
+  'chat.starterDeck': 'एक इंटरैक्टिव स्लाइड डेक देखें',
   'chat.starterSolve': 'हाथ से एक सवाल हल करें',
   'chat.starterLearn': 'मुझे कुछ नया सिखाओ',
   'chat.stageSlide': 'स्लाइड {n}',

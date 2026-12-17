@@ -264,6 +264,32 @@ describe('chat composer', () => {
     expect(keys({ explainer: true, cast: true, library: true })).toEqual(['chat.starterQuiz', 'chat.starterCards', 'chat.starterSimplify']);
     expect(keys({ explainer: false, cast: true, library: true })).toEqual(['chat.starterScreen', 'chat.starterSlides']);
     expect(keys({ explainer: false, cast: false, library: false })).not.toContain('chat.starterWeak');
+    expect(
+      keys({
+        explainer: false,
+        cast: false,
+        library: true,
+        offline: true,
+        due: 4,
+        lessons: [
+          'balancing-chemical-equations',
+          'binary-and-logic-arcade',
+          'printing-press-revolution',
+          'slope-and-derivatives',
+        ],
+      }),
+    ).toEqual([
+      'chat.starterLab',
+      'chat.starterGame',
+      'chat.starterDeck',
+      'chat.starterSolve',
+      'chat.starterDue',
+      'syllabus.import',
+    ]);
+    expect(keys({ explainer: false, cast: false, library: true, offline: true, lessons: ['binary-and-logic-arcade'] })).toEqual([
+      'chat.starterGame',
+      'syllabus.import',
+    ]);
   });
 
   it('offers live starters from the library and a `/` menu only at the start of the draft', async () => {

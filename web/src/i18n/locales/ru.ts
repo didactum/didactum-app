@@ -670,6 +670,8 @@ export const ru: Messages = {
   'chat.starterSlides': 'Преврати эти слайды в колоду',
   'chat.starterDue': 'Повторить мои карточки к повторению',
   'chat.starterLab': 'Почините сломанный опыт',
+  'chat.starterGame': 'Сыграйте в обучающую игру',
+  'chat.starterDeck': 'Полистайте интерактивные слайды',
   'chat.starterSolve': 'Решите задачу вручную',
   'chat.starterLearn': 'Научи меня чему-нибудь новому',
   'chat.stageSlide': 'Слайд {n}',

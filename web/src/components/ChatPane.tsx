@@ -7,7 +7,7 @@ import { speakText, spokenText, stopSpeech } from '../lib/speech';
 import { ACCEPT, collectDroppedFiles } from '../lib/files';
 import { CopyButton, Markdown } from '../lib/markdown';
 import { learnerError } from '../lib/format';
-import { LAB_STARTER_SLUG, SOLVE_STARTER_SLUG } from '../lib/starters';
+import { DECK_STARTER_SLUG, GAME_STARTER_SLUG, LAB_STARTER_SLUG, SOLVE_STARTER_SLUG } from '../lib/starters';
 import { type LiveTurn, type ToolActivity, turnActive, unsavedWork } from '../lib/stream';
 import { type MessageKey, t, tn, useLocale } from '../i18n';
 import type { AttachmentRecord, ChatMessage, InstallProgress, PhoneDropSession } from '../types';
@@ -46,6 +46,8 @@ export function startersFor(context: {
     const has = (slug: string) => context.lessons?.includes(slug) === true;
     return [
       ...(has(LAB_STARTER_SLUG) ? [{ key: 'chat.starterLab', lesson: LAB_STARTER_SLUG } as Starter] : []),
+      ...(has(GAME_STARTER_SLUG) ? [{ key: 'chat.starterGame', lesson: GAME_STARTER_SLUG } as Starter] : []),
+      ...(has(DECK_STARTER_SLUG) ? [{ key: 'chat.starterDeck', lesson: DECK_STARTER_SLUG } as Starter] : []),
       ...(has(SOLVE_STARTER_SLUG) ? [{ key: 'chat.starterSolve', lesson: SOLVE_STARTER_SLUG } as Starter] : []),
       ...due,
       { key: 'syllabus.import', syllabus: true },

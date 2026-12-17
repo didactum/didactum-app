@@ -668,6 +668,8 @@ export const id: Messages = {
   'chat.starterSlides': 'Ubah slide ini jadi dek',
   'chat.starterDue': 'Ulas kartu flash yang jatuh tempo',
   'chat.starterLab': 'Perbaiki lab yang rusak',
+  'chat.starterGame': 'Mainkan gim belajar',
+  'chat.starterDeck': 'Jelajahi dek slide interaktif',
   'chat.starterSolve': 'Selesaikan soal dengan tangan',
   'chat.starterLearn': 'Ajari aku hal baru',
   'chat.stageSlide': 'Slide {n}',

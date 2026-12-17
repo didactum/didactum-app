@@ -668,6 +668,8 @@ export const de: Messages = {
   'chat.starterSlides': 'Diese Folien in ein Deck verwandeln',
   'chat.starterDue': 'Fällige Karteikarten wiederholen',
   'chat.starterLab': 'Repariere ein defektes Labor',
+  'chat.starterGame': 'Spiele ein Lernspiel',
+  'chat.starterDeck': 'Geh ein interaktives Foliendeck durch',
   'chat.starterSolve': 'Löse eine Aufgabe von Hand',
   'chat.starterLearn': 'Bring mir etwas Neues bei',
   'chat.stageSlide': 'Folie {n}',

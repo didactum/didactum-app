@@ -670,6 +670,8 @@ export const ar: Messages = {
   'chat.starterSlides': 'حوّل هذه الشرائح إلى مجموعة',
   'chat.starterDue': 'راجع بطاقاتي المستحقة',
   'chat.starterLab': 'أصلح مختبرًا معطّلًا',
+  'chat.starterGame': 'العب لعبة تعليمية',
+  'chat.starterDeck': 'تصفّح عرض شرائح تفاعليًا',
   'chat.starterSolve': 'حُلّ مسألة بيدك',
   'chat.starterLearn': 'علّمني شيئًا جديدًا',
   'chat.stageSlide': 'الشريحة {n}',
