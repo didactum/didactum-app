@@ -1,15 +1,18 @@
 //! Small HTTP/1.1 client on hyper + rustls (ring). One process-wide connection pool, so
 //! repeat requests to a host skip the TCP and TLS handshakes.
 
+use std::fmt;
 use std::future::Future;
+use std::io::ErrorKind;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use http::{header, Method, StatusCode, Uri};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::client::legacy::Client;
@@ -17,19 +20,30 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
+use tokio_rustls::rustls::client::danger::{
+    HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+};
 use tokio_rustls::rustls::crypto::hash::{Context as HashContext, Hash};
-use tokio_rustls::rustls::pki_types::ServerName;
-use tokio_rustls::rustls::{self, ClientConfig, RootCertStore, SupportedCipherSuite};
+use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use tokio_rustls::rustls::{
+    self, ClientConfig, DigitallySignedStruct, Error as RustlsError, RootCertStore,
+    SignatureScheme, SupportedCipherSuite,
+};
 use tokio_rustls::TlsConnector;
 
 use crate::error::{OmlxError, Result};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const LAN_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_REDIRECTS: usize = 10;
-const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
 const USER_AGENT: &str = "didactum";
+
+/// Actionable macOS Local Network privacy diagnostic when LAN dialing fails with
+/// `EHOSTUNREACH` (macOS errno 65) or `PermissionDenied`.
+pub const LOCAL_NETWORK_PERMISSION_MSG: &str = "macOS blocked Local Network access for Didactum. Open System Settings → Privacy & Security → Local Network and enable Didactum (if already on, toggle it off and back on after updating).";
 
 /// Tries [`download`] makes before a transient failure is surfaced.
 pub(crate) const DOWNLOAD_MAX_ATTEMPTS: u32 = 4;
@@ -275,6 +289,46 @@ fn retry_after(headers: &Headers) -> Option<Duration> {
     raw.parse::<u64>().ok().map(Duration::from_secs)
 }
 
+/// Error reading a bounded HTTP response body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BodyReadError {
+    TimedOut,
+    TooLarge,
+    Transport(String),
+}
+
+impl fmt::Display for BodyReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TimedOut => f.write_str("response body timed out"),
+            Self::TooLarge => f.write_str("response body exceeded size limit"),
+            Self::Transport(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for BodyReadError {}
+
+/// Collect an HTTP/1.1 response body up to `max_bytes` within `read_timeout`.
+pub async fn collect_limited_body(
+    body: Incoming,
+    max_bytes: usize,
+    read_timeout: Duration,
+) -> std::result::Result<Bytes, BodyReadError> {
+    let limited = Limited::new(body, max_bytes);
+    let collected = timeout(read_timeout, limited.collect())
+        .await
+        .map_err(|_| BodyReadError::TimedOut)?
+        .map_err(|err| {
+            if err.is::<LengthLimitError>() {
+                BodyReadError::TooLarge
+            } else {
+                BodyReadError::Transport(err.to_string())
+            }
+        })?;
+    Ok(collected.to_bytes())
+}
+
 pub(crate) struct Response {
     pub status: StatusCode,
     pub headers: Headers,
@@ -302,28 +356,34 @@ impl Response {
         }
     }
 
-    pub async fn json(mut self) -> Result<serde_json::Value> {
-        let mut bytes = Vec::new();
-        while let Some(chunk) = self.chunk().await? {
-            bytes.extend_from_slice(&chunk);
-            if bytes.len() > MAX_JSON_BYTES {
-                return Err(OmlxError::Unavailable("response too large".into()));
-            }
-        }
+    pub async fn json(self) -> Result<serde_json::Value> {
+        let bytes = collect_limited_body(self.body, MAX_JSON_BYTES, IDLE_TIMEOUT)
+            .await
+            .map_err(|err| match err {
+                BodyReadError::TimedOut => OmlxError::Unavailable("the connection stalled".into()),
+                BodyReadError::TooLarge => OmlxError::Unavailable("response too large".into()),
+                BodyReadError::Transport(e) => {
+                    OmlxError::Unavailable(format!("connection lost: {e}"))
+                }
+            })?;
         serde_json::from_slice(&bytes)
             .map_err(|e| OmlxError::Unavailable(format!("invalid JSON response: {e}")))
     }
 }
 
-struct Target {
-    secure: bool,
-    host: String,
-    port: u16,
-    authority: String,
-    path_and_query: String,
+/// Parsed HTTP/HTTPS URL components.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedTarget {
+    pub secure: bool,
+    pub host: String,
+    pub port: u16,
+    pub explicit_port: Option<u16>,
+    pub authority: String,
+    pub path_and_query: String,
 }
 
-fn parse(url: &str) -> Result<Target> {
+/// Parse an `http://` or `https://` URL, rejecting embedded credentials or empty hosts.
+pub fn parse_url(url: &str) -> Result<ParsedTarget> {
     let bad = || OmlxError::InvalidInput(format!("unsupported URL: {url}"));
     let uri: Uri = url.parse().map_err(|_| bad())?;
     let secure = match uri.scheme_str() {
@@ -335,12 +395,16 @@ fn parse(url: &str) -> Result<Target> {
     if authority.as_str().contains('@') {
         return Err(bad());
     }
-    Ok(Target {
+    let host = authority.host().trim_matches(['[', ']']).to_string();
+    if host.is_empty() {
+        return Err(bad());
+    }
+    let explicit_port = authority.port_u16();
+    Ok(ParsedTarget {
         secure,
-        host: authority.host().trim_matches(['[', ']']).to_string(),
-        port: authority
-            .port_u16()
-            .unwrap_or(if secure { 443 } else { 80 }),
+        host,
+        port: explicit_port.unwrap_or(if secure { 443 } else { 80 }),
+        explicit_port,
         authority: authority.as_str().to_string(),
         path_and_query: uri
             .path_and_query()
@@ -348,16 +412,179 @@ fn parse(url: &str) -> Result<Target> {
     })
 }
 
-/// `url` names a loopback host (and parses).
-pub(crate) fn is_loopback_url(url: &str) -> bool {
-    parse(url).is_ok_and(|target| is_loopback(&target.host))
+/// Format `host:port`, bracketing raw IPv6 literals.
+pub fn format_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
 }
 
-fn is_loopback(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
+/// `url` names a loopback host (and parses).
+pub fn is_loopback_url(url: &str) -> bool {
+    parse_url(url).is_ok_and(|target| is_loopback_host(&target.host))
+}
+
+/// Whether `host` refers to a loopback address (`localhost`, `127.0.0.0/8`, `::1`, or `::ffff:127.0.0.0/8`).
+pub fn is_loopback_host(host: &str) -> bool {
+    let clean = host.trim().trim_matches(['[', ']']).trim_end_matches('.');
+    clean.eq_ignore_ascii_case("localhost")
+        || clean.parse::<IpAddr>().is_ok_and(|ip| match ip {
+            IpAddr::V4(v4) => v4.is_loopback(),
+            IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        })
+}
+
+/// Whether `ip` is a loopback, private (RFC 1918), link-local, or IPv6 ULA/link-local peer.
+pub fn is_local_lan_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.is_loopback() || v4.is_private() || v4.is_link_local();
+            }
+            let first = v6.segments()[0];
+            v6.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// Whether `host` names a local network peer (`localhost`, `*.local`, or a local LAN IP).
+pub fn is_lan_host(host: &str) -> bool {
+    let clean = host
+        .trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if clean == "localhost" || clean.ends_with(".local") {
+        return true;
+    }
+    clean.parse::<IpAddr>().is_ok_and(is_local_lan_ip)
+}
+
+fn is_ipv6_link_local(addr: &Ipv6Addr) -> bool {
+    (addr.segments()[0] & 0xffc0) == 0xfe80
+}
+
+/// Order resolved socket addresses so IPv4 is attempted first, then global/ULA IPv6, and
+/// link-local IPv6 (`fe80::`) last, deduplicating while preserving relative order per bucket.
+pub fn sort_connect_addrs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let mut ranked: Vec<(u8, usize, SocketAddr)> = addrs
+        .into_iter()
+        .enumerate()
+        .map(|(idx, addr)| {
+            let bucket = match addr {
+                SocketAddr::V4(_) => 0,
+                SocketAddr::V6(v6) if !is_ipv6_link_local(v6.ip()) => 1,
+                SocketAddr::V6(_) => 2,
+            };
+            (bucket, idx, addr)
+        })
+        .collect();
+    ranked.sort_by_key(|(bucket, idx, _)| (*bucket, *idx));
+    let mut out = Vec::with_capacity(ranked.len());
+    for (_, _, addr) in ranked {
+        if !out.contains(&addr) {
+            out.push(addr);
+        }
+    }
+    out
+}
+
+/// Whether an I/O error while connecting to `host` indicates a macOS Local Network privacy block.
+pub fn is_local_network_block_io(host: &str, err: &std::io::Error) -> bool {
+    if !is_lan_host(host) {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if err.raw_os_error() == Some(65) {
+            return true;
+        }
+    }
+    err.kind() == ErrorKind::PermissionDenied
+}
+
+/// Format a TCP connection error, surfacing actionable macOS Local Network permission guidance
+/// for LAN targets blocked with `EHOSTUNREACH` or `PermissionDenied`.
+pub fn format_lan_connect_error(host: &str, connect_addr: &str, err: &std::io::Error) -> String {
+    if is_local_network_block_io(host, err) {
+        LOCAL_NETWORK_PERMISSION_MSG.to_string()
+    } else {
+        format!("Could not connect to {connect_addr}: {err}")
+    }
+}
+
+/// Resolve and dial TCP with IPv4-first / link-local-last address ordering, `TCP_NODELAY`,
+/// bounded per-address attempts, and actionable macOS Local Network diagnostics.
+pub async fn connect_tcp(
+    host: &str,
+    port: u16,
+    total_timeout: Duration,
+) -> std::result::Result<TcpStream, String> {
+    let connect_addr = format_host_port(host, port);
+    let deadline = Instant::now() + total_timeout;
+
+    let addrs = if let Ok(ip) = host.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!("Timed out resolving {connect_addr}"));
+        }
+        let resolved: Vec<SocketAddr> =
+            timeout(remaining, tokio::net::lookup_host((host, port)))
+                .await
+                .map_err(|_| format!("Timed out resolving {connect_addr}"))?
+                .map_err(|e| format_lan_connect_error(host, &connect_addr, &e))?
+                .collect();
+        sort_connect_addrs(resolved)
+    };
+
+    if addrs.is_empty() {
+        return Err(format!("Could not resolve host '{host}'"));
+    }
+
+    let mut local_net_blocked = false;
+    let mut last_err: Option<std::io::Error> = None;
+
+    for (idx, addr) in addrs.iter().enumerate() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let has_more = idx + 1 < addrs.len();
+        let attempt_budget = if has_more {
+            remaining.min(Duration::from_millis(1_200))
+        } else {
+            remaining
+        };
+        match timeout(attempt_budget, TcpStream::connect(*addr)).await {
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
+            Ok(Err(err)) => {
+                if is_local_network_block_io(host, &err) {
+                    local_net_blocked = true;
+                }
+                last_err = Some(err);
+            }
+            Err(_) => {}
+        }
+    }
+
+    if local_net_blocked {
+        return Err(LOCAL_NETWORK_PERMISSION_MSG.to_string());
+    }
+    if let Some(err) = last_err {
+        return Err(format_lan_connect_error(host, &connect_addr, &err));
+    }
+    Err(format!("Timed out connecting to {connect_addr}"))
 }
 
 /// Resolve a `Location` header against the URL that returned it.
@@ -365,7 +592,7 @@ fn join(base: &str, location: &str) -> Result<String> {
     if location.starts_with("http://") || location.starts_with("https://") {
         return Ok(location.to_string());
     }
-    let base = parse(base)?;
+    let base = parse_url(base)?;
     let scheme = if base.secure { "https" } else { "http" };
     if let Some(rest) = location.strip_prefix("//") {
         return Ok(format!("{scheme}://{rest}"));
@@ -386,8 +613,8 @@ pub(crate) async fn send(request: Request<'_>) -> Result<Response> {
     let mut url = request.url.to_string();
     let mut bearer = request.bearer;
     for _ in 0..=MAX_REDIRECTS {
-        let target = parse(&url)?;
-        if !target.secure && !request.allow_remote_http && !is_loopback(&target.host) {
+        let target = parse_url(&url)?;
+        if !target.secure && !request.allow_remote_http && !is_loopback_host(&target.host) {
             return Err(OmlxError::InvalidInput(format!(
                 "refusing an unencrypted download from {}",
                 target.host
@@ -404,7 +631,7 @@ pub(crate) async fn send(request: Request<'_>) -> Result<Response> {
                 .and_then(|v| v.to_str().ok())
                 .ok_or_else(|| OmlxError::Unavailable("redirect without a location".into()))?;
             let next = join(&url, location)?;
-            let next_target = parse(&next)?;
+            let next_target = parse_url(&next)?;
             if target.secure && !next_target.secure {
                 return Err(OmlxError::Unavailable(
                     "refusing a redirect from HTTPS to HTTP".into(),
@@ -421,7 +648,7 @@ pub(crate) async fn send(request: Request<'_>) -> Result<Response> {
     Err(OmlxError::Unavailable("too many redirects".into()))
 }
 
-trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
+pub trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
 impl Connection for Box<dyn Io> {
@@ -432,11 +659,91 @@ impl Connection for Box<dyn Io> {
 
 type ConnectError = Box<dyn std::error::Error + Send + Sync>;
 
-/// Dials plain TCP or TLS for the pool. The URL is already parsed and vetted by [`send`].
-#[derive(Clone)]
-struct Connector;
+#[derive(Debug)]
+struct LanSelfSignedVerifier {
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
 
-impl tower_service::Service<Uri> for Connector {
+impl ServerCertVerifier for LanSelfSignedVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, RustlsError> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, RustlsError> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, RustlsError> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TlsTrust {
+    Webpki,
+    LanSelfSigned,
+}
+
+/// Shared outbound HTTP/TLS connector using `connect_tcp` (IPv4-first dialing + Local Network
+/// diagnostics) and `tokio-rustls` (`webpki_roots` or LAN-only self-signed verification).
+#[derive(Clone)]
+pub struct OutboundConnector {
+    connect_timeout: Duration,
+    tls_trust: TlsTrust,
+}
+
+impl OutboundConnector {
+    /// Connector verifying HTTPS certificates against `webpki_roots`.
+    pub fn new(connect_timeout: Duration) -> Self {
+        Self {
+            connect_timeout,
+            tls_trust: TlsTrust::Webpki,
+        }
+    }
+
+    /// Connector allowing self-signed HTTPS certificates exclusively for local network hosts.
+    pub fn lan_self_signed(connect_timeout: Duration) -> Self {
+        Self {
+            connect_timeout,
+            tls_trust: TlsTrust::LanSelfSigned,
+        }
+    }
+}
+
+impl tower_service::Service<Uri> for OutboundConnector {
     type Response = TokioIo<Box<dyn Io>>;
     type Error = ConnectError;
     type Future =
@@ -447,16 +754,49 @@ impl tower_service::Service<Uri> for Connector {
     }
 
     fn call(&mut self, uri: Uri) -> Self::Future {
+        let connect_timeout = self.connect_timeout;
+        let tls_trust = self.tls_trust;
         Box::pin(async move {
-            let target = parse(&uri.to_string())?;
-            let tcp = timeout(
-                CONNECT_TIMEOUT,
-                TcpStream::connect((target.host.as_str(), target.port)),
-            )
-            .await??;
+            let target = parse_url(&uri.to_string())?;
+            if target.secure
+                && matches!(tls_trust, TlsTrust::LanSelfSigned)
+                && !is_lan_host(&target.host)
+            {
+                return Err(std::io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "HTTPS self-signed casting is restricted to local network devices.",
+                )
+                .into());
+            }
+            let tcp = connect_tcp(&target.host, target.port, connect_timeout)
+                .await
+                .map_err(std::io::Error::other)?;
             let stream: Box<dyn Io> = if target.secure {
-                let name = ServerName::try_from(target.host.clone())?;
-                Box::new(tls_connector()?.connect(name, tcp).await?)
+                let connector = match tls_trust {
+                    TlsTrust::Webpki => webpki_tls_connector()?,
+                    TlsTrust::LanSelfSigned => lan_tls_connector()?,
+                };
+                let server_name = ServerName::try_from(target.host.clone()).map_err(|_| {
+                    std::io::Error::new(
+                        ErrorKind::InvalidInput,
+                        format!("Invalid TLS host '{}'", target.host),
+                    )
+                })?;
+                let tls_stream = timeout(connect_timeout, connector.connect(server_name, tcp))
+                    .await
+                    .map_err(|_| {
+                        std::io::Error::new(
+                            ErrorKind::TimedOut,
+                            format!("TLS handshake timed out with {}", target.authority),
+                        )
+                    })?
+                    .map_err(|e| {
+                        std::io::Error::other(format!(
+                            "TLS handshake failed with {}: {e}",
+                            target.authority
+                        ))
+                    })?;
+                Box::new(tls_stream)
             } else {
                 Box::new(tcp)
             };
@@ -465,38 +805,112 @@ impl tower_service::Service<Uri> for Connector {
     }
 }
 
-fn client() -> &'static Client<Connector, Full<Bytes>> {
-    static CLIENT: OnceLock<Client<Connector, Full<Bytes>>> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        Client::builder(TokioExecutor::new())
+/// Error returned by [`OutboundClient::request`] with the deepest root-cause message extracted.
+#[derive(Debug, Clone)]
+pub struct OutboundError {
+    pub is_connect: bool,
+    pub message: String,
+}
+
+impl fmt::Display for OutboundError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for OutboundError {}
+
+/// Connection-pooled HTTP/1.1 + TLS client shared across oMLX, Inkling, Cast, and MCP clients.
+#[derive(Clone)]
+pub struct OutboundClient(Client<OutboundConnector, Full<Bytes>>);
+
+impl OutboundClient {
+    /// Process-wide pooled client using `webpki_roots` TLS verification.
+    pub fn shared() -> Self {
+        static CLIENT: OnceLock<OutboundClient> = OnceLock::new();
+        CLIENT
+            .get_or_init(|| Self::build(OutboundConnector::new(CONNECT_TIMEOUT)))
+            .clone()
+    }
+
+    /// Process-wide pooled client for LAN peers (accepting self-signed TLS on LAN hosts only).
+    pub fn shared_lan() -> Self {
+        static LAN_CLIENT: OnceLock<OutboundClient> = OnceLock::new();
+        LAN_CLIENT
+            .get_or_init(|| Self::build(OutboundConnector::lan_self_signed(LAN_CONNECT_TIMEOUT)))
+            .clone()
+    }
+
+    pub fn build(connector: OutboundConnector) -> Self {
+        let client = Client::builder(TokioExecutor::new())
             .pool_timer(TokioTimer::new())
             .pool_idle_timeout(POOL_IDLE_TIMEOUT)
-            .build(Connector)
-    })
+            .build(connector);
+        Self(client)
+    }
+
+    pub async fn request(
+        &self,
+        req: http::Request<Full<Bytes>>,
+    ) -> std::result::Result<http::Response<Incoming>, OutboundError> {
+        self.0.request(req).await.map_err(|e| {
+            let mut cause: &dyn std::error::Error = &e;
+            while let Some(source) = cause.source() {
+                cause = source;
+            }
+            OutboundError {
+                is_connect: e.is_connect(),
+                message: cause.to_string(),
+            }
+        })
+    }
 }
 
 /// Root certificates are loaded once per process.
-fn tls_connector() -> Result<TlsConnector> {
+fn webpki_tls_connector() -> Result<TlsConnector> {
     static TLS: OnceLock<TlsConnector> = OnceLock::new();
     if let Some(connector) = TLS.get() {
         return Ok(connector.clone());
     }
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config =
+    let mut config =
         ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
             .with_safe_default_protocol_versions()
             .map_err(|e| OmlxError::Internal(format!("TLS setup: {e}")))?
             .with_root_certificates(roots)
             .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(TLS
+        .get_or_init(|| TlsConnector::from(Arc::new(config)))
+        .clone())
+}
+
+/// LAN-only self-signed TLS connector, loaded once per process.
+fn lan_tls_connector() -> Result<TlsConnector> {
+    static LAN_TLS: OnceLock<TlsConnector> = OnceLock::new();
+    if let Some(connector) = LAN_TLS.get() {
+        return Ok(connector.clone());
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = Arc::new(LanSelfSignedVerifier {
+        provider: Arc::clone(&provider),
+    });
+    let mut config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| OmlxError::Internal(format!("TLS setup: {e}")))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(LAN_TLS
         .get_or_init(|| TlsConnector::from(Arc::new(config)))
         .clone())
 }
 
 async fn send_once(
     request: &Request<'_>,
-    target: &Target,
+    target: &ParsedTarget,
     bearer: Option<&str>,
 ) -> Result<Response> {
     let scheme = if target.secure { "https" } else { "http" };
@@ -526,18 +940,14 @@ async fn send_once(
         .body(Full::new(body))
         .map_err(|e| OmlxError::InvalidInput(format!("bad request: {e}")))?;
 
-    let (parts, body) = client()
+    let (parts, body) = OutboundClient::shared()
         .request(message)
         .await
         .map_err(|e| {
-            let mut cause: &dyn std::error::Error = &e;
-            while let Some(source) = cause.source() {
-                cause = source;
-            }
-            OmlxError::Unavailable(if e.is_connect() {
-                format!("cannot reach {}: {cause}", target.authority)
+            OmlxError::Unavailable(if e.is_connect {
+                format!("cannot reach {}: {}", target.authority, e.message)
             } else {
-                format!("request to {} failed: {cause}", target.authority)
+                format!("request to {} failed: {}", target.authority, e.message)
             })
         })?
         .into_parts();
@@ -1047,5 +1457,75 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(seen_ranges.lock().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn collect_limited_body_enforces_size_limit_and_lan_client_blocks_non_lan_https() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let mut hold_rx = Some(hold_rx);
+            for idx in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let _ = read_request_head(&mut stream).await;
+                if idx == 0 {
+                    let body = "0123456789abcdef0123456789abcdef";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 32\r\n\r\npart")
+                        .await;
+                    if let Some(rx) = hold_rx.take() {
+                        let _ = rx.await;
+                    }
+                }
+            }
+        });
+
+        let client = OutboundClient::shared();
+        let req1 = http::Request::builder()
+            .method(Method::GET)
+            .uri(format!("http://{addr}/large"))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp1 = client.request(req1).await.unwrap();
+        let too_large = collect_limited_body(resp1.into_body(), 16, Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert_eq!(too_large, BodyReadError::TooLarge);
+
+        let req2 = http::Request::builder()
+            .method(Method::GET)
+            .uri(format!("http://{addr}/stall"))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp2 = client.request(req2).await.unwrap();
+        let timed_out = collect_limited_body(resp2.into_body(), 64, Duration::from_millis(80))
+            .await
+            .unwrap_err();
+        assert_eq!(timed_out, BodyReadError::TimedOut);
+        let _ = hold_tx.send(());
+
+        // Self-signed LAN TLS connector must refuse public hosts before any network dial.
+        let req3 = http::Request::builder()
+            .method(Method::GET)
+            .uri("https://example.com/api/cast/info")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let lan_err = OutboundClient::shared_lan()
+            .request(req3)
+            .await
+            .unwrap_err();
+        assert!(
+            lan_err.is_connect && lan_err.message.contains("local network devices"),
+            "{lan_err:?}"
+        );
     }
 }
