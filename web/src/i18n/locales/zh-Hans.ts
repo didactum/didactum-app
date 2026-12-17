@@ -136,6 +136,8 @@ export const zhHans: Messages = {
   'chat.omlxKeyHint': '请在“设置 → 设备端 AI”中添加 API 密钥。',
   'chat.aiDown': '本地 AI 未运行。你的资料库仍可离线使用。',
   'chat.setUp': '设置',
+  'chat.setUpModel': '设置 {model}',
+  'chat.settingUp': '正在设置 {model}',
   'chat.asking': '正在提问「{title}」',
   'chat.message': '发给 {tutor} 的消息',
   'chat.placeholder': '提个问题，或拖入课件和笔记…',

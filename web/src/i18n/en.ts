@@ -137,6 +137,8 @@ export const en = {
   'chat.omlxKeyHint': 'Add your API key in Settings → On-Device AI.',
   'chat.aiDown': 'Local AI is not running. Your library still works offline.',
   'chat.setUp': 'Set up',
+  'chat.setUpModel': 'Set up {model}',
+  'chat.settingUp': 'Setting up {model}',
   'chat.asking': 'Asking about “{title}”',
   'chat.message': 'Message {tutor}',
   'chat.placeholder': 'Ask, or drop in slides and notes…',

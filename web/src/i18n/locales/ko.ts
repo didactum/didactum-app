@@ -136,6 +136,8 @@ export const ko: Messages = {
   'chat.omlxKeyHint': '설정 → 기기 내 AI에서 API 키를 입력하세요.',
   'chat.aiDown': '로컬 AI가 실행 중이 아닙니다. 라이브러리는 오프라인에서도 계속 사용할 수 있습니다.',
   'chat.setUp': '설정',
+  'chat.setUpModel': '{model} 설정',
+  'chat.settingUp': '{model} 설정 중',
   'chat.asking': '“{title}”에 대해 질문 중',
   'chat.message': '{tutor}에게 메시지',
   'chat.placeholder': '질문하거나 슬라이드와 노트를 끌어다 놓으세요…',

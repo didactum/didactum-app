@@ -136,6 +136,8 @@ export const fr: Messages = {
   'chat.omlxKeyHint': 'Ajoutez votre clé API dans Réglages → IA sur l’appareil.',
   'chat.aiDown': 'L’IA locale n’est pas lancée. Votre bibliothèque fonctionne toujours hors ligne.',
   'chat.setUp': 'Configurer',
+  'chat.setUpModel': 'Configurer {model}',
+  'chat.settingUp': 'Configuration de {model}',
   'chat.asking': 'Question sur « {title} »',
   'chat.message': 'Message à {tutor}',
   'chat.placeholder': 'Posez une question ou déposez diapositives et notes…',

@@ -24,7 +24,7 @@ import { IconButton, notify, Toasts } from './components/ui';
 import { consumeHotReloadState, useAppUpdate, useHotUpdateReload } from './hooks/useAppUpdate';
 import { useChat } from './hooks/useChat';
 import { detectLocale, hasChosenLocale, isRtl, type Locale, matchLocale, setLocale, t, tn, useLocale } from './i18n';
-import { activeCli, detectUnified, type Engines, fetchEngines, tutorName as engineTutorName } from './lib/engines';
+import { activeCli, detectUnified, type Engines, fetchEngines, hardwareModel, provisionTutor, tutorName as engineTutorName } from './lib/engines';
 import { aiStatus } from './lib/format';
 import { applySkin, applyTheme, parseSkin, readPref, storedSkin, storedTheme, writePref } from './lib/prefs';
 import type { SourcePage } from './lib/stageFocus';
@@ -40,6 +40,7 @@ import type {
   KioskStatus,
   LearnerProfile,
   LibraryChanged,
+  ModelCatalogItem,
   OmlxStatus,
   PhoneDropAttachedEvent,
   ProfilesState,
@@ -157,7 +158,8 @@ function Studio(props: StudioProps) {
   // A cloud CLI (agy or Claude) answers instead of the local model.
   const cliActive = activeCli(engines) !== null;
   const tutorName = engineTutorName(engines && { ...engines, offlineMode }, status);
-  const chat = useChat(tutorName);
+  const aiUp = status === null || (cliActive ? !offlineMode : aiStatus(status).state === 'ready');
+  const chat = useChat(tutorName, aiUp);
   const chatResyncRef = useRef(chat.resync);
   chatResyncRef.current = chat.resync;
   const [theme, setTheme] = useState<Theme>(storedTheme);
@@ -485,6 +487,31 @@ function Studio(props: StudioProps) {
   const openSetup = useCallback(() => {
     if (!lockedRef.current) setSetup(true);
   }, []);
+
+  // The Mac's matched model, read while no tutor is running so the setup bar can name it.
+  const [matched, setMatched] = useState<ModelCatalogItem | null>(null);
+  const [provisioning, setProvisioning] = useState(false);
+  useEffect(() => {
+    if (aiUp || cliActive || locked || matched) return;
+    let off = false;
+    call<ModelCatalogItem[]>('omlx_models').then((list) => !off && setMatched(hardwareModel(list)), () => {});
+    return () => {
+      off = true;
+    };
+  }, [aiUp, cliActive, locked, matched]);
+  const oneTapSetup = async () => {
+    if (!matched || provisioning) return;
+    setProvisioning(true);
+    setProgress(null);
+    try {
+      await provisionTutor({ model: matched, installed: status?.installed === true, engines, onOmlx: setStatus, onEngines: setEngines });
+    } catch (reason) {
+      notify(errorText(reason), 'bad');
+      openSetup();
+    } finally {
+      setProvisioning(false);
+    }
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -1163,6 +1190,7 @@ function Studio(props: StudioProps) {
               onOpenExplainer={openExplainer}
               onOpenAttachment={openSource}
               onSetupAi={locked ? undefined : openSetup}
+              oneTap={matched && !cliActive ? { model: matched.displayName, busy: provisioning, progress, run: () => void oneTapSetup() } : undefined}
               thinking={thinking}
               onThinking={changeThinking}
               agyActive={cliActive}

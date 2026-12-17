@@ -9,10 +9,10 @@ import { learnerError } from '../lib/format';
 import { LAB_STARTER_SLUG, SOLVE_STARTER_SLUG } from '../lib/starters';
 import { type LiveTurn, type ToolActivity, turnActive, unsavedWork } from '../lib/stream';
 import { type MessageKey, t, tn, useLocale } from '../i18n';
-import type { AttachmentRecord, ChatMessage, PhoneDropSession } from '../types';
+import type { AttachmentRecord, ChatMessage, InstallProgress, PhoneDropSession } from '../types';
 import { Icon } from './Icons';
 import { useSourceFocus, useStageFocus } from '../lib/stageFocus';
-import { notify } from './ui';
+import { notify, Progress } from './ui';
 
 interface Starter {
   key: MessageKey;
@@ -285,6 +285,8 @@ export function ChatPane(props: {
   onOpenAttachment?: (attachmentId: string) => void;
   /** Absent while Kiosk Mode is locked: the engine is not the learner's to configure. */
   onSetupAi?: () => void;
+  /** One tap installs and starts the Mac's matched model; `progress` is its live state. */
+  oneTap?: { model: string; busy: boolean; progress: InstallProgress | null; run: () => void };
   /** Deep Reasoning: the model thinks before answering. Quick (off) answers sooner. */
   thinking: boolean;
   onThinking: (on: boolean) => void;
@@ -564,10 +566,25 @@ export function ChatPane(props: {
       <div class="composer-wrap">
         {!props.aiReady &&
           (props.onSetupAi ? (
-            <button type="button" class="notice setup" onClick={props.onSetupAi}>
+            <button
+              type="button"
+              class="notice setup"
+              disabled={props.oneTap?.busy}
+              onClick={props.oneTap ? props.oneTap.run : props.onSetupAi}
+            >
               <Icon name="cpu" />
-              <p>{props.agyOfflineBlocked ? t('engine.offlineBlocked') : t('chat.aiDown')}</p>
-              <strong>{t('chat.setUp')}</strong>
+              <p>
+                {props.oneTap?.busy
+                  ? props.oneTap.progress?.message || t('chat.settingUp', { model: props.oneTap.model })
+                  : props.agyOfflineBlocked
+                    ? t('engine.offlineBlocked')
+                    : t('chat.aiDown')}
+              </p>
+              {props.oneTap?.busy ? (
+                <Progress value={props.oneTap.progress?.percent ?? null} label={t('omlx.transfer')} />
+              ) : (
+                <strong>{props.oneTap ? t('chat.setUpModel', { model: props.oneTap.model }) : t('chat.setUp')}</strong>
+              )}
             </button>
           ) : (
             <div class="notice" role="status">

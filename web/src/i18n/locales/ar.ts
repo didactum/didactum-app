@@ -138,6 +138,8 @@ export const ar: Messages = {
   'chat.omlxKeyHint': 'أضف مفتاح API من الإعدادات ← الذكاء الاصطناعي على الجهاز.',
   'chat.aiDown': 'الذكاء الاصطناعي المحلي لا يعمل. تبقى مكتبتك متاحة دون اتصال.',
   'chat.setUp': 'إعداد',
+  'chat.setUpModel': 'إعداد {model}',
+  'chat.settingUp': 'جارٍ إعداد {model}',
   'chat.asking': 'سؤال عن «{title}»',
   'chat.message': 'رسالة إلى {tutor}',
   'chat.placeholder': 'اسأل، أو اسحب الشرائح والملاحظات إلى هنا…',

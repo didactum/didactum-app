@@ -136,6 +136,8 @@ export const hi: Messages = {
   'chat.omlxKeyHint': 'सेटिंग्स → डिवाइस पर AI में अपनी API कुंजी जोड़ें।',
   'chat.aiDown': 'लोकल AI नहीं चल रहा। आपकी लाइब्रेरी ऑफ़लाइन चलती रहेगी।',
   'chat.setUp': 'सेट करें',
+  'chat.setUpModel': '{model} सेट करें',
+  'chat.settingUp': '{model} सेट हो रहा है',
   'chat.asking': '“{title}” के बारे में पूछ रहे हैं',
   'chat.message': '{tutor} को संदेश',
   'chat.placeholder': 'सवाल पूछें, या स्लाइड और नोट्स यहाँ खींचें…',
