@@ -8,7 +8,7 @@ use content::{
     BlobStore, ContentError, ContentServerHandle, RuntimeAssetsOverride, RuntimeAssetsSlot,
     ShowingRegistry, StoreSlot,
 };
-use db::DidactumDb;
+use db::{CreateExplainerInput, DidactumDb};
 use omlx::{OmlxConfig, OmlxSupervisor};
 use protocol::{
     ApiError, ErrorCode, ExplainerDetail, InstallProgress, KioskStatus, OmlxStatus,
@@ -1146,6 +1146,58 @@ impl AppState {
         });
     }
 
+    /// The one write path for a new lesson: SQLite row, then its `index.html` blob. A blob failure
+    /// deletes the row again, so a lesson is never left without its page. `what` names the page in
+    /// the error. Callers announce the finished write with [`Self::announce_lesson`].
+    pub fn persist_new_lesson(
+        &self,
+        db: &DidactumDb,
+        blobs: &BlobStore,
+        input: CreateExplainerInput,
+        what: &str,
+    ) -> Result<ExplainerDetail, String> {
+        let html = input.html_body.clone();
+        let detail = db.create_explainer(input).map_err(|e| e.to_string())?;
+        if let Err(err) = write_lesson_page(blobs, &detail.summary.id, detail.summary.current_version, html) {
+            let _ = db.delete_explainer(&detail.summary.id);
+            return Err(format!("failed to persist {what}: {err}"));
+        }
+        Ok(detail)
+    }
+
+    /// The one write path for a new version of an existing lesson: bytes first, so a blob failure
+    /// leaves `current_version` on a page that exists, then the version row, then open Stage views
+    /// of the lesson refresh to it.
+    pub fn persist_lesson_version(
+        &self,
+        db: &DidactumDb,
+        blobs: &BlobStore,
+        id: &str,
+        html: &str,
+        meta: LessonVersionMeta<'_>,
+    ) -> Result<ExplainerDetail, String> {
+        let LessonVersionMeta { note, title, summary, what } = meta;
+        let current = db.get_explainer(id).map_err(|e| e.to_string())?;
+        let next = current.summary.current_version + 1;
+        write_lesson_page(blobs, &current.summary.id, next, html.to_string())
+            .map_err(|e| format!("failed to persist {what}: {e}"))?;
+        let detail = db
+            .record_explainer_version(id, html, note, title, summary)
+            .map_err(|e| e.to_string())?;
+        debug_assert_eq!(detail.summary.current_version, next);
+        self.refresh_showings_for_explainer(&detail);
+        Ok(detail)
+    }
+
+    /// Tells open Library views a lesson was written.
+    pub fn announce_lesson(&self, detail: &ExplainerDetail) {
+        self.emit(AppEvent::library_changed(
+            Some(detail.summary.id.clone()),
+            Some(detail.summary.slug.clone()),
+            Some(detail.summary.current_version),
+        ));
+    }
+
     /// Updates bootstrap state/store/version for all active showings of an explainer.
     pub fn refresh_showings_for_explainer(&self, detail: &ExplainerDetail) {
         let settings = self.get_settings().ok();
@@ -1239,6 +1291,22 @@ pub fn content_error_to_api(err: ContentError) -> ApiError {
         ContentError::StorageUnavailable(msg) => ApiError::unavailable(msg),
         ContentError::Io(e) => ApiError::internal(format!("storage io error: {e}")),
     }
+}
+
+/// What a new lesson version is recorded as; `what` names the page in a blob-failure error.
+#[derive(Clone, Copy)]
+pub struct LessonVersionMeta<'a> {
+    pub note: &'a str,
+    pub title: Option<&'a str>,
+    pub summary: Option<&'a str>,
+    pub what: &'a str,
+}
+
+fn write_lesson_page(blobs: &BlobStore, id: &str, version: i64, html: String) -> Result<(), String> {
+    blobs
+        .write_explainer_files(id, version, &[("index.html".to_string(), html.into_bytes())])
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
