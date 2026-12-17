@@ -1387,6 +1387,18 @@ mod tests {
         assert!(out.contains("<script>U</script><script data-didactum-offline>boot();</script>"), "{out}");
         assert!(out.contains("const s = \"<head></body><script data-didactum-offline>connect-src 'none'\";"), "{out}");
         assert!(out.contains("<p>connect-src 'none'</p><script>F</script></body>"), "{out}");
+
+        let mut script_first = HtmlDocument::from_html(
+            "<html><body><script>const f = \"<script data-didactum-offline>\";</script><script data-didactum-offline>real();</script></body></html>",
+        );
+        assert!(script_first.insert_before_script_attr("data-didactum-offline", "<script>U</script>"));
+        assert!(
+            script_first
+                .as_str()
+                .contains("</script><script>U</script><script data-didactum-offline>real();</script>"),
+            "{}",
+            script_first.as_str()
+        );
     }
 
     #[test]
