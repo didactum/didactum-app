@@ -254,8 +254,11 @@ export function ReviewDeck(props: {
   /** Hands the tutor a lesson request; absent when it cannot be sent. */
   onStartLesson?: (prompt: string) => void;
   onExit: () => void;
-  onOpenExplainer: (id: string) => void;
-  /** Stuck on a card: hand its front and back to the tutor, against its own lesson. */
+  onOpenExplainer: (id: string, version?: number) => void;
+  /** Repair or tutor-built lesson ready to open without interrupting the active session. */
+  pendingLesson?: { idOrSlug: string; version?: number } | null;
+  onOpenPendingLesson?: (lesson: { idOrSlug: string; version?: number }) => void;
+  /** Stuck on a card: hand its front (and any attempt) to the tutor without leaking unflipped answers. */
   onAskTutor: (card: Flashcard, prompt?: string) => void;
   /** `cardId` is set when that card was scheduled forward and is no longer due. */
   onRated: (cardId?: string) => void;
@@ -452,6 +455,18 @@ export function ReviewDeck(props: {
   const ratings = practice ? PRACTICE_RATINGS : RATINGS;
   const askTutor = () => {
     if (!card) return;
+    voice.stop();
+    const attempt = typed.trim();
+    if (!flipped) {
+      if (attempt) {
+        props.onAskTutor(card, t('review.askAttemptPrompt', { front: card.front, attempt }));
+      } else if (isConcept(card)) {
+        props.onAskTutor(card, t('review.conceptPrompt', { concept: card.front }));
+      } else {
+        props.onAskTutor(card, t('review.askPrompt', { front: card.front }));
+      }
+      return;
+    }
     if (isConcept(card)) props.onAskTutor(card, t('review.conceptPrompt', { concept: card.front }));
     else props.onAskTutor(card);
   };
@@ -587,8 +602,8 @@ export function ReviewDeck(props: {
     setPractice(true);
     restart(examDrill);
   };
-  /** A concept card with something typed offers the check where the typing is. */
-  const answerToCheck = !!card && isConcept(card) && !!typed.trim();
+  /** Any card with something typed or spoken offers the explanation check. */
+  const answerToCheck = !!card && !!typed.trim();
 
   const keys = useRef<(event: KeyboardEvent) => void>(() => {});
   keys.current = (event) => {
@@ -668,6 +683,20 @@ export function ReviewDeck(props: {
         {!trap && !exam && traps.length > 0 && (
           <button type="button" class="button small trap-open" onClick={() => startTraps(false)}>
             {t('trap.open', { n: traps.length })}
+          </button>
+        )}
+        {props.pendingLesson && (
+          <button
+            type="button"
+            class="badge due review-pill review-open-lesson"
+            onClick={() =>
+              props.onOpenPendingLesson
+                ? props.onOpenPendingLesson(props.pendingLesson!)
+                : props.onOpenExplainer(props.pendingLesson!.idOrSlug, props.pendingLesson!.version)
+            }
+          >
+            <Icon name="link" size={13} />
+            {t('review.openLesson')}
           </button>
         )}
         <button type="button" class="button ghost" onClick={props.onExit}>
@@ -979,7 +1008,7 @@ export function ReviewDeck(props: {
             <button type="button" class="link" onClick={() => speak((flipped ? back : front)!, locale)}>
               {t('review.speak')} <kbd>S</kbd>
             </button>
-            {isConcept(card) && !recalling && !(flipped && answerToCheck) && (
+            {!recalling && !(flipped && answerToCheck) && (
               <button type="button" class="link" onClick={checkExplanation}>
                 {t('review.checkMine')}
               </button>
@@ -1002,7 +1031,9 @@ export function ReviewDeck(props: {
                 onClick={() =>
                   props.onAskTutor(
                     card,
-                    t('review.hookPrompt', { n: cardMisses, front: card.front, back: card.back }),
+                    flipped
+                      ? t('review.hookPrompt', { n: cardMisses, front: card.front, back: card.back })
+                      : t('review.hookHintPrompt', { n: cardMisses, front: card.front }),
                   )
                 }
               >
@@ -1022,7 +1053,7 @@ export function ReviewDeck(props: {
             </div>
           ) : recalling ? (
             <form
-              class={isConcept(card) ? 'rating-bar recall-bar has-check' : 'rating-bar recall-bar'}
+              class="rating-bar recall-bar has-check"
               onSubmit={(event) => {
                 event.preventDefault();
                 setFlipped(true);
@@ -1048,11 +1079,9 @@ export function ReviewDeck(props: {
                   {voice.listening ? t('chat.micStop') : t('chat.mic')}
                 </button>
               )}
-              {isConcept(card) && (
-                <button type="button" class="button" disabled={!typed.trim()} onClick={checkExplanation}>
-                  {t('review.checkMine')}
-                </button>
-              )}
+              <button type="button" class="button" disabled={!typed.trim()} onClick={checkExplanation}>
+                {t('review.checkMine')}
+              </button>
               <button type="submit" class="button primary" onClick={voice.stop}>
                 {t('review.showAnswer')}
               </button>

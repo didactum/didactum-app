@@ -209,7 +209,10 @@ function Studio(props: StudioProps) {
   /** Where ending a review lands. */
   const reviewReturn = useRef<Mode>('studio');
   const [fromGraph, setFromGraph] = useState(false);
+  const fromGraphRef = useRef(fromGraph);
+  fromGraphRef.current = fromGraph;
   const graphMemory = useRef<GraphMemory | null>(null);
+  const [pendingReviewLesson, setPendingReviewLesson] = useState<{ idOrSlug: string; version?: number } | null>(null);
   const [target, setTarget] = useState<StageTarget | null>(null);
   const [explainer, setExplainer] = useState<ExplainerDetail | null>(null);
   /** A learner's file on the Stage; never beside a lesson. */
@@ -334,6 +337,10 @@ function Studio(props: StudioProps) {
   useEffect(() => () => clearTimeout(timer.current), []);
 
   const openExplainer = useCallback((idOrSlug: string, version?: number) => {
+    if (modeRef.current === 'review' && reviewReturn.current === 'graph') {
+      setFromGraph(true);
+    }
+    setPendingReviewLesson(null);
     setMode('studio');
     modeRef.current = 'studio';
     setCastStageOpen(false);
@@ -349,7 +356,15 @@ function Studio(props: StudioProps) {
 
   const autoOpenExplainer = useCallback(
     (idOrSlug: string, version?: number, slug?: string, fromTurn = false) => {
-      if (!fromTurn && modeRef.current === 'review' && !activeTurnRef.current) return;
+      if (modeRef.current === 'review') {
+        if (fromTurn || activeTurnRef.current) {
+          setPendingReviewLesson({ idOrSlug, version });
+        }
+        return;
+      }
+      if (modeRef.current === 'graph') {
+        setFromGraph(true);
+      }
       const currentTarget = targetRef.current;
       const loaded = explainerRef.current;
       const matchesCurrent =
@@ -402,6 +417,12 @@ function Studio(props: StudioProps) {
   const handleExplainerLoaded = useCallback((next: ExplainerDetail) => {
     explainerRef.current = next;
     setExplainer(next);
+    if (fromGraphRef.current) {
+      graphMemory.current = {
+        selected: next.id,
+        view: graphMemory.current?.view ?? { zoom: 1, x: 0, y: 0 },
+      };
+    }
   }, []);
 
   const handleSubjectUpserted = useCallback((created: Subject) => {
@@ -440,6 +461,7 @@ function Studio(props: StudioProps) {
   const startReviewRef = useRef<(scope: ReviewScope) => void>(() => {});
   startReviewRef.current = (scope) => {
     if (modeRef.current !== 'review') reviewReturn.current = modeRef.current;
+    setPendingReviewLesson(null);
     const paused = reviewScope !== null && reviewLeft(reviewSession) > 0;
     const same =
       reviewScope !== null &&
@@ -936,6 +958,13 @@ function Studio(props: StudioProps) {
         setMode('review');
       } else if (next.view === 'graph') {
         setMode('graph');
+        setFilter((prev) => {
+          if (next.subjectId !== undefined) return next;
+          // Entering the graph from a subject shelf keeps that subject focused; clicking Graph again shows all subjects.
+          if (modeRef.current !== 'graph' && prev.subjectId) return { view: 'graph', subjectId: prev.subjectId };
+          return { view: 'graph' };
+        });
+        return;
       } else if (modeRef.current === 'graph' && next.view === 'all' && next.subjectId) {
         // A subject picked in the rail narrows the map instead of leaving it.
         setFilter({ ...next, view: 'graph' });
@@ -984,7 +1013,7 @@ function Studio(props: StudioProps) {
   };
 
   const askAboutCard = (card: Flashcard, customPrompt?: string) => {
-    sendOrPrefill(customPrompt ?? t('review.askPrompt', { front: card.front, back: card.back }), {
+    sendOrPrefill(customPrompt ?? t('review.askPrompt', { front: card.front }), {
       activeExplainerId: card.explainerId,
     });
   };
@@ -1140,6 +1169,7 @@ function Studio(props: StudioProps) {
   const endReview = () => {
     if (sideScope) setSideScope(null);
     else setReviewScope(null);
+    setPendingReviewLesson(null);
     setMode(reviewReturn.current);
     // Back where the learner was: only the review pseudo-views have nowhere to land.
     if (reviewReturn.current !== 'graph') {
@@ -1290,6 +1320,8 @@ function Studio(props: StudioProps) {
                 revision={revision}
                 onExit={endReview}
                 onOpenExplainer={openExplainer}
+                pendingLesson={pendingReviewLesson}
+                onOpenPendingLesson={(lesson) => openExplainer(lesson.idOrSlug, lesson.version)}
                 onAskTutor={askAboutCard}
                 onStartLesson={
                   (cliActive ? !offlineMode : aiStatus(status).state === 'ready')
@@ -1305,6 +1337,9 @@ function Studio(props: StudioProps) {
               <ConceptGraph
                 revision={revision}
                 subjectId={filter.view === 'graph' ? filter.subjectId : undefined}
+                subjectName={filter.view === 'graph' && filter.subjectId ? subjects.find((s) => s.id === filter.subjectId)?.name : undefined}
+                onClearSubject={filter.view === 'graph' && filter.subjectId ? () => setFilter({ view: 'graph' }) : undefined}
+                onOpenLibrary={() => applyFilter({ view: 'all', subjectId: filter.view === 'graph' ? filter.subjectId : undefined })}
                 onOpen={(id) => {
                   setFromGraph(true);
                   openExplainer(id);
@@ -1359,6 +1394,7 @@ function Studio(props: StudioProps) {
                         setFocus(false);
                         setFromGraph(false);
                         setMode('graph');
+                        setFilter((f) => ({ view: 'graph', subjectId: f.subjectId }));
                       }
                     : undefined
                 }
