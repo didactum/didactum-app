@@ -672,6 +672,7 @@ export const ar: Messages = {
   'source.askPrompt': 'ساعدني في الصفحة {n} من {file}.',
   'source.checkPrompt': 'تحقق من خطوتي في الصفحة {n} من {file}:\n{step}',
   'source.open': 'فتح {name}',
+  'source.backToLesson': 'العودة إلى الدرس',
   'source.failed': 'تعذر فتح هذا الملف. {error}',
   'chat.stagePage': 'صفحة {n}',
   'chat.askingAt': 'أسأل عن «{title}» · {at}',
@@ -713,4 +714,8 @@ export const ar: Messages = {
   'exam.topics': 'الجاهزية حسب الموضوع',
   'exam.youPicked': 'اخترتَ: {choice}',
   'exam.again': 'اختبار جديد',
+  'exam.questions': 'الأسئلة',
+  'exam.dotAnswered': 'السؤال {n}، تمت الإجابة',
+  'exam.dotOpen': 'السؤال {n}، بلا إجابة',
+  'exam.nextOpen': 'السؤال التالي بلا إجابة',
 };

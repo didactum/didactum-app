@@ -672,6 +672,7 @@ export const ru: Messages = {
   'source.askPrompt': 'Помоги мне со страницей {n} файла {file}.',
   'source.checkPrompt': 'Проверь мой шаг на странице {n} файла {file}:\n{step}',
   'source.open': 'Открыть {name}',
+  'source.backToLesson': 'Назад к уроку',
   'source.failed': 'Не удалось открыть этот файл. {error}',
   'chat.stagePage': 'Страница {n}',
   'chat.askingAt': 'Вопрос о «{title}» · {at}',
@@ -713,4 +714,8 @@ export const ru: Messages = {
   'exam.topics': 'Готовность по темам',
   'exam.youPicked': 'Ваш ответ: {choice}',
   'exam.again': 'Новый экзамен',
+  'exam.questions': 'Вопросы',
+  'exam.dotAnswered': 'Вопрос {n}, отвечен',
+  'exam.dotOpen': 'Вопрос {n}, без ответа',
+  'exam.nextOpen': 'Следующий без ответа',
 };

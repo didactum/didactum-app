@@ -670,6 +670,7 @@ export const ko: Messages = {
   'source.askPrompt': '{file}의 {n}쪽을 도와주세요.',
   'source.checkPrompt': '{file}의 {n}쪽에서 내 풀이를 확인해 주세요:\n{step}',
   'source.open': '{name} 열기',
+  'source.backToLesson': '수업으로 돌아가기',
   'source.failed': '이 파일을 열 수 없습니다. {error}',
   'chat.stagePage': '{n}쪽',
   'chat.askingAt': '“{title}” 질문 중 · {at}',
@@ -711,4 +712,8 @@ export const ko: Messages = {
   'exam.topics': '주제별 준비도',
   'exam.youPicked': '내가 고른 답: {choice}',
   'exam.again': '새 시험',
+  'exam.questions': '문제 목록',
+  'exam.dotAnswered': '{n}번 문제, 답함',
+  'exam.dotOpen': '{n}번 문제, 답하지 않음',
+  'exam.nextOpen': '다음 미답변 문제',
 };

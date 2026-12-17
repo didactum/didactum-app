@@ -5,6 +5,8 @@ import { learnerError } from '../lib/format';
 import { readPref, writePref } from '../lib/prefs';
 import { setSourceFocus, type SourcePage } from '../lib/stageFocus';
 import type { SourceShowing } from '../types';
+import { DEFAULT_ZOOM_IDX, stepZoom, ZOOM_STEPS, ZoomControl } from './ExplainerStage';
+import { Icon } from './Icons';
 import { IconButton } from './ui';
 
 /** A learner's own file on the Stage: its pages, working space beside them, and the tutor one click away. */
@@ -13,6 +15,8 @@ export function SourceWorkbench(props: {
   tutorName: string;
   onAsk: (prompt: string, page: SourcePage) => void;
   onClose: () => void;
+  /** Set when a lesson was on the Stage before the file was opened. */
+  onReturn?: () => void;
 }) {
   const { attachmentId } = props;
   const [shown, setShown] = useState<SourceShowing | null>(null);
@@ -21,6 +25,8 @@ export function SourceWorkbench(props: {
   const [asked, setPage] = useState(() => Number(readPref(`scratchPage:${attachmentId}`)) || 1);
   const [imageFailed, setImageFailed] = useState(false);
   const [step, setStep] = useState('');
+  const [zoomIdx, setZoomIdx] = useState<number>(DEFAULT_ZOOM_IDX);
+  const zoom = ZOOM_STEPS[zoomIdx]!;
   const total = shown?.pages.length ?? 0;
   const page = total ? Math.min(asked, total) : asked;
   const scratchKey = `scratch:${attachmentId}:${page}`;
@@ -57,6 +63,28 @@ export function SourceWorkbench(props: {
     return () => setSourceFocus(null);
   }, [attachmentId, filename, page, total]);
 
+  // Arrows turn pages and +/-/0 zoom, except where the learner is typing or a control took the key.
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
+      const el = event.target;
+      if (el instanceof HTMLElement && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName))) return;
+      if (document.querySelector('dialog[open]')) return;
+      const forward = document.documentElement.dir === 'rtl' ? 'ArrowLeft' : 'ArrowRight';
+      if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+        const next = page + (event.key === forward ? 1 : -1);
+        if (next < 1 || next > total) return;
+        setPage(next);
+      } else if (event.key === '+' || event.key === '=') setZoomIdx((i) => stepZoom(i, 1));
+      else if (event.key === '-') setZoomIdx((i) => stepZoom(i, -1));
+      else if (event.key === '0') setZoomIdx(DEFAULT_ZOOM_IDX);
+      else return;
+      event.preventDefault();
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [page, total]);
+
   const ask = (prompt: string) => props.onAsk(prompt, { attachmentId, page });
   const text = shown?.pages[page - 1] ?? '';
 
@@ -64,6 +92,14 @@ export function SourceWorkbench(props: {
     <section class="stage source" aria-label={t('source.label')}>
       <header class="stage-head" data-tauri-drag-region>
         <div class="crumbs">
+          {props.onReturn && (
+            <>
+              <button type="button" class="stage-back" onClick={props.onReturn}>
+                {t('source.backToLesson')}
+              </button>
+              <Icon name="chevron" size={12} />
+            </>
+          )}
           <h1 class="ellipsis" dir="auto">{filename ?? t('stage.opening')}</h1>
         </div>
         <div class="stage-actions">
@@ -74,6 +110,7 @@ export function SourceWorkbench(props: {
               <IconButton icon="chevron" class="source-next" label={t('source.next')} disabled={page >= total} onClick={() => setPage(page + 1)} />
             </>
           )}
+          {shown && <ZoomControl index={zoomIdx} onChange={setZoomIdx} />}
           <IconButton icon="close" label={t('common.close')} onClick={props.onClose} />
         </div>
       </header>
@@ -82,7 +119,7 @@ export function SourceWorkbench(props: {
           <p>{t('source.failed', { error })}</p>
         </div>
       ) : (
-        <div class="source-page">
+        <div class="source-page" style={{ '--zoom': zoom }}>
           {shown?.pageImageBase && !imageFailed ? (
             <img src={`${shown.pageImageBase}${page}`} alt={text || filename} onError={() => setImageFailed(true)} />
           ) : (

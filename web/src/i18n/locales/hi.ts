@@ -670,6 +670,7 @@ export const hi: Messages = {
   'source.askPrompt': '{file} के पृष्ठ {n} में मेरी मदद करें।',
   'source.checkPrompt': '{file} के पृष्ठ {n} पर मेरा चरण जाँचें:\n{step}',
   'source.open': '{name} खोलें',
+  'source.backToLesson': 'पाठ पर वापस जाएँ',
   'source.failed': 'यह फ़ाइल नहीं खुली। {error}',
   'chat.stagePage': 'पृष्ठ {n}',
   'chat.askingAt': '«{title}» के बारे में पूछ रहे हैं · {at}',
@@ -711,4 +712,8 @@ export const hi: Messages = {
   'exam.topics': 'विषयवार तैयारी',
   'exam.youPicked': 'आपने चुना: {choice}',
   'exam.again': 'नई परीक्षा',
+  'exam.questions': 'प्रश्न',
+  'exam.dotAnswered': 'प्रश्न {n}, उत्तर दिया',
+  'exam.dotOpen': 'प्रश्न {n}, उत्तर नहीं दिया',
+  'exam.nextOpen': 'अगला अनुत्तरित',
 };

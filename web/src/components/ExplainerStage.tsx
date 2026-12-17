@@ -25,8 +25,49 @@ function primaryJump(detail: ExplainerDetail): ExplainerLink | undefined {
 }
 
 const SANDBOX = 'allow-scripts allow-forms allow-modals allow-downloads';
-const ZOOM_STEPS = [0.75, 0.85, 1, 1.15, 1.3, 1.5] as const;
-const DEFAULT_ZOOM_IDX = 2;
+export const ZOOM_STEPS = [0.75, 0.85, 1, 1.15, 1.3, 1.5] as const;
+export const DEFAULT_ZOOM_IDX = 2;
+
+/** `− 100% +`: the one zoom control for whatever is on the Stage. */
+export function ZoomControl(props: { index: number; onChange: (index: number) => void }) {
+  const { index } = props;
+  return (
+    <div class="stage-zoom" role="group" aria-label={t('stage.zoomReset')}>
+      <button
+        type="button"
+        class="icon-button stage-zoom-btn"
+        aria-label={t('stage.zoomOut')}
+        title={t('stage.zoomOut')}
+        disabled={index <= 0}
+        onClick={() => props.onChange(stepZoom(index, -1))}
+      >
+        −
+      </button>
+      <button
+        type="button"
+        class="stage-zoom-pct"
+        aria-label={t('stage.zoomReset')}
+        title={t('stage.zoomReset')}
+        disabled={index === DEFAULT_ZOOM_IDX}
+        onClick={() => props.onChange(DEFAULT_ZOOM_IDX)}
+      >
+        {Math.round(ZOOM_STEPS[index]! * 100)}%
+      </button>
+      <button
+        type="button"
+        class="icon-button stage-zoom-btn"
+        aria-label={t('stage.zoomIn')}
+        title={t('stage.zoomIn')}
+        disabled={index >= ZOOM_STEPS.length - 1}
+        onClick={() => props.onChange(stepZoom(index, 1))}
+      >
+        +
+      </button>
+    </div>
+  );
+}
+
+export const stepZoom = (index: number, by: number) => Math.min(ZOOM_STEPS.length - 1, Math.max(0, index + by));
 
 export interface StageTarget {
   idOrSlug: string;
@@ -366,6 +407,20 @@ export function ExplainerStage(props: ExplainerStageProps) {
                   {linkLabel(jump)}
                 </button>
               )}
+              <span class="lesson-tools">
+                {detail.versions.length > 1 && (
+                  <VersionStepper
+                    versions={detail.versions}
+                    shown={shownVersion ?? detail.currentVersion}
+                    current={detail.currentVersion}
+                    onPick={(chosen) => setVersion(chosen === detail.currentVersion ? undefined : chosen)}
+                  />
+                )}
+                <ZoomControl index={zoomIdx} onChange={setZoomIdx} />
+                <IconButton icon="pin" label={detail.pinned ? t('stage.unpin') : t('stage.pin')} pressed={detail.pinned} onClick={() => void togglePin()} />
+                <IconButton icon="download" label={t('stage.export')} onClick={() => void exportHtml()} />
+                <IconButton icon="reload" label={t('stage.restart')} onClick={() => setReload((n) => n + 1)} />
+              </span>
               <span class="organize-anchor" ref={trigger}>
                 <IconButton
                   icon="tag"
@@ -388,60 +443,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
                       props.onClose();
                     }}
                   >
-                    <div class="lesson-tools">
-                      <MasteryRing score={detail.masteryScore} size={28} />
-                      {detail.versions.length > 1 && (
-                        <VersionStepper
-                          versions={detail.versions}
-                          shown={shownVersion ?? detail.currentVersion}
-                          current={detail.currentVersion}
-                          onPick={(chosen) => setVersion(chosen === detail.currentVersion ? undefined : chosen)}
-                        />
-                      )}
-                      <span class="lesson-tools-gap" />
-                      <IconButton icon="pin" label={detail.pinned ? t('stage.unpin') : t('stage.pin')} pressed={detail.pinned} onClick={() => void togglePin()} />
-                      <IconButton icon="download" label={t('stage.export')} onClick={() => void exportHtml()} />
-                      <IconButton
-                        icon="reload"
-                        label={t('stage.restart')}
-                        onClick={() => {
-                          setReload((n) => n + 1);
-                          closeMenu();
-                        }}
-                      />
-                      <div class="stage-zoom" role="group" aria-label={t('stage.zoomReset')}>
-                        <button
-                          type="button"
-                          class="icon-button stage-zoom-btn"
-                          aria-label={t('stage.zoomOut')}
-                          title={t('stage.zoomOut')}
-                          disabled={zoomIdx <= 0}
-                          onClick={() => setZoomIdx((i) => Math.max(0, i - 1))}
-                        >
-                          −
-                        </button>
-                        <button
-                          type="button"
-                          class="stage-zoom-pct"
-                          aria-label={t('stage.zoomReset')}
-                          title={t('stage.zoomReset')}
-                          disabled={zoomIdx === DEFAULT_ZOOM_IDX}
-                          onClick={() => setZoomIdx(DEFAULT_ZOOM_IDX)}
-                        >
-                          {Math.round(zoom * 100)}%
-                        </button>
-                        <button
-                          type="button"
-                          class="icon-button stage-zoom-btn"
-                          aria-label={t('stage.zoomIn')}
-                          title={t('stage.zoomIn')}
-                          disabled={zoomIdx >= ZOOM_STEPS.length - 1}
-                          onClick={() => setZoomIdx((i) => Math.min(ZOOM_STEPS.length - 1, i + 1))}
-                        >
-                          +
-                        </button>
-                      </div>
-                    </div>
+                    <MasteryRing score={detail.masteryScore} size={28} />
                     {moreLinks.length > 0 && (
                       <div class="lesson-links">
                         {moreLinks.map((l) => (

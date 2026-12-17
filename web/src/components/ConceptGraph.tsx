@@ -134,6 +134,8 @@ export function ConceptGraph(props: {
   onAskTutor?: (node: { id: string; title: string }) => void;
   /** Starts a lesson on a syllabus unit with nothing studied yet. */
   onStudyUnit?: (prompt: string) => void;
+  /** An empty map offers the first lesson. */
+  onStartLesson?: () => void;
   /** Review one lesson's due cards, or with `trap`, open its Trap Check. */
   onReview?: (explainerId: string, trap?: number) => void;
   memory?: MutableRef<GraphMemory | null>;
@@ -288,6 +290,11 @@ export function ConceptGraph(props: {
       ) : graph.nodes.length === 0 ? (
         <EmptyState title={t('graph.empty')}>
           <p>{t('graph.emptyHint', { tutor: props.tutorName })}</p>
+          {props.onStartLesson && (
+            <button type="button" class="button primary" onClick={props.onStartLesson}>
+              {t('library.ask', { tutor: props.tutorName })}
+            </button>
+          )}
         </EmptyState>
       ) : (
         <>

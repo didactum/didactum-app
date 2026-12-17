@@ -287,7 +287,7 @@ export function LibraryView(props: {
                 )}
                 <span class="pulse-sep" aria-hidden="true">·</span>
                 {filter.view !== 'weak' ? (
-                  <button type="button" class="pulse-link pulse-weak" onClick={() => props.onFilter({ view: 'weak' })}>
+                  <button type="button" class="pulse-link pulse-weak" onClick={() => props.onFilter({ view: 'weak', subjectId: filter.subjectId, topicId: filter.topicId })}>
                     {t('library.pulseMastery', { value: avgMastery })}
                   </button>
                 ) : (
