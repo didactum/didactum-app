@@ -205,3 +205,29 @@ fn forge_subject_exam_interleaves_grades_and_logs_without_spoilers() {
     db.submit_subject_exam(all, &fixed, read).expect("grade again");
     assert!(db.list_open_misconceptions(None).expect("open").is_empty());
 }
+
+/// Critical path: a lesson with cards but no quiz widgets still yields a gradable exam, and the
+/// paper never shows which option is the card's back.
+#[test]
+fn flashcards_stand_in_for_missing_quiz_questions() {
+    let db = DidactumDb::open_in_memory().expect("db");
+    let e = lesson(&db, "Tides");
+    let card = |f: &str, b: &str| NewFlashcard { front: f.into(), back: b.into(), hint: None };
+    db.add_flashcards(&e, vec![card("Cause of tides?", "The Moon"), card("Spring tide?", "Sun and Moon align"), card("Neap tide?", "Sun and Moon at right angles")])
+        .expect("cards");
+    let all = DueScope::default();
+    let read = |_: &str, _| None;
+    let exam = db.forge_subject_exam(all, 10, 3, read).expect("forge");
+    assert_eq!(exam.len(), 3);
+    assert!(exam.iter().all(|q| q.id.starts_with("card:") && q.options.len() == 3));
+    assert_eq!(exam, db.forge_subject_exam(all, 10, 3, read).expect("same seed"));
+    assert!(!serde_json::to_string(&exam).expect("json").contains("answer"));
+
+    let answers: Vec<ExamAnswer> = exam
+        .iter()
+        .map(|q| ExamAnswer { id: q.id.clone(), choice: if q.prompt.starts_with("Cause") { "The Moon".into() } else { "x".into() } })
+        .collect();
+    let (result, _) = db.submit_subject_exam(all, &answers, read).expect("grade");
+    assert_eq!((result.correct, result.total), (1, 3));
+    assert!(!serde_json::to_string(&result).expect("json").contains("right angles"), "no spoilers");
+}

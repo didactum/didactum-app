@@ -1236,9 +1236,19 @@ function Studio(props: StudioProps) {
                 {...(reviewing ?? {})}
                 session={sideScope ? sideSession : reviewSession}
                 tutorName={tutorName}
+                subjectName={subjects.find((s) => s.slug === reviewing?.subjectSlug)?.name}
+                revision={revision}
                 onExit={endReview}
                 onOpenExplainer={openExplainer}
                 onAskTutor={askAboutCard}
+                onStartLesson={
+                  (cliActive ? !offlineMode : aiStatus(status).state === 'ready')
+                    ? (prompt) => {
+                        endReview();
+                        sendOrPrefill(prompt);
+                      }
+                    : undefined
+                }
                 onRated={rated}
               />
             ) : mode === 'graph' ? (

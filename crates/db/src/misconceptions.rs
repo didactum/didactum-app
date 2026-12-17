@@ -19,6 +19,8 @@ const MISSED_WINDOW_DAYS: i64 = 30;
 /// About five minutes of recall.
 const PRACTICE_DEFAULT: usize = 20;
 const EXAM_MAX: usize = 50;
+/// A lesson with fewer saved quiz questions than this is topped up from its flashcards.
+const EXAM_LESSON_MIN: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -763,6 +765,15 @@ impl DidactumDb {
             Ok(rows)
         })?;
         let recall = self.retrievability_by_explainer()?;
+        // (id, lesson, front, back) of every card in scope, in creation order.
+        let cards: Vec<(String, String, String, String)> = self.read(|conn| {
+            let mut stmt = conn.prepare("SELECT id, explainer_id, front, back FROM flashcards ORDER BY rowid")?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })?;
+        let cards: Vec<_> = cards.into_iter().filter(|c| in_scope.contains(&c.1)).collect();
         let open: Vec<Misconception> = self
             .list_open_misconceptions(None)?
             .into_iter()
@@ -821,6 +832,53 @@ impl DidactumDb {
                     options,
                 };
                 bank.push(item(question, answer, weight, clears));
+            }
+            // Without enough quiz widgets a card is asked as a question: its front, its back among
+            // the backs of other cards. Needs no model, so any lesson with cards can be examined.
+            let mut have = bank.iter().filter(|b| b.question.explainer_id == lesson.id).count();
+            for (id, _, front, back) in cards.iter().filter(|c| c.1 == lesson.id) {
+                if have >= EXAM_LESSON_MIN {
+                    break;
+                }
+                let (front, back) = (front.trim(), back.trim());
+                if front.is_empty() || back.is_empty() {
+                    continue;
+                }
+                let mut options = vec![back.to_string()];
+                // Siblings first, then the rest of the scope.
+                let others = cards.iter().filter(|c| c.1 == lesson.id).chain(cards.iter().filter(|c| c.1 != lesson.id));
+                for other in others {
+                    let text = other.3.trim();
+                    if options.len() >= TRAP_OPTIONS_MAX {
+                        break;
+                    }
+                    if !text.is_empty() && !options.iter().any(|o| o == text) {
+                        options.push(text.to_string());
+                    }
+                }
+                if options.len() < 2 {
+                    continue;
+                }
+                let hash = question_hash(&SavedQuestion {
+                    prompt: front.to_string(),
+                    options: options.clone(),
+                    answer: 0,
+                    concept: String::new(),
+                });
+                if !asked.insert(hash) {
+                    continue;
+                }
+                shuffle(&mut options, rng);
+                let question = ExamQuestion {
+                    id: format!("card:{id}"),
+                    explainer_id: lesson.id.clone(),
+                    explainer_title: lesson.title.clone(),
+                    concept: front.to_string(),
+                    prompt: front.to_string(),
+                    options,
+                };
+                bank.push(item(question, back.to_string(), base, Vec::new()));
+                have += 1;
             }
             // A misconception that a quiz question already asks about is not asked twice.
             for m in traps.iter().filter(|m| !covered.contains(&m.id)) {
