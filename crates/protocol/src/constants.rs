@@ -49,6 +49,7 @@ pub mod files {
         Pdf,
         Docx,
         Text,
+        Deck,
         Asset,
     }
 
@@ -78,6 +79,7 @@ pub mod files {
         ("bmp", "image/bmp", FileKind::Image),
         ("pdf", "application/pdf", FileKind::Pdf),
         ("docx", DOCX_MIME, FileKind::Docx),
+        ("apkg", "application/vnd.anki.apkg", FileKind::Deck),
         ("md", "text/markdown; charset=utf-8", FileKind::Text),
         ("markdown", "text/markdown; charset=utf-8", FileKind::Text),
         ("csv", "text/csv; charset=utf-8", FileKind::Text),
