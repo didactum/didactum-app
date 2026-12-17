@@ -737,6 +737,8 @@ export const en = {
   'stage.stopListen': 'Stop listening',
   'source.readAloud': 'Read page aloud',
   'source.stopReadAloud': 'Stop reading',
+  'source.speakerNotes': 'Speaker notes',
+  'source.emptySlide': 'Empty slide',
   'chat.stopSpeaking': 'Stop speaking',
 } as const;
 

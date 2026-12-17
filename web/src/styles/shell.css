@@ -1212,6 +1212,15 @@ button.tool-pill:hover {
   padding: 5px;
 }
 
+.focused .cast-head {
+  padding: 6px 12px;
+  gap: 6px 8px;
+}
+
+.focused .cast-viewport.live {
+  padding: 6px 8px;
+}
+
 /* ---- Clean skin-harmonized drafting stage & floating pill ---- */
 
 .crafting-canvas {
@@ -3259,12 +3268,56 @@ button.studio-row:hover:not(:disabled) {
   user-select: text;
   font-size: calc(13px * var(--zoom, 1));
 }
+.source-slide {
+  max-width: 900px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding-block: 12px;
+}
+.source-slide pre {
+  margin: 0;
+  max-width: none;
+}
+.source-notes {
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-top-color: var(--line-strong);
+  border-radius: var(--radius-small);
+  background: color-mix(in srgb, var(--panel) 60%, transparent);
+  color: var(--ink-muted);
+}
+:root[data-skin='modern'] .source-notes {
+  border-radius: var(--radius-card);
+  background: var(--panel);
+  box-shadow: var(--card-shadow);
+}
+:root[data-skin='minimalist'] .source-notes {
+  padding-inline: 0;
+  border: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+}
+.source-notes-label {
+  font-family: var(--font-body);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  margin-bottom: 4px;
+}
+.source-slide-empty {
+  margin: 0;
+  color: var(--ink-muted);
+  font-style: italic;
+}
 .source-desk {
   flex: none;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding-block: 8px 12px;
+  padding-block: 8px 10px;
 }
 .source-desk textarea {
   resize: vertical;
@@ -3272,8 +3325,12 @@ button.studio-row:hover:not(:disabled) {
 }
 .source-actions {
   display: flex;
+  align-items: center;
   justify-content: flex-end;
   gap: 8px;
+}
+.source-desk-toggle[aria-expanded='true'] {
+  margin-inline-end: auto;
 }
 .chip button.chip-open {
   display: inline-flex;

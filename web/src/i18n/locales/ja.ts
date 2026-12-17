@@ -736,5 +736,7 @@ export const ja: Messages = {
   'stage.stopListen': '再生を停止',
   'source.readAloud': 'ページを読み上げる',
   'source.stopReadAloud': '読み上げを停止',
+  'source.speakerNotes': '発表者ノート',
+  'source.emptySlide': '空のスライド',
   'chat.stopSpeaking': '読み上げを停止',
 };

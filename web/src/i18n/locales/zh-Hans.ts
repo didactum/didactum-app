@@ -736,5 +736,7 @@ export const zhHans: Messages = {
   'stage.stopListen': '停止朗读',
   'source.readAloud': '朗读本页',
   'source.stopReadAloud': '停止朗读',
+  'source.speakerNotes': '演讲者备注',
+  'source.emptySlide': '空白幻灯片',
   'chat.stopSpeaking': '停止朗读',
 };

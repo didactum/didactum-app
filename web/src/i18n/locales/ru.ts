@@ -738,5 +738,7 @@ export const ru: Messages = {
   'stage.stopListen': 'Остановить прослушивание',
   'source.readAloud': 'Прочитать страницу вслух',
   'source.stopReadAloud': 'Остановить чтение',
+  'source.speakerNotes': 'Заметки докладчика',
+  'source.emptySlide': 'Пустой слайд',
   'chat.stopSpeaking': 'Остановить озвучку',
 };
