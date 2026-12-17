@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
-import { type MessageKey, t, tn } from '../i18n';
+import { type MessageKey, t, tn, useLocale } from '../i18n';
+import { useVoiceInput } from '../hooks/useVoiceInput';
+import { toggleSpeech } from '../lib/speech';
 import { searchQuery } from '../lib/format';
 import { Markdown } from '../lib/markdown';
 import { diffRecall, type RecallWord } from '../lib/recall';
@@ -39,12 +41,7 @@ export function intervalLabel(days: number, rating: FlashcardRating): string {
 }
 
 /** Reads the visible face aloud with the system voice; a second press stops it. */
-function speak(text: string) {
-  const synth = typeof window !== 'undefined' ? window.speechSynthesis : undefined;
-  if (!synth) return;
-  if (synth.speaking) return synth.cancel();
-  synth.speak(new SpeechSynthesisUtterance(text.replace(/[`*_#>$\\]/g, '')));
-}
+const speak = (text: string, lang: string) => void toggleSpeech(text, lang);
 
 const typing = (target: EventTarget | null) =>
   target instanceof HTMLElement && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName));
@@ -213,6 +210,25 @@ export function ReviewDeck(props: {
   const card = queue?.[0];
   const recalling = !!card && draft?.id === card.id;
   const typed = recalling ? draft.text : '';
+  const locale = useLocale();
+  // Spoken recall: the dictated words land in the same field the learner would type into.
+  const spoken = useRef({ id: '', base: '' });
+  const voice = useVoiceInput({
+    lang: locale,
+    onTranscript: (text, isFinal) => {
+      const { id, base } = spoken.current;
+      if (!id) return;
+      const joined = base ? `${base} ${text}` : text;
+      setDraft({ id, text: joined });
+      if (isFinal) spoken.current.base = joined;
+    },
+    onError: () => notify(t('chat.micDenied'), 'bad'),
+  });
+  const toggleMic = () => {
+    if (!card) return;
+    if (!voice.listening) spoken.current = { id: card.id, base: typed.trim() };
+    voice.toggle();
+  };
   const startRecall = () => {
     if (!card) return;
     setFlipped(false);
@@ -470,7 +486,7 @@ export function ReviewDeck(props: {
       event.preventDefault();
       startRecall();
     } else if (key === 's') {
-      speak((flipped ? back : front)!);
+      speak((flipped ? back : front)!, locale);
     } else if (key === 'a') {
       askTutor();
     } else if (key === 'h' && card.hint) {
@@ -653,7 +669,7 @@ export function ReviewDeck(props: {
             <button type="button" class="link" onClick={askTutor}>
               {t('review.askTutor', { tutor: props.tutorName })} <kbd>A</kbd>
             </button>
-            <button type="button" class="link" onClick={() => speak((flipped ? back : front)!)}>
+            <button type="button" class="link" onClick={() => speak((flipped ? back : front)!, locale)}>
               {t('review.speak')} <kbd>S</kbd>
             </button>
             {isConcept(card) && (
@@ -714,7 +730,18 @@ export function ReviewDeck(props: {
                 aria-label={t('review.recall')}
                 onInput={(event) => setDraft({ id: card.id, text: (event.target as HTMLInputElement).value })}
               />
-              <button type="submit" class="button primary">
+              {voice.supported && (
+                <button
+                  type="button"
+                  class={`button ghost ${voice.listening ? 'mic-active' : ''}`}
+                  aria-pressed={voice.listening}
+                  onClick={toggleMic}
+                >
+                  <Icon name="mic" size={15} />
+                  {voice.listening ? t('chat.micStop') : t('chat.mic')}
+                </button>
+              )}
+              <button type="submit" class="button primary" onClick={voice.stop}>
                 {t('review.showAnswer')}
               </button>
             </form>

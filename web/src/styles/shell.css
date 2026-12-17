@@ -3088,6 +3088,10 @@ button.studio-row:hover:not(:disabled) {
   opacity: 1;
 }
 
+.copy-btn.read-aloud {
+  top: 28px;
+}
+
 .copy-btn:hover {
   color: var(--ink);
 }

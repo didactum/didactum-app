@@ -1,4 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import {
+  nativeDictationAvailable,
+  pollNativeDictation,
+  startNativeDictation,
+  stopNativeDictation,
+} from '../lib/speech';
 
 interface SpeechRecognitionAlternativeLike {
   transcript?: string;
@@ -55,9 +61,10 @@ export interface VoiceInputState {
 }
 
 /**
- * Guarded, zero-cloud Web Speech API input hook.
- * Degrades cleanly to `supported: false` on WebViews/browsers without SpeechRecognition.
+ * Voice input that prefers the Mac's on-device recognizer (through the desktop app) and falls back
+ * to the Web Speech API. Degrades cleanly to `supported: false` where neither exists.
  */
+const NATIVE_POLL_MS = 200;
 const FATAL_SPEECH_ERRORS = new Set([
   'not-allowed',
   'service-not-allowed',
@@ -68,23 +75,39 @@ const FATAL_SPEECH_ERRORS = new Set([
 const MAX_CONSECUTIVE_EMPTY_RESTARTS = 3;
 
 export function useVoiceInput(options: VoiceInputOptions): VoiceInputState {
-  const ctor = getSpeechRecognitionCtor();
-  const supported = ctor !== null;
+  const [nativeReady, setNativeReady] = useState(false);
+  const supported = nativeReady || getSpeechRecognitionCtor() !== null;
   const [listening, setListening] = useState(false);
   const [interim, setInterim] = useState('');
   const recRef = useRef<SpeechRecognitionLike | null>(null);
   const activeRef = useRef(false);
   const startedAtRef = useRef(0);
   const emptyRestartsRef = useRef(0);
+  const sessionRef = useRef<object | null>(null);
   const callbacksRef = useRef(options);
   callbacksRef.current = options;
+  const nativeTimer = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  useEffect(() => {
+    let live = true;
+    void nativeDictationAvailable().then((ok) => live && setNativeReady(ok));
+    return () => {
+      live = false;
+    };
+  }, []);
 
   const stop = useCallback(() => {
     activeRef.current = false;
+    sessionRef.current = null;
     startedAtRef.current = 0;
     emptyRestartsRef.current = 0;
     setListening(false);
     setInterim('');
+    if (nativeTimer.current !== null) {
+      clearInterval(nativeTimer.current);
+      nativeTimer.current = null;
+      void stopNativeDictation();
+    }
     const rec = recRef.current;
     recRef.current = null;
     if (rec) {
@@ -99,10 +122,13 @@ export function useVoiceInput(options: VoiceInputOptions): VoiceInputState {
     }
   }, []);
 
-  const start = useCallback(() => {
+  const startWeb = useCallback(() => {
     const Ctor = getSpeechRecognitionCtor();
-    if (!Ctor) return;
-    stop();
+    if (!Ctor) {
+      callbacksRef.current.onError?.('service-not-allowed');
+      stop();
+      return;
+    }
     try {
       const rec = new Ctor();
       rec.continuous = true;
@@ -171,6 +197,59 @@ export function useVoiceInput(options: VoiceInputOptions): VoiceInputState {
       stop();
     }
   }, [stop]);
+
+  const startNative = useCallback(
+    (token: object) => {
+      let lastSeq = -1;
+      let delivered = '';
+      const finish = (text: string, from: number) => {
+        if (text && text !== delivered) {
+          delivered = text;
+          callbacksRef.current.onTranscript(text, true, from, Date.now());
+        }
+        stop();
+      };
+      nativeTimer.current = setInterval(() => {
+        void pollNativeDictation().then((snap) => {
+          if (!activeRef.current || sessionRef.current !== token || snap.seq === lastSeq) return;
+          lastSeq = snap.seq;
+          const text = (snap.text ?? '').trim();
+          const now = Date.now();
+          if (text && !startedAtRef.current) startedAtRef.current = now;
+          if (snap.state === 'error' && snap.error !== 'no-speech') {
+            callbacksRef.current.onError?.(snap.error);
+            return stop();
+          }
+          if (snap.final || snap.state === 'ended' || snap.state === 'idle') {
+            return finish(text, startedAtRef.current || now);
+          }
+          if (text) {
+            setInterim(text);
+            callbacksRef.current.onTranscript(text, false, startedAtRef.current || now, now);
+          }
+        }, () => stop());
+      }, NATIVE_POLL_MS);
+    },
+    [stop],
+  );
+
+  const start = useCallback(() => {
+    stop();
+    const token = {};
+    sessionRef.current = token;
+    activeRef.current = true;
+    setListening(true);
+    const lang = callbacksRef.current.lang || (typeof navigator !== 'undefined' ? navigator.language : 'en-US');
+    void nativeDictationAvailable().then(async (ok) => {
+      const started = ok && (await startNativeDictation(lang));
+      if (!activeRef.current || sessionRef.current !== token) {
+        if (started) void stopNativeDictation();
+        return;
+      }
+      if (started) startNative(token);
+      else startWeb();
+    });
+  }, [startNative, startWeb, stop]);
 
   const toggle = useCallback(() => {
     if (activeRef.current) stop();

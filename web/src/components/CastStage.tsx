@@ -9,6 +9,7 @@ import {
   subscribeEvents,
 } from '../api';
 import { type MessageKey, t, tn, useLocale } from '../i18n';
+import { ReadAloud } from './ReadAloud';
 import type {
   CastPeer,
   CastSendStatus,
@@ -1018,6 +1019,7 @@ export function CastStage(props: CastStageProps) {
                   <Icon name="lesson" size={13} />
                   <span>{t('cast.buildDeckShort')}</span>
                 </button>
+                <ReadAloud class="button small ghost" text={`${feedback.headline}. ${feedback.feedback}`} />
               </div>
             </div>
           )}
