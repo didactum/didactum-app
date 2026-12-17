@@ -437,6 +437,12 @@ function Studio(props: StudioProps) {
     setUnreadCoachNotes(0);
   }, [closeExplainer]);
 
+  const closeCastStage = useCallback(() => {
+    setCastStageOpen(false);
+    castStageOpenRef.current = false;
+    setFocus(false);
+  }, []);
+
   const startReviewRef = useRef<(scope: ReviewScope) => void>(() => {});
   startReviewRef.current = (scope) => {
     if (modeRef.current !== 'review') reviewReturn.current = modeRef.current;
@@ -776,6 +782,7 @@ function Studio(props: StudioProps) {
         if (hotState.focus) setFocus(true);
       } else if (hotState.castStageOpen) {
         setCastStageOpen(true);
+        if (hotState.focus) setFocus(true);
       }
       if (hotState.mode === 'review') setReviewScope((scope) => scope ?? {});
       if (hotState.mode !== 'studio') setMode(hotState.mode);
@@ -1324,6 +1331,8 @@ function Studio(props: StudioProps) {
                 key={source}
                 attachmentId={source}
                 tutorName={tutorName}
+                focus={focused}
+                onToggleFocus={() => setFocus((f) => !f)}
                 onAsk={askAboutSource}
                 onClose={closeExplainer}
                 onReturn={target ? () => setSource(null) : undefined}
@@ -1373,7 +1382,9 @@ function Studio(props: StudioProps) {
                 status={cast}
                 frameTick={castFrameTick}
                 tutorName={tutorName}
-                onClose={handleCastStop}
+                focus={focused}
+                onToggleFocus={() => setFocus((f) => !f)}
+                onClose={closeCastStage}
                 onStop={handleCastStop}
                 onOpenLesson={openExplainer}
                 onToggleSight={updateCastSight}
