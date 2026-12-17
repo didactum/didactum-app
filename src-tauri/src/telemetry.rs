@@ -553,7 +553,10 @@ impl Telemetry {
     /// [`MAX_DIAGNOSTICS_PER_FLUSH`] crash reports; each row is deleted only on 2xx. No request
     /// at all without consent or with Strict Offline Mode on.
     pub async fn flush_once(&self) -> FlushOutcome {
-        if !Consent::read(&self.db).may_send() {
+        let may_send = db_blocking(&self.db, |db| Consent::read(&db).may_send())
+            .await
+            .unwrap_or(false);
+        if !may_send {
             return FlushOutcome::NotAllowed;
         }
         let events = self.flush_events().await;
@@ -565,40 +568,53 @@ impl Telemetry {
         let Some(endpoint) = self.endpoint.as_deref() else {
             return FlushOutcome::NotAllowed;
         };
-        let Ok(rows) = self.db.peek_telemetry(MAX_BATCH_EVENTS) else {
-            return FlushOutcome::Failed;
-        };
-        let mut events = Vec::new();
-        let mut ids = Vec::new();
-        let mut unusable = Vec::new();
-        // `{"events":[]}` plus a comma per event.
-        let mut size = 13;
-        for row in rows {
-            let Ok(event) = serde_json::from_str::<Value>(&row.payload_json) else {
-                unusable.push(row.id);
-                continue;
+        let prepared = db_blocking(&self.db, |db| {
+            let Ok(rows) = db.peek_telemetry(MAX_BATCH_EVENTS) else {
+                return Err(FlushOutcome::Failed);
             };
-            let len = row.payload_json.len() + usize::from(!events.is_empty());
-            if 13 + len > MAX_BATCH_BYTES {
-                unusable.push(row.id);
-                continue;
+            let mut events = Vec::new();
+            let mut ids = Vec::new();
+            let mut unusable = Vec::new();
+            // `{"events":[]}` plus a comma per event.
+            let mut size = 13;
+            for row in rows {
+                let Ok(event) = serde_json::from_str::<Value>(&row.payload_json) else {
+                    unusable.push(row.id);
+                    continue;
+                };
+                let len = row.payload_json.len() + usize::from(!events.is_empty());
+                if 13 + len > MAX_BATCH_BYTES {
+                    unusable.push(row.id);
+                    continue;
+                }
+                if size + len > MAX_BATCH_BYTES {
+                    break;
+                }
+                size += len;
+                events.push(event);
+                ids.push(row.id);
             }
-            if size + len > MAX_BATCH_BYTES {
-                break;
+            // A row that can never be sent would block the queue forever.
+            if !unusable.is_empty() {
+                let _ = db.delete_telemetry(&unusable);
             }
-            size += len;
-            events.push(event);
-            ids.push(row.id);
-        }
-        // A row that can never be sent would block the queue forever.
-        let _ = self.db.delete_telemetry(&unusable);
-        if events.is_empty() {
-            return FlushOutcome::Empty;
-        }
+            if events.is_empty() {
+                Err(FlushOutcome::Empty)
+            } else {
+                Ok((events, ids))
+            }
+        })
+        .await;
+        let (events, ids) = match prepared {
+            Some(Ok(batch)) => batch,
+            Some(Err(outcome)) => return outcome,
+            None => return FlushOutcome::Failed,
+        };
         match self.transport.post(endpoint, json!({ "events": events })).await {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
-                let _ = self.db.delete_telemetry(&ids);
-                FlushOutcome::Sent(ids.len())
+                let sent = ids.len();
+                let _ = db_blocking(&self.db, move |db| db.delete_telemetry(&ids)).await;
+                FlushOutcome::Sent(sent)
             }
             Ok(PostOutcome { status: 429, retry_after }) => {
                 FlushOutcome::RetryAfter(retry_after.unwrap_or(BACKOFF_FIRST).min(RETRY_AFTER_MAX))
@@ -621,18 +637,32 @@ impl Telemetry {
         let Some(endpoint) = self.diagnostics_endpoint.as_deref() else {
             return FlushOutcome::NotAllowed;
         };
-        let Ok(rows) = self.db.peek_diagnostics(MAX_DIAGNOSTICS_PER_FLUSH) else {
-            return FlushOutcome::Failed;
+        let prepared = db_blocking(&self.db, |db| {
+            let Ok(rows) = db.peek_diagnostics(MAX_DIAGNOSTICS_PER_FLUSH) else {
+                return Err(FlushOutcome::Failed);
+            };
+            let mut reports = Vec::with_capacity(rows.len());
+            for row in rows {
+                match serde_json::from_str::<Value>(&row.payload_json) {
+                    Ok(report) => reports.push((row.id, report)),
+                    Err(_) => {
+                        let _ = db.delete_diagnostic(row.id);
+                    }
+                }
+            }
+            Ok(reports)
+        })
+        .await;
+        let reports = match prepared {
+            Some(Ok(reports)) => reports,
+            Some(Err(outcome)) => return outcome,
+            None => return FlushOutcome::Failed,
         };
         let mut sent = 0;
-        for row in rows {
-            let Ok(report) = serde_json::from_str::<Value>(&row.payload_json) else {
-                let _ = self.db.delete_diagnostic(row.id);
-                continue;
-            };
+        for (id, report) in reports {
             match self.transport.post(endpoint, report).await {
                 Ok(outcome) if (200..300).contains(&outcome.status) => {
-                    let _ = self.db.delete_diagnostic(row.id);
+                    let _ = db_blocking(&self.db, move |db| db.delete_diagnostic(id)).await;
                     sent += 1;
                 }
                 Ok(PostOutcome { status: 429, retry_after }) => {
@@ -640,7 +670,7 @@ impl Telemetry {
                 }
                 Ok(PostOutcome { status: 400 | 413 | 422, .. }) => {
                     tracing::debug!("a diagnostic report was refused as malformed; dropping it");
-                    let _ = self.db.delete_diagnostic(row.id);
+                    let _ = db_blocking(&self.db, move |db| db.delete_diagnostic(id)).await;
                 }
                 Ok(outcome) => {
                     tracing::debug!(status = outcome.status, "diagnostic report refused");
@@ -672,13 +702,16 @@ impl Telemetry {
         let mut backoff = BACKOFF_FIRST;
         loop {
             if let Some(snapshot) = hardware() {
-                self.record_hardware(snapshot, now_secs());
+                self.record_hardware(snapshot, now_secs()).await;
             }
             let wait = match self.flush_once().await {
                 FlushOutcome::Sent(_) => {
                     backoff = BACKOFF_FIRST;
-                    let reports = self.db.diagnostics_len().unwrap_or(0);
-                    let events = self.db.telemetry_queue_len().unwrap_or(0);
+                    let (reports, events) = db_blocking(&self.db, |db| {
+                        (db.diagnostics_len().unwrap_or(0), db.telemetry_queue_len().unwrap_or(0))
+                    })
+                    .await
+                    .unwrap_or((0, 0));
                     if reports > 0 {
                         // Reports go one per request, and the server allows 6 a minute.
                         Duration::from_secs(60)
@@ -720,7 +753,14 @@ impl Telemetry {
 
     /// Queue the hardware snapshot once a day, or sooner when the app, oMLX or model changes.
     /// Returns whether it was queued.
-    pub fn record_hardware(&self, snapshot: Map<String, Value>, now: i64) -> bool {
+    pub async fn record_hardware(&self, snapshot: Map<String, Value>, now: i64) -> bool {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.record_hardware_sync(snapshot, now))
+            .await
+            .unwrap_or(false)
+    }
+
+    fn record_hardware_sync(&self, snapshot: Map<String, Value>, now: i64) -> bool {
         // Without consent nothing is queued, and no install id is ever minted.
         if !Consent::read(&self.db).enabled {
             return false;
@@ -1069,6 +1109,14 @@ impl Telemetry {
     }
 }
 
+async fn db_blocking<T: Send + 'static>(
+    db: &DidactumDb,
+    f: impl FnOnce(DidactumDb) -> T + Send + 'static,
+) -> Option<T> {
+    let db = db.clone();
+    tokio::task::spawn_blocking(move || f(db)).await.ok()
+}
+
 fn combine(events: FlushOutcome, diagnostics: FlushOutcome) -> FlushOutcome {
     use FlushOutcome::*;
     match (events, diagnostics) {
@@ -1320,7 +1368,7 @@ mod tests {
         let fake = Fake::answering(204, None);
         let telemetry = setup(false, false, &fake);
         assert!(!telemetry.record(Source::Error, error_event()));
-        assert!(!telemetry.record_hardware(error_event(), 1_000));
+        assert!(!telemetry.record_hardware(error_event(), 1_000).await);
         assert_eq!(telemetry.db.telemetry_queue_len().unwrap(), 0);
         assert_eq!(telemetry.db.get_setting(SETTING_INSTALL_ID).unwrap(), None, "no id minted");
         assert_eq!(telemetry.flush_once().await, FlushOutcome::NotAllowed);
@@ -1385,8 +1433,8 @@ mod tests {
         assert_eq!(omlx_source_token(Some("running oMLX (127.0.0.1:8000)")), Some("discovered"));
     }
 
-    #[test]
-    fn hardware_is_sent_once_a_day_unless_a_version_or_model_changes() {
+    #[tokio::test]
+    async fn hardware_is_sent_once_a_day_unless_a_version_or_model_changes() {
         let fake = Fake::answering(204, None);
         let telemetry = setup(true, false, &fake);
         let snap = |model: &str| -> Map<String, Value> {
@@ -1396,11 +1444,11 @@ mod tests {
                 .clone()
         };
         let day = HARDWARE_EVERY_SECS;
-        assert!(telemetry.record_hardware(snap("4bit"), 1_000));
-        assert!(!telemetry.record_hardware(snap("4bit"), 1_000 + day - 1));
-        assert!(telemetry.record_hardware(snap("8bit"), 1_000 + day - 1), "model changed");
-        assert!(!telemetry.record_hardware(snap("8bit"), 1_000 + day));
-        assert!(telemetry.record_hardware(snap("8bit"), 1_000 + 2 * day), "a day later");
+        assert!(telemetry.record_hardware(snap("4bit"), 1_000).await);
+        assert!(!telemetry.record_hardware(snap("4bit"), 1_000 + day - 1).await);
+        assert!(telemetry.record_hardware(snap("8bit"), 1_000 + day - 1).await, "model changed");
+        assert!(!telemetry.record_hardware(snap("8bit"), 1_000 + day).await);
+        assert!(telemetry.record_hardware(snap("8bit"), 1_000 + 2 * day).await, "a day later");
         assert_eq!(telemetry.db.telemetry_queue_len().unwrap(), 3);
 
         let row = &telemetry.db.peek_telemetry(1).unwrap()[0];
@@ -1463,8 +1511,8 @@ mod tests {
         assert_eq!(long.chars().count(), DIAGNOSTIC_LINE_MAX);
     }
 
-    #[test]
-    fn every_source_carries_the_install_id_and_the_new_host_fields_pass() {
+    #[tokio::test]
+    async fn every_source_carries_the_install_id_and_the_new_host_fields_pass() {
         let fake = Fake::answering(204, None);
         let telemetry = setup(true, false, &fake);
         telemetry.record_hardware(
@@ -1473,7 +1521,7 @@ mod tests {
                 .unwrap()
                 .clone(),
             1_000,
-        );
+        ).await;
         telemetry.record_inference("mlx-community/Inkling-2-Mini-4bit", false, &InferenceSample::default());
         telemetry.record_error("rust_panic", Map::new());
         telemetry.record_explainer(ExplainerKind::Explainer, Some(12), None, None, Some((3, true)));
