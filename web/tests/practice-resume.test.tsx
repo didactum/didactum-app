@@ -321,5 +321,13 @@ describe('review continuity during tutor turns and Concept Graph round-trip', ()
     await act(() => root.querySelector<HTMLButtonElement>('.deck-meta .link')!.click());
     await flush();
     expect(button('Back to graph')).toBeTruthy();
+
+    // Library breadcrumb from subject-filtered Concept Graph returns to Library (leaving graph).
+    await act(() => button('Back to graph').click());
+    await flush();
+    await act(() => root.querySelector<HTMLButtonElement>('.graph .crumbs button')!.click());
+    await flush();
+    expect(root.querySelector('.graph')).toBeNull();
+    expect(root.querySelector('.library h1')?.textContent).toBe('Physics');
   });
 });

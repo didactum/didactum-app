@@ -948,7 +948,7 @@ function Studio(props: StudioProps) {
   sideLeftRef.current = sideLeft;
 
   const applyFilter = useCallback(
-    (next: LibraryFilter) => {
+    (next: LibraryFilter, forceLibrary = false) => {
       setFocus(false);
       setFromGraph(false);
       if (next.view === 'due') {
@@ -956,21 +956,25 @@ function Studio(props: StudioProps) {
         if (!sideLeftRef.current) setSideScope(null);
         setReviewScope((scope) => scope ?? {});
         setMode('review');
+        modeRef.current = 'review';
       } else if (next.view === 'graph') {
+        const wasGraph = modeRef.current === 'graph';
         setMode('graph');
+        modeRef.current = 'graph';
         setFilter((prev) => {
           if (next.subjectId !== undefined) return next;
           // Entering the graph from a subject shelf keeps that subject focused; clicking Graph again shows all subjects.
-          if (modeRef.current !== 'graph' && prev.subjectId) return { view: 'graph', subjectId: prev.subjectId };
+          if (!wasGraph && prev.subjectId) return { view: 'graph', subjectId: prev.subjectId };
           return { view: 'graph' };
         });
         return;
-      } else if (modeRef.current === 'graph' && next.view === 'all' && next.subjectId) {
+      } else if (!forceLibrary && modeRef.current === 'graph' && next.view === 'all' && next.subjectId) {
         // A subject picked in the rail narrows the map instead of leaving it.
         setFilter({ ...next, view: 'graph' });
         return;
       } else {
         setMode('studio');
+        modeRef.current = 'studio';
         closeExplainer();
         if (activeTurnRef.current) setCraftingDismissed(true);
       }
@@ -1339,7 +1343,7 @@ function Studio(props: StudioProps) {
                 subjectId={filter.view === 'graph' ? filter.subjectId : undefined}
                 subjectName={filter.view === 'graph' && filter.subjectId ? subjects.find((s) => s.id === filter.subjectId)?.name : undefined}
                 onClearSubject={filter.view === 'graph' && filter.subjectId ? () => setFilter({ view: 'graph' }) : undefined}
-                onOpenLibrary={() => applyFilter({ view: 'all', subjectId: filter.view === 'graph' ? filter.subjectId : undefined })}
+                onOpenLibrary={() => applyFilter({ view: 'all', subjectId: filter.view === 'graph' ? filter.subjectId : undefined }, true)}
                 onOpen={(id) => {
                   setFromGraph(true);
                   openExplainer(id);
