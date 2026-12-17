@@ -34,7 +34,6 @@ export interface CastStageProps {
   initialMode?: 'receive' | 'send';
 }
 
-const SIGHT_INTERVALS = [10, 15, 30] as const;
 
 function formatFreshnessAge(analyzedAtSec: number, nowSec: number): string {
   const diff = Math.max(0, nowSec - analyzedAtSec);
@@ -56,7 +55,6 @@ export function CastStage(props: CastStageProps) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedBeat, setSelectedBeat] = useState<SightBeat | null>(null);
   const [copied, setCopied] = useState(false);
-  const [showQrPin, setShowQrPin] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [sight, setSight] = useState<CastSightState | null>(null);
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
@@ -823,7 +821,7 @@ export function CastStage(props: CastStageProps) {
                             }).catch(() => {})
                           }
                         >
-                          {needsScreenRec ? 'Open Screen Recording Settings' : 'Open Local Network Settings'}
+                          {needsScreenRec ? t('cast.openScreenRecording') : t('cast.openLocalNetwork')}
                         </button>
                       )}
                     </div>
@@ -908,31 +906,18 @@ export function CastStage(props: CastStageProps) {
                   </button>
                 )}
                 {hasQrOrPin && (
-                  <div class="cast-qr-collapse">
-                    <button
-                      type="button"
-                      class="cast-qr-toggle"
-                      aria-expanded={showQrPin}
-                      onClick={() => setShowQrPin((open) => !open)}
-                    >
-                      <span>{showQrPin ? t('cast.hideQr') : t('cast.showQr')}</span>
-                      <Icon name={showQrPin ? 'down' : 'chevron'} size={13} />
-                    </button>
-                    {showQrPin && (
-                      <div class="cast-qr-drawer">
-                        {status.qrSvg && (
-                          <div
-                            class="cast-qr-large"
-                            // Safe: deterministic inline SVG generated locally by src-tauri/src/cast.rs.
-                            dangerouslySetInnerHTML={{ __html: status.qrSvg }}
-                          />
-                        )}
-                        {status.pin && (
-                          <div class="cast-pin-box">
-                            <span>{t('cast.pin')}</span>
-                            <strong dir="ltr">{status.pin}</strong>
-                          </div>
-                        )}
+                  <div class="cast-qr-drawer">
+                    {status.qrSvg && (
+                      <div
+                        class="cast-qr-large"
+                        // Safe: deterministic inline SVG generated locally by src-tauri/src/cast.rs.
+                        dangerouslySetInnerHTML={{ __html: status.qrSvg }}
+                      />
+                    )}
+                    {status.pin && (
+                      <div class="cast-pin-box">
+                        <span>{t('cast.pin')}</span>
+                        <strong dir="ltr">{status.pin}</strong>
                       </div>
                     )}
                   </div>
@@ -969,20 +954,6 @@ export function CastStage(props: CastStageProps) {
               >
                 {t('cast.sightCheckNow')}
               </button>
-              {props.onToggleSight && (
-                <span class="cast-sight-intervals" role="group" aria-label={t('cast.intervalLabel')}>
-                  {SIGHT_INTERVALS.map((secs) => (
-                    <button
-                      key={secs}
-                      type="button"
-                      aria-pressed={status.captureIntervalSecs === secs}
-                      onClick={() => props.onToggleSight?.(true, secs)}
-                    >
-                      {secs}s
-                    </button>
-                  ))}
-                </span>
-              )}
             </div>
           </div>
 

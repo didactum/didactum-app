@@ -38,6 +38,21 @@ const CHANNELS = [
   ['nightly', 'omlx.channelNightly'],
 ] as const;
 
+const MCP_CLIENT_CONFIG = JSON.stringify(
+  { mcpServers: { didactum: { command: '/Applications/Didactum.app/Contents/MacOS/didactum_mcp' } } },
+  null,
+  2,
+);
+
+async function copyMcpConfig() {
+  try {
+    await navigator.clipboard.writeText(MCP_CLIENT_CONFIG);
+    notify(t('chat.copied'));
+  } catch {
+    notify(t('common.copyFailed'), 'bad');
+  }
+}
+
 const gigabytes = (value: number) => `${value >= 100 ? Math.round(value) : Math.round(value * 10) / 10} GB`;
 
 export function OmlxSetupModal(props: {
@@ -549,6 +564,15 @@ export function OmlxSetupModal(props: {
         <details class="disclosure">
           <summary>{t('omlx.advanced')}</summary>
           <div class="disclosure-body">
+            <button
+              type="button"
+              class="button small ghost"
+              data-action="copy-mcp"
+              title={t('omlx.copyMcpHint')}
+              onClick={() => void copyMcpConfig()}
+            >
+              {t('omlx.copyMcp')}
+            </button>
             {hardware && (
               <dl class="hardware">
                 <div>

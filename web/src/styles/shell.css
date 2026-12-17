@@ -2314,35 +2314,6 @@ button.studio-row:hover:not(:disabled) {
   color: var(--accent);
 }
 
-.cast-qr-collapse {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 10px;
-  min-width: 0;
-  max-width: 100%;
-  overflow-wrap: break-word;
-  margin-top: 4px;
-}
-
-.cast-qr-toggle {
-  display: inline-flex;
-  align-items: center;
-  justify-self: start;
-  gap: 5px;
-  padding: 2px 0;
-  border: 0;
-  background: transparent;
-  color: var(--ink-muted);
-  font-size: 12px;
-  font-weight: 550;
-  white-space: nowrap;
-  cursor: pointer;
-}
-
-.cast-qr-toggle:hover {
-  color: var(--ink);
-}
-
 .cast-qr-drawer {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -2350,8 +2321,7 @@ button.studio-row:hover:not(:disabled) {
   gap: 10px;
   min-width: 0;
   max-width: 100%;
-  padding-top: 8px;
-  border-top: 1px solid var(--line);
+  margin-top: 4px;
 }
 
 .cast-qr-large {
@@ -2753,33 +2723,6 @@ button.studio-row:hover:not(:disabled) {
 .cast-sight-controls .button {
   white-space: nowrap;
   flex-shrink: 0;
-}
-
-.cast-sight-intervals {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 2px;
-  border-radius: var(--radius-small);
-  border: 1px solid var(--line);
-  background: var(--panel);
-}
-
-.cast-sight-intervals button {
-  padding: 2px 6px;
-  border: 0;
-  border-radius: 4px;
-  background: transparent;
-  color: var(--ink-muted);
-  font-size: 11px;
-  font-weight: 600;
-  white-space: nowrap;
-  cursor: pointer;
-}
-
-.cast-sight-intervals button[aria-pressed='true'] {
-  background: var(--card);
-  color: var(--ink);
 }
 
 .cast-sight-body {
