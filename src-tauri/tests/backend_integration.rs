@@ -1049,6 +1049,60 @@ async fn a_failed_turn_keeps_the_partial_reply_and_finished_tool_calls() {
     state.shutdown().await;
 }
 
+/// HTTP 507 mid-turn: the other loaded model makes room and the learner still gets an answer.
+#[tokio::test]
+async fn out_of_memory_unloads_the_other_model_and_answers() {
+    let dir = TestDir::new("oom");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&paths);
+    tokio::spawn(async move {
+        let answer = sse_chunk(&json!({"choices":[{"delta":{"content":"Room made."},"finish_reason":"stop"}]}));
+        let mut replies = [("507 Insufficient Storage", String::new()), ("200 OK", format!("{answer}data: [DONE]\n\n"))]
+            .into_iter();
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let (_, path, _) = read_http_request(&mut stream).await;
+            sink.lock().unwrap().push(path.clone());
+            let (status, body) = match path.as_str() {
+                "/v1/chat/completions" => replies.next().expect("one resend only"),
+                "/v1/models/status" => (
+                    "200 OK",
+                    r#"{"models":[{"id":"inkling-mock","loaded":true},{"id":"sight-7b","loaded":true}]}"#.to_string(),
+                ),
+                _ => ("200 OK", r#"{"status":"ok"}"#.to_string()),
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+    let state = init_state(&dir, Some(url)).await;
+    call(&state, "update_settings", json!({ "activeModel": "inkling-mock" })).await;
+    let conv = call(&state, "create_conversation", json!({})).await;
+    let conv_id = conv["id"].as_str().unwrap().to_string();
+
+    let mut rx = state.event_tx.subscribe();
+    call(&state, "send_chat_message", json!({ "conversationId": conv_id, "content": "Hi" })).await;
+    timeout(Duration::from_secs(10), async {
+        loop {
+            match rx.recv().await {
+                Ok(AppEvent::TutorEvent(TutorStreamEvent::Done { .. })) => break,
+                Ok(AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. })) => panic!("{message}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("turn finishes");
+
+    let unloads: Vec<String> = paths.lock().unwrap().iter().filter(|p| p.ends_with("/unload")).cloned().collect();
+    assert_eq!(unloads, ["/v1/models/sight-7b/unload"]);
+    state.shutdown().await;
+}
+
 async fn init_state(dir: &TestDir, omlx_url: Option<String>) -> Arc<AppState> {
     Arc::new(
         AppState::init(AppStateConfig {
