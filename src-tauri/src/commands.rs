@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::sync::{Arc, PoisonError};
+use std::time::Duration;
 
 use base64::Engine as _;
 use protocol::constants::files::FileKind;
@@ -74,7 +75,7 @@ pub async fn dispatch_command(
     }
 
     match cmd {
-        "get_app_info" => cmd_get_app_info(state).await,
+        "get_app_info" => cmd_get_app_info(state, &args).await,
         "get_settings" => cmd_get_settings(state),
         "update_settings" => cmd_update_settings(state, args).await,
 
@@ -270,10 +271,29 @@ fn is_status_poll(cmd: &str) -> bool {
 
 /* ---------------- app & settings ---------------- */
 
-async fn cmd_get_app_info(state: &Arc<AppState>) -> Result<Value, ApiError> {
+/// How long the launch snapshot waits for an oMLX probe or CLI discovery. A slower one
+/// finishes in the background and the Studio asks for it after it has rendered.
+const BOOT_OMLX_WAIT: Duration = Duration::from_millis(500);
+const BOOT_CLI_WAIT: Duration = Duration::from_millis(150);
+
+/// Everything the Studio needs to render, in one reply.
+async fn cmd_get_app_info(state: &Arc<AppState>, args: &Value) -> Result<Value, ApiError> {
+    let (omlx, clis) = tokio::join!(boot_omlx_status(state), boot_cli_status(state));
+    let (omlx_status, omlx_pending) = omlx;
     let settings = state.get_settings()?;
-    let study_stats = state.db().get_study_stats()?;
-    let omlx_status = state.omlx.refresh_health().await;
+    let engines = clis.map(|(agy, claude)| {
+        engines_status_payload(&omlx_status, &agy, &claude, &settings)
+    });
+    let db = state.db();
+    // Which of the lessons the caller offers are still in this learner's library.
+    let found_slugs: Vec<&str> = args
+        .get("probeSlugs")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|slug| db.get_explainer(slug).is_ok())
+        .collect();
     let runtime_override = state.runtime_override();
     Ok(json!({
         "contentOrigin": state.content_origin,
@@ -283,12 +303,42 @@ async fn cmd_get_app_info(state: &Arc<AppState>) -> Result<Value, ApiError> {
         "dataDir": state.data_dir.display().to_string(),
         "theme": settings.theme,
         "skin": settings.skin,
-        "studyStats": study_stats,
+        "settings": settings,
+        "studyStats": db.get_study_stats()?,
+        "subjects": db.list_subjects_tree()?,
+        "conversations": db.list_conversations(None)?,
+        "foundSlugs": found_slugs,
         "omlxStatus": omlx_status,
+        "omlxPending": omlx_pending,
+        "engines": engines,
+        "castStatus": state.cast.status(),
         "kioskStatus": state.kiosk.status(&state.machine_db)?,
-        "learnerProfile": load_learner_profile(&state.db()),
+        "learnerProfile": load_learner_profile(&db),
         "profiles": state.list_profiles(),
     }))
+}
+
+/// The status already held when the server is healthy, else a probe waited on briefly.
+async fn boot_omlx_status(state: &Arc<AppState>) -> (protocol::OmlxStatus, bool) {
+    let cached = state.omlx.status();
+    let omlx = state.omlx.clone();
+    let probe = tokio::spawn(async move { omlx.refresh_health().await });
+    if cached.running && cached.last_error.is_none() {
+        return (cached, false);
+    }
+    match tokio::time::timeout(BOOT_OMLX_WAIT, probe).await {
+        Ok(Ok(fresh)) => (fresh, false),
+        _ => (cached, true),
+    }
+}
+
+async fn boot_cli_status(
+    state: &Arc<AppState>,
+) -> Option<(crate::agy::AgyStatus, crate::claude_cli::ClaudeCliStatus)> {
+    let state = Arc::clone(state);
+    // Spawned, so giving up on the wait leaves discovery running.
+    let discovery = tokio::spawn(async move { tokio::join!(state.agy.status(), state.claude.status()) });
+    tokio::time::timeout(BOOT_CLI_WAIT, discovery).await.ok()?.ok()
 }
 
 fn cmd_get_settings(state: &Arc<AppState>) -> Result<Value, ApiError> {
@@ -4206,8 +4256,11 @@ pub async fn didactum_invoke(
 }
 
 #[tauri::command]
-pub async fn get_app_info(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "get_app_info", json!({})).await
+pub async fn get_app_info(
+    state: State<'_, Arc<AppState>>,
+    probe_slugs: Option<Vec<String>>,
+) -> Result<Value, ApiError> {
+    dispatch_command(&state, "get_app_info", json!({ "probeSlugs": probe_slugs })).await
 }
 
 #[tauri::command]

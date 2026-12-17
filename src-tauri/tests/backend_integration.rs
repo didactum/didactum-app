@@ -413,6 +413,10 @@ async fn full_command_dispatcher_and_tutor_round_trip() {
         .starts_with("http://127.0.0.1:"));
     assert_eq!(info["theme"], "light");
     assert_eq!(info["omlxStatus"]["running"], true);
+    // The Studio mounts from this reply; a missing field sends it back to one call each.
+    for field in ["settings", "subjects", "conversations", "castStatus", "foundSlugs"] {
+        assert!(!info[field].is_null(), "get_app_info lost {field}");
+    }
     assert!(info["appOrigins"]
         .as_array()
         .unwrap()
