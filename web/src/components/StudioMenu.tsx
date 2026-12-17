@@ -107,21 +107,6 @@ function Row(props: {
   );
 }
 
-const MCP_CLIENT_CONFIG = JSON.stringify(
-  { mcpServers: { didactum: { command: '/Applications/Didactum.app/Contents/MacOS/didactum_mcp' } } },
-  null,
-  2,
-);
-
-async function copyMcpConfig() {
-  try {
-    await navigator.clipboard.writeText(MCP_CLIENT_CONFIG);
-    notify(t('chat.copied'));
-  } catch {
-    notify('Copy failed', 'bad');
-  }
-}
-
 const gigabytes = (value: number) => (value >= 100 ? `${Math.round(value)} GB` : `${value.toFixed(1)} GB`);
 
 function modelLeaf(id: string | null | undefined): string {
@@ -165,6 +150,8 @@ function TutorPanel(props: {
   progress?: InstallProgress | null;
   onEngines: (next: Engines) => void;
   onOmlx?: (next: OmlxStatus) => void;
+  onOpenSettings: () => void;
+  locked?: boolean;
 }) {
   const { engines, omlx } = props;
   const [busy, setBusy] = useState(false);
@@ -196,6 +183,21 @@ function TutorPanel(props: {
     setBusy(true);
     try {
       props.onEngines(await applySelection(engines, next));
+    } catch (error) {
+      notify(errorText(error), 'bad');
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  };
+
+  const goOnline = async () => {
+    if (busy || !engines) return;
+    setBusy(true);
+    try {
+      const status = await call<OmlxStatus>('omlx_set_offline_mode', { offline: false });
+      props.onOmlx?.(status);
+      await call('update_settings', { offlineMode: false });
+      props.onEngines({ ...engines, offlineMode: false });
     } catch (error) {
       notify(errorText(error), 'bad');
     } finally {
@@ -322,7 +324,17 @@ function TutorPanel(props: {
         </div>
       )}
 
-      {offline && providers.length > 0 && <p class="studio-note">{t('studio.offlineHint')}</p>}
+      {offline && providers.length > 0 && (
+        <p class="studio-note">
+          {t('studio.offlineHint')}{' '}
+          <button type="button" class="button small ghost" disabled={busy} onClick={() => void goOnline()}>
+            {t('studio.goOnline')}
+          </button>{' '}
+          <button type="button" class="button small ghost" disabled={props.locked} onClick={props.onOpenSettings}>
+            {t('studio.openSettings')}
+          </button>
+        </p>
+      )}
 
       {(!cli || offline) && hasLocalOptions && (
         <div class="studio-field">
@@ -350,7 +362,7 @@ function TutorPanel(props: {
                       </option>
                     ))}
                   </optgroup>
-                  <optgroup label="Available">
+                  <optgroup label={t('studio.available')}>
                     {downloadableLocalOptions.map((m) => (
                       <option key={m.id} value={m.id}>
                         {m.label}
@@ -658,6 +670,8 @@ export function StudioMenu(props: StudioMenuProps) {
                     omlx={props.omlx}
                     progress={props.progress}
                     onEngines={props.onEngines}
+                    onOpenSettings={then(props.onOpenSettings)}
+                    locked={props.locked}
                     onOmlx={props.onOmlx}
                   />
                 )}
@@ -746,7 +760,7 @@ export function StudioMenu(props: StudioMenuProps) {
               <Row
                 icon="airdrop"
                 action="receive-cast"
-                label="Cast"
+                label={t('studio.cast')}
                 onClick={then(() => {
                   if (props.cast?.running) (props.onOpenCastStage ?? props.onToggleCast)?.();
                   else (props.onToggleCast ?? props.onOpenCastStage)?.();
@@ -759,15 +773,6 @@ export function StudioMenu(props: StudioMenuProps) {
                   </span>
                 )}
               </Row>
-            )}
-            {!props.locked && (
-              <Row
-                icon="copy"
-                action="copy-mcp"
-                label="Copy MCP config"
-                title="Add your study history to Claude Desktop, Cursor or any MCP client"
-                onClick={then(() => void copyMcpConfig())}
-              />
             )}
             {props.onShare && (
               <Row icon="airdrop" action="share" label={t('nav.share')} title={t('nav.shareTitle')} onClick={then(props.onShare)} />

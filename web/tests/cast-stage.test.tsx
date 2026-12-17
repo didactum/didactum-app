@@ -331,16 +331,8 @@ describe('CastStage unified Receive + Send UI', () => {
     expect(root.textContent).toContain('Chromebook / Browser');
     expect(root.textContent).toContain('127.0.0.1:49200/cast');
 
-    // QR code & PIN are tucked out of sight until expanded.
-    expect(root.querySelector('.cast-qr-large')).toBeNull();
-    expect(root.querySelector('.cast-pin-box')).toBeNull();
-    expect(root.textContent).not.toContain('482910');
-
-    const toggle = root.querySelector<HTMLButtonElement>('.cast-qr-toggle');
-    expect(toggle).not.toBeNull();
-    expect(toggle!.getAttribute('aria-expanded')).toBe('false');
-    await act(() => void toggle!.click());
-    expect(toggle!.getAttribute('aria-expanded')).toBe('true');
+    // PIN and QR sit directly on the pairing card, no disclosure.
+    expect(root.querySelector('.cast-qr-toggle')).toBeNull();
     expect(root.querySelector('.cast-qr-large')).not.toBeNull();
     expect(root.querySelector('.cast-pin-box')?.textContent).toContain('482910');
 
@@ -428,17 +420,14 @@ describe('CastStage unified Receive + Send UI', () => {
     const controlButtons = [...sightControls!.querySelectorAll<HTMLButtonElement>('button')];
     const pauseBtn = controlButtons.find((b) => b.textContent?.includes('Pause'));
     const checkBtn = controlButtons.find((b) => b.textContent?.includes('Check now'));
-    const int30Btn = controlButtons.find((b) => b.textContent?.trim() === '30s');
     expect(pauseBtn).toBeDefined();
     expect(checkBtn).toBeDefined();
-    expect(int30Btn).toBeDefined();
+    expect(controlButtons.some((b) => /^\d+s$/.test(b.textContent?.trim() ?? ''))).toBe(false);
 
     await act(() => void pauseBtn!.click());
     expect(setCastSightPaused).toHaveBeenCalledWith(true);
     await act(() => void checkBtn!.click());
     expect(analyzeCastSightNow).toHaveBeenCalledTimes(1);
-    await act(() => void int30Btn!.click());
-    expect(onToggleSight).toHaveBeenCalledWith(true, 30);
 
     // 4. When sender disconnects (connectedDevice becomes null), live canvas clears immediately
     //    and returns cleanly to Receive ready state even if frameTick > 0!
@@ -750,7 +739,7 @@ describe('CastStage unified Receive + Send UI', () => {
     expect(urlBtn!.querySelector('.cast-url-copy-label')?.textContent).toContain('Copy');
 
     const labels = buttonTexts(root);
-    expect(labels.some((l) => l.includes('Show QR code / PIN'))).toBe(true);
+    expect(labels.some((l) => l.includes('Show QR code / PIN'))).toBe(false);
     expect(root.querySelector('[data-action="stop-casting"]')).not.toBeNull();
   });
 

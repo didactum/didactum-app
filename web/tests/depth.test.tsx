@@ -29,6 +29,7 @@ vi.mock('../src/components/ui', async (original) => ({
 
 import { ChatPane, startersFor } from '../src/components/ChatPane';
 import { ConceptGraph } from '../src/components/ConceptGraph';
+import { LibraryView } from '../src/components/LibraryView';
 import { NavRail } from '../src/components/NavRail';
 import { plainQuery, routeHit, SearchPalette } from '../src/components/SearchPalette';
 import { intervalLabel, ReviewDeck, sm2Interval } from '../src/components/ReviewDeck';
@@ -415,6 +416,26 @@ describe('nav rail & concept graph quiet craft', () => {
   });
 });
 
+describe('library pulse', () => {
+  it('opens Weakest without leaving the subject and topic in view', async () => {
+    call.mockImplementation(async (cmd: string) =>
+      cmd === 'list_explainers'
+        ? [{ id: 'e1', title: 'Waves', kind: 'lesson', masteryScore: 0.2, dueCards: 0, updatedAt: 0, lastStudiedAt: null, pinned: false }]
+        : [],
+    );
+    const onFilter = vi.fn();
+    const subjects = [{ id: 's1', slug: 'physics', name: 'Physics', sortOrder: 0, topics: [{ id: 't1', name: 'Waves', sortOrder: 0 }] }];
+    render(
+      <LibraryView filter={{ view: 'all', subjectId: 's1', topicId: 't1' }} subjects={subjects as never} revision={0}
+        onFilter={onFilter} onOpen={() => {}} onReview={() => {}} onStartLesson={() => {}} tutorName="Qwen" />,
+      root,
+    );
+    await flush();
+    await act(() => void root.querySelector<HTMLButtonElement>('.pulse-weak')!.click());
+    expect(onFilter).toHaveBeenCalledWith({ view: 'weak', subjectId: 's1', topicId: 't1' });
+  });
+});
+
 describe('explainer stage', () => {
   it('keeps one header with due cards and one jump, and the rest in the lesson menu', async () => {
     const link = (relation: string, title: string, id: string) => ({ sourceId: 'e1', targetId: id, targetSlug: id, targetTitle: title, targetKind: 'lesson', targetMastery: 0, relation });
@@ -441,9 +462,10 @@ describe('explainer stage', () => {
     expect(chips().map((c) => c.textContent)).toEqual(['← Prereq: Sine']);
     await act(() => void chips()[0]!.click());
     expect(props.onOpenLink).toHaveBeenCalledWith('e0');
-    expect(root.querySelector('[aria-label="Export offline lesson"]')).toBeNull();
     await act(() => void root.querySelector<HTMLButtonElement>('.organize-toggle')!.click());
-    expect(root.querySelector('.organize [aria-label="Export offline lesson"]')).not.toBeNull();
+    // Viewing tools sit on the header; the menu only files and deletes.
+    expect(root.querySelector('.stage-head [aria-label="Export offline lesson"]')).not.toBeNull();
+    expect(root.querySelector('.organize [aria-label="Export offline lesson"]')).toBeNull();
     const more = [...root.querySelectorAll<HTMLButtonElement>('.lesson-links .link-chip')];
     expect(more.map((c) => c.textContent)).toEqual(['Next: Fourier →', 'Related: Sound']);
     await act(() => void more[0]!.click());
@@ -470,8 +492,7 @@ describe('explainer stage', () => {
       root,
     );
     await flush();
-    await act(() => void root.querySelector<HTMLButtonElement>('.organize-toggle')!.click());
-    const stepper = root.querySelector<HTMLElement>('.organize .version-stepper')!;
+    const stepper = root.querySelector<HTMLElement>('.stage-head .version-stepper')!;
     expect(stepper.title).toBe('added plot');
     const [back, forward] = [...stepper.querySelectorAll<HTMLButtonElement>('button')];
     expect(forward!.disabled).toBe(true);

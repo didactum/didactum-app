@@ -29,6 +29,7 @@ const buttonNamed = (name: string) => [...root.querySelectorAll('button')].find(
 describe('source document workbench', () => {
   it('opens a dropped file and grounds the next question on the page in view', async () => {
     HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', ''); };
+    HTMLDialogElement.prototype.close = function () { this.removeAttribute('open'); };
     const kept = new Map<string, string>(); // Node's own localStorage shadows jsdom's
     vi.stubGlobal('localStorage', { getItem: (k: string) => kept.get(k) ?? null, setItem: (k: string, v: string) => void kept.set(k, v) });
     Element.prototype.scrollTo = vi.fn() as never;
@@ -84,5 +85,34 @@ describe('source document workbench', () => {
     expect(root.querySelector('.source')).toBeNull();
     await click('.msg-user .chip-open');
     expect(image()).toBe('http://127.0.0.1:1/a/t/p/2');
+
+    // A lesson on the Stage is still there after reading a file from the chat.
+    answers.open_explainer_showing = { token: 't', url: 'about:blank', explainer: { id: 'e1', slug: 'waves', title: 'Waves', kind: 'lesson', difficulty: 'intermediate', tags: [], versions: [], links: [], flashcards: [], store: {}, currentVersion: 1, masteryScore: 0, dueCards: 0 } };
+    await click('.source .stage-actions .icon-button[aria-label="Close"]');
+    answers.search_library = [{ hitType: 'explainer', id: 'e1', explainerId: null, conversationId: null, title: 'Waves', snippet: '', tags: [], rank: 0 }];
+    await act(() => void document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', metaKey: true, bubbles: true })));
+    const search = root.querySelector<HTMLInputElement>('dialog input')!;
+    await act(() => {
+      search.value = 'waves';
+      search.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => void (await new Promise((r) => setTimeout(r, 300))));
+    await act(() => void search.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
+    await settle();
+    expect(root.querySelector('iframe')!.title).toBe('Waves');
+
+    await click('.msg-user .chip-open');
+    expect(root.querySelector('iframe')).toBeNull();
+    const arrow = async (key: string) => {
+      await act(() => void document.body.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })));
+      await settle();
+    };
+    await arrow('ArrowLeft');
+    expect(image()).toBe('http://127.0.0.1:1/a/t/p/1');
+    await arrow('ArrowRight');
+    expect(image()).toBe('http://127.0.0.1:1/a/t/p/2');
+    await click(buttonNamed('Back to lesson'));
+    expect(root.querySelector('.source')).toBeNull();
+    expect(root.querySelector('iframe')!.title).toBe('Waves');
   });
 });

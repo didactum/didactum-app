@@ -76,4 +76,44 @@ describe('Practice exam', () => {
     expect(onAskTutor.mock.calls[0]![1]).toContain('Lead');
     expect(onAskTutor.mock.calls[0]![1]).not.toContain('Gold');
   });
+
+  it('reaches a skipped question from its dot, hands the paper in and drills what was missed', async () => {
+    const card = { id: 'missed:q2:metals', explainerId: 'q2', explainerTitle: 'q2', front: 'Metals', back: '', hint: null, easeFactor: 2.5, intervalDays: 0, repetitions: 0, lapses: 0, dueAt: 0, lastReviewedAt: null, missed: true };
+    call.mockImplementation(async (cmd: string) => {
+      if (cmd === 'forge_subject_exam') return [question('q1', ['Moon', 'Wind']), question('q2', ['Lead', 'Gold'])];
+      if (cmd === 'submit_subject_exam') {
+        return { correct: 1, total: 2, topics: [], misses: [{ id: 'q2', explainerId: 'q2', concept: 'Metals', prompt: 'q2?', picked: 'Lead' }] };
+      }
+      // A miss from a lesson this exam did not fault stays out of the drill.
+      if (cmd === 'list_practice_candidates') return [card, { ...card, id: 'missed:q1:tides', explainerId: 'q1', front: 'Tides' }];
+      return [];
+    });
+    const onAskTutor = vi.fn();
+    await act(() =>
+      void render(<ReviewDeck exam={1} tutorName="Tutor" onExit={() => {}} onOpenExplainer={() => {}} onAskTutor={onAskTutor} onRated={() => {}} />, root),
+    );
+    await flush();
+
+    await click('Next'); // skip the first
+    await click('Lead');
+    expect(root.textContent).not.toContain('Finish exam');
+    await act(() => root.querySelector<HTMLButtonElement>('[aria-label="Question 1, not answered"]')!.click());
+    await click('Moon');
+    await click('Finish exam');
+    expect(sent('submit_subject_exam')).toHaveLength(1);
+
+    await click('Drill 1 missed concept');
+    expect(root.querySelector('.flashcard .front')!.textContent).toContain('Metals');
+
+    // Typed recall offers the check in the bar, and again on the answer side.
+    await click('Type answer');
+    const input = root.querySelector<HTMLInputElement>('.recall-bar input')!;
+    await act(() => {
+      input.value = 'they conduct';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await click('Show answer');
+    await act(() => root.querySelector<HTMLButtonElement>('.card-check')!.click());
+    expect(onAskTutor.mock.calls[0]![1]).toContain('they conduct');
+  });
 });

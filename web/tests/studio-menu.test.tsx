@@ -786,6 +786,11 @@ describe('the Studio menu', () => {
     expect(agy.disabled).toBe(true);
     expect(agy.title).toContain('Offline Mode');
     expect(menu()!.textContent).toContain('Cloud tutors are off');
+    expect(menu()!.querySelector('[data-action="copy-mcp"]')).toBeNull();
+    const online = buttons(menu()!).find((b) => b.textContent === 'Go online')!;
+    expect(online).toBeDefined();
+    await act(async () => void online.click());
+    expect(call).toHaveBeenCalledWith('omlx_set_offline_mode', { offline: false });
     expect(menu()!.querySelector('.studio-efforts')).toBeNull();
   });
 

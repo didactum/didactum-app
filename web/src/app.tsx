@@ -327,6 +327,8 @@ function Studio(props: StudioProps) {
           (slug !== undefined && currentTarget.idOrSlug === slug) ||
           (loaded !== null && (loaded.id === idOrSlug || (slug !== undefined && loaded.slug === slug))));
       if (matchesCurrent) {
+        // A lesson waiting under a file comes back to the front.
+        if (sourceRef.current) return openExplainer(currentTarget.idOrSlug, version ?? currentTarget.version);
         const shownVersion = currentTarget.version ?? loaded?.currentVersion;
         if (version === undefined || (shownVersion !== undefined && version <= shownVersion)) {
           return;
@@ -355,10 +357,12 @@ function Studio(props: StudioProps) {
       modeRef.current = 'studio';
       setCastStageOpen(false);
       castStageOpenRef.current = false;
-      closeExplainer();
+      // The lesson stays where it is, under the file.
+      setFocus(false);
       setSource(attachmentId);
+      sourceRef.current = attachmentId;
     },
-    [closeExplainer],
+    [],
   );
 
   const handleExplainerLoaded = useCallback((next: ExplainerDetail) => {
@@ -1026,7 +1030,7 @@ function Studio(props: StudioProps) {
   // `explainer` is whatever loaded last. While another one loads, or when it fails to open, the
   // chat must not keep pointing the tutor at the previous one.
   const onStage =
-    target && explainer && (explainer.id === target.idOrSlug || explainer.slug === target.idOrSlug) ? explainer : null;
+    !source && target && explainer && (explainer.id === target.idOrSlug || explainer.slug === target.idOrSlug) ? explainer : null;
 
   const viewingCastStage = mode === 'studio' && target === null && source === null && castStageOpen && cast?.running === true;
   const focused = focus && mode === 'studio' && (target !== null || source !== null || viewingCastStage);
@@ -1040,7 +1044,7 @@ function Studio(props: StudioProps) {
   const crafting = deriveStageCrafting({
     turn: chat.turn,
     latestUserPrompt,
-    hasOpenTarget: target !== null,
+    hasOpenTarget: target !== null && source === null,
     targetTitle: onStage?.title,
   });
 
@@ -1079,7 +1083,7 @@ function Studio(props: StudioProps) {
       <header class="titlebar" data-tauri-drag-region>
         <IconButton icon="sidebar" label={t('app.toggleSidebar')} onClick={() => setRailCollapsed(!railCollapsed)} />
         <p class="titlebar-title" data-tauri-drag-region dir="auto">
-          {mode === 'review' ? t('app.review') : mode === 'graph' ? t('app.conceptGraph') : target ? null : t('app.studio')}
+          {mode === 'review' ? t('app.review') : mode === 'graph' ? t('app.conceptGraph') : target && !source ? null : t('app.studio')}
         </p>
         {cast?.running && !viewingCastStage && (
           <button
@@ -1221,7 +1225,20 @@ function Studio(props: StudioProps) {
                 memory={graphMemory}
                 onAskTutor={askAboutNode}
                 onStudyUnit={(prompt) => sendOrPrefill(prompt)}
+              onStartLesson={() => {
+                const subject = filter.view === 'graph' ? subjects.find((s) => s.id === filter.subjectId) : undefined;
+                chat.prefill(subject ? t('app.teachSubject', { subject: subject.name }) : t('app.teachMe'));
+              }}
                 tutorName={tutorName}
+              />
+            ) : source ? (
+              <SourceWorkbench
+                key={source}
+                attachmentId={source}
+                tutorName={tutorName}
+                onAsk={askAboutSource}
+                onClose={closeExplainer}
+                onReturn={target ? () => setSource(null) : undefined}
               />
             ) : target ? (
               <ExplainerStage
@@ -1258,14 +1275,6 @@ function Studio(props: StudioProps) {
                     : undefined
                 }
                 onShortcut={(shortcut) => shortcutRef.current(shortcut)}
-              />
-            ) : source ? (
-              <SourceWorkbench
-                key={source}
-                attachmentId={source}
-                tutorName={tutorName}
-                onAsk={askAboutSource}
-                onClose={closeExplainer}
               />
             ) : castStageOpen && cast?.running ? (
               <CastStage
