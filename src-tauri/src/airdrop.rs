@@ -68,7 +68,7 @@ pub struct ReceivedFile {
     pub path: PathBuf,
     pub filename: String,
     pub size_bytes: u64,
-    /// `image`, `pdf`, `docx` or `text`.
+    /// `image`, `pdf`, `docx`, `apkg` or `text`.
     pub kind: &'static str,
     /// macOS tagged it as delivered by `sharingd` (AirDrop).
     pub via_airdrop: bool,
@@ -100,10 +100,20 @@ pub struct AirDropInbox {
 impl AirDropInbox {
     /// Validates `path` and lists it. Re-registering a path keeps its first id.
     pub fn register(&self, path: &Path) -> Result<ReceivedFile, String> {
+        self.register_with(path, true)
+    }
+
+    /// Registers a file explicitly opened with Didactum (e.g. Finder Open With or Dock drop),
+    /// where `.tsv`/`.csv`/text files do not require an AirDrop quarantine attribute.
+    pub fn register_opened(&self, path: &Path) -> Result<ReceivedFile, String> {
+        self.register_with(path, false)
+    }
+
+    fn register_with(&self, path: &Path, require_airdrop_for_text: bool) -> Result<ReceivedFile, String> {
         let path = path
             .canonicalize()
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        let (kind, size_bytes) = classify(&path)?;
+        let (kind, size_bytes) = classify_with_origin(&path, require_airdrop_for_text)?;
         let title = peek_document_title(&path, kind, size_bytes);
         let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
         let entry = files.entry(path.clone()).or_insert_with(|| ReceivedFile {
@@ -154,14 +164,21 @@ fn looks_like_text(head: &[u8]) -> bool {
 
 /// The file's kind and size, when its name, size and first bytes all agree it is study material.
 pub fn classify(path: &Path) -> Result<(&'static str, u64), String> {
+    classify_with_origin(path, true)
+}
+
+/// Variant of [`classify`] for files already accepted via explicit "Open With" or AirDrop.
+pub fn classify_with_origin(path: &Path, require_airdrop_for_text: bool) -> Result<(&'static str, u64), String> {
     let name = file_name(path);
     let ext = extension(&name).unwrap_or_default();
     let by_name = match files::study_kind(&name) {
         Some(FileKind::Image) => "image",
         Some(FileKind::Pdf) => "pdf",
         Some(FileKind::Docx) => "docx",
-        // Every download is a candidate, so text and code count only when AirDrop sent them.
-        Some(FileKind::Text) if quarantined_by_airdrop(path) => "text",
+        Some(FileKind::Deck) => "apkg",
+        // Every download is a candidate, so text and code count only when AirDrop sent them
+        // (or when the learner explicitly opened the file with Didactum).
+        Some(FileKind::Text) if !require_airdrop_for_text || quarantined_by_airdrop(path) => "text",
         _ => return Err(format!("{name}: this file cannot be studied")),
     };
     let meta = std::fs::metadata(path).map_err(|e| format!("{name}: {e}"))?;
@@ -180,6 +197,7 @@ pub fn classify(path: &Path) -> Result<(&'static str, u64), String> {
     let sniffed = tutor::sniff_file_kind(head);
     let matches = match by_name {
         "text" => looks_like_text(head) && sniffed != Some(FileKind::Pdf),
+        "apkg" => head.starts_with(b"PK\x03\x04"),
         _ => sniffed == files::study_kind(&name),
     };
     if matches {
@@ -764,7 +782,7 @@ mod tests {
 
     #[test]
     fn only_finished_visible_study_files_are_candidates() {
-        for ok in ["IMG_0042.HEIC", "slides.pdf", "Notes.docx", "a.jpeg", "b.png", "c.heif"] {
+        for ok in ["IMG_0042.HEIC", "slides.pdf", "Notes.docx", "deck.apkg", "vocab.tsv", "a.jpeg", "b.png", "c.heif"] {
             assert!(is_candidate_name(ok), "{ok}");
         }
         for skip in [
@@ -1017,6 +1035,34 @@ mod tests {
         std::fs::write(&untitled_pdf, b"%PDF-1.7\n1 0 obj\n<< /Author (Ada) >>\nendobj\n%%EOF\n").unwrap();
         let rec = inbox.register(&untitled_pdf).unwrap();
         assert_eq!(rec.title, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apkg_and_opened_tsv_register_with_matching_magic_bytes() {
+        let dir = std::env::temp_dir().join(format!(
+            "didactum-airdrop-deck-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let inbox = AirDropInbox::default();
+
+        let apkg = dir.join("cells.apkg");
+        let zip_bytes = build_test_zip(&[("collection.anki2", 0, b"SQLite format 3\0")]);
+        std::fs::write(&apkg, &zip_bytes).unwrap();
+        let rec = inbox.register(&apkg).unwrap();
+        assert_eq!(rec.kind, "apkg");
+
+        let bad_apkg = dir.join("fake.apkg");
+        std::fs::write(&bad_apkg, b"not-a-zip-archive").unwrap();
+        assert!(inbox.register(&bad_apkg).is_err());
+
+        let tsv = dir.join("vocab.tsv");
+        std::fs::write(&tsv, b"hola\thello\n").unwrap();
+        assert!(inbox.register(&tsv).is_err(), "unquarantined tsv in Downloads stays ignored");
+        let opened = inbox.register_opened(&tsv).unwrap();
+        assert_eq!(opened.kind, "text");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -732,4 +732,12 @@ export const zhHans: Messages = {
   'exam.dotAnswered': '第 {n} 题，已作答',
   'exam.dotOpen': '第 {n} 题，未作答',
   'exam.nextOpen': '下一道未作答题',
+  'airdrop.apkg': 'Anki 牌组',
+  'deck.detectedApkg': 'Anki 牌组 · {file}',
+  'deck.detectedCards': '闪卡牌组 · {file} ({cards})',
+  'deck.importStudy': '导入并学习',
+  'deck.attachInstead': '附加到对话',
+  'deck.imported': '已导入 {title}（{cards}）',
+  'deck.exportApkg': '导出 .apkg',
+  'deck.exportTsv': '导出 .tsv',
 };

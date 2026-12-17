@@ -910,21 +910,52 @@ impl DidactumDb {
         self.get_explainer(&detail.summary.id)
     }
 
-    /// Exports a deck's flashcards as a portable `.apkg` or `.tsv` package for peer sharing.
+    /// Exports a deck's flashcards as a portable `.apkg` or `.tsv` package for peer sharing,
+    /// preserving original card order (`created_at ASC, rowid ASC`) regardless of study progress.
     pub fn export_flashcard_deck(
         &self,
         id_or_slug: &str,
         format: DeckExportFormat,
     ) -> Result<ExportedDeck, DbError> {
         let detail = self.get_explainer(id_or_slug)?;
-        if detail.flashcards.is_empty() {
+        let cards: Vec<Flashcard> = self.read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT f.id, f.explainer_id, e.title, f.front, f.back, f.hint,
+                        f.ease_factor, f.interval_days, f.repetitions, f.lapses,
+                        f.due_at, f.last_reviewed_at
+                 FROM flashcards f
+                 JOIN explainers e ON e.id = f.explainer_id
+                 WHERE f.explainer_id = ?1
+                 ORDER BY f.created_at ASC, f.rowid ASC",
+            )?;
+            let rows = stmt
+                .query_map(rusqlite::params![detail.summary.id], |row| {
+                    Ok(Flashcard {
+                        id: row.get(0)?,
+                        explainer_id: row.get(1)?,
+                        explainer_title: row.get(2)?,
+                        front: row.get(3)?,
+                        back: row.get(4)?,
+                        hint: row.get(5)?,
+                        ease_factor: row.get(6)?,
+                        interval_days: row.get(7)?,
+                        repetitions: row.get(8)?,
+                        lapses: row.get(9)?,
+                        due_at: row.get(10)?,
+                        last_reviewed_at: row.get(11)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })?;
+        if cards.is_empty() {
             return Err(DbError::InvalidInput(
                 "this deck has no flashcards to export".to_string(),
             ));
         }
         let bytes = match format {
-            DeckExportFormat::Tsv => build_tsv_bytes(&detail.flashcards),
-            DeckExportFormat::Apkg => build_apkg_bytes(&detail.summary.title, &detail.flashcards)?,
+            DeckExportFormat::Tsv => build_tsv_bytes(&cards),
+            DeckExportFormat::Apkg => build_apkg_bytes(&detail.summary.title, &cards)?,
         };
         Ok(ExportedDeck {
             filename: format!("{}.{}", detail.summary.slug, format.extension()),

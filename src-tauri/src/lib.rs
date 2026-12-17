@@ -538,6 +538,8 @@ pub fn run() {
             commands::list_retrievability,
             commands::weakest_prerequisite,
             commands::export_explainer_html,
+            commands::import_flashcard_deck,
+            commands::export_flashcard_deck,
             commands::search_library,
             commands::explainer_store_patch,
             commands::explainer_action,
@@ -631,7 +633,7 @@ pub fn run() {
             if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
                 for path in urls.iter().filter_map(|url| url.to_file_path().ok()) {
                     let st = Arc::clone(&state);
-                    tauri::async_runtime::spawn_blocking(move || match st.airdrop.register(&path) {
+                    tauri::async_runtime::spawn_blocking(move || match st.airdrop.register_opened(&path) {
                         Ok(received) => st.emit(received.event()),
                         Err(message) => st.emit(AppEvent::AirDropWarning { message }),
                     });

@@ -732,4 +732,12 @@ export const id: Messages = {
   'exam.dotAnswered': 'Pertanyaan {n}, sudah dijawab',
   'exam.dotOpen': 'Pertanyaan {n}, belum dijawab',
   'exam.nextOpen': 'Belum dijawab berikutnya',
+  'airdrop.apkg': 'Dek Anki',
+  'deck.detectedApkg': 'Dek Anki · {file}',
+  'deck.detectedCards': 'Dek kartu · {file} ({cards})',
+  'deck.importStudy': 'Impor & Pelajari',
+  'deck.attachInstead': 'Lampirkan ke chat',
+  'deck.imported': 'Diimpor {title} ({cards})',
+  'deck.exportApkg': 'Ekspor .apkg',
+  'deck.exportTsv': 'Ekspor .tsv',
 };

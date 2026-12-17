@@ -734,4 +734,12 @@ export const ru: Messages = {
   'exam.dotAnswered': 'Вопрос {n}, отвечен',
   'exam.dotOpen': 'Вопрос {n}, без ответа',
   'exam.nextOpen': 'Следующий без ответа',
+  'airdrop.apkg': 'Колода Anki',
+  'deck.detectedApkg': 'Колода Anki · {file}',
+  'deck.detectedCards': 'Колода карточек · {file} ({cards})',
+  'deck.importStudy': 'Импорт и учёба',
+  'deck.attachInstead': 'Прикрепить к чату',
+  'deck.imported': 'Импортировано: {title} ({cards})',
+  'deck.exportApkg': 'Экспорт .apkg',
+  'deck.exportTsv': 'Экспорт .tsv',
 };

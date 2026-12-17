@@ -732,4 +732,12 @@ export const pt: Messages = {
   'exam.dotAnswered': 'Pergunta {n}, respondida',
   'exam.dotOpen': 'Pergunta {n}, sem resposta',
   'exam.nextOpen': 'Próxima sem resposta',
+  'airdrop.apkg': 'Baralho Anki',
+  'deck.detectedApkg': 'Baralho Anki · {file}',
+  'deck.detectedCards': 'Baralho de cartões · {file} ({cards})',
+  'deck.importStudy': 'Importar e estudar',
+  'deck.attachInstead': 'Anexar ao chat',
+  'deck.imported': 'Importado {title} ({cards})',
+  'deck.exportApkg': 'Exportar .apkg',
+  'deck.exportTsv': 'Exportar .tsv',
 };
