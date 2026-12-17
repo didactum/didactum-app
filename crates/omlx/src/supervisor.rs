@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use tokio::time::timeout_at;
+
 use ::http::Method;
 use protocol::constants::omlx_defaults;
 use protocol::{HardwareProfile, OmlxStatus};
@@ -23,7 +25,7 @@ use crate::catalog::{
 use crate::discover::{
     self, discover_running_omlx, probe_candidates, DiscoveredServer, DiscoveryCandidate,
 };
-use crate::download::{self, AdminOutcome};
+use crate::download::{self, download_in_progress, AdminOutcome};
 use crate::error::{OmlxError, Result};
 use crate::hardware::{free_disk_bytes, probe_hardware};
 use crate::http::{self, Server};
@@ -255,6 +257,8 @@ const KEY_PREFIX: &str = "didactum-";
 const KEY_REJECTED: &str = "oMLX rejected the API key";
 /// What to do about it when the server is someone else's oMLX.
 pub const EXTERNAL_KEY_REJECTED: &str = "oMLX rejected the API key. Enter the key your oMLX expects in Settings \u{2192} On-Device AI \u{2192} oMLX API key; oMLX keeps it in ~/.omlx/settings.json (auth.api_key).";
+/// The longest one health refresh may take, every step included.
+const PROBE_DEADLINE: Duration = Duration::from_secs(8);
 const MODEL_LOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const QWEN4_MIN_OMLX_VERSION: &str = "0.8.0";
 const QWEN4_MIN_VERSION_HINT: &str =
@@ -404,6 +408,8 @@ pub struct OmlxSupervisor {
     download_retry: RetryPolicy,
     metadata_retry: RetryPolicy,
     heal_policy: HealPolicy,
+    probe_deadline: Duration,
+    download_stall: Duration,
 }
 
 /// What a health probe was asked about; callers asking the same thing share one probe.
@@ -454,6 +460,8 @@ impl OmlxSupervisor {
                 recovery: tokio::sync::Mutex::new(()),
             }),
             startup_timeout: Duration::from_secs(180),
+            probe_deadline: PROBE_DEADLINE,
+            download_stall: download::STALL_TIMEOUT,
             stop_grace: Duration::from_secs(3),
             hf_endpoint: download::HF_ENDPOINT.to_string(),
             discovery_candidates: None,
@@ -471,6 +479,13 @@ impl OmlxSupervisor {
     }
 
     /// Use a Hugging Face mirror for direct downloads.
+    /// The longest one health refresh may take, and how long oMLX's download may sit still.
+    pub fn with_deadlines(mut self, probe: Duration, download_stall: Duration) -> Self {
+        self.probe_deadline = probe;
+        self.download_stall = download_stall;
+        self
+    }
+
     pub fn with_hf_endpoint(mut self, endpoint: impl Into<String>) -> Self {
         self.hf_endpoint = endpoint.into();
         self
@@ -971,9 +986,10 @@ impl OmlxSupervisor {
                 ));
             }
             if let Some(server) = server {
-                let health = probe(&server).await;
+                let limit = tokio::time::Instant::now() + self.probe_deadline;
+                let health = probe(&server, limit).await;
                 if !matches!(health, Health::Down(_)) {
-                    self.apply(generation, &server, health).await;
+                    self.apply(generation, &server, health, limit).await;
                     return Ok(());
                 }
             }
@@ -990,10 +1006,16 @@ impl OmlxSupervisor {
     }
 
     /// Record a health result, and the loaded models when it is up.
-    async fn apply(&self, generation: u64, server: &Server, health: Health) {
+    async fn apply(
+        &self,
+        generation: u64,
+        server: &Server,
+        health: Health,
+        deadline: tokio::time::Instant,
+    ) {
         let listing = match health {
             Health::Down(_) => None,
-            _ => Some(server.call(Method::GET, "/v1/models/status", None).await),
+            _ => Some(get_by(server, "/v1/models/status", deadline).await),
         };
         let status_models = listing.as_ref().and_then(|res| match res {
             Ok((200, value)) => Some(extract_status_models(value)),
@@ -1010,7 +1032,7 @@ impl OmlxSupervisor {
             _ => true,
         };
         let fallback_models = if need_v1_models {
-            Some(server.call(Method::GET, "/v1/models", None).await)
+            Some(get_by(server, "/v1/models", deadline).await)
         } else {
             None
         };
@@ -1235,6 +1257,8 @@ impl OmlxSupervisor {
 
     /// An unshared probe, for callers that just changed what the server holds.
     async fn probe_health(&self) -> OmlxStatus {
+        // One budget for every step, so a wedged port never stalls a caller for their sum.
+        let deadline = tokio::time::Instant::now() + self.probe_deadline;
         self.reap();
         if self.inner.config.auto_discover
             && self.external_url().is_none()
@@ -1242,20 +1266,21 @@ impl OmlxSupervisor {
             && !self.state().prefer_managed
             && self.inner.config.binary_override.is_none()
         {
-            let _ = self.try_rediscover().await;
+            let _ = timeout_at(deadline, self.try_rediscover()).await;
         }
         if self.external_url().is_none() {
             if let Some(binary) = self.binary() {
                 if detect_omlx_version_cached(&binary.path).is_none() {
                     let path = binary.path;
-                    let _ = tokio::task::spawn_blocking(move || detect_omlx_version(&path)).await;
+                    let task = tokio::task::spawn_blocking(move || detect_omlx_version(&path));
+                    let _ = timeout_at(deadline, task).await;
                 }
             }
         }
         let generation = self.state().generation;
         if let Some(server) = self.server() {
-            let health = probe(&server).await;
-            self.apply(generation, &server, health).await;
+            let health = probe(&server, deadline).await;
+            self.apply(generation, &server, health, deadline).await;
         }
         self.status()
     }
@@ -1679,7 +1704,8 @@ impl OmlxSupervisor {
                 .server()
                 .ok_or_else(|| OmlxError::Unavailable("oMLX is not running".into()))?;
             let poll = Duration::from_secs(1);
-            match download::through_server(&server, repo_id, progress, poll).await? {
+            let stall = self.download_stall;
+            match download::through_server(&server, repo_id, progress, poll, stall).await? {
                 AdminOutcome::Done => {
                     let _ = server.call(Method::POST, "/admin/api/reload", None).await;
                     return Ok(());
@@ -2027,7 +2053,8 @@ impl OmlxSupervisor {
             let Some(server) = self.server() else {
                 return false;
             };
-            match probe(&server).await {
+            let limit = tokio::time::Instant::now() + self.probe_deadline;
+            match probe(&server, limit).await {
                 Health::Ready {
                     default_model,
                     version,
@@ -2042,7 +2069,7 @@ impl OmlxSupervisor {
                             default_model,
                             version,
                         };
-                        self.apply(generation, &server, health).await;
+                        self.apply(generation, &server, health, limit).await;
                     }
                     return true;
                 }
@@ -2131,14 +2158,6 @@ impl OmlxSupervisor {
 
 /// Server-side downloads write into the final folder and keep `.incomplete`
 /// files beside it until each one finishes.
-fn download_in_progress(model_dir: &Path) -> bool {
-    std::fs::read_dir(model_dir.join(".cache/huggingface/download"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .any(|e| e.file_name().to_string_lossy().ends_with(".incomplete"))
-}
-
 /// One download per repository at a time.
 struct Claim<'a> {
     set: &'a Mutex<HashSet<String>>,
@@ -2167,9 +2186,21 @@ impl Drop for Claim<'_> {
     }
 }
 
-async fn probe(server: &Server) -> Health {
+/// A GET bounded by what is left of a probe's budget.
+async fn get_by(
+    server: &Server,
+    path: &str,
+    deadline: tokio::time::Instant,
+) -> Result<(u16, serde_json::Value)> {
+    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let limit = left.min(Duration::from_secs(10));
+    server.call_within(Method::GET, path, None, limit).await
+}
+
+async fn probe(server: &Server, deadline: tokio::time::Instant) -> Health {
+    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
     match server
-        .call_within(Method::GET, "/health", None, Duration::from_secs(5))
+        .call_within(Method::GET, "/health", None, left.min(Duration::from_secs(5)))
         .await
     {
         Ok((200, body)) => {
