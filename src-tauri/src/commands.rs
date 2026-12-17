@@ -2804,9 +2804,10 @@ async fn cmd_open_attachment_showing(
     let extracted = record.extracted_text.clone().unwrap_or_default();
     // A file already shown keeps its page text: reopening reads and parses nothing.
     let known = state.showings.attachment(&blob_id).map(|shown| shown.pages);
+    let has_images = matches!(kind, AttachmentKind::Pdf | AttachmentKind::Image);
     let (pages, images, blob_id) = tokio::task::spawn_blocking(move || {
         if let Some(pages) = known {
-            return Ok((pages.as_ref().clone(), !matches!(kind, AttachmentKind::Text), blob_id));
+            return Ok((pages.as_ref().clone(), has_images, blob_id));
         }
         let blob = blobs.read_attachment(&blob_id, &fname)?;
         let (pages, images) = source_pages(kind, &blob.bytes, extracted);
@@ -2826,6 +2827,7 @@ async fn cmd_open_attachment_showing(
         "kind": match kind {
             AttachmentKind::Pdf => "pdf",
             AttachmentKind::Image => "image",
+            AttachmentKind::Pptx => "pptx",
             AttachmentKind::Text => "text",
         },
         "pages": shown.pages.as_ref(),
@@ -2856,11 +2858,46 @@ fn paginate_text(text: &str) -> Vec<String> {
     pages
 }
 
+fn paginate_extracted_pages(extracted: &str) -> Vec<String> {
+    let mut pages = Vec::new();
+    let mut current = Vec::new();
+    let mut saw_marker = false;
+    for line in extracted.lines() {
+        if line
+            .strip_prefix("--- Page ")
+            .and_then(|r| r.strip_suffix(" ---"))
+            .and_then(|n| n.trim().parse::<u64>().ok())
+            .is_some()
+        {
+            if saw_marker {
+                pages.push(current.join("\n").trim().to_string());
+                current.clear();
+            }
+            saw_marker = true;
+        } else if saw_marker {
+            current.push(line);
+        }
+    }
+    if saw_marker {
+        pages.push(current.join("\n").trim().to_string());
+        pages
+    } else {
+        paginate_text(extracted)
+    }
+}
+
 /// Each page's text, and whether the pages also have images.
 fn source_pages(kind: AttachmentKind, bytes: &[u8], extracted: String) -> (Vec<String>, bool) {
     match kind {
         AttachmentKind::Text => (paginate_text(&extracted), false),
         AttachmentKind::Image => (vec![extracted], true),
+        AttachmentKind::Pptx => match tutor::extract_pptx_deck(bytes) {
+            Ok(deck) if !deck.slides.is_empty() => (
+                deck.slides.iter().map(tutor::format_slide_page).collect(),
+                false,
+            ),
+            _ => (paginate_extracted_pages(&extracted), false),
+        },
         AttachmentKind::Pdf => match tutor::extract_pdf(bytes, SOURCE_MAX_PAGES, 6) {
             Ok(pdf) if pdf.page_count > 0 => {
                 let count = pdf.page_count.min(i64::from(SOURCE_MAX_PAGES));
@@ -2907,7 +2944,7 @@ async fn source_page_attachment(state: &Arc<AppState>, source: &Value) -> Option
         let text = pages.get(number as usize - 1)?.clone();
         // The page image the Stage already fetched is the one the tutor sees.
         let image = match kind {
-            AttachmentKind::Text => None,
+            AttachmentKind::Text | AttachmentKind::Pptx => None,
             _ => registry.render_page(&blob_id, number, || {
                 let blob = blobs.read_attachment(&blob_id, &fname).ok()?;
                 render_source_page(&fname, &blob.bytes, number)
@@ -5731,5 +5768,23 @@ mod tests {
             out.is_empty(),
             "empty and undecodable bytes must be skipped rather than emitting corrupt data URIs"
         );
+    }
+
+    #[test]
+    fn source_pages_pptx_splits_slides_from_deck_or_extracted_markers() {
+        let deck = include_bytes!("../../crates/tutor/tests/fixtures/lecture_deck.pptx");
+        let (pages, has_images) = source_pages(AttachmentKind::Pptx, deck, String::new());
+        assert!(!has_images);
+        assert_eq!(pages.len(), 3);
+        assert!(pages[0].contains("First Law of Thermodynamics") && pages[0].contains("dU = Q - W"));
+        assert!(!pages[2].contains(tutor::SPEAKER_NOTES_MARKER));
+
+        let (fallback, fallback_images) = source_pages(
+            AttachmentKind::Pptx,
+            b"not-a-zip",
+            "--- Page 1 ---\nSlide one\n\n--- Page 2 ---\nSlide two".to_string(),
+        );
+        assert!(!fallback_images);
+        assert_eq!(fallback, vec!["Slide one", "Slide two"]);
     }
 }

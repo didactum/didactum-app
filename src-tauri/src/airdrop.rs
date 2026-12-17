@@ -68,11 +68,11 @@ pub struct ReceivedFile {
     pub path: PathBuf,
     pub filename: String,
     pub size_bytes: u64,
-    /// `image`, `pdf`, `docx` or `text`.
+    /// `image`, `pdf`, `docx`, `pptx` or `text`.
     pub kind: &'static str,
     /// macOS tagged it as delivered by `sharingd` (AirDrop).
     pub via_airdrop: bool,
-    /// Document title peeked from PDF `/Title` or DOCX `docProps/core.xml` `<dc:title>`.
+    /// Document title peeked from PDF `/Title`, OOXML `docProps/core.xml` `<dc:title>`, or PPTX slide 1.
     pub title: Option<String>,
 }
 
@@ -160,6 +160,7 @@ pub fn classify(path: &Path) -> Result<(&'static str, u64), String> {
         Some(FileKind::Image) => "image",
         Some(FileKind::Pdf) => "pdf",
         Some(FileKind::Docx) => "docx",
+        Some(FileKind::Pptx) => "pptx",
         // Every download is a candidate, so text and code count only when AirDrop sent them.
         Some(FileKind::Text) if quarantined_by_airdrop(path) => "text",
         _ => return Err(format!("{name}: this file cannot be studied")),
@@ -180,6 +181,8 @@ pub fn classify(path: &Path) -> Result<(&'static str, u64), String> {
     let sniffed = tutor::sniff_file_kind(head);
     let matches = match by_name {
         "text" => looks_like_text(head) && sniffed != Some(FileKind::Pdf),
+        // .docx and .pptx are both ZIP-based OOXML packages sharing the PK\x03\x04 signature.
+        "docx" | "pptx" => sniffed == Some(FileKind::Docx),
         _ => sniffed == files::study_kind(&name),
     };
     if matches {
@@ -232,19 +235,6 @@ impl<'a> BoundedPeek<'a> {
     }
 }
 
-fn normalize_title(raw: &str) -> Option<String> {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.is_empty() {
-        return None;
-    }
-    let truncated: String = collapsed.chars().take(200).collect();
-    Some(truncated.trim().to_string()).filter(|s| !s.is_empty())
-}
-
 fn decode_pdf_bytes(raw: &[u8]) -> Option<String> {
     if raw.is_empty() {
         return None;
@@ -256,7 +246,7 @@ fn decode_pdf_bytes(raw: &[u8]) -> Option<String> {
             .iter()
             .map(|c| u16::from_be_bytes(*c))
             .collect();
-        return normalize_title(&String::from_utf16_lossy(&units));
+        return zip::normalize_title(&String::from_utf16_lossy(&units));
     }
     if let Some(rest) = raw.strip_prefix(&[0xFF, 0xFE]) {
         let units: Vec<u16> = rest
@@ -265,13 +255,13 @@ fn decode_pdf_bytes(raw: &[u8]) -> Option<String> {
             .iter()
             .map(|c| u16::from_le_bytes(*c))
             .collect();
-        return normalize_title(&String::from_utf16_lossy(&units));
+        return zip::normalize_title(&String::from_utf16_lossy(&units));
     }
     match std::str::from_utf8(raw) {
-        Ok(s) => normalize_title(s),
+        Ok(s) => zip::normalize_title(s),
         Err(_) => {
             let latin1: String = raw.iter().map(|&b| char::from(b)).collect();
-            normalize_title(&latin1)
+            zip::normalize_title(&latin1)
         }
     }
 }
@@ -406,30 +396,7 @@ fn peek_pdf_title(peek: &mut BoundedPeek<'_>, size_bytes: u64) -> Option<String>
     parse_pdf_title(&tail).or_else(|| parse_pdf_title(&head))
 }
 
-fn extract_dc_title(xml: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(xml).ok()?;
-    let mut reader = quick_xml::Reader::from_str(text);
-    let mut in_title = false;
-    let mut out = String::new();
-    loop {
-        match reader.read_event().ok()? {
-            quick_xml::events::Event::Start(e) if e.local_name().as_ref() == "title" => {
-                in_title = true;
-                out.clear();
-            }
-            quick_xml::events::Event::End(e) if in_title && e.local_name().as_ref() == "title" => {
-                return normalize_title(&out);
-            }
-            quick_xml::events::Event::Text(t) if in_title => out.push_str(&t),
-            quick_xml::events::Event::CData(c) if in_title => out.push_str(&c),
-            quick_xml::events::Event::GeneralRef(r) if in_title => out.extend(zip::xml_ref_char(&r)),
-            quick_xml::events::Event::Eof => return None,
-            _ => {}
-        }
-    }
-}
-
-fn peek_docx_title(peek: &mut BoundedPeek<'_>, size_bytes: u64) -> Option<String> {
+fn peek_ooxml_title(peek: &mut BoundedPeek<'_>, size_bytes: u64, is_pptx: bool) -> Option<String> {
     // A small file is read whole; a large one gives up its tail, then only what is needed.
     let tail_len = if size_bytes <= TITLE_PEEK_BYTES as u64 { size_bytes as usize } else { 512 };
     let tail_start = size_bytes - tail_len as u64;
@@ -441,27 +408,38 @@ fn peek_docx_title(peek: &mut BoundedPeek<'_>, size_bytes: u64) -> Option<String
     };
 
     let cdir = bytes_at(end.offset, end.size)?;
-    let entry = zip::central_directory(&cdir, end.count)
-        .ok()?
-        .into_iter()
-        .find(|e| e.name.eq_ignore_ascii_case("docProps/core.xml"))?;
-    let local = bytes_at(entry.local_offset, TITLE_PEEK_BYTES)?;
-    let data = zip::entry_data(&local, &entry).ok()?;
-    let mut xml = zip::inflate(entry.method, data, TITLE_PEEK_BYTES as u64).ok()?;
-    xml.truncate(TITLE_PEEK_BYTES);
-    extract_dc_title(&xml)
+    let entries = zip::central_directory(&cdir, end.count).ok()?;
+    let read_xml = |entry: &zip::Entry, bytes_at: &mut dyn FnMut(u64, usize) -> Option<Vec<u8>>| {
+        let local = bytes_at(entry.local_offset, TITLE_PEEK_BYTES)?;
+        let data = zip::entry_data(&local, entry).ok()?;
+        let mut xml = zip::inflate(entry.method, data, TITLE_PEEK_BYTES as u64).ok()?;
+        xml.truncate(TITLE_PEEK_BYTES);
+        Some(xml)
+    };
+    if let Some(core) = entries.iter().find(|e| e.name.eq_ignore_ascii_case("docProps/core.xml")) {
+        if let Some(title) = read_xml(core, &mut bytes_at).and_then(|xml| zip::extract_dc_title(&xml)) {
+            return Some(title);
+        }
+    }
+    if is_pptx {
+        if let Some(slide1) = entries.iter().find(|e| e.name.eq_ignore_ascii_case("ppt/slides/slide1.xml")) {
+            return read_xml(slide1, &mut bytes_at).and_then(|xml| tutor::extract_pptx_title_from_slide_xml(&xml));
+        }
+    }
+    None
 }
 
 /// Peeks a document's embedded title (`<= 4096` B total read budget) without failing registration.
 pub fn peek_document_title(path: &Path, kind: &str, size_bytes: u64) -> Option<String> {
-    if kind != "pdf" && kind != "docx" {
+    if !matches!(kind, "pdf" | "docx" | "pptx") {
         return None;
     }
     let mut file = std::fs::File::open(path).ok()?;
     let mut peek = BoundedPeek::new(&mut file, TITLE_PEEK_BYTES);
     match kind {
         "pdf" => peek_pdf_title(&mut peek, size_bytes),
-        "docx" => peek_docx_title(&mut peek, size_bytes),
+        "docx" => peek_ooxml_title(&mut peek, size_bytes, false),
+        "pptx" => peek_ooxml_title(&mut peek, size_bytes, true),
         _ => None,
     }
 }
@@ -764,7 +742,7 @@ mod tests {
 
     #[test]
     fn only_finished_visible_study_files_are_candidates() {
-        for ok in ["IMG_0042.HEIC", "slides.pdf", "Notes.docx", "a.jpeg", "b.png", "c.heif"] {
+        for ok in ["IMG_0042.HEIC", "slides.pdf", "Notes.docx", "Deck.pptx", "a.jpeg", "b.png", "c.heif"] {
             assert!(is_candidate_name(ok), "{ok}");
         }
         for skip in [
@@ -1012,7 +990,31 @@ mod tests {
         let rec = inbox.register(&large_docx).unwrap();
         assert_eq!(rec.title.as_deref(), Some("Cell Biology & Mitosis"));
 
-        // 4. PDF without /Title registers cleanly with title = None.
+        // 4. PPTX classifies as pptx and peeks docProps/core.xml or slide 1 title within 4096 bytes.
+        let large_pptx = dir.join("lecture.pptx");
+        let pptx_core = br#"<?xml version="1.0" encoding="UTF-8"?><cp:coreProperties xmlns:cp="cp" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Quantum Optics Deck</dc:title></cp:coreProperties>"#;
+        let pptx_bytes = build_test_zip(&[
+            ("ppt/slides/slide1.xml", 0, &filler),
+            ("docProps/core.xml", 8, pptx_core),
+        ]);
+        std::fs::write(&large_pptx, &pptx_bytes).unwrap();
+        let rec = inbox.register(&large_pptx).unwrap();
+        assert_eq!(rec.kind, "pptx");
+        assert_eq!(rec.title.as_deref(), Some("Quantum Optics Deck"));
+
+        let slide_titled_pptx = dir.join("untitled_core.pptx");
+        let slide1_xml = br#"<p:sld xmlns:p="p" xmlns:a="a"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="ctrTitle"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>Wave-Particle Duality</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+        let slide_titled_bytes = build_test_zip(&[("ppt/slides/slide1.xml", 8, slide1_xml)]);
+        std::fs::write(&slide_titled_pptx, &slide_titled_bytes).unwrap();
+        let rec = inbox.register(&slide_titled_pptx).unwrap();
+        assert_eq!(rec.kind, "pptx");
+        assert_eq!(rec.title.as_deref(), Some("Wave-Particle Duality"));
+
+        let fake_pptx = dir.join("spoofed.pptx");
+        std::fs::write(&fake_pptx, b"%PDF-1.7\nnot a pptx").unwrap();
+        assert!(inbox.register(&fake_pptx).is_err());
+
+        // 5. PDF without /Title registers cleanly with title = None.
         let untitled_pdf = dir.join("untitled.pdf");
         std::fs::write(&untitled_pdf, b"%PDF-1.7\n1 0 obj\n<< /Author (Ada) >>\nendobj\n%%EOF\n").unwrap();
         let rec = inbox.register(&untitled_pdf).unwrap();
