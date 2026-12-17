@@ -302,6 +302,8 @@ describe('study kit', () => {
         `<didactum-quiz><script type="application/json">{"questions":[{"q":"1+1?","options":["2","3"],"answer":0}]}</script></didactum-quiz>`,
         `<didactum-quiz><script type="application/json">{"items":[{"prompt":"1+1?","choices":["2","3"],"correctIndex":0}]}</script></didactum-quiz>`,
         `<didactum-quiz><script type="application/json">[{"question":"1+1?","choices":["2","3"],"correct":"2"}]</script></didactum-quiz>`,
+        `<didactum-quiz><script type="application/json">{"quiz":[{"text":"1+1?","answers":[{"label":"2","isCorrect":true},{"value":"3"}]}]}</script></didactum-quiz>`,
+        `<didactum-quiz><script type="application/json">[{"q":"1+1?","options":["2","3"],"correctAnswer":"a"}]</script></didactum-quiz>`,
         `<didactum-quiz><question data-answer="0">1+1?<choice>2</choice><choice>3</choice></question></didactum-quiz>`,
         `<didactum-quiz><question><prompt>1+1?</prompt><choice correct>2</choice><choice>3</choice><explanation>Sum.</explanation></question></didactum-quiz>`,
       ];
@@ -318,6 +320,7 @@ describe('study kit', () => {
         `<didactum-flashcards><script type="application/json">[{"front":"F","back":"B"}]</script></didactum-flashcards>`,
         `<didactum-flashcards><script type="application/json">{"cards":[{"front":"F","back":"B"}]}</script></didactum-flashcards>`,
         `<didactum-flashcards data-cards='{"flashcards":[{"term":"F","definition":"B"}]}'></didactum-flashcards>`,
+        `<didactum-flashcards><script type="application/json">[{"prompt":"F","a":"B"}]</script></didactum-flashcards>`,
         `<didactum-flashcards><card><front>F</front><back>B</back></card></didactum-flashcards>`,
       ];
       for (const html of shapes) {
