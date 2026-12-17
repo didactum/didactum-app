@@ -668,6 +668,8 @@ export const zhHans: Messages = {
   'chat.starterSlides': '把这些幻灯片变成卡组',
   'chat.starterDue': '复习到期的闪卡',
   'chat.starterLab': '修好一个坏掉的实验',
+  'chat.starterGame': '玩一个学习游戏',
+  'chat.starterDeck': '浏览互动幻灯片',
   'chat.starterSolve': '动手解一道题',
   'chat.starterLearn': '教我一点新东西',
   'chat.stageSlide': '第 {n} 张幻灯片',

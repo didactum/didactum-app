@@ -668,6 +668,8 @@ export const ja: Messages = {
   'chat.starterSlides': 'このスライドをデッキにして',
   'chat.starterDue': '期限が来たフラッシュカードを復習する',
   'chat.starterLab': '壊れた実験を直す',
+  'chat.starterGame': '学習ゲームを遊ぶ',
+  'chat.starterDeck': 'インタラクティブなスライドを見る',
   'chat.starterSolve': '手で問題を解く',
   'chat.starterLearn': '何か新しいことを教えて',
   'chat.stageSlide': 'スライド {n}',

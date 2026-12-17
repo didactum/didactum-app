@@ -669,6 +669,8 @@ export const en = {
   'chat.starterSlides': 'Turn these slides into a deck',
   'chat.starterDue': 'Review my due flashcards',
   'chat.starterLab': 'Fix a broken lab',
+  'chat.starterGame': 'Play a learning game',
+  'chat.starterDeck': 'Step through a slide deck',
   'chat.starterSolve': 'Solve a problem by hand',
   'chat.starterLearn': 'Teach me something new',
   'chat.stageSlide': 'Slide {n}',

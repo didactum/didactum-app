@@ -668,6 +668,8 @@ export const ko: Messages = {
   'chat.starterSlides': '이 슬라이드를 덱으로 만들어줘',
   'chat.starterDue': '복습할 플래시카드 복습하기',
   'chat.starterLab': '고장 난 실험 고치기',
+  'chat.starterGame': '학습 게임 해 보기',
+  'chat.starterDeck': '인터랙티브 슬라이드 넘겨 보기',
   'chat.starterSolve': '손으로 문제 풀기',
   'chat.starterLearn': '새로운 걸 가르쳐 줘',
   'chat.stageSlide': '슬라이드 {n}',

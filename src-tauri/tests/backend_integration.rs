@@ -626,8 +626,8 @@ async fn full_command_dispatcher_and_tutor_round_trip() {
     let due_before = dispatch_command(&state, "list_due_flashcards", json!({}))
         .await
         .expect("list_due_flashcards");
-    // Two Fourier cards plus the 12 bundled starter cards every new learner begins with.
-    assert_eq!(due_before.as_array().unwrap().len(), 2 + 12);
+    // Two Fourier cards plus the 24 bundled starter cards every new learner begins with.
+    assert_eq!(due_before.as_array().unwrap().len(), 2 + 24);
     let card_id = due_before
         .as_array()
         .unwrap()
@@ -656,7 +656,7 @@ async fn full_command_dispatcher_and_tutor_round_trip() {
     let due_after = dispatch_command(&state, "list_due_flashcards", json!({}))
         .await
         .expect("list_due_flashcards after rating");
-    assert_eq!(due_after.as_array().unwrap().len(), 1 + 12);
+    assert_eq!(due_after.as_array().unwrap().len(), 1 + 24);
 
     let step_res = dispatch_command(
         &state,
@@ -1573,7 +1573,7 @@ async fn learners_are_fully_partitioned_and_switching_back_finds_everything_inta
     assert_eq!(announced.name, "Leo");
 
     assert_eq!(count(&state, "list_conversations").await, 0);
-    assert_eq!(count(&state, "list_explainers").await, 3, "a new learner starts with the bundled starters");
+    assert_eq!(count(&state, "list_explainers").await, 6, "a new learner starts with the bundled starters");
     assert_eq!(call(&state, "get_settings", json!({})).await["theme"], "light");
     assert_eq!(call(&state, "get_settings", json!({})).await["skin"], "classic");
     assert_eq!(state.showings.locale().code, "en", "the language is the learner's own");
@@ -1583,14 +1583,14 @@ async fn learners_are_fully_partitioned_and_switching_back_finds_everything_inta
         .await
         .unwrap_err();
     write_explainer(&state, "Volcanoes", "volcanoes").await;
-    assert_eq!(count(&state, "list_explainers").await, 4);
+    assert_eq!(count(&state, "list_explainers").await, 7);
 
     call(&state, "profiles_switch", json!({ "id": maya_id })).await;
     let convs = call(&state, "list_conversations", json!({})).await;
     assert_eq!(convs.as_array().unwrap().len(), 1);
     assert_eq!(convs[0]["title"], "Maya's fractions");
     let explainers = call(&state, "list_explainers", json!({})).await;
-    assert_eq!(explainers.as_array().unwrap().len(), 4);
+    assert_eq!(explainers.as_array().unwrap().len(), 7);
     assert!(explainers.as_array().unwrap().iter().any(|e| e["slug"] == "fractions"));
     assert!(!explainers.as_array().unwrap().iter().any(|e| e["slug"] == "volcanoes"), "Leo's lesson stays Leo's");
     assert_eq!(call(&state, "get_settings", json!({})).await["theme"], "dark");
@@ -1620,7 +1620,7 @@ async fn learners_are_fully_partitioned_and_switching_back_finds_everything_inta
     let listed = call(&state, "profiles_list", json!({})).await;
     assert_eq!(listed["activeProfileId"], maya_id.as_str());
     assert_eq!(state.showings.locale().code, "ar");
-    assert_eq!(count(&state, "list_explainers").await, 4);
+    assert_eq!(count(&state, "list_explainers").await, 7);
     state.shutdown().await;
 }
 
@@ -1705,7 +1705,7 @@ async fn the_last_learner_cannot_be_deleted_and_deleting_the_active_one_switches
     assert_eq!(after["activeProfileId"], "default");
     assert_eq!(after["profiles"].as_array().unwrap().len(), 1);
     assert!(!leo_dir.exists(), "a deleted learner's files are gone");
-    assert_eq!(count(&state, "list_explainers").await, 3);
+    assert_eq!(count(&state, "list_explainers").await, 6);
     state.shutdown().await;
 }
 

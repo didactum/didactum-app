@@ -13,7 +13,7 @@ import { LibraryView } from './components/LibraryView';
 import { type LibraryFilter, NavRail } from './components/NavRail';
 import { OmlxSetupModal } from './components/OmlxSetupModal';
 import { SyllabusModal } from './components/SyllabusModal';
-import { FLAGSHIP_STARTER_SLUG, LAB_STARTER_SLUG, SOLVE_STARTER_SLUG } from './lib/starters';
+import { DECK_STARTER_SLUG, FLAGSHIP_STARTER_SLUG, GAME_STARTER_SLUG, LAB_STARTER_SLUG, SOLVE_STARTER_SLUG } from './lib/starters';
 import { ProfileSwitcher } from './components/ProfileSwitcher';
 import { type ReviewScope, ReviewDeck, reviewLeft, useReviewSession } from './components/ReviewDeck';
 import { routeHit, SearchPalette } from './components/SearchPalette';
@@ -66,7 +66,7 @@ import type {
 
 type Mode = 'studio' | 'review' | 'graph';
 
-const OFFLINE_LESSON_SLUGS = [LAB_STARTER_SLUG, SOLVE_STARTER_SLUG];
+const OFFLINE_LESSON_SLUGS = [LAB_STARTER_SLUG, GAME_STARTER_SLUG, DECK_STARTER_SLUG, SOLVE_STARTER_SLUG];
 
 const CHAT_MIN = 300;
 const CHAT_MAX = 640;
