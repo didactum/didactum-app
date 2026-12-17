@@ -575,6 +575,33 @@ export interface LibraryChanged {
 
 export type AirPlayTrustPolicy = 'lan_peers' | 'paired_only' | 'disabled';
 
+export interface StudySlidePulse {
+  slideIndex: number;
+  gotIt: number;
+  lost: number;
+}
+
+export interface StudyConceptMiss {
+  concept: string;
+  count: number;
+}
+
+export interface StudyPulseSummary {
+  gotIt: number;
+  lost: number;
+  slides?: StudySlidePulse[];
+  missedConcepts?: StudyConceptMiss[];
+}
+
+export interface CastStudyStatus {
+  explainerId: string;
+  title: string;
+  url: string;
+  qrSvg: string;
+  followers?: number;
+  pulse?: StudyPulseSummary;
+}
+
 export interface CastStatus {
   running: boolean;
   port: number | null;
@@ -601,7 +628,7 @@ export interface CastStatus {
   trustedDeviceCount?: number;
   airplayPolicy?: AirPlayTrustPolicy;
   /** The lesson followers can open at `/study`. */
-  study?: { explainerId: string; title: string; url: string; qrSvg: string } | null;
+  study?: CastStudyStatus | null;
 }
 
 export interface CastFrameEvent {

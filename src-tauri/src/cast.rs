@@ -42,7 +42,9 @@ use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs
 use tokio_rustls::rustls::{self, ServerConfig};
 use tokio_rustls::TlsAcceptor;
 
-use crate::cast_study::{self, CastStudyStatus, StudyPosition, StudyShare};
+use crate::cast_study::{
+    self, CastStudyStatus, StudyPosition, StudyPulseInput, StudyPulseState, StudyShare,
+};
 use crate::kiosk::constant_time_eq;
 use crate::state::AppEvent;
 
@@ -444,6 +446,31 @@ impl Drop for SseClientGuard {
     }
 }
 
+struct StudyFollowerGuard {
+    followers: Arc<AtomicUsize>,
+    receiver: std::sync::Weak<CastReceiver>,
+}
+
+impl StudyFollowerGuard {
+    fn new(receiver: &Arc<CastReceiver>) -> Self {
+        receiver.study_followers.fetch_add(1, Ordering::SeqCst);
+        receiver.emit_study_status_if_active();
+        Self {
+            followers: Arc::clone(&receiver.study_followers),
+            receiver: Arc::downgrade(receiver),
+        }
+    }
+}
+
+impl Drop for StudyFollowerGuard {
+    fn drop(&mut self) {
+        self.followers.fetch_sub(1, Ordering::SeqCst);
+        if let Some(receiver) = self.receiver.upgrade() {
+            receiver.emit_study_status_if_active();
+        }
+    }
+}
+
 #[derive(Debug)]
 struct RunningRuntime {
     sse_stop_tx: watch::Sender<bool>,
@@ -505,6 +532,8 @@ struct CastInner {
     airplay_bridge_bin_override: Option<PathBuf>,
     study: Option<Arc<StudyShare>>,
     study_revision: u64,
+    study_followers: Arc<AtomicUsize>,
+    study_pulse: StudyPulseState,
 }
 
 impl CastInner {
@@ -517,6 +546,8 @@ impl CastInner {
             title: share.title.clone(),
             qr_svg: render_qr_svg(&url),
             url,
+            followers: self.study_followers.load(Ordering::SeqCst),
+            pulse: self.study_pulse.summary(),
         })
     }
 
@@ -596,6 +627,7 @@ pub struct CastReceiver {
     sender_gone_tx: watch::Sender<u64>,
     study_revision_tx: watch::Sender<Option<u64>>,
     study_position_tx: watch::Sender<Option<StudyPosition>>,
+    study_followers: Arc<AtomicUsize>,
     tokio_handle: Mutex<Option<tokio::runtime::Handle>>,
 }
 
@@ -634,6 +666,7 @@ impl CastReceiver {
             .unwrap_or(tls_dir.as_path())
             .join(TRUSTED_DEVICES_FILENAME);
         let trusted_devices = load_trusted_devices(&trusted_devices_path);
+        let study_followers = Arc::new(AtomicUsize::new(0));
         Self {
             inner: Arc::new(Mutex::new(CastInner {
                 running: false,
@@ -680,6 +713,8 @@ impl CastReceiver {
                 airplay_bridge_bin_override: None,
                 study: None,
                 study_revision: 0,
+                study_followers: Arc::clone(&study_followers),
+                study_pulse: StudyPulseState::default(),
             })),
             runtime: tokio::sync::Mutex::new(None),
             active_webrtc: tokio::sync::Mutex::new(None),
@@ -698,6 +733,7 @@ impl CastReceiver {
             sender_gone_tx: watch::channel(0).0,
             study_revision_tx: watch::channel(None).0,
             study_position_tx: watch::channel(None).0,
+            study_followers,
             tokio_handle: Mutex::new(tokio::runtime::Handle::try_current().ok()),
         }
     }
@@ -850,6 +886,7 @@ impl CastReceiver {
             guard.snapshots_dir = next_dir;
             // The shared lesson belongs to the learner being left.
             guard.study = None;
+            guard.study_pulse.clear();
             self.study_revision_tx.send_replace(None);
             self.study_position_tx.send_replace(None);
             guard.last_frame = None;
@@ -1483,6 +1520,7 @@ impl CastReceiver {
             guard.session_token = None;
             guard.qr_svg = None;
             guard.study = None;
+            guard.study_pulse.clear();
             self.study_revision_tx.send_replace(None);
             self.study_position_tx.send_replace(None);
             guard.connected_device = None;
@@ -1799,6 +1837,7 @@ impl CastReceiver {
             if !same_lesson {
                 self.study_position_tx.send_replace(None);
             }
+            guard.study_pulse.clear();
             self.study_revision_tx.send_replace(Some(revision));
             guard.status()
         };
@@ -1814,6 +1853,7 @@ impl CastReceiver {
                 return;
             }
             guard.study = None;
+            guard.study_pulse.clear();
             self.study_revision_tx.send_replace(None);
             self.study_position_tx.send_replace(None);
             guard.status()
@@ -1856,6 +1896,32 @@ impl CastReceiver {
             }
             _ => false,
         }
+    }
+
+    fn emit_study_status_if_active(&self) {
+        let status = {
+            let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if !guard.running || guard.study.is_none() {
+                return;
+            }
+            guard.status()
+        };
+        let _ = self.event_tx.send(AppEvent::CastStatus(status));
+    }
+
+    pub fn record_study_pulse(&self, input: StudyPulseInput) -> Result<(), ApiError> {
+        let (slide_index, signal, concepts) =
+            StudyPulseState::parse_input(input).map_err(ApiError::bad_request)?;
+        let status = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if !guard.running || guard.study.is_none() {
+                return Err(ApiError::not_found("Nothing is being shared."));
+            }
+            guard.study_pulse.record(slide_index, signal, concepts);
+            guard.status()
+        };
+        let _ = self.event_tx.send(AppEvent::CastStatus(status));
+        Ok(())
     }
 
     /// Sends Teacher Sight's latest note down to the casting device; `None` takes it away.
@@ -3097,6 +3163,76 @@ async fn handle_lan_request(
             lan_response(StatusCode::OK, "application/json", &[], body)
         }
         (Method::GET, "/study") => study_response(&req, query.as_deref(), &receiver),
+        (Method::POST, "/api/cast/study/pulse") => {
+            let param = |name: &str| query.as_deref().and_then(|q| query_param(q, name));
+            let pin = header_str(&req, "x-cast-pin")
+                .map(str::to_string)
+                .or_else(|| param("pin"));
+            let token = header_str(&req, "x-cast-token")
+                .map(str::to_string)
+                .or_else(|| param("token"));
+            let by_key = receiver.verify_study_key(param("key").as_deref());
+            if !by_key && !receiver.verify_pin_or_token(pin.as_deref(), token.as_deref()) {
+                return lan_response(
+                    StatusCode::UNAUTHORIZED,
+                    "application/json",
+                    &[],
+                    br#"{"error":"invalid or missing study key, cast PIN, or trust token"}"#.as_slice(),
+                );
+            }
+            let body_bytes = match collect_limited_body(req.into_body()).await {
+                Ok(b) if b.len() <= 16 * 1024 => b,
+                Ok(_) => {
+                    return lan_response(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "application/json",
+                        &[],
+                        br#"{"error":"pulse payload exceeds 16 KB limit"}"#.as_slice(),
+                    );
+                }
+                Err(code) => {
+                    return lan_response(
+                        code,
+                        "application/json",
+                        &[],
+                        br#"{"error":"failed to read pulse body"}"#.as_slice(),
+                    );
+                }
+            };
+            let input: StudyPulseInput = match serde_json::from_slice(&body_bytes) {
+                Ok(v) => v,
+                Err(_) => {
+                    return lan_response(
+                        StatusCode::BAD_REQUEST,
+                        "application/json",
+                        &[],
+                        br#"{"error":"invalid JSON pulse payload"}"#.as_slice(),
+                    );
+                }
+            };
+            match receiver.record_study_pulse(input) {
+                Ok(()) => lan_response(
+                    StatusCode::OK,
+                    "application/json",
+                    &[("Cache-Control", "no-store")],
+                    br#"{"ok":true}"#.as_slice(),
+                ),
+                Err(err) => {
+                    let status = if matches!(err.code, protocol::ErrorCode::NotFound) {
+                        StatusCode::NOT_FOUND
+                    } else {
+                        StatusCode::BAD_REQUEST
+                    };
+                    let body = json!({ "error": err.message }).to_string();
+                    lan_response(
+                        status,
+                        "application/json",
+                        &[("Cache-Control", "no-store")],
+                        body,
+                    )
+                }
+            }
+        }
         (Method::GET, "/api/cast/events") => {
             let query_param_of = |name: &str| query.as_deref().and_then(|q| query_param(q, name));
             // The share key only ever gets the follower's stream: slide numbers, never notes
@@ -3121,6 +3257,7 @@ async fn handle_lan_request(
             }
             let (tx, rx) = mpsc::channel::<Bytes>(16);
             if !*shutdown_rx.borrow() && follower {
+                let follower_guard = StudyFollowerGuard::new(&receiver);
                 active_tasks.spawn(pump_study_events(
                     tx,
                     receiver.study_revision_tx.subscribe(),
@@ -3128,6 +3265,7 @@ async fn handle_lan_request(
                     sse_stop_rx,
                     shutdown_rx,
                     SseClientGuard::new(active_sse_clients),
+                    follower_guard,
                 ));
             } else if !*shutdown_rx.borrow() {
                 let deck_rx = receiver.subscribe_deck_state();
@@ -3968,6 +4106,7 @@ async fn pump_study_events(
     mut sse_stop_rx: watch::Receiver<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
     _sse_guard: SseClientGuard,
+    _follower_guard: StudyFollowerGuard,
 ) {
     let lesson = |revision: Option<u64>| {
         Bytes::from(format!("event: lesson\ndata: {}\n\n", json!({ "revision": revision })))
