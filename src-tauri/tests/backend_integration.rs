@@ -985,7 +985,67 @@ async fn stop_chat_generation_cancels_inflight_turn() {
     .await
     .expect("cancelled error event");
 
+    let saved = call(&state, "list_messages", json!({ "conversationId": conv_id })).await;
+    assert_eq!(saved[1]["content"], "Starting long derivation...", "{saved}");
+
     release.notify_waiters();
+    state.shutdown().await;
+}
+
+/// The model server dies mid-answer: what the learner read and what the tutor did stay.
+#[tokio::test]
+async fn a_failed_turn_keeps_the_partial_reply_and_finished_tool_calls() {
+    let dir = TestDir::new("partial");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let call = sse_chunk(&json!({"choices":[{"delta":{"content":"Checking your library.","tool_calls":[{
+            "index":0,"id":"c1","type":"function",
+            "function":{"name":"search_library","arguments":"{\"query\":\"waves\"}"}}]},
+            "finish_reason":"tool_calls"}]}));
+        let mut replies = [
+            format!("{call}data: [DONE]\n\n"),
+            sse_chunk(&json!({"choices":[{"delta":{"content":"Resonance happens when"}}]})),
+        ]
+        .into_iter();
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let (_, path, _) = read_http_request(&mut stream).await;
+            let body = if path == "/v1/chat/completions" { replies.next() } else { None };
+            let status = if body.is_some() { "200 OK" } else { "404 Not Found" };
+            let body = body.unwrap_or_default();
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+    let state = init_state(&dir, Some(url)).await;
+    call(&state, "update_settings", json!({ "activeModel": "inkling-mock" })).await;
+    let conv = call(&state, "create_conversation", json!({})).await;
+    let conv_id = conv["id"].as_str().unwrap().to_string();
+
+    let mut rx = state.event_tx.subscribe();
+    call(
+        &state,
+        "send_chat_message",
+        json!({ "conversationId": conv_id, "content": "Explain resonance" }),
+    )
+    .await;
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(AppEvent::TutorEvent(TutorStreamEvent::Error { .. })) = rx.recv().await {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("turn ends in an error");
+
+    // Saved by the time the error reaches the app.
+    let saved = call(&state, "list_messages", json!({ "conversationId": conv_id })).await;
+    assert_eq!(saved[1]["role"], "assistant", "{saved}");
+    assert_eq!(saved[1]["content"], "Checking your library.\n\nResonance happens when");
+    assert_eq!(saved[1]["toolCalls"][0]["name"], "search_library");
     state.shutdown().await;
 }
 
