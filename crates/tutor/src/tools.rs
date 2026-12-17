@@ -1,5 +1,6 @@
 use std::future::Future;
-use protocol::escape::{escape_html, escape_script_json};
+use protocol::escape::escape_html;
+use protocol::quiz;
 use std::pin::Pin;
 
 use protocol::constants::limits;
@@ -1086,6 +1087,17 @@ fn kit_page_text(locale: Locale) -> KitPageText {
     }
 }
 
+/// The canonical question of an input, for the shared serializer.
+fn canon_question(q: &QuizQuestionInput) -> quiz::QuizQuestion {
+    quiz::QuizQuestion {
+        q: q.prompt.clone(),
+        options: q.choices.clone(),
+        answer: q.correct_index,
+        explanation: q.explanation.clone(),
+        concept: q.concept.clone().unwrap_or_default(),
+    }
+}
+
 fn kit_page(title: &str, body: &str, locale: Locale) -> String {
     let esc_title = escape_html(title);
     let (lang, dir) = (locale.code, locale.dir());
@@ -1094,13 +1106,6 @@ fn kit_page(title: &str, body: &str, locale: Locale) -> String {
     )
 }
 
-fn json_script(items: Vec<Value>) -> String {
-    let raw = serde_json::to_string(&Value::Array(items)).unwrap_or_else(|_| "[]".to_string());
-    format!(
-        "<script type=\"application/json\">{}</script>",
-        escape_script_json(&raw)
-    )
-}
 
 /// Compile a self-contained offline HTML quiz: one `<didactum-quiz>` holding the canonical bare
 /// JSON array `[{ q, options, answer, explanation, concept }]` that `kit.js` renders.
@@ -1111,18 +1116,7 @@ pub fn compile_quiz_html(
     questions: &[QuizQuestionInput],
     locale: Locale,
 ) -> String {
-    let items = questions
-        .iter()
-        .map(|q| {
-            json!({
-                "q": q.prompt,
-                "options": q.choices,
-                "answer": q.correct_index,
-                "explanation": q.explanation,
-                "concept": q.concept.clone().unwrap_or_default(),
-            })
-        })
-        .collect();
+    let items: Vec<quiz::QuizQuestion> = questions.iter().map(canon_question).collect();
     let esc_title = escape_html(title);
     let esc_summary = escape_html(summary);
     let text = kit_page_text(locale);
@@ -1135,7 +1129,7 @@ pub fn compile_quiz_html(
     let esc_diff = escape_html(difficulty.as_str());
     let body = format!(
         "<header class=\"dk-hero\">\n<span class=\"dk-badge\">{quiz} · {esc_level}</span>\n<h1>{esc_title}</h1>\n<p>{esc_summary}</p>\n</header>\n<didactum-quiz data-title=\"{esc_title}\" data-difficulty=\"{esc_diff}\">\n{}\n</didactum-quiz>",
-        json_script(items)
+        quiz::quiz_json_script(&items)
     );
     kit_page(title, &body, locale)
 }
@@ -1143,14 +1137,11 @@ pub fn compile_quiz_html(
 /// Compile a self-contained offline HTML flashcard deck: one `<didactum-flashcards>` holding the
 /// canonical bare JSON array `[{ front, back, hint? }]` that `kit.js` renders.
 pub fn compile_flashcards_html(title: &str, cards: &[FlashcardInput], locale: Locale) -> String {
-    let items = cards
+    let items: Vec<Value> = cards
         .iter()
         .map(|c| {
-            let mut card = json!({ "front": c.front, "back": c.back });
-            if let Some(hint) = c.hint.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
-                card["hint"] = Value::String(hint.to_string());
-            }
-            card
+            let hint = c.hint.as_deref().map(str::trim).filter(|h| !h.is_empty()).map(String::from);
+            quiz::Card { front: c.front.clone(), back: c.back.clone(), hint }.to_json()
         })
         .collect();
     let esc_title = escape_html(title);
@@ -1159,7 +1150,7 @@ pub fn compile_flashcards_html(title: &str, cards: &[FlashcardInput], locale: Lo
     let (flip, keys) = (text.flip, text.keys);
     let body = format!(
         "<header class=\"dk-hero\">\n<span class=\"dk-badge\">{count}</span>\n<h1>{esc_title}</h1>\n<p>{flip}</p>\n</header>\n<didactum-flashcards data-title=\"{esc_title}\">\n{}\n</didactum-flashcards>\n<p class=\"dk-tip\">{keys}</p>",
-        json_script(items)
+        quiz::json_script(&items)
     );
     kit_page(title, &body, locale)
 }
@@ -1254,14 +1245,7 @@ pub fn compile_slideshow_html(title: &str, theme: Option<&str>, slides: &[SlideI
             deck.push_str(&format!("<figure class=\"dk-visual\">{}</figure>\n", svg.trim()));
         }
         if let Some(q) = &slide.quiz {
-            let item = json!({
-                "q": q.prompt,
-                "options": q.choices,
-                "answer": q.correct_index,
-                "explanation": q.explanation,
-                "concept": q.concept.clone().unwrap_or_default(),
-            });
-            deck.push_str(&format!("<didactum-quiz>{}</didactum-quiz>\n", json_script(vec![item])));
+            deck.push_str(&format!("<didactum-quiz>{}</didactum-quiz>\n", quiz::quiz_json_script(&[canon_question(q)])));
         }
         if let Some(notes) = slide.notes.as_deref().map(notes_html).filter(|n| !n.is_empty()) {
             deck.push_str(&format!("<aside data-notes>{notes}</aside>\n"));
@@ -1283,29 +1267,18 @@ fn str_alias<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a str> {
 }
 
 fn parse_slide_quiz(raw: &Value, at: &str) -> Result<QuizQuestionInput, String> {
-    let prompt = str_alias(raw, &["q", "prompt", "question"]).ok_or_else(|| format!("{at}.quiz needs \"q\""))?;
-    let choices: Vec<String> = ["options", "choices"]
-        .iter()
-        .find_map(|k| raw.get(*k).and_then(Value::as_array))
-        .map(|a| a.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect())
-        .unwrap_or_default();
-    if choices.len() < 2 {
-        return Err(format!("{at}.quiz needs at least 2 \"options\""));
+    quiz::normalize_question(raw).map(input_question).map_err(|problem| format!("{at}.quiz {problem}"))
+}
+
+/// A normalized question as the tool request carries it.
+fn input_question(q: quiz::QuizQuestion) -> QuizQuestionInput {
+    QuizQuestionInput {
+        prompt: q.q,
+        choices: q.options,
+        correct_index: q.answer,
+        explanation: q.explanation,
+        concept: Some(q.concept).filter(|c| !c.is_empty()),
     }
-    let answer = ["answer", "correct_index", "correctIndex"]
-        .iter()
-        .find_map(|k| raw.get(*k).and_then(Value::as_u64))
-        .ok_or_else(|| format!("{at}.quiz needs an integer \"answer\" (0-based)"))? as usize;
-    if answer >= choices.len() {
-        return Err(format!("{at}.quiz answer {answer} is out of range for {} options (0-based)", choices.len()));
-    }
-    Ok(QuizQuestionInput {
-        prompt: prompt.to_string(),
-        choices,
-        correct_index: answer,
-        explanation: str_alias(raw, &["explanation"]).unwrap_or_default().to_string(),
-        concept: str_alias(raw, &["concept"]).map(String::from),
-    })
 }
 
 /// Parse a `create_slideshow` payload, sanitize its HTML and SVG fragments, and compile the deck.
@@ -1827,47 +1800,11 @@ pub fn parse_create_quiz_args(args: &Value, locale: Locale) -> Result<CreateQuiz
 
     let mut questions = Vec::with_capacity(questions_val.len());
     for (idx, qv) in questions_val.iter().enumerate() {
-        let prompt = required_nonempty_alias(qv, &["prompt", "q", "question"])
-            .map_err(|e| format!("questions[{idx}]: {e}"))?
-            .trim()
-            .to_string();
-        let choices_arr = qv
-            .get("choices")
-            .or_else(|| qv.get("options"))
-            .and_then(Value::as_array)
-            .ok_or_else(|| format!("questions[{idx}]: missing 'choices' array"))?;
-        let choices: Vec<String> = choices_arr
-            .iter()
-            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
-            .filter(|s| !s.is_empty())
-            .collect();
-        if choices.len() < 2 {
-            return Err(format!("questions[{idx}]: 'choices' must have at least 2 options"));
-        }
-        let correct_index = parse_choice_index(
-            qv.get("correct_index")
-                .or_else(|| qv.get("correctIndex"))
-                .or_else(|| qv.get("answer")),
-            &choices,
-        )
-        .ok_or_else(|| format!("questions[{idx}]: missing integer 'correct_index'"))?;
-        if correct_index >= choices.len() {
-            return Err(format!(
-                "questions[{idx}]: 'correct_index' ({correct_index}) out of bounds for {} choices",
-                choices.len()
-            ));
-        }
-        let explanation = optional_trimmed_alias(qv, &["explanation", "why", "rationale"])
-            .unwrap_or_default();
-        let concept = optional_trimmed(qv, "concept");
-
-        questions.push(QuizQuestionInput {
-            prompt,
-            choices,
-            correct_index,
-            explanation,
-            concept,
-        });
+        questions.push(
+            quiz::normalize_question(qv)
+                .map(input_question)
+                .map_err(|problem| format!("questions[{idx}] {problem}"))?,
+        );
     }
 
     let compiled_html = compile_quiz_html(&title, &summary, difficulty, &questions, locale);
@@ -1900,16 +1837,8 @@ pub fn parse_create_flashcards_args(args: &Value, locale: Locale) -> Result<Crea
 
     let mut cards = Vec::with_capacity(cards_val.len());
     for (idx, cv) in cards_val.iter().enumerate() {
-        let front = required_nonempty_alias(cv, &["front", "question", "q", "term"])
-            .map_err(|e| format!("cards[{idx}]: {e}"))?
-            .trim()
-            .to_string();
-        let back = required_nonempty_alias(cv, &["back", "answer", "a", "definition"])
-            .map_err(|e| format!("cards[{idx}]: {e}"))?
-            .trim()
-            .to_string();
-        let hint = optional_trimmed(cv, "hint");
-        cards.push(FlashcardInput { front, back, hint });
+        let card = quiz::normalize_card(cv).map_err(|problem| format!("cards[{idx}] {problem}"))?;
+        cards.push(FlashcardInput { front: card.front, back: card.back, hint: card.hint });
     }
 
     let explainer_id = optional_trimmed_alias(args, &["explainer_id", "explainerId", "id"]);
@@ -2468,25 +2397,6 @@ fn normalize_mastery_score(score: f64) -> f64 {
     }
 }
 
-fn parse_choice_index(val: Option<&Value>, choices: &[String]) -> Option<usize> {
-    let v = val?;
-    if let Some(n) = parse_u64_lenient(Some(v)) {
-        return Some(n as usize);
-    }
-    if let Some(s) = v.as_str() {
-        let trimmed = s.trim();
-        if trimmed.len() == 1 {
-            let ch = trimmed.as_bytes()[0].to_ascii_uppercase();
-            if ch.is_ascii_uppercase() {
-                return Some((ch - b'A') as usize);
-            }
-        }
-        if let Some(pos) = choices.iter().position(|c| c.eq_ignore_ascii_case(trimmed)) {
-            return Some(pos);
-        }
-    }
-    None
-}
 
 fn parse_tags(val: Option<&Value>) -> Vec<String> {
     let mut tags = Vec::new();

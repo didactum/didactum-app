@@ -152,42 +152,13 @@ struct SavedQuestion {
     concept: String,
 }
 
-/// The questions of every `<didactum-quiz>` in a lesson's canonical Study Kit HTML
-/// (`[{"q","options","answer","concept"}]` in a JSON script). Malformed ones are skipped.
+/// The questions of every `<didactum-quiz>` in a lesson's Study Kit HTML, in any shape the sanitizer
+/// accepts (aliased keys, wrapped JSON, inline markup). Malformed ones are skipped.
 fn saved_quiz_questions(html: &str) -> Vec<SavedQuestion> {
-    let mut out = Vec::new();
-    let mut rest = html;
-    while let Some(start) = rest.find("<didactum-quiz") {
-        rest = &rest[start + "<didactum-quiz".len()..];
-        let (element, after) = rest.split_at(rest.find("</didactum-quiz>").unwrap_or(rest.len()));
-        rest = after;
-        let json = element
-            .find("<script")
-            .and_then(|at| element[at..].split_once('>'))
-            .and_then(|(_, body)| body.split_once("</script>"))
-            .and_then(|(body, _)| serde_json::from_str::<Vec<serde_json::Value>>(body.trim()).ok());
-        for item in json.unwrap_or_default() {
-            let text = |key: &str| item.get(key).and_then(|v| v.as_str()).map(str::trim).unwrap_or_default();
-            let options: Vec<String> = item
-                .get("options")
-                .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|v| v.as_str()).map(|s| s.trim().to_string()).collect())
-                .unwrap_or_default();
-            let answer = item.get("answer").and_then(serde_json::Value::as_u64).map(|n| n as usize);
-            match answer {
-                Some(answer) if !text("q").is_empty() && options.len() >= 2 && answer < options.len() => {
-                    out.push(SavedQuestion {
-                        prompt: text("q").to_string(),
-                        concept: text("concept").to_string(),
-                        options,
-                        answer,
-                    });
-                }
-                _ => {}
-            }
-        }
-    }
-    out
+    protocol::quiz::saved_questions(html)
+        .into_iter()
+        .map(|q| SavedQuestion { prompt: q.q, options: q.options, answer: q.answer, concept: q.concept })
+        .collect()
 }
 
 /// FNV-1a over a question's text and options: the same question keeps the same id.
