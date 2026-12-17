@@ -158,6 +158,8 @@ function Studio(props: StudioProps) {
   const cliActive = activeCli(engines) !== null;
   const tutorName = engineTutorName(engines && { ...engines, offlineMode }, status);
   const chat = useChat(tutorName);
+  const chatResyncRef = useRef(chat.resync);
+  chatResyncRef.current = chat.resync;
   const [theme, setTheme] = useState<Theme>(storedTheme);
   const [skin, setSkin] = useState<Skin>(storedSkin);
   const [thinking, setThinking] = useState(false);
@@ -645,6 +647,7 @@ function Studio(props: StudioProps) {
           call<LearnerProfile>('get_learner_profile').then((p) => (profileRef.current = p), () => {});
         },
         reconnected: () => {
+          void chatResyncRef.current();
           scheduleLibraryReload();
           refreshStatus();
           fetchEngines().then((found) => found && setEngines(found), () => {});
