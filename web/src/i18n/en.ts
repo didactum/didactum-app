@@ -701,6 +701,17 @@ export const en = {
   'app.teachTopic': 'Teach me about {topic} ({subject})',
   'app.teachSubject': 'Teach me about {subject}',
   'app.quizWeak': 'Quiz me across my library to check weak concepts',
+  'library.exam': 'Practice exam',
+  'exam.title': 'Practice exam',
+  'exam.gathering': 'Drawing up your exam…',
+  'exam.loadFailed': 'Your exam would not load',
+  'exam.empty': 'No questions here yet',
+  'exam.back': 'Previous',
+  'exam.finish': 'Finish exam',
+  'exam.score': '{correct} of {total} right',
+  'exam.topics': 'Readiness by topic',
+  'exam.youPicked': 'You picked: {choice}',
+  'exam.again': 'New exam',
 } as const;
 
 export type MessageKey = keyof typeof en;

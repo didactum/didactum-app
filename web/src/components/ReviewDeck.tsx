@@ -4,7 +4,7 @@ import { type MessageKey, t, tn } from '../i18n';
 import { searchQuery } from '../lib/format';
 import { Markdown } from '../lib/markdown';
 import { diffRecall, type RecallWord } from '../lib/recall';
-import type { ExplainerSummary, Flashcard, FlashcardRating, FlashcardSnapshot, PracticeItem, TrapQuestion } from '../types';
+import type { ExamQuestion, ExamResult, ExplainerSummary, Flashcard, FlashcardRating, FlashcardSnapshot, PracticeItem, TrapQuestion } from '../types';
 import { Icon } from './Icons';
 import { EmptyState, notify, Progress } from './ui';
 
@@ -93,7 +93,21 @@ export interface ReviewScope {
   explainerId?: string;
   /** Open straight into a Trap Check; a new value asks again. */
   trap?: number;
+  /** Open a Practice Exam over the scope; a new value asks for a new one. */
+  exam?: number;
 }
+
+interface ExamRound {
+  /** `null` while the questions are being drawn. */
+  questions: ExamQuestion[] | null;
+  at: number;
+  /** Question id to the option text picked. */
+  picks: Record<string, string>;
+  result: ExamResult | null;
+  error: string | null;
+}
+
+const NEW_EXAM: ExamRound = { questions: null, at: 0, picks: {}, result: null, error: null };
 
 interface TrapRound {
   questions: TrapQuestion[];
@@ -132,6 +146,7 @@ export function useReviewSession(scope: ReviewScope, enabled = true) {
   const [practice, setPractice] = useState(false);
   const [trap, setTrap] = useState<TrapRound | null>(null);
   const [wantTrap, setWantTrap] = useState(false);
+  const [exam, setExam] = useState<ExamRound | null>(null);
   /** Typed recall for one card; kept here so a trip to the lesson does not wipe it. */
   const [draft, setDraft] = useState<{ id: string; text: string } | null>(null);
 
@@ -150,6 +165,7 @@ export function useReviewSession(scope: ReviewScope, enabled = true) {
     setPractice(false);
     setTrap(null);
     setWantTrap(false);
+    setExam(null);
     setDraft(null);
     if (!enabled) return;
     const { subjectSlug, topicId, explainerId } = scope;
@@ -168,17 +184,36 @@ export function useReviewSession(scope: ReviewScope, enabled = true) {
     if (enabled && scope.trap) setWantTrap(true);
   }, [enabled, scope.trap]);
 
+  useEffect(() => {
+    if (!enabled || !scope.exam) return;
+    let stale = false;
+    const { subjectSlug, topicId, explainerId } = scope;
+    setExam(NEW_EXAM);
+    call<ExamQuestion[]>('forge_subject_exam', { subjectSlug, topicId, explainerId, count: 12, seed: Date.now() }).then(
+      (questions) => !stale && setExam({ ...NEW_EXAM, questions }),
+      (reason) => !stale && setExam({ ...NEW_EXAM, error: errorText(reason) }),
+    );
+    return () => {
+      stale = true;
+    };
+  }, [enabled, scope.exam, scope.subjectSlug, scope.topicId, scope.explainerId, attempt]);
+
   return {
     queue, setQueue, done, setDone, lapses, setLapses, misses, setMisses, missedCards, setMissedCards,
     history, setHistory, flipped, setFlipped, hinted, setHinted, next, setNext, error, attempt, setAttempt,
-    practice, setPractice, trap, setTrap, wantTrap, setWantTrap, draft, setDraft,
+    practice, setPractice, trap, setTrap, wantTrap, setWantTrap, exam, setExam, draft, setDraft,
   };
 }
 
 export type ReviewSession = ReturnType<typeof useReviewSession>;
 
 /** Questions or cards still waiting in a session; zero when there is nothing to come back to. */
-export function reviewLeft({ trap, queue }: Pick<ReviewSession, 'trap' | 'queue'>): number {
+export function reviewLeft({ trap, queue, exam }: Pick<ReviewSession, 'trap' | 'queue' | 'exam'>): number {
+  if (exam) {
+    if (exam.result) return exam.result.misses.length;
+    // All picked but not yet handed in is still something to come back to.
+    return exam.questions?.length ? Math.max(1, exam.questions.length - Object.keys(exam.picks).length) : 0;
+  }
   if (trap && trap.at < trap.questions.length) return trap.questions.length - trap.at;
   return queue?.length ?? 0;
 }
@@ -188,6 +223,7 @@ export function ReviewDeck(props: {
   topicId?: string;
   explainerId?: string;
   trap?: number;
+  exam?: number;
   /** Hoisted session; the deck keeps its own when none is given. */
   session?: ReviewSession;
   tutorName: string;
@@ -202,7 +238,7 @@ export function ReviewDeck(props: {
   const {
     queue, setQueue, done, setDone, lapses, setLapses, misses, setMisses, missedCards, setMissedCards,
     history, setHistory, flipped, setFlipped, hinted, setHinted, next, setNext, error, setAttempt, practice, setPractice,
-    trap, setTrap, wantTrap, setWantTrap, draft, setDraft,
+    trap, setTrap, wantTrap, setWantTrap, exam, setExam, draft, setDraft,
   } = props.session ?? own;
   const [saving, setSaving] = useState(false);
   const [offer, setOffer] = useState<Flashcard[]>([]);
@@ -300,6 +336,47 @@ export function ReviewDeck(props: {
       t('trap.prompt', { concept: question.concept, belief: question.options[answered]!.text }),
     );
   };
+
+  const paper = exam && !exam.result ? exam.questions : null;
+  const item = paper?.[exam!.at];
+  const examAnswered = exam ? Object.keys(exam.picks).length : 0;
+  const lastItem = !!paper && exam!.at === paper.length - 1;
+  const moveExam = (step: number) => {
+    setExam((e) => e && { ...e, at: e.at + step });
+    root.current?.focus();
+  };
+  const pickExam = (index: number) => {
+    const choice = item?.options[index];
+    if (!item || choice === undefined || saving) return;
+    // Nothing is revealed until the whole paper is in, so a pick just moves on.
+    setExam((e) => e && { ...e, at: lastItem ? e.at : e.at + 1, picks: { ...e.picks, [item.id]: choice } });
+    root.current?.focus();
+  };
+  const finishExam = async () => {
+    if (!paper || saving) return;
+    setSaving(true);
+    try {
+      const result = await call<ExamResult>('submit_subject_exam', {
+        subjectSlug,
+        topicId,
+        explainerId,
+        answers: paper.map((q) => ({ id: q.id, choice: exam!.picks[q.id] ?? '' })),
+      });
+      setExam((e) => e && { ...e, result });
+      props.onRated();
+      root.current?.focus();
+    } catch (reason) {
+      notify(errorText(reason), 'bad');
+    } finally {
+      setSaving(false);
+    }
+  };
+  const repairMiss = (miss: ExamResult['misses'][number]) =>
+    // The result holds no right answer, so there is none for the tutor to be handed.
+    props.onAskTutor(
+      { id: `exam:${miss.id}`, explainerId: miss.explainerId } as Flashcard,
+      t('trap.prompt', { concept: miss.concept, belief: miss.picked }),
+    );
 
   const front = card && (isConcept(card) ? t('review.explainConcept', { concept: card.front }) : card.front);
   const back = card && (card.back || t('review.checkLesson'));
@@ -440,6 +517,12 @@ export function ReviewDeck(props: {
     if (event.altKey || typing(event.target)) return;
     if (document.querySelector('dialog[open]')) return;
     const key = event.key.toLowerCase();
+    if (exam) {
+      if (event.metaKey || event.ctrlKey) return;
+      if (event.key === 'Escape') return props.onExit();
+      pickExam(Number(event.key) - 1);
+      return;
+    }
     if (trap) {
       if (event.metaKey || event.ctrlKey) return;
       if (event.key === 'Escape') return props.onExit();
@@ -485,17 +568,18 @@ export function ReviewDeck(props: {
     return () => document.removeEventListener('keydown', listener);
   }, []);
 
-  const total = trap ? trap.questions.length : done + (queue?.length ?? 0);
-  const passed = trap ? trap.at : done;
+  const total = exam ? (exam.questions?.length ?? 0) : trap ? trap.questions.length : done + (queue?.length ?? 0);
+  const passed = exam ? (exam.result ? total : examAnswered) : trap ? trap.at : done;
+  const title = exam ? 'exam.title' : trap ? 'trap.title' : practice ? 'review.practiceTitle' : 'app.review';
 
   return (
     <section ref={root} class="review" aria-label={t('review.label')} tabIndex={-1}>
       <header class="review-head">
-        <h1>{t(trap ? 'trap.title' : practice ? 'review.practiceTitle' : 'app.review')}</h1>
+        <h1>{t(title)}</h1>
         {total > 0 && (
           <Progress
             value={(passed / total) * 100}
-            label={trap ? t('trap.title') : t('review.progress', { done, total })}
+            label={exam || trap ? t(title) : t('review.progress', { done, total })}
           />
         )}
         {total > 0 && (
@@ -503,7 +587,7 @@ export function ReviewDeck(props: {
             {passed} / {total}
           </span>
         )}
-        {!trap && traps.length > 0 && (
+        {!trap && !exam && traps.length > 0 && (
           <button type="button" class="button small trap-open" onClick={() => startTraps(false)}>
             {t('trap.open', { n: traps.length })}
           </button>
@@ -514,7 +598,116 @@ export function ReviewDeck(props: {
         </button>
       </header>
 
-      {trap && question ? (
+      {exam?.result ? (
+        <div class="deck exam-result">
+          <h2 role="status">{t('exam.score', { correct: exam.result.correct, total: exam.result.total })}</h2>
+          <ul class="exam-topics" aria-label={t('exam.topics')}>
+            {exam.result.topics.map((topic, i) => (
+              <li key={i}>
+                <span dir="auto">{topic.name}</span>
+                <Progress value={(topic.correct / topic.total) * 100} label={topic.name} />
+                <span class="review-count">
+                  {topic.correct} / {topic.total}
+                </span>
+              </li>
+            ))}
+          </ul>
+          <ul class="exam-misses">
+            {exam.result.misses.map((miss) => (
+              <li key={miss.id}>
+                <Markdown text={miss.prompt || miss.concept} />
+                {miss.picked && (
+                  <p class="exam-picked" dir="auto">
+                    {t('exam.youPicked', { choice: miss.picked })}
+                  </p>
+                )}
+                <div class="deck-meta">
+                  <button type="button" class="link" onClick={() => props.onOpenExplainer(miss.explainerId)}>
+                    <Icon name="link" size={13} />
+                    {t('review.openSource')}
+                  </button>
+                  <button type="button" class="link" onClick={() => repairMiss(miss)}>
+                    {t('trap.counter', { tutor: props.tutorName })}
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+          <div class="rating-bar">
+            <button type="button" class="button" onClick={() => setAttempt((n) => n + 1)}>
+              {t('exam.again')}
+            </button>
+            <button type="button" class="button primary" onClick={props.onExit}>
+              {t('trap.done')}
+            </button>
+          </div>
+        </div>
+      ) : exam?.error ? (
+        <EmptyState title={t('exam.loadFailed')}>
+          <p>{exam.error}</p>
+          <button type="button" class="button" onClick={() => setAttempt((n) => n + 1)}>
+            {t('common.tryAgain')}
+          </button>
+        </EmptyState>
+      ) : exam && !paper ? (
+        <div class="board-loading" role="status">
+          {t('exam.gathering')}
+        </div>
+      ) : exam && !item ? (
+        <EmptyState title={t('exam.empty')}>
+          <button type="button" class="button primary" onClick={props.onExit}>
+            {t('trap.done')}
+          </button>
+        </EmptyState>
+      ) : exam && item ? (
+        <div class="deck trap">
+          {item.prompt ? (
+            <div class="trap-concept" dir="auto">
+              <Markdown text={item.prompt} />
+            </div>
+          ) : (
+            <>
+              <h2 class="trap-concept" dir="auto">
+                {item.concept}
+              </h2>
+              <p class="trap-ask">{t('trap.ask')}</p>
+            </>
+          )}
+          <ol class="trap-options">
+            {item.options.map((option, i) => (
+              <li key={`${item.id}-${i}`}>
+                <button
+                  type="button"
+                  class={`trap-option ${exam.picks[item.id] === option ? 'is-picked' : ''}`}
+                  aria-pressed={exam.picks[item.id] === option}
+                  disabled={saving}
+                  onClick={() => pickExam(i)}
+                >
+                  <kbd>{i + 1}</kbd>
+                  <Markdown text={option} />
+                </button>
+              </li>
+            ))}
+          </ol>
+          <div class="rating-bar">
+            {exam.at > 0 && (
+              <button type="button" class="button" onClick={() => moveExam(-1)}>
+                {t('exam.back')}
+              </button>
+            )}
+            {!lastItem && exam.picks[item.id] !== undefined && (
+              <button type="button" class="button" onClick={() => moveExam(1)}>
+                {t('trap.next')}
+              </button>
+            )}
+            {lastItem && examAnswered === paper!.length && (
+              <button type="button" class="button primary" disabled={saving} onClick={() => void finishExam()}>
+                {t('exam.finish')}
+              </button>
+            )}
+          </div>
+        </div>
+      ) : trap && question ? (
         <div class="deck trap">
           <h2 class="trap-concept" dir="auto">
             {question.concept}

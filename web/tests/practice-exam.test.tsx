@@ -1,0 +1,79 @@
+// @vitest-environment jsdom
+// Critical path: an exam reveals nothing until it is handed in, grades what was picked and
+// sends a miss to the tutor without the answer.
+import { render } from 'preact';
+import { act } from 'preact/test-utils';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const call = vi.hoisted(() => vi.fn());
+
+vi.mock('../src/api', async (orig) => ({ ...(await orig<typeof import('../src/api')>()), call }));
+
+import { ReviewDeck } from '../src/components/ReviewDeck';
+import { setLocale } from '../src/i18n';
+
+let root: HTMLElement;
+beforeEach(() => {
+  setLocale('en');
+  root = document.body.appendChild(document.createElement('div'));
+  call.mockReset();
+});
+afterEach(() => {
+  render(null, root);
+  root.remove();
+});
+
+const flush = () => act(async () => void (await new Promise((r) => setTimeout(r, 50))));
+const click = async (text: string) => {
+  await act(() => [...root.querySelectorAll('button')].find((b) => b.textContent?.includes(text))!.click());
+  await flush();
+};
+const sent = (name: string) => call.mock.calls.filter(([cmd]) => cmd === name).map(([, args]) => args);
+
+const question = (id: string, options: string[]) => ({
+  id,
+  explainerId: id,
+  explainerTitle: id,
+  concept: id,
+  prompt: `${id}?`,
+  options,
+});
+
+describe('Practice exam', () => {
+  it('takes every pick before grading and hands a miss to the tutor', async () => {
+    call.mockImplementation(async (cmd: string) => {
+      if (cmd === 'forge_subject_exam') return [question('q1', ['Moon', 'Wind']), question('q2', ['Lead', 'Gold'])];
+      if (cmd === 'submit_subject_exam') {
+        return {
+          correct: 1,
+          total: 2,
+          topics: [{ name: 'Tides', correct: 1, total: 2 }],
+          misses: [{ id: 'q2', explainerId: 'q2', concept: 'Metals', prompt: 'q2?', picked: 'Lead' }],
+        };
+      }
+      return [];
+    });
+    const onAskTutor = vi.fn();
+    await act(() =>
+      void render(
+        <ReviewDeck subjectSlug="physics" exam={1} tutorName="Tutor" onExit={() => {}} onOpenExplainer={() => {}} onAskTutor={onAskTutor} onRated={() => {}} />,
+        root,
+      ),
+    );
+    await flush();
+
+    await click('Moon');
+    expect(root.textContent).not.toContain('Finish exam');
+    await click('Lead');
+    expect(sent('submit_subject_exam')).toEqual([]);
+    await click('Finish exam');
+    expect(sent('submit_subject_exam')).toEqual([
+      { subjectSlug: 'physics', topicId: undefined, explainerId: undefined, answers: [{ id: 'q1', choice: 'Moon' }, { id: 'q2', choice: 'Lead' }] },
+    ]);
+    expect(root.textContent).toContain('1 of 2 right');
+    expect(root.textContent).toContain('Tides');
+    await click('counterexample');
+    expect(onAskTutor.mock.calls[0]![1]).toContain('Lead');
+    expect(onAskTutor.mock.calls[0]![1]).not.toContain('Gold');
+  });
+});
