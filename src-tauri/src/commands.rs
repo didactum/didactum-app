@@ -3211,9 +3211,14 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                     .with_thinking(thinking_enabled);
                 let client = InklingClient::new(client_cfg);
                 let omlx = bg_state.omlx.clone();
-                let engine = TutorEngine::new(client).with_endpoint_recovery(Box::new(move || {
+                let turn_model = client.config().model.clone();
+                let engine = TutorEngine::new(client).with_endpoint_recovery(Box::new(move |cause| {
                     let omlx = omlx.clone();
+                    let turn_model = turn_model.clone();
                     Box::pin(async move {
+                        if cause == tutor::RecoveryCause::OutOfMemory {
+                            omlx.reclaim_memory(&turn_model).await;
+                        }
                         if !omlx.await_ready(OMLX_READY_WAIT).await {
                             return None;
                         }
