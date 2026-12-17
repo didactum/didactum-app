@@ -1302,8 +1302,8 @@ impl CastReceiver {
     /// Stops the LAN Cast Receiver, notifying active SSE clients before cutting sockets, aborting
     /// every active HTTP/SSE/MJPEG task, sending graceful `SIGTERM` to `dns-sd` children, and
     /// resetting all live session state cleanly.
-    /// Accepts a WebRTC LAN SDP offer from a Chromebook or desktop browser (`docs/cast/index.html`
-    /// or `POST /api/cast/webrtc/offer`), starts a pure-Rust `str0m` H.264 receiver wired directly
+    /// Accepts a WebRTC LAN SDP offer from the Cast sender page (`scripts/cast-sender.html`, via
+    /// `POST /api/cast/webrtc/offer`), starts a pure-Rust `str0m` H.264 receiver wired directly
     /// into Apple `VideoToolbox` -> [`CastReceiver::ingest_decoded_frame`], and returns the SDP
     /// answer string. Stopping the CastReceiver cleanly sends `{"type":"stop"}` over the
     /// DataChannel and tears down the UDP session.
