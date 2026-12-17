@@ -29,5 +29,6 @@ pub use telemetry::{TelemetryRow, TELEMETRY_QUEUE_CAP};
 pub use sm2::{compute_sm2, DueScope, FlashcardSnapshot, NewFlashcard, Sm2Step, EASE_FLOOR, MAX_INTERVAL_DAYS};
 pub use starters::{FLAGSHIP_STARTER_SLUG, STARTER_REVISION_KEY, STARTER_SEEDED_KEY};
 pub use misconceptions::{
-    retrievability, Misconception, PracticeItem, StageCard, TrapOption, TrapQuestion, WeakPrerequisite,
+    retrievability, ExamAnswer, ExamMiss, ExamQuestion, ExamResult, Misconception, PracticeItem, StageCard,
+    TopicReadiness, TrapOption, TrapQuestion, WeakPrerequisite,
 };

@@ -543,6 +543,8 @@ pub fn run() {
             commands::list_open_misconceptions,
             commands::forge_trap_exam,
             commands::resolve_misconception,
+            commands::forge_subject_exam,
+            commands::submit_subject_exam,
             commands::rate_flashcard,
             commands::undo_flashcard_rating,
             commands::get_study_stats,

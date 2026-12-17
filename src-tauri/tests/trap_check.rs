@@ -67,5 +67,34 @@ async fn trap_check_commands_scope_to_the_lesson_and_resolve() {
         .expect("list all");
     assert_eq!(all.as_array().map(Vec::len), Some(1));
 
+    // The practice exam reads quizzes out of the stored lesson files.
+    host.create_explainer(CreateExplainerRequest {
+        title: "tides".into(),
+        slug: "tides".into(),
+        kind: ExplainerKind::Quiz,
+        difficulty: Difficulty::Introductory,
+        summary: "s".into(),
+        subject_name: None,
+        topic_name: None,
+        tags: Vec::new(),
+        html: r#"<!doctype html><html><body><didactum-quiz><script type="application/json">[{"q":"What raises tides?","options":["Moon","Wind"],"answer":0}]</script></didactum-quiz></body></html>"#.into(),
+        version_note: "first".into(),
+    })
+    .await
+    .expect("create quiz");
+    let paper = dispatch_command(&state, "forge_subject_exam", json!({ "seed": 1 }))
+        .await
+        .expect("forge exam");
+    let asked = paper.as_array().expect("questions");
+    let tides = asked.iter().find(|q| q["prompt"] == "What raises tides?").expect("stored quiz asked");
+    let graded = dispatch_command(
+        &state,
+        "submit_subject_exam",
+        json!({ "answers": [{ "id": tides["id"], "choice": "Moon" }] }),
+    )
+    .await
+    .expect("submit exam");
+    assert_eq!((&graded["correct"], &graded["total"]), (&json!(1), &json!(1)));
+
     let _ = std::fs::remove_dir_all(&dir);
 }

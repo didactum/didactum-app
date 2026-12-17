@@ -553,57 +553,10 @@ impl DidactumDb {
                     .to_string(),
             ));
         }
-        let score = (correct_count as f64 / total_count as f64).clamp(0.0, 1.0);
         let now = now_secs();
-        let attempt_id = new_id();
-        let missed_json = serde_json::to_string(&missed_concepts)?;
-
-        let explainer_id = self.write_tx(|tx| {
+        self.write_tx(|tx| {
             let explainer_id = resolve_explainer_id(tx, explainer_id_or_slug)?;
-            let (current_mastery, last_studied): (f64, Option<i64>) = tx.query_row(
-                "SELECT mastery_score, last_studied_at FROM explainers WHERE id = ?1",
-                params![explainer_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-
-            tx.execute(
-                "INSERT INTO quiz_attempts
-                 (id, explainer_id, score, correct_count, total_count, missed_concepts_json, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    attempt_id,
-                    explainer_id,
-                    score,
-                    correct_count,
-                    total_count,
-                    missed_json,
-                    now,
-                ],
-            )?;
-
-            let updated_mastery = if last_studied.is_none() && current_mastery == 0.0 {
-                score
-            } else {
-                (current_mastery * 0.4 + score * 0.6).clamp(0.0, 1.0)
-            };
-
-            tx.execute(
-                "UPDATE explainers
-                 SET mastery_score = ?1, last_studied_at = ?2, updated_at = ?2
-                 WHERE id = ?3",
-                params![updated_mastery, now, explainer_id],
-            )?;
-            Ok(explainer_id)
-        })?;
-
-        Ok(QuizAttempt {
-            id: attempt_id,
-            explainer_id,
-            score,
-            correct_count,
-            total_count,
-            missed_concepts,
-            created_at: now,
+            insert_quiz_attempt(tx, explainer_id, correct_count, total_count, missed_concepts, now)
         })
     }
 
@@ -666,6 +619,54 @@ impl DidactumDb {
             })
         })
     }
+}
+
+/// Logs one attempt against a resolved explainer id and rolls its score into the mastery.
+pub(crate) fn insert_quiz_attempt(
+    tx: &Connection,
+    explainer_id: String,
+    correct_count: i64,
+    total_count: i64,
+    missed_concepts: Vec<String>,
+    now: i64,
+) -> Result<QuizAttempt, DbError> {
+    let score = (correct_count as f64 / total_count as f64).clamp(0.0, 1.0);
+    let attempt_id = new_id();
+    let missed_json = serde_json::to_string(&missed_concepts)?;
+    let (current_mastery, last_studied): (f64, Option<i64>) = tx.query_row(
+        "SELECT mastery_score, last_studied_at FROM explainers WHERE id = ?1",
+        params![explainer_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+
+    tx.execute(
+        "INSERT INTO quiz_attempts
+         (id, explainer_id, score, correct_count, total_count, missed_concepts_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![attempt_id, explainer_id, score, correct_count, total_count, missed_json, now],
+    )?;
+
+    let updated_mastery = if last_studied.is_none() && current_mastery == 0.0 {
+        score
+    } else {
+        (current_mastery * 0.4 + score * 0.6).clamp(0.0, 1.0)
+    };
+
+    tx.execute(
+        "UPDATE explainers
+         SET mastery_score = ?1, last_studied_at = ?2, updated_at = ?2
+         WHERE id = ?3",
+        params![updated_mastery, now, explainer_id],
+    )?;
+    Ok(QuizAttempt {
+        id: attempt_id,
+        explainer_id,
+        score,
+        correct_count,
+        total_count,
+        missed_concepts,
+        created_at: now,
+    })
 }
 
 fn row_to_flashcard(row: &rusqlite::Row<'_>) -> rusqlite::Result<Flashcard> {

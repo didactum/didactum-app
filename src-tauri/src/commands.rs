@@ -163,6 +163,8 @@ pub async fn dispatch_command(
         ),
         "forge_trap_exam" => cmd_forge_trap_exam(state, args),
         "resolve_misconception" => cmd_resolve_misconception(state, args),
+        "forge_subject_exam" => cmd_forge_subject_exam(state, args),
+        "submit_subject_exam" => cmd_submit_subject_exam(state, args),
         "rate_flashcard" => cmd_rate_flashcard(state, args),
         "undo_flashcard_rating" => cmd_undo_flashcard_rating(state, args),
         "get_study_stats" => cmd_get_study_stats(state),
@@ -2451,6 +2453,46 @@ fn cmd_resolve_misconception(state: &Arc<AppState>, args: Value) -> Result<Value
     Ok(json!({}))
 }
 
+/// A lesson version's stored HTML in the canonical Study Kit shape the exam engine reads.
+fn exam_html(state: &Arc<AppState>) -> impl FnMut(&str, i64) -> Option<String> {
+    let blobs = state.blobs();
+    move |id, version| {
+        let blob = blobs.read_explainer_file(id, version, "index.html").ok()?;
+        let html = String::from_utf8_lossy(&blob.bytes);
+        html.contains("<didactum-")
+            .then(|| tutor::normalize_and_validate_study_kit(&html).html)
+    }
+}
+
+fn cmd_forge_subject_exam(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let (scope, _) = card_scope(&args);
+    let count = args.get("count").and_then(Value::as_u64).unwrap_or(12) as usize;
+    let seed = args.get("seed").and_then(Value::as_u64).unwrap_or(0);
+    to_json(state.db().forge_subject_exam(scope, count, seed, exam_html(state))?)
+}
+
+fn cmd_submit_subject_exam(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let answers: Vec<db::ExamAnswer> = args
+        .get("answers")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .ok_or_else(|| ApiError::bad_request("missing field 'answers'"))?;
+    let (scope, _) = card_scope(&args);
+    let (result, attempts) = state.db().submit_subject_exam(scope, &answers, exam_html(state))?;
+    for attempt in attempts {
+        state.steward.submit(
+            state,
+            crate::steward::Job::Quiz {
+                explainer_id: attempt.explainer_id,
+                score: attempt.score,
+                missed: attempt.missed_concepts,
+            },
+        );
+    }
+    state.emit(AppEvent::library_changed(None, None, None));
+    to_json(result)
+}
+
 fn cmd_rate_flashcard(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let card_id = req_str(&args, "cardId")?;
     let rating_val = args
@@ -4718,6 +4760,50 @@ pub async fn resolve_misconception(
     id: String,
 ) -> Result<Value, ApiError> {
     dispatch_command(&state, "resolve_misconception", json!({ "id": id })).await
+}
+
+#[tauri::command]
+pub async fn forge_subject_exam(
+    state: State<'_, Arc<AppState>>,
+    subject_slug: Option<String>,
+    topic_id: Option<String>,
+    explainer_id: Option<String>,
+    count: Option<usize>,
+    seed: Option<u64>,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "forge_subject_exam",
+        json!({
+            "subjectSlug": subject_slug,
+            "topicId": topic_id,
+            "explainerId": explainer_id,
+            "count": count,
+            "seed": seed,
+        }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn submit_subject_exam(
+    state: State<'_, Arc<AppState>>,
+    subject_slug: Option<String>,
+    topic_id: Option<String>,
+    explainer_id: Option<String>,
+    answers: Value,
+) -> Result<Value, ApiError> {
+    dispatch_command(
+        &state,
+        "submit_subject_exam",
+        json!({
+            "subjectSlug": subject_slug,
+            "topicId": topic_id,
+            "explainerId": explainer_id,
+            "answers": answers,
+        }),
+    )
+    .await
 }
 
 #[tauri::command]
