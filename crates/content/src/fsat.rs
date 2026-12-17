@@ -22,6 +22,12 @@ pub(crate) enum Kind {
     Other,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EntryStat {
+    pub kind: Kind,
+    pub size: u64,
+}
+
 pub(crate) fn cstring(name: &str) -> io::Result<CString> {
     CString::new(name).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
 }
@@ -48,7 +54,7 @@ pub(crate) fn open_root(path: &Path) -> io::Result<OwnedFd> {
 }
 
 /// `lstat` of one entry: never follows a symlink.
-pub(crate) fn kind_at(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<Kind> {
+pub(crate) fn stat_at(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<EntryStat> {
     // SAFETY: an all-zero `stat` is a valid out-parameter.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: valid fd, NUL-terminated name and writable `st`.
@@ -60,12 +66,21 @@ pub(crate) fn kind_at(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<Kind> {
             libc::AT_SYMLINK_NOFOLLOW,
         )
     })?;
-    Ok(match st.st_mode & libc::S_IFMT {
+    let kind = match st.st_mode & libc::S_IFMT {
         libc::S_IFDIR => Kind::Dir,
         libc::S_IFREG => Kind::File,
         libc::S_IFLNK => Kind::Symlink,
         _ => Kind::Other,
+    };
+    Ok(EntryStat {
+        kind,
+        size: u64::try_from(st.st_size).unwrap_or(0),
     })
+}
+
+/// `lstat` kind of one entry: never follows a symlink.
+pub(crate) fn kind_at(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<Kind> {
+    stat_at(dir, name).map(|s| s.kind)
 }
 
 pub(crate) fn open_dir_at(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<OwnedFd> {

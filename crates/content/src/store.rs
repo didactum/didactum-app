@@ -7,13 +7,13 @@
 //! The root is opened once and every later access walks down from that descriptor one
 //! component at a time with `O_NOFOLLOW`, so no symlink inside the store is ever followed.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use protocol::constants::limits;
 use protocol::validation::is_safe_path;
@@ -40,6 +40,23 @@ pub struct StoredFile {
     pub content_type: String,
 }
 
+/// File metadata returned by [`BlobStore::list_explainer_files`] without reading payloads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListedFile {
+    pub path: String,
+    pub byte_size: u64,
+    pub content_type: String,
+}
+
+/// Summary of a bounded [`BlobStore::prune_orphans`] pass.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PruneReport {
+    pub inspected: usize,
+    pub removed_attachments: usize,
+    pub removed_leftovers: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredBlob {
     pub bytes: Vec<u8>,
@@ -55,6 +72,9 @@ pub struct BlobStore {
     /// Readers share it; swapping or removing a directory takes it exclusively.
     swap: RwLock<()>,
     keep_free: u64,
+    /// Staging/trash names and attachment IDs currently held by an in-progress write.
+    active_staging: Mutex<HashMap<String, usize>>,
+    active_attachments: Mutex<HashMap<String, usize>>,
 }
 
 impl BlobStore {
@@ -77,6 +97,8 @@ impl BlobStore {
             root: fd,
             swap: RwLock::new(()),
             keep_free: DEFAULT_KEEP_FREE_BYTES,
+            active_staging: Mutex::new(HashMap::new()),
+            active_attachments: Mutex::new(HashMap::new()),
         })
     }
 
@@ -111,6 +133,8 @@ impl BlobStore {
         reject_symlink(parent.as_fd(), &version_name)?;
 
         let staging = temp_name(STAGING_PREFIX)?;
+        let _staging_guard =
+            ActiveKeyGuard::acquire(&self.active_staging, staging.to_string_lossy().into_owned());
         fsat::mkdir_at(parent.as_fd(), &staging).map_err(|e| map_io(e, "staging dir"))?;
         let written = self
             .fill_staging(parent.as_fd(), &staging, files)
@@ -140,12 +164,12 @@ impl BlobStore {
         self.read_blob(&parts, rel_path, limits::FILE_BYTES)
     }
 
-    /// Every file of a version, sorted by path.
+    /// Every file of a version, sorted by path, read from directory/stat metadata only.
     pub fn list_explainer_files(
         &self,
         explainer_id: &str,
         version: i64,
-    ) -> Result<Vec<StoredFile>, ContentError> {
+    ) -> Result<Vec<ListedFile>, ContentError> {
         check_id(explainer_id)?;
         version_dir(version)?;
         let _guard = self.swap.read().unwrap_or_else(PoisonError::into_inner);
@@ -158,22 +182,189 @@ impl BlobStore {
 
     /// Removes every version of an explainer. Removing an unknown one is not an error.
     pub fn delete_explainer(&self, explainer_id: &str) -> Result<(), ContentError> {
-        check_id(explainer_id)?;
+        self.delete_bucket_entry("explainers", explainer_id)
+    }
+
+    /// Removes an attachment directory and all files inside it. Removing an unknown one is not an error.
+    pub fn delete_attachment(&self, attachment_id: &str) -> Result<(), ContentError> {
+        self.delete_bucket_entry("attachments", attachment_id)
+    }
+
+    fn delete_bucket_entry(&self, bucket: &str, id: &str) -> Result<(), ContentError> {
+        check_id(id)?;
         let _guard = self.swap.write().unwrap_or_else(PoisonError::into_inner);
+        let parent = match self.descend(&[bucket], false) {
+            Ok(fd) => fd,
+            Err(ContentError::NotFound(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let name = fsat::cstring(id)?;
+        match fsat::kind_at(parent.as_fd(), &name) {
+            Ok(Kind::Symlink) => Err(ContentError::Forbidden(format!("symlink in store: {id}"))),
+            Ok(_) => remove_tree(parent.as_fd(), &name).map_err(|e| map_io(e, id)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(map_io(e, id)),
+        }
+    }
+
+    /// Prunes up to `max_entries` inspected entries across unreferenced attachment directories
+    /// and stale `.tmp-*` / `.trash-*` leftovers while skipping any in-flight operations.
+    pub fn prune_orphans(
+        &self,
+        referenced_attachment_ids: &HashSet<String>,
+        in_flight_attachment_ids: &HashSet<String>,
+        max_entries: usize,
+    ) -> Result<PruneReport, ContentError> {
+        let mut report = PruneReport::default();
+        if max_entries == 0 {
+            return Ok(report);
+        }
+        self.prune_leftover_temps_in_dir(self.root.as_fd(), max_entries, &mut report);
+        self.prune_attachments(
+            referenced_attachment_ids,
+            in_flight_attachment_ids,
+            max_entries,
+            &mut report,
+        )?;
+        self.prune_explainer_temps(max_entries, &mut report)?;
+        Ok(report)
+    }
+
+    fn prune_attachments(
+        &self,
+        referenced_attachment_ids: &HashSet<String>,
+        in_flight_attachment_ids: &HashSet<String>,
+        max_entries: usize,
+        report: &mut PruneReport,
+    ) -> Result<(), ContentError> {
+        let parent = match self.descend(&["attachments"], false) {
+            Ok(fd) => fd,
+            Err(ContentError::NotFound(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let entries = match fsat::read_dir(parent.as_fd()) {
+            Ok(entries) => entries,
+            Err(e) => return Err(map_io(e, "attachments")),
+        };
+        for name in entries {
+            if report.inspected >= max_entries {
+                break;
+            }
+            report.inspected += 1;
+            let Ok(text) = name.to_str() else {
+                continue;
+            };
+            if text == ".DS_Store" {
+                continue;
+            }
+            if is_temp_name(text) {
+                if !self.is_staging_active(text)
+                    && remove_tree(parent.as_fd(), &name).is_ok()
+                {
+                    report.removed_leftovers += 1;
+                }
+                continue;
+            }
+            if fsat::kind_at(parent.as_fd(), &name).ok() != Some(Kind::Dir) {
+                continue;
+            }
+            if referenced_attachment_ids.contains(text)
+                || in_flight_attachment_ids.contains(text)
+                || self.is_attachment_active(text)
+            {
+                if let Ok(dir) = fsat::open_dir_at(parent.as_fd(), &name) {
+                    self.prune_leftover_temps_in_dir(dir.as_fd(), max_entries, report);
+                }
+            } else if !self.is_attachment_active(text)
+                && remove_tree(parent.as_fd(), &name).is_ok()
+            {
+                report.removed_attachments += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn prune_explainer_temps(
+        &self,
+        max_entries: usize,
+        report: &mut PruneReport,
+    ) -> Result<(), ContentError> {
         let parent = match self.descend(&["explainers"], false) {
             Ok(fd) => fd,
             Err(ContentError::NotFound(_)) => return Ok(()),
             Err(e) => return Err(e),
         };
-        let name = fsat::cstring(explainer_id)?;
-        match fsat::kind_at(parent.as_fd(), &name) {
-            Ok(Kind::Symlink) => Err(ContentError::Forbidden(format!(
-                "symlink in store: {explainer_id}"
-            ))),
-            Ok(_) => remove_tree(parent.as_fd(), &name).map_err(|e| map_io(e, explainer_id)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(map_io(e, explainer_id)),
+        let entries = match fsat::read_dir(parent.as_fd()) {
+            Ok(entries) => entries,
+            Err(e) => return Err(map_io(e, "explainers")),
+        };
+        for name in entries {
+            if report.inspected >= max_entries {
+                break;
+            }
+            report.inspected += 1;
+            let Ok(text) = name.to_str() else {
+                continue;
+            };
+            if text == ".DS_Store" {
+                continue;
+            }
+            if is_temp_name(text) {
+                if !self.is_staging_active(text)
+                    && remove_tree(parent.as_fd(), &name).is_ok()
+                {
+                    report.removed_leftovers += 1;
+                }
+                continue;
+            }
+            let _guard = self.swap.read().unwrap_or_else(PoisonError::into_inner);
+            if fsat::kind_at(parent.as_fd(), &name).ok() == Some(Kind::Dir) {
+                if let Ok(dir) = fsat::open_dir_at(parent.as_fd(), &name) {
+                    self.prune_leftover_temps_in_dir(dir.as_fd(), max_entries, report);
+                }
+            }
         }
+        Ok(())
+    }
+
+    fn prune_leftover_temps_in_dir(
+        &self,
+        dir: BorrowedFd<'_>,
+        max_entries: usize,
+        report: &mut PruneReport,
+    ) {
+        let Ok(entries) = fsat::read_dir(dir) else {
+            return;
+        };
+        for name in entries {
+            if report.inspected >= max_entries {
+                break;
+            }
+            report.inspected += 1;
+            let Ok(text) = name.to_str() else {
+                continue;
+            };
+            if is_temp_name(text)
+                && !self.is_staging_active(text)
+                && remove_tree(dir, &name).is_ok()
+            {
+                report.removed_leftovers += 1;
+            }
+        }
+    }
+
+    fn is_staging_active(&self, name: &str) -> bool {
+        self.active_staging
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(name)
+    }
+
+    fn is_attachment_active(&self, id: &str) -> bool {
+        self.active_attachments
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(id)
     }
 
     pub fn write_attachment(
@@ -193,11 +384,14 @@ impl BlobStore {
         }
         self.ensure_free(size)?;
 
+        let _att_guard = ActiveKeyGuard::acquire(&self.active_attachments, attachment_id);
         let dir = self.descend(&["attachments", attachment_id], true)?;
         let target = fsat::cstring(filename)?;
         reject_symlink(dir.as_fd(), &target)?;
 
         let temp = temp_name(STAGING_PREFIX)?;
+        let _temp_guard =
+            ActiveKeyGuard::acquire(&self.active_staging, temp.to_string_lossy().into_owned());
         let result = write_new(dir.as_fd(), &temp, bytes)
             .and_then(|()| fsat::rename_at(dir.as_fd(), &temp, &target))
             .map_err(|e| map_io(e, filename));
@@ -283,6 +477,8 @@ impl BlobStore {
     ) -> Result<(), ContentError> {
         let _guard = self.swap.write().unwrap_or_else(PoisonError::into_inner);
         let trash = temp_name(TRASH_PREFIX)?;
+        let _trash_guard =
+            ActiveKeyGuard::acquire(&self.active_staging, trash.to_string_lossy().into_owned());
         let had_previous = match fsat::kind_at(parent, target) {
             Ok(Kind::Symlink) => {
                 return Err(ContentError::Forbidden("symlink in store".into()));
@@ -493,17 +689,49 @@ fn remove_tree(parent: BorrowedFd<'_>, name: &CStr) -> io::Result<()> {
     fsat::unlink_at(parent, name, true)
 }
 
+struct ActiveKeyGuard<'a> {
+    map: &'a Mutex<HashMap<String, usize>>,
+    key: String,
+}
+
+impl<'a> ActiveKeyGuard<'a> {
+    fn acquire(map: &'a Mutex<HashMap<String, usize>>, key: impl Into<String>) -> Self {
+        let key = key.into();
+        let mut guard = map.lock().unwrap_or_else(PoisonError::into_inner);
+        *guard.entry(key.clone()).or_insert(0) += 1;
+        Self { map, key }
+    }
+}
+
+impl Drop for ActiveKeyGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.map.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = guard.get_mut(&self.key) {
+            if *count <= 1 {
+                guard.remove(&self.key);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+fn is_temp_name(name: &str) -> bool {
+    name.starts_with(STAGING_PREFIX) || name.starts_with(TRASH_PREFIX)
+}
+
 fn list_into(
     dir: BorrowedFd<'_>,
     prefix: &str,
-    out: &mut Vec<StoredFile>,
+    out: &mut Vec<ListedFile>,
 ) -> Result<(), ContentError> {
     for name in fsat::read_dir(dir)? {
         let text = name
             .to_str()
             .map_err(|_| ContentError::BadPath("non-UTF-8 name in store".into()))?;
         let path = format!("{prefix}{text}");
-        match fsat::kind_at(dir, &name).map_err(|e| map_io(e, &path))? {
+        let stat = fsat::stat_at(dir, &name).map_err(|e| map_io(e, &path))?;
+        match stat.kind {
             Kind::Dir => {
                 let child = fsat::open_dir_at(dir, &name).map_err(|e| map_io(e, &path))?;
                 list_into(child.as_fd(), &format!("{path}/"), out)?;
@@ -514,9 +742,11 @@ fn list_into(
             // Finder drops these into any folder the user browses.
             Kind::File if text == ".DS_Store" => {}
             Kind::File => {
-                let file = open_regular(dir, &name, &path)?;
-                let bytes = read_limited(file, &path, limits::FILE_BYTES)?;
-                out.push(stored_file(&path, &bytes));
+                out.push(ListedFile {
+                    content_type: content_type_for_path(&path).to_string(),
+                    path,
+                    byte_size: stat.size,
+                });
             }
             Kind::Other => {}
         }
