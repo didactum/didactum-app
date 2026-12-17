@@ -1136,6 +1136,16 @@ function Studio(props: StudioProps) {
 
   // With a lesson on the Stage and a live share, the pill opens the share beside it.
   const sharePill = mode === 'studio' && target !== null && source === null && Boolean(cast?.study);
+  const studyFollowers = cast?.study?.followers ?? 0;
+  const studyLost = cast?.study?.pulse?.lost ?? 0;
+  const studyMissed = cast?.study?.pulse?.missedConcepts?.length ?? 0;
+  const studyHasGap = Boolean(cast?.study) && (studyLost > 0 || studyMissed > 0);
+  const studyPillText =
+    studyLost > 0
+      ? tn('cast.presenceGap', studyLost)
+      : studyFollowers > 0
+        ? tn('cast.presenceFollowers', studyFollowers)
+        : null;
 
   const resumeLeft = sideLeft || (reviewScope ? reviewLeft(reviewSession) : 0);
   const resumeReview = () => {
@@ -1171,7 +1181,7 @@ function Studio(props: StudioProps) {
         {cast?.running && !viewingCastStage && (
           <button
             type="button"
-            class={`cast-presence-pill ${unreadCoachNotes > 0 ? 'has-notes' : ''}`}
+            class={`cast-presence-pill ${unreadCoachNotes > 0 ? 'has-notes' : ''} ${studyHasGap ? 'has-gap' : ''}`}
             onClick={sharePill ? () => setShareOpen((open) => !open) : openCastStage}
             aria-expanded={sharePill ? shareOpen : undefined}
             title={sharePill ? t('stage.shareLive') : t('cast.openStage')}
@@ -1180,7 +1190,7 @@ function Studio(props: StudioProps) {
             <span>
               {unreadCoachNotes > 0
                 ? tn('cast.presenceNotes', unreadCoachNotes)
-                : t('cast.presenceLive')}
+                : studyPillText ?? t('cast.presenceLive')}
             </span>
           </button>
         )}
@@ -1357,7 +1367,10 @@ function Studio(props: StudioProps) {
                 onAskTutor={askTutor}
                 onRepair={(prompt, source, diagnostic) => {
                   setFocus(false);
-                  sendOrPrefill(prompt, { activeExplainerId: source.id, diagnostic });
+                  sendOrPrefill(prompt, {
+                    activeExplainerId: source.id,
+                    ...(diagnostic ? { diagnostic } : {}),
+                  });
                 }}
                 onOpenLink={openExplainer}
                 onReview={(explainerId, trap) => startReview({ explainerId, trap })}

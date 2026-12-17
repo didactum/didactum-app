@@ -740,6 +740,18 @@ export const en = {
   'source.speakerNotes': 'Speaker notes',
   'source.emptySlide': 'Empty slide',
   'chat.stopSpeaking': 'Stop speaking',
+  'cast.presenceFollowers.one': 'Casting · {n} watching',
+  'cast.presenceFollowers.other': 'Casting · {n} watching',
+  'cast.presenceGap.one': 'Casting · {n} explain again',
+  'cast.presenceGap.other': 'Casting · {n} explain again',
+  'stage.shareFollowers.one': '{n} connected',
+  'stage.shareFollowers.other': '{n} connected',
+  'stage.shareGotItCount': '{n} got it',
+  'stage.shareLostCount': '{n} explain again',
+  'stage.shareSlide': 'Slide {n}',
+  'stage.shareMissedConcepts': 'Quiz gaps',
+  'stage.addressGap': 'Address gap',
+  'stage.addressGapPrompt': 'Classmates following “{title}” flagged comprehension gaps ({details}). Revise the unclear slide with a clearer explanation and example, then save a new version.',
 } as const;
 
 export type MessageKey = keyof typeof en;

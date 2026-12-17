@@ -116,6 +116,7 @@ export interface ExplainerStageProps {
 function SharePopover(props: {
   study: NonNullable<CastStatus['study']>;
   lessonId: string;
+  onAddressGap?: (prompt: string, explainerId: string, title: string) => void;
   onStopped: (status: CastStatus) => void;
   onClose: () => void;
 }) {
@@ -164,6 +165,24 @@ function SharePopover(props: {
     }
   };
 
+  const followers = study.followers ?? 0;
+  const pulse = study.pulse;
+  const gotIt = pulse?.gotIt ?? 0;
+  const lost = pulse?.lost ?? 0;
+  const slides = [...(pulse?.slides ?? [])]
+    .filter((s) => s.gotIt > 0 || s.lost > 0)
+    .sort((a, b) => b.lost - a.lost || a.slideIndex - b.slideIndex);
+  const missedConcepts = pulse?.missedConcepts ?? [];
+  const hasGap = lost > 0 || missedConcepts.length > 0;
+  const gapDetails = [
+    ...slides
+      .filter((s) => s.lost > 0)
+      .slice(0, 3)
+      .map((s) => `${t('stage.shareSlide', { n: s.slideIndex + 1 })} (${t('stage.shareLostCount', { n: s.lost })})`),
+    ...missedConcepts.slice(0, 4).map((c) => `${c.concept} (${c.count})`),
+  ].join(', ');
+  const gapPrompt = t('stage.addressGapPrompt', { title: study.title, details: gapDetails });
+
   return (
     <div class="popover share-popover" role="dialog" aria-label={t('stage.shareLive')} ref={ref}>
       {study.explainerId !== props.lessonId && <strong dir="auto">{study.title}</strong>}
@@ -181,6 +200,55 @@ function SharePopover(props: {
           <span>{t('cast.copyUrl')}</span>
         </span>
       </button>
+      <div class="share-telemetry">
+        <div class="share-room-row">
+          <span class="share-followers">
+            <span class={followers > 0 ? 'share-dot is-live' : 'share-dot'} aria-hidden="true" />
+            <span>{tn('stage.shareFollowers', followers)}</span>
+          </span>
+          {(gotIt > 0 || lost > 0) && (
+            <span class="share-counts">
+              {gotIt > 0 && <span class="share-tally good">{t('stage.shareGotItCount', { n: gotIt })}</span>}
+              {lost > 0 && <span class="share-tally warn">{t('stage.shareLostCount', { n: lost })}</span>}
+            </span>
+          )}
+        </div>
+        {slides.length > 0 && (
+          <div class="share-slides">
+            {slides.slice(0, 3).map((s) => (
+              <div key={s.slideIndex} class="share-slide-row">
+                <span>{t('stage.shareSlide', { n: s.slideIndex + 1 })}</span>
+                <span class="share-counts">
+                  {s.gotIt > 0 && <span class="share-tally good">{t('stage.shareGotItCount', { n: s.gotIt })}</span>}
+                  {s.lost > 0 && <span class="share-tally warn">{t('stage.shareLostCount', { n: s.lost })}</span>}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+        {missedConcepts.length > 0 && (
+          <div class="share-concepts">
+            <span class="share-concepts-label">{t('stage.shareMissedConcepts')}</span>
+            <div class="share-concept-chips">
+              {missedConcepts.slice(0, 4).map((c) => (
+                <span key={c.concept} class="share-concept-chip" dir="auto">
+                  {c.concept} · {c.count}
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+        {hasGap && props.onAddressGap && (
+          <button
+            type="button"
+            class="button primary small share-address-gap"
+            onClick={() => props.onAddressGap?.(gapPrompt, study.explainerId, study.title)}
+          >
+            <Icon name="spark" size={12} />
+            <span>{t('stage.addressGap')}</span>
+          </button>
+        )}
+      </div>
       <button type="button" class="button small share-stop" disabled={stopping} onClick={() => void stop()}>
         <Icon name="stop" size={12} />
         <span>{t('stage.stopShare')}</span>
@@ -656,6 +724,11 @@ export function ExplainerStage(props: ExplainerStageProps) {
                     <SharePopover
                       study={props.study}
                       lessonId={detail.id}
+                      onAddressGap={(prompt, explainerId, title) => {
+                        props.onShareOpen?.(false);
+                        const target = detail.id === explainerId ? detail : { ...detail, id: explainerId, title };
+                        props.onRepair(prompt, target, '');
+                      }}
                       onClose={() => props.onShareOpen?.(false)}
                       onStopped={(status) => {
                         props.onShareOpen?.(false);
