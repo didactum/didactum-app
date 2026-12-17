@@ -212,6 +212,7 @@ export const ru: Messages = {
   'stage.versions': 'История версий',
   'stage.pin': 'Закрепить',
   'stage.unpin': 'Открепить',
+  'stage.shareLive': 'Поделиться вживую',
   'stage.export': 'Экспорт в офлайн-.html',
   'stage.restart': 'Начать урок заново',
   'stage.zoomOut': 'Уменьшить',

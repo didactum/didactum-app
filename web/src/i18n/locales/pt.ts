@@ -210,6 +210,7 @@ export const pt: Messages = {
   'stage.versions': 'Histórico de versões',
   'stage.pin': 'Fixar',
   'stage.unpin': 'Desafixar',
+  'stage.shareLive': 'Compartilhar ao vivo',
   'stage.export': 'Exportar .html offline',
   'stage.restart': 'Reiniciar a aula',
   'stage.zoomOut': 'Diminuir zoom',

@@ -1275,6 +1275,10 @@ function Studio(props: StudioProps) {
                     : undefined
                 }
                 onShortcut={(shortcut) => shortcutRef.current(shortcut)}
+                onShared={(status) => {
+                  applyCastStatus(status);
+                  openCastStage();
+                }}
               />
             ) : castStageOpen && cast?.running ? (
               <CastStage
@@ -1283,6 +1287,7 @@ function Studio(props: StudioProps) {
                 tutorName={tutorName}
                 onClose={handleCastStop}
                 onStop={handleCastStop}
+                onOpenLesson={openExplainer}
                 onToggleSight={updateCastSight}
                 onAskAboutScreen={(prompt?: string) => {
                   setFocus(false);

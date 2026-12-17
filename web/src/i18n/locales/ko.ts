@@ -210,6 +210,7 @@ export const ko: Messages = {
   'stage.versions': '버전 기록',
   'stage.pin': '고정',
   'stage.unpin': '고정 해제',
+  'stage.shareLive': '실시간 공유',
   'stage.export': '오프라인 .html 내보내기',
   'stage.restart': '수업 다시 시작',
   'stage.zoomOut': '축소',
