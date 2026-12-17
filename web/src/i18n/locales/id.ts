@@ -305,6 +305,8 @@ export const id: Messages = {
   'review.stuckNudge': 'Salah {n}× di sesi ini',
   'review.askTutorHook': 'Minta trik ingat ke {tutor}',
   'review.hookPrompt': 'Saya terus salah pada kartu ini ({n} kali di sesi ini).\n\nDepan: {front}\n\nBelakang: {back}\n\nBeri satu pengait ingatan singkat atau model mental agar mudah diingat.',
+  'review.hookHintPrompt': 'Saya terus salah pada kartu ini ({n} kali di sesi ini).\n\nDepan: {front}\n\nBeri satu pengait ingatan singkat atau petunjuk tanpa membocorkan jawabannya.',
+  'review.openLesson': 'Buka pelajaran',
   'review.drillMissed.one': 'Latih {n} konsep yang terlewat',
   'review.drillMissed.other': 'Latih {n} konsep yang terlewat',
 
@@ -333,6 +335,8 @@ export const id: Messages = {
   'graph.askPrompt': 'Bantu aku memahami “{title}” dan kaitannya dengan yang sudah kuketahui.',
   'graph.askTutor': 'Tanya {tutor}',
   'graph.node': '{title}, {subject}, penguasaan {value}%',
+  'graph.focusFrontier': 'Berikutnya: {title}',
+  'graph.allSubjects': 'Semua mata pelajaran',
 
   'airdrop.photo': 'Foto',
   'airdrop.pdf': 'PDF',
@@ -701,7 +705,8 @@ export const id: Messages = {
   'chat.queued': 'Antre: “{preview}”',
   'chat.cancelQueued': 'Batalkan pertanyaan lanjutan',
   'review.askTutor': 'Tanya {tutor}',
-  'review.askPrompt': 'Aku buntu di kartu ini.\n\nDepan: {front}\n\nBelakang: {back}\n\nBantu aku benar-benar memahaminya.',
+  'review.askPrompt': 'Aku mencoba mengingat kartu ini tanpa mengintip jawabannya.\n\nDepan: {front}\n\nBeri aku petunjuk Socratic tanpa membocorkan jawabannya.',
+  'review.askAttemptPrompt': 'Aku sedang mengerjakan kartu ini tanpa mengintip jawabannya.\n\nDepan: {front}\n\nUsahaku: {attempt}\n\nBeri petunjuk Socratic tentang apa yang sudah tepat atau terlewat tanpa membocorkan jawabannya.',
   'review.intervalSoon': '<1 h',
   'review.intervalDays': '{n} h',
   'review.intervalMonths': '{n} bln',

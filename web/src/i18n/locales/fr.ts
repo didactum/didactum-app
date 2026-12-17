@@ -305,6 +305,8 @@ export const fr: Messages = {
   'review.stuckNudge': 'Manquée {n}× dans cette séance',
   'review.askTutorHook': 'Demander un repère mnémotechnique à {tutor}',
   'review.hookPrompt': 'Je continue de manquer cette carte ({n} fois dans cette séance).\n\nRecto : {front}\n\nVerso : {back}\n\nDonnez-moi un repère mnémotechnique ou modèle mental bref pour la retenir.',
+  'review.hookHintPrompt': 'Je continue de manquer cette carte ({n} fois dans cette séance).\n\nRecto : {front}\n\nDonnez-moi un repère mnémotechnique ou indice bref sans dévoiler la réponse.',
+  'review.openLesson': 'Ouvrir la leçon',
   'review.drillMissed.one': 'Travailler {n} notion manquée',
   'review.drillMissed.other': 'Travailler {n} notions manquées',
 
@@ -333,6 +335,8 @@ export const fr: Messages = {
   'graph.askPrompt': 'Aide-moi à comprendre « {title} » et son lien avec ce que je sais déjà.',
   'graph.askTutor': 'Demander à {tutor}',
   'graph.node': '{title}, {subject}, maîtrise {value} %',
+  'graph.focusFrontier': 'Suivant : {title}',
+  'graph.allSubjects': 'Toutes les matières',
 
   'airdrop.photo': 'Photo',
   'airdrop.pdf': 'PDF',
@@ -701,7 +705,8 @@ export const fr: Messages = {
   'chat.queued': 'En attente : « {preview} »',
   'chat.cancelQueued': 'Annuler la question en attente',
   'review.askTutor': 'Demander à {tutor}',
-  'review.askPrompt': 'Je bloque sur cette fiche.\n\nRecto : {front}\n\nVerso : {back}\n\nAide-moi à vraiment la comprendre.',
+  'review.askPrompt': 'J’essaie de me rappeler cette fiche sans regarder la réponse.\n\nRecto : {front}\n\nDonne-moi un indice socratique sans dévoiler la réponse.',
+  'review.askAttemptPrompt': 'Je travaille sur cette fiche sans regarder la réponse.\n\nRecto : {front}\n\nMa tentative : {attempt}\n\nDonne-moi un indice socratique sur ce qui est juste ou manque sans dévoiler la réponse.',
   'review.intervalSoon': '<1 j',
   'review.intervalDays': '{n} j',
   'review.intervalMonths': '{n} mois',

@@ -307,6 +307,8 @@ export const ru: Messages = {
   'review.stuckNudge': 'Ошибок за сессию: {n}',
   'review.askTutorHook': 'Спросить {tutor} приём для запоминания',
   'review.hookPrompt': 'Я снова ошибаюсь в этой карточке ({n} раз за сессию).\n\nЛицевая сторона: {front}\n\nОбратная сторона: {back}\n\nДай короткий приём запоминания или наглядную модель.',
+  'review.hookHintPrompt': 'Я снова ошибаюсь в этой карточке ({n} раз за сессию).\n\nЛицевая сторона: {front}\n\nДай короткий приём запоминания или подсказку, не раскрывая ответ.',
+  'review.openLesson': 'Открыть урок',
   'review.drillMissed.one': 'Отработать {n} сложное понятие',
   'review.drillMissed.other': 'Отработать {n} сложных понятий',
 
@@ -335,6 +337,8 @@ export const ru: Messages = {
   'graph.askPrompt': 'Помоги понять «{title}» и как это связано с тем, что я уже знаю.',
   'graph.askTutor': 'Спросить {tutor}',
   'graph.node': '{title}, {subject}, освоение {value} %',
+  'graph.focusFrontier': 'Далее: {title}',
+  'graph.allSubjects': 'Все предметы',
 
   'airdrop.photo': 'Фото',
   'airdrop.pdf': 'PDF',
@@ -703,7 +707,8 @@ export const ru: Messages = {
   'chat.queued': 'В очереди: «{preview}»',
   'chat.cancelQueued': 'Отменить вопрос в очереди',
   'review.askTutor': 'Спросить {tutor}',
-  'review.askPrompt': 'Я застрял на этой карточке.\n\nЛицо: {front}\n\nОборот: {back}\n\nПомоги мне по-настоящему её понять.',
+  'review.askPrompt': 'Я пытаюсь вспомнить эту карточку, не подглядывая в ответ.\n\nЛицо: {front}\n\nДай сократическую подсказку, не раскрывая ответ.',
+  'review.askAttemptPrompt': 'Я работаю над этой карточкой, не подглядывая в ответ.\n\nЛицо: {front}\n\nМоя попытка: {attempt}\n\nДай сократическую подсказку о том, что верно или упущено, не раскрывая ответ.',
   'review.intervalSoon': '<1 дн.',
   'review.intervalDays': '{n} дн.',
   'review.intervalMonths': '{n} мес.',

@@ -305,6 +305,8 @@ export const de: Messages = {
   'review.stuckNudge': '{n}× in dieser Sitzung verfehlt',
   'review.askTutorHook': '{tutor} nach Eselsbrücke fragen',
   'review.hookPrompt': 'Ich verfehle diese Lernkarte immer wieder ({n} Mal in dieser Sitzung).\n\nVorderseite: {front}\n\nRückseite: {back}\n\nGib mir eine kurze Eselsbrücke oder ein klares Denkmodell dafür.',
+  'review.hookHintPrompt': 'Ich verfehle diese Lernkarte immer wieder ({n} Mal in dieser Sitzung).\n\nVorderseite: {front}\n\nGib mir eine kurze Eselsbrücke oder einen Hinweis, ohne die Antwort zu verraten.',
+  'review.openLesson': 'Lektion öffnen',
   'review.drillMissed.one': '{n} verfehlten Begriff üben',
   'review.drillMissed.other': '{n} verfehlte Begriffe üben',
 
@@ -333,6 +335,8 @@ export const de: Messages = {
   'graph.askPrompt': 'Hilf mir, „{title}“ zu verstehen und wie es mit meinem Wissen zusammenhängt.',
   'graph.askTutor': '{tutor} fragen',
   'graph.node': '{title}, {subject}, Beherrschung {value} %',
+  'graph.focusFrontier': 'Als Nächstes: {title}',
+  'graph.allSubjects': 'Alle Fächer',
 
   'airdrop.photo': 'Foto',
   'airdrop.pdf': 'PDF',
@@ -701,7 +705,8 @@ export const de: Messages = {
   'chat.queued': 'In der Warteschlange: „{preview}“',
   'chat.cancelQueued': 'Eingereihte Nachfrage abbrechen',
   'review.askTutor': '{tutor} fragen',
-  'review.askPrompt': 'Ich komme bei dieser Karteikarte nicht weiter.\n\nVorderseite: {front}\n\nRückseite: {back}\n\nHilf mir, sie wirklich zu verstehen.',
+  'review.askPrompt': 'Ich versuche, diese Lernkarte ohne Nachsehen zu erinnern.\n\nVorderseite: {front}\n\nGib mir einen sokratischen Hinweis, ohne die Antwort zu verraten.',
+  'review.askAttemptPrompt': 'Ich arbeite an dieser Lernkarte ohne Nachsehen.\n\nVorderseite: {front}\n\nMein Versuch: {attempt}\n\nGib mir einen sokratischen Hinweis dazu, was stimmt oder fehlt, ohne die Antwort zu verraten.',
   'review.intervalSoon': '<1 T',
   'review.intervalDays': '{n} T',
   'review.intervalMonths': '{n} Mon.',
