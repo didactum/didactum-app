@@ -39,9 +39,32 @@ fn attachment_dirs(dir: &Path) -> Vec<String> {
         .collect()
 }
 
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "didactum-{tag}-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[tokio::test]
 async fn delete_conversation_and_failed_ingests_leave_zero_attachment_dirs() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = TempDir::new("storage-reclaim");
     let state = state_in(tmp.path()).await;
     let att_dir = attachments_root(tmp.path(), &state.active_profile_id());
 
