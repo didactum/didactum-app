@@ -18,7 +18,7 @@ use tutor::{CreateExplainerRequest, TutorHost};
 const LESSON: &str = r#"<!doctype html><html><head><title>Tides</title></head><body>
 <didactum-deck><didactum-slide><h1>Tides</h1><aside data-notes><div>NOTE-SECRET</div></aside></didactum-slide>
 <didactum-slide><didactum-quiz><script type="application/json">[{"q":"What raises tides?","options":["Moon","Wind"],"answer":0,"explanation":"EXPLAIN-SECRET"}]</script></didactum-quiz>
-<didactum-solve data-answer="SOLVE-SECRET">How many a day?</didactum-solve></didactum-slide></didactum-deck>
+<didactum-solve data-answer="SOLVE-SECRET &#8212; caf&#xE9;&hellip;">How many a day?</didactum-solve></didactum-slide></didactum-deck>
 </body></html>"#;
 
 async fn open(port: u16, path: &str) -> TcpStream {
@@ -125,7 +125,7 @@ async fn followers_get_a_sealed_lesson_and_only_the_slide_position() {
     let quiz: Value = serde_json::from_slice(&STANDARD.decode(sealed).expect("base64")).expect("json");
     assert_eq!(quiz[0]["answer"], 0);
     assert_eq!(quiz[0]["explanation"], "EXPLAIN-SECRET");
-    assert!(page.contains(&format!("data-sealed=\"{}\"", STANDARD.encode("SOLVE-SECRET"))));
+    assert!(page.contains(&format!("data-sealed=\"{}\"", STANDARD.encode("SOLVE-SECRET — café…"))));
 
     let (code, copy) = get(port, &format!("/study?key={key}&download=1")).await;
     assert_eq!(code, 200);

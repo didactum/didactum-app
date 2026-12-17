@@ -3,7 +3,8 @@
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use protocol::markup::{
-    find_closing_raw_tag_positions, find_tag_end, parse_attrs, parse_start_tag, Attr,
+    comment_end, decode_entities, element_end, find_tag_end, is_void_element, parse_attrs,
+    parse_start_tag, raw_element_bounds, Attr,
 };
 use protocol::quiz::{normalize_question, quiz_items, QuizQuestion};
 use serde::{Deserialize, Serialize};
@@ -39,11 +40,6 @@ pub struct CastStudyStatus {
     pub url: String,
     pub qr_svg: String,
 }
-
-/// Elements that never have a closing tag.
-const VOID: &[&str] = &[
-    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr",
-];
 
 /// Puts answers back before the kit mounts, so they are never readable in the page's source.
 const UNSEAL: &str = r#"<script data-didactum-unseal>
@@ -106,14 +102,13 @@ pub fn seal_lesson(html: &str) -> String {
         let kit = name.starts_with("didactum-");
 
         if matches!(name.as_str(), "script" | "style") {
-            let end = find_closing_raw_tag_positions(html, tag_end, &name).map_or(html.len(), |(_, e)| e);
+            let end = raw_element_bounds(html, tag_end, &name).1;
             if !has(&attrs, "data-notes") {
                 out.push_str(&html[start..end]);
             }
             i = end;
         } else if name == "didactum-quiz" {
-            let (content_end, end) = find_closing_raw_tag_positions(html, tag_end, &name)
-                .unwrap_or((html.len(), html.len()));
+            let (content_end, end) = raw_element_bounds(html, tag_end, &name);
             let sealed = seal_quiz(&attrs, &html[tag_end..content_end]);
             attrs.retain(|a| !["data-questions", "questions"].iter().any(|q| a.name.eq_ignore_ascii_case(q)));
             push_start_tag(&mut out, &name, &attrs);
@@ -122,7 +117,7 @@ pub fn seal_lesson(html: &str) -> String {
             ));
             i = end;
         } else if has(&attrs, "data-notes") && !kit {
-            i = if self_closing || VOID.contains(&name.as_str()) {
+            i = if self_closing || is_void_element(&name) {
                 tag_end
             } else {
                 element_end(html, tag_end, &name)
@@ -130,7 +125,7 @@ pub fn seal_lesson(html: &str) -> String {
         } else if kit && (has(&attrs, "data-answer") || has(&attrs, "data-notes")) {
             for attr in &mut attrs {
                 if attr.name.eq_ignore_ascii_case("data-answer") {
-                    let answer = protocol::markup::decode_entities(attr.value.as_deref().unwrap_or(""));
+                    let answer = decode_entities(attr.value.as_deref().unwrap_or(""));
                     attr.name = "data-sealed".to_string();
                     attr.value = Some(STANDARD.encode(answer));
                 }
@@ -170,46 +165,6 @@ fn push_start_tag(out: &mut String, name: &str, attrs: &[Attr]) {
         }
     }
     out.push('>');
-}
-
-fn comment_end(html: &str, start: usize) -> usize {
-    html[start + 4..].find("-->").map_or(html.len(), |e| start + 4 + e + 3)
-}
-
-/// The end of the element opened just before `from`, counting nested elements of the same name.
-/// An unclosed element gives up only the text up to the next tag.
-fn element_end(html: &str, from: usize, name: &str) -> usize {
-    let mut depth = 1usize;
-    let mut i = from;
-    while let Some(offset) = html[i..].find('<') {
-        let start = i + offset;
-        if html[start..].starts_with("<!--") {
-            i = comment_end(html, start);
-            continue;
-        }
-        let tag_end = find_tag_end(html, start);
-        let tag = &html[start..tag_end];
-        if let Some(closing) = tag.strip_prefix("</") {
-            let closed = closing.trim_end_matches('>').trim();
-            if closed.eq_ignore_ascii_case(name) {
-                depth -= 1;
-                if depth == 0 {
-                    return tag_end;
-                }
-            }
-        } else if let Some((inner, _, self_closing)) = parse_start_tag(tag) {
-            let inner = inner.to_ascii_lowercase();
-            if matches!(inner.as_str(), "script" | "style") {
-                i = find_closing_raw_tag_positions(html, tag_end, &inner).map_or(html.len(), |(_, e)| e);
-                continue;
-            }
-            if inner == name && !self_closing {
-                depth += 1;
-            }
-        }
-        i = tag_end;
-    }
-    html[from..].find('<').map_or(html.len(), |o| from + o)
 }
 
 /// Adds the unsealing script to an exported page, ahead of the kit.
