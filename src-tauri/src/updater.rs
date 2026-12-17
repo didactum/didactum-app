@@ -1110,6 +1110,32 @@ fn integrity(message: String) -> ApiError {
     ApiError::new(ErrorCode::Conflict, message)
 }
 
+/// Remove the staging folders beside `app` that earlier updates left behind.
+fn prune_staging(app: &Path) {
+    let Some((parent, name)) = app.parent().zip(app.file_name().and_then(OsStr::to_str)) else {
+        return;
+    };
+    let prefix = format!(".{name}.new-");
+    for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            if let Err(error) = std::fs::remove_dir_all(entry.path()) {
+                tracing::warn!(%error, "could not clear an old staged build");
+            }
+        }
+    }
+}
+
+/// Keep `latest` and remove every other downloaded installer in `folder`.
+fn prune_installers(folder: &Path, latest: &Path) {
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("Didactum-") && name.ends_with("-Installer.dmg") && entry.path() != latest {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Fetch, verify and unpack `manifest` beside `app`. Nothing outside the staging
 /// folder changes, and a failure removes the staging folder.
 pub async fn stage(
@@ -1133,6 +1159,7 @@ pub async fn stage(
         return Err(ApiError::bad_request("invalid version in update manifest"));
     }
     let staging = parent.join(format!(".{app_name}.new-{version}"));
+    prune_staging(app);
     remove_dir(&staging).await?;
     tokio::fs::create_dir_all(&staging)
         .await
@@ -1294,6 +1321,7 @@ async fn fetch_installer(
     let installer = folder.join(format!("Didactum-{version}-Installer.dmg"));
     let matches = |digest: &str| digest.eq_ignore_ascii_case(expected);
     if sha256_file(&installer).await.is_ok_and(|(digest, _)| matches(&digest)) {
+        prune_installers(folder, &installer);
         return Ok(installer);
     }
     match resolve_relative(&source.manifest, url)? {
@@ -1312,6 +1340,7 @@ async fn fetch_installer(
         let _ = tokio::fs::remove_file(&installer).await;
         return Err(integrity("the disk image does not match its published SHA-256".into()));
     }
+    prune_installers(folder, &installer);
     Ok(installer)
 }
 
@@ -1948,6 +1977,10 @@ impl Updater {
             .check_locked(setting, offline, current_native_version)
             .await?
         else {
+            // Nothing is staged or on offer: an earlier attempt's folder is dead weight.
+            if let Ok(app) = locate_app(exe) {
+                prune_staging(&app);
+            }
             return Ok(None);
         };
 
@@ -2353,6 +2386,33 @@ mod tests {
         let mislabelled = Manifest { version: "98.0.0".into(), ..manifest };
         let error = stage(&source, &mislabelled, true, &app, &stub_tools(&root.0, true), &trust).await.unwrap_err();
         assert!(error.message.contains("99.0.0"), "{}", error.message);
+    }
+
+    #[tokio::test]
+    async fn older_staged_builds_and_installers_are_pruned() {
+        let root = TestDir::new();
+        let (dist, _) = dist_folder(&root.0, "99.0.0");
+        let app = root.0.join("Applications/Didactum.app");
+        fake_app(&app, current_version(), "#!/bin/sh\nexit 0\n");
+        let old_staging = root.0.join("Applications/.Didactum.app.new-98.0.0");
+        std::fs::create_dir_all(&old_staging).unwrap();
+        let source = folder_source(&dist);
+        let trust = local_trust();
+        let manifest = read_manifest(&source, true, Channel::Stable, &trust).await.unwrap();
+        stage(&source, &manifest, true, &app, &stub_tools(&root.0, true), &trust).await.unwrap();
+        assert!(!old_staging.exists());
+        assert!(app.is_dir());
+
+        let folder = root.0.join("updates");
+        std::fs::create_dir_all(&folder).unwrap();
+        let old_installer = folder.join("Didactum-98.0.0-Installer.dmg");
+        std::fs::write(&old_installer, "old").unwrap();
+        std::fs::write(folder.join("notes.txt"), "keep").unwrap();
+        std::fs::write(dist.join("Didactum-Installer.dmg"), "disk image").unwrap();
+        let manifest = Manifest { dmg_sha256: Some(hex::encode(Sha256::digest("disk image"))), ..manifest };
+        let installer = fetch_installer(&source, &manifest, true, &folder).await.unwrap();
+        assert!(installer.is_file() && folder.join("notes.txt").is_file());
+        assert!(!old_installer.exists());
     }
 
     #[tokio::test]

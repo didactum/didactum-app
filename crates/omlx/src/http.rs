@@ -14,7 +14,7 @@ use hyper::body::{Bytes, Incoming};
 use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::rustls::crypto::hash::{Context as HashContext, Hash};
@@ -627,6 +627,23 @@ pub(crate) async fn download_with_retry_policy(
     .await
 }
 
+fn hash_partial(part: &Path, mut hasher: Sha256) -> Result<(Sha256, u64)> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(part).map_err(OmlxError::io("open partial download"))?;
+    let mut buffer = vec![0u8; 1 << 20];
+    let mut done = 0u64;
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(OmlxError::io("read partial download"))?;
+        if read == 0 {
+            return Ok((hasher, done));
+        }
+        hasher.update(&buffer[..read]);
+        done += read as u64;
+    }
+}
+
 /// One try: resume the `.part` file, then verify it whole.
 async fn download_once(
     url: &str,
@@ -643,23 +660,13 @@ async fn download_once(
     let mut done = 0u64;
 
     // Re-hash what an earlier attempt left, so a resumed file is verified whole.
+    // Gigabytes of hashing stay off the async workers.
     let existing = tokio::fs::metadata(&part).await.map(|m| m.len()).ok();
     if existing.is_some_and(|len| size.is_some_and(|total| len <= total)) {
-        let mut file = tokio::fs::File::open(&part)
+        let path = part.clone();
+        (hasher, done) = tokio::task::spawn_blocking(move || hash_partial(&path, hasher))
             .await
-            .map_err(OmlxError::io("open partial download"))?;
-        let mut buffer = vec![0u8; 1 << 20];
-        loop {
-            let read = file
-                .read(&mut buffer)
-                .await
-                .map_err(OmlxError::io("read partial download"))?;
-            if read == 0 {
-                break;
-            }
-            hasher.update(&buffer[..read]);
-            done += read as u64;
-        }
+            .map_err(|e| OmlxError::Internal(format!("hash partial download: {e}")))??;
     }
 
     if size != Some(done) || done == 0 {

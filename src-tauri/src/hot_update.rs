@@ -265,6 +265,8 @@ impl HotBundleManager {
         runtime_slot: &RuntimeAssetsSlot,
     ) -> HotStartupOutcome {
         let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        // Nothing is staging this early, so half-written folders are leftovers too.
+        self.prune_staged_locked(None, true);
         let Some(pointer) = self.read_active_pointer_locked() else {
             content::write_runtime_override(runtime_slot, None);
             let _ = std::fs::remove_file(self.pending_boot_path());
@@ -338,6 +340,28 @@ impl HotBundleManager {
                     reason: "corrupt_bundle".into(),
                 }
             }
+        }
+    }
+
+    /// Keep the active bundle and one other (`previous` when named, else the newest).
+    fn prune_staged_locked(&self, previous: Option<&str>, temporary: bool) {
+        let active = self.read_active_pointer_locked().map(|p| p.bundle_dir);
+        let mut spare = Vec::new();
+        for entry in std::fs::read_dir(self.staged_root()).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with(".tmp-") {
+                if temporary {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            } else if active.as_deref() != Some(name.as_str()) {
+                let modified = entry.metadata().and_then(|m| m.modified()).ok();
+                spare.push((previous == Some(name.as_str()), modified, entry.path()));
+            }
+        }
+        spare.sort();
+        spare.pop();
+        for (_, _, path) in spare {
+            let _ = std::fs::remove_dir_all(path);
         }
     }
 
@@ -548,6 +572,7 @@ impl HotBundleManager {
             attempts: 0,
         };
         write_json_atomic(&self.pending_boot_path(), &pending)?;
+        let previous = self.read_active_pointer_locked().map(|p| p.bundle_dir);
 
         let pointer = ActiveHotPointer {
             version: staged.version.clone(),
@@ -563,6 +588,7 @@ impl HotBundleManager {
         write_json_atomic(&self.active_pointer_path(), &pointer)?;
 
         content::write_runtime_override(runtime_slot, Some(override_assets));
+        self.prune_staged_locked(previous.as_deref(), false);
 
         Ok(ActivatedHotBundle {
             version: staged.version.clone(),
