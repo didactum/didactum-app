@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -455,6 +455,10 @@ pub struct AppState {
     pub vision_cache: Mutex<VisionCache>,
     /// One gate per attachment id so concurrent turns share a single OCR/PDF extraction.
     pub attachment_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Blob IDs currently in-flight inside `store_attachment_record`, protected from orphan sweeps.
+    in_flight_attachments: Mutex<HashMap<String, usize>>,
+    /// Cache directory holding `Didactum-<version>.dmg` share images when configured.
+    share_cache_dir: Mutex<Option<PathBuf>>,
     showing_tokens: Mutex<HashMap<String, Vec<String>>>,
     /// Files announced to the UI; touched only by the AirDrop watcher and `ingest_airdrop_file`.
     pub airdrop: Arc<AirDropInbox>,
@@ -705,6 +709,8 @@ impl AppState {
             turn_started: tokio::sync::watch::Sender::new(0),
             vision_cache: Mutex::new(VisionCache::default()),
             attachment_gates: Mutex::new(HashMap::new()),
+            in_flight_attachments: Mutex::new(HashMap::new()),
+            share_cache_dir: Mutex::new(None),
             showing_tokens: Mutex::new(HashMap::new()),
             airdrop: Arc::new(AirDropInbox::default()),
             airdrop_watcher: Mutex::new(None),
@@ -917,6 +923,81 @@ impl AppState {
     /// The active learner's explainers and attachments.
     pub fn blobs(&self) -> Arc<BlobStore> {
         self.profiles.active().blobs
+    }
+
+    /// Configures the cache directory holding `Didactum-<version>.dmg` share images.
+    pub fn set_share_cache_dir(&self, dir: PathBuf) {
+        *self
+            .share_cache_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(dir);
+    }
+
+    pub fn share_cache_dir(&self) -> Option<PathBuf> {
+        self.share_cache_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Marks `blob_id` as currently ingesting so concurrent orphan sweeps do not prune it.
+    pub(crate) fn mark_attachment_in_flight(&self, blob_id: &str) -> InFlightAttachmentGuard<'_> {
+        let mut guard = self
+            .in_flight_attachments
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard.entry(blob_id.to_string()).or_insert(0) += 1;
+        InFlightAttachmentGuard {
+            state: self,
+            blob_id: blob_id.to_string(),
+        }
+    }
+
+    /// Runs a bounded orphan sweep for the currently active profile, pruning unreferenced
+    /// attachment directories, `.tmp-*`/`.trash-*` leftovers, and superseded share DMGs.
+    pub async fn sweep_active_profile_orphans(&self) -> Result<content::PruneReport, ApiError> {
+        const ORPHAN_SWEEP_MAX_ENTRIES: usize = 256;
+        let profile = self.profiles.active();
+        let in_flight: HashSet<String> = self
+            .in_flight_attachments
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect();
+        let share_cache = self.share_cache_dir();
+        let version = crate::updater::current_version().to_string();
+
+        tokio::task::spawn_blocking(move || {
+            let paths = profile.db.list_attachment_storage_paths()?;
+            let referenced: HashSet<String> = paths
+                .iter()
+                .filter_map(|p| attachment_blob_id(p).map(str::to_string))
+                .collect();
+            let report = profile
+                .blobs
+                .prune_orphans(&referenced, &in_flight, ORPHAN_SWEEP_MAX_ENTRIES)
+                .map_err(content_error_to_api)?;
+            if let Some(cache_dir) = share_cache {
+                crate::airdrop::prune_share_dmg_cache(&cache_dir, &version);
+            }
+            Ok(report)
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("orphan sweep task failed: {e}")))?
+    }
+
+    /// Schedules a non-blocking bounded orphan sweep on the active Tokio runtime.
+    pub fn schedule_orphan_sweep(self: &Arc<Self>) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let state = Arc::clone(self);
+        handle.spawn(async move {
+            if let Err(err) = state.sweep_active_profile_orphans().await {
+                tracing::warn!(error = %err, "orphan sweep failed");
+            }
+        });
     }
 
     /// Settings are machine-wide except the learner's own (`theme`, `skin`, `learner_profile`).
@@ -1280,6 +1361,36 @@ impl AppState {
             handle.shutdown().await;
         }
     }
+}
+
+pub(crate) struct InFlightAttachmentGuard<'a> {
+    state: &'a AppState,
+    blob_id: String,
+}
+
+impl Drop for InFlightAttachmentGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .state
+            .in_flight_attachments
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = guard.get_mut(&self.blob_id) {
+            if *count <= 1 {
+                guard.remove(&self.blob_id);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+/// Extracts `<blob_id>` from `"attachments/<blob_id>/<filename>"`.
+pub(crate) fn attachment_blob_id(storage_path: &str) -> Option<&str> {
+    storage_path
+        .strip_prefix("attachments/")
+        .and_then(|rest| rest.split('/').next())
+        .filter(|id| !id.is_empty())
 }
 
 pub fn content_error_to_api(err: ContentError) -> ApiError {

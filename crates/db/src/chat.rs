@@ -155,9 +155,18 @@ impl DidactumDb {
         self.read(|conn| load_conversation(conn, id))
     }
 
-    /// Deletes a conversation and cleans up `messages_fts` and `attachments_fts`.
-    pub fn delete_conversation(&self, id: &str) -> Result<(), DbError> {
+    /// Deletes a conversation, cleans up `messages_fts` and `attachments_fts`,
+    /// and returns the `storage_path` of every deleted attachment row.
+    pub fn delete_conversation(&self, id: &str) -> Result<Vec<String>, DbError> {
         self.write_tx(|tx| {
+            let mut stmt = tx.prepare(
+                "SELECT storage_path FROM attachments WHERE conversation_id = ?1",
+            )?;
+            let storage_paths = stmt
+                .query_map(params![id], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+
             tx.execute(
                 "DELETE FROM messages_fts WHERE conversation_id = ?1",
                 params![id],
@@ -170,7 +179,7 @@ impl DidactumDb {
             if deleted == 0 {
                 return Err(DbError::NotFound(format!("conversation '{id}' not found")));
             }
-            Ok(())
+            Ok(storage_paths)
         })
     }
 
@@ -353,6 +362,17 @@ impl DidactumDb {
     /// Fetches an attachment record by ID.
     pub fn get_attachment(&self, id: &str) -> Result<AttachmentRecord, DbError> {
         self.read(|conn| load_attachment(conn, id))
+    }
+
+    /// Lists all stored attachment `storage_path` values for orphan blob reconciliation.
+    pub fn list_attachment_storage_paths(&self) -> Result<Vec<String>, DbError> {
+        self.read(|conn| {
+            let mut stmt = conn.prepare("SELECT storage_path FROM attachments")?;
+            let paths = stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(paths)
+        })
     }
 
     /// Links existing attachments to `message_id` and syncs `attachments_fts.conversation_id`.

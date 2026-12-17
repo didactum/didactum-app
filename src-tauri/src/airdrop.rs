@@ -709,6 +709,7 @@ pub fn build_share_dmg(app: &Path, cache_dir: &Path, version: &str) -> Result<Pa
     let stamp_path = cache_dir.join(format!("Didactum-{version}.stamp"));
     let stamp = format!("{version}:{bundle_mtime}");
     if dmg.is_file() && std::fs::read_to_string(&stamp_path).is_ok_and(|s| s == stamp) {
+        prune_share_dmg_cache(cache_dir, version);
         return Ok(dmg);
     }
 
@@ -733,7 +734,37 @@ pub fn build_share_dmg(app: &Path, cache_dir: &Path, version: &str) -> Result<Pa
     let _ = std::fs::remove_dir_all(&staging);
     built?;
     std::fs::write(&stamp_path, stamp).map_err(|e| format!("{}: {e}", stamp_path.display()))?;
+    prune_share_dmg_cache(cache_dir, version);
     Ok(dmg)
+}
+
+/// Removes superseded `Didactum-<old>.dmg` and `Didactum-<old>.stamp` share caches
+/// while leaving `current_version` and updater `Didactum-*-Installer.dmg` files intact.
+pub fn prune_share_dmg_cache(cache_dir: &Path, current_version: &str) -> usize {
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return 0;
+    };
+    let current_dmg = format!("Didactum-{current_version}.dmg");
+    let current_stamp = format!("Didactum-{current_version}.stamp");
+    let mut removed = 0;
+    for entry in entries.flatten().take(256) {
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let old_dmg = name.starts_with("Didactum-")
+            && name.ends_with(".dmg")
+            && !name.ends_with("-Installer.dmg")
+            && *name != current_dmg;
+        let old_stamp = name.starts_with("Didactum-")
+            && name.ends_with(".stamp")
+            && *name != current_stamp;
+        if (old_dmg || old_stamp) && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 #[cfg(test)]
@@ -777,6 +808,28 @@ mod tests {
         assert!(scanner.fresh(&[item("new.pdf", 7)]).is_empty(), "rejected, unchanged");
         let changed = Listed { stamp: Stamp { mtime_ns: 2, size: 11 }, ..item("new.pdf", 7) };
         assert_eq!(scanner.fresh(&[changed]).len(), 1, "rejected, then rewritten");
+    }
+
+    #[test]
+    fn prune_share_dmg_cache_removes_superseded_dmgs_only() {
+        let dir = std::env::temp_dir().join(format!("didactum-dmg-prune-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Didactum-0.4.5.dmg"), b"old").unwrap();
+        std::fs::write(dir.join("Didactum-0.4.5.stamp"), b"0.4.5:1").unwrap();
+        std::fs::write(dir.join("Didactum-0.4.6.dmg"), b"cur").unwrap();
+        std::fs::write(dir.join("Didactum-0.4.6.stamp"), b"0.4.6:2").unwrap();
+        std::fs::write(dir.join("Didactum-0.4.5-Installer.dmg"), b"inst").unwrap();
+        std::fs::write(dir.join("notes.txt"), b"keep").unwrap();
+
+        let removed = prune_share_dmg_cache(&dir, "0.4.6");
+        assert_eq!(removed, 2);
+        assert!(!dir.join("Didactum-0.4.5.dmg").exists());
+        assert!(!dir.join("Didactum-0.4.5.stamp").exists());
+        assert!(dir.join("Didactum-0.4.6.dmg").exists());
+        assert!(dir.join("Didactum-0.4.6.stamp").exists());
+        assert!(dir.join("Didactum-0.4.5-Installer.dmg").exists());
+        assert!(dir.join("notes.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

@@ -1810,6 +1810,7 @@ async fn cmd_profiles_create(state: &Arc<AppState>, args: Value) -> Result<Value
 
 async fn cmd_profiles_switch(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let profile = state.switch_profile(req_str(&args, "id")?)?;
+    state.schedule_orphan_sweep();
     state
         .cast
         .set_display_name(&cast_display_name_for_profile(&profile.name))
@@ -1843,6 +1844,7 @@ async fn cmd_profiles_delete(state: &Arc<AppState>, args: Value) -> Result<Value
     let prev_active = state.active_profile_id();
     let profiles = state.delete_profile(req_str(&args, "id")?)?;
     if profiles.active_profile_id != prev_active {
+        state.schedule_orphan_sweep();
         state
             .cast
             .set_display_name(&active_cast_display_name(state))
@@ -2664,7 +2666,19 @@ fn cmd_delete_conversation(state: &Arc<AppState>, args: Value) -> Result<Value, 
     if let Some(token) = cancelled {
         token.cancel();
     }
-    state.db().delete_conversation(id)?;
+    let profile = state.profiles.active();
+    let storage_paths = profile.db.delete_conversation(id)?;
+    for path in storage_paths {
+        if let Some(blob_id) = crate::state::attachment_blob_id(&path) {
+            if let Err(err) = profile.blobs.delete_attachment(blob_id) {
+                tracing::warn!(
+                    blob_id,
+                    error = %err,
+                    "failed to remove attachment blob after conversation deletion"
+                );
+            }
+        }
+    }
     Ok(json!({ "ok": true }))
 }
 
@@ -2736,13 +2750,15 @@ pub(crate) async fn store_attachment_record(
     raw_bytes: Vec<u8>,
 ) -> Result<protocol::AttachmentRecord, ApiError> {
     let blob_id = uuid::Uuid::new_v4().to_string();
-    let blobs = state.blobs();
+    let profile = state.profiles.active();
+    let _in_flight = state.mark_attachment_in_flight(&blob_id);
+    let blobs_for_write = Arc::clone(&profile.blobs);
     let blob_id_clone = blob_id.clone();
     let fname_for_blob = safe_filename.clone();
     let bytes_for_blob = raw_bytes.clone();
 
     tokio::task::spawn_blocking(move || {
-        blobs.write_attachment(&blob_id_clone, &fname_for_blob, &bytes_for_blob)
+        blobs_for_write.write_attachment(&blob_id_clone, &fname_for_blob, &bytes_for_blob)
     })
     .await
     .map_err(|e| ApiError::internal(format!("attachment write task failed: {e}")))?
@@ -2750,16 +2766,27 @@ pub(crate) async fn store_attachment_record(
 
     let fname_for_proc = safe_filename.clone();
     let mime_for_proc = mime_type.clone();
-    let (processed, pages) = tokio::task::spawn_blocking(move || {
+    let proc_res = tokio::task::spawn_blocking(move || {
         tutor::process_attachment_pages(&fname_for_proc, &mime_for_proc, &raw_bytes)
     })
-    .await
-    .map_err(|e| ApiError::internal(format!("attachment processing task failed: {e}")))?
-    .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    .await;
+    let (processed, pages) = match proc_res {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e)) => {
+            rollback_attachment_blob(&profile.blobs, &blob_id).await;
+            return Err(ApiError::bad_request(e.to_string()));
+        }
+        Err(e) => {
+            rollback_attachment_blob(&profile.blobs, &blob_id).await;
+            return Err(ApiError::internal(format!(
+                "attachment processing task failed: {e}"
+            )));
+        }
+    };
 
     let storage_path = format!("attachments/{blob_id}/{safe_filename}");
     let record_name = safe_filename.clone();
-    let record = state.db().save_attachment(SaveAttachmentInput {
+    let record = match profile.db.save_attachment(SaveAttachmentInput {
         conversation_id,
         message_id: None,
         filename: safe_filename,
@@ -2769,7 +2796,13 @@ pub(crate) async fn store_attachment_record(
         storage_path,
         extracted_text: processed.extracted_text,
         page_count: processed.page_count,
-    })?;
+    }) {
+        Ok(record) => record,
+        Err(e) => {
+            rollback_attachment_blob(&profile.blobs, &blob_id).await;
+            return Err(e.into());
+        }
+    };
 
     // A PDF read in full keeps its page text for the Stage, so opening it parses nothing again.
     if !pages.is_empty() {
@@ -2785,6 +2818,17 @@ pub(crate) async fn store_attachment_record(
     }
 
     Ok(record)
+}
+
+async fn rollback_attachment_blob(blobs: &Arc<content::BlobStore>, blob_id: &str) {
+    let blobs = Arc::clone(blobs);
+    let blob_id = blob_id.to_string();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Err(err) = blobs.delete_attachment(&blob_id) {
+            tracing::warn!(blob_id, error = %err, "failed to roll back attachment blob");
+        }
+    })
+    .await;
 }
 
 /// Opens a stored file on the Stage: the text of each page, and where its page images are served.
@@ -5347,9 +5391,12 @@ pub async fn share_app_via_airdrop(
             ));
         }
         let bundle = crate::airdrop::running_app_bundle().map_err(ApiError::unavailable)?;
-        let cache = dirs::cache_dir()
-            .ok_or_else(|| ApiError::internal("no Caches folder"))?
-            .join("didactum");
+        let cache = match state.share_cache_dir() {
+            Some(dir) => dir,
+            None => dirs::cache_dir()
+                .ok_or_else(|| ApiError::internal("no Caches folder"))?
+                .join("didactum"),
+        };
         let version = app.package_info().version.to_string();
         let dmg = tokio::task::spawn_blocking(move || {
             crate::airdrop::build_share_dmg(&bundle, &cache, &version)

@@ -1,4 +1,5 @@
-use std::os::unix::fs::symlink;
+use std::collections::HashSet;
+use std::os::unix::fs::{symlink, PermissionsExt};
 
 use content::{BlobStore, ContentError};
 use protocol::constants::limits;
@@ -56,6 +57,13 @@ fn versions_and_attachments_round_trip_and_delete() {
         store.read_attachment("att1", "notes.txt").unwrap().bytes,
         b"two"
     );
+    store.delete_attachment("att1").unwrap();
+    store.delete_attachment("att1").unwrap();
+    assert!(matches!(
+        store.read_attachment("att1", "notes.txt"),
+        Err(ContentError::NotFound(_))
+    ));
+    assert!(!tmp.path().join("store/attachments/att1").exists());
 
     store.delete_explainer("exp1").unwrap();
     store.delete_explainer("exp1").unwrap();
@@ -163,6 +171,7 @@ fn traversal_limits_and_disk_guard_are_enforced() {
     }
     for id in ["..", "a/b", ".hidden", ""] {
         assert!(bad(store.delete_explainer(id)), "id {id:?}");
+        assert!(bad(store.delete_attachment(id)), "att id {id:?}");
         assert!(bad(store.write_attachment(id, "f", b"x").map(drop)));
     }
     assert!(bad(store.write_attachment("att", "a/b", b"x").map(drop)));
@@ -198,4 +207,67 @@ fn traversal_limits_and_disk_guard_are_enforced() {
         full.write_explainer_files("exp1", 1, &[file("index.html", "x")]),
         Err(ContentError::StorageUnavailable(_))
     ));
+}
+
+#[test]
+fn list_explainer_files_uses_metadata_without_reading_full_payloads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = open(&tmp);
+    store
+        .write_explainer_files("exp1", 1, &[file("index.html", "<p>hi</p>")])
+        .unwrap();
+
+    // A 128 MiB sparse file with mode 000 proves list_explainer_files neither opens nor hashes payloads.
+    let big_path = tmp.path().join("store/explainers/exp1/v1/video.bin");
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&big_path)
+        .unwrap();
+    f.set_len(limits::FILE_BYTES).unwrap();
+    drop(f);
+    std::fs::set_permissions(&big_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let listed = store.list_explainer_files("exp1", 1).unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].path, "index.html");
+    assert_eq!(listed[1].path, "video.bin");
+    assert_eq!(listed[1].byte_size, limits::FILE_BYTES);
+    assert_eq!(listed[1].content_type, "application/octet-stream");
+}
+
+#[test]
+fn prune_orphans_reclaims_unreferenced_attachments_and_temp_leftovers_bounded() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = open(&tmp);
+    store.write_attachment("keep", "a.txt", b"keep").unwrap();
+    store.write_attachment("inflight", "b.txt", b"busy").unwrap();
+    store.write_attachment("orphan1", "c.txt", b"gone").unwrap();
+    store.write_attachment("orphan2", "d.txt", b"gone").unwrap();
+    store
+        .write_explainer_files("exp1", 1, &[file("index.html", "<p>ok</p>")])
+        .unwrap();
+
+    let root = tmp.path().join("store");
+    std::fs::write(root.join("attachments/keep/.tmp-stale"), b"tmp").unwrap();
+    std::fs::create_dir_all(root.join("explainers/exp1/.tmp-crash")).unwrap();
+    std::fs::create_dir_all(root.join("explainers/exp1/.trash-old")).unwrap();
+
+    let referenced = HashSet::from(["keep".to_string()]);
+    let in_flight = HashSet::from(["inflight".to_string()]);
+
+    let capped = store.prune_orphans(&referenced, &in_flight, 2).unwrap();
+    assert!(capped.inspected <= 2);
+
+    let full = store.prune_orphans(&referenced, &in_flight, 64).unwrap();
+    assert!(full.removed_attachments + capped.removed_attachments >= 2);
+    assert!(!root.join("attachments/orphan1").exists());
+    assert!(!root.join("attachments/orphan2").exists());
+    assert!(!root.join("attachments/keep/.tmp-stale").exists());
+    assert!(!root.join("explainers/exp1/.tmp-crash").exists());
+    assert!(!root.join("explainers/exp1/.trash-old").exists());
+    assert!(root.join("attachments/keep/a.txt").exists());
+    assert!(root.join("attachments/inflight/b.txt").exists());
+    assert!(root.join("explainers/exp1/v1/index.html").exists());
 }

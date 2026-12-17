@@ -569,8 +569,14 @@ fn conversations_messages_attachments_settings_and_fts_cleanup() {
     db.set_setting("theme", &json!("forest")).expect("set setting");
     assert_eq!(db.get_setting("theme").unwrap(), Some(json!("forest")));
 
-    // Delete conversation cleans up messages_fts & attachments_fts.
-    db.delete_conversation(&conv.id).expect("delete conv");
+    // Delete conversation cleans up messages_fts, attachments_fts, and returns attachment storage paths.
+    assert_eq!(
+        db.list_attachment_storage_paths().unwrap(),
+        vec!["blobs/carnot-notes.pdf"]
+    );
+    let deleted_paths = db.delete_conversation(&conv.id).expect("delete conv");
+    assert_eq!(deleted_paths, vec!["blobs/carnot-notes.pdf"]);
+    assert!(db.list_attachment_storage_paths().unwrap().is_empty());
     assert!(db
         .search(&SearchQuery {
             q: "Carnot".to_string(),
