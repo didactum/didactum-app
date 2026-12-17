@@ -18,26 +18,7 @@ fn corrupt(what: &str) -> TutorError {
 
 /// Reads one entry, inflating at most `budget` bytes; a larger entry is refused.
 fn read_entry(bytes: &[u8], entry: &Entry, budget: u64) -> Result<Vec<u8>, TutorError> {
-    let local = usize::try_from(entry.local_offset)
-        .ok()
-        .and_then(|at| bytes.get(at..))
-        .ok_or_else(|| corrupt("bad local file header"))?;
-    let data = zip::entry_data(local, entry).map_err(corrupt)?;
-    let too_big = || {
-        TutorError::InvalidInput(format!(
-            "document expands past the {} MiB limit",
-            MAX_DOCX_INFLATED_BYTES / (1024 * 1024)
-        ))
-    };
-    if entry.inflated > budget {
-        return Err(too_big());
-    }
-    let out = zip::inflate(entry.method, data, budget)
-        .map_err(|e| corrupt(&format!("{e} in {}", entry.name)))?;
-    if out.len() as u64 > budget {
-        return Err(too_big());
-    }
-    Ok(out)
+    zip::read_entry_bounded(bytes, entry, budget, MAX_DOCX_INFLATED_BYTES, "docx")
 }
 
 /// Appends the readable text of one WordprocessingML part.
@@ -94,12 +75,7 @@ fn append_part_text(xml: &str, out: &mut String) -> Result<(), TutorError> {
 /// lines and table cells separated by tabs. Never inflates more than
 /// [`MAX_DOCX_INFLATED_BYTES`] in total.
 pub fn extract_docx_text(bytes: &[u8]) -> Result<String, TutorError> {
-    if !bytes.starts_with(b"PK\x03\x04") {
-        return Err(corrupt("missing ZIP signature"));
-    }
-    let end = zip::end_record(bytes).map_err(corrupt)?;
-    let cdir = bytes.get(end.offset as usize..).unwrap_or_default();
-    let entries = zip::central_directory(cdir, end.count).map_err(corrupt)?;
+    let entries = zip::open_entries(bytes, "docx")?;
     let wanted = |name: &str| {
         name == MAIN_PART
             || name == "word/footnotes.xml"
@@ -126,22 +102,7 @@ pub fn extract_docx_text(bytes: &[u8]) -> Result<String, TutorError> {
         text.push('\n');
     }
 
-    // Collapse the blank runs empty paragraphs leave behind.
-    let mut clean = String::with_capacity(text.len());
-    let mut blank = 0;
-    for line in text.lines().map(str::trim_end) {
-        if line.trim().is_empty() {
-            blank += 1;
-            if blank > 1 || clean.is_empty() {
-                continue;
-            }
-        } else {
-            blank = 0;
-        }
-        clean.push_str(line);
-        clean.push('\n');
-    }
-    Ok(clean.trim_end().to_string())
+    Ok(zip::collapse_blank_lines(&text))
 }
 
 #[cfg(test)]

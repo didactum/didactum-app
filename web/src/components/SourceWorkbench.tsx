@@ -10,6 +10,19 @@ import { DEFAULT_ZOOM_IDX, stepZoom, ZOOM_STEPS, ZoomControl } from './Explainer
 import { Icon } from './Icons';
 import { IconButton } from './ui';
 
+const SPEAKER_NOTES_MARKER = '--- Speaker notes ---';
+
+export function splitSlidePage(text: string): { body: string; notes: string | null } {
+  const idx = text.indexOf(SPEAKER_NOTES_MARKER);
+  if (idx === -1) return { body: text, notes: null };
+  if (idx > 0 && text[idx - 1] !== '\n') return { body: text, notes: null };
+  const after = text.slice(idx + SPEAKER_NOTES_MARKER.length);
+  if (after.length > 0 && after[0] !== '\n') return { body: text, notes: null };
+  const body = text.slice(0, idx).trimEnd();
+  const notes = after.replace(/^\n+/, '').trimEnd();
+  return { body, notes: notes || null };
+}
+
 /** A learner's own file on the Stage: its pages, working space beside them, and the tutor one click away. */
 export function SourceWorkbench(props: {
   attachmentId: string;
@@ -92,6 +105,8 @@ export function SourceWorkbench(props: {
 
   const ask = (prompt: string) => props.onAsk(prompt, { attachmentId, page });
   const text = shown?.pages[page - 1] ?? '';
+  const isPptx = shown?.kind === 'pptx' || /\.pptx$/i.test(filename ?? '');
+  const slide = isPptx ? splitSlidePage(text) : null;
 
   const stopReading = () => {
     if (!readingRef.current) return;
@@ -177,6 +192,21 @@ export function SourceWorkbench(props: {
         <div class="source-page" style={{ '--zoom': zoom }}>
           {shown?.pageImageBase && !imageFailed ? (
             <img src={`${shown.pageImageBase}${page}`} alt={text || filename} onError={() => setImageFailed(true)} />
+          ) : slide ? (
+            <div class="source-slide" style={{ maxWidth: '900px', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '16px' }}>
+              {slide.body && <pre dir="auto">{slide.body}</pre>}
+              {slide.notes && (
+                <aside
+                  class="source-notes"
+                  aria-label="Speaker notes"
+                  style={{ paddingTop: '12px', borderTop: '1px solid var(--line)', color: 'var(--ink-muted)' }}
+                >
+                  <div style={{ fontSize: '12px', fontWeight: 600, marginBottom: '4px' }}>Speaker notes</div>
+                  <pre dir="auto">{slide.notes}</pre>
+                </aside>
+              )}
+              {!slide.body && !slide.notes && <pre class="rail-hint" dir="auto">(Empty slide)</pre>}
+            </div>
           ) : (
             shown && <pre dir="auto">{text}</pre>
           )}
