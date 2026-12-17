@@ -591,7 +591,7 @@ describe('CastStage unified Receive + Send UI', () => {
     expect(onAsk).toHaveBeenCalledWith(expect.stringContaining('A term keeps its sign'));
   });
 
-  it('calls onStop with double-click protection on Stop Casting and close X', async () => {
+  it('calls onStop with double-click protection on Stop Casting while close X calls onClose non-destructively', async () => {
     let resolveStop!: () => void;
     const onStop = vi.fn(
       () =>
@@ -599,6 +599,7 @@ describe('CastStage unified Receive + Send UI', () => {
           resolveStop = resolve;
         }),
     );
+    const onClose = vi.fn();
 
     await act(
       () =>
@@ -608,7 +609,7 @@ describe('CastStage unified Receive + Send UI', () => {
             frameTick={1}
             tutorName="Tutor"
             onStop={onStop}
-            onClose={vi.fn()}
+            onClose={onClose}
             onAskAboutScreen={() => {}}
             onBuildDeck={() => {}}
           />,
@@ -616,6 +617,11 @@ describe('CastStage unified Receive + Send UI', () => {
         ),
     );
     await settle();
+
+    const closeBtn = root.querySelector<HTMLButtonElement>('button[aria-label="Close Cast Stage"]')!;
+    await act(() => void closeBtn.click());
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onStop).not.toHaveBeenCalled();
 
     const stopBtn = root.querySelector<HTMLButtonElement>('[data-action="stop-casting"]')!;
     await act(() => {
@@ -631,32 +637,9 @@ describe('CastStage unified Receive + Send UI', () => {
       resolveStop();
       await Promise.resolve();
     });
-
-    // Fresh instance: close (`X`) button ALSO calls onStop.
-    const onStopViaClose = vi.fn();
-    await act(
-      () =>
-        void render(
-          <CastStage
-            key="close-check"
-            status={liveStatus}
-            frameTick={1}
-            tutorName="Tutor"
-            onStop={onStopViaClose}
-            onAskAboutScreen={() => {}}
-            onBuildDeck={() => {}}
-          />,
-          root,
-        ),
-    );
-    await settle();
-
-    const closeBtn = root.querySelector<HTMLButtonElement>('button[aria-label="Close Cast Stage"]')!;
-    await act(() => void closeBtn.click());
-    expect(onStopViaClose).toHaveBeenCalledTimes(1);
   });
 
-  it('in App, clicking X on CastStage stops the cast server cleanly and remote running:false clears stage and presence pill', async () => {
+  it('in App, supports Focus Mode and clicking X returns to Library via presence pill while Stop Casting stops the server', async () => {
     await act(() => void render(<App />, root));
     await settle();
 
@@ -677,10 +660,35 @@ describe('CastStage unified Receive + Send UI', () => {
     await settle();
     expect(root.querySelector('.cast-stage')).not.toBeNull();
 
+    // Focus Mode toggle works from CastStage header.
+    const focusBtn = root.querySelector<HTMLButtonElement>('.cast-head-right button[aria-label="Focus Mode"]')!;
+    expect(focusBtn).not.toBeNull();
+    await act(() => void focusBtn.click());
+    await settle();
+    expect(root.querySelector('.app')?.classList.contains('focused')).toBe(true);
+    expect(focusBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(focusBtn.getAttribute('aria-label')).toBe('Leave Focus Mode');
+
+    // Close X returns to Library while keeping Cast running via the titlebar presence pill.
     const closeBtn = root.querySelector<HTMLButtonElement>('button[aria-label="Close Cast Stage"]')!;
     await act(() => void closeBtn.click());
     await settle();
 
+    expect(stopCast).not.toHaveBeenCalled();
+    expect(root.querySelector('.cast-stage')).toBeNull();
+    expect(root.querySelector('.app')?.classList.contains('focused')).toBe(false);
+    const pill = root.querySelector<HTMLButtonElement>('.cast-presence-pill');
+    expect(pill).not.toBeNull();
+
+    // Clicking the presence pill reopens CastStage; Stop Casting explicitly stops the server.
+    await act(() => void pill!.click());
+    await settle();
+    expect(root.querySelector('.cast-stage')).not.toBeNull();
+    expect(root.querySelector('.cast-presence-pill')).toBeNull();
+
+    const stopBtn = root.querySelector<HTMLButtonElement>('[data-action="stop-casting"]')!;
+    await act(() => void stopBtn.click());
+    await settle();
     expect(stopCast).toHaveBeenCalledTimes(1);
     expect(root.querySelector('.cast-stage')).toBeNull();
     expect(root.querySelector('.cast-presence-pill')).toBeNull();
