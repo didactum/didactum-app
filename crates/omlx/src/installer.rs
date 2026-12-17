@@ -3,6 +3,9 @@
 //! The primary path is the official release disk image, because it ships the
 //! precompiled custom Metal kernels that a source build needs full Xcode for.
 
+use protocol::version::plist_string;
+pub use protocol::version::compare_versions;
+pub(crate) use protocol::version::extract_semver;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -839,13 +842,8 @@ fn detect_omlx_version_fast(binary_path: &Path) -> Option<String> {
 }
 
 fn parse_plist_short_version(plist: &str) -> Option<String> {
-    let (_, after_key) = plist.split_once("<key>CFBundleShortVersionString</key>")?;
-    let (_, after_open) = after_key.split_once("<string>")?;
-    let (raw, _) = after_open.split_once("</string>")?;
-    extract_semver(raw.trim()).or_else(|| {
-        let trimmed = raw.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_string())
-    })
+    let raw = plist_string(plist, "CFBundleShortVersionString")?;
+    Some(extract_semver(&raw).unwrap_or(raw))
 }
 
 fn detect_venv_version(venv_root: &Path) -> Option<String> {
@@ -938,77 +936,6 @@ fn is_prerelease_tag(tag: &str) -> bool {
     ["rc", "dev", "alpha", "beta", "a", "b", "pre", "preview"]
         .iter()
         .any(|marker| lower.match_indices(marker).any(|(at, _)| marker_at(at, marker.len())))
-}
-
-/// Extract a semver token matching `v?(\d+\.\d+\.\d+...)` (at least `major.minor.patch`
-/// or `major.minor`) without pulling in a regex crate.
-pub(crate) fn extract_semver(input: &str) -> Option<String> {
-    let bytes = input.as_bytes();
-    for i in 0..bytes.len() {
-        if !bytes[i].is_ascii_digit() {
-            continue;
-        }
-        // Only start at a boundary (not mid-word like `py3.12`), or right after 'v'/'V'.
-        if i > 0 && bytes[i - 1].is_ascii_alphanumeric() && !matches!(bytes[i - 1], b'v' | b'V') {
-            continue;
-        }
-        let mut end = i;
-        let mut dots = 0usize;
-        while end < bytes.len() {
-            let b = bytes[end];
-            if b.is_ascii_digit() {
-                end += 1;
-            } else if b == b'.' && end + 1 < bytes.len() && bytes[end + 1].is_ascii_digit() {
-                dots += 1;
-                end += 1;
-            } else {
-                break;
-            }
-        }
-        if dots >= 2 {
-            return Some(input[i..end].to_string());
-        }
-    }
-    None
-}
-
-fn parse_version_parts(raw: &str) -> Option<(Vec<u64>, bool)> {
-    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
-    let (core, has_prerelease) = match trimmed.split_once(['-', '+']) {
-        Some((c, suffix)) => (c, !suffix.is_empty() && trimmed.contains('-')),
-        None => (trimmed, false),
-    };
-    let mut parts = Vec::new();
-    for seg in core.split('.') {
-        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        parts.push(seg.parse::<u64>().ok()?);
-    }
-    if parts.is_empty() {
-        return None;
-    }
-    Some((parts, !has_prerelease))
-}
-
-/// Compare two numeric semver strings (ignoring a leading `v`).
-pub fn compare_versions(a: &str, b: &str) -> Ordering {
-    let Some((pa, stable_a)) = parse_version_parts(a) else {
-        return a.cmp(b);
-    };
-    let Some((pb, stable_b)) = parse_version_parts(b) else {
-        return a.cmp(b);
-    };
-    let len = pa.len().max(pb.len());
-    for idx in 0..len {
-        let va = pa.get(idx).copied().unwrap_or(0);
-        let vb = pb.get(idx).copied().unwrap_or(0);
-        match va.cmp(&vb) {
-            Ordering::Equal => continue,
-            other => return other,
-        }
-    }
-    stable_a.cmp(&stable_b)
 }
 
 #[cfg(test)]

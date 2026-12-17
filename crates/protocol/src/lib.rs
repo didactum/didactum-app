@@ -8,6 +8,7 @@ pub mod markup;
 pub mod quiz;
 pub mod types;
 pub mod validation;
+pub mod version;
 
 pub use error::{ApiError, ErrorCode};
 pub use types::*;
