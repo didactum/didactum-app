@@ -46,6 +46,7 @@ base64.workspace = true
 flate2.workspace = true
 quick-xml.workspace = true
 sha2.workspace = true
+libc.workspace = true
 hex.workspace = true
 rand.workspace = true
 regex.workspace = true

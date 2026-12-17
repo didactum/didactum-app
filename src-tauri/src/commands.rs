@@ -112,7 +112,7 @@ pub async fn dispatch_command(
         "kiosk_set_password" => cmd_kiosk_set_password(state, args),
         "kiosk_set_auto_enter" => cmd_kiosk_set_auto_enter(state, args),
         "kiosk_enable" => cmd_kiosk_enable(state, args),
-        "kiosk_disable" => cmd_kiosk_disable(state, args),
+        "kiosk_disable" => cmd_kiosk_disable(state, args).await,
 
         "profiles_list" => to_json(state.list_profiles()),
         "profiles_create" => cmd_profiles_create(state, args).await,
@@ -211,14 +211,20 @@ pub async fn dispatch_command(
         "cast_sight_clear" => cmd_cast_sight_clear(state),
         "cast_sight_transcript" => cmd_cast_sight_transcript(state, args),
         "cast_speech_status" => cmd_cast_speech_status(),
-        "speak_text" => cmd_speak_text(&args),
-        "speak_stop" => Ok(json!({ "wasSpeaking": tutor::stop_speaking() })),
-        "voice_dictation_start" => cmd_voice_dictation_start(&args),
-        "voice_dictation_stop" => {
-            tutor::dictation_stop();
-            Ok(json!({ "stopped": true }))
+        // The speech frameworks can block on the audio stack, so they stay off the async workers.
+        "speak_text" => off_worker(move || cmd_speak_text(&args)).await,
+        "speak_stop" => {
+            off_worker(|| Ok(json!({ "wasSpeaking": tutor::stop_speaking() }))).await
         }
-        "voice_dictation_poll" => to_json(tutor::dictation_poll()),
+        "voice_dictation_start" => off_worker(move || cmd_voice_dictation_start(&args)).await,
+        "voice_dictation_stop" => {
+            off_worker(|| {
+                tutor::dictation_stop();
+                Ok(json!({ "stopped": true }))
+            })
+            .await
+        }
+        "voice_dictation_poll" => off_worker(|| to_json(tutor::dictation_poll())).await,
         "cast_discover_peers" => cmd_cast_discover_peers(state).await,
         "cast_send_status" => cmd_cast_send_status(state),
         "cast_send_start" => cmd_cast_send_start(state, args).await,
@@ -1168,6 +1174,24 @@ fn cmd_app_hot_boot_failed(state: &Arc<AppState>, args: &Value) -> Result<Value,
     Ok(json!({ "rolledBack": rolled.is_some(), "version": rolled }))
 }
 
+/// Runs blocking native or disk work on the blocking pool.
+async fn off_worker<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| ApiError::internal(format!("that did not finish: {e}")))?
+}
+
+/// [`apply_live_hot_update`] for async callers: activation reads and writes the bundle.
+pub async fn apply_live_hot_update_off_worker(
+    state: &Arc<AppState>,
+    trigger: updater::Trigger,
+) -> Result<crate::hot_update::ActivatedHotBundle, ApiError> {
+    let state = Arc::clone(state);
+    off_worker(move || apply_live_hot_update(&state, trigger)).await
+}
+
 /// Activates a staged live hot bundle in-place with zero downloads, zero app restart
 /// and zero oMLX restart. Under Kiosk Mode it stays staged until the educator unlocks.
 pub fn apply_live_hot_update(
@@ -1255,7 +1279,7 @@ async fn cmd_app_update_open_installer(state: &Arc<AppState>) -> Result<Value, A
 async fn cmd_app_update_apply(state: &Arc<AppState>) -> Result<Value, ApiError> {
     refuse_while_kiosk_locked(state)?;
     if state.updater.ready_live().is_some() {
-        let activated = apply_live_hot_update(state, updater::Trigger::Manual)?;
+        let activated = apply_live_hot_update_off_worker(state, updater::Trigger::Manual).await?;
         return Ok(json!({
             "relaunching": false,
             "liveApplied": true,
@@ -1360,7 +1384,7 @@ pub async fn apply_staged_update(
         updater::remove_in_background(&stale);
     }
     let lsregister = state.updater.tools().lsregister;
-    refresh_launch_services(&lsregister, &app, trigger.relaunches());
+    refresh_launch_services(&lsregister, &app, trigger.relaunches(), LSREGISTER_TIMEOUT).await;
 
     let relaunch = trigger.relaunches().then(|| updater::Relaunch {
         pid: std::process::id(),
@@ -1379,16 +1403,25 @@ pub async fn apply_staged_update(
     })
 }
 
-fn refresh_launch_services(lsregister: &Path, app: &Path, wait: bool) {
-    let mut command = std::process::Command::new(lsregister);
+/// Longest an update waits on Launch Services before moving on.
+const LSREGISTER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+async fn refresh_launch_services(
+    lsregister: &Path,
+    app: &Path,
+    wait: bool,
+    limit: std::time::Duration,
+) {
+    let mut command = tokio::process::Command::new(lsregister);
     command
         .arg("-f")
         .arg(app)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    // On quit nothing waits: the refresh outlives the app.
     let result = if wait {
-        command.status().map(|_| ())
+        crate::cli_sandbox::status_within(command, limit).await.map(|_| ())
     } else {
         command.spawn().map(|_| ())
     };
@@ -1653,7 +1686,7 @@ where
             continue;
         };
         if state.updater.ready_live().is_some() {
-            if let Err(error) = apply_live_hot_update(&state, trigger) {
+            if let Err(error) = apply_live_hot_update_off_worker(&state, trigger).await {
                 tracing::info!(error = %error, trigger = trigger.as_str(), "silent live update not applied");
             }
             continue;
@@ -1795,7 +1828,7 @@ fn cmd_kiosk_enable(state: &Arc<AppState>, args: Value) -> Result<Value, ApiErro
     to_json(result)
 }
 
-fn cmd_kiosk_disable(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+async fn cmd_kiosk_disable(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let secret = opt_secret(&args, "secret")
         .or_else(|| opt_secret(&args, "password"))
         .unwrap_or("");
@@ -1806,7 +1839,7 @@ fn cmd_kiosk_disable(state: &Arc<AppState>, args: Value) -> Result<Value, ApiErr
     }
     // A live update that waited for the lock goes in now.
     if state.updater.ready_live().is_some() {
-        if let Err(error) = apply_live_hot_update(state, updater::Trigger::Manual) {
+        if let Err(error) = apply_live_hot_update_off_worker(state, updater::Trigger::Manual).await {
             tracing::warn!(%error, "staged live update not applied on unlock");
         }
     }
