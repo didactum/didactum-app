@@ -1174,11 +1174,9 @@ impl AppState {
         blobs: &BlobStore,
         id: &str,
         html: &str,
-        note: &str,
-        title: Option<&str>,
-        summary: Option<&str>,
-        what: &str,
+        meta: LessonVersionMeta<'_>,
     ) -> Result<ExplainerDetail, String> {
+        let LessonVersionMeta { note, title, summary, what } = meta;
         let current = db.get_explainer(id).map_err(|e| e.to_string())?;
         let next = current.summary.current_version + 1;
         write_lesson_page(blobs, &current.summary.id, next, html.to_string())
@@ -1293,6 +1291,15 @@ pub fn content_error_to_api(err: ContentError) -> ApiError {
         ContentError::StorageUnavailable(msg) => ApiError::unavailable(msg),
         ContentError::Io(e) => ApiError::internal(format!("storage io error: {e}")),
     }
+}
+
+/// What a new lesson version is recorded as; `what` names the page in a blob-failure error.
+#[derive(Clone, Copy)]
+pub struct LessonVersionMeta<'a> {
+    pub note: &'a str,
+    pub title: Option<&'a str>,
+    pub summary: Option<&'a str>,
+    pub what: &'a str,
 }
 
 fn write_lesson_page(blobs: &BlobStore, id: &str, version: i64, html: String) -> Result<(), String> {

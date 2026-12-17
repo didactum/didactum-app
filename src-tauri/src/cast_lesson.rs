@@ -14,7 +14,7 @@ use tutor::{extract_json_object, CancelToken, ChatCompletionMessage, TutorError}
 
 use crate::background::{self, Endpoint, Job, YieldSignal};
 use crate::cast_sight::{CastRecap, MisconceptionNote};
-use crate::state::{AppEvent, AppState};
+use crate::state::{AppEvent, AppState, LessonVersionMeta};
 
 const RECAP_TAG: &str = "cast-recap";
 const RECAP_IMAGE_MAX_DIM: u32 = 1024;
@@ -78,7 +78,13 @@ pub fn save_misconception(state: &AppState, note: &MisconceptionNote) -> Result<
                 .map(|m| (m.concept.as_str(), m.wrong_belief.as_str(), m.correction.as_str()))
                 .collect();
             let html = lesson_html(&detail.summary.title, &rows);
-            detail = state.persist_lesson_version(&db, &blobs, &id, &html, "Cast notes", None, None, "lesson page")?;
+            detail = state.persist_lesson_version(
+                &db,
+                &blobs,
+                &id,
+                &html,
+                LessonVersionMeta { note: "Cast notes", title: None, summary: None, what: "lesson page" },
+            )?;
         }
     }
 
@@ -355,7 +361,13 @@ fn apply_enrichment(
     // Never write over a page that changed since the recap was saved.
     if !summary.is_empty() && detail.summary.current_version == 1 {
         let html = recap_html(title, recap, Some(summary));
-        detail = state.persist_lesson_version(db, blobs, id, &html, "Cast recap", None, Some(summary), "recap page")?;
+        detail = state.persist_lesson_version(
+            db,
+            blobs,
+            id,
+            &html,
+            LessonVersionMeta { note: "Cast recap", title: None, summary: Some(summary), what: "recap page" },
+        )?;
     }
     state.announce_lesson(&detail);
     Ok(())

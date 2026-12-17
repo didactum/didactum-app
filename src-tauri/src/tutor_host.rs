@@ -572,10 +572,12 @@ impl TutorHost for AppTutorHost {
                     &self.profile.blobs,
                     &req.explainer_id,
                     &req.html,
-                    &req.version_note,
-                    req.title.as_deref(),
-                    req.summary.as_deref(),
-                    "patched HTML",
+                    crate::state::LessonVersionMeta {
+                        note: &req.version_note,
+                        title: req.title.as_deref(),
+                        summary: req.summary.as_deref(),
+                        what: "patched HTML",
+                    },
                 )
                 .map_err(TutorError::Host)?;
             self.state.announce_lesson(&detail);
