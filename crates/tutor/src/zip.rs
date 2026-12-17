@@ -127,9 +127,9 @@ pub fn open_entries(bytes: &[u8], ext: &str) -> Result<Vec<Entry>, TutorError> {
     if !bytes.starts_with(b"PK\x03\x04") {
         return Err(corrupt("missing ZIP signature"));
     }
-    let end = end_record(bytes).map_err(|e| corrupt(e))?;
+    let end = end_record(bytes).map_err(corrupt)?;
     let cdir = bytes.get(end.offset as usize..).unwrap_or_default();
-    central_directory(cdir, end.count).map_err(|e| corrupt(e))
+    central_directory(cdir, end.count).map_err(corrupt)
 }
 
 /// Reads one ZIP entry, inflating at most `budget` bytes; a larger entry is refused.
