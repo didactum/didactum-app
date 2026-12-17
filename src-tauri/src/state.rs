@@ -1174,6 +1174,7 @@ impl AppState {
 
     pub fn revoke_showings(&self, explainer_id: &str) {
         self.showings.revoke_explainer(explainer_id);
+        self.cast.unpublish_study(explainer_id);
         let mut map = self
             .showing_tokens
             .lock()

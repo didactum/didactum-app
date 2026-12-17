@@ -42,6 +42,7 @@ use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs
 use tokio_rustls::rustls::{self, ServerConfig};
 use tokio_rustls::TlsAcceptor;
 
+use crate::cast_study::{self, CastStudyStatus, StudyPosition, StudyShare};
 use crate::kiosk::constant_time_eq;
 use crate::state::AppEvent;
 
@@ -183,6 +184,9 @@ pub struct CastStatus {
     pub dial_ready: bool,
     pub trusted_device_count: usize,
     pub airplay_policy: AirPlayTrustPolicy,
+    /// The lesson classmates can follow at `/study`, when one is shared.
+    #[serde(default)]
+    pub study: Option<CastStudyStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -499,9 +503,23 @@ struct CastInner {
     dial_ready: bool,
     airplay_policy: AirPlayTrustPolicy,
     airplay_bridge_bin_override: Option<PathBuf>,
+    study: Option<Arc<StudyShare>>,
+    study_revision: u64,
 }
 
 impl CastInner {
+    fn study_status(&self) -> Option<CastStudyStatus> {
+        let share = self.study.as_ref()?;
+        let base = self.url.as_deref()?.split_once("/cast")?.0;
+        let url = format!("{base}/study?key={}", share.key);
+        Some(CastStudyStatus {
+            explainer_id: share.explainer_id.clone(),
+            title: share.title.clone(),
+            qr_svg: render_qr_svg(&url),
+            url,
+        })
+    }
+
     fn reset_settle_state(&mut self) {
         if let Some(handle) = self.settle_timer.take() {
             handle.abort();
@@ -540,6 +558,7 @@ impl CastInner {
             dial_ready: self.dial_ready,
             trusted_device_count: self.trusted_devices.len(),
             airplay_policy: self.airplay_policy,
+            study: self.study_status(),
         }
     }
 }
@@ -575,6 +594,8 @@ pub struct CastReceiver {
     _deck_state_keepalive: watch::Receiver<Option<DeckState>>,
     coach_cue_tx: watch::Sender<Option<CoachCue>>,
     sender_gone_tx: watch::Sender<u64>,
+    study_revision_tx: watch::Sender<Option<u64>>,
+    study_position_tx: watch::Sender<Option<StudyPosition>>,
     tokio_handle: Mutex<Option<tokio::runtime::Handle>>,
 }
 
@@ -657,6 +678,8 @@ impl CastReceiver {
                 dial_ready: false,
                 airplay_policy: AirPlayTrustPolicy::default(),
                 airplay_bridge_bin_override: None,
+                study: None,
+                study_revision: 0,
             })),
             runtime: tokio::sync::Mutex::new(None),
             active_webrtc: tokio::sync::Mutex::new(None),
@@ -673,6 +696,8 @@ impl CastReceiver {
             _deck_state_keepalive: deck_state_rx,
             coach_cue_tx,
             sender_gone_tx: watch::channel(0).0,
+            study_revision_tx: watch::channel(None).0,
+            study_position_tx: watch::channel(None).0,
             tokio_handle: Mutex::new(tokio::runtime::Handle::try_current().ok()),
         }
     }
@@ -823,6 +848,10 @@ impl CastReceiver {
                 let _ = std::fs::remove_file(&snap.path);
             }
             guard.snapshots_dir = next_dir;
+            // The shared lesson belongs to the learner being left.
+            guard.study = None;
+            self.study_revision_tx.send_replace(None);
+            self.study_position_tx.send_replace(None);
             guard.last_frame = None;
             guard.last_capture_at = None;
             guard.last_capture_sig = None;
@@ -1453,6 +1482,9 @@ impl CastReceiver {
             guard.pin = None;
             guard.session_token = None;
             guard.qr_svg = None;
+            guard.study = None;
+            self.study_revision_tx.send_replace(None);
+            self.study_position_tx.send_replace(None);
             guard.connected_device = None;
             guard.last_frame = None;
             guard.frame_seq = 0;
@@ -1729,6 +1761,101 @@ impl CastReceiver {
     /// Subscribes to live `<didactum-deck>` state updates for `/api/cast/events` SSE clients.
     pub fn subscribe_deck_state(&self) -> watch::Receiver<Option<DeckState>> {
         self.deck_state_tx.subscribe()
+    }
+
+    /// Shares a sealed study page at `/study`. The link's key survives a change of lesson, so
+    /// followers move with the presenter; sharing the same page again changes nothing.
+    pub fn publish_study(
+        &self,
+        explainer_id: &str,
+        title: &str,
+        filename: &str,
+        page: String,
+    ) -> Result<CastStatus, ApiError> {
+        let status = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if !guard.running {
+                return Err(ApiError::bad_request("casting is not running"));
+            }
+            let current = guard.study.clone();
+            let same_lesson = current.as_ref().is_some_and(|s| s.explainer_id == explainer_id);
+            if same_lesson && current.as_ref().is_some_and(|s| s.page == page) {
+                return Ok(guard.status());
+            }
+            let key = current.map_or_else(
+                || format!("{:016x}", rand::thread_rng().gen::<u64>()),
+                |s| s.key.clone(),
+            );
+            guard.study_revision += 1;
+            let revision = guard.study_revision;
+            guard.study = Some(Arc::new(StudyShare {
+                explainer_id: explainer_id.to_string(),
+                title: title.to_string(),
+                filename: filename.to_string(),
+                revision,
+                key,
+                page,
+            }));
+            if !same_lesson {
+                self.study_position_tx.send_replace(None);
+            }
+            self.study_revision_tx.send_replace(Some(revision));
+            guard.status()
+        };
+        let _ = self.event_tx.send(AppEvent::CastStatus(status.clone()));
+        Ok(status)
+    }
+
+    /// Stops sharing `explainer_id`, when it is the shared lesson.
+    pub fn unpublish_study(&self, explainer_id: &str) {
+        let status = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.study.as_ref().is_none_or(|s| s.explainer_id != explainer_id) {
+                return;
+            }
+            guard.study = None;
+            self.study_revision_tx.send_replace(None);
+            self.study_position_tx.send_replace(None);
+            guard.status()
+        };
+        let _ = self.event_tx.send(AppEvent::CastStatus(status));
+    }
+
+    /// The id of the shared lesson.
+    pub fn study_explainer_id(&self) -> Option<String> {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.study.as_ref().map(|s| s.explainer_id.clone())
+    }
+
+    /// Moves followers to the presenter's slide. A deck from any other lesson moves nobody.
+    pub fn update_study_position(&self, explainer_id: &str, deck: &DeckState) {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.study.as_ref().is_none_or(|s| s.explainer_id != explainer_id) {
+            return;
+        }
+        let next = Some(StudyPosition {
+            slide_index: deck.slide_index,
+            build_step: deck.build_step,
+        });
+        self.study_position_tx.send_if_modified(|current| {
+            let changed = *current != next;
+            *current = next;
+            changed
+        });
+    }
+
+    fn study_share(&self) -> Option<Arc<StudyShare>> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).study.clone()
+    }
+
+    fn verify_study_key(&self, supplied: Option<&str>) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        match (supplied, guard.study.as_ref()) {
+            (Some(key), Some(share)) if guard.running => {
+                constant_time_eq(key.trim().as_bytes(), share.key.as_bytes())
+            }
+            _ => false,
+        }
     }
 
     /// Sends Teacher Sight's latest note down to the casting device; `None` takes it away.
@@ -2969,7 +3096,13 @@ async fn handle_lan_request(
             .to_string();
             lan_response(StatusCode::OK, "application/json", &[], body)
         }
+        (Method::GET, "/study") => study_response(&req, query.as_deref(), &receiver),
         (Method::GET, "/api/cast/events") => {
+            let query_param_of = |name: &str| query.as_deref().and_then(|q| query_param(q, name));
+            // The share key only ever gets the follower's stream: slide numbers, never notes
+            // or Teacher Sight. A PIN or token asking for `study=1` gets the same.
+            let by_key = receiver.verify_study_key(query_param_of("key").as_deref());
+            let follower = by_key || query_param_of("study").is_some();
             let query_pin = query.as_deref().and_then(|q| query_param(q, "pin"));
             let query_token = query.as_deref().and_then(|q| query_param(q, "token"));
             let pin = header_str(&req, "x-cast-pin")
@@ -2978,7 +3111,7 @@ async fn handle_lan_request(
             let token = header_str(&req, "x-cast-token")
                 .map(str::to_string)
                 .or(query_token);
-            if !receiver.verify_pin_or_token(pin.as_deref(), token.as_deref()) {
+            if !by_key && !receiver.verify_pin_or_token(pin.as_deref(), token.as_deref()) {
                 return lan_response(
                     StatusCode::UNAUTHORIZED,
                     "application/json",
@@ -2987,7 +3120,16 @@ async fn handle_lan_request(
                 );
             }
             let (tx, rx) = mpsc::channel::<Bytes>(16);
-            if !*shutdown_rx.borrow() {
+            if !*shutdown_rx.borrow() && follower {
+                active_tasks.spawn(pump_study_events(
+                    tx,
+                    receiver.study_revision_tx.subscribe(),
+                    receiver.study_position_tx.subscribe(),
+                    sse_stop_rx,
+                    shutdown_rx,
+                    SseClientGuard::new(active_sse_clients),
+                ));
+            } else if !*shutdown_rx.borrow() {
                 let deck_rx = receiver.subscribe_deck_state();
                 let sse_guard = SseClientGuard::new(active_sse_clients);
                 active_tasks.spawn(pump_cast_sse_events(
@@ -3817,6 +3959,116 @@ async fn pump_cast_sse_events(
             }
         }
     }
+}
+
+async fn pump_study_events(
+    tx: mpsc::Sender<Bytes>,
+    mut lesson_rx: watch::Receiver<Option<u64>>,
+    mut position_rx: watch::Receiver<Option<StudyPosition>>,
+    mut sse_stop_rx: watch::Receiver<bool>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    _sse_guard: SseClientGuard,
+) {
+    let lesson = |revision: Option<u64>| {
+        Bytes::from(format!("event: lesson\ndata: {}\n\n", json!({ "revision": revision })))
+    };
+    let deck = |at: StudyPosition| {
+        let data = serde_json::to_string(&at).unwrap_or_else(|_| "null".to_string());
+        Bytes::from(format!("event: deck\ndata: {data}\n\n"))
+    };
+
+    let revision = *lesson_rx.borrow_and_update();
+    if !send_chunk_or_stop(&tx, lesson(revision), &mut shutdown_rx).await {
+        return;
+    }
+    let at = *position_rx.borrow_and_update();
+    if let Some(at) = at {
+        if !send_chunk_or_stop(&tx, deck(at), &mut shutdown_rx).await {
+            return;
+        }
+    }
+
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            res = sse_stop_rx.changed() => {
+                if res.is_ok() && !*sse_stop_rx.borrow() {
+                    continue;
+                }
+                let stop = Bytes::from_static(b"event: stop\ndata: {\"reason\":\"stopped\"}\n\n");
+                let _ = timeout(STOP_SSE_FLUSH_TIMEOUT, tx.send(stop)).await;
+                break;
+            }
+            _ = tx.closed() => break,
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            res = lesson_rx.changed() => {
+                if res.is_err() {
+                    break;
+                }
+                let next = *lesson_rx.borrow_and_update();
+                lesson(next)
+            }
+            res = position_rx.changed() => {
+                if res.is_err() {
+                    break;
+                }
+                let next = *position_rx.borrow_and_update();
+                let Some(at) = next else { continue };
+                deck(at)
+            }
+            _ = tokio::time::sleep(Duration::from_secs(15)) => Bytes::from_static(b": keepalive\n\n"),
+        };
+        if !send_chunk_or_stop(&tx, chunk, &mut shutdown_rx).await {
+            break;
+        }
+    }
+}
+
+/// `GET /study`: the shared lesson for anyone holding the share key, the PIN or a trust token.
+/// The page is generated code, so it is sandboxed into an origin of its own.
+fn study_response(req: &Request<Incoming>, query: Option<&str>, receiver: &CastReceiver) -> Response<CastBody> {
+    let param = |name: &str| query.and_then(|q| query_param(q, name));
+    let pin = header_str(req, "x-cast-pin").map(str::to_string).or_else(|| param("pin"));
+    let token = header_str(req, "x-cast-token").map(str::to_string).or_else(|| param("token"));
+    let refuse = |status, text: &'static str| {
+        lan_response(status, "text/plain; charset=utf-8", &[("Cache-Control", "no-store")], text)
+    };
+    if !receiver.verify_study_key(param("key").as_deref())
+        && !receiver.verify_pin_or_token(pin.as_deref(), token.as_deref())
+    {
+        return refuse(StatusCode::UNAUTHORIZED, "Open the link or scan the code shown on the Mac.");
+    }
+    let Some(share) = receiver.study_share() else {
+        return refuse(StatusCode::NOT_FOUND, "Nothing is being shared.");
+    };
+    let download = param("download").is_some();
+    let page = if download {
+        share.page.clone()
+    } else {
+        match cast_study::live_page(&share, header_str(req, "host").unwrap_or_default()) {
+            Some(page) => page,
+            None => return refuse(StatusCode::BAD_REQUEST, "bad host"),
+        }
+    };
+    let attachment = format!("attachment; filename=\"{}\"", share.filename);
+    let mut headers = vec![
+        (
+            "Content-Security-Policy",
+            "sandbox allow-scripts allow-forms allow-modals allow-downloads",
+        ),
+        ("Cache-Control", "no-store"),
+        ("Referrer-Policy", "no-referrer"),
+        ("X-Content-Type-Options", "nosniff"),
+    ];
+    if download {
+        headers.push(("Content-Disposition", attachment.as_str()));
+    }
+    lan_response(StatusCode::OK, "text/html; charset=utf-8", &headers, page)
 }
 
 async fn pump_mjpeg_frames(
