@@ -1118,6 +1118,8 @@ impl CastReceiver {
         let status = {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             let _ = std::fs::create_dir_all(&guard.snapshots_dir);
+            let keep: Vec<PathBuf> = guard.snapshots.iter().map(|s| PathBuf::from(&s.path)).collect();
+            sweep_orphan_snapshots(&guard.snapshots_dir, &keep);
             guard.running = true;
             guard.port = Some(bound_port);
             guard.lan_ip = Some(lan_ip);
@@ -2273,6 +2275,19 @@ fn promote_settled_locked(
         old.abort();
     }
     Some((snap, newly_persisted))
+}
+
+/// Deletes snapshot files in `dir` that no ring entry points at (left by a crash or a past session).
+fn sweep_orphan_snapshots(dir: &Path, keep: &[PathBuf]) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && !keep.contains(p))
+        .filter(|p| std::fs::remove_file(p).is_ok())
+        .count()
 }
 
 fn persist_snapshot_locked(
@@ -5123,6 +5138,18 @@ fn qr_penalty(grid: &[bool], size: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sweep_removes_only_files_outside_the_ring() {
+        let dir = std::env::temp_dir().join(format!("didactum-sweep-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let kept = dir.join("cast-00001-keep.jpg");
+        let orphan = dir.join("cast-00002-orphan.jpg");
+        std::fs::write(&kept, b"k").unwrap();
+        std::fs::write(&orphan, b"o").unwrap();
+        assert_eq!(super::sweep_orphan_snapshots(&dir, &[kept.clone()]), 1);
+        assert!(kept.exists() && !orphan.exists());
+    }
+
     use super::*;
 
     #[test]

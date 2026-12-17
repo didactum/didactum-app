@@ -339,6 +339,7 @@ pub fn run() {
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                             tracing::warn!(skipped, "Tauri event bridge lagged");
+                            let _ = app_handle.emit(AppEvent::Resync.name(), AppEvent::Resync.payload());
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }

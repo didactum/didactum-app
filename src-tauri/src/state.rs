@@ -38,6 +38,9 @@ pub use crate::cast_sight::EVENT_CAST_SIGHT_UPDATE;
 pub use crate::kiosk::{EVENT_KIOSK_STATUS, EVENT_KIOSK_UNLOCK_REQUESTED};
 pub use crate::phone_drop::EVENT_PHONE_DROP_ATTACHED;
 
+/// Sent to every reader after the bus dropped events for it.
+pub const EVENT_RESYNC: &str = "didactum:resync";
+
 pub const EVENT_TUTOR: &str = "didactum:tutor-event";
 pub const EVENT_INSTALL_PROGRESS: &str = "didactum:install-progress";
 pub const EVENT_LIBRARY_CHANGED: &str = "didactum:library-changed";
@@ -118,6 +121,8 @@ pub enum AppEvent {
     DeckCommand(DeckCommandEvent),
     /// A file uploaded over local Wi-Fi via "Attach → From phone" landed and was stored.
     PhoneDropAttached(PhoneDropAttachedEvent),
+    /// The event bus dropped events for a slow reader; reload everything that events keep fresh.
+    Resync,
 }
 
 impl AppEvent {
@@ -141,6 +146,7 @@ impl AppEvent {
             Self::CastSightUpdate(_) => EVENT_CAST_SIGHT_UPDATE,
             Self::DeckCommand(_) => EVENT_DECK_COMMAND,
             Self::PhoneDropAttached(_) => EVENT_PHONE_DROP_ATTACHED,
+            Self::Resync => EVENT_RESYNC,
         }
     }
 
@@ -184,6 +190,7 @@ impl AppEvent {
             Self::CastSightUpdate(s) => serde_json::to_value(s).unwrap_or_else(|_| json!({})),
             Self::DeckCommand(c) => serde_json::to_value(c).unwrap_or_else(|_| json!({})),
             Self::PhoneDropAttached(e) => serde_json::to_value(e).unwrap_or_else(|_| json!({})),
+            Self::Resync => json!({}),
         }
     }
 
@@ -1120,6 +1127,11 @@ impl AppState {
         if !entry.contains(&token) {
             entry.push(token);
         }
+        // The registry evicts its oldest showings; drop the tokens it no longer holds.
+        map.retain(|_, tokens| {
+            tokens.retain(|t| self.showings.is_live(t));
+            !tokens.is_empty()
+        });
     }
 
     /// Updates bootstrap state/store/version for all active showings of an explainer.
