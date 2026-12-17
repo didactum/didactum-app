@@ -3142,12 +3142,14 @@ S((host, port), H).serve_forever()
         );
         assert_eq!(call(&state, "get_settings", json!({})).await["activeModel"], "model-b");
 
-        // Chat-time 507 also emits Error and clears active_turns.
-        srv.state
-            .lock()
-            .unwrap()
-            .chat_queue
-            .push_back(ChatBehavior::Status(507, "kv cache OOM".into()));
+        // Chat-time 507 that survives the one resend also emits Error and clears active_turns.
+        for _ in 0..2 {
+            srv.state
+                .lock()
+                .unwrap()
+                .chat_queue
+                .push_back(ChatBehavior::Status(507, "kv cache OOM".into()));
+        }
         let conv = call(&state, "create_conversation", json!({})).await;
         let chat_err = send_and_wait(&state, conv["id"].as_str().unwrap(), "Big prompt", Vec::new())
             .await
