@@ -1,6 +1,7 @@
 //! The one reader for JSON in model replies: thinking blocks, code fences and chatter around the
 //! object are all tolerated.
 
+pub use protocol::markup::strip_code_fence;
 use serde_json::Value;
 
 /// Removes `<think>`-style blocks, including one left open or one whose opening tag lived in the
@@ -26,16 +27,6 @@ pub fn strip_think_blocks(raw: &str) -> String {
         }
     }
     out
-}
-
-/// The body of a reply that opens with a code fence, else the trimmed reply.
-pub fn strip_code_fence(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    let Some(rest) = trimmed.strip_prefix("```") else {
-        return trimmed;
-    };
-    let body = rest.find('\n').map_or(rest, |nl| &rest[nl + 1..]);
-    body.rfind("```").map_or(body, |end| &body[..end]).trim()
 }
 
 /// The first complete JSON object in a reply. A truncated or malformed object is never answered

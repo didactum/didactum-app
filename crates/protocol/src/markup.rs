@@ -1,4 +1,5 @@
-//! The small tolerant HTML scanner the sanitizer and the quiz extractor share.
+//! The one tolerant HTML scanner, entity decoder and code-fence stripper: lesson sanitizing, quiz
+//! extraction, search indexing and LAN Study sealing all read markup through here.
 
 use serde_json::Value;
 
@@ -22,6 +23,26 @@ pub fn find_tag_end(html: &str, start: usize) -> usize {
         i += 1;
     }
     len
+}
+
+/// Past the `-->` of the comment opening at `start`, or the end of an unclosed one.
+pub fn comment_end(html: &str, start: usize) -> usize {
+    html[start + 4..].find("-->").map_or(html.len(), |e| start + 4 + e + 3)
+}
+
+/// Elements that never have a closing tag.
+pub fn is_void_element(name: &str) -> bool {
+    [
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
+        "track", "wbr",
+    ]
+    .iter()
+    .any(|v| name.eq_ignore_ascii_case(v))
+}
+
+/// The name a `</name>` tag closes.
+pub fn closing_tag_name(tag: &str) -> Option<&str> {
+    Some(tag.strip_prefix("</")?.strip_suffix('>')?.trim())
 }
 
 pub fn parse_start_tag(tag: &str) -> Option<(&str, &str, bool)> {
@@ -79,6 +100,46 @@ pub fn find_closing_raw_tag_positions(
         i += 1;
     }
     None
+}
+
+/// Where the content of a raw-text element opened just before `from` ends, and where its closing
+/// tag ends. An unclosed element runs to the end of `html`.
+pub fn raw_element_bounds(html: &str, from: usize, tag_name: &str) -> (usize, usize) {
+    find_closing_raw_tag_positions(html, from, tag_name).unwrap_or((html.len(), html.len()))
+}
+
+/// The end of the element opened just before `from`, counting nested elements of the same name.
+/// An unclosed element gives up only the text up to the next tag.
+pub fn element_end(html: &str, from: usize, name: &str) -> usize {
+    let mut depth = 1usize;
+    let mut i = from;
+    while let Some(offset) = html[i..].find('<') {
+        let start = i + offset;
+        if html[start..].starts_with("<!--") {
+            i = comment_end(html, start);
+            continue;
+        }
+        let tag_end = find_tag_end(html, start);
+        let tag = &html[start..tag_end];
+        if let Some(closed) = closing_tag_name(tag) {
+            if closed.eq_ignore_ascii_case(name) {
+                depth -= 1;
+                if depth == 0 {
+                    return tag_end;
+                }
+            }
+        } else if let Some((inner, _, self_closing)) = parse_start_tag(tag) {
+            if inner.eq_ignore_ascii_case("script") || inner.eq_ignore_ascii_case("style") {
+                i = raw_element_bounds(html, tag_end, inner).1;
+                continue;
+            }
+            if inner.eq_ignore_ascii_case(name) && !self_closing {
+                depth += 1;
+            }
+        }
+        i = tag_end;
+    }
+    html[from..].find('<').map_or(html.len(), |o| from + o)
 }
 
 #[derive(Debug, Clone)]
@@ -152,15 +213,106 @@ pub fn attr_value<'a>(attrs: &'a [Attr], names: &[&str]) -> Option<&'a str> {
     })
 }
 
+/// The named references lessons actually carry: markup escapes, typography, common symbols and the
+/// ones that can spell out a URL.
+fn named_entity(name: &str) -> Option<char> {
+    Some(match name {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" => ' ',
+        "mdash" => '\u{2014}',
+        "ndash" => '\u{2013}',
+        "hellip" => '\u{2026}',
+        "lsquo" => '\u{2018}',
+        "rsquo" => '\u{2019}',
+        "ldquo" => '\u{201C}',
+        "rdquo" => '\u{201D}',
+        "laquo" => '\u{AB}',
+        "raquo" => '\u{BB}',
+        "bull" => '\u{2022}',
+        "middot" => '\u{B7}',
+        "copy" => '\u{A9}',
+        "reg" => '\u{AE}',
+        "trade" => '\u{2122}',
+        "deg" => '\u{B0}',
+        "plusmn" => '\u{B1}',
+        "times" => '\u{D7}',
+        "divide" => '\u{F7}',
+        "minus" => '\u{2212}',
+        "larr" => '\u{2190}',
+        "rarr" => '\u{2192}',
+        "colon" => ':',
+        "sol" => '/',
+        "Tab" => '\t',
+        "NewLine" => '\n',
+        _ => return None,
+    })
+}
+
+/// The character reference `s` starts with, and how many bytes it takes. Numeric references may
+/// drop the `;`, as browsers allow; named ones may not.
+pub fn decode_entity(s: &str) -> Option<(char, usize)> {
+    let body = s.strip_prefix('&')?;
+    let (ch, mut used) = if let Some(number) = body.strip_prefix('#') {
+        let (radix, digits) = match number.strip_prefix(['x', 'X']) {
+            Some(hex) => (16, hex),
+            None => (10, number),
+        };
+        let count = digits.bytes().take_while(|b| char::from(*b).is_digit(radix)).count();
+        let code = u32::from_str_radix(&digits[..count], radix).ok()?;
+        (char::from_u32(code)?, s.len() - digits.len() + count)
+    } else {
+        let count = body.bytes().take_while(u8::is_ascii_alphanumeric).count();
+        if body.as_bytes().get(count) != Some(&b';') {
+            return None;
+        }
+        (named_entity(&body[..count])?, 1 + count)
+    };
+    if s.as_bytes().get(used) == Some(&b';') {
+        used += 1;
+    }
+    Some((ch, used))
+}
+
+/// Decodes every character reference once: `&amp;lt;` is the text `&lt;`.
 pub fn decode_entities(raw: &str) -> String {
-    raw.replace("&quot;", "\"")
-        .replace("&#34;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&nbsp;", " ")
-        .replace("&amp;", "&")
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let (ch, used) = decode_entity(rest).unwrap_or(('&', 1));
+        out.push(ch);
+        rest = &rest[used..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// What follows an opening fence: the info line is dropped, as is the last fence and what trails it.
+fn fenced_body(after_open: &str) -> &str {
+    let body = after_open.find('\n').map_or(after_open, |nl| &after_open[nl + 1..]);
+    body.rfind("```").map_or(body, |end| &body[..end]).trim()
+}
+
+/// The body of a reply that opens with a code fence, else the trimmed reply.
+pub fn strip_code_fence(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed.strip_prefix("```").map_or(trimmed, fenced_body)
+}
+
+/// The HTML inside a reply that fences its whole document, optionally after a line of prose.
+/// Fences inside real markup (a `<pre>` sample) are left alone: the text before the first fence
+/// must contain no tags.
+pub fn strip_document_fence(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    match trimmed.split_once("```") {
+        Some((before, after_open)) if !before.contains('<') => fenced_body(after_open),
+        _ => trimmed,
+    }
 }
 
 /// Visible text of an HTML fragment: tags dropped, entities decoded, whitespace collapsed.
@@ -270,4 +422,15 @@ pub fn parse_json(raw: &str) -> Result<Value, String> {
     serde_json::from_str::<Value>(raw.trim())
         .or_else(|_| serde_json::from_str::<Value>(&repair_json(raw.trim())))
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_entities;
+
+    #[test]
+    fn decodes_references_once_and_leaves_what_is_not_one() {
+        assert_eq!(decode_entities("&#8212;&#x2019;&#X41;&#65 &mdash;&ndash;&hellip;&copy;"), "\u{2014}\u{2019}AA \u{2014}\u{2013}\u{2026}\u{a9}");
+        assert_eq!(decode_entities("&amp;lt; &amp;#65; AT&T &bogus; &# &#x; &#99999999999; é&"), "&lt; &#65; AT&T &bogus; &# &#x; &#99999999999; é&");
+    }
 }

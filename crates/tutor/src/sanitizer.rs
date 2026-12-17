@@ -5,8 +5,9 @@ use protocol::validation::slugify;
 
 use protocol::quiz;
 use protocol::markup::{
-    attr_value, decode_entities, find_closing_raw_tag_positions, find_tag_end, parse_attrs,
-    parse_start_tag, parse_json, Attr,
+    attr_value, closing_tag_name, comment_end, decode_entities, find_closing_raw_tag_positions,
+    find_tag_end, parse_attrs, parse_json, parse_start_tag, raw_element_bounds,
+    strip_document_fence, Attr,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,7 +56,7 @@ pub fn sanitize_explainer_html(html: &str) -> SanitizeReport {
         errors: Vec::new(),
     };
 
-    let html = strip_markdown_fences(html);
+    let html = strip_document_fence(html);
     let bytes = html.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -72,10 +73,7 @@ pub fn sanitize_explainer_html(html: &str) -> SanitizeReport {
 
         // Preserve HTML comments verbatim.
         if html[i..].starts_with("<!--") {
-            let end = html[i + 4..]
-                .find("-->")
-                .map(|off| i + 4 + off + 3)
-                .unwrap_or(len);
+            let end = comment_end(html, i);
             out.push_str(&html[i..end]);
             i = end;
             continue;
@@ -103,11 +101,10 @@ pub fn sanitize_explainer_html(html: &str) -> SanitizeReport {
                 let raw_end = if self_closing {
                     tag_end
                 } else {
-                    find_closing_raw_tag(html, tag_end, "script")
+                    raw_element_bounds(html, tag_end, "script").1
                 };
 
-                let is_external = find_attr_value(attrs_str, "src")
-                    .as_deref()
+                let is_external = attr_value(&parse_attrs(attrs_str), &["src"])
                     .is_some_and(is_external_url);
 
                 if is_external {
@@ -128,7 +125,7 @@ pub fn sanitize_explainer_html(html: &str) -> SanitizeReport {
                     i = tag_end;
                     continue;
                 }
-                let (content_end, raw_end) = find_closing_raw_tag_split(html, tag_end, "style");
+                let (content_end, raw_end) = raw_element_bounds(html, tag_end, "style");
                 out.push_str(tag_slice);
                 let (cleaned_css, stripped) = strip_external_css_imports(&html[tag_end..content_end]);
                 if stripped > 0 {
@@ -144,8 +141,7 @@ pub fn sanitize_explainer_html(html: &str) -> SanitizeReport {
             }
 
             if tag_name.eq_ignore_ascii_case("link") {
-                let is_external = find_attr_value(attrs_str, "href")
-                    .as_deref()
+                let is_external = attr_value(&parse_attrs(attrs_str), &["href"])
                     .is_some_and(is_external_url);
                 if is_external {
                     report.stripped_external_links += 1;
@@ -176,13 +172,13 @@ pub fn sanitize_explainer_html(html: &str) -> SanitizeReport {
                 i = if self_closing {
                     tag_end
                 } else {
-                    find_closing_raw_tag_optional(html, tag_end, "object").unwrap_or(tag_end)
+                    find_closing_raw_tag_positions(html, tag_end, "object").map(|(_, end)| end).unwrap_or(tag_end)
                 };
                 continue;
             }
 
             if tag_name.eq_ignore_ascii_case("meta")
-                && find_attr_value(attrs_str, "http-equiv")
+                && attr_value(&parse_attrs(attrs_str), &["http-equiv"])
                     .is_some_and(|v| v.trim().eq_ignore_ascii_case("refresh"))
             {
                 report.stripped_external_links += 1;
@@ -195,17 +191,17 @@ pub fn sanitize_explainer_html(html: &str) -> SanitizeReport {
                 let raw_end = if self_closing {
                     tag_end
                 } else {
-                    find_closing_raw_tag_optional(html, tag_end, "iframe").unwrap_or(tag_end)
+                    find_closing_raw_tag_positions(html, tag_end, "iframe").map(|(_, end)| end).unwrap_or(tag_end)
                 };
                 report.stripped_iframes += 1;
                 report.warnings.push("stripped <iframe> tag".to_string());
                 i = raw_end;
                 continue;
             }
-        } else if is_closing_tag_named(tag_slice, "iframe")
-            || is_closing_tag_named(tag_slice, "object")
-            || is_closing_tag_named(tag_slice, "base")
-            || is_closing_tag_named(tag_slice, "embed")
+        } else if closes(tag_slice, "iframe")
+            || closes(tag_slice, "object")
+            || closes(tag_slice, "base")
+            || closes(tag_slice, "embed")
         {
             // Drop any stray closing </iframe> tag.
             i = tag_end;
@@ -237,115 +233,13 @@ pub fn sanitize_explainer_html(html: &str) -> SanitizeReport {
     report
 }
 
-/// An LLM often wraps its whole answer in a markdown fence (optionally after a line of prose).
-/// Fences inside real markup (a `<pre>` sample) are left alone: the text before the first fence
-/// must contain no tags.
-fn strip_markdown_fences(html: &str) -> &str {
-    let trimmed = html.trim();
-    let Some(open) = trimmed.find("```") else {
-        return trimmed;
-    };
-    if trimmed[..open].contains('<') {
-        return trimmed;
-    }
-    let after_open = &trimmed[open + 3..];
-    let body_start = after_open.find('\n').map_or(after_open.len(), |nl| nl + 1);
-    let body = &after_open[body_start..];
-    let body = match body.rfind("```") {
-        Some(close) => &body[..close],
-        None => body,
-    };
-    body.trim()
-}
-
-
-
-fn is_closing_tag_named(tag: &str, target: &str) -> bool {
-    let Some(inner) = tag.strip_prefix("</").and_then(|s| s.strip_suffix('>')) else {
-        return false;
-    };
-    inner.trim().eq_ignore_ascii_case(target)
-}
-
-fn find_attr_value(attrs: &str, target_name: &str) -> Option<String> {
-    let bytes = attrs.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-
-    while i < len {
-        while i < len && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= len {
-            break;
-        }
-        let name_start = i;
-        while i < len
-            && !bytes[i].is_ascii_whitespace()
-            && bytes[i] != b'='
-            && bytes[i] != b'/'
-        {
-            i += 1;
-        }
-        let name = &attrs[name_start..i];
-        while i < len && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-
-        let value = if i < len && bytes[i] == b'=' {
-            i += 1;
-            while i < len && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i >= len {
-                ""
-            } else if bytes[i] == b'"' || bytes[i] == b'\'' {
-                let q = bytes[i];
-                i += 1;
-                let val_start = i;
-                while i < len && bytes[i] != q {
-                    i += 1;
-                }
-                let v = &attrs[val_start..i];
-                if i < len && bytes[i] == q {
-                    i += 1;
-                }
-                v
-            } else {
-                let val_start = i;
-                while i < len && !bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                &attrs[val_start..i]
-            }
-        } else {
-            ""
-        };
-
-        if name.eq_ignore_ascii_case(target_name) {
-            return Some(value.to_string());
-        }
-    }
-    None
+fn closes(tag: &str, name: &str) -> bool {
+    closing_tag_name(tag).is_some_and(|closed| closed.eq_ignore_ascii_case(name))
 }
 
 /// A URL as the browser will read it: entities decoded, the blanks it ignores removed, lowercased.
 fn normalize_url(raw: &str) -> String {
-    let named = ["&colon;", "&sol;", "&tab;", "&newline;"]
-        .iter()
-        .zip([":", "/", "", ""])
-        .fold(raw.to_string(), |acc, (from, to)| {
-            let mut out = String::with_capacity(acc.len());
-            let mut rest = acc.as_str();
-            while let Some(at) = rest.to_ascii_lowercase().find(from) {
-                out.push_str(&rest[..at]);
-                out.push_str(to);
-                rest = &rest[at + from.len()..];
-            }
-            out.push_str(rest);
-            out
-        });
-    decode_numeric_refs(&decode_entities(&named))
+    decode_entities(raw)
         .chars()
         .filter(|c| !c.is_whitespace() && !c.is_control())
         .collect::<String>()
@@ -362,22 +256,6 @@ fn is_external_url(raw: &str) -> bool {
     let scheme = url.split(['/', '#', '?']).next().unwrap_or("");
     scheme.contains(':') && !url.starts_with("data:") && !url.starts_with("blob:")
 }
-
-fn find_closing_raw_tag(html: &str, from: usize, tag_name: &str) -> usize {
-    find_closing_raw_tag_split(html, from, tag_name).1
-}
-
-fn find_closing_raw_tag_split(html: &str, from: usize, tag_name: &str) -> (usize, usize) {
-    match find_closing_raw_tag_positions(html, from, tag_name) {
-        Some(pos) => pos,
-        None => (html.len(), html.len()),
-    }
-}
-
-fn find_closing_raw_tag_optional(html: &str, from: usize, tag_name: &str) -> Option<usize> {
-    find_closing_raw_tag_positions(html, from, tag_name).map(|(_, end)| end)
-}
-
 
 fn strip_external_css_imports(css: &str) -> (String, usize) {
     let mut out = String::with_capacity(css.len());
@@ -561,7 +439,7 @@ pub fn normalize_and_validate_study_kit(html: &str) -> StudyKitValidation {
             continue;
         }
         if html[i..].starts_with("<!--") {
-            let end = html[i + 4..].find("-->").map_or(len, |off| i + 4 + off + 3);
+            let end = comment_end(html, i);
             out.push_str(&html[i..end]);
             i = end;
             continue;
@@ -581,7 +459,7 @@ pub fn normalize_and_validate_study_kit(html: &str) -> StudyKitValidation {
                 let raw_end = if self_closing {
                     tag_end
                 } else {
-                    find_closing_raw_tag(html, tag_end, &lower)
+                    raw_element_bounds(html, tag_end, &lower).1
                 };
                 out.push_str(&html[i..raw_end]);
                 i = raw_end;
@@ -631,8 +509,6 @@ pub fn normalize_and_validate_study_kit(html: &str) -> StudyKitValidation {
     result
 }
 
-
-
 fn emit_attrs(attrs: &[Attr]) -> String {
     let mut out = String::new();
     for attr in attrs {
@@ -649,13 +525,6 @@ fn emit_attrs(attrs: &[Attr]) -> String {
     }
     out
 }
-
-
-
-
-
-
-
 
 fn without(attrs: Vec<Attr>, names: &[&str]) -> Vec<Attr> {
     attrs
@@ -725,7 +594,7 @@ fn rewrite_stepper(attrs: Vec<Attr>, inner: &str, notes: &mut Vec<String>) -> Re
         }
         let tag_end = find_tag_end(inner, i);
         let tag = &inner[i..tag_end];
-        if is_closing_tag_named(tag, "step") {
+        if closes(tag, "step") {
             out.push_str("</section>");
             i = tag_end;
             continue;
@@ -737,7 +606,7 @@ fn rewrite_stepper(attrs: Vec<Attr>, inner: &str, notes: &mut Vec<String>) -> Re
                     let (content_end, raw_end) = if self_closing {
                         (tag_end, tag_end)
                     } else {
-                        find_closing_raw_tag_split(inner, tag_end, "script")
+                        raw_element_bounds(inner, tag_end, "script")
                     };
                     let element = &inner[i..raw_end];
                     let body = &inner[tag_end..content_end];
@@ -909,7 +778,7 @@ fn for_each_start_tag(html: &str, mut visit: impl FnMut(usize, usize, &str, &str
             continue;
         }
         if html[i..].starts_with("<!--") {
-            i = html[i + 4..].find("-->").map_or(len, |off| i + 4 + off + 3);
+            i = comment_end(html, i);
             continue;
         }
         let tag_end = find_tag_end(html, i);
@@ -917,7 +786,7 @@ fn for_each_start_tag(html: &str, mut visit: impl FnMut(usize, usize, &str, &str
             let lower = name.to_ascii_lowercase();
             visit(i, tag_end, &lower, attrs);
             if !self_closing && (lower == "script" || lower == "style") {
-                i = find_closing_raw_tag(html, tag_end, &lower);
+                i = raw_element_bounds(html, tag_end, &lower).1;
                 continue;
             }
         }
@@ -1081,41 +950,6 @@ const DROP_TAG: [&str; 11] =
 const URL_ATTRS: [&str; 10] =
     ["href", "xlink:href", "src", "srcset", "action", "formaction", "poster", "data", "background", "ping"];
 
-/// Decode `&#NN;` / `&#xHH;` references (the `;` is optional, as in browsers).
-fn decode_numeric_refs(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while let Some(at) = rest.find("&#") {
-        out.push_str(&rest[..at]);
-        let after = &rest[at + 2..];
-        let (hex, digits_from) = match after.as_bytes().first() {
-            Some(b'x' | b'X') => (true, 1),
-            _ => (false, 0),
-        };
-        let digits: String = after[digits_from..]
-            .chars()
-            .take_while(|c| if hex { c.is_ascii_hexdigit() } else { c.is_ascii_digit() })
-            .collect();
-        let decoded = u32::from_str_radix(&digits, if hex { 16 } else { 10 }).ok().and_then(char::from_u32);
-        match decoded {
-            Some(c) if !digits.is_empty() => {
-                out.push(c);
-                let mut consumed = digits_from + digits.len();
-                if after[consumed..].starts_with(';') {
-                    consumed += 1;
-                }
-                rest = &after[consumed..];
-            }
-            _ => {
-                out.push_str("&#");
-                rest = after;
-            }
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
 /// A URL attribute stays only when it cannot reach the network or run code: a `#fragment`, a
 /// relative path, or an inline `data:image/...`.
 fn is_unsafe_attr(name: &str, value: &str) -> bool {
@@ -1150,7 +984,7 @@ pub fn sanitize_fragment(fragment: &str) -> CleanFragment {
             continue;
         }
         if html[i..].starts_with("<!--") {
-            i = html[i + 4..].find("-->").map_or(len, |off| i + 4 + off + 3);
+            i = comment_end(html, i);
             continue;
         }
         if i + 1 < len && matches!(bytes[i + 1], b'!' | b'?') {
@@ -1159,8 +993,8 @@ pub fn sanitize_fragment(fragment: &str) -> CleanFragment {
         }
         let tag_end = find_tag_end(html, i);
         let tag = &html[i..tag_end];
-        if let Some(inner) = tag.strip_prefix("</").and_then(|t| t.strip_suffix('>')) {
-            let name = inner.trim().to_ascii_lowercase();
+        if let Some(closed) = closing_tag_name(tag) {
+            let name = closed.to_ascii_lowercase();
             if !(DROP_TAG.contains(&name.as_str()) || DROP_WITH_CONTENT.contains(&name.as_str())) {
                 out.push_str(tag);
             }
@@ -1179,7 +1013,7 @@ pub fn sanitize_fragment(fragment: &str) -> CleanFragment {
             i = if self_closing {
                 tag_end
             } else {
-                find_closing_raw_tag_optional(html, tag_end, &lower).unwrap_or(len)
+                find_closing_raw_tag_positions(html, tag_end, &lower).map(|(_, end)| end).unwrap_or(len)
             };
             continue;
         }
@@ -1277,6 +1111,7 @@ mod tests {
             r#"<base href="https://evil.example/">"#,
             r#"<object data="https://evil.example/x.swf"></object>"#,
             r#"<embed src="https://evil.example/x">"#,
+            r#"<script/src="https://evil.example/a.js"></script>"#,
         ];
         for head in cases {
             let report = sanitize_explainer_html(&doc(head));
