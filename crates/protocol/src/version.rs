@@ -47,8 +47,7 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
     }
 }
 
-/// Extract a semver token matching `v?(\d+\.\d+\.\d+...)` (at least `major.minor.patch`
-/// or `major.minor`) without pulling in a regex crate.
+/// The first `v?major.minor.patch[.more]` in `input`, with its prerelease if it has one.
 pub fn extract_semver(input: &str) -> Option<String> {
     let bytes = input.as_bytes();
     for i in 0..bytes.len() {
@@ -73,10 +72,32 @@ pub fn extract_semver(input: &str) -> Option<String> {
             }
         }
         if dots >= 2 {
-            return Some(input[i..end].to_string());
+            let pre = prerelease(&input[end..]).map_or_else(String::new, |p| format!("-{p}"));
+            return Some(format!("{}{pre}", &input[i..end]));
         }
     }
     None
+}
+
+/// The prerelease at the start of `rest`, the text after a version's numbers: SemVer
+/// (`-rc.1`) as written, or PEP 440 (`rc1`, `.dev3`) as `rc.1`, `dev.3`. Build metadata
+/// and words such as `-arm64` or `.post1` are not previews.
+fn prerelease(rest: &str) -> Option<String> {
+    let semver = rest.strip_prefix('-');
+    let tail = semver.unwrap_or_else(|| rest.strip_prefix(['.', '_']).unwrap_or(rest));
+    let word: String = tail.chars().take_while(char::is_ascii_alphabetic).collect();
+    let known = ["a", "b", "alpha", "beta", "rc", "pre", "preview", "dev", "nightly"];
+    if !known.contains(&word.to_ascii_lowercase().as_str()) {
+        return None;
+    }
+    if semver.is_some() {
+        let end = tail
+            .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '-'))
+            .unwrap_or(tail.len());
+        return Some(tail[..end].trim_end_matches(['.', '-']).to_string());
+    }
+    let number: String = tail[word.len()..].chars().take_while(char::is_ascii_digit).collect();
+    Some(if number.is_empty() { word } else { format!("{word}.{number}") })
 }
 
 /// The trimmed `<string>` value that directly follows `key` in an XML property list.
@@ -103,5 +124,22 @@ mod tests {
             assert_eq!(compare_versions(pair[1], pair[0]), Ordering::Greater, "{pair:?}");
         }
         assert_eq!(compare_versions("1.0.0+build.5", "1.0"), Ordering::Equal);
+    }
+
+    // A dropped suffix would let a preview engine pass as the release it precedes.
+    #[test]
+    fn extraction_keeps_the_prerelease_that_orders_a_preview_below_its_release() {
+        for (raw, found) in [
+            ("v0.9.0-rc.1", "0.9.0-rc.1"),
+            ("omlx, version 0.9.0rc2.", "0.9.0-rc.2"),
+            ("0.9.0.dev3+g1a2b", "0.9.0-dev.3"),
+            ("0.9.0b1", "0.9.0-b.1"),
+            ("0.9.0-beta", "0.9.0-beta"),
+            ("v0.8.5-arm64", "0.8.5"),
+            ("0.8.5.post1", "0.8.5"),
+            ("0.8.6.4", "0.8.6.4"),
+        ] {
+            assert_eq!(extract_semver(raw).as_deref(), Some(found), "{raw}");
+        }
     }
 }
