@@ -31,7 +31,7 @@ import { ChatPane, startersFor } from '../src/components/ChatPane';
 import { ConceptGraph } from '../src/components/ConceptGraph';
 import { LibraryView } from '../src/components/LibraryView';
 import { NavRail } from '../src/components/NavRail';
-import { plainQuery, routeHit, SearchPalette } from '../src/components/SearchPalette';
+import { plainQuery, routeHit, SearchPalette, toggleFacet } from '../src/components/SearchPalette';
 import { intervalLabel, ReviewDeck, sm2Interval } from '../src/components/ReviewDeck';
 import { setLocale } from '../src/i18n';
 import type { ExplainerDetail, Flashcard, SearchHit } from '../src/types';
@@ -90,6 +90,8 @@ describe('search', () => {
   it('strips facets, not words, from what the tutor is asked', () => {
     expect(plainQuery('fourier sub:"signal processing" kind:lesson is:pinned')).toBe('fourier');
     expect(plainQuery('Note: waves')).toBe('Note: waves');
+    expect(plainQuery('"linear algebra" "sub:signal processing" ""')).toBe('linear algebra');
+    expect(toggleFacet('is:pinned sub:"signal processing"', 'sub:"signal processing"')).toBe('is:pinned');
   });
 
   it('offers one active row that teaches the words when nothing matches, and Enter takes it', async () => {
