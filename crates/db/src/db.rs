@@ -56,6 +56,21 @@ impl DidactumDb {
         })
     }
 
+    /// Opens an existing database strictly read-only: no migration, no WAL switch, no writes.
+    /// For out-of-process readers such as the MCP bridge while the app is closed.
+    pub fn open_read_only(path: &Path) -> Result<Self, DbError> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )?;
+        configure_reader(&conn)?;
+        let shared = Arc::new(Mutex::new(conn));
+        Ok(Self {
+            writer: Arc::clone(&shared),
+            reader: shared,
+        })
+    }
+
     /// Opens an isolated in-memory SQLite database with the full schema and FTS5 tables.
     pub fn open_in_memory() -> Result<Self, DbError> {
         let conn = Connection::open_in_memory()?;

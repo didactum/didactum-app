@@ -373,6 +373,17 @@ impl ProfileManager {
     }
 }
 
+/// The active learner's database file, resolved from `profiles.json` without opening or
+/// migrating anything. `None` when the registry or the file is absent.
+pub fn active_profile_db_path(data_dir: &Path) -> Option<PathBuf> {
+    let registry = read_registry(data_dir).ok()?;
+    let path = data_dir
+        .join("profiles")
+        .join(&registry.active_profile_id)
+        .join(PROFILE_DB_FILE);
+    path.is_file().then_some(path)
+}
+
 fn open_profile(data_dir: &Path, id: &str) -> Result<ActiveProfile, ApiError> {
     if !valid_id(id) {
         return Err(ApiError::bad_request("invalid learner id"));
