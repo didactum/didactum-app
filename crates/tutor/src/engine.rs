@@ -985,6 +985,7 @@ fn build_user_message(user_text: &str, attachments: &[ProcessedAttachment]) -> C
         let kind_label = match att.kind {
             AttachmentKind::Image => "image",
             AttachmentKind::Pdf => "pdf",
+            AttachmentKind::Pptx => "pptx",
             AttachmentKind::Text => "text",
         };
 

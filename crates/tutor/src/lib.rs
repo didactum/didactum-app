@@ -3,6 +3,7 @@ pub mod docx;
 pub mod engine;
 pub mod error;
 pub mod media;
+pub mod pptx;
 pub mod prompt;
 pub mod reply_json;
 pub mod sanitizer;
@@ -27,11 +28,15 @@ pub use engine::{
 pub use error::TutorError;
 pub use reply_json::{extract_json_object, strip_code_fence, strip_think_blocks};
 pub use docx::{extract_docx_text, MAX_DOCX_INFLATED_BYTES};
+pub use pptx::{
+    extract_pptx_deck, extract_pptx_title_from_slide_xml, format_pptx_text, format_slide_page,
+    PptxDeck, PptxSlide, MAX_PPTX_INFLATED_BYTES, SPEAKER_NOTES_MARKER,
+};
 pub use media::{
-    classify_attachment, data_uri, pdf_page_slots, sniff_file_kind, extract_pdf, frame_luma_grid, is_docx, normalize_image_to_jpeg, ocr_image_lines,
+    classify_attachment, data_uri, pdf_page_slots, sniff_file_kind, extract_pdf, frame_luma_grid, is_docx, is_pptx, normalize_image_to_jpeg, ocr_image_lines,
     ocr_image_text, process_attachment, process_attachment_pages, render_pdf_page, PDF_EXTRACTIONS, speak, speech_recognition_available, stop_speaking, dictation_poll, dictation_start, dictation_stop, DictationSnapshot, transcribe_pcm,
     voice_count, AttachmentKind, OcrLineBox, PdfExtraction, PdfPage, ProcessedAttachment,
-    DOCX_MIME,
+    DOCX_MIME, PPTX_MIME,
 };
 pub use prompt::{
     build_system_prompt, build_system_prompt_for_turn, build_system_prompt_for_turn_with_registry,

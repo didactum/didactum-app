@@ -6,18 +6,20 @@ use sha2::{Digest, Sha256};
 
 use crate::docx::extract_docx_text;
 use crate::error::TutorError;
+use crate::pptx::{extract_pptx_deck, format_pptx_text, format_slide_page};
 
 pub const DEFAULT_IMAGE_MAX_DIM: u32 = 2048;
 pub const DEFAULT_PDF_MAX_PAGES: u32 = 40;
 pub const DEFAULT_PDF_MAX_OCR_PAGES: u32 = 6;
 pub const MAX_EXTRACTED_TEXT_BYTES: usize = 64 * 1024;
-pub use protocol::constants::files::DOCX_MIME;
+pub use protocol::constants::files::{DOCX_MIME, PPTX_MIME};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttachmentKind {
     Image,
     Pdf,
+    Pptx,
     Text,
 }
 
@@ -976,6 +978,25 @@ fn process_attachment_into(
                 normalized_bytes: None,
             })
         }
+        AttachmentKind::Pptx => {
+            let deck = extract_pptx_deck(bytes)?;
+            *pages_out = deck.slides.iter().map(format_slide_page).collect();
+            let text = format_pptx_text(&deck)
+                .map(|t| truncate_utf8_with_notice(&t, MAX_EXTRACTED_TEXT_BYTES));
+            let page_count = (!deck.slides.is_empty()).then_some(deck.slides.len() as i64);
+
+            Ok(ProcessedAttachment {
+                filename: filename.to_string(),
+                mime_type: PPTX_MIME.to_string(),
+                kind: AttachmentKind::Pptx,
+                sha256,
+                byte_size: bytes.len(),
+                extracted_text: text,
+                page_count,
+                image_data_uris: Vec::new(),
+                normalized_bytes: None,
+            })
+        }
         AttachmentKind::Text => {
             if bytes.contains(&0u8) {
                 return Err(TutorError::Media(format!(
@@ -1013,6 +1034,12 @@ pub fn is_docx(filename: &str, mime_type: &str) -> bool {
         || mime_type.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(DOCX_MIME)
 }
 
+/// A PowerPoint presentation, by name or declared type. Its slides come from [`extract_pptx_deck`].
+pub fn is_pptx(filename: &str, mime_type: &str) -> bool {
+    files::study_kind(filename) == Some(FileKind::Pptx)
+        || mime_type.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(PPTX_MIME)
+}
+
 /// What a file's name and declared type say it is. `None` when neither says.
 pub fn classify_attachment(filename: &str, mime_type: &str) -> Option<AttachmentKind> {
     let mime = mime_type
@@ -1027,6 +1054,8 @@ pub fn classify_attachment(filename: &str, mime_type: &str) -> Option<Attachment
         Some(AttachmentKind::Pdf)
     } else if mime.starts_with("image/") || kind == Some(FileKind::Image) {
         Some(AttachmentKind::Image)
+    } else if is_pptx(filename, mime_type) {
+        Some(AttachmentKind::Pptx)
     } else if mime.starts_with("text/")
         || files::TEXT_MIME_ALIASES.contains(&mime.as_str())
         || kind == Some(FileKind::Text)
@@ -1353,6 +1382,21 @@ mod tests {
         let text = processed.extracted_text.expect("docx text");
         assert!(text.contains("Photosynthesis") && text.contains("Input\tOutput"), "{text}");
         assert!(process_attachment("broken.docx", DOCX_MIME, b"PK\x03\x04junk").is_err());
+    }
+
+    #[test]
+    fn pptx_attachments_preserve_slide_pages_and_notes() {
+        let deck = crate::pptx::fixtures::pptx(true);
+        let (processed, pages) =
+            process_attachment_pages("Lecture.PPTX", "", &deck).expect("pptx attachment");
+        assert_eq!(processed.kind, AttachmentKind::Pptx);
+        assert_eq!(processed.mime_type, PPTX_MIME);
+        assert_eq!(processed.page_count, Some(3));
+        assert_eq!(pages.len(), 3);
+        assert!(pages[0].contains("ATP Synthesis") && pages[0].contains("net 2 ATP in glycolysis"));
+        let text = processed.extracted_text.expect("pptx text");
+        assert!(text.contains("--- Page 1 ---") && text.contains("--- Page 3 ---"), "{text}");
+        assert!(process_attachment("broken.pptx", PPTX_MIME, b"PK\x03\x04junk").is_err());
     }
 
     #[test]
