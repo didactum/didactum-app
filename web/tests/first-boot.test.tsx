@@ -85,3 +85,37 @@ describe('first boot without a model', () => {
     expect(slashMatches('/teach').map((c) => c.draft)).toEqual(['/teach-back ']);
   });
 });
+
+describe('cold launch', () => {
+  it('mounts the studio from one snapshot without asking for its parts again', async () => {
+    call.mockReset();
+    call.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_app_info') {
+        return {
+          settings: { onboardingCompleted: true, claudeModel: null },
+          subjects: [],
+          studyStats: { totalExplainers: 3, dueFlashcards: 0 },
+          conversations: [],
+          foundSlugs: [],
+          omlxStatus: { installed: true, running: true, loadedModels: ['m'], activeModel: 'm', offlineMode: true },
+          omlxPending: false,
+          engines: { provider: 'omlx', offlineMode: true, agy: null, claude: null },
+          castStatus: { running: false },
+          kioskStatus: { active: false },
+          learnerProfile: { language: 'en', configured: true },
+          profiles: { activeProfileId: 'p1', profiles: [{ id: 'p1', name: 'L', color: '#000000', createdAt: 1, lastUsedAt: 1 }] },
+        };
+      }
+      return cmd === 'app_update_resume' ? { conversationId: null } : null;
+    });
+
+    await act(() => void render(<App />, root));
+    await settle();
+
+    const asked = call.mock.calls.map(([cmd]) => cmd);
+    expect(asked.filter((cmd) => cmd === 'get_app_info')).toHaveLength(1);
+    for (const part of ['get_settings', 'omlx_status', 'kiosk_status', 'get_learner_profile', 'list_subjects_tree', 'get_study_stats', 'profiles_list', 'list_conversations', 'engines_status', 'agy_status', 'get_explainer']) {
+      expect(asked).not.toContain(part);
+    }
+  });
+});

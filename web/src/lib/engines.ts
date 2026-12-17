@@ -2,7 +2,17 @@
 // `engines_status` that adds the Claude Code CLI. The Studio menu reads only this shape.
 
 import { call } from '../api';
-import type { AgyEffort, AgyStatus, ModelCatalogItem, OmlxStatus, Settings } from '../types';
+import type {
+  AgyEffort,
+  AgyStatus,
+  AppInfo,
+  CastStatus,
+  Conversation,
+  ModelCatalogItem,
+  OmlxStatus,
+  Settings,
+  Subject,
+} from '../types';
 import { aiStatus, modelShortName, servedModel, tutorDisplayName, type AiState } from './format';
 
 export type Provider = 'omlx' | 'agy' | 'claude';
@@ -159,6 +169,31 @@ export function normalizeEngines(raw: unknown): Engines | null {
 let unified = false;
 export const detectUnified = (settings: Partial<Settings> | Record<string, unknown> | null | undefined): boolean =>
   (unified = Boolean(settings && ('claudeModel' in settings || 'claudeEffort' in settings)));
+
+/** The launch snapshot: everything the Studio renders from, in one reply. */
+export interface Bootstrap extends AppInfo {
+  settings: Settings;
+  subjects: Subject[];
+  conversations: Conversation[];
+  /** Which of the asked-for lesson slugs are in the library. */
+  foundSlugs: string[];
+  /** The oMLX probe was still running; ask `omlx_status` for the answer. */
+  omlxPending: boolean;
+  /** Null while CLI discovery is still running. */
+  engines: Record<string, unknown> | null;
+  castStatus: CastStatus;
+}
+
+/** Null when the app underneath predates the snapshot (a live web update) or it failed. */
+export async function loadBootstrap(probeSlugs: string[]): Promise<Bootstrap | null> {
+  try {
+    const info = await call<Partial<Bootstrap> | null>('get_app_info', { probeSlugs });
+    return info?.settings && info.subjects ? (info as Bootstrap) : null;
+  } catch {
+    // Each part is then asked for alone, and reports its own failure.
+    return null;
+  }
+}
 
 export async function fetchEngines(): Promise<Engines | null> {
   if (unified) return normalizeEngines(await call<unknown>('engines_status'));

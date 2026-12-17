@@ -24,7 +24,18 @@ import { IconButton, notify, Toasts } from './components/ui';
 import { consumeHotReloadState, useAppUpdate, useHotUpdateReload } from './hooks/useAppUpdate';
 import { useChat } from './hooks/useChat';
 import { detectLocale, hasChosenLocale, isRtl, type Locale, matchLocale, setLocale, t, tn, useLocale } from './i18n';
-import { activeCli, detectUnified, type Engines, fetchEngines, hardwareModel, provisionTutor, tutorName as engineTutorName } from './lib/engines';
+import {
+  activeCli,
+  type Bootstrap,
+  detectUnified,
+  type Engines,
+  fetchEngines,
+  hardwareModel,
+  loadBootstrap,
+  normalizeEngines,
+  provisionTutor,
+  tutorName as engineTutorName,
+} from './lib/engines';
 import { aiStatus } from './lib/format';
 import { applySkin, applyTheme, parseSkin, readPref, storedSkin, storedTheme, writePref } from './lib/prefs';
 import type { SourcePage } from './lib/stageFocus';
@@ -54,6 +65,8 @@ import type {
 } from './types';
 
 type Mode = 'studio' | 'review' | 'graph';
+
+const OFFLINE_LESSON_SLUGS = [LAB_STARTER_SLUG, SOLVE_STARTER_SLUG];
 
 const CHAT_MIN = 300;
 const CHAT_MAX = 640;
@@ -94,11 +107,17 @@ export function App() {
   const activeId = useRef<string | null>(null);
   // The lock is machine-wide: the next studio starts from the last known status, never unlocked.
   const kiosk = useRef<KioskStatus | null>(null);
+  // Asked for during the first render, once per studio.
+  const boot = useRef<Promise<Bootstrap | null>>();
+  boot.current ??= loadBootstrap(OFFLINE_LESSON_SLUGS);
 
   const applyProfiles = useCallback((next: ProfilesState) => {
     const previous = activeId.current;
     activeId.current = next.activeProfileId;
-    if (previous !== null && previous !== next.activeProfileId) setEpoch((n) => n + 1);
+    if (previous !== null && previous !== next.activeProfileId) {
+      boot.current = undefined;
+      setEpoch((n) => n + 1);
+    }
     setProfiles({ activeProfileId: next.activeProfileId, profiles: next.profiles });
   }, []);
 
@@ -111,13 +130,19 @@ export function App() {
 
   useEffect(() => {
     const reload = () => call<ProfilesState>('profiles_list').then(applyProfiles, () => {});
-    void reload();
+    void boot.current?.then((info) => {
+      // A switch that already answered is newer than the snapshot.
+      if (activeId.current !== null) return;
+      if (info?.profiles) applyProfiles(info.profiles);
+      else void reload();
+    });
     return subscribeEvents({ profileSwitched: reload, reconnected: reload });
   }, [applyProfiles]);
 
   return (
     <Studio
       key={epoch}
+      boot={boot.current}
       profiles={profiles}
       onProfiles={applyProfiles}
       kioskSeed={kiosk.current}
@@ -142,6 +167,7 @@ function readLastSession(profileId: string): LastSession {
 }
 
 interface StudioProps {
+  boot: Promise<Bootstrap | null>;
   profiles: ProfilesState | null;
   onProfiles: (next: ProfilesState) => void;
   kioskSeed: KioskStatus | null;
@@ -159,7 +185,8 @@ function Studio(props: StudioProps) {
   const cliActive = activeCli(engines) !== null;
   const tutorName = engineTutorName(engines && { ...engines, offlineMode }, status);
   const aiUp = status === null || (cliActive ? !offlineMode : aiStatus(status).state === 'ready');
-  const chat = useChat(tutorName, aiUp);
+  const [seed] = useState(() => props.boot.then((info) => info?.conversations));
+  const chat = useChat(tutorName, aiUp, seed);
   const chatResyncRef = useRef(chat.resync);
   chatResyncRef.current = chat.resync;
   const [theme, setTheme] = useState<Theme>(storedTheme);
@@ -264,7 +291,9 @@ function Studio(props: StudioProps) {
     call<OmlxStatus>('omlx_status').then(setStatus, () => {});
   }, []);
 
+  const libraryAsked = useRef(false);
   const loadLibrary = useCallback(() => {
+    libraryAsked.current = true;
     Promise.all([call<Subject[]>('list_subjects_tree'), call<StudyStats>('get_study_stats')]).then(
       ([tree, numbers]) => {
         setSubjects(tree);
@@ -515,54 +544,64 @@ function Studio(props: StudioProps) {
 
   useEffect(() => {
     let cancelled = false;
-    loadLibrary();
-    Promise.all([
-      call<Settings>('get_settings'),
-      call<OmlxStatus>('omlx_status'),
+    const start = async () => {
+      const info = await props.boot;
+      if (cancelled) return;
+      // A reload that has already started is newer than the snapshot.
+      if (!info) loadLibrary();
+      else if (!libraryAsked.current) {
+        setSubjects(info.subjects);
+        setStats(info.studyStats);
+        setLibraryReady(true);
+      }
       // A reloaded WebView must come back locked, so the lock is read with everything else.
-      call<KioskStatus>('kiosk_status').catch(() => null),
-      call<LearnerProfile>('get_learner_profile').catch(() => null),
-      getCastStatus().catch(() => null),
-    ]).then(
-      async ([settings, omlx, lock, profile, initialCast]) => {
-        if (cancelled) return;
-        if (initialCast) applyCastStatus(initialCast);
-        if (profile) {
-          profileRef.current = profile;
-          const stored = matchLocale(profile.language) ?? 'en';
-          const system = detectLocale();
-          // First boot on this Mac: a profile still on the default follows the system language.
-          if (!hasChosenLocale() && stored === 'en' && system !== 'en') changeLanguage(system);
-          else setLocale(stored);
-        }
-        setStatus(omlx);
-        if (lock) setKiosk(lock);
-        setAllowAirdrop(settings.kioskAllowAirdrop !== false);
-        if (settings.theme === 'light' || settings.theme === 'dark') setTheme(settings.theme);
-        const parsedSkin = parseSkin(settings.skin);
-        if (parsedSkin) setSkin(parsedSkin);
-        setThinking(settings.thinkingEnabled === true);
-        // First boot lands in a lesson; setting up a tutor waits until the learner asks. A deleted starter is skipped.
-        if (!settings.onboardingCompleted && !lock?.active) {
-          call('update_settings', { onboardingCompleted: true }).catch(() => {});
-          call('get_explainer', { idOrSlug: FLAGSHIP_STARTER_SLUG }).then(
-            () => {
-              // Never over something the learner has already opened.
-              if (!cancelled && targetRef.current === null && !sourceRef.current && modeRef.current === 'studio') openExplainer(FLAGSHIP_STARTER_SLUG);
-            },
-            () => {},
-          );
-        }
-        // Settings say which engine API the backend speaks; only then is it asked.
-        detectUnified(settings);
-        const found = await fetchEngines().catch(() => null);
-        if (cancelled) return;
-        if (found) setEngines(found);
-      },
-      (reason) => {
-        if (!cancelled) notify(errorText(reason), 'bad');
-      },
-    );
+      const [settings, omlx, lock, profile, initialCast] = info
+        ? ([info.settings, info.omlxStatus, info.kioskStatus, info.learnerProfile, info.castStatus] as const)
+        : await Promise.all([
+            call<Settings>('get_settings'),
+            call<OmlxStatus>('omlx_status'),
+            call<KioskStatus>('kiosk_status').catch(() => null),
+            call<LearnerProfile>('get_learner_profile').catch(() => null),
+            getCastStatus().catch(() => null),
+          ]);
+      if (cancelled) return;
+      if (initialCast) applyCastStatus(initialCast);
+      if (profile) {
+        profileRef.current = profile;
+        const stored = matchLocale(profile.language) ?? 'en';
+        const system = detectLocale();
+        // First boot on this Mac: a profile still on the default follows the system language.
+        if (!hasChosenLocale() && stored === 'en' && system !== 'en') changeLanguage(system);
+        else setLocale(stored);
+      }
+      setStatus(omlx);
+      if (info?.omlxPending) refreshStatus();
+      if (lock) setKiosk(lock);
+      setAllowAirdrop(settings.kioskAllowAirdrop !== false);
+      if (settings.theme === 'light' || settings.theme === 'dark') setTheme(settings.theme);
+      const parsedSkin = parseSkin(settings.skin);
+      if (parsedSkin) setSkin(parsedSkin);
+      setThinking(settings.thinkingEnabled === true);
+      // First boot lands in a lesson; setting up a tutor waits until the learner asks. A deleted starter is skipped.
+      if (!settings.onboardingCompleted && !lock?.active) {
+        call('update_settings', { onboardingCompleted: true }).catch(() => {});
+        call('get_explainer', { idOrSlug: FLAGSHIP_STARTER_SLUG }).then(
+          () => {
+            // Never over something the learner has already opened.
+            if (!cancelled && targetRef.current === null && !sourceRef.current && modeRef.current === 'studio') openExplainer(FLAGSHIP_STARTER_SLUG);
+          },
+          () => {},
+        );
+      }
+      // Settings say which engine API the backend speaks; only then is it asked.
+      detectUnified(settings);
+      const found = info?.engines ? normalizeEngines(info.engines) : await fetchEngines().catch(() => null);
+      if (cancelled) return;
+      if (found) setEngines(found);
+    };
+    start().catch((reason) => {
+      if (!cancelled) notify(errorText(reason), 'bad');
+    });
     return () => {
       cancelled = true;
     };
@@ -570,14 +609,17 @@ function Studio(props: StudioProps) {
 
   useEffect(() => {
     let stale = false;
-    Promise.all(
-      [LAB_STARTER_SLUG, SOLVE_STARTER_SLUG].map((slug) =>
-        call('get_explainer', { idOrSlug: slug }).then(
-          () => slug,
-          () => null,
+    const ask = () =>
+      Promise.all(
+        OFFLINE_LESSON_SLUGS.map((slug) =>
+          call('get_explainer', { idOrSlug: slug }).then(
+            () => slug,
+            () => null,
+          ),
         ),
-      ),
-    ).then((found) => !stale && setOfflineLessons(found.filter((slug): slug is string => slug !== null)));
+      ).then((found) => found.filter((slug): slug is string => slug !== null));
+    const found = revision === 0 ? props.boot.then((info) => info?.foundSlugs ?? ask()) : ask();
+    void found.then((slugs) => !stale && setOfflineLessons(slugs));
     return () => {
       stale = true;
     };
