@@ -520,6 +520,8 @@ describe('SensoryPresence UI', () => {
     );
     await settle();
 
+    await act(() => void root.querySelector<HTMLButtonElement>('.cast-sight-toggle')!.click());
+
     // Session arc brief & voice transcript are visible.
     expect(root.textContent).toContain('Watched 2 steps · Caught up');
     expect(root.textContent).toContain('wait, why did that sign flip?');

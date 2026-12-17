@@ -213,6 +213,7 @@ export const id: Messages = {
   'stage.pin': 'Sematkan',
   'stage.unpin': 'Lepas sematan',
   'stage.shareLive': 'Bagikan langsung',
+  'stage.stopShare': 'Hentikan berbagi langsung',
   'stage.export': 'Ekspor .html luring',
   'stage.restart': 'Mulai ulang pelajaran',
   'stage.zoomOut': 'Perkecil',

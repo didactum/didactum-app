@@ -149,6 +149,18 @@ async fn followers_get_a_sealed_lesson_and_only_the_slide_position() {
     let quiet = heard(&mut follower).await;
     assert!(!quiet.contains("event:"), "{quiet}");
 
+    // Stopping the share closes the link and leaves the cast running; sharing again reopens it.
+    let stopped = dispatch_command(&state, "cast_unshare_lesson", json!({ "explainerId": id }))
+        .await
+        .expect("unshare");
+    assert!(stopped["study"].is_null() && stopped["running"] == true, "{stopped}");
+    assert_eq!(get(port, &format!("/study?key={key}")).await.0, 401);
+    let again = dispatch_command(&state, "cast_share_lesson", json!({ "explainerId": id }))
+        .await
+        .expect("share again");
+    let again = again["study"]["url"].as_str().expect("study url");
+    let key = again.split_once("key=").expect("key in link").1.to_string();
+
     // Deleting the lesson withdraws it.
     dispatch_command(&state, "delete_explainer", json!({ "explainerId": id })).await.expect("delete");
     assert_eq!(get(port, &format!("/study?key={key}")).await.0, 401);
