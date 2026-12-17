@@ -11,11 +11,13 @@ use std::time::Duration;
 
 use didactum_desktop_lib::mcp_control::{ControlFileRecord, CONTROL_FILENAME};
 use http::{Method, Request, StatusCode};
-use http_body_util::{BodyExt, Full};
+use http_body_util::Full;
 use hyper::body::Bytes;
-use hyper_util::rt::TokioIo;
+use omlx::http::{
+    collect_limited_body, format_host_port, is_loopback_host, parse_url, BodyReadError,
+    OutboundClient, MAX_JSON_BYTES,
+};
 use serde_json::{json, Map, Value};
-use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
@@ -193,22 +195,21 @@ fn resolve_target(opts: &CliOptions) -> Result<ControlTarget, String> {
 }
 
 fn validate_loopback_url(url: &str) -> Result<(String, u16), String> {
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| format!("control URL must use http:// loopback, got '{url}'"))?;
-    let authority = rest.split('/').next().unwrap_or("");
-    let (host, port_str) = authority
-        .rsplit_once(':')
+    let target = parse_url(url)
+        .map_err(|_| format!("control URL must use http:// loopback, got '{url}'"))?;
+    if target.secure {
+        return Err(format!("control URL must use http:// loopback, got '{url}'"));
+    }
+    let port = target
+        .explicit_port
         .ok_or_else(|| format!("control URL missing port: '{url}'"))?;
-    if host != "127.0.0.1" && host != "localhost" {
+    if !is_loopback_host(&target.host) {
         return Err(format!(
-            "refusing non-loopback control host '{host}' (must be 127.0.0.1)"
+            "refusing non-loopback control host '{}' (must be 127.0.0.1)",
+            target.host
         ));
     }
-    let port: u16 = port_str
-        .parse()
-        .map_err(|_| format!("invalid port in control URL '{url}'"))?;
-    Ok((host.to_string(), port))
+    Ok((target.host, port))
 }
 
 async fn control_request(
@@ -219,21 +220,10 @@ async fn control_request(
     req_timeout: Duration,
 ) -> Result<HttpReply, String> {
     let (host, port) = validate_loopback_url(&target.url)?;
-    let connect_addr = format!("127.0.0.1:{port}");
+    let authority = format_host_port(&host, port);
+    let url = format!("http://{authority}{path_and_query}");
 
     let fut = async move {
-        let stream = TcpStream::connect(&connect_addr)
-            .await
-            .map_err(|e| format!("failed to connect to Didactum control server at {connect_addr}: {e}"))?;
-        let _ = stream.set_nodelay(true);
-
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-            .await
-            .map_err(|e| format!("HTTP handshake failed: {e}"))?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-
         let payload_bytes = match body {
             Some(v) => serde_json::to_vec(&v)
                 .map_err(|e| format!("failed to serialize request body: {e}"))?,
@@ -242,10 +232,8 @@ async fn control_request(
 
         let mut builder = Request::builder()
             .method(method)
-            .uri(path_and_query)
-            .header("Host", format!("{host}:{port}"))
-            .header("Authorization", format!("Bearer {}", target.token))
-            .header("Connection", "close");
+            .uri(&url)
+            .header("Authorization", format!("Bearer {}", target.token));
         if !payload_bytes.is_empty() {
             builder = builder.header("Content-Type", "application/json");
         }
@@ -253,17 +241,28 @@ async fn control_request(
             .body(Full::new(Bytes::from(payload_bytes)))
             .map_err(|e| format!("failed to build HTTP request: {e}"))?;
 
-        let resp = sender
-            .send_request(req)
+        let resp = OutboundClient::shared()
+            .request(req)
             .await
-            .map_err(|e| format!("HTTP request failed: {e}"))?;
+            .map_err(|e| {
+                if e.is_connect {
+                    format!("failed to connect to Didactum control server at {authority}: {e}")
+                } else {
+                    format!("HTTP request failed: {e}")
+                }
+            })?;
         let status = resp.status();
-        let collected = resp
-            .into_body()
-            .collect()
+        let collected = collect_limited_body(resp.into_body(), MAX_JSON_BYTES, req_timeout)
             .await
-            .map_err(|e| format!("failed to read HTTP response body: {e}"))?
-            .to_bytes();
+            .map_err(|err| match err {
+                BodyReadError::TimedOut => format!(
+                    "request to {path_and_query} timed out after {}s",
+                    req_timeout.as_secs()
+                ),
+                BodyReadError::TooLarge | BodyReadError::Transport(_) => {
+                    format!("failed to read HTTP response body: {err}")
+                }
+            })?;
 
         let parsed = if collected.is_empty() {
             Value::Null
