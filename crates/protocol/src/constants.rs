@@ -41,6 +41,7 @@ pub mod omlx_defaults {
 /// from it, so keep one row per line.
 pub mod files {
     pub const DOCX_MIME: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    pub const PPTX_MIME: &str = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
 
     /// How a file is studied. `Asset` files are served, never studied.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +49,7 @@ pub mod files {
         Image,
         Pdf,
         Docx,
+        Pptx,
         Text,
         Asset,
     }
@@ -78,6 +80,7 @@ pub mod files {
         ("bmp", "image/bmp", FileKind::Image),
         ("pdf", "application/pdf", FileKind::Pdf),
         ("docx", DOCX_MIME, FileKind::Docx),
+        ("pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation", FileKind::Pptx),
         ("md", "text/markdown; charset=utf-8", FileKind::Text),
         ("markdown", "text/markdown; charset=utf-8", FileKind::Text),
         ("csv", "text/csv; charset=utf-8", FileKind::Text),
