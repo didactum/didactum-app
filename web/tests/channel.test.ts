@@ -17,6 +17,7 @@ function connect(overrides: { explainerId?: string; source?: object } = {}) {
     onFault: vi.fn(),
     onDeckState: vi.fn(),
     onStageContext: vi.fn(),
+    onReadableText: vi.fn(),
     onShortcut: vi.fn(),
   };
   let host: ExplainerHost;
@@ -146,6 +147,25 @@ describe('explainer channel host', () => {
     } finally {
       window.removeEventListener('didactum:deck_cmd', onCmd);
     }
+  });
+
+  it('bridges bounded readable text for non-deck lessons on report and host request', async () => {
+    const { page, host, deps } = connect();
+    await vi.waitFor(() => expect(page.revision).toBe(4));
+
+    page.reportReadableText(`  Section   1  ${'z'.repeat(4500)} `);
+    await vi.waitFor(() => {
+      const last = deps.onReadableText.mock.calls.at(-1)?.[0] as string;
+      expect(last).toBeDefined();
+      expect(last.startsWith('Section 1 zzz')).toBe(true);
+      expect(last).toHaveLength(4000);
+    });
+
+    deps.onReadableText.mockClear();
+    document.body.innerHTML = '<article><h2>Step 2</h2><p>Energy conservation</p></article>';
+    host.requestReadableText();
+    await vi.waitFor(() => expect(deps.onReadableText).toHaveBeenCalledWith('Step 2 Energy conservation'));
+    document.body.innerHTML = '';
   });
 
   it('gives no port to another window or to a page claiming another explainer', () => {

@@ -75,6 +75,7 @@ export class BrowserRuntime implements DidactumSdk {
   private _deckDirty = false;
   private _stage: StageContext = {};
   private _stageTimer: ReturnType<typeof setTimeout> | null = null;
+  private _readable = '';
   private _listeners = new Set<(state: any) => void>();
   private _bindings: BindingController | null = null;
   private _cleanup: (() => void)[] = [];
@@ -223,7 +224,34 @@ export class BrowserRuntime implements DidactumSdk {
     this._stageTimer ??= setTimeout(() => {
       this._stageTimer = null;
       this._send({ type: type('stage_context'), context: this._stage });
+      this._syncReadable();
     }, STAGE_EVERY_MS);
+  }
+
+  /** Reports bounded readable prose for the active lesson section or widget. */
+  reportReadableText(text: string): void {
+    const clean = String(text ?? '').replace(/\s+/g, ' ').trim().slice(0, PROMPT_CHARS);
+    if (clean === this._readable) return;
+    this._readable = clean;
+    this._send({ type: type('readable_text'), text: clean });
+  }
+
+  private _syncReadable(): void {
+    let out = '';
+    const walk = (n: Node) => {
+      if (out.length >= PROMPT_CHARS) return;
+      if (n.nodeType === 3) {
+        const t = n.textContent?.trim();
+        if (t) out += ' ' + t;
+      } else if (
+        n.nodeType === 1 &&
+        !(n as Element).matches?.('script,style,svg,[hidden],[inert],didactum-deck,.dk-dots,.dk-row')
+      ) {
+        for (let c = n.firstChild; c && out.length < PROMPT_CHARS; c = c.nextSibling) walk(c);
+      }
+    };
+    if (document.body) walk(document.body);
+    if (out) this.reportReadableText(out);
   }
 
   destroy(): void {
@@ -308,6 +336,8 @@ export class BrowserRuntime implements DidactumSdk {
       this._deckDirty = !this._send({ type: type('deck_state'), state: this._deck });
     }
     if (Object.keys(this._stage).length) this._send({ type: type('stage_context'), context: this._stage });
+    if (this._readable) this._send({ type: type('readable_text'), text: this._readable });
+    else this._syncReadable();
     for (const [requestId, changes] of this._inflight) this._sendStore(requestId, changes);
     this._flushStore();
     for (const pending of this._actions.values()) {
@@ -350,6 +380,13 @@ export class BrowserRuntime implements DidactumSdk {
           window.dispatchEvent(new CustomEvent(type('deck_cmd'), { detail: data.action }));
         }
         break;
+      case type('read_text'): {
+        const prev = this._readable;
+        this._readable = '';
+        this._syncReadable();
+        if (!this._readable && prev) this.reportReadableText(prev);
+        break;
+      }
     }
   }
 
@@ -552,6 +589,7 @@ export class BrowserRuntime implements DidactumSdk {
         (key, value) => this.store.set(key, value),
       );
       this._bindings.update(this._bindingView());
+      queueMicrotask(() => !this._readable && this._syncReadable());
     };
     if (document.readyState !== 'loading') return start();
     document.addEventListener('DOMContentLoaded', start, { once: true });

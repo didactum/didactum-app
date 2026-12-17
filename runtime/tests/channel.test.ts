@@ -61,6 +61,7 @@ describe('explainer channel', () => {
 
   afterEach(() => {
     runtime.destroy();
+    document.body.innerHTML = '';
     vi.useRealTimers();
     vi.restoreAllMocks();
   });
@@ -149,5 +150,34 @@ describe('explainer channel', () => {
     vi.advanceTimersByTime(30_000);
     await silent;
     await expect(runtime.action('big', { x: 'y'.repeat(40_000) })).rejects.toThrow('limit');
+  });
+
+  it('bridges bounded readable text for non-deck explainers and steppers without scripts or hidden sections', () => {
+    document.body.innerHTML =
+      '<main><h1>Waves</h1><section id="s1"><p>First   step</p></section><section id="s2" hidden><p>Second step</p></section><script>secret()</script><didactum-deck><didactum-slide>Deck</didactum-slide></didactum-deck><div class="dk-row"><button>Next</button></div></main>';
+    const port = connect();
+    expect(port.sent.filter((m) => m.type === 'didactum:readable_text')).toEqual([
+      { type: 'didactum:readable_text', text: 'Waves First step' },
+    ]);
+
+    // Stepper advances: section 1 hides, section 2 shows, reportStageContext syncs readable text.
+    document.getElementById('s1')!.setAttribute('hidden', '');
+    document.getElementById('s2')!.removeAttribute('hidden');
+    runtime.reportStageContext({ step: 2, stepCount: 2 });
+    vi.advanceTimersByTime(150);
+    const synced = port.sent.filter((m) => m.type === 'didactum:readable_text');
+    expect(synced[synced.length - 1]).toEqual({
+      type: 'didactum:readable_text',
+      text: 'Waves Second step',
+    });
+
+    // Host can request a fresh snapshot, and explicit reportReadableText is bounded to 4000 chars.
+    document.body.innerHTML = '';
+    runtime.reportReadableText(`  ${'x'.repeat(5000)}  `);
+    const bounded = port.sent.filter((m) => m.type === 'didactum:readable_text');
+    expect(bounded[bounded.length - 1].text).toHaveLength(4000);
+    port.onmessage!({ data: { type: 'didactum:read_text' } });
+    const pulled = port.sent.filter((m) => m.type === 'didactum:readable_text');
+    expect(pulled[pulled.length - 1].text).toHaveLength(4000);
   });
 });
