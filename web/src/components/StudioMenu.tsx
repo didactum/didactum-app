@@ -151,6 +151,7 @@ function TutorPanel(props: {
   onEngines: (next: Engines) => void;
   onOmlx?: (next: OmlxStatus) => void;
   onOpenSettings: () => void;
+  locked?: boolean;
 }) {
   const { engines, omlx } = props;
   const [busy, setBusy] = useState(false);
@@ -193,7 +194,8 @@ function TutorPanel(props: {
     if (busy || !engines) return;
     setBusy(true);
     try {
-      await call('omlx_set_offline_mode', { offline: false });
+      const status = await call<OmlxStatus>('omlx_set_offline_mode', { offline: false });
+      props.onOmlx?.(status);
       await call('update_settings', { offlineMode: false });
       props.onEngines({ ...engines, offlineMode: false });
     } catch (error) {
@@ -328,7 +330,7 @@ function TutorPanel(props: {
           <button type="button" class="button small ghost" disabled={busy} onClick={() => void goOnline()}>
             {t('studio.goOnline')}
           </button>{' '}
-          <button type="button" class="button small ghost" onClick={props.onOpenSettings}>
+          <button type="button" class="button small ghost" disabled={props.locked} onClick={props.onOpenSettings}>
             {t('studio.openSettings')}
           </button>
         </p>
@@ -668,7 +670,8 @@ export function StudioMenu(props: StudioMenuProps) {
                     omlx={props.omlx}
                     progress={props.progress}
                     onEngines={props.onEngines}
-                    onOpenSettings={props.onOpenSettings}
+                    onOpenSettings={then(props.onOpenSettings)}
+                    locked={props.locked}
                     onOmlx={props.onOmlx}
                   />
                 )}

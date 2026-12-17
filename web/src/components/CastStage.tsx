@@ -715,7 +715,7 @@ export function CastStage(props: CastStageProps) {
                       class="link cast-privacy-link"
                       onClick={() => void call('open_privacy_settings', { pane: 'local_network' }).catch(() => {})}
                     >
-                      Local Network Settings
+                      {t('cast.openLocalNetwork')}
                     </button>
                   </div>
                 )}
