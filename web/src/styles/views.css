@@ -76,7 +76,7 @@ ul.unit-launch,
   flex-wrap: wrap;
   gap: 6px;
   padding: 0;
-  list-style: none;
+  list-style-type: none;
 }
 
 .unit-launch ul {
