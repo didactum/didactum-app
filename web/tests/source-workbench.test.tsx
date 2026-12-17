@@ -120,4 +120,90 @@ describe('source document workbench', () => {
     expect(root.querySelector('.source')).toBeNull();
     expect(root.querySelector('iframe')!.title).toBe('Waves');
   });
+
+  it('drops a course folder recursively and browses pptx slides with speaker notes', async () => {
+    HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', ''); };
+    HTMLDialogElement.prototype.close = function () { this.removeAttribute('open'); };
+    const kept = new Map<string, string>();
+    vi.stubGlobal('localStorage', { getItem: (k: string) => kept.get(k) ?? null, setItem: (k: string, v: string) => void kept.set(k, v) });
+    Element.prototype.scrollTo = vi.fn() as never;
+    window.matchMedia ??= (() => ({ matches: false, addEventListener() {}, removeEventListener() {} })) as never;
+    const deckRecord = {
+      id: 'att-pptx',
+      conversationId: 'c1',
+      messageId: null,
+      filename: 'thermo.pptx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+      byteSize: 128,
+      pageCount: 2,
+      createdAt: 0,
+    };
+    const answers: Record<string, unknown> = {
+      get_settings: { onboardingCompleted: true },
+      omlx_status: { installed: true, running: true, loadedModels: ['m'], activeModel: 'm', offlineMode: true },
+      list_subjects_tree: [],
+      get_study_stats: { totalExplainers: 0, dueFlashcards: 0 },
+      list_conversations: [],
+      list_messages: [],
+      list_explainers: [],
+      profiles_list: { activeProfileId: 'p1', profiles: [{ id: 'p1', name: 'L', color: '#000000', createdAt: 1, lastUsedAt: 1 }] },
+      app_update_resume: { conversationId: null },
+      create_conversation: { id: 'c1', title: '', activeExplainerId: null },
+      upload_attachment: deckRecord,
+      open_attachment_showing: {
+        attachment: deckRecord,
+        kind: 'pptx',
+        pages: ['First Law\ndU = Q - W\n\n--- Speaker notes ---\nClarify sign convention.', 'Adiabatic Process\nQ = 0'],
+        pageImageBase: null,
+      },
+    };
+    call.mockReset();
+    call.mockImplementation(async (cmd: string) => answers[cmd] ?? null);
+
+    await act(() => void render(<App />, root));
+    await settle();
+
+    const deckFile = new File(['PK'], 'thermo.pptx');
+    deckFile.arrayBuffer = async () => new TextEncoder().encode('PK').buffer;
+    const junkFile = new File(['mp4'], 'clip.mp4', { type: 'video/mp4' });
+    let readOnce = false;
+    const dirEntry = {
+      isFile: false,
+      isDirectory: true,
+      name: 'Physics',
+      createReader: () => ({
+        readEntries: (ok: (entries: unknown[]) => void) => {
+          if (readOnce) return ok([]);
+          readOnce = true;
+          ok([
+            { isFile: true, isDirectory: false, name: 'thermo.pptx', file: (cb: (f: File) => void) => cb(deckFile) },
+            { isFile: true, isDirectory: false, name: 'clip.mp4', file: (cb: (f: File) => void) => cb(junkFile) },
+          ]);
+        },
+      }),
+    };
+    const drop = new Event('drop', { bubbles: true, cancelable: true });
+    Object.defineProperty(drop, 'dataTransfer', {
+      value: {
+        files: [],
+        types: ['Files'],
+        items: [{ kind: 'file', webkitGetAsEntry: () => dirEntry, getAsFile: () => null }],
+      },
+    });
+    await act(() => void root.querySelector('section.chat')!.dispatchEvent(drop));
+    await settle();
+    await settle();
+
+    expect(call).toHaveBeenCalledWith('upload_attachment', expect.objectContaining({ filename: 'thermo.pptx' }));
+    expect(call).not.toHaveBeenCalledWith('upload_attachment', expect.objectContaining({ filename: 'clip.mp4' }));
+    await click('.composer .chip-open');
+    expect(root.querySelector('.source-slide')?.textContent).toContain('First Law');
+    expect(root.querySelector('.source-notes')?.textContent).toContain('Clarify sign convention.');
+    expect(root.querySelector('.composer-context')?.textContent).toContain('Slide 1');
+
+    await click('.source-next');
+    expect(root.querySelector('.source-slide')?.textContent).toContain('Adiabatic Process');
+    expect(root.querySelector('.source-notes')).toBeNull();
+    expect(root.querySelector('.composer-context')?.textContent).toContain('Slide 2');
+  });
 });

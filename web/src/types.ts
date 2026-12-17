@@ -298,7 +298,7 @@ export interface AttachmentRecord {
 
 export interface SourceShowing {
   attachment: AttachmentRecord;
-  kind: 'pdf' | 'image' | 'text';
+  kind: 'pdf' | 'image' | 'text' | 'pptx';
   /** Each page's text, in order. */
   pages: string[];
   /** Page `n` is the image at this address followed by `n`; absent when there is only text. */
@@ -488,7 +488,7 @@ export interface AirDropArrival {
   path: string;
   filename: string;
   sizeBytes: number;
-  kind: 'image' | 'pdf' | 'docx' | string;
+  kind: 'image' | 'pdf' | 'docx' | 'pptx' | string;
   viaAirdrop?: boolean;
   title?: string | null;
 }

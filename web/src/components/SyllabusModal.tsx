@@ -13,7 +13,7 @@ import { IconButton, Modal, notify } from './ui';
 const counts = (subjects: number, units: number) =>
   t('syllabus.counts', { subjects: tn('count.subject', subjects), units: tn('count.unit', units) });
 
-export const SYLLABUS_ACCEPT = acceptList('pdf', 'docx', 'image', 'txt', 'md', 'markdown');
+export const SYLLABUS_ACCEPT = acceptList('pdf', 'docx', 'pptx', 'image', 'txt', 'md', 'markdown');
 
 export function SyllabusModal(props: { onClose: () => void; onLibraryChanged?: () => void }) {
   const [list, setList] = useState<SyllabusList | null>(null);

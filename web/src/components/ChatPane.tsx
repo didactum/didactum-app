@@ -4,7 +4,7 @@ import type { Chat } from '../hooks/useChat';
 import { useVoiceInput } from '../hooks/useVoiceInput';
 import { ReadAloud } from './ReadAloud';
 import { speakText, spokenText, stopSpeech } from '../lib/speech';
-import { ACCEPT } from '../lib/files';
+import { ACCEPT, collectDroppedFiles } from '../lib/files';
 import { CopyButton, Markdown } from '../lib/markdown';
 import { learnerError } from '../lib/format';
 import { LAB_STARTER_SLUG, SOLVE_STARTER_SLUG } from '../lib/starters';
@@ -612,7 +612,21 @@ export function ChatPane(props: {
       onDrop={(e) => {
         e.preventDefault();
         setDragging(false);
-        if (e.dataTransfer?.files.length) void chat.addFiles(Array.from(e.dataTransfer.files));
+        const dt = e.dataTransfer;
+        if (!dt) return;
+        const hasEntries =
+          dt.items &&
+          Array.from(dt.items).some(
+            (item) => typeof (item as DataTransferItem & { webkitGetAsEntry?: unknown }).webkitGetAsEntry === 'function',
+          );
+        if (!hasEntries) {
+          if (dt.files.length) void chat.addFiles(Array.from(dt.files));
+          return;
+        }
+        void collectDroppedFiles(dt).then(({ files, emptyDirs }) => {
+          if (files.length) void chat.addFiles(files);
+          else if (emptyDirs.length) notify(t('file.unsupported', { file: emptyDirs[0] }), 'bad');
+        });
       }}
     >
       <div
@@ -752,7 +766,10 @@ export function ChatPane(props: {
             <p class="composer-context">
               <Icon name="link" size={12} />
               <span class="ellipsis">
-                {t('chat.askingAt', { title: source.filename, at: t('chat.stagePage', { n: source.page }) })}
+                {t('chat.askingAt', {
+                  title: source.filename,
+                  at: t(/\.pptx$/i.test(source.filename) ? 'chat.stageSlide' : 'chat.stagePage', { n: source.page }),
+                })}
               </span>
               <button
                 type="button"
