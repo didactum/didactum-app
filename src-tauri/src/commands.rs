@@ -211,6 +211,14 @@ pub async fn dispatch_command(
         "cast_sight_clear" => cmd_cast_sight_clear(state),
         "cast_sight_transcript" => cmd_cast_sight_transcript(state, args),
         "cast_speech_status" => cmd_cast_speech_status(),
+        "speak_text" => cmd_speak_text(&args),
+        "speak_stop" => Ok(json!({ "wasSpeaking": tutor::stop_speaking() })),
+        "voice_dictation_start" => cmd_voice_dictation_start(&args),
+        "voice_dictation_stop" => {
+            tutor::dictation_stop();
+            Ok(json!({ "stopped": true }))
+        }
+        "voice_dictation_poll" => to_json(tutor::dictation_poll()),
         "cast_discover_peers" => cmd_cast_discover_peers(state).await,
         "cast_send_status" => cmd_cast_send_status(state),
         "cast_send_start" => cmd_cast_send_start(state, args).await,
@@ -247,6 +255,7 @@ fn is_status_poll(cmd: &str) -> bool {
             | "cast_list_snapshots"
             | "cast_sight_status"
             | "cast_speech_status"
+            | "voice_dictation_poll"
             | "cast_send_status"
             | "telemetry_record_explainer"
     )
@@ -3465,6 +3474,25 @@ fn cmd_cast_speech_status() -> Result<Value, ApiError> {
     }))
 }
 
+/// Read text aloud with the system voice. Speech synthesis and recognition both run on this Mac,
+/// so Strict Offline Mode never limits them. `spoken` is false when no voice fits the language.
+fn cmd_speak_text(args: &Value) -> Result<Value, ApiError> {
+    let text = opt_str(args, "text").unwrap_or("");
+    if text.trim().is_empty() {
+        return Err(ApiError::bad_request("missing 'text'"));
+    }
+    let rate = args.get("rate").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+    let spoken = tutor::speak(text, opt_str(args, "lang").filter(|l| !l.is_empty()), rate);
+    Ok(json!({ "spoken": spoken }))
+}
+
+/// Start on-device dictation. `started` is false, never an error, when this build or host cannot
+/// listen, so the page falls back to the web recognizer.
+fn cmd_voice_dictation_start(args: &Value) -> Result<Value, ApiError> {
+    let started = tutor::dictation_start(opt_str(args, "lang").filter(|l| !l.is_empty()));
+    Ok(json!({ "started": started }))
+}
+
 async fn cmd_cast_discover_peers(state: &Arc<AppState>) -> Result<Value, ApiError> {
     let local = state.cast.status();
     let local_port = local.running.then_some(local.port).flatten();
@@ -5304,6 +5332,39 @@ pub async fn cast_sight_transcript(
 #[tauri::command]
 pub async fn cast_speech_status(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
     dispatch_command(&state, "cast_speech_status", json!({})).await
+}
+
+#[tauri::command]
+pub async fn speak_text(
+    state: State<'_, Arc<AppState>>,
+    text: String,
+    lang: Option<String>,
+    rate: Option<f64>,
+) -> Result<Value, ApiError> {
+    dispatch_command(&state, "speak_text", json!({ "text": text, "lang": lang, "rate": rate })).await
+}
+
+#[tauri::command]
+pub async fn speak_stop(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "speak_stop", json!({})).await
+}
+
+#[tauri::command]
+pub async fn voice_dictation_start(
+    state: State<'_, Arc<AppState>>,
+    lang: Option<String>,
+) -> Result<Value, ApiError> {
+    dispatch_command(&state, "voice_dictation_start", json!({ "lang": lang })).await
+}
+
+#[tauri::command]
+pub async fn voice_dictation_stop(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "voice_dictation_stop", json!({})).await
+}
+
+#[tauri::command]
+pub async fn voice_dictation_poll(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    dispatch_command(&state, "voice_dictation_poll", json!({})).await
 }
 
 #[tauri::command]

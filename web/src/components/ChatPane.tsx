@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preac
 import { errorText, recordCastTranscript, startPhoneDrop, stopPhoneDrop } from '../api';
 import type { Chat } from '../hooks/useChat';
 import { useVoiceInput } from '../hooks/useVoiceInput';
+import { ReadAloud } from './ReadAloud';
 import { ACCEPT } from '../lib/files';
 import { CopyButton, Markdown } from '../lib/markdown';
 import { learnerError } from '../lib/format';
@@ -234,6 +235,7 @@ function Message({
       ))}
       <Markdown text={message.content} copyable onOpen={onOpen} />
       {message.content && <CopyButton text={message.content} class="msg-copy" />}
+      {message.content && <ReadAloud text={message.content} class="copy-btn read-aloud" />}
       <Unsaved tools={tools} onRetry={onRetry} />
     </article>
   );

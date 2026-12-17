@@ -4,6 +4,7 @@
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
 #import <PDFKit/PDFKit.h>
+#import <Speech/Speech.h>
 #import <Vision/Vision.h>
 
 #include <stddef.h>
@@ -602,9 +603,13 @@ int32_t didactum_speak(const char *text_utf8, const char *lang_utf8, float rate)
     }
 }
 
-void didactum_speak_stop(void) {
+/// Stops speech; returns 1 when something was speaking.
+int32_t didactum_speak_stop(void) {
     @autoreleasepool {
-        [didactum_synth() stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
+        AVSpeechSynthesizer *synth = didactum_synth();
+        int32_t was = synth.speaking ? 1 : 0;
+        [synth stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
+        return was;
     }
 }
 
@@ -721,5 +726,256 @@ int32_t didactum_speech_available(void) {
             return 0;
         }
         return 1;
+    }
+}
+
+/* ---- On-device dictation: SFSpeechRecognizer fed by AVAudioEngine, polled by the host. ---- */
+
+static NSObject *didactum_dictation_lock(void) {
+    static NSObject *lock = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        lock = [[NSObject alloc] init];
+    });
+    return lock;
+}
+
+static AVAudioEngine *g_dict_engine = nil;
+static SFSpeechAudioBufferRecognitionRequest *g_dict_request = nil;
+static SFSpeechRecognitionTask *g_dict_task = nil;
+static SFSpeechRecognizer *g_dict_recognizer = nil;
+static uint64_t g_dict_session = 0;
+static uint64_t g_dict_seq = 0;
+static NSString *g_dict_text = @"";
+static BOOL g_dict_final = NO;
+static NSString *g_dict_state = @"idle";
+static NSString *g_dict_error = @"";
+
+/// Caller holds the dictation lock.
+static void didactum_dictation_teardown_locked(void) {
+    if (g_dict_engine != nil) {
+        if (g_dict_engine.running) {
+            [g_dict_engine stop];
+        }
+        [g_dict_engine.inputNode removeTapOnBus:0];
+    }
+    [g_dict_request endAudio];
+    [g_dict_task cancel];
+    g_dict_engine = nil;
+    g_dict_request = nil;
+    g_dict_task = nil;
+    g_dict_recognizer = nil;
+}
+
+static void didactum_dictation_finish_locked(NSString *state, NSString *error) {
+    didactum_dictation_teardown_locked();
+    g_dict_state = state;
+    g_dict_error = error ?: @"";
+    g_dict_seq += 1;
+}
+
+static void didactum_dictation_begin(uint64_t session, NSString *lang) {
+    @synchronized(didactum_dictation_lock()) {
+        if (session != g_dict_session) {
+            return;
+        }
+        NSLocale *locale = lang.length > 0 ? [NSLocale localeWithLocaleIdentifier:lang] : [NSLocale currentLocale];
+        SFSpeechRecognizer *recognizer = [[SFSpeechRecognizer alloc] initWithLocale:locale];
+        // Dictation never leaves the Mac: no on-device model for this language means no dictation.
+        if (recognizer == nil || !recognizer.isAvailable || !recognizer.supportsOnDeviceRecognition) {
+            didactum_dictation_finish_locked(@"error", @"language-not-supported");
+            return;
+        }
+        AVAudioEngine *engine = [[AVAudioEngine alloc] init];
+        SFSpeechAudioBufferRecognitionRequest *request = [[SFSpeechAudioBufferRecognitionRequest alloc] init];
+        request.shouldReportPartialResults = YES;
+        request.requiresOnDeviceRecognition = YES;
+        AVAudioInputNode *input = engine.inputNode;
+        AVAudioFormat *format = [input outputFormatForBus:0];
+        if (format.sampleRate <= 0 || format.channelCount == 0) {
+            didactum_dictation_finish_locked(@"error", @"audio-capture");
+            return;
+        }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        [input installTapOnBus:0 bufferSize:1024 format:format block:^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
+            (void)when;
+            [request appendAudioPCMBuffer:buffer];
+        }];
+#pragma clang diagnostic pop
+        NSError *startError = nil;
+        [engine prepare];
+        if (![engine startAndReturnError:&startError]) {
+            g_dict_engine = engine;
+            didactum_dictation_finish_locked(@"error", @"audio-capture");
+            return;
+        }
+        g_dict_engine = engine;
+        g_dict_request = request;
+        g_dict_recognizer = recognizer;
+        g_dict_state = @"listening";
+        g_dict_task = [recognizer recognitionTaskWithRequest:request resultHandler:^(SFSpeechRecognitionResult *result, NSError *error) {
+            @synchronized(didactum_dictation_lock()) {
+                if (session != g_dict_session) {
+                    return;
+                }
+                if (result != nil) {
+                    g_dict_text = result.bestTranscription.formattedString ?: @"";
+                    g_dict_final = result.isFinal;
+                    g_dict_seq += 1;
+                }
+                if (error != nil || (result != nil && result.isFinal)) {
+                    // A task that ends with nothing heard is a quiet stop, not a failure.
+                    BOOL heard = g_dict_text.length > 0;
+                    didactum_dictation_finish_locked(@"ended", (error != nil && !heard) ? @"no-speech" : @"");
+                }
+            }
+        }];
+        g_dict_seq += 1;
+    }
+}
+
+/// Start dictating in `lang_utf8` (BCP-47, may be NULL). Returns 0 when capture is starting (permission
+/// prompts and device errors surface through `didactum_dictation_poll`), -1 when this process may not
+/// touch speech recognition (unbundled, or missing Info.plist usage strings).
+int32_t didactum_dictation_start(const char *lang_utf8) {
+    if (didactum_speech_available() != 1) {
+        return -1;
+    }
+    @autoreleasepool {
+        NSString *lang = (lang_utf8 != NULL) ? [NSString stringWithUTF8String:lang_utf8] : @"";
+        uint64_t session;
+        @synchronized(didactum_dictation_lock()) {
+            didactum_dictation_teardown_locked();
+            g_dict_session += 1;
+            session = g_dict_session;
+            g_dict_text = @"";
+            g_dict_final = NO;
+            g_dict_error = @"";
+            g_dict_state = @"starting";
+            g_dict_seq += 1;
+        }
+        [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationStatus status) {
+            if (status != SFSpeechRecognizerAuthorizationStatusAuthorized) {
+                @synchronized(didactum_dictation_lock()) {
+                    if (session == g_dict_session) {
+                        didactum_dictation_finish_locked(@"error", @"not-allowed");
+                    }
+                }
+                return;
+            }
+            [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
+                if (!granted) {
+                    @synchronized(didactum_dictation_lock()) {
+                        if (session == g_dict_session) {
+                            didactum_dictation_finish_locked(@"error", @"not-allowed");
+                        }
+                    }
+                    return;
+                }
+                didactum_dictation_begin(session, lang);
+            }];
+        }];
+        return 0;
+    }
+}
+
+void didactum_dictation_stop(void) {
+    @autoreleasepool {
+        @synchronized(didactum_dictation_lock()) {
+            g_dict_session += 1;
+            if (![g_dict_state isEqualToString:@"idle"]) {
+                didactum_dictation_finish_locked(@"idle", @"");
+            }
+        }
+    }
+}
+
+/// JSON `{"seq","text","final","state","error"}` of the dictation session; free with `didactum_free_buf`.
+int32_t didactum_dictation_poll(char **out_json_utf8) {
+    if (out_json_utf8 == NULL) {
+        return -1;
+    }
+    @autoreleasepool {
+        NSDictionary *snapshot;
+        @synchronized(didactum_dictation_lock()) {
+            snapshot = @{
+                @"seq": @(g_dict_seq),
+                @"text": g_dict_text,
+                @"final": @(g_dict_final),
+                @"state": g_dict_state,
+                @"error": g_dict_error,
+            };
+        }
+        NSData *json = [NSJSONSerialization dataWithJSONObject:snapshot options:0 error:nil];
+        if (json == nil) {
+            return -2;
+        }
+        char *buf = (char *)malloc(json.length + 1);
+        if (buf == NULL) {
+            return -3;
+        }
+        memcpy(buf, json.bytes, json.length);
+        buf[json.length] = '\0';
+        *out_json_utf8 = buf;
+        return 0;
+    }
+}
+
+/// Transcribe mono float PCM on-device. Returns 0 with the text in `out_utf8` (free with
+/// `didactum_free_buf`), -1 unavailable in this process, -2 no on-device model for `lang_utf8`,
+/// -3 bad input, -4 recognition failed or timed out. Uses recorded samples only, so it needs no microphone.
+int32_t didactum_transcribe_pcm(const float *samples, size_t count, uint32_t sample_rate, const char *lang_utf8, char **out_utf8) {
+    if (didactum_speech_available() != 1) {
+        return -1;
+    }
+    if (samples == NULL || count == 0 || sample_rate == 0 || out_utf8 == NULL) {
+        return -3;
+    }
+    @autoreleasepool {
+        NSString *lang = (lang_utf8 != NULL) ? [NSString stringWithUTF8String:lang_utf8] : @"";
+        NSLocale *locale = lang.length > 0 ? [NSLocale localeWithLocaleIdentifier:lang] : [NSLocale currentLocale];
+        SFSpeechRecognizer *recognizer = [[SFSpeechRecognizer alloc] initWithLocale:locale];
+        if (recognizer == nil || !recognizer.isAvailable || !recognizer.supportsOnDeviceRecognition) {
+            return -2;
+        }
+        AVAudioFormat *format = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatFloat32 sampleRate:(double)sample_rate channels:1 interleaved:NO];
+        AVAudioPCMBuffer *buffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:(AVAudioFrameCount)count];
+        if (format == nil || buffer == nil) {
+            return -3;
+        }
+        memcpy(buffer.floatChannelData[0], samples, count * sizeof(float));
+        buffer.frameLength = (AVAudioFrameCount)count;
+        SFSpeechAudioBufferRecognitionRequest *request = [[SFSpeechAudioBufferRecognitionRequest alloc] init];
+        request.shouldReportPartialResults = NO;
+        request.requiresOnDeviceRecognition = YES;
+        [request appendAudioPCMBuffer:buffer];
+        [request endAudio];
+        __block NSString *text = nil;
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        SFSpeechRecognitionTask *task = [recognizer recognitionTaskWithRequest:request resultHandler:^(SFSpeechRecognitionResult *result, NSError *error) {
+            if (result != nil && result.isFinal) {
+                text = result.bestTranscription.formattedString;
+                dispatch_semaphore_signal(done);
+            } else if (error != nil) {
+                dispatch_semaphore_signal(done);
+            }
+        }];
+        long timedOut = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC));
+        if (timedOut != 0) {
+            [task cancel];
+        }
+        if (text == nil) {
+            return -4;
+        }
+        const char *utf8 = [text UTF8String];
+        size_t n = strlen(utf8);
+        char *buf = (char *)malloc(n + 1);
+        if (buf == NULL) {
+            return -4;
+        }
+        memcpy(buf, utf8, n + 1);
+        *out_utf8 = buf;
+        return 0;
     }
 }
