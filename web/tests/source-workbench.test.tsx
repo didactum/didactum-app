@@ -78,6 +78,11 @@ describe('source document workbench', () => {
     expect(composer.value).toBe('Check my step on page 2 of sheet.pdf:\nx = 4');
 
     await click('.composer button[type="submit"]');
+    // Still no tutor: the question is staged, then goes out by itself once one is ready.
+    expect(root.querySelector('.queued-chip')).not.toBeNull();
+    answers.omlx_status = { installed: true, running: true, loadedModels: ['m'], activeModel: 'm', offlineMode: true };
+    await act(() => void document.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', ctrlKey: true, bubbles: true })));
+    await settle();
     expect(call).toHaveBeenCalledWith('send_chat_message', expect.objectContaining({ sourcePage: { attachmentId: 'att1', page: 2 }, attachmentIds: ['att1'] }));
 
     // The chip in the chat brings the file back, on the page it was left.
