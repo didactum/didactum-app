@@ -236,7 +236,7 @@ export async function activateLocalModel(opts: {
 
 /** The catalog model matched to this Mac, or null when none is (the full drawer then decides). */
 export function hardwareModel(models: ModelCatalogItem[] | null | undefined): ModelCatalogItem | null {
-  const matched = (models ?? []).filter((m) => m.recommendedForHost);
+  const matched = (Array.isArray(models) ? models : []).filter((m) => m.recommendedForHost);
   return matched.find((m) => m.installed) ?? matched[0] ?? null;
 }
 
