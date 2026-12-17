@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { call } from '../api';
-import { t } from '../i18n';
+import { t, useLocale } from '../i18n';
 import { learnerError } from '../lib/format';
 import { readPref, writePref } from '../lib/prefs';
+import { speakText, spokenText, stopSpeech } from '../lib/speech';
 import { setSourceFocus, type SourcePage } from '../lib/stageFocus';
 import type { SourceShowing } from '../types';
 import { DEFAULT_ZOOM_IDX, stepZoom, ZOOM_STEPS, ZoomControl } from './ExplainerStage';
@@ -19,6 +20,7 @@ export function SourceWorkbench(props: {
   onReturn?: () => void;
 }) {
   const { attachmentId } = props;
+  const locale = useLocale();
   const [shown, setShown] = useState<SourceShowing | null>(null);
   const [error, setError] = useState<string | null>(null);
   // Coming back to a file lands on the page the learner left.
@@ -26,6 +28,9 @@ export function SourceWorkbench(props: {
   const [imageFailed, setImageFailed] = useState(false);
   const [step, setStep] = useState('');
   const [zoomIdx, setZoomIdx] = useState<number>(DEFAULT_ZOOM_IDX);
+  const [reading, setReading] = useState(false);
+  const readingRef = useRef(false);
+  readingRef.current = reading;
   const zoom = ZOOM_STEPS[zoomIdx]!;
   const total = shown?.pages.length ?? 0;
   const page = total ? Math.min(asked, total) : asked;
@@ -88,6 +93,46 @@ export function SourceWorkbench(props: {
   const ask = (prompt: string) => props.onAsk(prompt, { attachmentId, page });
   const text = shown?.pages[page - 1] ?? '';
 
+  const stopReading = () => {
+    if (!readingRef.current) return;
+    readingRef.current = false;
+    setReading(false);
+    void stopSpeech();
+  };
+
+  useEffect(() => () => stopReading(), [attachmentId, page]);
+
+  const toggleReadAloud = () => {
+    if (readingRef.current) {
+      stopReading();
+      return;
+    }
+    if (!spokenText(text)) return;
+    readingRef.current = true;
+    setReading(true);
+    void speakText(text, {
+      lang: locale,
+      onEnd: () => {
+        readingRef.current = false;
+        setReading(false);
+      },
+      onCancel: () => {
+        readingRef.current = false;
+        setReading(false);
+      },
+    }).then((started) => {
+      if (!started) {
+        readingRef.current = false;
+        setReading(false);
+      }
+    });
+  };
+
+  const close = () => {
+    stopReading();
+    props.onClose();
+  };
+
   return (
     <section class="stage source" aria-label={t('source.label')}>
       <header class="stage-head" data-tauri-drag-region>
@@ -110,8 +155,18 @@ export function SourceWorkbench(props: {
               <IconButton icon="chevron" class="source-next" label={t('source.next')} disabled={page >= total} onClick={() => setPage(page + 1)} />
             </>
           )}
+          {shown && (
+            <IconButton
+              icon={reading ? 'stop' : 'volume'}
+              class="source-speak"
+              label={reading ? t('source.stopReadAloud') : t('source.readAloud')}
+              pressed={reading}
+              disabled={!spokenText(text)}
+              onClick={toggleReadAloud}
+            />
+          )}
           {shown && <ZoomControl index={zoomIdx} onChange={setZoomIdx} />}
-          <IconButton icon="close" label={t('common.close')} onClick={props.onClose} />
+          <IconButton icon="close" label={t('common.close')} onClick={close} />
         </div>
       </header>
       {error ? (

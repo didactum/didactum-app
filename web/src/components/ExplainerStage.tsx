@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText, subscribeEvents } from '../api';
 import { createExplainerHost, type DeckState, type ExplainerHost, type Shortcut, type StageContext } from '../channel';
-import { t, tn } from '../i18n';
+import { t, tn, useLocale } from '../i18n';
 import { learnerError } from '../lib/format';
 import { downloadText } from '../lib/files';
+import { speakText, stopSpeech } from '../lib/speech';
 import { setStageFocus } from '../lib/stageFocus';
 import { reportExplainer } from '../lib/telemetry';
 import type { CastStatus, ExplainerDetail, ExplainerLink, Misconception, Showing, Skin, Subject, Theme } from '../types';
@@ -216,6 +217,7 @@ function VersionStepper(props: {
 }
 
 export function ExplainerStage(props: ExplainerStageProps) {
+  const locale = useLocale();
   const [showing, setShowing] = useState<Showing | null>(null);
   const [detail, setDetail] = useState<ExplainerDetail | null>(null);
   const [version, setVersion] = useState(props.target.version);
@@ -227,6 +229,9 @@ export function ExplainerStage(props: ExplainerStageProps) {
   const [frameReady, setFrameReady] = useState(false);
   const [traps, setTraps] = useState(0);
   const [zoomIdx, setZoomIdx] = useState<number>(DEFAULT_ZOOM_IDX);
+  const [listening, setListening] = useState(false);
+  const listeningRef = useRef(false);
+  listeningRef.current = listening;
   const frame = useRef<HTMLIFrameElement>(null);
   const zoom = ZOOM_STEPS[zoomIdx];
   const host = useRef<ExplainerHost | null>(null);
@@ -238,7 +243,15 @@ export function ExplainerStage(props: ExplainerStageProps) {
   detailRef.current = detail;
   const versionRef = useRef(version);
   versionRef.current = version;
-  const live = useRef<{ deck: DeckState | null; widgets: StageContext }>({ deck: null, widgets: {} });
+  const live = useRef<{ deck: DeckState | null; widgets: StageContext; readable: string }>({
+    deck: null,
+    widgets: {},
+    readable: '',
+  });
+  const narratedSlideRef = useRef<number | null>(null);
+  const waitingReadableRef = useRef(false);
+  const readableFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const narrateBeatRef = useRef<() => void>(() => {});
   const publishFocus = useCallback(() => {
     const d = detailRef.current;
     if (!d) return;
@@ -324,10 +337,24 @@ export function ExplainerStage(props: ExplainerStageProps) {
         live.current.widgets = widgets;
         publishFocus();
       },
+      onReadableText: (text) => {
+        live.current.readable = text;
+        if (listeningRef.current && waitingReadableRef.current) {
+          waitingReadableRef.current = false;
+          if (readableFallbackTimerRef.current) {
+            clearTimeout(readableFallbackTimerRef.current);
+            readableFallbackTimerRef.current = null;
+          }
+          narrateBeatRef.current();
+        }
+      },
       onDeckState: (deckState) => {
         live.current.deck = deckState;
         publishFocus();
         void call('cast_update_deck_state', { deckState, explainerId: explainer.id }).catch(() => {});
+        if (listeningRef.current && deckState && deckState.slideIndex !== narratedSlideRef.current) {
+          narrateBeatRef.current();
+        }
       },
       onReady: () => {
         if (rendered) return;
@@ -336,7 +363,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
       },
     });
     host.current = created;
-    live.current = { deck: null, widgets: {} };
+    live.current = { deck: null, widgets: {}, readable: '' };
     window.addEventListener('message', created.handleWindowMessage);
     const unsubDeckCmd = subscribeEvents({
       deckCommand: (cmd) => {
@@ -350,6 +377,17 @@ export function ExplainerStage(props: ExplainerStageProps) {
       window.removeEventListener('message', created.handleWindowMessage);
       created.dispose();
       host.current = null;
+      if (readableFallbackTimerRef.current) {
+        clearTimeout(readableFallbackTimerRef.current);
+        readableFallbackTimerRef.current = null;
+      }
+      waitingReadableRef.current = false;
+      narratedSlideRef.current = null;
+      if (listeningRef.current) {
+        listeningRef.current = false;
+        setListening(false);
+        void stopSpeech();
+      }
       void call('cast_update_deck_state', { deckState: null }).catch(() => {});
     };
   }, [showing, publishFocus]);
@@ -435,6 +473,86 @@ export function ExplainerStage(props: ExplainerStageProps) {
   };
 
   const shownVersion = version ?? detail?.currentVersion;
+
+  const stopNarration = useCallback(() => {
+    if (readableFallbackTimerRef.current) {
+      clearTimeout(readableFallbackTimerRef.current);
+      readableFallbackTimerRef.current = null;
+    }
+    waitingReadableRef.current = false;
+    narratedSlideRef.current = null;
+    if (listeningRef.current) {
+      listeningRef.current = false;
+      setListening(false);
+      void stopSpeech();
+    }
+  }, []);
+
+  narrateBeatRef.current = () => {
+    if (!listeningRef.current) return;
+    const deck = live.current.deck;
+    const d = detailRef.current;
+    const onCancel = () => {
+      waitingReadableRef.current = false;
+      narratedSlideRef.current = null;
+      listeningRef.current = false;
+      setListening(false);
+    };
+    if (deck) {
+      narratedSlideRef.current = deck.slideIndex;
+      const beatText = deck.notes.trim() || live.current.readable.trim() || deck.title.trim();
+      if (!beatText) return stopNarration();
+      void speakText(beatText, {
+        lang: locale,
+        onCancel,
+        onEnd: () => {
+          if (!listeningRef.current) return;
+          const cur = live.current.deck;
+          if (cur && cur.slideIndex < cur.slideCount - 1) {
+            const steps = Math.max(1, cur.buildCount - cur.buildStep + 1);
+            for (let i = 0; i < steps; i++) host.current?.sendDeckCommand('next');
+          } else {
+            listeningRef.current = false;
+            narratedSlideRef.current = null;
+            setListening(false);
+          }
+        },
+      }).then((started) => !started && stopNarration());
+      return;
+    }
+    const sectionText = live.current.readable.trim() || d?.summary?.trim() || d?.title?.trim() || '';
+    if (!sectionText) return stopNarration();
+    void speakText(sectionText, {
+      lang: locale,
+      onCancel,
+      onEnd: () => {
+        listeningRef.current = false;
+        setListening(false);
+      },
+    }).then((started) => !started && stopNarration());
+  };
+
+  const toggleListen = () => {
+    if (listeningRef.current) {
+      stopNarration();
+      return;
+    }
+    listeningRef.current = true;
+    setListening(true);
+    if (!live.current.deck && !live.current.readable.trim()) {
+      waitingReadableRef.current = true;
+      host.current?.requestReadableText();
+      readableFallbackTimerRef.current = setTimeout(() => {
+        readableFallbackTimerRef.current = null;
+        if (listeningRef.current && waitingReadableRef.current) {
+          waitingReadableRef.current = false;
+          narrateBeatRef.current();
+        }
+      }, 50);
+      return;
+    }
+    narrateBeatRef.current();
+  };
 
   const sharing = Boolean(props.study && props.shareOpen);
   const shareLive = async () => {
@@ -524,6 +642,13 @@ export function ExplainerStage(props: ExplainerStageProps) {
                   />
                 )}
                 <ZoomControl index={zoomIdx} onChange={setZoomIdx} />
+                <IconButton
+                  icon={listening ? 'stop' : 'volume'}
+                  class="stage-listen"
+                  label={listening ? t('stage.stopListen') : t('stage.listen')}
+                  pressed={listening}
+                  onClick={toggleListen}
+                />
                 <IconButton icon="pin" label={detail.pinned ? t('stage.unpin') : t('stage.pin')} pressed={detail.pinned} onClick={() => void togglePin()} />
                 <span class="share-anchor">
                   <IconButton icon="cast" label={t('stage.shareLive')} pressed={sharing} onClick={() => void shareLive()} />
