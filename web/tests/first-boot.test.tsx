@@ -103,7 +103,8 @@ describe('cold launch', () => {
           castStatus: { running: false },
           kioskStatus: { active: false },
           learnerProfile: { language: 'en', configured: true },
-          profiles: { activeProfileId: 'p1', profiles: [{ id: 'p1', name: 'L', color: '#000000', createdAt: 1, lastUsedAt: 1 }] },
+          // A learner of its own: the test above leaves `p1` a lesson to reopen.
+          profiles: { activeProfileId: 'p2', profiles: [{ id: 'p2', name: 'L', color: '#000000', createdAt: 1, lastUsedAt: 1 }] },
         };
       }
       return cmd === 'app_update_resume' ? { conversationId: null } : null;
