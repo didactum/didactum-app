@@ -985,7 +985,121 @@ async fn stop_chat_generation_cancels_inflight_turn() {
     .await
     .expect("cancelled error event");
 
+    let saved = call(&state, "list_messages", json!({ "conversationId": conv_id })).await;
+    assert_eq!(saved[1]["content"], "Starting long derivation...", "{saved}");
+
     release.notify_waiters();
+    state.shutdown().await;
+}
+
+/// The model server dies mid-answer: what the learner read and what the tutor did stay.
+#[tokio::test]
+async fn a_failed_turn_keeps_the_partial_reply_and_finished_tool_calls() {
+    let dir = TestDir::new("partial");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let call = sse_chunk(&json!({"choices":[{"delta":{"content":"Checking your library.","tool_calls":[{
+            "index":0,"id":"c1","type":"function",
+            "function":{"name":"search_library","arguments":"{\"query\":\"waves\"}"}}]},
+            "finish_reason":"tool_calls"}]}));
+        let mut replies = [
+            format!("{call}data: [DONE]\n\n"),
+            sse_chunk(&json!({"choices":[{"delta":{"content":"Resonance happens when"}}]})),
+        ]
+        .into_iter();
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let (_, path, _) = read_http_request(&mut stream).await;
+            let body = if path == "/v1/chat/completions" { replies.next() } else { None };
+            let status = if body.is_some() { "200 OK" } else { "404 Not Found" };
+            let body = body.unwrap_or_default();
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+    let state = init_state(&dir, Some(url)).await;
+    call(&state, "update_settings", json!({ "activeModel": "inkling-mock" })).await;
+    let conv = call(&state, "create_conversation", json!({})).await;
+    let conv_id = conv["id"].as_str().unwrap().to_string();
+
+    let mut rx = state.event_tx.subscribe();
+    call(
+        &state,
+        "send_chat_message",
+        json!({ "conversationId": conv_id, "content": "Explain resonance" }),
+    )
+    .await;
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(AppEvent::TutorEvent(TutorStreamEvent::Error { .. })) = rx.recv().await {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("turn ends in an error");
+
+    // Saved by the time the error reaches the app.
+    let saved = call(&state, "list_messages", json!({ "conversationId": conv_id })).await;
+    assert_eq!(saved[1]["role"], "assistant", "{saved}");
+    assert_eq!(saved[1]["content"], "Checking your library.\n\nResonance happens when");
+    assert_eq!(saved[1]["toolCalls"][0]["name"], "search_library");
+    state.shutdown().await;
+}
+
+/// HTTP 507 mid-turn: the other loaded model makes room and the learner still gets an answer.
+#[tokio::test]
+async fn out_of_memory_unloads_the_other_model_and_answers() {
+    let dir = TestDir::new("oom");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&paths);
+    tokio::spawn(async move {
+        let answer = sse_chunk(&json!({"choices":[{"delta":{"content":"Room made."},"finish_reason":"stop"}]}));
+        let mut replies = [("507 Insufficient Storage", String::new()), ("200 OK", format!("{answer}data: [DONE]\n\n"))]
+            .into_iter();
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let (_, path, _) = read_http_request(&mut stream).await;
+            sink.lock().unwrap().push(path.clone());
+            let (status, body) = match path.as_str() {
+                "/v1/chat/completions" => replies.next().expect("one resend only"),
+                "/v1/models/status" => (
+                    "200 OK",
+                    r#"{"models":[{"id":"inkling-mock","loaded":true},{"id":"sight-7b","loaded":true}]}"#.to_string(),
+                ),
+                _ => ("200 OK", r#"{"status":"ok"}"#.to_string()),
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+    let state = init_state(&dir, Some(url)).await;
+    call(&state, "update_settings", json!({ "activeModel": "inkling-mock" })).await;
+    let conv = call(&state, "create_conversation", json!({})).await;
+    let conv_id = conv["id"].as_str().unwrap().to_string();
+
+    let mut rx = state.event_tx.subscribe();
+    call(&state, "send_chat_message", json!({ "conversationId": conv_id, "content": "Hi" })).await;
+    timeout(Duration::from_secs(10), async {
+        loop {
+            match rx.recv().await {
+                Ok(AppEvent::TutorEvent(TutorStreamEvent::Done { .. })) => break,
+                Ok(AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. })) => panic!("{message}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("turn finishes");
+
+    let unloads: Vec<String> = paths.lock().unwrap().iter().filter(|p| p.ends_with("/unload")).cloned().collect();
+    assert_eq!(unloads, ["/v1/models/sight-7b/unload"]);
     state.shutdown().await;
 }
 
@@ -3028,12 +3142,14 @@ S((host, port), H).serve_forever()
         );
         assert_eq!(call(&state, "get_settings", json!({})).await["activeModel"], "model-b");
 
-        // Chat-time 507 also emits Error and clears active_turns.
-        srv.state
-            .lock()
-            .unwrap()
-            .chat_queue
-            .push_back(ChatBehavior::Status(507, "kv cache OOM".into()));
+        // Chat-time 507 that survives the one resend also emits Error and clears active_turns.
+        for _ in 0..2 {
+            srv.state
+                .lock()
+                .unwrap()
+                .chat_queue
+                .push_back(ChatBehavior::Status(507, "kv cache OOM".into()));
+        }
         let conv = call(&state, "create_conversation", json!({})).await;
         let chat_err = send_and_wait(&state, conv["id"].as_str().unwrap(), "Big prompt", Vec::new())
             .await

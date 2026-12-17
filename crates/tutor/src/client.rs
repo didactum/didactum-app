@@ -75,9 +75,11 @@ pub struct StreamTimeouts {
 impl Default for StreamTimeouts {
     fn default() -> Self {
         Self {
-            first_byte: Duration::from_secs(600),
-            idle: Duration::from_secs(300),
-            stall: Duration::from_secs(1800),
+            first_byte: Duration::from_secs(90),
+            idle: Duration::from_secs(60),
+            // A tool call is buffered behind keepalives while it is written, so a long
+            // lesson needs minutes without a frame of output.
+            stall: Duration::from_secs(600),
         }
     }
 }
@@ -440,19 +442,34 @@ const HTTP_STATUS_PREFIX: &str = "oMLX returned HTTP ";
 const ERROR_BODY_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_STREAM_ERROR_CHARS: usize = 500;
+/// The one timeout that is not silence: keepalives arrived, output did not.
+const STREAM_READ_ERROR: &str = "SSE stream read error";
+const ENDED_EARLY: &str = "stream ended early";
+const NO_PROGRESS: &str = "the model made no progress";
 
 fn timed_out(what: &str, after: Duration) -> TutorError {
     TutorError::Timeout(format!("{what} for {} s", after.as_secs()))
 }
 
-/// The status oMLX answered with, when `err` is a non-200 answer (not a transport failure).
-/// The server could not take the request yet: still loading (503) or not accepting
-/// connections. Nothing was generated, so sending it again is safe.
-pub(crate) fn is_unready_error(err: &TutorError) -> bool {
-    let unreachable = matches!(err, TutorError::Http(m) if m.starts_with("request to "));
-    unreachable || http_status_of(err) == Some(503)
+/// How many times a request that failed this way, before showing anything, is worth sending
+/// again. `0` for failures that would only repeat.
+pub(crate) fn resend_limit(err: &TutorError) -> usize {
+    match err {
+        // Never reached the server, or the connection dropped under the reply.
+        TutorError::Http(m) if m.starts_with("request to ") || m.starts_with(STREAM_READ_ERROR) => 4,
+        TutorError::Protocol(m) if m == ENDED_EARLY => 4,
+        // A wedged server has already cost the learner the full wait: try it once more.
+        TutorError::Timeout(m) if !m.starts_with(NO_PROGRESS) => 1,
+        _ => match http_status_of(err) {
+            Some(500 | 502 | 503 | 504) => 4,
+            // Out of memory: once, after making room.
+            Some(507) => 1,
+            _ => 0,
+        },
+    }
 }
 
+/// The status oMLX answered with, when `err` is a non-200 answer (not a transport failure).
 pub fn http_status_of(err: &TutorError) -> Option<u16> {
     let TutorError::Http(message) = err else {
         return None;
@@ -645,7 +662,7 @@ impl InklingClient {
                 () = cancel.cancelled() => return Err(TutorError::Cancelled),
                 () = tokio::time::sleep_until(quiet_at.min(stall_at)) => {
                     return Err(if stall_at < quiet_at {
-                        timed_out("the model made no progress", timeouts.stall)
+                        timed_out(NO_PROGRESS, timeouts.stall)
                     } else {
                         timed_out(what, quiet)
                     });
@@ -658,7 +675,7 @@ impl InklingClient {
             };
 
             let frame =
-                frame_res.map_err(|e| TutorError::Http(format!("SSE stream read error: {e}")))?;
+                frame_res.map_err(|e| TutorError::Http(format!("{STREAM_READ_ERROR}: {e}")))?;
 
             if let Some(chunk) = frame.data_ref() {
                 line_buf.extend_from_slice(chunk);
@@ -695,7 +712,7 @@ impl InklingClient {
             done = acc.feed_sse_line(&line, &mut on_delta)?;
         }
         if !done && acc.finish_reason.is_none() {
-            return Err(TutorError::Protocol("stream ended early".to_string()));
+            return Err(TutorError::Protocol(ENDED_EARLY.to_string()));
         }
 
         acc.flush(&mut on_delta);

@@ -1457,6 +1457,27 @@ impl OmlxSupervisor {
         }
     }
 
+    /// Unload every model but `keep`, so a reply refused with HTTP 507 has room to run.
+    pub async fn reclaim_memory(&self, keep: &str) {
+        self.refresh_health().await;
+        let Some(server) = self.server() else {
+            return;
+        };
+        let keep_id = Self::resolve_server_model_id(&server, keep)
+            .await
+            .unwrap_or_else(|| keep.to_string());
+        let others: Vec<String> = self
+            .state()
+            .loaded_models
+            .iter()
+            .filter(|m| !m.is_empty() && **m != keep_id && m.as_str() != keep)
+            .cloned()
+            .collect();
+        for other in &others {
+            Self::best_effort_unload(&server, other).await;
+        }
+    }
+
     async fn best_effort_restore_previous(server: &Option<Server>, previously_loaded: &[String]) {
         let Some(server) = server else {
             return;

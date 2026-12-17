@@ -534,7 +534,7 @@ export function ChatPane(props: {
                 onRetry={!chat.turn && i === chat.messages.length - 1 ? () => chat.retry(activeExplainer?.id, sourcePage) : undefined}
               />
             ))}
-            {chat.turn && (
+            {chat.turn && (chat.turn.status !== 'error' || chat.turn.text || chat.turn.thinking || chat.turn.tools.length > 0) && (
               <Live
                 turn={chat.turn}
                 onOpen={props.onOpenExplainer}

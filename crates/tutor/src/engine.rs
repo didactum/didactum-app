@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::reply_json::strip_code_fence;
 use crate::client::{
-    http_status_of, is_unready_error, CancelToken, ChatCompletionMessage, InklingClient,
+    http_status_of, resend_limit, CancelToken, ChatCompletionMessage, InklingClient,
     MessageContent, StreamDelta, StreamTiming, StreamUsage, ToolDefinition,
 };
 use crate::error::TutorError;
@@ -70,13 +70,24 @@ pub struct TurnOutput {
     pub updated_explainer_ids: Vec<String>,
 }
 
+/// What the server needs before a request is sent again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryCause {
+    /// Not answering properly: wait until it can take a turn.
+    Unready,
+    /// HTTP 507: free memory held by other models first.
+    OutOfMemory,
+}
+
 /// Waits for the model server to be able to take a request and returns its current base URL
 /// and key, or `None` when it cannot be brought back.
 pub type EndpointRecovery = Box<
-    dyn Fn() -> Pin<Box<dyn Future<Output = Option<(String, String)>> + Send>> + Send + Sync,
+    dyn Fn(RecoveryCause) -> Pin<Box<dyn Future<Output = Option<(String, String)>> + Send>>
+        + Send
+        + Sync,
 >;
 
-/// Pauses before each resend of a request the server was not ready for.
+/// Pauses before each resend of a request that failed before showing anything.
 const UNREADY_BACKOFF: [Duration; 4] = [
     Duration::from_millis(200),
     Duration::from_secs(1),
@@ -226,8 +237,8 @@ impl TutorEngine {
             debug!(conversation_id = %conv_id, turn = turn + 1, "starting Inkling stream turn");
 
             let mut emitted_visible_this_attempt = false;
-            let mut unready_retries = 0;
-            let first_attempt = loop {
+            let mut resends = 0;
+            let attempt = loop {
                 let conv_for_cb = conv_id.clone();
                 let mut emitted_thinking = false;
                 let mut stream_filter = ProtocolArtifactFilter::new();
@@ -260,46 +271,16 @@ impl TutorEngine {
                         delta: tail,
                     });
                 }
-                let resend = match (&attempt, &self.recovery, UNREADY_BACKOFF.get(unready_retries)) {
-                    (Err(err), Some(recovery), Some(pause))
-                        if is_unready_error(err)
-                            && !emitted_thinking
-                            && !emitted_visible_this_attempt =>
-                    {
-                        tokio::select! {
-                            biased;
-                            () = req.cancel.cancelled() => None,
-                            endpoint = async {
-                                tokio::time::sleep(*pause).await;
-                                recovery().await
-                            } => endpoint,
-                        }
-                    }
-                    _ => None,
+                let Err(err) = &attempt else {
+                    break attempt;
                 };
-                let Some((base_url, api_key)) = resend else {
-                    // Stop pressed while waiting is a stop, not the server's error.
-                    break match attempt {
-                        Err(_) if req.cancel.is_cancelled() => Err(TutorError::Cancelled),
-                        other => other,
-                    };
-                };
-                unready_retries += 1;
-                warn!(conversation_id = %conv_id, retry = unready_retries, "model server was not ready; sending again");
-                client = client.with_endpoint(base_url.clone(), api_key);
-                endpoint_base_url = base_url;
-            };
-
-            let resp = match first_attempt {
-                Ok(r) => r,
-                Err(err)
-                    if !retried_text_only_after_vision_400
-                        && !emitted_visible_this_attempt
-                        && messages_contain_image_url(&messages)
-                        && is_image_rejection_http_400(&err) =>
+                if !retried_text_only_after_vision_400
+                    && !emitted_visible_this_attempt
+                    && messages_contain_image_url(&messages)
+                    && is_image_rejection_http_400(err)
                 {
                     retried_text_only_after_vision_400 = true;
-                    if is_text_only_model_rejection(&err) {
+                    if is_text_only_model_rejection(err) {
                         mark_text_only_endpoint(&endpoint_base_url, &endpoint_model);
                     }
                     let stripped = strip_image_urls_from_messages(&mut messages);
@@ -310,55 +291,46 @@ impl TutorEngine {
                         error = %err,
                         "oMLX rejected image payload with HTTP 400; retrying once text-only"
                     );
-                    let conv_for_retry = conv_id.clone();
-                    let mut retry_filter = ProtocolArtifactFilter::new();
-                    let retry_res = client
-                        .stream_chat_completion(&messages, &self.tools, &req.cancel, |delta| {
-                            match delta {
-                                StreamDelta::Thinking(chunk) => {
-                                    let _ = event_tx.send(TutorStreamEvent::ThinkingDelta {
-                                        conversation_id: conv_for_retry.clone(),
-                                        delta: chunk,
-                                    });
-                                }
-                                StreamDelta::Text(chunk) => {
-                                    let clean = retry_filter.push(&chunk);
-                                    if !clean.is_empty() {
-                                        let _ = event_tx.send(TutorStreamEvent::TextDelta {
-                                            conversation_id: conv_for_retry.clone(),
-                                            delta: clean,
-                                        });
-                                    }
-                                }
-                            }
-                        })
-                        .await;
-                    let retry_tail = retry_filter.finish();
-                    if retry_res.is_ok() && !retry_tail.is_empty() {
-                        let _ = event_tx.send(TutorStreamEvent::TextDelta {
-                            conversation_id: conv_id.clone(),
-                            delta: retry_tail,
-                        });
-                    }
-                    match retry_res {
-                        Ok(r) => r,
-                        Err(retry_err) => {
-                            if !matches!(retry_err, TutorError::Cancelled) {
-                                host.record_turn_fault(
-                                    TurnFault::Stream {
-                                        http_status: http_status_of(&retry_err),
-                                    },
-                                    turn,
-                                );
-                            }
-                            let _ = event_tx.send(TutorStreamEvent::Error {
-                                conversation_id: conv_id,
-                                message: retry_err.to_string(),
-                            });
-                            return Err(retry_err);
+                    continue;
+                }
+                let resend = match (&self.recovery, UNREADY_BACKOFF.get(resends)) {
+                    (Some(recovery), Some(pause))
+                        if resends < resend_limit(err)
+                            && !emitted_thinking
+                            && !emitted_visible_this_attempt =>
+                    {
+                        let cause = if http_status_of(err) == Some(507) {
+                            RecoveryCause::OutOfMemory
+                        } else {
+                            RecoveryCause::Unready
+                        };
+                        warn!(conversation_id = %conv_id, error = %err, "model request failed before any output; recovering");
+                        tokio::select! {
+                            biased;
+                            () = req.cancel.cancelled() => None,
+                            endpoint = async {
+                                tokio::time::sleep(*pause).await;
+                                recovery(cause).await
+                            } => endpoint,
                         }
                     }
-                }
+                    _ => None,
+                };
+                let Some((base_url, api_key)) = resend else {
+                    // Stop pressed while waiting is a stop, not the server's error.
+                    break if req.cancel.is_cancelled() {
+                        Err(TutorError::Cancelled)
+                    } else {
+                        attempt
+                    };
+                };
+                resends += 1;
+                client = client.with_endpoint(base_url.clone(), api_key);
+                endpoint_base_url = base_url;
+            };
+
+            let resp = match attempt {
+                Ok(r) => r,
                 Err(err) => {
                     if !matches!(err, TutorError::Cancelled) {
                         host.record_turn_fault(

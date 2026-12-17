@@ -7,7 +7,7 @@ use db::{AppendMessageInput, DbError, OrganizeExplainerInput, SaveAttachmentInpu
 use omlx::{OmlxInstaller, ProgressSink};
 use protocol::{
     ApiError, Difficulty, ErrorCode, ExplainerKind, FlashcardRating, ModelCatalogItem, SearchQuery,
-    SearchScope, TutorStreamEvent,
+    SearchScope, ToolCallRecord, TutorStreamEvent,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -3034,6 +3034,43 @@ pub(crate) async fn resolve_engine_backend(
     }
 }
 
+/// What a turn has streamed so far, kept in case it ends in an error.
+#[derive(Default)]
+struct PartialReply {
+    content: String,
+    reasoning: String,
+    tool_calls: Vec<ToolCallRecord>,
+    last_explainer: Option<String>,
+    error: Option<TutorStreamEvent>,
+    tool_since_text: bool,
+}
+
+impl PartialReply {
+    fn record(&mut self, event: &TutorStreamEvent) {
+        match event {
+            TutorStreamEvent::TextDelta { delta, .. } => {
+                // Text on either side of a tool call reads as separate paragraphs.
+                if std::mem::take(&mut self.tool_since_text)
+                    && !self.content.is_empty()
+                    && !self.content.ends_with('\n')
+                {
+                    self.content.push_str("\n\n");
+                }
+                self.content.push_str(delta);
+            }
+            TutorStreamEvent::ThinkingDelta { delta, .. } => self.reasoning.push_str(delta),
+            TutorStreamEvent::ToolFinished { record, .. } => {
+                self.tool_calls.push(record.clone());
+                self.tool_since_text = true;
+            }
+            TutorStreamEvent::ExplainerUpdated { explainer_id, .. } => {
+                self.last_explainer = Some(explainer_id.clone());
+            }
+            _ => {}
+        }
+    }
+}
+
 async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let conversation_id = req_str(&args, "conversationId")?.to_string();
     let content = args
@@ -3171,6 +3208,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
     let cancel = CancelToken::new();
     state.register_turn(&conversation_id, &cancel);
 
+    let user_message_id = user_message.id.clone();
     let is_first_turn = history.is_empty();
     let original_title = conv.title.clone();
     let bg_state = Arc::clone(state);
@@ -3181,13 +3219,17 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         let (turn_tx, mut turn_rx) = tokio::sync::mpsc::unbounded_channel::<TutorStreamEvent>();
         let fwd_state = Arc::clone(&bg_state);
         let fwd_handle = tokio::spawn(async move {
+            let mut partial = PartialReply::default();
             while let Some(ev) = turn_rx.recv().await {
-                // Hold Done until the assistant reply is durably written to SQLite.
-                if matches!(ev, TutorStreamEvent::Done { .. }) {
-                    continue;
+                partial.record(&ev);
+                // Hold the ending until the assistant reply is durably written to SQLite.
+                match ev {
+                    TutorStreamEvent::Done { .. } => {}
+                    TutorStreamEvent::Error { .. } => partial.error = Some(ev),
+                    _ => fwd_state.emit(AppEvent::TutorEvent(ev)),
                 }
-                fwd_state.emit(AppEvent::TutorEvent(ev));
             }
+            partial
         });
 
         let req = TurnRequest {
@@ -3212,9 +3254,14 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                     .with_thinking(thinking_enabled);
                 let client = InklingClient::new(client_cfg);
                 let omlx = bg_state.omlx.clone();
-                let engine = TutorEngine::new(client).with_endpoint_recovery(Box::new(move || {
+                let turn_model = client.config().model.clone();
+                let engine = TutorEngine::new(client).with_endpoint_recovery(Box::new(move |cause| {
                     let omlx = omlx.clone();
+                    let turn_model = turn_model.clone();
                     Box::pin(async move {
+                        if cause == tutor::RecoveryCause::OutOfMemory {
+                            omlx.reclaim_memory(&turn_model).await;
+                        }
                         if !omlx.await_ready(OMLX_READY_WAIT).await {
                             return None;
                         }
@@ -3254,7 +3301,27 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
             }
         };
         drop(turn_tx);
-        let _ = fwd_handle.await;
+        let partial = fwd_handle.await.unwrap_or_default();
+
+        // The title and open lesson follow a saved reply, whole or partial.
+        let follow_reply = |last_explainer: Option<&str>| {
+            let new_title = if is_first_turn
+                && (original_title == DEFAULT_CONVERSATION_TITLE
+                    || original_title == "New Conversation")
+            {
+                derive_conversation_title(&user_prompt_for_title)
+            } else {
+                None
+            };
+            if new_title.is_some() || last_explainer.is_some() {
+                let _ = db.update_conversation(
+                    &bg_conv_id,
+                    new_title.as_deref(),
+                    None,
+                    last_explainer.map(Some),
+                );
+            }
+        };
 
         match result {
             Ok(output) => {
@@ -3267,23 +3334,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                     attachment_ids: Vec::new(),
                 }) {
                     Ok(saved) => {
-                        let new_title = if is_first_turn
-                            && (original_title == DEFAULT_CONVERSATION_TITLE
-                                || original_title == "New Conversation")
-                        {
-                            derive_conversation_title(&user_prompt_for_title)
-                        } else {
-                            None
-                        };
-                        let last_explainer = output.updated_explainer_ids.last().map(String::as_str);
-                        if new_title.is_some() || last_explainer.is_some() {
-                            let _ = db.update_conversation(
-                                &bg_conv_id,
-                                new_title.as_deref(),
-                                None,
-                                last_explainer.map(Some),
-                            );
-                        }
+                        follow_reply(output.updated_explainer_ids.last().map(String::as_str));
                         bg_state.emit(AppEvent::TutorEvent(TutorStreamEvent::Done {
                             conversation_id: bg_conv_id.clone(),
                             message_id: saved.id,
@@ -3300,6 +3351,29 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
             }
             Err(err) => {
                 tracing::debug!(conversation_id = %bg_conv_id, error = %err, "tutor turn ended with error");
+                // A newer question already in the conversation must not get this reply under it.
+                let still_latest = db.list_messages(&bg_conv_id).is_ok_and(|all| {
+                    all.last().is_some_and(|m| m.id == user_message_id)
+                });
+                if still_latest && (!partial.content.trim().is_empty() || !partial.tool_calls.is_empty()) {
+                    match db.append_message(AppendMessageInput {
+                        conversation_id: bg_conv_id.clone(),
+                        role: "assistant".to_string(),
+                        content: partial.content,
+                        reasoning: (!partial.reasoning.is_empty()).then_some(partial.reasoning),
+                        tool_calls: partial.tool_calls,
+                        attachment_ids: Vec::new(),
+                    }) {
+                        Ok(_) => follow_reply(partial.last_explainer.as_deref()),
+                        Err(err) => {
+                            tracing::warn!(conversation_id = %bg_conv_id, error = %err, "could not save the partial reply");
+                            bg_state.telemetry.record_error("db_error", serde_json::Map::new());
+                        }
+                    }
+                }
+                if let Some(event) = partial.error {
+                    bg_state.emit(AppEvent::TutorEvent(event));
+                }
             }
         }
 

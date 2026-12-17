@@ -285,7 +285,9 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true) {
           // `done` can arrive just before the reply is written.
           if (list[list.length - 1]?.role === 'assistant' && turnsRef.current[id] && !turnActive(turnsRef.current[id])) {
             setMessages((all) => ({ ...all, [id]: list }));
+            // A failed turn stays for its notice; what it streamed is now in the saved reply.
             if (turnsRef.current[id]!.status !== 'error') dropTurn(id);
+            else patchTurns((all) => ({ ...all, [id]: { ...all[id]!, text: '', thinking: '', tools: [] } }));
             return;
           }
           if (turn?.status !== 'done') return;
@@ -298,7 +300,7 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true) {
         if (mountedRef.current) void refreshConversations();
       }
     },
-    [dropTurn, refreshConversations],
+    [dropTurn, patchTurns, refreshConversations],
   );
 
   const handleEvent = useCallback(
