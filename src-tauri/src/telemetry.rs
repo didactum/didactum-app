@@ -23,6 +23,7 @@ use protocol::{ExplainerKind, HardwareProfile};
 use rand::Rng;
 use regex::{Captures, Regex};
 use serde_json::{json, Map, Value};
+use tokio::sync::Notify;
 use tutor::{InferenceSample, TurnFault};
 
 use crate::state::AppSettings;
@@ -454,6 +455,7 @@ pub struct Telemetry {
     host: Arc<Mutex<HostFacts>>,
     /// When each recent frontend error was accepted, for the per-minute cap.
     frontend_errors: Arc<Mutex<VecDeque<Instant>>>,
+    wakeup: Arc<Notify>,
     started: Instant,
 }
 
@@ -493,8 +495,14 @@ impl Telemetry {
             omlx_version: Arc::new(Mutex::new(None)),
             host: Arc::new(Mutex::new(HostFacts::default())),
             frontend_errors: Arc::new(Mutex::new(VecDeque::new())),
+            wakeup: Arc::new(Notify::new()),
             started: Instant::now(),
         }
+    }
+
+    /// Wake the background shipping loop from an idle sleep.
+    pub fn wake(&self) {
+        self.wakeup.notify_one();
     }
 
     pub fn with_diagnostics_endpoint(mut self, endpoint: Option<String>) -> Self {
@@ -697,14 +705,27 @@ impl Telemetry {
 
     /// Ship forever: a random 5-45 s after launch, then whenever there is something to send.
     pub async fn run(self, hardware: impl Fn() -> Option<Map<String, Value>> + Send + 'static) {
-        let jitter = rand::thread_rng().gen_range(5..=45);
-        tokio::time::sleep(Duration::from_secs(jitter)).await;
+        let jitter = Duration::from_secs(rand::thread_rng().gen_range(5..=45));
+        self.run_with_initial_delay(jitter, hardware).await;
+    }
+
+    async fn run_with_initial_delay(
+        &self,
+        initial_delay: Duration,
+        hardware: impl Fn() -> Option<Map<String, Value>> + Send + 'static,
+    ) {
+        if !initial_delay.is_zero() {
+            tokio::select! {
+                _ = tokio::time::sleep(initial_delay) => {}
+                _ = self.wakeup.notified() => {}
+            }
+        }
         let mut backoff = BACKOFF_FIRST;
         loop {
             if let Some(snapshot) = hardware() {
                 self.record_hardware(snapshot, now_secs()).await;
             }
-            let wait = match self.flush_once().await {
+            let (wait, wakeable) = match self.flush_once().await {
                 FlushOutcome::Sent(_) => {
                     backoff = BACKOFF_FIRST;
                     let (reports, events) = db_blocking(&self.db, |db| {
@@ -714,22 +735,29 @@ impl Telemetry {
                     .unwrap_or((0, 0));
                     if reports > 0 {
                         // Reports go one per request, and the server allows 6 a minute.
-                        Duration::from_secs(60)
+                        (Duration::from_secs(60), false)
                     } else if events > 0 {
-                        Duration::from_secs(2)
+                        (Duration::from_secs(2), false)
                     } else {
-                        IDLE_INTERVAL
+                        (IDLE_INTERVAL, true)
                     }
                 }
-                FlushOutcome::NotAllowed | FlushOutcome::Empty => IDLE_INTERVAL,
-                FlushOutcome::RetryAfter(wait) => wait.max(Duration::from_secs(1)),
+                FlushOutcome::NotAllowed | FlushOutcome::Empty => (IDLE_INTERVAL, true),
+                FlushOutcome::RetryAfter(wait) => (wait.max(Duration::from_secs(1)), false),
                 FlushOutcome::Failed => {
                     let wait = backoff + Duration::from_secs(rand::thread_rng().gen_range(0..=15));
                     backoff = (backoff * 2).min(BACKOFF_MAX);
-                    wait
+                    (wait, false)
                 }
             };
-            tokio::time::sleep(wait).await;
+            if wakeable {
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    _ = self.wakeup.notified() => {}
+                }
+            } else {
+                tokio::time::sleep(wait).await;
+            }
         }
     }
 
@@ -958,7 +986,10 @@ impl Telemetry {
             return false;
         };
         match self.db.enqueue_diagnostic(&Value::Object(report).to_string(), now_secs()) {
-            Ok(_) => true,
+            Ok(_) => {
+                self.wake();
+                true
+            }
             Err(error) => {
                 tracing::debug!(%error, "could not queue a diagnostic report");
                 false
@@ -1314,6 +1345,7 @@ mod tests {
         retry_after: Option<Duration>,
         last_body: Mutex<Option<Value>>,
         urls: Mutex<Vec<String>>,
+        posted: Notify,
     }
 
     impl Fake {
@@ -1324,6 +1356,7 @@ mod tests {
                 retry_after,
                 last_body: Mutex::new(None),
                 urls: Mutex::new(Vec::new()),
+                posted: Notify::new(),
             })
         }
         fn calls(&self) -> usize {
@@ -1336,6 +1369,7 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.urls.lock().unwrap().push(url.to_string());
             *self.last_body.lock().unwrap() = Some(body);
+            self.posted.notify_one();
             let outcome = PostOutcome { status: self.status, retry_after: self.retry_after };
             Box::pin(async move { Ok(outcome) })
         }
@@ -1780,5 +1814,57 @@ mod tests {
                 "ERROR_CATEGORIES entry {category} missing from test coverage"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn queuing_a_diagnostic_wakes_run_from_idle_sleep_immediately() {
+        let fake = Fake::answering(202, None);
+        let telemetry = setup(true, false, &fake);
+        let runner = telemetry.clone();
+        let handle = tokio::spawn(async move {
+            runner.run_with_initial_delay(Duration::ZERO, || None).await;
+        });
+
+        // Let the first Empty flush finish and park on the 600 s IDLE_INTERVAL sleep.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(fake.calls(), 0);
+
+        let notified = fake.posted.notified();
+        assert!(telemetry.record_diagnostic("omlx_crash", "omlx_crash_exit", "boom", &[], Some(1)));
+        tokio::time::timeout(Duration::from_secs(2), notified)
+            .await
+            .expect("Notify must wake flush_once within 2 s instead of waiting 600 s");
+        // Allow the post-response delete_diagnostic spawn_blocking to complete.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(fake.calls(), 1);
+        assert_eq!(telemetry.db.diagnostics_len().unwrap(), 0);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn turning_offline_mode_off_wakes_flush_once_immediately() {
+        let fake = Fake::answering(202, None);
+        let telemetry = setup(true, true, &fake);
+        assert!(telemetry.record_diagnostic("omlx_crash", "omlx_crash_exit", "offline crash", &[], Some(2)));
+        let runner = telemetry.clone();
+        let handle = tokio::spawn(async move {
+            runner.run_with_initial_delay(Duration::ZERO, || None).await;
+        });
+
+        // Let the NotAllowed flush finish and park on the 600 s IDLE_INTERVAL sleep.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(fake.calls(), 0);
+        assert_eq!(telemetry.db.diagnostics_len().unwrap(), 1);
+
+        let notified = fake.posted.notified();
+        telemetry.db.set_setting("offline_mode", &Value::Bool(false)).unwrap();
+        telemetry.wake();
+        tokio::time::timeout(Duration::from_secs(2), notified)
+            .await
+            .expect("Notify must wake flush_once within 2 s when offline_mode turns off");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(fake.calls(), 1);
+        assert_eq!(telemetry.db.diagnostics_len().unwrap(), 0);
+        handle.abort();
     }
 }
