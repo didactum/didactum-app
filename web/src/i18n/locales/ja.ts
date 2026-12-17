@@ -732,4 +732,9 @@ export const ja: Messages = {
   'exam.dotAnswered': '問題{n}、回答済み',
   'exam.dotOpen': '問題{n}、未回答',
   'exam.nextOpen': '次の未回答へ',
+  'stage.listen': '聴く',
+  'stage.stopListen': '再生を停止',
+  'source.readAloud': 'ページを読み上げる',
+  'source.stopReadAloud': '読み上げを停止',
+  'chat.stopSpeaking': '読み上げを停止',
 };

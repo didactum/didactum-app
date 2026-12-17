@@ -734,4 +734,9 @@ export const ar: Messages = {
   'exam.dotAnswered': 'السؤال {n}، تمت الإجابة',
   'exam.dotOpen': 'السؤال {n}، بلا إجابة',
   'exam.nextOpen': 'السؤال التالي بلا إجابة',
+  'stage.listen': 'استماع',
+  'stage.stopListen': 'إيقاف الاستماع',
+  'source.readAloud': 'قراءة الصفحة بصوت عالٍ',
+  'source.stopReadAloud': 'إيقاف القراءة',
+  'chat.stopSpeaking': 'إيقاف النطق',
 };
