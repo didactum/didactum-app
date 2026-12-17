@@ -671,6 +671,7 @@ export const en = {
   'source.askPrompt': 'Help me with page {n} of {file}.',
   'source.checkPrompt': 'Check my step on page {n} of {file}:\n{step}',
   'source.open': 'Open {name}',
+  'source.backToLesson': 'Back to lesson',
   'source.failed': 'This file would not open. {error}',
   'chat.stagePage': 'Page {n}',
   'chat.askingAt': 'Asking about “{title}” · {at}',
@@ -712,6 +713,10 @@ export const en = {
   'exam.topics': 'Readiness by topic',
   'exam.youPicked': 'You picked: {choice}',
   'exam.again': 'New exam',
+  'exam.questions': 'Questions',
+  'exam.dotAnswered': 'Question {n}, answered',
+  'exam.dotOpen': 'Question {n}, not answered',
+  'exam.nextOpen': 'Next unanswered',
 } as const;
 
 export type MessageKey = keyof typeof en;

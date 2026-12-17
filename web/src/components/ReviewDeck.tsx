@@ -239,6 +239,8 @@ export function ReviewDeck(props: {
   } = props.session ?? own;
   const [saving, setSaving] = useState(false);
   const [offer, setOffer] = useState<Flashcard[]>([]);
+  /** Cards for what the handed-in exam got wrong. */
+  const [examDrill, setExamDrill] = useState<Flashcard[]>([]);
   const root = useRef<HTMLElement>(null);
 
   useEffect(() => root.current?.focus(), []);
@@ -285,6 +287,21 @@ export function ReviewDeck(props: {
       stale = true;
     };
   }, [cleared, subjectSlug, topicId, explainerId]);
+  const examResult = exam?.result;
+  useEffect(() => {
+    setExamDrill([]);
+    if (!examResult?.misses.length) return;
+    let stale = false;
+    const lessons = new Set(examResult.misses.map((miss) => miss.explainerId));
+    // A failed read leaves the result without the drill.
+    call<PracticeItem[]>('list_practice_candidates', { subjectSlug, topicId, explainerId, limit: 500 }).then(
+      (items) => !stale && Array.isArray(items) && setExamDrill(items.filter((x) => x.missed && lessons.has(x.explainerId))),
+      () => {},
+    );
+    return () => {
+      stale = true;
+    };
+  }, [examResult]);
   const [traps, setTraps] = useState<TrapQuestion[]>([]);
   const inTrap = trap !== null;
   useEffect(() => {
@@ -357,10 +374,11 @@ export function ReviewDeck(props: {
   const item = paper?.[exam!.at];
   const examAnswered = exam ? Object.keys(exam.picks).length : 0;
   const lastItem = !!paper && exam!.at === paper.length - 1;
-  const moveExam = (step: number) => {
-    setExam((e) => e && { ...e, at: e.at + step });
+  const goExam = (at: number) => {
+    setExam((e) => e && { ...e, at });
     root.current?.focus();
   };
+  const unanswered = paper?.findIndex((q) => exam!.picks[q.id] === undefined) ?? -1;
   const pickExam = (index: number) => {
     const choice = item?.options[index];
     if (!item || choice === undefined || saving) return;
@@ -406,6 +424,7 @@ export function ReviewDeck(props: {
     if (!card) return;
     // Nothing written yet: the explanation is what gets checked, so ask for it first.
     if (!typed.trim()) return startRecall();
+    voice.stop();
     props.onAskTutor(card, t('review.checkPrompt', { concept: card.front, answer: typed.trim() }));
   };
   const lastUndo = history[history.length - 1];
@@ -527,6 +546,14 @@ export function ReviewDeck(props: {
     setPractice(true);
     restart(offer);
   };
+
+  const drillExam = () => {
+    setExam(null);
+    setPractice(true);
+    restart(examDrill);
+  };
+  /** A concept card with something typed offers the check where the typing is. */
+  const answerToCheck = !!card && isConcept(card) && !!typed.trim();
 
   const keys = useRef<(event: KeyboardEvent) => void>(() => {});
   keys.current = (event) => {
@@ -653,9 +680,14 @@ export function ReviewDeck(props: {
             <button type="button" class="button" onClick={() => setAttempt((n) => n + 1)}>
               {t('exam.again')}
             </button>
-            <button type="button" class="button primary" onClick={props.onExit}>
+            <button type="button" class={`button ${examDrill.length ? '' : 'primary'}`} onClick={props.onExit}>
               {t('trap.done')}
             </button>
+            {examDrill.length > 0 && (
+              <button type="button" class="button primary" onClick={drillExam}>
+                {tn('review.drillMissed', examDrill.length)}
+              </button>
+            )}
           </div>
         </div>
       ) : exam?.error ? (
@@ -677,6 +709,26 @@ export function ReviewDeck(props: {
         </EmptyState>
       ) : exam && item ? (
         <div class="deck trap">
+          <ol class="exam-dots" aria-label={t('exam.questions')}>
+            {paper!.map((q, i) => {
+              const picked = exam.picks[q.id] !== undefined;
+              const name = t(picked ? 'exam.dotAnswered' : 'exam.dotOpen', { n: i + 1 });
+              return (
+                <li key={q.id}>
+                  <button
+                    type="button"
+                    class={picked ? 'exam-dot is-answered' : 'exam-dot'}
+                    aria-current={i === exam.at ? 'step' : undefined}
+                    aria-label={name}
+                    title={name}
+                    onClick={() => goExam(i)}
+                  >
+                    <span>{i + 1}</span>
+                  </button>
+                </li>
+              );
+            })}
+          </ol>
           {item.prompt ? (
             <div class="trap-concept" dir="auto">
               <Markdown text={item.prompt} />
@@ -707,19 +759,26 @@ export function ReviewDeck(props: {
           </ol>
           <div class="rating-bar">
             {exam.at > 0 && (
-              <button type="button" class="button" onClick={() => moveExam(-1)}>
+              <button type="button" class="button" onClick={() => goExam(exam.at - 1)}>
                 {t('exam.back')}
               </button>
             )}
-            {!lastItem && exam.picks[item.id] !== undefined && (
-              <button type="button" class="button" onClick={() => moveExam(1)}>
+            {!lastItem && (
+              <button type="button" class="button" onClick={() => goExam(exam.at + 1)}>
                 {t('trap.next')}
               </button>
             )}
-            {lastItem && examAnswered === paper!.length && (
+            {examAnswered === paper!.length ? (
               <button type="button" class="button primary" disabled={saving} onClick={() => void finishExam()}>
                 {t('exam.finish')}
               </button>
+            ) : (
+              lastItem &&
+              unanswered !== exam.at && (
+                <button type="button" class="button primary" onClick={() => goExam(unanswered)}>
+                  {t('exam.nextOpen')}
+                </button>
+              )
             )}
           </div>
         </div>
@@ -838,22 +897,29 @@ export function ReviewDeck(props: {
         </div>
       ) : (
         <div class="deck">
-          <button
-            type="button"
-            key={card.id}
-            class={`flashcard ${flipped ? 'flipped' : ''}`}
-            aria-label={flipped ? t('review.answerSide') : t('review.questionSide')}
-            onClick={() => setFlipped(!flipped)}
-          >
-            <span class="face front" aria-hidden={flipped}>
-              <Markdown text={front!} />
-              {hinted && card.hint && <span class="hint">{card.hint}</span>}
-            </span>
-            <span class="face back" aria-hidden={!flipped}>
-              <Markdown text={back!} />
-              {typed.trim() && <RecallCheck typed={typed} expected={card.back} />}
-            </span>
-          </button>
+          <div class={flipped && answerToCheck ? 'card-stage has-check' : 'card-stage'}>
+            <button
+              type="button"
+              key={card.id}
+              class={`flashcard ${flipped ? 'flipped' : ''}`}
+              aria-label={flipped ? t('review.answerSide') : t('review.questionSide')}
+              onClick={() => setFlipped(!flipped)}
+            >
+              <span class="face front" aria-hidden={flipped}>
+                <Markdown text={front!} />
+                {hinted && card.hint && <span class="hint">{card.hint}</span>}
+              </span>
+              <span class="face back" aria-hidden={!flipped}>
+                <Markdown text={back!} />
+                {typed.trim() && <RecallCheck typed={typed} expected={card.back} />}
+              </span>
+            </button>
+            {flipped && answerToCheck && (
+              <button type="button" class="button small card-check" onClick={checkExplanation}>
+                {t('review.checkMine')}
+              </button>
+            )}
+          </div>
           <div class="deck-meta">
             <button type="button" class="link" onClick={() => props.onOpenExplainer(card.explainerId)}>
               <Icon name="link" size={13} />
@@ -865,7 +931,7 @@ export function ReviewDeck(props: {
             <button type="button" class="link" onClick={() => speak((flipped ? back : front)!, locale)}>
               {t('review.speak')} <kbd>S</kbd>
             </button>
-            {isConcept(card) && (
+            {isConcept(card) && !recalling && !(flipped && answerToCheck) && (
               <button type="button" class="link" onClick={checkExplanation}>
                 {t('review.checkMine')}
               </button>
@@ -908,7 +974,7 @@ export function ReviewDeck(props: {
             </div>
           ) : recalling ? (
             <form
-              class="rating-bar recall-bar"
+              class={isConcept(card) ? 'rating-bar recall-bar has-check' : 'rating-bar recall-bar'}
               onSubmit={(event) => {
                 event.preventDefault();
                 setFlipped(true);
@@ -932,6 +998,11 @@ export function ReviewDeck(props: {
                 >
                   <Icon name="mic" size={15} />
                   {voice.listening ? t('chat.micStop') : t('chat.mic')}
+                </button>
+              )}
+              {isConcept(card) && (
+                <button type="button" class="button" disabled={!typed.trim()} onClick={checkExplanation}>
+                  {t('review.checkMine')}
                 </button>
               )}
               <button type="submit" class="button primary" onClick={voice.stop}>

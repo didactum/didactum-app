@@ -670,6 +670,7 @@ export const id: Messages = {
   'source.askPrompt': 'Bantu aku di halaman {n} dari {file}.',
   'source.checkPrompt': 'Periksa langkahku di halaman {n} dari {file}:\n{step}',
   'source.open': 'Buka {name}',
+  'source.backToLesson': 'Kembali ke pelajaran',
   'source.failed': 'Berkas ini tidak bisa dibuka. {error}',
   'chat.stagePage': 'Halaman {n}',
   'chat.askingAt': 'Bertanya tentang “{title}” · {at}',
@@ -711,4 +712,8 @@ export const id: Messages = {
   'exam.topics': 'Kesiapan per topik',
   'exam.youPicked': 'Pilihan Anda: {choice}',
   'exam.again': 'Ujian baru',
+  'exam.questions': 'Pertanyaan',
+  'exam.dotAnswered': 'Pertanyaan {n}, sudah dijawab',
+  'exam.dotOpen': 'Pertanyaan {n}, belum dijawab',
+  'exam.nextOpen': 'Belum dijawab berikutnya',
 };

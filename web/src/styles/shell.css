@@ -904,8 +904,9 @@ button.tool-pill:hover {
   display: flex;
   justify-content: flex-end;
   align-items: center;
-  gap: 10px;
-  height: 40px;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  min-height: 40px;
   position: relative;
 }
 
@@ -913,7 +914,7 @@ button.tool-pill:hover {
   display: flex;
   align-items: center;
   gap: 5px;
-  flex: 1 1 0;
+  flex: 1 1 180px;
   min-width: 0;
   color: var(--ink-muted);
   font-size: 12px;
@@ -940,9 +941,12 @@ button.tool-pill:hover {
 
 .stage-actions {
   display: flex;
-  flex: none;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   align-items: center;
   gap: 2px;
+  max-width: 100%;
 }
 
 .stage-actions .review-pill {
@@ -957,14 +961,10 @@ button.tool-pill:hover {
 }
 
 .lesson-tools {
-  display: flex;
+  display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px;
-}
-
-.lesson-tools-gap {
-  flex: 1;
+  gap: 2px;
 }
 
 .lesson-links {
@@ -1203,7 +1203,7 @@ button.tool-pill:hover {
 }
 
 .focused .stage-head {
-  height: 32px;
+  min-height: 32px;
   gap: 8px;
 }
 
@@ -3092,6 +3092,18 @@ button.studio-row:hover:not(:disabled) {
   top: 28px;
 }
 
+/* The corner buttons get their own gutter; a long label truncates inside it. */
+.msg-tutor:has(> .copy-btn) {
+  padding-inline-end: 84px;
+}
+
+.msg-tutor > .copy-btn {
+  max-width: 76px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .copy-btn:hover {
   color: var(--ink);
 }
@@ -3256,8 +3268,8 @@ button.studio-row:hover:not(:disabled) {
 }
 .source-page img {
   display: block;
-  width: 100%;
-  max-width: 900px;
+  width: calc(100% * var(--zoom, 1));
+  max-width: calc(900px * var(--zoom, 1));
   height: auto;
   margin-inline: auto;
 }
@@ -3267,6 +3279,7 @@ button.studio-row:hover:not(:disabled) {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   user-select: text;
+  font-size: calc(13px * var(--zoom, 1));
 }
 .source-desk {
   flex: none;

@@ -670,6 +670,7 @@ export const de: Messages = {
   'source.askPrompt': 'Hilf mir mit Seite {n} von {file}.',
   'source.checkPrompt': 'Prüfe meinen Schritt auf Seite {n} von {file}:\n{step}',
   'source.open': '{name} öffnen',
+  'source.backToLesson': 'Zurück zur Lektion',
   'source.failed': 'Diese Datei lässt sich nicht öffnen. {error}',
   'chat.stagePage': 'Seite {n}',
   'chat.askingAt': 'Frage zu „{title}“ · {at}',
@@ -711,4 +712,8 @@ export const de: Messages = {
   'exam.topics': 'Stand nach Thema',
   'exam.youPicked': 'Deine Wahl: {choice}',
   'exam.again': 'Neue Prüfung',
+  'exam.questions': 'Fragen',
+  'exam.dotAnswered': 'Frage {n}, beantwortet',
+  'exam.dotOpen': 'Frage {n}, offen',
+  'exam.nextOpen': 'Nächste offene Frage',
 };

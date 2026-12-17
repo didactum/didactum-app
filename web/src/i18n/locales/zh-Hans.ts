@@ -670,6 +670,7 @@ export const zhHans: Messages = {
   'source.askPrompt': '请帮我看看 {file} 的第 {n} 页。',
   'source.checkPrompt': '请检查我在 {file} 第 {n} 页的步骤：\n{step}',
   'source.open': '打开 {name}',
+  'source.backToLesson': '返回课程',
   'source.failed': '无法打开此文件。{error}',
   'chat.stagePage': '第 {n} 页',
   'chat.askingAt': '正在询问“{title}” · {at}',
@@ -711,4 +712,8 @@ export const zhHans: Messages = {
   'exam.topics': '各主题掌握情况',
   'exam.youPicked': '你选了：{choice}',
   'exam.again': '再考一次',
+  'exam.questions': '题目',
+  'exam.dotAnswered': '第 {n} 题，已作答',
+  'exam.dotOpen': '第 {n} 题，未作答',
+  'exam.nextOpen': '下一道未作答题',
 };

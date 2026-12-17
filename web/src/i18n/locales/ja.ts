@@ -670,6 +670,7 @@ export const ja: Messages = {
   'source.askPrompt': '{file}の{n}ページを手伝ってください。',
   'source.checkPrompt': '{file}の{n}ページの手順を確認してください：\n{step}',
   'source.open': '{name}を開く',
+  'source.backToLesson': 'レッスンに戻る',
   'source.failed': 'このファイルを開けませんでした。{error}',
   'chat.stagePage': '{n}ページ',
   'chat.askingAt': '「{title}」について質問中 · {at}',
@@ -711,4 +712,8 @@ export const ja: Messages = {
   'exam.topics': 'トピック別の習熟度',
   'exam.youPicked': 'あなたの回答：{choice}',
   'exam.again': 'もう一度受ける',
+  'exam.questions': '問題一覧',
+  'exam.dotAnswered': '問題{n}、回答済み',
+  'exam.dotOpen': '問題{n}、未回答',
+  'exam.nextOpen': '次の未回答へ',
 };
