@@ -101,10 +101,91 @@ export interface ExplainerStageProps {
   onShortcut: (shortcut: Shortcut) => void;
   /** The lesson is live at the Cast server's `/study`; the status carries its link. */
   onShared?: (status: CastStatus) => void;
+  /** The share followers can open right now, and whether its popover is showing. */
+  study?: CastStatus['study'];
+  shareOpen?: boolean;
+  onShareOpen?: (open: boolean) => void;
   /** The loaded model's family (`Qwen4`), or `Tutor`. */
   tutorName: string;
   /** Live crafting state while the tutor builds or patches on the board. */
   crafting?: StageCraftingState | null;
+}
+
+/** The live link, held beside the lesson so the presenter keeps teaching while followers join. */
+function SharePopover(props: {
+  study: NonNullable<CastStatus['study']>;
+  lessonId: string;
+  onStopped: (status: CastStatus) => void;
+  onClose: () => void;
+}) {
+  const { study } = props;
+  const ref = useRef<HTMLDivElement>(null);
+  const [stopping, setStopping] = useState(false);
+  const close = useRef(props.onClose);
+  close.current = props.onClose;
+
+  useEffect(() => {
+    const before = document.activeElement as HTMLElement | null;
+    ref.current?.querySelector<HTMLElement>('button')?.focus();
+    const outside = (event: MouseEvent) => {
+      const target = event.target as Element;
+      // The Share button and the titlebar pill toggle the popover themselves.
+      if (!ref.current?.parentElement?.contains(target) && !target.closest?.('.cast-presence-pill')) close.current();
+    };
+    // Captured, so the app's own Escape handler sees it as spent.
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || document.querySelector('dialog[open]')) return;
+      event.preventDefault();
+      close.current();
+      before?.focus();
+    };
+    document.addEventListener('mousedown', outside);
+    document.addEventListener('keydown', escape, true);
+    return () => {
+      document.removeEventListener('mousedown', outside);
+      document.removeEventListener('keydown', escape, true);
+    };
+  }, []);
+
+  const copy = () =>
+    void navigator.clipboard.writeText(study.url).then(
+      () => notify(t('cast.urlCopied')),
+      () => notify(t('stage.copyFailed'), 'bad'),
+    );
+
+  const stop = async () => {
+    setStopping(true);
+    try {
+      props.onStopped(await call<CastStatus>('cast_unshare_lesson', { explainerId: study.explainerId }));
+    } catch (reason) {
+      setStopping(false);
+      notify(errorText(reason), 'bad');
+    }
+  };
+
+  return (
+    <div class="popover share-popover" role="dialog" aria-label={t('stage.shareLive')} ref={ref}>
+      {study.explainerId !== props.lessonId && <strong dir="auto">{study.title}</strong>}
+      <div
+        class="cast-qr-large"
+        // Safe: deterministic inline SVG generated locally by src-tauri/src/cast.rs.
+        dangerouslySetInnerHTML={{ __html: study.qrSvg }}
+      />
+      <button type="button" class="cast-url-button" title={study.url} onClick={copy}>
+        <code dir="ltr" class="ellipsis">
+          {study.url.replace(/^https?:\/\//, '')}
+        </code>
+        <span class="cast-url-copy-label">
+          <Icon name="copy" size={13} />
+          <span>{t('cast.copyUrl')}</span>
+        </span>
+      </button>
+      <button type="button" class="button small share-stop" disabled={stopping} onClick={() => void stop()}>
+        <Icon name="stop" size={12} />
+        <span>{t('stage.stopShare')}</span>
+      </button>
+    </div>
+  );
 }
 
 /** `◀ v2 ▶`: steps through saved versions; the note of the version shown is its tooltip. */
@@ -355,8 +436,10 @@ export function ExplainerStage(props: ExplainerStageProps) {
 
   const shownVersion = version ?? detail?.currentVersion;
 
+  const sharing = Boolean(props.study && props.shareOpen);
   const shareLive = async () => {
     if (!detail) return;
+    if (props.study?.explainerId === detail.id) return props.onShareOpen?.(!props.shareOpen);
     try {
       const status = await call<CastStatus>('cast_share_lesson', {
         explainerId: detail.id,
@@ -364,6 +447,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
         deckState: live.current.deck,
       });
       props.onShared?.(status);
+      props.onShareOpen?.(true);
     } catch (reason) {
       notify(errorText(reason), 'bad');
     }
@@ -441,7 +525,20 @@ export function ExplainerStage(props: ExplainerStageProps) {
                 )}
                 <ZoomControl index={zoomIdx} onChange={setZoomIdx} />
                 <IconButton icon="pin" label={detail.pinned ? t('stage.unpin') : t('stage.pin')} pressed={detail.pinned} onClick={() => void togglePin()} />
-                <IconButton icon="cast" label={t('stage.shareLive')} onClick={() => void shareLive()} />
+                <span class="share-anchor">
+                  <IconButton icon="cast" label={t('stage.shareLive')} pressed={sharing} onClick={() => void shareLive()} />
+                  {props.study && props.shareOpen && (
+                    <SharePopover
+                      study={props.study}
+                      lessonId={detail.id}
+                      onClose={() => props.onShareOpen?.(false)}
+                      onStopped={(status) => {
+                        props.onShareOpen?.(false);
+                        props.onShared?.(status);
+                      }}
+                    />
+                  )}
+                </span>
                 <IconButton icon="download" label={t('stage.export')} onClick={() => void exportHtml()} />
                 <IconButton icon="reload" label={t('stage.restart')} onClick={() => setReload((n) => n + 1)} />
               </span>
