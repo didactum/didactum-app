@@ -15,7 +15,7 @@ import { OmlxSetupModal } from './components/OmlxSetupModal';
 import { SyllabusModal } from './components/SyllabusModal';
 import { DECK_STARTER_SLUG, FLAGSHIP_STARTER_SLUG, GAME_STARTER_SLUG, LAB_STARTER_SLUG, SOLVE_STARTER_SLUG } from './lib/starters';
 import { ProfileSwitcher } from './components/ProfileSwitcher';
-import { type ReviewScope, ReviewDeck, reviewLeft, useReviewSession } from './components/ReviewDeck';
+import { type MasteryUpdate, type ReviewScope, ReviewDeck, reviewLeft, useReviewSession } from './components/ReviewDeck';
 import { routeHit, SearchPalette } from './components/SearchPalette';
 import { deriveStageCrafting, StageCraftingOverlay } from './components/StageCraftingOverlay';
 import { SourceWorkbench } from './components/SourceWorkbench';
@@ -233,6 +233,7 @@ function Studio(props: StudioProps) {
   const [castStageOpen, setCastStageOpen] = useState(false);
   const [castFrameTick, setCastFrameTick] = useState(0);
   const [unreadCoachNotes, setUnreadCoachNotes] = useState(0);
+  const [lastMastery, setLastMastery] = useState<MasteryUpdate | null>(null);
   const castWasConnectedRef = useRef(false);
   const lastCoachNoteKeyRef = useRef<string | null>(null);
   const locked = kiosk?.active === true;
@@ -650,6 +651,15 @@ function Studio(props: StudioProps) {
           if (!event) return;
           if (event.type === 'tool_started') {
             currentToolRef.current = event.name;
+          } else if (event.type === 'tool_finished') {
+            if (event.record.ok && event.record.name === 'log_mastery' && event.record.explainerId) {
+              setLastMastery((prev) => ({
+                explainerId: event.record.explainerId!,
+                summary: event.record.summary,
+                nonce: (prev?.nonce ?? 0) + 1,
+              }));
+              scheduleLibraryReload();
+            }
           } else if (event.type === 'explainer_updated') {
             scheduleLibraryReload();
             const idOrSlug = event.explainerId || event.slug;
@@ -1266,6 +1276,7 @@ function Studio(props: StudioProps) {
               tutorName={tutorName}
               mode={mode}
               activeExplainer={onStage && { id: onStage.id, title: onStage.title, hint: stewardHint(onStage.store) }}
+              fallbackExplainerId={mode === 'review' ? (sideScope ? sideSession : reviewSession).queue?.[0]?.explainerId : undefined}
               onOpenExplainer={openExplainer}
               onOpenAttachment={openSource}
               onSetupAi={locked ? undefined : openSetup}
@@ -1319,6 +1330,7 @@ function Studio(props: StudioProps) {
                 topicName={reviewTopic?.name}
                 explainerTitle={reviewLessonTitle}
                 revision={revision}
+                lastMastery={lastMastery}
                 onExit={endReview}
                 onOpenExplainer={openExplainer}
                 onAskTutor={askAboutCard}

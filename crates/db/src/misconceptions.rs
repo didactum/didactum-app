@@ -355,6 +355,43 @@ impl DidactumDb {
         })
     }
 
+    /// Resolves open misconceptions matching `targets` (either misconception IDs or case-insensitive
+    /// `concept` names within `explainer_id_or_slug`) and returns the number of rows cleared.
+    pub fn resolve_misconceptions_for(
+        &self,
+        explainer_id_or_slug: &str,
+        targets: &[String],
+    ) -> Result<usize, DbError> {
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        let now = now_secs();
+        self.write_tx(|tx| {
+            let explainer_id = resolve_explainer_id(tx, explainer_id_or_slug)?;
+            let mut cleared = 0usize;
+            for raw in targets {
+                let target = raw.trim();
+                if target.is_empty() {
+                    continue;
+                }
+                let by_id = tx.execute(
+                    "UPDATE misconceptions SET resolved_at = ?1 WHERE id = ?2 AND resolved_at IS NULL",
+                    params![now, target],
+                )?;
+                if by_id > 0 {
+                    cleared += by_id;
+                    continue;
+                }
+                cleared += tx.execute(
+                    "UPDATE misconceptions SET resolved_at = ?1
+                     WHERE explainer_id = ?2 AND LOWER(TRIM(concept)) = LOWER(?3) AND resolved_at IS NULL",
+                    params![now, explainer_id, target],
+                )?;
+            }
+            Ok(cleared)
+        })
+    }
+
     /// Syncs Stage's cards into an explainer by Stage UUID. A known UUID updates the card's text
     /// and keeps its schedule; an unknown one becomes a new card. Cards missing from `cards` stay.
     pub fn sync_stage_flashcards(

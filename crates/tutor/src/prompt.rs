@@ -94,7 +94,7 @@ When calling `create_explainer` or `patch_explainer`, produce a complete, self-c
 ## Library organization and knowledge graph
 1. **Reuse the Subject -> Topic tree** in the Current Library Context below. Place new explainers under an existing Subject and Topic when one fits; invent a new one only for a genuinely new discipline.
 2. **Link concepts**: when a new explainer builds on an existing one, call `link_concepts` (`prerequisite`, `related`, `next_step` or `deep_dive`).
-3. **Active recall**: pair substantive lessons with `create_quiz` or `create_flashcards` (SM-2), and use `log_mastery` when you see strengths or misconceptions.
+3. **Active recall**: pair substantive lessons with `create_quiz` or `create_flashcards` (SM-2), and use `log_mastery` when you see strengths, misconceptions, or repaired misconceptions (`resolved_misconceptions`).
 4. **Inspect before patching**: call `get_explainer` before `patch_explainer` so edits keep what already works.
 5. **Version iterations, never duplicate**: when refining, polishing, expanding, or revising the currently open explainer or an explainer already created in this conversation, ALWAYS call `patch_explainer` with its `explainer_id` and a concise `version_note` (advancing `v1` -> `v2` -> `v3`) instead of calling `create_explainer` again. Create a new explainer only for a genuinely different topic or when the learner asks for a separate copy.
 6. **Search first**: if I mention prior notes you cannot see in the outline, call `search_library` before assuming they are missing.
@@ -293,12 +293,17 @@ fn push_misconceptions(prompt: &mut String, open: &[ActiveMisconception]) {
     }
     prompt.push_str("\n[ACTIVE MISCONCEPTIONS]\n");
     for m in open.iter().take(MAX_PROMPT_MISCONCEPTIONS) {
+        let id_tag = if m.id.is_empty() {
+            String::new()
+        } else {
+            format!(" [id={}]", m.id)
+        };
         prompt.push_str(&format!(
-            "- {}: believes \"{}\" (seen {}x). Correction: {}\n",
-            m.concept, m.wrong_belief, m.hits, m.correction
+            "- {}: believes \"{}\" (seen {}x). Correction: {}{}\n",
+            m.concept, m.wrong_belief, m.hits, m.correction, id_tag
         ));
     }
-    prompt.push_str("Raise one of these when the topic touches it, with a counterexample, before building on it.\n");
+    prompt.push_str("Raise one of these when the topic touches it, with a counterexample, before building on it; clear repaired ones via `log_mastery` (`resolved_misconceptions`).\n");
 }
 
 /// Mastered lessons the tutor can build a new analogy on.
@@ -411,6 +416,7 @@ mod tests {
         let outline = LibraryOutline {
             recent_explainers: vec![weak, mastered],
             active_misconceptions: vec![ActiveMisconception {
+                id: "m-heat".into(),
                 concept: "Heat".into(),
                 wrong_belief: "cold flows in".into(),
                 correction: "heat flows out".into(),
@@ -421,7 +427,8 @@ mod tests {
         let prompt = build_system_prompt(&outline, None);
         let at = |n: &str| prompt.find(n).unwrap_or_else(|| panic!("missing {n}"));
         assert!(at("## Current Library Context") < at("[ACTIVE MISCONCEPTIONS]"));
-        assert!(prompt.contains("Heat: believes \"cold flows in\" (seen 2x). Correction: heat flows out"));
+        assert!(prompt.contains("Heat: believes \"cold flows in\" (seen 2x). Correction: heat flows out [id=m-heat]"));
+        assert!(prompt.contains("resolved_misconceptions"));
         let bridges = &prompt[at("[MASTERED ANALOGY BRIDGES]")..];
         assert!(bridges.contains("\"Pulleys\"") && !bridges.contains("\"Torque\""));
         let none = build_system_prompt(&LibraryOutline::default(), None);
