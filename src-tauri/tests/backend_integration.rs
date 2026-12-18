@@ -3466,3 +3466,131 @@ async fn send_recovers_dropped_vision_cache_off_the_runtime_and_writes_it_back()
     assert!(first.contains("data:image/jpeg;base64,"));
     assert!(state.attachment_gates.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn text_only_endpoint_and_persisted_vision_sidecar_skip_blob_reprocessing() {
+    let dir = TestDir::new("vision-sidecar-textonly");
+    let (mock_url, recorded_reqs) = spawn_mock_omlx_serving("sidecar-test-model").await;
+    let state = init_state(&dir, Some(mock_url.clone())).await;
+    dispatch_command(
+        &state,
+        "update_settings",
+        json!({ "onboardingCompleted": true, "activeModel": "sidecar-test-model" }),
+    )
+    .await
+    .unwrap();
+    let conv = dispatch_command(&state, "create_conversation", json!({}))
+        .await
+        .unwrap();
+    let conv_id = conv["id"].as_str().unwrap().to_string();
+
+    let photo_bytes = include_bytes!("../../crates/tutor/tests/fixtures/two_lines.png");
+    let png_att = dispatch_command(
+        &state,
+        "upload_attachment",
+        json!({
+            "conversationId": conv_id,
+            "filename": "notes_photo.png",
+            "mimeType": "image/png",
+            "dataBase64": base64::engine::general_purpose::STANDARD.encode(photo_bytes),
+        }),
+    )
+    .await
+    .unwrap();
+    let png_id = png_att["id"].as_str().unwrap().to_string();
+    let png_storage = png_att["storagePath"].as_str().unwrap().to_string();
+    #[cfg(target_os = "macos")]
+    assert!(
+        png_att["extractedText"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Photosynthesis"),
+        "expected OCR extracted text on photo, got: {png_att}"
+    );
+
+    let pdf_bytes = make_minimal_pdf("Didactum offline study notes with enough native text to skip OCR");
+    let pdf_att = dispatch_command(
+        &state,
+        "upload_attachment",
+        json!({
+            "conversationId": conv_id,
+            "filename": "notes.pdf",
+            "mimeType": "application/pdf",
+            "dataBase64": base64::engine::general_purpose::STANDARD.encode(&pdf_bytes),
+        }),
+    )
+    .await
+    .unwrap();
+    let pdf_id = pdf_att["id"].as_str().unwrap().to_string();
+    let pdf_storage = pdf_att["storagePath"].as_str().unwrap().to_string();
+
+    // Remove the raw attachment files so only the persisted `.didactum-vision-uris.json`
+    // sidecar remains; clearing RAM cache must still recover the PNG data URI for a VLM.
+    let blobs_root = state.blobs().root().to_path_buf();
+    std::fs::remove_file(blobs_root.join(&png_storage)).expect("remove raw png");
+    std::fs::remove_file(blobs_root.join(&pdf_storage)).expect("remove raw pdf");
+    state.vision_cache.lock().unwrap().clear();
+
+    let mut events_rx = state.event_tx.subscribe();
+    dispatch_command(
+        &state,
+        "send_chat_message",
+        json!({ "conversationId": conv_id, "content": "Explain", "attachmentIds": [png_id, pdf_id] }),
+    )
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(10), async {
+        loop {
+            match events_rx.recv().await.unwrap() {
+                AppEvent::TutorEvent(TutorStreamEvent::Done { .. }) => break,
+                AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }) => {
+                    panic!("unexpected tutor error: {message}")
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for VLM turn");
+
+    let req0 = serde_json::to_string(&recorded_reqs.lock().unwrap()[0]).unwrap();
+    assert!(req0.contains("data:image/jpeg;base64,"), "expected sidecar JPEG URI: {req0}");
+    assert!(req0.contains("Didactum offline study notes"));
+
+    // Mark endpoint text-only, clear both RAM cache and sidecar, and verify the turn skips
+    // Vision/ImageIO regeneration and still sends stored extracted text.
+    let png_dir = blobs_root.join(&png_storage).parent().unwrap().to_path_buf();
+    let _ = std::fs::remove_file(png_dir.join(".didactum-vision-uris.json"));
+    state.vision_cache.lock().unwrap().clear();
+    recorded_reqs.lock().unwrap().clear();
+    tutor::mark_text_only_endpoint(&mock_url, "sidecar-test-model");
+
+    dispatch_command(
+        &state,
+        "send_chat_message",
+        json!({ "conversationId": conv_id, "content": "Summarize", "attachmentIds": [png_id, pdf_id] }),
+    )
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(10), async {
+        loop {
+            match events_rx.recv().await.unwrap() {
+                AppEvent::TutorEvent(TutorStreamEvent::Done { .. }) => break,
+                AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }) => {
+                    panic!("unexpected tutor error: {message}")
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for text-only turn");
+
+    let req1 = serde_json::to_string(&recorded_reqs.lock().unwrap()[0]).unwrap();
+    assert!(!req1.contains("image_url"));
+    assert!(req1.contains("Didactum offline study notes"));
+    #[cfg(target_os = "macos")]
+    assert!(req1.contains("Photosynthesis"));
+    tutor::clear_text_only_endpoints();
+    state.shutdown().await;
+}

@@ -30,23 +30,23 @@ pub struct DueScope<'a> {
     pub topic: Option<&'a str>,
 }
 
-const SCOPE_JOINS: &str = "LEFT JOIN subjects s ON s.id = e.subject_id
+pub(crate) const SCOPE_JOINS: &str = "LEFT JOIN subjects s ON s.id = e.subject_id
                  LEFT JOIN topics t ON t.id = e.topic_id";
-const SCOPE_FILTER: &str = "(?2 IS NULL OR e.id = ?2)
+pub(crate) const SCOPE_FILTER: &str = "(?2 IS NULL OR e.id = ?2)
                    AND (?3 IS NULL OR s.id = ?3 OR lower(s.name) = lower(?3) OR s.slug = ?4)
                    AND (?5 IS NULL OR t.id = ?5 OR lower(t.name) = lower(?5) OR t.slug = ?6)";
 
 /// A [`DueScope`] with blanks dropped, ready to bind to [`SCOPE_FILTER`].
-struct ScopeArgs {
-    explainer: Option<String>,
-    subject: Option<String>,
-    subject_slug: Option<String>,
-    topic: Option<String>,
-    topic_slug: Option<String>,
+pub(crate) struct ScopeArgs {
+    pub(crate) explainer: Option<String>,
+    pub(crate) subject: Option<String>,
+    pub(crate) subject_slug: Option<String>,
+    pub(crate) topic: Option<String>,
+    pub(crate) topic_slug: Option<String>,
 }
 
 impl ScopeArgs {
-    fn new(scope: DueScope<'_>) -> Self {
+    pub(crate) fn new(scope: DueScope<'_>) -> Self {
         let clean = |v: Option<&str>| v.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         let subject = clean(scope.subject);
         let topic = clean(scope.topic);
