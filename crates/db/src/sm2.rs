@@ -261,6 +261,45 @@ impl DidactumDb {
         self.query_cards(scope, Some(now_secs()), cap)
     }
 
+    /// How many flashcards are due at or before now, across the whole library.
+    pub fn count_due_flashcards(&self) -> Result<i64, DbError> {
+        let now = now_secs();
+        self.read(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM flashcards WHERE due_at <= ?1",
+                params![now],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
+    /// The earliest `due_at` still in the future: when the due count next grows by itself.
+    pub fn next_flashcard_due_at(&self) -> Result<Option<i64>, DbError> {
+        let now = now_secs();
+        self.read(|conn| {
+            Ok(conn.query_row(
+                "SELECT MIN(due_at) FROM flashcards WHERE due_at > ?1",
+                params![now],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
+    /// The lesson the learner worked on last: most recently studied, else most recently changed.
+    pub fn last_active_explainer_id(&self) -> Result<Option<String>, DbError> {
+        self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT id FROM explainers
+                     ORDER BY COALESCE(last_studied_at, updated_at) DESC, rowid DESC
+                     LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        })
+    }
+
     /// Every card in scope, due or not.
     pub(crate) fn list_cards_scoped(&self, scope: DueScope<'_>) -> Result<Vec<Flashcard>, DbError> {
         self.query_cards(scope, None, -1)

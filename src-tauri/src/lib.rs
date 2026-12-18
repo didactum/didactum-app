@@ -12,6 +12,7 @@ pub mod cast_webrtc;
 pub mod claude_cli;
 pub mod cli_sandbox;
 pub mod commands;
+pub mod dock;
 pub mod headless;
 pub mod hot_update;
 pub mod kiosk;
@@ -265,6 +266,46 @@ fn install_macos_services(handle: &tauri::AppHandle) {
 }
 
 #[cfg(target_os = "macos")]
+static DOCK_APP_HANDLE: OnceLock<tauri::AppHandle> = OnceLock::new();
+
+/// A Dock menu pick: the web app opens the review or the lesson, as from its own menu.
+#[cfg(target_os = "macos")]
+extern "C" fn on_native_dock_action(action: i32) {
+    let Some(handle) = DOCK_APP_HANDLE.get() else {
+        return;
+    };
+    let Some(state) = handle.try_state::<Arc<AppState>>() else {
+        return;
+    };
+    if state.kiosk.is_active() {
+        return;
+    }
+    let payload = match action {
+        1 => json!({ "action": dock::ACTION_REVIEW }),
+        2 => match state.db().last_active_explainer_id() {
+            Ok(Some(id)) => json!({ "action": dock::ACTION_CONTINUE, "explainerId": id }),
+            _ => return,
+        },
+        _ => return,
+    };
+    focus_main_window(handle);
+    let _ = handle.emit("didactum:menu", payload);
+}
+
+#[cfg(target_os = "macos")]
+fn install_macos_dock(handle: &tauri::AppHandle) {
+    let _ = DOCK_APP_HANDLE.set(handle.clone());
+    dock::native::install(on_native_dock_action);
+}
+
+fn dock_sink() -> dock::DockSink {
+    #[cfg(target_os = "macos")]
+    return Box::new(dock::native::show);
+    #[cfg(not(target_os = "macos"))]
+    Box::new(|_| {})
+}
+
+#[cfg(target_os = "macos")]
 fn drain_pending_service_captures(handle: &tauri::AppHandle, state: &Arc<AppState>) {
     let pending = PENDING_SERVICE_CAPTURES
         .get()
@@ -428,9 +469,24 @@ async fn finish_desktop_setup(
     // From here on a Rust panic is written to machine.db before the process dies.
     telemetry::install_panic_hook(state.telemetry.clone(), Some(state.omlx.log_ring()));
 
+    // The Dock badge follows the due count: on every library, profile or language change, and
+    // when the next card falls due.
+    let dock = dock::Dock::new(dock_sink());
+    let dock_loop = (Arc::clone(&dock), Arc::clone(&state));
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let (dock, state) = (Arc::clone(&dock_loop.0), Arc::clone(&dock_loop.1));
+            let rest = tauri::async_runtime::spawn_blocking(move || dock.tick(&state))
+                .await
+                .unwrap_or(std::time::Duration::from_secs(60));
+            tokio::time::sleep(rest).await;
+        }
+    });
+
     // Bridge all backend AppEvents to Tauri window listeners.
     let mut rx = state.event_tx.subscribe();
     let bridge_handle = app_handle.clone();
+    let bridge_dock = (Arc::clone(&dock), Arc::clone(&state));
     tauri::async_runtime::spawn(async move {
         loop {
             match rx.recv().await {
@@ -439,6 +495,12 @@ async fn finish_desktop_setup(
                         if let Some(state) = bridge_handle.try_state::<Arc<AppState>>() {
                             state.touch_activity();
                         }
+                    }
+                    if dock::event_changes_dock(&ev) {
+                        let (dock, state) = (Arc::clone(&bridge_dock.0), Arc::clone(&bridge_dock.1));
+                        tauri::async_runtime::spawn_blocking(move || {
+                            dock.tick(&state);
+                        });
                     }
                     if let AppEvent::LanguageChanged(locale) = &ev {
                         let (handle, locale) = (bridge_handle.clone(), *locale);
@@ -660,6 +722,9 @@ pub fn run() {
 
             #[cfg(target_os = "macos")]
             install_macos_services(app.handle());
+
+            #[cfg(target_os = "macos")]
+            install_macos_dock(app.handle());
 
             let app_handle = app.handle().clone();
             let shut_down = Arc::clone(&shut_down_for_setup);
