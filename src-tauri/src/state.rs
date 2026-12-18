@@ -1,3 +1,4 @@
+use protocol::clock::now_millis;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -445,34 +446,36 @@ impl Default for AppStateGate {
     }
 }
 
+/// A variable's trimmed value; unset or blank is `None`.
+pub fn env_non_empty(key: &str) -> Option<String> {
+    std::env::var(key).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// The first of `keys` that holds a non-blank value.
+pub fn first_env_non_empty(keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|k| env_non_empty(k))
+}
+
+/// The library folder: `DIDACTUM_DATA_DIR`, else `didactum` in the platform data directory.
+/// The app, the headless server and the MCP sidecar all open the library through this.
+pub fn resolve_data_dir() -> PathBuf {
+    std::env::var_os("DIDACTUM_DATA_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("didactum"))
+}
+
+/// Where the running app publishes its MCP control file.
+pub fn default_control_file_path() -> PathBuf {
+    resolve_data_dir().join(crate::mcp_control::CONTROL_FILENAME)
+}
+
 impl AppStateConfig {
     pub fn from_env() -> Self {
-        let data_dir = std::env::var_os("DIDACTUM_DATA_DIR")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                dirs::data_dir()
-                    .unwrap_or_else(|| PathBuf::from("."))
-                    .join("didactum")
-            });
-
-        let external_omlx_url = ["DIDACTUM_OMLX_URL", "OMLX_BASE_URL", "OMLX_URL"]
-            .into_iter()
-            .find_map(|k| {
-                std::env::var(k)
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            });
-
-        let external_omlx_api_key = ["DIDACTUM_OMLX_API_KEY", "OMLX_API_KEY"]
-            .into_iter()
-            .find_map(|k| {
-                std::env::var(k)
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            });
+        let data_dir = resolve_data_dir();
+        let external_omlx_url =
+            first_env_non_empty(&["DIDACTUM_OMLX_URL", "OMLX_BASE_URL", "OMLX_URL"]);
+        let external_omlx_api_key = first_env_non_empty(&["DIDACTUM_OMLX_API_KEY", "OMLX_API_KEY"]);
 
         Self {
             data_dir,
@@ -546,13 +549,6 @@ pub struct AppState {
 }
 
 pub type SystemIdleProbe = Box<dyn Fn() -> Option<Duration> + Send + Sync>;
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
-}
 
 struct ProfileSwitchCleanup {
     leaving_db: DidactumDb,
@@ -808,7 +804,7 @@ impl AppState {
             cast_sight,
             steward: StewardEngine::new(),
             phone_drop: PhoneDropServer::new(),
-            last_activity_ms: AtomicI64::new(now_ms()),
+            last_activity_ms: AtomicI64::new(now_millis()),
             system_idle_probe: OnceLock::new(),
             sleep_notify: tokio::sync::Notify::new(),
             updater_relaunching: AtomicBool::new(false),
@@ -819,13 +815,13 @@ impl AppState {
 
     /// A learner did something: a silent update waits another full idle period.
     pub fn touch_activity(&self) {
-        self.last_activity_ms.fetch_max(now_ms(), Ordering::SeqCst);
+        self.last_activity_ms.fetch_max(now_millis(), Ordering::SeqCst);
     }
 
     /// How long nobody has used Didactum — nor, where the OS says, the Mac at all: a
     /// learner reading a lesson moves the mouse, one in another app is not idle either.
     pub fn idle_duration(&self) -> Duration {
-        let since = now_ms().saturating_sub(self.last_activity_ms.load(Ordering::SeqCst));
+        let since = now_millis().saturating_sub(self.last_activity_ms.load(Ordering::SeqCst));
         let in_app = Duration::from_millis(u64::try_from(since).unwrap_or(0));
         match self.system_idle_probe.get().and_then(|probe| probe()) {
             Some(system) => in_app.min(system),

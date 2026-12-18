@@ -12,12 +12,13 @@
 //! - Maintains a compact rolling timeline of the last 8 factual observations (~150 tokens).
 //! - Honors Strict Offline Mode (never spawns cloud CLIs when offline; uses local oMLX seamlessly).
 
+use protocol::clock::{now_millis, now_secs};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -2474,20 +2475,6 @@ async fn analyze_via_cli(
     })?;
     let text = text.lock().unwrap_or_else(PoisonError::into_inner).clone();
     parse_sight_analysis_output(&text)
-}
-
-fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
-}
-
-fn now_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

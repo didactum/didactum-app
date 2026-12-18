@@ -26,7 +26,7 @@ fn system_ms() -> i64 {
 }
 
 /// Unix milliseconds.
-pub fn now_ms() -> i64 {
+pub fn now_millis() -> i64 {
     OVERRIDE.with(|o| match o.borrow().as_ref() {
         Some(source) => source(),
         None => system_ms(),
@@ -35,7 +35,7 @@ pub fn now_ms() -> i64 {
 
 /// Unix seconds.
 pub fn now_secs() -> i64 {
-    now_ms().div_euclid(1000)
+    now_millis().div_euclid(1000)
 }
 
 /// `now` as a write stamp for a row last stamped at `floor`: never before it, never more than
