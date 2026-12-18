@@ -23,13 +23,14 @@ use tokio::time::timeout;
 use tokio_rustls::rustls::client::danger::{
     HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
 };
-use tokio_rustls::rustls::crypto::hash::{Context as HashContext, Hash};
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use tokio_rustls::rustls::{
     self, ClientConfig, DigitallySignedStruct, Error as RustlsError, RootCertStore,
-    SignatureScheme, SupportedCipherSuite,
+    SignatureScheme,
 };
 use tokio_rustls::TlsConnector;
+
+pub(crate) use protocol::sha256::Sha256;
 
 use crate::error::{OmlxError, Result};
 
@@ -958,29 +959,6 @@ async fn send_once(
     })
 }
 
-/// Streaming SHA-256 using the hash that ships with the TLS provider.
-pub(crate) struct Sha256(Box<dyn HashContext>);
-
-impl Sha256 {
-    pub fn new() -> Result<Self> {
-        match rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256 {
-            SupportedCipherSuite::Tls13(suite) => {
-                let hash: &dyn Hash = suite.common.hash_provider;
-                Ok(Self(hash.start()))
-            }
-            _ => Err(OmlxError::Internal("SHA-256 is unavailable".into())),
-        }
-    }
-
-    pub fn update(&mut self, bytes: &[u8]) {
-        self.0.update(bytes);
-    }
-
-    pub fn finish(self) -> String {
-        hex::encode(self.0.finish().as_ref())
-    }
-}
-
 /// Download `url` to `destination`, resuming from `destination.part` and checking
 /// size and digest before the final name appears. `progress` receives the bytes
 /// present so far. Transient failures are retried per [`RetryPolicy::DOWNLOAD`], each
@@ -1038,20 +1016,11 @@ pub(crate) async fn download_with_retry_policy(
 }
 
 fn hash_partial(part: &Path, mut hasher: Sha256) -> Result<(Sha256, u64)> {
-    use std::io::Read;
     let mut file = std::fs::File::open(part).map_err(OmlxError::io("open partial download"))?;
-    let mut buffer = vec![0u8; 1 << 20];
-    let mut done = 0u64;
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .map_err(OmlxError::io("read partial download"))?;
-        if read == 0 {
-            return Ok((hasher, done));
-        }
-        hasher.update(&buffer[..read]);
-        done += read as u64;
-    }
+    let done = hasher
+        .update_reader(&mut file)
+        .map_err(OmlxError::io("read partial download"))?;
+    Ok((hasher, done))
 }
 
 /// One try: resume the `.part` file, then verify it whole.
@@ -1066,7 +1035,7 @@ async fn download_once(
     let mut part = destination.as_os_str().to_owned();
     part.push(".part");
     let part = std::path::PathBuf::from(part);
-    let mut hasher = Sha256::new()?;
+    let mut hasher = Sha256::new();
     let mut done = 0u64;
 
     // Re-hash what an earlier attempt left, so a resumed file is verified whole.
@@ -1086,7 +1055,7 @@ async fn download_once(
         let mut response = send(request).await?;
         if done > 0 && response.status == StatusCode::OK {
             // The server ignored the range: start over.
-            hasher = Sha256::new()?;
+            hasher = Sha256::new();
             done = 0;
         } else if !response.status.is_success() {
             let code = response.status.as_u16();
@@ -1352,7 +1321,7 @@ mod tests {
     #[tokio::test]
     async fn download_with_retry_handles_503_stall_range_resume_and_401_permanent_fail() {
         let payload = b"0123456789abcdef";
-        let mut hasher = Sha256::new().unwrap();
+        let mut hasher = Sha256::new();
         hasher.update(payload);
         let digest = hasher.finish();
 

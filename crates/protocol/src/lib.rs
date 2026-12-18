@@ -7,6 +7,7 @@ pub mod fs;
 pub mod locale;
 pub mod markup;
 pub mod quiz;
+pub mod sha256;
 pub mod types;
 pub mod validation;
 pub mod version;
