@@ -2171,7 +2171,7 @@ pub fn parse_sight_analysis_output(raw: &str) -> Result<SightAnalysisOutput, Sig
     let first = first_sentence(&collapsed);
     let headline = cap_words(first, 12);
     let observation = cap_words(first, 24);
-    let feedback = take_sentences(&collapsed, 3);
+    let feedback = take_sentences(&collapsed, 3).to_string();
 
     Ok(SightAnalysisOutput {
         verdict: SightVerdict::Observing,
