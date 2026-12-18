@@ -40,6 +40,14 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=CoreVideo");
         println!("cargo:rustc-link-lib=framework=ImageIO");
         println!("cargo:rustc-link-lib=framework=CoreImage");
+
+        println!("cargo:rerun-if-changed=native/macos_services.m");
+        cc::Build::new()
+            .file("native/macos_services.m")
+            .flag("-fobjc-arc")
+            .flag("-Wall")
+            .flag("-Wextra")
+            .compile("didactum_macos_services");
     }
 
     tauri_build::build()

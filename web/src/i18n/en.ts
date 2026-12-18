@@ -778,6 +778,12 @@ export const en = {
   'teachBack.cleared.other': '{n} misconceptions cleared',
   'teachBack.logged.one': '{n} gap logged',
   'teachBack.logged.other': '{n} gaps logged',
+  'library.sources': 'Sources',
+  'library.sourcesEmpty': 'No sources yet',
+  'library.sourcesHint': 'Files you drop or passages sent from other apps appear here.',
+  'airdrop.truncated': 'Selection truncated to {kept} of {total} characters.',
+  'service.askPrompt': 'Guide me through this passage step by step. Ask me a question or give a hint without giving away the answer.',
+  'service.askFromAppPrompt': 'Guide me through this passage from {app} step by step. Ask me a question or give a hint without giving away the answer.',
 } as const;
 
 export type MessageKey = keyof typeof en;

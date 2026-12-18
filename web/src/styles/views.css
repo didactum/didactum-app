@@ -272,6 +272,35 @@ ul.unit-launch,
   animation: breathe 0.9s ease-in-out infinite alternate;
 }
 
+.sources-shelf {
+  margin-top: 22px;
+}
+
+.sources-shelf-title {
+  margin: 0 0 10px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.source-app-pill,
+.source-app-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--ink);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.source-card-icon {
+  margin-inline-start: auto;
+  color: var(--ink-muted);
+}
+
 /* ---- review ---- */
 
 .review {

@@ -146,6 +146,141 @@ fn apply_native_kiosk_on_main_thread(handle: &tauri::AppHandle, lock: bool) -> R
 }
 
 #[cfg(target_os = "macos")]
+mod services_native {
+    use std::ffi::c_char;
+
+    extern "C" {
+        pub fn didactum_services_install(
+            cb: Option<extern "C" fn(i32, *const c_char, *const c_char)>,
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+static SERVICE_APP_HANDLE: OnceLock<Mutex<Option<tauri::AppHandle>>> = OnceLock::new();
+#[cfg(target_os = "macos")]
+static PENDING_SERVICE_CAPTURES: OnceLock<Mutex<Vec<airdrop::ServiceSelectionInput>>> =
+    OnceLock::new();
+
+#[cfg(target_os = "macos")]
+fn focus_main_window(handle: &tauri::AppHandle) {
+    let win = handle
+        .get_webview_window("main")
+        .or_else(|| handle.webview_windows().into_values().next());
+    if let Some(win) = win {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn dispatch_service_selection(state: &Arc<AppState>, input: airdrop::ServiceSelectionInput) {
+    let staging_dir = state.data_dir.join("service-inbox");
+    match state.airdrop.register_service_selection(&staging_dir, input) {
+        Ok(received) => {
+            tracing::info!(
+                file = %received.filename,
+                source_app = received.source_app.as_deref().unwrap_or("unknown"),
+                action = received.service_action.map(|a| a.as_str()).unwrap_or(""),
+                "macOS Service selection queued"
+            );
+            state.emit(received.event());
+        }
+        Err(message) => {
+            tracing::warn!(%message, "macOS Service selection rejected");
+            state.emit(AppEvent::AirDropWarning { message });
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+extern "C" fn on_native_service_selection(
+    mode: i32,
+    text_utf8: *const std::ffi::c_char,
+    source_app_utf8: *const std::ffi::c_char,
+) {
+    use std::ffi::CStr;
+
+    let Some(action) = airdrop::ServiceAction::from_mode(mode) else {
+        return;
+    };
+    if text_utf8.is_null() {
+        return;
+    }
+    // SAFETY: `macos_services.m` passes valid NUL-terminated UTF-8 pointers for the duration
+    // of this synchronous callback.
+    let text = unsafe { CStr::from_ptr(text_utf8) }
+        .to_string_lossy()
+        .into_owned();
+    let source_app = if source_app_utf8.is_null() {
+        None
+    } else {
+        // SAFETY: same as `text_utf8` above when non-null.
+        let s = unsafe { CStr::from_ptr(source_app_utf8) }
+            .to_string_lossy()
+            .trim()
+            .to_string();
+        (!s.is_empty()).then_some(s)
+    };
+    let input = airdrop::ServiceSelectionInput {
+        action,
+        text,
+        source_app,
+    };
+
+    let handle = SERVICE_APP_HANDLE
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| g.clone());
+
+    if let Some(handle) = handle {
+        focus_main_window(&handle);
+        if let Some(state) = handle.try_state::<Arc<AppState>>() {
+            let st = state.inner().clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || dispatch_service_selection(&st, input))
+                    .await;
+            });
+            return;
+        }
+    }
+
+    let queue = PENDING_SERVICE_CAPTURES.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut pending) = queue.lock() {
+        pending.push(input);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn install_macos_services(handle: &tauri::AppHandle) {
+    let slot = SERVICE_APP_HANDLE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(handle.clone());
+    }
+    // SAFETY: called on the main thread during `setup`, registering our C callback once.
+    unsafe { services_native::didactum_services_install(Some(on_native_service_selection)) };
+}
+
+#[cfg(target_os = "macos")]
+fn drain_pending_service_captures(handle: &tauri::AppHandle, state: &Arc<AppState>) {
+    let pending = PENDING_SERVICE_CAPTURES
+        .get()
+        .and_then(|q| q.lock().ok())
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default();
+    if pending.is_empty() {
+        return;
+    }
+    for input in pending {
+        dispatch_service_selection(state, input);
+    }
+    focus_main_window(handle);
+}
+
+#[cfg(target_os = "macos")]
 fn wire_macos_kiosk(app_handle: &tauri::AppHandle, state: &Arc<AppState>) {
     let slot = NATIVE_UNLOCK_APP_HANDLE.get_or_init(|| Mutex::new(None));
     if let Ok(mut guard) = slot.lock() {
@@ -278,6 +413,9 @@ async fn finish_desktop_setup(
         )));
         return;
     }
+
+    #[cfg(target_os = "macos")]
+    drain_pending_service_captures(&app_handle, &state);
 
     app_handle.manage(Arc::clone(&state));
     gate.resolve(Ok(Arc::clone(&state)));
@@ -519,6 +657,9 @@ pub fn run() {
 
             #[cfg(target_os = "macos")]
             spawn_macos_self_unquarantine();
+
+            #[cfg(target_os = "macos")]
+            install_macos_services(app.handle());
 
             let app_handle = app.handle().clone();
             let shut_down = Arc::clone(&shut_down_for_setup);
