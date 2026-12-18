@@ -159,7 +159,9 @@ impl BackoffControl {
     }
 
     fn mark_done(&self) {
-        let _ = self.done_tx.send(true);
+        // `done_tx` drops its initial receiver in `new()`, so use `send_replace` so
+        // callers invoking `wait_done()` after completion never wedge.
+        self.done_tx.send_replace(true);
     }
 
     async fn wait_done(&self) {
@@ -3171,5 +3173,14 @@ mod learner_tests {
         assert!(!is_stale_discovered_version(Some("0.9.0"), Some("0.8.6.4")));
         assert!(!is_stale_discovered_version(None, Some("0.8.6.4")));
         assert!(!is_stale_discovered_version(Some("0.8.5"), None));
+    }
+
+    #[tokio::test]
+    async fn backoff_control_mark_done_before_wait_done_does_not_hang() {
+        let control = BackoffControl::new();
+        control.mark_done();
+        tokio::time::timeout(std::time::Duration::from_millis(200), control.wait_done())
+            .await
+            .expect("wait_done() after mark_done() with zero receivers must not hang");
     }
 }

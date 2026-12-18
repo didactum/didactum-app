@@ -417,7 +417,9 @@ impl AppStateGate {
     }
 
     pub fn resolve(&self, outcome: Result<Arc<AppState>, ApiError>) {
-        let _ = self.tx.send(Some(outcome));
+        // `send()` is a no-op when zero receivers exist (dropping the initial `_` receiver),
+        // which would leave `None` stored forever and wedge every subsequent `wait()`.
+        self.tx.send_replace(Some(outcome));
     }
 
     pub fn get_ready(&self) -> Option<Arc<AppState>> {
@@ -1508,5 +1510,18 @@ mod settings_tests {
         gate.resolve(Err(protocol::ApiError::unavailable("init failed")));
         let res = task.await.unwrap();
         assert!(matches!(res, Err(err) if err.message == "init failed"));
+    }
+
+    #[tokio::test]
+    async fn app_state_gate_resolve_before_wait_does_not_hang() {
+        // Scar: AppStateGate::new drops the initial watch::Receiver, so resolving before any
+        // WebView IPC command subscribes must still store the outcome via send_replace().
+        let gate = super::AppStateGate::new();
+        gate.resolve(Err(protocol::ApiError::unavailable("ready before wait")));
+
+        let res = tokio::time::timeout(std::time::Duration::from_millis(200), gate.wait())
+            .await
+            .expect("wait() after resolve() with zero receivers must not hang");
+        assert!(matches!(res, Err(err) if err.message == "ready before wait"));
     }
 }
