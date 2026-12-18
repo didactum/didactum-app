@@ -19,7 +19,9 @@
       if (isTauri) {
         const internals = window.__TAURI_INTERNALS__;
         if (internals && typeof internals.invoke === 'function') {
-          void Promise.resolve(internals.invoke('app_hot_boot_failed', { reason })).catch(() => {});
+          void Promise.resolve(
+            internals.invoke('didactum_invoke', { cmd: 'app_hot_boot_failed', args: { reason } }),
+          ).catch(() => {});
         }
       } else {
         void fetch('/api/cmd/app_hot_boot_failed', {

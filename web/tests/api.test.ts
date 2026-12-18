@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import hotBootSource from '../public/hot-boot.js?raw';
 import { call, EVENTS, subscribeEvents } from '../src/api';
 
 const invoke = vi.hoisted(() => vi.fn(async () => 'from-tauri'));
@@ -24,10 +25,28 @@ describe('command transport', () => {
     await expect(call('get_explainer', { idOrSlug: 'x' })).rejects.toMatchObject({ code: 'not_found', message: 'gone' });
   });
 
-  it('invokes the command by name with the same flat object under Tauri', async () => {
+  it('invokes didactum_invoke with cmd and args under Tauri', async () => {
     vi.stubGlobal('window', { __TAURI_INTERNALS__: {} });
     await expect(call('get_explainer', { idOrSlug: 'waves' })).resolves.toBe('from-tauri');
-    expect(invoke).toHaveBeenCalledWith('get_explainer', { idOrSlug: 'waves' });
+    expect(invoke).toHaveBeenCalledWith('didactum_invoke', {
+      cmd: 'get_explainer',
+      args: { idOrSlug: 'waves' },
+    });
+  });
+
+  it('routes hot-boot notifyBootFailed through didactum_invoke under Tauri', async () => {
+    const internalsInvoke = vi.fn(async () => ({ rolledBack: false }));
+    const win: Record<string, unknown> = { __TAURI_INTERNALS__: { invoke: internalsInvoke } };
+    vi.stubGlobal('window', win);
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 200 })));
+
+    new Function(hotBootSource)();
+    await expect(win.__DIDACTUM_HOT_READY__).resolves.toBe(false);
+
+    expect(internalsInvoke).toHaveBeenCalledWith('didactum_invoke', {
+      cmd: 'app_hot_boot_failed',
+      args: { reason: 'invalid_manifest' },
+    });
   });
 });
 
