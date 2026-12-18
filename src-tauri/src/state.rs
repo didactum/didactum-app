@@ -1028,7 +1028,26 @@ impl AppState {
     }
 
     pub fn set_setting(&self, key: &str, value: &Value) -> Result<(), ApiError> {
-        Ok(self.settings_db(key).set_setting(key, value)?)
+        let turning_online = key == "offline_mode"
+            && value.as_bool() == Some(false)
+            && self
+                .machine_db
+                .get_setting("offline_mode")?
+                .and_then(|v| v.as_bool())
+                .unwrap_or(AppSettings::default().offline_mode);
+        self.settings_db(key).set_setting(key, value)?;
+        if turning_online {
+            self.telemetry.wake();
+        }
+        Ok(())
+    }
+
+    /// Updates Strict Offline Mode across oMLX, persisted settings, events, and telemetry wakeup.
+    pub async fn set_offline_mode(&self, offline: bool) -> Result<OmlxStatus, ApiError> {
+        let status = self.omlx.set_offline_mode(offline).await?;
+        self.set_setting("offline_mode", &Value::Bool(offline))?;
+        self.emit(AppEvent::OmlxStatus(status.clone()));
+        Ok(status)
     }
 
     pub fn list_profiles(&self) -> ProfilesState {
