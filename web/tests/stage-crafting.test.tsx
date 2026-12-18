@@ -290,6 +290,12 @@ beforeEach(() => {
         messagesDb.set(convId, [...(messagesDb.get(convId) ?? []), msg]);
         return { userMessage: msg };
       }
+      case 'get_explainer': {
+        const key = String(args.idOrSlug);
+        const found = explainersDb.get(key) ?? [...explainersDb.values()].find((e) => e.slug === key);
+        if (!found) throw new Error(`unknown explainer ${key}`);
+        return found;
+      }
       case 'open_explainer_showing': {
         const key = String(args.idOrSlug);
         const found = explainersDb.get(key) ?? [...explainersDb.values()].find((e) => e.slug === key);
