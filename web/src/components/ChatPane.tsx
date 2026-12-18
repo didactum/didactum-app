@@ -308,6 +308,8 @@ export function ChatPane(props: {
   tutorName: string;
   mode?: 'studio' | 'review' | 'graph';
   activeExplainer: { id: string; title: string; hint?: string } | null;
+  /** Used when no lesson is on the Stage (e.g. reviewing flashcards in ReviewDeck). */
+  fallbackExplainerId?: string;
   onOpenExplainer: (id: string) => void;
   /** Opens one of the learner's files on the Stage. */
   onOpenAttachment?: (attachmentId: string) => void;
@@ -437,6 +439,8 @@ export function ChatPane(props: {
   uploadingRef.current = uploading;
   const activeExplainerRef = useRef(activeExplainer);
   activeExplainerRef.current = activeExplainer;
+  const fallbackExplainerIdRef = useRef(props.fallbackExplainerId);
+  fallbackExplainerIdRef.current = props.fallbackExplainerId;
 
   const clearVoiceSubmitTimer = useCallback(() => {
     if (voiceSubmitTimerRef.current !== null) {
@@ -549,7 +553,7 @@ export function ChatPane(props: {
         speakNextReplyRef.current = true;
         pinned.current = true;
         void chat.send(prompt, {
-          activeExplainerId: activeExplainerRef.current?.id,
+          activeExplainerId: activeExplainerRef.current?.id ?? fallbackExplainerIdRef.current,
           fromComposer: true,
           sourcePage: sourcePageRef.current,
         });
@@ -601,7 +605,11 @@ export function ChatPane(props: {
     clearVoiceSubmitTimer();
     voiceDraftRef.current = '';
     pinned.current = true;
-    void chat.send(chat.draft, { activeExplainerId: activeExplainer?.id, fromComposer: true, sourcePage });
+    void chat.send(chat.draft, {
+      activeExplainerId: activeExplainer?.id ?? props.fallbackExplainerId,
+      fromComposer: true,
+      sourcePage,
+    });
     setUnlinked(null);
   };
 
@@ -620,7 +628,12 @@ export function ChatPane(props: {
     if (starter.review) return props.onReview?.();
     if (starter.syllabus) return props.onSyllabus?.();
     const prompt = starter.text ?? t(starter.prompt ?? starter.key);
-    if (props.aiReady && !busy) void chat.send(prompt, { activeExplainerId: activeExplainer?.id, castDeckMode: starter.castDeckMode });
+    if (props.aiReady && !busy) {
+      void chat.send(prompt, {
+        activeExplainerId: activeExplainer?.id ?? props.fallbackExplainerId,
+        castDeckMode: starter.castDeckMode,
+      });
+    }
     else chat.prefill(prompt);
   };
 
