@@ -4804,40 +4804,7 @@ fn load_trusted_devices(path: &Path) -> Vec<TrustedCastDevice> {
 }
 
 fn persist_trusted_devices(path: &Path, devices: &[TrustedCastDevice]) -> Result<(), ApiError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            ApiError::internal(format!(
-                "failed to create directory for trusted cast devices {}: {e}",
-                parent.display()
-            ))
-        })?;
-    }
-    let payload = serde_json::to_vec_pretty(devices)
-        .map_err(|e| ApiError::internal(format!("failed to serialize trusted devices: {e}")))?;
-    let tmp = path.with_file_name(format!(
-        ".{}.tmp-{}",
-        TRUSTED_DEVICES_FILENAME,
-        uuid::Uuid::new_v4().simple()
-    ));
-    std::fs::write(&tmp, payload).map_err(|e| {
-        ApiError::internal(format!(
-            "failed to write trusted cast devices temp file {}: {e}",
-            tmp.display()
-        ))
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    if let Err(err) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(ApiError::internal(format!(
-            "failed to commit trusted cast devices {}: {err}",
-            path.display()
-        )));
-    }
-    Ok(())
+    protocol::fs::write_json_atomic(path, devices, protocol::fs::JsonFileMode::Private0600)
 }
 
 /// Checks whether a peer IP address belongs to the local network (loopback, RFC 1918 private,

@@ -203,19 +203,11 @@ fn migrate_single_learner(data_dir: &Path, machine: &DidactumDb) -> Result<(), A
 }
 
 fn write_registry(data_dir: &Path, registry: &ProfilesState) -> Result<(), ApiError> {
-    let path = data_dir.join(REGISTRY_FILE);
-    let tmp = data_dir.join(format!(
-        ".{REGISTRY_FILE}.tmp-{}",
-        uuid::Uuid::new_v4().simple()
-    ));
-    let bytes = serde_json::to_vec_pretty(registry)
-        .map_err(|e| ApiError::internal(format!("failed to encode profiles: {e}")))?;
-    std::fs::write(&tmp, bytes).map_err(|e| io_err("failed to write", &tmp, e))?;
-    if let Err(e) = std::fs::rename(&tmp, &path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(io_err("failed to write", &path, e));
-    }
-    Ok(())
+    protocol::fs::write_json_atomic(
+        &data_dir.join(REGISTRY_FILE),
+        registry,
+        protocol::fs::JsonFileMode::Standard,
+    )
 }
 
 fn read_registry(data_dir: &Path) -> Result<ProfilesState, ApiError> {
