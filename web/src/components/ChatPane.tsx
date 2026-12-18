@@ -34,6 +34,7 @@ export function startersFor(context: {
   explainer: boolean;
   cast: boolean;
   library: boolean;
+  mode?: 'studio' | 'review' | 'graph';
   hint?: string;
   due?: number;
   /** No tutor running: only what works without one. */
@@ -43,6 +44,8 @@ export function startersFor(context: {
 }): Starter[] {
   const due: Starter[] = (context.due ?? 0) > 0 ? [{ key: 'chat.starterDue', review: true }] : [];
   if (context.offline) {
+    if (context.mode === 'review') return [];
+    if (context.mode === 'graph') return due;
     const has = (slug: string) => context.lessons?.includes(slug) === true;
     return [
       ...(has(LAB_STARTER_SLUG) ? [{ key: 'chat.starterLab', lesson: LAB_STARTER_SLUG } as Starter] : []),
@@ -52,6 +55,25 @@ export function startersFor(context: {
       ...due,
       { key: 'syllabus.import', syllabus: true },
     ];
+  }
+  if (context.mode === 'review') {
+    return [
+      { key: 'chat.starterReviewHook' },
+      ...(context.library ? [{ key: 'chat.starterWeak' } as Starter] : []),
+      { key: 'chat.starterReviewRepair' },
+    ];
+  }
+  if (context.mode === 'graph') {
+    return context.library
+      ? [
+          { key: 'chat.starterGraphNext' },
+          { key: 'chat.starterGraphGaps' },
+          { key: 'chat.starterGraphPath' },
+        ]
+      : [
+          { key: 'chat.starterAttach', attach: true },
+          { key: 'chat.starterLearn' },
+        ];
   }
   if (context.explainer) {
     const warm: Starter[] = context.hint ? [{ key: 'chat.starterQuiz', text: context.hint }] : [];
@@ -101,7 +123,6 @@ const TOOLS = new Set([
   'search_library',
   'get_explainer',
   'log_mastery',
-  'load_skill',
   'save_learner_profile',
 ]);
 
@@ -141,11 +162,14 @@ function ToolPill({ tool, onOpen }: { tool: ToolActivity; onOpen: (id: string) =
   );
 }
 
-/** Lookups and bookkeeping the learner never asked to see: only their running state shows. */
-const PLUMBING = new Set(['load_skill', 'search_library', 'get_explainer', 'log_mastery', 'save_learner_profile', 'inspect_attachment', 'create_subject']);
+/** Internal skill loading is never surfaced in chat, even while running. */
+const HIDDEN_TOOLS = new Set(['load_skill']);
 
-/** Failed calls never show as pills: their detail is for the model, which may still retry. */
-const shown = (tool: ToolActivity) => tool.running || (tool.ok && !PLUMBING.has(tool.name));
+/** Lookups and bookkeeping the learner never asked to see: only their running state shows. */
+const PLUMBING = new Set(['search_library', 'get_explainer', 'log_mastery', 'save_learner_profile', 'inspect_attachment', 'create_subject']);
+
+/** Failed or hidden calls never show as pills: their detail is for the model, which may still retry. */
+const shown = (tool: ToolActivity) => !HIDDEN_TOOLS.has(tool.name) && (tool.running || (tool.ok && !PLUMBING.has(tool.name)));
 
 function Unsaved({ tools, onRetry }: { tools: ToolActivity[]; onRetry?: () => void }) {
   const kind = unsavedWork(tools);
@@ -282,6 +306,7 @@ export function ChatPane(props: {
   aiReady: boolean;
   /** What to call the tutor in copy: the loaded model's family, or `Tutor`. */
   tutorName: string;
+  mode?: 'studio' | 'review' | 'graph';
   activeExplainer: { id: string; title: string; hint?: string } | null;
   onOpenExplainer: (id: string) => void;
   /** Opens one of the learner's files on the Stage. */
@@ -643,9 +668,8 @@ export function ChatPane(props: {
         {empty ? (
           <div class="chat-empty">
             <h1>{t('chat.emptyTitle')}</h1>
-            {props.aiReady && <p>{t('chat.emptyBody')}</p>}
             <ul>
-              {startersFor({ explainer: activeExplainer !== null, cast: props.castActive === true, library: !props.libraryEmpty, hint: activeExplainer?.hint, due: props.dueCount, offline: !props.aiReady, lessons: props.offlineLessons }).map((starter) => (
+              {startersFor({ explainer: activeExplainer !== null, cast: props.castActive === true, library: !props.libraryEmpty, mode: props.mode, hint: activeExplainer?.hint, due: props.dueCount, offline: !props.aiReady, lessons: props.offlineLessons }).map((starter) => (
                 <li key={starter.text ?? starter.key}>
                   <button type="button" onClick={() => startWith(starter)}>
                     <Icon name={starter.attach ? 'attach' : starter.review ? 'flashcards' : starter.syllabus ? 'library' : 'spark'} />
@@ -698,6 +722,7 @@ export function ChatPane(props: {
 
       <div class="composer-wrap">
         {!props.aiReady &&
+          (!empty || Boolean(props.oneTap) || Boolean(props.agyOfflineBlocked)) &&
           (props.onSetupAi ? (
             <button
               type="button"
