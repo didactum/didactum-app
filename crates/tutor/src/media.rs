@@ -1,6 +1,7 @@
 use base64::Engine as _;
 use protocol::constants::files::{self, FileKind};
 use protocol::constants::limits;
+use protocol::text::truncate_utf8;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -1194,14 +1195,11 @@ fn detect_attachment_kind(
 }
 
 fn truncate_utf8_with_notice(input: &str, max_bytes: usize) -> String {
-    if input.len() <= max_bytes {
+    let kept = truncate_utf8(input, max_bytes);
+    if kept.len() == input.len() {
         return input.to_string();
     }
-    let mut end = max_bytes;
-    while end > 0 && !input.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}\n\n[truncated at {} bytes]", &input[..end], end)
+    format!("{kept}\n\n[truncated at {} bytes]", kept.len())
 }
 
 #[cfg(test)]

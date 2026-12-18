@@ -5,6 +5,7 @@
 
 use protocol::markup::decode_entities;
 use protocol::quiz::saved_questions;
+use protocol::text::{is_unspaced_script, reading_len, sentence_spans};
 use protocol::types::{ChatMessage, Flashcard};
 use serde_json::Value;
 
@@ -1214,18 +1215,21 @@ fn contains_token_boundary(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return false;
     }
-    let starts_word = needle.chars().next().is_some_and(is_token_char);
-    let ends_word = needle.chars().next_back().is_some_and(is_token_char);
+    // A lone CJK character is a word of its own only between non-letters; a longer CJK needle runs
+    // on into its neighbours, because those scripts leave no space between words.
+    let is_token: fn(char) -> bool = if needle.chars().nth(1).is_none() { is_letter_or_digit } else { is_token_char };
+    let starts_word = needle.chars().next().is_some_and(is_token);
+    let ends_word = needle.chars().next_back().is_some_and(is_token);
     haystack.match_indices(needle).any(|(at, _)| {
         let left_ok = if starts_word {
             let prev = haystack[..at].chars().next_back();
-            !prev.is_some_and(is_token_char) && prev != Some('.')
+            !prev.is_some_and(is_token) && prev != Some('.')
         } else {
             true
         };
         let right_ok = if ends_word {
             let next = haystack[at + needle.len()..].chars().next();
-            !next.is_some_and(is_token_char)
+            !next.is_some_and(is_token)
                 && !(next == Some('.')
                     && haystack[at + needle.len() + 1..]
                         .chars()
@@ -1238,8 +1242,12 @@ fn contains_token_boundary(haystack: &str, needle: &str) -> bool {
     })
 }
 
-fn is_token_char(c: char) -> bool {
+fn is_letter_or_digit(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
+}
+
+fn is_token_char(c: char) -> bool {
+    is_letter_or_digit(c) && !is_unspaced_script(c)
 }
 
 fn rewrite_leaked_reply(
@@ -1293,9 +1301,9 @@ fn extract_safe_scaffold_sentences(
         if trimmed.is_empty() {
             continue;
         }
-        for sentence in split_sentences(trimmed) {
+        for sentence in sentence_spans(trimmed) {
             let s = sentence.trim();
-            if s.len() < 12 {
+            if reading_len(s) < 12 {
                 continue;
             }
             if contains_reveal_framing(s) {
@@ -1311,24 +1319,6 @@ fn extract_safe_scaffold_sentences(
         }
     }
     kept
-}
-
-fn split_sentences(line: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut start = 0usize;
-    let mut chars = line.char_indices().peekable();
-    while let Some((at, c)) = chars.next() {
-        let end = at + c.len_utf8();
-        let boundary = match chars.peek() {
-            None => true,
-            Some((_, next)) => matches!(c, '.' | '!' | '?') && next.is_whitespace(),
-        };
-        if boundary {
-            parts.push(&line[start..end]);
-            start = end;
-        }
-    }
-    parts
 }
 
 fn contains_reveal_framing(sentence: &str) -> bool {
@@ -1426,5 +1416,53 @@ fn domain_step_hint(problem_text: &str, concept: Option<&str>, attempt_rung: usi
         "Isolate one intermediate operation at a time and check whether the sign and units make sense."
     } else {
         "Break the problem into its first algebraic or logical step before evaluating the end result."
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn guard_for(answer: &str) -> AnswerGuardContext {
+        AnswerGuardContext {
+            targets: vec![AnswerTarget {
+                answer: answer.to_string(),
+                option_letter: None,
+                hint: None,
+                concept: None,
+                source: AnswerSource::Quiz,
+            }],
+            problem_text: String::new(),
+            prior_hinted_attempts: 0,
+            explicit_solution_request: false,
+        }
+    }
+
+    #[test]
+    fn an_answer_inside_one_cjk_paragraph_is_caught_and_the_safe_sentence_survives() {
+        let reply = "水は水素と酸素からできています。答えは東京です。次の問題に進みましょう。";
+        let checked = guard_for("東京").check_and_rewrite(reply);
+        assert!(checked.blocked, "{}", checked.text);
+        assert!(!checked.text.contains("東京"), "{}", checked.text);
+        assert!(checked.text.contains("水は水素と酸素からできています。"), "{}", checked.text);
+    }
+
+    #[test]
+    fn an_answer_inside_an_arabic_or_hindi_paragraph_is_caught_and_the_safe_sentence_survives() {
+        let ar = "تتكون المادة من ذرات صغيرة جدا؟ الجواب هو باريس والله أعلم. تابع الحل خطوة بخطوة.";
+        let checked = guard_for("باريس").check_and_rewrite(ar);
+        assert!(checked.blocked && !checked.text.contains("باريس"), "{}", checked.text);
+        assert!(checked.text.contains("تتكون المادة من ذرات صغيرة جدا؟"), "{}", checked.text);
+
+        let hi = "पदार्थ बहुत छोटे परमाणुओं से बनता है।उत्तर दिल्ली है।अगला चरण स्वयं हल करें।";
+        let checked = guard_for("दिल्ली").check_and_rewrite(hi);
+        assert!(checked.blocked && !checked.text.contains("दिल्ली"), "{}", checked.text);
+        assert!(checked.text.contains("पदार्थ बहुत छोटे परमाणुओं से बनता है।"), "{}", checked.text);
+    }
+
+    #[test]
+    fn a_single_cjk_character_answer_still_needs_its_own_boundary() {
+        assert!(!guard_for("水").check_and_rewrite("水素は軽い気体です。").blocked);
+        assert!(guard_for("水").check_and_rewrite("答えは「水」です。").blocked);
     }
 }

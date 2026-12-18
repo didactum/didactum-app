@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
+use protocol::text::{collapse_whitespace, truncate_chars};
 use serde_json::Value;
 
 use crate::db::{
@@ -406,9 +407,9 @@ enum OutlineLine {
 }
 
 fn clip(text: &str) -> String {
-    let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let one_line = collapse_whitespace(text);
     let trimmed = one_line.trim_matches(|c: char| c == ':' || c == '-' || c == '–' || c == '.' || c.is_whitespace());
-    trimmed.chars().take(MAX_NAME_CHARS).collect::<String>().trim().to_string()
+    truncate_chars(trimmed, MAX_NAME_CHARS).trim().to_string()
 }
 
 fn is_number_like(token: &str) -> bool {

@@ -1,6 +1,7 @@
 use std::future::Future;
 use protocol::escape::escape_html;
 use protocol::quiz;
+use protocol::text::{collapse_whitespace, is_unspaced_script, reading_len, sentences, truncate_chars};
 use std::pin::Pin;
 
 use protocol::constants::limits;
@@ -2484,10 +2485,6 @@ fn normalize_slug(provided: Option<&str>, fallback_title: &str) -> String {
     slugify(fallback_title)
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    s.chars().take(max_chars).collect()
-}
-
 const PASSAGE_CARD_LIMIT: usize = 8;
 const PASSAGE_FRONT_MAX: usize = 200;
 const PASSAGE_BACK_MAX: usize = 400;
@@ -2501,7 +2498,7 @@ fn strip_truncation_footer(passage: &str) -> &str {
 }
 
 fn clean_one_line(raw: &str, max_chars: usize) -> String {
-    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let collapsed = collapse_whitespace(raw);
     if collapsed.chars().count() <= max_chars {
         return collapsed;
     }
@@ -2517,7 +2514,7 @@ pub fn draft_flashcard_deck_title(passage: &str, source_app: Option<&str>) -> St
         .map(str::trim)
         .find(|l| !l.is_empty())
         .unwrap_or("");
-    let collapsed = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let collapsed = collapse_whitespace(first_line);
     if collapsed.is_empty() {
         return match source_app.map(str::trim).filter(|s| !s.is_empty()) {
             Some(app) => format!("{app} Flashcards"),
@@ -2534,27 +2531,11 @@ pub fn draft_flashcard_deck_title(passage: &str, source_app: Option<&str>) -> St
 }
 
 fn split_passage_sentences(paragraph: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut buf = String::new();
-    let chars: Vec<char> = paragraph.chars().collect();
-    for (i, &ch) in chars.iter().enumerate() {
-        buf.push(ch);
-        let at_end = i + 1 == chars.len();
-        let next_ws = chars.get(i + 1).is_some_and(|c| c.is_whitespace());
-        let is_sentence_end = matches!(ch, '.' | '!' | '?') && (at_end || next_ws);
-        if is_sentence_end || ch == '\n' {
-            let trimmed = buf.split_whitespace().collect::<Vec<_>>().join(" ");
-            if trimmed.chars().count() >= 18 {
-                out.push(trimmed);
-            }
-            buf.clear();
-        }
-    }
-    let tail = buf.split_whitespace().collect::<Vec<_>>().join(" ");
-    if tail.chars().count() >= 18 {
-        out.push(tail);
-    }
-    out
+    sentences(paragraph)
+        .into_iter()
+        .map(collapse_whitespace)
+        .filter(|s| reading_len(s) >= 18)
+        .collect()
 }
 
 fn is_generic_pronoun(subject: &str) -> bool {
@@ -2652,6 +2633,43 @@ fn extract_causal_card(sentence: &str) -> Option<FlashcardInput> {
     None
 }
 
+/// Gap candidates inside text written without spaces: runs of Han or Katakana (the content words;
+/// Hiragana mostly carries particles) and Latin words such as `ATP`. A long Han run is a whole
+/// clause, so only its opening is gapped.
+fn unspaced_terms(token: &str) -> Vec<(usize, String)> {
+    fn is_content(c: char) -> bool {
+        matches!(c as u32, 0x30A0..=0x30FF | 0x31F0..=0x31FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF)
+    }
+    let mut terms = Vec::new();
+    let mut run = String::new();
+    let mut latin = false;
+    let mut flush = |run: &mut String, latin: bool| {
+        let len = run.chars().count();
+        let han_clause = !latin && len > 6 && run.chars().all(|c| !matches!(c as u32, 0x30A0..=0x30FF));
+        let word = if han_clause { truncate_chars(run, 4) } else { run.clone() };
+        let len = word.chars().count();
+        if len >= if latin { 3 } else { 2 } && len <= 8 {
+            terms.push((len, word));
+        }
+        run.clear();
+    };
+    for c in token.chars() {
+        let is_latin = c.is_ascii_alphanumeric();
+        if (is_content(c) && !latin) || (is_latin && (latin || run.is_empty())) {
+            latin = is_latin;
+            run.push(c);
+        } else {
+            flush(&mut run, latin);
+            latin = is_latin;
+            if is_content(c) || is_latin {
+                run.push(c);
+            }
+        }
+    }
+    flush(&mut run, latin);
+    terms
+}
+
 fn pick_cloze_card(sentence: &str, paragraph_index: usize) -> Option<FlashcardInput> {
     const STOP: &[&str] = &[
         "about", "above", "after", "again", "against", "because", "before", "between",
@@ -2661,17 +2679,20 @@ fn pick_cloze_card(sentence: &str, paragraph_index: usize) -> Option<FlashcardIn
     ];
     let target = sentence
         .split_whitespace()
-        .filter_map(|raw| {
+        .flat_map(|raw| {
             let clean = raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '-');
+            if clean.chars().any(is_unspaced_script) {
+                return unspaced_terms(clean);
+            }
             let len = clean.chars().count();
             if len < 5 || STOP.contains(&clean.to_ascii_lowercase().as_str()) {
-                return None;
+                return Vec::new();
             }
             let bonus = usize::from(clean.chars().next().is_some_and(char::is_uppercase));
-            Some((len + bonus * 2, clean))
+            vec![(len + bonus * 2, clean.to_string())]
         })
         .max_by_key(|(score, _)| *score)
-        .map(|(_, w)| w.to_string())?;
+        .map(|(_, w)| w)?;
 
     let masked = sentence.replacen(&target, "______", 1);
     if masked == sentence {
@@ -3375,5 +3396,38 @@ mod tests {
 
         let title = draft_flashcard_deck_title(passage, Some("Preview"));
         assert!(title.starts_with("Cards: Chloroplasts"));
+    }
+
+    #[test]
+    fn passage_flashcards_come_from_real_sentences_in_japanese_arabic_and_hindi() {
+        let passages = [
+            (
+                "ja",
+                "光合成は植物が光エネルギーを使って二酸化炭素と水から糖を作る反応です。この反応は葉緑体で行われます。\n\n\
+                 細胞膜はリン脂質の二重層でできています。膜には物質の出入りを調節する働きがあります。\n\n\
+                 ミトコンドリアは細胞の中でエネルギーを作り出す器官です。呼吸によってATPが生成されます。",
+            ),
+            (
+                "ar",
+                "تحول النباتات الطاقة الضوئية إلى طاقة كيميائية داخل البلاستيدات الخضراء. تحدث هذه العملية في الأوراق.\n\n\
+                 يتكون الغشاء الخلوي من طبقة مزدوجة من الدهون الفوسفورية. ينظم الغشاء دخول المواد وخروجها.\n\n\
+                 تنتج الميتوكوندريا الطاقة اللازمة لنشاط الخلية. يتم تخزين هذه الطاقة في جزيئات خاصة.",
+            ),
+            (
+                "hi",
+                "पौधे प्रकाश ऊर्जा को रासायनिक ऊर्जा में बदलते हैं। यह प्रक्रिया पत्तियों के हरित लवक में होती है।\n\n\
+                 कोशिका झिल्ली वसा की दोहरी परत से बनी होती है। यह झिल्ली पदार्थों के आने जाने को नियंत्रित करती है।\n\n\
+                 माइटोकॉन्ड्रिया कोशिका के लिए ऊर्जा उत्पन्न करता है। यह ऊर्जा विशेष अणुओं में संचित होती है।",
+            ),
+        ];
+        for (code, passage) in passages {
+            let cards = draft_flashcards_from_passage(passage, None);
+            assert!(cards.len() >= 3, "{code}: {cards:?}");
+            for card in &cards {
+                let context = card.front.replace("______", "");
+                assert!(card.front.contains("______"), "{code}: {card:?}");
+                assert!(context.chars().count() > 40, "{code}: the cloze kept no sentence around the gap: {card:?}");
+            }
+        }
     }
 }

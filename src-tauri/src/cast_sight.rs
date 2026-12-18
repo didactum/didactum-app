@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use protocol::text::{collapse_whitespace, first_sentence, take_sentences};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{broadcast, watch, Notify};
@@ -2193,38 +2194,6 @@ fn pick_str(val: &Value, keys: &[&str]) -> Option<String> {
         }
     }
     None
-}
-
-fn collapse_whitespace(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn first_sentence(text: &str) -> &str {
-    let trimmed = text.trim();
-    for (idx, ch) in trimmed.char_indices() {
-        if matches!(ch, '.' | '!' | '?' | '\n') {
-            let candidate = trimmed[..=idx].trim();
-            if candidate.len() >= 4 {
-                return candidate;
-            }
-        }
-    }
-    trimmed
-}
-
-fn take_sentences(text: &str, max_sentences: usize) -> String {
-    let mut end_idx = text.len();
-    let mut count = 0usize;
-    for (idx, ch) in text.char_indices() {
-        if matches!(ch, '.' | '!' | '?') {
-            count += 1;
-            if count >= max_sentences {
-                end_idx = idx + ch.len_utf8();
-                break;
-            }
-        }
-    }
-    text[..end_idx].trim().to_string()
 }
 
 fn cap_words(text: &str, max_words: usize) -> String {

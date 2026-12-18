@@ -154,6 +154,12 @@ pub fn is_unspaced_script(c: char) -> bool {
     )
 }
 
+/// How much a sentence says, in characters: a character of an unspaced script carries about two
+/// Latin ones, so a length floor means the same thing in every study language.
+pub fn reading_len(text: &str) -> usize {
+    text.chars().map(|c| if is_unspaced_script(c) { 2 } else { 1 }).sum()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,5 +230,8 @@ mod tests {
         assert_eq!(truncate_utf8("日本語", 4), "日");
         assert_eq!(truncate_utf8("abc", 10), "abc");
         assert_eq!(collapse_whitespace(" a \t b\n"), "a b");
+        assert_eq!(reading_len("abcd"), 4);
+        assert_eq!(reading_len("日本語"), 6);
+        assert_eq!(reading_len("نبات"), 4);
     }
 }
