@@ -284,6 +284,7 @@ export const zhHans: Messages = {
   'trap.back': '返回复习',
   'trap.summary': '已破解 {cleared}/{total}',
   'review.practice': '练习正在遗忘和答错的概念',
+  'review.fadingOpen': '遗忘抽查 · {n}',
   'review.practiceTitle': '练习',
   'review.practiceDone': '练习完成',
   'review.gotIt': '记得',

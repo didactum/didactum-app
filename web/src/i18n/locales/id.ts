@@ -284,6 +284,7 @@ export const id: Messages = {
   'trap.back': 'Kembali ke ulasan',
   'trap.summary': '{cleared} dari {total} teratasi',
   'review.practice': 'Latih konsep yang memudar dan terlewat',
+  'review.fadingOpen': 'Latih Memudar · {n}',
   'review.practiceTitle': 'Latihan',
   'review.practiceDone': 'Latihan selesai',
   'review.gotIt': 'Sudah ingat',

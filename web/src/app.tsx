@@ -452,13 +452,14 @@ function Studio(props: StudioProps) {
       scope.subjectSlug === reviewScope.subjectSlug &&
       scope.topicId === reviewScope.topicId &&
       scope.explainerId === reviewScope.explainerId &&
-      !scope.exam === !reviewScope.exam;
+      !scope.exam === !reviewScope.exam &&
+      !scope.practice === !reviewScope.practice;
     if (!paused) {
       setSideScope(null);
       setReviewScope(scope);
       // The same scope again still means a fresh read.
       reviewSession.setAttempt((n) => n + 1);
-    } else if (same && !scope.trap) {
+    } else if (same && !scope.trap && !scope.practice) {
       setSideScope(null);
     } else {
       setSideScope(scope);
@@ -1154,6 +1155,16 @@ function Studio(props: StudioProps) {
     setMode('review');
   };
   const reviewing = sideScope ?? reviewScope;
+  const reviewSubject = reviewing?.subjectSlug
+    ? subjects.find((s) => s.slug === reviewing.subjectSlug)
+    : reviewing?.topicId
+      ? subjects.find((s) => s.topics.some((t) => t.id === reviewing.topicId))
+      : undefined;
+  const reviewTopic = reviewing?.topicId
+    ? subjects.flatMap((s) => s.topics).find((t) => t.id === reviewing.topicId)
+    : undefined;
+  const reviewLessonTitle =
+    reviewing?.explainerId && explainer?.id === reviewing.explainerId ? explainer.title : undefined;
   const endReview = () => {
     if (sideScope) setSideScope(null);
     else setReviewScope(null);
@@ -1303,7 +1314,9 @@ function Studio(props: StudioProps) {
                 {...(reviewing ?? {})}
                 session={sideScope ? sideSession : reviewSession}
                 tutorName={tutorName}
-                subjectName={subjects.find((s) => s.slug === reviewing?.subjectSlug)?.name}
+                subjectName={reviewSubject?.name}
+                topicName={reviewTopic?.name}
+                explainerTitle={reviewLessonTitle}
                 revision={revision}
                 onExit={endReview}
                 onOpenExplainer={openExplainer}

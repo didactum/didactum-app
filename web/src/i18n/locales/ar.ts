@@ -286,6 +286,7 @@ export const ar: Messages = {
   'trap.back': 'العودة إلى المراجعة',
   'trap.summary': 'تم تجاوز {cleared} من {total}',
   'review.practice': 'تدرّب على المفاهيم المتلاشية والفائتة',
+  'review.fadingOpen': 'استرجاع المتلاشي · {n}',
   'review.practiceTitle': 'تدريب',
   'review.practiceDone': 'اكتمل التدريب',
   'review.gotIt': 'تذكّرتها',
