@@ -21,6 +21,7 @@ use tutor::{
     InferenceSample, OrganizeLibraryResult, PatchExplainerRequest, SanitizerTally,
     SaveLearnerProfileRequest,
     SyllabusOutline, SyllabusOutlineSubject, TurnFault, TutorError, TutorHost,
+    GuardBlockEvent,
 };
 
 use crate::profiles::ActiveProfile;
@@ -452,6 +453,10 @@ impl TutorHost for AppTutorHost {
             None,
             Some((tally.stripped, tally.rejected)),
         );
+    }
+
+    fn record_guard(&self, event: GuardBlockEvent) {
+        self.state.telemetry.record_guard(&self.model, event);
     }
 
     fn list_library_outline(&self) -> BoxFuture<'_, Result<LibraryOutline, TutorError>> {

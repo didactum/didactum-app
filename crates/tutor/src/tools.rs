@@ -426,6 +426,14 @@ pub enum TurnFault {
     MaxTurns,
 }
 
+/// A blocked answer leak counted by the host without storing answer or prompt text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuardBlockEvent {
+    pub answer_source: &'static str,
+    pub attempt_rung: usize,
+    pub explicit_solution_request: bool,
+}
+
 /// Decoupled host boundary allowing `crates/tutor` to operate independently of
 /// SQLite (`crates/db`) and the content sandbox (`crates/content`).
 pub trait TutorHost: Send + Sync {
@@ -485,6 +493,10 @@ pub trait TutorHost: Send + Sync {
     /// Model-authored explainer HTML was sanitized (and saved, unless `tally.rejected`). Hosts
     /// that keep diagnostics override this; it must not block.
     fn record_sanitizer(&self, _tally: SanitizerTally) {}
+
+    /// An answer-guard check blocked and rewrote a reply before display. Hosts that keep
+    /// diagnostics override this; it must not block and never carries answer text.
+    fn record_guard(&self, _event: GuardBlockEvent) {}
 
     /// The learner's saved profile, injected into every turn's system prompt. Hosts that persist
     /// it override this; the default says "none saved", which the prompt handles.

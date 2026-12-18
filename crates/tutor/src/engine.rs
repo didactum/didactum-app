@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
+use crate::answer_guard::{AnswerGuardContext, ExplainerKeyContext};
 use crate::reply_json::strip_code_fence;
 use crate::client::{
     http_status_of, resend_limit, CancelToken, ChatCompletionMessage, InklingClient,
@@ -196,6 +197,26 @@ impl TutorEngine {
         if let Some((_, earlier)) = unanswered {
             prepend_text(&mut user_message, &earlier);
         }
+        let active_explainer_read = match req.active_explainer.as_ref() {
+            Some(active) => host.get_explainer(&active.id).await.ok(),
+            None => None,
+        };
+        let guard_ctx = AnswerGuardContext::extract(
+            &req.user_text,
+            &req.history,
+            &req.attachments,
+            ExplainerKeyContext {
+                html: active_explainer_read.as_ref().map(|r| r.html.as_str()),
+                flashcards: active_explainer_read
+                    .as_ref()
+                    .map(|r| r.detail.flashcards.as_slice())
+                    .unwrap_or(&[]),
+                active_misconceptions: &outline.active_misconceptions,
+            },
+        );
+        if let Some(cue) = guard_ctx.turn_ladder_cue() {
+            append_text(&mut user_message, &cue);
+        }
         messages.push(user_message);
 
         // If this (base_url, model) endpoint already told us it runs text-only (e.g. a cluster
@@ -255,10 +276,12 @@ impl TutorEngine {
                             let clean = stream_filter.push(&chunk);
                             if !clean.is_empty() {
                                 emitted_visible_this_attempt = true;
-                                let _ = event_tx.send(TutorStreamEvent::TextDelta {
-                                    conversation_id: conv_for_cb.clone(),
-                                    delta: clean,
-                                });
+                                if !guard_ctx.is_active() {
+                                    let _ = event_tx.send(TutorStreamEvent::TextDelta {
+                                        conversation_id: conv_for_cb.clone(),
+                                        delta: clean,
+                                    });
+                                }
                             }
                         }
                     })
@@ -266,10 +289,12 @@ impl TutorEngine {
                 let tail = stream_filter.finish();
                 if attempt.is_ok() && !tail.is_empty() {
                     emitted_visible_this_attempt = true;
-                    let _ = event_tx.send(TutorStreamEvent::TextDelta {
-                        conversation_id: conv_id.clone(),
-                        delta: tail,
-                    });
+                    if !guard_ctx.is_active() {
+                        let _ = event_tx.send(TutorStreamEvent::TextDelta {
+                            conversation_id: conv_id.clone(),
+                            delta: tail,
+                        });
+                    }
                 }
                 let Err(err) = &attempt else {
                     break attempt;
@@ -406,10 +431,12 @@ impl TutorEngine {
                     return Err(TutorError::EmptyReply);
                 }
                 accumulated_text = TOOLS_ONLY_NOTE.to_string();
-                let _ = event_tx.send(TutorStreamEvent::TextDelta {
-                    conversation_id: conv_id.clone(),
-                    delta: TOOLS_ONLY_NOTE.to_string(),
-                });
+                if !guard_ctx.is_active() {
+                    let _ = event_tx.send(TutorStreamEvent::TextDelta {
+                        conversation_id: conv_id.clone(),
+                        delta: TOOLS_ONLY_NOTE.to_string(),
+                    });
+                }
             }
 
             if resp.tool_calls.is_empty() && truncated && !continued_after_length {
@@ -424,24 +451,27 @@ impl TutorEngine {
             if resp.tool_calls.is_empty() {
                 if truncated {
                     accumulated_text.push_str(TRUNCATED_NOTE);
-                    let _ = event_tx.send(TutorStreamEvent::TextDelta {
-                        conversation_id: conv_id.clone(),
-                        delta: TRUNCATED_NOTE.to_string(),
-                    });
+                    if !guard_ctx.is_active() {
+                        let _ = event_tx.send(TutorStreamEvent::TextDelta {
+                            conversation_id: conv_id.clone(),
+                            delta: TRUNCATED_NOTE.to_string(),
+                        });
+                    }
                 }
-                let message_id = Uuid::new_v4().to_string();
-                let _ = event_tx.send(TutorStreamEvent::Done {
-                    conversation_id: conv_id,
-                    message_id: message_id.clone(),
-                });
-                return Ok(finalize_turn(
-                    message_id,
+                let mut output = finalize_turn(
+                    Uuid::new_v4().to_string(),
                     accumulated_text,
                     accumulated_reasoning,
                     all_tool_records,
                     turn + 1,
                     updated_explainer_ids,
-                ));
+                );
+                apply_post_stream_guard(&guard_ctx, host, event_tx, &conv_id, &mut output);
+                let _ = event_tx.send(TutorStreamEvent::Done {
+                    conversation_id: conv_id,
+                    message_id: output.message_id.clone(),
+                });
+                return Ok(output);
             }
 
             messages.push(ChatCompletionMessage::assistant(
@@ -519,23 +549,26 @@ impl TutorEngine {
             format!("\n\n{MAX_TURNS_NOTE}")
         };
         accumulated_text.push_str(&note);
-        let _ = event_tx.send(TutorStreamEvent::TextDelta {
-            conversation_id: conv_id.clone(),
-            delta: note,
-        });
-        let message_id = Uuid::new_v4().to_string();
-        let _ = event_tx.send(TutorStreamEvent::Done {
-            conversation_id: conv_id,
-            message_id: message_id.clone(),
-        });
-        Ok(TurnOutput {
-            message_id,
-            content: accumulated_text,
-            reasoning: (!accumulated_reasoning.is_empty()).then_some(accumulated_reasoning),
-            tool_calls: all_tool_records,
+        if !guard_ctx.is_active() {
+            let _ = event_tx.send(TutorStreamEvent::TextDelta {
+                conversation_id: conv_id.clone(),
+                delta: note,
+            });
+        }
+        let mut output = finalize_turn(
+            Uuid::new_v4().to_string(),
+            accumulated_text,
+            accumulated_reasoning,
+            all_tool_records,
             turns_used,
             updated_explainer_ids,
-        })
+        );
+        apply_post_stream_guard(&guard_ctx, host, event_tx, &conv_id, &mut output);
+        let _ = event_tx.send(TutorStreamEvent::Done {
+            conversation_id: conv_id,
+            message_id: output.message_id.clone(),
+        });
+        Ok(output)
     }
 }
 
@@ -625,6 +658,31 @@ fn finalize_turn(
         tool_calls,
         turns_used,
         updated_explainer_ids,
+    }
+}
+
+/// Runs the post-stream answer guard when active, records `app.guard` telemetry on rewrite,
+/// and emits the guarded reply text as `TextDelta` before `Done`.
+fn apply_post_stream_guard(
+    guard_ctx: &AnswerGuardContext,
+    host: &dyn TutorHost,
+    event_tx: &mpsc::UnboundedSender<TutorStreamEvent>,
+    conv_id: &str,
+    output: &mut TurnOutput,
+) {
+    if !guard_ctx.is_active() {
+        return;
+    }
+    let checked = guard_ctx.check_and_rewrite(&output.content);
+    if let Some(ev) = checked.event {
+        host.record_guard(ev);
+    }
+    output.content = checked.text;
+    if !output.content.is_empty() {
+        let _ = event_tx.send(TutorStreamEvent::TextDelta {
+            conversation_id: conv_id.to_string(),
+            delta: output.content.clone(),
+        });
     }
 }
 
@@ -954,6 +1012,24 @@ fn history_turns(history: &[ChatMessage], budget: usize) -> Vec<(&'static str, S
         }
     }
     merged
+}
+
+/// Put `later` after a user message's text, keeping any images.
+fn append_text(message: &mut ChatCompletionMessage, later: &str) {
+    let text = match &mut message.content {
+        Some(MessageContent::Text(text)) => Some(text),
+        Some(MessageContent::Parts(parts)) => parts.iter_mut().find_map(|part| match part {
+            crate::client::ContentPart::Text { text } => Some(text),
+            crate::client::ContentPart::ImageUrl { .. } => None,
+        }),
+        None => None,
+    };
+    if let Some(text) = text {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(later);
+    }
 }
 
 /// Put `earlier` ahead of a user message's text, keeping any images.
@@ -2550,13 +2626,34 @@ where
         &skills,
     );
     let external_images = extract_external_images(&req.attachments);
-    let (system_part, user_part) = build_external_prompt_parts(
+    let active_explainer_read = match req.active_explainer.as_ref() {
+        Some(active) => host.get_explainer(&active.id).await.ok(),
+        None => None,
+    };
+    let guard_ctx = AnswerGuardContext::extract(
+        &req.user_text,
+        &req.history,
+        &req.attachments,
+        ExplainerKeyContext {
+            html: active_explainer_read.as_ref().map(|r| r.html.as_str()),
+            flashcards: active_explainer_read
+                .as_ref()
+                .map(|r| r.detail.flashcards.as_slice())
+                .unwrap_or(&[]),
+            active_misconceptions: &outline.active_misconceptions,
+        },
+    );
+    let (system_part, mut user_part) = build_external_prompt_parts(
         &system_prompt,
         &outline,
         &req.history,
         &req.user_text,
         &req.attachments,
     );
+    if let Some(cue) = guard_ctx.turn_ladder_cue() {
+        user_part.push_str("\n\n");
+        user_part.push_str(&cue);
+    }
 
     let filter = std::sync::Arc::new(std::sync::Mutex::new(ExternalActionFilter::new()));
     let filter_cb = std::sync::Arc::clone(&filter);
@@ -2564,15 +2661,18 @@ where
     let reasoning_cb = std::sync::Arc::clone(&reasoning);
     let tx_cb = event_tx.clone();
     let conv_cb = conv_id.clone();
+    let stream_text_live = !guard_ctx.is_active();
 
     let on_event: Box<dyn FnMut(ExternalDelta) + Send> = Box::new(move |ev: ExternalDelta| match ev {
         ExternalDelta::Text(chunk) => {
             if let Ok(mut guard) = filter_cb.lock() {
                 guard.push(&chunk, |visible| {
-                    let _ = tx_cb.send(TutorStreamEvent::TextDelta {
-                        conversation_id: conv_cb.clone(),
-                        delta: visible,
-                    });
+                    if stream_text_live {
+                        let _ = tx_cb.send(TutorStreamEvent::TextDelta {
+                            conversation_id: conv_cb.clone(),
+                            delta: visible,
+                        });
+                    }
                 });
             }
         }
@@ -2612,10 +2712,12 @@ where
         let tx_flush = event_tx.clone();
         let conv_flush = conv_id.clone();
         taken.finish(|tail| {
-            let _ = tx_flush.send(TutorStreamEvent::TextDelta {
-                conversation_id: conv_flush.clone(),
-                delta: tail,
-            });
+            if stream_text_live {
+                let _ = tx_flush.send(TutorStreamEvent::TextDelta {
+                    conversation_id: conv_flush.clone(),
+                    delta: tail,
+                });
+            }
         })
     };
 
@@ -2694,26 +2796,29 @@ where
             return Err(TutorError::EmptyReply);
         }
         content = TOOLS_ONLY_NOTE.to_string();
-        let _ = event_tx.send(TutorStreamEvent::TextDelta {
-            conversation_id: conv_id.clone(),
-            delta: content.clone(),
-        });
+        if stream_text_live {
+            let _ = event_tx.send(TutorStreamEvent::TextDelta {
+                conversation_id: conv_id.clone(),
+                delta: content.clone(),
+            });
+        }
     }
 
-    let message_id = Uuid::new_v4().to_string();
-    let _ = event_tx.send(TutorStreamEvent::Done {
-        conversation_id: conv_id,
-        message_id: message_id.clone(),
-    });
-
-    Ok(finalize_turn(
-        message_id,
+    let mut output = finalize_turn(
+        Uuid::new_v4().to_string(),
         content,
         accumulated_reasoning,
         all_tool_records,
         1,
         updated_explainer_ids,
-    ))
+    );
+    apply_post_stream_guard(&guard_ctx, host, event_tx, &conv_id, &mut output);
+    let _ = event_tx.send(TutorStreamEvent::Done {
+        conversation_id: conv_id,
+        message_id: output.message_id.clone(),
+    });
+
+    Ok(output)
 }
 
 #[cfg(test)]
