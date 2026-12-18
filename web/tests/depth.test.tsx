@@ -34,7 +34,7 @@ import { NavRail } from '../src/components/NavRail';
 import { plainQuery, routeHit, SearchPalette } from '../src/components/SearchPalette';
 import { intervalLabel, ReviewDeck, sm2Interval } from '../src/components/ReviewDeck';
 import { setLocale } from '../src/i18n';
-import type { ExplainerDetail, Flashcard, SearchHit } from '../src/types';
+import type { ExplainerDetail, ExplainerLink, Flashcard, SearchHit } from '../src/types';
 import { ExplainerStage } from '../src/components/ExplainerStage';
 
 let root: HTMLElement;
@@ -463,62 +463,107 @@ describe('library pulse', () => {
 });
 
 describe('explainer stage', () => {
-  it('keeps one header with due cards and one jump, and the rest in the lesson menu', async () => {
-    const link = (relation: string, title: string, id: string) => ({ sourceId: 'e1', targetId: id, targetSlug: id, targetTitle: title, targetKind: 'lesson', targetMastery: 0, relation });
-    const detail = {
-      id: 'e1', slug: 'waves', title: 'Waves', kind: 'lesson', difficulty: "intermediate", summary: '', subjectId: null, subjectName: null,
-      subjectColor: null, topicId: null, topicName: null, tags: [], pinned: false, masteryScore: 0, currentVersion: 1, dueCards: 3,
+  const link = (relation: ExplainerLink['relation'], title: string, id: string): ExplainerLink => ({
+    sourceId: 'e1', targetId: id, targetSlug: id, targetTitle: title, targetKind: 'lesson', targetMastery: 0, relation,
+  });
+  const makeDetail = (over: Partial<ExplainerDetail> = {}) =>
+    ({
+      id: 'e1', slug: 'waves', title: 'Waves', kind: 'lesson', difficulty: 'intermediate', summary: '', subjectId: null, subjectName: null,
+      subjectColor: null, topicId: null, topicName: null, tags: [], pinned: false, masteryScore: 0.42, currentVersion: 1, dueCards: 3,
       createdAt: 0, updatedAt: 0, lastStudiedAt: null, state: {}, stateRevision: 0, store: {}, versions: [{ version: 1, note: '', createdAt: 0 }],
-      flashcards: [], links: [link('prerequisite', 'Sine', 'e0'), link('next_step', 'Fourier', 'e2'), link('related', 'Sound', 'e3')],
-    } as unknown as ExplainerDetail;
-    call.mockResolvedValue({ token: 't', explainer: detail, url: 'about:blank' });
-    const props = { onOpenLink: vi.fn(), onReview: vi.fn() };
+      flashcards: [], links: [], ...over,
+    }) as unknown as ExplainerDetail;
+
+  const renderStage = (detail: ExplainerDetail, over: Record<string, unknown> = {}) => {
+    const props = {
+      onOpenLink: vi.fn(),
+      onReview: vi.fn(),
+      onRepair: vi.fn(),
+      onClose: vi.fn(),
+      onLibraryChanged: vi.fn(),
+      ...over,
+    };
     render(
       <ExplainerStage
-        target={{ idOrSlug: 'e1' }} theme="light" subjects={[]} libraryRevision={0} focus={false} tutorName="Qwen"
-        onToggleFocus={() => {}} onClose={() => {}} onLoaded={() => {}} onFilter={() => {}} onLibraryChanged={() => {}}
-        onAskTutor={() => {}} onRepair={() => {}} onShortcut={() => {}} {...props}
+        target={{ idOrSlug: detail.id }} theme="light" skin="classic" subjects={[]} libraryRevision={0} focus={false} tutorName="Qwen"
+        onToggleFocus={() => {}} onLoaded={() => {}} onFilter={() => {}} onAskTutor={() => {}} onShortcut={() => {}} {...props}
       />,
       root,
     );
+    return props;
+  };
+
+  const connectFrame = () => {
+    const iframe = root.querySelector('iframe')!;
+    let pagePort: MessagePort | null = null;
+    const frameWin = {
+      postMessage: (_data: unknown, _target: string, ports?: MessagePort[]) => {
+        if (ports?.[0]) pagePort = ports[0];
+      },
+    };
+    Object.defineProperty(iframe, 'contentWindow', { value: frameWin, configurable: true });
+    window.dispatchEvent(new MessageEvent('message', { source: frameWin as unknown as Window, data: { type: 'didactum:hello', explainerId: 'e1' } }));
+    return pagePort!;
+  };
+
+  it('keeps <= 6 inline header controls, shows MasteryRing beside title, and moves tools + links out of OrganizePopover', async () => {
+    const detail = makeDetail({
+      dueCards: 3,
+      versions: [{ version: 1, note: 'v1', createdAt: 0 }, { version: 2, note: 'v2', createdAt: 0 }],
+      currentVersion: 2,
+      links: [link('related', 'Sound', 'e3'), link('deep_dive', 'Wavelets', 'e4')],
+    });
+    call.mockImplementation(async (cmd: string) =>
+      cmd === 'open_explainer_showing' ? { token: 't', explainer: detail, url: 'about:blank' } : [],
+    );
+    const props = renderStage(detail);
     await flush();
-    expect(root.querySelector('.stage-meta')).toBeNull();
-    const chips = () => [...root.querySelectorAll<HTMLButtonElement>('.stage-head .link-chip')];
-    // Low mastery: the jump offered is back to the groundwork, and it is the only one.
-    expect(chips().map((c) => c.textContent)).toEqual(['← Prereq: Sine']);
-    await act(() => void chips()[0]!.click());
-    expect(props.onOpenLink).toHaveBeenCalledWith('e0');
+
+    // MasteryRing is visible beside the lesson title without opening any popover.
+    expect(root.querySelector('.stage-head .mastery-ring')?.getAttribute('aria-label')).toBe('Mastery 42%');
+    expect(root.querySelectorAll('.stage-head button').length).toBeLessThanOrEqual(6);
+    expect(root.querySelector('.stage-head [aria-label="Export offline lesson"]')).toBeNull();
+    expect(root.querySelector('.stage-head .stage-zoom')).toBeNull();
+
+    // Related and deep-dive links live in the Stage footer strip, not inside OrganizePopover.
+    const footLinks = [...root.querySelectorAll<HTMLButtonElement>('.stage-foot .lesson-links .link-chip')];
+    expect(footLinks.map((c) => c.textContent)).toEqual(['Related: Sound', 'Deep dive: Wavelets']);
+    await act(() => void footLinks[1]!.click());
+    expect(props.onOpenLink).toHaveBeenCalledWith('e4');
+
+    // Lesson actions menu holds VersionStepper, ZoomControl, Pin, Export, Restart, and Organize/Delete.
     await act(() => void root.querySelector<HTMLButtonElement>('.organize-toggle')!.click());
-    // Viewing tools sit on the header; the menu only files and deletes.
-    expect(root.querySelector('.stage-head [aria-label="Export offline lesson"]')).not.toBeNull();
-    expect(root.querySelector('.organize [aria-label="Export offline lesson"]')).toBeNull();
-    const more = [...root.querySelectorAll<HTMLButtonElement>('.lesson-links .link-chip')];
-    expect(more.map((c) => c.textContent)).toEqual(['Next: Fourier →', 'Related: Sound']);
-    await act(() => void more[0]!.click());
-    expect(props.onOpenLink).toHaveBeenCalledWith('e2');
+    const menu = root.querySelector('.organize')!;
+    expect(menu.querySelector('.mastery-ring')).toBeNull();
+    expect(menu.querySelector('.lesson-links')).toBeNull();
+    expect(menu.querySelector('.version-stepper')).not.toBeNull();
+    expect(menu.querySelector('.stage-zoom')).not.toBeNull();
+    expect(menu.querySelector('[aria-label="Export offline lesson"]')).not.toBeNull();
+    expect(menu.querySelector('[aria-label="Restart lesson"]')).not.toBeNull();
+
     await act(() => void root.querySelector<HTMLButtonElement>('.review-pill')!.click());
     expect(props.onReview).toHaveBeenCalledWith('e1');
-    expect(root.querySelector('.review-pill')!.textContent).toBe('Review 3 cards');
   });
 
-  it('steps through versions with compact buttons and shows the note as a tooltip', async () => {
-    const detail = {
-      id: 'e1', slug: 'waves', title: 'Waves', kind: 'lesson', difficulty: 'intermediate', summary: '', subjectId: null, subjectName: null,
-      subjectColor: null, topicId: null, topicName: null, tags: [], pinned: false, masteryScore: 0, currentVersion: 2, dueCards: 0,
-      createdAt: 0, updatedAt: 0, lastStudiedAt: null, state: {}, stateRevision: 0, store: {}, flashcards: [], links: [],
+  it('steps through versions inside the lesson menu and keeps primary jump in the header', async () => {
+    const detail = makeDetail({
+      masteryScore: 0,
+      dueCards: 0,
+      currentVersion: 2,
       versions: [{ version: 1, note: 'first draft', createdAt: 0 }, { version: 2, note: 'added plot', createdAt: 0 }],
-    } as unknown as ExplainerDetail;
-    call.mockResolvedValue({ token: 't', explainer: detail, url: 'about:blank' });
-    render(
-      <ExplainerStage
-        target={{ idOrSlug: 'e1' }} theme="light" subjects={[]} libraryRevision={0} focus={false} tutorName="Qwen"
-        onToggleFocus={() => {}} onClose={() => {}} onLoaded={() => {}} onFilter={() => {}} onLibraryChanged={() => {}}
-        onAskTutor={() => {}} onRepair={() => {}} onShortcut={() => {}} onOpenLink={() => {}} onReview={() => {}}
-      />,
-      root,
+      links: [link('prerequisite', 'Sine', 'e0'), link('next_step', 'Fourier', 'e2')],
+    });
+    call.mockImplementation(async (cmd: string) =>
+      cmd === 'open_explainer_showing' ? { token: 't', explainer: detail, url: 'about:blank' } : [],
     );
+    const props = renderStage(detail);
     await flush();
-    const stepper = root.querySelector<HTMLElement>('.stage-head .version-stepper')!;
+    expect(root.querySelectorAll('.stage-head button').length).toBeLessThanOrEqual(6);
+    expect([...root.querySelectorAll<HTMLButtonElement>('.stage-head .link-chip')].map((c) => c.textContent)).toEqual(['← Prereq: Sine']);
+    expect([...root.querySelectorAll<HTMLButtonElement>('.stage-foot .link-chip')].map((c) => c.textContent)).toEqual(['Next: Fourier →']);
+
+    await act(() => void root.querySelector<HTMLButtonElement>('.organize-toggle')!.click());
+    const stepper = root.querySelector<HTMLElement>('.organize .version-stepper')!;
     expect(stepper.title).toBe('added plot');
     const [back, forward] = [...stepper.querySelectorAll<HTMLButtonElement>('button')];
     expect(forward!.disabled).toBe(true);
@@ -526,5 +571,74 @@ describe('explainer stage', () => {
     await flush();
     expect(stepper.querySelector('.version-now')!.textContent).toBe('v1');
     expect(stepper.title).toBe('first draft');
+    expect(props.onOpenLink).not.toHaveBeenCalled();
+  });
+
+  it('surfaces contextual post-quiz progression on quiz_submit across all four next steps', async () => {
+    let openTraps: unknown[] = [];
+    let detail = makeDetail({ dueCards: 3, links: [link('next_step', 'Fourier', 'e2')] });
+    call.mockImplementation(async (cmd: string) => {
+      if (cmd === 'open_explainer_showing') return { token: 't', explainer: detail, url: 'about:blank' };
+      if (cmd === 'list_open_misconceptions') return openTraps;
+      if (cmd === 'explainer_action') return { recorded: true };
+      return {};
+    });
+
+    const props = renderStage(detail);
+    await flush();
+    expect(root.querySelector('.stage-quiz-next')).toBeNull();
+    const port = connectFrame();
+    const submitQuiz = async (score: number, missedConcepts: string[] = []) => {
+      await act(async () => {
+        port.postMessage({
+          type: 'didactum:action',
+          requestId: `q-${score}`,
+          envelope: { name: 'quiz_submit', payload: { kind: 'quiz_submit', score, correctCount: Math.round(score * 4), totalCount: 4, missedConcepts } },
+        });
+      });
+      await flush();
+    };
+
+    // <70% -> Build repair lesson
+    await submitQuiz(0.5, ['Phase shift']);
+    const repairBtn = root.querySelector<HTMLButtonElement>('.stage-quiz-cta')!;
+    expect(repairBtn.textContent).toBe('Build repair lesson');
+    await act(() => void repairBtn.click());
+    expect(props.onRepair).toHaveBeenCalledWith(expect.stringContaining('Phase shift'), expect.objectContaining({ id: 'e1' }), '');
+
+    // >=70% with open misconceptions -> Trap Check
+    openTraps = [{ id: 'm1', explainerId: 'e1', concept: 'Phase', wrongBelief: 'x', correction: 'y', hits: 1, lastHitAt: 1, resolvedAt: null }];
+    await submitQuiz(0.75);
+    const trapBtn = root.querySelector<HTMLButtonElement>('.stage-quiz-cta')!;
+    expect(trapBtn.textContent).toBe('Trap Check · 1');
+    await act(() => void trapBtn.click());
+    expect(props.onReview).toHaveBeenCalledWith('e1', expect.any(Number));
+
+    // >=70%, no traps, due cards -> Review due cards
+    openTraps = [];
+    await submitQuiz(1);
+    const reviewBtn = root.querySelector<HTMLButtonElement>('.stage-quiz-cta')!;
+    expect(reviewBtn.textContent).toBe('Review 3 cards');
+    await act(() => void reviewBtn.click());
+    expect(props.onReview).toHaveBeenCalledWith('e1');
+
+    // >=70%, no traps, no due cards -> Next lesson
+    render(null, root);
+    detail = makeDetail({ dueCards: 0, links: [link('next_step', 'Fourier', 'e2')] });
+    const nextProps = renderStage(detail);
+    await flush();
+    const nextPort = connectFrame();
+    await act(async () => {
+      nextPort.postMessage({
+        type: 'didactum:action',
+        requestId: 'q-next',
+        envelope: { name: 'quiz_submit', payload: { kind: 'quiz_submit', score: 1, correctCount: 4, totalCount: 4, missedConcepts: [] } },
+      });
+    });
+    await flush();
+    const nextBtn = root.querySelector<HTMLButtonElement>('.stage-quiz-cta')!;
+    expect(nextBtn.textContent).toBe('Next: Fourier →');
+    await act(() => void nextBtn.click());
+    expect(nextProps.onOpenLink).toHaveBeenCalledWith('e2');
   });
 });

@@ -754,4 +754,11 @@ export const ja: Messages = {
   'stage.shareMissedConcepts': 'クイズのつまずき',
   'stage.addressGap': 'つまずきを補う',
   'stage.addressGapPrompt': '「{title}」を視聴中のクラスメートから理解のつまずき（{details}）が報告されました。該当スライドをより分かりやすい説明と例で修正し、新しいバージョンを保存してください。',
+  'stage.actions': 'レッスン操作',
+  'stage.linkDeepDive': '深掘り: {title}',
+  'stage.footer': '関連する概念と次のステップ',
+  'stage.quizScore': 'クイズ: {percent}%',
+  'stage.quizScoreCount': '{correct}/{total} ({percent}%)',
+  'stage.quizRepairPrompt': '「{title}」の {topics} に焦点を当てた短い補習レッスンを作ってください。基礎から教え、最後にクイズを付けてください。',
+  'stage.quizNextPrompt': '「{title}」のクイズを {percent}% で終えました。より深い発展課題か次のステップを教えてください。',
 };

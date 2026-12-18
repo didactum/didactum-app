@@ -754,4 +754,11 @@ export const ko: Messages = {
   'stage.shareMissedConcepts': '퀴즈 취약 개념',
   'stage.addressGap': '이해 격차 보완',
   'stage.addressGapPrompt': '“{title}”을 함께 보는 학습자들이 이해가 어려운 부분({details})을 표시했습니다. 해당 슬라이드를 더 쉬운 설명과 예시로 수정하고 새 버전을 저장해 주세요.',
+  'stage.actions': '레슨 작업',
+  'stage.linkDeepDive': '심화: {title}',
+  'stage.footer': '연결된 개념과 다음 단계',
+  'stage.quizScore': '퀴즈: {percent}%',
+  'stage.quizScoreCount': '{correct}/{total} ({percent}%)',
+  'stage.quizRepairPrompt': '“{title}”의 {topics}에 집중한 짧은 보충 레슨을 만들어 주세요. 각각 처음부터 설명하고 퀴즈로 마무리해 주세요.',
+  'stage.quizNextPrompt': '“{title}” 퀴즈를 {percent}%로 마쳤습니다. 더 깊은 후속 학습이나 다음 단계를 제안해 주세요.',
 };
