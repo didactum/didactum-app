@@ -532,6 +532,37 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+struct ProfileSwitchCleanup {
+    leaving_db: DidactumDb,
+    leaving_blobs: Arc<BlobStore>,
+    recap_work: Option<crate::cast_sight::PreparedRecap>,
+    old_snapshot_paths: Vec<PathBuf>,
+}
+
+impl ProfileSwitchCleanup {
+    /// Persists any leaving learner's cast recap (reading its snapshot files first) and then
+    /// deletes the old snapshot files from disk, all outside `profile_switch` and `CastInner`.
+    fn run(self) {
+        if let Some(recap) = self.recap_work {
+            recap.persist_to_profile(&self.leaving_db, &self.leaving_blobs);
+        }
+        for path in self.old_snapshot_paths {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    fn spawn_or_run(self) {
+        if self.recap_work.is_none() && self.old_snapshot_paths.is_empty() {
+            return;
+        }
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn_blocking(move || self.run());
+        } else {
+            self.run();
+        }
+    }
+}
+
 impl AppState {
     pub async fn init(config: AppStateConfig) -> Result<Self, ApiError> {
         std::fs::create_dir_all(&config.data_dir).map_err(|e| {
@@ -985,18 +1016,71 @@ impl AppState {
     /// Makes another learner active. Kiosk Mode and oMLX are machine-wide and untouched:
     /// only the learner's database and files change, and what was showing of the last one.
     pub fn switch_profile(&self, id: &str) -> Result<ProfileSummary, ApiError> {
+        let (summary, cleanup) = self.switch_profile_locked(id)?;
+        self.emit(AppEvent::ProfileSwitched(summary.clone()));
+        cleanup.spawn_or_run();
+        Ok(summary)
+    }
+
+    /// Async counterpart to [`Self::switch_profile`] that runs profile activation and leaving-profile
+    /// recap/snapshot cleanup on `tokio::task::spawn_blocking` outside `profile_switch`.
+    pub async fn switch_profile_async(self: &Arc<Self>, id: &str) -> Result<ProfileSummary, ApiError> {
+        let state = Arc::clone(self);
+        let id = id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let (summary, cleanup) = state.switch_profile_locked(&id)?;
+            state.emit(AppEvent::ProfileSwitched(summary.clone()));
+            cleanup.run();
+            Ok(summary)
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("profile switch task failed: {e}")))?
+    }
+
+    fn switch_profile_locked(&self, id: &str) -> Result<(ProfileSummary, ProfileSwitchCleanup), ApiError> {
         let _serial = self
             .profile_switch
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let next = self.profiles.open(id)?;
-        let summary = self.activate_locked(next)?;
-        self.emit(AppEvent::ProfileSwitched(summary.clone()));
-        Ok(summary)
+        self.activate_locked(next)
     }
 
     /// Deletes a learner and their data, switching away first if they are the active one.
     pub fn delete_profile(&self, id: &str) -> Result<ProfilesState, ApiError> {
+        let (listing, switched, cleanup) = self.delete_profile_locked(id)?;
+        if let Some(summary) = switched {
+            self.emit(AppEvent::ProfileSwitched(summary));
+        }
+        if let Some(cleanup) = cleanup {
+            cleanup.spawn_or_run();
+        }
+        Ok(listing)
+    }
+
+    /// Async counterpart to [`Self::delete_profile`] that runs profile deletion and leaving-profile
+    /// recap/snapshot cleanup on `tokio::task::spawn_blocking` outside `profile_switch`.
+    pub async fn delete_profile_async(self: &Arc<Self>, id: &str) -> Result<ProfilesState, ApiError> {
+        let state = Arc::clone(self);
+        let id = id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let (listing, switched, cleanup) = state.delete_profile_locked(&id)?;
+            if let Some(summary) = switched {
+                state.emit(AppEvent::ProfileSwitched(summary));
+            }
+            if let Some(cleanup) = cleanup {
+                cleanup.run();
+            }
+            Ok(listing)
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("profile delete task failed: {e}")))?
+    }
+
+    fn delete_profile_locked(
+        &self,
+        id: &str,
+    ) -> Result<(ProfilesState, Option<ProfileSummary>, Option<ProfileSwitchCleanup>), ApiError> {
         let _serial = self
             .profile_switch
             .lock()
@@ -1008,6 +1092,8 @@ impl AppState {
         if !listing.profiles.iter().any(|p| p.id == id) {
             return Err(ApiError::not_found("That learner no longer exists."));
         }
+        let mut switched = None;
+        let mut cleanup = None;
         if listing.active_profile_id == id {
             let fallback = listing
                 .profiles
@@ -1017,14 +1103,18 @@ impl AppState {
                 .map(|p| p.id.clone())
                 .ok_or_else(|| ApiError::bad_request("The last learner cannot be deleted."))?;
             let next = self.profiles.open(&fallback)?;
-            let summary = self.activate_locked(next)?;
-            self.emit(AppEvent::ProfileSwitched(summary));
+            let (summary, c) = self.activate_locked(next)?;
+            switched = Some(summary);
+            cleanup = Some(c);
         }
         self.profiles.remove(id)?;
-        Ok(self.profiles.list())
+        Ok((self.profiles.list(), switched, cleanup))
     }
 
-    fn activate_locked(&self, next: ActiveProfile) -> Result<ProfileSummary, ApiError> {
+    fn activate_locked(
+        &self,
+        next: ActiveProfile,
+    ) -> Result<(ProfileSummary, ProfileSwitchCleanup), ApiError> {
         let tokens: Vec<CancelToken> = self
             .active_turns
             .lock()
@@ -1035,8 +1125,11 @@ impl AppState {
         for token in tokens {
             token.cancel();
         }
-        // A cast still running belongs to the learner being left.
-        self.cast_sight.save_recap_now();
+        // A cast still running belongs to the learner being left; capture their handles before
+        // activating `next` so disk persistence runs outside `profile_switch` afterwards.
+        let leaving_db = self.db();
+        let leaving_blobs = self.blobs();
+        let recap_work = self.cast_sight.take_recap_for_persist();
         let blobs = Arc::clone(&next.blobs);
         let summary = self.profiles.activate(next)?;
         self.store_slot.replace(blobs);
@@ -1049,7 +1142,7 @@ impl AppState {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
-        self.cast.switch_snapshots_dir(
+        let old_snapshot_paths = self.cast.take_snapshots_for_dir_switch(
             self.profiles
                 .profile_dir(&summary.id)
                 .join("cast_snapshots"),
@@ -1057,7 +1150,15 @@ impl AppState {
         self.cast_sight.clear();
         // The language is the learner's own: pages, the menu bar and the UI follow the new one.
         self.set_learner_language(&crate::tutor_host::load_learner_profile(&self.db()).language);
-        Ok(summary)
+        Ok((
+            summary,
+            ProfileSwitchCleanup {
+                leaving_db,
+                leaving_blobs,
+                recap_work,
+                old_snapshot_paths,
+            },
+        ))
     }
 
     /// Makes `language` the one explainer pages boot with and tells the shell, which

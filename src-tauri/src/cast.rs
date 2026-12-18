@@ -35,7 +35,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::process::Child;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{timeout, timeout_at};
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -60,6 +60,7 @@ pub const ENV_AIRPLAY_BRIDGE_BIN: &str = "DIDACTUM_AIRPLAY_BRIDGE_BIN";
 pub const MAX_CAST_BODY_BYTES: usize = 4 * 1024 * 1024;
 const CAST_FRAME_MAX_DIM: u32 = 2048;
 pub const MAX_CAST_SNAPSHOTS: usize = 24;
+const MAX_CONNECTIONS: usize = 128;
 /// Default cap of maximally distinct keyframes selected for Cast-to-Interactive-Deck.
 pub const DEFAULT_DECK_MAX_SNAPSHOTS: usize = 12;
 pub const DEFAULT_CAPTURE_INTERVAL_SECS: u64 = 15;
@@ -521,6 +522,7 @@ struct CastInner {
     settle_generation: u64,
     settle_timer: Option<JoinHandle<()>>,
     snapshots_dir: PathBuf,
+    snapshots_generation: u64,
     tls_dir: PathBuf,
     trusted_devices_path: PathBuf,
     trusted_devices: Vec<TrustedCastDevice>,
@@ -702,6 +704,7 @@ impl CastReceiver {
                 settle_generation: 0,
                 settle_timer: None,
                 snapshots_dir,
+                snapshots_generation: 0,
                 tls_dir,
                 trusted_devices_path,
                 trusted_devices,
@@ -878,11 +881,21 @@ impl CastReceiver {
     /// Switches the active profile's snapshot directory and clears in-memory session frames so
     /// one learner never sees another learner's cast screenshots.
     pub fn switch_snapshots_dir(&self, next_dir: PathBuf) {
-        let status = {
+        let old_paths = self.take_snapshots_for_dir_switch(next_dir);
+        remove_snapshot_files(old_paths);
+    }
+
+    /// Switches the active profile's snapshot directory under `CastInner`, returning the
+    /// previously buffered snapshot file paths so callers can delete them outside the lock.
+    pub fn take_snapshots_for_dir_switch(&self, next_dir: PathBuf) -> Vec<PathBuf> {
+        let (old_paths, status) = {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            for snap in guard.snapshots.drain(..) {
-                let _ = std::fs::remove_file(&snap.path);
-            }
+            guard.snapshots_generation = guard.snapshots_generation.wrapping_add(1);
+            let old_paths: Vec<PathBuf> = guard
+                .snapshots
+                .drain(..)
+                .map(|s| PathBuf::from(s.path))
+                .collect();
             guard.snapshots_dir = next_dir;
             // The shared lesson belongs to the learner being left.
             guard.study = None;
@@ -894,11 +907,12 @@ impl CastReceiver {
             guard.last_capture_sig = None;
             guard.connected_device = None;
             guard.reset_settle_state();
-            guard.status()
+            (old_paths, guard.status())
         };
         self.live_frame_tx.send_replace(None);
         self.latest_settled_tx.send_replace(None);
         let _ = self.event_tx.send(AppEvent::CastStatus(status));
+        old_paths
     }
 
     /// Shared helper to restart discovery (`dns-sd` + SSDP) and optionally the AirPlay sidecar
@@ -1010,8 +1024,18 @@ impl CastReceiver {
             return Ok(self.status());
         }
 
-        let (device_uuid, mac_address, tls_dir, airplay_policy, display_name, bin_override) = {
+        let (
+            device_uuid,
+            mac_address,
+            tls_dir,
+            airplay_policy,
+            display_name,
+            bin_override,
+            snapshots_dir,
+            keep_snapshots,
+        ) = {
             let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let keep: Vec<PathBuf> = guard.snapshots.iter().map(|s| PathBuf::from(&s.path)).collect();
             (
                 guard.device_uuid.clone(),
                 guard.mac_address.clone(),
@@ -1019,8 +1043,16 @@ impl CastReceiver {
                 guard.airplay_policy,
                 guard.display_name.clone(),
                 guard.airplay_bridge_bin_override.clone(),
+                guard.snapshots_dir.clone(),
+                keep,
             )
         };
+
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = std::fs::create_dir_all(&snapshots_dir);
+            sweep_orphan_snapshots(&snapshots_dir, &keep_snapshots);
+        })
+        .await;
 
         let listener = bind_lan_listener(port, &tls_dir).await?;
         let local_addr = listener
@@ -1183,9 +1215,6 @@ impl CastReceiver {
 
         let status = {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            let _ = std::fs::create_dir_all(&guard.snapshots_dir);
-            let keep: Vec<PathBuf> = guard.snapshots.iter().map(|s| PathBuf::from(&s.path)).collect();
-            sweep_orphan_snapshots(&guard.snapshots_dir, &keep);
             guard.running = true;
             guard.port = Some(bound_port);
             guard.lan_ip = Some(lan_ip);
@@ -1587,85 +1616,157 @@ impl CastReceiver {
             .collect()
     }
 
+    fn lookup_snapshot(&self, id: &str) -> Result<CastSnapshot, ApiError> {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .snapshots
+            .iter()
+            .find(|s| s.id == id)
+            .cloned()
+            .ok_or_else(|| ApiError::not_found(format!("cast snapshot '{id}' not found")))
+    }
+
     pub fn get_snapshot(&self, id: &str) -> Result<(CastSnapshot, Vec<u8>), ApiError> {
-        let snap = {
-            let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            guard
-                .snapshots
-                .iter()
-                .find(|s| s.id == id)
-                .cloned()
-                .ok_or_else(|| ApiError::not_found(format!("cast snapshot '{id}' not found")))?
+        let snap = self.lookup_snapshot(id)?;
+        read_snapshot_file(snap)
+    }
+
+    /// Reads a captured snapshot's bytes off Tokio worker threads and outside the `CastInner` mutex.
+    pub async fn get_snapshot_async(&self, id: &str) -> Result<(CastSnapshot, Vec<u8>), ApiError> {
+        let snap = self.lookup_snapshot(id)?;
+        tokio::task::spawn_blocking(move || read_snapshot_file(snap))
+            .await
+            .map_err(|e| ApiError::internal(format!("cast snapshot read task failed: {e}")))?
+    }
+
+    fn prepare_capture_now_locked(&self) -> Result<(PendingSnapshotWrite, u32, u8), ApiError> {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let frame = guard
+            .last_frame
+            .clone()
+            .ok_or_else(|| ApiError::bad_request("No cast frame has arrived yet."))?;
+        let (_, score, tile_delta) = guard
+            .last_capture_sig
+            .as_ref()
+            .map(|prev| frames_visually_changed(prev, &frame.signature))
+            .unwrap_or((true, 64, 255));
+        let (_, settled_score, settled_tile_delta) = guard
+            .last_settled_sig
+            .as_ref()
+            .map(|prev| frames_visually_changed(prev, &frame.signature))
+            .unwrap_or((true, 64, 255));
+        let pending = prepare_snapshot_write_locked(&mut guard, &frame, score, tile_delta, Instant::now());
+        Ok((pending, settled_score, settled_tile_delta))
+    }
+
+    fn commit_capture_now_locked(
+        &self,
+        pending: PendingSnapshotWrite,
+        settled_score: u32,
+        settled_tile_delta: u8,
+    ) -> Result<(CastSnapshot, Vec<PathBuf>), PathBuf> {
+        let stale_path = pending.full_path.clone();
+        let (snap, settled, status, evicted) = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let Ok(evicted) = commit_snapshot_write_locked(&mut guard, &pending, true) else {
+                return Err(stale_path);
+            };
+            if let Some(handle) = guard.settle_timer.take() {
+                handle.abort();
+            }
+            guard.settle_generation = guard.settle_generation.wrapping_add(1);
+            guard.last_frame_snapshot = Some((pending.frame_seq, pending.snap.clone()));
+            guard.last_settled_sig = Some(pending.signature);
+            guard.pending_settle_seq = None;
+            guard.pending_candidate_sig = None;
+            guard.first_pending_change_at = None;
+            guard.last_change_at = None;
+            let mut settled = pending.snap.clone();
+            settled.change_score = settled_score;
+            settled.tile_max_delta = settled_tile_delta;
+            (pending.snap, settled, guard.status(), evicted)
         };
-        let bytes = std::fs::read(&snap.path).map_err(|e| {
-            ApiError::not_found(format!("cast snapshot file missing on disk: {e}"))
-        })?;
-        Ok((snap, bytes))
+        self.latest_settled_tx.send_replace(Some(settled));
+        let _ = self.event_tx.send(AppEvent::CastStatus(status));
+        Ok((snap, evicted))
     }
 
     /// Forces an immediate keyframe snapshot of the latest live frame (bypassing cooldown/dHash)
     /// and promotes it immediately as a settled keyframe for Proactive Teacher Sight.
     pub fn capture_now(&self) -> Result<CastSnapshot, ApiError> {
-        let (snap, settled, status) = {
-            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            let frame = guard
-                .last_frame
-                .clone()
-                .ok_or_else(|| ApiError::bad_request("No cast frame has arrived yet."))?;
-            let (_, score, tile_delta) = guard
-                .last_capture_sig
-                .as_ref()
-                .map(|prev| frames_visually_changed(prev, &frame.signature))
-                .unwrap_or((true, 64, 255));
-            let (_, settled_score, settled_tile_delta) = guard
-                .last_settled_sig
-                .as_ref()
-                .map(|prev| frames_visually_changed(prev, &frame.signature))
-                .unwrap_or((true, 64, 255));
-            let snap = persist_snapshot_locked(&mut guard, &frame, score, tile_delta, Instant::now())?;
-            if let Some(handle) = guard.settle_timer.take() {
-                handle.abort();
+        let (pending, settled_score, settled_tile_delta) = self.prepare_capture_now_locked()?;
+        write_snapshot_file(&pending)?;
+        match self.commit_capture_now_locked(pending, settled_score, settled_tile_delta) {
+            Ok((snap, evicted)) => {
+                remove_snapshot_files(evicted);
+                Ok(snap)
             }
-            guard.settle_generation = guard.settle_generation.wrapping_add(1);
-            guard.last_frame_snapshot = Some((frame.frame_seq, snap.clone()));
-            guard.last_settled_sig = Some(frame.signature);
-            guard.pending_settle_seq = None;
-            guard.pending_candidate_sig = None;
-            guard.first_pending_change_at = None;
-            guard.last_change_at = None;
-            let mut settled = snap.clone();
-            settled.change_score = settled_score;
-            settled.tile_max_delta = settled_tile_delta;
-            (snap, settled, guard.status())
-        };
-        self.latest_settled_tx.send_replace(Some(settled));
-        let _ = self.event_tx.send(AppEvent::CastStatus(status));
-        Ok(snap)
+            Err(stale_path) => {
+                remove_snapshot_files(vec![stale_path]);
+                Err(ApiError::conflict("cast snapshots were cleared during capture"))
+            }
+        }
+    }
+
+    /// Async counterpart to [`Self::capture_now`] that runs snapshot disk I/O on
+    /// `tokio::task::spawn_blocking` outside the `CastInner` mutex.
+    pub async fn capture_now_async(&self) -> Result<CastSnapshot, ApiError> {
+        let (pending, settled_score, settled_tile_delta) = self.prepare_capture_now_locked()?;
+        let pending = tokio::task::spawn_blocking(move || {
+            write_snapshot_file(&pending)?;
+            Ok::<_, ApiError>(pending)
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("cast capture task failed: {e}")))??;
+        match self.commit_capture_now_locked(pending, settled_score, settled_tile_delta) {
+            Ok((snap, evicted)) => {
+                if !evicted.is_empty() {
+                    let _ = tokio::task::spawn_blocking(move || remove_snapshot_files(evicted)).await;
+                }
+                Ok(snap)
+            }
+            Err(stale_path) => {
+                let _ = tokio::task::spawn_blocking(move || remove_snapshot_files(vec![stale_path])).await;
+                Err(ApiError::conflict("cast snapshots were cleared during capture"))
+            }
+        }
+    }
+
+    fn prepare_clear_snapshots_locked(&self) -> (Vec<PathBuf>, PathBuf, CastStatus) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.snapshots_generation = guard.snapshots_generation.wrapping_add(1);
+        let drained = guard
+            .snapshots
+            .drain(..)
+            .map(|s| PathBuf::from(s.path))
+            .collect();
+        let dir = guard.snapshots_dir.clone();
+        guard.last_capture_at = None;
+        guard.last_capture_sig = None;
+        guard.reset_settle_state();
+        let status = guard.status();
+        (drained, dir, status)
+    }
+
+    fn publish_cleared_snapshots(&self, status: CastStatus) -> CastStatus {
+        self.latest_settled_tx.send_replace(None);
+        let _ = self.event_tx.send(AppEvent::CastStatus(status.clone()));
+        status
     }
 
     /// Deletes all captured snapshots from disk and clears the in-memory ring buffer.
     pub fn clear_snapshots(&self) -> CastStatus {
-        let status = {
-            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            for snap in guard.snapshots.drain(..) {
-                let _ = std::fs::remove_file(&snap.path);
-            }
-            if let Ok(entries) = std::fs::read_dir(&guard.snapshots_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_file() {
-                        let _ = std::fs::remove_file(path);
-                    }
-                }
-            }
-            guard.last_capture_at = None;
-            guard.last_capture_sig = None;
-            guard.reset_settle_state();
-            guard.status()
-        };
-        self.latest_settled_tx.send_replace(None);
-        let _ = self.event_tx.send(AppEvent::CastStatus(status.clone()));
-        status
+        let (drained, dir, status) = self.prepare_clear_snapshots_locked();
+        remove_cleared_snapshot_files(drained, &dir);
+        self.publish_cleared_snapshots(status)
+    }
+
+    /// Async counterpart to [`Self::clear_snapshots`] that deletes snapshot files on
+    /// `tokio::task::spawn_blocking` outside the `CastInner` mutex.
+    pub async fn clear_snapshots_async(&self) -> CastStatus {
+        let (drained, dir, status) = self.prepare_clear_snapshots_locked();
+        let _ = tokio::task::spawn_blocking(move || remove_cleared_snapshot_files(drained, &dir)).await;
+        self.publish_cleared_snapshots(status)
     }
 
     /// Caches Tier-0 OCR text on an existing in-memory snapshot for fast diversity selection.
@@ -2190,6 +2291,87 @@ impl CastReceiver {
         self.ingest_frame_inner(device_name, content_type, bytes, None, None)
     }
 
+    /// Async counterpart to [`Self::ingest_frame`] that runs image normalization, signature
+    /// computation, and snapshot disk I/O on `tokio::task::spawn_blocking` outside `CastInner`.
+    pub async fn ingest_frame_async(
+        &self,
+        device_name: &str,
+        content_type: Option<&str>,
+        bytes: Vec<u8>,
+    ) -> Result<CastFrameEvent, ApiError> {
+        let device = device_name.to_string();
+        let ct = content_type.map(str::to_string);
+        let prepared = tokio::task::spawn_blocking(move || {
+            prepare_frame_blocking(&device, ct.as_deref(), bytes, None, None)
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("cast frame decode task failed: {e}")))??;
+
+        let plan = self.plan_ingest_frame_locked(prepared);
+        self.live_frame_tx.send_replace(Some(plan.frame));
+
+        let Some(pending) = plan.pending_write else {
+            return Ok(self.finish_ingest_events(
+                plan.device_name,
+                plan.width,
+                plan.height,
+                plan.frame_seq,
+                plan.now_unix,
+                plan.captured_count,
+                false,
+                plan.settled_now,
+                plan.device_changed.then(|| self.status()),
+            ));
+        };
+
+        let write_result = tokio::task::spawn_blocking(move || {
+            let res = write_snapshot_file(&pending);
+            (pending, res)
+        })
+        .await;
+
+        let (pending, res) = match write_result {
+            Ok(pair) => pair,
+            Err(err) => {
+                tracing::warn!(error = %err, "cast snapshot write task failed");
+                return Ok(self.finish_ingest_events(
+                    plan.device_name,
+                    plan.width,
+                    plan.height,
+                    plan.frame_seq,
+                    plan.now_unix,
+                    plan.captured_count,
+                    false,
+                    None,
+                    plan.device_changed.then(|| self.status()),
+                ));
+            }
+        };
+
+        let outcome = self.commit_ingest_snapshot_locked(
+            pending,
+            res,
+            plan.immediate_settle_scores,
+            plan.device_changed,
+        );
+        if !outcome.paths_to_remove.is_empty() {
+            let paths = outcome.paths_to_remove;
+            let _ = tokio::task::spawn_blocking(move || remove_snapshot_files(paths)).await;
+        }
+
+        Ok(self.finish_ingest_events(
+            plan.device_name,
+            plan.width,
+            plan.height,
+            plan.frame_seq,
+            plan.now_unix,
+            outcome.captured_count,
+            outcome.captured_new_snapshot,
+            outcome.settled_now,
+            outcome.status_update,
+        ))
+    }
+
     fn ingest_frame_inner(
         &self,
         device_name: &str,
@@ -2198,211 +2380,395 @@ impl CastReceiver {
         width_override: Option<u32>,
         height_override: Option<u32>,
     ) -> Result<CastFrameEvent, ApiError> {
-        if bytes.is_empty() {
-            return Err(ApiError::bad_request("empty frame payload"));
-        }
-        if bytes.len() > MAX_CAST_BODY_BYTES {
-            return Err(ApiError::new(
-                protocol::ErrorCode::PayloadTooLarge,
-                "frame exceeds 4 MB cap",
+        let prepared =
+            prepare_frame_blocking(device_name, content_type, bytes, width_override, height_override)?;
+        let plan = self.plan_ingest_frame_locked(prepared);
+        self.live_frame_tx.send_replace(Some(plan.frame));
+
+        let Some(pending) = plan.pending_write else {
+            return Ok(self.finish_ingest_events(
+                plan.device_name,
+                plan.width,
+                plan.height,
+                plan.frame_seq,
+                plan.now_unix,
+                plan.captured_count,
+                false,
+                plan.settled_now,
+                plan.device_changed.then(|| self.status()),
             ));
-        }
-        let unsupported = || ApiError::bad_request("unsupported image payload");
-        let mut mime_type = frame_mime(&bytes, content_type).ok_or_else(unsupported)?;
-        let mut bytes = bytes;
-        // The live view, dimensions and snapshots take JPEG, PNG and WebP; the rest become JPEG.
-        if !matches!(mime_type, "image/jpeg" | "image/png" | "image/webp") {
-            bytes = tutor::normalize_image_to_jpeg(&bytes, CAST_FRAME_MAX_DIM)
-                .map_err(|_| unsupported())?;
-            mime_type = protocol::constants::files::sniff_image_mime(&bytes).unwrap_or(mime_type);
-        }
-        let (parsed_w, parsed_h) = parse_image_dimensions(&bytes);
-        let width = width_override.or(parsed_w);
-        let height = height_override.or(parsed_h);
-        let signature = compute_frame_signature(&bytes);
-        let clean_device = sanitize_device_name(device_name);
-        let now_unix = now_secs();
-        let now_inst = Instant::now();
-        let shared_bytes = Arc::new(bytes);
-
-        let (frame_arc, frame_event, status_update, settled_now) = {
-            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            let prev_device = guard.connected_device.clone();
-            guard.frame_seq = guard.frame_seq.saturating_add(1);
-            let frame_seq = guard.frame_seq;
-            guard.connected_device = Some(clean_device.clone());
-
-            let frame = Arc::new(LiveFrame {
-                bytes: shared_bytes,
-                mime_type: mime_type.to_string(),
-                device_name: clean_device.clone(),
-                width,
-                height,
-                frame_seq,
-                captured_at: now_unix,
-                signature,
-            });
-
-            let (should_capture, change_score, tile_delta) =
-                match (guard.last_capture_at, guard.last_capture_sig.as_ref()) {
-                    (None, _) => (true, 64, 255),
-                    (Some(last_at), Some(last_sig)) => {
-                        let elapsed = now_inst.saturating_duration_since(last_at);
-                        let (visually_changed, score, tile_delta) =
-                            frames_visually_changed(last_sig, &signature);
-                        let changed = visually_changed && elapsed >= guard.min_change_cooldown;
-                        let periodic = elapsed >= guard.capture_interval;
-                        (changed || periodic, score, tile_delta)
-                    }
-                    (Some(_), None) => (true, 64, 255),
-                };
-
-            let mut captured_new = false;
-            guard.last_frame_snapshot = None;
-            if should_capture {
-                match persist_snapshot_locked(&mut guard, &frame, change_score, tile_delta, now_inst) {
-                    Ok(snap) => {
-                        guard.last_frame_snapshot = Some((frame_seq, snap));
-                        captured_new = true;
-                    }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "failed to persist cast keyframe snapshot");
-                    }
-                }
-            }
-
-            guard.last_frame = Some(Arc::clone(&frame));
-
-            // Visual Settle Detector: debounce rapid motion/scrolling/drawing into crisp settled
-            // keyframes delivered over `latest_settled_tx` (single-flight latest-frame-wins).
-            let mut settled_now: Option<CastSnapshot> = None;
-            let mut settled_persisted_new = false;
-            let mut schedule_timer: Option<(u64, Duration)> = None;
-
-            if guard.pending_settle_seq.is_some() {
-                let ref_sig = guard
-                    .pending_candidate_sig
-                    .as_ref()
-                    .or(guard.last_settled_sig.as_ref());
-                let motion = ref_sig
-                    .map(|prev| frames_visually_changed(prev, &signature).0)
-                    .unwrap_or(true);
-                if motion {
-                    guard.pending_settle_seq = Some(frame_seq);
-                    guard.pending_candidate_sig = Some(signature);
-                    guard.last_change_at = Some(now_inst);
-                    let max_wait_hit = guard
-                        .first_pending_change_at
-                        .is_some_and(|first| now_inst.saturating_duration_since(first) >= guard.max_settle_wait);
-                    if max_wait_hit || guard.settle_delay.is_zero() {
-                        if let Some((snap, newly_persisted)) = promote_settled_locked(&mut guard, now_inst) {
-                            settled_now = Some(snap);
-                            settled_persisted_new = newly_persisted;
-                        }
-                    } else {
-                        guard.settle_generation = guard.settle_generation.wrapping_add(1);
-                        if let Some(old) = guard.settle_timer.take() {
-                            old.abort();
-                        }
-                        schedule_timer = Some((guard.settle_generation, guard.settle_delay));
-                    }
-                } else if guard
-                    .last_change_at
-                    .is_some_and(|last| now_inst.saturating_duration_since(last) >= guard.settle_delay)
-                {
-                    if let Some((snap, newly_persisted)) = promote_settled_locked(&mut guard, now_inst) {
-                        settled_now = Some(snap);
-                        settled_persisted_new = newly_persisted;
-                    }
-                }
-            } else {
-                let changed_from_settled = guard
-                    .last_settled_sig
-                    .as_ref()
-                    .map(|prev| frames_visually_changed(prev, &signature).0)
-                    .unwrap_or(true);
-                if changed_from_settled {
-                    guard.pending_settle_seq = Some(frame_seq);
-                    guard.pending_candidate_sig = Some(signature);
-                    guard.first_pending_change_at = Some(now_inst);
-                    guard.last_change_at = Some(now_inst);
-                    if guard.settle_delay.is_zero() {
-                        if let Some((snap, newly_persisted)) = promote_settled_locked(&mut guard, now_inst) {
-                            settled_now = Some(snap);
-                            settled_persisted_new = newly_persisted;
-                        }
-                    } else {
-                        guard.settle_generation = guard.settle_generation.wrapping_add(1);
-                        if let Some(old) = guard.settle_timer.take() {
-                            old.abort();
-                        }
-                        schedule_timer = Some((guard.settle_generation, guard.settle_delay));
-                    }
-                }
-            }
-
-            if let Some((expected_gen, delay)) = schedule_timer {
-                let rt_opt = tokio::runtime::Handle::try_current().ok().or_else(|| {
-                    self.tokio_handle
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .clone()
-                });
-                if let Some(rt) = rt_opt {
-                    let inner_arc = Arc::clone(&self.inner);
-                    let settled_tx = self.latest_settled_tx.clone();
-                    let ev_tx = self.event_tx.clone();
-                    let handle = rt.spawn(async move {
-                        tokio::time::sleep(delay).await;
-                        let promoted = {
-                            let mut g = inner_arc.lock().unwrap_or_else(PoisonError::into_inner);
-                            if g.settle_generation != expected_gen || g.pending_settle_seq.is_none() {
-                                None
-                            } else {
-                                g.settle_timer = None;
-                                promote_settled_locked(&mut g, Instant::now()).map(|(snap, newly)| {
-                                    let st = newly.then(|| g.status());
-                                    (snap, st)
-                                })
-                            }
-                        };
-                        if let Some((snap, st)) = promoted {
-                            settled_tx.send_replace(Some(snap));
-                            if let Some(status) = st {
-                                let _ = ev_tx.send(AppEvent::CastStatus(status));
-                            }
-                        }
-                    });
-                    guard.settle_timer = Some(handle);
-                }
-            }
-
-            let captured_count = guard.snapshots.len();
-            let device_changed = prev_device.as_deref() != Some(clean_device.as_str());
-            let status = (captured_new || settled_persisted_new || device_changed).then(|| guard.status());
-
-            let ev = CastFrameEvent {
-                device_name: clean_device,
-                width,
-                height,
-                frame_seq,
-                captured_count,
-                captured_new_snapshot: captured_new || settled_persisted_new,
-                captured_at: now_unix,
-            };
-            (frame, ev, status, settled_now)
         };
 
-        self.live_frame_tx.send_replace(Some(frame_arc));
+        let res = write_snapshot_file(&pending);
+        let outcome = self.commit_ingest_snapshot_locked(
+            pending,
+            res,
+            plan.immediate_settle_scores,
+            plan.device_changed,
+        );
+        remove_snapshot_files(outcome.paths_to_remove);
+
+        Ok(self.finish_ingest_events(
+            plan.device_name,
+            plan.width,
+            plan.height,
+            plan.frame_seq,
+            plan.now_unix,
+            outcome.captured_count,
+            outcome.captured_new_snapshot,
+            outcome.settled_now,
+            outcome.status_update,
+        ))
+    }
+
+    fn plan_ingest_frame_locked(&self, prepared: PreparedFrame) -> IngestPlan {
+        let now_unix = now_secs();
+        let now_inst = Instant::now();
+        let signature = prepared.signature;
+        let width = prepared.width;
+        let height = prepared.height;
+        let clean_device = prepared.device_name;
+
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let prev_device = guard.connected_device.clone();
+        guard.frame_seq = guard.frame_seq.saturating_add(1);
+        let frame_seq = guard.frame_seq;
+        guard.connected_device = Some(clean_device.clone());
+
+        let frame = Arc::new(LiveFrame {
+            bytes: prepared.bytes,
+            mime_type: prepared.mime_type,
+            device_name: clean_device.clone(),
+            width,
+            height,
+            frame_seq,
+            captured_at: now_unix,
+            signature,
+        });
+
+        let (should_capture, change_score, tile_delta) =
+            match (guard.last_capture_at, guard.last_capture_sig.as_ref()) {
+                (None, _) => (true, 64, 255),
+                (Some(last_at), Some(last_sig)) => {
+                    let elapsed = now_inst.saturating_duration_since(last_at);
+                    let (visually_changed, score, tile_delta) =
+                        frames_visually_changed(last_sig, &signature);
+                    let changed = visually_changed && elapsed >= guard.min_change_cooldown;
+                    let periodic = elapsed >= guard.capture_interval;
+                    (changed || periodic, score, tile_delta)
+                }
+                (Some(_), None) => (true, 64, 255),
+            };
+
+        guard.last_frame_snapshot = None;
+        guard.last_frame = Some(Arc::clone(&frame));
+
+        // Visual Settle Detector: debounce rapid motion/scrolling/drawing into crisp settled
+        // keyframes delivered over `latest_settled_tx` (single-flight latest-frame-wins).
+        let mut schedule_timer: Option<(u64, Duration)> = None;
+        let mut immediate_settle = false;
+
+        if guard.pending_settle_seq.is_some() {
+            let ref_sig = guard
+                .pending_candidate_sig
+                .as_ref()
+                .or(guard.last_settled_sig.as_ref());
+            let motion = ref_sig
+                .map(|prev| frames_visually_changed(prev, &signature).0)
+                .unwrap_or(true);
+            if motion {
+                guard.pending_settle_seq = Some(frame_seq);
+                guard.pending_candidate_sig = Some(signature);
+                guard.last_change_at = Some(now_inst);
+                let max_wait_hit = guard
+                    .first_pending_change_at
+                    .is_some_and(|first| {
+                        now_inst.saturating_duration_since(first) >= guard.max_settle_wait
+                    });
+                if max_wait_hit || guard.settle_delay.is_zero() {
+                    immediate_settle = true;
+                } else {
+                    guard.settle_generation = guard.settle_generation.wrapping_add(1);
+                    if let Some(old) = guard.settle_timer.take() {
+                        old.abort();
+                    }
+                    schedule_timer = Some((guard.settle_generation, guard.settle_delay));
+                }
+            } else if guard
+                .last_change_at
+                .is_some_and(|last| now_inst.saturating_duration_since(last) >= guard.settle_delay)
+            {
+                immediate_settle = true;
+            }
+        } else {
+            let changed_from_settled = guard
+                .last_settled_sig
+                .as_ref()
+                .map(|prev| frames_visually_changed(prev, &signature).0)
+                .unwrap_or(true);
+            if changed_from_settled {
+                guard.pending_settle_seq = Some(frame_seq);
+                guard.pending_candidate_sig = Some(signature);
+                guard.first_pending_change_at = Some(now_inst);
+                guard.last_change_at = Some(now_inst);
+                if guard.settle_delay.is_zero() {
+                    immediate_settle = true;
+                } else {
+                    guard.settle_generation = guard.settle_generation.wrapping_add(1);
+                    if let Some(old) = guard.settle_timer.take() {
+                        old.abort();
+                    }
+                    schedule_timer = Some((guard.settle_generation, guard.settle_delay));
+                }
+            }
+        }
+
+        let immediate_settle_scores = if immediate_settle {
+            let (_, s_score, s_tile) = guard
+                .last_settled_sig
+                .as_ref()
+                .map(|prev| frames_visually_changed(prev, &signature))
+                .unwrap_or((true, 64, 255));
+            Some((s_score, s_tile))
+        } else {
+            None
+        };
+
+        let pending_write = if should_capture {
+            Some(prepare_snapshot_write_locked(
+                &mut guard,
+                &frame,
+                change_score,
+                tile_delta,
+                now_inst,
+            ))
+        } else if let Some((s_score, s_tile)) = immediate_settle_scores {
+            Some(prepare_snapshot_write_locked(
+                &mut guard,
+                &frame,
+                s_score,
+                s_tile,
+                now_inst,
+            ))
+        } else {
+            None
+        };
+
+        if let Some((expected_gen, delay)) = schedule_timer {
+            let rt_opt = tokio::runtime::Handle::try_current().ok().or_else(|| {
+                self.tokio_handle
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone()
+            });
+            if let Some(rt) = rt_opt {
+                let inner_arc = Arc::clone(&self.inner);
+                let settled_tx = self.latest_settled_tx.clone();
+                let ev_tx = self.event_tx.clone();
+                let handle = rt.spawn(run_settle_timer(
+                    inner_arc,
+                    settled_tx,
+                    ev_tx,
+                    expected_gen,
+                    delay,
+                ));
+                guard.settle_timer = Some(handle);
+            }
+        }
+
+        let captured_count = guard.snapshots.len();
+        let device_changed = prev_device.as_deref() != Some(clean_device.as_str());
+
+        IngestPlan {
+            frame,
+            device_name: clean_device,
+            width,
+            height,
+            frame_seq,
+            now_unix,
+            captured_count,
+            device_changed,
+            settled_now: None,
+            immediate_settle_scores,
+            pending_write,
+        }
+    }
+
+    fn commit_ingest_snapshot_locked(
+        &self,
+        pending: PendingSnapshotWrite,
+        write_res: Result<(), ApiError>,
+        immediate_settle_scores: Option<(u32, u8)>,
+        device_changed: bool,
+    ) -> IngestCommitOutcome {
+        if let Err(err) = write_res {
+            tracing::warn!(error = %err, "failed to persist cast keyframe snapshot");
+            let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            return IngestCommitOutcome {
+                captured_count: guard.snapshots.len(),
+                captured_new_snapshot: false,
+                settled_now: None,
+                status_update: device_changed.then(|| guard.status()),
+                paths_to_remove: Vec::new(),
+            };
+        }
+
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let stale_path = pending.full_path.clone();
+        let Ok(paths_to_remove) = commit_snapshot_write_locked(&mut guard, &pending, true) else {
+            return IngestCommitOutcome {
+                captured_count: guard.snapshots.len(),
+                captured_new_snapshot: false,
+                settled_now: None,
+                status_update: device_changed.then(|| guard.status()),
+                paths_to_remove: vec![stale_path],
+            };
+        };
+
+        let mut settled_now = None;
+        if let Some((settled_score, settled_tile_delta)) = immediate_settle_scores {
+            let is_current_pending = guard.pending_settle_seq == Some(pending.frame_seq)
+                || guard.frame_seq == pending.frame_seq;
+            if is_current_pending {
+                let mut snap = pending.snap.clone();
+                snap.change_score = settled_score;
+                snap.tile_max_delta = settled_tile_delta;
+                guard.last_settled_sig = Some(pending.signature);
+                guard.pending_settle_seq = None;
+                guard.pending_candidate_sig = None;
+                guard.first_pending_change_at = None;
+                guard.last_change_at = None;
+                guard.settle_generation = guard.settle_generation.wrapping_add(1);
+                if let Some(old) = guard.settle_timer.take() {
+                    old.abort();
+                }
+                settled_now = Some(snap);
+            }
+        }
+
+        let captured_count = guard.snapshots.len();
+        let status_update = Some(guard.status());
+        IngestCommitOutcome {
+            captured_count,
+            captured_new_snapshot: true,
+            settled_now,
+            status_update,
+            paths_to_remove,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_ingest_events(
+        &self,
+        device_name: String,
+        width: Option<u32>,
+        height: Option<u32>,
+        frame_seq: u64,
+        captured_at: i64,
+        captured_count: usize,
+        captured_new_snapshot: bool,
+        settled_now: Option<CastSnapshot>,
+        status_update: Option<CastStatus>,
+    ) -> CastFrameEvent {
+        let ev = CastFrameEvent {
+            device_name,
+            width,
+            height,
+            frame_seq,
+            captured_count,
+            captured_new_snapshot,
+            captured_at,
+        };
         if let Some(settled) = settled_now {
             self.latest_settled_tx.send_replace(Some(settled));
         }
-        let _ = self.event_tx.send(AppEvent::CastFrame(frame_event.clone()));
+        let _ = self.event_tx.send(AppEvent::CastFrame(ev.clone()));
         if let Some(st) = status_update {
             let _ = self.event_tx.send(AppEvent::CastStatus(st));
         }
-        Ok(frame_event)
+        ev
     }
+}
+
+struct PreparedFrame {
+    bytes: Arc<Vec<u8>>,
+    mime_type: String,
+    device_name: String,
+    width: Option<u32>,
+    height: Option<u32>,
+    signature: FrameSignature,
+}
+
+struct PendingSnapshotWrite {
+    snapshots_dir: PathBuf,
+    full_path: PathBuf,
+    snap: CastSnapshot,
+    bytes: Arc<Vec<u8>>,
+    signature: FrameSignature,
+    frame_seq: u64,
+    now_inst: Instant,
+    expected_gen: u64,
+}
+
+struct IngestPlan {
+    frame: Arc<LiveFrame>,
+    device_name: String,
+    width: Option<u32>,
+    height: Option<u32>,
+    frame_seq: u64,
+    now_unix: i64,
+    captured_count: usize,
+    device_changed: bool,
+    settled_now: Option<CastSnapshot>,
+    immediate_settle_scores: Option<(u32, u8)>,
+    pending_write: Option<PendingSnapshotWrite>,
+}
+
+struct IngestCommitOutcome {
+    captured_count: usize,
+    captured_new_snapshot: bool,
+    settled_now: Option<CastSnapshot>,
+    status_update: Option<CastStatus>,
+    paths_to_remove: Vec<PathBuf>,
+}
+
+fn prepare_frame_blocking(
+    device_name: &str,
+    content_type: Option<&str>,
+    mut bytes: Vec<u8>,
+    width_override: Option<u32>,
+    height_override: Option<u32>,
+) -> Result<PreparedFrame, ApiError> {
+    if bytes.is_empty() {
+        return Err(ApiError::bad_request("empty frame payload"));
+    }
+    if bytes.len() > MAX_CAST_BODY_BYTES {
+        return Err(ApiError::new(
+            protocol::ErrorCode::PayloadTooLarge,
+            "frame exceeds 4 MB cap",
+        ));
+    }
+    let unsupported = || ApiError::bad_request("unsupported image payload");
+    let mut mime_type = frame_mime(&bytes, content_type).ok_or_else(unsupported)?;
+    // The live view, dimensions and snapshots take JPEG, PNG and WebP; the rest become JPEG.
+    if !matches!(mime_type, "image/jpeg" | "image/png" | "image/webp") {
+        bytes = tutor::normalize_image_to_jpeg(&bytes, CAST_FRAME_MAX_DIM)
+            .map_err(|_| unsupported())?;
+        mime_type = protocol::constants::files::sniff_image_mime(&bytes).unwrap_or(mime_type);
+    }
+    let (parsed_w, parsed_h) = parse_image_dimensions(&bytes);
+    let width = width_override.or(parsed_w);
+    let height = height_override.or(parsed_h);
+    let signature = compute_frame_signature(&bytes);
+    let clean_device = sanitize_device_name(device_name);
+    Ok(PreparedFrame {
+        bytes: Arc::new(bytes),
+        mime_type: mime_type.to_string(),
+        device_name: clean_device,
+        width,
+        height,
+        signature,
+    })
 }
 
 fn build_live_frame_snapshot(frame: &LiveFrame) -> CastSnapshot {
@@ -2423,80 +2789,19 @@ fn build_live_frame_snapshot(frame: &LiveFrame) -> CastSnapshot {
     }
 }
 
-/// Promotes the latest live frame as a settled keyframe for Proactive Teacher Sight, reusing its
-/// already-persisted snapshot if present or persisting it on disk otherwise.
-/// Returns `(settled_snapshot, newly_persisted)`.
-fn promote_settled_locked(
-    guard: &mut CastInner,
-    now_inst: Instant,
-) -> Option<(CastSnapshot, bool)> {
-    let frame = guard.last_frame.clone()?;
-    let (_, settled_change_score, settled_tile_delta) = guard
-        .last_settled_sig
-        .as_ref()
-        .map(|prev| frames_visually_changed(prev, &frame.signature))
-        .unwrap_or((true, 64, 255));
-
-    let (mut snap, newly_persisted) = match guard.last_frame_snapshot.as_ref() {
-        Some((seq, existing)) if *seq == frame.frame_seq => (existing.clone(), false),
-        _ => match persist_snapshot_locked(
-            guard,
-            &frame,
-            settled_change_score,
-            settled_tile_delta,
-            now_inst,
-        ) {
-            Ok(created) => {
-                guard.last_frame_snapshot = Some((frame.frame_seq, created.clone()));
-                (created, true)
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "failed to persist settled cast keyframe");
-                return None;
-            }
-        },
-    };
-    snap.change_score = settled_change_score;
-    snap.tile_max_delta = settled_tile_delta;
-    guard.last_settled_sig = Some(frame.signature);
-    guard.pending_settle_seq = None;
-    guard.pending_candidate_sig = None;
-    guard.first_pending_change_at = None;
-    guard.last_change_at = None;
-    guard.settle_generation = guard.settle_generation.wrapping_add(1);
-    if let Some(old) = guard.settle_timer.take() {
-        old.abort();
-    }
-    Some((snap, newly_persisted))
+fn read_snapshot_file(snap: CastSnapshot) -> Result<(CastSnapshot, Vec<u8>), ApiError> {
+    let bytes = std::fs::read(&snap.path)
+        .map_err(|e| ApiError::not_found(format!("cast snapshot file missing on disk: {e}")))?;
+    Ok((snap, bytes))
 }
 
-/// Deletes snapshot files in `dir` that no ring entry points at (left by a crash or a past session).
-fn sweep_orphan_snapshots(dir: &Path, keep: &[PathBuf]) -> usize {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_file() && !keep.contains(p))
-        .filter(|p| std::fs::remove_file(p).is_ok())
-        .count()
-}
-
-fn persist_snapshot_locked(
+fn prepare_snapshot_write_locked(
     guard: &mut CastInner,
     frame: &LiveFrame,
     change_score: u32,
     tile_max_delta: u8,
     now_inst: Instant,
-) -> Result<CastSnapshot, ApiError> {
-    std::fs::create_dir_all(&guard.snapshots_dir).map_err(|e| {
-        ApiError::internal(format!(
-            "failed to create cast snapshot directory {}: {e}",
-            guard.snapshots_dir.display()
-        ))
-    })?;
-
+) -> PendingSnapshotWrite {
     guard.snapshot_seq = guard.snapshot_seq.saturating_add(1);
     let seq = guard.snapshot_seq;
     let id = uuid::Uuid::new_v4().to_string();
@@ -2507,9 +2812,6 @@ fn persist_snapshot_locked(
     };
     let filename = format!("cast-{seq:05}-{id}.{ext}");
     let full_path = guard.snapshots_dir.join(filename);
-    std::fs::write(&full_path, frame.bytes.as_slice())
-        .map_err(|e| ApiError::internal(format!("failed to write cast snapshot: {e}")))?;
-
     let snap = CastSnapshot {
         id,
         seq,
@@ -2525,16 +2827,182 @@ fn persist_snapshot_locked(
         dhash: frame.signature.dhash,
         ocr_text: None,
     };
+    PendingSnapshotWrite {
+        snapshots_dir: guard.snapshots_dir.clone(),
+        full_path,
+        snap,
+        bytes: Arc::clone(&frame.bytes),
+        signature: frame.signature,
+        frame_seq: frame.frame_seq,
+        now_inst,
+        expected_gen: guard.snapshots_generation,
+    }
+}
 
-    guard.snapshots.push_back(snap.clone());
+fn write_snapshot_file(pending: &PendingSnapshotWrite) -> Result<(), ApiError> {
+    std::fs::create_dir_all(&pending.snapshots_dir).map_err(|e| {
+        ApiError::internal(format!(
+            "failed to create cast snapshot directory {}: {e}",
+            pending.snapshots_dir.display()
+        ))
+    })?;
+    std::fs::write(&pending.full_path, pending.bytes.as_slice())
+        .map_err(|e| ApiError::internal(format!("failed to write cast snapshot: {e}")))
+}
+
+fn commit_snapshot_write_locked(
+    guard: &mut CastInner,
+    pending: &PendingSnapshotWrite,
+    update_capture_tracking: bool,
+) -> Result<Vec<PathBuf>, ()> {
+    if guard.snapshots_generation != pending.expected_gen {
+        return Err(());
+    }
+    guard.snapshots.push_back(pending.snap.clone());
+    let mut evicted_paths = Vec::new();
     while guard.snapshots.len() > MAX_CAST_SNAPSHOTS {
         if let Some(evicted) = guard.snapshots.pop_front() {
-            let _ = std::fs::remove_file(&evicted.path);
+            evicted_paths.push(PathBuf::from(evicted.path));
         }
     }
-    guard.last_capture_at = Some(now_inst);
-    guard.last_capture_sig = Some(frame.signature);
-    Ok(snap)
+    if update_capture_tracking {
+        guard.last_capture_at = Some(pending.now_inst);
+        guard.last_capture_sig = Some(pending.signature);
+    }
+    if guard
+        .last_frame
+        .as_ref()
+        .is_some_and(|f| f.frame_seq == pending.frame_seq)
+    {
+        guard.last_frame_snapshot = Some((pending.frame_seq, pending.snap.clone()));
+    }
+    Ok(evicted_paths)
+}
+
+fn remove_snapshot_files(paths: Vec<PathBuf>) {
+    for path in paths {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn remove_cleared_snapshot_files(drained: Vec<PathBuf>, dir: &Path) {
+    remove_snapshot_files(drained);
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
+async fn run_settle_timer(
+    inner_arc: Arc<Mutex<CastInner>>,
+    settled_tx: watch::Sender<Option<CastSnapshot>>,
+    ev_tx: broadcast::Sender<AppEvent>,
+    expected_gen: u64,
+    delay: Duration,
+) {
+    tokio::time::sleep(delay).await;
+    let prep = {
+        let mut g = inner_arc.lock().unwrap_or_else(PoisonError::into_inner);
+        if g.settle_generation != expected_gen || g.pending_settle_seq.is_none() {
+            return;
+        }
+        g.settle_timer = None;
+        let Some(frame) = g.last_frame.clone() else {
+            return;
+        };
+        let (_, settled_change_score, settled_tile_delta) = g
+            .last_settled_sig
+            .as_ref()
+            .map(|prev| frames_visually_changed(prev, &frame.signature))
+            .unwrap_or((true, 64, 255));
+        if let Some((seq, existing)) = g.last_frame_snapshot.as_ref() {
+            if *seq == frame.frame_seq {
+                let mut snap = existing.clone();
+                snap.change_score = settled_change_score;
+                snap.tile_max_delta = settled_tile_delta;
+                g.last_settled_sig = Some(frame.signature);
+                g.pending_settle_seq = None;
+                g.pending_candidate_sig = None;
+                g.first_pending_change_at = None;
+                g.last_change_at = None;
+                g.settle_generation = g.settle_generation.wrapping_add(1);
+                settled_tx.send_replace(Some(snap));
+                return;
+            }
+        }
+        let pending = prepare_snapshot_write_locked(
+            &mut g,
+            &frame,
+            settled_change_score,
+            settled_tile_delta,
+            Instant::now(),
+        );
+        (pending, settled_change_score, settled_tile_delta)
+    };
+
+    let (pending, settled_change_score, settled_tile_delta) = prep;
+    let write_res = tokio::task::spawn_blocking(move || {
+        let res = write_snapshot_file(&pending);
+        (pending, res)
+    })
+    .await;
+
+    let Ok((pending, res)) = write_res else {
+        return;
+    };
+    if let Err(err) = res {
+        tracing::warn!(error = %err, "failed to persist settled cast keyframe");
+        return;
+    }
+
+    let stale_path = pending.full_path.clone();
+    let (promoted, paths_to_remove) = {
+        let mut g = inner_arc.lock().unwrap_or_else(PoisonError::into_inner);
+        if g.settle_generation != expected_gen || g.pending_settle_seq.is_none() {
+            (None, vec![stale_path])
+        } else {
+            match commit_snapshot_write_locked(&mut g, &pending, true) {
+                Ok(evicted) => {
+                    let mut snap = pending.snap.clone();
+                    snap.change_score = settled_change_score;
+                    snap.tile_max_delta = settled_tile_delta;
+                    g.last_settled_sig = Some(pending.signature);
+                    g.pending_settle_seq = None;
+                    g.pending_candidate_sig = None;
+                    g.first_pending_change_at = None;
+                    g.last_change_at = None;
+                    g.settle_generation = g.settle_generation.wrapping_add(1);
+                    (Some((snap, g.status())), evicted)
+                }
+                Err(()) => (None, vec![stale_path]),
+            }
+        }
+    };
+
+    if !paths_to_remove.is_empty() {
+        let _ = tokio::task::spawn_blocking(move || remove_snapshot_files(paths_to_remove)).await;
+    }
+    if let Some((snap, status)) = promoted {
+        settled_tx.send_replace(Some(snap));
+        let _ = ev_tx.send(AppEvent::CastStatus(status));
+    }
+}
+
+/// Deletes snapshot files in `dir` that no ring entry points at (left by a crash or a past session).
+fn sweep_orphan_snapshots(dir: &Path, keep: &[PathBuf]) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && !keep.contains(p))
+        .filter(|p| std::fs::remove_file(p).is_ok())
+        .count()
 }
 
 /* ---------------- TLS Identity Minting & Persisted Port ---------------- */
@@ -2960,11 +3428,33 @@ async fn collect_limited_body(body: Incoming) -> Result<Vec<u8>, StatusCode> {
 async fn run_http_server(
     listener: TcpListener,
     receiver: Arc<CastReceiver>,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
     sse_stop_rx: watch::Receiver<bool>,
     active_tasks: Arc<ConnectionTaskRegistry>,
     active_sse_clients: Arc<AtomicUsize>,
 ) {
+    run_http_server_with_limit(
+        listener,
+        receiver,
+        shutdown_rx,
+        sse_stop_rx,
+        active_tasks,
+        active_sse_clients,
+        MAX_CONNECTIONS,
+    )
+    .await;
+}
+
+async fn run_http_server_with_limit(
+    listener: TcpListener,
+    receiver: Arc<CastReceiver>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    sse_stop_rx: watch::Receiver<bool>,
+    active_tasks: Arc<ConnectionTaskRegistry>,
+    active_sse_clients: Arc<AtomicUsize>,
+    max_connections: usize,
+) {
+    let http_permits = Arc::new(Semaphore::new(max_connections));
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -2978,12 +3468,17 @@ async fn run_http_server(
                         if *shutdown_rx.borrow() {
                             break;
                         }
+                        let Ok(permit) = http_permits.clone().try_acquire_owned() else {
+                            tracing::warn!("cast HTTP server is at its connection limit");
+                            continue;
+                        };
                         let rx = Arc::clone(&receiver);
                         let conn_shutdown = shutdown_rx.clone();
                         let conn_sse_stop = sse_stop_rx.clone();
                         let conn_tasks = Arc::clone(&active_tasks);
                         let conn_sse_clients = Arc::clone(&active_sse_clients);
                         active_tasks.spawn(async move {
+                            let _permit = permit;
                             serve_lan_connection(
                                 stream,
                                 peer.ip(),
@@ -3450,7 +3945,10 @@ async fn handle_lan_request(
                     );
                 }
             };
-            match receiver.ingest_frame(&device, ct.as_deref(), body_bytes) {
+            match receiver
+                .ingest_frame_async(&device, ct.as_deref(), body_bytes)
+                .await
+            {
                 Ok(ev) => {
                     let body = json!({
                         "ok": true,
@@ -3692,7 +4190,10 @@ async fn handle_lan_request(
                     return lan_response(code, "text/plain", &[], b"bad request".as_slice());
                 }
             };
-            match receiver.ingest_frame(&device, ct.as_deref(), body_bytes) {
+            match receiver
+                .ingest_frame_async(&device, ct.as_deref(), body_bytes)
+                .await
+            {
                 Ok(_) => lan_response(StatusCode::OK, "text/plain", &[], Bytes::new()),
                 Err(err) => {
                     let status = if matches!(err.code, protocol::ErrorCode::PayloadTooLarge) {
@@ -3823,9 +4324,29 @@ async fn run_loopback_server(
     listener: TcpListener,
     loopback_port: u16,
     receiver: Arc<CastReceiver>,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
     active_tasks: Arc<ConnectionTaskRegistry>,
 ) {
+    run_loopback_server_with_limit(
+        listener,
+        loopback_port,
+        receiver,
+        shutdown_rx,
+        active_tasks,
+        MAX_CONNECTIONS,
+    )
+    .await;
+}
+
+async fn run_loopback_server_with_limit(
+    listener: TcpListener,
+    loopback_port: u16,
+    receiver: Arc<CastReceiver>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    active_tasks: Arc<ConnectionTaskRegistry>,
+    max_connections: usize,
+) {
+    let loopback_permits = Arc::new(Semaphore::new(max_connections));
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -3842,11 +4363,16 @@ async fn run_loopback_server(
                         if !peer.ip().is_loopback() {
                             continue;
                         }
+                        let Ok(permit) = loopback_permits.clone().try_acquire_owned() else {
+                            tracing::warn!("cast loopback server is at its connection limit");
+                            continue;
+                        };
                         let _ = stream.set_nodelay(true);
                         let rx = Arc::clone(&receiver);
                         let mut conn_shutdown = shutdown_rx.clone();
                         let conn_tasks = Arc::clone(&active_tasks);
                         active_tasks.spawn(async move {
+                            let _permit = permit;
                             let mut builder = http1::Builder::new();
                             builder
                                 .keep_alive(true)
@@ -3990,7 +4516,7 @@ async fn handle_loopback_request(
         if snap_id.is_empty() || snap_id.contains('/') || snap_id.contains("..") {
             return loopback_error(StatusCode::BAD_REQUEST, "invalid snapshot id");
         }
-        return match receiver.get_snapshot(snap_id) {
+        return match receiver.get_snapshot_async(snap_id).await {
             Ok((snap, bytes)) => Response::builder()
                 .status(StatusCode::OK)
                 .header("content-type", snap.mime_type)
@@ -6303,5 +6829,175 @@ mod tests {
         );
         assert_eq!(specs.len(), 1);
         assert!(specs[0].iter().any(|a| a == &format!("ip={sample_ip}")));
+    }
+
+    #[tokio::test]
+    async fn http_and_loopback_servers_enforce_connection_semaphore_cap() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        assert_eq!(MAX_CONNECTIONS, 128);
+        let dir = std::env::temp_dir().join(format!(
+            "didactum-cast-sem-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = broadcast::channel(16);
+        let receiver = Arc::new(CastReceiver::with_tls_dir(
+            dir.join("cast_snapshots"),
+            dir.join("cast_tls"),
+            tx,
+        ));
+
+        // 1. Cap HTTP server at 2 concurrent connections.
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_port = http_listener.local_addr().unwrap().port();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (_sse_tx, sse_rx) = watch::channel(false);
+        let http_tasks = Arc::new(ConnectionTaskRegistry::new());
+        let http_task = tokio::spawn(run_http_server_with_limit(
+            http_listener,
+            Arc::clone(&receiver),
+            shutdown_rx.clone(),
+            sse_rx,
+            Arc::clone(&http_tasks),
+            Arc::new(AtomicUsize::new(0)),
+            2,
+        ));
+
+        let h1 = TcpStream::connect(("127.0.0.1", http_port)).await.unwrap();
+        let h2 = TcpStream::connect(("127.0.0.1", http_port)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let mut h3 = TcpStream::connect(("127.0.0.1", http_port)).await.unwrap();
+        h3.write_all(b"GET /api/cast/info HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut rejected_buf = Vec::new();
+        let _ = timeout(Duration::from_secs(1), h3.read_to_end(&mut rejected_buf))
+            .await
+            .expect("capped HTTP connection must close promptly");
+        assert!(
+            rejected_buf.is_empty(),
+            "3rd HTTP connection past Semaphore limit must be dropped, got: {}",
+            String::from_utf8_lossy(&rejected_buf)
+        );
+
+        drop(h1);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let (code, _) = raw_http_get(http_port, "/api/cast/info").await;
+        assert_eq!(code, 200);
+        drop(h2);
+
+        // 2. Cap Loopback server at 2 concurrent connections.
+        let lb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lb_port = lb_listener.local_addr().unwrap().port();
+        let lb_tasks = Arc::new(ConnectionTaskRegistry::new());
+        let lb_task = tokio::spawn(run_loopback_server_with_limit(
+            lb_listener,
+            lb_port,
+            Arc::clone(&receiver),
+            shutdown_rx,
+            Arc::clone(&lb_tasks),
+            2,
+        ));
+
+        let l1 = TcpStream::connect(("127.0.0.1", lb_port)).await.unwrap();
+        let l2 = TcpStream::connect(("127.0.0.1", lb_port)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let mut l3 = TcpStream::connect(("127.0.0.1", lb_port)).await.unwrap();
+        let req = format!(
+            "GET /loopback/tok/frame.jpg HTTP/1.1\r\nHost: 127.0.0.1:{lb_port}\r\nConnection: close\r\n\r\n"
+        );
+        l3.write_all(req.as_bytes()).await.unwrap();
+        let mut lb_rejected = Vec::new();
+        let _ = timeout(Duration::from_secs(1), l3.read_to_end(&mut lb_rejected))
+            .await
+            .expect("capped loopback connection must close promptly");
+        assert!(
+            lb_rejected.is_empty(),
+            "3rd loopback connection past Semaphore limit must be dropped, got: {}",
+            String::from_utf8_lossy(&lb_rejected)
+        );
+
+        drop(l1);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let (lb_code, _) = raw_http_get(lb_port, "/loopback/tok/frame.jpg").await;
+        assert_eq!(lb_code, 401);
+        drop(l2);
+
+        let _ = shutdown_tx.send(true);
+        let _ = http_task.await;
+        let _ = lb_task.await;
+        http_tasks.abort_all_and_drain().await;
+        lb_tasks.abort_all_and_drain().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn async_ingest_capture_get_clear_and_generation_guard() {
+        let dir = std::env::temp_dir().join(format!(
+            "didactum-cast-async-io-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let snap_dir = dir.join("cast_snapshots");
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        let orphan = snap_dir.join("orphan-leftover.jpg");
+        std::fs::write(&orphan, b"stale").unwrap();
+
+        let (tx, _rx) = broadcast::channel(16);
+        let receiver = Arc::new(CastReceiver::with_tls_dir(
+            snap_dir.clone(),
+            dir.join("cast_tls"),
+            tx,
+        ));
+
+        let st = receiver.start(Some(0)).await.expect("start cast");
+        assert!(!orphan.exists(), "start() must sweep orphan snapshots off-lock");
+
+        let jpeg = minimal_jpeg();
+        let ev = receiver
+            .ingest_frame_async("Chromebook", Some("image/jpeg"), jpeg.clone())
+            .await
+            .expect("ingest_frame_async");
+        assert!(ev.captured_new_snapshot);
+        assert_eq!(ev.captured_count, 1);
+
+        let forced = receiver.capture_now_async().await.expect("capture_now_async");
+        let (fetched, bytes) = receiver
+            .get_snapshot_async(&forced.id)
+            .await
+            .expect("get_snapshot_async");
+        assert_eq!(fetched.id, forced.id);
+        assert_eq!(bytes, jpeg);
+
+        let loopback_port: u16 = st
+            .loopback_base_url
+            .as_deref()
+            .and_then(|u| u.strip_prefix("http://127.0.0.1:"))
+            .and_then(|p| p.parse().ok())
+            .expect("loopback port");
+        let token = st.stream_token.clone().expect("stream token");
+        let (lb_code, lb_bytes) = raw_http_get_bytes(
+            loopback_port,
+            &format!("/loopback/{token}/snap/{}", forced.id),
+        )
+        .await;
+        assert_eq!(lb_code, 200);
+        assert_eq!(lb_bytes, jpeg);
+
+        // Stale write prepared before clear_snapshots_async must not leak into cleared ring.
+        let (pending, s_score, s_tile) = receiver.prepare_capture_now_locked().unwrap();
+        let cleared = receiver.clear_snapshots_async().await;
+        assert_eq!(cleared.snapshot_count, 0);
+        write_snapshot_file(&pending).unwrap();
+        let stale_path = receiver
+            .commit_capture_now_locked(pending, s_score, s_tile)
+            .expect_err("stale generation write must be rejected after clear_snapshots_async");
+        remove_snapshot_files(vec![stale_path]);
+        assert!(receiver.list_snapshots().is_empty());
+
+        receiver.stop().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

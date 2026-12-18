@@ -1114,6 +1114,15 @@ impl SightAnalyzer for ScriptedReplyAnalyzer {
         self.app.persist_recap(recap)
     }
 
+    fn persist_recap_to_profile(
+        &self,
+        db: &db::DidactumDb,
+        blobs: &Arc<content::BlobStore>,
+        recap: &CastRecap,
+    ) -> Result<(), String> {
+        self.app.persist_recap_to_profile(db, blobs, recap)
+    }
+
     fn analyze<'a>(
         &'a self,
         _req: SightAnalysisRequest,

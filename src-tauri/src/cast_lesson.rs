@@ -122,6 +122,17 @@ fn page(title: &str, body: &str) -> String {
 pub fn save_recap(state: &Arc<AppState>, recap: &CastRecap) -> Result<(), String> {
     let db = state.db();
     let blobs = state.blobs();
+    save_recap_to_profile(state, &db, &blobs, recap)
+}
+
+/// Same as [`save_recap`], targeting a specific learner's `(db, blobs)` captured before a
+/// profile switch so background recap persistence never writes into a newly activated learner.
+pub fn save_recap_to_profile(
+    state: &Arc<AppState>,
+    db: &DidactumDb,
+    blobs: &Arc<BlobStore>,
+    recap: &CastRecap,
+) -> Result<(), String> {
     let subject = recap
         .notes
         .iter()
@@ -139,8 +150,8 @@ pub fn save_recap(state: &Arc<AppState>, recap: &CastRecap) -> Result<(), String
         .map(|n| n.observation.clone())
         .unwrap_or_else(|| recap.device_name.clone());
     let made = state.persist_new_lesson(
-        &db,
-        &blobs,
+        db,
+        blobs,
         CreateExplainerInput {
             title: title.clone(),
             kind: ExplainerKind::Lesson,
@@ -158,7 +169,7 @@ pub fn save_recap(state: &Arc<AppState>, recap: &CastRecap) -> Result<(), String
         return Err(e.to_string());
     }
     state.emit(AppEvent::cast_recap(id.clone(), slug));
-    spawn_enrichment(state, db, blobs, id, title, recap.clone());
+    spawn_enrichment(state, db.clone(), Arc::clone(blobs), id, title, recap.clone());
     Ok(())
 }
 
