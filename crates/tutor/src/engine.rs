@@ -635,11 +635,18 @@ fn text_only_endpoints_store() -> &'static std::sync::Mutex<std::collections::Ha
     TEXT_ONLY_ENDPOINTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
 }
 
+fn endpoint_key(base_url: &str, model: &str) -> (String, String) {
+    (
+        base_url.trim().trim_end_matches('/').to_string(),
+        model.trim().to_string(),
+    )
+}
+
 pub fn is_known_text_only_endpoint(base_url: &str, model: &str) -> bool {
     text_only_endpoints_store()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .contains(&(base_url.to_string(), model.to_string()))
+        .contains(&endpoint_key(base_url, model))
 }
 
 pub fn mark_text_only_endpoint(base_url: &str, model: &str) {
@@ -649,7 +656,7 @@ pub fn mark_text_only_endpoint(base_url: &str, model: &str) {
     if guard.len() >= 16 {
         guard.clear();
     }
-    guard.insert((base_url.to_string(), model.to_string()));
+    guard.insert(endpoint_key(base_url, model));
 }
 
 pub fn clear_text_only_endpoints() {
