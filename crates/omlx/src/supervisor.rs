@@ -30,10 +30,11 @@ use crate::error::{OmlxError, Result};
 use crate::hardware::{free_disk_bytes, probe_hardware};
 use crate::http::{self, Server};
 pub use crate::http::RetryPolicy;
+use crate::bundle::swap_bundle;
 use crate::installer::{
     cleanup_temp_app, compare_versions, detect_omlx_binary, detect_omlx_version,
-    detect_omlx_version_cached, emit, emit_error, extract_semver, swap_app_bundle, DetectedBinary,
-    OmlxInstaller, ProgressSink,
+    detect_omlx_version_cached, emit, emit_error, extract_semver, DetectedBinary, OmlxInstaller,
+    ProgressSink,
 };
 use crate::process::ManagedProcess;
 
@@ -1502,7 +1503,8 @@ impl OmlxSupervisor {
         // 4. Atomic swap with rollback, keeping models_dir and base_dir data untouched.
         let backup = self.inner.config.base_dir.join(".oMLX.app.old");
         emit(progress, "swapping", "Activating the new oMLX", None);
-        let swap = swap_app_bundle(&staged, &managed_app, &backup);
+        let swap = swap_bundle(&staged, &managed_app, &backup)
+            .map_err(OmlxError::io("install oMLX.app"));
         cleanup_temp_app(&staged);
         cleanup_temp_app(&backup);
         swap?;

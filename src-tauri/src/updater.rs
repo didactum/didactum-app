@@ -31,7 +31,6 @@ use std::time::Duration;
 use base64::Engine as _;
 use protocol::{ApiError, ErrorCode};
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
 
 use crate::hot_update::{HotBundleManager, StagedHotBundle};
 
@@ -1169,20 +1168,16 @@ async fn stage_into(
     tokio::fs::create_dir_all(&unpacked)
         .await
         .map_err(|e| ApiError::internal(format!("cannot unpack: {e}")))?;
-    run(
+    omlx::bundle::run_bounded(
         &tools.tar,
         &["-xzf".as_ref(), archive.as_os_str(), "-C".as_ref(), unpacked.as_os_str()],
+        TOOL_TIMEOUT,
     )
     .await?;
     let _ = tokio::fs::remove_file(&archive).await;
     let staged_app = single_app(&unpacked)?;
 
-    if let Err(error) = run(
-        &tools.xattr,
-        &["-dr".as_ref(), "com.apple.quarantine".as_ref(), staged_app.as_os_str()],
-    )
-    .await
-    {
+    if let Err(error) = omlx::bundle::clear_quarantine(&tools.xattr, &staged_app).await {
         tracing::debug!(%error, "no quarantine attribute to clear");
     }
     verify_code_signature(&staged_app, tools, trust).await?;
@@ -1247,10 +1242,10 @@ pub async fn verify_code_signature(app: &Path, tools: &Tools, trust: &Trust) -> 
         args.extend::<[&OsStr; 2]>(["-R".as_ref(), requirement.as_ref()]);
     }
     args.push(app.as_os_str());
-    run(&tools.codesign, &args)
+    omlx::bundle::run_bounded(&tools.codesign, &args, TOOL_TIMEOUT)
         .await
         .map(|_| ())
-        .map_err(|e| integrity(format!("the update's code signature does not verify: {}", e.message)))
+        .map_err(|e| integrity(format!("the update's code signature does not verify: {e}")))
 }
 
 /// When the app cannot be swapped in place, fetch the release's disk image instead and
@@ -1325,16 +1320,19 @@ async fn sha256_file(path: &Path) -> Result<(String, u64), ApiError> {
         .map_err(|e| ApiError::internal(format!("cannot read the update archive: {e}")))
 }
 
+const TOOL_TIMEOUT: Duration = Duration::from_secs(600);
+
 async fn read_info_plist(path: &Path, tools: &Tools) -> Result<String, ApiError> {
     let bytes = tokio::fs::read(path)
         .await
         .map_err(|_| integrity("the update has no Contents/Info.plist".into()))?;
     if bytes.starts_with(b"bplist") {
-        return run(
+        return Ok(omlx::bundle::run_bounded(
             &tools.plutil,
             &["-convert".as_ref(), "xml1".as_ref(), "-o".as_ref(), "-".as_ref(), path.as_os_str()],
+            TOOL_TIMEOUT,
         )
-        .await;
+        .await?);
     }
     String::from_utf8(bytes).map_err(|_| integrity("the update's Info.plist is unreadable".into()))
 }
@@ -1345,32 +1343,6 @@ async fn remove_dir(path: &Path) -> Result<(), ApiError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(ApiError::internal(format!("cannot clear {}: {e}", path.display()))),
     }
-}
-
-async fn run(program: &Path, args: &[&OsStr]) -> Result<String, ApiError> {
-    let name = program.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    let output = tokio::time::timeout(
-        Duration::from_secs(600),
-        Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .map_err(|_| ApiError::unavailable(format!("{name} timed out")))?
-    .map_err(|e| ApiError::internal(format!("cannot run {name}: {e}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(ApiError::unavailable(format!(
-            "{name} failed ({}): {}",
-            output.status,
-            stderr.trim().lines().last().unwrap_or("")
-        )));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /* ---------------- apply ---------------- */
@@ -1388,46 +1360,7 @@ pub fn failed_path(app: &Path) -> PathBuf {
     app.with_file_name(format!(".{name}.failed"))
 }
 
-/// Move `app` aside to `prev` and `staged` into its place. Both renames stay on one
-/// volume, so each is atomic; if the second fails the first is undone.
-pub fn swap_in(staged: &Path, app: &Path, prev: &Path) -> std::io::Result<()> {
-    if let Some(stale) = swap_in_fast(staged, app, prev)? {
-        remove_stale(&stale)?;
-    }
-    Ok(())
-}
-
-/// [`swap_in`] with nothing but renames on the critical path: an older `prev` is
-/// renamed aside rather than deleted, and returned for the caller to remove when
-/// it has time (on quit, a detached `rm`).
-pub fn swap_in_fast(staged: &Path, app: &Path, prev: &Path) -> std::io::Result<Option<PathBuf>> {
-    let stale = prev.with_file_name(format!(
-        "{}.stale-{}",
-        prev.file_name().and_then(OsStr::to_str).unwrap_or(".Didactum.app.prev"),
-        uuid::Uuid::new_v4().simple()
-    ));
-    let stale = match std::fs::rename(prev, &stale) {
-        Ok(()) => Some(stale),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e),
-    };
-    std::fs::rename(app, prev)?;
-    if let Err(error) = std::fs::rename(staged, app) {
-        std::fs::rename(prev, app)?;
-        if let Some(stale) = &stale {
-            let _ = std::fs::rename(stale, prev);
-        }
-        return Err(error);
-    }
-    Ok(stale)
-}
-
-fn remove_stale(path: &Path) -> std::io::Result<()> {
-    match std::fs::remove_dir_all(path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
-}
+pub use omlx::bundle::{swap_bundle as swap_in, swap_bundle_fast as swap_in_fast};
 
 /// Remove `path` in a detached process so an exiting app does not wait for it.
 pub fn remove_in_background(path: &Path) {
@@ -1442,7 +1375,7 @@ pub fn remove_in_background(path: &Path) {
         .spawn()
     {
         tracing::warn!(%error, "could not clear the previous build");
-        let _ = remove_stale(path);
+        let _ = std::fs::remove_dir_all(path);
     }
 }
 

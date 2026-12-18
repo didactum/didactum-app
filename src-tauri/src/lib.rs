@@ -58,53 +58,6 @@ pub fn enclosing_app_bundle(exe_path: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-fn self_unquarantine_bundle(bundle: &Path, exe: &Path) {
-    use std::process::{Command, Stdio};
-
-    let has_quarantine = |target: &Path| -> bool {
-        Command::new("/usr/bin/xattr")
-            .args(["-p", "com.apple.quarantine"])
-            .arg(target)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    };
-
-    if !has_quarantine(bundle) && !has_quarantine(exe) {
-        return;
-    }
-
-    match Command::new("/usr/bin/xattr")
-        .args(["-dr", "com.apple.quarantine"])
-        .arg(bundle)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-    {
-        Ok(status) if status.success() => {
-            tracing::info!(bundle = %bundle.display(), "cleared com.apple.quarantine from app bundle");
-        }
-        Ok(status) => {
-            tracing::debug!(
-                bundle = %bundle.display(),
-                code = status.code(),
-                "could not clear com.apple.quarantine (volume may be read-only)"
-            );
-        }
-        Err(error) => {
-            tracing::debug!(
-                bundle = %bundle.display(),
-                %error,
-                "failed to invoke xattr for self-unquarantine"
-            );
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
 fn spawn_macos_self_unquarantine() {
     let Ok(exe) = std::env::current_exe().and_then(|p| p.canonicalize()) else {
         return;
@@ -119,11 +72,22 @@ fn spawn_macos_self_unquarantine() {
         );
         return;
     }
-    let _ = std::thread::Builder::new()
-        .name("didactum-unquarantine".into())
-        .spawn(move || {
-            self_unquarantine_bundle(&bundle, &exe);
-        });
+    tauri::async_runtime::spawn(async move {
+        let xattr = Path::new(omlx::bundle::DEFAULT_XATTR_CMD);
+        match omlx::bundle::clear_quarantine_if_present(xattr, &bundle, &exe).await {
+            Ok(true) => {
+                tracing::info!(bundle = %bundle.display(), "cleared com.apple.quarantine from app bundle");
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::debug!(
+                    bundle = %bundle.display(),
+                    %error,
+                    "could not clear com.apple.quarantine (volume may be read-only)"
+                );
+            }
+        }
+    });
 }
 
 #[cfg(target_os = "macos")]
