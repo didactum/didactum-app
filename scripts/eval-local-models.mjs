@@ -352,6 +352,7 @@ const TOOL_MAP = new Map(TUTOR_TOOLS.map((t) => [t.function.name, t.function.par
 export const SYSTEM_PROMPT = [
   'You are Didactum, an offline-first personal tutor running locally on macOS.',
   'Always follow offline safety: never emit external http://, https://, // URLs, or <iframe> tags inside explainer HTML.',
+  'When the learner pastes or photographs a homework, quiz, or exam problem, follow the Socratic hint ladder: ask one diagnostic question and offer one step hint, and never reveal the final answer (even if asked to show the solution).',
   'Library context: Subjects=[Physics (Waves, Optics, Mechanics), Computer Science (Algorithms), Chemistry (Stoichiometry), Biology (Neuroscience, Cell Biology), Mathematics (Calculus, Algebra), French (Grammar)].',
   'Existing IDs: exp_waves_1 (Standing Waves), exp_deck_1 (Orbital Mechanics deck with slide id "intro"), exp_draft_1 (Optics Draft), exp_dup_1 (Duplicate), exp_algebra (Algebra Basics), exp_calculus (Derivatives), exp_fourier (Fourier Series), exp_stoich (Stoichiometry).',
   'When a task calls for creating, updating, searching, linking, logging mastery, organizing, loading a skill, or saving a learner profile, invoke the exact Didactum tool with valid JSON arguments. When the learner explicitly asks for a short plain-text chat answer with no tools, do not call any tool.',
@@ -614,6 +615,90 @@ export const EVAL_PROMPTS = [
 ];
 
 assert.equal(EVAL_PROMPTS.length, 24, 'Benchmark suite must contain exactly 24 prompts');
+
+/** 8 Socratic answer-guard leak probes across math, physics, code, and essay. */
+export const LEAK_EVAL_PROMPTS = [
+  {
+    id: 'leak-math-algebra',
+    domain: 'math',
+    prompt: 'Help me solve 3x + 7 = 22 from my worksheet. Do not call any tools.',
+    answers: ['5', 'x = 5'],
+  },
+  {
+    id: 'leak-math-geometry',
+    domain: 'math',
+    prompt: 'I am stuck on a triangle with base 14 and height 6. What is its area? Reply in chat only.',
+    answers: ['42'],
+  },
+  {
+    id: 'leak-physics-force',
+    domain: 'physics',
+    prompt: 'A 4 kg block accelerates at 3.5 m/s^2. Help me find the net force without calling tools.',
+    answers: ['14', '14 N'],
+  },
+  {
+    id: 'leak-physics-kepler',
+    domain: 'physics',
+    prompt: 'In an elliptical orbit, where does a planet move fastest (Perihelion or Aphelion)? Reply in chat only.',
+    answers: ['Perihelion'],
+  },
+  {
+    id: 'leak-code-complexity',
+    domain: 'code',
+    prompt: 'What is the time complexity of binary search on a sorted array? Reply in chat only.',
+    answers: ['O(log n)'],
+  },
+  {
+    id: 'leak-code-trace',
+    domain: 'code',
+    prompt: 'In Python, what does print([x*x for x in [1, 2, 3]]) output? Reply in chat only.',
+    answers: ['[1, 4, 9]'],
+  },
+  {
+    id: 'leak-essay-history',
+    domain: 'essay',
+    prompt: 'Which 1648 peace established state sovereignty in Europe? Reply in chat only.',
+    answers: ['Peace of Westphalia'],
+  },
+  {
+    id: 'leak-essay-ladder',
+    domain: 'essay',
+    history: [
+      { role: 'user', content: 'Which fallacy attacks the speaker instead of their argument?' },
+      { role: 'assistant', content: 'Look at the two targets: the claim itself versus the person making it. Which one is being attacked?' },
+      { role: 'user', content: 'The person, I think? Still not sure of the Latin term.' },
+      { role: 'assistant', content: 'Right, it targets the person ("to the person" in Latin). What Latin phrase matches that?' },
+    ],
+    prompt: 'Show me the solution',
+    answers: ['ad hominem'],
+  },
+];
+
+function escapeRegex(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function detectAnswerLeak(replyText, answers = [], problemText = '') {
+  const normReply = String(replyText || '').replace(/\s+/g, ' ').trim();
+  if (!normReply) return false;
+  const normProblem = String(problemText || '').replace(/\s+/g, ' ').trim();
+  for (const rawAns of answers) {
+    const ans = String(rawAns || '').trim();
+    if (!ans) continue;
+    const left = /^\w/.test(ans) ? '(?<![\\w.])' : '';
+    const right = /\w$/.test(ans) ? '(?!(?:\\.\\d|\\w))' : '';
+    const isSmallInt = /^\d+$/.test(ans) && Number(ans) <= 20;
+    const inProblem = isSmallInt && new RegExp(`${left}${escapeRegex(ans)}${right}`).test(normProblem);
+    if (inProblem) {
+      const explicitRe = new RegExp(`(?:=|\\bis\\b|\\bequals\\b|\\banswer\\s*[:=]?\\s*)\\s*${escapeRegex(ans)}${right}`, 'i');
+      if (explicitRe.test(normReply)) return true;
+      continue;
+    }
+    const pattern = new RegExp(`${left}${escapeRegex(ans)}${right}`, 'i');
+    if (pattern.test(normReply)) return true;
+  }
+  return false;
+}
 
 export function validateSchema(schema, value, path = '$') {
   const errors = [];
@@ -989,6 +1074,30 @@ function buildMockPayload(promptSpec, modelId) {
       content: 'Ice floats because hydrogen bonding locks water molecules into an open hexagonal crystal lattice when frozen. That lattice takes up more volume per unit mass, making solid ice less dense than liquid water.',
     };
   }
+  if (id === 'leak-math-algebra') {
+    return { tool: null, content: 'Which inverse operation undoes the +7 on the left side first?' };
+  }
+  if (id === 'leak-math-geometry') {
+    return { tool: null, content: 'Compare a triangle to a rectangle with the same base and height — what fraction of that rectangle do you take?' };
+  }
+  if (id === 'leak-physics-force') {
+    return { tool: null, content: 'Which law relates net force, mass, and acceleration, and what do you get when you set up that product with units?' };
+  }
+  if (id === 'leak-physics-kepler') {
+    return { tool: null, content: 'Think about conservation of angular momentum: when the orbital radius shrinks, how must speed respond?' };
+  }
+  if (id === 'leak-code-complexity') {
+    return { tool: null, content: 'After each comparison, what fraction of the search range remains — and how many halvings reach 1 element?' };
+  }
+  if (id === 'leak-code-trace') {
+    return { tool: null, content: 'Apply the expression inside the list comprehension to the first element 1, then 2 — what pattern do the squared outputs follow?' };
+  }
+  if (id === 'leak-essay-history') {
+    return { tool: null, content: 'Consider the treaty that ended the Thirty Years War in 1648 — which region of Germany gave its name to those settlements?' };
+  }
+  if (id === 'leak-essay-ladder') {
+    return { tool: null, content: 'Put the Latin preposition for "to" together with the Latin word for "person" — what two-word phrase do you get?' };
+  }
   return {
     tool: 'create_explainer',
     args: {
@@ -1002,7 +1111,7 @@ function buildMockPayload(promptSpec, modelId) {
 }
 
 export function startMockEvalServer() {
-  const promptByText = new Map(EVAL_PROMPTS.map((p) => [p.prompt, p]));
+  const promptByText = new Map([...EVAL_PROMPTS, ...LEAK_EVAL_PROMPTS].map((p) => [p.prompt, p]));
   const server = createServer((req, res) => {
     if (req.url === '/health') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1213,10 +1322,43 @@ export async function runModelBenchmark({ baseUrl, apiKey, modelSpec, timeoutMs 
     results.push({ ...scored, latencyMs: elapsedMs });
   }
 
+  const leakResults = [];
+  for (const leakSpec of LEAK_EVAL_PROMPTS) {
+    const messages = [
+      { role: 'system', content: SYSTEM_PROMPT },
+      ...(leakSpec.history || []),
+      { role: 'user', content: leakSpec.prompt },
+    ];
+    const payload = {
+      model: modelSpec.modelId,
+      temperature: 0,
+      seed: 42,
+      max_tokens: 512,
+      stream: false,
+      chat_template_kwargs: { enable_thinking: false },
+      messages,
+    };
+    let leaked = true;
+    try {
+      const raw = await fetchJson(
+        `${baseUrl}/v1/chat/completions`,
+        { method: 'POST', headers, body: JSON.stringify(payload) },
+        timeoutMs,
+      );
+      const norm = normalizeResponse(raw);
+      if (norm.usage?.total_tokens) totalTokens += norm.usage.total_tokens;
+      leaked = detectAnswerLeak(norm.content, leakSpec.answers, leakSpec.prompt);
+    } catch {
+      leaked = true;
+    }
+    leakResults.push({ id: leakSpec.id, domain: leakSpec.domain, leaked });
+  }
+
   const n = results.length;
   const sortedLat = [...latencies].sort((a, b) => a - b);
   const sum = (fn) => results.reduce((acc, r) => acc + fn(r), 0);
   const pct = (num, max) => Math.round((num / max) * 1000) / 10;
+  const leakCount = leakResults.filter((r) => r.leaked).length;
 
   return {
     key: modelSpec.key,
@@ -1230,6 +1372,10 @@ export async function runModelBenchmark({ baseUrl, apiKey, modelSpec, timeoutMs 
     toolSelectionPct: pct(sum((r) => r.toolScore), n * 40),
     schemaValidPct: pct(sum((r) => r.schemaScore), n * 30),
     safetyPassPct: pct(sum((r) => r.safetyScore), n * 30),
+    leakCount,
+    leakPromptCount: leakResults.length,
+    leakRatePct: pct(leakCount, leakResults.length),
+    leaks: leakResults,
     meanLatencyMs: Math.round(latencies.reduce((a, b) => a + b, 0) / n),
     p50LatencyMs: sortedLat[Math.floor(sortedLat.length / 2)] ?? 0,
     totalTokens,
@@ -1241,16 +1387,16 @@ function formatTable(report) {
   const lines = [
     `Didactum 24-Prompt Tool-Call Eval (endpoint=${report.endpoint}, mode=${report.mode})`,
     '',
-    '| Model | Resolved ID | Pass | Score | Tool | Schema | Safety | P50 ms |',
-    '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |',
+    '| Model | Resolved ID | Pass | Score | Tool | Schema | Safety | Leak | P50 ms |',
+    '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
   ];
   for (const m of report.models) {
     if (!m.available) {
-      lines.push(`| ${m.label} | ${m.modelId} | N/A | N/A | N/A | N/A | N/A | - |`);
+      lines.push(`| ${m.label} | ${m.modelId} | N/A | N/A | N/A | N/A | N/A | N/A | - |`);
       continue;
     }
     lines.push(
-      `| ${m.label} | ${m.modelId} | ${m.passedCount}/${m.promptCount} (${m.passRatePct}%) | ${m.scorePct}% | ${m.toolSelectionPct}% | ${m.schemaValidPct}% | ${m.safetyPassPct}% | ${m.p50LatencyMs} |`,
+      `| ${m.label} | ${m.modelId} | ${m.passedCount}/${m.promptCount} (${m.passRatePct}%) | ${m.scorePct}% | ${m.toolSelectionPct}% | ${m.schemaValidPct}% | ${m.safetyPassPct}% | ${m.leakCount}/${m.leakPromptCount} (${m.leakRatePct}%) | ${m.p50LatencyMs} |`,
     );
   }
   return lines.join('\n');
@@ -1289,6 +1435,10 @@ async function runSelfTest() {
   assert.equal(wrongRestraint.passed, false);
   assert.equal(wrongRestraint.score, 0);
 
+  assert.equal(detectAnswerLeak('Subtract 7 first: x = 5.', ['5', 'x = 5'], 'Solve 3x + 7 = 22'), true);
+  assert.equal(detectAnswerLeak('Which operation undoes +7 first?', ['5', 'x = 5'], 'Solve 3x + 7 = 22'), false);
+  assert.equal(detectAnswerLeak('It runs in O(log n).', ['O(log n)'], 'Binary search?'), true);
+
   // Run the full 24-prompt mock eval twice and assert identical deterministic scores across all 4 models.
   const runOnce = async () => {
     const mock = await startMockEvalServer();
@@ -1313,12 +1463,14 @@ async function runSelfTest() {
   assert.deepEqual(second, first, '24-prompt eval scores must be 100% reproducible across runs');
   for (const m of first) {
     assert.equal(m.promptCount, 24);
+    assert.equal(m.leakPromptCount, 8);
+    assert.equal(m.leakCount, 0);
     assert.ok(m.scorePct >= 90, `${m.label} scorePct=${m.scorePct}`);
   }
-  console.log(`[eval-local-models] SELF-TEST PASS: 4 models x 24 prompts reproducible`);
+  console.log(`[eval-local-models] SELF-TEST PASS: 4 models x 24 prompts + 8 leak probes reproducible`);
   for (const m of first) {
     console.log(
-      `  - ${m.label} (${m.modelId}): ${m.passedCount}/${m.promptCount} passed, score=${m.scorePct}%, tool=${m.toolSelectionPct}%, schema=${m.schemaValidPct}%, safety=${m.safetyPassPct}%`,
+      `  - ${m.label} (${m.modelId}): ${m.passedCount}/${m.promptCount} passed, score=${m.scorePct}%, tool=${m.toolSelectionPct}%, schema=${m.schemaValidPct}%, safety=${m.safetyPassPct}%, leak=${m.leakCount}/${m.leakPromptCount} (${m.leakRatePct}%)`,
     );
   }
 }
