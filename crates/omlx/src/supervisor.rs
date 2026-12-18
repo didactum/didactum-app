@@ -105,12 +105,100 @@ pub enum HealOutcome {
     Failed(String),
 }
 
+/// Cancel signal for an in-flight crash-backoff sleep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackoffCancel {
+    /// External server attached, model switched, or explicit start/stop: abort pending sleep.
+    Abort,
+    /// Turn recovery (`recover()`) needs the server right now: wake pending sleep and launch.
+    Expedite,
+}
+
+struct BackoffControl {
+    cancel_tx: tokio::sync::watch::Sender<Option<BackoffCancel>>,
+    done_tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl std::fmt::Debug for BackoffControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BackoffControl")
+            .field("cancel", &*self.cancel_tx.borrow())
+            .field("done", &*self.done_tx.borrow())
+            .finish()
+    }
+}
+
+impl BackoffControl {
+    fn new() -> Self {
+        let (cancel_tx, _) = tokio::sync::watch::channel(None);
+        let (done_tx, _) = tokio::sync::watch::channel(false);
+        Self { cancel_tx, done_tx }
+    }
+
+    fn signal(&self, kind: BackoffCancel) {
+        self.cancel_tx.send_modify(|current| {
+            // Abort takes precedence over Expedite if both race.
+            if *current != Some(BackoffCancel::Abort) {
+                *current = Some(kind);
+            }
+        });
+    }
+
+    fn cancel_reason(&self) -> Option<BackoffCancel> {
+        *self.cancel_tx.borrow()
+    }
+
+    async fn wait_wake(&self) -> BackoffCancel {
+        let mut rx = self.cancel_tx.subscribe();
+        let reason = match rx.wait_for(|v| v.is_some()).await {
+            Ok(v) => v.unwrap_or(BackoffCancel::Abort),
+            Err(_) => BackoffCancel::Abort,
+        };
+        reason
+    }
+
+    fn mark_done(&self) {
+        let _ = self.done_tx.send(true);
+    }
+
+    async fn wait_done(&self) {
+        let mut rx = self.done_tx.subscribe();
+        let _ = rx.wait_for(|&done| done).await;
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingBackoff {
+    id: u64,
+    generation: u64,
+    control: Arc<BackoffControl>,
+}
+
+struct BackoffGuard<'a> {
+    heal: &'a Mutex<HealTracker>,
+    id: u64,
+    control: Arc<BackoffControl>,
+}
+
+impl Drop for BackoffGuard<'_> {
+    fn drop(&mut self) {
+        let mut tracker = self.heal.lock().unwrap_or_else(PoisonError::into_inner);
+        if tracker.backoff.as_ref().is_some_and(|b| b.id == self.id) {
+            tracker.backoff = None;
+        }
+        drop(tracker);
+        self.control.mark_done();
+    }
+}
+
 /// Recent automatic restarts, for the circuit breaker.
 #[derive(Debug, Default)]
 struct HealTracker {
     recent: VecDeque<Instant>,
     /// The open circuit was already reported, so it is reported once per opening.
     open_reported: bool,
+    next_backoff_id: u64,
+    backoff: Option<PendingBackoff>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -344,6 +432,9 @@ struct State {
     last_error: Option<String>,
     /// Bumped by `stop`, so work started earlier knows to give up.
     generation: u64,
+    /// Bumped when `set_active_model` explicitly switches models, so an in-flight
+    /// `reload_model` does not clobber a newer user choice.
+    model_epoch: u64,
     /// The managed server was launched with `OMLX_TRUST_REMOTE_CODE=1`.
     trusts_remote_code: bool,
     /// When the managed server was spawned, for the uptime of a crash.
@@ -561,6 +652,7 @@ impl OmlxSupervisor {
             }
             state.discovered = Some(server);
         }
+        self.signal_pending_heal_backoff(BackoffCancel::Abort);
         self
     }
 
@@ -844,6 +936,7 @@ impl OmlxSupervisor {
     /// preloading (`loading: true`). Does nothing if already running.
     pub async fn start(&self) -> Result<OmlxStatus> {
         let generation = self.state().generation;
+        self.signal_pending_heal_backoff(BackoffCancel::Abort);
         let _lifecycle = self.inner.lifecycle.lock().await;
         if self.external_url().is_some() {
             let status = self.refresh_health().await;
@@ -1254,6 +1347,8 @@ impl OmlxSupervisor {
         }
         state.discovered = Some(server);
         state.last_error = None;
+        drop(state);
+        self.signal_pending_heal_backoff(BackoffCancel::Abort);
         true
     }
 
@@ -1325,6 +1420,7 @@ impl OmlxSupervisor {
             state.last_error = None;
             state.stopped_by_user = true;
         }
+        self.signal_pending_heal_backoff(BackoffCancel::Abort);
         let result = self.terminate().await;
         // A start in flight sees the new generation; wait until it has cleaned
         // up anything it spawned.
@@ -1443,6 +1539,7 @@ impl OmlxSupervisor {
     /// The offline switch is read at launch, so a running server is restarted.
     pub async fn set_offline_mode(&self, offline: bool) -> Result<OmlxStatus> {
         let generation = self.state().generation;
+        self.signal_pending_heal_backoff(BackoffCancel::Abort);
         let _lifecycle = self.inner.lifecycle.lock().await;
         let restart = {
             let mut state = self.state();
@@ -1537,6 +1634,8 @@ impl OmlxSupervisor {
         if model_id.is_empty() || model_id.chars().any(char::is_control) {
             return Err(OmlxError::InvalidInput("invalid model id".into()));
         }
+        self.state().model_epoch += 1;
+        self.signal_pending_heal_backoff(BackoffCancel::Abort);
         for attempt in 0..2 {
             // An external server is always asked: it may not have been probed yet.
             let external = self.external_url().is_some();
@@ -1922,11 +2021,66 @@ impl OmlxSupervisor {
         }
     }
 
+    fn signal_pending_heal_backoff(&self, kind: BackoffCancel) {
+        let control = self
+            .inner
+            .heal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .backoff
+            .as_ref()
+            .map(|b| Arc::clone(&b.control));
+        if let Some(control) = control {
+            control.signal(kind);
+        }
+    }
+
+    fn aborted_heal_outcome(&self, generation: u64) -> HealOutcome {
+        let state = self.state();
+        if state.discovered.is_some() {
+            HealOutcome::NotManaged
+        } else if state.stopped_by_user || state.generation != generation {
+            HealOutcome::UserStopped
+        } else {
+            HealOutcome::Healthy
+        }
+    }
+
+    async fn wait_for_pending_backoff(&self, pending: PendingBackoff, expedite: bool) -> HealOutcome {
+        if expedite {
+            pending.control.signal(BackoffCancel::Expedite);
+        }
+        pending.control.wait_done().await;
+        self.reap();
+        if let Some(url) = self.configured_external_url() {
+            return self.reattach_external(&url).await;
+        }
+        let state = self.state();
+        if state.discovered.is_some() {
+            HealOutcome::NotManaged
+        } else if state.stopped_by_user || state.generation != pending.generation {
+            HealOutcome::UserStopped
+        } else if state.process.is_some() || self.inner.lifecycle.try_lock().is_err() {
+            HealOutcome::Healthy
+        } else {
+            HealOutcome::Failed(
+                state
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| "oMLX did not come back after an automatic restart".into()),
+            )
+        }
+    }
+
     /// Restart a managed server that crashed, or re-attach a configured external one that
     /// came back. Never touches a server the user stopped, never downloads, and in Strict
     /// Offline Mode contacts nothing but loopback. Restarts go through the circuit breaker
     /// of [`HealPolicy`]; each one, and each opening of the circuit, is reported as a fault.
     pub async fn heal_if_crashed(&self) -> HealOutcome {
+        self.heal_if_crashed_inner(false).await
+    }
+
+    async fn heal_if_crashed_inner(&self, expedite: bool) -> HealOutcome {
         self.reap();
         if let Some(url) = self.configured_external_url() {
             return self.reattach_external(&url).await;
@@ -1948,57 +2102,222 @@ impl OmlxSupervisor {
             }
             state.generation
         };
-        let _recovery = self.inner.recovery.lock().await;
-        {
-            let state = self.state();
-            if state.stopped_by_user || state.generation != generation {
-                return HealOutcome::UserStopped;
-            }
-            if state.process.is_some() {
-                return HealOutcome::Healthy;
-            }
+        let existing = {
+            self.inner
+                .heal
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .backoff
+                .as_ref()
+                .filter(|b| b.generation == generation)
+                .cloned()
+        };
+        if let Some(pending) = existing {
+            return self.wait_for_pending_backoff(pending, expedite).await;
         }
-        // The crash leaves `active_model` intact; the relaunch may re-pick a default over it.
-        let prev_active = self.state().active_model.clone();
 
-        let admission = self
-            .inner
-            .heal
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .admit(Instant::now(), &self.heal_policy);
-        let (attempt, delay) = match admission {
-            Admission::Restart { attempt, delay } => (attempt, delay),
-            Admission::Open { newly, restarts } => {
-                if newly {
-                    tracing::warn!(restarts, "oMLX keeps crashing; automatic restarts paused");
-                    self.report(OmlxFault::HealCircuitOpen { restarts });
+        enum NextStep<'a> {
+            Done(HealOutcome),
+            LaunchNow {
+                _recovery: tokio::sync::MutexGuard<'a, ()>,
+                attempt: u32,
+                model_epoch: u64,
+                prev_active: Option<String>,
+            },
+            SleepThenLaunch {
+                attempt: u32,
+                delay: Duration,
+                model_epoch: u64,
+                prev_active: Option<String>,
+                control: Arc<BackoffControl>,
+                guard: BackoffGuard<'a>,
+            },
+        }
+
+        let step = {
+            let _recovery = self.inner.recovery.lock().await;
+            let pending = self
+                .inner
+                .heal
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .backoff
+                .as_ref()
+                .filter(|b| b.generation == generation)
+                .cloned();
+            if let Some(pending) = pending {
+                drop(_recovery);
+                return self.wait_for_pending_backoff(pending, expedite).await;
+            }
+            let pre = {
+                let state = self.state();
+                if state.discovered.is_some() {
+                    Some(HealOutcome::NotManaged)
+                } else if state.stopped_by_user || state.generation != generation {
+                    Some(HealOutcome::UserStopped)
+                } else if state.process.is_some() {
+                    Some(HealOutcome::Healthy)
+                } else {
+                    None
                 }
-                return HealOutcome::CircuitOpen;
+            };
+            if let Some(outcome) = pre {
+                NextStep::Done(outcome)
+            } else {
+                // The crash leaves `active_model` intact; the relaunch may re-pick a default over it.
+                let (model_epoch, prev_active) = {
+                    let state = self.state();
+                    (state.model_epoch, state.active_model.clone())
+                };
+                let mut tracker = self
+                    .inner
+                    .heal
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                match tracker.admit(Instant::now(), &self.heal_policy) {
+                    Admission::Open { newly, restarts } => {
+                        drop(tracker);
+                        drop(_recovery);
+                        if newly {
+                            tracing::warn!(
+                                restarts,
+                                "oMLX keeps crashing; automatic restarts paused"
+                            );
+                            self.report(OmlxFault::HealCircuitOpen { restarts });
+                        }
+                        NextStep::Done(HealOutcome::CircuitOpen)
+                    }
+                    Admission::Restart { attempt, delay } if delay.is_zero() => {
+                        drop(tracker);
+                        NextStep::LaunchNow {
+                            _recovery,
+                            attempt,
+                            model_epoch,
+                            prev_active,
+                        }
+                    }
+                    Admission::Restart { attempt, delay } => {
+                        tracker.next_backoff_id = tracker.next_backoff_id.wrapping_add(1);
+                        let id = tracker.next_backoff_id;
+                        let control = Arc::new(BackoffControl::new());
+                        tracker.backoff = Some(PendingBackoff {
+                            id,
+                            generation,
+                            control: Arc::clone(&control),
+                        });
+                        let guard = BackoffGuard {
+                            heal: &self.inner.heal,
+                            id,
+                            control: Arc::clone(&control),
+                        };
+                        drop(tracker);
+                        drop(_recovery);
+                        NextStep::SleepThenLaunch {
+                            attempt,
+                            delay,
+                            model_epoch,
+                            prev_active,
+                            control,
+                            guard,
+                        }
+                    }
+                }
             }
         };
-        tracing::warn!(
-            attempt,
-            delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
-            "oMLX crashed; restarting it"
-        );
-        tokio::time::sleep(delay).await;
 
-        let _lifecycle = self.inner.lifecycle.lock().await;
-        self.reap();
-        {
-            let state = self.state();
-            if state.stopped_by_user || state.generation != generation {
-                return HealOutcome::UserStopped;
+        let (attempt, model_epoch, prev_active, launch_result) = match step {
+            NextStep::Done(outcome) => return outcome,
+            NextStep::LaunchNow {
+                _recovery,
+                attempt,
+                model_epoch,
+                prev_active,
+            } => {
+                let _lifecycle = self.inner.lifecycle.lock().await;
+                self.reap();
+                {
+                    let state = self.state();
+                    if state.discovered.is_some() {
+                        return HealOutcome::NotManaged;
+                    }
+                    if state.stopped_by_user || state.generation != generation {
+                        return HealOutcome::UserStopped;
+                    }
+                    if state.process.is_some() {
+                        return HealOutcome::Healthy;
+                    }
+                }
+                let res = self.launch(generation).await;
+                drop(_lifecycle);
+                drop(_recovery);
+                (attempt, model_epoch, prev_active, res)
             }
-            if state.process.is_some() {
-                return HealOutcome::Healthy;
+            NextStep::SleepThenLaunch {
+                attempt,
+                delay,
+                model_epoch,
+                prev_active,
+                control,
+                guard,
+            } => {
+                tracing::warn!(
+                    attempt,
+                    delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                    "oMLX crashed; restarting it"
+                );
+                let wake_reason = tokio::select! {
+                    biased;
+                    reason = control.wait_wake() => Some(reason),
+                    () = tokio::time::sleep(delay) => None,
+                };
+                if wake_reason == Some(BackoffCancel::Abort) {
+                    drop(guard);
+                    return self.aborted_heal_outcome(generation);
+                }
+                let _recovery = self.inner.recovery.lock().await;
+                if control.cancel_reason() == Some(BackoffCancel::Abort) {
+                    drop(_recovery);
+                    drop(guard);
+                    return self.aborted_heal_outcome(generation);
+                }
+                let _lifecycle = self.inner.lifecycle.lock().await;
+                self.reap();
+                {
+                    let state = self.state();
+                    if state.discovered.is_some() {
+                        drop(state);
+                        drop(_lifecycle);
+                        drop(_recovery);
+                        drop(guard);
+                        return HealOutcome::NotManaged;
+                    }
+                    if state.stopped_by_user || state.generation != generation {
+                        drop(state);
+                        drop(_lifecycle);
+                        drop(_recovery);
+                        drop(guard);
+                        return HealOutcome::UserStopped;
+                    }
+                    if state.process.is_some() {
+                        drop(state);
+                        drop(_lifecycle);
+                        drop(_recovery);
+                        drop(guard);
+                        return HealOutcome::Healthy;
+                    }
+                }
+                let res = self.launch(generation).await;
+                drop(_lifecycle);
+                drop(_recovery);
+                drop(guard);
+                (attempt, model_epoch, prev_active, res)
             }
-        }
-        match self.launch(generation).await {
+        };
+
+        match launch_result {
             Ok(()) => {
-                self.reload_model(generation, prev_active).await;
                 self.report(OmlxFault::SelfHealed { attempt });
+                self.reload_model(generation, model_epoch, prev_active).await;
                 HealOutcome::Healed { attempt }
             }
             Err(error) => {
@@ -2016,10 +2335,16 @@ impl OmlxSupervisor {
 
     /// Load `model` into the running server and make it active again, so a restart does not
     /// leave the learner's weights cold. Best effort: a failure is logged, not raised.
-    async fn reload_model(&self, generation: u64, model: Option<String>) {
+    async fn reload_model(&self, generation: u64, model_epoch: u64, model: Option<String>) {
         let Some(model) = model.filter(|m| !m.trim().is_empty()) else {
             return;
         };
+        {
+            let state = self.state();
+            if state.generation != generation || state.model_epoch != model_epoch {
+                return;
+            }
+        }
         let Some(server) = self.server() else {
             return;
         };
@@ -2030,7 +2355,7 @@ impl OmlxSupervisor {
         {
             Ok((200, _)) => {
                 let mut state = self.state();
-                if state.generation == generation {
+                if state.generation == generation && state.model_epoch == model_epoch {
                     state.active_model = Some(model.clone());
                     if !state.loaded_models.iter().any(|m| m == &model) {
                         state.loaded_models.push(model);
@@ -2072,16 +2397,19 @@ impl OmlxSupervisor {
                 return Ok(false);
             }
         }
-        let _recovery = self.inner.recovery.lock().await;
-        if self.status().running {
-            return Ok(false);
-        }
-        let (generation, prev) = {
-            let state = self.state();
-            (state.generation, state.active_model.clone())
+        let (generation, model_epoch, prev) = {
+            let _recovery = self.inner.recovery.lock().await;
+            if self.status().running {
+                return Ok(false);
+            }
+            let (generation, model_epoch, prev) = {
+                let state = self.state();
+                (state.generation, state.model_epoch, state.active_model.clone())
+            };
+            self.start().await?;
+            (generation, model_epoch, prev)
         };
-        self.start().await?;
-        self.reload_model(generation, prev).await;
+        self.reload_model(generation, model_epoch, prev).await;
         Ok(true)
     }
 
@@ -2150,10 +2478,11 @@ impl OmlxSupervisor {
 
     /// Bring a server up if none is, after any start or reload already under way.
     async fn recover(&self) {
+        self.signal_pending_heal_backoff(BackoffCancel::Expedite);
         drop(self.inner.recovery.lock().await);
         drop(self.inner.lifecycle.lock().await);
         // A crash goes through the circuit breaker; only a never-started server starts afresh.
-        if self.heal_if_crashed().await == HealOutcome::NotManaged {
+        if self.heal_if_crashed_inner(true).await == HealOutcome::NotManaged {
             if let Err(error) = self.ensure_started().await {
                 tracing::warn!(%error, "could not start oMLX for a turn");
             }

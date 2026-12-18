@@ -4364,32 +4364,41 @@ fn derive_conversation_title(user_text: &str) -> Option<String> {
 
 /* ---------------- Tauri IPC command wrappers ---------------- */
 
+async fn dispatch_gated(
+    gate: &crate::state::AppStateGate,
+    cmd: &str,
+    args: Value,
+) -> Result<Value, ApiError> {
+    let state = gate.wait().await?;
+    dispatch_command(&state, cmd, args).await
+}
+
 #[tauri::command]
 pub async fn didactum_invoke(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     cmd: String,
     args: Option<Value>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(&state, &cmd, args.unwrap_or_else(|| json!({}))).await
+    dispatch_gated(&state, &cmd, args.unwrap_or_else(|| json!({}))).await
 }
 
 #[tauri::command]
 pub async fn get_app_info(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     probe_slugs: Option<Vec<String>>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(&state, "get_app_info", json!({ "probeSlugs": probe_slugs })).await
+    dispatch_gated(&state, "get_app_info", json!({ "probeSlugs": probe_slugs })).await
 }
 
 #[tauri::command]
-pub async fn get_settings(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "get_settings", json!({})).await
+pub async fn get_settings(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "get_settings", json!({})).await
 }
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)] // Tauri maps each setting to its own argument.
 pub async fn update_settings(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     theme: Option<String>,
     skin: Option<String>,
     offline_mode: Option<bool>,
@@ -4428,75 +4437,75 @@ pub async fn update_settings(
     if let Some(v) = onboarding_completed {
         map.insert("onboardingCompleted".to_string(), Value::Bool(v));
     }
-    dispatch_command(&state, "update_settings", Value::Object(map)).await
+    dispatch_gated(&state, "update_settings", Value::Object(map)).await
 }
 
 #[tauri::command]
-pub async fn omlx_status(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "omlx_status", json!({})).await
+pub async fn omlx_status(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "omlx_status", json!({})).await
 }
 
 #[tauri::command]
-pub async fn omlx_models(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "omlx_models", json!({})).await
+pub async fn omlx_models(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "omlx_models", json!({})).await
 }
 
 #[tauri::command]
 pub async fn omlx_install(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     method: Option<String>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(&state, "omlx_install", json!({ "method": method })).await
+    dispatch_gated(&state, "omlx_install", json!({ "method": method })).await
 }
 
 #[tauri::command]
-pub async fn omlx_start(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "omlx_start", json!({})).await
+pub async fn omlx_start(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "omlx_start", json!({})).await
 }
 
 #[tauri::command]
-pub async fn omlx_stop(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "omlx_stop", json!({})).await
+pub async fn omlx_stop(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "omlx_stop", json!({})).await
 }
 
 #[tauri::command]
 pub async fn omlx_download_model(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     repo_id: String,
 ) -> Result<Value, ApiError> {
-    dispatch_command(&state, "omlx_download_model", json!({ "repoId": repo_id })).await
+    dispatch_gated(&state, "omlx_download_model", json!({ "repoId": repo_id })).await
 }
 
 #[tauri::command]
 pub async fn omlx_import_local_model(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     path: String,
 ) -> Result<Value, ApiError> {
-    dispatch_command(&state, "omlx_import_local_model", json!({ "path": path })).await
+    dispatch_gated(&state, "omlx_import_local_model", json!({ "path": path })).await
 }
 
 #[tauri::command]
 pub async fn omlx_set_offline_mode(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     offline: bool,
 ) -> Result<Value, ApiError> {
-    dispatch_command(&state, "omlx_set_offline_mode", json!({ "offline": offline })).await
+    dispatch_gated(&state, "omlx_set_offline_mode", json!({ "offline": offline })).await
 }
 
 #[tauri::command]
 pub async fn omlx_set_api_key(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     api_key: Option<String>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(&state, "omlx_set_api_key", json!({ "apiKey": api_key })).await
+    dispatch_gated(&state, "omlx_set_api_key", json!({ "apiKey": api_key })).await
 }
 
 #[tauri::command]
 pub async fn omlx_set_active_model(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     model_id: String,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "omlx_set_active_model",
         json!({ "modelId": model_id }),
@@ -4505,28 +4514,28 @@ pub async fn omlx_set_active_model(
 }
 
 #[tauri::command]
-pub async fn agy_status(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "agy_status", json!({})).await
+pub async fn agy_status(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "agy_status", json!({})).await
 }
 
 #[tauri::command]
-pub async fn agy_refresh_models(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "agy_refresh_models", json!({})).await
+pub async fn agy_refresh_models(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "agy_refresh_models", json!({})).await
 }
 
 #[tauri::command]
-pub async fn claude_status(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "claude_status", json!({})).await
+pub async fn claude_status(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "claude_status", json!({})).await
 }
 
 #[tauri::command]
-pub async fn engines_status(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "engines_status", json!({})).await
+pub async fn engines_status(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "engines_status", json!({})).await
 }
 
 #[tauri::command]
 pub async fn set_inference_selection(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     provider: String,
     omlx_model: Option<String>,
     agy_model: Option<String>,
@@ -4534,7 +4543,7 @@ pub async fn set_inference_selection(
     claude_model: Option<String>,
     claude_effort: Option<String>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "set_inference_selection",
         json!({
@@ -4550,25 +4559,26 @@ pub async fn set_inference_selection(
 }
 
 #[tauri::command]
-pub async fn app_update_status(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "app_update_status", json!({})).await
+pub async fn app_update_status(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "app_update_status", json!({})).await
 }
 
 #[tauri::command]
-pub async fn app_update_check(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "app_update_check", json!({})).await
+pub async fn app_update_check(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "app_update_check", json!({})).await
 }
 
 #[tauri::command]
-pub async fn app_update_stage(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "app_update_stage", json!({})).await
+pub async fn app_update_stage(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "app_update_stage", json!({})).await
 }
 
 #[tauri::command]
 pub async fn app_update_apply(
     app: tauri::AppHandle,
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
 ) -> Result<Value, ApiError> {
+    let state = state.wait().await?;
     let result = dispatch_command(&state, "app_update_apply", json!({})).await?;
     if result.get("relaunching").and_then(Value::as_bool) == Some(true) {
         // The relaunch helper waits for this process to be gone before it starts the new build.
@@ -4582,67 +4592,67 @@ pub async fn app_update_apply(
 
 #[tauri::command]
 pub async fn app_update_open_installer(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(&state, "app_update_open_installer", json!({})).await
+    dispatch_gated(&state, "app_update_open_installer", json!({})).await
 }
 
 #[tauri::command]
-pub async fn app_hot_boot_ok(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "app_hot_boot_ok", json!({})).await
+pub async fn app_hot_boot_ok(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "app_hot_boot_ok", json!({})).await
 }
 
 #[tauri::command]
 pub async fn app_hot_boot_failed(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     reason: Option<String>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(&state, "app_hot_boot_failed", json!({ "reason": reason })).await
+    dispatch_gated(&state, "app_hot_boot_failed", json!({ "reason": reason })).await
 }
 
 #[tauri::command]
-pub async fn app_update_resume(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "app_update_resume", json!({})).await
+pub async fn app_update_resume(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "app_update_resume", json!({})).await
 }
 
 #[tauri::command]
 pub async fn app_update_set_source(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     source: Option<String>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(&state, "app_update_set_source", json!({ "source": source })).await
+    dispatch_gated(&state, "app_update_set_source", json!({ "source": source })).await
 }
 
 #[tauri::command]
 pub async fn app_update_set_channel(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     channel: String,
 ) -> Result<Value, ApiError> {
-    dispatch_command(&state, "app_update_set_channel", json!({ "channel": channel })).await
+    dispatch_gated(&state, "app_update_set_channel", json!({ "channel": channel })).await
 }
 
 #[tauri::command]
-pub async fn omlx_check_update(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "omlx_check_update", json!({})).await
+pub async fn omlx_check_update(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "omlx_check_update", json!({})).await
 }
 
 #[tauri::command]
-pub async fn omlx_update(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "omlx_update", json!({})).await
+pub async fn omlx_update(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "omlx_update", json!({})).await
 }
 
 #[tauri::command]
-pub async fn kiosk_status(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "kiosk_status", json!({})).await
+pub async fn kiosk_status(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "kiosk_status", json!({})).await
 }
 
 #[tauri::command]
 pub async fn kiosk_set_password(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     current_password: Option<String>,
     new_password: String,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "kiosk_set_password",
         json!({ "currentPassword": current_password, "newPassword": new_password }),
@@ -4652,11 +4662,11 @@ pub async fn kiosk_set_password(
 
 #[tauri::command]
 pub async fn kiosk_set_auto_enter(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     password: String,
     auto_enter: bool,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "kiosk_set_auto_enter",
         json!({ "password": password, "autoEnter": auto_enter }),
@@ -4666,11 +4676,11 @@ pub async fn kiosk_set_auto_enter(
 
 #[tauri::command]
 pub async fn kiosk_enable(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     password: Option<String>,
     auto_enter: Option<bool>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "kiosk_enable",
         json!({ "password": password, "autoEnter": auto_enter }),
@@ -4680,11 +4690,11 @@ pub async fn kiosk_enable(
 
 #[tauri::command]
 pub async fn kiosk_disable(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     secret: Option<String>,
     password: Option<String>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "kiosk_disable",
         json!({ "secret": secret, "password": password }),
@@ -4693,14 +4703,14 @@ pub async fn kiosk_disable(
 }
 
 #[tauri::command]
-pub async fn get_learner_profile(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "get_learner_profile", json!({})).await
+pub async fn get_learner_profile(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "get_learner_profile", json!({})).await
 }
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn update_learner_profile(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     who: Option<String>,
     location: Option<String>,
     use_case: Option<String>,
@@ -4712,7 +4722,7 @@ pub async fn update_learner_profile(
     language: Option<String>,
     configured: Option<bool>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "update_learner_profile",
         json!({
@@ -4732,18 +4742,18 @@ pub async fn update_learner_profile(
 }
 
 #[tauri::command]
-pub async fn profiles_list(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "profiles_list", json!({})).await
+pub async fn profiles_list(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "profiles_list", json!({})).await
 }
 
 #[tauri::command]
 pub async fn profiles_create(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     name: String,
     color: Option<String>,
     switch_to: Option<bool>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "profiles_create",
         json!({ "name": name, "color": color, "switchTo": switch_to }),
@@ -4752,39 +4762,39 @@ pub async fn profiles_create(
 }
 
 #[tauri::command]
-pub async fn profiles_switch(state: State<'_, Arc<AppState>>, id: String) -> Result<Value, ApiError> {
-    dispatch_command(&state, "profiles_switch", json!({ "id": id })).await
+pub async fn profiles_switch(state: State<'_, crate::state::AppStateGate>, id: String) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "profiles_switch", json!({ "id": id })).await
 }
 
 #[tauri::command]
 pub async fn profiles_rename(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     id: String,
     name: Option<String>,
     color: Option<String>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(&state, "profiles_rename", json!({ "id": id, "name": name, "color": color }))
+    dispatch_gated(&state, "profiles_rename", json!({ "id": id, "name": name, "color": color }))
         .await
 }
 
 #[tauri::command]
-pub async fn profiles_delete(state: State<'_, Arc<AppState>>, id: String) -> Result<Value, ApiError> {
-    dispatch_command(&state, "profiles_delete", json!({ "id": id })).await
+pub async fn profiles_delete(state: State<'_, crate::state::AppStateGate>, id: String) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "profiles_delete", json!({ "id": id })).await
 }
 
 #[tauri::command]
-pub async fn list_subjects_tree(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "list_subjects_tree", json!({})).await
+pub async fn list_subjects_tree(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "list_subjects_tree", json!({})).await
 }
 
 #[tauri::command]
 pub async fn upsert_subject(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     name: String,
     color: Option<String>,
     icon: Option<String>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "upsert_subject",
         json!({ "name": name, "color": color, "icon": icon }),
@@ -4794,11 +4804,11 @@ pub async fn upsert_subject(
 
 #[tauri::command]
 pub async fn upsert_topic(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     subject_id: String,
     name: String,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "upsert_topic",
         json!({ "subjectId": subject_id, "name": name }),
@@ -4808,51 +4818,51 @@ pub async fn upsert_topic(
 
 #[tauri::command]
 pub async fn delete_subject(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     id: String,
 ) -> Result<Value, ApiError> {
-    dispatch_command(&state, "delete_subject", json!({ "id": id })).await
+    dispatch_gated(&state, "delete_subject", json!({ "id": id })).await
 }
 
 #[tauri::command]
 pub async fn delete_topic(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     id: String,
 ) -> Result<Value, ApiError> {
-    dispatch_command(&state, "delete_topic", json!({ "id": id })).await
+    dispatch_gated(&state, "delete_topic", json!({ "id": id })).await
 }
 
 #[tauri::command]
-pub async fn syllabus_list(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "syllabus_list", json!({})).await
+pub async fn syllabus_list(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "syllabus_list", json!({})).await
 }
 
 #[tauri::command]
-pub async fn get_syllabus_coverage(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "get_syllabus_coverage", json!({})).await
+pub async fn get_syllabus_coverage(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "get_syllabus_coverage", json!({})).await
 }
 
 #[tauri::command]
-pub async fn syllabus_get_active(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "syllabus_get_active", json!({})).await
+pub async fn syllabus_get_active(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "syllabus_get_active", json!({})).await
 }
 
 #[tauri::command]
 pub async fn syllabus_set_active(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     id: Option<String>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(&state, "syllabus_set_active", json!({ "id": id })).await
+    dispatch_gated(&state, "syllabus_set_active", json!({ "id": id })).await
 }
 
 #[tauri::command]
 pub async fn syllabus_import_text(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     text: String,
     name: Option<String>,
     activate: Option<bool>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "syllabus_import_text",
         json!({ "text": text, "name": name, "activate": activate }),
@@ -4862,14 +4872,14 @@ pub async fn syllabus_import_text(
 
 #[tauri::command]
 pub async fn syllabus_import_file(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     filename: String,
     mime_type: Option<String>,
     data_base64: String,
     name: Option<String>,
     activate: Option<bool>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "syllabus_import_file",
         json!({
@@ -4884,50 +4894,50 @@ pub async fn syllabus_import_file(
 }
 
 #[tauri::command]
-pub async fn syllabus_delete(state: State<'_, Arc<AppState>>, id: String) -> Result<Value, ApiError> {
-    dispatch_command(&state, "syllabus_delete", json!({ "id": id })).await
+pub async fn syllabus_delete(state: State<'_, crate::state::AppStateGate>, id: String) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "syllabus_delete", json!({ "id": id })).await
 }
 
 #[tauri::command]
 pub async fn reclassify_uncategorized_explainers(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(&state, "reclassify_uncategorized_explainers", json!({})).await
+    dispatch_gated(&state, "reclassify_uncategorized_explainers", json!({})).await
 }
 
 #[tauri::command]
 pub async fn reclassify_undo(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     batch_id: Option<String>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(&state, "reclassify_undo", json!({ "batchId": batch_id })).await
+    dispatch_gated(&state, "reclassify_undo", json!({ "batchId": batch_id })).await
 }
 
 #[tauri::command]
 pub async fn list_explainers(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     query: Option<Value>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(&state, "list_explainers", json!({ "query": query })).await
+    dispatch_gated(&state, "list_explainers", json!({ "query": query })).await
 }
 
 #[tauri::command]
 pub async fn get_explainer(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     id_or_slug: String,
 ) -> Result<Value, ApiError> {
-    dispatch_command(&state, "get_explainer", json!({ "idOrSlug": id_or_slug })).await
+    dispatch_gated(&state, "get_explainer", json!({ "idOrSlug": id_or_slug })).await
 }
 
 #[tauri::command]
 pub async fn open_explainer_showing(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     id_or_slug: String,
     version: Option<i64>,
     theme: Option<String>,
     skin: Option<String>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "open_explainer_showing",
         json!({ "idOrSlug": id_or_slug, "version": version, "theme": theme, "skin": skin }),
@@ -4938,7 +4948,7 @@ pub async fn open_explainer_showing(
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn organize_explainer(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     explainer_id: String,
     subject: Option<Value>,
     topic: Option<Value>,
@@ -4967,15 +4977,15 @@ pub async fn organize_explainer(
     if let Some(v) = pinned {
         map.insert("pinned".to_string(), Value::Bool(v));
     }
-    dispatch_command(&state, "organize_explainer", Value::Object(map)).await
+    dispatch_gated(&state, "organize_explainer", Value::Object(map)).await
 }
 
 #[tauri::command]
 pub async fn delete_explainer(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     explainer_id: String,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "delete_explainer",
         json!({ "explainerId": explainer_id }),
@@ -4985,31 +4995,31 @@ pub async fn delete_explainer(
 
 #[tauri::command]
 pub async fn list_concept_graph(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     subject: Option<String>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(&state, "list_concept_graph", json!({ "subject": subject })).await
+    dispatch_gated(&state, "list_concept_graph", json!({ "subject": subject })).await
 }
 
 #[tauri::command]
-pub async fn list_retrievability(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "list_retrievability", json!({})).await
+pub async fn list_retrievability(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "list_retrievability", json!({})).await
 }
 
 #[tauri::command]
 pub async fn weakest_prerequisite(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     explainer_id: String,
 ) -> Result<Value, ApiError> {
-    dispatch_command(&state, "weakest_prerequisite", json!({ "explainerId": explainer_id })).await
+    dispatch_gated(&state, "weakest_prerequisite", json!({ "explainerId": explainer_id })).await
 }
 
 #[tauri::command]
 pub async fn list_open_misconceptions(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     explainer_id: Option<String>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "list_open_misconceptions",
         json!({ "explainerId": explainer_id }),
@@ -5019,12 +5029,12 @@ pub async fn list_open_misconceptions(
 
 #[tauri::command]
 pub async fn forge_trap_exam(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     explainer_id: Option<String>,
     count: Option<usize>,
     seed: Option<u64>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "forge_trap_exam",
         json!({ "explainerId": explainer_id, "count": count, "seed": seed }),
@@ -5034,22 +5044,22 @@ pub async fn forge_trap_exam(
 
 #[tauri::command]
 pub async fn resolve_misconception(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     id: String,
 ) -> Result<Value, ApiError> {
-    dispatch_command(&state, "resolve_misconception", json!({ "id": id })).await
+    dispatch_gated(&state, "resolve_misconception", json!({ "id": id })).await
 }
 
 #[tauri::command]
 pub async fn forge_subject_exam(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     subject_slug: Option<String>,
     topic_id: Option<String>,
     explainer_id: Option<String>,
     count: Option<usize>,
     seed: Option<u64>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "forge_subject_exam",
         json!({
@@ -5065,13 +5075,13 @@ pub async fn forge_subject_exam(
 
 #[tauri::command]
 pub async fn submit_subject_exam(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     subject_slug: Option<String>,
     topic_id: Option<String>,
     explainer_id: Option<String>,
     answers: Value,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "submit_subject_exam",
         json!({
@@ -5086,10 +5096,10 @@ pub async fn submit_subject_exam(
 
 #[tauri::command]
 pub async fn export_explainer_html(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     explainer_id: String,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "export_explainer_html",
         json!({ "explainerId": explainer_id }),
@@ -5099,19 +5109,19 @@ pub async fn export_explainer_html(
 
 #[tauri::command]
 pub async fn search_library(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     query: Value,
 ) -> Result<Value, ApiError> {
-    dispatch_command(&state, "search_library", json!({ "query": query })).await
+    dispatch_gated(&state, "search_library", json!({ "query": query })).await
 }
 
 #[tauri::command]
 pub async fn explainer_store_patch(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     explainer_id: String,
     changes: Value,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "explainer_store_patch",
         json!({ "explainerId": explainer_id, "changes": changes }),
@@ -5121,12 +5131,12 @@ pub async fn explainer_store_patch(
 
 #[tauri::command]
 pub async fn explainer_action(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     explainer_id: String,
     name: String,
     payload: Value,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "explainer_action",
         json!({ "explainerId": explainer_id, "name": name, "payload": payload }),
@@ -5136,13 +5146,13 @@ pub async fn explainer_action(
 
 #[tauri::command]
 pub async fn list_due_flashcards(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     subject_slug: Option<String>,
     topic_id: Option<String>,
     explainer_id: Option<String>,
     limit: Option<usize>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "list_due_flashcards",
         json!({
@@ -5157,13 +5167,13 @@ pub async fn list_due_flashcards(
 
 #[tauri::command]
 pub async fn list_practice_candidates(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     subject_slug: Option<String>,
     topic_id: Option<String>,
     explainer_id: Option<String>,
     limit: Option<usize>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "list_practice_candidates",
         json!({
@@ -5178,11 +5188,11 @@ pub async fn list_practice_candidates(
 
 #[tauri::command]
 pub async fn rate_flashcard(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     card_id: String,
     rating: Value,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "rate_flashcard",
         json!({ "cardId": card_id, "rating": rating }),
@@ -5192,10 +5202,10 @@ pub async fn rate_flashcard(
 
 #[tauri::command]
 pub async fn undo_flashcard_rating(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     snapshot: Value,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "undo_flashcard_rating",
         json!({ "snapshot": snapshot }),
@@ -5204,22 +5214,22 @@ pub async fn undo_flashcard_rating(
 }
 
 #[tauri::command]
-pub async fn get_study_stats(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "get_study_stats", json!({})).await
+pub async fn get_study_stats(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "get_study_stats", json!({})).await
 }
 
 #[tauri::command]
-pub async fn list_conversations(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "list_conversations", json!({})).await
+pub async fn list_conversations(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "list_conversations", json!({})).await
 }
 
 #[tauri::command]
 pub async fn create_conversation(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     title: Option<String>,
     subject_id: Option<String>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "create_conversation",
         json!({ "title": title, "subjectId": subject_id }),
@@ -5229,18 +5239,18 @@ pub async fn create_conversation(
 
 #[tauri::command]
 pub async fn delete_conversation(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     id: String,
 ) -> Result<Value, ApiError> {
-    dispatch_command(&state, "delete_conversation", json!({ "id": id })).await
+    dispatch_gated(&state, "delete_conversation", json!({ "id": id })).await
 }
 
 #[tauri::command]
 pub async fn list_messages(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     conversation_id: String,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "list_messages",
         json!({ "conversationId": conversation_id }),
@@ -5250,13 +5260,13 @@ pub async fn list_messages(
 
 #[tauri::command]
 pub async fn upload_attachment(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     conversation_id: Option<String>,
     filename: String,
     mime_type: String,
     data_base64: String,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "upload_attachment",
         json!({
@@ -5271,10 +5281,10 @@ pub async fn upload_attachment(
 
 #[tauri::command]
 pub async fn open_attachment_showing(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     attachment_id: String,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "open_attachment_showing",
         json!({ "attachmentId": attachment_id }),
@@ -5284,13 +5294,13 @@ pub async fn open_attachment_showing(
 
 #[tauri::command]
 pub async fn telemetry_record_explainer(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     explainer_kind: String,
     render_ms: Option<f64>,
     kit_fault_kind: Option<String>,
     locale: Option<String>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "telemetry_record_explainer",
         json!({
@@ -5305,12 +5315,12 @@ pub async fn telemetry_record_explainer(
 
 #[tauri::command]
 pub async fn telemetry_report_frontend_error(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     category: Option<String>,
     summary: String,
     stack_frame: Option<String>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "telemetry_report_frontend_error",
         json!({ "category": category, "summary": summary, "stackFrame": stack_frame }),
@@ -5320,11 +5330,11 @@ pub async fn telemetry_report_frontend_error(
 
 #[tauri::command]
 pub async fn ingest_airdrop_file(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     path: String,
     conversation_id: Option<String>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "ingest_airdrop_file",
         json!({ "path": path, "conversationId": conversation_id }),
@@ -5336,8 +5346,9 @@ pub async fn ingest_airdrop_file(
 #[tauri::command]
 pub async fn share_app_via_airdrop(
     app: tauri::AppHandle,
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
 ) -> Result<Value, ApiError> {
+    let state = state.wait().await?;
     #[cfg(target_os = "macos")]
     {
         if state.kiosk.is_active() && !state.kiosk.allow_airdrop() {
@@ -5379,7 +5390,7 @@ pub async fn share_app_via_airdrop(
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn send_chat_message(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     conversation_id: String,
     content: String,
     attachment_ids: Option<Vec<String>>,
@@ -5389,7 +5400,7 @@ pub async fn send_chat_message(
     stage_focus: Option<String>,
     source_page: Option<Value>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "send_chat_message",
         json!({
@@ -5408,10 +5419,10 @@ pub async fn send_chat_message(
 
 #[tauri::command]
 pub async fn stop_chat_generation(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     conversation_id: String,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "stop_chat_generation",
         json!({ "conversationId": conversation_id }),
@@ -5420,30 +5431,30 @@ pub async fn stop_chat_generation(
 }
 
 #[tauri::command]
-pub async fn cast_status(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_status", json!({})).await
+pub async fn cast_status(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "cast_status", json!({})).await
 }
 
 #[tauri::command]
 pub async fn cast_start(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     port: Option<u16>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_start", json!({ "port": port })).await
+    dispatch_gated(&state, "cast_start", json!({ "port": port })).await
 }
 
 #[tauri::command]
-pub async fn cast_stop(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_stop", json!({})).await
+pub async fn cast_stop(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "cast_stop", json!({})).await
 }
 
 #[tauri::command]
 pub async fn cast_set_sight_enabled(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     enabled: bool,
     capture_interval_secs: Option<u64>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "cast_set_sight_enabled",
         json!({ "enabled": enabled, "captureIntervalSecs": capture_interval_secs }),
@@ -5452,40 +5463,40 @@ pub async fn cast_set_sight_enabled(
 }
 
 #[tauri::command]
-pub async fn cast_latest_frame(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_latest_frame", json!({})).await
+pub async fn cast_latest_frame(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "cast_latest_frame", json!({})).await
 }
 
 #[tauri::command]
-pub async fn cast_list_snapshots(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_list_snapshots", json!({})).await
+pub async fn cast_list_snapshots(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "cast_list_snapshots", json!({})).await
 }
 
 #[tauri::command]
 pub async fn cast_get_snapshot(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     id: String,
 ) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_get_snapshot", json!({ "id": id })).await
+    dispatch_gated(&state, "cast_get_snapshot", json!({ "id": id })).await
 }
 
 #[tauri::command]
-pub async fn cast_capture_now(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_capture_now", json!({})).await
+pub async fn cast_capture_now(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "cast_capture_now", json!({})).await
 }
 
 #[tauri::command]
-pub async fn cast_clear_snapshots(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_clear_snapshots", json!({})).await
+pub async fn cast_clear_snapshots(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "cast_clear_snapshots", json!({})).await
 }
 
 #[tauri::command]
 pub async fn cast_prepare_deck_context(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     max_count: Option<usize>,
     instruction: Option<String>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "cast_prepare_deck_context",
         json!({ "maxCount": max_count, "instruction": instruction }),
@@ -5495,11 +5506,11 @@ pub async fn cast_prepare_deck_context(
 
 #[tauri::command]
 pub async fn cast_build_deck(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     conversation_id: Option<String>,
     instruction: Option<String>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "cast_build_deck",
         json!({ "conversationId": conversation_id, "instruction": instruction }),
@@ -5508,25 +5519,25 @@ pub async fn cast_build_deck(
 }
 
 #[tauri::command]
-pub async fn cast_reset_trusted_devices(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_reset_trusted_devices", json!({})).await
+pub async fn cast_reset_trusted_devices(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "cast_reset_trusted_devices", json!({})).await
 }
 
 #[tauri::command]
 pub async fn cast_set_airplay_policy(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     policy: String,
 ) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_set_airplay_policy", json!({ "policy": policy })).await
+    dispatch_gated(&state, "cast_set_airplay_policy", json!({ "policy": policy })).await
 }
 
 #[tauri::command]
 pub async fn cast_update_deck_state(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     deck_state: Option<crate::cast::DeckState>,
     explainer_id: Option<String>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "cast_update_deck_state",
         json!({ "deckState": deck_state, "explainerId": explainer_id }),
@@ -5536,13 +5547,13 @@ pub async fn cast_update_deck_state(
 
 #[tauri::command]
 pub async fn cast_share_lesson(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     explainer_id: String,
     version: Option<i64>,
     deck_state: Option<crate::cast::DeckState>,
     refresh: Option<bool>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "cast_share_lesson",
         json!({ "explainerId": explainer_id, "version": version, "deckState": deck_state, "refresh": refresh }),
@@ -5552,50 +5563,50 @@ pub async fn cast_share_lesson(
 
 #[tauri::command]
 pub async fn cast_unshare_lesson(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     explainer_id: String,
 ) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_unshare_lesson", json!({ "explainerId": explainer_id })).await
+    dispatch_gated(&state, "cast_unshare_lesson", json!({ "explainerId": explainer_id })).await
 }
 
 #[tauri::command]
-pub async fn cast_sight_status(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_sight_status", json!({})).await
+pub async fn cast_sight_status(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "cast_sight_status", json!({})).await
 }
 
 #[tauri::command]
 pub async fn cast_sight_pause(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     paused: bool,
 ) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_sight_pause", json!({ "paused": paused })).await
+    dispatch_gated(&state, "cast_sight_pause", json!({ "paused": paused })).await
 }
 
 #[tauri::command]
-pub async fn cast_sight_analyze_now(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_sight_analyze_now", json!({})).await
+pub async fn cast_sight_analyze_now(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "cast_sight_analyze_now", json!({})).await
 }
 
 #[tauri::command]
-pub async fn cast_sight_dismiss(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_sight_dismiss", json!({})).await
+pub async fn cast_sight_dismiss(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "cast_sight_dismiss", json!({})).await
 }
 
 #[tauri::command]
-pub async fn cast_sight_clear(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_sight_clear", json!({})).await
+pub async fn cast_sight_clear(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "cast_sight_clear", json!({})).await
 }
 
 #[tauri::command]
 pub async fn cast_sight_transcript(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     text: String,
     source: Option<String>,
     is_final: Option<bool>,
     started_at_ms: Option<i64>,
     ended_at_ms: Option<i64>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "cast_sight_transcript",
         json!({
@@ -5610,62 +5621,62 @@ pub async fn cast_sight_transcript(
 }
 
 #[tauri::command]
-pub async fn cast_speech_status(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_speech_status", json!({})).await
+pub async fn cast_speech_status(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "cast_speech_status", json!({})).await
 }
 
 #[tauri::command]
 pub async fn speak_text(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     text: String,
     lang: Option<String>,
     rate: Option<f64>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(&state, "speak_text", json!({ "text": text, "lang": lang, "rate": rate })).await
+    dispatch_gated(&state, "speak_text", json!({ "text": text, "lang": lang, "rate": rate })).await
 }
 
 #[tauri::command]
-pub async fn speak_stop(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "speak_stop", json!({})).await
+pub async fn speak_stop(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "speak_stop", json!({})).await
 }
 
 #[tauri::command]
 pub async fn voice_dictation_start(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     lang: Option<String>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(&state, "voice_dictation_start", json!({ "lang": lang })).await
+    dispatch_gated(&state, "voice_dictation_start", json!({ "lang": lang })).await
 }
 
 #[tauri::command]
-pub async fn voice_dictation_stop(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "voice_dictation_stop", json!({})).await
+pub async fn voice_dictation_stop(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "voice_dictation_stop", json!({})).await
 }
 
 #[tauri::command]
-pub async fn voice_dictation_poll(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "voice_dictation_poll", json!({})).await
+pub async fn voice_dictation_poll(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "voice_dictation_poll", json!({})).await
 }
 
 #[tauri::command]
-pub async fn cast_discover_peers(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_discover_peers", json!({})).await
+pub async fn cast_discover_peers(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "cast_discover_peers", json!({})).await
 }
 
 #[tauri::command]
-pub async fn cast_send_status(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_send_status", json!({})).await
+pub async fn cast_send_status(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "cast_send_status", json!({})).await
 }
 
 #[tauri::command]
 pub async fn cast_send_start(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     url: String,
     target_name: Option<String>,
     pin: Option<String>,
     source: Option<String>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "cast_send_start",
         json!({
@@ -5679,24 +5690,24 @@ pub async fn cast_send_start(
 }
 
 #[tauri::command]
-pub async fn cast_send_stop(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_send_stop", json!({})).await
+pub async fn cast_send_stop(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "cast_send_stop", json!({})).await
 }
 
 #[tauri::command]
 pub async fn open_privacy_settings(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     pane: Option<String>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(&state, "open_privacy_settings", json!({ "pane": pane })).await
+    dispatch_gated(&state, "open_privacy_settings", json!({ "pane": pane })).await
 }
 
 #[tauri::command]
 pub async fn phone_drop_start(
-    state: State<'_, Arc<AppState>>,
+    state: State<'_, crate::state::AppStateGate>,
     conversation_id: Option<String>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(
+    dispatch_gated(
         &state,
         "phone_drop_start",
         json!({ "conversationId": conversation_id }),
@@ -5705,8 +5716,8 @@ pub async fn phone_drop_start(
 }
 
 #[tauri::command]
-pub async fn phone_drop_stop(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "phone_drop_stop", json!({})).await
+pub async fn phone_drop_stop(state: State<'_, crate::state::AppStateGate>) -> Result<Value, ApiError> {
+    dispatch_gated(&state, "phone_drop_stop", json!({})).await
 }
 
 #[cfg(test)]
