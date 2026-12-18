@@ -304,6 +304,8 @@ pub struct AttachmentRecord {
     pub storage_path: String,
     pub extracted_text: Option<String>,
     pub page_count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_app: Option<String>,
     pub created_at: i64,
 }
 

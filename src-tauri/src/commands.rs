@@ -174,6 +174,9 @@ pub async fn dispatch_command(
         "create_conversation" => cmd_create_conversation(state, args),
         "delete_conversation" => cmd_delete_conversation(state, args),
         "list_messages" => cmd_list_messages(state, args),
+        "list_attachments" => cmd_list_attachments(state, args),
+        "list_pending_arrivals" => cmd_list_pending_arrivals(state),
+        "draft_flashcards_from_attachment" => cmd_draft_flashcards_from_attachment(state, args),
         "upload_attachment" => cmd_upload_attachment(state, args).await,
         "open_attachment_showing" => cmd_open_attachment_showing(state, args).await,
         "phone_drop_start" => cmd_phone_drop_start(state, args).await,
@@ -316,6 +319,7 @@ async fn cmd_get_app_info(state: &Arc<AppState>, args: &Value) -> Result<Value, 
         "kioskStatus": state.kiosk.status(&state.machine_db)?,
         "learnerProfile": load_learner_profile(&db),
         "profiles": state.list_profiles(),
+        "pendingArrivals": pending_arrival_payloads(state),
     }))
 }
 
@@ -2691,32 +2695,160 @@ async fn cmd_upload_attachment(state: &Arc<AppState>, args: Value) -> Result<Val
     store_attachment(state, conversation_id, safe_filename, mime_type, raw_bytes).await
 }
 
-/// Attaches a file the AirDrop watcher (or "Open with Didactum") announced, read straight from
-/// disk: no base64 round-trip through the WebView, and no lock shared with a running turn.
+fn pending_arrival_payloads(state: &Arc<AppState>) -> Vec<Value> {
+    state
+        .airdrop
+        .pending_service_announcements()
+        .into_iter()
+        .map(|received| received.event().payload())
+        .collect()
+}
+
+fn cmd_list_pending_arrivals(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    Ok(Value::Array(pending_arrival_payloads(state)))
+}
+
+fn cmd_list_attachments(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok());
+    let list = state.db().list_attachments(limit)?;
+    to_json(list)
+}
+
+/// Builds an offline flashcard deck + SM-2 cards directly from a stored source attachment.
+/// Requires zero network access so macOS Services flashcards work completely offline.
+fn cmd_draft_flashcards_from_attachment(
+    state: &Arc<AppState>,
+    args: Value,
+) -> Result<Value, ApiError> {
+    let attachment_id = req_str(&args, "attachmentId")?;
+    let db = state.db();
+    let blobs = state.blobs();
+    let record = db.get_attachment(attachment_id)?;
+
+    let passage = match record.extracted_text.clone() {
+        Some(text) if !text.trim().is_empty() => text,
+        _ => {
+            let (blob_id, fname) = record
+                .storage_path
+                .strip_prefix("attachments/")
+                .and_then(|rest| rest.split_once('/'))
+                .ok_or_else(|| ApiError::not_found("That source is no longer stored."))?;
+            let blob = blobs
+                .read_attachment(blob_id, fname)
+                .map_err(content_error_to_api)?;
+            String::from_utf8(blob.bytes).map_err(|_| {
+                ApiError::bad_request("That source has no readable text for flashcards.")
+            })?
+        }
+    };
+
+    let cards = tutor::tools::draft_flashcards_from_passage(&passage, record.source_app.as_deref());
+    if cards.is_empty() {
+        return Err(ApiError::bad_request(
+            "That source has no readable text for flashcards.",
+        ));
+    }
+
+    let title = opt_str(&args, "title")
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            tutor::tools::draft_flashcard_deck_title(&passage, record.source_app.as_deref())
+        });
+    let locale = state.showings.locale();
+    let raw_html = tutor::compile_flashcards_html(&title, &cards, locale);
+    let sanitized = tutor::sanitize_explainer_html(&raw_html);
+
+    let mut tags = vec!["flashcards".to_string()];
+    if let Some(app) = record.source_app.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        tags.push(app.to_string());
+    }
+    let summary = match record.source_app.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(app) => format!("{} flashcards drafted from {app}.", cards.len()),
+        None => format!("{} flashcards drafted from source.", cards.len()),
+    };
+
+    let detail = state.persist_new_lesson(
+        &db,
+        &blobs,
+        db::CreateExplainerInput {
+            title: title.clone(),
+            slug: None,
+            kind: ExplainerKind::Flashcards,
+            difficulty: Difficulty::Intermediate,
+            summary,
+            subject: None,
+            topic: None,
+            tags,
+            pinned: false,
+            html_body: sanitized.html,
+            version_note: Some("Flashcard draft from source".to_string()),
+            state: None,
+            store: None,
+        },
+        "flashcard deck HTML",
+    )
+    .map_err(ApiError::internal)?;
+
+    let new_cards: Vec<db::NewFlashcard> = cards
+        .iter()
+        .map(|c| db::NewFlashcard {
+            front: c.front.clone(),
+            back: c.back.clone(),
+            hint: c.hint.clone(),
+        })
+        .collect();
+    let inserted = db.add_flashcards(&detail.summary.id, new_cards)?;
+
+    state.emit(AppEvent::library_changed(
+        Some(detail.summary.id.clone()),
+        Some(detail.summary.slug.clone()),
+        Some(detail.summary.current_version),
+    ));
+
+    Ok(json!({
+        "explainerId": detail.summary.id,
+        "slug": detail.summary.slug,
+        "title": detail.summary.title,
+        "cardCount": inserted.len(),
+    }))
+}
+
+/// Attaches a file the AirDrop watcher (or "Open with Didactum", or macOS Services) announced,
+/// read straight from disk: no base64 round-trip through the WebView, and no lock shared with a running turn.
 async fn cmd_ingest_airdrop_file(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let conversation_id = opt_str(&args, "conversationId").map(str::to_string);
     let path = std::path::PathBuf::from(req_str(&args, "path")?);
-    let received = state.airdrop.get(&path).ok_or_else(|| {
-        ApiError::new(
-            ErrorCode::Forbidden,
-            "Only files Didactum announced as received can be studied this way.",
-        )
-    })?;
-
-    let source = received.path.clone();
-    let bytes = tokio::task::spawn_blocking(move || {
-        crate::airdrop::classify(&source)?;
-        std::fs::read(&source).map_err(|e| format!("{}: {e}", source.display()))
-    })
-    .await
-    .map_err(|e| ApiError::internal(format!("AirDrop read task failed: {e}")))?
-    .map_err(ApiError::bad_request)?;
+    let inbox = Arc::clone(&state.airdrop);
+    let path_for_read = path.clone();
+    let (received, bytes) = tokio::task::spawn_blocking(move || inbox.read_for_ingest(&path_for_read))
+        .await
+        .map_err(|e| ApiError::internal(format!("AirDrop read task failed: {e}")))?
+        .map_err(|message| {
+            if message.starts_with("Only files Didactum announced") {
+                ApiError::new(ErrorCode::Forbidden, message)
+            } else {
+                ApiError::bad_request(message)
+            }
+        })?;
 
     let filename = sanitize_filename(&received.filename)?;
     let mime_type = protocol::constants::files::mime_type(&filename)
         .unwrap_or("application/octet-stream")
         .to_string();
-    store_attachment(state, conversation_id, filename, mime_type, bytes).await
+    let record = store_attachment_record_with_source(
+        state,
+        conversation_id,
+        filename,
+        mime_type,
+        bytes,
+        received.source_app,
+    )
+    .await?;
+    state.airdrop.mark_ingested(&path);
+    to_json(record)
 }
 
 /// Writes the blob, extracts its text and images off the async threads, and records it.
@@ -2739,6 +2871,25 @@ pub(crate) async fn store_attachment_record(
     safe_filename: String,
     mime_type: String,
     raw_bytes: Vec<u8>,
+) -> Result<protocol::AttachmentRecord, ApiError> {
+    store_attachment_record_with_source(
+        state,
+        conversation_id,
+        safe_filename,
+        mime_type,
+        raw_bytes,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn store_attachment_record_with_source(
+    state: &Arc<AppState>,
+    conversation_id: Option<String>,
+    safe_filename: String,
+    mime_type: String,
+    raw_bytes: Vec<u8>,
+    source_app: Option<String>,
 ) -> Result<protocol::AttachmentRecord, ApiError> {
     let blob_id = uuid::Uuid::new_v4().to_string();
     let blobs = state.blobs();
@@ -2774,6 +2925,7 @@ pub(crate) async fn store_attachment_record(
         storage_path,
         extracted_text: processed.extracted_text,
         page_count: processed.page_count,
+        source_app,
     })?;
 
     // A PDF read in full keeps its page text for the Stage, so opening it parses nothing again.
@@ -3315,6 +3467,25 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
     }
     if let Some(note) = diagnostic_note(opt_str(&args, "diagnostic")) {
         turn_user_text = format!("{note}\n\n{turn_user_text}");
+    }
+    let service_guided = args
+        .get("serviceGuided")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || user_message
+            .attachments
+            .iter()
+            .any(|att| att.source_app.is_some());
+    if service_guided {
+        let source_label = user_message
+            .attachments
+            .iter()
+            .find_map(|att| att.source_app.as_deref())
+            .unwrap_or("the learner's selection");
+        let guided_note = format!(
+            "[GUIDED STUDY MODE ({source_label}): Guide the learner step by step through this passage or problem with one focused question or small hint. NEVER hand over the exact problem answer, final numeric result, or completed solution directly.]"
+        );
+        turn_user_text = format!("{guided_note}\n\n{turn_user_text}");
     }
     let effective_explainer_id = active_explainer_id.or_else(|| conv.active_explainer_id.clone());
     let active_explainer = effective_explainer_id
@@ -4786,6 +4957,7 @@ mod tests {
                 storage_path: format!("attachments/{blob_id}/missing-{idx}.png"),
                 extracted_text: Some(format!("OCR text {idx}")),
                 page_count: None,
+                source_app: None,
                 created_at: 1,
             });
         }
