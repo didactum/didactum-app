@@ -210,6 +210,7 @@ mod tests {
         }
         dock.refresh(&db, en);
         assert_eq!(last(&seen).badge.as_deref(), Some("1"));
+        assert_eq!(last(&seen).review_title.as_deref(), Some("Review 1 due"));
         db.rate_flashcard(&ids[0], FlashcardRating::Good).expect("rate");
         dock.refresh(&db, en);
         assert_eq!(last(&seen).badge, None);
@@ -227,6 +228,14 @@ mod tests {
     #[test]
     fn dock_badge_refreshes_after_library_profile_and_language_events() {
         assert!(event_changes_dock(&AppEvent::library_changed(None, None, None)));
+        let learner = protocol::types::ProfileSummary {
+            id: "p2".into(),
+            name: "Second".into(),
+            color: "#000000".into(),
+            created_at: 1,
+            last_used_at: 1,
+        };
+        assert!(event_changes_dock(&AppEvent::ProfileSwitched(learner)));
         assert!(event_changes_dock(&AppEvent::LanguageChanged(LOCALES[1])));
         assert!(!event_changes_dock(&AppEvent::Resync));
     }
