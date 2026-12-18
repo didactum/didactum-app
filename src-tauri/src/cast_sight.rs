@@ -2597,4 +2597,84 @@ mod omlx_fallback_tests {
 
         srv.abort();
     }
+
+    #[tokio::test]
+    async fn recap_recorder_take_and_save_recap_now_run_off_mutexes_and_tokio_worker() {
+        let dir = std::env::temp_dir().join(format!(
+            "didactum-recap-offload-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = broadcast::channel(16);
+        let receiver = Arc::new(CastReceiver::new(dir.join("cast_snapshots"), tx.clone()));
+        let jpeg = vec![
+            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x01, 0xE0, 0x02, 0x80, 0x01, 0x01, 0x11,
+            0x00, 0xFF, 0xD9,
+        ];
+        receiver
+            .ingest_frame("Test iPad", Some("image/jpeg"), jpeg)
+            .expect("ingest");
+
+        let engine = Arc::new(CastSightEngine::new(Arc::clone(&receiver), tx));
+        let caller_thread = std::thread::current().id();
+        let saved_done = Arc::new(Notify::new());
+        let saved_count = Arc::new(AtomicUsize::new(0));
+
+        struct ProbeAnalyzer {
+            engine: Weak<CastSightEngine>,
+            receiver: Arc<CastReceiver>,
+            caller_thread: std::thread::ThreadId,
+            done: Arc<Notify>,
+            count: Arc<AtomicUsize>,
+        }
+
+        impl SightAnalyzer for ProbeAnalyzer {
+            fn analyze<'a>(
+                &'a self,
+                _req: SightAnalysisRequest,
+                _cancel: CancelToken,
+            ) -> BoxFuture<'a, Result<SightAnalysisOutput, SightAnalyzeError>> {
+                Box::pin(async { Err(SightAnalyzeError::Cancelled) })
+            }
+
+            fn persist_recap(&self, recap: &CastRecap) -> Result<(), String> {
+                assert_ne!(
+                    std::thread::current().id(),
+                    self.caller_thread,
+                    "save_recap_now must persist off the Tokio worker thread"
+                );
+                let eng = self.engine.upgrade().expect("engine alive");
+                assert!(
+                    eng.recorder.recapped.try_lock().is_ok(),
+                    "recapped mutex must not be held during persist_recap"
+                );
+                assert!(
+                    eng.sensory.try_lock().is_ok(),
+                    "sensory mutex must not be held during persist_recap"
+                );
+                assert_eq!(self.receiver.list_snapshots().len(), 1);
+                assert_eq!(recap.snapshots.len(), 1);
+                self.count.fetch_add(1, Ordering::SeqCst);
+                self.done.notify_one();
+                Ok(())
+            }
+        }
+
+        let probe = Arc::new(ProbeAnalyzer {
+            engine: Arc::downgrade(&engine),
+            receiver: Arc::clone(&receiver),
+            caller_thread,
+            done: Arc::clone(&saved_done),
+            count: Arc::clone(&saved_count),
+        });
+        *engine.analyzer.lock().unwrap_or_else(PoisonError::into_inner) = Some(probe);
+
+        engine.save_recap_now();
+        tokio::time::timeout(Duration::from_secs(2), saved_done.notified())
+            .await
+            .expect("save_recap_now must complete off-thread");
+        assert_eq!(saved_count.load(Ordering::SeqCst), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -3454,7 +3454,7 @@ async fn run_http_server_with_limit(
     active_sse_clients: Arc<AtomicUsize>,
     max_connections: usize,
 ) {
-    let permits = Arc::new(Semaphore::new(max_connections));
+    let http_permits = Arc::new(Semaphore::new(max_connections));
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -3468,7 +3468,7 @@ async fn run_http_server_with_limit(
                         if *shutdown_rx.borrow() {
                             break;
                         }
-                        let Ok(permit) = permits.clone().try_acquire_owned() else {
+                        let Ok(permit) = http_permits.clone().try_acquire_owned() else {
                             tracing::warn!("cast HTTP server is at its connection limit");
                             continue;
                         };
@@ -4346,7 +4346,7 @@ async fn run_loopback_server_with_limit(
     active_tasks: Arc<ConnectionTaskRegistry>,
     max_connections: usize,
 ) {
-    let permits = Arc::new(Semaphore::new(max_connections));
+    let loopback_permits = Arc::new(Semaphore::new(max_connections));
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -4363,7 +4363,7 @@ async fn run_loopback_server_with_limit(
                         if !peer.ip().is_loopback() {
                             continue;
                         }
-                        let Ok(permit) = permits.clone().try_acquire_owned() else {
+                        let Ok(permit) = loopback_permits.clone().try_acquire_owned() else {
                             tracing::warn!("cast loopback server is at its connection limit");
                             continue;
                         };
@@ -6829,5 +6829,175 @@ mod tests {
         );
         assert_eq!(specs.len(), 1);
         assert!(specs[0].iter().any(|a| a == &format!("ip={sample_ip}")));
+    }
+
+    #[tokio::test]
+    async fn http_and_loopback_servers_enforce_connection_semaphore_cap() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        assert_eq!(MAX_CONNECTIONS, 128);
+        let dir = std::env::temp_dir().join(format!(
+            "didactum-cast-sem-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = broadcast::channel(16);
+        let receiver = Arc::new(CastReceiver::with_tls_dir(
+            dir.join("cast_snapshots"),
+            dir.join("cast_tls"),
+            tx,
+        ));
+
+        // 1. Cap HTTP server at 2 concurrent connections.
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_port = http_listener.local_addr().unwrap().port();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (_sse_tx, sse_rx) = watch::channel(false);
+        let http_tasks = Arc::new(ConnectionTaskRegistry::new());
+        let http_task = tokio::spawn(run_http_server_with_limit(
+            http_listener,
+            Arc::clone(&receiver),
+            shutdown_rx.clone(),
+            sse_rx,
+            Arc::clone(&http_tasks),
+            Arc::new(AtomicUsize::new(0)),
+            2,
+        ));
+
+        let h1 = TcpStream::connect(("127.0.0.1", http_port)).await.unwrap();
+        let h2 = TcpStream::connect(("127.0.0.1", http_port)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let mut h3 = TcpStream::connect(("127.0.0.1", http_port)).await.unwrap();
+        h3.write_all(b"GET /api/cast/info HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut rejected_buf = Vec::new();
+        let _ = timeout(Duration::from_secs(1), h3.read_to_end(&mut rejected_buf))
+            .await
+            .expect("capped HTTP connection must close promptly");
+        assert!(
+            rejected_buf.is_empty(),
+            "3rd HTTP connection past Semaphore limit must be dropped, got: {}",
+            String::from_utf8_lossy(&rejected_buf)
+        );
+
+        drop(h1);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let (code, _) = raw_http_get(http_port, "/api/cast/info").await;
+        assert_eq!(code, 200);
+        drop(h2);
+
+        // 2. Cap Loopback server at 2 concurrent connections.
+        let lb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lb_port = lb_listener.local_addr().unwrap().port();
+        let lb_tasks = Arc::new(ConnectionTaskRegistry::new());
+        let lb_task = tokio::spawn(run_loopback_server_with_limit(
+            lb_listener,
+            lb_port,
+            Arc::clone(&receiver),
+            shutdown_rx,
+            Arc::clone(&lb_tasks),
+            2,
+        ));
+
+        let l1 = TcpStream::connect(("127.0.0.1", lb_port)).await.unwrap();
+        let l2 = TcpStream::connect(("127.0.0.1", lb_port)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let mut l3 = TcpStream::connect(("127.0.0.1", lb_port)).await.unwrap();
+        let req = format!(
+            "GET /loopback/tok/frame.jpg HTTP/1.1\r\nHost: 127.0.0.1:{lb_port}\r\nConnection: close\r\n\r\n"
+        );
+        l3.write_all(req.as_bytes()).await.unwrap();
+        let mut lb_rejected = Vec::new();
+        let _ = timeout(Duration::from_secs(1), l3.read_to_end(&mut lb_rejected))
+            .await
+            .expect("capped loopback connection must close promptly");
+        assert!(
+            lb_rejected.is_empty(),
+            "3rd loopback connection past Semaphore limit must be dropped, got: {}",
+            String::from_utf8_lossy(&lb_rejected)
+        );
+
+        drop(l1);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let (lb_code, _) = raw_http_get(lb_port, "/loopback/tok/frame.jpg").await;
+        assert_eq!(lb_code, 401);
+        drop(l2);
+
+        let _ = shutdown_tx.send(true);
+        let _ = http_task.await;
+        let _ = lb_task.await;
+        http_tasks.abort_all_and_drain().await;
+        lb_tasks.abort_all_and_drain().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn async_ingest_capture_get_clear_and_generation_guard() {
+        let dir = std::env::temp_dir().join(format!(
+            "didactum-cast-async-io-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let snap_dir = dir.join("cast_snapshots");
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        let orphan = snap_dir.join("orphan-leftover.jpg");
+        std::fs::write(&orphan, b"stale").unwrap();
+
+        let (tx, _rx) = broadcast::channel(16);
+        let receiver = Arc::new(CastReceiver::with_tls_dir(
+            snap_dir.clone(),
+            dir.join("cast_tls"),
+            tx,
+        ));
+
+        let st = receiver.start(Some(0)).await.expect("start cast");
+        assert!(!orphan.exists(), "start() must sweep orphan snapshots off-lock");
+
+        let jpeg = minimal_jpeg();
+        let ev = receiver
+            .ingest_frame_async("Chromebook", Some("image/jpeg"), jpeg.clone())
+            .await
+            .expect("ingest_frame_async");
+        assert!(ev.captured_new_snapshot);
+        assert_eq!(ev.captured_count, 1);
+
+        let forced = receiver.capture_now_async().await.expect("capture_now_async");
+        let (fetched, bytes) = receiver
+            .get_snapshot_async(&forced.id)
+            .await
+            .expect("get_snapshot_async");
+        assert_eq!(fetched.id, forced.id);
+        assert_eq!(bytes, jpeg);
+
+        let loopback_port: u16 = st
+            .loopback_base_url
+            .as_deref()
+            .and_then(|u| u.strip_prefix("http://127.0.0.1:"))
+            .and_then(|p| p.parse().ok())
+            .expect("loopback port");
+        let token = st.stream_token.clone().expect("stream token");
+        let (lb_code, lb_bytes) = raw_http_get_bytes(
+            loopback_port,
+            &format!("/loopback/{token}/snap/{}", forced.id),
+        )
+        .await;
+        assert_eq!(lb_code, 200);
+        assert_eq!(lb_bytes, jpeg);
+
+        // Stale write prepared before clear_snapshots_async must not leak into cleared ring.
+        let (pending, s_score, s_tile) = receiver.prepare_capture_now_locked().unwrap();
+        let cleared = receiver.clear_snapshots_async().await;
+        assert_eq!(cleared.snapshot_count, 0);
+        write_snapshot_file(&pending).unwrap();
+        let stale_path = receiver
+            .commit_capture_now_locked(pending, s_score, s_tile)
+            .expect_err("stale generation write must be rejected after clear_snapshots_async");
+        remove_snapshot_files(vec![stale_path]);
+        assert!(receiver.list_snapshots().is_empty());
+
+        receiver.stop().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

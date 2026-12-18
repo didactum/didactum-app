@@ -489,4 +489,63 @@ mod tests {
         state.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn phone_drop_enforces_connection_semaphore_cap() {
+        assert_eq!(MAX_CONNECTIONS, 128);
+        let tmp = std::env::temp_dir().join(format!("didactum-pdrop-sem-{}", uuid::Uuid::new_v4()));
+        let state = Arc::new(
+            AppState::init(AppStateConfig {
+                data_dir: tmp.clone(),
+                extra_app_origins: Vec::new(),
+                external_omlx_url: None,
+                external_omlx_api_key: None,
+                omlx_binary_override: None,
+            })
+            .await
+            .expect("init state"),
+        );
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = "tok-cap-test".to_string();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let task = tokio::spawn(run_phone_drop_accept_loop(
+            listener,
+            token.clone(),
+            Arc::clone(&state),
+            None,
+            shutdown_rx,
+            2,
+        ));
+
+        let c1 = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+        let c2 = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let req = format!("GET /d/{token} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        let mut c3 = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+        c3.write_all(req.as_bytes()).await.unwrap();
+        let mut rejected = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(1), c3.read_to_end(&mut rejected))
+            .await
+            .expect("capped phone-drop connection must close promptly");
+        assert!(
+            rejected.is_empty(),
+            "3rd phone-drop connection past Semaphore limit must be dropped, got: {}",
+            String::from_utf8_lossy(&rejected)
+        );
+
+        drop(c1);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let ok = http_raw(port, req.as_bytes()).await;
+        assert!(ok.starts_with("HTTP/1.1 200 OK"), "unexpected: {ok}");
+
+        drop(c2);
+        let _ = shutdown_tx.send(());
+        let _ = task.await;
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
