@@ -753,4 +753,11 @@ export const zhHans: Messages = {
   'stage.shareMissedConcepts': '测验薄弱点',
   'stage.addressGap': '补充讲解',
   'stage.addressGapPrompt': '观看《{title}》的同学标记了理解难点（{details}）。请用更清晰的解释和示例修订对应幻灯片，并保存为新版本。',
+  'stage.actions': '课程操作',
+  'stage.linkDeepDive': '深入：{title}',
+  'stage.footer': '关联概念与下一步',
+  'stage.quizScore': '测验：{percent}%',
+  'stage.quizScoreCount': '{correct}/{total} ({percent}%)',
+  'stage.quizRepairPrompt': '为《{title}》中 {topics} 生成一节简短的补习课。每个要点从头讲起，最后附一个测验。',
+  'stage.quizNextPrompt': '我以 {percent}% 完成了《{title}》的测验。请给我更深入的延伸练习或下一步建议。',
 };

@@ -755,4 +755,11 @@ export const ru: Messages = {
   'stage.shareMissedConcepts': 'Пробелы в тесте',
   'stage.addressGap': 'Устранить пробел',
   'stage.addressGapPrompt': 'Слушатели урока «{title}» отметили непонятные места ({details}). Доработай нужный слайд более ясным объяснением и примером и сохрани новую версию.',
+  'stage.actions': 'Действия с уроком',
+  'stage.linkDeepDive': 'Углубление: {title}',
+  'stage.footer': 'Связанные темы и следующие шаги',
+  'stage.quizScore': 'Тест: {percent}%',
+  'stage.quizScoreCount': '{correct}/{total} ({percent}%)',
+  'stage.quizRepairPrompt': 'Составь короткий урок для исправления по теме «{title}» с упором на {topics}. Объясни каждую тему с нуля и закончи тестом.',
+  'stage.quizNextPrompt': 'Я прошёл тест по теме «{title}» с результатом {percent}%. Дай более глубокое продолжение или следующий шаг.',
 };

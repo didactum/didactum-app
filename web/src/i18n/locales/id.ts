@@ -753,4 +753,11 @@ export const id: Messages = {
   'stage.shareMissedConcepts': 'Celah kuis',
   'stage.addressGap': 'Atasi celah',
   'stage.addressGapPrompt': 'Peserta yang menyimak “{title}” menandai bagian yang belum jelas ({details}). Perbaiki slide tersebut dengan penjelasan dan contoh yang lebih jelas, lalu simpan versi baru.',
+  'stage.actions': 'Tindakan pelajaran',
+  'stage.linkDeepDive': 'Pendalaman: {title}',
+  'stage.footer': 'Konsep terkait dan langkah berikutnya',
+  'stage.quizScore': 'Kuis: {percent}%',
+  'stage.quizScoreCount': '{correct}/{total} ({percent}%)',
+  'stage.quizRepairPrompt': 'Buat pelajaran perbaikan singkat untuk “{title}” yang berfokus pada {topics}. Jelaskan masing-masing dari awal dan akhiri dengan kuis.',
+  'stage.quizNextPrompt': 'Saya menyelesaikan kuis “{title}” dengan skor {percent}%. Berikan lanjutan yang lebih mendalam atau langkah berikutnya.',
 };

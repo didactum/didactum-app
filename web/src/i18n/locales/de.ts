@@ -753,4 +753,11 @@ export const de: Messages = {
   'stage.shareMissedConcepts': 'Quiz-Lücken',
   'stage.addressGap': 'Lücke schließen',
   'stage.addressGapPrompt': 'Mitlernende bei „{title}“ haben Verständnislücken gemeldet ({details}). Überarbeite die unklare Folie mit einer klareren Erklärung und einem Beispiel und speichere eine neue Version.',
+  'stage.actions': 'Lektionsaktionen',
+  'stage.linkDeepDive': 'Vertiefung: {title}',
+  'stage.footer': 'Verknüpfte Konzepte und nächste Schritte',
+  'stage.quizScore': 'Quiz: {percent}%',
+  'stage.quizScoreCount': '{correct}/{total} ({percent}%)',
+  'stage.quizRepairPrompt': 'Erstelle mir eine kurze Reparatur-Lektion zu „{title}“ mit Fokus auf {topics}. Erkläre jedes Thema von Grund auf und schließe mit einem Quiz ab.',
+  'stage.quizNextPrompt': 'Ich habe das Quiz zu „{title}“ mit {percent}% abgeschlossen. Gib mir eine vertiefende Aufgabe oder den nächsten Schritt.',
 };

@@ -753,4 +753,11 @@ export const fr: Messages = {
   'stage.shareMissedConcepts': 'Notions manquées',
   'stage.addressGap': 'Combler l’écart',
   'stage.addressGapPrompt': 'Des participants qui suivent « {title} » ont signalé des points flous ({details}). Révisez la diapositive concernée avec une explication et un exemple plus clairs, puis enregistrez une nouvelle version.',
+  'stage.actions': 'Actions de la leçon',
+  'stage.linkDeepDive': 'Approfondissement : {title}',
+  'stage.footer': 'Concepts liés et étapes suivantes',
+  'stage.quizScore': 'Quiz : {percent}%',
+  'stage.quizScoreCount': '{correct}/{total} ({percent}%)',
+  'stage.quizRepairPrompt': 'Crée une courte leçon de rattrapage sur « {title} » axée sur {topics}. Explique chaque point depuis zéro et termine par un quiz.',
+  'stage.quizNextPrompt': 'J’ai terminé le quiz sur « {title} » avec {percent}%. Propose-moi un approfondissement ou l’étape suivante.',
 };

@@ -753,4 +753,11 @@ export const es: Messages = {
   'stage.shareMissedConcepts': 'Dudas del cuestionario',
   'stage.addressGap': 'Resolver duda',
   'stage.addressGapPrompt': 'Quienes siguen «{title}» señalaron dudas de comprensión ({details}). Mejora la diapositiva confusa con una explicación y un ejemplo más claros, y guarda una nueva versión.',
+  'stage.actions': 'Acciones de la lección',
+  'stage.linkDeepDive': 'Profundización: {title}',
+  'stage.footer': 'Conceptos conectados y siguientes pasos',
+  'stage.quizScore': 'Cuestionario: {percent}%',
+  'stage.quizScoreCount': '{correct}/{total} ({percent}%)',
+  'stage.quizRepairPrompt': 'Crea una lección breve de repaso sobre «{title}» centrada en {topics}. Explica cada idea desde cero y termina con un cuestionario.',
+  'stage.quizNextPrompt': 'Terminé el cuestionario de «{title}» con {percent}%. Dame un reto más profundo o el siguiente paso.',
 };

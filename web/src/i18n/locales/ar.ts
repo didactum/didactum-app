@@ -755,4 +755,11 @@ export const ar: Messages = {
   'stage.shareMissedConcepts': 'فجوات الاختبار',
   'stage.addressGap': 'معالجة الفجوة',
   'stage.addressGapPrompt': 'أشار المتابعون لدرس «{title}» إلى صعوبات في الفهم ({details}). حسّن الشريحة غير الواضحة بشرح ومثال أوضح ثم احفظ إصدارًا جديدًا.',
+  'stage.actions': 'إجراءات الدرس',
+  'stage.linkDeepDive': 'تعمّق: {title}',
+  'stage.footer': 'المفاهيم المرتبطة والخطوات التالية',
+  'stage.quizScore': 'الاختبار: {percent}%',
+  'stage.quizScoreCount': '{correct}/{total} ({percent}%)',
+  'stage.quizRepairPrompt': 'أنشئ لي درس تصحيح قصيرًا لدرس «{title}» يركّز على {topics}. اشرح كل نقطة من البداية وأنهِ باختبار.',
+  'stage.quizNextPrompt': 'أنهيت اختبار «{title}» بنسبة {percent}%. أعطني متابعة أعمق أو الخطوة التالية.',
 };

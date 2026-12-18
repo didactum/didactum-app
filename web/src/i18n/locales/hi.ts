@@ -753,4 +753,11 @@ export const hi: Messages = {
   'stage.shareMissedConcepts': 'क्विज़ में छूटे विषय',
   'stage.addressGap': 'कमी दूर करें',
   'stage.addressGapPrompt': '“{title}” देख रहे साथियों ने समझ में कठिनाई बताई है ({details})। स्पष्ट व्याख्या और उदाहरण जोड़कर स्लाइड को सुधारें और नया संस्करण सहेजें।',
+  'stage.actions': 'पाठ क्रियाएँ',
+  'stage.linkDeepDive': 'गहराई से: {title}',
+  'stage.footer': 'जुड़ी अवधारणाएँ और अगले कदम',
+  'stage.quizScore': 'प्रश्नोत्तरी: {percent}%',
+  'stage.quizScoreCount': '{correct}/{total} ({percent}%)',
+  'stage.quizRepairPrompt': '“{title}” पर {topics} के लिए एक छोटा सुधार पाठ बनाएँ। हर विषय शुरू से समझाएँ और प्रश्नोत्तरी से समाप्त करें।',
+  'stage.quizNextPrompt': 'मैंने “{title}” की प्रश्नोत्तरी {percent}% अंकों के साथ पूरी की। मुझे अगला या अधिक गहरा अभ्यास दें।',
 };

@@ -753,4 +753,11 @@ export const pt: Messages = {
   'stage.shareMissedConcepts': 'Dúvidas do quiz',
   'stage.addressGap': 'Corrigir lacuna',
   'stage.addressGapPrompt': 'Colegas acompanhando «{title}» sinalizaram dificuldades ({details}). Revise o slide confuso com uma explicação e um exemplo mais claros e salve uma nova versão.',
+  'stage.actions': 'Ações da lição',
+  'stage.linkDeepDive': 'Aprofundamento: {title}',
+  'stage.footer': 'Conceitos conectados e próximos passos',
+  'stage.quizScore': 'Quiz: {percent}%',
+  'stage.quizScoreCount': '{correct}/{total} ({percent}%)',
+  'stage.quizRepairPrompt': 'Crie uma lição curta de reforço sobre «{title}» focando em {topics}. Explique cada um do zero e termine com um quiz.',
+  'stage.quizNextPrompt': 'Concluí o quiz de «{title}» com {percent}%. Dê-me um aprofundamento ou o próximo passo.',
 };

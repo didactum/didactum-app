@@ -754,6 +754,13 @@ export const en = {
   'stage.shareMissedConcepts': 'Quiz gaps',
   'stage.addressGap': 'Address gap',
   'stage.addressGapPrompt': 'Classmates following “{title}” flagged comprehension gaps ({details}). Revise the unclear slide with a clearer explanation and example, then save a new version.',
+  'stage.actions': 'Lesson actions',
+  'stage.linkDeepDive': 'Deep dive: {title}',
+  'stage.footer': 'Connected concepts and next steps',
+  'stage.quizScore': 'Quiz: {percent}%',
+  'stage.quizScoreCount': '{correct}/{total} ({percent}%)',
+  'stage.quizRepairPrompt': 'Build me a short repair lesson on “{title}” focusing on {topics}. Teach each from scratch and finish with a quiz.',
+  'stage.quizNextPrompt': 'I finished the quiz on “{title}” with {percent}%. Give me a deeper follow-up or next step.',
 } as const;
 
 export type MessageKey = keyof typeof en;
