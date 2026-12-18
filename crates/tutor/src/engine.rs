@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use protocol::constants::limits;
 use protocol::locale::{resolve_locale, Locale};
+use protocol::text::{sentence_spans, truncate_utf8};
 use protocol::types::{ChatMessage, ExplainerKind, ExplainerSummary, ToolCallRecord, TutorStreamEvent};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -1172,20 +1173,9 @@ fn without_false_claims(text: String, records: &[ToolCallRecord]) -> String {
             kept.push_str(line);
             continue;
         }
-        let mut start = 0;
-        let mut chars = line.char_indices().peekable();
-        while let Some((at, c)) = chars.next() {
-            let end = at + c.len_utf8();
-            let boundary = match chars.peek() {
-                None => true,
-                Some((_, next)) => matches!(c, '.' | '!' | '?') && next.is_whitespace(),
-            };
-            if boundary {
-                let sentence = &line[start..end];
-                if !claims_a_build(sentence) {
-                    kept.push_str(sentence);
-                }
-                start = end;
+        for sentence in sentence_spans(line) {
+            if !claims_a_build(sentence) {
+                kept.push_str(sentence);
             }
         }
     }
@@ -1561,7 +1551,7 @@ async fn execute_tool(
         TOOL_GET_EXPLAINER => match parse_get_explainer_args(args) {
             Ok(id) => match host.get_explainer(&id).await {
                 Ok(read_res) => {
-                    let html = truncate_utf8(&read_res.html, MAX_GET_EXPLAINER_HTML_BYTES);
+                    let html = truncate_html(&read_res.html, MAX_GET_EXPLAINER_HTML_BYTES);
                     let links: Vec<Value> = read_res
                         .detail
                         .links
@@ -1795,15 +1785,12 @@ fn tool_error_outcome(tool_id: &str, tool_name: &str, error_msg: &str) -> ToolOu
     }
 }
 
-fn truncate_utf8(input: &str, max_bytes: usize) -> String {
-    if input.len() <= max_bytes {
+fn truncate_html(input: &str, max_bytes: usize) -> String {
+    let kept = truncate_utf8(input, max_bytes);
+    if kept.len() == input.len() {
         return input.to_string();
     }
-    let mut end = max_bytes;
-    while end > 0 && !input.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}<!-- truncated at {} bytes -->", &input[..end], end)
+    format!("{kept}<!-- truncated at {} bytes -->", kept.len())
 }
 
 /// Detects leaked raw tool-call JSON / XML fragments that some local reasoning models (such as
