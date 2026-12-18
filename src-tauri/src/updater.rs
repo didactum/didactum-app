@@ -31,7 +31,6 @@ use std::time::Duration;
 use base64::Engine as _;
 use protocol::{ApiError, ErrorCode};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tokio::process::Command;
 
 use crate::hot_update::{HotBundleManager, StagedHotBundle};
@@ -1319,25 +1318,11 @@ fn single_app(dir: &Path) -> Result<PathBuf, ApiError> {
 }
 
 async fn sha256_file(path: &Path) -> Result<(String, u64), ApiError> {
-    use tokio::io::AsyncReadExt;
-    let mut file = tokio::fs::File::open(path)
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || protocol::sha256::sha256_file(&path))
         .await
-        .map_err(|e| ApiError::internal(format!("cannot read the update archive: {e}")))?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; 1 << 20];
-    let mut size = 0u64;
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .await
-            .map_err(|e| ApiError::internal(format!("cannot read the update archive: {e}")))?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-        size += read as u64;
-    }
-    Ok((hex::encode(hasher.finalize()), size))
+        .map_err(|e| ApiError::internal(format!("cannot read the update archive: {e}")))?
+        .map_err(|e| ApiError::internal(format!("cannot read the update archive: {e}")))
 }
 
 async fn read_info_plist(path: &Path, tools: &Tools) -> Result<String, ApiError> {
@@ -2111,7 +2096,7 @@ mod tests {
             .unwrap();
         assert!(status.success());
         let bytes = std::fs::read(&archive).unwrap();
-        let sha = hex::encode(Sha256::digest(&bytes));
+        let sha = protocol::sha256::sha256_hex(&bytes);
         let manifest = serde_json::json!({
             "version": version, "buildSha": "abc1234", "sha256": sha, "size": bytes.len(),
             "url": "Didactum.app.tar.gz", "dmgUrl": "Didactum-Installer.dmg",
@@ -2346,7 +2331,7 @@ mod tests {
         std::fs::write(&old_installer, "old").unwrap();
         std::fs::write(folder.join("notes.txt"), "keep").unwrap();
         std::fs::write(dist.join("Didactum-Installer.dmg"), "disk image").unwrap();
-        let manifest = Manifest { dmg_sha256: Some(hex::encode(Sha256::digest("disk image"))), ..manifest };
+        let manifest = Manifest { dmg_sha256: Some(protocol::sha256::sha256_hex(b"disk image")), ..manifest };
         let installer = fetch_installer(&source, &manifest, true, &folder).await.unwrap();
         assert!(installer.is_file() && folder.join("notes.txt").is_file());
         assert!(!old_installer.exists());

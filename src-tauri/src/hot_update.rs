@@ -16,7 +16,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use content::{RuntimeAssetsOverride, RuntimeAssetsSlot};
 use protocol::{ApiError, ErrorCode};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::updater::{self, Channel, Location, Manifest, ReleaseMark, UpdateSource};
 
@@ -844,22 +843,8 @@ fn load_runtime_override(bundle_dir: &Path, bundle_version: &str) -> Result<Runt
 }
 
 fn sha256_file_sync(path: &Path) -> Result<(String, u64), ApiError> {
-    let mut file = std::fs::File::open(path)
-        .map_err(|e| ApiError::internal(format!("cannot read hot bundle: {e}")))?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut size = 0u64;
-    loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(|e| ApiError::internal(format!("cannot read hot bundle: {e}")))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        size += n as u64;
-    }
-    Ok((hex::encode(hasher.finalize()), size))
+    protocol::sha256::sha256_file(path)
+        .map_err(|e| ApiError::internal(format!("cannot read hot bundle: {e}")))
 }
 
 fn validate_relative_subpath(raw: &str) -> Option<PathBuf> {
