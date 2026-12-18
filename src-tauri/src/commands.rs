@@ -197,9 +197,9 @@ pub async fn dispatch_command(
         "cast_set_sight_enabled" => cmd_cast_set_sight_enabled(state, args).await,
         "cast_latest_frame" => cmd_cast_latest_frame(state),
         "cast_list_snapshots" => cmd_cast_list_snapshots(state),
-        "cast_get_snapshot" => cmd_cast_get_snapshot(state, args),
-        "cast_capture_now" => cmd_cast_capture_now(state),
-        "cast_clear_snapshots" => cmd_cast_clear_snapshots(state),
+        "cast_get_snapshot" => cmd_cast_get_snapshot(state, args).await,
+        "cast_capture_now" => cmd_cast_capture_now(state).await,
+        "cast_clear_snapshots" => cmd_cast_clear_snapshots(state).await,
         "cast_prepare_deck_context" => cmd_cast_prepare_deck_context(state, args).await,
         "cast_build_deck" => cmd_cast_build_deck(state, args).await,
         "cast_reset_trusted_devices" => cmd_cast_reset_trusted_devices(state),
@@ -1799,7 +1799,7 @@ async fn cmd_profiles_create(state: &Arc<AppState>, args: Value) -> Result<Value
     let color = opt_str(&args, "color").unwrap_or(crate::profiles::DEFAULT_PROFILE_COLOR);
     let mut profile = state.profiles.create(name, color)?;
     if args.get("switchTo").and_then(Value::as_bool).unwrap_or(false) {
-        profile = state.switch_profile(&profile.id)?;
+        profile = state.switch_profile_async(&profile.id).await?;
         state
             .cast
             .set_display_name(&cast_display_name_for_profile(&profile.name))
@@ -1809,7 +1809,7 @@ async fn cmd_profiles_create(state: &Arc<AppState>, args: Value) -> Result<Value
 }
 
 async fn cmd_profiles_switch(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
-    let profile = state.switch_profile(req_str(&args, "id")?)?;
+    let profile = state.switch_profile_async(req_str(&args, "id")?).await?;
     state
         .cast
         .set_display_name(&cast_display_name_for_profile(&profile.name))
@@ -1841,7 +1841,7 @@ async fn cmd_profiles_delete(state: &Arc<AppState>, args: Value) -> Result<Value
         ));
     }
     let prev_active = state.active_profile_id();
-    let profiles = state.delete_profile(req_str(&args, "id")?)?;
+    let profiles = state.delete_profile_async(req_str(&args, "id")?).await?;
     if profiles.active_profile_id != prev_active {
         state
             .cast
@@ -3607,9 +3607,9 @@ fn cmd_cast_list_snapshots(state: &Arc<AppState>) -> Result<Value, ApiError> {
     to_json(state.cast.list_snapshots())
 }
 
-fn cmd_cast_get_snapshot(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+async fn cmd_cast_get_snapshot(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let id = req_str(&args, "id")?;
-    let (snapshot, bytes) = state.cast.get_snapshot(id)?;
+    let (snapshot, bytes) = state.cast.get_snapshot_async(id).await?;
     let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
     Ok(json!({
         "snapshot": snapshot,
@@ -3617,13 +3617,13 @@ fn cmd_cast_get_snapshot(state: &Arc<AppState>, args: Value) -> Result<Value, Ap
     }))
 }
 
-fn cmd_cast_capture_now(state: &Arc<AppState>) -> Result<Value, ApiError> {
-    let snap = state.cast.capture_now()?;
+async fn cmd_cast_capture_now(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    let snap = state.cast.capture_now_async().await?;
     to_json(snap)
 }
 
-fn cmd_cast_clear_snapshots(state: &Arc<AppState>) -> Result<Value, ApiError> {
-    let status = state.cast.clear_snapshots();
+async fn cmd_cast_clear_snapshots(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    let status = state.cast.clear_snapshots_async().await;
     state.cast_sight.clear();
     to_json(status)
 }
@@ -3673,7 +3673,7 @@ fn cmd_cast_sight_pause(state: &Arc<AppState>, args: Value) -> Result<Value, Api
 
 async fn cmd_cast_sight_analyze_now(state: &Arc<AppState>) -> Result<Value, ApiError> {
     if state.cast.latest_settled().is_none() && state.cast.has_live_frame() {
-        let _ = state.cast.capture_now();
+        let _ = state.cast.capture_now_async().await;
     }
     let analyzer = Arc::new(crate::cast_sight::AppSightAnalyzer::new(Arc::downgrade(state)));
     state.cast_sight.start(analyzer).await;
@@ -3964,7 +3964,7 @@ pub async fn prepare_cast_deck_context(
 ) -> Result<(CastDeckContext, Vec<ProcessedAttachment>), ApiError> {
     let cap = max_count.clamp(1, crate::cast::DEFAULT_DECK_MAX_SNAPSHOTS);
     if state.cast.list_snapshots().is_empty() && state.cast.has_live_frame() {
-        let _ = state.cast.capture_now();
+        let _ = state.cast.capture_now_async().await;
     }
     let snapshots = state.cast.list_snapshots();
     if snapshots.is_empty() {
