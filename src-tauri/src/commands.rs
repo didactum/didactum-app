@@ -5989,4 +5989,100 @@ mod tests {
         assert!(!fallback_images);
         assert_eq!(fallback, vec!["Slide one", "Slide two"]);
     }
+
+    #[tokio::test]
+    async fn attachment_gates_keep_waiters_and_text_only_model_or_cli_skips_recovery() {
+        let dir = std::env::temp_dir().join(format!(
+            "didactum-cmd-att-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let state = Arc::new(
+            AppState::init(crate::state::AppStateConfig {
+                data_dir: dir.clone(),
+                extra_app_origins: Vec::new(),
+                external_omlx_url: Some("http://127.0.0.1:9".to_string()),
+                external_omlx_api_key: None,
+                omlx_binary_override: None,
+            })
+            .await
+            .expect("init state"),
+        );
+
+        // 1. AttachmentGateCleanup must keep the gate entry alive while a second waiter holds it.
+        let first = AttachmentGateCleanup::acquire(&state, "att-race");
+        let second = AttachmentGateCleanup::acquire(&state, "att-race");
+        assert!(Arc::ptr_eq(&first.gate, &second.gate));
+        drop(first);
+        {
+            let gates = state.attachment_gates.lock().unwrap();
+            let current = gates.get("att-race").expect("gate kept for second waiter");
+            assert!(Arc::ptr_eq(current, &second.gate));
+        }
+        drop(second);
+        assert!(state.attachment_gates.lock().unwrap().is_empty());
+
+        // 2. Active model and CLI vision capability propagation.
+        let cli_backend = EngineBackend::Cli(CliTurnConfig {
+            provider: CliProvider::Agy,
+            model: "text-cli-test-model".to_string(),
+            effort: "low".to_string(),
+            binary_path: None,
+            available_raw_ids: Vec::new(),
+        });
+        assert!(backend_supports_vision(&cli_backend));
+        tutor::mark_text_only_endpoint(crate::agy::PROVIDER_AGY, "text-cli-test-model");
+        assert!(!backend_supports_vision(&cli_backend));
+
+        // 3. Text-only turn bypasses blob reads / Vision regeneration when extracted_text is stored,
+        //    while multi-attachment recovery runs with bounded concurrency and preserves order.
+        let blobs = state.blobs();
+        let mut records = Vec::new();
+        for idx in 0..5 {
+            let blob_id = uuid::Uuid::new_v4().to_string();
+            let filename = format!("note-{idx}.txt");
+            blobs
+                .write_attachment(&blob_id, &filename, format!("body-{idx}").as_bytes())
+                .expect("write text");
+            persist_vision_uris(
+                &blobs,
+                &blob_id,
+                &[format!("data:image/jpeg;base64,{}", "AAAA")],
+            );
+            records.push(protocol::AttachmentRecord {
+                id: format!("id-{idx}"),
+                conversation_id: None,
+                message_id: None,
+                filename: format!("img-{idx}.png"),
+                mime_type: "image/png".to_string(),
+                byte_size: 42,
+                sha256: "00".repeat(32),
+                // Deliberately missing raw png on disk: text-only bypass and sidecar recovery
+                // must both succeed without reading/reprocessing the raw image blob.
+                storage_path: format!("attachments/{blob_id}/missing-{idx}.png"),
+                extracted_text: Some(format!("OCR text {idx}")),
+                page_count: None,
+                created_at: 1,
+            });
+        }
+        let text_only_out = build_processed_attachments(&state, &blobs, &records, false).await;
+        assert_eq!(text_only_out.len(), 5);
+        for (idx, att) in text_only_out.iter().enumerate() {
+            assert_eq!(att.filename, format!("img-{idx}.png"));
+            assert_eq!(att.extracted_text.as_deref(), Some(format!("OCR text {idx}").as_str()));
+            assert!(att.image_data_uris.is_empty());
+        }
+
+        let vision_out = build_processed_attachments(&state, &blobs, &records, true).await;
+        assert_eq!(vision_out.len(), 5);
+        for (idx, att) in vision_out.iter().enumerate() {
+            assert_eq!(att.filename, format!("img-{idx}.png"));
+            assert_eq!(att.image_data_uris, vec!["data:image/jpeg;base64,AAAA"]);
+        }
+        assert!(state.attachment_gates.lock().unwrap().is_empty());
+
+        tutor::clear_text_only_endpoints();
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
