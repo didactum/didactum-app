@@ -2552,13 +2552,18 @@ fn cmd_resolve_misconception(state: &Arc<AppState>, args: Value) -> Result<Value
 }
 
 /// A lesson version's stored HTML in the canonical Study Kit shape the exam engine reads.
+/// Returns `Some("")` when the file exists without Study Kit tags so the empty quiz list is
+/// indexed once instead of re-reading `index.html` on every exam.
 fn exam_html(state: &Arc<AppState>) -> impl FnMut(&str, i64) -> Option<String> {
     let blobs = state.blobs();
     move |id, version| {
         let blob = blobs.read_explainer_file(id, version, "index.html").ok()?;
         let html = String::from_utf8_lossy(&blob.bytes);
-        html.contains("<didactum-")
-            .then(|| tutor::normalize_and_validate_study_kit(&html).html)
+        Some(if html.contains("<didactum-") {
+            tutor::normalize_and_validate_study_kit(&html).html
+        } else {
+            String::new()
+        })
     }
 }
 
