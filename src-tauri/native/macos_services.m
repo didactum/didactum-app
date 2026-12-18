@@ -133,7 +133,7 @@ static void didactum_bring_to_front(void) {
 #pragma clang diagnostic pop
     }
     for (NSWindow *win in [NSApp windows]) {
-        if ([win canBecomeMain]) {
+        if ([win canBecomeMainWindow]) {
             [win makeKeyAndOrderFront:nil];
             break;
         }

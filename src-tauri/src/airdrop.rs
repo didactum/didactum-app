@@ -30,6 +30,89 @@ pub const DEFAULT_SETTLE: Duration = Duration::from_millis(400);
 pub const AIRDROP_DIR_ENV: &str = "DIDACTUM_AIRDROP_DIR";
 /// Hard byte ceiling for peeking document titles during AirDrop registration.
 pub const TITLE_PEEK_BYTES: usize = 4096;
+/// Maximum character count accepted from a macOS Services text selection before visible truncation.
+pub const SERVICE_SELECTION_MAX_CHARS: usize = 32_000;
+
+/// Which macOS Service menu item triggered a selection capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceAction {
+    Flashcards,
+    Ask,
+}
+
+impl ServiceAction {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Flashcards => "flashcards",
+            Self::Ask => "ask",
+        }
+    }
+
+    pub fn from_mode(mode: i32) -> Option<Self> {
+        match mode {
+            0 => Some(Self::Flashcards),
+            1 => Some(Self::Ask),
+            _ => None,
+        }
+    }
+}
+
+/// Text selection captured from another macOS app via Services.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceSelectionInput {
+    pub action: ServiceAction,
+    pub text: String,
+    pub source_app: Option<String>,
+}
+
+/// Result of enforcing [`SERVICE_SELECTION_MAX_CHARS`] on selected text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TruncatedSelection {
+    pub text: String,
+    pub original_chars: usize,
+    pub kept_chars: usize,
+    pub truncated: bool,
+}
+
+/// Caps `raw` at `max_chars` (on a clean UTF-8/word boundary when possible) and appends a
+/// visible character-count notice whenever text is omitted.
+pub fn truncate_service_selection(raw: &str, max_chars: usize) -> TruncatedSelection {
+    let original_chars = raw.chars().count();
+    if max_chars == 0 || original_chars <= max_chars {
+        return TruncatedSelection {
+            text: raw.to_string(),
+            original_chars,
+            kept_chars: original_chars,
+            truncated: false,
+        };
+    }
+
+    let hard_end = raw
+        .char_indices()
+        .nth(max_chars)
+        .map_or(raw.len(), |(idx, _)| idx);
+    let mut slice = &raw[..hard_end];
+    if max_chars > 120 {
+        if let Some(ws_pos) = slice.rfind(char::is_whitespace) {
+            let tail_chars = slice[ws_pos..].chars().count();
+            if tail_chars <= 120 && !slice[..ws_pos].trim().is_empty() {
+                slice = &slice[..ws_pos];
+            }
+        }
+    }
+    let body = slice.trim_end();
+    let kept_chars = body.chars().count();
+    let omitted = original_chars.saturating_sub(kept_chars);
+    let text = format!(
+        "{body}\n\n[Truncated: kept {kept_chars} of {original_chars} characters ({omitted} omitted)]"
+    );
+    TruncatedSelection {
+        text,
+        original_chars,
+        kept_chars,
+        truncated: true,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct AirDropConfig {
@@ -61,7 +144,8 @@ impl AirDropConfig {
     }
 }
 
-/// A file the learner may now study: announced by the watcher or opened with Didactum.
+/// A file the learner may now study: announced by the watcher, opened with Didactum, or
+/// captured from a macOS Service text selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReceivedFile {
     pub id: String,
@@ -74,6 +158,14 @@ pub struct ReceivedFile {
     pub via_airdrop: bool,
     /// Document title peeked from PDF `/Title`, OOXML `docProps/core.xml` `<dc:title>`, or PPTX slide 1.
     pub title: Option<String>,
+    /// Originating macOS app when captured via Services (e.g. `Preview`, `Safari`, `Notes`).
+    pub source_app: Option<String>,
+    /// Service action chosen (`flashcards` or `ask`), when captured via macOS Services.
+    pub service_action: Option<ServiceAction>,
+    /// Total character count before cap truncation (present when captured via Services).
+    pub original_chars: Option<usize>,
+    /// Character count retained after cap truncation (present when captured via Services).
+    pub kept_chars: Option<usize>,
 }
 
 impl ReceivedFile {
@@ -86,6 +178,10 @@ impl ReceivedFile {
             kind: self.kind.to_string(),
             via_airdrop: self.via_airdrop,
             title: self.title.clone(),
+            source_app: self.source_app.clone(),
+            service_action: self.service_action.map(|a| a.as_str().to_string()),
+            original_chars: self.original_chars,
+            kept_chars: self.kept_chars,
         }
     }
 }
@@ -95,6 +191,7 @@ impl ReceivedFile {
 #[derive(Debug, Default)]
 pub struct AirDropInbox {
     files: Mutex<HashMap<PathBuf, ReceivedFile>>,
+    pending_services: Mutex<Vec<ReceivedFile>>,
 }
 
 impl AirDropInbox {
@@ -114,6 +211,10 @@ impl AirDropInbox {
             size_bytes,
             kind,
             title: title.clone(),
+            source_app: None,
+            service_action: None,
+            original_chars: None,
+            kept_chars: None,
         });
         entry.size_bytes = size_bytes;
         entry.kind = kind;
@@ -121,11 +222,170 @@ impl AirDropInbox {
         Ok(entry.clone())
     }
 
+    /// Stages a macOS Service text selection into `staging_dir` and registers it in the same
+    /// inbox queue used by AirDrop and "Open with Didactum".
+    pub fn register_service_selection(
+        &self,
+        staging_dir: &Path,
+        input: ServiceSelectionInput,
+    ) -> Result<ReceivedFile, String> {
+        if input.text.trim().is_empty() {
+            return Err("No text was selected to study.".to_string());
+        }
+        let source_app = input
+            .source_app
+            .as_deref()
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(80).collect::<String>());
+        let capped = truncate_service_selection(&input.text, SERVICE_SELECTION_MAX_CHARS);
+        let title = derive_selection_title(&capped.text, source_app.as_deref());
+        let filename = derive_selection_filename(&title, source_app.as_deref());
+
+        std::fs::create_dir_all(staging_dir)
+            .map_err(|e| format!("{}: {e}", staging_dir.display()))?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let staged_path = staging_dir.join(format!("{id}-{filename}"));
+        std::fs::write(&staged_path, capped.text.as_bytes())
+            .map_err(|e| format!("{}: {e}", staged_path.display()))?;
+        let path = staged_path
+            .canonicalize()
+            .map_err(|e| format!("{}: {e}", staged_path.display()))?;
+        let size_bytes = capped.text.len() as u64;
+
+        let received = ReceivedFile {
+            id,
+            path: path.clone(),
+            filename,
+            size_bytes,
+            kind: "text",
+            via_airdrop: false,
+            title: Some(title),
+            source_app,
+            service_action: Some(input.action),
+            original_chars: Some(capped.original_chars),
+            kept_chars: Some(capped.kept_chars),
+        };
+
+        self.files
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(path, received.clone());
+        self.pending_services
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(received.clone());
+        Ok(received)
+    }
+
+    /// Pending service captures not yet ingested by the UI (used to close cold-launch races).
+    pub fn pending_service_announcements(&self) -> Vec<ReceivedFile> {
+        self.pending_services
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Marks a queued arrival as consumed by ingest and removes any temporary service staging file.
+    pub fn mark_ingested(&self, path: &Path) {
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let mut pending = self
+            .pending_services
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        pending.retain(|item| item.path != canonical);
+        drop(pending);
+
+        let is_service = {
+            let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+            files
+                .get(&canonical)
+                .is_some_and(|f| f.service_action.is_some())
+                && files.remove(&canonical).is_some()
+        };
+        if is_service {
+            let _ = std::fs::remove_file(&canonical);
+        }
+    }
+
+    /// Validates and reads an announced file (AirDrop, Open with, or macOS Service selection).
+    pub fn read_for_ingest(&self, path: &Path) -> Result<(ReceivedFile, Vec<u8>), String> {
+        let received = self.get(path).ok_or_else(|| {
+            "Only files Didactum announced as received can be studied this way.".to_string()
+        })?;
+        let source = &received.path;
+        if received.service_action.is_some() {
+            let meta = std::fs::metadata(source)
+                .map_err(|e| format!("{}: {e}", received.filename))?;
+            if !meta.is_file() || meta.len() == 0 || meta.len() > limits::ATTACHMENT_BYTES {
+                return Err(format!("{}: size is outside what can be studied", received.filename));
+            }
+            let bytes = std::fs::read(source)
+                .map_err(|e| format!("{}: {e}", source.display()))?;
+            let head_len = bytes.len().min(64);
+            if !looks_like_text(&bytes[..head_len]) {
+                return Err(format!("{}: selection is not valid UTF-8 text", received.filename));
+            }
+            return Ok((received, bytes));
+        }
+        classify(source)?;
+        let bytes = std::fs::read(source).map_err(|e| format!("{}: {e}", source.display()))?;
+        Ok((received, bytes))
+    }
+
     /// The listed file at `path`, if any.
     pub fn get(&self, path: &Path) -> Option<ReceivedFile> {
         let path = path.canonicalize().ok()?;
         let files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
         files.get(&path).cloned()
+    }
+}
+
+fn derive_selection_title(text: &str, source_app: Option<&str>) -> String {
+    let first_line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("[Truncated:"))
+        .unwrap_or("");
+    let collapsed: String = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return match source_app {
+            Some(app) => format!("Selection from {app}"),
+            None => "Selected passage".to_string(),
+        };
+    }
+    let clipped: String = collapsed.chars().take(52).collect();
+    if collapsed.chars().count() > 52 {
+        format!("{clipped}…")
+    } else {
+        clipped
+    }
+}
+
+fn derive_selection_filename(title: &str, source_app: Option<&str>) -> String {
+    let raw = match source_app {
+        Some(app) => format!("{app} - {title}"),
+        None => title.to_string(),
+    };
+    let clean: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.') {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let stem: String = clean.trim_matches('.').chars().take(64).collect();
+    let stem = stem.trim();
+    if stem.is_empty() {
+        "selection.txt".to_string()
+    } else {
+        format!("{stem}.txt")
     }
 }
 
@@ -1019,6 +1279,65 @@ mod tests {
         std::fs::write(&untitled_pdf, b"%PDF-1.7\n1 0 obj\n<< /Author (Ada) >>\nendobj\n%%EOF\n").unwrap();
         let rec = inbox.register(&untitled_pdf).unwrap();
         assert_eq!(rec.title, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn services_ingest_truncates_with_visible_count_and_routes_through_inbox() {
+        let dir = std::env::temp_dir().join(format!(
+            "didactum-services-ingest-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let inbox = AirDropInbox::default();
+
+        // 1. Oversized text selection is truncated with a visible kept/total/omitted count.
+        let oversized = format!("Photosynthesis overview\n\n{}", "chloroplast ".repeat(3500));
+        let total_chars = oversized.chars().count();
+        assert!(total_chars > SERVICE_SELECTION_MAX_CHARS);
+
+        let rec = inbox
+            .register_service_selection(
+                &dir,
+                ServiceSelectionInput {
+                    action: ServiceAction::Flashcards,
+                    text: oversized,
+                    source_app: Some("Preview".to_string()),
+                },
+            )
+            .expect("register service selection");
+
+        assert_eq!(rec.kind, "text");
+        assert_eq!(rec.source_app.as_deref(), Some("Preview"));
+        assert_eq!(rec.service_action, Some(ServiceAction::Flashcards));
+        assert_eq!(rec.original_chars, Some(total_chars));
+        let kept = rec.kept_chars.expect("kept_chars");
+        assert!(kept <= SERVICE_SELECTION_MAX_CHARS && kept > 0);
+        assert_eq!(inbox.pending_service_announcements().len(), 1);
+
+        let (read_rec, bytes) = inbox.read_for_ingest(&rec.path).expect("read_for_ingest");
+        assert_eq!(read_rec.id, rec.id);
+        let body = String::from_utf8(bytes).unwrap();
+        let omitted = total_chars - kept;
+        assert!(
+            body.contains(&format!("[Truncated: kept {kept} of {total_chars} characters ({omitted} omitted)]")),
+            "visible truncation count missing: {body}"
+        );
+
+        inbox.mark_ingested(&rec.path);
+        assert!(inbox.pending_service_announcements().is_empty());
+        assert!(!rec.path.exists(), "staging file should be removed after ingest");
+
+        // 2. Empty/whitespace selection is rejected.
+        let empty = inbox.register_service_selection(
+            &dir,
+            ServiceSelectionInput {
+                action: ServiceAction::Ask,
+                text: "   \n\t  ".to_string(),
+                source_app: Some("Safari".to_string()),
+            },
+        );
+        assert!(empty.is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

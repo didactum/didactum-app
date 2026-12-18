@@ -90,6 +90,10 @@ pub enum AppEvent {
         kind: String,
         via_airdrop: bool,
         title: Option<String>,
+        source_app: Option<String>,
+        service_action: Option<String>,
+        original_chars: Option<usize>,
+        kept_chars: Option<usize>,
     },
     /// The AirDrop watcher cannot do its job (for example, no access to Downloads).
     AirDropWarning {
@@ -166,15 +170,33 @@ impl AppEvent {
                 kind,
                 via_airdrop,
                 title,
-            } => json!({
-                "id": id,
-                "path": path,
-                "filename": filename,
-                "sizeBytes": size_bytes,
-                "kind": kind,
-                "viaAirdrop": via_airdrop,
-                "title": title,
-            }),
+                source_app,
+                service_action,
+                original_chars,
+                kept_chars,
+            } => {
+                let mut map = serde_json::Map::new();
+                map.insert("id".into(), json!(id));
+                map.insert("path".into(), json!(path));
+                map.insert("filename".into(), json!(filename));
+                map.insert("sizeBytes".into(), json!(size_bytes));
+                map.insert("kind".into(), json!(kind));
+                map.insert("viaAirdrop".into(), json!(via_airdrop));
+                map.insert("title".into(), json!(title));
+                if let Some(app) = source_app {
+                    map.insert("sourceApp".into(), json!(app));
+                }
+                if let Some(action) = service_action {
+                    map.insert("serviceAction".into(), json!(action));
+                }
+                if let Some(orig) = original_chars {
+                    map.insert("originalChars".into(), json!(orig));
+                }
+                if let Some(kept) = kept_chars {
+                    map.insert("keptChars".into(), json!(kept));
+                }
+                Value::Object(map)
+            }
             Self::AirDropWarning { message } => json!({ "message": message }),
             Self::AppUpdateReady { version, notes } => json!({ "version": version, "notes": notes }),
             Self::HotUpdateApplied {
