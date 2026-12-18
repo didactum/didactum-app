@@ -60,7 +60,7 @@ function toApiError(raw: unknown, fallback: string): ApiError {
 export async function call<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
   if (isTauri()) {
     try {
-      return await invoke<T>(cmd, args);
+      return await invoke<T>('didactum_invoke', { cmd, args });
     } catch (error) {
       throw toApiError(error, `${cmd} failed`);
     }
