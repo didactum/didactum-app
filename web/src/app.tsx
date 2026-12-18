@@ -651,7 +651,7 @@ function Studio(props: StudioProps) {
 
   const handlers = useRef({
     tutor: chat.handleEvent,
-    menu: (_action: string) => {},
+    menu: (_action: string, _explainerId?: string) => {},
     phoneDrop: (_ev: PhoneDropAttachedEvent) => {},
   });
   handlers.current.tutor = chat.handleEvent;
@@ -718,7 +718,7 @@ function Studio(props: StudioProps) {
         kioskUnlockRequested: () => {
           if (lockedRef.current) setKioskDialog('unlock');
         },
-        menu: (event) => handlers.current.menu(event.action),
+        menu: (event) => handlers.current.menu(event.action, event.explainerId),
         airdropReceived: (arrival) => handleAirDropRef.current(arrival),
         airdropWarning: ({ message }) => notify(message, 'bad'),
         phoneDropAttached: (ev) => handlers.current.phoneDrop(ev),
@@ -878,8 +878,10 @@ function Studio(props: StudioProps) {
     void chat.select(null);
   }, [chat.select]);
 
-  handlers.current.menu = (action) => {
+  handlers.current.menu = (action, explainerId) => {
     if (action === 'kiosk_toggle') toggleKiosk();
+    else if (action === 'dock_review') startReview({});
+    else if (action === 'dock_continue' && explainerId) openExplainer(explainerId);
     else if (action === 'new_chat') newChat();
     else if (action === 'search_library') setSearching((open) => !open);
     else if (action === 'toggle_sidebar') setRailCollapsed((c) => !c);

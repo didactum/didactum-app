@@ -48,6 +48,14 @@ fn main() {
             .flag("-Wall")
             .flag("-Wextra")
             .compile("didactum_macos_services");
+
+        println!("cargo:rerun-if-changed=native/macos_dock.m");
+        cc::Build::new()
+            .file("native/macos_dock.m")
+            .flag("-fobjc-arc")
+            .flag("-Wall")
+            .flag("-Wextra")
+            .compile("didactum_macos_dock");
     }
 
     tauri_build::build()
