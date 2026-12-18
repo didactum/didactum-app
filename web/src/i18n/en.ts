@@ -763,6 +763,21 @@ export const en = {
   'stage.quizScoreCount': '{correct}/{total} ({percent}%)',
   'stage.quizRepairPrompt': 'Build me a short repair lesson on “{title}” focusing on {topics}. Teach each from scratch and finish with a quiz.',
   'stage.quizNextPrompt': 'I finished the quiz on “{title}” with {percent}%. Give me a deeper follow-up or next step.',
+  'teachBack.action': 'Teach it back',
+  'teachBack.submit': 'Send explanation',
+  'teachBack.placeholder': 'Explain it aloud or in writing, from memory…',
+  'teachBack.stagePrompt': 'Teach back “{title}” from memory',
+  'teachBack.stagePromptConcepts': 'Teach back “{title}” ({concepts}) from memory',
+  'teachBack.stageExplainPrompt': 'I want to teach back “{title}” from memory:\n\n{explanation}\n\nFind any gap or wrong belief and test me with a counterexample before giving the answer.',
+  'teachBack.stageExplainConceptsPrompt': 'I want to teach back “{title}” (focusing on {concepts}) from memory:\n\n{explanation}\n\nFind any gap or wrong belief and test me with a counterexample before giving the answer.',
+  'teachBack.cardPlaceholder': 'Explain this concept before seeing the answer…',
+  'teachBack.cardPrompt': 'I’m teaching back this card before seeing the answer.\n\nPrompt: {front}\n\nMy explanation: {explanation}\n\nDon’t tell me the answer yet. Probe any gap with one counterexample question.',
+  'teachBack.roundActive': 'Teach-Back round in progress',
+  'teachBack.roundDone': 'Teach-Back logged',
+  'teachBack.cleared.one': '{n} misconception cleared',
+  'teachBack.cleared.other': '{n} misconceptions cleared',
+  'teachBack.logged.one': '{n} gap logged',
+  'teachBack.logged.other': '{n} gaps logged',
 } as const;
 
 export type MessageKey = keyof typeof en;
