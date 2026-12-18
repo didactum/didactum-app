@@ -171,6 +171,16 @@ mod tests {
         assert!(swap_bundle(&missing, &target, &backup).is_err());
         assert_eq!(std::fs::read_to_string(target.join("ver")).unwrap(), "2");
         assert_eq!(std::fs::read_to_string(backup.join("ver")).unwrap(), "1");
+
+        // swap_bundle_fast leaves the displaced stale backup on disk for caller cleanup.
+        let staged_v3 = root.path().join(".stage-3/App.app");
+        std::fs::create_dir_all(&staged_v3).unwrap();
+        std::fs::write(staged_v3.join("ver"), "3").unwrap();
+        let stale = swap_bundle_fast(&staged_v3, &target, &backup)
+            .unwrap()
+            .expect("old backup should be returned as stale");
+        assert_eq!(std::fs::read_to_string(stale.join("ver")).unwrap(), "1");
+        assert_eq!(std::fs::read_to_string(target.join("ver")).unwrap(), "3");
     }
 
     #[tokio::test]
@@ -204,6 +214,16 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, OmlxError::Unavailable(ref m) if m.contains("timed out")));
+
+        let failing = root.path().join("fail");
+        write_script(&failing, "#!/bin/sh\nprintf 'l1\\nl2\\nl3\\nl4\\nl5\\n' >&2\nexit 7\n");
+        let err = run_bounded(&failing, &[], Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, OmlxError::Unavailable(ref m) if m.contains("l2 / l3 / l4 / l5") && !m.contains("l1")),
+            "{err}"
+        );
     }
 
     trait ReadOrEmpty {

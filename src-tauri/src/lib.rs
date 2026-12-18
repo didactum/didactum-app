@@ -76,14 +76,19 @@ fn spawn_macos_self_unquarantine() {
         let xattr = Path::new(omlx::bundle::DEFAULT_XATTR_CMD);
         match omlx::bundle::clear_quarantine_if_present(xattr, &bundle, &exe).await {
             Ok(true) => {
-                tracing::info!(bundle = %bundle.display(), "cleared com.apple.quarantine from app bundle");
+                tracing::info!(
+                    bundle = %bundle.display(),
+                    attr = omlx::bundle::QUARANTINE_ATTR,
+                    "cleared quarantine attribute from app bundle"
+                );
             }
             Ok(false) => {}
             Err(error) => {
                 tracing::debug!(
                     bundle = %bundle.display(),
+                    attr = omlx::bundle::QUARANTINE_ATTR,
                     %error,
-                    "could not clear com.apple.quarantine (volume may be read-only)"
+                    "could not clear quarantine attribute (volume may be read-only)"
                 );
             }
         }
