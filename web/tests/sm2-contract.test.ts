@@ -1,12 +1,10 @@
-import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import fixture from '../../crates/db/tests/fixtures/sm2_contract.json';
 import { sm2Interval } from '../src/components/ReviewDeck';
 import type { FlashcardRating } from '../src/types';
 
 /** Every row is what `compute_sm2` returns: [ease (null = not finite), intervalDays, repetitions, rating, next interval]. */
-const rows: [number | null, number, number, FlashcardRating, number][] = JSON.parse(
-  readFileSync(new URL('../../crates/db/tests/fixtures/sm2_contract.json', import.meta.url), 'utf8'),
-);
+const rows = fixture as [number | null, number, number, FlashcardRating, number][];
 
 describe('rating previews', () => {
   it('give the interval the scheduler gives, over every fixture row', () => {
