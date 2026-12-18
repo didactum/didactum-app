@@ -2877,9 +2877,6 @@ fn new_api_key() -> String {
 /// oMLX saves its settings with whatever key it was given in the environment.
 /// Remove ours so it never stays on disk. Other keys are left alone.
 fn scrub_persisted_key(base_dir: &Path) {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-
     let path = base_dir.join("settings.json");
     let Some(mut settings) = std::fs::read(&path)
         .ok()
@@ -2894,15 +2891,9 @@ fn scrub_persisted_key(base_dir: &Path) {
         return;
     }
     settings["auth"]["api_key"] = serde_json::Value::Null;
-    let temp = base_dir.join(format!(".settings.json.{:08x}", rand::random::<u32>()));
-    let written = std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&temp)
-        .and_then(|mut file| file.write_all(format!("{settings:#}").as_bytes()))
-        .and_then(|()| std::fs::rename(&temp, &path));
-    if let Err(error) = written {
+    if let Err(error) =
+        protocol::fs::write_json_atomic(&path, &settings, protocol::fs::JsonFileMode::Private0600)
+    {
         tracing::warn!(%error, "could not remove the API key from oMLX settings");
     }
 }
