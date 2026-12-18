@@ -35,7 +35,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::process::Child;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{timeout, timeout_at};
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -60,6 +60,7 @@ pub const ENV_AIRPLAY_BRIDGE_BIN: &str = "DIDACTUM_AIRPLAY_BRIDGE_BIN";
 pub const MAX_CAST_BODY_BYTES: usize = 4 * 1024 * 1024;
 const CAST_FRAME_MAX_DIM: u32 = 2048;
 pub const MAX_CAST_SNAPSHOTS: usize = 24;
+const MAX_CONNECTIONS: usize = 128;
 /// Default cap of maximally distinct keyframes selected for Cast-to-Interactive-Deck.
 pub const DEFAULT_DECK_MAX_SNAPSHOTS: usize = 12;
 pub const DEFAULT_CAPTURE_INTERVAL_SECS: u64 = 15;
@@ -2960,11 +2961,33 @@ async fn collect_limited_body(body: Incoming) -> Result<Vec<u8>, StatusCode> {
 async fn run_http_server(
     listener: TcpListener,
     receiver: Arc<CastReceiver>,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
     sse_stop_rx: watch::Receiver<bool>,
     active_tasks: Arc<ConnectionTaskRegistry>,
     active_sse_clients: Arc<AtomicUsize>,
 ) {
+    run_http_server_with_limit(
+        listener,
+        receiver,
+        shutdown_rx,
+        sse_stop_rx,
+        active_tasks,
+        active_sse_clients,
+        MAX_CONNECTIONS,
+    )
+    .await;
+}
+
+async fn run_http_server_with_limit(
+    listener: TcpListener,
+    receiver: Arc<CastReceiver>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    sse_stop_rx: watch::Receiver<bool>,
+    active_tasks: Arc<ConnectionTaskRegistry>,
+    active_sse_clients: Arc<AtomicUsize>,
+    max_connections: usize,
+) {
+    let permits = Arc::new(Semaphore::new(max_connections));
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -2978,12 +3001,17 @@ async fn run_http_server(
                         if *shutdown_rx.borrow() {
                             break;
                         }
+                        let Ok(permit) = permits.clone().try_acquire_owned() else {
+                            tracing::warn!("cast HTTP server is at its connection limit");
+                            continue;
+                        };
                         let rx = Arc::clone(&receiver);
                         let conn_shutdown = shutdown_rx.clone();
                         let conn_sse_stop = sse_stop_rx.clone();
                         let conn_tasks = Arc::clone(&active_tasks);
                         let conn_sse_clients = Arc::clone(&active_sse_clients);
                         active_tasks.spawn(async move {
+                            let _permit = permit;
                             serve_lan_connection(
                                 stream,
                                 peer.ip(),
@@ -3823,9 +3851,29 @@ async fn run_loopback_server(
     listener: TcpListener,
     loopback_port: u16,
     receiver: Arc<CastReceiver>,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
     active_tasks: Arc<ConnectionTaskRegistry>,
 ) {
+    run_loopback_server_with_limit(
+        listener,
+        loopback_port,
+        receiver,
+        shutdown_rx,
+        active_tasks,
+        MAX_CONNECTIONS,
+    )
+    .await;
+}
+
+async fn run_loopback_server_with_limit(
+    listener: TcpListener,
+    loopback_port: u16,
+    receiver: Arc<CastReceiver>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    active_tasks: Arc<ConnectionTaskRegistry>,
+    max_connections: usize,
+) {
+    let permits = Arc::new(Semaphore::new(max_connections));
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -3842,11 +3890,16 @@ async fn run_loopback_server(
                         if !peer.ip().is_loopback() {
                             continue;
                         }
+                        let Ok(permit) = permits.clone().try_acquire_owned() else {
+                            tracing::warn!("cast loopback server is at its connection limit");
+                            continue;
+                        };
                         let _ = stream.set_nodelay(true);
                         let rx = Arc::clone(&receiver);
                         let mut conn_shutdown = shutdown_rx.clone();
                         let conn_tasks = Arc::clone(&active_tasks);
                         active_tasks.spawn(async move {
+                            let _permit = permit;
                             let mut builder = http1::Builder::new();
                             builder
                                 .keep_alive(true)

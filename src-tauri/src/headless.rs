@@ -8,7 +8,7 @@ use protocol::{ApiError, ErrorCode};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
@@ -23,6 +23,7 @@ const MAX_CMD_BODY_BYTES: usize = 96 * 1024 * 1024;
 const HEAD_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(60);
 const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const MAX_CONNECTIONS: usize = 128;
 
 struct ServerContext {
     state: Arc<AppState>,
@@ -128,8 +129,18 @@ impl HeadlessServer {
 async fn accept_loop(
     listener: TcpListener,
     ctx: Arc<ServerContext>,
-    mut stop_rx: watch::Receiver<bool>,
+    stop_rx: watch::Receiver<bool>,
 ) {
+    accept_loop_with_limit(listener, ctx, stop_rx, MAX_CONNECTIONS).await;
+}
+
+async fn accept_loop_with_limit(
+    listener: TcpListener,
+    ctx: Arc<ServerContext>,
+    mut stop_rx: watch::Receiver<bool>,
+    max_connections: usize,
+) {
+    let permits = Arc::new(Semaphore::new(max_connections));
     let mut conns = JoinSet::new();
     loop {
         tokio::select! {
@@ -137,9 +148,14 @@ async fn accept_loop(
             Some(_) = conns.join_next(), if !conns.is_empty() => {}
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
+                    let Ok(permit) = permits.clone().try_acquire_owned() else {
+                        tracing::warn!("headless server is at its connection limit");
+                        continue;
+                    };
                     let _ = stream.set_nodelay(true);
                     let conn_ctx = Arc::clone(&ctx);
                     conns.spawn(async move {
+                        let _permit = permit;
                         serve_connection(stream, conn_ctx).await;
                     });
                 }

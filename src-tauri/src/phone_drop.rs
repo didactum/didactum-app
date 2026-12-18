@@ -22,14 +22,15 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
+use tokio::sync::{oneshot, Semaphore};
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::state::{AppEvent, AppState};
 
 pub const EVENT_PHONE_DROP_ATTACHED: &str = "didactum:phone-drop-attached";
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_CONNECTIONS: usize = 128;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -111,36 +112,18 @@ impl PhoneDropServer {
         let url = format!("http://{lan_ip}:{port}/d/{token}");
         let qr_svg = crate::cast::render_qr_svg(&url);
 
-        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let token_for_task = token.clone();
         let state_for_task = Arc::clone(&state);
 
-        let task = tokio::spawn(async move {
-            let deadline = tokio::time::sleep(IDLE_TIMEOUT);
-            tokio::pin!(deadline);
-
-            loop {
-                tokio::select! {
-                    _ = &mut shutdown_rx => break,
-                    _ = &mut deadline => break,
-                    accepted = listener.accept() => {
-                        let Ok((stream, _peer)) = accepted else {
-                            break;
-                        };
-                        let io = TokioIo::new(stream);
-                        let tok = token_for_task.clone();
-                        let st = Arc::clone(&state_for_task);
-                        let conv = conversation_id.clone();
-                        tokio::spawn(async move {
-                            let svc = service_fn(move |req| {
-                                handle_request(req, tok.clone(), Arc::clone(&st), conv.clone())
-                            });
-                            let _ = http1::Builder::new().serve_connection(io, svc).await;
-                        });
-                    }
-                }
-            }
-        });
+        let task = tokio::spawn(run_phone_drop_accept_loop(
+            listener,
+            token_for_task,
+            state_for_task,
+            conversation_id,
+            shutdown_rx,
+            MAX_CONNECTIONS,
+        ));
 
         let mut guard = self.active.lock().unwrap_or_else(PoisonError::into_inner);
         *guard = Some(ActiveDrop {
@@ -166,6 +149,49 @@ impl Drop for PhoneDropServer {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+async fn run_phone_drop_accept_loop(
+    listener: TcpListener,
+    token: String,
+    state: Arc<AppState>,
+    conversation_id: Option<String>,
+    mut shutdown_rx: oneshot::Receiver<()>,
+    max_connections: usize,
+) {
+    let permits = Arc::new(Semaphore::new(max_connections));
+    let mut connections = JoinSet::new();
+    let deadline = tokio::time::sleep(IDLE_TIMEOUT);
+    tokio::pin!(deadline);
+
+    loop {
+        tokio::select! {
+            _ = &mut shutdown_rx => break,
+            _ = &mut deadline => break,
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+            accepted = listener.accept() => {
+                let Ok((stream, _peer)) = accepted else {
+                    break;
+                };
+                let Ok(permit) = permits.clone().try_acquire_owned() else {
+                    tracing::warn!("phone-drop server is at its connection limit");
+                    continue;
+                };
+                let io = TokioIo::new(stream);
+                let tok = token.clone();
+                let st = Arc::clone(&state);
+                let conv = conversation_id.clone();
+                connections.spawn(async move {
+                    let _permit = permit;
+                    let svc = service_fn(move |req| {
+                        handle_request(req, tok.clone(), Arc::clone(&st), conv.clone())
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        }
+    }
+    connections.shutdown().await;
 }
 
 fn text_response(status: StatusCode, content_type: &'static str, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
