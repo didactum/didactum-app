@@ -284,6 +284,7 @@ export const fr: Messages = {
   'trap.back': 'Retour à la révision',
   'trap.summary': '{cleared} sur {total} déjoués',
   'review.practice': 'Revoir les notions effacées ou manquées',
+  'review.fadingOpen': 'Rappel ciblé · {n}',
   'review.practiceTitle': 'Entraînement',
   'review.practiceDone': 'Entraînement terminé',
   'review.gotIt': 'Je savais',

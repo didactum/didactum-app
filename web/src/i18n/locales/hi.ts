@@ -284,6 +284,7 @@ export const hi: Messages = {
   'trap.back': 'दोहराव पर लौटें',
   'trap.summary': '{total} में से {cleared} सुलझे',
   'review.practice': 'धुंधली और छूटी अवधारणाओं का अभ्यास करें',
+  'review.fadingOpen': 'धुंधला अभ्यास · {n}',
   'review.practiceTitle': 'अभ्यास',
   'review.practiceDone': 'अभ्यास पूरा हुआ',
   'review.gotIt': 'याद था',

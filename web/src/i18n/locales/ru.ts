@@ -286,6 +286,7 @@ export const ru: Messages = {
   'trap.back': 'Назад к повторению',
   'trap.summary': 'Разобрано: {cleared} из {total}',
   'review.practice': 'Повторить забываемое и пропущенное',
+  'review.fadingOpen': 'Повтор забываемого · {n}',
   'review.practiceTitle': 'Практика',
   'review.practiceDone': 'Тренировка завершена',
   'review.gotIt': 'Помню',

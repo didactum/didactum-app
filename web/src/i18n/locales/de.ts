@@ -284,6 +284,7 @@ export const de: Messages = {
   'trap.back': 'Zurück zur Wiederholung',
   'trap.summary': '{cleared} von {total} geknackt',
   'review.practice': 'Verblasste und verpasste Begriffe üben',
+  'review.fadingOpen': 'Verblasster Abruf · {n}',
   'review.practiceTitle': 'Üben',
   'review.practiceDone': 'Übung abgeschlossen',
   'review.gotIt': 'Gewusst',

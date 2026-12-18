@@ -284,6 +284,7 @@ export const ko: Messages = {
   'trap.back': '복습으로 돌아가기',
   'trap.summary': '{total}개 중 {cleared}개 해결',
   'review.practice': '흐려지거나 놓친 개념 연습',
+  'review.fadingOpen': '흐려진 기억 연습 · {n}',
   'review.practiceTitle': '연습',
   'review.practiceDone': '연습 완료',
   'review.gotIt': '기억남',

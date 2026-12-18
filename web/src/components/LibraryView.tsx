@@ -6,6 +6,7 @@ import { isFading, kindLabel, type LibrarySort, percent, relativeTime, searchQue
 import type { ExplainerDetail, ExplainerSummary, Misconception, PracticeItem, SearchQuery, Subject } from '../types';
 import { Icon } from './Icons';
 import { type LibraryFilter, subjectColor } from './NavRail';
+import type { ReviewScope } from './ReviewDeck';
 import { EmptyState, MasteryRing, notify, SubjectPill } from './ui';
 
 /** What the shelf holds: each option is a library view. */
@@ -200,7 +201,7 @@ export function LibraryView(props: {
   revision: number;
   onFilter: (filter: LibraryFilter) => void;
   onOpen: (id: string) => void;
-  onReview: (scope: { subjectSlug?: string; topicId?: string; explainerId?: string; trap?: number; exam?: number }) => void;
+  onReview: (scope: ReviewScope) => void;
   /** A prompt seeded from the shelf the learner is standing in front of. */
   onStartLesson: (prompt: string) => void;
   onLibraryChanged?: () => void;
@@ -214,7 +215,7 @@ export function LibraryView(props: {
   const [error, setError] = useState<string | null>(null);
   const [retry, setRetry] = useState(0);
   const [recall, setRecall] = useState<Record<string, number>>({});
-  const [missed, setMissed] = useState<ReadonlySet<string>>(new Set());
+  const [practiceItems, setPracticeItems] = useState<PracticeItem[]>([]);
   const [traps, setTraps] = useState<Misconception[]>([]);
   const [pinningId, setPinningId] = useState<string | null>(null);
   const coverage = useSyllabusCoverage(props.revision);
@@ -244,8 +245,7 @@ export function LibraryView(props: {
       () => {},
     );
     call<PracticeItem[]>('list_practice_candidates', { limit: 500 }).then(
-      (list) =>
-        !stale && Array.isArray(list) && setMissed(new Set(list.filter((x) => x.missed).map((x) => x.explainerId))),
+      (list) => !stale && Array.isArray(list) && setPracticeItems(list),
       () => {},
     );
     call<Misconception[]>('list_open_misconceptions').then(
@@ -257,6 +257,9 @@ export function LibraryView(props: {
     };
   }, [props.revision]);
 
+  const missed = new Set(practiceItems.filter((x) => x.missed).map((x) => x.explainerId));
+  const scopedIds = filter.subjectId || filter.topicId ? new Set((items ?? []).map((x) => x.id)) : null;
+  const fadingItems = scopedIds ? practiceItems.filter((x) => scopedIds.has(x.explainerId)) : practiceItems;
   const subject = props.subjects.find((s) => s.id === filter.subjectId);
   // Weakest: things the student has touched or can be tested on, lowest first.
   const shown = sortExplainers(
@@ -409,6 +412,16 @@ export function LibraryView(props: {
               <button type="button" class="button ghost" onClick={props.onSyllabus}>
                 <Icon name="library" />
                 {t('syllabus.title')}
+              </button>
+            )}
+            {filter.view === 'weak' && fadingItems.length > 0 && (
+              <button
+                type="button"
+                class="button primary practice-open"
+                onClick={() => props.onReview({ subjectSlug: subject?.slug, topicId: filter.topicId, practice: Date.now() })}
+              >
+                <Icon name="flashcards" />
+                {t('review.fadingOpen', { n: fadingItems.length })}
               </button>
             )}
             {shown.length > 0 && (

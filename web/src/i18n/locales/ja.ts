@@ -284,6 +284,7 @@ export const ja: Messages = {
   'trap.back': '復習に戻る',
   'trap.summary': '{total}問中{cleared}問クリア',
   'review.practice': '薄れかけや間違えた概念を復習',
+  'review.fadingOpen': '薄れかけ復習 · {n}',
   'review.practiceTitle': '練習',
   'review.practiceDone': '練習完了',
   'review.gotIt': '覚えていた',

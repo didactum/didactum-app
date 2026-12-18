@@ -285,15 +285,35 @@ ul.unit-launch,
 
 .review-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 14px;
+  gap: 10px 14px;
+}
+
+.review-heading {
+  min-width: 0;
+}
+
+.review-scope {
+  margin-top: 2px;
+  font-size: 13px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 34ch;
 }
 
 .review-head .progress {
   flex: 1;
+  min-width: 100px;
 }
 
-.review-head .button {
+.review-head-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
   margin-inline-start: auto;
 }
 
@@ -549,6 +569,12 @@ ul.unit-launch,
   align-content: start;
 }
 
+.exam-result .rating-bar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
 .exam-result h2 {
   text-align: center;
   font-size: 30px;
@@ -597,6 +623,8 @@ ul.unit-launch,
 }
 
 .celebrate .row {
+  flex-wrap: wrap;
+  justify-content: center;
   margin-top: 10px;
 }
 

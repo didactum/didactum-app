@@ -284,6 +284,7 @@ export const es: Messages = {
   'trap.back': 'Volver al repaso',
   'trap.summary': '{cleared} de {total} superadas',
   'review.practice': 'Practicar conceptos olvidados y fallados',
+  'review.fadingOpen': 'Repaso de lo olvidado · {n}',
   'review.practiceTitle': 'Práctica',
   'review.practiceDone': 'Práctica completada',
   'review.gotIt': 'Lo sabía',

@@ -297,6 +297,7 @@ export const en = {
   'trap.back': 'Back to review',
   'trap.summary': '{cleared} of {total} cleared',
   'review.practice': 'Practice fading & missed concepts',
+  'review.fadingOpen': 'Fading Recall · {n}',
   'review.practiceTitle': 'Practice',
   'review.practiceDone': 'Drill complete',
   'review.gotIt': 'Got it',
