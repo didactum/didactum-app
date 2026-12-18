@@ -357,7 +357,7 @@ describe('SensoryPresence UI', () => {
     expect(root.querySelector('.cast-presence-pill')).toBeNull();
   });
 
-  it('renders localized ChatPane labels for create_slideshow, load_skill, and save_learner_profile', async () => {
+  it('renders localized ChatPane labels for create_slideshow and save_learner_profile while suppressing load_skill', async () => {
     const stubChat: Chat = {
       conversations: [],
       activeId: 'conv-1',
@@ -420,9 +420,10 @@ describe('SensoryPresence UI', () => {
 
     const pills = [...root.querySelectorAll('.tool-pill')].map((el) => el.textContent ?? '');
     expect(pills).toContain('Building a slide deck…');
-    expect(pills).toContain('Loading a teaching skill…');
+    expect(pills).not.toContain('Loading a teaching skill…');
     expect(pills).toContain('Saving your learning profile…');
     expect(pills).toContain('Reading your file…');
+    expect(pills).toHaveLength(3);
     expect(pills.join(' ')).not.toContain('_');
   });
 

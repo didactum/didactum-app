@@ -142,9 +142,16 @@ describe('chat plumbing and library links', () => {
         toolCalls: [tool('load_skill'), tool('search_library'), tool('log_mastery'), tool('inspect_attachment'), tool('create_quiz', { explainerId: 'e9' })],
       },
     ];
+    const turn = {
+      status: 'streaming',
+      text: '',
+      thinking: '',
+      error: null,
+      tools: [tool('load_skill', { id: 'live-skill', running: true })],
+    };
     render(
       <ChatPane
-        chat={{ messages, turn: null, queued: null, attachments: [], draft: '', conversations: [], activeId: 'c', focusRequest: 0, setDraft: vi.fn(), prefill: vi.fn(), send: vi.fn(), stop: vi.fn(), retry: vi.fn(), addFiles: vi.fn(), removeAttachment: vi.fn() } as never}
+        chat={{ messages, turn, queued: null, attachments: [], draft: '', conversations: [], activeId: 'c', focusRequest: 0, setDraft: vi.fn(), prefill: vi.fn(), send: vi.fn(), stop: vi.fn(), retry: vi.fn(), addFiles: vi.fn(), removeAttachment: vi.fn() } as never}
         aiReady tutorName="Qwen" activeExplainer={null} onOpenExplainer={onOpen} thinking={false} onThinking={() => {}}
       />,
       root,
@@ -290,6 +297,45 @@ describe('chat composer', () => {
       'chat.starterGame',
       'syllabus.import',
     ]);
+    expect(keys({ explainer: false, cast: true, library: true, mode: 'review' })).toEqual([
+      'chat.starterReviewHook',
+      'chat.starterWeak',
+      'chat.starterReviewRepair',
+    ]);
+    expect(keys({ explainer: false, cast: true, library: true, mode: 'graph' })).toEqual([
+      'chat.starterGraphNext',
+      'chat.starterGraphGaps',
+      'chat.starterGraphPath',
+    ]);
+    expect(keys({ explainer: false, cast: false, library: false, mode: 'graph' })).toEqual([
+      'chat.starterAttach',
+      'chat.starterLearn',
+    ]);
+    expect(keys({ explainer: false, cast: false, library: true, mode: 'review', offline: true, due: 4 })).toEqual([]);
+  });
+
+  it('strips emptyBody explainer prose and redundant offline setup clutter from empty ChatPane', () => {
+    pane(chatWith(), { mode: 'review' });
+    expect(root.querySelector('.chat-empty p')).toBeNull();
+    expect([...root.querySelectorAll('.chat-empty button')].map((b) => b.textContent)).toEqual([
+      'Give me a memory hook for tricky cards',
+      'Quiz me on my weakest topics',
+      'Build a short lesson on what I keep missing',
+    ]);
+
+    render(null, root);
+    pane(chatWith(), { mode: 'graph' });
+    expect(root.querySelector('.chat-empty p')).toBeNull();
+    expect([...root.querySelectorAll('.chat-empty button')].map((b) => b.textContent)).toEqual([
+      'What should I learn next on my map?',
+      'Find missing links between my topics',
+      'Suggest a study path across these concepts',
+    ]);
+
+    render(null, root);
+    pane(chatWith(), { aiReady: false, onSetupAi: () => {} });
+    expect(root.querySelector('.notice')).toBeNull();
+    expect(root.querySelector('.notice.setup')).toBeNull();
   });
 
   it('offers live starters from the library and a `/` menu only at the start of the draft', async () => {

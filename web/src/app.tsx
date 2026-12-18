@@ -1111,7 +1111,7 @@ function Studio(props: StudioProps) {
   // `explainer` is whatever loaded last. While another one loads, or when it fails to open, the
   // chat must not keep pointing the tutor at the previous one.
   const onStage =
-    !source && target && explainer && (explainer.id === target.idOrSlug || explainer.slug === target.idOrSlug) ? explainer : null;
+    mode === 'studio' && !source && target && explainer && (explainer.id === target.idOrSlug || explainer.slug === target.idOrSlug) ? explainer : null;
 
   const viewingCastStage = mode === 'studio' && target === null && source === null && castStageOpen && cast?.running === true;
   const focused = focus && mode === 'studio' && (target !== null || source !== null || viewingCastStage);
@@ -1125,7 +1125,7 @@ function Studio(props: StudioProps) {
   const crafting = deriveStageCrafting({
     turn: chat.turn,
     latestUserPrompt,
-    hasOpenTarget: target !== null && source === null,
+    hasOpenTarget: mode === 'studio' && target !== null && source === null,
     targetTitle: onStage?.title,
   });
 
@@ -1264,6 +1264,7 @@ function Studio(props: StudioProps) {
               chat={chat}
               aiReady={status === null || ready}
               tutorName={tutorName}
+              mode={mode}
               activeExplainer={onStage && { id: onStage.id, title: onStage.title, hint: stewardHint(onStage.store) }}
               onOpenExplainer={openExplainer}
               onOpenAttachment={openSource}
