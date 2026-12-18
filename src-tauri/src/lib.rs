@@ -35,7 +35,9 @@ use serde_json::json;
 use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 use tracing_subscriber::EnvFilter;
 
-use crate::state::{AppEvent, AppState, AppStateConfig};
+use crate::state::{AppEvent, AppState, AppStateConfig, AppStateGate};
+
+type McpSlot = Arc<tokio::sync::Mutex<Option<mcp_control::McpControlServer>>>;
 
 /// Returns the enclosing `.app` bundle directory for `exe_path`, or `None` for non-bundle
 /// and Cargo dev/build paths (`target/debug/...`, `target/release/...`).
@@ -175,10 +177,10 @@ fn apply_native_kiosk_on_main_thread(handle: &tauri::AppHandle, lock: bool) -> R
 }
 
 #[cfg(target_os = "macos")]
-fn wire_macos_kiosk(app: &tauri::App, state: &Arc<AppState>) {
+fn wire_macos_kiosk(app_handle: &tauri::AppHandle, state: &Arc<AppState>) {
     let slot = NATIVE_UNLOCK_APP_HANDLE.get_or_init(|| Mutex::new(None));
     if let Ok(mut guard) = slot.lock() {
-        *guard = Some(app.handle().clone());
+        *guard = Some(app_handle.clone());
     }
     kiosk::native::set_unlock_callback(Some(on_native_unlock_requested));
     let _ = SLEEP_STATE.set(Arc::clone(state));
@@ -188,12 +190,12 @@ fn wire_macos_kiosk(app: &tauri::App, state: &Arc<AppState>) {
         .kiosk
         .set_airdrop_policy_hook(Arc::new(kiosk::native::set_airdrop_policy));
 
-    let handle_for_guard = app.handle().clone();
+    let handle_for_guard = app_handle.clone();
     let _ = handle_for_guard.run_on_main_thread(|| {
         kiosk::native::install_terminate_guard();
     });
 
-    let app_handle_for_hook = app.handle().clone();
+    let app_handle_for_hook = app_handle.clone();
     state.kiosk.set_platform_hook(Arc::new(move |lock: bool| {
         if kiosk::native::is_main_thread() {
             return apply_native_kiosk_on_main_thread(&app_handle_for_hook, lock);
@@ -258,6 +260,227 @@ async fn finish(state: &Arc<AppState>) {
     state.shutdown().await;
 }
 
+fn hot_not_found_response() -> hot_update::HotProtocolResponse {
+    hot_update::HotProtocolResponse {
+        status: 404,
+        content_type: "text/plain; charset=utf-8",
+        body: b"404 Not Found\n".to_vec(),
+        rolled_back_version: None,
+    }
+}
+
+fn build_hot_http_response(resp: hot_update::HotProtocolResponse) -> http::Response<Vec<u8>> {
+    http::Response::builder()
+        .status(resp.status)
+        .header("Content-Type", resp.content_type)
+        .header("Cache-Control", "no-store")
+        .header("Access-Control-Allow-Origin", "*")
+        .header("X-Content-Type-Options", "nosniff")
+        .body(resp.body)
+        .unwrap_or_else(|_| {
+            http::Response::builder()
+                .status(500)
+                .body(Vec::new())
+                .expect("500 fallback response")
+        })
+}
+
+/// Initializes `AppState`, oMLX warm/heal tasks, kiosk hooks, and optional MCP control
+/// off Tauri's main-thread `setup` callback so the desktop window mounts immediately.
+async fn finish_desktop_setup(
+    app_handle: tauri::AppHandle,
+    gate: AppStateGate,
+    mcp_slot: McpSlot,
+    shut_down: Arc<AtomicBool>,
+) {
+    let state = match AppState::init(AppStateConfig::from_env()).await {
+        Ok(state) => Arc::new(state),
+        Err(error) => {
+            tracing::error!(%error, "failed to initialize AppState");
+            gate.resolve(Err(error));
+            return;
+        }
+    };
+
+    if shut_down.load(Ordering::SeqCst) {
+        state.shutdown().await;
+        gate.resolve(Err(protocol::ApiError::unavailable(
+            "application is shutting down",
+        )));
+        return;
+    }
+
+    app_handle.manage(Arc::clone(&state));
+    gate.resolve(Ok(Arc::clone(&state)));
+
+    // Pre-warm on-device CLI discovery concurrently so StudioMenu opens instantaneously.
+    let prewarm_state = Arc::clone(&state);
+    tauri::async_runtime::spawn(async move {
+        let _ = tokio::join!(prewarm_state.agy.status(), prewarm_state.claude.status());
+    });
+    // From here on a Rust panic is written to machine.db before the process dies.
+    telemetry::install_panic_hook(state.telemetry.clone(), Some(state.omlx.log_ring()));
+
+    // Bridge all backend AppEvents to Tauri window listeners.
+    let mut rx = state.event_tx.subscribe();
+    let bridge_handle = app_handle.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    if ev.is_learner_activity() {
+                        if let Some(state) = bridge_handle.try_state::<Arc<AppState>>() {
+                            state.touch_activity();
+                        }
+                    }
+                    if let AppEvent::LanguageChanged(locale) = &ev {
+                        let (handle, locale) = (bridge_handle.clone(), *locale);
+                        let _ = bridge_handle.run_on_main_thread(move || {
+                            if let Err(err) = menu::install(&handle, locale) {
+                                tracing::warn!(error = %err, "could not relabel the menu bar");
+                            }
+                        });
+                    }
+                    let _ = bridge_handle.emit(ev.name(), ev.payload());
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(skipped, "Tauri event bridge lagged");
+                    let _ = bridge_handle.emit(AppEvent::Resync.name(), AppEvent::Resync.payload());
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+
+    let learner_locale = state.showings.locale();
+    if learner_locale != protocol::locale::LOCALES[0] {
+        let handle = app_handle.clone();
+        let _ = app_handle.run_on_main_thread(move || {
+            if let Err(err) = menu::install(&handle, learner_locale) {
+                tracing::warn!(error = %err, "could not relabel the menu bar");
+            }
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    wire_macos_kiosk(&app_handle, &state);
+
+    state.steward.schedule_sweep(&state);
+    if let Some(config) = airdrop::AirDropConfig::from_env() {
+        Arc::clone(&state).start_airdrop_watcher(config);
+    }
+
+    // Stage updates quietly while the learner studies; they go in on quit, on sleep,
+    // or once nobody has touched the Mac for a while.
+    tauri::async_runtime::spawn(commands::stage_updates_in_background(Arc::clone(&state)));
+    if let Ok(exe) = std::env::current_exe().and_then(|p| p.canonicalize()) {
+        let handle = app_handle.clone();
+        let relaunch_state = Arc::clone(&state);
+        tauri::async_runtime::spawn(commands::apply_updates_when_idle(
+            Arc::clone(&state),
+            exe,
+            move |applied| relaunch_into(&handle, &relaunch_state, &applied),
+        ));
+    }
+
+    // Warm an installed managed oMLX so the first message finds it up.
+    let warm_omlx = state.omlx.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = warm_omlx.ensure_started().await {
+            tracing::warn!(%error, "could not warm oMLX at launch");
+        }
+    });
+
+    // Self-heal managed oMLX crashes (bounded circuit breaker) and re-attach external oMLX.
+    let heal_omlx = state.omlx.clone();
+    tauri::async_runtime::spawn(async move {
+        heal_omlx
+            .run_self_heal_loop(std::time::Duration::from_secs(15), std::future::pending())
+            .await;
+    });
+
+    // Anonymous diagnostics: queued with consent, sent only with Strict Offline Mode off.
+    let hw_state = Arc::clone(&state);
+    tauri::async_runtime::spawn(state.telemetry.clone().run(move || {
+        let status = hw_state.omlx.status();
+        hw_state.telemetry.set_omlx_version(status.omlx_version.clone());
+        Some(telemetry::hardware_snapshot(
+            &status.hardware,
+            status.omlx_version.as_deref(),
+            status.install_source.as_deref(),
+            status.active_model.as_deref(),
+        ))
+    }));
+
+    // After an update: report how it went, and put the learner back where they were
+    // (Kiosk Mode included) before anything else reads the active profile.
+    let running_app = std::env::current_exe()
+        .and_then(|p| p.canonicalize())
+        .ok()
+        .and_then(|exe| updater::locate_app(&exe).ok());
+    let resumed = commands::resume_after_update(&state, running_app.as_deref());
+    if resumed != commands::ResumeReport::default() {
+        tracing::info!(?resumed, "resumed after an update");
+    }
+
+    // Auto-enter Kiosk Mode at launch only when explicitly enabled AND a password is set.
+    match state.kiosk.status(&state.machine_db) {
+        Ok(status) if status.auto_enter && status.has_password && !state.kiosk.is_active() => {
+            if let Err(err) = state.kiosk.enable(&state.machine_db, None, None) {
+                tracing::warn!(error = %err, "failed to auto-enter kiosk mode at startup");
+            }
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to read kiosk status at startup");
+        }
+    }
+
+    // Optional loopback MCP control server — strictly opt-in via DIDACTUM_MCP=1 or
+    // DIDACTUM_CONTROL_PORT. Never enabled in normal user launches.
+    if let Some(mcp_cfg) =
+        mcp_control::McpControlConfig::from_env(mcp_control::ControlMode::Desktop)
+    {
+        match mcp_control::McpControlServer::spawn(
+            Arc::clone(&state),
+            mcp_cfg,
+            Some(app_handle),
+        )
+        .await
+        {
+            Ok(server) => {
+                if shut_down.load(Ordering::SeqCst) {
+                    server.shutdown().await;
+                } else {
+                    *mcp_slot.lock().await = Some(server);
+                }
+            }
+            Err(error) => {
+                tracing::error!(%error, "failed to start MCP control server");
+            }
+        }
+    }
+}
+
+fn shutdown_desktop_runtime(app_handle: &tauri::AppHandle) {
+    tauri::async_runtime::block_on(async {
+        if let Some(mcp_slot) = app_handle.try_state::<McpSlot>() {
+            if let Some(server) = mcp_slot.lock().await.take() {
+                server.shutdown().await;
+            }
+        }
+        if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
+            finish(&state).await;
+        } else if let Some(gate) = app_handle.try_state::<AppStateGate>() {
+            if let Ok(Ok(state)) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), gate.wait()).await
+            {
+                finish(&state).await;
+            }
+        }
+    });
+}
+
 pub fn run() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
@@ -266,32 +489,26 @@ pub fn run() {
         .try_init();
 
     let shut_down = Arc::new(AtomicBool::new(false));
+    let shut_down_for_setup = Arc::clone(&shut_down);
     let shut_down_for_run = Arc::clone(&shut_down);
 
     let app = tauri::Builder::default()
-        .register_uri_scheme_protocol("didactum-hot", |ctx, request| {
-            let resp = match ctx.app_handle().try_state::<Arc<AppState>>() {
-                Some(state) => state.serve_hot_protocol(request.uri().path()),
-                None => hot_update::HotProtocolResponse {
-                    status: 404,
-                    content_type: "text/plain; charset=utf-8",
-                    body: b"404 Not Found\n".to_vec(),
-                    rolled_back_version: None,
-                },
-            };
-            http::Response::builder()
-                .status(resp.status)
-                .header("Content-Type", resp.content_type)
-                .header("Cache-Control", "no-store")
-                .header("Access-Control-Allow-Origin", "*")
-                .header("X-Content-Type-Options", "nosniff")
-                .body(resp.body)
-                .unwrap_or_else(|_| {
-                    http::Response::builder()
-                        .status(500)
-                        .body(Vec::new())
-                        .expect("500 fallback response")
-                })
+        .register_asynchronous_uri_scheme_protocol("didactum-hot", |ctx, request, responder| {
+            let handle = ctx.app_handle().clone();
+            let path = request.uri().path().to_string();
+            tauri::async_runtime::spawn(async move {
+                let resp = if let Some(state) = handle.try_state::<Arc<AppState>>() {
+                    state.serve_hot_protocol(&path)
+                } else if let Some(gate) = handle.try_state::<AppStateGate>() {
+                    match gate.wait().await {
+                        Ok(state) => state.serve_hot_protocol(&path),
+                        Err(_) => hot_not_found_response(),
+                    }
+                } else {
+                    hot_not_found_response()
+                };
+                responder.respond(build_hot_http_response(resp));
+            });
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
@@ -303,52 +520,14 @@ pub fn run() {
                 }
             }
         })
-        .setup(|app| {
-            let state = tauri::async_runtime::block_on(AppState::init(AppStateConfig::from_env()))
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
-            let state = Arc::new(state);
-            app.manage(Arc::clone(&state));
-            // Pre-warm on-device CLI discovery concurrently so StudioMenu opens instantaneously.
-            let prewarm_state = Arc::clone(&state);
-            tauri::async_runtime::spawn(async move {
-                let _ = tokio::join!(prewarm_state.agy.status(), prewarm_state.claude.status());
-            });
-            // From here on a Rust panic is written to machine.db before the process dies.
-            telemetry::install_panic_hook(state.telemetry.clone(), Some(state.omlx.log_ring()));
+        .setup(move |app| {
+            let gate = AppStateGate::new();
+            let mcp_slot: McpSlot = Arc::new(tokio::sync::Mutex::new(None));
+            app.manage(gate.clone());
+            app.manage(Arc::clone(&mcp_slot));
 
-            // Bridge all backend AppEvents to Tauri window listeners.
-            let mut rx = state.event_tx.subscribe();
-            let app_handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                loop {
-                    match rx.recv().await {
-                        Ok(ev) => {
-                            if ev.is_learner_activity() {
-                                if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
-                                    state.touch_activity();
-                                }
-                            }
-                            if let AppEvent::LanguageChanged(locale) = &ev {
-                                let (handle, locale) = (app_handle.clone(), *locale);
-                                let _ = app_handle.run_on_main_thread(move || {
-                                    if let Err(err) = menu::install(&handle, locale) {
-                                        tracing::warn!(error = %err, "could not relabel the menu bar");
-                                    }
-                                });
-                            }
-                            let _ = app_handle.emit(ev.name(), ev.payload());
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                            tracing::warn!(skipped, "Tauri event bridge lagged");
-                            let _ = app_handle.emit(AppEvent::Resync.name(), AppEvent::Resync.payload());
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-            });
-
-            // Native menu bar in the learner's language; rebuilt when it changes.
-            menu::install(app.handle(), state.showings.locale())?;
+            // Install the native menu bar immediately; relabeled once the learner profile loads.
+            menu::install(app.handle(), protocol::locale::LOCALES[0])?;
 
             app.on_menu_event(|handle, event| {
                 let id = event.id().as_ref();
@@ -372,102 +551,11 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             spawn_macos_self_unquarantine();
 
-            #[cfg(target_os = "macos")]
-            wire_macos_kiosk(app, &state);
-
-            // Both only start tasks, so one hop into the runtime covers them. The AirDrop
-            // watcher is its own task: a lesson being generated never delays a dropped file.
-            tauri::async_runtime::block_on(async {
-                state.steward.schedule_sweep(&state);
-                if let Some(config) = airdrop::AirDropConfig::from_env() {
-                    Arc::clone(&state).start_airdrop_watcher(config);
-                }
-            });
-
-            // Stage updates quietly while the learner studies; they go in on quit, on sleep,
-            // or once nobody has touched the Mac for a while.
-            tauri::async_runtime::spawn(commands::stage_updates_in_background(Arc::clone(&state)));
-            if let Ok(exe) = std::env::current_exe().and_then(|p| p.canonicalize()) {
-                let handle = app.handle().clone();
-                let relaunch_state = Arc::clone(&state);
-                tauri::async_runtime::spawn(commands::apply_updates_when_idle(
-                    Arc::clone(&state),
-                    exe,
-                    move |applied| relaunch_into(&handle, &relaunch_state, &applied),
-                ));
-            }
-
-            // Warm an installed managed oMLX so the first message finds it up.
-            let warm_omlx = state.omlx.clone();
+            let app_handle = app.handle().clone();
+            let shut_down = Arc::clone(&shut_down_for_setup);
             tauri::async_runtime::spawn(async move {
-                if let Err(error) = warm_omlx.ensure_started().await {
-                    tracing::warn!(%error, "could not warm oMLX at launch");
-                }
+                finish_desktop_setup(app_handle, gate, mcp_slot, shut_down).await;
             });
-
-            // Self-heal managed oMLX crashes (bounded circuit breaker) and re-attach external oMLX.
-            let heal_omlx = state.omlx.clone();
-            tauri::async_runtime::spawn(async move {
-                heal_omlx
-                    .run_self_heal_loop(std::time::Duration::from_secs(15), std::future::pending())
-                    .await;
-            });
-
-            // Anonymous diagnostics: queued with consent, sent only with Strict Offline Mode off.
-            let hw_state = Arc::clone(&state);
-            tauri::async_runtime::spawn(state.telemetry.clone().run(move || {
-                let status = hw_state.omlx.status();
-                hw_state.telemetry.set_omlx_version(status.omlx_version.clone());
-                Some(telemetry::hardware_snapshot(
-                    &status.hardware,
-                    status.omlx_version.as_deref(),
-                    status.install_source.as_deref(),
-                    status.active_model.as_deref(),
-                ))
-            }));
-
-            // After an update: report how it went, and put the learner back where they were
-            // (Kiosk Mode included) before anything else reads the active profile.
-            let running_app = std::env::current_exe()
-                .and_then(|p| p.canonicalize())
-                .ok()
-                .and_then(|exe| updater::locate_app(&exe).ok());
-            let resumed = commands::resume_after_update(&state, running_app.as_deref());
-            if resumed != commands::ResumeReport::default() {
-                tracing::info!(?resumed, "resumed after an update");
-            }
-
-            // Auto-enter Kiosk Mode at launch only when explicitly enabled AND a password is set.
-            match state.kiosk.status(&state.machine_db) {
-                Ok(status) if status.auto_enter && status.has_password && !state.kiosk.is_active() => {
-                    if let Err(err) = state.kiosk.enable(&state.machine_db, None, None) {
-                        tracing::warn!(error = %err, "failed to auto-enter kiosk mode at startup");
-                    }
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    tracing::warn!(error = %err, "failed to read kiosk status at startup");
-                }
-            }
-
-            // Optional loopback MCP control server — strictly opt-in via DIDACTUM_MCP=1 or
-            // DIDACTUM_CONTROL_PORT. Never enabled in normal user launches.
-            let mcp_slot: Arc<tokio::sync::Mutex<Option<mcp_control::McpControlServer>>> =
-                Arc::new(tokio::sync::Mutex::new(None));
-            if let Some(mcp_cfg) =
-                mcp_control::McpControlConfig::from_env(mcp_control::ControlMode::Desktop)
-            {
-                let mcp_state = Arc::clone(&state);
-                let mcp_handle = app.handle().clone();
-                let server = tauri::async_runtime::block_on(mcp_control::McpControlServer::spawn(
-                    mcp_state,
-                    mcp_cfg,
-                    Some(mcp_handle),
-                ))
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
-                *mcp_slot.blocking_lock() = Some(server);
-            }
-            app.manage(mcp_slot);
 
             Ok(())
         })
@@ -611,46 +699,41 @@ pub fn run() {
                     state.emit(AppEvent::KioskUnlockRequested);
                     return;
                 }
-                if !shut_down_for_run.swap(true, Ordering::SeqCst) {
-                    if let Some(mcp_slot) = app_handle
-                        .try_state::<Arc<tokio::sync::Mutex<Option<mcp_control::McpControlServer>>>>()
-                    {
-                        tauri::async_runtime::block_on(async {
-                            if let Some(server) = mcp_slot.lock().await.take() {
-                                server.shutdown().await;
-                            }
-                        });
-                    }
-                    tauri::async_runtime::block_on(finish(&state));
-                }
+            }
+            if !shut_down_for_run.swap(true, Ordering::SeqCst) {
+                shutdown_desktop_runtime(app_handle);
             }
         }
         // "Open with Didactum" and files dropped on the Dock icon join the AirDrop queue.
         #[cfg(target_os = "macos")]
         RunEvent::Opened { urls } => {
-            if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
-                for path in urls.iter().filter_map(|url| url.to_file_path().ok()) {
-                    let st = Arc::clone(&state);
-                    tauri::async_runtime::spawn_blocking(move || match st.airdrop.register(&path) {
-                        Ok(received) => st.emit(received.event()),
-                        Err(message) => st.emit(AppEvent::AirDropWarning { message }),
-                    });
-                }
-            }
-        }
-        RunEvent::Exit if !shut_down_for_run.swap(true, Ordering::SeqCst) => {
-            if let Some(mcp_slot) = app_handle
-                .try_state::<Arc<tokio::sync::Mutex<Option<mcp_control::McpControlServer>>>>()
-            {
-                tauri::async_runtime::block_on(async {
-                    if let Some(server) = mcp_slot.lock().await.take() {
-                        server.shutdown().await;
+            let paths: Vec<PathBuf> = urls.iter().filter_map(|url| url.to_file_path().ok()).collect();
+            if !paths.is_empty() {
+                let handle = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let state = if let Some(state) = handle.try_state::<Arc<AppState>>() {
+                        state.inner().clone()
+                    } else if let Some(gate) = handle.try_state::<AppStateGate>() {
+                        let Ok(state) = gate.wait().await else {
+                            return;
+                        };
+                        state
+                    } else {
+                        return;
+                    };
+                    for path in paths {
+                        let st = Arc::clone(&state);
+                        let _ = tokio::task::spawn_blocking(move || match st.airdrop.register(&path) {
+                            Ok(received) => st.emit(received.event()),
+                            Err(message) => st.emit(AppEvent::AirDropWarning { message }),
+                        })
+                        .await;
                     }
                 });
             }
-            if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
-                tauri::async_runtime::block_on(finish(&state));
-            }
+        }
+        RunEvent::Exit if !shut_down_for_run.swap(true, Ordering::SeqCst) => {
+            shutdown_desktop_runtime(app_handle);
         }
         _ => {}
     });

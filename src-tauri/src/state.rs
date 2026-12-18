@@ -380,6 +380,49 @@ pub struct AppStateConfig {
     pub omlx_binary_override: Option<PathBuf>,
 }
 
+/// Readiness gate for [`AppState`] so Tauri `setup` yields immediately to the AppKit
+/// event loop while `AppState::init` finishes on the async runtime.
+#[derive(Clone)]
+pub struct AppStateGate {
+    tx: tokio::sync::watch::Sender<Option<Result<Arc<AppState>, ApiError>>>,
+}
+
+impl AppStateGate {
+    pub fn new() -> Self {
+        let (tx, _) = tokio::sync::watch::channel(None);
+        Self { tx }
+    }
+
+    pub fn resolve(&self, outcome: Result<Arc<AppState>, ApiError>) {
+        let _ = self.tx.send(Some(outcome));
+    }
+
+    pub fn get_ready(&self) -> Option<Arc<AppState>> {
+        self.tx
+            .borrow()
+            .as_ref()
+            .and_then(|res| res.as_ref().ok().cloned())
+    }
+
+    pub async fn wait(&self) -> Result<Arc<AppState>, ApiError> {
+        let mut rx = self.tx.subscribe();
+        let outcome = rx
+            .wait_for(|v| v.is_some())
+            .await
+            .map_err(|_| ApiError::internal("backend initialization channel closed"))?
+            .as_ref()
+            .cloned()
+            .unwrap_or_else(|| Err(ApiError::internal("backend state unavailable")));
+        outcome
+    }
+}
+
+impl Default for AppStateGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AppStateConfig {
     pub fn from_env() -> Self {
         let data_dir = std::env::var_os("DIDACTUM_DATA_DIR")
@@ -538,18 +581,29 @@ impl AppState {
         omlx_cfg.external_api_key = config.external_omlx_api_key;
         omlx_cfg.binary_override = config.omlx_binary_override;
 
-        // `sw_vers`, `uname` and `sysctl` block, so they run beside the port probe.
+        // `sw_vers`, `uname` and `sysctl` block, so they run beside the port probe and hot-bundle sync.
+        let hot_updates = Arc::new(HotBundleManager::new(&config.data_dir));
+        let startup = {
+            let (hot_updates, slot) = (Arc::clone(&hot_updates), runtime_override.clone());
+            tokio::task::spawn_blocking(move || {
+                hot_updates.startup_sync(crate::updater::current_version(), &slot)
+            })
+        };
         let hardware_dir = omlx_cfg.models_dir.clone();
         let hardware = tokio::task::spawn_blocking(move || omlx::probe_hardware(&hardware_dir));
         let discover =
             omlx_cfg.external_base_url.is_none() && omlx_cfg.binary_override.is_none();
-        let (hardware, discovered_local) = tokio::join!(hardware, async {
-            if discover {
-                omlx::discover_running_omlx().await
-            } else {
-                None
-            }
-        });
+        let (hardware, discovered_local, startup_outcome) = tokio::join!(
+            hardware,
+            async {
+                if discover {
+                    omlx::discover_running_omlx().await
+                } else {
+                    None
+                }
+            },
+            startup
+        );
         let hardware =
             hardware.map_err(|e| ApiError::internal(format!("hardware probe failed: {e}")))?;
         let auto_discovered = discovered_local.is_some();
@@ -615,15 +669,7 @@ impl AppState {
         // Everything that can fail has started: tell a pending update relaunch this build works.
         crate::updater::write_boot_ok(&config.data_dir);
 
-        let hot_updates = Arc::new(HotBundleManager::new(&config.data_dir));
-        let startup = {
-            let (hot_updates, slot) = (Arc::clone(&hot_updates), runtime_override.clone());
-            tokio::task::spawn_blocking(move || {
-                hot_updates.startup_sync(crate::updater::current_version(), &slot)
-            })
-        };
-        match startup
-            .await
+        match startup_outcome
             .map_err(|e| ApiError::internal(format!("hot update startup failed: {e}")))?
         {
             HotStartupOutcome::None => {}
@@ -1328,5 +1374,20 @@ mod settings_tests {
         assert!(online.telemetry_allowed());
         let refused = AppSettings { telemetry_enabled: false, ..online };
         assert!(!refused.telemetry_allowed());
+    }
+
+    #[tokio::test]
+    async fn app_state_gate_waits_for_resolution_without_blocking() {
+        let gate = super::AppStateGate::new();
+        assert!(gate.get_ready().is_none());
+
+        let waiter = gate.clone();
+        let task = tokio::spawn(async move { waiter.wait().await });
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished());
+
+        gate.resolve(Err(protocol::ApiError::unavailable("init failed")));
+        let res = task.await.unwrap();
+        assert!(matches!(res, Err(err) if err.message == "init failed"));
     }
 }
