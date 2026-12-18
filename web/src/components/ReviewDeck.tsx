@@ -18,19 +18,32 @@ const RATINGS: [FlashcardRating, MessageKey][] = [
   ['easy', 'rate.easy'],
 ];
 
-/** The interval each rating would give next: the same classic SM-2 as `crates/db/src/sm2.rs`. */
+/** The scheduler's ease floor and longest gap (`crates/db/src/sm2.rs`); `sm2-contract.test.ts` holds them equal. */
+const EASE_FLOOR = 1.3;
+const MAX_INTERVAL_DAYS = 36_500;
+
+/**
+ * The interval each rating would give next: the scheduler's classic SM-2 transition
+ * (`compute_sm2` in `crates/db/src/sm2.rs`). Damaged state is pulled into range the same way, and
+ * `crates/db/tests/fixtures/sm2_contract.json` pins every row of it.
+ */
 export function sm2Interval(card: Pick<Flashcard, 'easeFactor' | 'intervalDays' | 'repetitions'>, rating: FlashcardRating): number {
-  const { easeFactor: ease, intervalDays: days, repetitions: reps } = card;
-  switch (rating) {
-    case 'again':
-      return 1;
-    case 'hard':
-      return reps === 0 ? 1 : reps === 1 ? 3 : Math.max(Math.round(days * 1.2), days + 1);
-    case 'good':
-      return reps === 0 ? 1 : reps === 1 ? 6 : Math.max(Math.round(days * ease), 1);
-    case 'easy':
-      return reps === 0 ? 4 : reps === 1 ? 8 : Math.max(Math.round(days * ease * 1.3), days + 1);
-  }
+  const ease = Number.isFinite(card.easeFactor) ? Math.max(card.easeFactor, EASE_FLOOR) : 2.5;
+  const days = Math.min(Math.max(card.intervalDays, 0), MAX_INTERVAL_DAYS);
+  const reps = Math.max(card.repetitions, 0);
+  const next = (): number => {
+    switch (rating) {
+      case 'again':
+        return 1;
+      case 'hard':
+        return reps === 0 ? 1 : reps === 1 ? 3 : Math.max(Math.round(days * 1.2), days + 1);
+      case 'good':
+        return reps === 0 ? 1 : reps === 1 ? 6 : Math.max(Math.round(days * ease), 1);
+      case 'easy':
+        return reps === 0 ? 4 : reps === 1 ? 8 : Math.max(Math.round(days * ease * 1.3), days + 1);
+    }
+  };
+  return Math.min(next(), MAX_INTERVAL_DAYS);
 }
 
 /** `<1d` for a card that comes straight back; otherwise days, months or years. */

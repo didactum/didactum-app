@@ -10,6 +10,7 @@ use crate::db::{
     DidactumDb,
 };
 use crate::error::DbError;
+use crate::recall::{card_mastery_score, due_sql, live_mastery_sql};
 
 pub const EASE_FLOOR: f64 = 1.3;
 pub const SECONDS_PER_DAY: i64 = 86_400;
@@ -170,15 +171,6 @@ pub fn compute_sm2(
     }
 }
 
-fn card_mastery_score(repetitions: i64, ease_factor: f64, last_reviewed_at: Option<i64>) -> f64 {
-    if last_reviewed_at.is_none() || repetitions <= 0 {
-        return 0.0;
-    }
-    let base = 1.0 - 0.6_f64.powi(repetitions.min(10) as i32);
-    let ease_scale = (ease_factor / 2.5).clamp(0.75, 1.05);
-    (base * ease_scale).clamp(0.0, 1.0)
-}
-
 impl DidactumDb {
     /// Adds flashcards to an explainer and indexes them in `flashcards_fts`.
     pub fn add_flashcards(
@@ -267,13 +259,7 @@ impl DidactumDb {
     /// How many flashcards are due at or before now, across the whole library.
     pub fn count_due_flashcards(&self) -> Result<i64, DbError> {
         let now = now_secs();
-        self.read(|conn| {
-            Ok(conn.query_row(
-                "SELECT COUNT(*) FROM flashcards WHERE due_at <= ?1",
-                params![now],
-                |r| r.get(0),
-            )?)
-        })
+        self.read(|conn| count_due(conn, now))
     }
 
     /// The earliest `due_at` still in the future: when the due count next grows by itself.
@@ -281,7 +267,7 @@ impl DidactumDb {
         let now = now_secs();
         self.read(|conn| {
             Ok(conn.query_row(
-                "SELECT MIN(due_at) FROM flashcards WHERE due_at > ?1",
+                &format!("SELECT MIN(f.due_at) FROM flashcards f WHERE NOT ({})", due_sql("f", 1)),
                 params![now],
                 |r| r.get(0),
             )?)
@@ -319,6 +305,7 @@ impl DidactumDb {
             let explainer_id = explainer
                 .map(|s| resolve_explainer_id(conn, &s))
                 .transpose()?;
+            let due = due_sql("f", 1);
             let mut stmt = conn.prepare(&format!(
                 "SELECT f.id, f.explainer_id, e.title, f.front, f.back, f.hint,
                         f.ease_factor, f.interval_days, f.repetitions, f.lapses,
@@ -326,7 +313,7 @@ impl DidactumDb {
                  FROM flashcards f
                  JOIN explainers e ON e.id = f.explainer_id
                  {SCOPE_JOINS}
-                 WHERE (?1 IS NULL OR f.due_at <= ?1) AND {SCOPE_FILTER}
+                 WHERE (?1 IS NULL OR {due}) AND {SCOPE_FILTER}
                  ORDER BY f.due_at ASC, f.created_at ASC, f.rowid ASC
                  LIMIT ?7"
             ))?;
@@ -638,13 +625,12 @@ impl DidactumDb {
                 conn.query_row("SELECT COUNT(*) FROM subjects", [], |r| r.get(0))?;
             let total_flashcards: i64 =
                 conn.query_row("SELECT COUNT(*) FROM flashcards", [], |r| r.get(0))?;
-            let due_flashcards: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM flashcards WHERE due_at <= ?1",
-                params![now],
-                |r| r.get(0),
-            )?;
+            let due_flashcards = count_due(conn, now)?;
             let average_mastery: f64 = conn.query_row(
-                "SELECT COALESCE(AVG(mastery_score), 0.0) FROM explainers",
+                &format!(
+                    "SELECT COALESCE(AVG({}), 0.0) FROM explainers e",
+                    live_mastery_sql("e", now)
+                ),
                 [],
                 |r| r.get(0),
             )?;
@@ -710,6 +696,15 @@ pub(crate) fn insert_quiz_attempt(
         missed_concepts,
         created_at: now,
     })
+}
+
+/// Cards due at or before `now`: the one count behind the Dock badge, Library total and stats.
+fn count_due(conn: &Connection, now: i64) -> Result<i64, DbError> {
+    Ok(conn.query_row(
+        &format!("SELECT COUNT(*) FROM flashcards f WHERE {}", due_sql("f", 1)),
+        params![now],
+        |r| r.get(0),
+    )?)
 }
 
 fn row_to_flashcard(row: &rusqlite::Row<'_>) -> rusqlite::Result<Flashcard> {

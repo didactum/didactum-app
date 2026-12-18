@@ -215,6 +215,27 @@ mod tests {
     }
 
     #[test]
+    fn dock_badge_equals_the_library_due_total() {
+        let (db, ids) = db_with_due_cards(5);
+        let library_total = |db: &DidactumDb| -> i64 {
+            db.list_explainers(&protocol::types::SearchQuery::default())
+                .expect("library")
+                .iter()
+                .map(|e| e.due_cards)
+                .sum()
+        };
+        let badge = |db: &DidactumDb| view(db, LOCALES[0]).expect("view").badge;
+        assert_eq!(badge(&db), Some("5".to_string()));
+        assert_eq!(library_total(&db), 5);
+        for id in &ids[..2] {
+            db.rate_flashcard(id, FlashcardRating::Good).expect("rate");
+        }
+        assert_eq!(badge(&db), Some("3".to_string()));
+        assert_eq!(library_total(&db), 3);
+        assert_eq!(db.get_study_stats().expect("stats").due_flashcards, 3);
+    }
+
+    #[test]
     fn dock_badge_wakes_when_the_next_card_falls_due() {
         assert_eq!(wake_delay(100, Some(105)), Duration::from_secs(5));
         assert_eq!(wake_delay(100, Some(100)), Duration::from_secs(1));

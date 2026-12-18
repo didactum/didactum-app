@@ -5,6 +5,7 @@ use protocol::validation::slugify;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 
 use crate::error::DbError;
+use crate::recall;
 
 const INIT_SQL: &str = include_str!("../migrations/001_init.sql");
 const TELEMETRY_QUEUE_SQL: &str = include_str!("../migrations/002_telemetry_queue.sql");
@@ -78,6 +79,7 @@ impl DidactumDb {
             "PRAGMA foreign_keys = ON;\n\
              PRAGMA busy_timeout = 5000;",
         )?;
+        recall::register(&conn)?;
         apply_migrations(&conn)?;
 
         let shared = Arc::new(Mutex::new(conn));
@@ -136,6 +138,7 @@ fn configure_writer(conn: &Connection) -> Result<(), DbError> {
          PRAGMA foreign_keys = ON;\n\
          PRAGMA busy_timeout = 5000;",
     )?;
+    recall::register(conn)?;
     Ok(())
 }
 
@@ -145,6 +148,7 @@ fn configure_reader(conn: &Connection) -> Result<(), DbError> {
          PRAGMA busy_timeout = 5000;\n\
          PRAGMA query_only = ON;",
     )?;
+    recall::register(conn)?;
     Ok(())
 }
 
