@@ -292,7 +292,9 @@ export interface AttachmentRecord {
   filename: string;
   mimeType: string;
   byteSize: number;
+  extractedText?: string | null;
   pageCount: number | null;
+  sourceApp?: string | null;
   createdAt: number;
 }
 
@@ -491,6 +493,10 @@ export interface AirDropArrival {
   kind: 'image' | 'pdf' | 'docx' | 'pptx' | string;
   viaAirdrop?: boolean;
   title?: string | null;
+  sourceApp?: string | null;
+  serviceAction?: 'flashcards' | 'ask' | string | null;
+  originalChars?: number | null;
+  keptChars?: number | null;
 }
 
 export type UpdateChannel = 'stable' | 'beta' | 'nightly';

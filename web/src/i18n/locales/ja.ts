@@ -777,4 +777,10 @@ export const ja: Messages = {
   'teachBack.cleared.other': '誤解を{n}件解消',
   'teachBack.logged.one': '課題を{n}件記録',
   'teachBack.logged.other': '課題を{n}件記録',
+  'library.sources': 'ソース',
+  'library.sourcesEmpty': 'ソースはまだありません',
+  'library.sourcesHint': 'ドロップしたファイルや他のアプリから送った選択テキストがここに表示されます。',
+  'airdrop.truncated': '選択テキストを {total} 文字中 {kept} 文字に切り詰めました。',
+  'service.askPrompt': 'この文章を順を追って案内してください。答えを直接教えず、質問やヒントを出してください。',
+  'service.askFromAppPrompt': '{app} から送られたこの文章を順を追って案内してください。答えを直接教えず、質問やヒントを出してください。',
 };

@@ -779,4 +779,10 @@ export const ar: Messages = {
   'teachBack.cleared.other': 'تم تصحيح {n} أفهام خاطئة',
   'teachBack.logged.one': 'تم تسجيل {n} ثغرة',
   'teachBack.logged.other': 'تم تسجيل {n} ثغرات',
+  'library.sources': 'المصادر',
+  'library.sourcesEmpty': 'لا توجد مصادر بعد',
+  'library.sourcesHint': 'تظهر هنا الملفات التي تسقطها أو المقاطع المرسلة من التطبيقات الأخرى.',
+  'airdrop.truncated': 'تم اقتصاص التحديد إلى {kept} من {total} حرفًا.',
+  'service.askPrompt': 'وجّهني خطوة بخطوة في هذا المقطع. اسألني سؤالًا أو أعطني تلميحًا دون كشف الإجابة.',
+  'service.askFromAppPrompt': 'وجّهني خطوة بخطوة في هذا المقطع من {app}. اسألني سؤالًا أو أعطني تلميحًا دون كشف الإجابة.',
 };

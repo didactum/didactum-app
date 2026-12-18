@@ -777,4 +777,10 @@ export const ko: Messages = {
   'teachBack.cleared.other': '오개념 {n}개 해결됨',
   'teachBack.logged.one': '빈틈 {n}개 기록됨',
   'teachBack.logged.other': '빈틈 {n}개 기록됨',
+  'library.sources': '출처 자료',
+  'library.sourcesEmpty': '아직 출처가 없습니다',
+  'library.sourcesHint': '끌어다 놓은 파일이나 다른 앱에서 보낸 선택 텍스트가 여기에 표시됩니다.',
+  'airdrop.truncated': '선택한 텍스트가 {total}자 중 {kept}자로 잘렸습니다.',
+  'service.askPrompt': '이 지문을 단계별로 안내해 주세요. 정답을 바로 알려주지 말고 질문이나 힌트를 주세요.',
+  'service.askFromAppPrompt': '{app}에서 보낸 이 지문을 단계별로 안내해 주세요. 정답을 바로 알려주지 말고 질문이나 힌트를 주세요.',
 };

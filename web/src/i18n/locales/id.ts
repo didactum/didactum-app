@@ -777,4 +777,10 @@ export const id: Messages = {
   'teachBack.cleared.other': '{n} miskonsepsi teratasi',
   'teachBack.logged.one': '{n} celah dicatat',
   'teachBack.logged.other': '{n} celah dicatat',
+  'library.sources': 'Sumber',
+  'library.sourcesEmpty': 'Belum ada sumber',
+  'library.sourcesHint': 'File yang Anda jatuhkan atau kutipan yang dikirim dari app lain muncul di sini.',
+  'airdrop.truncated': 'Pilihan dipotong menjadi {kept} dari {total} karakter.',
+  'service.askPrompt': 'Bimbing saya langkah demi langkah melalui bagian ini. Ajukan pertanyaan atau beri petunjuk tanpa membocorkan jawabannya.',
+  'service.askFromAppPrompt': 'Bimbing saya langkah demi langkah melalui bagian dari {app} ini. Ajukan pertanyaan atau beri petunjuk tanpa membocorkan jawabannya.',
 };

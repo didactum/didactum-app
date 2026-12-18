@@ -777,4 +777,10 @@ export const hi: Messages = {
   'teachBack.cleared.other': '{n} गलत धारणाएँ सुधारी गईं',
   'teachBack.logged.one': '{n} कमी दर्ज हुई',
   'teachBack.logged.other': '{n} कमियाँ दर्ज हुईं',
+  'library.sources': 'स्रोत',
+  'library.sourcesEmpty': 'अभी कोई स्रोत नहीं है',
+  'library.sourcesHint': 'आपके द्वारा डाली गई फ़ाइलें या अन्य ऐप्स से भेजे गए अंश यहाँ दिखाई देंगे।',
+  'airdrop.truncated': 'चयनित पाठ {total} में से {kept} वर्णों तक छोटा किया गया।',
+  'service.askPrompt': 'इस अंश में चरण-दर-चरण मेरा मार्गदर्शन करें। उत्तर बताए बिना प्रश्न पूछें या संकेत दें।',
+  'service.askFromAppPrompt': '{app} के इस अंश में चरण-दर-चरण मेरा मार्गदर्शन करें। उत्तर बताए बिना प्रश्न पूछें या संकेत दें।',
 };

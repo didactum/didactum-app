@@ -779,4 +779,10 @@ export const ru: Messages = {
   'teachBack.cleared.other': 'Снято заблуждений: {n}',
   'teachBack.logged.one': 'Отмечен {n} пробел',
   'teachBack.logged.other': 'Отмечено пробелов: {n}',
+  'library.sources': 'Источники',
+  'library.sourcesEmpty': 'Источников пока нет',
+  'library.sourcesHint': 'Здесь появляются добавленные файлы и фрагменты текста из других приложений.',
+  'airdrop.truncated': 'Выделенный текст сокращён до {kept} из {total} символов.',
+  'service.askPrompt': 'Проведи меня по этому фрагменту шаг за шагом. Задай вопрос или дай подсказку, не раскрывая ответ.',
+  'service.askFromAppPrompt': 'Проведи меня по этому фрагменту из {app} шаг за шагом. Задай вопрос или дай подсказку, не раскрывая ответ.',
 };

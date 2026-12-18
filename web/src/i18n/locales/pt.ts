@@ -777,4 +777,10 @@ export const pt: Messages = {
   'teachBack.cleared.other': '{n} equívocos corrigidos',
   'teachBack.logged.one': '{n} lacuna registrada',
   'teachBack.logged.other': '{n} lacunas registradas',
+  'library.sources': 'Fontes',
+  'library.sourcesEmpty': 'Nenhuma fonte ainda',
+  'library.sourcesHint': 'Arquivos soltos ou trechos enviados de outros apps aparecem aqui.',
+  'airdrop.truncated': 'Seleção truncada para {kept} de {total} caracteres.',
+  'service.askPrompt': 'Guie-me passo a passo por este trecho. Faça uma pergunta ou dê uma dica sem revelar a resposta.',
+  'service.askFromAppPrompt': 'Guie-me passo a passo por este trecho de {app}. Faça uma pergunta ou dê uma dica sem revelar a resposta.',
 };

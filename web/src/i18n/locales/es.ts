@@ -777,4 +777,10 @@ export const es: Messages = {
   'teachBack.cleared.other': '{n} ideas erróneas corregidas',
   'teachBack.logged.one': '{n} hueco anotado',
   'teachBack.logged.other': '{n} huecos anotados',
+  'library.sources': 'Fuentes',
+  'library.sourcesEmpty': 'Sin fuentes todavía',
+  'library.sourcesHint': 'Los archivos que sueltes o los fragmentos enviados desde otras apps aparecerán aquí.',
+  'airdrop.truncated': 'Selección recortada a {kept} de {total} caracteres.',
+  'service.askPrompt': 'Guíame paso a paso por este fragmento. Hazme una pregunta o dame una pista sin revelar la respuesta.',
+  'service.askFromAppPrompt': 'Guíame paso a paso por este fragmento de {app}. Hazme una pregunta o dame una pista sin revelar la respuesta.',
 };
