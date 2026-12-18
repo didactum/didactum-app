@@ -418,3 +418,39 @@ async fn pulse_requires_auth_aggregates_per_slide_tracks_followers_and_refreshes
     dispatch_command(&state, "cast_stop", json!({})).await.expect("stop");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn seal_lesson_hides_solve_step_answers_and_trap_keys() {
+    let html = r#"<!doctype html><html><head><script data-didactum-offline>{}</script></head><body>
+<didactum-solve data-concept="algebra" data-traps='{"TRAP-KEY-ROOT":"TRAP-HINT-ROOT"}' data-steps='[{"prompt":"P","answer":"STEP-JSON-ANS"}]'>
+  <section data-answer="STEP-1-SECRET" data-traps='{"TRAP-KEY-STEP":"TRAP-HINT-STEP"}'>Step 1</section>
+  <section data-answer="STEP-2-SECRET">Step 2</section>
+  <script type="application/json">[{"prompt":"J","answer":"SCRIPT-SECRET","traps":{"SCRIPT-TRAP":"SCRIPT-HINT"}}]</script>
+</didactum-solve>
+</body></html>"#;
+
+    let sealed = didactum_desktop_lib::cast_study::seal_lesson(html);
+    for secret in [
+        "STEP-1-SECRET",
+        "STEP-2-SECRET",
+        "TRAP-KEY-ROOT",
+        "TRAP-HINT-ROOT",
+        "TRAP-KEY-STEP",
+        "TRAP-HINT-STEP",
+        "STEP-JSON-ANS",
+        "SCRIPT-SECRET",
+        "SCRIPT-TRAP",
+        "SCRIPT-HINT",
+    ] {
+        assert!(!sealed.contains(secret), "{secret} leaked in sealed HTML: {sealed}");
+    }
+    assert!(sealed.contains("data-sealed-traps="));
+    assert!(sealed.contains("data-sealed-steps="));
+    assert!(sealed.contains(&format!("data-sealed=\"{}\"", STANDARD.encode("STEP-1-SECRET"))));
+    assert!(sealed.contains(&format!("data-sealed=\"{}\"", STANDARD.encode("STEP-2-SECRET"))));
+
+    let unsealed_doc = didactum_desktop_lib::cast_study::with_unseal(&sealed);
+    assert!(unsealed_doc.contains("data-didactum-unseal"));
+    assert!(unsealed_doc.contains("data-sealed-traps"));
+    assert!(unsealed_doc.contains("data-sealed-steps"));
+}

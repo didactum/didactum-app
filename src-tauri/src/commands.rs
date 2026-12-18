@@ -2357,6 +2357,49 @@ fn cmd_explainer_store_patch(state: &Arc<AppState>, args: Value) -> Result<Value
     }))
 }
 
+fn record_payload_traps(
+    state: &Arc<AppState>,
+    explainer_id: &str,
+    payload: &Value,
+) -> Result<Vec<db::Misconception>, ApiError> {
+    let mut entries: Vec<&Value> = Vec::new();
+    if let Some(arr) = payload.get("traps").and_then(Value::as_array) {
+        entries.extend(arr.iter());
+    } else if let Some(one) = payload.get("trap").filter(|v| v.is_object()) {
+        entries.push(one);
+    } else if payload.is_object()
+        && payload
+            .get("wrongBelief")
+            .or_else(|| payload.get("wrong_belief"))
+            .is_some()
+    {
+        entries.push(payload);
+    }
+    let mut recorded = Vec::new();
+    for entry in entries.into_iter().take(16) {
+        let field = |keys: &[&str]| -> Option<String> {
+            keys.iter()
+                .find_map(|k| entry.get(*k).and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(500).collect())
+        };
+        let (Some(concept), Some(wrong_belief), Some(correction)) = (
+            field(&["concept"]),
+            field(&["wrongBelief", "wrong_belief"]),
+            field(&["correction", "hint"]),
+        ) else {
+            continue;
+        };
+        recorded.push(
+            state
+                .db()
+                .record_misconception(explainer_id, &concept, &wrong_belief, &correction)?,
+        );
+    }
+    Ok(recorded)
+}
+
 fn cmd_explainer_action(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let explainer_id = req_str(&args, "explainerId")?;
     let name = req_str(&args, "name")?;
@@ -2393,6 +2436,7 @@ fn cmd_explainer_action(state: &Arc<AppState>, args: Value) -> Result<Value, Api
                 total_count,
                 missed_concepts,
             )?;
+            let recorded_traps = record_payload_traps(state, &attempt.explainer_id, &payload)?;
             let detail = state.db().get_explainer(&attempt.explainer_id)?;
             state.steward.submit(
                 state,
@@ -2408,11 +2452,35 @@ fn cmd_explainer_action(state: &Arc<AppState>, args: Value) -> Result<Value, Api
                 Some(detail.summary.current_version),
             ));
 
+            let mut result = json!({
+                "attempt": attempt,
+                "masteryScore": detail.summary.mastery_score,
+            });
+            if !recorded_traps.is_empty() {
+                result["recordedTraps"] = to_json(recorded_traps)?;
+            }
+            Ok(json!({
+                "ok": true,
+                "result": result,
+            }))
+        }
+        "trap_miss" => {
+            let recorded_traps = record_payload_traps(state, explainer_id, &payload)?;
+            if recorded_traps.is_empty() {
+                return Err(ApiError::bad_request(
+                    "trap_miss requires concept, wrongBelief, and correction",
+                ));
+            }
+            let detail = state.db().get_explainer(explainer_id)?;
+            state.emit(AppEvent::library_changed(
+                Some(detail.summary.id.clone()),
+                Some(detail.summary.slug.clone()),
+                Some(detail.summary.current_version),
+            ));
             Ok(json!({
                 "ok": true,
                 "result": {
-                    "attempt": attempt,
-                    "masteryScore": detail.summary.mastery_score,
+                    "recordedTraps": recorded_traps,
                 },
             }))
         }

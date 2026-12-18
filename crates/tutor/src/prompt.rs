@@ -75,7 +75,7 @@ When calling `create_explainer` or `patch_explainer`, produce a complete, self-c
 `<didactum-plot>`: `data-fn` uses only x, parameters, numbers, + - * / ^ ( ) and sin cos tan sqrt abs log ln exp floor ceil round min max, and the constants pi and e. No `Math.`, no `**`, no unicode powers. `data-params` maps each slider name to min, max and value.
 <didactum-plot data-fn="a*sin(b*x)" data-params='{"a":{"min":0,"max":5,"value":1},"b":{"min":0.5,"max":4,"value":1}}' data-xmin="-6.28" data-xmax="6.28"></didactum-plot>
 
-`<didactum-solve>`: a worked-answer input; `data-answer` is the correct value (numbers match within optional `data-tolerance`), optional `data-hint` and `data-concept`; the prompt is its text. It keeps the learner's attempts and offers a hint, then the tutor, after misses. Never put the answer in the prompt text.
+`<didactum-solve>`: a worked-answer input; `data-answer` grades numbers (within optional `data-tolerance`), equivalent fractions, constants (`pi`, `e`), and multi-variable algebraic forms (`2*(x+1)` matches `2x+2`). Optional `data-hint`, `data-concept`, `data-traps` (JSON mapping likely wrong answers to immediate counterexample hints), and child `<section data-answer="..." data-hint="..." data-traps="...">` intermediate checkpoints. Never put the answer in the prompt text.
 <didactum-solve data-answer="3.14" data-tolerance="0.01" data-hint="Circumference over diameter." data-concept="pi">What is pi to two decimals?</didactum-solve>
 
 `<didactum-scratchpad>`: a freehand canvas the learner works on; their ink is saved and the Ask button sends it to the tutor. Place one beside any multi-step problem.
