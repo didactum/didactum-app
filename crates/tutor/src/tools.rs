@@ -208,6 +208,9 @@ pub struct LogMasteryRequest {
     /// Wrong beliefs the learner showed, each with the correction that repaired it. Persisted by the host.
     #[serde(default)]
     pub misconceptions: Vec<MisconceptionNote>,
+    /// Open misconception IDs or concept names the learner just repaired.
+    #[serde(default)]
+    pub resolved_misconceptions: Vec<String>,
 }
 
 /// One wrong belief the tutor saw, as `log_mastery` carries it.
@@ -223,6 +226,8 @@ pub struct MisconceptionNote {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActiveMisconception {
+    #[serde(default)]
+    pub id: String,
     pub concept: String,
     pub wrong_belief: String,
     pub correction: String,
@@ -397,6 +402,10 @@ pub struct ExplainerReadResult {
 pub struct LogMasteryResult {
     pub explainer_id: String,
     pub mastery_score: f64,
+    #[serde(default)]
+    pub misconceptions_recorded: usize,
+    #[serde(default)]
+    pub misconceptions_resolved: usize,
 }
 
 /// Numbers from one model call, for the host's diagnostics. Carries no text by construction.
@@ -841,7 +850,12 @@ pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
                         "type": "array",
                         "items": { "type": "string" }
                     },
-                    "notes": { "type": "string" }
+                    "notes": { "type": "string" },
+                    "resolved_misconceptions": {
+                        "type": "array",
+                        "description": "Open misconception IDs or concept names the learner just repaired accurately.",
+                        "items": { "type": "string" }
+                    }
                 }
             }),
         ),
@@ -2289,12 +2303,28 @@ pub fn parse_log_mastery_args(args: &Value) -> Result<LogMasteryRequest, String>
         })
         .unwrap_or_default();
 
+    let resolved_misconceptions = args
+        .get("resolved_misconceptions")
+        .or_else(|| args.get("resolvedMisconceptions"))
+        .or_else(|| args.get("resolved_concepts"))
+        .or_else(|| args.get("resolvedConcepts"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .take(20)
+                .collect()
+        })
+        .unwrap_or_default();
+
     Ok(LogMasteryRequest {
         explainer_id,
         mastery_score: normalize_mastery_score(score),
         notes: optional_trimmed(args, "notes"),
         missed_concepts,
         misconceptions,
+        resolved_misconceptions,
     })
 }
 
@@ -2601,11 +2631,13 @@ mod tests {
             "misconceptions": [
                 {"concept": "Heat", "wrong_belief": "cold flows in", "correction": "heat flows out"},
                 {"concept": "", "wrong_belief": "x", "correction": "y"}
-            ]
+            ],
+            "resolved_misconceptions": ["m-1", "Momentum"]
         }))
         .unwrap();
         assert_eq!(req.misconceptions.len(), 1, "an entry missing a field is dropped");
         assert_eq!(req.misconceptions[0].wrong_belief, "cold flows in");
+        assert_eq!(req.resolved_misconceptions, vec!["m-1", "Momentum"]);
 
         let att = crate::media::ProcessedAttachment {
             filename: "notes.pdf".into(),

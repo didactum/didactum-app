@@ -1575,6 +1575,8 @@ async fn execute_tool(
                         "ok": true,
                         "explainerId": res.explainer_id,
                         "masteryScore": res.mastery_score,
+                        "misconceptionsRecorded": res.misconceptions_recorded,
+                        "misconceptionsResolved": res.misconceptions_resolved,
                     })
                     .to_string(),
                     record: ToolCallRecord {
