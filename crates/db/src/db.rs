@@ -1,6 +1,5 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use protocol::validation::slugify;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
@@ -183,11 +182,35 @@ fn user_version(conn: &Connection) -> Result<i64, DbError> {
     Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
 }
 
-pub(crate) fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+pub(crate) use protocol::clock::{now_secs, stamp_after};
+
+/// The latest stamp already on an explainer row: a write to it never lands before this.
+pub(crate) fn explainer_floor(conn: &Connection, explainer_id: &str) -> Result<i64, DbError> {
+    Ok(conn.query_row(
+        "SELECT MAX(updated_at, COALESCE(last_studied_at, 0)) FROM explainers WHERE id = ?1",
+        params![explainer_id],
+        |row| row.get(0),
+    )?)
+}
+
+/// Stamp for a write to an explainer row.
+pub(crate) fn stamp_explainer(conn: &Connection, explainer_id: &str) -> Result<i64, DbError> {
+    Ok(stamp_after(now_secs(), explainer_floor(conn, explainer_id)?))
+}
+
+/// Stamp for a write to a flashcard and its explainer: past both rows' last stamps.
+pub(crate) fn stamp_card(conn: &Connection, card_id: &str) -> Result<i64, DbError> {
+    let floor: Option<i64> = conn
+        .query_row(
+            "SELECT MAX(f.updated_at, COALESCE(f.last_reviewed_at, 0),
+                        e.updated_at, COALESCE(e.last_studied_at, 0))
+             FROM flashcards f JOIN explainers e ON e.id = f.explainer_id
+             WHERE f.id = ?1",
+            params![card_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(stamp_after(now_secs(), floor.unwrap_or(0)))
 }
 
 pub(crate) fn new_id() -> String {

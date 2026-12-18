@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::db::{
-    new_id, now_secs, resolve_explainer_id, resolve_or_create_subject, resolve_or_create_topic,
+    new_id, now_secs, resolve_explainer_id, stamp_explainer, resolve_or_create_subject, resolve_or_create_topic,
     sync_explainer_fts, DidactumDb,
 };
 use crate::error::DbError;
@@ -188,6 +188,7 @@ impl DidactumDb {
 
         let explainer_id = self.write_tx(|tx| {
             let id = resolve_explainer_id(tx, id_or_slug)?;
+            let now = stamp_explainer(tx, &id)?;
             let current_version: i64 = tx.query_row(
                 "SELECT current_version FROM explainers WHERE id = ?1",
                 params![id],
@@ -320,6 +321,7 @@ impl DidactumDb {
         let now = now_secs();
         let explainer_id = self.write_tx(|tx| {
             let id = resolve_explainer_id(tx, id_or_slug)?;
+            let now = stamp_explainer(tx, &id)?;
             let (mut subject_id, mut topic_id): (Option<String>, Option<String>) = tx.query_row(
                 "SELECT subject_id, topic_id FROM explainers WHERE id = ?1",
                 params![id],
@@ -437,10 +439,10 @@ impl DidactumDb {
     ) -> Result<i64, DbError> {
         validate_state_value(&state)?;
         let state_json = serde_json::to_string(&state)?;
-        let now = now_secs();
 
         self.write_tx(|tx| {
             let id = resolve_explainer_id(tx, id_or_slug)?;
+            let now = stamp_explainer(tx, &id)?;
             let current_rev: i64 = tx.query_row(
                 "SELECT state_revision FROM explainers WHERE id = ?1",
                 params![id],
@@ -484,9 +486,9 @@ impl DidactumDb {
             }
         }
 
-        let now = now_secs();
         self.write_tx(|tx| {
             let id = resolve_explainer_id(tx, id_or_slug)?;
+            let now = stamp_explainer(tx, &id)?;
             let store_json: String = tx.query_row(
                 "SELECT store_json FROM explainers WHERE id = ?1",
                 params![id],
