@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use didactum_desktop_lib::mcp_control::{ControlFileRecord, CONTROL_FILENAME};
+use didactum_desktop_lib::mcp_control::ControlFileRecord;
+use didactum_desktop_lib::state::{default_control_file_path, env_non_empty, resolve_data_dir};
 use http::{Method, Request, StatusCode};
 use http_body_util::Full;
 use hyper::body::Bytes;
@@ -107,25 +108,6 @@ fn parse_cli_args() -> Result<CliOptions, String> {
     }
 
     Ok(opts)
-}
-
-fn env_non_empty(key: &str) -> Option<String> {
-    std::env::var(key)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-fn default_control_file_path() -> PathBuf {
-    let data_dir = std::env::var_os("DIDACTUM_DATA_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            dirs::data_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join("didactum")
-        });
-    data_dir.join(CONTROL_FILENAME)
 }
 
 fn is_pid_alive(pid: u32) -> bool {
@@ -611,8 +593,7 @@ fn study_data_dir(opts: &CliOptions) -> PathBuf {
         .and_then(|p| p.parent())
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
-        .or_else(|| default_control_file_path().parent().map(Path::to_path_buf))
-        .unwrap_or_else(|| PathBuf::from("."))
+        .unwrap_or_else(resolve_data_dir)
 }
 
 fn open_study_db(opts: &CliOptions) -> Result<db::DidactumDb, String> {

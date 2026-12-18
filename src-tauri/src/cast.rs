@@ -9,6 +9,7 @@
 //! periodic + change-detected keyframe snapshots (ring buffer of 24 JPEGs/PNGs on disk) so the
 //! AI Teacher has live visual sight into whatever is being cast.
 
+use protocol::clock::{now_millis, now_secs};
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
@@ -18,7 +19,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine as _;
 use http::header::{HeaderName, HeaderValue};
@@ -5222,20 +5223,6 @@ pub(crate) fn detect_lan_ipv4() -> Ipv4Addr {
         }
     }
     Ipv4Addr::LOCALHOST
-}
-
-fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
-}
-
-fn now_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
 }
 
 /// Sanitizes a Cast display name (`<= 48` chars, strips control characters, falls back to

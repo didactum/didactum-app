@@ -6,12 +6,12 @@
 //! and activates it in-place with zero further downloads, zero app restart, zero Kiosk unlock,
 //! and zero oMLX restart.
 
+use protocol::clock::now_secs;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::{Mutex, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use content::{RuntimeAssetsOverride, RuntimeAssetsSlot};
 use protocol::fs::{write_json_atomic, JsonFileMode};
@@ -775,13 +775,6 @@ fn not_found(rolled_back_version: Option<String>) -> HotProtocolResponse {
 
 fn integrity(message: String) -> ApiError {
     ApiError::new(ErrorCode::Conflict, message)
-}
-
-fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
 }
 
 fn sanitize_dir_token(raw: &str) -> String {

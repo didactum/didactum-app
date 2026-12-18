@@ -5,7 +5,10 @@ use protocol::types::{Flashcard, FlashcardRating, QuizAttempt, StudyStats};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use crate::db::{new_id, now_secs, resolve_explainer_id, DidactumDb};
+use crate::db::{
+    explainer_floor, new_id, now_secs, resolve_explainer_id, stamp_after, stamp_card, stamp_explainer,
+    DidactumDb,
+};
 use crate::error::DbError;
 
 pub const EASE_FLOOR: f64 = 1.3;
@@ -376,7 +379,6 @@ impl DidactumDb {
         flashcard_id: &str,
         rating: FlashcardRating,
     ) -> Result<(Flashcard, FlashcardSnapshot), DbError> {
-        let now = now_secs();
         let snapshot = self.write_tx(|tx| {
             let (
                 explainer_id,
@@ -436,6 +438,7 @@ impl DidactumDb {
                 explainer_last_studied_at,
             };
 
+            let now = stamp_card(tx, flashcard_id)?;
             let step = compute_sm2(ease, interval, reps, lapses, rating, now);
             tx.execute(
                 "UPDATE flashcards
@@ -517,7 +520,6 @@ impl DidactumDb {
             ));
         }
 
-        let now = now_secs();
         self.write_tx(|tx| {
             let actual_explainer_id: String = tx
                 .query_row(
@@ -536,6 +538,7 @@ impl DidactumDb {
                 ));
             }
 
+            let now = stamp_card(tx, &snapshot.card_id)?;
             tx.execute(
                 "UPDATE flashcards
                  SET ease_factor = ?1,
@@ -611,10 +614,10 @@ impl DidactumDb {
         } else {
             score.clamp(0.0, 1.0)
         };
-        let now = now_secs();
 
         self.write_tx(|tx| {
             let explainer_id = resolve_explainer_id(tx, explainer_id_or_slug)?;
+            let now = stamp_explainer(tx, &explainer_id)?;
             tx.execute(
                 "UPDATE explainers
                  SET mastery_score = ?1, last_studied_at = ?2, updated_at = ?2
@@ -677,6 +680,7 @@ pub(crate) fn insert_quiz_attempt(
         params![explainer_id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    let now = stamp_after(now, explainer_floor(tx, &explainer_id)?);
 
     tx.execute(
         "INSERT INTO quiz_attempts

@@ -92,10 +92,7 @@ impl Dock {
     pub fn tick(&self, state: &AppState) -> Duration {
         let db = state.db();
         self.refresh(&db, state.showings.locale());
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() as i64);
-        wake_delay(now, db.next_flashcard_due_at().ok().flatten())
+        wake_delay(protocol::clock::now_secs(), db.next_flashcard_due_at().ok().flatten())
     }
 
     /// Recomputes the view for `db` and updates the Dock when it differs from what it shows.

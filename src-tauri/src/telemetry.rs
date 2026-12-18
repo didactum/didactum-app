@@ -10,12 +10,13 @@
 //! They wait in the `telemetry_diagnostics` ring under the same consent rules, so a panic written
 //! while the process dies ships on the next online launch.
 
+use protocol::clock::now_secs;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use db::DidactumDb;
 use omlx::{OmlxFault, PostOutcome};
@@ -1250,13 +1251,6 @@ pub fn hardware_snapshot(
         }
     }
     raw
-}
-
-pub fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
 }
 
 /// `2026-12-05T17:21:00Z`, from Unix seconds (UTC, proleptic Gregorian).
