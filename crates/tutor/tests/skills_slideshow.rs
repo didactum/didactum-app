@@ -15,12 +15,13 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tutor::{
     all_skills, build_system_prompt_for_turn, build_system_prompt_with_profile, execute_load_skill,
-    find_skill, match_skills, normalize_and_validate_study_kit, parse_create_slideshow_args,
-    replace_slide, resolve_slide_patch, sanitize_explainer_html, sanitize_fragment, slide_patch_target,
-    BoxFuture, CancelToken, CreateExplainerRequest, CreateFlashcardsRequest, CreateQuizRequest,
-    ExplainerReadResult, ExplainerWriteResult, FlashcardsWriteResult, InklingClient,
-    InklingClientConfig, LibraryOutline, LinkConceptsRequest, LinkConceptsResult, LogMasteryRequest,
-    LogMasteryResult, OrganizeLibraryRequest, OrganizeLibraryResult, PatchExplainerRequest,
+    execute_load_skill_with_registry, find_skill, match_skills, normalize_and_validate_study_kit,
+    parse_create_slideshow_args, replace_slide, resolve_slide_patch, sanitize_explainer_html,
+    sanitize_fragment, slide_patch_target, BoxFuture, CancelToken, CreateExplainerRequest,
+    CreateFlashcardsRequest, CreateQuizRequest, ExplainerReadResult, ExplainerWriteResult,
+    FlashcardsWriteResult, InklingClient, InklingClientConfig, LibraryOutline,
+    LinkConceptsRequest, LinkConceptsResult, LogMasteryRequest, LogMasteryResult,
+    OrganizeLibraryRequest, OrganizeLibraryResult, PatchExplainerRequest, SkillRegistry,
     TurnRequest, TutorEngine, TutorError, TutorHost, DIDACTUM_STATIC_SYSTEM_PROMPT,
 };
 use tutor::tools::MAX_SLIDES;
@@ -54,38 +55,44 @@ fn orbit_deck_args() -> Value {
 #[test]
 fn the_registry_ships_builtin_skills_with_lookup_by_id() {
     let listed: Vec<&str> = all_skills().iter().map(|s| s.id).collect();
-    assert_eq!(listed, ["slideshow", "visual-explainer", "socratic-coach", "slide-to-lesson", "learning-game"]);
+    assert_eq!(listed, ["packs", "sound", "kit", "coach", "material", "slideshow"]);
     assert_eq!(find_skill(" SlideShow ").map(|s| s.id), Some("slideshow"));
-    assert_eq!(find_skill("learning-game").map(|s| s.id), Some("learning-game"));
+    assert_eq!(find_skill("learning-game").map(|s| s.id), Some("kit"));
+    assert_eq!(find_skill("socratic-coach").map(|s| s.id), Some("coach"));
+    assert_eq!(find_skill("teach-back").map(|s| s.id), Some("coach"));
+    assert_eq!(find_skill("slide-to-lesson").map(|s| s.id), Some("material"));
     assert!(find_skill("list").is_none() && find_skill("nope").is_none());
     let slideshow = find_skill("slideshow").unwrap();
     assert!(slideshow.instructions.contains("Eduardo De Bastiani"), "MIT attribution travels with the guide");
     for needle in ["One dominant element per slide", "data-build", "data-slide-id", "patch_explainer", "create_slideshow"] {
         assert!(slideshow.instructions.contains(needle), "slideshow guide misses {needle}");
     }
-    let game = find_skill("learning-game").unwrap();
+    let kit = find_skill("learning-game").unwrap();
     for needle in [".dk-game-hud", "requestAnimationFrame", "kind: \"lesson\""] {
-        assert!(game.instructions.contains(needle), "learning-game guide misses {needle}");
+        assert!(kit.instructions.contains(needle), "kit playbook misses {needle}");
     }
 }
 
 #[test]
 fn learner_messages_auto_activate_at_most_two_matching_skills() {
     assert_eq!(ids(&match_skills("Build a slideshow on Hohmann transfers")), ["slideshow"]);
-    assert_eq!(ids(&match_skills("Make a presentation deck about photosynthesis")), ["slideshow"]);
-    assert_eq!(ids(&match_skills("Turn these slides into something I can study")), ["slide-to-lesson"]);
-    assert_eq!(ids(&match_skills("Quiz me on the chain rule, I don\u{2019}t get it")), ["socratic-coach"]);
-    assert_eq!(ids(&match_skills("Visualize an interactive simulation of a pendulum")), ["visual-explainer"]);
-    assert_eq!(ids(&match_skills("Make a true video game for linear equations")), ["learning-game"]);
+    assert_eq!(ids(&match_skills("Make a presentation about photosynthesis")), ["slideshow"]);
+    assert_eq!(ids(&match_skills("Turn these slides into something I can study")), ["material"]);
+    assert_eq!(ids(&match_skills("Quiz me on the chain rule")), ["coach"]);
+    assert_eq!(ids(&match_skills("Build an interactive lab for a pendulum")), ["kit"]);
+    assert_eq!(ids(&match_skills("Make a true video game for linear equations")), ["kit"]);
+    assert_eq!(ids(&match_skills("Show acoustic beats and sonify the slope")), ["sound"]);
+    assert_eq!(ids(&match_skills("Draw a circuit diagram on the stage")), ["packs"]);
     assert!(match_skills("What is entropy?").is_empty());
+    assert!(match_skills("What is 7 times 8?").is_empty());
     assert!(match_skills("The deckhand tied a knot").is_empty(), "whole words only");
 
-    // Everything at once: capped at two, strongest first.
+    // Multiple hits: capped at two, strongest first.
     let all = match_skills(
-        "Turn these slides and my notes into a slideshow presentation deck; visualize it, and quiz me after",
+        "Turn these slides and lecture notes into a slideshow presentation, and quiz me after",
     );
     assert_eq!(all.len(), 2);
-    assert_eq!(ids(&all), ["slideshow", "slide-to-lesson"]);
+    assert_eq!(ids(&all), ["material", "slideshow"]);
 
     // Plain substring checks: thousands of matches stay well under a frame budget per call.
     let started = std::time::Instant::now();
@@ -100,23 +107,18 @@ fn skill_guidance_never_disturbs_the_cached_static_prefix() {
     let outline = LibraryOutline::default();
     let profile = LearnerProfile { configured: true, who: "student".into(), ..Default::default() };
     let base = build_system_prompt_with_profile(&outline, None, Some(&profile));
-    let index_end = base.find("\n[LEARNER PROFILE]").unwrap();
-    let cached = &base[..index_end];
-    assert!(cached.starts_with(DIDACTUM_STATIC_SYSTEM_PROMPT));
-    assert!(cached.contains("[SKILLS]") && cached.contains("- slideshow: ") && cached.contains("load_skill"));
+    let profile_start = base.find("\n[LEARNER PROFILE]").unwrap();
+    let cached = &base[..profile_start];
+    assert_eq!(cached, DIDACTUM_STATIC_SYSTEM_PROMPT);
+    assert!(cached.contains("PLAYBOOKS (load_skill") && cached.contains("- slideshow:") && cached.contains("load_skill"));
 
+    // Playbooks are delivered on demand via load_skill tool results, so the system prompt stays
+    // strictly byte-identical across turns and never invalidates oMLX KV prefix caching.
     for message in ["hello", "Build a slideshow on Kepler", "quiz me", "turn these slides into a lesson"] {
         let prompt = build_system_prompt_for_turn(&outline, None, Some(&profile), message);
-        assert!(prompt.starts_with(cached), "{message}: the static prefix plus skill index is byte-identical");
-        assert!(prompt.starts_with(&base), "{message}: guidance is only ever appended");
-        let tail = &prompt[base.len()..];
-        for skill in match_skills(message) {
-            assert!(tail.contains(&format!("[ACTIVE SKILL: {}]", skill.id)), "{message}");
-            assert!(tail.contains(skill.instructions));
-        }
+        assert_eq!(prompt, base, "{message}: system prompt must stay byte-identical across turns");
+        assert!(!prompt.contains("[ACTIVE SKILL:"), "{message}: no auto-attached guide bloat");
     }
-    let quiet = build_system_prompt_for_turn(&outline, None, Some(&profile), "hello");
-    assert_eq!(quiet, base);
 }
 
 #[test]
@@ -124,22 +126,49 @@ fn load_skill_lists_skills_and_returns_a_full_guide() {
     let list = execute_load_skill(&json!({ "skill_id": "list" })).unwrap();
     assert_eq!(list["ok"], true);
     let listed: Vec<&str> = list["skills"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap()).collect();
-    assert_eq!(listed, ["slideshow", "visual-explainer", "socratic-coach", "slide-to-lesson", "learning-game"]);
-    assert!(list["skills"][0]["summary"].as_str().unwrap().contains("16:9"));
+    assert_eq!(listed, ["packs", "sound", "kit", "coach", "material", "slideshow"]);
+    let slideshow_entry = list["skills"].as_array().unwrap().iter().find(|s| s["id"] == "slideshow").unwrap();
+    assert!(slideshow_entry["summary"].as_str().unwrap().contains("16:9"));
 
+    // Canonical IDs and legacy aliases both resolve cleanly.
     let coach = execute_load_skill(&json!({ "skill_id": "socratic-coach" })).unwrap();
-    assert_eq!(coach["skill"], "socratic-coach");
-    assert!(coach["instructions"].as_str().unwrap().starts_with("SOCRATIC COACH CRAFT"));
+    assert_eq!(coach["skill"], "coach");
+    assert!(coach["instructions"].as_str().unwrap().starts_with("COACH & TEACH-BACK CRAFT"));
 
     let coach_underscore = execute_load_skill(&json!({ "skill_id": "socratic_coach" })).unwrap();
-    assert_eq!(coach_underscore["skill"], "socratic-coach");
+    assert_eq!(coach_underscore["skill"], "coach");
+
+    let packs = execute_load_skill(&json!({ "skill_id": "packs" })).unwrap();
+    assert_eq!(packs["skill"], "packs");
+    assert!(packs["instructions"].as_str().unwrap().contains("STAGE PACKS & FORM FAMILIES"));
+
+    let sound = execute_load_skill(&json!({ "skill_id": "sound" })).unwrap();
+    assert_eq!(sound["skill"], "sound");
+    assert!(sound["instructions"].as_str().unwrap().contains("STAGE SOUND, VOICE & SONIFICATION"));
 
     let empty_list = execute_load_skill(&json!({})).unwrap();
     assert_eq!(empty_list["ok"], true);
     assert_eq!(empty_list["skills"], list["skills"]);
 
     let err = execute_load_skill(&json!({ "skill_id": "juggling" })).unwrap_err();
-    assert!(err.contains("unknown skill 'juggling'") && err.contains("slide-to-lesson"), "{err}");
+    assert!(err.contains("unknown skill 'juggling'") && err.contains("material"), "{err}");
+
+    // Dynamic enumeration: a newly registered hot skill appears in `list` and loads cleanly.
+    let dir = std::env::temp_dir().join(format!("didactum-dyn-skill-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("spectroscopy.md"),
+        "---\nid: spectroscopy\nname: Spectroscopy Lab\nsummary: IR and NMR peak reading playbook\ntriggers: [nmr spectrum]\n---\nSPECTROSCOPY CRAFT\n- Check chemical shift, integration, and splitting.\n",
+    )
+    .unwrap();
+    let layered = SkillRegistry::load_layered(Some(&dir), true, false);
+    let dyn_list = execute_load_skill_with_registry(&json!({ "skill_id": "list" }), &layered).unwrap();
+    let dyn_ids: Vec<&str> = dyn_list["skills"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap()).collect();
+    assert!(dyn_ids.contains(&"spectroscopy"), "list must dynamically include hot skill: {dyn_ids:?}");
+    let loaded = execute_load_skill_with_registry(&json!({ "skill_id": "spectroscopy" }), &layered).unwrap();
+    assert_eq!(loaded["skill"], "spectroscopy");
+    assert!(loaded["instructions"].as_str().unwrap().starts_with("SPECTROSCOPY CRAFT"));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -482,7 +511,7 @@ async fn a_slideshow_turn_auto_loads_the_skill_compiles_the_deck_and_patches_one
     assert_eq!(
         summaries,
         [
-            ("Loaded skill \"visual-explainer\"", true),
+            ("Loaded skill \"kit\"", true),
             ("Created slideshow \"Hohmann Transfers\" (4 slides)", true),
             ("Updated lesson \"Hohmann Transfers\" to v2", true),
         ]
@@ -490,11 +519,10 @@ async fn a_slideshow_turn_auto_loads_the_skill_compiles_the_deck_and_patches_one
     assert_eq!(output.updated_explainer_ids, ["exp_1"]);
 
     let bodies = bodies.lock().unwrap();
-    // The matched skill rode along with the first request: zero extra round trips.
+    // Playbooks load on demand as tool results: zero [ACTIVE SKILL:] mutations in system prompt.
     let system = bodies[0]["messages"][0]["content"].as_str().unwrap();
     assert!(system.starts_with(DIDACTUM_STATIC_SYSTEM_PROMPT));
-    assert!(system.contains("[ACTIVE SKILL: slideshow]\nSLIDESHOW CRAFT"));
-    assert!(!system.contains("[ACTIVE SKILL: visual-explainer]"));
+    assert!(!system.contains("[ACTIVE SKILL:"));
     // Every round sends the same system prompt and tool list: the cached prefix holds all turn.
     for body in bodies.iter() {
         assert_eq!(body["messages"][0], bodies[0]["messages"][0]);
@@ -508,7 +536,7 @@ async fn a_slideshow_turn_auto_loads_the_skill_compiles_the_deck_and_patches_one
         .filter(|m| m["role"] == "tool")
         .map(|m| serde_json::from_str(m["content"].as_str().unwrap()).unwrap())
         .collect();
-    assert!(tool_results[0]["instructions"].as_str().unwrap().starts_with("VISUAL EXPLAINER CRAFT"));
+    assert!(tool_results[0]["instructions"].as_str().unwrap().starts_with("OFFLINE STUDY KIT CRAFT"));
     assert_eq!(tool_results[1]["slideIds"], json!(["why-orbits", "two-burns", "delta-v-budget", "check"]));
     assert!(tool_results[1].to_string().len() < 512, "compact: the deck HTML is never echoed");
 
