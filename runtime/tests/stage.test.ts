@@ -1,0 +1,471 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  DidactumStage,
+  HapticDispatcher,
+  StageClock,
+  computeSceneHash,
+  mountStage,
+  parseSayAnchors,
+  replayStageState,
+  serializeStageHtml,
+  type StageContextEmit,
+  type StageDelta,
+} from '../src/stage.js';
+
+function fakeMessagePort() {
+  const sent: unknown[] = [];
+  const listeners = new Set<(ev: MessageEvent) => void>();
+  return {
+    sent,
+    onmessage: null as null | ((ev: { data: unknown }) => void),
+    addEventListener(type: string, fn: (ev: MessageEvent) => void) {
+      if (type === 'message') listeners.add(fn);
+    },
+    removeEventListener(type: string, fn: (ev: MessageEvent) => void) {
+      if (type === 'message') listeners.delete(fn);
+    },
+    postMessage(msg: unknown) {
+      sent.push(msg);
+    },
+    start() {},
+    close() {},
+    dispatch(data: unknown) {
+      const ev = { data } as MessageEvent;
+      this.onmessage?.(ev);
+      for (const fn of listeners) fn(ev);
+    },
+  };
+}
+
+describe('<didactum-stage>', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    document.body.innerHTML = '';
+    delete (window as unknown as Record<string, unknown>).__didactumHaptic;
+    delete (window as unknown as Record<string, unknown>).Didactum;
+  });
+
+  afterEach(() => {
+    document.body.innerHTML = '';
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    delete (window as unknown as Record<string, unknown>).__didactumHaptic;
+    delete (window as unknown as Record<string, unknown>).Didactum;
+  });
+
+  it('paints the first mark immediately after the first stage_ops chunk before stream close', () => {
+    const port = fakeMessagePort();
+    const host = document.createElement('div');
+    document.body.append(host);
+    const stage = mountStage(host, { port: port as unknown as MessagePort, muted: true });
+
+    // Chunk 1 arrives while stream is still open (no beat/end yet).
+    port.dispatch({
+      type: 'didactum:stage_ops',
+      delta: {
+        stageId: 's1',
+        seq: 1,
+        ir: 1,
+        frame: '',
+        ops: [
+          { op: 'scene', title: 'Seasons' },
+          { op: 'put', id: 'sun', label: 'Sun', place: { at: 'local', x: 200, y: 500 } },
+        ],
+      } satisfies StageDelta,
+    });
+
+    const firstNode = stage.querySelector('g.ds-node[data-id="sun"]');
+    expect(firstNode).not.toBeNull();
+    expect(firstNode?.textContent).toBe('Sun');
+    const firstTransform = firstNode?.getAttribute('transform');
+
+    // Chunk 2 adds a deferred relative node (target arrives later) and an immediate node.
+    port.dispatch({
+      type: 'didactum:stage_ops',
+      delta: {
+        stageId: 's1',
+        seq: 2,
+        ir: 1,
+        frame: '',
+        ops: [
+          { op: 'put', id: 'moon', label: 'Moon', place: { at: 'rel', rel: 'right-of', of: 'earth' } },
+          { op: 'put', id: 'earth', label: 'Earth', place: { at: 'rel', rel: 'right-of', of: 'sun' } },
+          { op: 'link', id: 'sun>earth', from: 'sun', to: 'earth', label: 'light' },
+        ],
+      } satisfies StageDelta,
+    });
+
+    // Append-stable: exact same DOM node reference for `sun`, pinned coords untouched.
+    expect(stage.querySelector('g.ds-node[data-id="sun"]')).toBe(firstNode);
+    expect(firstNode?.getAttribute('transform')).toBe(firstTransform);
+
+    // Deferred node `moon` stays pinned until a `beat` op moves it.
+    const moonBeforeBeat = stage.querySelector('g.ds-node[data-id="moon"]')?.getAttribute('transform');
+    port.dispatch({
+      type: 'didactum:stage_ops',
+      delta: { stageId: 's1', seq: 3, ir: 1, frame: '', ops: [{ op: 'beat', n: 1 }] } satisfies StageDelta,
+    });
+    const moonAfterBeat = stage.querySelector('g.ds-node[data-id="moon"]')?.getAttribute('transform');
+    expect(moonAfterBeat).not.toBe(moonBeforeBeat);
+    expect(stage.querySelector('g.ds-link[data-id="sun>earth"] text')?.textContent).toBe('light');
+
+    // Does not clobber existing MessagePort `onmessage` handler.
+    let hostSaw = 0;
+    port.onmessage = () => hostSaw++;
+    port.dispatch({ type: 'didactum:stage_context', context: { step: 1 } });
+    expect(hostSaw).toBe(1);
+
+    stage.destroy();
+  });
+
+  it('produces identical sceneHash for live streaming vs scrubbed/replayed state at every beat', () => {
+    const deltas: StageDelta[] = [
+      {
+        stageId: 'eq',
+        seq: 1,
+        ir: 1,
+        frame: '',
+        ops: [
+          { op: 'scene', title: 'Momentum' },
+          { op: 'put', id: 'a', label: 'Cart A', place: { at: 'auto' } },
+          { op: 'beat', n: 1 },
+        ],
+      },
+      {
+        stageId: 'eq',
+        seq: 2,
+        ir: 1,
+        frame: '',
+        ops: [
+          { op: 'put', id: 'b', label: 'Cart B', place: { at: 'rel', rel: 'right-of', of: 'a' } },
+          { op: 'link', id: 'a>b', from: 'a', to: 'b', label: 'hits' },
+          { op: 'mark', target: 'b', mark: 'focus' },
+          { op: 'beat', n: 2 },
+        ],
+      },
+      {
+        stageId: 'eq',
+        seq: 3,
+        ir: 1,
+        frame: '',
+        ops: [
+          { op: 'text', id: 'note', text: 'p is conserved', place: { at: 'rel', rel: 'below', of: 'a' } },
+          { op: 'beat', n: 3 },
+        ],
+      },
+    ];
+
+    const live = new DidactumStage({ muted: true });
+    document.body.append(live);
+    const liveHashes = new Map<number, string>();
+    for (const d of deltas) {
+      live.applyDelta(d);
+      liveHashes.set(live.state.beat, live.liveSceneHash());
+    }
+
+    // Scrub through every beat and compare against live hashes AND fresh replay.
+    for (const beat of [1, 2, 3, 2, 1, 3]) {
+      const scrubbed = live.scrubToBeat(beat);
+      const pureReplay = computeSceneHash(replayStageState(deltas, beat));
+      expect(scrubbed).toBe(liveHashes.get(beat));
+      expect(pureReplay).toBe(liveHashes.get(beat));
+    }
+
+    // Fresh offline-hydrated stage matches every beat hash.
+    const replayEl = new DidactumStage({ muted: true });
+    document.body.append(replayEl);
+    for (const d of deltas) replayEl.applyDelta(d);
+    for (const beat of [0, 1, 2, 3]) {
+      expect(replayEl.sceneHash(beat)).toBe(live.sceneHash(beat));
+    }
+
+    live.destroy();
+    replayEl.destroy();
+  });
+
+  it('supports word-anchored @anchor cues with deterministic char-proportion fallback and explicit timestamps', () => {
+    const fallback = parseSayAnchors('Which is [zero]{z}?', 0);
+    expect(fallback.cleanText).toBe('Which is zero?');
+    expect(fallback.anchors).toHaveLength(1);
+    expect(fallback.anchors[0].id).toBe('z');
+    expect(fallback.anchors[0].charStart).toBe(9);
+    // Deterministic char-proportion: 9 / 14 of durationMs
+    expect(fallback.anchors[0].startMs).toBe(Math.round((9 / 14) * fallback.durationMs));
+
+    const explicit = parseSayAnchors('Which is [zero]{z}?', 100, { z: { startMs: 420, endMs: 650 } });
+    expect(explicit.anchors[0].startMs).toBe(520);
+    expect(explicit.anchors[0].endMs).toBe(750);
+
+    const clock = new StageClock();
+    const stage = new DidactumStage({ clock, muted: true });
+    document.body.append(stage);
+    stage.applyDelta({
+      stageId: 'cue',
+      seq: 1,
+      ir: 1,
+      frame: '',
+      ops: [
+        { op: 'put', id: 'v', label: '0', place: { at: 'auto' } },
+        { op: 'say', text: 'Which is [zero]{z}?', marks: { z: { startMs: 500, endMs: 700 } } },
+        { op: 'mark', target: 'v', mark: 'focus', at: '@z' },
+      ],
+    });
+
+    // Not fired before @z timestamp.
+    clock.advance(400);
+    expect(stage.querySelector('g.ds-node[data-id="v"]')?.classList.contains('ds-mark-focus')).toBe(false);
+    // Fires right at @z timestamp.
+    clock.advance(120);
+    expect(stage.querySelector('g.ds-node[data-id="v"]')?.classList.contains('ds-mark-focus')).toBe(true);
+
+    stage.destroy();
+  });
+
+  it('halts progression on beat wait:ID until resolved, then resumes and emits stage_context', () => {
+    const emitted: StageContextEmit[] = [];
+    const clock = new StageClock();
+    const port = fakeMessagePort();
+    const stage = new DidactumStage({
+      clock,
+      port: port as unknown as MessagePort,
+      muted: true,
+      onContext: (ctx) => emitted.push(ctx),
+    });
+    document.body.append(stage);
+
+    stage.applyDelta({
+      stageId: 'w',
+      seq: 1,
+      ir: 1,
+      frame: '',
+      ops: [
+        { op: 'put', id: 'b', label: 'Ball', place: { at: 'auto' } },
+        { op: 'say', text: 'Watch [now]{n}.', marks: { n: { startMs: 300, endMs: 500 } } },
+        { op: 'mark', target: 'b', mark: 'highlight', at: '@n' },
+        { op: 'beat', n: 1, wait: 'bet', prompt: 'Does it bounce higher?', options: ['Higher', 'Lower'] },
+      ],
+    });
+
+    expect(stage.getAttribute('data-waiting')).toBe('bet');
+    expect(clock.heldBy).toBe('bet');
+    // No modal dialog used — clean inline wait bar only.
+    expect(stage.querySelector('dialog, [role="dialog"]')).toBeNull();
+
+    // Progression is frozen while wait:bet is unresolved.
+    clock.advance(600);
+    expect(clock.timeMs).toBe(0);
+    expect(stage.querySelector('g.ds-node[data-id="b"]')?.classList.contains('ds-mark-highlight')).toBe(false);
+
+    // Click option button to resolve hold.
+    const lowerBtn = [...stage.querySelectorAll('.ds-wait button')].find((b) => b.textContent === 'Lower') as HTMLButtonElement;
+    expect(lowerBtn).toBeDefined();
+    lowerBtn.click();
+
+    expect(stage.getAttribute('data-waiting')).toBeNull();
+    expect(clock.heldBy).toBeNull();
+    expect(emitted.some((e) => e.stage.includes('[STAGE]') && e.stage.includes('wait:bet=Lower'))).toBe(true);
+    expect(
+      port.sent.some(
+        (m: any) => m?.type === 'didactum:stage_context' && String(m.context?.stage).includes('wait:bet=Lower'),
+      ),
+    ).toBe(true);
+
+    // Clock resumes cleanly after hold release.
+    clock.advance(350);
+    expect(clock.timeMs).toBe(350);
+    expect(stage.querySelector('g.ds-node[data-id="b"]')?.classList.contains('ds-mark-highlight')).toBe(true);
+
+    stage.destroy();
+  });
+
+  it('keeps `mark ID lie` why text completely hidden from DOM until learner submits or reveals', () => {
+    const secretWhy = 'SECRET_REASON_HEAT_FLOWS_HOT_TO_COLD';
+    const emitted: StageContextEmit[] = [];
+    const stage = new DidactumStage({ muted: true, onContext: (c) => emitted.push(c) });
+    document.body.append(stage);
+
+    stage.applyDelta({
+      stageId: 'hunt',
+      seq: 1,
+      ir: 1,
+      frame: '',
+      ops: [
+        { op: 'put', id: 'c1', label: 'Heat rises', place: { at: 'auto' } },
+        { op: 'put', id: 'c2', label: 'Cold flows into tea', place: { at: 'auto' } },
+        { op: 'mark', target: 'c2', mark: `lie why:"${secretWhy}"` },
+      ],
+    });
+
+    // Zero leakage anywhere in serialized DOM, textContent, or aria attributes!
+    expect(stage.innerHTML).not.toContain(secretWhy);
+    expect(stage.textContent).not.toContain(secretWhy);
+    expect(stage.innerHTML).not.toContain('is-lie');
+    expect(stage.querySelector('g.ds-node[data-id="c2"]')?.getAttribute('data-marks')).toBeNull();
+    expect(stage.querySelector('g.ds-node[data-id="c1"]')?.getAttribute('class')).toBe(
+      stage.querySelector('g.ds-node[data-id="c2"]')?.getAttribute('class'),
+    );
+
+    // Miss does not leak why either.
+    expect(stage.submitLieGuess('c1')).toBe('miss');
+    expect(stage.innerHTML).not.toContain(secretWhy);
+    expect(emitted[emitted.length - 1].stage).toBe('[STAGE] hunt miss=c1');
+
+    // Correct guess reveals why via textContent.
+    expect(stage.submitLieGuess('c2')).toBe('found');
+    expect(stage.querySelector('.ds-hunt-note')?.textContent).toContain(secretWhy);
+    expect(emitted[emitted.length - 1].stage).toBe('[STAGE] hunt found=c2');
+
+    // Also test explicit Reveal button with `why` field on op.
+    const stage2 = new DidactumStage({ muted: true, onContext: (c) => emitted.push(c) });
+    document.body.append(stage2);
+    stage2.applyDelta({
+      stageId: 'hunt2',
+      seq: 1,
+      ir: 1,
+      frame: '',
+      ops: [
+        { op: 'put', id: 'x', label: 'Claim X', place: { at: 'auto' } },
+        { op: 'mark', target: 'x', mark: 'lie', why: 'HIDDEN_EXPLANATION_2' },
+      ],
+    });
+    expect(stage2.innerHTML).not.toContain('HIDDEN_EXPLANATION_2');
+    (stage2.querySelector('.ds-hunt button') as HTMLButtonElement).click();
+    expect(stage2.querySelector('.ds-hunt-note')?.textContent).toContain('HIDDEN_EXPLANATION_2');
+
+    stage.destroy();
+    stage2.destroy();
+  });
+
+  it('rate-limits triple-fallback haptics and degrades cleanly on MacBook Neo (no Force Touch / AudioContext)', () => {
+    let clockNow = 1000;
+    const nativeCalls: string[] = [];
+    (window as unknown as Record<string, unknown>).__didactumHaptic = (k: string) => nativeCalls.push(k);
+
+    const haptics = new HapticDispatcher({ now: () => clockNow, minIntervalMs: 60, windowMax: 3 });
+    const target = document.createElement('div');
+    document.body.append(target);
+
+    // 1. Native fires + visual settle fires.
+    const r1 = haptics.trigger('snap', target);
+    expect(r1).toMatchObject({ channel: 'native', nativeFired: true, audioFired: false, visualFired: true });
+    expect(target.getAttribute('data-pulse')).toBe('snap');
+
+    // Rate-limited inside 60ms cooldown.
+    clockNow += 20;
+    const throttled = haptics.trigger('thud', target);
+    expect(throttled.channel).toBe('throttled');
+    expect(nativeCalls).toEqual(['snap']);
+
+    // Allowed after cooldown up to sliding window cap (3 per 1000ms).
+    clockNow += 60;
+    expect(haptics.trigger('heavy', target).channel).toBe('native');
+    clockNow += 60;
+    expect(haptics.trigger('sticky', target).channel).toBe('native');
+    clockNow += 60;
+    expect(haptics.trigger('tick', target).channel).toBe('throttled');
+
+    // 2. MacBook Neo simulation: no Force Touch bridge, no AudioContext -> visual pseudo-haptic fallback.
+    delete (window as unknown as Record<string, unknown>).__didactumHaptic;
+    const savedAudio = (window as unknown as { AudioContext?: unknown }).AudioContext;
+    delete (window as unknown as { AudioContext?: unknown }).AudioContext;
+    try {
+      clockNow += 1500;
+      const neo = haptics.trigger('snap', target);
+      expect(neo).toMatchObject({ channel: 'visual', nativeFired: false, audioFired: false, visualFired: true });
+      expect(target.classList.contains('ds-pulse-snap')).toBe(true);
+    } finally {
+      if (savedAudio !== undefined) (window as unknown as { AudioContext?: unknown }).AudioContext = savedAudio;
+    }
+
+    // 3. Pointer gain curves for pseudo-haptics.
+    expect(haptics.applyPointerGain(10, 'heavy')).toBeCloseTo(4.5);
+    expect(haptics.applyPointerGain(10, 'sticky', true)).toBeCloseTo(2.5);
+    expect(haptics.applyPointerGain(10, 'snap', false)).toBeCloseTo(11.5);
+
+    // 4. Audio click fallback when AudioContext exists and Force Touch is absent.
+    let started = 0;
+    class FakeAudioContext {
+      sampleRate = 44100;
+      state = 'running';
+      currentTime = 0;
+      destination = {};
+      createBuffer(_ch: number, len: number) {
+        return { getChannelData: () => new Float32Array(len) };
+      }
+      createBufferSource() {
+        return { buffer: null, connect() {}, start: () => void started++ };
+      }
+      createBiquadFilter() {
+        return { type: '', frequency: { value: 0 }, Q: { value: 0 }, connect() {} };
+      }
+      createGain() {
+        return { gain: { value: 0 }, connect() {} };
+      }
+      close() {
+        return Promise.resolve();
+      }
+    }
+    (window as unknown as { AudioContext?: unknown }).AudioContext = FakeAudioContext;
+    clockNow += 1500;
+    const audioFallback = haptics.trigger('tick', target);
+    expect(audioFallback).toMatchObject({ channel: 'audio', nativeFired: false, audioFired: true, visualFired: true });
+    expect(started).toBe(1);
+
+    haptics.destroy();
+  });
+
+  it('guards against XSS across labels, captions, embeds, glyphs, and offline HTML serialization', () => {
+    const xssTitle = '<script>window.__xss=1</script>';
+    const xssLabel = '<img src=x onerror="window.__xss=2">';
+    const xssSay = '</script><svg onload="window.__xss=3">';
+    const stage = new DidactumStage({ muted: true });
+    document.body.append(stage);
+
+    const deltas: StageDelta[] = [
+      {
+        stageId: 'xss',
+        seq: 1,
+        ir: 1,
+        frame: '',
+        ops: [
+          { op: 'scene', title: xssTitle },
+          { op: 'glyph', name: 'bad', viewBox: [0, 0, 10, 10], d: 'M0 0"><script>alert(1)</script>' },
+          { op: 'put', id: 'n1', label: xssLabel, place: { at: 'auto' } },
+          { op: 'link', id: 'l1', from: 'n1', to: 'n1', label: xssLabel },
+          { op: 'say', text: xssSay },
+          { op: 'embed', id: 'badTag', tag: 'script' as any, json: { bad: true } },
+          { op: 'future_op_v99', foo: 'bar' },
+        ],
+      },
+    ];
+
+    for (const d of deltas) stage.applyDelta(d);
+
+    // Strictly literal text inside live DOM — zero injected <script>, <img>, or disallowed embed tags.
+    expect(stage.querySelector('script')).toBeNull();
+    expect(stage.querySelector('img')).toBeNull();
+    expect(stage.querySelector('[onerror]')).toBeNull();
+    expect(stage.querySelector('[onload]')).toBeNull();
+    expect(stage.querySelector('.ds-title')?.textContent).toBe(xssTitle);
+    expect(stage.querySelector('g.ds-node[data-id="n1"] text')?.textContent).toBe(xssLabel);
+    expect(stage.querySelector('.ds-say')?.textContent).toBe(xssSay);
+    expect(stage.querySelector('symbol')).toBeNull();
+
+    // Offline self-contained HTML serialization escapes tags, scripts, and uses zero external CDNs.
+    const html = serializeStageHtml({ title: xssTitle, deltas, source: 'put a "</script><b>"' });
+    expect(html).not.toContain('https://');
+    expect(html).not.toContain('http://');
+    expect(html).toContain('&lt;script&gt;window.__xss=1&lt;/script&gt;');
+    expect(html).toContain('&lt;img src=x onerror=&quot;window.__xss=2&quot;&gt;');
+    expect(html).toContain('<\\/script>');
+    // Parsing serialized HTML produces zero executable scripts, zero imgs, zero event handlers.
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    expect(doc.querySelector('img')).toBeNull();
+    expect(doc.querySelector('[onerror], [onload]')).toBeNull();
+    const scripts = [...doc.querySelectorAll('script')];
+    expect(scripts.every((s) => s.type === 'application/json' || s.type === 'text/x-didactum-stage')).toBe(true);
+    expect(doc.title).toBe(xssTitle);
+
+    stage.destroy();
+  });
+});

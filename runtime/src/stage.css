@@ -1,0 +1,315 @@
+/* Didactum streaming Stage: matches Study Kit tokens across all 6 skins.
+   Minimal chrome, inline holds (no modal bloat), pseudo-haptic spring settle,
+   and strict prefers-reduced-motion support. */
+
+didactum-stage {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  color: var(--dk-fg, #f5f1e8);
+  font-family: var(--dk-font-body, system-ui, sans-serif);
+}
+
+.ds-shell {
+  display: grid;
+  gap: 0.65rem;
+  padding: 0.85rem;
+  border: var(--dk-card-border, 1px solid #3a4f46);
+  border-radius: var(--dk-radius, 14px);
+  background: var(--dk-surface, #1d312a);
+}
+
+.ds-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.ds-title {
+  min-width: 0;
+  font-family: var(--dk-font-display, 'Iowan Old Style', Georgia, serif);
+  font-size: 1.05rem;
+  font-weight: 600;
+  color: var(--dk-fg, #f5f1e8);
+  overflow-wrap: break-word;
+}
+
+.ds-status {
+  flex: 0 0 auto;
+  padding: 0.1rem 0.5rem;
+  border: 1px solid var(--dk-line, #3a4f46);
+  border-radius: 999px;
+  font-size: 0.76rem;
+  color: var(--dk-muted, #bcc7bd);
+  font-variant-numeric: tabular-nums;
+}
+
+.ds-canvas {
+  width: 100%;
+  border: 1px solid var(--dk-line, #3a4f46);
+  border-radius: var(--dk-radius-sm, 8px);
+  background: var(--dk-bg, #15251f);
+  overflow: hidden;
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+
+.ds-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 1000 / 560;
+}
+
+.ds-box {
+  fill: var(--dk-surface, #1d312a);
+  stroke: var(--dk-line, #3a4f46);
+  stroke-width: 2;
+  transition: stroke var(--dk-motion-fast, 120ms), fill var(--dk-motion-fast, 120ms);
+}
+
+.ds-label {
+  fill: var(--dk-fg, #f5f1e8);
+  font-size: 15px;
+  font-weight: 500;
+  pointer-events: none;
+}
+
+.ds-node-text .ds-label {
+  fill: var(--dk-muted, #bcc7bd);
+  font-size: 14px;
+}
+
+.ds-edge {
+  stroke: var(--dk-muted, #bcc7bd);
+  stroke-width: 2;
+}
+
+.ds-arrowhead {
+  fill: var(--dk-muted, #bcc7bd);
+}
+
+.ds-edge-label {
+  fill: var(--dk-muted, #bcc7bd);
+  font-size: 12px;
+}
+
+/* Marks & hunt mode */
+.ds-mark-focus .ds-box,
+.ds-mark-highlight .ds-box {
+  stroke: var(--dk-accent, #f7d16c);
+  stroke-width: 3;
+}
+
+.ds-mark-good .ds-box {
+  stroke: var(--dk-good, #9bd9a4);
+  stroke-width: 3;
+}
+
+.ds-mark-warn .ds-box {
+  stroke: var(--dk-bad, #f7b3a2);
+  stroke-width: 3;
+}
+
+.ds-huntable {
+  cursor: pointer;
+}
+
+.ds-huntable:hover .ds-box,
+.ds-huntable:focus-visible .ds-box {
+  stroke: var(--dk-accent, #f7d16c);
+  stroke-width: 2.5;
+}
+
+.ds-node.is-miss .ds-box {
+  stroke: var(--dk-muted, #bcc7bd);
+  stroke-dasharray: 5 4;
+  opacity: 0.72;
+}
+
+.ds-node.is-lie-found .ds-box {
+  stroke: var(--dk-good, #9bd9a4);
+  stroke-width: 3;
+}
+
+.ds-node.is-lie-revealed .ds-box {
+  stroke: var(--dk-bad, #f7b3a2);
+  stroke-width: 3;
+}
+
+/* Narration, handles, fields, inline holds, hunt strip */
+.ds-say {
+  margin: 0;
+  padding: 0.45rem 0.65rem;
+  border-inline-start: 3px solid var(--dk-accent, #f7d16c);
+  background: var(--dk-bg, #15251f);
+  border-radius: 0 var(--dk-radius-sm, 8px) var(--dk-radius-sm, 8px) 0;
+  color: var(--dk-fg, #f5f1e8);
+  font-size: 0.94rem;
+}
+
+.ds-anchor {
+  color: var(--dk-accent, #f7d16c);
+  font-weight: 600;
+}
+
+.ds-handles,
+.ds-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+}
+
+.ds-handle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.88rem;
+  color: var(--dk-muted, #bcc7bd);
+}
+
+.ds-handle input[type='range'],
+.ds-scrub {
+  accent-color: var(--dk-accent, #f7d16c);
+}
+
+.ds-handle-val,
+.ds-beat {
+  font-variant-numeric: tabular-nums;
+  font-size: 0.82rem;
+  color: var(--dk-muted, #bcc7bd);
+}
+
+.ds-field {
+  padding: 0.25rem 0.55rem;
+  border: 1px solid var(--dk-line, #3a4f46);
+  border-radius: var(--dk-radius-sm, 8px);
+  font-family: ui-monospace, monospace;
+  font-size: 0.8rem;
+  color: var(--dk-muted, #bcc7bd);
+}
+
+.ds-wait,
+.ds-hunt {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  padding: 0.5rem 0.7rem;
+  border: 1px solid var(--dk-accent, #f7d16c);
+  border-radius: var(--dk-radius-sm, 8px);
+  background: var(--dk-bg, #15251f);
+  font-size: 0.92rem;
+}
+
+.ds-wait-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.ds-hunt-note {
+  color: var(--dk-fg, #f5f1e8);
+  font-size: 0.9rem;
+}
+
+.ds-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+}
+
+.ds-scrub {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.ds-btn {
+  min-height: 2rem;
+  padding: 0.25rem 0.75rem;
+  border: 1px solid var(--dk-accent, #f7d16c);
+  border-radius: var(--dk-radius-sm, 8px);
+  background: var(--dk-accent, #f7d16c);
+  color: var(--dk-on-accent, #15251f);
+  font: inherit;
+  font-size: 0.84rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ds-btn-quiet {
+  background: transparent;
+  color: var(--dk-fg, #f5f1e8);
+  border-color: var(--dk-line, #3a4f46);
+}
+
+.ds-btn:focus-visible,
+.ds-scrub:focus-visible {
+  outline: 2px solid var(--dk-accent, #f7d16c);
+  outline-offset: 2px;
+}
+
+/* Pseudo-haptic spring-settle responses (essential for MacBook Neo mechanical trackpad) */
+.ds-pulse-snap {
+  animation: ds-snap 190ms cubic-bezier(0.22, 1.4, 0.36, 1);
+}
+
+.ds-pulse-heavy,
+.ds-pulse-thud {
+  animation: ds-heavy 230ms cubic-bezier(0.2, 0.9, 0.25, 1);
+}
+
+.ds-pulse-sticky {
+  animation: ds-sticky 210ms ease-out;
+}
+
+.ds-pulse-tick {
+  animation: ds-tick 130ms ease-out;
+}
+
+@keyframes ds-snap {
+  0% { transform: scale(1); }
+  35% { transform: scale(0.985); }
+  70% { transform: scale(1.012); }
+  100% { transform: scale(1); }
+}
+
+@keyframes ds-heavy {
+  0% { transform: translateY(0); }
+  35% { transform: translateY(2.5px); }
+  75% { transform: translateY(-0.8px); }
+  100% { transform: translateY(0); }
+}
+
+@keyframes ds-sticky {
+  0% { filter: brightness(1); }
+  45% { filter: brightness(1.08); }
+  100% { filter: brightness(1); }
+}
+
+@keyframes ds-tick {
+  0% { opacity: 1; }
+  50% { opacity: 0.88; }
+  100% { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ds-box,
+  .ds-pulse-snap,
+  .ds-pulse-heavy,
+  .ds-pulse-thud,
+  .ds-pulse-sticky,
+  .ds-pulse-tick {
+    animation: none !important;
+    transition: none !important;
+  }
+
+  [data-pulse] .ds-box,
+  didactum-stage[data-pulse] .ds-shell {
+    outline: 2px solid var(--dk-accent, #f7d16c);
+    outline-offset: 2px;
+  }
+}

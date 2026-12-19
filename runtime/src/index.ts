@@ -14,3 +14,24 @@ try {
   // The page itself must keep working without the SDK.
   console.error(err);
 }
+
+// Type-only re-exports (zero bytes added to runtime.js; runtime values live in sibling stage.js).
+export type {
+  DidactumStage,
+  HapticDispatcher,
+  HapticKind,
+  HapticResult,
+  LayoutKind,
+  ParsedAnchor,
+  ParsedSay,
+  PlaceSpec,
+  PulseKind,
+  SemanticFeel,
+  StageClock,
+  StageContextEmit,
+  StageDelta,
+  StageOptions,
+  StagePulseMessage,
+  StageSceneState,
+  WireOp,
+} from './stage.js';
