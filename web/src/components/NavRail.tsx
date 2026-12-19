@@ -17,7 +17,6 @@ export interface LibraryFilter {
 const VIEWS: [SmartView, MessageKey, IconName][] = [
   ['all', 'nav.all', 'library'],
   ['due', 'nav.due', 'due'],
-  ['sources', 'library.sources', 'file'],
   ['graph', 'nav.graph', 'graph'],
   ['pinned', 'nav.pinned', 'pin'],
 ];

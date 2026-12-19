@@ -450,9 +450,13 @@ describe('source document workbench', () => {
       await act(() => void render(<App />, root));
       await settle();
 
-      // Switch to Library Sources view via NavRail.
-      const sourcesNav = [...root.querySelectorAll<HTMLButtonElement>('.rail .rail-item')].find((b) => b.textContent?.includes('Sources'))!;
-      await click(sourcesNav);
+      // Switch to Library Sources view via LibraryView Kind filter.
+      const kindSelect = root.querySelector<HTMLSelectElement>('select[aria-label="Kind"]')!;
+      await act(() => {
+        kindSelect.value = 'sources';
+        kindSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      await settle();
       expect(root.querySelector('.library h1')?.textContent).toBe('Sources');
       expect(root.querySelector('.source-card .card-open')?.textContent).toBe('cells.pdf');
 
