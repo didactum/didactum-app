@@ -94,6 +94,11 @@ const PEEK_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_SSE_FLUSH_TIMEOUT: Duration = Duration::from_millis(50);
 const DNSSD_SIGTERM_GRACE: Duration = Duration::from_millis(150);
 const AIRPLAY_BRIDGE_SIGTERM_GRACE: Duration = Duration::from_millis(500);
+const AIRPLAY_LIVENESS_POLL_INTERVAL: Duration = Duration::from_millis(400);
+const SIDECAR_RESPAWN_SETTLE_DELAY: Duration = Duration::from_millis(100);
+const MAX_SIDECAR_RESTART_ATTEMPTS: u32 = 3;
+const MAX_DNSSD_RESTART_ATTEMPTS: u32 = 3;
+const LIVENESS_STABLE_RESET_AFTER: Duration = Duration::from_secs(30);
 #[cfg(windows)]
 const AIRPLAY_BRIDGE_BINARY_NAME: &str = "didactum-airplay-bridge.exe";
 #[cfg(not(windows))]
@@ -278,10 +283,18 @@ struct LiveFrame {
 }
 
 #[derive(Debug)]
+struct DnssdChild {
+    is_airplay: bool,
+    child: Child,
+}
+
+#[derive(Debug)]
 struct DiscoveryRuntime {
     ssdp_shutdown_tx: Option<watch::Sender<bool>>,
     ssdp_task: Option<JoinHandle<()>>,
-    dnssd_children: Vec<Child>,
+    dnssd_children: Vec<DnssdChild>,
+    dnssd_bin_override: Option<PathBuf>,
+    advertising_airplay: bool,
     no_discovery: bool,
     bound_port: u16,
     device_uuid: String,
@@ -297,7 +310,7 @@ impl DiscoveryRuntime {
             ssdp.abort();
             let _ = ssdp.await;
         }
-        let children = std::mem::take(&mut self.dnssd_children);
+        let children: Vec<Child> = self.dnssd_children.drain(..).map(|d| d.child).collect();
         terminate_children_gracefully(children, DNSSD_SIGTERM_GRACE).await;
     }
 
@@ -309,12 +322,14 @@ impl DiscoveryRuntime {
         advertise_airplay: bool,
     ) -> (bool, bool) {
         self.stop_all().await;
+        self.advertising_airplay = advertise_airplay;
         if self.no_discovery {
             return (airplay_policy != AirPlayTrustPolicy::Disabled, true);
         }
         #[cfg(target_os = "macos")]
         let airplay_ready = {
             self.dnssd_children = spawn_macos_bonjour(
+                self.dnssd_bin_override.as_deref(),
                 display_name,
                 self.bound_port,
                 &self.mac_address,
@@ -322,12 +337,13 @@ impl DiscoveryRuntime {
                 advertise_airplay,
                 Some(lan_ip),
             );
+            let airplay_dnssd_live = self.dnssd_children.iter().any(|d| d.is_airplay);
             airplay_policy != AirPlayTrustPolicy::Disabled
-                && (!advertise_airplay || !self.dnssd_children.is_empty())
+                && (!advertise_airplay || airplay_dnssd_live)
         };
         #[cfg(not(target_os = "macos"))]
         let airplay_ready = {
-            let _ = (&self.mac_address, display_name, advertise_airplay);
+            let _ = (&self.mac_address, &self.dnssd_bin_override, display_name, advertise_airplay);
             airplay_policy != AirPlayTrustPolicy::Disabled
         };
         let (ssdp_tx, ssdp_rx) = watch::channel(false);
@@ -341,6 +357,50 @@ impl DiscoveryRuntime {
         self.ssdp_shutdown_tx = Some(ssdp_tx);
         self.ssdp_task = ssdp;
         (airplay_ready, dial_ready)
+    }
+
+    fn expected_dnssd_count(&self, airplay_policy: AirPlayTrustPolicy) -> usize {
+        if self.no_discovery {
+            return 0;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if self.advertising_airplay && airplay_policy != AirPlayTrustPolicy::Disabled {
+                2
+            } else {
+                1
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = airplay_policy;
+            0
+        }
+    }
+
+    /// Reaps any exited `dns-sd` children and returns `(any_exited, airplay_exited)`.
+    fn reap_dead_dnssd_children(&mut self) -> (bool, bool) {
+        let mut any_exited = false;
+        let mut airplay_exited = false;
+        let mut kept = Vec::with_capacity(self.dnssd_children.len());
+        for mut entry in self.dnssd_children.drain(..) {
+            match entry.child.try_wait() {
+                Ok(None) => kept.push(entry),
+                Ok(Some(_)) | Err(_) => {
+                    any_exited = true;
+                    if entry.is_airplay {
+                        airplay_exited = true;
+                    }
+                }
+            }
+        }
+        self.dnssd_children = kept;
+        (any_exited, airplay_exited)
+    }
+
+    fn has_live_airplay_dnssd(&mut self) -> bool {
+        let _ = self.reap_dead_dnssd_children();
+        self.dnssd_children.iter().any(|d| d.is_airplay)
     }
 }
 
@@ -448,6 +508,17 @@ impl Drop for SseClientGuard {
     }
 }
 
+#[derive(Debug, Default)]
+struct AirPlayWatchdogState {
+    sidecar_expected: bool,
+    sidecar_fallen_back: bool,
+    sidecar_restarts: u32,
+    sidecar_started_at: Option<Instant>,
+    dnssd_exhausted: bool,
+    dnssd_restarts: u32,
+    dnssd_started_at: Option<Instant>,
+}
+
 struct StudyFollowerGuard {
     followers: Arc<AtomicUsize>,
     receiver: std::sync::Weak<CastReceiver>,
@@ -485,6 +556,7 @@ struct RunningRuntime {
     discovery: Arc<tokio::sync::Mutex<DiscoveryRuntime>>,
     airplay_bridge: Option<crate::airplay_bridge::AirPlayBridgeServer>,
     airplay_sidecar: Arc<tokio::sync::Mutex<Option<Child>>>,
+    airplay_watchdog: Arc<tokio::sync::Mutex<AirPlayWatchdogState>>,
     airplay_socket_path: Option<PathBuf>,
     no_discovery: bool,
 }
@@ -533,6 +605,7 @@ struct CastInner {
     dial_ready: bool,
     airplay_policy: AirPlayTrustPolicy,
     airplay_bridge_bin_override: Option<PathBuf>,
+    dnssd_bin_override: Option<PathBuf>,
     study: Option<Arc<StudyShare>>,
     study_revision: u64,
     study_followers: Arc<AtomicUsize>,
@@ -715,6 +788,7 @@ impl CastReceiver {
                 dial_ready: false,
                 airplay_policy: AirPlayTrustPolicy::default(),
                 airplay_bridge_bin_override: None,
+                dnssd_bin_override: None,
                 study: None,
                 study_revision: 0,
                 study_followers: Arc::clone(&study_followers),
@@ -916,6 +990,248 @@ impl CastReceiver {
         old_paths
     }
 
+    fn publish_airplay_ready_transition(&self, airplay_ready: bool) {
+        let status = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if !guard.running || guard.airplay_ready == airplay_ready {
+                return;
+            }
+            guard.airplay_ready = airplay_ready;
+            guard.status()
+        };
+        let _ = self.event_tx.send(AppEvent::CastStatus(status));
+    }
+
+    async fn monitor_airplay_and_discovery_liveness(
+        &self,
+        shutdown_rx: &mut watch::Receiver<bool>,
+    ) {
+        let rt_handles = {
+            let rt_guard = self.runtime.lock().await;
+            rt_guard.as_ref().map(|rt| {
+                (
+                    Arc::clone(&rt.discovery),
+                    Arc::clone(&rt.airplay_sidecar),
+                    Arc::clone(&rt.airplay_watchdog),
+                    rt.airplay_socket_path.clone(),
+                    rt.no_discovery,
+                )
+            })
+        };
+        let Some((disc, sidecar_arc, watchdog_arc, sock_path, no_discovery)) = rt_handles else {
+            return;
+        };
+        if no_discovery {
+            return;
+        }
+
+        let (running, lan_ip, airplay_policy, display_name, mac_address, bin_override) = {
+            let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            (
+                guard.running,
+                guard.lan_ip.clone(),
+                guard.airplay_policy,
+                guard.display_name.clone(),
+                guard.mac_address.clone(),
+                guard.airplay_bridge_bin_override.clone(),
+            )
+        };
+        if !running {
+            return;
+        }
+        let Some(lan_ip) = lan_ip else {
+            return;
+        };
+
+        let mut wd = watchdog_arc.lock().await;
+        let mut sc = sidecar_arc.lock().await;
+
+        if let Some(child) = sc.as_mut() {
+            match child.try_wait() {
+                Ok(None) => {
+                    if wd
+                        .sidecar_started_at
+                        .is_some_and(|t| t.elapsed() >= LIVENESS_STABLE_RESET_AFTER)
+                    {
+                        wd.sidecar_restarts = 0;
+                    }
+                }
+                Ok(Some(status)) => {
+                    tracing::warn!(status = ?status, "didactum-airplay-bridge sidecar exited unexpectedly");
+                    *sc = None;
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to poll didactum-airplay-bridge sidecar");
+                    *sc = None;
+                }
+            }
+        }
+
+        if airplay_policy == AirPlayTrustPolicy::Disabled {
+            if let Some(child) = sc.take() {
+                terminate_children_gracefully(vec![child], AIRPLAY_BRIDGE_SIGTERM_GRACE).await;
+            }
+        } else if wd.sidecar_expected && !wd.sidecar_fallen_back && sc.is_none() {
+            self.publish_airplay_ready_transition(false);
+            if wd.sidecar_restarts < MAX_SIDECAR_RESTART_ATTEMPTS {
+                wd.sidecar_restarts += 1;
+                let respawned = sock_path.as_deref().and_then(|sock| {
+                    let bin = resolve_airplay_bridge_binary(bin_override.as_deref())?;
+                    spawn_airplay_bridge_sidecar(&bin, &display_name, sock, &mac_address)
+                });
+                if let Some(mut new_child) = respawned {
+                    if sleep_or_shutdown(SIDECAR_RESPAWN_SETTLE_DELAY, shutdown_rx).await {
+                        terminate_children_gracefully(vec![new_child], AIRPLAY_BRIDGE_SIGTERM_GRACE)
+                            .await;
+                        return;
+                    }
+                    match new_child.try_wait() {
+                        Ok(None) => {
+                            tracing::info!(
+                                attempt = wd.sidecar_restarts,
+                                "recovered didactum-airplay-bridge sidecar"
+                            );
+                            *sc = Some(new_child);
+                            wd.sidecar_started_at = Some(Instant::now());
+                        }
+                        Ok(Some(status)) => {
+                            tracing::warn!(
+                                attempt = wd.sidecar_restarts,
+                                status = ?status,
+                                "restarted didactum-airplay-bridge exited during settle window"
+                            );
+                            if wd.sidecar_restarts >= MAX_SIDECAR_RESTART_ATTEMPTS {
+                                wd.sidecar_fallen_back = true;
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                attempt = wd.sidecar_restarts,
+                                error = %err,
+                                "failed to verify restarted didactum-airplay-bridge liveness"
+                            );
+                            if wd.sidecar_restarts >= MAX_SIDECAR_RESTART_ATTEMPTS {
+                                wd.sidecar_fallen_back = true;
+                            }
+                        }
+                    }
+                } else {
+                    wd.sidecar_fallen_back = true;
+                }
+            } else {
+                wd.sidecar_fallen_back = true;
+            }
+
+            if wd.sidecar_fallen_back {
+                tracing::warn!(
+                    restarts = wd.sidecar_restarts,
+                    "didactum-airplay-bridge restart bound reached; falling back to AirPlay Photo Bonjour"
+                );
+            }
+        }
+
+        let sidecar_alive = sc.is_some();
+        drop(sc);
+
+        let mut d = disc.lock().await;
+        let target_advertise_airplay =
+            !sidecar_alive && (wd.sidecar_fallen_back || !wd.sidecar_expected);
+
+        if d.advertising_airplay != target_advertise_airplay {
+            d.start_or_restart(
+                &lan_ip,
+                airplay_policy,
+                &display_name,
+                target_advertise_airplay,
+            )
+            .await;
+            wd.dnssd_started_at = Some(Instant::now());
+            wd.dnssd_restarts = 0;
+            wd.dnssd_exhausted = false;
+            if sleep_or_shutdown(SIDECAR_RESPAWN_SETTLE_DELAY, shutdown_rx).await {
+                return;
+            }
+            let (any_exited, _) = d.reap_dead_dnssd_children();
+            if any_exited || d.dnssd_children.len() < d.expected_dnssd_count(airplay_policy) {
+                wd.dnssd_restarts = 1;
+                if wd.dnssd_restarts >= MAX_DNSSD_RESTART_ATTEMPTS {
+                    wd.dnssd_exhausted = true;
+                }
+            }
+        } else {
+            let (any_exited, airplay_exited) = d.reap_dead_dnssd_children();
+            let missing = d.dnssd_children.len() < d.expected_dnssd_count(airplay_policy);
+            if any_exited || missing {
+                if airplay_exited || (d.advertising_airplay && !d.has_live_airplay_dnssd()) {
+                    self.publish_airplay_ready_transition(false);
+                }
+                if !wd.dnssd_exhausted {
+                    if wd.dnssd_restarts < MAX_DNSSD_RESTART_ATTEMPTS {
+                        wd.dnssd_restarts += 1;
+                        tracing::warn!(
+                            attempt = wd.dnssd_restarts,
+                            "restarting exited dns-sd advertisement"
+                        );
+                        let adv = d.advertising_airplay;
+                        d.start_or_restart(
+                            &lan_ip,
+                            airplay_policy,
+                            &display_name,
+                            adv,
+                        )
+                        .await;
+                        wd.dnssd_started_at = Some(Instant::now());
+                        if sleep_or_shutdown(SIDECAR_RESPAWN_SETTLE_DELAY, shutdown_rx).await {
+                            return;
+                        }
+                        let (died_fast, _) = d.reap_dead_dnssd_children();
+                        if (died_fast
+                            || d.dnssd_children.len() < d.expected_dnssd_count(airplay_policy))
+                            && wd.dnssd_restarts >= MAX_DNSSD_RESTART_ATTEMPTS
+                        {
+                            wd.dnssd_exhausted = true;
+                            tracing::warn!(
+                                restarts = wd.dnssd_restarts,
+                                "dns-sd restart bound reached; marking AirPlay unavailable"
+                            );
+                        }
+                    } else {
+                        wd.dnssd_exhausted = true;
+                        tracing::warn!(
+                            restarts = wd.dnssd_restarts,
+                            "dns-sd restart bound reached; marking AirPlay unavailable"
+                        );
+                    }
+                }
+            } else if wd
+                .dnssd_started_at
+                .is_some_and(|t| t.elapsed() >= LIVENESS_STABLE_RESET_AFTER)
+            {
+                wd.dnssd_restarts = 0;
+            }
+        }
+
+        let actual_airplay_ready = if airplay_policy == AirPlayTrustPolicy::Disabled {
+            false
+        } else if sidecar_alive {
+            true
+        } else if wd.sidecar_fallen_back || !wd.sidecar_expected {
+            #[cfg(target_os = "macos")]
+            {
+                d.advertising_airplay && d.has_live_airplay_dnssd()
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                true
+            }
+        } else {
+            false
+        };
+        drop(d);
+        drop(wd);
+        self.publish_airplay_ready_transition(actual_airplay_ready);
+    }
+
     /// Shared helper to restart discovery (`dns-sd` + SSDP) and optionally the AirPlay sidecar
     /// when display name, AirPlay policy, or primary LAN IP changes while running.
     async fn restart_discovery_and_airplay(
@@ -933,14 +1249,16 @@ impl CastReceiver {
                 (
                     Arc::clone(&rt.discovery),
                     Arc::clone(&rt.airplay_sidecar),
+                    Arc::clone(&rt.airplay_watchdog),
                     rt.airplay_socket_path.clone(),
                     rt.no_discovery,
                 )
             })
         };
-        let (disc, sidecar_arc, sock_path, no_discovery) = rt_handles?;
+        let (disc, sidecar_arc, watchdog_arc, sock_path, no_discovery) = rt_handles?;
+        let mut wd = watchdog_arc.lock().await;
         let advertise_airplay = if restart_sidecar {
-            restart_airplay_sidecar(
+            let adv = restart_airplay_sidecar(
                 &sidecar_arc,
                 bin_override,
                 display_name,
@@ -949,7 +1267,16 @@ impl CastReceiver {
                 policy,
                 no_discovery,
             )
-            .await
+            .await;
+            let expected = policy != AirPlayTrustPolicy::Disabled
+                && !no_discovery
+                && sock_path.is_some()
+                && resolve_airplay_bridge_binary(bin_override).is_some();
+            wd.sidecar_expected = expected;
+            wd.sidecar_restarts = 0;
+            wd.sidecar_fallen_back = expected && adv;
+            wd.sidecar_started_at = (!adv).then(Instant::now);
+            adv
         } else {
             let mut sc = sidecar_arc.lock().await;
             let sidecar_alive = if let Some(child) = sc.as_mut() {
@@ -964,6 +1291,9 @@ impl CastReceiver {
             };
             !sidecar_alive
         };
+        wd.dnssd_restarts = 0;
+        wd.dnssd_exhausted = false;
+        wd.dnssd_started_at = (!no_discovery).then(Instant::now);
         let mut d = disc.lock().await;
         Some(
             d.start_or_restart(ip, policy, display_name, advertise_airplay)
@@ -1032,6 +1362,7 @@ impl CastReceiver {
             airplay_policy,
             display_name,
             bin_override,
+            dnssd_bin_override,
             snapshots_dir,
             keep_snapshots,
         ) = {
@@ -1044,6 +1375,7 @@ impl CastReceiver {
                 guard.airplay_policy,
                 guard.display_name.clone(),
                 guard.airplay_bridge_bin_override.clone(),
+                guard.dnssd_bin_override.clone(),
                 guard.snapshots_dir.clone(),
                 keep,
             )
@@ -1187,22 +1519,38 @@ impl CastReceiver {
         };
         let airplay_socket_path = airplay_bridge.as_ref().map(|s| s.socket_path().to_path_buf());
 
-        let airplay_sidecar_child = if airplay_policy != AirPlayTrustPolicy::Disabled && !no_discovery
+        let resolved_bin = if airplay_policy != AirPlayTrustPolicy::Disabled
+            && !no_discovery
+            && airplay_socket_path.is_some()
         {
-            airplay_socket_path.as_deref().and_then(|sock_path| {
-                let bin = resolve_airplay_bridge_binary(bin_override.as_deref())?;
-                spawn_airplay_bridge_sidecar(&bin, &display_name, sock_path, &mac_address)
-            })
+            resolve_airplay_bridge_binary(bin_override.as_deref())
         } else {
             None
         };
+        let sidecar_expected = resolved_bin.is_some();
+        let airplay_sidecar_child = resolved_bin.and_then(|bin| {
+            airplay_socket_path
+                .as_deref()
+                .and_then(|sock_path| spawn_airplay_bridge_sidecar(&bin, &display_name, sock_path, &mac_address))
+        });
         let advertise_airplay = airplay_sidecar_child.is_none();
         let airplay_sidecar = Arc::new(tokio::sync::Mutex::new(airplay_sidecar_child));
+        let airplay_watchdog = Arc::new(tokio::sync::Mutex::new(AirPlayWatchdogState {
+            sidecar_expected,
+            sidecar_fallen_back: sidecar_expected && advertise_airplay,
+            sidecar_restarts: 0,
+            sidecar_started_at: (!advertise_airplay).then(Instant::now),
+            dnssd_exhausted: false,
+            dnssd_restarts: 0,
+            dnssd_started_at: (!no_discovery).then(Instant::now),
+        }));
 
         let discovery = Arc::new(tokio::sync::Mutex::new(DiscoveryRuntime {
             ssdp_shutdown_tx: None,
             ssdp_task: None,
             dnssd_children: Vec::new(),
+            dnssd_bin_override,
+            advertising_airplay: advertise_airplay,
             no_discovery,
             bound_port,
             device_uuid,
@@ -1232,10 +1580,16 @@ impl CastReceiver {
             guard.status()
         };
 
-        let lan_ip_monitor_task = if bound_unspecified {
+        let lan_ip_monitor_task = if bound_unspecified || !no_discovery {
             let rx_mon = Arc::clone(self);
             let mut mon_shutdown = shutdown_rx.clone();
+            let tick_interval = if !no_discovery {
+                AIRPLAY_LIVENESS_POLL_INTERVAL
+            } else {
+                LAN_IP_POLL_INTERVAL
+            };
             Some(tokio::spawn(async move {
+                let mut last_lan_ip_check = Instant::now();
                 loop {
                     tokio::select! {
                         _ = mon_shutdown.changed() => {
@@ -1243,20 +1597,32 @@ impl CastReceiver {
                                 break;
                             }
                         }
-                        _ = tokio::time::sleep(LAN_IP_POLL_INTERVAL) => {
-                            let detected = tokio::task::spawn_blocking(detect_lan_ipv4)
-                                .await
-                                .unwrap_or(Ipv4Addr::LOCALHOST)
-                                .to_string();
-                            let current = rx_mon
-                                .inner
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .lan_ip
-                                .clone();
-                            if current.as_deref() != Some(detected.as_str()) {
-                                if let Err(err) = rx_mon.apply_lan_ip_change(detected).await {
-                                    tracing::warn!(error = %err, "failed to auto-heal Cast LAN IP drift");
+                        _ = tokio::time::sleep(tick_interval) => {
+                            if *mon_shutdown.borrow() {
+                                break;
+                            }
+                            if !no_discovery {
+                                rx_mon.monitor_airplay_and_discovery_liveness(&mut mon_shutdown).await;
+                            }
+                            if *mon_shutdown.borrow() {
+                                break;
+                            }
+                            if bound_unspecified && last_lan_ip_check.elapsed() >= LAN_IP_POLL_INTERVAL {
+                                last_lan_ip_check = Instant::now();
+                                let detected = tokio::task::spawn_blocking(detect_lan_ipv4)
+                                    .await
+                                    .unwrap_or(Ipv4Addr::LOCALHOST)
+                                    .to_string();
+                                let current = rx_mon
+                                    .inner
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .lan_ip
+                                    .clone();
+                                if current.as_deref() != Some(detected.as_str()) {
+                                    if let Err(err) = rx_mon.apply_lan_ip_change(detected).await {
+                                        tracing::warn!(error = %err, "failed to auto-heal Cast LAN IP drift");
+                                    }
                                 }
                             }
                         }
@@ -1278,6 +1644,7 @@ impl CastReceiver {
             discovery,
             airplay_bridge,
             airplay_sidecar,
+            airplay_watchdog,
             airplay_socket_path,
             no_discovery,
         });
@@ -1498,9 +1865,11 @@ impl CastReceiver {
             // (b) Cut listeners and abort EVERY spawned HTTP/TLS/loopback/SSE/MJPEG task so zero
             // tasks survive `stop()`.
             let _ = rt.shutdown_tx.send(true);
-            if let Some(mon) = rt.lan_ip_monitor_task {
-                mon.abort();
-                let _ = mon.await;
+            if let Some(mut mon) = rt.lan_ip_monitor_task {
+                if timeout(Duration::from_millis(700), &mut mon).await.is_err() {
+                    mon.abort();
+                    let _ = mon.await;
+                }
             }
             rt.http_task.abort();
             let _ = rt.http_task.await;
@@ -4932,6 +5301,16 @@ fn resolve_airplay_bridge_binary(override_path: Option<&Path>) -> Option<PathBuf
     find_airplay_bridge_binary()
 }
 
+async fn sleep_or_shutdown(delay: Duration, shutdown_rx: &mut watch::Receiver<bool>) -> bool {
+    if *shutdown_rx.borrow() {
+        return true;
+    }
+    tokio::select! {
+        _ = shutdown_rx.changed() => *shutdown_rx.borrow(),
+        _ = tokio::time::sleep(delay) => *shutdown_rx.borrow(),
+    }
+}
+
 fn spawn_airplay_bridge_sidecar(
     bin: &Path,
     display_name: &str,
@@ -4949,7 +5328,7 @@ fn spawn_airplay_bridge_sidecar(
             "--hwaddr",
             mac_address,
         ])
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -5095,13 +5474,14 @@ fn build_bonjour_registration_specs_with_airplay_and_ip(
 
 #[cfg(target_os = "macos")]
 fn spawn_macos_bonjour(
+    dnssd_bin_override: Option<&Path>,
     display_name: &str,
     port: u16,
     mac_address: &str,
     airplay_policy: AirPlayTrustPolicy,
     advertise_airplay: bool,
     lan_ip: Option<&str>,
-) -> Vec<Child> {
+) -> Vec<DnssdChild> {
     let specs = build_bonjour_registration_specs_with_airplay_and_ip(
         display_name,
         port,
@@ -5110,10 +5490,12 @@ fn spawn_macos_bonjour(
         advertise_airplay,
         lan_ip,
     );
+    let bin = dnssd_bin_override.unwrap_or_else(|| Path::new("/usr/bin/dns-sd"));
 
     let mut children = Vec::new();
     for args in specs {
-        match tokio::process::Command::new("/usr/bin/dns-sd")
+        let is_airplay = args.iter().any(|arg| arg == "_airplay._tcp");
+        match tokio::process::Command::new(bin)
             .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -5121,7 +5503,7 @@ fn spawn_macos_bonjour(
             .kill_on_drop(true)
             .spawn()
         {
-            Ok(child) => children.push(child),
+            Ok(child) => children.push(DnssdChild { is_airplay, child }),
             Err(err) => {
                 tracing::debug!(error = %err, "could not start dns-sd advertisement");
             }
@@ -6783,6 +7165,252 @@ mod tests {
         );
         assert_eq!(specs.len(), 1);
         assert!(specs[0].iter().any(|a| a == &format!("ip={sample_ip}")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn airplay_sidecar_recovers_from_transient_crash_and_falls_back_to_photo_bonjour() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let dir = PathBuf::from(format!("/tmp/dact-heal-{short_id}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mode_file = dir.join("sidecar-mode");
+        let pid_file = dir.join("sidecar-pid");
+        let log_file = dir.join("sidecar.log");
+        let dnssd_log = dir.join("dnssd.log");
+        std::fs::write(&mode_file, "stay").unwrap();
+
+        let mock_sidecar = dir.join("didactum-airplay-bridge");
+        let sidecar_script = format!(
+            "#!/bin/sh\n\
+             STDIN_KIND=\"OTHER\"\n\
+             if [ -p /dev/stdin ]; then STDIN_KIND=\"PIPE\"; fi\n\
+             MODE=$(cat \"{mode}\" 2>/dev/null || echo stay)\n\
+             echo \"LAUNCH|$$|$MODE|$STDIN_KIND\" >> \"{log}\"\n\
+             if [ \"$MODE\" = \"crash\" ]; then exit 1; fi\n\
+             echo \"$$\" > \"{pid}\"\n\
+             trap 'kill \"$SPID\" 2>/dev/null || true; exit 0' TERM\n\
+             /bin/sleep 30 & SPID=$!\n\
+             wait \"$SPID\"\n",
+            mode = mode_file.display(),
+            log = log_file.display(),
+            pid = pid_file.display(),
+        );
+        std::fs::write(&mock_sidecar, sidecar_script).unwrap();
+        std::fs::set_permissions(&mock_sidecar, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mock_dnssd = dir.join("mock-dns-sd");
+        let dnssd_script = format!(
+            "#!/bin/sh\n\
+             echo \"DNSSD|$*\" >> \"{log}\"\n\
+             trap 'kill \"$SPID\" 2>/dev/null || true; exit 0' TERM\n\
+             /bin/sleep 30 & SPID=$!\n\
+             wait \"$SPID\"\n",
+            log = dnssd_log.display(),
+        );
+        std::fs::write(&mock_dnssd, dnssd_script).unwrap();
+        std::fs::set_permissions(&mock_dnssd, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (tx, mut rx) = broadcast::channel(64);
+        let receiver = Arc::new(CastReceiver::with_tls_dir(
+            dir.join("snaps"),
+            dir.join("tls"),
+            tx,
+        ));
+        {
+            let mut guard = receiver.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.airplay_bridge_bin_override = Some(mock_sidecar);
+            guard.dnssd_bin_override = Some(mock_dnssd);
+        }
+
+        let status = receiver.start(Some(0)).await.expect("start cast");
+        assert!(status.airplay_ready);
+
+        // Wait for sidecar #1 PID & verify piped stdin.
+        let mut pid1 = String::new();
+        for _ in 0..50 {
+            pid1 = std::fs::read_to_string(&pid_file).unwrap_or_default().trim().to_string();
+            if !pid1.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!pid1.is_empty(), "sidecar #1 must write PID");
+        let first_log = std::fs::read_to_string(&log_file).unwrap_or_default();
+        assert!(
+            first_log.contains("PIPE"),
+            "sidecar must be spawned with piped stdin handle, got:\n{first_log}"
+        );
+
+        // Drain initial CastStatus event, then kill sidecar #1 (simulate crash).
+        while rx.try_recv().is_ok() {}
+        let _ = tokio::process::Command::new("/bin/kill")
+            .args(["-KILL", &pid1])
+            .status()
+            .await;
+
+        // Within <=5s, monitor must detect crash (airplay_ready=false) and recover sidecar #2 (airplay_ready=true).
+        let mut saw_false = false;
+        let mut recovered_true = false;
+        let mut pid2 = String::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            while let Ok(ev) = rx.try_recv() {
+                if let AppEvent::CastStatus(st) = ev {
+                    if !st.airplay_ready {
+                        saw_false = true;
+                    } else if saw_false {
+                        recovered_true = true;
+                    }
+                }
+            }
+            pid2 = std::fs::read_to_string(&pid_file).unwrap_or_default().trim().to_string();
+            if saw_false && recovered_true && !pid2.is_empty() && pid2 != pid1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(saw_false, "must emit CastStatus(airplay_ready=false) on sidecar crash");
+        assert!(recovered_true, "must emit CastStatus(airplay_ready=true) after sidecar recovery");
+        assert!(!pid2.is_empty() && pid2 != pid1, "must respawn a new sidecar process");
+
+        // Now force sidecar crashes past the restart bound and verify fallback to AirPlay Photo Bonjour.
+        while rx.try_recv().is_ok() {}
+        std::fs::write(&mode_file, "crash").unwrap();
+        let _ = tokio::process::Command::new("/bin/kill")
+            .args(["-KILL", &pid2])
+            .status()
+            .await;
+
+        let mut fell_back_to_bonjour = false;
+        let fallback_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < fallback_deadline {
+            let dlog = std::fs::read_to_string(&dnssd_log).unwrap_or_default();
+            if dlog.contains("_airplay._tcp") && receiver.status().airplay_ready {
+                fell_back_to_bonjour = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            fell_back_to_bonjour,
+            "exhausting sidecar restarts must fall back to AirPlay Photo Bonjour within 5s; dnssd_log:\n{}",
+            std::fs::read_to_string(&dnssd_log).unwrap_or_default()
+        );
+
+        receiver.stop().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dnssd_crash_exhaustion_reports_honest_airplay_ready_false() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let dir = PathBuf::from(format!("/tmp/dact-dnssd-fail-{short_id}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mode_file = dir.join("dnssd-mode");
+        let pid_file = dir.join("dnssd-airplay.pid");
+        let crash_log = dir.join("dnssd-crash.log");
+        std::fs::write(&mode_file, "stay").unwrap();
+
+        // Point sidecar override to a missing path so AirPlay uses Photo Bonjour (dns-sd) directly.
+        let missing_sidecar = dir.join("missing-sidecar");
+        let mock_dnssd = dir.join("mock-dns-sd");
+        let dnssd_script = format!(
+            "#!/bin/sh\n\
+             MODE=$(cat \"{mode}\" 2>/dev/null || echo stay)\n\
+             if [ \"$MODE\" = \"crash\" ]; then echo \"CRASH\" >> \"{crash}\"; exit 1; fi\n\
+             case \"$*\" in\n\
+               *_airplay._tcp*) echo \"$$\" > \"{pid}\" ;;\n\
+             esac\n\
+             trap 'kill \"$SPID\" 2>/dev/null || true; exit 0' TERM\n\
+             /bin/sleep 30 & SPID=$!\n\
+             wait \"$SPID\"\n",
+            mode = mode_file.display(),
+            crash = crash_log.display(),
+            pid = pid_file.display(),
+        );
+        std::fs::write(&mock_dnssd, dnssd_script).unwrap();
+        std::fs::set_permissions(&mock_dnssd, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (tx, mut rx) = broadcast::channel(64);
+        let receiver = Arc::new(CastReceiver::with_tls_dir(
+            dir.join("snaps"),
+            dir.join("tls"),
+            tx,
+        ));
+        {
+            let mut guard = receiver.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.airplay_bridge_bin_override = Some(missing_sidecar);
+            guard.dnssd_bin_override = Some(mock_dnssd);
+        }
+
+        let status = receiver.start(Some(0)).await.expect("start cast");
+        assert!(status.airplay_ready);
+
+        let mut pid = String::new();
+        for _ in 0..50 {
+            pid = std::fs::read_to_string(&pid_file).unwrap_or_default().trim().to_string();
+            if !pid.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!pid.is_empty(), "mock airplay dns-sd must write PID");
+
+        while rx.try_recv().is_ok() {}
+        std::fs::write(&mode_file, "crash").unwrap();
+        let _ = tokio::process::Command::new("/bin/kill")
+            .args(["-KILL", &pid])
+            .status()
+            .await;
+
+        let mut emitted_false = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            while let Ok(ev) = rx.try_recv() {
+                if let AppEvent::CastStatus(st) = ev {
+                    if !st.airplay_ready {
+                        emitted_false = true;
+                    }
+                }
+            }
+            let crashes = std::fs::read_to_string(&crash_log)
+                .unwrap_or_default()
+                .lines()
+                .count();
+            if emitted_false && crashes >= (MAX_DNSSD_RESTART_ATTEMPTS as usize) * 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        while let Ok(ev) = rx.try_recv() {
+            if let AppEvent::CastStatus(st) = ev {
+                if !st.airplay_ready {
+                    emitted_false = true;
+                }
+            }
+        }
+        let crashes = std::fs::read_to_string(&crash_log)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(
+            crashes,
+            (MAX_DNSSD_RESTART_ATTEMPTS as usize) * 2,
+            "dns-sd restarts must stop at bounded MAX_DNSSD_RESTART_ATTEMPTS"
+        );
+        assert!(
+            emitted_false && !receiver.status().airplay_ready,
+            "persistent dns-sd failure must update airplay_ready=false and emit CastStatus within 5s"
+        );
+
+        receiver.stop().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
