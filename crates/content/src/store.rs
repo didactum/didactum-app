@@ -85,7 +85,9 @@ impl BlobStore {
                 return Err(ContentError::Forbidden("store root is a symlink".into()));
             }
             Ok(meta) if !meta.is_dir() => {
-                return Err(ContentError::BadPath("store root is not a directory".into()));
+                return Err(ContentError::BadPath(
+                    "store root is not a directory".into(),
+                ));
             }
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => std::fs::create_dir_all(&root)?,
@@ -258,9 +260,7 @@ impl BlobStore {
                 continue;
             }
             if is_temp_name(text) {
-                if !self.is_staging_active(text)
-                    && remove_tree(parent.as_fd(), &name).is_ok()
-                {
+                if !self.is_staging_active(text) && remove_tree(parent.as_fd(), &name).is_ok() {
                     report.removed_leftovers += 1;
                 }
                 continue;
@@ -275,8 +275,7 @@ impl BlobStore {
                 if let Ok(dir) = fsat::open_dir_at(parent.as_fd(), &name) {
                     self.prune_leftover_temps_in_dir(dir.as_fd(), max_entries, report);
                 }
-            } else if !self.is_attachment_active(text)
-                && remove_tree(parent.as_fd(), &name).is_ok()
+            } else if !self.is_attachment_active(text) && remove_tree(parent.as_fd(), &name).is_ok()
             {
                 report.removed_attachments += 1;
             }
@@ -310,9 +309,7 @@ impl BlobStore {
                 continue;
             }
             if is_temp_name(text) {
-                if !self.is_staging_active(text)
-                    && remove_tree(parent.as_fd(), &name).is_ok()
-                {
+                if !self.is_staging_active(text) && remove_tree(parent.as_fd(), &name).is_ok() {
                     report.removed_leftovers += 1;
                 }
                 continue;
@@ -431,7 +428,12 @@ impl BlobStore {
         descend_from(self.root.as_fd(), parts, create)
     }
 
-    fn read_blob(&self, parts: &[&str], label: &str, limit: u64) -> Result<StoredBlob, ContentError> {
+    fn read_blob(
+        &self,
+        parts: &[&str],
+        label: &str,
+        limit: u64,
+    ) -> Result<StoredBlob, ContentError> {
         let (file_name, dirs) = parts
             .split_last()
             .ok_or_else(|| ContentError::BadPath(label.into()))?;
@@ -460,7 +462,9 @@ impl BlobStore {
         let mut stored = Vec::with_capacity(files.len());
         for (path, bytes) in files {
             let mut parts: Vec<&str> = path.split('/').collect();
-            let name = parts.pop().ok_or_else(|| ContentError::BadPath(path.clone()))?;
+            let name = parts
+                .pop()
+                .ok_or_else(|| ContentError::BadPath(path.clone()))?;
             let dir = descend_from(root.as_fd(), &parts, true)?;
             write_new(dir.as_fd(), &fsat::cstring(name)?, bytes).map_err(|e| map_io(e, path))?;
             stored.push(stored_file(path, bytes));
@@ -542,7 +546,9 @@ fn version_dir(version: i64) -> Result<CString, ContentError> {
 
 fn check_file_set(files: &[(String, Vec<u8>)]) -> Result<u64, ContentError> {
     if files.is_empty() {
-        return Err(ContentError::BadPath("a version needs at least one file".into()));
+        return Err(ContentError::BadPath(
+            "a version needs at least one file".into(),
+        ));
     }
     if files.len() > limits::FILES_PER_EXPLAINER {
         return Err(ContentError::TooLarge(format!(
@@ -567,7 +573,10 @@ fn check_file_set(files: &[(String, Vec<u8>)]) -> Result<u64, ContentError> {
     }
     for (path, _) in files {
         let folded = path.to_lowercase();
-        if folded.match_indices('/').any(|(i, _)| seen.contains(&folded[..i])) {
+        if folded
+            .match_indices('/')
+            .any(|(i, _)| seen.contains(&folded[..i]))
+        {
             return Err(ContentError::BadPath(format!(
                 "{path} is inside another file"
             )));
@@ -589,7 +598,9 @@ fn map_io(err: io::Error, what: &str) -> ContentError {
         Some(libc::ENOTDIR | libc::EISDIR | libc::EEXIST | libc::ENAMETOOLONG) => {
             ContentError::BadPath(what.to_string())
         }
-        Some(libc::ENOSPC | libc::EDQUOT) => ContentError::StorageUnavailable("disk is full".into()),
+        Some(libc::ENOSPC | libc::EDQUOT) => {
+            ContentError::StorageUnavailable("disk is full".into())
+        }
         _ => ContentError::Io(err),
     }
 }
@@ -637,7 +648,9 @@ fn open_regular(dir: BorrowedFd<'_>, name: &CStr, label: &str) -> Result<File, C
     match fsat::kind_at(dir, name).map_err(|e| map_io(e, label))? {
         Kind::File => {}
         Kind::Symlink => {
-            return Err(ContentError::Forbidden(format!("symlink in store: {label}")));
+            return Err(ContentError::Forbidden(format!(
+                "symlink in store: {label}"
+            )));
         }
         Kind::Dir | Kind::Other => return Err(ContentError::NotFound(label.to_string())),
     }
@@ -674,7 +687,10 @@ fn sync_dir(dir: OwnedFd) -> Result<(), ContentError> {
 }
 
 fn temp_name(prefix: &str) -> Result<CString, ContentError> {
-    Ok(fsat::cstring(&format!("{prefix}{}", uuid::Uuid::new_v4().simple()))?)
+    Ok(fsat::cstring(&format!(
+        "{prefix}{}",
+        uuid::Uuid::new_v4().simple()
+    ))?)
 }
 
 /// Depth-first removal. Symlinks are unlinked, never followed.

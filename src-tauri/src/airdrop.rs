@@ -149,7 +149,8 @@ pub fn is_candidate_name(name: &str) -> bool {
 
 /// Text has no magic number: no NUL bytes, and UTF-8 up to a character cut at the end.
 fn looks_like_text(head: &[u8]) -> bool {
-    !head.contains(&0) && std::str::from_utf8(head).map_or_else(|e| e.error_len().is_none(), |_| true)
+    !head.contains(&0)
+        && std::str::from_utf8(head).map_or_else(|e| e.error_len().is_none(), |_| true)
 }
 
 /// The file's kind and size, when its name, size and first bytes all agree it is study material.
@@ -171,7 +172,9 @@ pub fn classify(path: &Path) -> Result<(&'static str, u64), String> {
     }
     let size = meta.len();
     if size == 0 || size > limits::ATTACHMENT_BYTES {
-        return Err(format!("{name}: size {size} bytes is outside what can be studied"));
+        return Err(format!(
+            "{name}: size {size} bytes is outside what can be studied"
+        ));
     }
     let mut head = [0u8; 16];
     let read = std::fs::File::open(path)
@@ -219,7 +222,10 @@ struct BoundedPeek<'a> {
 
 impl<'a> BoundedPeek<'a> {
     fn new(file: &'a mut std::fs::File, budget: usize) -> Self {
-        Self { file, remaining: budget }
+        Self {
+            file,
+            remaining: budget,
+        }
     }
 
     fn read_at(&mut self, offset: u64, max_len: usize) -> Option<Vec<u8>> {
@@ -365,12 +371,13 @@ fn parse_pdf_title(bytes: &[u8]) -> Option<String> {
     const KEY: &[u8] = b"/Title";
     let mut offset = 0usize;
     while offset + KEY.len() < bytes.len() {
-        let pos = bytes[offset..]
-            .windows(KEY.len())
-            .position(|w| w == KEY)?;
+        let pos = bytes[offset..].windows(KEY.len()).position(|w| w == KEY)?;
         let mut i = offset + pos + KEY.len();
         offset = i;
-        while matches!(bytes.get(i), Some(b' ' | b'\t' | b'\r' | b'\n' | 0x0c | 0x00)) {
+        while matches!(
+            bytes.get(i),
+            Some(b' ' | b'\t' | b'\r' | b'\n' | 0x0c | 0x00)
+        ) {
             i += 1;
         }
         let parsed = match bytes.get(i) {
@@ -398,7 +405,11 @@ fn peek_pdf_title(peek: &mut BoundedPeek<'_>, size_bytes: u64) -> Option<String>
 
 fn peek_ooxml_title(peek: &mut BoundedPeek<'_>, size_bytes: u64, is_pptx: bool) -> Option<String> {
     // A small file is read whole; a large one gives up its tail, then only what is needed.
-    let tail_len = if size_bytes <= TITLE_PEEK_BYTES as u64 { size_bytes as usize } else { 512 };
+    let tail_len = if size_bytes <= TITLE_PEEK_BYTES as u64 {
+        size_bytes as usize
+    } else {
+        512
+    };
     let tail_start = size_bytes - tail_len as u64;
     let tail = peek.read_at(tail_start, tail_len)?;
     let end = zip::end_record(&tail).ok()?;
@@ -416,14 +427,23 @@ fn peek_ooxml_title(peek: &mut BoundedPeek<'_>, size_bytes: u64, is_pptx: bool) 
         xml.truncate(TITLE_PEEK_BYTES);
         Some(xml)
     };
-    if let Some(core) = entries.iter().find(|e| e.name.eq_ignore_ascii_case("docProps/core.xml")) {
-        if let Some(title) = read_xml(core, &mut bytes_at).and_then(|xml| zip::extract_dc_title(&xml)) {
+    if let Some(core) = entries
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case("docProps/core.xml"))
+    {
+        if let Some(title) =
+            read_xml(core, &mut bytes_at).and_then(|xml| zip::extract_dc_title(&xml))
+        {
             return Some(title);
         }
     }
     if is_pptx {
-        if let Some(slide1) = entries.iter().find(|e| e.name.eq_ignore_ascii_case("ppt/slides/slide1.xml")) {
-            return read_xml(slide1, &mut bytes_at).and_then(|xml| tutor::extract_pptx_title_from_slide_xml(&xml));
+        if let Some(slide1) = entries
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case("ppt/slides/slide1.xml"))
+        {
+            return read_xml(slide1, &mut bytes_at)
+                .and_then(|xml| tutor::extract_pptx_title_from_slide_xml(&xml));
         }
     }
     None
@@ -524,8 +544,10 @@ impl Scanner {
     }
 
     fn fresh(&mut self, listing: &[Listed]) -> Vec<Listed> {
-        let present: std::collections::HashSet<(&str, u64)> =
-            listing.iter().map(|l| (l.name.as_str(), l.file_id)).collect();
+        let present: std::collections::HashSet<(&str, u64)> = listing
+            .iter()
+            .map(|l| (l.name.as_str(), l.file_id))
+            .collect();
         self.seen
             .retain(|(name, id), _| present.contains(&(name.as_str(), *id)));
         listing
@@ -539,7 +561,8 @@ impl Scanner {
     }
 
     fn mark(&mut self, l: &Listed, done: bool) {
-        self.seen.insert((l.name.clone(), l.file_id), (l.stamp, done));
+        self.seen
+            .insert((l.name.clone(), l.file_id), (l.stamp, done));
     }
 }
 
@@ -547,15 +570,14 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
     tokio::task::spawn_blocking(f).await.ok()
 }
 
-fn emit_watcher_warning(
-    dir: &Path,
-    err: &std::io::Error,
-    events: &broadcast::Sender<AppEvent>,
-) {
+fn emit_watcher_warning(dir: &Path, err: &std::io::Error, events: &broadcast::Sender<AppEvent>) {
     let message = if err.kind() == ErrorKind::PermissionDenied {
         "Didactum cannot see your Downloads folder, so AirDropped files will not appear. Allow it in System Settings → Privacy & Security → Files and Folders.".to_string()
     } else {
-        format!("Didactum cannot watch {} for AirDropped files: {err}", dir.display())
+        format!(
+            "Didactum cannot watch {} for AirDropped files: {err}",
+            dir.display()
+        )
     };
     tracing::warn!(dir = %dir.display(), error = %err, "AirDrop watcher cannot read folder");
     let _ = events.send(AppEvent::AirDropWarning { message });
@@ -671,12 +693,15 @@ pub fn running_app_bundle() -> Result<PathBuf, String> {
         .find(|p| p.extension() == Some(OsStr::new("app")))
         .map(Path::to_path_buf)
         .ok_or_else(|| {
-            "Sharing works from the installed Didactum.app; this is a development build.".to_string()
+            "Sharing works from the installed Didactum.app; this is a development build."
+                .to_string()
         })
 }
 
 fn run(cmd: &mut std::process::Command) -> Result<(), String> {
-    let out = cmd.output().map_err(|e| format!("{:?}: {e}", cmd.get_program()))?;
+    let out = cmd
+        .output()
+        .map_err(|e| format!("{:?}: {e}", cmd.get_program()))?;
     if out.status.success() {
         Ok(())
     } else {
@@ -757,9 +782,8 @@ pub fn prune_share_dmg_cache(cache_dir: &Path, current_version: &str) -> usize {
             && name.ends_with(".dmg")
             && !name.ends_with("-Installer.dmg")
             && *name != current_dmg;
-        let old_stamp = name.starts_with("Didactum-")
-            && name.ends_with(".stamp")
-            && *name != current_stamp;
+        let old_stamp =
+            name.starts_with("Didactum-") && name.ends_with(".stamp") && *name != current_stamp;
         if (old_dmg || old_stamp) && std::fs::remove_file(entry.path()).is_ok() {
             removed += 1;
         }
@@ -773,7 +797,15 @@ mod tests {
 
     #[test]
     fn only_finished_visible_study_files_are_candidates() {
-        for ok in ["IMG_0042.HEIC", "slides.pdf", "Notes.docx", "Deck.pptx", "a.jpeg", "b.png", "c.heif"] {
+        for ok in [
+            "IMG_0042.HEIC",
+            "slides.pdf",
+            "Notes.docx",
+            "Deck.pptx",
+            "a.jpeg",
+            "b.png",
+            "c.heif",
+        ] {
             assert!(is_candidate_name(ok), "{ok}");
         }
         for skip in [
@@ -791,13 +823,19 @@ mod tests {
     }
 
     #[test]
-    fn magic_bytes_decide_the_kind() {
-    }
+    fn magic_bytes_decide_the_kind() {}
 
     #[test]
     fn a_rename_out_of_a_partial_name_is_fresh_and_baseline_files_are_not() {
-        let stamp = Stamp { mtime_ns: 1, size: 10 };
-        let item = |name: &str, id| Listed { name: name.into(), file_id: id, stamp };
+        let stamp = Stamp {
+            mtime_ns: 1,
+            size: 10,
+        };
+        let item = |name: &str, id| Listed {
+            name: name.into(),
+            file_id: id,
+            stamp,
+        };
         let mut scanner = Scanner::default();
         scanner.seed(vec![item("old.pdf", 1)]);
         assert!(scanner.fresh(&[item("old.pdf", 1)]).is_empty());
@@ -805,14 +843,30 @@ mod tests {
         let fresh = scanner.fresh(&[item("old.pdf", 1), item("new.pdf", 7)]);
         assert_eq!(fresh.len(), 1);
         scanner.mark(&fresh[0], false);
-        assert!(scanner.fresh(&[item("new.pdf", 7)]).is_empty(), "rejected, unchanged");
-        let changed = Listed { stamp: Stamp { mtime_ns: 2, size: 11 }, ..item("new.pdf", 7) };
-        assert_eq!(scanner.fresh(&[changed]).len(), 1, "rejected, then rewritten");
+        assert!(
+            scanner.fresh(&[item("new.pdf", 7)]).is_empty(),
+            "rejected, unchanged"
+        );
+        let changed = Listed {
+            stamp: Stamp {
+                mtime_ns: 2,
+                size: 11,
+            },
+            ..item("new.pdf", 7)
+        };
+        assert_eq!(
+            scanner.fresh(&[changed]).len(),
+            1,
+            "rejected, then rewritten"
+        );
     }
 
     #[test]
     fn prune_share_dmg_cache_removes_superseded_dmgs_only() {
-        let dir = std::env::temp_dir().join(format!("didactum-dmg-prune-{}", uuid::Uuid::new_v4().simple()));
+        let dir = std::env::temp_dir().join(format!(
+            "didactum-dmg-prune-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("Didactum-0.4.5.dmg"), b"old").unwrap();
         std::fs::write(dir.join("Didactum-0.4.5.stamp"), b"0.4.5:1").unwrap();
@@ -846,8 +900,8 @@ mod tests {
         std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
 
         // Only assert PermissionDenied when OS enforces chmod 000 (non-root).
-        let unreadable = std::fs::read_dir(&locked_dir)
-            .is_err_and(|e| e.kind() == ErrorKind::PermissionDenied);
+        let unreadable =
+            std::fs::read_dir(&locked_dir).is_err_and(|e| e.kind() == ErrorKind::PermissionDenied);
         if unreadable {
             let (tx, mut rx) = broadcast::channel(16);
             let inbox = Arc::new(AirDropInbox::default());
@@ -871,7 +925,10 @@ mod tests {
                     warnings += 1;
                 }
             }
-            assert_eq!(warnings, 1, "PermissionDenied must emit exactly one warning");
+            assert_eq!(
+                warnings, 1,
+                "PermissionDenied must emit exactly one warning"
+            );
         }
         let _ = std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o700));
         let _ = std::fs::remove_dir_all(&locked_dir);
@@ -922,11 +979,15 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn code_in_downloads_is_studied_only_when_airdrop_sent_it() {
-        let dir = std::env::temp_dir().join(format!("didactum-airdrop-code-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("didactum-airdrop-code-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("lab.py");
         std::fs::write(&file, "print('hi')\n").unwrap();
-        assert!(classify(&file).is_err(), "an ordinary download is left alone");
+        assert!(
+            classify(&file).is_err(),
+            "an ordinary download is left alone"
+        );
         let tagged = std::process::Command::new("/usr/bin/xattr")
             .args(["-w", "com.apple.quarantine", "0081;0;sharingd;"])
             .arg(&file)
@@ -943,7 +1004,8 @@ mod tests {
         let mut cdir = Vec::new();
         for (name, method, raw) in entries {
             let compressed = if *method == 8 {
-                let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+                let mut enc =
+                    flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
                 enc.write_all(raw).unwrap();
                 enc.finish().unwrap()
             } else {
@@ -1026,7 +1088,9 @@ mod tests {
         let mut pdf_bytes = b"%PDF-1.7\n".to_vec();
         pdf_bytes.extend(std::iter::repeat_n(b' ', 8192));
         // UTF-16BE "Optics" -> FEFF 004F 0070 0074 0069 0063 0073
-        pdf_bytes.extend_from_slice(b"\n2 0 obj\n<< /Title <FEFF004F00700074006900630073> >>\nendobj\n%%EOF\n");
+        pdf_bytes.extend_from_slice(
+            b"\n2 0 obj\n<< /Title <FEFF004F00700074006900630073> >>\nendobj\n%%EOF\n",
+        );
         std::fs::write(&large_pdf, &pdf_bytes).unwrap();
         let rec = inbox.register(&large_pdf).unwrap();
         assert_eq!(rec.title.as_deref(), Some("Optics"));
@@ -1069,7 +1133,11 @@ mod tests {
 
         // 5. PDF without /Title registers cleanly with title = None.
         let untitled_pdf = dir.join("untitled.pdf");
-        std::fs::write(&untitled_pdf, b"%PDF-1.7\n1 0 obj\n<< /Author (Ada) >>\nendobj\n%%EOF\n").unwrap();
+        std::fs::write(
+            &untitled_pdf,
+            b"%PDF-1.7\n1 0 obj\n<< /Author (Ada) >>\nendobj\n%%EOF\n",
+        )
+        .unwrap();
         let rec = inbox.register(&untitled_pdf).unwrap();
         assert_eq!(rec.title, None);
 

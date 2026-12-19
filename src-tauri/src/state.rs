@@ -11,8 +11,8 @@ use content::{
 use db::{CreateExplainerInput, DidactumDb};
 use omlx::{OmlxConfig, OmlxSupervisor};
 use protocol::{
-    ApiError, ErrorCode, ExplainerDetail, InstallProgress, KioskStatus, OmlxStatus,
-    ProfileSummary, ProfilesState, TutorStreamEvent,
+    ApiError, ErrorCode, ExplainerDetail, InstallProgress, KioskStatus, OmlxStatus, ProfileSummary,
+    ProfilesState, TutorStreamEvent,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -22,21 +22,21 @@ use tutor::CancelToken;
 use crate::agy::{AgyManager, DEFAULT_EFFORT, PROVIDER_AGY, PROVIDER_OMLX};
 use crate::airdrop::{AirDropConfig, AirDropInbox};
 use crate::cast::{CastFrameEvent, CastReceiver, CastStatus, DeckCommandEvent};
+pub use crate::cast::{EVENT_CAST_FRAME, EVENT_CAST_STATUS, EVENT_DECK_COMMAND};
+pub use crate::cast_sender::EVENT_CAST_SEND_STATUS;
 use crate::cast_sender::{CastSendStatus, CastSender};
+pub use crate::cast_sight::EVENT_CAST_SIGHT_UPDATE;
 use crate::cast_sight::{CastSightEngine, CastSightState};
-use crate::steward::StewardEngine;
 use crate::claude_cli::{ClaudeCliManager, DEFAULT_CLAUDE_MODEL, PROVIDER_CLAUDE};
 use crate::hot_update::{HotBundleManager, HotProtocolResponse, HotStartupOutcome};
 use crate::kiosk::KioskManager;
-use crate::phone_drop::{PhoneDropAttachedEvent, PhoneDropServer};
-use crate::profiles::{ActiveProfile, ProfileManager};
-use crate::telemetry::Telemetry;
-use crate::updater::{Tools as UpdaterTools, Updater};
-pub use crate::cast::{EVENT_CAST_FRAME, EVENT_CAST_STATUS, EVENT_DECK_COMMAND};
-pub use crate::cast_sender::EVENT_CAST_SEND_STATUS;
-pub use crate::cast_sight::EVENT_CAST_SIGHT_UPDATE;
 pub use crate::kiosk::{EVENT_KIOSK_STATUS, EVENT_KIOSK_UNLOCK_REQUESTED};
 pub use crate::phone_drop::EVENT_PHONE_DROP_ATTACHED;
+use crate::phone_drop::{PhoneDropAttachedEvent, PhoneDropServer};
+use crate::profiles::{ActiveProfile, ProfileManager};
+use crate::steward::StewardEngine;
+use crate::telemetry::Telemetry;
+use crate::updater::{Tools as UpdaterTools, Updater};
 
 /// Sent to every reader after the bus dropped events for it.
 pub const EVENT_RESYNC: &str = "didactum:resync";
@@ -176,7 +176,9 @@ impl AppEvent {
                 "title": title,
             }),
             Self::AirDropWarning { message } => json!({ "message": message }),
-            Self::AppUpdateReady { version, notes } => json!({ "version": version, "notes": notes }),
+            Self::AppUpdateReady { version, notes } => {
+                json!({ "version": version, "notes": notes })
+            }
             Self::HotUpdateApplied {
                 version,
                 build_sha,
@@ -523,8 +525,8 @@ impl AppState {
 
         let content_server =
             ContentServerHandle::spawn_with_slot(Arc::clone(&store_slot), app_origins.clone())
-            .await
-            .map_err(content_error_to_api)?;
+                .await
+                .map_err(content_error_to_api)?;
         let content_origin = content_server.origin.clone();
         let showings = Arc::clone(&content_server.registry);
         let runtime_override = content_server.runtime_override_slot();
@@ -549,8 +551,7 @@ impl AppState {
         // `sw_vers`, `uname` and `sysctl` block, so they run beside the port probe.
         let hardware_dir = omlx_cfg.models_dir.clone();
         let hardware = tokio::task::spawn_blocking(move || omlx::probe_hardware(&hardware_dir));
-        let discover =
-            omlx_cfg.external_base_url.is_none() && omlx_cfg.binary_override.is_none();
+        let discover = omlx_cfg.external_base_url.is_none() && omlx_cfg.binary_override.is_none();
         let (hardware, discovered_local) = tokio::join!(hardware, async {
             if discover {
                 omlx::discover_running_omlx().await
@@ -669,7 +670,8 @@ impl AppState {
         let updater = Updater::with_hot_manager(UpdaterTools::default(), Arc::clone(&hot_updates))
             .with_machine_db(machine_db.clone());
 
-        showings.set_locale(&crate::tutor_host::load_learner_profile(&profiles.active().db).language);
+        showings
+            .set_locale(&crate::tutor_host::load_learner_profile(&profiles.active().db).language);
 
         let cast_dir = profiles
             .profile_dir(&profiles.active().id)
@@ -777,8 +779,15 @@ impl AppState {
             let stale = status.running
                 && status.binary_path.is_none()
                 && !status.loaded_models.is_empty()
-                && !status.loaded_models.iter().any(|m| m.eq_ignore_ascii_case(&model));
-            return Some(if stale { loaded_first.unwrap_or(model) } else { model });
+                && !status
+                    .loaded_models
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(&model));
+            return Some(if stale {
+                loaded_first.unwrap_or(model)
+            } else {
+                model
+            });
         }
         loaded_first.or_else(|| {
             self.get_settings()
@@ -1137,7 +1146,11 @@ impl AppState {
         let live_model = live.running.then_some(live.active_model.clone()).flatten();
         let active_model = match (stored_model, live_model) {
             (Some(stored), Some(live_id)) => {
-                if live.loaded_models.iter().any(|m| m.eq_ignore_ascii_case(&stored)) {
+                if live
+                    .loaded_models
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(&stored))
+                {
                     Some(stored)
                 } else {
                     Some(live_id)
@@ -1239,7 +1252,12 @@ impl AppState {
     ) -> Result<ExplainerDetail, String> {
         let html = input.html_body.clone();
         let detail = db.create_explainer(input).map_err(|e| e.to_string())?;
-        if let Err(err) = write_lesson_page(blobs, &detail.summary.id, detail.summary.current_version, html) {
+        if let Err(err) = write_lesson_page(
+            blobs,
+            &detail.summary.id,
+            detail.summary.current_version,
+            html,
+        ) {
             let _ = db.delete_explainer(&detail.summary.id);
             return Err(format!("failed to persist {what}: {err}"));
         }
@@ -1257,7 +1275,12 @@ impl AppState {
         html: &str,
         meta: LessonVersionMeta<'_>,
     ) -> Result<ExplainerDetail, String> {
-        let LessonVersionMeta { note, title, summary, what } = meta;
+        let LessonVersionMeta {
+            note,
+            title,
+            summary,
+            what,
+        } = meta;
         let current = db.get_explainer(id).map_err(|e| e.to_string())?;
         let next = current.summary.current_version + 1;
         write_lesson_page(blobs, &current.summary.id, next, html.to_string())
@@ -1413,9 +1436,18 @@ pub struct LessonVersionMeta<'a> {
     pub what: &'a str,
 }
 
-fn write_lesson_page(blobs: &BlobStore, id: &str, version: i64, html: String) -> Result<(), String> {
+fn write_lesson_page(
+    blobs: &BlobStore,
+    id: &str,
+    version: i64,
+    html: String,
+) -> Result<(), String> {
     blobs
-        .write_explainer_files(id, version, &[("index.html".to_string(), html.into_bytes())])
+        .write_explainer_files(
+            id,
+            version,
+            &[("index.html".to_string(), html.into_bytes())],
+        )
         .map(|_| ())
         .map_err(|e| e.to_string())
 }
@@ -1438,10 +1470,19 @@ mod settings_tests {
         assert_eq!(old.agy_model, None);
         assert_eq!(old.agy_effort, "medium");
 
-        assert!(!old.telemetry_allowed(), "consent alone must not send telemetry offline");
-        let online = AppSettings { offline_mode: false, ..old.clone() };
+        assert!(
+            !old.telemetry_allowed(),
+            "consent alone must not send telemetry offline"
+        );
+        let online = AppSettings {
+            offline_mode: false,
+            ..old.clone()
+        };
         assert!(online.telemetry_allowed());
-        let refused = AppSettings { telemetry_enabled: false, ..online };
+        let refused = AppSettings {
+            telemetry_enabled: false,
+            ..online
+        };
         assert!(!refused.telemetry_allowed());
     }
 }
