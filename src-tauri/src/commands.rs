@@ -173,6 +173,9 @@ pub async fn dispatch_command(
         }
         "organize_explainer" => off_state(state, move |s| cmd_organize_explainer(s, args)).await,
         "delete_explainer" => off_state(state, move |s| cmd_delete_explainer(s, args)).await,
+        "restore_explainer" => off_state(state, move |s| cmd_restore_explainer(s, args)).await,
+        "purge_explainer" => off_state(state, move |s| cmd_purge_explainer(s, args)).await,
+        "list_recently_deleted" => off_state(state, cmd_list_recently_deleted).await,
         "list_concept_graph" => off_state(state, move |s| cmd_list_concept_graph(s, args)).await,
         "list_retrievability" => {
             off_state(state, |s| to_json(s.db().retrievability_by_explainer()?)).await
@@ -220,6 +223,8 @@ pub async fn dispatch_command(
         "list_conversations" => off_state(state, cmd_list_conversations).await,
         "create_conversation" => off_state(state, move |s| cmd_create_conversation(s, args)).await,
         "delete_conversation" => off_state(state, move |s| cmd_delete_conversation(s, args)).await,
+        "restore_conversation" => off_state(state, move |s| cmd_restore_conversation(s, args)).await,
+        "purge_conversation" => off_state(state, move |s| cmd_purge_conversation(s, args)).await,
         "list_messages" => off_state(state, move |s| cmd_list_messages(s, args)).await,
         "list_attachments" => off_state(state, move |s| cmd_list_attachments(s, args)).await,
         "list_pending_arrivals" => cmd_list_pending_arrivals(state),
@@ -2509,18 +2514,55 @@ fn cmd_delete_explainer(state: &Arc<AppState>, args: Value) -> Result<Value, Api
     let canonical_id = detail.summary.id;
 
     state.revoke_showings(&canonical_id);
+    state.cast.unpublish_study(&canonical_id);
     state.db().delete_explainer(&canonical_id)?;
     state
         .blobs()
-        .delete_explainer(&canonical_id)
+        .trash_explainer(&canonical_id)
         .map_err(content_error_to_api)?;
 
     state.emit(AppEvent::library_changed(
-        Some(canonical_id),
+        Some(canonical_id.clone()),
         Some(detail.summary.slug),
         None,
     ));
+    Ok(json!({ "ok": true, "id": canonical_id, "title": detail.summary.title }))
+}
+
+fn cmd_restore_explainer(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let explainer_id = opt_str(&args, "explainerId")
+        .or_else(|| opt_str(&args, "id"))
+        .ok_or_else(|| ApiError::bad_request("missing required field 'explainerId'"))?;
+    let detail = state.db().restore_explainer(explainer_id)?;
+    if let Err(err) = state.blobs().restore_explainer(&detail.summary.id) {
+        let _ = state.db().delete_explainer(&detail.summary.id);
+        return Err(content_error_to_api(err));
+    }
+    state.emit(AppEvent::library_changed(
+        Some(detail.summary.id.clone()),
+        Some(detail.summary.slug.clone()),
+        None,
+    ));
+    to_json(detail)
+}
+
+fn cmd_purge_explainer(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let explainer_id = opt_str(&args, "explainerId")
+        .or_else(|| opt_str(&args, "id"))
+        .ok_or_else(|| ApiError::bad_request("missing required field 'explainerId'"))?;
+    let canonical_id = state.db().purge_explainer(explainer_id)?;
+    state.revoke_showings(&canonical_id);
+    state.cast.unpublish_study(&canonical_id);
+    state
+        .blobs()
+        .purge_explainer(&canonical_id)
+        .map_err(content_error_to_api)?;
+    state.emit(AppEvent::library_changed(Some(canonical_id), None, None));
     Ok(json!({ "ok": true }))
+}
+
+fn cmd_list_recently_deleted(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    to_json(state.db().list_recently_deleted()?)
 }
 
 fn cmd_list_concept_graph(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
@@ -3003,7 +3045,56 @@ fn cmd_delete_conversation(state: &Arc<AppState>, args: Value) -> Result<Value, 
     if let Some(token) = cancelled {
         token.cancel();
     }
+    let att_ids = state.db().list_conversation_attachment_ids(id)?;
     state.db().delete_conversation(id)?;
+    for att_id in att_ids {
+        state
+            .blobs()
+            .trash_attachment(&att_id)
+            .map_err(content_error_to_api)?;
+    }
+    state.emit(AppEvent::library_changed(None, None, None));
+    Ok(json!({ "ok": true }))
+}
+
+fn cmd_restore_conversation(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let id = opt_str(&args, "id")
+        .or_else(|| opt_str(&args, "conversationId"))
+        .ok_or_else(|| ApiError::bad_request("missing required field 'id'"))?;
+    let conv = state.db().restore_conversation(id)?;
+    let att_ids = state.db().list_conversation_attachment_ids(&conv.id)?;
+    for att_id in att_ids {
+        if let Err(err) = state.blobs().restore_attachment(&att_id) {
+            let _ = state.db().delete_conversation(&conv.id);
+            return Err(content_error_to_api(err));
+        }
+    }
+    state.emit(AppEvent::library_changed(None, None, None));
+    to_json(conv)
+}
+
+fn cmd_purge_conversation(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let id = opt_str(&args, "id")
+        .or_else(|| opt_str(&args, "conversationId"))
+        .ok_or_else(|| ApiError::bad_request("missing required field 'id'"))?;
+    let cancelled = {
+        let mut turns = state
+            .active_turns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        turns.remove(id)
+    };
+    if let Some(token) = cancelled {
+        token.cancel();
+    }
+    let att_ids = state.db().purge_conversation(id)?;
+    for att_id in att_ids {
+        state
+            .blobs()
+            .purge_attachment(&att_id)
+            .map_err(content_error_to_api)?;
+    }
+    state.emit(AppEvent::library_changed(None, None, None));
     Ok(json!({ "ok": true }))
 }
 

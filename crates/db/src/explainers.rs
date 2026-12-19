@@ -2,8 +2,8 @@ use std::collections::{HashSet, VecDeque};
 
 use protocol::constants::limits;
 use protocol::types::{
-    Difficulty, ExplainerDetail, ExplainerKind, ExplainerLink, ExplainerSummary, ExplainerVersion,
-    Flashcard, LinkRelation, QuizAttempt, SearchQuery,
+    DeletedItem, DeletedItemKind, Difficulty, ExplainerDetail, ExplainerKind, ExplainerLink,
+    ExplainerSummary, ExplainerVersion, Flashcard, LinkRelation, QuizAttempt, SearchQuery,
 };
 use protocol::validation::{json_bounds_check, slugify};
 use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection, OptionalExtension};
@@ -18,6 +18,19 @@ use crate::error::DbError;
 use crate::html_text::extract_plain_text;
 use crate::recall::{due_cards_sql, live_mastery_sql};
 use crate::search::{append_explainer_filters, append_explainer_substring, parse_search_query};
+
+/// Number of days soft-deleted items stay in Recently Deleted before hard purge.
+pub const RETENTION_DAYS: i64 = 30;
+/// Retention window in seconds (`30 * 86_400`).
+pub const RETENTION_SECS: i64 = RETENTION_DAYS * 86_400;
+
+/// IDs permanently purged by [`DidactumDb::purge_expired_deleted_at`] so callers can delete blobs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PurgeReport {
+    pub explainer_ids: Vec<String>,
+    pub conversation_ids: Vec<String>,
+    pub attachment_ids: Vec<String>,
+}
 
 /// Input payload for [`DidactumDb::create_explainer`].
 #[derive(Debug, Clone)]
@@ -249,7 +262,7 @@ impl DidactumDb {
         let now = now_secs();
 
         self.read(|conn| {
-            let mut clauses = Vec::new();
+            let mut clauses = vec!["e.deleted_at IS NULL".to_string()];
             let mut params: Vec<SqlValue> = Vec::new();
 
             let (from_join, order_by) = if let Some(ref fts) = parsed.fts_match {
@@ -416,10 +429,77 @@ impl DidactumDb {
         self.read(|conn| load_explainer_detail(conn, &explainer_id, now))
     }
 
-    /// Deletes an explainer and cleans up its rows in `explainer_fts` and `flashcards_fts`.
+    /// Soft-deletes an explainer (`deleted_at = now`) and removes its rows from FTS indexes
+    /// while preserving all flashcards, SM-2 schedule, quiz attempts, versions, links, and state.
     pub fn delete_explainer(&self, id_or_slug: &str) -> Result<(), DbError> {
+        let now = now_secs();
         self.write_tx(|tx| {
             let id = resolve_explainer_id(tx, id_or_slug)?;
+            tx.execute(
+                "UPDATE explainers SET deleted_at = ?1 WHERE id = ?2",
+                params![now, id],
+            )?;
+            tx.execute(
+                "DELETE FROM explainer_fts WHERE explainer_id = ?1",
+                params![id],
+            )?;
+            tx.execute(
+                "DELETE FROM flashcards_fts WHERE explainer_id = ?1",
+                params![id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Restores a soft-deleted explainer and rebuilds its `explainer_fts` and `flashcards_fts` rows.
+    pub fn restore_explainer(&self, id_or_slug: &str) -> Result<ExplainerDetail, DbError> {
+        let now = now_secs();
+        let trimmed = id_or_slug.trim();
+        let explainer_id = self.write_tx(|tx| {
+            let id: String = tx
+                .query_row(
+                    "SELECT id FROM explainers WHERE (id = ?1 OR slug = ?1) AND deleted_at IS NOT NULL LIMIT 1",
+                    params![trimmed],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| DbError::NotFound(format!("deleted explainer '{id_or_slug}' not found")))?;
+
+            tx.execute(
+                "UPDATE explainers SET deleted_at = NULL WHERE id = ?1",
+                params![id],
+            )?;
+            sync_explainer_fts(tx, &id)?;
+            tx.execute(
+                "DELETE FROM flashcards_fts WHERE explainer_id = ?1",
+                params![id],
+            )?;
+            tx.execute(
+                "INSERT INTO flashcards_fts (flashcard_id, explainer_id, front, back, hint)
+                 SELECT id, explainer_id, front, back, COALESCE(hint, '')
+                 FROM flashcards
+                 WHERE explainer_id = ?1",
+                params![id],
+            )?;
+            Ok(id)
+        })?;
+
+        self.read(|conn| load_explainer_detail(conn, &explainer_id, now))
+    }
+
+    /// Permanently deletes an explainer (active or soft-deleted) and its FTS/cascaded rows.
+    /// Returns the canonical explainer ID.
+    pub fn purge_explainer(&self, id_or_slug: &str) -> Result<String, DbError> {
+        let trimmed = id_or_slug.trim();
+        self.write_tx(|tx| {
+            let id: String = tx
+                .query_row(
+                    "SELECT id FROM explainers WHERE id = ?1 OR slug = ?1 LIMIT 1",
+                    params![trimmed],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| DbError::NotFound(format!("explainer '{id_or_slug}' not found")))?;
             tx.execute(
                 "DELETE FROM explainer_fts WHERE explainer_id = ?1",
                 params![id],
@@ -429,7 +509,153 @@ impl DidactumDb {
                 params![id],
             )?;
             tx.execute("DELETE FROM explainers WHERE id = ?1", params![id])?;
-            Ok(())
+            Ok(id)
+        })
+    }
+
+    /// Lists all soft-deleted lessons and conversations in Recently Deleted, newest deletion first.
+    pub fn list_recently_deleted(&self) -> Result<Vec<DeletedItem>, DbError> {
+        self.read(|conn| {
+            let mut items = Vec::new();
+
+            let mut exp_stmt = conn.prepare(
+                "SELECT e.id, e.title, e.kind, e.summary, s.name, s.color, t.name,
+                        (SELECT COUNT(*) FROM flashcards f WHERE f.explainer_id = e.id) AS card_count,
+                        e.deleted_at
+                 FROM explainers e
+                 LEFT JOIN subjects s ON s.id = e.subject_id
+                 LEFT JOIN topics t ON t.id = e.topic_id
+                 WHERE e.deleted_at IS NOT NULL",
+            )?;
+            let exp_rows = exp_stmt.query_map([], |row| {
+                let kind_str: String = row.get(2)?;
+                let deleted_at: i64 = row.get(8)?;
+                Ok(DeletedItem {
+                    item_type: DeletedItemKind::Explainer,
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    kind: ExplainerKind::parse(&kind_str),
+                    summary: row.get(3)?,
+                    subject_name: row.get(4)?,
+                    subject_color: row.get(5)?,
+                    topic_name: row.get(6)?,
+                    item_count: row.get(7)?,
+                    deleted_at,
+                    expires_at: deleted_at.saturating_add(RETENTION_SECS),
+                })
+            })?;
+            for row in exp_rows {
+                items.push(row?);
+            }
+
+            let mut conv_stmt = conn.prepare(
+                "SELECT c.id, c.title, s.name, s.color, COUNT(m.id) AS message_count, c.deleted_at
+                 FROM conversations c
+                 LEFT JOIN subjects s ON s.id = c.subject_id
+                 LEFT JOIN messages m ON m.conversation_id = c.id
+                 WHERE c.deleted_at IS NOT NULL
+                 GROUP BY c.id",
+            )?;
+            let conv_rows = conv_stmt.query_map([], |row| {
+                let deleted_at: i64 = row.get(5)?;
+                Ok(DeletedItem {
+                    item_type: DeletedItemKind::Conversation,
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    kind: None,
+                    summary: String::new(),
+                    subject_name: row.get(2)?,
+                    subject_color: row.get(3)?,
+                    topic_name: None,
+                    item_count: row.get(4)?,
+                    deleted_at,
+                    expires_at: deleted_at.saturating_add(RETENTION_SECS),
+                })
+            })?;
+            for row in conv_rows {
+                items.push(row?);
+            }
+
+            items.sort_by(|a, b| b.deleted_at.cmp(&a.deleted_at).then_with(|| a.id.cmp(&b.id)));
+            Ok(items)
+        })
+    }
+
+    /// Hard-purges any soft-deleted items whose 30-day retention window has elapsed.
+    pub fn purge_expired_deleted(&self) -> Result<PurgeReport, DbError> {
+        self.purge_expired_deleted_at(now_secs())
+    }
+
+    /// Hard-purges soft-deleted explainers and conversations with `deleted_at <= now - RETENTION_SECS`.
+    /// Items deleted less than 30 days ago are never touched.
+    pub fn purge_expired_deleted_at(&self, now: i64) -> Result<PurgeReport, DbError> {
+        let cutoff = now.saturating_sub(RETENTION_SECS);
+        let has_expired = self.read(|conn| {
+            let exp: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM explainers WHERE deleted_at IS NOT NULL AND deleted_at <= ?1)",
+                params![cutoff],
+                |r| r.get(0),
+            )?;
+            if exp {
+                return Ok(true);
+            }
+            Ok(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM conversations WHERE deleted_at IS NOT NULL AND deleted_at <= ?1)",
+                params![cutoff],
+                |r| r.get(0),
+            )?)
+        })?;
+        if !has_expired {
+            return Ok(PurgeReport::default());
+        }
+
+        self.write_tx(|tx| {
+            let mut exp_stmt = tx.prepare(
+                "SELECT id FROM explainers WHERE deleted_at IS NOT NULL AND deleted_at <= ?1",
+            )?;
+            let explainer_ids: Vec<String> = exp_stmt
+                .query_map(params![cutoff], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(exp_stmt);
+
+            let mut conv_stmt = tx.prepare(
+                "SELECT id FROM conversations WHERE deleted_at IS NOT NULL AND deleted_at <= ?1",
+            )?;
+            let conversation_ids: Vec<String> = conv_stmt
+                .query_map(params![cutoff], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(conv_stmt);
+
+            let mut att_stmt = tx.prepare(
+                "SELECT a.id, a.storage_path FROM attachments a
+                 JOIN conversations c ON c.id = a.conversation_id
+                 WHERE c.deleted_at IS NOT NULL AND c.deleted_at <= ?1",
+            )?;
+            let attachment_ids: Vec<String> = att_stmt
+                .query_map(params![cutoff], |r| {
+                    let att_id: String = r.get(0)?;
+                    let storage_path: String = r.get(1)?;
+                    Ok(crate::chat::attachment_blob_id(&att_id, &storage_path))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(att_stmt);
+
+            for id in &explainer_ids {
+                tx.execute("DELETE FROM explainer_fts WHERE explainer_id = ?1", params![id])?;
+                tx.execute("DELETE FROM flashcards_fts WHERE explainer_id = ?1", params![id])?;
+                tx.execute("DELETE FROM explainers WHERE id = ?1", params![id])?;
+            }
+            for id in &conversation_ids {
+                tx.execute("DELETE FROM messages_fts WHERE conversation_id = ?1", params![id])?;
+                tx.execute("DELETE FROM attachments_fts WHERE conversation_id = ?1", params![id])?;
+                tx.execute("DELETE FROM conversations WHERE id = ?1", params![id])?;
+            }
+
+            Ok(PurgeReport {
+                explainer_ids,
+                conversation_ids,
+                attachment_ids,
+            })
         })
     }
 
@@ -595,7 +821,9 @@ impl DidactumDb {
             let mut stmt = conn.prepare(&format!(
                 "SELECT l.source_id, l.target_id, t.slug, t.title, t.kind, {}, l.relation
                  FROM explainer_links l
+                 JOIN explainers src ON src.id = l.source_id
                  JOIN explainers t ON t.id = l.target_id
+                 WHERE src.deleted_at IS NULL AND t.deleted_at IS NULL
                  ORDER BY l.created_at ASC",
                 live_mastery_sql("t", now)
             ))?;
@@ -812,7 +1040,7 @@ pub(crate) fn load_explainer_detail(
         "SELECT l.source_id, l.target_id, t.slug, t.title, t.kind, {}, l.relation
          FROM explainer_links l
          JOIN explainers t ON t.id = l.target_id
-         WHERE l.source_id = ?1
+         WHERE l.source_id = ?1 AND t.deleted_at IS NULL
          ORDER BY l.created_at ASC",
         live_mastery_sql("t", now)
     ))?;

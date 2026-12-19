@@ -870,7 +870,8 @@ impl DidactumDb {
                 "SELECT s.name, t.name, {}, {}
                  FROM explainers e
                  JOIN subjects s ON s.id = e.subject_id
-                 LEFT JOIN topics t ON t.id = e.topic_id",
+                 LEFT JOIN topics t ON t.id = e.topic_id
+                 WHERE e.deleted_at IS NULL",
                 live_mastery_sql("e", now),
                 due_cards_sql("e.id", 1),
             ))?;
@@ -1266,6 +1267,7 @@ fn load_unfiled(tx: &Transaction<'_>) -> Result<Vec<UnfiledExplainer>, DbError> 
          FROM explainers e
          LEFT JOIN subjects s ON s.id = e.subject_id
          LEFT JOIN topics t ON t.id = e.topic_id
+         WHERE e.deleted_at IS NULL
          ORDER BY e.created_at ASC, e.id ASC",
     )?;
     let rows = stmt

@@ -7,7 +7,7 @@ use db::{CreateExplainerInput, DidactumDb, NewFlashcard};
 use protocol::types::{FlashcardRating, SearchQuery};
 use rusqlite::Connection;
 
-const PRE_INDEX_MIGRATIONS: [&str; 7] = [
+const PRE_INDEX_MIGRATIONS: [&str; 8] = [
     include_str!("../migrations/001_init.sql"),
     include_str!("../migrations/002_telemetry_queue.sql"),
     include_str!("../migrations/003_syllabus.sql"),
@@ -15,6 +15,7 @@ const PRE_INDEX_MIGRATIONS: [&str; 7] = [
     include_str!("../migrations/005_misconceptions.sql"),
     include_str!("../migrations/006_attachment_source_app.sql"),
     include_str!("../migrations/007_session_checkpoints.sql"),
+    include_str!("../migrations/008_soft_delete.sql"),
 ];
 
 #[test]
@@ -42,9 +43,9 @@ fn file_backed_db_uses_wal_with_normal_sync_and_checkpoints_cleanly() {
 }
 
 #[test]
-fn migration_008_preserves_existing_cards_and_indexes_due_counts() {
+fn migration_009_preserves_existing_cards_and_indexes_due_counts() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("legacy_v7.db");
+    let path = dir.path().join("legacy_v8.db");
 
     {
         let conn = Connection::open(&path).expect("open raw");
@@ -63,15 +64,15 @@ fn migration_008_preserves_existing_cards_and_indexes_due_counts() {
              INSERT INTO flashcards_fts (flashcard_id, explainer_id, front, back, hint)
                  VALUES ('c-due', 'e1', 'd/dx x^2', '2x', 'power rule'),
                         ('c-later', 'e1', 'd/dx sin x', 'cos x', '');
-             PRAGMA user_version = 7;",
+             PRAGMA user_version = 8;",
         )
-        .expect("seed v7 data");
+        .expect("seed v8 data");
     }
 
-    let db = DidactumDb::open(&path).expect("upgrade to v8");
+    let db = DidactumDb::open(&path).expect("upgrade to v9");
 
     let detail = db.get_explainer("e1").expect("get_explainer");
-    assert_eq!(detail.flashcards.len(), 2, "existing flashcards must survive migration 008");
+    assert_eq!(detail.flashcards.len(), 2, "existing flashcards must survive migration 009");
     assert_eq!(detail.summary.due_cards, 1, "only c-due should count as due");
 
     let c_due = detail.flashcards.iter().find(|c| c.id == "c-due").expect("c-due present");
@@ -92,7 +93,7 @@ fn migration_008_preserves_existing_cards_and_indexes_due_counts() {
     let user_version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .expect("user_version");
-    assert_eq!(user_version, 8);
+    assert_eq!(user_version, 9);
 
     // Verify EXPLAIN QUERY PLAN uses idx_flashcards_explainer_due for both list_explainers and get_explainer due subqueries.
     for query in [

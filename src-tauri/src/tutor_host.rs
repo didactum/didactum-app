@@ -941,11 +941,12 @@ impl TutorHost for AppTutorHost {
                     let deleted_title = detail.summary.title;
 
                     self.state.revoke_showings(&deleted_id);
+                    self.state.cast.unpublish_study(&deleted_id);
                     self.profile
                         .db
                         .delete_explainer(&deleted_id)
                         .map_err(map_db_err)?;
-                    let _ = self.profile.blobs.delete_explainer(&deleted_id);
+                    let _ = self.profile.blobs.trash_explainer(&deleted_id);
 
                     self.state.emit(AppEvent::library_changed(None, None, None));
 

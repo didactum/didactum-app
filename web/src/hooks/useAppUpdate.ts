@@ -14,7 +14,7 @@ export const UPDATE_CHECK_INTERVAL_MS = 15 * 60_000;
 export type HotReloadMode = 'studio' | 'review' | 'graph';
 
 const VALID_MODES = new Set<HotReloadMode>(['studio', 'review', 'graph']);
-const VALID_VIEWS = new Set<SmartView>(['all', 'due', 'lesson', 'quiz', 'flashcards', 'weak', 'pinned', 'graph']);
+const VALID_VIEWS = new Set<SmartView>(['all', 'due', 'lesson', 'quiz', 'flashcards', 'sources', 'weak', 'pinned', 'graph', 'trash']);
 
 // Shared across active hook instances on the same page (e.g. App + StudioMenu) so background
 // polling and live auto-apply never double-fire and always honor an active streaming turn.
