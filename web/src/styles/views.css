@@ -298,6 +298,28 @@ ul.unit-launch,
 
 .source-card-icon {
   margin-inline-start: auto;
+}
+
+.deleted-card {
+  cursor: default;
+}
+
+.deleted-card:hover {
+  transform: none;
+}
+
+.deleted-days {
+  margin-inline-start: auto;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.deleted-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
   color: var(--ink-muted);
 }
 

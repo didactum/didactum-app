@@ -1612,6 +1612,7 @@ function Studio(props: StudioProps) {
                 onSyllabus={() => setSyllabusOpen(true)}
                 onStartLesson={chat.prefill}
                 onLibraryChanged={reloadLibraryNow}
+                onConversationsChanged={() => void chat.refreshConversations()}
                 tutorName={tutorName}
               />
             )}
