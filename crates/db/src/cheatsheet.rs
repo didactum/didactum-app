@@ -1330,6 +1330,7 @@ const CHEATSHEET_PAGE_CSS: &str = r#"
   @media print {
     @page { margin: 11mm; }
     body { max-width: none; padding: 0; font-size: 9.5pt; line-height: 1.38; }
+    .dk-no-print { display: none !important; }
     .dk-sheet { max-width: none; gap: 0.65rem; }
     .dk-sheet-head { padding-bottom: 0.4rem; border-bottom-color: #000; }
     .dk-sheet-head h1 { font-size: 15pt; }
