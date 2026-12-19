@@ -2076,18 +2076,21 @@ mod tests {
     #[tokio::test]
     async fn simulated_30_day_offline_run_of_200_sessions_flushes_200_counted_exactly_once() {
         /// Server simulator that ingests every posted batch, dedupes by `session_id`, and
-        /// drops the 2xx response on the first request to prove retry idempotency.
+        /// drops the 2xx response on the first batch carrying `app.study` to prove retry idempotency.
         struct DedupeServer {
-            calls: AtomicUsize,
+            dropped_study_ack: AtomicBool,
             seen_session_ids: Mutex<std::collections::HashSet<String>>,
             ingested: Mutex<Vec<Value>>,
         }
         impl Transport for DedupeServer {
             fn post<'a>(&'a self, _url: &'a str, body: Value) -> BoxFuture<'a, Result<PostOutcome, String>> {
-                let call_idx = self.calls.fetch_add(1, Ordering::SeqCst);
                 let mut seen = self.seen_session_ids.lock().unwrap();
                 let mut ingested = self.ingested.lock().unwrap();
+                let mut has_study = false;
                 for event in body["events"].as_array().into_iter().flatten() {
+                    if event["type"] == "app.study" {
+                        has_study = true;
+                    }
                     if let Some(sid) = event["session_id"].as_str() {
                         if !seen.insert(sid.to_string()) {
                             continue;
@@ -2095,8 +2098,8 @@ mod tests {
                     }
                     ingested.push(event.clone());
                 }
-                if call_idx == 0 {
-                    // Server received and persisted the batch, but the 2xx response was lost.
+                if has_study && !self.dropped_study_ack.swap(true, Ordering::SeqCst) {
+                    // Server received and persisted the study batch, but the 2xx response was lost.
                     Box::pin(async { Err("simulated 2xx loss".to_string()) })
                 } else {
                     Box::pin(async { Ok(PostOutcome { status: 204, retry_after: None }) })
@@ -2105,7 +2108,7 @@ mod tests {
         }
 
         let server = Arc::new(DedupeServer {
-            calls: AtomicUsize::new(0),
+            dropped_study_ack: AtomicBool::new(false),
             seen_session_ids: Mutex::new(std::collections::HashSet::new()),
             ingested: Mutex::new(Vec::new()),
         });
@@ -2160,7 +2163,7 @@ mod tests {
 
         // While offline, nothing leaves the Mac, and the 200 study sessions + 12 guards survive intact.
         assert_eq!(telemetry.flush_once().await, FlushOutcome::NotAllowed);
-        assert_eq!(server.calls.load(Ordering::SeqCst), 0);
+        assert!(!server.dropped_study_ack.load(Ordering::SeqCst));
         assert_eq!(telemetry.db.telemetry_queue_len().unwrap(), db::TELEMETRY_QUEUE_CAP);
         assert_eq!(telemetry.db.daily_counters_total_count().unwrap(), 212);
 
@@ -2175,15 +2178,20 @@ mod tests {
             });
         }
 
-        // First flush hits the simulated 2xx loss; retry and subsequent batches drain completely.
-        assert_eq!(telemetry.flush_once().await, FlushOutcome::Failed);
+        // Flush until empty; one study batch hits the simulated 2xx loss and is retried.
+        let mut saw_loss = false;
         loop {
             match telemetry.flush_once().await {
                 FlushOutcome::Sent(_) => continue,
+                FlushOutcome::Failed => {
+                    assert!(!saw_loss, "only the simulated 2xx loss should fail");
+                    saw_loss = true;
+                }
                 FlushOutcome::Empty => break,
                 other => panic!("unexpected flush outcome: {other:?}"),
             }
         }
+        assert!(saw_loss && server.dropped_study_ack.load(Ordering::SeqCst));
         assert_eq!(telemetry.db.telemetry_queue_len().unwrap(), 0);
         assert_eq!(telemetry.db.daily_counters_len().unwrap(), 0);
 
