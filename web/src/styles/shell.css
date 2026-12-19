@@ -2099,6 +2099,11 @@ button.studio-row:hover:not(:disabled) {
   pointer-events: none;
 }
 
+.studio-tutor .model-picker-select select {
+  padding-block: 5px;
+  font-size: 12.5px;
+}
+
 .studio-language > .icon:first-child {
   inset-inline: 9px auto;
 }

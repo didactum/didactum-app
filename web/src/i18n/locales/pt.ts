@@ -439,6 +439,7 @@ export const pt: Messages = {
   'omlx.step2': '2. Escolha um modelo',
   'omlx.readingCatalog': 'Lendo o catálogo de modelos…',
   'omlx.recommended': 'Recomendado',
+  'omlx.needsRam': 'Requer {gb} GB de RAM',
   'omlx.ramBadge': '{n} GB de RAM',
   'omlx.download': 'Baixar',
   'omlx.downloadingModel': 'Baixando {name}',

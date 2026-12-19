@@ -441,6 +441,7 @@ export const ar: Messages = {
   'omlx.step2': '2. اختر نموذجًا',
   'omlx.readingCatalog': 'جارٍ قراءة فهرس النماذج…',
   'omlx.recommended': 'موصى به',
+  'omlx.needsRam': 'يتطلب ذاكرة {gb} GB',
   'omlx.ramBadge': 'ذاكرة {n} GB',
   'omlx.download': 'تنزيل',
   'omlx.downloadingModel': 'جارٍ تنزيل {name}',

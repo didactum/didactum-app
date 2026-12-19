@@ -341,10 +341,17 @@ pub struct ModelCatalogItem {
     pub display_name: String,
     pub repo_id: String,
     pub family: String,
+    /// What the tutor is called when this model serves (`Gemma 4`), else the folder name.
+    pub short_name: String,
+    /// The family's brand name for grouping; empty for any other family.
+    pub family_label: String,
     pub size_gb: f64,
     pub min_ram_gb: u32,
     pub supports_vision: bool,
     pub recommended_for_host: bool,
+    /// This Mac has less memory than `min_ram_gb`.
+    #[serde(default)]
+    pub short_of_ram: bool,
     pub fit_label: String,
     pub installed: bool,
     pub local_path: Option<String>,
@@ -364,6 +371,9 @@ pub struct OmlxStatus {
     pub base_url: Option<String>,
     pub active_model: Option<String>,
     pub loaded_models: Vec<String>,
+    /// Short name of the served model (`active_model`, else the first loaded one).
+    #[serde(default)]
+    pub served_model_name: Option<String>,
     pub hardware: HardwareProfile,
     pub last_error: Option<String>,
 }

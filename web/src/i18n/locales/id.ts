@@ -439,6 +439,7 @@ export const id: Messages = {
   'omlx.step2': '2. Pilih model',
   'omlx.readingCatalog': 'Membaca katalog model…',
   'omlx.recommended': 'Disarankan',
+  'omlx.needsRam': 'Perlu RAM {gb} GB',
   'omlx.ramBadge': 'RAM {n} GB',
   'omlx.download': 'Unduh',
   'omlx.downloadingModel': 'Mengunduh {name}',

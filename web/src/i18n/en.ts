@@ -452,6 +452,7 @@ export const en = {
   'omlx.step2': '2. Choose a model',
   'omlx.readingCatalog': 'Reading the model catalog…',
   'omlx.recommended': 'Recommended',
+  'omlx.needsRam': 'Needs {gb} GB RAM',
   'omlx.ramBadge': '{n} GB RAM',
   'omlx.download': 'Download',
   'omlx.downloadingModel': 'Downloading {name}',
