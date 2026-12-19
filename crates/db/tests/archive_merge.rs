@@ -103,8 +103,12 @@ fn a_damaged_archive_changes_nothing_and_a_merge_saves_a_snapshot_first() {
     assert_eq!(before, serde_json::to_value(local.export_archive("Maya", None).unwrap()).unwrap());
 
     bad.blobs.clear();
-    bad.blobs.push(db::ArchiveBlob { path: "../escape".into(), sha256: "00".repeat(32), size: 0, data: String::new() });
-    assert!(local.merge_archive(&bad, Some(&blobs), None).is_err());
+    // Give the traversal blob a valid sha256 for empty bytes so only safe_blob_path rejects it.
+    let empty_sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    bad.blobs.push(db::ArchiveBlob { path: "../escape".into(), sha256: empty_sha.into(), size: 0, data: String::new() });
+    let err = local.merge_archive(&bad, Some(&blobs), None).unwrap_err();
+    assert!(err.to_string().contains("path is not allowed"), "expected path refusal, got: {err}");
+    assert!(!dir.path().join("escape").exists(), "traversal must never write outside blobs root");
 
     bad.blobs.clear();
     let report = local.merge_archive(&bad, Some(&blobs), Some(&dir.path().join("snap"))).unwrap();
