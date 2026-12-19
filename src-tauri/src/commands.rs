@@ -106,6 +106,19 @@ pub async fn dispatch_command(
         "app_update_set_source" => cmd_app_update_set_source(state, args).await,
         "app_update_set_channel" => cmd_app_update_set_channel(state, args).await,
         "app_update_resume" => Ok(json!({ "conversationId": state.take_resume_conversation() })),
+        "session_checkpoint_save" => {
+            state.db().save_session_checkpoint(
+                req_str(&args, "kind")?,
+                opt_str(&args, "scope").unwrap_or(""),
+                req_str(&args, "payload")?,
+            )?;
+            Ok(Value::Null)
+        }
+        "session_checkpoint_clear" => {
+            state.db().clear_session_checkpoint(req_str(&args, "kind")?, opt_str(&args, "scope").unwrap_or(""))?;
+            Ok(Value::Null)
+        }
+        "session_checkpoint_list" => to_json(state.db().take_session_checkpoints()?),
         "app_hot_boot_ok" => cmd_app_hot_boot_ok(state),
         "app_hot_boot_failed" => cmd_app_hot_boot_failed(state, &args),
 
@@ -528,12 +541,15 @@ async fn cmd_omlx_models(state: &Arc<AppState>) -> Result<Value, ApiError> {
                 protocol::ModelCatalogItem {
                     id: server_id.clone(),
                     display_name: server_id.clone(),
+                    short_name: omlx::model_short_name(&server_id),
                     repo_id: server_id,
                     family: family.to_string(),
+                    family_label: omlx::family_label(family).to_string(),
                     size_gb: 0.0,
                     min_ram_gb: 0,
                     supports_vision,
                     recommended_for_host: is_known,
+                    short_of_ram: false,
                     fit_label: label.to_string(),
                     installed: true,
                     local_path: None,
@@ -607,10 +623,13 @@ async fn cmd_omlx_download_model(state: &Arc<AppState>, args: Value) -> Result<V
             display_name: leaf.to_string(),
             repo_id: repo_id.to_string(),
             family: "mlx".to_string(),
+            short_name: omlx::model_short_name(leaf),
+            family_label: String::new(),
             size_gb: 0.0,
             min_ram_gb: 16,
             supports_vision: true,
             recommended_for_host: false,
+            short_of_ram: false,
             fit_label: "Installed".to_string(),
             installed: true,
             local_path: None,
@@ -2368,6 +2387,49 @@ fn cmd_explainer_store_patch(state: &Arc<AppState>, args: Value) -> Result<Value
     }))
 }
 
+fn record_payload_traps(
+    state: &Arc<AppState>,
+    explainer_id: &str,
+    payload: &Value,
+) -> Result<Vec<db::Misconception>, ApiError> {
+    let mut entries: Vec<&Value> = Vec::new();
+    if let Some(arr) = payload.get("traps").and_then(Value::as_array) {
+        entries.extend(arr.iter());
+    } else if let Some(one) = payload.get("trap").filter(|v| v.is_object()) {
+        entries.push(one);
+    } else if payload.is_object()
+        && payload
+            .get("wrongBelief")
+            .or_else(|| payload.get("wrong_belief"))
+            .is_some()
+    {
+        entries.push(payload);
+    }
+    let mut recorded = Vec::new();
+    for entry in entries.into_iter().take(16) {
+        let field = |keys: &[&str]| -> Option<String> {
+            keys.iter()
+                .find_map(|k| entry.get(*k).and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(500).collect())
+        };
+        let (Some(concept), Some(wrong_belief), Some(correction)) = (
+            field(&["concept"]),
+            field(&["wrongBelief", "wrong_belief"]),
+            field(&["correction", "hint"]),
+        ) else {
+            continue;
+        };
+        recorded.push(
+            state
+                .db()
+                .record_misconception(explainer_id, &concept, &wrong_belief, &correction)?,
+        );
+    }
+    Ok(recorded)
+}
+
 fn cmd_explainer_action(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let explainer_id = req_str(&args, "explainerId")?;
     let name = req_str(&args, "name")?;
@@ -2404,6 +2466,7 @@ fn cmd_explainer_action(state: &Arc<AppState>, args: Value) -> Result<Value, Api
                 total_count,
                 missed_concepts,
             )?;
+            let recorded_traps = record_payload_traps(state, &attempt.explainer_id, &payload)?;
             let detail = state.db().get_explainer(&attempt.explainer_id)?;
             state.steward.submit(
                 state,
@@ -2419,11 +2482,35 @@ fn cmd_explainer_action(state: &Arc<AppState>, args: Value) -> Result<Value, Api
                 Some(detail.summary.current_version),
             ));
 
+            let mut result = json!({
+                "attempt": attempt,
+                "masteryScore": detail.summary.mastery_score,
+            });
+            if !recorded_traps.is_empty() {
+                result["recordedTraps"] = to_json(recorded_traps)?;
+            }
+            Ok(json!({
+                "ok": true,
+                "result": result,
+            }))
+        }
+        "trap_miss" => {
+            let recorded_traps = record_payload_traps(state, explainer_id, &payload)?;
+            if recorded_traps.is_empty() {
+                return Err(ApiError::bad_request(
+                    "trap_miss requires concept, wrongBelief, and correction",
+                ));
+            }
+            let detail = state.db().get_explainer(explainer_id)?;
+            state.emit(AppEvent::library_changed(
+                Some(detail.summary.id.clone()),
+                Some(detail.summary.slug.clone()),
+                Some(detail.summary.current_version),
+            ));
             Ok(json!({
                 "ok": true,
                 "result": {
-                    "attempt": attempt,
-                    "masteryScore": detail.summary.mastery_score,
+                    "recordedTraps": recorded_traps,
                 },
             }))
         }

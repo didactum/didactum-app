@@ -59,7 +59,7 @@ vi.mock('../src/api', () => ({
 }));
 
 vi.mock('../src/hooks/useAppUpdate', () => ({
-  consumeHotReloadState: () => null,
+  consumeHotReloadState: async () => null,
   useHotUpdateReload: () => {},
   useAppUpdate: () => ({ update: null, applying: false, restart: () => {} }),
 }));

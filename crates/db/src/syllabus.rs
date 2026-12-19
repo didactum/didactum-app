@@ -9,9 +9,9 @@
 
 use std::collections::{HashMap, HashSet};
 
+use protocol::validation::{clip_text, collapse_whitespace, has_unspaced_script, normalized_words};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
-use protocol::text::{collapse_whitespace, truncate_chars};
 use serde_json::Value;
 
 use crate::db::{
@@ -200,35 +200,12 @@ struct ReclassifySnapshot {
 
 /* ---------------- matching ---------------- */
 
-/// Scripts written without spaces between words: a term matches as a substring there.
-fn is_unspaced_script(c: char) -> bool {
-    matches!(c as u32,
-        0x3040..=0x30FF   // Hiragana, Katakana
-        | 0x3400..=0x4DBF // CJK Extension A
-        | 0x4E00..=0x9FFF // CJK Unified
-        | 0xF900..=0xFAFF // CJK Compatibility
-        | 0x0E00..=0x0E7F // Thai
-    )
-}
-
-fn is_separator(c: char) -> bool {
-    c.is_whitespace()
-        || (c.is_ascii() && !c.is_ascii_alphanumeric())
-        || matches!(
-            c,
-            '、' | '。' | '，' | '．' | '・' | '：' | '；' | '？' | '！' | '（' | '）' | '「' | '」' | '『' | '』'
-                | '【' | '】' | '《' | '》' | '“' | '”' | '‘' | '’' | '—' | '–' | '…' | '؟' | '،' | '•' | '·'
-        )
-}
-
 /// Lowercased words with punctuation dropped. An apostrophe joins (`newton's` -> `newtons`);
 /// `&` and `and` are not words, so `Optics & Waves` and `optics and waves` agree.
 fn match_tokens(raw: &str) -> Vec<String> {
-    let lowered = raw.to_lowercase().replace(['\'', '’'], "");
-    lowered
-        .split(is_separator)
-        .filter(|t| !t.is_empty() && *t != "and")
-        .map(str::to_string)
+    normalized_words(raw)
+        .into_iter()
+        .filter(|t| t != "and")
         .collect()
 }
 
@@ -253,7 +230,7 @@ impl Haystack {
         if term_key.is_empty() {
             return false;
         }
-        if term_key.chars().any(is_unspaced_script) {
+        if has_unspaced_script(term_key) {
             self.padded.contains(term_key)
         } else {
             self.padded.contains(&format!(" {term_key} "))
@@ -408,9 +385,9 @@ enum OutlineLine {
 }
 
 fn clip(text: &str) -> String {
-    let one_line = collapse_whitespace(text);
-    let trimmed = one_line.trim_matches(|c: char| c == ':' || c == '-' || c == '–' || c == '.' || c.is_whitespace());
-    truncate_chars(trimmed, MAX_NAME_CHARS).trim().to_string()
+    let collapsed = collapse_whitespace(text);
+    let trimmed = collapsed.trim_matches(|c: char| matches!(c, ':' | '-' | '–' | '.') || c.is_whitespace());
+    clip_text(trimmed, MAX_NAME_CHARS)
 }
 
 fn is_number_like(token: &str) -> bool {
@@ -1591,5 +1568,21 @@ Chapter 3. Cellular Energetics
         assert_eq!(names, ["Astronomy Club", "General", "Help me with my algebra homework"]);
         assert!(db.pending_reclassify_undo().unwrap().is_none());
         assert!(matches!(db.undo_reclassify(None), Err(DbError::NotFound(_))));
+    }
+
+    #[test]
+    fn unspaced_script_ranges_match_arabic_clitics_hangul_kana_and_han_ext() {
+        let db = DidactumDb::open_in_memory().unwrap();
+        let ar = lesson(&db, "والفيزياء الحديثة", None, None);
+        let ko = lesson(&db, "물리학개론", None, None);
+        let report = db.reclassify_uncategorized_explainers().unwrap();
+        assert_eq!(report.moved.len(), 2);
+        assert_eq!(placement(&db, &ar).0.as_deref(), Some("Physics"));
+        assert_eq!(placement(&db, &ko).0.as_deref(), Some("Physics"));
+
+        let halfwidth_hay = Haystack::new("ｺﾝﾋﾟｭｰﾀ入門");
+        assert!(halfwidth_hay.contains("ｺﾝﾋﾟｭｰﾀ"));
+        let ext_b_hay = Haystack::new("漢字𠀀テスト");
+        assert!(ext_b_hay.contains("𠀀"));
     }
 }

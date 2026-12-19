@@ -6,12 +6,19 @@ import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const call = vi.hoisted(() => vi.fn());
+const subscribers = vi.hoisted(() => [] as Array<{ tutorEvent?: (e: unknown) => void; libraryChanged?: (p: unknown) => void }>);
 
 vi.mock('../src/api', async (orig) => ({
   ...(await orig<typeof import('../src/api')>()),
   call,
   getCastStatus: () => Promise.resolve(null),
-  subscribeEvents: () => () => {},
+  subscribeEvents: (handlers: { tutorEvent?: (e: unknown) => void; libraryChanged?: (p: unknown) => void }) => {
+    subscribers.push(handlers);
+    return () => {
+      const idx = subscribers.indexOf(handlers);
+      if (idx >= 0) subscribers.splice(idx, 1);
+    };
+  },
 }));
 vi.mock('../src/lib/telemetry', () => ({ installErrorReporting: () => () => {}, reportExplainer: () => {} }));
 
@@ -32,6 +39,9 @@ beforeEach(() => {
   });
   root = document.body.appendChild(document.createElement('div'));
   call.mockReset();
+  subscribers.length = 0;
+  Element.prototype.scrollIntoView = vi.fn();
+  Element.prototype.scrollTo = vi.fn() as never;
 });
 afterEach(() => {
   render(null, root);
@@ -162,9 +172,199 @@ describe('paused review', () => {
     await act(() => button('Resume review (2 left)').click());
     await flush();
     expect(root.querySelector<HTMLInputElement>('.recall-bar input')!.value).toBe('light slows in water');
-    await act(() => root.querySelector<HTMLButtonElement>('.recall-bar button')!.click());
+    await act(() => button('Show answer').click());
     expect([...root.querySelectorAll('.recall-extra')].map((m) => m.textContent)).toEqual(['slows']);
     expect([...root.querySelectorAll('.recall-missed')].map((m) => m.textContent)).toEqual(['bends']);
     expect(call.mock.calls.filter(([cmd]) => cmd === 'list_due_flashcards')).toHaveLength(2); // the paused queue and the check, never a reload
+  });
+});
+
+describe('flashcard answer privacy and recall check', () => {
+  it('withholds card.back on unflipped Ask Tutor and enables Check my explanation on typed and spoken recall for regular cards', async () => {
+    let lastRec: { onresult: ((e: unknown) => void) | null } | null = null;
+    vi.stubGlobal(
+      'SpeechRecognition',
+      class {
+        continuous = false; interimResults = false; lang = ''; onresult = null; onerror = null; onend = null;
+        start() { lastRec = this; }
+        stop() {}
+      },
+    );
+    const regularCard = due('c-reg', 'Why is the sky blue?', 'Rayleigh scattering of shorter wavelengths');
+    call.mockImplementation(async (cmd: string) => (cmd === 'list_due_flashcards' ? [regularCard] : []));
+    const onAskTutor = vi.fn();
+    await act(() => void render(<ReviewDeck explainerId="e1" tutorName="Tutor" onExit={() => {}} onOpenExplainer={() => {}} onAskTutor={onAskTutor} onRated={() => {}} />, root));
+    await flush();
+
+    // Unflipped Ask Tutor must pass front without leaking card.back.
+    await act(() => button('Ask Tutor').click());
+    expect(onAskTutor.mock.calls[0]![1]).toContain('Why is the sky blue?');
+    expect(onAskTutor.mock.calls[0]![1]).not.toContain('Rayleigh scattering');
+
+    // Spoken recall on a regular flashcard populates the field and enables Check my explanation.
+    await act(() => button('Type answer').click());
+    await act(() => button('Mic').click());
+    await flush();
+    await act(() => lastRec?.onresult?.({ resultIndex: 0, results: { length: 1, 0: { isFinal: true, length: 1, 0: { transcript: 'blue light scatters more' } } } }));
+    expect(root.querySelector<HTMLInputElement>('.recall-bar input')!.value).toBe('blue light scatters more');
+
+    await act(() => button('Ask Tutor').click());
+    expect(onAskTutor.mock.calls[1]![1]).toContain('blue light scatters more');
+    expect(onAskTutor.mock.calls[1]![1]).not.toContain('Rayleigh scattering');
+
+    await act(() => button('Check my explanation').click());
+    expect(onAskTutor.mock.calls[2]![1]).toContain('Why is the sky blue?');
+    expect(onAskTutor.mock.calls[2]![1]).toContain('blue light scatters more');
+    expect(onAskTutor.mock.calls[2]![1]).not.toContain('Rayleigh scattering');
+
+    // Answer side keeps Check my explanation available for regular flashcards too.
+    await act(() => button('Show answer').click());
+    await act(() => root.querySelector<HTMLButtonElement>('.card-check')!.click());
+    expect(onAskTutor.mock.calls[3]![1]).toContain('blue light scatters more');
+  });
+
+  it('withholds card.back on unflipped >=2-miss memory hook rescue and reveals it only after flipping', async () => {
+    const regularCard = due('c-miss', 'Why is the sky blue?', 'Rayleigh scattering of shorter wavelengths');
+    call.mockImplementation(async (cmd: string) => {
+      if (cmd === 'list_due_flashcards') return [regularCard];
+      if (cmd === 'rate_flashcard') return { card: { ...regularCard, lapses: regularCard.lapses + 1 } };
+      return [];
+    });
+    const onAskTutor = vi.fn();
+    await act(() =>
+      void render(
+        <ReviewDeck explainerId="e1" tutorName="Tutor" onExit={() => {}} onOpenExplainer={() => {}} onAskTutor={onAskTutor} onRated={() => {}} />,
+        root,
+      ),
+    );
+    await flush();
+
+    for (let i = 0; i < 2; i++) {
+      await press(' ');
+      await press('1');
+      await flush();
+    }
+
+    // Before flipping on >=2 misses, memory hook prompt must withhold card.back.
+    await act(() => root.querySelector<HTMLButtonElement>('.review-rescue button')!.click());
+    expect(onAskTutor).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'c-miss' }),
+      expect.stringContaining('Why is the sky blue?'),
+    );
+    expect(onAskTutor.mock.calls[0]![1]).toContain('memory hook');
+    expect(onAskTutor.mock.calls[0]![1]).not.toContain('Rayleigh scattering');
+
+    // After flipping, the hook prompt may include card.back.
+    await press(' ');
+    await act(() => root.querySelector<HTMLButtonElement>('.review-rescue button')!.click());
+    expect(onAskTutor.mock.calls[1]![1]).toContain('Rayleigh scattering');
+  });
+});
+
+describe('review continuity during tutor turns and Concept Graph round-trip', () => {
+  const emitExplainer = (id: string) =>
+    act(async () => {
+      for (const sub of [...subscribers]) sub.tutorEvent?.({ type: 'explainer_updated', conversation_id: 'conv-1', explainer_id: id, slug: id, version: 1 });
+    });
+  const fullAppMock = () =>
+    call.mockImplementation(async (cmd: string, args: Record<string, unknown> = {}) => {
+      if (cmd === 'profiles_list') return { activeProfileId: 'p1', profiles: [] };
+      if (cmd === 'app_update_resume') return { conversationId: null };
+      if (cmd === 'get_settings') return { theme: 'dark', offlineMode: false, onboardingCompleted: true };
+      if (cmd === 'omlx_status') return { installed: true, running: true, loading: false, offlineMode: false, activeModel: 'm1', loadedModels: ['m1'], lastError: null };
+      if (cmd === 'list_conversations') return [{ id: 'conv-1', title: 'Study', messageCount: 0, createdAt: 1, updatedAt: 1 }];
+      if (cmd === 'list_due_flashcards') return [due('c1', 'Why is the sky blue?', 'Rayleigh scattering')];
+      if (cmd === 'forge_subject_exam') return [{ id: 'q1', explainerId: 'e1', explainerTitle: 'Optics', concept: 'Scattering', prompt: 'Why?', options: ['A', 'B'] }];
+      if (cmd === 'open_explainer_showing') return { explainer: lessonDetail, url: 'about:blank' };
+      if (cmd === 'get_explainer') return lessonDetail;
+      if (cmd === 'list_explainers') return [lessonDetail];
+      if (cmd === 'send_chat_message') return { userMessage: { id: 'u1', role: 'user', content: String(args.content ?? ''), attachments: [], toolCalls: [] } };
+      if (cmd === 'list_subjects_tree') return [{ id: 's1', slug: 'physics', name: 'Physics', color: '#6EE7B7', sortOrder: 0, explainerCount: 1, topics: [] }];
+      if (cmd === 'get_study_stats') return { totalExplainers: 1, totalSubjects: 1, totalFlashcards: 1, dueFlashcards: 1, averageMastery: 0.4, totalQuizzesTaken: 0 };
+      if (cmd === 'list_concept_graph') {
+        return {
+          nodes: [
+            { ...lessonDetail, id: 'e1', title: 'Optics', subjectId: 's1', subjectName: 'Physics', masteryScore: 0.4, createdAt: 1, updatedAt: 1 },
+            { ...lessonDetail, id: 'e2', slug: 'waves', title: 'Waves', subjectId: 's1', subjectName: 'Physics', masteryScore: 0.9, createdAt: 2, updatedAt: 2 },
+          ],
+          edges: [{ sourceId: 'e2', targetId: 'e1', targetSlug: 'optics', targetTitle: 'Optics', targetKind: 'lesson', targetMastery: 0.4, relation: 'prerequisite' }],
+        };
+      }
+      return cmd.startsWith('list_') ? [] : {};
+    });
+
+  it('keeps active Review and Practice Exam mounted during tutor explainer_updated turns and surfaces inline Open lesson', async () => {
+    fullAppMock();
+    await act(() => void render(<App />, root));
+    await flush();
+    await act(() => button('Due Today').click());
+    await flush();
+
+    // Ask tutor before flipping: prompt sent to chat must not contain card.back.
+    await act(() => button('Ask').click());
+    await flush();
+    const sent = call.mock.calls.find(([cmd]) => cmd === 'send_chat_message')?.[1] as { content: string };
+    expect(sent.content).toContain('Why is the sky blue?');
+    expect(sent.content).not.toContain('Rayleigh scattering');
+
+    // Tutor builds a repair lesson during the turn: must NOT yank out of review!
+    await emitExplainer('e-repair');
+    await flush();
+    expect(root.querySelector('.review')).not.toBeNull();
+    expect(root.querySelector('iframe')).toBeNull();
+    await act(() => root.querySelector<HTMLButtonElement>('.review-open-lesson')!.click());
+    await flush();
+    expect(root.querySelector('iframe')).not.toBeNull();
+    expect(button('Resume review (1 left)')).toBeTruthy();
+
+    // Same guarantee holds inside Practice Exam.
+    await act(() => root.querySelector<HTMLButtonElement>('[aria-label="Close and browse the library"]')!.click());
+    await flush();
+    await act(() => button('Practice exam').click());
+    await flush();
+    await emitExplainer('e-repair-2');
+    await flush();
+    expect(root.querySelector('.review')).not.toBeNull();
+    expect(root.querySelector('.review-open-lesson')).not.toBeNull();
+  });
+
+  it('contextualizes Concept Graph navigation, frontier focus, and round-trip lesson continuity', async () => {
+    fullAppMock();
+    await act(() => void render(<App />, root));
+    await flush();
+
+    // From a subject shelf in Library, opening Concept Graph preserves subject context.
+    await act(() => button('Physics').click());
+    await flush();
+    await act(() => button('Concept Graph').click());
+    await flush();
+    expect(root.querySelector('.graph h1')?.textContent).toContain('Physics');
+    expect(button('All subjects')).toBeTruthy();
+
+    // Frontier focus button selects and focuses the frontier node (Optics).
+    await act(() => button('Next: Optics').click());
+    expect(root.querySelector('.graph-selection')?.textContent).toContain('Optics');
+
+    // Open lesson -> Back to graph; Graph -> Review -> Open source also keeps Back to graph.
+    await act(() => [...root.querySelectorAll<HTMLButtonElement>('.graph-selection button')].find((b) => b.textContent?.includes('Open source'))!.click());
+    await flush();
+    expect(button('Back to graph')).toBeTruthy();
+    await act(() => button('Back to graph').click());
+    await flush();
+    expect(root.querySelector('.graph')).not.toBeNull();
+
+    await act(() => [...root.querySelectorAll<HTMLButtonElement>('.graph-selection button')].find((b) => b.textContent?.includes('Review'))!.click());
+    await flush();
+    await act(() => root.querySelector<HTMLButtonElement>('.deck-meta .link')!.click());
+    await flush();
+    expect(button('Back to graph')).toBeTruthy();
+
+    // Library breadcrumb from subject-filtered Concept Graph returns to Library (leaving graph).
+    await act(() => button('Back to graph').click());
+    await flush();
+    await act(() => root.querySelector<HTMLButtonElement>('.graph .crumbs button')!.click());
+    await flush();
+    expect(root.querySelector('.graph')).toBeNull();
+    expect(root.querySelector('.library h1')?.textContent).toBe('Physics');
   });
 });

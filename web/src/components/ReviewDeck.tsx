@@ -6,6 +6,7 @@ import { useVoiceInput } from '../hooks/useVoiceInput';
 import { toggleSpeech } from '../lib/speech';
 import { searchQuery } from '../lib/format';
 import { Markdown } from '../lib/markdown';
+import { takeRestored, peekRestored, useCheckpoint } from '../lib/checkpoint';
 import { diffRecall, type RecallWord } from '../lib/recall';
 import type { ExamQuestion, ExamResult, ExplainerSummary, Flashcard, FlashcardRating, FlashcardSnapshot, PracticeItem, TrapQuestion } from '../types';
 import { Icon } from './Icons';
@@ -169,8 +170,49 @@ function parseMasteryPercent(summary: string): number | undefined {
   return Number.isFinite(n) ? Math.max(0, Math.min(1, n / 100)) : undefined;
 }
 
+
+/** The lessons a review covers; every checkpoint of a round carries it so a relaunch reopens the same one. */
+type RoundScope = Pick<ReviewScope, 'subjectSlug' | 'topicId' | 'explainerId'>;
+
+interface RoundCheckpoint {
+  scope: RoundScope;
+  queue: string[];
+  done: number;
+  lapses: number;
+  misses: Record<string, number>;
+  missedCards: Flashcard[];
+  flipped: boolean;
+  hinted: boolean;
+}
+
+interface DraftCheckpoint {
+  scope: RoundScope;
+  id: string;
+  text: string;
+  mode: 'type' | 'teach';
+}
+
+interface QuizCheckpoint {
+  scope: RoundScope;
+  trap?: TrapRound;
+  exam?: Pick<ExamRound, 'questions' | 'at' | 'picks'>;
+}
+
+const roundScope = ({ subjectSlug, topicId, explainerId }: ReviewScope): RoundScope => ({ subjectSlug, topicId, explainerId });
+const sameScope = (a: RoundScope | undefined, b: RoundScope) =>
+  !!a && a.subjectSlug === b.subjectSlug && a.topicId === b.topicId && a.explainerId === b.explainerId;
+
+/** The review the last launch left unfinished, if any. */
+export function restoredReviewScope(): ReviewScope | null {
+  for (const kind of ['review_round', 'recall_draft', 'teachback_draft', 'quiz_progress'] as const) {
+    const saved = peekRestored<{ scope?: RoundScope }>(kind, 'review');
+    if (saved?.scope && typeof saved.scope === 'object') return { ...saved.scope };
+  }
+  return null;
+}
+
 /** The learner's place in a review: held by the app so it outlives the deck's own mount. */
-export function useReviewSession(scope: ReviewScope, enabled = true) {
+export function useReviewSession(scope: ReviewScope, enabled = true, persist = false) {
   const [queue, setQueue] = useState<Flashcard[] | null>(null);
   const [done, setDone] = useState(0);
   const [lapses, setLapses] = useState(0);
@@ -217,9 +259,36 @@ export function useReviewSession(scope: ReviewScope, enabled = true) {
     setTeachBackRound(null);
     if (!enabled) return;
     const { subjectSlug, topicId, explainerId } = scope;
+    const here = roundScope(scope);
+    const round = persist ? takeRestored<RoundCheckpoint>('review_round', 'review') : null;
+    const recall = persist ? takeRestored<DraftCheckpoint>('recall_draft', 'review') : null;
+    const teach = persist ? takeRestored<DraftCheckpoint>('teachback_draft', 'review') : null;
+    const quiz = persist ? takeRestored<QuizCheckpoint>('quiz_progress', 'review') : null;
     call<Flashcard[]>('list_due_flashcards', { subjectSlug, topicId, explainerId, limit: 200 }).then(
-      // A backend that does not narrow by lesson still must not show another lesson's cards.
-      (cards) => !stale && !practiceRef.current && setQueue(explainerId ? cards.filter((c) => c.explainerId === explainerId) : cards),
+      (all) => {
+        if (stale || practiceRef.current) return;
+        // A backend that does not narrow by lesson still must not show another lesson's cards.
+        const cards = explainerId ? all.filter((c) => c.explainerId === explainerId) : all;
+        // Resume only what is still due: a card rated before the kill is already scheduled forward.
+        const byId = new Map(cards.map((c) => [c.id, c]));
+        const left = sameScope(round?.scope, here) ? (round!.queue ?? []).flatMap((id) => byId.get(id) ?? []) : [];
+        if (round && left.length > 0) {
+          setQueue(left);
+          setDone(round.done);
+          setLapses(round.lapses);
+          setMisses(round.misses ?? {});
+          setMissedCards(round.missedCards ?? []);
+          setFlipped(round.flipped === true);
+          setHinted(round.hinted === true);
+        } else setQueue(cards);
+        const front = (round && left.length > 0 ? left : cards)[0];
+        const draft = [recall, teach].find((d) => d && sameScope(d.scope, here) && d.id === front?.id && d.text);
+        if (draft) setDraft({ id: draft.id, text: draft.text, mode: draft.mode === 'teach' ? 'teach' : 'type' });
+        if (sameScope(quiz?.scope, here)) {
+          if (quiz!.trap?.questions?.length) setTrap(quiz!.trap);
+          else if (quiz!.exam?.questions?.length) setExam({ ...NEW_EXAM, ...quiz!.exam });
+        }
+      },
       (reason) => !stale && setError(errorText(reason)),
     );
     return () => {
@@ -249,6 +318,27 @@ export function useReviewSession(scope: ReviewScope, enabled = true) {
       stale = true;
     };
   }, [enabled, scope.exam, scope.subjectSlug, scope.topicId, scope.explainerId, attempt]);
+
+  const inRound = persist && queue !== null && queue.length > 0 && !practice && !trap && !exam;
+  const here = roundScope(scope);
+  useCheckpoint(
+    'review_round',
+    'review',
+    inRound && (done > 0 || missedCards.length > 0)
+      ? { scope: here, queue: queue.map((c) => c.id), done, lapses, misses, missedCards, flipped, hinted }
+      : null,
+  );
+  const typing = persist && draft && draft.text.trim() !== '' ? draft : null;
+  useCheckpoint('recall_draft', 'review', typing && typing.mode !== 'teach' ? { scope: here, ...typing, mode: 'type' } : null);
+  useCheckpoint('teachback_draft', 'review', typing && typing.mode === 'teach' ? { scope: here, ...typing, mode: 'teach' } : null);
+  const quizPlace: QuizCheckpoint | null = !persist
+    ? null
+    : trap && trap.at < trap.questions.length
+      ? { scope: here, trap }
+      : exam?.questions?.length && !exam.result
+        ? { scope: here, exam: { questions: exam.questions, at: exam.at, picks: exam.picks } }
+        : null;
+  useCheckpoint('quiz_progress', 'review', quizPlace);
 
   return {
     queue, setQueue, done, setDone, lapses, setLapses, misses, setMisses, missedCards, setMissedCards,
@@ -313,8 +403,11 @@ export function ReviewDeck(props: {
   /** Hands the tutor a lesson request; absent when it cannot be sent. */
   onStartLesson?: (prompt: string) => void;
   onExit: () => void;
-  onOpenExplainer: (id: string) => void;
-  /** Stuck on a card: hand its front and back to the tutor, against its own lesson. */
+  onOpenExplainer: (id: string, version?: number) => void;
+  /** Repair or tutor-built lesson ready to open without interrupting the active session. */
+  pendingLesson?: { idOrSlug: string; version?: number } | null;
+  onOpenPendingLesson?: (lesson: { idOrSlug: string; version?: number }) => void;
+  /** Stuck on a card: hand its front (and any attempt) to the tutor without leaking unflipped answers. */
   onAskTutor: (card: Flashcard, prompt?: string) => void;
   /** `cardId` is set when that card was scheduled forward and is no longer due. */
   onRated: (cardId?: string) => void;
@@ -575,6 +668,23 @@ export function ReviewDeck(props: {
   const cardMisses = card ? (misses[card.id] ?? 0) : 0;
   const askTutor = () => {
     if (!card) return;
+    voice.stop();
+    const attempt = typed.trim();
+    if (!flipped) {
+      if (cardMisses >= 2) {
+        props.onAskTutor(
+          card,
+          t('review.hookHintPrompt', { n: cardMisses, front: card.front }),
+        );
+      } else if (attempt) {
+        props.onAskTutor(card, t('review.askAttemptPrompt', { front: card.front, attempt }));
+      } else if (isConcept(card)) {
+        props.onAskTutor(card, t('review.conceptPrompt', { concept: card.front }));
+      } else {
+        props.onAskTutor(card, t('review.askPrompt', { front: card.front }));
+      }
+      return;
+    }
     if (cardMisses >= 2) {
       props.onAskTutor(
         card,
@@ -762,8 +872,8 @@ export function ReviewDeck(props: {
     setPractice(true);
     restart(examDrill);
   };
-  /** A concept card with something typed offers the check where the typing is. */
-  const answerToCheck = !!card && isConcept(card) && !!typed.trim();
+  /** Any card with something typed or spoken offers the explanation check. */
+  const answerToCheck = !!card && !!typed.trim();
 
   const keys = useRef<(event: KeyboardEvent) => void>(() => {});
   keys.current = (event) => {
@@ -903,6 +1013,20 @@ export function ReviewDeck(props: {
           {!trap && !exam && traps.length > 0 && (
             <button type="button" class="button small trap-open" onClick={() => startTraps(false)}>
               {t('trap.open', { n: traps.length })}
+            </button>
+          )}
+          {props.pendingLesson && (
+            <button
+              type="button"
+              class="badge due review-pill review-open-lesson"
+              onClick={() =>
+                props.onOpenPendingLesson
+                  ? props.onOpenPendingLesson(props.pendingLesson!)
+                  : props.onOpenExplainer(props.pendingLesson!.idOrSlug, props.pendingLesson!.version)
+              }
+            >
+              <Icon name="link" size={13} />
+              {t('review.openLesson')}
             </button>
           )}
           <button type="button" class="button ghost" onClick={props.onExit}>
@@ -1217,7 +1341,7 @@ export function ReviewDeck(props: {
             <button type="button" class="link" onClick={() => speak((flipped ? back : front)!, locale)}>
               {t('review.speak')} <kbd>S</kbd>
             </button>
-            {isConcept(card) && !recalling && !teachingBack && !(flipped && answerToCheck) && (
+            {!recalling && !teachingBack && !(flipped && answerToCheck) && (
               <button type="button" class="link" onClick={checkExplanation}>
                 {t('review.checkMine')}
               </button>
@@ -1310,7 +1434,7 @@ export function ReviewDeck(props: {
             </form>
           ) : recalling ? (
             <form
-              class={isConcept(card) ? 'rating-bar recall-bar has-check' : 'rating-bar recall-bar'}
+              class="rating-bar recall-bar has-check"
               onSubmit={(event) => {
                 event.preventDefault();
                 setFlipped(true);
@@ -1336,11 +1460,9 @@ export function ReviewDeck(props: {
                   {voice.listening ? t('chat.micStop') : t('chat.mic')}
                 </button>
               )}
-              {isConcept(card) && (
-                <button type="button" class="button" disabled={!typed.trim()} onClick={checkExplanation}>
-                  {t('review.checkMine')}
-                </button>
-              )}
+              <button type="button" class="button" disabled={!typed.trim()} onClick={checkExplanation}>
+                {t('review.checkMine')}
+              </button>
               <button type="submit" class="button primary" onClick={voice.stop}>
                 {t('review.showAnswer')}
               </button>

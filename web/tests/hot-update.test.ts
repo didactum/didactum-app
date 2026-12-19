@@ -22,7 +22,6 @@ vi.mock('../src/api', () => ({
 
 import {
   consumeHotReloadState,
-  HOT_RELOAD_STATE_KEY,
   type HotReloadSessionState,
   saveHotReloadState,
   UPDATE_CHECK_INTERVAL_MS,
@@ -44,12 +43,31 @@ function setHidden(hidden: boolean) {
   });
 }
 
+/** A stand-in for the database's checkpoint table. */
+function fakeCheckpoints() {
+  const rows = new Map<string, { kind: string; scope: string; payload: string }>();
+  call.mockImplementation(async (cmd: string, args?: { kind: string; scope: string; payload: string }) => {
+    if (cmd === 'session_checkpoint_save') rows.set(`${args!.kind}|${args!.scope}`, { ...args! });
+    else if (cmd === 'session_checkpoint_clear') rows.delete(`${args!.kind}|${args!.scope}`);
+    else if (cmd === 'session_checkpoint_list') return [...rows.values()];
+    return {};
+  });
+  return rows;
+}
+
+/** A relaunch: the module state is gone, the database stays. */
+async function relaunch() {
+  vi.resetModules();
+  return import('../src/hooks/useAppUpdate');
+}
+
 describe('HotReloadSessionState persistence', () => {
   beforeEach(() => {
-    sessionStorage.clear();
+    call.mockReset();
   });
 
-  it('round-trips all UI state fields including optional updatedVersion and consumes them once', () => {
+  it('round-trips all UI state fields through the checkpoint and consumes them once', async () => {
+    const rows = fakeCheckpoints();
     const saved: HotReloadSessionState = {
       conversationId: 'conv-42',
       activeExplainerId: 'exp-fourier',
@@ -58,26 +76,33 @@ describe('HotReloadSessionState persistence', () => {
       castStageOpen: true,
       focus: true,
       draft: 'Explain why Nyquist sampling needs 2x bandwidth',
+      reloaded: true,
       updatedVersion: '0.3.1',
     };
 
-    saveHotReloadState(saved);
-    expect(consumeHotReloadState()).toEqual(saved);
-    expect(consumeHotReloadState()).toBeNull();
+    await saveHotReloadState(saved);
+    expect(rows.size).toBe(1);
+    const next = await relaunch();
+    expect(await next.consumeHotReloadState()).toEqual(saved);
+    expect(await next.consumeHotReloadState()).toBeNull();
+    expect(call).toHaveBeenCalledWith('session_checkpoint_clear', { kind: 'shell', scope: '' });
   });
 
-  it('defaults missing or invalid fields safely for backwards compatibility', () => {
-    sessionStorage.setItem(
-      HOT_RELOAD_STATE_KEY,
-      JSON.stringify({
+  it('defaults missing or invalid fields safely for backwards compatibility', async () => {
+    const rows = fakeCheckpoints();
+    rows.set('shell|', {
+      kind: 'shell',
+      scope: '',
+      payload: JSON.stringify({
         conversationId: 'conv-old',
         activeExplainerId: null,
         mode: 'invalid-mode',
         filter: { view: 'not-a-view', subjectId: '' },
       }),
-    );
+    });
 
-    expect(consumeHotReloadState()).toEqual({
+    const next = await relaunch();
+    expect(await next.consumeHotReloadState()).toEqual({
       conversationId: 'conv-old',
       activeExplainerId: null,
       mode: 'studio',
@@ -94,7 +119,6 @@ describe('15-min polite background check & zero-intervention live auto-apply', (
 
   beforeEach(() => {
     vi.useFakeTimers();
-    sessionStorage.clear();
     subscribers.length = 0;
     call.mockReset();
     setHidden(false);
@@ -218,6 +242,7 @@ describe('15-min polite background check & zero-intervention live auto-apply', (
   });
 
   it('persists updatedVersion into HotReloadSessionState when hotUpdateApplied reloads after streaming ends', async () => {
+    fakeCheckpoints();
     const reload = vi.fn();
     function ReloadHarness({ isStreaming }: { isStreaming: boolean }) {
       useHotUpdateReload({
@@ -243,8 +268,9 @@ describe('15-min polite background check & zero-intervention live auto-apply', (
     expect(reload).not.toHaveBeenCalled();
 
     await act(() => void render(h(ReloadHarness, { isStreaming: false }), root));
+    await flush();
     expect(reload).toHaveBeenCalledTimes(1);
-    expect(consumeHotReloadState()?.updatedVersion).toBe('0.3.1');
+    expect((await consumeHotReloadState())?.updatedVersion).toBe('0.3.1');
   });
 
   it('auto-applies a live hot update after streaming ends even when useAppUpdate and useHotUpdateReload are mounted together', async () => {
