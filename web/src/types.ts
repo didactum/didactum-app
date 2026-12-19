@@ -267,6 +267,68 @@ export interface StudyStats {
   totalQuizzesTaken: number;
 }
 
+export type StudySessionKind = 'quiz' | 'flashcards' | 'lab_fix' | 'trap_check' | 'cast_recap';
+
+export interface StudySessionRecord {
+  id: string;
+  kind: StudySessionKind;
+  explainerId: string | null;
+  subjectId: string | null;
+  subjectName: string | null;
+  title: string;
+  cardsReviewed: number;
+  quizzesPassed: number;
+  misconceptionsCleared: number;
+  score: number | null;
+  durationSecs: number;
+  createdAt: number;
+}
+
+export interface StudyWindowStats {
+  sessionsCompleted: number;
+  activeDays: number;
+  cardsReviewed: number;
+  quizzesPassed: number;
+  misconceptionsCleared: number;
+}
+
+export interface StudyDayPulse {
+  date: string;
+  sessionsCompleted: number;
+  cardsReviewed: number;
+  quizzesPassed: number;
+  misconceptionsCleared: number;
+}
+
+export interface SubjectMasterySummary {
+  subjectId: string;
+  subjectName: string;
+  subjectColor: string;
+  lessonCount: number;
+  averageMastery: number;
+  sessionsCompleted: number;
+}
+
+export interface RepairedMisconceptionSummary {
+  id: string;
+  explainerId: string;
+  explainerTitle: string;
+  subjectName: string | null;
+  concept: string;
+  correction: string;
+  resolvedAt: number;
+}
+
+export interface StudyDigest {
+  generatedAt: number;
+  week: StudyWindowStats;
+  month: StudyWindowStats;
+  days: StudyDayPulse[];
+  subjects: SubjectMasterySummary[];
+  repairedMisconceptions: RepairedMisconceptionSummary[];
+  recentSessions: StudySessionRecord[];
+}
+
 export interface Conversation {
   id: string;
   title: string;
