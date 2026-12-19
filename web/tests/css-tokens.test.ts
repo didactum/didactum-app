@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+// @ts-expect-error no Node typings in this package; vitest runs on Node
 import { readFileSync } from 'node:fs';
 
 // Vitest hands back an empty string for `?raw` stylesheets, so read them from disk.
