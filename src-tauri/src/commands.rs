@@ -182,6 +182,9 @@ pub async fn dispatch_command(
         "rate_flashcard" => cmd_rate_flashcard(state, args),
         "undo_flashcard_rating" => cmd_undo_flashcard_rating(state, args),
         "get_study_stats" => cmd_get_study_stats(state),
+        "record_study_session" => cmd_record_study_session(state, args),
+        "get_study_digest" => cmd_get_study_digest(state, args),
+        "export_study_digest_html" => cmd_export_study_digest_html(state, args),
 
         "list_conversations" => cmd_list_conversations(state),
         "create_conversation" => cmd_create_conversation(state, args),
@@ -275,6 +278,7 @@ fn is_status_poll(cmd: &str) -> bool {
             | "kiosk_status"
             | "profiles_list"
             | "get_study_stats"
+            | "get_study_digest"
             | "cast_status"
             | "cast_latest_frame"
             | "cast_list_snapshots"
@@ -2457,6 +2461,24 @@ fn cmd_explainer_action(state: &Arc<AppState>, args: Value) -> Result<Value, Api
             )?;
             let recorded_traps = record_payload_traps(state, &attempt.explainer_id, &payload)?;
             let detail = state.db().get_explainer(&attempt.explainer_id)?;
+            let is_lab = payload
+                .get("source")
+                .or_else(|| payload.get("sessionKind"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| matches!(s, "lab" | "lab_fix"));
+            state.db().record_study_session(db::RecordStudySessionInput {
+                kind: if is_lab {
+                    protocol::StudySessionKind::LabFix
+                } else {
+                    protocol::StudySessionKind::Quiz
+                },
+                explainer_id: Some(detail.summary.id.clone()),
+                subject_id: detail.summary.subject_id.clone(),
+                title: Some(detail.summary.title.clone()),
+                quizzes_passed: i64::from(attempt.score >= 0.7),
+                score: Some(attempt.score),
+                ..Default::default()
+            })?;
             state.steward.submit(
                 state,
                 crate::steward::Job::Quiz {
@@ -2633,7 +2655,22 @@ fn cmd_forge_trap_exam(state: &Arc<AppState>, args: Value) -> Result<Value, ApiE
 }
 
 fn cmd_resolve_misconception(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
-    state.db().resolve_misconception(req_str(&args, "id")?)?;
+    let id = req_str(&args, "id")?;
+    let db = state.db();
+    let open = db
+        .list_open_misconceptions(None)?
+        .into_iter()
+        .find(|m| m.id == id);
+    db.resolve_misconception(id)?;
+    if let Some(m) = open {
+        db.record_study_session(db::RecordStudySessionInput {
+            kind: protocol::StudySessionKind::TrapCheck,
+            explainer_id: Some(m.explainer_id),
+            title: Some(m.concept),
+            misconceptions_cleared: 1,
+            ..Default::default()
+        })?;
+    }
     state.emit(AppEvent::library_changed(None, None, None));
     Ok(json!({}))
 }
@@ -2669,6 +2706,20 @@ fn cmd_submit_subject_exam(state: &Arc<AppState>, args: Value) -> Result<Value, 
         .ok_or_else(|| ApiError::bad_request("missing field 'answers'"))?;
     let (scope, _) = card_scope(&args);
     let (result, attempts) = state.db().submit_subject_exam(scope, &answers, exam_html(state))?;
+    let score = if result.total > 0 {
+        (result.correct as f64 / result.total as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    state.db().record_study_session(db::RecordStudySessionInput {
+        kind: protocol::StudySessionKind::Quiz,
+        explainer_id: opt_str(&args, "explainerId").map(str::to_string),
+        subject_id: opt_str(&args, "subjectSlug").map(str::to_string),
+        title: Some("Practice Exam".to_string()),
+        quizzes_passed: i64::from(result.total > 0 && score >= 0.7),
+        score: Some(score),
+        ..Default::default()
+    })?;
     for attempt in attempts {
         state.steward.submit(
             state,
@@ -2726,6 +2777,93 @@ fn cmd_undo_flashcard_rating(state: &Arc<AppState>, args: Value) -> Result<Value
 
 fn cmd_get_study_stats(state: &Arc<AppState>) -> Result<Value, ApiError> {
     to_json(state.db().get_study_stats()?)
+}
+
+fn cmd_record_study_session(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let raw_kind = req_str(&args, "kind")?;
+    let kind = protocol::StudySessionKind::parse(raw_kind)
+        .ok_or_else(|| ApiError::bad_request(format!("unknown study session kind '{raw_kind}'")))?;
+    let int_field = |keys: &[&str]| -> i64 {
+        keys.iter()
+            .find_map(|k| args.get(*k).and_then(Value::as_i64))
+            .unwrap_or(0)
+    };
+    let explainer_id = opt_str(&args, "explainerId")
+        .or_else(|| opt_str(&args, "explainer_id"))
+        .map(str::to_string);
+    let subject_id = opt_str(&args, "subjectId")
+        .or_else(|| opt_str(&args, "subject_id"))
+        .or_else(|| opt_str(&args, "subjectSlug"))
+        .map(str::to_string);
+    let title = opt_str(&args, "title").map(str::to_string);
+    let score = args.get("score").and_then(Value::as_f64);
+
+    let record = state.db().record_study_session(db::RecordStudySessionInput {
+        kind,
+        explainer_id: explainer_id.clone(),
+        subject_id,
+        title,
+        cards_reviewed: int_field(&["cardsReviewed", "cards_reviewed"]),
+        quizzes_passed: int_field(&["quizzesPassed", "quizzes_passed"]),
+        misconceptions_cleared: int_field(&["misconceptionsCleared", "misconceptions_cleared"]),
+        score,
+        duration_secs: int_field(&["durationSecs", "duration_secs"]),
+        created_at: None,
+    })?;
+
+    state.emit(AppEvent::library_changed(explainer_id, None, None));
+    to_json(record)
+}
+
+fn resolve_digest_target(
+    state: &Arc<AppState>,
+    args: &Value,
+) -> Result<(db::DidactumDb, String, i64), ApiError> {
+    let profile_id = opt_str(args, "profileId").or_else(|| opt_str(args, "profile_id"));
+    let tz_offset = args
+        .get("tzOffsetSecs")
+        .or_else(|| args.get("tz_offset_secs"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let profiles = state.list_profiles();
+    let target_id = profile_id.unwrap_or(profiles.active_profile_id.as_str());
+    let learner_name = profiles
+        .profiles
+        .iter()
+        .find(|p| p.id == target_id)
+        .map(|p| p.name.clone())
+        .ok_or_else(|| ApiError::not_found("That learner no longer exists."))?;
+    let db = if target_id == state.active_profile_id() {
+        state.db()
+    } else {
+        state.profiles.open(target_id)?.db
+    };
+    Ok((db, learner_name, tz_offset))
+}
+
+fn cmd_get_study_digest(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let (db, _, tz_offset) = resolve_digest_target(state, &args)?;
+    to_json(db.get_study_digest(tz_offset)?)
+}
+
+fn cmd_export_study_digest_html(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let (db, learner_name, tz_offset) = resolve_digest_target(state, &args)?;
+    let digest = db.get_study_digest(tz_offset)?;
+    let settings = state.get_settings().unwrap_or_default();
+    let html = db::export_weekly_digest_html(
+        &digest,
+        Some(&learner_name),
+        &db::ExportAppearance {
+            theme: &settings.theme,
+            skin: &settings.skin,
+            locale: state.showings.locale(),
+        },
+    );
+    let filename = format!("{}-weekly-digest.html", protocol::validation::slugify(&learner_name));
+    Ok(json!({
+        "filename": filename,
+        "html": html,
+    }))
 }
 
 /* ---------------- conversations & tutor chat ---------------- */
