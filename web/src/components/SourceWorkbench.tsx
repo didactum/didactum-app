@@ -289,12 +289,57 @@ export function SourceWorkbench(props: {
   );
 
   useEffect(() => {
-    if (!inkOpen) return;
-    repaintInk(strokes);
+    const canvas = inkCanvasRef.current;
+    if (!inkOpen || !canvas) return;
+    repaintInk(pagesWorkRef.current[pageRef.current]?.strokes ?? []);
     const observer = new MutationObserver(() => repaintInk(pagesWorkRef.current[pageRef.current]?.strokes ?? []));
     observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'data-skin'] });
-    return () => observer.disconnect();
-  }, [inkOpen, page, strokes, repaintInk]);
+
+    const onDown = (e: PointerEvent) => {
+      const pt = pointerStrokePoint(canvas, e);
+      const stroke: Stroke = [pt];
+      activeStrokeRef.current = stroke;
+      canvas.setPointerCapture?.(e.pointerId);
+      const curPage = pageRef.current;
+      const cur = pagesWorkRef.current[curPage] ?? { notes: '', strokes: [] };
+      const nextStrokes = [...cur.strokes, stroke];
+      const nextMap = { ...pagesWorkRef.current, [curPage]: { ...cur, strokes: nextStrokes } };
+      pagesWorkRef.current = nextMap;
+      setPagesWork(nextMap);
+      repaintInk(nextStrokes);
+    };
+    const onMove = (e: PointerEvent) => {
+      const active = activeStrokeRef.current;
+      if (!active) return;
+      active.push(pointerStrokePoint(canvas, e));
+      repaintInk(pagesWorkRef.current[pageRef.current]?.strokes ?? []);
+    };
+    const onUp = () => {
+      if (!activeStrokeRef.current) return;
+      activeStrokeRef.current = null;
+      const curPage = pageRef.current;
+      const latestStrokes = pagesWorkRef.current[curPage]?.strokes ?? [];
+      syncCache(curPage, zoomIdxRef.current, pagesWorkRef.current);
+      persistWork({ page: curPage, inkStrokes: latestStrokes });
+    };
+
+    canvas.addEventListener('pointerdown', onDown);
+    canvas.addEventListener('pointermove', onMove);
+    canvas.addEventListener('pointerup', onUp);
+    canvas.addEventListener('pointercancel', onUp);
+    return () => {
+      observer.disconnect();
+      canvas.removeEventListener('pointerdown', onDown);
+      canvas.removeEventListener('pointermove', onMove);
+      canvas.removeEventListener('pointerup', onUp);
+      canvas.removeEventListener('pointercancel', onUp);
+    };
+  }, [inkOpen, page, deskOpen, repaintInk, persistWork, syncCache]);
+
+  useEffect(() => {
+    if (!inkOpen) return;
+    repaintInk(strokes);
+  }, [inkOpen, strokes, repaintInk]);
 
   const goToPage = useCallback(
     (nextPage: number) => {
@@ -452,14 +497,6 @@ export function SourceWorkbench(props: {
     if (strokes.length > 0) setInkOpen(true);
   };
 
-  const finishStroke = () => {
-    if (!activeStrokeRef.current) return;
-    activeStrokeRef.current = null;
-    const latestStrokes = pagesWorkRef.current[pageRef.current]?.strokes ?? [];
-    syncCache(pageRef.current, zoomIdxRef.current, pagesWorkRef.current);
-    persistWork({ page: pageRef.current, inkStrokes: latestStrokes });
-  };
-
   const orderedLessons = [...lessons].sort(
     (a, b) => Number(b.page === page) - Number(a.page === page) || b.createdAt - a.createdAt,
   );
@@ -577,30 +614,6 @@ export function SourceWorkbench(props: {
                     width={INK_WIDTH}
                     height={INK_HEIGHT}
                     aria-label={t('source.inkCanvas')}
-                    onPointerDown={(e) => {
-                      const canvas = e.currentTarget;
-                      const pt = pointerStrokePoint(canvas, e);
-                      const stroke: Stroke = [pt];
-                      activeStrokeRef.current = stroke;
-                      canvas.setPointerCapture?.(e.pointerId);
-                      const cur = pagesWorkRef.current[pageRef.current] ?? { notes: '', strokes: [] };
-                      const nextStrokes = [...cur.strokes, stroke];
-                      const nextMap = {
-                        ...pagesWorkRef.current,
-                        [pageRef.current]: { ...cur, strokes: nextStrokes },
-                      };
-                      pagesWorkRef.current = nextMap;
-                      setPagesWork(nextMap);
-                      repaintInk(nextStrokes);
-                    }}
-                    onPointerMove={(e) => {
-                      const active = activeStrokeRef.current;
-                      if (!active) return;
-                      active.push(pointerStrokePoint(e.currentTarget, e));
-                      repaintInk(pagesWorkRef.current[pageRef.current]?.strokes ?? []);
-                    }}
-                    onPointerUp={finishStroke}
-                    onPointerCancel={finishStroke}
                   />
                   <div class="source-ink-bar">
                     <button
