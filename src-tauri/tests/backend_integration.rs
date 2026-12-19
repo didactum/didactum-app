@@ -413,6 +413,10 @@ async fn full_command_dispatcher_and_tutor_round_trip() {
         .starts_with("http://127.0.0.1:"));
     assert_eq!(info["theme"], "light");
     assert_eq!(info["omlxStatus"]["running"], true);
+    // The Studio mounts from this reply; a missing field sends it back to one call each.
+    for field in ["settings", "subjects", "conversations", "castStatus", "foundSlugs"] {
+        assert!(!info[field].is_null(), "get_app_info lost {field}");
+    }
     assert!(info["appOrigins"]
         .as_array()
         .unwrap()
@@ -622,8 +626,8 @@ async fn full_command_dispatcher_and_tutor_round_trip() {
     let due_before = dispatch_command(&state, "list_due_flashcards", json!({}))
         .await
         .expect("list_due_flashcards");
-    // Two Fourier cards plus the 12 bundled starter cards every new learner begins with.
-    assert_eq!(due_before.as_array().unwrap().len(), 2 + 12);
+    // Two Fourier cards plus the 24 bundled starter cards every new learner begins with.
+    assert_eq!(due_before.as_array().unwrap().len(), 2 + 24);
     let card_id = due_before
         .as_array()
         .unwrap()
@@ -652,7 +656,7 @@ async fn full_command_dispatcher_and_tutor_round_trip() {
     let due_after = dispatch_command(&state, "list_due_flashcards", json!({}))
         .await
         .expect("list_due_flashcards after rating");
-    assert_eq!(due_after.as_array().unwrap().len(), 1 + 12);
+    assert_eq!(due_after.as_array().unwrap().len(), 1 + 24);
 
     let step_res = dispatch_command(
         &state,
@@ -985,7 +989,121 @@ async fn stop_chat_generation_cancels_inflight_turn() {
     .await
     .expect("cancelled error event");
 
+    let saved = call(&state, "list_messages", json!({ "conversationId": conv_id })).await;
+    assert_eq!(saved[1]["content"], "Starting long derivation...", "{saved}");
+
     release.notify_waiters();
+    state.shutdown().await;
+}
+
+/// The model server dies mid-answer: what the learner read and what the tutor did stay.
+#[tokio::test]
+async fn a_failed_turn_keeps_the_partial_reply_and_finished_tool_calls() {
+    let dir = TestDir::new("partial");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let call = sse_chunk(&json!({"choices":[{"delta":{"content":"Checking your library.","tool_calls":[{
+            "index":0,"id":"c1","type":"function",
+            "function":{"name":"search_library","arguments":"{\"query\":\"waves\"}"}}]},
+            "finish_reason":"tool_calls"}]}));
+        let mut replies = [
+            format!("{call}data: [DONE]\n\n"),
+            sse_chunk(&json!({"choices":[{"delta":{"content":"Resonance happens when"}}]})),
+        ]
+        .into_iter();
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let (_, path, _) = read_http_request(&mut stream).await;
+            let body = if path == "/v1/chat/completions" { replies.next() } else { None };
+            let status = if body.is_some() { "200 OK" } else { "404 Not Found" };
+            let body = body.unwrap_or_default();
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+    let state = init_state(&dir, Some(url)).await;
+    call(&state, "update_settings", json!({ "activeModel": "inkling-mock" })).await;
+    let conv = call(&state, "create_conversation", json!({})).await;
+    let conv_id = conv["id"].as_str().unwrap().to_string();
+
+    let mut rx = state.event_tx.subscribe();
+    call(
+        &state,
+        "send_chat_message",
+        json!({ "conversationId": conv_id, "content": "Explain resonance" }),
+    )
+    .await;
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(AppEvent::TutorEvent(TutorStreamEvent::Error { .. })) = rx.recv().await {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("turn ends in an error");
+
+    // Saved by the time the error reaches the app.
+    let saved = call(&state, "list_messages", json!({ "conversationId": conv_id })).await;
+    assert_eq!(saved[1]["role"], "assistant", "{saved}");
+    assert_eq!(saved[1]["content"], "Checking your library.\n\nResonance happens when");
+    assert_eq!(saved[1]["toolCalls"][0]["name"], "search_library");
+    state.shutdown().await;
+}
+
+/// HTTP 507 mid-turn: the other loaded model makes room and the learner still gets an answer.
+#[tokio::test]
+async fn out_of_memory_unloads_the_other_model_and_answers() {
+    let dir = TestDir::new("oom");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&paths);
+    tokio::spawn(async move {
+        let answer = sse_chunk(&json!({"choices":[{"delta":{"content":"Room made."},"finish_reason":"stop"}]}));
+        let mut replies = [("507 Insufficient Storage", String::new()), ("200 OK", format!("{answer}data: [DONE]\n\n"))]
+            .into_iter();
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let (_, path, _) = read_http_request(&mut stream).await;
+            sink.lock().unwrap().push(path.clone());
+            let (status, body) = match path.as_str() {
+                "/v1/chat/completions" => replies.next().expect("one resend only"),
+                "/v1/models/status" => (
+                    "200 OK",
+                    r#"{"models":[{"id":"inkling-mock","loaded":true},{"id":"sight-7b","loaded":true}]}"#.to_string(),
+                ),
+                _ => ("200 OK", r#"{"status":"ok"}"#.to_string()),
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+    let state = init_state(&dir, Some(url)).await;
+    call(&state, "update_settings", json!({ "activeModel": "inkling-mock" })).await;
+    let conv = call(&state, "create_conversation", json!({})).await;
+    let conv_id = conv["id"].as_str().unwrap().to_string();
+
+    let mut rx = state.event_tx.subscribe();
+    call(&state, "send_chat_message", json!({ "conversationId": conv_id, "content": "Hi" })).await;
+    timeout(Duration::from_secs(10), async {
+        loop {
+            match rx.recv().await {
+                Ok(AppEvent::TutorEvent(TutorStreamEvent::Done { .. })) => break,
+                Ok(AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. })) => panic!("{message}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("turn finishes");
+
+    let unloads: Vec<String> = paths.lock().unwrap().iter().filter(|p| p.ends_with("/unload")).cloned().collect();
+    assert_eq!(unloads, ["/v1/models/sight-7b/unload"]);
     state.shutdown().await;
 }
 
@@ -1455,7 +1573,7 @@ async fn learners_are_fully_partitioned_and_switching_back_finds_everything_inta
     assert_eq!(announced.name, "Leo");
 
     assert_eq!(count(&state, "list_conversations").await, 0);
-    assert_eq!(count(&state, "list_explainers").await, 3, "a new learner starts with the bundled starters");
+    assert_eq!(count(&state, "list_explainers").await, 6, "a new learner starts with the bundled starters");
     assert_eq!(call(&state, "get_settings", json!({})).await["theme"], "light");
     assert_eq!(call(&state, "get_settings", json!({})).await["skin"], "classic");
     assert_eq!(state.showings.locale().code, "en", "the language is the learner's own");
@@ -1465,14 +1583,14 @@ async fn learners_are_fully_partitioned_and_switching_back_finds_everything_inta
         .await
         .unwrap_err();
     write_explainer(&state, "Volcanoes", "volcanoes").await;
-    assert_eq!(count(&state, "list_explainers").await, 4);
+    assert_eq!(count(&state, "list_explainers").await, 7);
 
     call(&state, "profiles_switch", json!({ "id": maya_id })).await;
     let convs = call(&state, "list_conversations", json!({})).await;
     assert_eq!(convs.as_array().unwrap().len(), 1);
     assert_eq!(convs[0]["title"], "Maya's fractions");
     let explainers = call(&state, "list_explainers", json!({})).await;
-    assert_eq!(explainers.as_array().unwrap().len(), 4);
+    assert_eq!(explainers.as_array().unwrap().len(), 7);
     assert!(explainers.as_array().unwrap().iter().any(|e| e["slug"] == "fractions"));
     assert!(!explainers.as_array().unwrap().iter().any(|e| e["slug"] == "volcanoes"), "Leo's lesson stays Leo's");
     assert_eq!(call(&state, "get_settings", json!({})).await["theme"], "dark");
@@ -1502,7 +1620,7 @@ async fn learners_are_fully_partitioned_and_switching_back_finds_everything_inta
     let listed = call(&state, "profiles_list", json!({})).await;
     assert_eq!(listed["activeProfileId"], maya_id.as_str());
     assert_eq!(state.showings.locale().code, "ar");
-    assert_eq!(count(&state, "list_explainers").await, 4);
+    assert_eq!(count(&state, "list_explainers").await, 7);
     state.shutdown().await;
 }
 
@@ -1587,7 +1705,7 @@ async fn the_last_learner_cannot_be_deleted_and_deleting_the_active_one_switches
     assert_eq!(after["activeProfileId"], "default");
     assert_eq!(after["profiles"].as_array().unwrap().len(), 1);
     assert!(!leo_dir.exists(), "a deleted learner's files are gone");
-    assert_eq!(count(&state, "list_explainers").await, 3);
+    assert_eq!(count(&state, "list_explainers").await, 6);
     state.shutdown().await;
 }
 
@@ -2957,7 +3075,7 @@ S((host, port), H).serve_forever()
     }
 
     #[tokio::test]
-    async fn scenario_3_503_stall_stays_nonfatal_and_recovers_for_chat() {
+    async fn scenario_3_503_stall_stays_nonfatal_and_the_turn_waits_it_out() {
         let dir = TestDir::new("matrix-503");
         let srv = FakeOmlxServer::start(FakeOmlxState::new(
             vec!["gemma-4-12B-it-MLX-4bit"],
@@ -2979,26 +3097,21 @@ S((host, port), H).serve_forever()
         assert_eq!(loading["loading"], true);
         assert!(loading["lastError"].is_null(), "{loading}");
 
+        // A message sent mid-load waits for the server and resends past the 503.
         let conv = call(&state, "create_conversation", json!({})).await;
         let conv_id = conv["id"].as_str().unwrap();
-        let err = send_and_wait(&state, conv_id, "Warming up", Vec::new())
-            .await
-            .unwrap_err();
-        assert!(err.contains("503"), "{err}");
-        assert!(!state.is_generating());
-
-        // Recovery once 503 stall clears.
-        {
-            let mut s = srv.state.lock().unwrap();
+        let fake = Arc::clone(&srv.state);
+        let loaded = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let mut s = fake.lock().unwrap();
             s.health_status = 200;
             s.health_body = json!({"status": "healthy"});
-        }
-        let recovered = call(&state, "omlx_status", json!({})).await;
-        assert_eq!(recovered["loading"], false);
-        let reply = send_and_wait(&state, conv_id, "Now ready", Vec::new())
+        });
+        let reply = send_and_wait(&state, conv_id, "Warming up", Vec::new())
             .await
-            .expect("chat recovers after 503");
+            .expect("the turn outlasts the 503");
         assert_eq!(reply, "Matrix response ready.");
+        loaded.await.unwrap();
         state.shutdown().await;
     }
 
@@ -3033,12 +3146,14 @@ S((host, port), H).serve_forever()
         );
         assert_eq!(call(&state, "get_settings", json!({})).await["activeModel"], "model-b");
 
-        // Chat-time 507 also emits Error and clears active_turns.
-        srv.state
-            .lock()
-            .unwrap()
-            .chat_queue
-            .push_back(ChatBehavior::Status(507, "kv cache OOM".into()));
+        // Chat-time 507 that survives the one resend also emits Error and clears active_turns.
+        for _ in 0..2 {
+            srv.state
+                .lock()
+                .unwrap()
+                .chat_queue
+                .push_back(ChatBehavior::Status(507, "kv cache OOM".into()));
+        }
         let conv = call(&state, "create_conversation", json!({})).await;
         let chat_err = send_and_wait(&state, conv["id"].as_str().unwrap(), "Big prompt", Vec::new())
             .await
@@ -3350,4 +3465,132 @@ async fn send_recovers_dropped_vision_cache_off_the_runtime_and_writes_it_back()
     let first = serde_json::to_string(&recorded_reqs.lock().unwrap()[0]).unwrap();
     assert!(first.contains("data:image/jpeg;base64,"));
     assert!(state.attachment_gates.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn text_only_endpoint_and_persisted_vision_sidecar_skip_blob_reprocessing() {
+    let dir = TestDir::new("vision-sidecar-textonly");
+    let (mock_url, recorded_reqs) = spawn_mock_omlx_serving("sidecar-test-model").await;
+    let state = init_state(&dir, Some(mock_url.clone())).await;
+    dispatch_command(
+        &state,
+        "update_settings",
+        json!({ "onboardingCompleted": true, "activeModel": "sidecar-test-model" }),
+    )
+    .await
+    .unwrap();
+    let conv = dispatch_command(&state, "create_conversation", json!({}))
+        .await
+        .unwrap();
+    let conv_id = conv["id"].as_str().unwrap().to_string();
+
+    let photo_bytes = include_bytes!("../../crates/tutor/tests/fixtures/two_lines.png");
+    let png_att = dispatch_command(
+        &state,
+        "upload_attachment",
+        json!({
+            "conversationId": conv_id,
+            "filename": "notes_photo.png",
+            "mimeType": "image/png",
+            "dataBase64": base64::engine::general_purpose::STANDARD.encode(photo_bytes),
+        }),
+    )
+    .await
+    .unwrap();
+    let png_id = png_att["id"].as_str().unwrap().to_string();
+    let png_storage = png_att["storagePath"].as_str().unwrap().to_string();
+    #[cfg(target_os = "macos")]
+    assert!(
+        png_att["extractedText"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Photosynthesis"),
+        "expected OCR extracted text on photo, got: {png_att}"
+    );
+
+    let pdf_bytes = make_minimal_pdf("Didactum offline study notes with enough native text to skip OCR");
+    let pdf_att = dispatch_command(
+        &state,
+        "upload_attachment",
+        json!({
+            "conversationId": conv_id,
+            "filename": "notes.pdf",
+            "mimeType": "application/pdf",
+            "dataBase64": base64::engine::general_purpose::STANDARD.encode(&pdf_bytes),
+        }),
+    )
+    .await
+    .unwrap();
+    let pdf_id = pdf_att["id"].as_str().unwrap().to_string();
+    let pdf_storage = pdf_att["storagePath"].as_str().unwrap().to_string();
+
+    // Remove the raw attachment files so only the persisted `.didactum-vision-uris.json`
+    // sidecar remains; clearing RAM cache must still recover the PNG data URI for a VLM.
+    let blobs_root = state.blobs().root().to_path_buf();
+    std::fs::remove_file(blobs_root.join(&png_storage)).expect("remove raw png");
+    std::fs::remove_file(blobs_root.join(&pdf_storage)).expect("remove raw pdf");
+    state.vision_cache.lock().unwrap().clear();
+
+    let mut events_rx = state.event_tx.subscribe();
+    dispatch_command(
+        &state,
+        "send_chat_message",
+        json!({ "conversationId": conv_id, "content": "Explain", "attachmentIds": [png_id, pdf_id] }),
+    )
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(10), async {
+        loop {
+            match events_rx.recv().await.unwrap() {
+                AppEvent::TutorEvent(TutorStreamEvent::Done { .. }) => break,
+                AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }) => {
+                    panic!("unexpected tutor error: {message}")
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for VLM turn");
+
+    let req0 = serde_json::to_string(&recorded_reqs.lock().unwrap()[0]).unwrap();
+    assert!(req0.contains("data:image/jpeg;base64,"), "expected sidecar JPEG URI: {req0}");
+    assert!(req0.contains("Didactum offline study notes"));
+
+    // Mark endpoint text-only, clear both RAM cache and sidecar, and verify the turn skips
+    // Vision/ImageIO regeneration and still sends stored extracted text.
+    let png_dir = blobs_root.join(&png_storage).parent().unwrap().to_path_buf();
+    let _ = std::fs::remove_file(png_dir.join(".didactum-vision-uris.json"));
+    state.vision_cache.lock().unwrap().clear();
+    recorded_reqs.lock().unwrap().clear();
+    tutor::mark_text_only_endpoint(&mock_url, "sidecar-test-model");
+
+    dispatch_command(
+        &state,
+        "send_chat_message",
+        json!({ "conversationId": conv_id, "content": "Summarize", "attachmentIds": [png_id, pdf_id] }),
+    )
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(10), async {
+        loop {
+            match events_rx.recv().await.unwrap() {
+                AppEvent::TutorEvent(TutorStreamEvent::Done { .. }) => break,
+                AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }) => {
+                    panic!("unexpected tutor error: {message}")
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for text-only turn");
+
+    let req1 = serde_json::to_string(&recorded_reqs.lock().unwrap()[0]).unwrap();
+    assert!(!req1.contains("image_url"));
+    assert!(req1.contains("Didactum offline study notes"));
+    #[cfg(target_os = "macos")]
+    assert!(req1.contains("Photosynthesis"));
+    tutor::clear_text_only_endpoints();
+    state.shutdown().await;
 }

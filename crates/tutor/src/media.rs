@@ -1,23 +1,26 @@
 use base64::Engine as _;
 use protocol::constants::files::{self, FileKind};
 use protocol::constants::limits;
+use protocol::text::truncate_utf8;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::docx::extract_docx_text;
 use crate::error::TutorError;
+use crate::pptx::{extract_pptx_deck, format_pptx_text, format_slide_page};
 
 pub const DEFAULT_IMAGE_MAX_DIM: u32 = 2048;
 pub const DEFAULT_PDF_MAX_PAGES: u32 = 40;
 pub const DEFAULT_PDF_MAX_OCR_PAGES: u32 = 6;
 pub const MAX_EXTRACTED_TEXT_BYTES: usize = 64 * 1024;
-pub use protocol::constants::files::DOCX_MIME;
+pub use protocol::constants::files::{DOCX_MIME, PPTX_MIME};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttachmentKind {
     Image,
     Pdf,
+    Pptx,
     Text,
 }
 
@@ -98,6 +101,13 @@ mod macos_ffi {
             out_json_utf8: *mut *mut c_char,
         ) -> i32;
 
+        fn didactum_render_pdf_page(
+            data: *const u8,
+            len: usize,
+            page_index: u32,
+            out_ptr: *mut *mut u8,
+            out_len: *mut usize,
+        ) -> i32;
         fn didactum_ocr_image(data: *const u8, len: usize, out_utf8: *mut *mut c_char) -> i32;
 
         fn didactum_frame_luma_grid(data: *const u8, len: usize, out_16x16: *mut u8) -> i32;
@@ -110,7 +120,21 @@ mod macos_ffi {
 
         fn didactum_speak(text_utf8: *const c_char, lang_utf8: *const c_char, rate: f32) -> i32;
 
-        fn didactum_speak_stop();
+        fn didactum_speak_stop() -> i32;
+
+        fn didactum_dictation_start(lang_utf8: *const c_char) -> i32;
+
+        fn didactum_dictation_stop();
+
+        fn didactum_transcribe_pcm(
+            samples: *const f32,
+            count: usize,
+            sample_rate: u32,
+            lang_utf8: *const c_char,
+            out_utf8: *mut *mut c_char,
+        ) -> i32;
+
+        fn didactum_dictation_poll(out_json_utf8: *mut *mut c_char) -> i32;
 
         fn didactum_free_buf(ptr: *mut c_void);
     }
@@ -243,9 +267,74 @@ mod macos_ffi {
         }
     }
 
-    pub fn stop_speaking() {
+    pub fn stop_speaking() -> bool {
         // SAFETY: no arguments; stops the shared synthesizer.
-        unsafe { didactum_speak_stop() };
+        unsafe { didactum_speak_stop() == 1 }
+    }
+
+    pub fn dictation_start(lang: Option<&str>) -> bool {
+        let lang = lang.and_then(|l| CString::new(l).ok());
+        // SAFETY: the string outlives the call; null selects the system language. The native side
+        // refuses (-1) in any process without the Info.plist speech and microphone usage strings.
+        unsafe { didactum_dictation_start(lang.as_ref().map_or(std::ptr::null(), |l| l.as_ptr())) == 0 }
+    }
+
+    pub fn transcribe_pcm(samples: &[f32], sample_rate: u32, lang: &str) -> Result<String, i32> {
+        let lang = CString::new(lang).map_err(|_| -3)?;
+        let mut out: *mut c_char = std::ptr::null_mut();
+        // SAFETY: `samples` and `lang` outlive the call; `out` receives a malloc'ed string freed below.
+        let rc = unsafe {
+            didactum_transcribe_pcm(samples.as_ptr(), samples.len(), sample_rate, lang.as_ptr(), &mut out)
+        };
+        if rc != 0 || out.is_null() {
+            return Err(if rc == 0 { -4 } else { rc });
+        }
+        // SAFETY: valid NUL-terminated string from `didactum_transcribe_pcm`.
+        let text = unsafe { CStr::from_ptr(out) }.to_string_lossy().into_owned();
+        // SAFETY: freeing the buffer allocated by `didactum_transcribe_pcm`.
+        unsafe { didactum_free_buf(out.cast()) };
+        Ok(text)
+    }
+
+    pub fn dictation_stop() {
+        // SAFETY: no arguments; tears down the capture session if one exists.
+        unsafe { didactum_dictation_stop() };
+    }
+
+    pub fn dictation_poll() -> Option<super::DictationSnapshot> {
+        let mut out: *mut c_char = std::ptr::null_mut();
+        // SAFETY: `out` receives a malloc'ed NUL-terminated buffer freed below.
+        let rc = unsafe { didactum_dictation_poll(&mut out) };
+        if rc != 0 || out.is_null() {
+            return None;
+        }
+        // SAFETY: `out` is a valid NUL-terminated string from `didactum_dictation_poll`.
+        let json = unsafe { CStr::from_ptr(out) }.to_string_lossy().into_owned();
+        // SAFETY: freeing the buffer allocated by `didactum_dictation_poll`.
+        unsafe { didactum_free_buf(out.cast()) };
+        serde_json::from_str(&json).ok()
+    }
+
+    pub fn render_pdf_page(bytes: &[u8], page: u32) -> Result<Vec<u8>, TutorError> {
+        let index = page
+            .checked_sub(1)
+            .filter(|_| !bytes.is_empty())
+            .ok_or_else(|| TutorError::Media("no such PDF page".to_string()))?;
+        let mut out: *mut u8 = std::ptr::null_mut();
+        let mut out_len: usize = 0;
+        // SAFETY: `bytes` is a valid slice; `out` receives a `malloc`ed buffer of `out_len` bytes,
+        // freed below with `didactum_free_buf`.
+        let rc = unsafe {
+            didactum_render_pdf_page(bytes.as_ptr(), bytes.len(), index, &mut out, &mut out_len)
+        };
+        if rc != 0 || out.is_null() {
+            return Err(TutorError::Media(format!("PDF page render failed (rc={rc})")));
+        }
+        // SAFETY: `out` points to `out_len` initialised bytes from the call above.
+        let jpeg = unsafe { std::slice::from_raw_parts(out, out_len) }.to_vec();
+        // SAFETY: freeing the buffer allocated by `didactum_render_pdf_page`.
+        unsafe { didactum_free_buf(out.cast()) };
+        Ok(jpeg)
     }
 
     pub fn extract_pdf(
@@ -476,6 +565,27 @@ fn decode_png_luma_16x16(bytes: &[u8]) -> Option<[u8; 256]> {
     Some(grid)
 }
 
+/// A `data:` URI for an already base64-encoded payload.
+fn base64_data_uri(mime: &str, b64: &str) -> String {
+    format!("data:{mime};base64,{b64}")
+}
+
+/// `bytes` as a `data:` URI.
+pub fn data_uri(mime: &str, bytes: &[u8]) -> String {
+    base64_data_uri(mime, &base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+/// The text of each of `count` pages, placed by page number. Pages outside the range are dropped.
+pub fn pdf_page_slots(count: usize, pages: &[PdfPage]) -> Vec<String> {
+    let mut slots = vec![String::new(); count];
+    for page in pages {
+        if let Some(slot) = usize::try_from(page.page - 1).ok().and_then(|i| slots.get_mut(i)) {
+            slot.clone_from(&page.text);
+        }
+    }
+    slots
+}
+
 /// Returns `true` when `uri` is a well-formed `data:image/<subtype>;base64,<payload>` URI
 /// carrying a non-empty, decodable base64 image payload.
 pub fn is_valid_image_data_uri(uri: &str) -> bool {
@@ -511,6 +621,7 @@ pub fn is_valid_image_data_uri(uri: &str) -> bool {
 /// Normalize an image (HEIC/HEIF/PNG/TIFF/WebP/JPEG) to an EXIF-oriented RGB JPEG
 /// bounded to `max_dim` pixels on the longer side.
 pub fn normalize_image_to_jpeg(bytes: &[u8], max_dim: u32) -> Result<Vec<u8>, TutorError> {
+    IMAGE_NORMALIZATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(target_os = "macos")]
     {
         macos_ffi::normalize_image_to_jpeg(bytes, max_dim)
@@ -542,6 +653,7 @@ pub fn speech_recognition_available() -> bool {
 
 /// Read the text in a photo (a printed syllabus, a whiteboard) with on-device Vision OCR.
 pub fn ocr_image_text(bytes: &[u8]) -> Result<String, TutorError> {
+    IMAGE_OCR_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(target_os = "macos")]
     {
         macos_ffi::ocr_image_text(bytes)
@@ -553,6 +665,19 @@ pub fn ocr_image_text(bytes: &[u8]) -> Result<String, TutorError> {
     }
 }
 
+/// Render one PDF page (counted from 1) to a JPEG.
+pub fn render_pdf_page(bytes: &[u8], page: u32) -> Result<Vec<u8>, TutorError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_ffi::render_pdf_page(bytes, page)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (bytes, page);
+        Err(TutorError::Media("showing PDF pages needs macOS".to_string()))
+    }
+}
+
 /// Extract text and page count from a PDF document, running Vision OCR and JPEG
 /// rasterization on pages with sparse native text (up to `max_ocr_pages`).
 pub fn extract_pdf(
@@ -560,6 +685,7 @@ pub fn extract_pdf(
     max_pages: u32,
     max_ocr_pages: u32,
 ) -> Result<PdfExtraction, TutorError> {
+    PDF_EXTRACTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(target_os = "macos")]
     {
         macos_ffi::extract_pdf(bytes, max_pages, max_ocr_pages)
@@ -619,10 +745,96 @@ pub fn speak(text: &str, lang: Option<&str>, rate: f32) -> bool {
     }
 }
 
-/// Stop speech started by [`speak`].
-pub fn stop_speaking() {
+/// Stop speech started by [`speak`]. True when something was speaking.
+pub fn stop_speaking() -> bool {
     #[cfg(target_os = "macos")]
-    macos_ffi::stop_speaking();
+    {
+        macos_ffi::stop_speaking()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// One reading of the on-device dictation session. `seq` rises with every change; `text` is the
+/// whole transcript so far (interim until `final`); `state` is `starting`, `listening`, `ended`,
+/// `idle` or `error`, with a short machine `error` code (`not-allowed`, `audio-capture`,
+/// `language-not-supported`, `no-speech`) when it ends badly.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DictationSnapshot {
+    pub seq: u64,
+    pub text: String,
+    #[serde(rename = "final")]
+    pub is_final: bool,
+    pub state: String,
+    pub error: String,
+}
+
+/// Start on-device dictation in `lang` (BCP-47). False off macOS and in any process that lacks the
+/// speech and microphone usage strings, where it never touches the permission system.
+pub fn dictation_start(lang: Option<&str>) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos_ffi::dictation_start(lang)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = lang;
+        false
+    }
+}
+
+/// Transcribe recorded mono PCM on-device. `Err` carries a short reason a caller can show or log.
+pub fn transcribe_pcm(samples: &[f32], sample_rate_hz: u32, lang: &str) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_ffi::transcribe_pcm(samples, sample_rate_hz, lang).map_err(|rc| match rc {
+            -1 => "on-device speech recognition is unavailable in this process".to_string(),
+            -2 => format!("no on-device speech model for '{lang}'"),
+            -3 => "no audio to transcribe".to_string(),
+            _ => "on-device transcription failed".to_string(),
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (samples, sample_rate_hz, lang);
+        Err("on-device speech recognition needs macOS".to_string())
+    }
+}
+
+/// End the dictation session and release the microphone.
+pub fn dictation_stop() {
+    #[cfg(target_os = "macos")]
+    macos_ffi::dictation_stop();
+}
+
+/// The current dictation reading; an idle snapshot when nothing runs.
+pub fn dictation_poll() -> DictationSnapshot {
+    #[cfg(target_os = "macos")]
+    {
+        macos_ffi::dictation_poll().unwrap_or_default()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        DictationSnapshot::default()
+    }
+}
+
+/// Controls which outputs [`process_attachment_with_options`] computes during recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttachmentProcessOptions {
+    pub extract_text: bool,
+    pub render_images: bool,
+}
+
+impl Default for AttachmentProcessOptions {
+    fn default() -> Self {
+        Self {
+            extract_text: true,
+            render_images: true,
+        }
+    }
 }
 
 /// Process a user-uploaded attachment (image, PDF, or text/markdown/code/CSV/JSON)
@@ -631,6 +843,60 @@ pub fn process_attachment(
     filename: &str,
     mime_type: &str,
     bytes: &[u8],
+) -> Result<ProcessedAttachment, TutorError> {
+    process_attachment_with_options(
+        filename,
+        mime_type,
+        bytes,
+        AttachmentProcessOptions::default(),
+    )
+}
+
+/// [`process_attachment`] with explicit control over OCR/text extraction and image data-URI
+/// rendering so recovery skips redundant Vision/ImageIO passes when one half is already known
+/// or unused by the active model.
+pub fn process_attachment_with_options(
+    filename: &str,
+    mime_type: &str,
+    bytes: &[u8],
+    options: AttachmentProcessOptions,
+) -> Result<ProcessedAttachment, TutorError> {
+    let mut pages = Vec::new();
+    process_attachment_into(filename, mime_type, bytes, options, &mut pages)
+}
+
+/// How many times a PDF has been parsed in this process.
+pub static PDF_EXTRACTIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// How many times on-device Vision OCR ran on an image in this process.
+pub static IMAGE_OCR_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// How many times ImageIO image normalization ran in this process.
+pub static IMAGE_NORMALIZATIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// [`process_attachment`], plus the text of each page when the file is a PDF read in full
+/// (empty otherwise), so the document viewer never parses the same file again.
+pub fn process_attachment_pages(
+    filename: &str,
+    mime_type: &str,
+    bytes: &[u8],
+) -> Result<(ProcessedAttachment, Vec<String>), TutorError> {
+    let mut pages = Vec::new();
+    let processed = process_attachment_into(
+        filename,
+        mime_type,
+        bytes,
+        AttachmentProcessOptions::default(),
+        &mut pages,
+    )?;
+    Ok((processed, pages))
+}
+
+fn process_attachment_into(
+    filename: &str,
+    mime_type: &str,
+    bytes: &[u8],
+    options: AttachmentProcessOptions,
+    pages_out: &mut Vec<String>,
 ) -> Result<ProcessedAttachment, TutorError> {
     if bytes.is_empty() {
         return Err(TutorError::InvalidInput(format!(
@@ -664,6 +930,20 @@ pub fn process_attachment(
 
     match kind {
         AttachmentKind::Image => {
+            if !options.extract_text && !options.render_images {
+                return Ok(ProcessedAttachment {
+                    filename: filename.to_string(),
+                    mime_type: mime_type.to_string(),
+                    kind: AttachmentKind::Image,
+                    sha256,
+                    byte_size: bytes.len(),
+                    extracted_text: None,
+                    page_count: None,
+                    image_data_uris: Vec::new(),
+                    normalized_bytes: None,
+                });
+            }
+
             #[cfg(target_os = "macos")]
             let (out_mime, normalized) = (
                 "image/jpeg".to_string(),
@@ -688,23 +968,30 @@ pub fn process_attachment(
                 (mime, bytes.to_vec())
             };
 
-            let b64 = base64::engine::general_purpose::STANDARD.encode(&normalized);
-            let data_uri = format!("data:{out_mime};base64,{b64}");
-            let image_data_uris = if is_valid_image_data_uri(&data_uri) {
-                vec![data_uri]
+            let image_data_uris = if options.render_images {
+                let uri = data_uri(&out_mime, &normalized);
+                if is_valid_image_data_uri(&uri) {
+                    vec![uri]
+                } else {
+                    Vec::new()
+                }
             } else {
                 Vec::new()
             };
 
             #[cfg(target_os = "macos")]
-            let extracted_text = ocr_image_text(&normalized).ok().and_then(|raw| {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(truncate_utf8_with_notice(trimmed, MAX_EXTRACTED_TEXT_BYTES))
-                }
-            });
+            let extracted_text = if options.extract_text {
+                ocr_image_text(&normalized).ok().and_then(|raw| {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(truncate_utf8_with_notice(trimmed, MAX_EXTRACTED_TEXT_BYTES))
+                    }
+                })
+            } else {
+                None
+            };
             #[cfg(not(target_os = "macos"))]
             let extracted_text = None;
 
@@ -717,12 +1004,29 @@ pub fn process_attachment(
                 extracted_text,
                 page_count: None,
                 image_data_uris,
-                normalized_bytes: Some(normalized),
+                normalized_bytes: options.render_images.then_some(normalized),
             })
         }
         AttachmentKind::Pdf => {
+            if !options.extract_text && !options.render_images {
+                return Ok(ProcessedAttachment {
+                    filename: filename.to_string(),
+                    mime_type: "application/pdf".to_string(),
+                    kind: AttachmentKind::Pdf,
+                    sha256,
+                    byte_size: bytes.len(),
+                    extracted_text: None,
+                    page_count: None,
+                    image_data_uris: Vec::new(),
+                    normalized_bytes: None,
+                });
+            }
+
             let extracted = extract_pdf(bytes, DEFAULT_PDF_MAX_PAGES, DEFAULT_PDF_MAX_OCR_PAGES)?;
-            let text = if extracted.text.trim().is_empty() {
+            if extracted.page_count > 0 && extracted.page_count <= i64::from(DEFAULT_PDF_MAX_PAGES) {
+                *pages_out = pdf_page_slots(extracted.page_count as usize, &extracted.pages);
+            }
+            let text = if !options.extract_text || extracted.text.trim().is_empty() {
                 None
             } else {
                 Some(truncate_utf8_with_notice(
@@ -730,18 +1034,22 @@ pub fn process_attachment(
                     MAX_EXTRACTED_TEXT_BYTES,
                 ))
             };
-            let image_data_uris = extracted
-                .rendered_pages_b64
-                .into_iter()
-                .filter_map(|b64| {
-                    let trimmed = b64.trim();
-                    if trimmed.is_empty() {
-                        return None;
-                    }
-                    let uri = format!("data:image/jpeg;base64,{trimmed}");
-                    is_valid_image_data_uri(&uri).then_some(uri)
-                })
-                .collect();
+            let image_data_uris = if options.render_images {
+                extracted
+                    .rendered_pages_b64
+                    .into_iter()
+                    .filter_map(|b64| {
+                        let trimmed = b64.trim();
+                        if trimmed.is_empty() {
+                            return None;
+                        }
+                        let uri = base64_data_uri("image/jpeg", trimmed);
+                        is_valid_image_data_uri(&uri).then_some(uri)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
 
             Ok(ProcessedAttachment {
                 filename: filename.to_string(),
@@ -756,6 +1064,25 @@ pub fn process_attachment(
                     None
                 },
                 image_data_uris,
+                normalized_bytes: None,
+            })
+        }
+        AttachmentKind::Pptx => {
+            let deck = extract_pptx_deck(bytes)?;
+            *pages_out = deck.slides.iter().map(format_slide_page).collect();
+            let text = format_pptx_text(&deck)
+                .map(|t| truncate_utf8_with_notice(&t, MAX_EXTRACTED_TEXT_BYTES));
+            let page_count = (!deck.slides.is_empty()).then_some(deck.slides.len() as i64);
+
+            Ok(ProcessedAttachment {
+                filename: filename.to_string(),
+                mime_type: PPTX_MIME.to_string(),
+                kind: AttachmentKind::Pptx,
+                sha256,
+                byte_size: bytes.len(),
+                extracted_text: text,
+                page_count,
+                image_data_uris: Vec::new(),
                 normalized_bytes: None,
             })
         }
@@ -796,11 +1123,14 @@ pub fn is_docx(filename: &str, mime_type: &str) -> bool {
         || mime_type.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(DOCX_MIME)
 }
 
-fn detect_attachment_kind(
-    filename: &str,
-    mime_type: &str,
-    bytes: &[u8],
-) -> Result<AttachmentKind, TutorError> {
+/// A PowerPoint presentation, by name or declared type. Its slides come from [`extract_pptx_deck`].
+pub fn is_pptx(filename: &str, mime_type: &str) -> bool {
+    files::study_kind(filename) == Some(FileKind::Pptx)
+        || mime_type.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(PPTX_MIME)
+}
+
+/// What a file's name and declared type say it is. `None` when neither says.
+pub fn classify_attachment(filename: &str, mime_type: &str) -> Option<AttachmentKind> {
     let mime = mime_type
         .split(';')
         .next()
@@ -809,24 +1139,54 @@ fn detect_attachment_kind(
         .to_ascii_lowercase();
     let kind = files::study_kind(filename);
 
-    if mime == "application/pdf" || kind == Some(FileKind::Pdf) || bytes.starts_with(b"%PDF-") {
-        return Ok(AttachmentKind::Pdf);
-    }
-
-    if mime.starts_with("image/") || kind == Some(FileKind::Image) {
-        return Ok(AttachmentKind::Image);
-    }
-
-    if mime.starts_with("text/")
+    if mime == "application/pdf" || kind == Some(FileKind::Pdf) {
+        Some(AttachmentKind::Pdf)
+    } else if mime.starts_with("image/") || kind == Some(FileKind::Image) {
+        Some(AttachmentKind::Image)
+    } else if is_pptx(filename, mime_type) {
+        Some(AttachmentKind::Pptx)
+    } else if mime.starts_with("text/")
         || files::TEXT_MIME_ALIASES.contains(&mime.as_str())
         || kind == Some(FileKind::Text)
+        || is_docx(filename, mime_type)
     {
-        return Ok(AttachmentKind::Text);
+        Some(AttachmentKind::Text)
+    } else {
+        None
+    }
+}
+
+/// The kind of study material the first bytes declare. Text has no magic number.
+pub fn sniff_file_kind(head: &[u8]) -> Option<FileKind> {
+    if head.starts_with(b"%PDF-") {
+        Some(FileKind::Pdf)
+    } else if head.starts_with(b"PK\x03\x04") {
+        Some(FileKind::Docx)
+    } else {
+        files::sniff_image_mime(head).map(|_| FileKind::Image)
+    }
+}
+
+fn detect_attachment_kind(
+    filename: &str,
+    mime_type: &str,
+    bytes: &[u8],
+) -> Result<AttachmentKind, TutorError> {
+    let sniffed = sniff_file_kind(bytes);
+    if sniffed == Some(FileKind::Pdf) {
+        return Ok(AttachmentKind::Pdf);
+    }
+    if let Some(kind) = classify_attachment(filename, mime_type) {
+        return Ok(kind);
     }
 
     // Fallback: sniff clean UTF-8 without NUL bytes for generic octet-stream text files.
     if !bytes.contains(&0u8) && std::str::from_utf8(bytes).is_ok() {
         return Ok(AttachmentKind::Text);
+    }
+    // A photo that lost its name and type on the way here.
+    if sniffed == Some(FileKind::Image) {
+        return Ok(AttachmentKind::Image);
     }
 
     Err(TutorError::InvalidInput(format!(
@@ -835,14 +1195,11 @@ fn detect_attachment_kind(
 }
 
 fn truncate_utf8_with_notice(input: &str, max_bytes: usize) -> String {
-    if input.len() <= max_bytes {
+    let kept = truncate_utf8(input, max_bytes);
+    if kept.len() == input.len() {
         return input.to_string();
     }
-    let mut end = max_bytes;
-    while end > 0 && !input.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}\n\n[truncated at {} bytes]", &input[..end], end)
+    format!("{kept}\n\n[truncated at {} bytes]", kept.len())
 }
 
 #[cfg(test)]
@@ -996,6 +1353,13 @@ mod tests {
         stop_speaking();
     }
 
+    #[test]
+    fn dictation_refuses_in_an_unbundled_process_without_touching_permissions() {
+        assert!(!dictation_start(Some("en-US")));
+        assert!(!matches!(dictation_poll().state.as_str(), "starting" | "listening"));
+        dictation_stop();
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_imageio_png_normalizes_to_valid_jpeg() {
@@ -1024,6 +1388,8 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_pdfkit_extracts_single_page_pdf_text() {
+        let page = render_pdf_page(&make_minimal_pdf("Page image"), 1).expect("renders");
+        assert!(page.starts_with(&[0xFF, 0xD8, 0xFF]) && render_pdf_page(&page, 1).is_err());
         let phrase = "Didactum offline quantum wave mechanics chapter one notes for active study";
         let pdf = make_minimal_pdf(phrase);
         let processed = process_attachment("lecture.pdf", "application/pdf", &pdf)
@@ -1105,6 +1471,21 @@ mod tests {
     }
 
     #[test]
+    fn pptx_attachments_preserve_slide_pages_and_notes() {
+        let deck = crate::pptx::fixtures::pptx(true);
+        let (processed, pages) =
+            process_attachment_pages("Lecture.PPTX", "", &deck).expect("pptx attachment");
+        assert_eq!(processed.kind, AttachmentKind::Pptx);
+        assert_eq!(processed.mime_type, PPTX_MIME);
+        assert_eq!(processed.page_count, Some(3));
+        assert_eq!(pages.len(), 3);
+        assert!(pages[0].contains("ATP Synthesis") && pages[0].contains("net 2 ATP in glycolysis"));
+        let text = processed.extracted_text.expect("pptx text");
+        assert!(text.contains("--- Page 1 ---") && text.contains("--- Page 3 ---"), "{text}");
+        assert!(process_attachment("broken.pptx", PPTX_MIME, b"PK\x03\x04junk").is_err());
+    }
+
+    #[test]
     fn text_and_code_attachments_decode_cleanly() {
         let md = b"# Euler's Identity\n\n$e^{i\\pi} + 1 = 0$\n";
         let processed =
@@ -1117,5 +1498,16 @@ mod tests {
             Some("# Euler's Identity\n\n$e^{i\\pi} + 1 = 0$\n")
         );
         assert_eq!(processed.sha256.len(), 64);
+    }
+
+    #[test]
+    fn magic_bytes_name_study_material_and_nothing_else() {
+        assert_eq!(sniff_file_kind(b"%PDF-1.7\n"), Some(FileKind::Pdf));
+        assert_eq!(sniff_file_kind(b"PK\x03\x04\x14\x00"), Some(FileKind::Docx));
+        assert_eq!(sniff_file_kind(b"\x89PNG\r\n\x1a\n...."), Some(FileKind::Image));
+        assert_eq!(sniff_file_kind(&[0xFF, 0xD8, 0xFF, 0xE0]), Some(FileKind::Image));
+        assert_eq!(sniff_file_kind(b"\0\0\0\x18ftypheic\0\0\0\0"), Some(FileKind::Image));
+        assert_eq!(sniff_file_kind(b"\0\0\0\x18ftypisom\0\0\0\0"), None, "an mp4 is not a photo");
+        assert_eq!(sniff_file_kind(b"hello"), None);
     }
 }

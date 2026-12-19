@@ -234,3 +234,17 @@ describe('1-slot follow-up queue', () => {
     expect(call).not.toHaveBeenCalledWith('send_chat_message', expect.anything());
   });
 });
+
+describe('resync after dropped events', () => {
+  it('swaps a turn whose reply the backend already persisted for that reply', async () => {
+    chat.handleEvent(delta('text_delta', 'partial'));
+    await tick();
+    await nextFrame();
+    expect(chat.turn).toBeDefined();
+    const reply = [{ id: 'm', conversationId: 'c1', role: 'assistant', content: 'full', reasoning: null, toolCalls: [], attachments: [], createdAt: 0 }];
+    call.mockResolvedValue(reply);
+    await act(() => chat.resync());
+    expect(chat.turn).toBeUndefined();
+    expect(chat.messages).toEqual(reply);
+  });
+});

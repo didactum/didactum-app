@@ -398,6 +398,7 @@ describe('the learning-first shell', () => {
     expect(stage).not.toBeNull();
     expect(stage.classList.contains('live')).toBe(true);
 
+    await click(stage.querySelector<HTMLButtonElement>('.cast-sight-toggle')!);
     // Build Deck explicitly passes castDeckMode: true so non-English prompts trigger deck synthesis.
     const buildDeckBtn = button(/Build Deck/i, stage);
     expect(buildDeckBtn).toBeTruthy();
@@ -794,8 +795,13 @@ describe('the Studio menu', () => {
     await openTutor();
     const agy = buttons(root.querySelector('.studio-providers')!).find((b) => b.textContent === 'Antigravity')!;
     expect(agy.disabled).toBe(true);
-    expect(agy.title).toContain('Strict Offline Mode');
+    expect(agy.title).toContain('Offline Mode');
     expect(menu()!.textContent).toContain('Cloud tutors are off');
+    expect(menu()!.querySelector('[data-action="copy-mcp"]')).toBeNull();
+    const online = buttons(menu()!).find((b) => b.textContent === 'Go online')!;
+    expect(online).toBeDefined();
+    await act(async () => void online.click());
+    expect(call).toHaveBeenCalledWith('omlx_set_offline_mode', { offline: false });
     expect(menu()!.querySelector('.studio-efforts')).toBeNull();
   });
 

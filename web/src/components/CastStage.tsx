@@ -9,6 +9,7 @@ import {
   subscribeEvents,
 } from '../api';
 import { type MessageKey, t, tn, useLocale } from '../i18n';
+import { ReadAloud } from './ReadAloud';
 import type {
   CastPeer,
   CastSendStatus,
@@ -25,15 +26,17 @@ export interface CastStageProps {
   status: CastStatus;
   frameTick: number;
   tutorName: string;
+  focus?: boolean;
+  onToggleFocus?: () => void;
   onStop: () => void | Promise<void>;
   onClose?: () => void | Promise<void>;
   onToggleSight?: (enabled: boolean, intervalSecs?: number) => void;
   onAskAboutScreen: (prompt?: string) => void;
   onBuildDeck: () => void;
+  onOpenLesson?: (explainerId: string) => void;
   initialMode?: 'receive' | 'send';
 }
 
-const SIGHT_INTERVALS = [10, 15, 30] as const;
 
 function formatFreshnessAge(analyzedAtSec: number, nowSec: number): string {
   const diff = Math.max(0, nowSec - analyzedAtSec);
@@ -49,14 +52,14 @@ function verdictLabel(verdict: SightVerdict): string {
 
 export function CastStage(props: CastStageProps) {
   useLocale();
-  const { status, frameTick, onStop } = props;
+  const { status, frameTick, onStop, onClose } = props;
   const [mode, setMode] = useState<'receive' | 'send'>(props.initialMode ?? 'receive');
   const [snapshots, setSnapshots] = useState<CastSnapshot[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedBeat, setSelectedBeat] = useState<SightBeat | null>(null);
   const [copied, setCopied] = useState(false);
-  const [showQrPin, setShowQrPin] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const [sightOpen, setSightOpen] = useState(false);
   const [sight, setSight] = useState<CastSightState | null>(null);
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
 
@@ -418,6 +421,11 @@ export function CastStage(props: CastStageProps) {
 
   const handleCloseStage = useCallback(async () => {
     if (stoppingRef.current) return;
+    if (onClose) {
+      clearCanvas();
+      await onClose();
+      return;
+    }
     stoppingRef.current = true;
     setStopping(true);
     clearCanvas();
@@ -430,7 +438,7 @@ export function CastStage(props: CastStageProps) {
       stoppingRef.current = false;
       setStopping(false);
     }
-  }, [isSending, onStop, clearCanvas]);
+  }, [onClose, isSending, onStop, clearCanvas]);
 
   const cancelPin = useCallback(() => {
     setPendingTarget(null);
@@ -497,10 +505,9 @@ export function CastStage(props: CastStageProps) {
     props.onAskAboutScreen(t('cast.askMomentPrompt', { seq, observation }));
   };
 
-  const handleCopyUrl = async () => {
-    if (!status.url) return;
+  const handleCopyUrl = async (url: string) => {
     try {
-      await navigator.clipboard.writeText(status.url);
+      await navigator.clipboard.writeText(url);
       setCopied(true);
       notify(t('cast.urlCopied'));
       if (copiedTimerRef.current !== null) clearTimeout(copiedTimerRef.current);
@@ -639,6 +646,14 @@ export function CastStage(props: CastStageProps) {
               <span>{stopping ? t('cast.stopping') : t('cast.stopCasting')}</span>
             </button>
           )}
+          {props.onToggleFocus && (
+            <IconButton
+              icon={props.focus ? 'unfocus' : 'focus'}
+              label={props.focus ? t('stage.leaveFocus') : t('stage.focus')}
+              pressed={Boolean(props.focus)}
+              onClick={props.onToggleFocus}
+            />
+          )}
           <IconButton
             icon="close"
             label={t('cast.closeStage')}
@@ -716,7 +731,7 @@ export function CastStage(props: CastStageProps) {
                       class="link cast-privacy-link"
                       onClick={() => void call('open_privacy_settings', { pane: 'local_network' }).catch(() => {})}
                     >
-                      Local Network Settings
+                      {t('cast.openLocalNetwork')}
                     </button>
                   </div>
                 )}
@@ -822,7 +837,7 @@ export function CastStage(props: CastStageProps) {
                             }).catch(() => {})
                           }
                         >
-                          {needsScreenRec ? 'Open Screen Recording Settings' : 'Open Local Network Settings'}
+                          {needsScreenRec ? t('cast.openScreenRecording') : t('cast.openLocalNetwork')}
                         </button>
                       )}
                     </div>
@@ -874,6 +889,27 @@ export function CastStage(props: CastStageProps) {
               data-live-frame-url={liveFrameBaseUrl}
             />
           </div>
+        ) : status.study ? (
+          <div class="cast-pair-card">
+            <button type="button" class="button ghost cast-target-badge cast-back" onClick={() => props.onOpenLesson?.(status.study!.explainerId)}>
+              <Icon name="chevron" size={16} />
+              <h2 dir="auto">{status.study.title}</h2>
+            </button>
+            <div
+              class="cast-qr-large"
+              // Safe: deterministic inline SVG generated locally by src-tauri/src/cast.rs.
+              dangerouslySetInnerHTML={{ __html: status.study.qrSvg }}
+            />
+            <button type="button" class="cast-url-button" title={status.study.url} onClick={() => void handleCopyUrl(status.study!.url)}>
+              <code dir="ltr" class="ellipsis">
+                {status.study.url.replace(/^https?:\/\//, '')}
+              </code>
+              <span class="cast-url-copy-label">
+                <Icon name={copied ? 'check' : 'copy'} size={13} />
+                <span>{t('cast.copyUrl')}</span>
+              </span>
+            </button>
+          </div>
         ) : (
           <div class="cast-pair-card">
             <div class="cast-target-badge">
@@ -895,7 +931,7 @@ export function CastStage(props: CastStageProps) {
                     type="button"
                     class="cast-url-button"
                     title={status.url}
-                    onClick={() => void handleCopyUrl()}
+                    onClick={() => void handleCopyUrl(status.url!)}
                   >
                     <code dir="ltr" class="ellipsis">
                       {shortUrl}
@@ -907,31 +943,18 @@ export function CastStage(props: CastStageProps) {
                   </button>
                 )}
                 {hasQrOrPin && (
-                  <div class="cast-qr-collapse">
-                    <button
-                      type="button"
-                      class="cast-qr-toggle"
-                      aria-expanded={showQrPin}
-                      onClick={() => setShowQrPin((open) => !open)}
-                    >
-                      <span>{showQrPin ? t('cast.hideQr') : t('cast.showQr')}</span>
-                      <Icon name={showQrPin ? 'down' : 'chevron'} size={13} />
-                    </button>
-                    {showQrPin && (
-                      <div class="cast-qr-drawer">
-                        {status.qrSvg && (
-                          <div
-                            class="cast-qr-large"
-                            // Safe: deterministic inline SVG generated locally by src-tauri/src/cast.rs.
-                            dangerouslySetInnerHTML={{ __html: status.qrSvg }}
-                          />
-                        )}
-                        {status.pin && (
-                          <div class="cast-pin-box">
-                            <span>{t('cast.pin')}</span>
-                            <strong dir="ltr">{status.pin}</strong>
-                          </div>
-                        )}
+                  <div class="cast-qr-drawer">
+                    {status.qrSvg && (
+                      <div
+                        class="cast-qr-large"
+                        // Safe: deterministic inline SVG generated locally by src-tauri/src/cast.rs.
+                        dangerouslySetInnerHTML={{ __html: status.qrSvg }}
+                      />
+                    )}
+                    {status.pin && (
+                      <div class="cast-pin-box">
+                        <span>{t('cast.pin')}</span>
+                        <strong dir="ltr">{status.pin}</strong>
                       </div>
                     )}
                   </div>
@@ -947,142 +970,156 @@ export function CastStage(props: CastStageProps) {
           class={`cast-sight-card ${isAnalyzing ? 'analyzing' : ''}`}
           aria-label={t('cast.sightCoach')}
         >
-          <div class="cast-sight-head">
-            <span class={`cast-sight-badge ${statusBadgeClass}`}>
-              <span class="cast-sight-dot" />
-              <span>{statusBadgeText}</span>
-            </span>
-            <div class="cast-sight-controls">
-              <button
-                type="button"
-                class="button small ghost"
-                onClick={() => void handleToggleSightPause()}
-              >
-                {sightStatus === 'paused' ? t('cast.sightResume') : t('cast.sightPause')}
-              </button>
-              <button
-                type="button"
-                class="button small ghost"
-                disabled={isAnalyzing}
-                onClick={() => void handleCheckNow()}
-              >
-                {t('cast.sightCheckNow')}
-              </button>
-              {props.onToggleSight && (
-                <span class="cast-sight-intervals" role="group" aria-label={t('cast.intervalLabel')}>
-                  {SIGHT_INTERVALS.map((secs) => (
-                    <button
-                      key={secs}
-                      type="button"
-                      aria-pressed={status.captureIntervalSecs === secs}
-                      onClick={() => props.onToggleSight?.(true, secs)}
-                    >
-                      {secs}s
-                    </button>
-                  ))}
+          <div class="cast-sight-strip">
+            <button
+              type="button"
+              class="cast-sight-toggle"
+              aria-expanded={sightOpen}
+              onClick={() => setSightOpen((open) => !open)}
+            >
+              <Icon name="chevron" size={12} />
+              <span class={`cast-sight-badge ${statusBadgeClass}`}>
+                <span class="cast-sight-dot" />
+                <span>{statusBadgeText}</span>
+              </span>
+              {!sightOpen && feedback && (
+                <>
+                  <span class={`cast-sight-verdict ${feedback.verdict}`}>{verdictLabel(feedback.verdict)}</span>
+                  <span class="cast-sight-peek ellipsis" dir="auto">
+                    {feedback.headline}
+                  </span>
+                </>
+              )}
+              {!sightOpen && !feedback && sight?.error && (
+                <span class="cast-sight-peek ellipsis" dir="auto">
+                  {sight.error}
                 </span>
               )}
-            </div>
-          </div>
-
-          {feedback && (
-            <div class="cast-sight-body">
-              <div class="cast-sight-meta">
-                <span class={`cast-sight-verdict ${feedback.verdict}`}>
-                  {verdictLabel(feedback.verdict)}
-                </span>
-                {feedback.topic && <span class="cast-sight-topic">{feedback.topic}</span>}
-              </div>
-              <h3 class="cast-sight-headline" dir="auto">
-                {feedback.headline}
-              </h3>
-              <p class="cast-sight-feedback" dir="auto">
-                {feedback.feedback}
-              </p>
-              <div class="cast-sight-chips">
+            </button>
+            {sightOpen && (
+              <div class="cast-sight-controls">
                 <button
                   type="button"
-                  class="button small primary"
-                  onClick={() =>
-                    props.onAskAboutScreen(
-                      feedback.wrongBelief
-                        ? t('cast.askMisconceptionPrompt', { belief: feedback.wrongBelief })
-                        : (feedback.suggestedPrompt ?? t('cast.askPrompt')),
-                    )
-                  }
+                  class="button small ghost"
+                  onClick={() => void handleToggleSightPause()}
                 >
-                  <Icon name="spark" size={13} />
-                  <span>{t('cast.askTutor', { tutor: props.tutorName })}</span>
+                  {sightStatus === 'paused' ? t('cast.sightResume') : t('cast.sightPause')}
                 </button>
-                <button type="button" class="button small" onClick={props.onBuildDeck}>
-                  <Icon name="lesson" size={13} />
-                  <span>{t('cast.buildDeckShort')}</span>
+                <button
+                  type="button"
+                  class="button small ghost"
+                  disabled={isAnalyzing}
+                  onClick={() => void handleCheckNow()}
+                >
+                  {t('cast.sightCheckNow')}
                 </button>
               </div>
-            </div>
-          )}
+            )}
+          </div>
 
-          {!feedback && sight?.error && (
-            <p class="cast-sight-error" dir="auto">
-              {sight.error}
-            </p>
-          )}
-
-          {latestUtterance && (
-            <div class="cast-voice-strip" role="status" aria-live="polite">
-              <Icon name="mic" size={12} />
-              <strong>{t('cast.voiceHeard')}:</strong>
-              <span class="ellipsis" dir="auto">
-                “{latestUtterance.text}”
-              </span>
-            </div>
-          )}
-
-          {timeline.length > 0 && (
-            <div class="cast-moment-wrap">
-              <span class="cast-moment-label">
-                {t('cast.momentTimeline', { count: timeline.length })}
-              </span>
-              <div class="cast-moment-chips" role="list">
-                {[...timeline].reverse().map((beat) => {
-                  const snapMatch =
-                    (beat.snapshotId
-                      ? snapshots.find((s) => s.id === beat.snapshotId)
-                      : undefined) ?? snapshots.find((s) => s.seq === beat.seq);
-                  const active = Boolean(
-                    (snapMatch && selectedId === snapMatch.id) ||
-                      (!snapMatch && selectedBeat?.seq === beat.seq),
-                  );
-                  return (
-                    <button
-                      key={`${beat.seq}-${beat.capturedAt}`}
-                      type="button"
-                      role="listitem"
-                      class={`cast-moment-chip ${active ? 'active' : ''}`}
-                      onClick={() => handleSelectMoment(beat)}
-                      title={beat.observation}
-                    >
-                      <span class={`cast-moment-dot ${beat.verdict}`} />
-                      <span class="cast-sight-timeline-seq">#{beat.seq}</span>
-                      <span class="cast-moment-text" dir="auto">
-                        {beat.observation}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-              {selectedBeat && !selectedSnap && (
-                <div class="cast-moment-actions">
+          {sightOpen && (
+            <div class="cast-sight-panel">
+            {feedback && (
+              <div class="cast-sight-body">
+                <div class="cast-sight-meta">
+                  <span class={`cast-sight-verdict ${feedback.verdict}`}>
+                    {verdictLabel(feedback.verdict)}
+                  </span>
+                  {feedback.topic && <span class="cast-sight-topic">{feedback.topic}</span>}
+                </div>
+                <h3 class="cast-sight-headline" dir="auto">
+                  {feedback.headline}
+                </h3>
+                <p class="cast-sight-feedback" dir="auto">
+                  {feedback.feedback}
+                </p>
+                <div class="cast-sight-chips">
                   <button
                     type="button"
                     class="button small primary"
-                    onClick={() => handleAskSelectedMoment(null, selectedBeat)}
+                    onClick={() =>
+                      props.onAskAboutScreen(
+                        feedback.wrongBelief
+                          ? t('cast.askMisconceptionPrompt', { belief: feedback.wrongBelief })
+                          : (feedback.suggestedPrompt ?? t('cast.askPrompt')),
+                      )
+                    }
                   >
-                    <Icon name="spark" size={12} />
-                    <span>{t('cast.askMoment', { tutor: props.tutorName })}</span>
+                    <Icon name="spark" size={13} />
+                    <span>{t('cast.askTutor', { tutor: props.tutorName })}</span>
                   </button>
+                  <button type="button" class="button small" onClick={props.onBuildDeck}>
+                    <Icon name="lesson" size={13} />
+                    <span>{t('cast.buildDeckShort')}</span>
+                  </button>
+                  <ReadAloud class="button small ghost" text={`${feedback.headline}. ${feedback.feedback}`} />
                 </div>
-              )}
+              </div>
+            )}
+
+            {!feedback && sight?.error && (
+              <p class="cast-sight-error" dir="auto">
+                {sight.error}
+              </p>
+            )}
+
+            {latestUtterance && (
+              <div class="cast-voice-strip" role="status" aria-live="polite">
+                <Icon name="mic" size={12} />
+                <strong>{t('cast.voiceHeard')}:</strong>
+                <span class="ellipsis" dir="auto">
+                  “{latestUtterance.text}”
+                </span>
+              </div>
+            )}
+
+            {timeline.length > 0 && (
+              <div class="cast-moment-wrap">
+                <span class="cast-moment-label">
+                  {t('cast.momentTimeline', { count: timeline.length })}
+                </span>
+                <div class="cast-moment-chips" role="list">
+                  {[...timeline].reverse().map((beat) => {
+                    const snapMatch =
+                      (beat.snapshotId
+                        ? snapshots.find((s) => s.id === beat.snapshotId)
+                        : undefined) ?? snapshots.find((s) => s.seq === beat.seq);
+                    const active = Boolean(
+                      (snapMatch && selectedId === snapMatch.id) ||
+                        (!snapMatch && selectedBeat?.seq === beat.seq),
+                    );
+                    return (
+                      <button
+                        key={`${beat.seq}-${beat.capturedAt}`}
+                        type="button"
+                        role="listitem"
+                        class={`cast-moment-chip ${active ? 'active' : ''}`}
+                        onClick={() => handleSelectMoment(beat)}
+                        title={beat.observation}
+                      >
+                        <span class={`cast-moment-dot ${beat.verdict}`} />
+                        <span class="cast-sight-timeline-seq">#{beat.seq}</span>
+                        <span class="cast-moment-text" dir="auto">
+                          {beat.observation}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+                {selectedBeat && !selectedSnap && (
+                  <div class="cast-moment-actions">
+                    <button
+                      type="button"
+                      class="button small primary"
+                      onClick={() => handleAskSelectedMoment(null, selectedBeat)}
+                    >
+                      <Icon name="spark" size={12} />
+                      <span>{t('cast.askMoment', { tutor: props.tutorName })}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
             </div>
           )}
         </section>

@@ -1,12 +1,13 @@
 //! Everything Didactum needs to run Inkling locally through oMLX: hardware probe,
 //! model catalog, installer, process supervisor and model downloads.
 
+pub mod bundle;
 pub mod catalog;
 pub mod discover;
 mod download;
 pub mod error;
 pub mod hardware;
-mod http;
+pub mod http;
 pub mod installer;
 mod process;
 pub mod remote;

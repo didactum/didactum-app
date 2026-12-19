@@ -2,7 +2,18 @@
 // `engines_status` that adds the Claude Code CLI. The Studio menu reads only this shape.
 
 import { call } from '../api';
-import type { AgyEffort, AgyStatus, ModelCatalogItem, OmlxStatus, Settings } from '../types';
+import type {
+  AgyEffort,
+  AgyStatus,
+  AirDropArrival,
+  AppInfo,
+  CastStatus,
+  Conversation,
+  ModelCatalogItem,
+  OmlxStatus,
+  Settings,
+  Subject,
+} from '../types';
 import { aiStatus, tutorDisplayName, type AiState } from './format';
 
 export type Provider = 'omlx' | 'agy' | 'claude';
@@ -160,6 +171,32 @@ let unified = false;
 export const detectUnified = (settings: Partial<Settings> | Record<string, unknown> | null | undefined): boolean =>
   (unified = Boolean(settings && ('claudeModel' in settings || 'claudeEffort' in settings)));
 
+/** The launch snapshot: everything the Studio renders from, in one reply. */
+export interface Bootstrap extends AppInfo {
+  settings: Settings;
+  subjects: Subject[];
+  conversations: Conversation[];
+  /** Which of the asked-for lesson slugs are in the library. */
+  foundSlugs: string[];
+  /** The oMLX probe was still running; ask `omlx_status` for the answer. */
+  omlxPending: boolean;
+  /** Null while CLI discovery is still running. */
+  engines: Record<string, unknown> | null;
+  castStatus: CastStatus;
+  pendingArrivals?: AirDropArrival[];
+}
+
+/** Null when the app underneath predates the snapshot (a live web update) or it failed. */
+export async function loadBootstrap(probeSlugs: string[]): Promise<Bootstrap | null> {
+  try {
+    const info = await call<Partial<Bootstrap> | null>('get_app_info', { probeSlugs });
+    return info?.settings && info.subjects ? (info as Bootstrap) : null;
+  } catch {
+    // Each part is then asked for alone, and reports its own failure.
+    return null;
+  }
+}
+
 export async function fetchEngines(): Promise<Engines | null> {
   if (unified) return normalizeEngines(await call<unknown>('engines_status'));
   return normalizeEngines(await call<unknown>('agy_status'));
@@ -232,6 +269,30 @@ export async function activateLocalModel(opts: {
     opts.onEngines?.(nextEngines);
   }
   return { targetId, status: nextStatus ?? null };
+}
+
+/** The catalog model matched to this Mac, or null when none is (the full drawer then decides). */
+export function hardwareModel(models: ModelCatalogItem[] | null | undefined): ModelCatalogItem | null {
+  const matched = (Array.isArray(models) ? models : []).filter((m) => m.recommendedForHost);
+  return matched.find((m) => m.installed) ?? matched[0] ?? null;
+}
+
+/** One tap: install oMLX, fetch and activate the Mac's model, start the server. */
+export async function provisionTutor(opts: {
+  model: ModelCatalogItem;
+  installed: boolean;
+  engines?: Engines | null;
+  onOmlx?: (next: OmlxStatus) => void;
+  onEngines?: (next: Engines) => void;
+}): Promise<OmlxStatus> {
+  if (!opts.installed) {
+    const installed = await call<OmlxStatus>('omlx_install');
+    opts.onOmlx?.(installed);
+  }
+  await activateLocalModel({ modelId: opts.model.id, model: opts.model, engines: opts.engines, onOmlx: opts.onOmlx, onEngines: opts.onEngines });
+  const started = await call<OmlxStatus>('omlx_start');
+  opts.onOmlx?.(started);
+  return started;
 }
 
 /** The selected CLI model's clean name (`Gemini 4 Neon`, `Claude Sonnet`). */

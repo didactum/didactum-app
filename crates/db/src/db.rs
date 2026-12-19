@@ -1,17 +1,18 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use protocol::validation::slugify;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 
 use crate::error::DbError;
+use crate::recall;
 
 const INIT_SQL: &str = include_str!("../migrations/001_init.sql");
 const TELEMETRY_QUEUE_SQL: &str = include_str!("../migrations/002_telemetry_queue.sql");
 const SYLLABUS_SQL: &str = include_str!("../migrations/003_syllabus.sql");
 const TELEMETRY_DIAGNOSTICS_SQL: &str = include_str!("../migrations/004_telemetry_diagnostics.sql");
 const MISCONCEPTIONS_SQL: &str = include_str!("../migrations/005_misconceptions.sql");
+const ATTACHMENT_SOURCE_APP_SQL: &str = include_str!("../migrations/006_attachment_source_app.sql");
 
 /// Thread-safe handle to Didactum's local SQLite + FTS5 knowledge database.
 ///
@@ -56,6 +57,21 @@ impl DidactumDb {
         })
     }
 
+    /// Opens an existing database strictly read-only: no migration, no WAL switch, no writes.
+    /// For out-of-process readers such as the MCP bridge while the app is closed.
+    pub fn open_read_only(path: &Path) -> Result<Self, DbError> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )?;
+        configure_reader(&conn)?;
+        let shared = Arc::new(Mutex::new(conn));
+        Ok(Self {
+            writer: Arc::clone(&shared),
+            reader: shared,
+        })
+    }
+
     /// Opens an isolated in-memory SQLite database with the full schema and FTS5 tables.
     pub fn open_in_memory() -> Result<Self, DbError> {
         let conn = Connection::open_in_memory()?;
@@ -63,6 +79,7 @@ impl DidactumDb {
             "PRAGMA foreign_keys = ON;\n\
              PRAGMA busy_timeout = 5000;",
         )?;
+        recall::register(&conn)?;
         apply_migrations(&conn)?;
 
         let shared = Arc::new(Mutex::new(conn));
@@ -121,6 +138,7 @@ fn configure_writer(conn: &Connection) -> Result<(), DbError> {
          PRAGMA foreign_keys = ON;\n\
          PRAGMA busy_timeout = 5000;",
     )?;
+    recall::register(conn)?;
     Ok(())
 }
 
@@ -130,6 +148,7 @@ fn configure_reader(conn: &Connection) -> Result<(), DbError> {
          PRAGMA busy_timeout = 5000;\n\
          PRAGMA query_only = ON;",
     )?;
+    recall::register(conn)?;
     Ok(())
 }
 
@@ -137,7 +156,14 @@ fn configure_reader(conn: &Connection) -> Result<(), DbError> {
 /// commit together, so a crash or a failed statement leaves the previous version whole. A newer
 /// schema is left alone: the updater may roll back to an older build.
 fn apply_migrations(conn: &Connection) -> Result<(), DbError> {
-    let steps = [INIT_SQL, TELEMETRY_QUEUE_SQL, SYLLABUS_SQL, TELEMETRY_DIAGNOSTICS_SQL, MISCONCEPTIONS_SQL];
+    let steps = [
+        INIT_SQL,
+        TELEMETRY_QUEUE_SQL,
+        SYLLABUS_SQL,
+        TELEMETRY_DIAGNOSTICS_SQL,
+        MISCONCEPTIONS_SQL,
+        ATTACHMENT_SOURCE_APP_SQL,
+    ];
     for (version, sql) in (1_i64..).zip(steps) {
         if user_version(conn)? >= version {
             continue;
@@ -160,11 +186,35 @@ fn user_version(conn: &Connection) -> Result<i64, DbError> {
     Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
 }
 
-pub(crate) fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+pub(crate) use protocol::clock::{now_secs, stamp_after};
+
+/// The latest stamp already on an explainer row: a write to it never lands before this.
+pub(crate) fn explainer_floor(conn: &Connection, explainer_id: &str) -> Result<i64, DbError> {
+    Ok(conn.query_row(
+        "SELECT MAX(updated_at, COALESCE(last_studied_at, 0)) FROM explainers WHERE id = ?1",
+        params![explainer_id],
+        |row| row.get(0),
+    )?)
+}
+
+/// Stamp for a write to an explainer row.
+pub(crate) fn stamp_explainer(conn: &Connection, explainer_id: &str) -> Result<i64, DbError> {
+    Ok(stamp_after(now_secs(), explainer_floor(conn, explainer_id)?))
+}
+
+/// Stamp for a write to a flashcard and its explainer: past both rows' last stamps.
+pub(crate) fn stamp_card(conn: &Connection, card_id: &str) -> Result<i64, DbError> {
+    let floor: Option<i64> = conn
+        .query_row(
+            "SELECT MAX(f.updated_at, COALESCE(f.last_reviewed_at, 0),
+                        e.updated_at, COALESCE(e.last_studied_at, 0))
+             FROM flashcards f JOIN explainers e ON e.id = f.explainer_id
+             WHERE f.id = ?1",
+            params![card_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(stamp_after(now_secs(), floor.unwrap_or(0)))
 }
 
 pub(crate) fn new_id() -> String {

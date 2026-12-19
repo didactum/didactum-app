@@ -19,6 +19,7 @@
 //! Strict Offline Mode allows a folder on disk and loopback servers, and nothing that
 //! would leave the machine.
 
+use protocol::version::plist_string;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -30,8 +31,6 @@ use std::time::Duration;
 use base64::Engine as _;
 use protocol::{ApiError, ErrorCode};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use tokio::process::Command;
 
 use crate::hot_update::{HotBundleManager, StagedHotBundle};
 
@@ -529,50 +528,7 @@ pub fn verify_manifest(
 
 /* ---------------- versions ---------------- */
 
-/// SemVer 2.0 precedence, tolerating a `v` prefix and a missing patch number.
-pub fn compare_versions(a: &str, b: &str) -> Ordering {
-    fn parse(raw: &str) -> Option<(Vec<u64>, Vec<&str>)> {
-        let raw = raw.trim().trim_start_matches(['v', 'V']);
-        let raw = raw.split('+').next()?;
-        let (core, pre) = raw.split_once('-').map_or((raw, None), |(c, p)| (c, Some(p)));
-        let core = core.split('.').map(|p| p.parse().ok()).collect::<Option<Vec<u64>>>()?;
-        Some((core, pre.map(|p| p.split('.').collect()).unwrap_or_default()))
-    }
-    fn identifier(a: &str, b: &str) -> Ordering {
-        let numeric = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
-        match (numeric(a), numeric(b)) {
-            (true, true) => {
-                let (a, b) = (a.trim_start_matches('0'), b.trim_start_matches('0'));
-                a.len().cmp(&b.len()).then_with(|| a.cmp(b))
-            }
-            (true, false) => Ordering::Less,
-            (false, true) => Ordering::Greater,
-            (false, false) => a.cmp(b),
-        }
-    }
-    let (Some((core_a, pre_a)), Some((core_b, pre_b))) = (parse(a), parse(b)) else {
-        return a.cmp(b);
-    };
-    for i in 0..core_a.len().max(core_b.len()) {
-        let at = |core: &[u64]| core.get(i).copied().unwrap_or(0);
-        match at(&core_a).cmp(&at(&core_b)) {
-            Ordering::Equal => {}
-            other => return other,
-        }
-    }
-    match (pre_a.is_empty(), pre_b.is_empty()) {
-        (true, true) => Ordering::Equal,
-        // A release outranks its own prereleases.
-        (true, false) => Ordering::Greater,
-        (false, true) => Ordering::Less,
-        (false, false) => pre_a
-            .iter()
-            .zip(&pre_b)
-            .map(|(x, y)| identifier(x, y))
-            .find(|o| *o != Ordering::Equal)
-            .unwrap_or_else(|| pre_a.len().cmp(&pre_b.len())),
-    }
-}
+pub use protocol::version::compare_versions;
 
 /* ---------------- when to swap ---------------- */
 
@@ -1110,6 +1066,32 @@ fn integrity(message: String) -> ApiError {
     ApiError::new(ErrorCode::Conflict, message)
 }
 
+/// Remove the staging folders beside `app` that earlier updates left behind.
+fn prune_staging(app: &Path) {
+    let Some((parent, name)) = app.parent().zip(app.file_name().and_then(OsStr::to_str)) else {
+        return;
+    };
+    let prefix = format!(".{name}.new-");
+    for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            if let Err(error) = std::fs::remove_dir_all(entry.path()) {
+                tracing::warn!(%error, "could not clear an old staged build");
+            }
+        }
+    }
+}
+
+/// Keep `latest` and remove every other downloaded installer in `folder`.
+fn prune_installers(folder: &Path, latest: &Path) {
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("Didactum-") && name.ends_with("-Installer.dmg") && entry.path() != latest {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Fetch, verify and unpack `manifest` beside `app`. Nothing outside the staging
 /// folder changes, and a failure removes the staging folder.
 pub async fn stage(
@@ -1133,6 +1115,7 @@ pub async fn stage(
         return Err(ApiError::bad_request("invalid version in update manifest"));
     }
     let staging = parent.join(format!(".{app_name}.new-{version}"));
+    prune_staging(app);
     remove_dir(&staging).await?;
     tokio::fs::create_dir_all(&staging)
         .await
@@ -1185,20 +1168,16 @@ async fn stage_into(
     tokio::fs::create_dir_all(&unpacked)
         .await
         .map_err(|e| ApiError::internal(format!("cannot unpack: {e}")))?;
-    run(
+    omlx::bundle::run_bounded(
         &tools.tar,
         &["-xzf".as_ref(), archive.as_os_str(), "-C".as_ref(), unpacked.as_os_str()],
+        TOOL_TIMEOUT,
     )
     .await?;
     let _ = tokio::fs::remove_file(&archive).await;
     let staged_app = single_app(&unpacked)?;
 
-    if let Err(error) = run(
-        &tools.xattr,
-        &["-dr".as_ref(), "com.apple.quarantine".as_ref(), staged_app.as_os_str()],
-    )
-    .await
-    {
+    if let Err(error) = omlx::bundle::clear_quarantine(&tools.xattr, &staged_app).await {
         tracing::debug!(%error, "no quarantine attribute to clear");
     }
     verify_code_signature(&staged_app, tools, trust).await?;
@@ -1263,10 +1242,10 @@ pub async fn verify_code_signature(app: &Path, tools: &Tools, trust: &Trust) -> 
         args.extend::<[&OsStr; 2]>(["-R".as_ref(), requirement.as_ref()]);
     }
     args.push(app.as_os_str());
-    run(&tools.codesign, &args)
+    omlx::bundle::run_bounded(&tools.codesign, &args, TOOL_TIMEOUT)
         .await
         .map(|_| ())
-        .map_err(|e| integrity(format!("the update's code signature does not verify: {}", e.message)))
+        .map_err(|e| integrity(format!("the update's code signature does not verify: {e}")))
 }
 
 /// When the app cannot be swapped in place, fetch the release's disk image instead and
@@ -1294,6 +1273,7 @@ async fn fetch_installer(
     let installer = folder.join(format!("Didactum-{version}-Installer.dmg"));
     let matches = |digest: &str| digest.eq_ignore_ascii_case(expected);
     if sha256_file(&installer).await.is_ok_and(|(digest, _)| matches(&digest)) {
+        prune_installers(folder, &installer);
         return Ok(installer);
     }
     match resolve_relative(&source.manifest, url)? {
@@ -1312,6 +1292,7 @@ async fn fetch_installer(
         let _ = tokio::fs::remove_file(&installer).await;
         return Err(integrity("the disk image does not match its published SHA-256".into()));
     }
+    prune_installers(folder, &installer);
     Ok(installer)
 }
 
@@ -1332,46 +1313,28 @@ fn single_app(dir: &Path) -> Result<PathBuf, ApiError> {
 }
 
 async fn sha256_file(path: &Path) -> Result<(String, u64), ApiError> {
-    use tokio::io::AsyncReadExt;
-    let mut file = tokio::fs::File::open(path)
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || protocol::sha256::sha256_file(&path))
         .await
-        .map_err(|e| ApiError::internal(format!("cannot read the update archive: {e}")))?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; 1 << 20];
-    let mut size = 0u64;
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .await
-            .map_err(|e| ApiError::internal(format!("cannot read the update archive: {e}")))?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-        size += read as u64;
-    }
-    Ok((hex::encode(hasher.finalize()), size))
+        .map_err(|e| ApiError::internal(format!("cannot read the update archive: {e}")))?
+        .map_err(|e| ApiError::internal(format!("cannot read the update archive: {e}")))
 }
+
+const TOOL_TIMEOUT: Duration = Duration::from_secs(600);
 
 async fn read_info_plist(path: &Path, tools: &Tools) -> Result<String, ApiError> {
     let bytes = tokio::fs::read(path)
         .await
         .map_err(|_| integrity("the update has no Contents/Info.plist".into()))?;
     if bytes.starts_with(b"bplist") {
-        return run(
+        return Ok(omlx::bundle::run_bounded(
             &tools.plutil,
             &["-convert".as_ref(), "xml1".as_ref(), "-o".as_ref(), "-".as_ref(), path.as_os_str()],
+            TOOL_TIMEOUT,
         )
-        .await;
+        .await?);
     }
     String::from_utf8(bytes).map_err(|_| integrity("the update's Info.plist is unreadable".into()))
-}
-
-fn plist_string(plist: &str, key: &str) -> Option<String> {
-    let (_, after) = plist.split_once(&format!("<key>{key}</key>"))?;
-    let value = after.trim_start().strip_prefix("<string>")?.split_once("</string>")?.0;
-    let value = value.trim();
-    (!value.is_empty()).then(|| value.to_string())
 }
 
 async fn remove_dir(path: &Path) -> Result<(), ApiError> {
@@ -1380,32 +1343,6 @@ async fn remove_dir(path: &Path) -> Result<(), ApiError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(ApiError::internal(format!("cannot clear {}: {e}", path.display()))),
     }
-}
-
-async fn run(program: &Path, args: &[&OsStr]) -> Result<String, ApiError> {
-    let name = program.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    let output = tokio::time::timeout(
-        Duration::from_secs(600),
-        Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .map_err(|_| ApiError::unavailable(format!("{name} timed out")))?
-    .map_err(|e| ApiError::internal(format!("cannot run {name}: {e}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(ApiError::unavailable(format!(
-            "{name} failed ({}): {}",
-            output.status,
-            stderr.trim().lines().last().unwrap_or("")
-        )));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /* ---------------- apply ---------------- */
@@ -1423,46 +1360,7 @@ pub fn failed_path(app: &Path) -> PathBuf {
     app.with_file_name(format!(".{name}.failed"))
 }
 
-/// Move `app` aside to `prev` and `staged` into its place. Both renames stay on one
-/// volume, so each is atomic; if the second fails the first is undone.
-pub fn swap_in(staged: &Path, app: &Path, prev: &Path) -> std::io::Result<()> {
-    if let Some(stale) = swap_in_fast(staged, app, prev)? {
-        remove_stale(&stale)?;
-    }
-    Ok(())
-}
-
-/// [`swap_in`] with nothing but renames on the critical path: an older `prev` is
-/// renamed aside rather than deleted, and returned for the caller to remove when
-/// it has time (on quit, a detached `rm`).
-pub fn swap_in_fast(staged: &Path, app: &Path, prev: &Path) -> std::io::Result<Option<PathBuf>> {
-    let stale = prev.with_file_name(format!(
-        "{}.stale-{}",
-        prev.file_name().and_then(OsStr::to_str).unwrap_or(".Didactum.app.prev"),
-        uuid::Uuid::new_v4().simple()
-    ));
-    let stale = match std::fs::rename(prev, &stale) {
-        Ok(()) => Some(stale),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e),
-    };
-    std::fs::rename(app, prev)?;
-    if let Err(error) = std::fs::rename(staged, app) {
-        std::fs::rename(prev, app)?;
-        if let Some(stale) = &stale {
-            let _ = std::fs::rename(stale, prev);
-        }
-        return Err(error);
-    }
-    Ok(stale)
-}
-
-fn remove_stale(path: &Path) -> std::io::Result<()> {
-    match std::fs::remove_dir_all(path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
-}
+pub use omlx::bundle::{swap_bundle as swap_in, swap_bundle_fast as swap_in_fast};
 
 /// Remove `path` in a detached process so an exiting app does not wait for it.
 pub fn remove_in_background(path: &Path) {
@@ -1477,7 +1375,7 @@ pub fn remove_in_background(path: &Path) {
         .spawn()
     {
         tracing::warn!(%error, "could not clear the previous build");
-        let _ = remove_stale(path);
+        let _ = std::fs::remove_dir_all(path);
     }
 }
 
@@ -1948,6 +1846,10 @@ impl Updater {
             .check_locked(setting, offline, current_native_version)
             .await?
         else {
+            // Nothing is staged or on offer: an earlier attempt's folder is dead weight.
+            if let Ok(app) = locate_app(exe) {
+                prune_staging(&app);
+            }
             return Ok(None);
         };
 
@@ -2127,7 +2029,7 @@ mod tests {
             .unwrap();
         assert!(status.success());
         let bytes = std::fs::read(&archive).unwrap();
-        let sha = hex::encode(Sha256::digest(&bytes));
+        let sha = protocol::sha256::sha256_hex(&bytes);
         let manifest = serde_json::json!({
             "version": version, "buildSha": "abc1234", "sha256": sha, "size": bytes.len(),
             "url": "Didactum.app.tar.gz", "dmgUrl": "Didactum-Installer.dmg",
@@ -2160,20 +2062,6 @@ mod tests {
         assert_eq!(release_keys(Some(&key)), vec![(BAKED_KEYS[0].0.to_string(), vec![1u8; 32])]);
         let ids: Vec<String> = release_keys(Some(&format!("a={key},b={key}"))).into_iter().map(|k| k.0).collect();
         assert_eq!(ids, ["a", "b"]);
-    }
-
-    #[test]
-    fn versions_order_by_semver_prerelease_precedence() {
-        // The chain from SemVer 2.0 section 11, then the numeric cases channels rely on.
-        let ascending = [
-            "1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta", "1.0.0-beta.2",
-            "1.0.0-beta.11", "1.0.0-rc.1", "1.0.0", "1.0.1-nightly.9", "1.0.1-nightly.10", "v1.1",
-        ];
-        for pair in ascending.windows(2) {
-            assert_eq!(compare_versions(pair[0], pair[1]), Ordering::Less, "{pair:?}");
-            assert_eq!(compare_versions(pair[1], pair[0]), Ordering::Greater, "{pair:?}");
-        }
-        assert_eq!(compare_versions("1.0.0+build.5", "1.0"), Ordering::Equal);
     }
 
     fn folder_source(dist: &Path) -> UpdateSource {
@@ -2353,6 +2241,33 @@ mod tests {
         let mislabelled = Manifest { version: "98.0.0".into(), ..manifest };
         let error = stage(&source, &mislabelled, true, &app, &stub_tools(&root.0, true), &trust).await.unwrap_err();
         assert!(error.message.contains("99.0.0"), "{}", error.message);
+    }
+
+    #[tokio::test]
+    async fn older_staged_builds_and_installers_are_pruned() {
+        let root = TestDir::new();
+        let (dist, _) = dist_folder(&root.0, "99.0.0");
+        let app = root.0.join("Applications/Didactum.app");
+        fake_app(&app, current_version(), "#!/bin/sh\nexit 0\n");
+        let old_staging = root.0.join("Applications/.Didactum.app.new-98.0.0");
+        std::fs::create_dir_all(&old_staging).unwrap();
+        let source = folder_source(&dist);
+        let trust = local_trust();
+        let manifest = read_manifest(&source, true, Channel::Stable, &trust).await.unwrap();
+        stage(&source, &manifest, true, &app, &stub_tools(&root.0, true), &trust).await.unwrap();
+        assert!(!old_staging.exists());
+        assert!(app.is_dir());
+
+        let folder = root.0.join("updates");
+        std::fs::create_dir_all(&folder).unwrap();
+        let old_installer = folder.join("Didactum-98.0.0-Installer.dmg");
+        std::fs::write(&old_installer, "old").unwrap();
+        std::fs::write(folder.join("notes.txt"), "keep").unwrap();
+        std::fs::write(dist.join("Didactum-Installer.dmg"), "disk image").unwrap();
+        let manifest = Manifest { dmg_sha256: Some(protocol::sha256::sha256_hex(b"disk image")), ..manifest };
+        let installer = fetch_installer(&source, &manifest, true, &folder).await.unwrap();
+        assert!(installer.is_file() && folder.join("notes.txt").is_file());
+        assert!(!old_installer.exists());
     }
 
     #[tokio::test]

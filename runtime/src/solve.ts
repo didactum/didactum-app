@@ -77,15 +77,40 @@ function mountSolve(host: HTMLElement): void {
   const input = el('input', { type: 'text', class: 'dk-input', autocomplete: 'off', 'aria-label': prompt.textContent?.trim() || 'answer' });
   const verdict = el('p', { class: 'dk-feedback', 'aria-live': 'polite' });
   const note = el('p', { class: 'dk-count' });
-  let solved = false;
-  const check = btn(kitText('finish'), 'dk-button', () => {
+  const key = slot(host, 'solve');
+  const saved = sdk()?.store?.get(key) as { attempts?: number; solved?: boolean; value?: string } | undefined;
+  let attempts = Number.isInteger(saved?.attempts) ? Math.max(0, saved!.attempts!) : 0;
+  let solved = saved?.solved === true;
+  if (typeof saved?.value === 'string') input.value = saved.value;
+  const row = el('div', { class: 'dk-row' });
+  const hintButton = btn(kitText('showHint'), 'dk-button dk-quiet', () => (note.textContent = hint));
+  const askButton = btn(kitText('ask'), 'dk-button dk-ask', () => {
+    sdk()?.askTutor?.(`I am stuck on: ${prompt.textContent?.trim() ?? ''}. My answer was "${input.value.trim()}".`, {
+      attempts,
+      missedConcepts: concept ? [concept] : [],
+    })?.catch?.(() => {});
+  });
+  // Hints arrive with the second miss, the tutor with the third: the answer is never shown.
+  const escalate = () => {
+    hintButton.hidden = !hint || attempts < 2;
+    askButton.hidden = attempts < 3;
+  };
+  const settle = () => {
+    input.disabled = check.disabled = true;
+    verdict.textContent = kitText('correct');
+    verdict.className = 'dk-feedback dk-right';
+  };
+  const check: HTMLButtonElement = btn(kitText('finish'), 'dk-button', () => {
     const right = matches(input.value, answer, tolerance);
     verdict.textContent = kitText(right ? 'correct' : 'notQuite');
     verdict.className = `dk-feedback ${right ? 'dk-right' : 'dk-wrong'}`;
+    if (!right && input.value.trim()) attempts++;
     if (right && !solved) {
       solved = true;
       input.disabled = check.disabled = true;
     }
+    escalate();
+    sdk()?.store?.set(key, { attempts, solved, value: input.value });
     sdk()?.reportProgress?.({
       kind: 'quiz_submit',
       score: right ? 1 : 0,
@@ -95,8 +120,9 @@ function mountSolve(host: HTMLElement): void {
     })?.catch?.(() => {});
   });
   input.addEventListener('keydown', (e) => e.key === 'Enter' && check.click());
-  const row = el('div', { class: 'dk-row' }, input, check);
-  if (hint) row.append(btn(kitText('showHint'), 'dk-button dk-quiet', () => (note.textContent = hint)));
+  row.append(input, check, hintButton, askButton);
+  escalate();
+  if (solved) settle();
   host.replaceChildren(prompt, row, verdict, note);
 }
 
@@ -163,7 +189,7 @@ function mountScratchpad(host: HTMLElement): void {
     paint();
   }, { 'aria-label': kitText('tryAgain') });
   // The tutor reads the working: the ink goes along as a small picture.
-  const ask = btn(kitText('ask'), 'dk-button', () => {
+  const ask = btn(kitText('ask'), 'dk-button dk-ask', () => {
     if (!strokes.length) return;
     const context: Record<string, unknown> = { strokes: strokes.length };
     const image = canvas.toDataURL?.('image/png') ?? '';

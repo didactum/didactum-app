@@ -20,3 +20,8 @@ export const PROTOCOL = {
     "maxToolTurns": 8
   }
 } as const;
+export const LAZY_ELEMENTS: Readonly<Record<string, string>> = {
+  "didactum-solve": "solve",
+  "didactum-scratchpad": "solve",
+  "didactum-lab": "labs"
+};

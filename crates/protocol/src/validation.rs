@@ -183,6 +183,13 @@ pub fn page_csp(content_origin: &str, app_origins: &[String]) -> String {
     )
 }
 
+/// CSP for an exported page opened from disk: what the app enforces, with nothing to fetch from.
+pub fn offline_csp() -> &'static str {
+    "default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; \
+     img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; \
+     form-action 'none'; base-uri 'none'"
+}
+
 /// Fallback CSP for error / non-HTML responses on the content port.
 pub fn fallback_sandbox_csp(app_origins: &[String]) -> String {
     let ancestors = if app_origins.is_empty() {

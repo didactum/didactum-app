@@ -9,23 +9,10 @@ type Fn = ((...v: number[]) => number) & { arity?: number };
 const two = (fn: (a: number, b: number) => number): Fn => Object.assign(fn, { arity: 2 });
 
 const FUNCTIONS = new Map<string, Fn>([
-  ['sin', Math.sin],
-  ['cos', Math.cos],
-  ['tan', Math.tan],
-  ['asin', Math.asin],
-  ['acos', Math.acos],
-  ['atan', Math.atan],
-  ['sqrt', Math.sqrt],
-  ['abs', Math.abs],
-  ['log', Math.log],
+  ...('sin cos tan asin acos atan sqrt abs log log10 log2 exp floor ceil round sign'
+    .split(' ')
+    .map((k) => [k, (Math as any)[k]] as [string, Fn])),
   ['ln', Math.log],
-  ['log10', Math.log10],
-  ['log2', Math.log2],
-  ['exp', Math.exp],
-  ['floor', Math.floor],
-  ['ceil', Math.ceil],
-  ['round', Math.round],
-  ['sign', Math.sign],
   ['min', two(Math.min)],
   ['max', two(Math.max)],
   ['pow', two(Math.pow)],

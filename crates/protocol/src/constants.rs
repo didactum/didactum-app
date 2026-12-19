@@ -1,5 +1,12 @@
 pub const PROTOCOL_VERSION: u32 = 2;
-pub const STORE_KEY: &str = "_page";
+
+/// `(tag, bundle)`: the elements a sibling of the Study Kit owns. A page that never uses one never
+/// loads its bundle. `scripts/build-assets.mjs` generates the kit's copy, so keep one row per line.
+pub const LAZY_ELEMENTS: &[(&str, &str)] = &[
+    ("didactum-solve", "solve"),
+    ("didactum-scratchpad", "solve"),
+    ("didactum-lab", "labs"),
+];
 
 /// Strict offline sandbox flags — no `allow-same-origin`, no popups escaping sandbox.
 pub const SANDBOX_FLAGS: &str = "allow-scripts allow-forms allow-modals allow-downloads";
@@ -34,6 +41,7 @@ pub mod omlx_defaults {
 /// from it, so keep one row per line.
 pub mod files {
     pub const DOCX_MIME: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    pub const PPTX_MIME: &str = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
 
     /// How a file is studied. `Asset` files are served, never studied.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +49,7 @@ pub mod files {
         Image,
         Pdf,
         Docx,
+        Pptx,
         Text,
         Asset,
     }
@@ -71,6 +80,7 @@ pub mod files {
         ("bmp", "image/bmp", FileKind::Image),
         ("pdf", "application/pdf", FileKind::Pdf),
         ("docx", DOCX_MIME, FileKind::Docx),
+        ("pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation", FileKind::Pptx),
         ("md", "text/markdown; charset=utf-8", FileKind::Text),
         ("markdown", "text/markdown; charset=utf-8", FileKind::Text),
         ("csv", "text/csv; charset=utf-8", FileKind::Text),
@@ -150,6 +160,32 @@ pub mod files {
     /// The bare MIME type of `name`, when its extension is registered.
     pub fn mime_type(name: &str) -> Option<&'static str> {
         row(name).map(|(_, content_type, _)| content_type.split(';').next().unwrap_or(content_type))
+    }
+
+    /// The image MIME type the first bytes declare, whatever the file is called.
+    pub fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+        const MAGIC: &[(&[u8], &str)] = &[
+            (b"\x89PNG\r\n\x1a\n", "image/png"),
+            (&[0xFF, 0xD8, 0xFF], "image/jpeg"),
+            (b"GIF8", "image/gif"),
+            (b"II*\0", "image/tiff"),
+            (b"MM\0*", "image/tiff"),
+            (b"BM", "image/bmp"),
+        ];
+        if let Some((_, mime)) = MAGIC.iter().find(|(magic, _)| bytes.starts_with(magic)) {
+            return Some(mime);
+        }
+        if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+            return Some("image/webp");
+        }
+        if bytes.get(4..8) != Some(b"ftyp") {
+            return None;
+        }
+        match bytes.get(8..12)? {
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"heim" | b"heis" | b"hevm" | b"hevs" => Some("image/heic"),
+            b"mif1" | b"msf1" => Some("image/heif"),
+            _ => None,
+        }
     }
 
     /// The kind of study material `name` is, if any.

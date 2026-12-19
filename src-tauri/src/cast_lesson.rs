@@ -4,27 +4,31 @@
 
 use std::sync::Arc;
 
-use base64::Engine as _;
 use content::BlobStore;
 use db::{CreateExplainerInput, DbError, DidactumDb, Misconception, NewFlashcard};
+use protocol::escape::escape_html as esc;
 use protocol::validation::slugify;
 use protocol::{Difficulty, ExplainerKind};
 use serde::Deserialize;
-use tutor::{CancelToken, ChatCompletionMessage, InklingClient, InklingClientConfig};
+use tutor::{extract_json_object, CancelToken, ChatCompletionMessage, TutorError};
 
+use crate::background::{self, Endpoint, Job, YieldSignal};
 use crate::cast_sight::{CastRecap, MisconceptionNote};
-use crate::state::{AppEvent, AppState};
+use crate::state::{AppEvent, AppState, LessonVersionMeta};
 
 const RECAP_TAG: &str = "cast-recap";
 const RECAP_IMAGE_MAX_DIM: u32 = 1024;
 const MAX_RECAP_CARDS: usize = 8;
 const ENRICH_MAX_TOKENS: u32 = 900;
+/// Tries before a recap stays as captured; each tutor turn that interrupts one uses it up.
+const ENRICH_ATTEMPTS: u32 = 5;
 
 /// Tag of lessons this module wrote; only those are rewritten as new beliefs arrive.
 const CAST_LESSON_TAG: &str = "cast-notes";
 
 pub fn save_misconception(state: &AppState, note: &MisconceptionNote) -> Result<(), String> {
     let db = state.db();
+    let blobs = state.blobs();
     let err = |e: DbError| e.to_string();
     let slug = slugify(&note.topic);
     let existing = db.get_explainer(&slug).ok();
@@ -36,8 +40,10 @@ pub fn save_misconception(state: &AppState, note: &MisconceptionNote) -> Result<
         }
         None => {
             let html = lesson_html(&note.topic, &[(&note.concept, &note.wrong_belief, &note.correction)]);
-            let made = db
-                .create_explainer(CreateExplainerInput {
+            let made = state.persist_new_lesson(
+                &db,
+                &blobs,
+                CreateExplainerInput {
                     title: note.topic.clone(),
                     slug: Some(slug),
                     kind: ExplainerKind::Lesson,
@@ -47,18 +53,14 @@ pub fn save_misconception(state: &AppState, note: &MisconceptionNote) -> Result<
                     topic: None,
                     tags: vec![CAST_LESSON_TAG.to_string()],
                     pinned: false,
-                    html_body: html.clone(),
+                    html_body: html,
                     version_note: None,
                     state: None,
                     store: None,
-                })
-                .map_err(err)?;
-            let id = made.summary.id;
-            if let Err(e) = write_page(&state.blobs(), &id, made.summary.current_version, html) {
-                let _ = db.delete_explainer(&id);
-                return Err(e);
-            }
-            (id, true)
+                },
+                "lesson page",
+            )?;
+            (made.summary.id, true)
         }
     };
 
@@ -66,8 +68,7 @@ pub fn save_misconception(state: &AppState, note: &MisconceptionNote) -> Result<
         .record_misconception(&id, &note.concept, &note.wrong_belief, &note.correction)
         .map_err(err)?;
 
-    let detail = db.get_explainer(&id).map_err(err)?;
-    let mut version = detail.summary.current_version;
+    let mut detail = db.get_explainer(&id).map_err(err)?;
     if ours && saved.hits == 1 {
         let open: Vec<Misconception> = db.list_open_misconceptions(Some(&id)).map_err(err)?;
         // A lesson created just now already shows its only belief.
@@ -77,31 +78,22 @@ pub fn save_misconception(state: &AppState, note: &MisconceptionNote) -> Result<
                 .map(|m| (m.concept.as_str(), m.wrong_belief.as_str(), m.correction.as_str()))
                 .collect();
             let html = lesson_html(&detail.summary.title, &rows);
-            version += 1;
-            write_page(&state.blobs(), &id, version, html.clone())?;
-            db.record_explainer_version(&id, &html, "Cast notes", None, None)
-                .map_err(err)?;
+            detail = state.persist_lesson_version(
+                &db,
+                &blobs,
+                &id,
+                &html,
+                LessonVersionMeta { note: "Cast notes", title: None, summary: None, what: "lesson page" },
+            )?;
         }
     }
 
-    state.emit(AppEvent::library_changed(
-        Some(id),
-        Some(detail.summary.slug),
-        Some(version),
-    ));
+    state.announce_lesson(&detail);
     Ok(())
-}
-
-fn write_page(blobs: &BlobStore, id: &str, version: i64, html: String) -> Result<(), String> {
-    blobs
-        .write_explainer_files(id, version, &[("index.html".to_string(), html.into_bytes())])
-        .map(|_| ())
-        .map_err(|e| e.to_string())
 }
 
 /// `rows` are `(concept, wrong belief, correction)`, all model text, so everything is escaped.
 fn lesson_html(title: &str, rows: &[(&str, &str, &str)]) -> String {
-    let title = esc(title);
     let mut body = String::new();
     for (concept, wrong, right) in rows {
         body.push_str(&format!(
@@ -111,21 +103,18 @@ fn lesson_html(title: &str, rows: &[(&str, &str, &str)]) -> String {
             esc(right)
         ));
     }
-    page(&title, &body)
+    page(title, &body)
 }
 
-fn esc(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
-/// `title` and `body` are already escaped.
 fn page(title: &str, body: &str) -> String {
-    format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><title>{title}</title><style>body{{max-width:40rem;margin:0 auto;padding:2rem 1.25rem;font:1rem/1.6 system-ui,sans-serif}}section,figure{{margin:2rem 0 0}}img{{max-width:100%;height:auto;border-radius:8px}}s{{opacity:.65}}</style></head><body>\n<h1 dir=\"auto\">{title}</h1>\n{body}</body></html>"
-    )
+    let head = concat!(
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n",
+        "<meta name=\"color-scheme\" content=\"light dark\">\n",
+        "<style>body{max-width:40rem;margin:0 auto;padding:2rem 1.25rem;font:1rem/1.6 system-ui,sans-serif}",
+        "section,figure{margin:2rem 0 0}img{max-width:100%;height:auto;border-radius:8px}s{opacity:.65}</style>"
+    );
+    let full_body = format!("<h1 dir=\"auto\">{}</h1>\n{body}", esc(title));
+    protocol::markup::HtmlDocument::compose(title, head, &full_body).into_html()
 }
 
 /// Saves a finished session as a recap lesson with starter flashcards, built only from what was
@@ -133,7 +122,17 @@ fn page(title: &str, body: &str) -> String {
 pub fn save_recap(state: &Arc<AppState>, recap: &CastRecap) -> Result<(), String> {
     let db = state.db();
     let blobs = state.blobs();
-    let err = |e: DbError| e.to_string();
+    save_recap_to_profile(state, &db, &blobs, recap)
+}
+
+/// Same as [`save_recap`], targeting a specific learner's `(db, blobs)` captured before a
+/// profile switch so background recap persistence never writes into a newly activated learner.
+pub fn save_recap_to_profile(
+    state: &Arc<AppState>,
+    db: &DidactumDb,
+    blobs: &Arc<BlobStore>,
+    recap: &CastRecap,
+) -> Result<(), String> {
     let subject = recap
         .notes
         .iter()
@@ -150,28 +149,27 @@ pub fn save_recap(state: &Arc<AppState>, recap: &CastRecap) -> Result<(), String
         .last()
         .map(|n| n.observation.clone())
         .unwrap_or_else(|| recap.device_name.clone());
-    let made = db
-        .create_explainer(CreateExplainerInput {
+    let made = state.persist_new_lesson(
+        db,
+        blobs,
+        CreateExplainerInput {
             title: title.clone(),
             kind: ExplainerKind::Lesson,
             difficulty: Difficulty::Intermediate,
             summary,
             tags: vec![RECAP_TAG.to_string()],
-            html_body: html.clone(),
+            html_body: html,
             ..CreateExplainerInput::default()
-        })
-        .map_err(err)?;
+        },
+        "recap page",
+    )?;
     let (id, slug) = (made.summary.id, made.summary.slug);
-    let saved = write_page(&blobs, &id, made.summary.current_version, html).and_then(|()| {
-        db.add_flashcards(&id, starter_cards(&title, recap))
-            .map_err(err)
-    });
-    if let Err(e) = saved {
+    if let Err(e) = db.add_flashcards(&id, starter_cards(&title, recap)) {
         let _ = db.delete_explainer(&id);
-        return Err(e);
+        return Err(e.to_string());
     }
     state.emit(AppEvent::cast_recap(id.clone(), slug));
-    spawn_enrichment(state, db, blobs, id, title, recap.clone());
+    spawn_enrichment(state, db.clone(), Arc::clone(blobs), id, title, recap.clone());
     Ok(())
 }
 
@@ -197,9 +195,8 @@ fn recap_html(title: &str, recap: &CastRecap, summary: Option<&str>) -> String {
             .or(snap.ocr_text.as_deref())
             .unwrap_or_default();
         body.push_str(&format!(
-            "<figure><img src=\"data:{};base64,{}\" alt=\"{}\"><figcaption dir=\"auto\">{}</figcaption></figure>\n",
-            esc(mime),
-            base64::engine::general_purpose::STANDARD.encode(&bytes),
+            "<figure><img src=\"{}\" alt=\"{}\"><figcaption dir=\"auto\">{}</figcaption></figure>\n",
+            esc(&tutor::data_uri(mime, &bytes)),
             esc(caption),
             esc(caption)
         ));
@@ -222,7 +219,7 @@ fn recap_html(title: &str, recap: &CastRecap, summary: Option<&str>) -> String {
     for utt in &recap.utterances {
         body.push_str(&format!("<blockquote dir=\"auto\">{}</blockquote>\n", esc(&utt.text)));
     }
-    page(&esc(title), &body)
+    page(title, &body)
 }
 
 /// Cards from, in order: wrong beliefs, the coach's follow-up questions, and `term: meaning` or
@@ -294,7 +291,8 @@ struct EnrichedCard {
     back: String,
 }
 
-/// Only local oMLX is asked, so this is safe in Strict Offline Mode.
+/// Only local oMLX is asked, so this is safe in Strict Offline Mode. It waits for the tutor to be
+/// idle and starts over after yielding to a turn.
 fn spawn_enrichment(
     state: &Arc<AppState>,
     db: DidactumDb,
@@ -303,22 +301,15 @@ fn spawn_enrichment(
     title: String,
     recap: CastRecap,
 ) {
-    let (Some(base_url), Some(model)) = (state.omlx.base_url(), state.resolve_active_model()) else {
+    let Some(endpoint) = Endpoint::local(state) else {
         return;
     };
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
     };
-    let api_key = state.omlx.api_key().unwrap_or_default();
     let language = crate::tutor_host::load_learner_profile(&db).language;
     let state = Arc::clone(state);
     runtime.spawn(async move {
-        let mut cfg = InklingClientConfig::new(base_url, api_key, model)
-            .with_thinking(false)
-            .with_priority("background")
-            .with_affinity_key("didactum-cast-recap");
-        cfg.max_tokens = ENRICH_MAX_TOKENS;
-        cfg.temperature = 0.2;
         let mut seen = String::new();
         for note in &recap.notes {
             seen.push_str(&format!("Screen: {} {}\n", note.observation, note.feedback));
@@ -340,12 +331,23 @@ fn spawn_enrichment(
             )),
             ChatCompletionMessage::user_text(seen),
         ];
-        let reply = InklingClient::new(cfg)
-            .stream_chat_completion(&messages, &[], &CancelToken::new(), |_| {})
-            .await;
+        let job = Job {
+            affinity_key: "didactum-cast-recap",
+            max_tokens: ENRICH_MAX_TOKENS,
+            temperature: 0.2,
+        };
+        let mut reply = Err(TutorError::Cancelled);
+        for _ in 0..ENRICH_ATTEMPTS {
+            YieldSignal::tutor_turns(&state).idle().await;
+            let mut signal = YieldSignal::tutor_turns(&state);
+            reply = background::complete(&endpoint, job, &messages, &mut signal, &CancelToken::new()).await;
+            if !matches!(reply, Err(TutorError::Cancelled)) {
+                break;
+            }
+        }
         let applied = reply
             .map_err(|e| e.to_string())
-            .and_then(|r| apply_enrichment(&state, &db, &blobs, &id, &title, &recap, &r.content));
+            .and_then(|r| apply_enrichment(&state, &db, &blobs, &id, &title, &recap, &r));
         if let Err(error) = applied {
             tracing::debug!(%error, "cast recap kept without local model enrichment");
         }
@@ -362,13 +364,9 @@ fn apply_enrichment(
     reply: &str,
 ) -> Result<(), String> {
     let err = |e: DbError| e.to_string();
-    let json = reply
-        .find('{')
-        .zip(reply.rfind('}'))
-        .and_then(|(a, b)| reply.get(a..=b))
-        .ok_or("no JSON object in the reply")?;
-    let found: Enrichment = serde_json::from_str(json).map_err(|e| e.to_string())?;
-    let detail = db.get_explainer(id).map_err(err)?;
+    let json = extract_json_object(reply).ok_or("no JSON object in the reply")?;
+    let found: Enrichment = serde_json::from_value(json).map_err(|e| e.to_string())?;
+    let mut detail = db.get_explainer(id).map_err(err)?;
     let mut taken: Vec<String> = starter_cards(title, recap).into_iter().map(|c| c.front).collect();
     let pairs = found.cards.into_iter().map(|c| (c.front, c.back)).collect();
     db.add_flashcards(id, fresh_cards(pairs, &mut taken, MAX_RECAP_CARDS))
@@ -377,10 +375,14 @@ fn apply_enrichment(
     // Never write over a page that changed since the recap was saved.
     if !summary.is_empty() && detail.summary.current_version == 1 {
         let html = recap_html(title, recap, Some(summary));
-        write_page(blobs, id, 2, html.clone())?;
-        db.record_explainer_version(id, &html, "Cast recap", None, Some(summary))
-            .map_err(err)?;
+        detail = state.persist_lesson_version(
+            db,
+            blobs,
+            id,
+            &html,
+            LessonVersionMeta { note: "Cast recap", title: None, summary: Some(summary), what: "recap page" },
+        )?;
     }
-    state.emit(AppEvent::library_changed(Some(id.to_string()), Some(detail.summary.slug), None));
+    state.announce_lesson(&detail);
     Ok(())
 }

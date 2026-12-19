@@ -65,12 +65,19 @@ describe('first boot without a model', () => {
     expect(opened()).toContain('waves-and-superposition');
     expect([...root.querySelectorAll('.chat-empty button')].map((b) => b.textContent)).toEqual([
       'Fix a broken lab',
+      'Play a learning game',
+      'Step through a slide deck',
       'Solve a problem by hand',
       'Review my due flashcards',
       'Import a syllabus',
     ]);
 
-    for (const [label, slug] of [['Fix a broken lab', 'balancing-chemical-equations'], ['Solve a problem by hand', 'slope-and-derivatives']]) {
+    for (const [label, slug] of [
+      ['Fix a broken lab', 'balancing-chemical-equations'],
+      ['Play a learning game', 'binary-and-logic-arcade'],
+      ['Step through a slide deck', 'printing-press-revolution'],
+      ['Solve a problem by hand', 'slope-and-derivatives'],
+    ]) {
       call.mock.calls.length = 0;
       await click(label);
       expect(opened()).toContain(slug);
@@ -83,5 +90,40 @@ describe('first boot without a model', () => {
     expect(call.mock.calls.some(([cmd]) => cmd === 'send_chat_message')).toBe(false);
 
     expect(slashMatches('/teach').map((c) => c.draft)).toEqual(['/teach-back ']);
+  });
+});
+
+describe('cold launch', () => {
+  it('mounts the studio from one snapshot without asking for its parts again', async () => {
+    call.mockReset();
+    call.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_app_info') {
+        return {
+          settings: { onboardingCompleted: true, claudeModel: null },
+          subjects: [],
+          studyStats: { totalExplainers: 3, dueFlashcards: 0 },
+          conversations: [],
+          foundSlugs: [],
+          omlxStatus: { installed: true, running: true, loadedModels: ['m'], activeModel: 'm', offlineMode: true },
+          omlxPending: false,
+          engines: { provider: 'omlx', offlineMode: true, agy: null, claude: null },
+          castStatus: { running: false },
+          kioskStatus: { active: false },
+          learnerProfile: { language: 'en', configured: true },
+          // A learner of its own: the test above leaves `p1` a lesson to reopen.
+          profiles: { activeProfileId: 'p2', profiles: [{ id: 'p2', name: 'L', color: '#000000', createdAt: 1, lastUsedAt: 1 }] },
+        };
+      }
+      return cmd === 'app_update_resume' ? { conversationId: null } : null;
+    });
+
+    await act(() => void render(<App />, root));
+    await settle();
+
+    const asked = call.mock.calls.map(([cmd]) => cmd);
+    expect(asked.filter((cmd) => cmd === 'get_app_info')).toHaveLength(1);
+    for (const part of ['get_settings', 'omlx_status', 'kiosk_status', 'get_learner_profile', 'list_subjects_tree', 'get_study_stats', 'profiles_list', 'list_conversations', 'engines_status', 'agy_status', 'get_explainer']) {
+      expect(asked).not.toContain(part);
+    }
   });
 });

@@ -256,3 +256,49 @@ async fn serves_ranges_and_blocks_traversal() {
     assert_eq!(get(port, &format!("{base}/media/")).await.status, 404);
     assert_eq!(get(port, "/s/not-a-token/v/2/").await.status, 404);
 }
+
+#[tokio::test]
+async fn an_open_file_serves_page_images_only_by_its_token() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = BlobStore::open(tmp.path().join("store")).unwrap().with_keep_free(0);
+    store.write_attachment("blob1", "page.svg", b"<svg onload=alert(1)>").unwrap();
+    let mut server = ContentServerHandle::spawn(Arc::new(store), Vec::new()).await.unwrap();
+    let port = server.port;
+    // Page 1 renders to a JPEG; page 2 hands the stored bytes straight back.
+    server.registry.set_page_renderer(Arc::new(|_: &str, bytes: &[u8], page: u32| match page {
+        1 => Some(vec![0xFF, 0xD8, 0xFF, 0xD9]),
+        2 => Some(bytes.to_vec()),
+        _ => None,
+    }));
+    let token = server.registry.issue_attachment("blob1", "page.svg", vec![String::new()]).token;
+
+    let page = get(port, &format!("/a/{token}/p/1")).await;
+    assert_eq!((page.status, page.header("content-type")), (200, Some("image/jpeg")));
+    assert_eq!(get(port, &format!("/a/{token}/p/2")).await.status, 404, "never a non-raster body");
+    assert_eq!(get(port, &format!("/a/{token}/p/0")).await.status, 404);
+    assert_eq!(get(port, "/a/guess/p/1").await.status, 404);
+
+    server.registry.revoke_all();
+    assert_eq!(get(port, &format!("/a/{token}/p/1")).await.status, 404);
+    server.shutdown().await;
+}
+
+#[test]
+fn a_page_renders_once_however_often_it_is_asked_for() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let registry = content::ShowingRegistry::new();
+    let renders = AtomicUsize::new(0);
+    let render = || {
+        renders.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        Some(vec![0xFF, 0xD8, 0xFF, 0xD9])
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| assert!(registry.render_page("blob", 3, render).is_some()));
+        }
+    });
+    assert!(registry.render_page("blob", 3, || panic!("cached")).is_some());
+    assert_eq!(renders.load(Ordering::SeqCst), 1);
+    assert!(registry.render_page("blob", 4, || None).is_none(), "a failed render is not kept");
+}

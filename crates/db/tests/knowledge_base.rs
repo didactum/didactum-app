@@ -1,10 +1,11 @@
 use std::time::Instant;
 
 use db::{
-    export_standalone_html, export_standalone_html_with_siblings, extract_plain_text, parse_search_query, AppendMessageInput,
+    export_standalone_html, extract_plain_text, parse_search_query, AppendMessageInput,
     CreateExplainerInput, DbError, DidactumDb, MasteryBand, NewFlashcard, OrganizeExplainerInput,
-    SaveAttachmentInput, EASE_FLOOR,
+    SaveAttachmentInput, ExportAppearance, ExportAssets, EASE_FLOOR,
 };
+use protocol::locale::resolve_locale;
 use protocol::types::{
     Difficulty, ExplainerKind, FlashcardRating, LinkRelation, SearchQuery, SearchScope,
     ToolCallRecord,
@@ -523,6 +524,7 @@ fn conversations_messages_attachments_settings_and_fts_cleanup() {
             storage_path: "blobs/carnot-notes.pdf".to_string(),
             extracted_text: Some("Adiabatic expansion and isothermal compression.".to_string()),
             page_count: Some(3),
+            source_app: None,
         })
         .expect("save attachment");
 
@@ -615,10 +617,13 @@ fn html_plain_text_and_offline_standalone_export_have_zero_external_urls() {
     let exported = export_standalone_html(
         &detail,
         raw_html,
-        "body { font-family: sans-serif; }</style>",
-        "window.__KIT_READY__ = true;</script>",
-        "dark",
-        "modern",
+        &ExportAssets {
+            kit_css: "body { font-family: sans-serif; }</style>",
+            runtime_js: "window.__RUNTIME_READY__ = true;",
+            kit_js: "window.__KIT_READY__ = true;</script>",
+            siblings: &[],
+        },
+        &ExportAppearance { theme: "dark", skin: "modern", locale: resolve_locale("ar") },
     );
 
     // Zero external URLs or external script/link tags.
@@ -634,7 +639,10 @@ fn html_plain_text_and_offline_standalone_export_have_zero_external_urls() {
     assert!(exported.contains("\"theme\":\"dark\""));
     assert!(exported.contains("\"skin\":\"modern\""));
     assert!(exported.contains("window.__DIDACTUM__"));
-    assert!(exported.contains("localStorage"));
+    assert!(exported.contains("\"offline\":true"));
+    assert!(exported.contains("\"locale\":\"ar\"") && exported.contains("\"dir\":\"rtl\""));
+    assert!(exported.contains("connect-src 'none'"));
+    assert!(exported.contains("window.__RUNTIME_READY__ = true;"));
     assert!(exported.contains("window.__KIT_READY__ = true;"));
     assert!(exported.contains("font-family: sans-serif;"));
     assert!(!exported.contains("</script><script>alert(1)"));
@@ -653,7 +661,9 @@ fn export_inlines_only_the_lazy_siblings_the_page_uses() {
         .expect("create explainer");
     let siblings = [("solve", "window.__SOLVE__=1;"), ("labs", "window.__LABS__=1;")];
     let run = |html: &str| {
-        export_standalone_html_with_siblings(&detail, html, "", "window.__KIT__=1;", &siblings, "dark", "modern")
+        let assets = ExportAssets { kit_css: "", runtime_js: "", kit_js: "window.__KIT__=1;", siblings: &siblings };
+        let appearance = ExportAppearance { theme: "dark", skin: "modern", locale: resolve_locale("en") };
+        export_standalone_html(&detail, html, &assets, &appearance)
     };
     let used = run("<html><head></head><body><didactum-scratchpad></didactum-scratchpad></body></html>");
     assert!(used.contains("window.__SOLVE__=1;") && !used.contains("window.__LABS__=1;"));
@@ -739,6 +749,7 @@ fn cjk_and_arabic_search_match_substrings_across_scopes() {
             storage_path: "blobs/n.pdf".to_string(),
             extracted_text: Some("熱力学の第二法則".to_string()),
             page_count: Some(1),
+            source_app: None,
         })
         .expect("attachment");
     let msg = db

@@ -1,9 +1,11 @@
+import type { MutableRef } from 'preact/hooks';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
-import { type MessageKey, t } from '../i18n';
+import { type MessageKey, t, tn } from '../i18n';
+import { coverageKey, useSyllabusCoverage } from '../lib/coverage';
 import { percent } from '../lib/format';
 import { layoutGraph, type Point } from '../lib/graph';
-import type { ConceptGraph as Graph, LinkRelation } from '../types';
+import type { ConceptGraph as Graph, LinkRelation, Misconception, SyllabusCoverage } from '../types';
 import { IconButton, EmptyState } from './ui';
 import { subjectColor } from './NavRail';
 
@@ -15,6 +17,45 @@ const RELATIONS: [LinkRelation, MessageKey][] = [
 ];
 
 const RADIUS = 20;
+const UNCOVERED_PREFIX = 'syllabus:';
+const MAX_UNCOVERED_PER_SUBJECT = 3;
+
+/**
+ * Adds each uncovered syllabus unit as an unstudied node linked from a covered lesson of the same
+ * subject. A subject with no lessons on the map has nothing to link to and adds none.
+ */
+export function withUncoveredUnits(graph: Graph, coverage: SyllabusCoverage | null, limit = MAX_UNCOVERED_PER_SUBJECT): Graph {
+  if (!coverage) return graph;
+  const nodes = [...graph.nodes];
+  const edges = [...graph.edges];
+  for (const subject of coverage.subjects) {
+    const key = coverageKey(subject.name);
+    const anchor = graph.nodes
+      .filter((n) => n.subjectName && coverageKey(n.subjectName) === key)
+      .sort((a, b) => b.masteryScore - a.masteryScore || a.id.localeCompare(b.id))[0];
+    if (!anchor) continue;
+    for (const unit of subject.uncovered.slice(0, limit)) {
+      const id = `${UNCOVERED_PREFIX}${key}:${coverageKey(unit)}`;
+      nodes.push({
+        ...anchor,
+        id,
+        slug: id,
+        title: unit,
+        summary: '',
+        topicId: null,
+        topicName: unit,
+        masteryScore: 0,
+        dueCards: 0,
+        pinned: false,
+        lastStudiedAt: null,
+      });
+      edges.push({ sourceId: anchor.id, targetId: id, targetSlug: id, targetTitle: unit, targetKind: anchor.kind, targetMastery: 0, relation: 'next_step' });
+    }
+  }
+  return { nodes, edges };
+}
+
+const isUncovered = (id: string) => id.startsWith(UNCOVERED_PREFIX);
 
 /**
  * Picks the single highest-leverage Frontier Node: `masteryScore < 0.7` whose prerequisite
@@ -79,24 +120,45 @@ function segment(a: Point, b: Point) {
   return { x1: a.x + ux * (RADIUS + 3), y1: a.y + uy * (RADIUS + 3), x2: b.x - ux * (RADIUS + 6), y2: b.y - uy * (RADIUS + 6) };
 }
 
+/** Where the learner was on the map, so coming back from a lesson lands on the same node. */
+export interface GraphMemory {
+  selected: string | null;
+  view: { zoom: number; x: number; y: number };
+}
+
 export function ConceptGraph(props: {
   revision: number;
   /** Narrows the map to one subject, in step with the rail. */
   subjectId?: string;
   onOpen: (id: string) => void;
   onAskTutor?: (node: { id: string; title: string }) => void;
+  /** Starts a lesson on a syllabus unit with nothing studied yet. */
+  onStudyUnit?: (prompt: string) => void;
+  /** An empty map offers the first lesson. */
+  onStartLesson?: () => void;
+  /** Review one lesson's due cards, or with `trap`, open its Trap Check. */
+  onReview?: (explainerId: string, trap?: number) => void;
+  memory?: MutableRef<GraphMemory | null>;
   tutorName: string;
 }) {
   const [full, setGraph] = useState<Graph | null>(null);
-  const [selected, setSelected] = useState<string | null>(null);
+  const [selected, setSelected] = useState<string | null>(props.memory?.current?.selected ?? null);
+  const coverage = useSyllabusCoverage(props.revision);
   const graph = useMemo<Graph | null>(() => {
-    if (!full || !props.subjectId) return full;
-    const nodes = full.nodes.filter((n) => n.subjectId === props.subjectId);
-    const ids = new Set(nodes.map((n) => n.id));
-    return { nodes, edges: full.edges.filter((e) => ids.has(e.sourceId) && ids.has(e.targetId)) };
-  }, [full, props.subjectId]);
+    if (!full) return full;
+    let base = full;
+    if (props.subjectId) {
+      const nodes = full.nodes.filter((n) => n.subjectId === props.subjectId);
+      const ids = new Set(nodes.map((n) => n.id));
+      base = { nodes, edges: full.edges.filter((e) => ids.has(e.sourceId) && ids.has(e.targetId)) };
+    }
+    return withUncoveredUnits(base, coverage, props.subjectId ? 8 : MAX_UNCOVERED_PER_SUBJECT);
+  }, [full, props.subjectId, coverage]);
   const [error, setError] = useState<string | null>(null);
-  const [view, setView] = useState({ zoom: 1, x: 0, y: 0 });
+  const [view, setView] = useState(props.memory?.current?.view ?? { zoom: 1, x: 0, y: 0 });
+  useEffect(() => {
+    if (props.memory) props.memory.current = { selected, view };
+  }, [props.memory, selected, view]);
   const [focus, setFocus] = useState<string | null>(null);
   const drag = useRef<{ x: number; y: number } | null>(null);
 
@@ -120,7 +182,7 @@ export function ConceptGraph(props: {
   useEffect(() => {
     let stale = false;
     setGap(null);
-    if (!selected) return;
+    if (!selected || isUncovered(selected)) return;
     call<{ explainerId: string; title: string } | null>('weakest_prerequisite', { explainerId: selected }).then(
       (weak) => !stale && setGap(weak),
       () => {},
@@ -130,9 +192,39 @@ export function ConceptGraph(props: {
     };
   }, [selected, props.revision]);
 
+  const [traps, setTraps] = useState(0);
+  useEffect(() => {
+    let stale = false;
+    setTraps(0);
+    if (!selected || isUncovered(selected)) return;
+    call<Misconception[]>('list_open_misconceptions', { explainerId: selected }).then(
+      (list) => !stale && setTraps(Array.isArray(list) ? list.length : 0),
+      () => {},
+    );
+    return () => {
+      stale = true;
+    };
+  }, [selected, props.revision]);
+
   const selectedNode = graph?.nodes.find((n) => n.id === selected) ?? null;
   const layout = useMemo(() => (graph ? layoutGraph(graph) : null), [graph]);
-  const frontierId = useMemo(() => (graph ? pickFrontierNodeId(graph) : null), [graph]);
+  const frontierId = useMemo(
+    () =>
+      graph
+        ? pickFrontierNodeId({
+            nodes: graph.nodes.filter((n) => !isUncovered(n.id)),
+            edges: graph.edges.filter((e) => !isUncovered(e.targetId)),
+          })
+        : null,
+    [graph],
+  );
+
+  const studyPrompt = (node: { title: string; subjectName?: string | null }) =>
+    t('app.teachTopic', { topic: node.title, subject: node.subjectName ?? t('common.unfiled') });
+  const openNode = (node: { id: string; title: string; subjectName?: string | null }) => {
+    if (isUncovered(node.id)) props.onStudyUnit?.(studyPrompt(node));
+    else props.onOpen(node.id);
+  };
 
   const zoomBy = (factor: number) => setView((v) => ({ ...v, zoom: Math.min(4, Math.max(0.4, v.zoom * factor)) }));
   const resetView = () => setView({ zoom: 1, x: 0, y: 0 });
@@ -198,6 +290,11 @@ export function ConceptGraph(props: {
       ) : graph.nodes.length === 0 ? (
         <EmptyState title={t('graph.empty')}>
           <p>{t('graph.emptyHint', { tutor: props.tutorName })}</p>
+          {props.onStartLesson && (
+            <button type="button" class="button primary" onClick={props.onStartLesson}>
+              {t('library.ask', { tutor: props.tutorName })}
+            </button>
+          )}
         </EmptyState>
       ) : (
         <>
@@ -292,18 +389,18 @@ export function ConceptGraph(props: {
                 return (
                   <g
                     key={node.id}
-                    class={`node ${isFrontier ? 'frontier' : ''} ${dim(node.id) ? 'dim' : ''}`}
+                    class={`node ${isUncovered(node.id) ? 'node-uncovered' : ''} ${isFrontier ? 'frontier' : ''} ${dim(node.id) ? 'dim' : ''}`}
                     data-frontier={isFrontier ? 'true' : undefined}
                     transform={`translate(${p.x} ${p.y})`}
                     tabIndex={0}
                     role="button"
                     aria-label={label}
                     onClick={() => setSelected(node.id)}
-                    onDblClick={() => props.onOpen(node.id)}
+                    onDblClick={() => openNode(node)}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault();
-                        props.onOpen(node.id);
+                        openNode(node);
                       }
                     }}
                     onMouseEnter={() => setFocus(node.id)}
@@ -341,16 +438,35 @@ export function ConceptGraph(props: {
           {selectedNode && (
             <div class="graph-selection" role="status">
               <span class="ellipsis" dir="auto">{selectedNode.title}</span>
-              <button type="button" class="link" onClick={() => props.onOpen(selectedNode.id)}>
-                {t('review.openSource')}
-              </button>
+              {!isUncovered(selectedNode.id) && (
+                <span class="graph-mastery">{t('library.pulseMastery', { value: percent(selectedNode.masteryScore) })}</span>
+              )}
+              {props.onReview && !isUncovered(selectedNode.id) && selectedNode.dueCards > 0 && (
+                <button type="button" class="link" onClick={() => props.onReview!(selectedNode.id)}>
+                  {t('library.review', { cards: tn('count.card', selectedNode.dueCards) })}
+                </button>
+              )}
+              {props.onReview && traps > 0 && (
+                <button type="button" class="link" onClick={() => props.onReview!(selectedNode.id, Date.now())}>
+                  {t('trap.open', { n: traps })}
+                </button>
+              )}
+              {!isUncovered(selectedNode.id) && (
+                <button type="button" class="link" onClick={() => props.onOpen(selectedNode.id)}>
+                  {t('review.openSource')}
+                </button>
+              )}
               {gap && (
                 <button type="button" class="link" onClick={() => props.onOpen(gap.explainerId)}>
                   {t('graph.backtrack', { title: gap.title })}
                 </button>
               )}
               {props.onAskTutor && (
-                <button type="button" class="link" onClick={() => props.onAskTutor?.(selectedNode)}>
+                <button type="button" class="link" onClick={() =>
+                    isUncovered(selectedNode.id)
+                      ? props.onStudyUnit?.(studyPrompt(selectedNode))
+                      : props.onAskTutor?.(selectedNode)
+                  }>
                   {t('graph.askTutor', { tutor: props.tutorName })}
                 </button>
               )}

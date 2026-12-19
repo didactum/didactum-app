@@ -34,11 +34,16 @@ const HIT_ICON: Record<SearchHit['hitType'], IconName> = {
 
 const DEBOUNCE_MS = 110;
 
-export type HitRoute = { to: 'chat'; conversationId: string; explainerId: string | null } | { to: 'explainer'; id: string } | null;
+export type HitRoute =
+  | { to: 'chat'; conversationId: string; explainerId: string | null }
+  | { to: 'source'; attachmentId: string; conversationId: string | null }
+  | { to: 'explainer'; id: string }
+  | null;
 
-/** Where a hit leads. A chat or file hit belongs to its conversation, whatever lesson it also points at. */
+/** Where a hit leads. A file opens on the Stage beside its chat; a chat hit belongs to its conversation, whatever lesson it also points at. */
 export function routeHit(hit: SearchHit): HitRoute {
-  if ((hit.hitType === 'message' || hit.hitType === 'attachment') && hit.conversationId) {
+  if (hit.hitType === 'attachment') return { to: 'source', attachmentId: hit.id, conversationId: hit.conversationId };
+  if (hit.hitType === 'message' && hit.conversationId) {
     return { to: 'chat', conversationId: hit.conversationId, explainerId: hit.explainerId };
   }
   if (hit.explainerId) return { to: 'explainer', id: hit.explainerId };

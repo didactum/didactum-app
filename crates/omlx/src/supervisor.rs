@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use tokio::time::timeout_at;
+
 use ::http::Method;
 use protocol::constants::omlx_defaults;
 use protocol::{HardwareProfile, OmlxStatus};
@@ -23,15 +25,16 @@ use crate::catalog::{
 use crate::discover::{
     self, discover_running_omlx, probe_candidates, DiscoveredServer, DiscoveryCandidate,
 };
-use crate::download::{self, AdminOutcome};
+use crate::download::{self, download_in_progress, AdminOutcome};
 use crate::error::{OmlxError, Result};
 use crate::hardware::{free_disk_bytes, probe_hardware};
 use crate::http::{self, Server};
 pub use crate::http::RetryPolicy;
+use crate::bundle::swap_bundle;
 use crate::installer::{
     cleanup_temp_app, compare_versions, detect_omlx_binary, detect_omlx_version,
-    detect_omlx_version_cached, emit, emit_error, extract_semver, swap_app_bundle, DetectedBinary,
-    OmlxInstaller, ProgressSink,
+    detect_omlx_version_cached, emit, emit_error, extract_semver, DetectedBinary, OmlxInstaller,
+    ProgressSink,
 };
 use crate::process::ManagedProcess;
 
@@ -103,12 +106,102 @@ pub enum HealOutcome {
     Failed(String),
 }
 
+/// Cancel signal for an in-flight crash-backoff sleep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackoffCancel {
+    /// External server attached, model switched, or explicit start/stop: abort pending sleep.
+    Abort,
+    /// Turn recovery (`recover()`) needs the server right now: wake pending sleep and launch.
+    Expedite,
+}
+
+struct BackoffControl {
+    cancel_tx: tokio::sync::watch::Sender<Option<BackoffCancel>>,
+    done_tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl std::fmt::Debug for BackoffControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BackoffControl")
+            .field("cancel", &*self.cancel_tx.borrow())
+            .field("done", &*self.done_tx.borrow())
+            .finish()
+    }
+}
+
+impl BackoffControl {
+    fn new() -> Self {
+        let (cancel_tx, _) = tokio::sync::watch::channel(None);
+        let (done_tx, _) = tokio::sync::watch::channel(false);
+        Self { cancel_tx, done_tx }
+    }
+
+    fn signal(&self, kind: BackoffCancel) {
+        self.cancel_tx.send_modify(|current| {
+            // Abort takes precedence over Expedite if both race.
+            if *current != Some(BackoffCancel::Abort) {
+                *current = Some(kind);
+            }
+        });
+    }
+
+    fn cancel_reason(&self) -> Option<BackoffCancel> {
+        *self.cancel_tx.borrow()
+    }
+
+    async fn wait_wake(&self) -> BackoffCancel {
+        let mut rx = self.cancel_tx.subscribe();
+        let reason = match rx.wait_for(|v| v.is_some()).await {
+            Ok(v) => v.unwrap_or(BackoffCancel::Abort),
+            Err(_) => BackoffCancel::Abort,
+        };
+        reason
+    }
+
+    fn mark_done(&self) {
+        // `done_tx` drops its initial receiver in `new()`, so use `send_replace` so
+        // callers invoking `wait_done()` after completion never wedge.
+        self.done_tx.send_replace(true);
+    }
+
+    async fn wait_done(&self) {
+        let mut rx = self.done_tx.subscribe();
+        let _ = rx.wait_for(|&done| done).await;
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingBackoff {
+    id: u64,
+    generation: u64,
+    control: Arc<BackoffControl>,
+}
+
+struct BackoffGuard<'a> {
+    heal: &'a Mutex<HealTracker>,
+    id: u64,
+    control: Arc<BackoffControl>,
+}
+
+impl Drop for BackoffGuard<'_> {
+    fn drop(&mut self) {
+        let mut tracker = self.heal.lock().unwrap_or_else(PoisonError::into_inner);
+        if tracker.backoff.as_ref().is_some_and(|b| b.id == self.id) {
+            tracker.backoff = None;
+        }
+        drop(tracker);
+        self.control.mark_done();
+    }
+}
+
 /// Recent automatic restarts, for the circuit breaker.
 #[derive(Debug, Default)]
 struct HealTracker {
     recent: VecDeque<Instant>,
     /// The open circuit was already reported, so it is reported once per opening.
     open_reported: bool,
+    next_backoff_id: u64,
+    backoff: Option<PendingBackoff>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -149,6 +242,9 @@ impl HealTracker {
     }
 }
 
+/// How long [`OmlxSupervisor::await_ready`] waits on a server it does not run that refuses
+/// connections.
+const EXTERNAL_GRACE: Duration = Duration::from_secs(5);
 /// Lines kept in [`LogRing`].
 pub const LOG_RING_LINES: usize = 30;
 /// A raw line is cut here before it is kept; the diagnostics scrubber cuts further.
@@ -252,6 +348,11 @@ const KEY_PREFIX: &str = "didactum-";
 const KEY_REJECTED: &str = "oMLX rejected the API key";
 /// What to do about it when the server is someone else's oMLX.
 pub const EXTERNAL_KEY_REJECTED: &str = "oMLX rejected the API key. Enter the key your oMLX expects in Settings \u{2192} On-Device AI \u{2192} oMLX API key; oMLX keeps it in ~/.omlx/settings.json (auth.api_key).";
+/// The longest one health refresh may take, every step included.
+const PROBE_DEADLINE: Duration = Duration::from_secs(8);
+/// Longest a startup probe stands in for new ones when no warm-up ends the window first.
+const STARTUP_WINDOW: Duration = Duration::from_secs(15);
+const SERVE_HELP_CACHE: &str = "serve-help.json";
 const MODEL_LOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const QWEN4_MIN_OMLX_VERSION: &str = "0.8.0";
 const QWEN4_MIN_VERSION_HINT: &str =
@@ -334,6 +435,9 @@ struct State {
     last_error: Option<String>,
     /// Bumped by `stop`, so work started earlier knows to give up.
     generation: u64,
+    /// Bumped when `set_active_model` explicitly switches models, so an in-flight
+    /// `reload_model` does not clobber a newer user choice.
+    model_epoch: u64,
     /// The managed server was launched with `OMLX_TRUST_REMOTE_CODE=1`.
     trusts_remote_code: bool,
     /// When the managed server was spawned, for the uptime of a crash.
@@ -364,6 +468,8 @@ struct Inner {
     config: OmlxConfig,
     hardware: HardwareProfile,
     state: Mutex<State>,
+    /// Set when startup has just looked for a running server; see [`STARTUP_WINDOW`].
+    startup_probed: Mutex<Option<Instant>>,
     /// Serialises start and restart. `stop` never waits for it.
     lifecycle: tokio::sync::Mutex<()>,
     /// Held while [`OmlxSupervisor::refresh_health`] probes; the value is the last probe's result.
@@ -374,6 +480,9 @@ struct Inner {
     fault_observer: Mutex<Option<FaultObserver>>,
     log_ring: Arc<LogRing>,
     heal: Mutex<HealTracker>,
+    /// Held while a server is brought up and its model reloaded, so a turn can wait for both
+    /// and one crash is restarted once. Taken before `lifecycle`, never after.
+    recovery: tokio::sync::Mutex<()>,
 }
 
 impl Drop for Inner {
@@ -398,6 +507,8 @@ pub struct OmlxSupervisor {
     download_retry: RetryPolicy,
     metadata_retry: RetryPolicy,
     heal_policy: HealPolicy,
+    probe_deadline: Duration,
+    download_stall: Duration,
 }
 
 /// What a health probe was asked about; callers asking the same thing share one probe.
@@ -438,6 +549,7 @@ impl OmlxSupervisor {
                 config,
                 hardware,
                 state: Mutex::new(state),
+                startup_probed: Mutex::new(None),
                 lifecycle: tokio::sync::Mutex::new(()),
                 health_flight: tokio::sync::Mutex::new(None),
                 health_epoch: AtomicU64::new(0),
@@ -445,8 +557,11 @@ impl OmlxSupervisor {
                 fault_observer: Mutex::new(None),
                 log_ring: Arc::new(LogRing::new()),
                 heal: Mutex::new(HealTracker::default()),
+                recovery: tokio::sync::Mutex::new(()),
             }),
             startup_timeout: Duration::from_secs(180),
+            probe_deadline: PROBE_DEADLINE,
+            download_stall: download::STALL_TIMEOUT,
             stop_grace: Duration::from_secs(3),
             hf_endpoint: download::HF_ENDPOINT.to_string(),
             discovery_candidates: None,
@@ -464,6 +579,13 @@ impl OmlxSupervisor {
     }
 
     /// Use a Hugging Face mirror for direct downloads.
+    /// The longest one health refresh may take, and how long oMLX's download may sit still.
+    pub fn with_deadlines(mut self, probe: Duration, download_stall: Duration) -> Self {
+        self.probe_deadline = probe;
+        self.download_stall = download_stall;
+        self
+    }
+
     pub fn with_hf_endpoint(mut self, endpoint: impl Into<String>) -> Self {
         self.hf_endpoint = endpoint.into();
         self
@@ -480,6 +602,24 @@ impl OmlxSupervisor {
     pub fn with_heal_policy(mut self, policy: HealPolicy) -> Self {
         self.heal_policy = policy;
         self
+    }
+
+    /// Startup has just probed for a running server, so health checks neither repeat that
+    /// probe nor wait on `omlx --version` until the launch warm-up ends.
+    pub fn note_startup_probe(&self) {
+        *self.startup_probed() = Some(Instant::now());
+    }
+
+    fn startup_probed(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
+        self.inner
+            .startup_probed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn starting_up(&self) -> bool {
+        self.startup_probed()
+            .is_some_and(|at| at.elapsed() < STARTUP_WINDOW)
     }
 
     /// Override the loopback candidate list probed by `try_rediscover` (for tests).
@@ -515,6 +655,7 @@ impl OmlxSupervisor {
             }
             state.discovered = Some(server);
         }
+        self.signal_pending_heal_backoff(BackoffCancel::Abort);
         self
     }
 
@@ -618,8 +759,15 @@ impl OmlxSupervisor {
             .map(|d| d.base_url.clone())
     }
 
-    /// Server root, without `/v1`. `None` while nothing is running.
+    /// Server root, without `/v1`. `None` while nothing is running, including a managed
+    /// server that has just exited.
     pub fn base_url(&self) -> Option<String> {
+        self.reap();
+        self.current_url()
+    }
+
+    /// [`Self::base_url`] without noticing an exit, for callers that do that themselves.
+    fn current_url(&self) -> Option<String> {
         if let Some(url) = self.external_url() {
             return Some(url);
         }
@@ -676,7 +824,7 @@ impl OmlxSupervisor {
 
     fn server(&self) -> Option<Server> {
         Some(Server {
-            base_url: self.base_url()?,
+            base_url: self.current_url()?,
             api_key: self.api_key(),
         })
     }
@@ -705,7 +853,7 @@ impl OmlxSupervisor {
         let configured_external = self.configured_external_url().is_some();
         let external = self.external_url().is_some();
         let binary = if external { None } else { self.binary() };
-        let base_url = self.base_url();
+        let base_url = self.current_url();
         let mut hardware = self.inner.hardware.clone();
         let free = free_disk_bytes(&self.inner.config.models_dir);
         hardware.free_disk_gb = (free as f64 / 1e8).round() / 10.0;
@@ -798,6 +946,7 @@ impl OmlxSupervisor {
     /// preloading (`loading: true`). Does nothing if already running.
     pub async fn start(&self) -> Result<OmlxStatus> {
         let generation = self.state().generation;
+        self.signal_pending_heal_backoff(BackoffCancel::Abort);
         let _lifecycle = self.inner.lifecycle.lock().await;
         if self.external_url().is_some() {
             let status = self.refresh_health().await;
@@ -900,8 +1049,10 @@ impl OmlxSupervisor {
         // restore and zero Unified Buffer Cache bloat on 16/24 GB MacBook Airs; ignored
         // harmlessly by older oMLX builds).
         command.env("OMLX_SSD_CACHE_BACKEND", "slab");
-        reclaim_legacy_safetensors_cache(&config.base_dir.join("cache"));
-        let help = serve_help(&binary.path).await;
+        // Up to 20 GB of dead shards: swept behind the launch, never in its way.
+        let cache_dir = config.base_dir.join("cache");
+        tokio::task::spawn_blocking(move || reclaim_legacy_safetensors_cache(&cache_dir));
+        let help = serve_help(&binary.path, &config.base_dir.join(SERVE_HELP_CACHE)).await;
         command.args(learner_cache_args(
             &help,
             &config.base_dir,
@@ -941,6 +1092,12 @@ impl OmlxSupervisor {
                 if state.generation != generation {
                     return Err(cancelled());
                 }
+                if state.process.is_none() {
+                    let why = state.last_error.clone();
+                    return Err(OmlxError::Unavailable(
+                        why.unwrap_or_else(|| "oMLX exited while starting".into()),
+                    ));
+                }
                 let exit = state.process.as_mut().and_then(ManagedProcess::exited);
                 if let Some(status) = &exit {
                     let launched_at = state.launched_at.take();
@@ -958,9 +1115,10 @@ impl OmlxSupervisor {
                 ));
             }
             if let Some(server) = server {
-                let health = probe(&server).await;
+                let limit = tokio::time::Instant::now() + self.probe_deadline;
+                let health = probe(&server, limit).await;
                 if !matches!(health, Health::Down(_)) {
-                    self.apply(generation, &server, health).await;
+                    self.apply(generation, &server, health, limit).await;
                     return Ok(());
                 }
             }
@@ -977,10 +1135,16 @@ impl OmlxSupervisor {
     }
 
     /// Record a health result, and the loaded models when it is up.
-    async fn apply(&self, generation: u64, server: &Server, health: Health) {
+    async fn apply(
+        &self,
+        generation: u64,
+        server: &Server,
+        health: Health,
+        deadline: tokio::time::Instant,
+    ) {
         let listing = match health {
             Health::Down(_) => None,
-            _ => Some(server.call(Method::GET, "/v1/models/status", None).await),
+            _ => Some(get_by(server, "/v1/models/status", deadline).await),
         };
         let status_models = listing.as_ref().and_then(|res| match res {
             Ok((200, value)) => Some(extract_status_models(value)),
@@ -997,7 +1161,7 @@ impl OmlxSupervisor {
             _ => true,
         };
         let fallback_models = if need_v1_models {
-            Some(server.call(Method::GET, "/v1/models", None).await)
+            Some(get_by(server, "/v1/models", deadline).await)
         } else {
             None
         };
@@ -1166,7 +1330,9 @@ impl OmlxSupervisor {
         let Some(server) = found else {
             return false;
         };
-        if let Some(managed_ver) = self.managed_binary_version() {
+        let this = self.clone();
+        let managed = tokio::task::spawn_blocking(move || this.managed_binary_version()).await;
+        if let Some(managed_ver) = managed.ok().flatten() {
             if is_stale_discovered_version(server.version.as_deref(), Some(&managed_ver)) {
                 tracing::info!(
                     base_url = %server.base_url,
@@ -1191,6 +1357,8 @@ impl OmlxSupervisor {
         }
         state.discovered = Some(server);
         state.last_error = None;
+        drop(state);
+        self.signal_pending_heal_backoff(BackoffCancel::Abort);
         true
     }
 
@@ -1220,27 +1388,35 @@ impl OmlxSupervisor {
 
     /// An unshared probe, for callers that just changed what the server holds.
     async fn probe_health(&self) -> OmlxStatus {
+        // One budget for every step, so a wedged port never stalls a caller for their sum.
+        let deadline = tokio::time::Instant::now() + self.probe_deadline;
         self.reap();
+        let starting_up = self.starting_up();
         if self.inner.config.auto_discover
+            && !starting_up
             && self.external_url().is_none()
             && self.state().process.is_none()
             && !self.state().prefer_managed
             && self.inner.config.binary_override.is_none()
         {
-            let _ = self.try_rediscover().await;
+            let _ = timeout_at(deadline, self.try_rediscover()).await;
         }
         if self.external_url().is_none() {
             if let Some(binary) = self.binary() {
                 if detect_omlx_version_cached(&binary.path).is_none() {
                     let path = binary.path;
-                    let _ = tokio::task::spawn_blocking(move || detect_omlx_version(&path)).await;
+                    let task = tokio::task::spawn_blocking(move || detect_omlx_version(&path));
+                    // During launch the version fills in behind the caller.
+                    if !starting_up {
+                        let _ = timeout_at(deadline, task).await;
+                    }
                 }
             }
         }
         let generation = self.state().generation;
         if let Some(server) = self.server() {
-            let health = probe(&server).await;
-            self.apply(generation, &server, health).await;
+            let health = probe(&server, deadline).await;
+            self.apply(generation, &server, health, deadline).await;
         }
         self.status()
     }
@@ -1254,6 +1430,7 @@ impl OmlxSupervisor {
             state.last_error = None;
             state.stopped_by_user = true;
         }
+        self.signal_pending_heal_backoff(BackoffCancel::Abort);
         let result = self.terminate().await;
         // A start in flight sees the new generation; wait until it has cleaned
         // up anything it spawned.
@@ -1335,7 +1512,8 @@ impl OmlxSupervisor {
         // 4. Atomic swap with rollback, keeping models_dir and base_dir data untouched.
         let backup = self.inner.config.base_dir.join(".oMLX.app.old");
         emit(progress, "swapping", "Activating the new oMLX", None);
-        let swap = swap_app_bundle(&staged, &managed_app, &backup);
+        let swap = swap_bundle(&staged, &managed_app, &backup)
+            .map_err(OmlxError::io("install oMLX.app"));
         cleanup_temp_app(&staged);
         cleanup_temp_app(&backup);
         swap?;
@@ -1372,6 +1550,7 @@ impl OmlxSupervisor {
     /// The offline switch is read at launch, so a running server is restarted.
     pub async fn set_offline_mode(&self, offline: bool) -> Result<OmlxStatus> {
         let generation = self.state().generation;
+        self.signal_pending_heal_backoff(BackoffCancel::Abort);
         let _lifecycle = self.inner.lifecycle.lock().await;
         let restart = {
             let mut state = self.state();
@@ -1417,6 +1596,27 @@ impl OmlxSupervisor {
         }
     }
 
+    /// Unload every model but `keep`, so a reply refused with HTTP 507 has room to run.
+    pub async fn reclaim_memory(&self, keep: &str) {
+        self.refresh_health().await;
+        let Some(server) = self.server() else {
+            return;
+        };
+        let keep_id = Self::resolve_server_model_id(&server, keep)
+            .await
+            .unwrap_or_else(|| keep.to_string());
+        let others: Vec<String> = self
+            .state()
+            .loaded_models
+            .iter()
+            .filter(|m| !m.is_empty() && **m != keep_id && m.as_str() != keep)
+            .cloned()
+            .collect();
+        for other in &others {
+            Self::best_effort_unload(&server, other).await;
+        }
+    }
+
     async fn best_effort_restore_previous(server: &Option<Server>, previously_loaded: &[String]) {
         let Some(server) = server else {
             return;
@@ -1445,6 +1645,8 @@ impl OmlxSupervisor {
         if model_id.is_empty() || model_id.chars().any(char::is_control) {
             return Err(OmlxError::InvalidInput("invalid model id".into()));
         }
+        self.state().model_epoch += 1;
+        self.signal_pending_heal_backoff(BackoffCancel::Abort);
         for attempt in 0..2 {
             // An external server is always asked: it may not have been probed yet.
             let external = self.external_url().is_some();
@@ -1664,7 +1866,8 @@ impl OmlxSupervisor {
                 .server()
                 .ok_or_else(|| OmlxError::Unavailable("oMLX is not running".into()))?;
             let poll = Duration::from_secs(1);
-            match download::through_server(&server, repo_id, progress, poll).await? {
+            let stall = self.download_stall;
+            match download::through_server(&server, repo_id, progress, poll, stall).await? {
                 AdminOutcome::Done => {
                     let _ = server.call(Method::POST, "/admin/api/reload", None).await;
                     return Ok(());
@@ -1829,11 +2032,66 @@ impl OmlxSupervisor {
         }
     }
 
+    fn signal_pending_heal_backoff(&self, kind: BackoffCancel) {
+        let control = self
+            .inner
+            .heal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .backoff
+            .as_ref()
+            .map(|b| Arc::clone(&b.control));
+        if let Some(control) = control {
+            control.signal(kind);
+        }
+    }
+
+    fn aborted_heal_outcome(&self, generation: u64) -> HealOutcome {
+        let state = self.state();
+        if state.discovered.is_some() {
+            HealOutcome::NotManaged
+        } else if state.stopped_by_user || state.generation != generation {
+            HealOutcome::UserStopped
+        } else {
+            HealOutcome::Healthy
+        }
+    }
+
+    async fn wait_for_pending_backoff(&self, pending: PendingBackoff, expedite: bool) -> HealOutcome {
+        if expedite {
+            pending.control.signal(BackoffCancel::Expedite);
+        }
+        pending.control.wait_done().await;
+        self.reap();
+        if let Some(url) = self.configured_external_url() {
+            return self.reattach_external(&url).await;
+        }
+        let state = self.state();
+        if state.discovered.is_some() {
+            HealOutcome::NotManaged
+        } else if state.stopped_by_user || state.generation != pending.generation {
+            HealOutcome::UserStopped
+        } else if state.process.is_some() || self.inner.lifecycle.try_lock().is_err() {
+            HealOutcome::Healthy
+        } else {
+            HealOutcome::Failed(
+                state
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| "oMLX did not come back after an automatic restart".into()),
+            )
+        }
+    }
+
     /// Restart a managed server that crashed, or re-attach a configured external one that
     /// came back. Never touches a server the user stopped, never downloads, and in Strict
     /// Offline Mode contacts nothing but loopback. Restarts go through the circuit breaker
     /// of [`HealPolicy`]; each one, and each opening of the circuit, is reported as a fault.
     pub async fn heal_if_crashed(&self) -> HealOutcome {
+        self.heal_if_crashed_inner(false).await
+    }
+
+    async fn heal_if_crashed_inner(&self, expedite: bool) -> HealOutcome {
         self.reap();
         if let Some(url) = self.configured_external_url() {
             return self.reattach_external(&url).await;
@@ -1855,47 +2113,222 @@ impl OmlxSupervisor {
             }
             state.generation
         };
-        // The crash leaves `active_model` intact; the relaunch may re-pick a default over it.
-        let prev_active = self.state().active_model.clone();
+        let existing = {
+            self.inner
+                .heal
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .backoff
+                .as_ref()
+                .filter(|b| b.generation == generation)
+                .cloned()
+        };
+        if let Some(pending) = existing {
+            return self.wait_for_pending_backoff(pending, expedite).await;
+        }
 
-        let admission = self
-            .inner
-            .heal
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .admit(Instant::now(), &self.heal_policy);
-        let (attempt, delay) = match admission {
-            Admission::Restart { attempt, delay } => (attempt, delay),
-            Admission::Open { newly, restarts } => {
-                if newly {
-                    tracing::warn!(restarts, "oMLX keeps crashing; automatic restarts paused");
-                    self.report(OmlxFault::HealCircuitOpen { restarts });
+        enum NextStep<'a> {
+            Done(HealOutcome),
+            LaunchNow {
+                _recovery: tokio::sync::MutexGuard<'a, ()>,
+                attempt: u32,
+                model_epoch: u64,
+                prev_active: Option<String>,
+            },
+            SleepThenLaunch {
+                attempt: u32,
+                delay: Duration,
+                model_epoch: u64,
+                prev_active: Option<String>,
+                control: Arc<BackoffControl>,
+                guard: BackoffGuard<'a>,
+            },
+        }
+
+        let step = {
+            let _recovery = self.inner.recovery.lock().await;
+            let pending = self
+                .inner
+                .heal
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .backoff
+                .as_ref()
+                .filter(|b| b.generation == generation)
+                .cloned();
+            if let Some(pending) = pending {
+                drop(_recovery);
+                return self.wait_for_pending_backoff(pending, expedite).await;
+            }
+            let pre = {
+                let state = self.state();
+                if state.discovered.is_some() {
+                    Some(HealOutcome::NotManaged)
+                } else if state.stopped_by_user || state.generation != generation {
+                    Some(HealOutcome::UserStopped)
+                } else if state.process.is_some() {
+                    Some(HealOutcome::Healthy)
+                } else {
+                    None
                 }
-                return HealOutcome::CircuitOpen;
+            };
+            if let Some(outcome) = pre {
+                NextStep::Done(outcome)
+            } else {
+                // The crash leaves `active_model` intact; the relaunch may re-pick a default over it.
+                let (model_epoch, prev_active) = {
+                    let state = self.state();
+                    (state.model_epoch, state.active_model.clone())
+                };
+                let mut tracker = self
+                    .inner
+                    .heal
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                match tracker.admit(Instant::now(), &self.heal_policy) {
+                    Admission::Open { newly, restarts } => {
+                        drop(tracker);
+                        drop(_recovery);
+                        if newly {
+                            tracing::warn!(
+                                restarts,
+                                "oMLX keeps crashing; automatic restarts paused"
+                            );
+                            self.report(OmlxFault::HealCircuitOpen { restarts });
+                        }
+                        NextStep::Done(HealOutcome::CircuitOpen)
+                    }
+                    Admission::Restart { attempt, delay } if delay.is_zero() => {
+                        drop(tracker);
+                        NextStep::LaunchNow {
+                            _recovery,
+                            attempt,
+                            model_epoch,
+                            prev_active,
+                        }
+                    }
+                    Admission::Restart { attempt, delay } => {
+                        tracker.next_backoff_id = tracker.next_backoff_id.wrapping_add(1);
+                        let id = tracker.next_backoff_id;
+                        let control = Arc::new(BackoffControl::new());
+                        tracker.backoff = Some(PendingBackoff {
+                            id,
+                            generation,
+                            control: Arc::clone(&control),
+                        });
+                        let guard = BackoffGuard {
+                            heal: &self.inner.heal,
+                            id,
+                            control: Arc::clone(&control),
+                        };
+                        drop(tracker);
+                        drop(_recovery);
+                        NextStep::SleepThenLaunch {
+                            attempt,
+                            delay,
+                            model_epoch,
+                            prev_active,
+                            control,
+                            guard,
+                        }
+                    }
+                }
             }
         };
-        tracing::warn!(
-            attempt,
-            delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
-            "oMLX crashed; restarting it"
-        );
-        tokio::time::sleep(delay).await;
 
-        let _lifecycle = self.inner.lifecycle.lock().await;
-        self.reap();
-        {
-            let state = self.state();
-            if state.stopped_by_user || state.generation != generation {
-                return HealOutcome::UserStopped;
+        let (attempt, model_epoch, prev_active, launch_result) = match step {
+            NextStep::Done(outcome) => return outcome,
+            NextStep::LaunchNow {
+                _recovery,
+                attempt,
+                model_epoch,
+                prev_active,
+            } => {
+                let _lifecycle = self.inner.lifecycle.lock().await;
+                self.reap();
+                {
+                    let state = self.state();
+                    if state.discovered.is_some() {
+                        return HealOutcome::NotManaged;
+                    }
+                    if state.stopped_by_user || state.generation != generation {
+                        return HealOutcome::UserStopped;
+                    }
+                    if state.process.is_some() {
+                        return HealOutcome::Healthy;
+                    }
+                }
+                let res = self.launch(generation).await;
+                drop(_lifecycle);
+                drop(_recovery);
+                (attempt, model_epoch, prev_active, res)
             }
-            if state.process.is_some() {
-                return HealOutcome::Healthy;
+            NextStep::SleepThenLaunch {
+                attempt,
+                delay,
+                model_epoch,
+                prev_active,
+                control,
+                guard,
+            } => {
+                tracing::warn!(
+                    attempt,
+                    delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                    "oMLX crashed; restarting it"
+                );
+                let wake_reason = tokio::select! {
+                    biased;
+                    reason = control.wait_wake() => Some(reason),
+                    () = tokio::time::sleep(delay) => None,
+                };
+                if wake_reason == Some(BackoffCancel::Abort) {
+                    drop(guard);
+                    return self.aborted_heal_outcome(generation);
+                }
+                let _recovery = self.inner.recovery.lock().await;
+                if control.cancel_reason() == Some(BackoffCancel::Abort) {
+                    drop(_recovery);
+                    drop(guard);
+                    return self.aborted_heal_outcome(generation);
+                }
+                let _lifecycle = self.inner.lifecycle.lock().await;
+                self.reap();
+                {
+                    let state = self.state();
+                    if state.discovered.is_some() {
+                        drop(state);
+                        drop(_lifecycle);
+                        drop(_recovery);
+                        drop(guard);
+                        return HealOutcome::NotManaged;
+                    }
+                    if state.stopped_by_user || state.generation != generation {
+                        drop(state);
+                        drop(_lifecycle);
+                        drop(_recovery);
+                        drop(guard);
+                        return HealOutcome::UserStopped;
+                    }
+                    if state.process.is_some() {
+                        drop(state);
+                        drop(_lifecycle);
+                        drop(_recovery);
+                        drop(guard);
+                        return HealOutcome::Healthy;
+                    }
+                }
+                let res = self.launch(generation).await;
+                drop(_lifecycle);
+                drop(_recovery);
+                drop(guard);
+                (attempt, model_epoch, prev_active, res)
             }
-        }
-        match self.launch(generation).await {
+        };
+
+        match launch_result {
             Ok(()) => {
-                self.reload_model(generation, prev_active).await;
                 self.report(OmlxFault::SelfHealed { attempt });
+                self.reload_model(generation, model_epoch, prev_active).await;
                 HealOutcome::Healed { attempt }
             }
             Err(error) => {
@@ -1913,10 +2346,16 @@ impl OmlxSupervisor {
 
     /// Load `model` into the running server and make it active again, so a restart does not
     /// leave the learner's weights cold. Best effort: a failure is logged, not raised.
-    async fn reload_model(&self, generation: u64, model: Option<String>) {
+    async fn reload_model(&self, generation: u64, model_epoch: u64, model: Option<String>) {
         let Some(model) = model.filter(|m| !m.trim().is_empty()) else {
             return;
         };
+        {
+            let state = self.state();
+            if state.generation != generation || state.model_epoch != model_epoch {
+                return;
+            }
+        }
         let Some(server) = self.server() else {
             return;
         };
@@ -1927,7 +2366,7 @@ impl OmlxSupervisor {
         {
             Ok((200, _)) => {
                 let mut state = self.state();
-                if state.generation == generation {
+                if state.generation == generation && state.model_epoch == model_epoch {
                     state.active_model = Some(model.clone());
                     if !state.loaded_models.iter().any(|m| m == &model) {
                         state.loaded_models.push(model);
@@ -1954,6 +2393,12 @@ impl OmlxSupervisor {
     /// Start an installed managed server that is not running and was not stopped by the
     /// user, then load the remembered model. Returns whether a start happened.
     pub async fn ensure_started(&self) -> Result<bool> {
+        let started = self.warm().await;
+        *self.startup_probed() = None;
+        started
+    }
+
+    async fn warm(&self) -> Result<bool> {
         if self.external_url().is_some() || self.binary().is_none() {
             return Ok(false);
         }
@@ -1963,16 +2408,96 @@ impl OmlxSupervisor {
                 return Ok(false);
             }
         }
-        if self.status().running {
-            return Ok(false);
-        }
-        let (generation, prev) = {
-            let state = self.state();
-            (state.generation, state.active_model.clone())
+        let (generation, model_epoch, prev) = {
+            let _recovery = self.inner.recovery.lock().await;
+            if self.status().running {
+                return Ok(false);
+            }
+            let (generation, model_epoch, prev) = {
+                let state = self.state();
+                (state.generation, state.model_epoch, state.active_model.clone())
+            };
+            self.start().await?;
+            (generation, model_epoch, prev)
         };
-        self.start().await?;
-        self.reload_model(generation, prev).await;
+        self.reload_model(generation, model_epoch, prev).await;
         Ok(true)
+    }
+
+    /// Whether a turn can go straight out: a server is up and nothing is starting or loading.
+    pub fn is_serving(&self) -> bool {
+        let up = self.base_url().is_some();
+        up && !self.state().loading && self.inner.recovery.try_lock().is_ok()
+    }
+
+    /// Wait up to `limit` for a server that can take a turn: restart one that crashed or was
+    /// never warmed, let a start and its model reload finish, and sit out `loading`.
+    /// `false` when there is nothing to wait for or `limit` passed.
+    pub async fn await_ready(&self, limit: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + limit;
+        tokio::time::timeout_at(deadline, self.ready_or_hopeless())
+            .await
+            .unwrap_or(false)
+    }
+
+    async fn ready_or_hopeless(&self) -> bool {
+        let mut unreachable_since = None;
+        loop {
+            // Detached, so a caller that gives up never cancels a launch halfway.
+            let this = self.clone();
+            let _ = tokio::spawn(async move { this.recover().await }).await;
+            let generation = self.state().generation;
+            let Some(server) = self.server() else {
+                return false;
+            };
+            let limit = tokio::time::Instant::now() + self.probe_deadline;
+            match probe(&server, limit).await {
+                Health::Ready {
+                    default_model,
+                    version,
+                } => {
+                    // Records that loading is over, and the models a turn chooses from.
+                    let stale = {
+                        let state = self.state();
+                        state.loading || state.loaded_models.is_empty()
+                    };
+                    if stale {
+                        let health = Health::Ready {
+                            default_model,
+                            version,
+                        };
+                        self.apply(generation, &server, health, limit).await;
+                    }
+                    return true;
+                }
+                Health::Loading => unreachable_since = None,
+                // It answers, just not on `/health`.
+                Health::Down(_) if server.call(Method::GET, "/health", None).await.is_ok() => {
+                    return true;
+                }
+                // A server of ours that is alive will listen. Anyone else's gets a short grace.
+                Health::Down(_) => {
+                    let since = *unreachable_since.get_or_insert_with(Instant::now);
+                    if self.state().process.is_none() && since.elapsed() >= EXTERNAL_GRACE {
+                        return false;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// Bring a server up if none is, after any start or reload already under way.
+    async fn recover(&self) {
+        self.signal_pending_heal_backoff(BackoffCancel::Expedite);
+        drop(self.inner.recovery.lock().await);
+        drop(self.inner.lifecycle.lock().await);
+        // A crash goes through the circuit breaker; only a never-started server starts afresh.
+        if self.heal_if_crashed_inner(true).await == HealOutcome::NotManaged {
+            if let Err(error) = self.ensure_started().await {
+                tracing::warn!(%error, "could not start oMLX for a turn");
+            }
+        }
     }
 
     async fn reattach_external(&self, url: &str) -> HealOutcome {
@@ -2031,14 +2556,6 @@ impl OmlxSupervisor {
 
 /// Server-side downloads write into the final folder and keep `.incomplete`
 /// files beside it until each one finishes.
-fn download_in_progress(model_dir: &Path) -> bool {
-    std::fs::read_dir(model_dir.join(".cache/huggingface/download"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .any(|e| e.file_name().to_string_lossy().ends_with(".incomplete"))
-}
-
 /// One download per repository at a time.
 struct Claim<'a> {
     set: &'a Mutex<HashSet<String>>,
@@ -2067,9 +2584,21 @@ impl Drop for Claim<'_> {
     }
 }
 
-async fn probe(server: &Server) -> Health {
+/// A GET bounded by what is left of a probe's budget.
+async fn get_by(
+    server: &Server,
+    path: &str,
+    deadline: tokio::time::Instant,
+) -> Result<(u16, serde_json::Value)> {
+    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let limit = left.min(Duration::from_secs(10));
+    server.call_within(Method::GET, path, None, limit).await
+}
+
+async fn probe(server: &Server, deadline: tokio::time::Instant) -> Health {
+    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
     match server
-        .call_within(Method::GET, "/health", None, Duration::from_secs(5))
+        .call_within(Method::GET, "/health", None, left.min(Duration::from_secs(5)))
         .await
     {
         Ok((200, body)) => {
@@ -2221,19 +2750,24 @@ fn dir_looks_like_qwen4(dir: &Path) -> bool {
     raw.to_ascii_lowercase().contains("qwen4")
 }
 
-/// `omlx serve --help`, or empty when it cannot be read. Cached per binary and mtime:
-/// a Python CLI takes about a second to print it.
-async fn serve_help(binary: &Path) -> String {
-    use std::collections::HashMap;
-    use std::sync::OnceLock;
-    type Key = (PathBuf, Option<std::time::SystemTime>);
-    static CACHE: OnceLock<Mutex<HashMap<Key, String>>> = OnceLock::new();
-
-    let mtime = std::fs::metadata(binary).and_then(|m| m.modified()).ok();
-    let key = (binary.to_path_buf(), mtime);
-    let cache = CACHE.get_or_init(Default::default);
-    if let Some(help) = cache.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
-        return help.clone();
+/// `omlx serve --help`, or empty when it cannot be read. Kept on disk per binary path,
+/// mtime and version: a Python CLI takes seconds to print it, on every cold launch.
+async fn serve_help(binary: &Path, cache: &Path) -> String {
+    let mtime = std::fs::metadata(binary)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos().to_string());
+    // A wrapper script keeps its mtime across an upgrade of what it wraps.
+    let key = serde_json::json!([binary, mtime, detect_omlx_version_cached(binary)]);
+    let saved = std::fs::read(cache)
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok());
+    if let Some(help) = saved
+        .filter(|saved| saved["key"] == key)
+        .and_then(|saved| saved["help"].as_str().map(str::to_string))
+    {
+        return help;
     }
     let mut cmd = tokio::process::Command::new(binary);
     cmd.args(["serve", "--help"])
@@ -2241,18 +2775,22 @@ async fn serve_help(binary: &Path) -> String {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let help = match tokio::time::timeout(Duration::from_secs(10), cmd.output()).await {
-        Ok(Ok(output)) => format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        ),
+    let output = match tokio::time::timeout(Duration::from_secs(10), cmd.output()).await {
+        Ok(Ok(output)) => output,
         _ => return String::new(),
     };
-    cache
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(key, help.clone());
+    let help = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // A broken install is asked again next time.
+    if output.status.success() {
+        let record = serde_json::json!({ "key": key, "help": help });
+        if let Err(error) = std::fs::write(cache, record.to_string()) {
+            tracing::debug!(%error, "could not save the oMLX flag list");
+        }
+    }
     help
 }
 
@@ -2350,9 +2888,6 @@ fn new_api_key() -> String {
 /// oMLX saves its settings with whatever key it was given in the environment.
 /// Remove ours so it never stays on disk. Other keys are left alone.
 fn scrub_persisted_key(base_dir: &Path) {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-
     let path = base_dir.join("settings.json");
     let Some(mut settings) = std::fs::read(&path)
         .ok()
@@ -2367,15 +2902,9 @@ fn scrub_persisted_key(base_dir: &Path) {
         return;
     }
     settings["auth"]["api_key"] = serde_json::Value::Null;
-    let temp = base_dir.join(format!(".settings.json.{:08x}", rand::random::<u32>()));
-    let written = std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&temp)
-        .and_then(|mut file| file.write_all(format!("{settings:#}").as_bytes()))
-        .and_then(|()| std::fs::rename(&temp, &path));
-    if let Err(error) = written {
+    if let Err(error) =
+        protocol::fs::write_json_atomic(&path, &settings, protocol::fs::JsonFileMode::Private0600)
+    {
         tracing::warn!(%error, "could not remove the API key from oMLX settings");
     }
 }
@@ -2485,6 +3014,34 @@ fn friendly_oom_message(model_id: &str, detail: &str) -> String {
 #[cfg(test)]
 mod learner_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_help_is_asked_once_per_binary_across_launches() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (binary, cache, calls) = (
+            dir.path().join("omlx"),
+            dir.path().join("help.json"),
+            dir.path().join("calls"),
+        );
+        let script = format!("#!/bin/sh\necho x >> '{}'\necho --hot-cache-max-size\n", calls.display());
+        std::fs::write(&binary, script).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let spawned = || std::fs::read_to_string(&calls).unwrap().lines().count();
+
+        for _ in 0..2 {
+            assert!(serve_help(&binary, &cache).await.contains("--hot-cache-max-size"));
+        }
+        assert_eq!(spawned(), 1);
+
+        // An upgrade moves the mtime: ask the new binary.
+        let file = std::fs::File::options().append(true).open(&binary).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000)).unwrap();
+        drop(file);
+        serve_help(&binary, &cache).await;
+        assert_eq!(spawned(), 2);
+    }
 
     #[test]
     fn the_heal_circuit_reopens_once_the_oldest_restart_leaves_the_window() {
@@ -2623,5 +3180,14 @@ mod learner_tests {
         assert!(!is_stale_discovered_version(Some("0.9.0"), Some("0.8.6.4")));
         assert!(!is_stale_discovered_version(None, Some("0.8.6.4")));
         assert!(!is_stale_discovered_version(Some("0.8.5"), None));
+    }
+
+    #[tokio::test]
+    async fn backoff_control_mark_done_before_wait_done_does_not_hang() {
+        let control = BackoffControl::new();
+        control.mark_done();
+        tokio::time::timeout(std::time::Duration::from_millis(200), control.wait_done())
+            .await
+            .expect("wait_done() after mark_done() with zero receivers must not hang");
     }
 }

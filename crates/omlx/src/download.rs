@@ -1,11 +1,13 @@
 //! Model downloads: through a running oMLX's admin API, or directly from
 //! Hugging Face over plain HTTPS (what `HF_HUB_DISABLE_XET=1` gives you).
 
+use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use ::http::Method;
+use tokio::time::Instant;
 
 use crate::catalog::validate_model_dir;
 use crate::error::{OmlxError, Result};
@@ -14,6 +16,12 @@ use crate::http::{self, Failure, RetryPolicy, Server};
 use crate::installer::{byte_progress, emit, ProgressSink};
 
 pub(crate) const HF_ENDPOINT: &str = "https://huggingface.co";
+
+/// How long oMLX's download task may go without a new byte before it is given up on.
+pub(crate) const STALL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Every page of a repository listing together, retries included.
+const LISTING_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Split an `owner/name` repository id, rejecting anything that could leave the
 /// models folder or change the request URL.
@@ -62,7 +70,8 @@ pub(crate) async fn direct(
         .filter(|sha| !sha.is_empty() && sha.chars().all(|c| c.is_ascii_hexdigit()))
         .ok_or_else(|| OmlxError::Unavailable("the repository has no revision".into()))?
         .to_string();
-    let files = list_files(endpoint, repo_id, &revision, metadata_retry).await?;
+    let listing = list_files(endpoint, repo_id, &revision, metadata_retry);
+    let files = within(LISTING_TIMEOUT, listing).await?;
 
     let staging = models_dir
         .join(".downloads")
@@ -118,8 +127,21 @@ pub(crate) async fn direct(
     if let Some(parent) = destination.parent() {
         std::fs::create_dir_all(parent).map_err(OmlxError::io("create model folder"))?;
     }
+    // A server download given up on can leave an unfinished folder in the way.
+    if destination.exists() && (download_in_progress(&destination) || validate_model_dir(&destination).is_err()) {
+        std::fs::remove_dir_all(&destination).map_err(OmlxError::io("clear unfinished model"))?;
+    }
     std::fs::remove_file(staging.join(".revision")).map_err(OmlxError::io("finish download"))?;
     std::fs::rename(&staging, &destination).map_err(OmlxError::io("finish download"))
+}
+
+/// oMLX (through `huggingface_hub`) marks files it has not finished writing.
+pub(crate) fn download_in_progress(model_dir: &Path) -> bool {
+    std::fs::read_dir(model_dir.join(".cache/huggingface/download"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().ends_with(".incomplete"))
 }
 
 /// Reuse earlier work only if it belongs to the same revision.
@@ -164,6 +186,12 @@ async fn get_json_once(url: &str) -> std::result::Result<(serde_json::Value, htt
             OmlxError::Unavailable(format!("Hugging Face answered HTTP {status}")),
         )),
     }
+}
+
+async fn within<T>(limit: Duration, listing: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(limit, listing)
+        .await
+        .map_err(|_| OmlxError::Unavailable("Hugging Face took too long to list the files".into()))?
 }
 
 async fn list_files(
@@ -246,16 +274,18 @@ fn encode_path(path: &str) -> String {
 
 pub(crate) enum AdminOutcome {
     Done,
-    /// This server cannot take downloads; the caller may fetch directly.
+    /// This server cannot take or finish the download; the caller may fetch directly.
     Unsupported(String),
 }
 
-/// Ask oMLX to download, then follow its task until it finishes.
+/// Ask oMLX to download, then follow its task until it finishes. A task that reports no
+/// new bytes for `stall`, or vanishes, is cancelled and handed back to the caller.
 pub(crate) async fn through_server(
     server: &Server,
     repo_id: &str,
     progress: &ProgressSink,
     poll: Duration,
+    stall: Duration,
 ) -> Result<AdminOutcome> {
     split_repo_id(repo_id)?;
     let body = serde_json::json!({ "repo_id": repo_id });
@@ -280,8 +310,15 @@ pub(crate) async fn through_server(
 
     let mut failures = 0;
     let mut last_percent = -1.0;
+    let mut most_bytes = 0;
+    let mut task_id = task_id;
+    let mut deadline = Instant::now() + stall;
     loop {
         tokio::time::sleep(poll).await;
+        if Instant::now() >= deadline {
+            cancel(server, task_id.as_deref()).await;
+            return Ok(AdminOutcome::Unsupported("the download stalled".into()));
+        }
         let listing = server.call(Method::GET, "/admin/api/hf/tasks", None).await;
         let task = match &listing {
             Ok((200, value)) => value["tasks"].as_array().and_then(|tasks| {
@@ -295,13 +332,16 @@ pub(crate) async fn through_server(
         let Some(task) = task else {
             failures += 1;
             if failures >= 5 {
-                return Err(OmlxError::Unavailable(
-                    "lost track of the download in oMLX".into(),
-                ));
+                cancel(server, task_id.as_deref()).await;
+                return Ok(AdminOutcome::Unsupported("lost track of the download".into()));
             }
             continue;
         };
         failures = 0;
+        // A task found by repository is cancelled by its id.
+        if task_id.is_none() {
+            task_id = task["task_id"].as_str().map(str::to_string);
+        }
         match task["status"].as_str() {
             Some("completed") => return Ok(AdminOutcome::Done),
             Some(state @ ("failed" | "cancelled")) => {
@@ -314,6 +354,10 @@ pub(crate) async fn through_server(
                 let done = task["downloaded_size"].as_u64().unwrap_or(0);
                 let total = task["total_size"].as_u64().unwrap_or(0);
                 let percent = task["progress"].as_f64().unwrap_or(0.0).floor();
+                if done > most_bytes || percent > last_percent {
+                    most_bytes = most_bytes.max(done);
+                    deadline = Instant::now() + stall;
+                }
                 if percent != last_percent {
                     last_percent = percent;
                     emit(
@@ -325,5 +369,37 @@ pub(crate) async fn through_server(
                 }
             }
         }
+    }
+}
+
+/// Best effort: stop oMLX writing into a folder that is about to be resumed directly.
+async fn cancel(server: &Server, task_id: Option<&str>) {
+    let Some(id) = task_id.filter(|id| id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')) else {
+        return;
+    };
+    let path = format!("/admin/api/hf/cancel/{id}");
+    if let Err(error) = server.call(Method::POST, &path, None).await {
+        tracing::warn!(%error, "oMLX did not cancel the download");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn a_listing_that_never_answers_is_abandoned() {
+        // Accepts into the backlog and never replies.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let listing = list_files(&endpoint, "org/model", "abc", &RetryPolicy::METADATA);
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            within(Duration::from_millis(200), listing),
+        )
+        .await
+        .expect("the listing is bounded");
+        assert!(matches!(outcome, Err(OmlxError::Unavailable(_))));
     }
 }

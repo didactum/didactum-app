@@ -4,7 +4,7 @@ import { askedByClick, type Shortcut } from './channel';
 import { AirDropToast } from './components/AirDropToast';
 import { CastStage } from './components/CastStage';
 import { ChatPane } from './components/ChatPane';
-import { ConceptGraph } from './components/ConceptGraph';
+import { ConceptGraph, type GraphMemory } from './components/ConceptGraph';
 import { ExplainerStage, type StageTarget } from './components/ExplainerStage';
 import { Icon } from './components/Icons';
 import { KioskModal } from './components/KioskModal';
@@ -13,19 +13,32 @@ import { LibraryView } from './components/LibraryView';
 import { type LibraryFilter, NavRail } from './components/NavRail';
 import { OmlxSetupModal } from './components/OmlxSetupModal';
 import { SyllabusModal } from './components/SyllabusModal';
-import { FLAGSHIP_STARTER_SLUG, LAB_STARTER_SLUG, SOLVE_STARTER_SLUG } from './lib/starters';
+import { DECK_STARTER_SLUG, FLAGSHIP_STARTER_SLUG, GAME_STARTER_SLUG, LAB_STARTER_SLUG, SOLVE_STARTER_SLUG } from './lib/starters';
 import { ProfileSwitcher } from './components/ProfileSwitcher';
-import { type ReviewScope, ReviewDeck, useReviewSession } from './components/ReviewDeck';
+import { type MasteryUpdate, type ReviewScope, ReviewDeck, reviewLeft, useReviewSession } from './components/ReviewDeck';
 import { routeHit, SearchPalette } from './components/SearchPalette';
 import { deriveStageCrafting, StageCraftingOverlay } from './components/StageCraftingOverlay';
+import { SourceWorkbench } from './components/SourceWorkbench';
 import { StudioMenu } from './components/StudioMenu';
 import { IconButton, notify, Toasts } from './components/ui';
 import { consumeHotReloadState, useAppUpdate, useHotUpdateReload } from './hooks/useAppUpdate';
 import { useChat } from './hooks/useChat';
 import { detectLocale, hasChosenLocale, isRtl, type Locale, matchLocale, setLocale, t, tn, useLocale } from './i18n';
-import { activeCli, detectUnified, type Engines, fetchEngines, tutorName as engineTutorName } from './lib/engines';
+import {
+  activeCli,
+  type Bootstrap,
+  detectUnified,
+  type Engines,
+  fetchEngines,
+  hardwareModel,
+  loadBootstrap,
+  normalizeEngines,
+  provisionTutor,
+  tutorName as engineTutorName,
+} from './lib/engines';
 import { aiStatus } from './lib/format';
 import { applySkin, applyTheme, parseSkin, readPref, storedSkin, storedTheme, writePref } from './lib/prefs';
+import type { SourcePage } from './lib/stageFocus';
 import { stewardHint } from './lib/stewardHint';
 import { installErrorReporting } from './lib/telemetry';
 import { turnActive } from './lib/stream';
@@ -38,6 +51,7 @@ import type {
   KioskStatus,
   LearnerProfile,
   LibraryChanged,
+  ModelCatalogItem,
   OmlxStatus,
   PhoneDropAttachedEvent,
   ProfilesState,
@@ -51,6 +65,8 @@ import type {
 } from './types';
 
 type Mode = 'studio' | 'review' | 'graph';
+
+const OFFLINE_LESSON_SLUGS = [LAB_STARTER_SLUG, GAME_STARTER_SLUG, DECK_STARTER_SLUG, SOLVE_STARTER_SLUG];
 
 const CHAT_MIN = 300;
 const CHAT_MAX = 640;
@@ -91,11 +107,17 @@ export function App() {
   const activeId = useRef<string | null>(null);
   // The lock is machine-wide: the next studio starts from the last known status, never unlocked.
   const kiosk = useRef<KioskStatus | null>(null);
+  // Asked for during the first render, once per studio.
+  const boot = useRef<Promise<Bootstrap | null>>();
+  boot.current ??= loadBootstrap(OFFLINE_LESSON_SLUGS);
 
   const applyProfiles = useCallback((next: ProfilesState) => {
     const previous = activeId.current;
     activeId.current = next.activeProfileId;
-    if (previous !== null && previous !== next.activeProfileId) setEpoch((n) => n + 1);
+    if (previous !== null && previous !== next.activeProfileId) {
+      boot.current = undefined;
+      setEpoch((n) => n + 1);
+    }
     setProfiles({ activeProfileId: next.activeProfileId, profiles: next.profiles });
   }, []);
 
@@ -108,13 +130,19 @@ export function App() {
 
   useEffect(() => {
     const reload = () => call<ProfilesState>('profiles_list').then(applyProfiles, () => {});
-    void reload();
+    void boot.current?.then((info) => {
+      // A switch that already answered is newer than the snapshot.
+      if (activeId.current !== null) return;
+      if (info?.profiles) applyProfiles(info.profiles);
+      else void reload();
+    });
     return subscribeEvents({ profileSwitched: reload, reconnected: reload });
   }, [applyProfiles]);
 
   return (
     <Studio
       key={epoch}
+      boot={boot.current}
       profiles={profiles}
       onProfiles={applyProfiles}
       kioskSeed={kiosk.current}
@@ -139,6 +167,7 @@ function readLastSession(profileId: string): LastSession {
 }
 
 interface StudioProps {
+  boot: Promise<Bootstrap | null>;
   profiles: ProfilesState | null;
   onProfiles: (next: ProfilesState) => void;
   kioskSeed: KioskStatus | null;
@@ -155,7 +184,11 @@ function Studio(props: StudioProps) {
   // A cloud CLI (agy or Claude) answers instead of the local model.
   const cliActive = activeCli(engines) !== null;
   const tutorName = engineTutorName(engines && { ...engines, offlineMode }, status);
-  const chat = useChat(tutorName);
+  const aiUp = status === null || (cliActive ? !offlineMode : aiStatus(status).state === 'ready');
+  const [seed] = useState(() => props.boot.then((info) => info?.conversations));
+  const chat = useChat(tutorName, aiUp, seed);
+  const chatResyncRef = useRef(chat.resync);
+  chatResyncRef.current = chat.resync;
   const [theme, setTheme] = useState<Theme>(storedTheme);
   const [skin, setSkin] = useState<Skin>(storedSkin);
   const [thinking, setThinking] = useState(false);
@@ -170,8 +203,17 @@ function Studio(props: StudioProps) {
   const [reviewScope, setReviewScope] = useState<ReviewScope | null>(null);
   // The learner's place in a review lives here, so asking the tutor or opening a lesson never loses it.
   const reviewSession = useReviewSession(reviewScope ?? {}, reviewScope !== null);
+  /** A second review started while one is paused, so the paused queue is left alone. */
+  const [sideScope, setSideScope] = useState<ReviewScope | null>(null);
+  const sideSession = useReviewSession(sideScope ?? {}, sideScope !== null);
+  /** Where ending a review lands. */
+  const reviewReturn = useRef<Mode>('studio');
+  const [fromGraph, setFromGraph] = useState(false);
+  const graphMemory = useRef<GraphMemory | null>(null);
   const [target, setTarget] = useState<StageTarget | null>(null);
   const [explainer, setExplainer] = useState<ExplainerDetail | null>(null);
+  /** A learner's file on the Stage; never beside a lesson. */
+  const [source, setSource] = useState<string | null>(null);
   const [craftingDismissed, setCraftingDismissed] = useState(false);
   const [focus, setFocus] = useState(false);
   const [railCollapsed, setRailCollapsed] = useState(() => readPref('rail') === 'collapsed');
@@ -191,6 +233,7 @@ function Studio(props: StudioProps) {
   const [castStageOpen, setCastStageOpen] = useState(false);
   const [castFrameTick, setCastFrameTick] = useState(0);
   const [unreadCoachNotes, setUnreadCoachNotes] = useState(0);
+  const [lastMastery, setLastMastery] = useState<MasteryUpdate | null>(null);
   const castWasConnectedRef = useRef(false);
   const lastCoachNoteKeyRef = useRef<string | null>(null);
   const locked = kiosk?.active === true;
@@ -206,6 +249,8 @@ function Studio(props: StudioProps) {
   targetRef.current = target;
   const explainerRef = useRef(explainer);
   explainerRef.current = explainer;
+  const sourceRef = useRef(source);
+  sourceRef.current = source;
   const castStageOpenRef = useRef(castStageOpen);
   castStageOpenRef.current = castStageOpen;
   const isStreaming = turnActive(chat.turn);
@@ -247,7 +292,9 @@ function Studio(props: StudioProps) {
     call<OmlxStatus>('omlx_status').then(setStatus, () => {});
   }, []);
 
+  const libraryAsked = useRef(false);
   const loadLibrary = useCallback(() => {
+    libraryAsked.current = true;
     Promise.all([call<Subject[]>('list_subjects_tree'), call<StudyStats>('get_study_stats')]).then(
       ([tree, numbers]) => {
         setSubjects(tree);
@@ -292,6 +339,7 @@ function Studio(props: StudioProps) {
     modeRef.current = 'studio';
     setCastStageOpen(false);
     castStageOpenRef.current = false;
+    setSource(null);
     setTarget((current) => {
       if (current && current.idOrSlug === idOrSlug && current.version === version) return current;
       const next: StageTarget = version === undefined ? { idOrSlug } : { idOrSlug, version };
@@ -311,6 +359,8 @@ function Studio(props: StudioProps) {
           (slug !== undefined && currentTarget.idOrSlug === slug) ||
           (loaded !== null && (loaded.id === idOrSlug || (slug !== undefined && loaded.slug === slug))));
       if (matchesCurrent) {
+        // A lesson waiting under a file comes back to the front.
+        if (sourceRef.current) return openExplainer(currentTarget.idOrSlug, version ?? currentTarget.version);
         const shownVersion = currentTarget.version ?? loaded?.currentVersion;
         if (version === undefined || (shownVersion !== undefined && version <= shownVersion)) {
           return;
@@ -323,13 +373,32 @@ function Studio(props: StudioProps) {
     [openExplainer],
   );
 
+  const [shareOpen, setShareOpen] = useState(false);
+
   const closeExplainer = useCallback(() => {
+    setShareOpen(false);
     targetRef.current = null;
     explainerRef.current = null;
     setTarget(null);
     setExplainer(null);
+    setSource(null);
     setFocus(false);
+    setFromGraph(false);
   }, []);
+
+  const openSource = useCallback(
+    (attachmentId: string) => {
+      setMode('studio');
+      modeRef.current = 'studio';
+      setCastStageOpen(false);
+      castStageOpenRef.current = false;
+      // The lesson stays where it is, under the file.
+      setFocus(false);
+      setSource(attachmentId);
+      sourceRef.current = attachmentId;
+    },
+    [],
+  );
 
   const handleExplainerLoaded = useCallback((next: ExplainerDetail) => {
     explainerRef.current = next;
@@ -347,6 +416,7 @@ function Studio(props: StudioProps) {
   const applyCastStatus = useCallback((next: CastStatus | null) => {
     setCast(next);
     if (!next?.running) {
+      setShareOpen(false);
       setCastStageOpen(false);
       castStageOpenRef.current = false;
       castWasConnectedRef.current = false;
@@ -367,6 +437,41 @@ function Studio(props: StudioProps) {
     castStageOpenRef.current = true;
     setUnreadCoachNotes(0);
   }, [closeExplainer]);
+
+  const closeCastStage = useCallback(() => {
+    setCastStageOpen(false);
+    castStageOpenRef.current = false;
+    setFocus(false);
+  }, []);
+
+  const startReviewRef = useRef<(scope: ReviewScope) => void>(() => {});
+  startReviewRef.current = (scope) => {
+    if (modeRef.current !== 'review') reviewReturn.current = modeRef.current;
+    const paused = reviewScope !== null && reviewLeft(reviewSession) > 0;
+    const same =
+      reviewScope !== null &&
+      scope.subjectSlug === reviewScope.subjectSlug &&
+      scope.topicId === reviewScope.topicId &&
+      scope.explainerId === reviewScope.explainerId &&
+      !scope.exam === !reviewScope.exam &&
+      !scope.practice === !reviewScope.practice;
+    if (!paused) {
+      setSideScope(null);
+      setReviewScope(scope);
+      // The same scope again still means a fresh read.
+      reviewSession.setAttempt((n) => n + 1);
+    } else if (same && !scope.trap && !scope.practice) {
+      setSideScope(null);
+    } else {
+      setSideScope(scope);
+      sideSession.setAttempt((n) => n + 1);
+    }
+    setCastStageOpen(false);
+    castStageOpenRef.current = false;
+    setMode('review');
+    modeRef.current = 'review';
+  };
+  const startReview = useCallback((scope: ReviewScope) => startReviewRef.current(scope), []);
 
   /** Fast, Kiosk-safe full live refresh of the active view (Ctrl+R / Cmd+R / View -> Refresh View). */
   const refreshView = useCallback(() => {
@@ -424,56 +529,103 @@ function Studio(props: StudioProps) {
     if (!lockedRef.current) setSetup(true);
   }, []);
 
+  // The Mac's matched model, read while no tutor is running so the setup bar can name it.
+  const [matched, setMatched] = useState<ModelCatalogItem | null>(null);
+  const [provisioning, setProvisioning] = useState(false);
+  useEffect(() => {
+    if (aiUp || cliActive || locked || matched) return;
+    let off = false;
+    call<ModelCatalogItem[]>('omlx_models').then((list) => !off && setMatched(hardwareModel(list)), () => {});
+    return () => {
+      off = true;
+    };
+  }, [aiUp, cliActive, locked, matched]);
+  const oneTapSetup = async () => {
+    if (!matched || provisioning) return;
+    setProvisioning(true);
+    setProgress(null);
+    try {
+      await provisionTutor({ model: matched, installed: status?.installed === true, engines, onOmlx: setStatus, onEngines: setEngines });
+    } catch (reason) {
+      notify(errorText(reason), 'bad');
+      openSetup();
+    } finally {
+      setProvisioning(false);
+    }
+  };
+
   useEffect(() => {
     let cancelled = false;
-    loadLibrary();
-    Promise.all([
-      call<Settings>('get_settings'),
-      call<OmlxStatus>('omlx_status'),
+    const start = async () => {
+      const info = await props.boot;
+      if (cancelled) return;
+      // A reload that has already started is newer than the snapshot.
+      if (!info) loadLibrary();
+      else if (!libraryAsked.current) {
+        setSubjects(info.subjects);
+        setStats(info.studyStats);
+        setLibraryReady(true);
+      }
       // A reloaded WebView must come back locked, so the lock is read with everything else.
-      call<KioskStatus>('kiosk_status').catch(() => null),
-      call<LearnerProfile>('get_learner_profile').catch(() => null),
-      getCastStatus().catch(() => null),
-    ]).then(
-      async ([settings, omlx, lock, profile, initialCast]) => {
-        if (cancelled) return;
-        if (initialCast) applyCastStatus(initialCast);
-        if (profile) {
-          profileRef.current = profile;
-          const stored = matchLocale(profile.language) ?? 'en';
-          const system = detectLocale();
-          // First boot on this Mac: a profile still on the default follows the system language.
-          if (!hasChosenLocale() && stored === 'en' && system !== 'en') changeLanguage(system);
-          else setLocale(stored);
-        }
-        setStatus(omlx);
-        if (lock) setKiosk(lock);
-        setAllowAirdrop(settings.kioskAllowAirdrop !== false);
-        if (settings.theme === 'light' || settings.theme === 'dark') setTheme(settings.theme);
-        const parsedSkin = parseSkin(settings.skin);
-        if (parsedSkin) setSkin(parsedSkin);
-        setThinking(settings.thinkingEnabled === true);
-        // First boot lands in a lesson; setting up a tutor waits until the learner asks. A deleted starter is skipped.
-        if (!settings.onboardingCompleted && !lock?.active) {
-          call('update_settings', { onboardingCompleted: true }).catch(() => {});
-          call('get_explainer', { idOrSlug: FLAGSHIP_STARTER_SLUG }).then(
-            () => {
-              // Never over something the learner has already opened.
-              if (!cancelled && targetRef.current === null && modeRef.current === 'studio') openExplainer(FLAGSHIP_STARTER_SLUG);
-            },
-            () => {},
-          );
-        }
-        // Settings say which engine API the backend speaks; only then is it asked.
-        detectUnified(settings);
-        const found = await fetchEngines().catch(() => null);
-        if (cancelled) return;
-        if (found) setEngines(found);
-      },
-      (reason) => {
-        if (!cancelled) notify(errorText(reason), 'bad');
-      },
-    );
+      const [settings, omlx, lock, profile, initialCast] = info
+        ? ([info.settings, info.omlxStatus, info.kioskStatus, info.learnerProfile, info.castStatus] as const)
+        : await Promise.all([
+            call<Settings>('get_settings'),
+            call<OmlxStatus>('omlx_status'),
+            call<KioskStatus>('kiosk_status').catch(() => null),
+            call<LearnerProfile>('get_learner_profile').catch(() => null),
+            getCastStatus().catch(() => null),
+          ]);
+      if (cancelled) return;
+      if (initialCast) applyCastStatus(initialCast);
+      if (profile) {
+        profileRef.current = profile;
+        const stored = matchLocale(profile.language) ?? 'en';
+        const system = detectLocale();
+        // First boot on this Mac: a profile still on the default follows the system language.
+        if (!hasChosenLocale() && stored === 'en' && system !== 'en') changeLanguage(system);
+        else setLocale(stored);
+      }
+      setStatus(omlx);
+      if (info?.omlxPending) refreshStatus();
+      if (lock) setKiosk(lock);
+      setAllowAirdrop(settings.kioskAllowAirdrop !== false);
+      if (settings.theme === 'light' || settings.theme === 'dark') setTheme(settings.theme);
+      const parsedSkin = parseSkin(settings.skin);
+      if (parsedSkin) setSkin(parsedSkin);
+      setThinking(settings.thinkingEnabled === true);
+      // First boot lands in a lesson; setting up a tutor waits until the learner asks. A deleted starter is skipped.
+      if (!settings.onboardingCompleted && !lock?.active) {
+        call('update_settings', { onboardingCompleted: true }).catch(() => {});
+        call('get_explainer', { idOrSlug: FLAGSHIP_STARTER_SLUG }).then(
+          () => {
+            // Never over something the learner has already opened.
+            if (!cancelled && targetRef.current === null && !sourceRef.current && modeRef.current === 'studio') openExplainer(FLAGSHIP_STARTER_SLUG);
+          },
+          () => {},
+        );
+      }
+      // Settings say which engine API the backend speaks; only then is it asked.
+      detectUnified(settings);
+      const found = info?.engines ? normalizeEngines(info.engines) : await fetchEngines().catch(() => null);
+      if (cancelled) return;
+      if (found) setEngines(found);
+      const bootCli = activeCli(found ?? null) !== null;
+      const bootOffline = omlx?.offlineMode ?? found?.offlineMode ?? true;
+      const bootReady = bootCli ? !bootOffline : aiStatus(omlx).state === 'ready';
+      const pending = Array.isArray(info?.pendingArrivals) ? info.pendingArrivals : [];
+      const latePending = await call<AirDropArrival[]>('list_pending_arrivals').catch(() => []);
+      if (cancelled) return;
+      const seen = new Set<string>();
+      for (const arrival of [...pending, ...(Array.isArray(latePending) ? latePending : [])]) {
+        if (!arrival?.id || seen.has(arrival.id)) continue;
+        seen.add(arrival.id);
+        handleAirDropRef.current(arrival, bootReady);
+      }
+    };
+    start().catch((reason) => {
+      if (!cancelled) notify(errorText(reason), 'bad');
+    });
     return () => {
       cancelled = true;
     };
@@ -481,14 +633,17 @@ function Studio(props: StudioProps) {
 
   useEffect(() => {
     let stale = false;
-    Promise.all(
-      [LAB_STARTER_SLUG, SOLVE_STARTER_SLUG].map((slug) =>
-        call('get_explainer', { idOrSlug: slug }).then(
-          () => slug,
-          () => null,
+    const ask = () =>
+      Promise.all(
+        OFFLINE_LESSON_SLUGS.map((slug) =>
+          call('get_explainer', { idOrSlug: slug }).then(
+            () => slug,
+            () => null,
+          ),
         ),
-      ),
-    ).then((found) => !stale && setOfflineLessons(found.filter((slug): slug is string => slug !== null)));
+      ).then((found) => found.filter((slug): slug is string => slug !== null));
+    const found = revision === 0 ? props.boot.then((info) => info?.foundSlugs ?? ask()) : ask();
+    void found.then((slugs) => !stale && setOfflineLessons(slugs));
     return () => {
       stale = true;
     };
@@ -496,7 +651,7 @@ function Studio(props: StudioProps) {
 
   const handlers = useRef({
     tutor: chat.handleEvent,
-    menu: (_action: string) => {},
+    menu: (_action: string, _explainerId?: string) => {},
     phoneDrop: (_ev: PhoneDropAttachedEvent) => {},
   });
   handlers.current.tutor = chat.handleEvent;
@@ -508,6 +663,15 @@ function Studio(props: StudioProps) {
           if (!event) return;
           if (event.type === 'tool_started') {
             currentToolRef.current = event.name;
+          } else if (event.type === 'tool_finished') {
+            if (event.record.ok && event.record.name === 'log_mastery' && event.record.explainerId) {
+              setLastMastery((prev) => ({
+                explainerId: event.record.explainerId!,
+                summary: event.record.summary,
+                nonce: (prev?.nonce ?? 0) + 1,
+              }));
+              scheduleLibraryReload();
+            }
           } else if (event.type === 'explainer_updated') {
             scheduleLibraryReload();
             const idOrSlug = event.explainerId || event.slug;
@@ -533,15 +697,7 @@ function Studio(props: StudioProps) {
           if (idOrSlug && payload?.castRecap) {
             notify(t('cast.recapSaved'), 'note', [
               { label: t('cast.recapOpen'), run: () => openExplainer(idOrSlug) },
-              {
-                label: t('app.review'),
-                run: () => {
-                  setCastStageOpen(false);
-                  castStageOpenRef.current = false;
-                  setReviewScope({ explainerId: idOrSlug });
-                  setMode('review');
-                },
-              },
+              { label: t('app.review'), run: () => startReview({ explainerId: idOrSlug }) },
             ]);
           }
           if (idOrSlug && typeof payload?.version === 'number') {
@@ -562,9 +718,8 @@ function Studio(props: StudioProps) {
         kioskUnlockRequested: () => {
           if (lockedRef.current) setKioskDialog('unlock');
         },
-        menu: (event) => handlers.current.menu(event.action),
-        airdropReceived: (arrival) =>
-          setArrivals((all) => (all.some((a) => a.id === arrival.id) ? all : [...all, arrival])),
+        menu: (event) => handlers.current.menu(event.action, event.explainerId),
+        airdropReceived: (arrival) => handleAirDropRef.current(arrival),
         airdropWarning: ({ message }) => notify(message, 'bad'),
         phoneDropAttached: (ev) => handlers.current.phoneDrop(ev),
         castStatus: applyCastStatus,
@@ -574,7 +729,7 @@ function Studio(props: StudioProps) {
           // Only auto-open CastStage on the initial idle -> connected transition when idle in Studio.
           const isInitialConnect = !castWasConnectedRef.current;
           castWasConnectedRef.current = true;
-          if (isInitialConnect && modeRef.current === 'studio' && targetRef.current === null) {
+          if (isInitialConnect && modeRef.current === 'studio' && targetRef.current === null && !sourceRef.current) {
             setCastStageOpen(true);
             setUnreadCoachNotes(0);
           }
@@ -597,6 +752,7 @@ function Studio(props: StudioProps) {
           call<LearnerProfile>('get_learner_profile').then((p) => (profileRef.current = p), () => {});
         },
         reconnected: () => {
+          void chatResyncRef.current();
           scheduleLibraryReload();
           refreshStatus();
           fetchEngines().then((found) => found && setEngines(found), () => {});
@@ -648,7 +804,9 @@ function Studio(props: StudioProps) {
         if (hotState.focus) setFocus(true);
       } else if (hotState.castStageOpen) {
         setCastStageOpen(true);
+        if (hotState.focus) setFocus(true);
       }
+      if (hotState.mode === 'review') setReviewScope((scope) => scope ?? {});
       if (hotState.mode !== 'studio') setMode(hotState.mode);
       if (hotState.draft) chat.setDraft(hotState.draft);
       notify(
@@ -694,7 +852,7 @@ function Studio(props: StudioProps) {
       }
       if (saved.explainerId) {
         const found = await call('get_explainer', { idOrSlug: saved.explainerId }).then(Boolean, () => false);
-        if (!stale && found && !targetRef.current && modeRef.current === 'studio') openExplainer(saved.explainerId);
+        if (!stale && found && !serviceLaunchedRef.current && !targetRef.current && !sourceRef.current && modeRef.current === 'studio') openExplainer(saved.explainerId);
       }
       if (!stale && saved.draft && !draftRef.current) chat.setDraft(saved.draft);
     };
@@ -720,8 +878,10 @@ function Studio(props: StudioProps) {
     void chat.select(null);
   }, [chat.select]);
 
-  handlers.current.menu = (action) => {
+  handlers.current.menu = (action, explainerId) => {
     if (action === 'kiosk_toggle') toggleKiosk();
+    else if (action === 'dock_review') startReview({});
+    else if (action === 'dock_continue' && explainerId) openExplainer(explainerId);
     else if (action === 'new_chat') newChat();
     else if (action === 'search_library') setSearching((open) => !open);
     else if (action === 'toggle_sidebar') setRailCollapsed((c) => !c);
@@ -792,10 +952,17 @@ function Studio(props: StudioProps) {
     };
   }, [newChat, refreshView, toggleKiosk]);
 
+  const sideLeft = sideScope ? reviewLeft(sideSession) : 0;
+  const sideLeftRef = useRef(sideLeft);
+  sideLeftRef.current = sideLeft;
+
   const applyFilter = useCallback(
     (next: LibraryFilter) => {
       setFocus(false);
+      setFromGraph(false);
       if (next.view === 'due') {
+        reviewReturn.current = 'studio';
+        if (!sideLeftRef.current) setSideScope(null);
         setReviewScope((scope) => scope ?? {});
         setMode('review');
       } else if (next.view === 'graph') {
@@ -818,17 +985,23 @@ function Studio(props: StudioProps) {
    * Opens a past chat on the lesson it was about, so the composer's "Asking about" line is the
    * truth and the next message does not quietly re-point the chat. A lesson that is gone is skipped.
    */
-  const openChat = (conversationId: string, explainerId?: string | null) => {
+  const openChat = (conversationId: string, explainerId?: string | null, lessonToo = true) => {
     setMode('studio');
     setFocus(false);
+    setFromGraph(false);
     void chat.select(conversationId);
     const lesson = explainerId ?? chat.conversations.find((c) => c.id === conversationId)?.activeExplainerId;
-    if (lesson) call('get_explainer', { idOrSlug: lesson }).then(() => openExplainer(lesson), () => {});
+    if (lesson && lessonToo) call('get_explainer', { idOrSlug: lesson }).then(() => openExplainer(lesson), () => {});
   };
 
   const pick = (hit: SearchHit) => {
     setSearching(false);
+    setFromGraph(false);
     const route = routeHit(hit);
+    if (route?.to === 'source') {
+      if (route.conversationId) openChat(route.conversationId, null, false);
+      return openSource(route.attachmentId);
+    }
     if (route?.to === 'chat') return openChat(route.conversationId, route.explainerId);
     if (route) return openExplainer(route.id);
     notify(t('app.fileGone'));
@@ -862,6 +1035,15 @@ function Studio(props: StudioProps) {
     } else {
       chat.prefill(prompt);
     }
+  };
+
+  const askAboutSource = (prompt: string, sourcePage: SourcePage) => {
+    setFocus(false);
+    const busy = turnActive(chat.turn);
+    const engineReady = cliActive ? !offlineMode : aiStatus(status).state === 'ready';
+    // Waiting in the composer, the next send still carries the page on the Stage.
+    if (!busy && engineReady) void chat.send(prompt, { sourcePage });
+    else chat.prefill(prompt);
   };
 
   const shareApp = () => {
@@ -926,6 +1108,86 @@ function Studio(props: StudioProps) {
   };
 
   const ready = cliActive ? !offlineMode : aiStatus(status).state === 'ready';
+  const readyRef = useRef(ready);
+  readyRef.current = status !== null && ready;
+  const handledServicesRef = useRef(new Set<string>());
+  const handlingServicesRef = useRef(new Set<string>());
+  const serviceLaunchedRef = useRef(false);
+  const handleAirDropRef = useRef<(arrival: AirDropArrival, readyOverride?: boolean) => void>(() => {});
+  const arrived = useRef(new Set<string>());
+  // With no tutor running there is nothing to send a new file to: it opens to be worked on.
+  handleAirDropRef.current = (arrival: AirDropArrival, readyOverride?: boolean) => {
+    if (!arrival.serviceAction) {
+      setArrivals((all) => (all.some((a) => a.id === arrival.id) ? all : [...all, arrival]));
+      return;
+    }
+    if (handledServicesRef.current.has(arrival.id) || handlingServicesRef.current.has(arrival.id)) {
+      return;
+    }
+    handlingServicesRef.current.add(arrival.id);
+    serviceLaunchedRef.current = true;
+    void (async () => {
+      try {
+        if (
+          typeof arrival.originalChars === 'number' &&
+          typeof arrival.keptChars === 'number' &&
+          arrival.originalChars > arrival.keptChars
+        ) {
+          notify(
+            t('airdrop.truncated', {
+              kept: arrival.keptChars.toLocaleString(),
+              total: arrival.originalChars.toLocaleString(),
+            }),
+            'note',
+          );
+        }
+        const record = await chat.ingestAirDrop(arrival.path);
+        handledServicesRef.current.add(arrival.id);
+        reloadLibraryNow();
+        if (arrival.serviceAction === 'flashcards') {
+          arrived.current.add(record.id);
+          const drafted = await call<{ explainerId: string; cardCount: number } | null>(
+            'draft_flashcards_from_attachment',
+            { attachmentId: record.id },
+          );
+          reloadLibraryNow();
+          setMode('studio');
+          setFocus(false);
+          chat.appendAttachment?.(record);
+          if (drafted?.explainerId) {
+            openExplainer(drafted.explainerId);
+          } else {
+            openSource(record.id);
+          }
+        } else {
+          setMode('studio');
+          setFocus(false);
+          const prompt = arrival.sourceApp
+            ? t('service.askFromAppPrompt', { app: arrival.sourceApp })
+            : t('service.askPrompt');
+          const canSendNow = readyOverride ?? readyRef.current;
+          if (!activeTurnRef.current && canSendNow) {
+            void chat.send(prompt, { attach: [record], serviceGuided: true });
+          } else {
+            arrived.current.add(record.id);
+            chat.appendAttachment?.(record);
+            chat.prefill(prompt);
+            openSource(record.id);
+          }
+        }
+      } catch (reason) {
+        notify(errorText(reason), 'bad');
+      } finally {
+        handlingServicesRef.current.delete(arrival.id);
+      }
+    })();
+  };
+
+  useEffect(() => {
+    const fresh = chat.attachments.flatMap((a) => (a.record && !arrived.current.has(a.record.id) ? [a.record.id] : []));
+    for (const id of fresh) arrived.current.add(id);
+    if (fresh[0] && status !== null && !ready) openSource(fresh[0]);
+  }, [chat.attachments]);
   handlers.current.phoneDrop = (ev) => {
     const sameChat = !ev.conversationId || ev.conversationId === chat.activeId;
     if (!sameChat) return;
@@ -945,10 +1207,10 @@ function Studio(props: StudioProps) {
   // `explainer` is whatever loaded last. While another one loads, or when it fails to open, the
   // chat must not keep pointing the tutor at the previous one.
   const onStage =
-    target && explainer && (explainer.id === target.idOrSlug || explainer.slug === target.idOrSlug) ? explainer : null;
+    mode === 'studio' && !source && target && explainer && (explainer.id === target.idOrSlug || explainer.slug === target.idOrSlug) ? explainer : null;
 
-  const viewingCastStage = mode === 'studio' && target === null && castStageOpen && cast?.running === true;
-  const focused = focus && mode === 'studio' && (target !== null || viewingCastStage);
+  const viewingCastStage = mode === 'studio' && target === null && source === null && castStageOpen && cast?.running === true;
+  const focused = focus && mode === 'studio' && (target !== null || source !== null || viewingCastStage);
   let latestUserPrompt: string | undefined;
   for (let i = chat.messages.length - 1; i >= 0; i--) {
     if (chat.messages[i]!.role === 'user') {
@@ -959,7 +1221,7 @@ function Studio(props: StudioProps) {
   const crafting = deriveStageCrafting({
     turn: chat.turn,
     latestUserPrompt,
-    hasOpenTarget: target !== null,
+    hasOpenTarget: mode === 'studio' && target !== null && source === null,
     targetTitle: onStage?.title,
   });
 
@@ -969,25 +1231,73 @@ function Studio(props: StudioProps) {
     }
   }, [viewingCastStage, unreadCoachNotes]);
 
+  // With a lesson on the Stage and a live share, the pill opens the share beside it.
+  const sharePill = mode === 'studio' && target !== null && source === null && Boolean(cast?.study);
+  const studyFollowers = cast?.study?.followers ?? 0;
+  const studyLost = cast?.study?.pulse?.lost ?? 0;
+  const studyMissed = cast?.study?.pulse?.missedConcepts?.length ?? 0;
+  const studyHasGap = Boolean(cast?.study) && (studyLost > 0 || studyMissed > 0);
+  const studyPillText =
+    studyLost > 0
+      ? tn('cast.presenceGap', studyLost)
+      : studyFollowers > 0
+        ? tn('cast.presenceFollowers', studyFollowers)
+        : null;
+
+  const resumeLeft = sideLeft || (reviewScope ? reviewLeft(reviewSession) : 0);
+  const resumeReview = () => {
+    if (!sideLeft) setSideScope(null);
+    setFocus(false);
+    setMode('review');
+  };
+  const reviewing = sideScope ?? reviewScope;
+  const reviewSubject = reviewing?.subjectSlug
+    ? subjects.find((s) => s.slug === reviewing.subjectSlug)
+    : reviewing?.topicId
+      ? subjects.find((s) => s.topics.some((t) => t.id === reviewing.topicId))
+      : undefined;
+  const reviewTopic = reviewing?.topicId
+    ? subjects.flatMap((s) => s.topics).find((t) => t.id === reviewing.topicId)
+    : undefined;
+  const reviewLessonTitle =
+    reviewing?.explainerId && explainer?.id === reviewing.explainerId ? explainer.title : undefined;
+  const endReview = () => {
+    if (sideScope) setSideScope(null);
+    else setReviewScope(null);
+    setMode(reviewReturn.current);
+    // Back where the learner was: only the review pseudo-views have nowhere to land.
+    if (reviewReturn.current !== 'graph') {
+      setFilter((f) => (f.view === 'due' || f.view === 'graph' ? { view: 'all' } : f));
+    }
+    reloadLibraryNow();
+  };
+  /** A card scheduled in one review is no longer due in the paused one. */
+  const rated = (cardId?: string) => {
+    const other = sideScope ? reviewSession : sideSession;
+    if (cardId) other.setQueue((q) => q && q.filter((c) => c.id !== cardId));
+    reloadLibraryNow();
+  };
+
   return (
     <div class={`app ${railCollapsed ? 'rail-collapsed' : ''} ${focused ? 'focused' : ''} ${locked ? 'kiosk' : ''}`}>
       <header class="titlebar" data-tauri-drag-region>
         <IconButton icon="sidebar" label={t('app.toggleSidebar')} onClick={() => setRailCollapsed(!railCollapsed)} />
         <p class="titlebar-title" data-tauri-drag-region dir="auto">
-          {mode === 'review' ? t('app.review') : mode === 'graph' ? t('app.conceptGraph') : target ? null : t('app.studio')}
+          {mode === 'review' ? t('app.review') : mode === 'graph' ? t('app.conceptGraph') : target && !source ? null : t('app.studio')}
         </p>
         {cast?.running && !viewingCastStage && (
           <button
             type="button"
-            class={`cast-presence-pill ${unreadCoachNotes > 0 ? 'has-notes' : ''}`}
-            onClick={openCastStage}
-            title={t('cast.openStage')}
+            class={`cast-presence-pill ${unreadCoachNotes > 0 ? 'has-notes' : ''} ${studyHasGap ? 'has-gap' : ''}`}
+            onClick={sharePill ? () => setShareOpen((open) => !open) : openCastStage}
+            aria-expanded={sharePill ? shareOpen : undefined}
+            title={sharePill ? t('stage.shareLive') : t('cast.openStage')}
           >
             <span class="cast-dot" />
             <span>
               {unreadCoachNotes > 0
                 ? tn('cast.presenceNotes', unreadCoachNotes)
-                : t('cast.presenceLive')}
+                : studyPillText ?? t('cast.presenceLive')}
             </span>
           </button>
         )}
@@ -1002,7 +1312,7 @@ function Studio(props: StudioProps) {
       <NavRail
         collapsed={railCollapsed}
         filter={filter}
-        libraryActive={mode === 'studio' ? target === null : mode === 'graph' ? filter.view === 'graph' : filter.view === 'due'}
+        libraryActive={mode === 'studio' ? target === null && source === null : mode === 'graph' ? filter.view === 'graph' : filter.view === 'due'}
         dueCount={stats?.dueFlashcards ?? 0}
         subjects={subjects}
         conversations={chat.conversations}
@@ -1050,9 +1360,13 @@ function Studio(props: StudioProps) {
               chat={chat}
               aiReady={status === null || ready}
               tutorName={tutorName}
+              mode={mode}
               activeExplainer={onStage && { id: onStage.id, title: onStage.title, hint: stewardHint(onStage.store) }}
+              fallbackExplainerId={mode === 'review' ? (sideScope ? sideSession : reviewSession).queue?.[0]?.explainerId : undefined}
               onOpenExplainer={openExplainer}
+              onOpenAttachment={openSource}
               onSetupAi={locked ? undefined : openSetup}
+              oneTap={matched && !cliActive ? { model: matched.displayName, busy: provisioning, progress, run: () => void oneTapSetup() } : undefined}
               thinking={thinking}
               onThinking={changeThinking}
               agyActive={cliActive}
@@ -1094,27 +1408,56 @@ function Studio(props: StudioProps) {
             />
             {mode === 'review' ? (
               <ReviewDeck
-                {...(reviewScope ?? {})}
-                session={reviewSession}
+                key={sideScope ? 'side' : 'main'}
+                {...(reviewing ?? {})}
+                session={sideScope ? sideSession : reviewSession}
                 tutorName={tutorName}
-                onExit={() => {
-                  setReviewScope(null);
-                  setMode('studio');
-                  // Back where the learner was: only the review pseudo-views have nowhere to land.
-                  setFilter((f) => (f.view === 'due' || f.view === 'graph' ? { view: 'all' } : f));
-                  reloadLibraryNow();
-                }}
+                subjectName={reviewSubject?.name}
+                topicName={reviewTopic?.name}
+                explainerTitle={reviewLessonTitle}
+                revision={revision}
+                lastMastery={lastMastery}
+                onExit={endReview}
                 onOpenExplainer={openExplainer}
                 onAskTutor={askAboutCard}
-                onRated={reloadLibraryNow}
+                onStartLesson={
+                  (cliActive ? !offlineMode : aiStatus(status).state === 'ready')
+                    ? (prompt) => {
+                        endReview();
+                        sendOrPrefill(prompt);
+                      }
+                    : undefined
+                }
+                onRated={rated}
               />
             ) : mode === 'graph' ? (
               <ConceptGraph
                 revision={revision}
                 subjectId={filter.view === 'graph' ? filter.subjectId : undefined}
-                onOpen={openExplainer}
+                onOpen={(id) => {
+                  setFromGraph(true);
+                  openExplainer(id);
+                }}
+                onReview={(explainerId, trap) => startReview({ explainerId, trap })}
+                memory={graphMemory}
                 onAskTutor={askAboutNode}
+                onStudyUnit={(prompt) => sendOrPrefill(prompt)}
+              onStartLesson={() => {
+                const subject = filter.view === 'graph' ? subjects.find((s) => s.id === filter.subjectId) : undefined;
+                chat.prefill(subject ? t('app.teachSubject', { subject: subject.name }) : t('app.teachMe'));
+              }}
                 tutorName={tutorName}
+              />
+            ) : source ? (
+              <SourceWorkbench
+                key={source}
+                attachmentId={source}
+                tutorName={tutorName}
+                focus={focused}
+                onToggleFocus={() => setFocus((f) => !f)}
+                onAsk={askAboutSource}
+                onClose={closeExplainer}
+                onReturn={target ? () => setSource(null) : undefined}
               />
             ) : target ? (
               <ExplainerStage
@@ -1136,22 +1479,39 @@ function Studio(props: StudioProps) {
                 onAskTutor={askTutor}
                 onRepair={(prompt, source, diagnostic) => {
                   setFocus(false);
-                  sendOrPrefill(prompt, { activeExplainerId: source.id, diagnostic });
+                  sendOrPrefill(prompt, {
+                    activeExplainerId: source.id,
+                    ...(diagnostic ? { diagnostic } : {}),
+                  });
                 }}
                 onOpenLink={openExplainer}
-                onReview={(explainerId, trap) => {
-                  setReviewScope({ explainerId, trap });
-                  setMode('review');
-                }}
+                onReview={(explainerId, trap) => startReview({ explainerId, trap })}
+                resume={resumeLeft > 0 ? { left: resumeLeft, run: resumeReview } : undefined}
+                onBackToGraph={
+                  fromGraph
+                    ? () => {
+                        setFocus(false);
+                        setFromGraph(false);
+                        setMode('graph');
+                      }
+                    : undefined
+                }
                 onShortcut={(shortcut) => shortcutRef.current(shortcut)}
+                study={cast?.running ? cast.study : null}
+                shareOpen={shareOpen}
+                onShareOpen={setShareOpen}
+                onShared={applyCastStatus}
               />
             ) : castStageOpen && cast?.running ? (
               <CastStage
                 status={cast}
                 frameTick={castFrameTick}
                 tutorName={tutorName}
-                onClose={handleCastStop}
+                focus={focused}
+                onToggleFocus={() => setFocus((f) => !f)}
+                onClose={closeCastStage}
                 onStop={handleCastStop}
+                onOpenLesson={openExplainer}
                 onToggleSight={updateCastSight}
                 onAskAboutScreen={(prompt?: string) => {
                   setFocus(false);
@@ -1176,10 +1536,9 @@ function Studio(props: StudioProps) {
                 revision={revision}
                 onFilter={applyFilter}
                 onOpen={openExplainer}
-                onReview={(scope) => {
-                  setReviewScope(scope);
-                  setMode('review');
-                }}
+                onOpenSource={openSource}
+                onReview={startReview}
+                onSyllabus={() => setSyllabusOpen(true)}
                 onStartLesson={chat.prefill}
                 onLibraryChanged={reloadLibraryNow}
                 tutorName={tutorName}

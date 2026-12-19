@@ -14,7 +14,7 @@ use tutor::{
     CreateQuizRequest, ExplainerReadResult, ExplainerWriteResult, FlashcardsWriteResult,
     InklingClient, InklingClientConfig, LibraryOutline, LinkConceptsRequest, LinkConceptsResult,
     LogMasteryRequest, LogMasteryResult, OrganizeLibraryRequest, OrganizeLibraryResult,
-    PatchExplainerRequest, ProcessedAttachment, StreamTimeouts, TurnOutput, TurnRequest, TutorEngine, TutorError, TutorHost,
+    PatchExplainerRequest, ProcessedAttachment, RecoveryCause, StreamTimeouts, TurnOutput, TurnRequest, TutorEngine, TutorError, TutorHost,
 };
 
 #[derive(Default)]
@@ -306,6 +306,8 @@ impl TutorHost for MockHost {
             let res = LogMasteryResult {
                 explainer_id: req.explainer_id.clone(),
                 mastery_score: req.mastery_score,
+                misconceptions_recorded: req.misconceptions.len(),
+                misconceptions_resolved: req.resolved_misconceptions.len(),
             };
             guard.mastery_logs.push(req);
             Ok(res)
@@ -1287,4 +1289,108 @@ async fn keyless_client_sends_no_authorization_header() {
     let headers = server_task.await.unwrap();
     assert!(!headers.contains("authorization:"), "{headers}");
     assert!(output.content.contains("Hello"));
+}
+
+/// Loopback stub: the Nth request gets the Nth raw response; `None` wedges without a byte.
+async fn spawn_raw_script(responses: Vec<Option<String>>) -> (String, Arc<Mutex<Vec<Value>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    tokio::spawn(async move {
+        let mut wedged = Vec::new();
+        for response in responses {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut sock).await;
+            sink.lock().unwrap().push(req.json_body);
+            match response {
+                Some(response) => {
+                    let _ = sock.write_all(response.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+                None => wedged.push(sock),
+            }
+        }
+        std::future::pending::<()>().await;
+    });
+    (url, seen)
+}
+
+fn http_error(status: u16) -> Option<String> {
+    Some(format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+}
+
+fn http_sse(body: String) -> Option<String> {
+    Some(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"))
+}
+
+/// A turn with a tool round done, whose second request fails with `failure`, then works.
+async fn mid_turn_failure(failure: Option<String>) -> (Result<TurnOutput, TutorError>, Vec<RecoveryCause>, usize) {
+    let call = json!({"tool_calls":[{"index":0,"id":"c1","type":"function",
+        "function":{"name":"search_library","arguments":"{\"query\":\"waves\"}"}}]});
+    let (url, seen) = spawn_raw_script(vec![
+        http_sse(sse_reply(call, "tool_calls")),
+        failure,
+        http_sse(sse_reply(json!({"content":"Resonance is..."}), "stop")),
+    ])
+    .await;
+    let causes = Arc::new(Mutex::new(Vec::new()));
+    let (sink, back) = (Arc::clone(&causes), url.clone());
+    let mut cfg = InklingClientConfig::new(url, "", "m");
+    cfg.timeouts.first_byte = Duration::from_millis(200);
+    let engine = TutorEngine::new(InklingClient::new(cfg)).with_endpoint_recovery(Box::new(move |cause| {
+        sink.lock().unwrap().push(cause);
+        let url = back.clone();
+        Box::pin(async move { Some((url, String::new())) })
+    }));
+    let (res, _) = run_against(engine, Vec::new()).await;
+    let causes = causes.lock().unwrap().clone();
+    let requests = seen.lock().unwrap().len();
+    (res, causes, requests)
+}
+
+#[tokio::test]
+async fn a_request_that_fails_before_any_output_is_recovered_mid_turn() {
+    use RecoveryCause::{OutOfMemory, Unready};
+    let cases = [
+        ("500", http_error(500), Unready),
+        ("502", http_error(502), Unready),
+        ("504", http_error(504), Unready),
+        ("507", http_error(507), OutOfMemory),
+        ("dropped before headers", Some(String::new()), Unready),
+        ("dropped before output", http_sse(String::new()), Unready),
+        ("wedged", None, Unready),
+    ];
+    for (name, failure, cause) in cases {
+        let (res, causes, requests) = mid_turn_failure(failure).await;
+        let out = res.unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(out.content, "Resonance is...", "{name}");
+        assert_eq!(out.tool_calls.len(), 1, "{name}: the finished tool is not run again");
+        assert_eq!((causes, requests), (vec![cause], 3), "{name}");
+    }
+
+    // A refusal that would only repeat is not sent again.
+    let (res, causes, requests) = mid_turn_failure(http_error(401)).await;
+    assert!(res.is_err());
+    assert_eq!((causes, requests), (Vec::new(), 2));
+
+    // A wedged server cannot hold a learner for longer than this.
+    let bounds = StreamTimeouts::default();
+    assert!(bounds.first_byte <= Duration::from_secs(90));
+    assert!(bounds.idle <= Duration::from_secs(60));
+    assert!(bounds.stall <= Duration::from_secs(600));
+}
+
+#[tokio::test]
+async fn a_reply_the_learner_has_started_reading_is_never_sent_twice() {
+    let partial = sse_data(&json!({"choices":[{"delta":{"content":"Half an ans"}}]}));
+    let (url, seen) = spawn_raw_script(vec![http_sse(partial), http_sse(String::new())]).await;
+    let back = url.clone();
+    let engine = engine_at(&url).with_endpoint_recovery(Box::new(move |_| {
+        let url = back.clone();
+        Box::pin(async move { Some((url, String::new())) })
+    }));
+    let (res, _) = run_against(engine, Vec::new()).await;
+    assert!(res.is_err(), "{res:?}");
+    assert_eq!(seen.lock().unwrap().len(), 1);
 }

@@ -3,9 +3,10 @@
 //! on the explainer); nothing is announced. A model is used only when the machine has room for it,
 //! otherwise full-text templates write the same result.
 
+use protocol::clock::now_secs;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use db::{DidactumDb, NewFlashcard};
 use protocol::{LinkRelation, SearchQuery};
@@ -15,8 +16,9 @@ use tutor::steward::{
     self, Calibration, CardDraft, Gates, QuizOutcome, Resources, Tier, EXPLAINER_COOLDOWN_SECS,
     HINT_KEY, LAPSE_AT, MAX_TOKENS,
 };
-use tutor::{CancelToken, ChatCompletionMessage, InklingClient, InklingClientConfig};
+use tutor::{CancelToken, ChatCompletionMessage};
 
+use crate::background::{self, Endpoint, Job as ModelJob, YieldSignal};
 use crate::cast_sight::SightStatus;
 use crate::state::{AppEvent, AppState};
 
@@ -25,7 +27,6 @@ pub const SETTING_CALIBRATION: &str = "implicit_calibration";
 
 const QUEUE_DEPTH: usize = 8;
 const SWEEP_DELAY: Duration = Duration::from_secs(20);
-const YIELD_POLL: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone)]
 pub enum Job {
@@ -60,11 +61,6 @@ struct Ledger {
 pub struct StewardEngine {
     worker: Mutex<Option<Worker>>,
     ledger: Mutex<Ledger>,
-    inflight: Mutex<Option<CancelToken>>,
-}
-
-fn now_secs() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
 impl StewardEngine {
@@ -74,13 +70,6 @@ impl StewardEngine {
 
     fn ledger(&self) -> std::sync::MutexGuard<'_, Ledger> {
         self.ledger.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// A tutor turn started: a model call in flight yields at once.
-    pub fn note_turn_started(&self) {
-        if let Some(token) = self.inflight.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
-            token.cancel();
-        }
     }
 
     /// A tutor turn ended: the post-turn cooldown starts.
@@ -133,9 +122,8 @@ impl StewardEngine {
         self.send(state, Job::Sweep);
     }
 
-    /// Cancels a model call in flight and ends the worker.
+    /// Ends the worker, dropping any model call in flight.
     pub async fn stop(&self) {
-        self.note_turn_started();
         let worker = self.worker.lock().unwrap_or_else(PoisonError::into_inner).take();
         if let Some(worker) = worker {
             drop(worker.tx);
@@ -167,7 +155,7 @@ fn sample_gates(state: &AppState) -> Gates {
     Gates {
         model_ready: status.running && !status.loading && status.active_model.is_some() && state.omlx.base_url().is_some(),
         generating: state.is_generating(),
-        sight_analyzing: state.cast_sight.status().status == SightStatus::Analyzing,
+        sight_analyzing: sight_analyzing(state),
         now_secs: now_secs(),
         last_turn_end_secs: ledger.last_turn_end,
         llm_calls_today: if ledger.day == today { ledger.llm_calls } else { 0 },
@@ -286,26 +274,21 @@ async fn rescue(state: &Arc<AppState>, db: &DidactumDb, explainer_id: &str, miss
     store_hint(db, &detail.summary.id, "rescue", &steward::rescue_starter(missed));
 }
 
-/// One local-model call, cancelled the moment a turn starts or Teacher Sight begins analysing.
-async fn model_cards(state: &Arc<AppState>, title: &str, missed: &[String], text: &str) -> Vec<CardDraft> {
-    let (Some(base_url), Some(model)) = (state.omlx.base_url(), state.resolve_active_model()) else {
+fn sight_analyzing(state: &AppState) -> bool {
+    state.cast_sight.status().status == SightStatus::Analyzing
+}
+
+/// One local-model call, yielding to tutor turns and Teacher Sight.
+pub(crate) async fn model_cards(state: &Arc<AppState>, title: &str, missed: &[String], text: &str) -> Vec<CardDraft> {
+    let Some(endpoint) = Endpoint::local(state) else {
         return Vec::new();
     };
     let language = crate::tutor_host::load_learner_profile(&state.db()).language;
-    let mut cfg = InklingClientConfig::new(base_url, state.omlx.api_key().unwrap_or_default(), model)
-        .with_thinking(false)
-        .with_priority("background")
-        .with_affinity_key("didactum-steward");
-    cfg.max_tokens = MAX_TOKENS;
-    cfg.temperature = 0.2;
-    let client = InklingClient::new(cfg);
     let messages = vec![
         ChatCompletionMessage::system(steward::rescue_system_prompt(&language)),
         ChatCompletionMessage::user_text(steward::rescue_user_prompt(title, missed, text)),
     ];
 
-    let cancel = CancelToken::new();
-    *state.steward.inflight.lock().unwrap_or_else(PoisonError::into_inner) = Some(cancel.clone());
     {
         let mut ledger = state.steward.ledger();
         let today = now_secs() / 86_400;
@@ -315,21 +298,12 @@ async fn model_cards(state: &Arc<AppState>, title: &str, missed: &[String], text
         }
         ledger.llm_calls += 1;
     }
-    let watcher = {
-        let (state, cancel) = (Arc::clone(state), cancel.clone());
-        tokio::spawn(async move {
-            while !cancel.is_cancelled() {
-                tokio::time::sleep(YIELD_POLL).await;
-                if state.is_generating() || state.cast_sight.status().status == SightStatus::Analyzing {
-                    cancel.cancel();
-                }
-            }
-        })
-    };
-    let reply = client.stream_chat_completion(&messages, &[], &cancel, |_| {}).await;
-    watcher.abort();
-    *state.steward.inflight.lock().unwrap_or_else(PoisonError::into_inner) = None;
-    reply.map(|r| steward::parse_cards(&r.content)).unwrap_or_default()
+    let job = ModelJob { affinity_key: "didactum-steward", max_tokens: MAX_TOKENS, temperature: 0.2 };
+    let mut signal = YieldSignal::when(state, sight_analyzing);
+    background::complete(&endpoint, job, &messages, &mut signal, &CancelToken::new())
+        .await
+        .map(|reply| steward::parse_cards(&reply))
+        .unwrap_or_default()
 }
 
 /// A strong quiz: link the best next lesson, or leave a prompt that asks for one.
