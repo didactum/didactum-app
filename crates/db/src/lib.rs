@@ -19,7 +19,7 @@ pub use checkpoint::{SessionCheckpoint, CHECKPOINT_KINDS, MAX_CHECKPOINT_BYTES};
 pub use db::DidactumDb;
 pub use error::DbError;
 pub use explainers::{ConceptGraph, CreateExplainerInput, OrganizeExplainerInput};
-pub use export::{export_standalone_html, ExportAppearance, ExportAssets};
+pub use export::{export_standalone_html, export_weekly_digest_html, ExportAppearance, ExportAssets};
 pub use html_text::extract_plain_text;
 pub use search::{build_fts_match, parse_search_query, MasteryBand, ParsedSearchQuery};
 pub use syllabus::{
@@ -29,7 +29,10 @@ pub use syllabus::{
     STANDARD_SYLLABUS_NAME,
 };
 pub use telemetry::{TelemetryRow, TELEMETRY_QUEUE_CAP};
-pub use sm2::{compute_sm2, DueScope, FlashcardSnapshot, NewFlashcard, Sm2Step, EASE_FLOOR, MAX_INTERVAL_DAYS};
+pub use sm2::{
+    compute_sm2, DueScope, FlashcardSnapshot, NewFlashcard, RecordStudySessionInput, Sm2Step,
+    EASE_FLOOR, MAX_INTERVAL_DAYS,
+};
 pub use starters::{FLAGSHIP_STARTER_SLUG, STARTER_REVISION_KEY, STARTER_SEEDED_KEY};
 pub use recall::retrievability;
 pub use misconceptions::{
