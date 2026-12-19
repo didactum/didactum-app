@@ -7,7 +7,7 @@ use protocol::types::{FlashcardRating, SearchQuery};
 use rusqlite::Connection;
 
 /// The shipped migrations, oldest first: `MIGRATIONS[..n]` is exactly a schema-`n` database.
-const MIGRATIONS: [&str; 7] = [
+const MIGRATIONS: [&str; 8] = [
     include_str!("../migrations/001_init.sql"),
     include_str!("../migrations/002_telemetry_queue.sql"),
     include_str!("../migrations/003_syllabus.sql"),
@@ -15,6 +15,7 @@ const MIGRATIONS: [&str; 7] = [
     include_str!("../migrations/005_misconceptions.sql"),
     include_str!("../migrations/006_attachment_source_app.sql"),
     include_str!("../migrations/007_session_checkpoints.sql"),
+    include_str!("../migrations/008_syllabus_target_date.sql"),
 ];
 
 const SEED_V1: &str = "
@@ -120,7 +121,7 @@ fn assert_upgraded(path: &Path, from: usize) {
     drop(db);
 
     let conn = raw(path);
-    assert_eq!(int(&conn, "PRAGMA user_version"), 7);
+    assert_eq!(int(&conn, "PRAGMA user_version"), 8);
     // A v3 learner's own syllabus survives; older ones get the built-in one, once.
     assert_eq!(int(&conn, "SELECT COUNT(*) FROM syllabi"), 1);
     assert_eq!(int(&conn, "SELECT COUNT(*) FROM syllabi WHERE id = 'mine'"), i64::from(from >= 3));
@@ -128,8 +129,8 @@ fn assert_upgraded(path: &Path, from: usize) {
 }
 
 #[test]
-fn every_shipped_schema_upgrades_to_v7_with_data_intact() {
-    for from in 1..=5 {
+fn every_shipped_schema_upgrades_to_v8_with_data_intact() {
+    for from in 1..=7 {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("didactum.db");
         fixture(&path, from);
@@ -165,7 +166,7 @@ fn cut_points(wal: &[u8]) -> Vec<usize> {
 
 #[test]
 fn power_loss_during_upgrade_leaves_a_whole_schema_version_that_still_upgrades() {
-    for from in 1..=5 {
+    for from in 1..=7 {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("didactum.db");
         fixture(&path, from);
@@ -177,7 +178,7 @@ fn power_loss_during_upgrade_leaves_a_whole_schema_version_that_still_upgrades()
         drop(live);
 
         // The object list each whole version has, to compare the survivors against.
-        let schemas: Vec<Vec<String>> = (from..=7)
+        let schemas: Vec<Vec<String>> = (from..=8)
             .map(|v| {
                 let conn = Connection::open_in_memory().expect("mem");
                 MIGRATIONS[..v].iter().for_each(|sql| conn.execute_batch(sql).expect("migration"));
