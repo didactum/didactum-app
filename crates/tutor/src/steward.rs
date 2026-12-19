@@ -6,7 +6,7 @@ use protocol::validation::{clip_text, has_unspaced_script, normalized_words};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use protocol::text::{clip, reading_len, sentences as split_sentences};
+use protocol::text::{reading_len, sentences as split_sentences};
 
 use crate::reply_json::extract_json_object;
 
