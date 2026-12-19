@@ -948,7 +948,8 @@ fn compute_exam_readiness(
         "SELECT f.interval_days, f.last_reviewed_at, f.due_at, s.name
          FROM flashcards f
          JOIN explainers e ON e.id = f.explainer_id
-         LEFT JOIN subjects s ON s.id = e.subject_id",
+         LEFT JOIN subjects s ON s.id = e.subject_id
+         WHERE e.deleted_at IS NULL",
     )?;
     let cards: Vec<(i64, Option<i64>, i64, Option<String>)> = card_stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
@@ -979,7 +980,8 @@ fn compute_exam_readiness(
     let mut lesson_stmt = conn.prepare(&format!(
         "SELECT s.name, {}
          FROM explainers e
-         LEFT JOIN subjects s ON s.id = e.subject_id",
+         LEFT JOIN subjects s ON s.id = e.subject_id
+         WHERE e.deleted_at IS NULL",
         live_mastery_sql("e", horizon)
     ))?;
     let lessons: Vec<(Option<String>, f64)> = lesson_stmt
@@ -1003,7 +1005,7 @@ fn compute_exam_readiness(
          FROM misconceptions m
          JOIN explainers e ON e.id = m.explainer_id
          LEFT JOIN subjects s ON s.id = e.subject_id
-         WHERE m.resolved_at IS NULL",
+         WHERE m.resolved_at IS NULL AND e.deleted_at IS NULL",
     )?;
     let traps: Vec<Option<String>> = trap_stmt
         .query_map([], |r| r.get(0))?
@@ -1121,7 +1123,8 @@ impl DidactumDb {
                 "SELECT s.name, t.name, {}, {}
                  FROM explainers e
                  JOIN subjects s ON s.id = e.subject_id
-                 LEFT JOIN topics t ON t.id = e.topic_id",
+                 LEFT JOIN topics t ON t.id = e.topic_id
+                 WHERE e.deleted_at IS NULL",
                 live_mastery_sql("e", now),
                 due_cards_sql("e.id", 1),
             ))?;
@@ -1574,6 +1577,7 @@ fn load_unfiled(tx: &Transaction<'_>) -> Result<Vec<UnfiledExplainer>, DbError> 
          FROM explainers e
          LEFT JOIN subjects s ON s.id = e.subject_id
          LEFT JOIN topics t ON t.id = e.topic_id
+         WHERE e.deleted_at IS NULL
          ORDER BY e.created_at ASC, e.id ASC",
     )?;
     let rows = stmt

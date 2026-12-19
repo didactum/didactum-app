@@ -400,6 +400,7 @@ pub fn is_read_only_command(cmd: &str) -> bool {
             | "get_syllabus_coverage"
             | "get_exam_readiness"
             | "list_explainers"
+            | "list_recently_deleted"
             | "get_explainer"
             | "list_concept_graph"
             | "list_retrievability"

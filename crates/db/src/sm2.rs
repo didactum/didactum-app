@@ -36,7 +36,8 @@ pub struct DueScope<'a> {
 
 pub(crate) const SCOPE_JOINS: &str = "LEFT JOIN subjects s ON s.id = e.subject_id
                  LEFT JOIN topics t ON t.id = e.topic_id";
-pub(crate) const SCOPE_FILTER: &str = "(?2 IS NULL OR e.id = ?2)
+pub(crate) const SCOPE_FILTER: &str = "e.deleted_at IS NULL
+                   AND (?2 IS NULL OR e.id = ?2)
                    AND (?3 IS NULL OR s.id = ?3 OR lower(s.name) = lower(?3) OR s.slug = ?4)
                    AND (?5 IS NULL OR t.id = ?5 OR lower(t.name) = lower(?5) OR t.slug = ?6)";
 
@@ -358,7 +359,13 @@ impl DidactumDb {
         let now = now_secs();
         self.read(|conn| {
             Ok(conn.query_row(
-                &format!("SELECT MIN(f.due_at) FROM flashcards f WHERE NOT ({})", due_sql("f", 1)),
+                &format!(
+                    "SELECT MIN(f.due_at)
+                     FROM flashcards f
+                     JOIN explainers e ON e.id = f.explainer_id
+                     WHERE e.deleted_at IS NULL AND NOT ({})",
+                    due_sql("f", 1)
+                ),
                 params![now],
                 |r| r.get(0),
             )?)
@@ -371,6 +378,7 @@ impl DidactumDb {
             Ok(conn
                 .query_row(
                     "SELECT id FROM explainers
+                     WHERE deleted_at IS NULL
                      ORDER BY COALESCE(last_studied_at, updated_at) DESC, rowid DESC
                      LIMIT 1",
                     [],
@@ -484,7 +492,7 @@ impl DidactumDb {
                             f.due_at, f.last_reviewed_at, e.mastery_score, e.last_studied_at
                      FROM flashcards f
                      JOIN explainers e ON e.id = f.explainer_id
-                     WHERE f.id = ?1",
+                     WHERE f.id = ?1 AND e.deleted_at IS NULL",
                     params![flashcard_id],
                     |row| {
                         Ok((
@@ -601,7 +609,10 @@ impl DidactumDb {
         self.write_tx(|tx| {
             let actual_explainer_id: String = tx
                 .query_row(
-                    "SELECT explainer_id FROM flashcards WHERE id = ?1",
+                    "SELECT f.explainer_id
+                     FROM flashcards f
+                     JOIN explainers e ON e.id = f.explainer_id
+                     WHERE f.id = ?1 AND e.deleted_at IS NULL",
                     params![snapshot.card_id],
                     |row| row.get(0),
                 )
@@ -711,22 +722,28 @@ impl DidactumDb {
         let now = now_secs();
         self.read(|conn| {
             let total_explainers: i64 =
-                conn.query_row("SELECT COUNT(*) FROM explainers", [], |r| r.get(0))?;
+                conn.query_row("SELECT COUNT(*) FROM explainers WHERE deleted_at IS NULL", [], |r| r.get(0))?;
             let total_subjects: i64 =
                 conn.query_row("SELECT COUNT(*) FROM subjects", [], |r| r.get(0))?;
-            let total_flashcards: i64 =
-                conn.query_row("SELECT COUNT(*) FROM flashcards", [], |r| r.get(0))?;
+            let total_flashcards: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM flashcards f JOIN explainers e ON e.id = f.explainer_id WHERE e.deleted_at IS NULL",
+                [],
+                |r| r.get(0),
+            )?;
             let due_flashcards = count_due(conn, now)?;
             let average_mastery: f64 = conn.query_row(
                 &format!(
-                    "SELECT COALESCE(AVG({}), 0.0) FROM explainers e",
+                    "SELECT COALESCE(AVG({}), 0.0) FROM explainers e WHERE e.deleted_at IS NULL",
                     live_mastery_sql("e", now)
                 ),
                 [],
                 |r| r.get(0),
             )?;
-            let total_quizzes_taken: i64 =
-                conn.query_row("SELECT COUNT(*) FROM quiz_attempts", [], |r| r.get(0))?;
+            let total_quizzes_taken: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM quiz_attempts q JOIN explainers e ON e.id = q.explainer_id WHERE e.deleted_at IS NULL",
+                [],
+                |r| r.get(0),
+            )?;
 
             Ok(StudyStats {
                 total_explainers,
@@ -792,7 +809,13 @@ pub(crate) fn insert_quiz_attempt(
 /// Cards due at or before `now`: the one count behind the Dock badge, Library total and stats.
 fn count_due(conn: &Connection, now: i64) -> Result<i64, DbError> {
     Ok(conn.query_row(
-        &format!("SELECT COUNT(*) FROM flashcards f WHERE {}", due_sql("f", 1)),
+        &format!(
+            "SELECT COUNT(*)
+             FROM flashcards f
+             JOIN explainers e ON e.id = f.explainer_id
+             WHERE e.deleted_at IS NULL AND {}",
+            due_sql("f", 1)
+        ),
         params![now],
         |r| r.get(0),
     )?)
@@ -822,7 +845,7 @@ fn load_flashcard(conn: &Connection, id: &str) -> Result<Flashcard, DbError> {
                 f.due_at, f.last_reviewed_at
          FROM flashcards f
          JOIN explainers e ON e.id = f.explainer_id
-         WHERE f.id = ?1",
+         WHERE f.id = ?1 AND e.deleted_at IS NULL",
         params![id],
         row_to_flashcard,
     )

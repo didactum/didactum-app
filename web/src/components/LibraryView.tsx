@@ -14,6 +14,7 @@ import {
 } from '../lib/format';
 import type {
   AttachmentRecord,
+  DeletedItem,
   ExplainerDetail,
   ExplainerSummary,
   Misconception,
@@ -35,6 +36,7 @@ const KIND_VIEW_OPTIONS: [LibraryFilter['view'], MessageKey][] = [
   ['flashcards', 'nav.flashcards'],
   ['sources', 'library.sources'],
   ['weak', 'nav.weak'],
+  ['trash', 'library.recentlyDeleted'],
 ];
 
 const SORTS: [LibrarySort, MessageKey][] = [
@@ -67,6 +69,7 @@ function titleFor(filter: LibraryFilter, subjects: Subject[]): string {
     sources: 'library.sources',
     weak: 'library.weak',
     pinned: 'nav.pinned',
+    trash: 'library.recentlyDeleted',
   };
   return t(titles[filter.view] ?? 'library.yours');
 }
@@ -266,6 +269,67 @@ function SourceCard({ att, onOpen }: { att: AttachmentRecord; onOpen?: (attachme
   );
 }
 
+function daysRemaining(expiresAt: number): number {
+  const now = Math.floor(Date.now() / 1000);
+  return Math.max(0, Math.ceil((expiresAt - now) / 86_400));
+}
+
+function DeletedCard({
+  item,
+  busy,
+  onRestore,
+  onPurge,
+}: {
+  item: DeletedItem;
+  busy: boolean;
+  onRestore: (item: DeletedItem) => void;
+  onPurge: (item: DeletedItem) => void;
+}) {
+  const days = daysRemaining(item.expiresAt);
+  const countText =
+    item.itemType === 'explainer'
+      ? item.itemCount > 0
+        ? tn('count.card', item.itemCount)
+        : null
+      : tn('trash.messageCount', item.itemCount);
+  const kindText = item.kind ? kindLabel(item.kind) : t('trash.chat');
+  const meta = [kindText, countText, relativeTime(item.deletedAt)].filter(Boolean).join(' · ');
+
+  return (
+    <li>
+      <article class="card deleted-card">
+        <div class="card-top">
+          {item.itemType === 'explainer' ? (
+            <SubjectPill
+              name={item.topicName ?? item.subjectName}
+              color={item.subjectColor && subjectColor(item.subjectColor)}
+            />
+          ) : (
+            <span class="subject-pill">
+              <Icon name="chat" size={12} />
+              {t('trash.chat')}
+            </span>
+          )}
+          <span class="deleted-days">{tn('trash.daysLeft', days)}</span>
+        </div>
+        <h2 class="card-title" dir="auto">{item.title}</h2>
+        {item.summary && <span class="card-summary" dir="auto">{item.summary}</span>}
+        <div class="card-foot">
+          <span class="card-meta">{meta}</span>
+        </div>
+        <div class="deleted-card-actions">
+          <button type="button" class="button primary small" disabled={busy} onClick={() => onRestore(item)}>
+            {t('trash.restore')}
+          </button>
+          <button type="button" class="button ghost small danger" disabled={busy} onClick={() => onPurge(item)}>
+            {t('trash.deleteForever')}
+          </button>
+        </div>
+      </article>
+    </li>
+  );
+}
+
 export function LibraryView(props: {
   filter: LibraryFilter;
   subjects: Subject[];
@@ -277,6 +341,7 @@ export function LibraryView(props: {
   /** A prompt seeded from the shelf the learner is standing in front of. */
   onStartLesson: (prompt: string) => void;
   onLibraryChanged?: () => void;
+  onConversationsChanged?: () => void;
   /** Opens the app's one Syllabus drawer. */
   onSyllabus?: () => void;
   tutorName: string;
@@ -284,6 +349,8 @@ export function LibraryView(props: {
   const { filter } = props;
   const [sort, setSort] = useState<LibrarySort>('recent');
   const [items, setItems] = useState<ExplainerSummary[] | null>(null);
+  const [deletedItems, setDeletedItems] = useState<DeletedItem[] | null>(null);
+  const [trashBusyId, setTrashBusyId] = useState<string | null>(null);
   const [sources, setSources] = useState<AttachmentRecord[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [retry, setRetry] = useState(0);
@@ -295,6 +362,7 @@ export function LibraryView(props: {
   const coverage = useSyllabusCoverage(props.revision);
   const readiness = coverage?.readiness ?? null;
   const fixedKind = KIND_VIEWS.some((k) => k === filter.view);
+  const isTrash = filter.view === 'trash';
 
   useEffect(() => {
     setSort(filter.view === 'weak' ? 'mastery' : 'recent');
@@ -303,6 +371,15 @@ export function LibraryView(props: {
   useEffect(() => {
     let stale = false;
     setError(null);
+    if (isTrash) {
+      call<DeletedItem[]>('list_recently_deleted').then(
+        (list) => !stale && setDeletedItems(Array.isArray(list) ? list : []),
+        (reason) => !stale && setError(errorText(reason)),
+      );
+      return () => {
+        stale = true;
+      };
+    }
     call<ExplainerSummary[]>('list_explainers', { query: queryFor(filter) }).then(
       (list) => !stale && setItems(list),
       (reason) => !stale && setError(errorText(reason)),
@@ -310,7 +387,7 @@ export function LibraryView(props: {
     return () => {
       stale = true;
     };
-  }, [filter.view, filter.subjectId, filter.topicId, props.revision, props.subjects, retry]);
+  }, [filter.view, filter.subjectId, filter.topicId, isTrash, props.revision, props.subjects, retry]);
 
   // The pulse is a refinement: a failed read leaves the cards without it.
   useEffect(() => {
@@ -360,12 +437,14 @@ export function LibraryView(props: {
   }, [readiness?.targetDate, subject?.slug, filter.topicId, props.revision]);
   const sprintCount = sprintItems !== null ? sprintItems.length : (readiness?.sprintCount ?? 0);
   // Weakest: things the student has touched or can be tested on, lowest first.
-  const shown = sortExplainers(
-    (items ?? []).filter((item) => filter.view !== 'weak' || item.masteryScore < 0.6),
-    sort,
-    recall,
-    missed,
-  );
+  const shown = isTrash
+    ? []
+    : sortExplainers(
+        (items ?? []).filter((item) => filter.view !== 'weak' || item.masteryScore < 0.6),
+        sort,
+        recall,
+        missed,
+      );
   const topic = subject?.topics.find((x) => x.id === filter.topicId);
   const subjectCoverage =
     subject && coverage ? coverage.subjects.find((c) => coverageKey(c.name) === coverageKey(subject.name)) : undefined;
@@ -419,6 +498,45 @@ export function LibraryView(props: {
       notify(errorText(reason), 'bad');
     } finally {
       setPinningId((cur) => (cur === item.id ? null : cur));
+    }
+  };
+
+  const restoreDeleted = async (item: DeletedItem) => {
+    if (trashBusyId === item.id) return;
+    setTrashBusyId(item.id);
+    try {
+      if (item.itemType === 'explainer') {
+        await call('restore_explainer', { explainerId: item.id });
+      } else {
+        await call('restore_conversation', { id: item.id });
+        props.onConversationsChanged?.();
+      }
+      setDeletedItems((prev) => (prev ? prev.filter((x) => x.id !== item.id) : prev));
+      props.onLibraryChanged?.();
+      notify(t('trash.restored', { title: item.title }));
+    } catch (reason) {
+      notify(errorText(reason), 'bad');
+    } finally {
+      setTrashBusyId((cur) => (cur === item.id ? null : cur));
+    }
+  };
+
+  const purgeDeleted = async (item: DeletedItem) => {
+    if (trashBusyId === item.id) return;
+    setTrashBusyId(item.id);
+    try {
+      if (item.itemType === 'explainer') {
+        await call('purge_explainer', { explainerId: item.id });
+      } else {
+        await call('purge_conversation', { id: item.id });
+        props.onConversationsChanged?.();
+      }
+      setDeletedItems((prev) => (prev ? prev.filter((x) => x.id !== item.id) : prev));
+      props.onLibraryChanged?.();
+    } catch (reason) {
+      notify(errorText(reason), 'bad');
+    } finally {
+      setTrashBusyId((cur) => (cur === item.id ? null : cur));
     }
   };
 
@@ -532,7 +650,7 @@ export function LibraryView(props: {
             )}
           </div>
           <div class="panel-actions">
-            {props.onSyllabus && !showCoverage && !filter.topicId && (
+            {props.onSyllabus && !showCoverage && !filter.topicId && !isTrash && (
               <button type="button" class="button ghost" onClick={props.onSyllabus}>
                 <Icon name="library" />
                 {t('syllabus.title')}
@@ -564,13 +682,14 @@ export function LibraryView(props: {
           <select
             aria-label={t('library.kind')}
             value={filter.view}
-            onChange={(e) =>
-              props.onFilter({
-                view: e.currentTarget.value as LibraryFilter['view'],
-                subjectId: filter.subjectId,
-                topicId: filter.topicId,
-              })
-            }
+            onChange={(e) => {
+              const nextView = e.currentTarget.value as LibraryFilter['view'];
+              props.onFilter(
+                nextView === 'trash'
+                  ? { view: 'trash' }
+                  : { view: nextView, subjectId: filter.subjectId, topicId: filter.topicId },
+              );
+            }}
           >
             {KIND_VIEW_OPTIONS.map(([view, label]) => (
               <option key={view} value={view}>
@@ -579,13 +698,15 @@ export function LibraryView(props: {
             ))}
             {filter.view === 'pinned' && <option value="pinned">{t('nav.pinned')}</option>}
           </select>
-          <select aria-label={t('library.sortBy')} value={sort} onChange={(e) => setSort(e.currentTarget.value as LibrarySort)}>
-            {SORTS.map(([value, label]) => (
-              <option key={value} value={value}>
-                {t(label)}
-              </option>
-            ))}
-          </select>
+          {!isTrash && (
+            <select aria-label={t('library.sortBy')} value={sort} onChange={(e) => setSort(e.currentTarget.value as LibrarySort)}>
+              {SORTS.map(([value, label]) => (
+                <option key={value} value={value}>
+                  {t(label)}
+                </option>
+              ))}
+            </select>
+          )}
         </div>
       </header>
 
@@ -611,7 +732,38 @@ export function LibraryView(props: {
         </details>
       )}
 
-      {filter.view === 'sources' ? (
+      {isTrash ? (
+        error ? (
+          <EmptyState title={t('library.loadFailed')}>
+            <p>{error}</p>
+            <button type="button" class="button" onClick={() => setRetry((n) => n + 1)}>
+              {t('common.tryAgain')}
+            </button>
+          </EmptyState>
+        ) : deletedItems === null ? (
+          <ul class="card-grid" aria-busy="true">
+            {[0, 1, 2].map((n) => (
+              <li key={n} class="card skeleton" />
+            ))}
+          </ul>
+        ) : deletedItems.length === 0 ? (
+          <EmptyState title={t('library.trashEmpty')}>
+            <p>{t('library.trashHint')}</p>
+          </EmptyState>
+        ) : (
+          <ul class="card-grid">
+            {deletedItems.map((item) => (
+              <DeletedCard
+                key={`${item.itemType}:${item.id}`}
+                item={item}
+                busy={trashBusyId === item.id}
+                onRestore={(it) => void restoreDeleted(it)}
+                onPurge={(it) => void purgeDeleted(it)}
+              />
+            ))}
+          </ul>
+        )
+      ) : filter.view === 'sources' ? (
         sources.length === 0 ? (
           <EmptyState title={t('library.sourcesEmpty')}>
             <p>{t('library.sourcesHint')}</p>
