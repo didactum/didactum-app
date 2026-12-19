@@ -15,6 +15,7 @@ const KIND_VIEW_OPTIONS: [LibraryFilter['view'], MessageKey][] = [
   ['lesson', 'nav.lessons'],
   ['quiz', 'nav.quizzes'],
   ['flashcards', 'nav.flashcards'],
+  ['cheatsheet', 'library.cheatsheets'],
   ['sources', 'library.sources'],
   ['weak', 'nav.weak'],
 ];
@@ -26,7 +27,7 @@ const SORTS: [LibrarySort, MessageKey][] = [
   ['fading', 'library.fading'],
 ];
 
-const KIND_VIEWS = ['lesson', 'quiz', 'flashcards'] as const;
+const KIND_VIEWS = ['lesson', 'quiz', 'flashcards', 'cheatsheet'] as const;
 
 function queryFor(filter: LibraryFilter): SearchQuery {
   const viewKind = KIND_VIEWS.find((k) => k === filter.view);
@@ -46,6 +47,7 @@ function titleFor(filter: LibraryFilter, subjects: Subject[]): string {
     lesson: 'nav.lessons',
     quiz: 'nav.quizzes',
     flashcards: 'library.flashcardDecks',
+    cheatsheet: 'library.cheatsheets',
     sources: 'library.sources',
     weak: 'library.weak',
     pinned: 'nav.pinned',
@@ -273,6 +275,7 @@ export function LibraryView(props: {
   const [practiceItems, setPracticeItems] = useState<PracticeItem[]>([]);
   const [traps, setTraps] = useState<Misconception[]>([]);
   const [pinningId, setPinningId] = useState<string | null>(null);
+  const [buildingCheatsheet, setBuildingCheatsheet] = useState(false);
   const coverage = useSyllabusCoverage(props.revision);
   const fixedKind = KIND_VIEWS.some((k) => k === filter.view);
 
@@ -380,6 +383,24 @@ export function LibraryView(props: {
       notify(errorText(reason), 'bad');
     } finally {
       setPinningId((cur) => (cur === item.id ? null : cur));
+    }
+  };
+
+  const buildCheatsheet = async () => {
+    if (buildingCheatsheet || (!subject && !topic)) return;
+    setBuildingCheatsheet(true);
+    try {
+      const res = await call<{ explainerId: string }>('build_cheatsheet', {
+        subjectId: subject?.id,
+        subjectSlug: subject?.slug,
+        topicId: topic?.id,
+      });
+      props.onLibraryChanged?.();
+      if (res?.explainerId) props.onOpen(res.explainerId);
+    } catch (reason) {
+      notify(errorText(reason), 'bad');
+    } finally {
+      setBuildingCheatsheet(false);
     }
   };
 
@@ -491,6 +512,17 @@ export function LibraryView(props: {
               >
                 <Icon name="check" />
                 {t('library.exam')}
+              </button>
+            )}
+            {(subject || topic) && shown.length > 0 && (
+              <button
+                type="button"
+                class="button library-build-cheatsheet"
+                disabled={buildingCheatsheet}
+                onClick={() => void buildCheatsheet()}
+              >
+                <Icon name="cheatsheet" />
+                {t(buildingCheatsheet ? 'library.buildingCheatsheet' : 'library.buildCheatsheet')}
               </button>
             )}
           </div>

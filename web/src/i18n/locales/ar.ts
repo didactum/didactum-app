@@ -791,4 +791,10 @@ export const ar: Messages = {
   'airdrop.truncated': 'تم اقتصاص التحديد إلى {kept} من {total} حرفًا.',
   'service.askPrompt': 'وجّهني خطوة بخطوة في هذا المقطع. اسألني سؤالًا أو أعطني تلميحًا دون كشف الإجابة.',
   'service.askFromAppPrompt': 'وجّهني خطوة بخطوة في هذا المقطع من {app}. اسألني سؤالًا أو أعطني تلميحًا دون كشف الإجابة.',
+  'library.buildCheatsheet': 'إنشاء ملخّص',
+  'library.buildingCheatsheet': 'جارٍ إنشاء الملخّص…',
+  'stage.print': 'طباعة / حفظ PDF',
+  'stage.enrichCheatsheet': 'إثراء عبر {tutor}',
+  'stage.enrichingCheatsheet': 'جارٍ الإثراء…',
+  'stage.cheatsheetEnriched': 'تم حفظ النسخة المُثراة v{version}',
 };

@@ -789,4 +789,10 @@ export const fr: Messages = {
   'airdrop.truncated': 'Sélection tronquée à {kept} sur {total} caractères.',
   'service.askPrompt': 'Guide-moi étape par étape dans ce passage. Pose-moi une question ou donne un indice sans révéler la réponse.',
   'service.askFromAppPrompt': 'Guide-moi étape par étape dans ce passage issu de {app}. Pose-moi une question ou donne un indice sans révéler la réponse.',
+  'library.buildCheatsheet': 'Créer un aide-mémoire',
+  'library.buildingCheatsheet': 'Création de l’aide-mémoire…',
+  'stage.print': 'Imprimer / Enregistrer en PDF',
+  'stage.enrichCheatsheet': 'Enrichir avec {tutor}',
+  'stage.enrichingCheatsheet': 'Enrichissement…',
+  'stage.cheatsheetEnriched': 'Version enrichie v{version} enregistrée',
 };

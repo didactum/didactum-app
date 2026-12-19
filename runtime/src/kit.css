@@ -446,7 +446,7 @@ didactum-perspectives > [role='tabpanel'] { animation: dk-fade var(--dk-motion) 
 @media print{
   :root{--dk-bg:#fff;--dk-surface:#fff;--dk-fg:#000;--dk-muted:#333;--dk-accent:#000;--dk-line:#999}
   body{background:#fff;color:#000}
-  .dk-ask-pill,.dk-row,.dk-dots,.dk-slider input,didactum-scratchpad .dk-row{display:none!important}
+  .dk-ask-pill,.dk-row,.dk-dots,.dk-slider input,didactum-scratchpad .dk-row,.dk-no-print{display:none!important}
   didactum-stepper>section[hidden],didactum-stepper>[hidden]{display:block!important}
   .dk-ink,didactum-quiz,didactum-flashcards,didactum-plot,didactum-stepper,didactum-solve{break-inside:avoid}
 }

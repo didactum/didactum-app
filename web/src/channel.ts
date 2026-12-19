@@ -122,6 +122,8 @@ export interface ExplainerHost {
   sendDeckCommand: (action: DeckCommandAction) => void;
   /** Ask the page for a fresh snapshot of its visible readable text. */
   requestReadableText: () => void;
+  /** Ask the sandboxed page to open its print / Save PDF dialog. */
+  print: () => boolean;
   dispose: () => void;
 }
 
@@ -306,6 +308,11 @@ export function createExplainerHost(deps: ExplainerHostDeps): ExplainerHost {
     },
     requestReadableText() {
       if (port) send(port, { type: type('read_text') });
+    },
+    print() {
+      if (!port) return false;
+      send(port, { type: type('print') });
+      return true;
     },
     dispose() {
       disposed = true;

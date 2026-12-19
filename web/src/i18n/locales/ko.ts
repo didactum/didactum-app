@@ -789,4 +789,10 @@ export const ko: Messages = {
   'airdrop.truncated': '선택한 텍스트가 {total}자 중 {kept}자로 잘렸습니다.',
   'service.askPrompt': '이 지문을 단계별로 안내해 주세요. 정답을 바로 알려주지 말고 질문이나 힌트를 주세요.',
   'service.askFromAppPrompt': '{app}에서 보낸 이 지문을 단계별로 안내해 주세요. 정답을 바로 알려주지 말고 질문이나 힌트를 주세요.',
+  'library.buildCheatsheet': '요약 노트 만들기',
+  'library.buildingCheatsheet': '요약 노트 만드는 중…',
+  'stage.print': '인쇄 / PDF 저장',
+  'stage.enrichCheatsheet': '{tutor}로 보강하기',
+  'stage.enrichingCheatsheet': '보강하는 중…',
+  'stage.cheatsheetEnriched': '보강된 버전 v{version} 저장됨',
 };

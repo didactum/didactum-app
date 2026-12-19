@@ -791,4 +791,10 @@ export const ru: Messages = {
   'airdrop.truncated': 'Выделенный текст сокращён до {kept} из {total} символов.',
   'service.askPrompt': 'Проведи меня по этому фрагменту шаг за шагом. Задай вопрос или дай подсказку, не раскрывая ответ.',
   'service.askFromAppPrompt': 'Проведи меня по этому фрагменту из {app} шаг за шагом. Задай вопрос или дай подсказку, не раскрывая ответ.',
+  'library.buildCheatsheet': 'Создать шпаргалку',
+  'library.buildingCheatsheet': 'Создание шпаргалки…',
+  'stage.print': 'Печать / Сохранить PDF',
+  'stage.enrichCheatsheet': 'Дополнить с {tutor}',
+  'stage.enrichingCheatsheet': 'Дополнение…',
+  'stage.cheatsheetEnriched': 'Сохранена дополненная версия v{version}',
 };

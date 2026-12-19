@@ -789,4 +789,10 @@ export const id: Messages = {
   'airdrop.truncated': 'Pilihan dipotong menjadi {kept} dari {total} karakter.',
   'service.askPrompt': 'Bimbing saya langkah demi langkah melalui bagian ini. Ajukan pertanyaan atau beri petunjuk tanpa membocorkan jawabannya.',
   'service.askFromAppPrompt': 'Bimbing saya langkah demi langkah melalui bagian dari {app} ini. Ajukan pertanyaan atau beri petunjuk tanpa membocorkan jawabannya.',
+  'library.buildCheatsheet': 'Buat Ringkasan',
+  'library.buildingCheatsheet': 'Membuat Ringkasan…',
+  'stage.print': 'Cetak / Simpan PDF',
+  'stage.enrichCheatsheet': 'Perkaya dengan {tutor}',
+  'stage.enrichingCheatsheet': 'Memperkaya…',
+  'stage.cheatsheetEnriched': 'Versi diperkaya v{version} disimpan',
 };

@@ -789,4 +789,10 @@ export const zhHans: Messages = {
   'airdrop.truncated': '所选文本已截断，保留 {kept} / {total} 个字符。',
   'service.askPrompt': '请一步步引导我学习这段内容。向我提问或给出提示，不要直接给出答案。',
   'service.askFromAppPrompt': '请一步步引导我学习来自 {app} 的这段内容。向我提问或给出提示，不要直接给出答案。',
+  'library.buildCheatsheet': '生成速查表',
+  'library.buildingCheatsheet': '正在生成速查表…',
+  'stage.print': '打印 / 存储为 PDF',
+  'stage.enrichCheatsheet': '用 {tutor} 充实内容',
+  'stage.enrichingCheatsheet': '正在充实…',
+  'stage.cheatsheetEnriched': '已保存充实版本 v{version}',
 };

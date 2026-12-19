@@ -790,6 +790,12 @@ export const en = {
   'airdrop.truncated': 'Selection truncated to {kept} of {total} characters.',
   'service.askPrompt': 'Guide me through this passage step by step. Ask me a question or give a hint without giving away the answer.',
   'service.askFromAppPrompt': 'Guide me through this passage from {app} step by step. Ask me a question or give a hint without giving away the answer.',
+  'library.buildCheatsheet': 'Build Cheatsheet',
+  'library.buildingCheatsheet': 'Building Cheatsheet…',
+  'stage.print': 'Print / Save PDF',
+  'stage.enrichCheatsheet': 'Enrich with {tutor}',
+  'stage.enrichingCheatsheet': 'Enriching…',
+  'stage.cheatsheetEnriched': 'Saved enriched version v{version}',
 } as const;
 
 export type MessageKey = keyof typeof en;

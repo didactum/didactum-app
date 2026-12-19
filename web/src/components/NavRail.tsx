@@ -6,7 +6,7 @@ import type { Conversation, Subject, Topic } from '../types';
 import { BrandMark, Icon, type IconName } from './Icons';
 import { ConfirmButton, notify } from './ui';
 
-export type SmartView = 'all' | 'due' | 'lesson' | 'quiz' | 'flashcards' | 'sources' | 'weak' | 'pinned' | 'graph';
+export type SmartView = 'all' | 'due' | 'lesson' | 'quiz' | 'flashcards' | 'cheatsheet' | 'sources' | 'weak' | 'pinned' | 'graph';
 
 export interface LibraryFilter {
   view: SmartView;

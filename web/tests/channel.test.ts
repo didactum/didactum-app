@@ -201,4 +201,13 @@ describe('shortcuts typed inside a lesson', () => {
     expect(deps.onShortcut.mock.calls.map((c) => c[0])).toEqual(['escape']);
     expect(shortcutOf('Delete', true, false)).toBeNull();
   });
+
+  it('delivers didactum:print to BrowserRuntime when host.print() is called', async () => {
+    const printSpy = vi.spyOn(window, 'print').mockImplementation(() => {});
+    const { page, host } = connect();
+    await vi.waitFor(() => expect(page.revision).toBe(4));
+    expect(host.print()).toBe(true);
+    await vi.waitFor(() => expect(printSpy).toHaveBeenCalledTimes(1));
+    printSpy.mockRestore();
+  });
 });

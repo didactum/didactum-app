@@ -789,4 +789,10 @@ export const ja: Messages = {
   'airdrop.truncated': '選択テキストを {total} 文字中 {kept} 文字に切り詰めました。',
   'service.askPrompt': 'この文章を順を追って案内してください。答えを直接教えず、質問やヒントを出してください。',
   'service.askFromAppPrompt': '{app} から送られたこの文章を順を追って案内してください。答えを直接教えず、質問やヒントを出してください。',
+  'library.buildCheatsheet': 'まとめシートを作成',
+  'library.buildingCheatsheet': 'まとめシートを作成中…',
+  'stage.print': '印刷 / PDFを保存',
+  'stage.enrichCheatsheet': '{tutor}で充実させる',
+  'stage.enrichingCheatsheet': '充実させています…',
+  'stage.cheatsheetEnriched': '充実版 v{version} を保存しました',
 };

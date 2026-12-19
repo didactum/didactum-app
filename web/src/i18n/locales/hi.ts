@@ -789,4 +789,10 @@ export const hi: Messages = {
   'airdrop.truncated': 'चयनित पाठ {total} में से {kept} वर्णों तक छोटा किया गया।',
   'service.askPrompt': 'इस अंश में चरण-दर-चरण मेरा मार्गदर्शन करें। उत्तर बताए बिना प्रश्न पूछें या संकेत दें।',
   'service.askFromAppPrompt': '{app} के इस अंश में चरण-दर-चरण मेरा मार्गदर्शन करें। उत्तर बताए बिना प्रश्न पूछें या संकेत दें।',
+  'library.buildCheatsheet': 'सार-पत्रक बनाएँ',
+  'library.buildingCheatsheet': 'सार-पत्रक बन रहा है…',
+  'stage.print': 'प्रिंट / PDF सहेजें',
+  'stage.enrichCheatsheet': '{tutor} से समृद्ध करें',
+  'stage.enrichingCheatsheet': 'समृद्ध हो रहा है…',
+  'stage.cheatsheetEnriched': 'समृद्ध संस्करण v{version} सहेजा गया',
 };
