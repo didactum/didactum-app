@@ -40,13 +40,19 @@ describe('CSS custom property integrity', () => {
 
   it('keeps card and dialog radii on skin tokens', () => {
     const SELECTORS = ['.msg-user > p', '.composer', '.drop-veil', '.cast-send-live-card', '.cast-sight-card', '.cast-voice-strip', '.queued-chip', '.palette', '.panel-dialog'];
+    const selectorMatches = (raw: string) =>
+      raw
+        .split(',')
+        .map((x) => x.trim())
+        .some((part) => SELECTORS.some((target) => part === target || part.endsWith(` ${target}`) || part.endsWith(`>${target}`)));
     const bypass: string[] = [];
     for (const [file, text] of STYLESHEETS) {
-      for (const [, selector, body] of text.matchAll(/(^[^{}\n@:][^{}]*)\{([^{}]*)\}/gm)) {
-        const names = selector.split(',').map((x) => x.trim());
-        if (!SELECTORS.some((x) => names.includes(x))) continue;
-        const radius = body.match(/border-radius:\s*([^;]+);/)?.[1];
-        if (radius && /\d+px/.test(radius.replace(/\b4px\b/, ''))) bypass.push(`${file}: ${selector.trim()} ${radius}`);
+      for (const [, selector, body] of text.matchAll(/(^[^{}\n@][^{}]*)\{([^{}]*)\}/gm)) {
+        if (!selectorMatches(selector)) continue;
+        for (const m of body.matchAll(/border-radius:\s*([^;]+);/g)) {
+          const radius = m[1];
+          if (/\d+px/.test(radius.replace(/\b4px\b/, ''))) bypass.push(`${file}: ${selector.trim()} ${radius}`);
+        }
       }
     }
     expect(bypass).toEqual([]);
