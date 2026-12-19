@@ -202,6 +202,99 @@ pub fn fallback_sandbox_csp(app_origins: &[String]) -> String {
     )
 }
 
+/// True for characters in scripts written without word-boundary spaces (or with
+/// attached clitics that break whole-word matching): Han, Hiragana, Katakana
+/// (including halfwidth), Hangul, Arabic (including presentation forms), and Thai.
+pub fn is_unspaced_script_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF // Arabic
+        | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF                 // Arabic presentation forms
+        | 0x0E00..=0x0E7F                                   // Thai
+        | 0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF // Hangul
+        | 0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F // Kana (Hiragana, Katakana, halfwidth)
+        | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF // Han (BMP, Ext-A, Compat)
+        | 0x20000..=0x2FA1F                                 // Han Ext-B+ & Compat Supplement
+    )
+}
+
+/// True when `text` contains any character from an unspaced or clitic-prefixed
+/// script that requires substring matching.
+pub fn has_unspaced_script(text: &str) -> bool {
+    text.chars().any(is_unspaced_script_char)
+}
+
+/// Splits a search query into raw tokens, preserving double-quoted spans (including
+/// facet values like `sub:"quantum physics"` or `"O(n^2)"`) and dropping empty
+/// quoted spans (`""`). Kept in lockstep with `tokenizeQuery` in `SearchPalette.tsx`.
+pub fn tokenize_raw_query(q: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+
+    for ch in q.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+/// Replaces control characters with spaces and collapses whitespace runs into single spaces.
+pub fn collapse_whitespace(text: &str) -> String {
+    let cleaned: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Collapses whitespace (and control characters), caps at `max_chars` Unicode scalar
+/// values, and trims trailing whitespace.
+pub fn clip_text(text: &str, max_chars: usize) -> String {
+    let collapsed = collapse_whitespace(text);
+    collapsed
+        .chars()
+        .take(max_chars)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+}
+
+/// Punctuation and whitespace boundaries used to split category names and lesson
+/// titles into normalized words while preserving combining marks.
+pub fn is_text_separator(c: char) -> bool {
+    c.is_whitespace()
+        || (c.is_ascii() && !c.is_ascii_alphanumeric())
+        || matches!(
+            c,
+            '、' | '。' | '，' | '．' | '・' | '：' | '；' | '？' | '！' | '（' | '）' | '「' | '」' | '『' | '』'
+                | '【' | '】' | '《' | '》' | '“' | '”' | '‘' | '’' | '—' | '–' | '…' | '؟' | '،' | '•' | '·'
+        )
+}
+
+/// Splits `raw` into lowercased words with apostrophes joined (`Newton's` -> `newtons`)
+/// and ASCII/CJK/Arabic punctuation dropped.
+pub fn normalized_words(raw: &str) -> Vec<String> {
+    let lowered = raw.to_lowercase().replace(['\'', '’'], "");
+    lowered
+        .split(is_text_separator)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

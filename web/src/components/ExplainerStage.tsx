@@ -9,6 +9,7 @@ import { speakText, stopSpeech } from '../lib/speech';
 import { setStageFocus } from '../lib/stageFocus';
 import { reportExplainer } from '../lib/telemetry';
 import type { CastStatus, ExplainerDetail, ExplainerLink, Misconception, Showing, Skin, Subject, Theme } from '../types';
+import { takeRestored, useCheckpoint } from '../lib/checkpoint';
 import { Icon } from './Icons';
 import { OrganizePopover } from './OrganizePopover';
 import { StageCraftingOverlay, type StageCraftingState } from './StageCraftingOverlay';
@@ -483,7 +484,20 @@ export function ExplainerStage(props: ExplainerStageProps) {
     setTeachBackOpen(false);
     setTeachBackText('');
     setTeachBackConcepts([]);
+    // An answer half-written when the app went away is waiting right where it was.
+    const saved = takeRestored<{ text?: string; concepts?: string[] }>('teachback_draft', `stage:${props.target.idOrSlug}`);
+    if (saved?.text) {
+      setTeachBackText(saved.text);
+      setTeachBackConcepts(Array.isArray(saved.concepts) ? saved.concepts.filter((c) => typeof c === 'string') : []);
+      setTeachBackOpen(true);
+    }
   }, [props.target.idOrSlug, props.target.version]);
+
+  useCheckpoint(
+    'teachback_draft',
+    `stage:${props.target.idOrSlug}`,
+    teachBackOpen && teachBackText.trim() ? { text: teachBackText, concepts: teachBackConcepts } : null,
+  );
 
   const adopt = useCallback((next: ExplainerDetail) => {
     detailRef.current = next;

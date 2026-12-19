@@ -19,8 +19,8 @@ use protocol::{HardwareProfile, OmlxStatus};
 use rand::RngCore;
 
 use crate::catalog::{
-    model_family, scan_models_dir, validate_model_dir, GEMMA4_FAMILY, INKLING_FAMILY, QWEN4_FAMILY,
-    QWEN_FAMILY,
+    model_family, model_short_name, scan_models_dir, validate_model_dir, GEMMA4_FAMILY,
+    INKLING_FAMILY, QWEN4_FAMILY, QWEN_FAMILY,
 };
 use crate::discover::{
     self, discover_running_omlx, probe_candidates, DiscoveredServer, DiscoveryCandidate,
@@ -889,7 +889,14 @@ impl OmlxSupervisor {
                 &self.inner.config.models_dir,
             )
         });
+        let served_model_name = state
+            .active_model
+            .as_ref()
+            .filter(|m| !m.is_empty())
+            .or_else(|| state.loaded_models.iter().find(|m| !m.is_empty()))
+            .map(|m| model_short_name(m));
         OmlxStatus {
+            served_model_name,
             installed: external || binary.is_some(),
             install_source,
             binary_path: binary.map(|b| b.path.display().to_string()),

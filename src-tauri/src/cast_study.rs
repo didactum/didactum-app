@@ -5,8 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use protocol::markup::{
-    comment_end, decode_entities, element_end, find_tag_end, is_void_element, parse_attrs,
-    parse_start_tag, push_start_tag, raw_element_bounds, Attr, HtmlDocument,
+    attr_value, closing_tag_name, comment_end, decode_entities, element_end, find_tag_end,
+    is_void_element, parse_attrs, parse_start_tag, push_start_tag, raw_element_bounds, Attr,
+    HtmlDocument,
 };
 use protocol::quiz::{normalize_question, quiz_items, QuizQuestion};
 use serde::{Deserialize, Serialize};
@@ -209,9 +210,15 @@ document.addEventListener('DOMContentLoaded', () => {
     el.textContent = open(el.textContent);
     el.removeAttribute('data-sealed');
   }
-  for (const el of document.querySelectorAll('[data-sealed]')) {
-    el.setAttribute('data-answer', open(el.getAttribute('data-sealed')));
-    el.removeAttribute('data-sealed');
+  for (const [sealed, target] of [
+    ['data-sealed', 'data-answer'],
+    ['data-sealed-traps', 'data-traps'],
+    ['data-sealed-steps', 'data-steps'],
+  ]) {
+    for (const el of document.querySelectorAll(`[${sealed}]`)) {
+      el.setAttribute(target, open(el.getAttribute(sealed)));
+      el.removeAttribute(sealed);
+    }
   }
 }, { once: true });
 </script>
@@ -323,10 +330,23 @@ const FOLLOW: &str = r#"<a data-didactum-save download aria-label="Save" title="
 </script>
 "#;
 
-/// Removes speaker notes and comments, and seals quiz and solve answers.
+fn sealed_attr_name(name: &str) -> Option<&'static str> {
+    if name.eq_ignore_ascii_case("data-answer") {
+        Some("data-sealed")
+    } else if name.eq_ignore_ascii_case("data-traps") {
+        Some("data-sealed-traps")
+    } else if name.eq_ignore_ascii_case("data-steps") {
+        Some("data-sealed-steps")
+    } else {
+        None
+    }
+}
+
+/// Removes speaker notes and comments, and seals quiz and solve answers, steps, and traps.
 pub fn seal_lesson(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut i = 0usize;
+    let mut solve_depth = 0usize;
     while let Some(offset) = html[i..].find('<') {
         let start = i + offset;
         out.push_str(&html[i..start]);
@@ -337,6 +357,9 @@ pub fn seal_lesson(html: &str) -> String {
         let tag_end = find_tag_end(html, start);
         let tag = &html[start..tag_end];
         let Some((raw_name, raw_attrs, self_closing)) = parse_start_tag(tag) else {
+            if closing_tag_name(tag).is_some_and(|c| c.eq_ignore_ascii_case("didactum-solve")) {
+                solve_depth = solve_depth.saturating_sub(1);
+            }
             out.push_str(tag);
             i = tag_end;
             continue;
@@ -347,9 +370,19 @@ pub fn seal_lesson(html: &str) -> String {
         let kit = name.starts_with("didactum-");
 
         if matches!(name.as_str(), "script" | "style") {
-            let end = raw_element_bounds(html, tag_end, &name).1;
+            let (content_end, end) = raw_element_bounds(html, tag_end, &name);
             if !has(&attrs, "data-notes") {
-                out.push_str(&html[start..end]);
+                let is_json = attr_value(&attrs, &["type"])
+                    .is_some_and(|t| t.to_ascii_lowercase().contains("json"));
+                if name == "script" && solve_depth > 0 && is_json && !has(&attrs, "data-sealed") {
+                    let json = html[tag_end..content_end].trim();
+                    attrs.push(Attr { name: "data-sealed".to_string(), value: None });
+                    push_start_tag(&mut out, &name, &attrs);
+                    out.push_str(&STANDARD.encode(json));
+                    out.push_str("</script>");
+                } else {
+                    out.push_str(&html[start..end]);
+                }
             }
             i = end;
         } else if name == "didactum-quiz" {
@@ -367,18 +400,29 @@ pub fn seal_lesson(html: &str) -> String {
             } else {
                 element_end(html, tag_end, &name)
             };
-        } else if kit && (has(&attrs, "data-answer") || has(&attrs, "data-notes")) {
+        } else if (kit || solve_depth > 0)
+            && (has(&attrs, "data-answer")
+                || has(&attrs, "data-traps")
+                || has(&attrs, "data-steps")
+                || has(&attrs, "data-notes"))
+        {
             for attr in &mut attrs {
-                if attr.name.eq_ignore_ascii_case("data-answer") {
+                if let Some(sealed_name) = sealed_attr_name(&attr.name) {
                     let answer = decode_entities(attr.value.as_deref().unwrap_or(""));
-                    attr.name = "data-sealed".to_string();
+                    attr.name = sealed_name.to_string();
                     attr.value = Some(STANDARD.encode(answer));
                 }
             }
             attrs.retain(|a| !a.name.eq_ignore_ascii_case("data-notes"));
             push_start_tag(&mut out, &name, &attrs);
+            if name == "didactum-solve" && !self_closing {
+                solve_depth += 1;
+            }
             i = tag_end;
         } else {
+            if name == "didactum-solve" && !self_closing {
+                solve_depth += 1;
+            }
             out.push_str(tag);
             i = tag_end;
         }

@@ -30,6 +30,13 @@ fn every_ram_bracket_recommends_exactly_one_model() {
             .map(|m| m.repo_id.clone())
             .collect();
         assert_eq!(recommended, expected, "{ram} GB");
+        // The names and memory verdict both pickers render.
+        for m in &catalog {
+            assert_eq!(m.short_name, model_short_name(&m.id));
+            assert!(m.display_name.starts_with(&m.family_label), "{}", m.id);
+            let short = u64::from(m.min_ram_gb) > ram;
+            assert_eq!(m.short_of_ram, short, "{} on {ram} GB", m.id);
+        }
         assert_eq!(
             hw.recommended_ram_budget_gb,
             (ram as f64 * 6.5).round() / 10.0
@@ -136,7 +143,7 @@ fn model_identity_helpers_and_local_qwen4_detection() {
     assert_eq!(model_short_name("mlx-community/Qwen4-35B-A3B-oQ4e-mtp"), "Qwen4");
     assert_eq!(model_short_name("Inkling-2-Mini-oQ4e-mtp"), "Inkling");
     assert_eq!(model_short_name("my-org/Llama-3.2-8B-4bit"), "Llama-3.2-8B-4bit");
-    // Same spellings, same answers as `modelShortName` in web/src/lib/format.ts.
+    // Every spelling of a family reads the same.
     assert_eq!(model_short_name("Qwen3-5-9B"), "Qwen 3.5");
     assert_eq!(model_short_name("Qwen-3_5-9B"), "Qwen 3.5");
     assert_eq!(model_short_name("qwen-3.5-9b"), "Qwen 3.5");
