@@ -65,12 +65,19 @@ describe('first boot without a model', () => {
     expect(opened()).toContain('waves-and-superposition');
     expect([...root.querySelectorAll('.chat-empty button')].map((b) => b.textContent)).toEqual([
       'Fix a broken lab',
+      'Play a learning game',
+      'Step through a slide deck',
       'Solve a problem by hand',
       'Review my due flashcards',
       'Import a syllabus',
     ]);
 
-    for (const [label, slug] of [['Fix a broken lab', 'balancing-chemical-equations'], ['Solve a problem by hand', 'slope-and-derivatives']]) {
+    for (const [label, slug] of [
+      ['Fix a broken lab', 'balancing-chemical-equations'],
+      ['Play a learning game', 'binary-and-logic-arcade'],
+      ['Step through a slide deck', 'printing-press-revolution'],
+      ['Solve a problem by hand', 'slope-and-derivatives'],
+    ]) {
       call.mock.calls.length = 0;
       await click(label);
       expect(opened()).toContain(slug);

@@ -6,6 +6,8 @@ use protocol::validation::{clip_text, has_unspaced_script, normalized_words};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use protocol::text::{clip, reading_len, sentences as split_sentences};
+
 use crate::reply_json::extract_json_object;
 
 /// Token ceiling for every Steward model call.
@@ -138,7 +140,7 @@ const FRONT_MAX: usize = 200;
 const BACK_MAX: usize = 400;
 
 fn sentences(text: &str) -> impl Iterator<Item = &str> {
-    text.split(['.', '!', '?', '\n']).map(str::trim).filter(|s| s.len() >= 20)
+    split_sentences(text).into_iter().filter(|s| reading_len(s) >= 20)
 }
 
 /// Rescue cards without a model: for each missed concept, the lesson's own sentence that names it.
@@ -345,6 +347,22 @@ mod tests {
         let reply = "```json\n{\"cards\":[{\"front\":\"a?\",\"back\":\"b\"},{\"front\":\"\",\"back\":\"x\"}]}\n```";
         assert_eq!(parse_cards(reply).len(), 1);
         assert!(parse_cards("no json").is_empty());
+    }
+
+    #[test]
+    fn rescue_cards_quote_the_lessons_own_sentence_in_every_script() {
+        let ja = "光合成は植物が光エネルギーを使って糖を作る反応です。この反応は葉緑体で行われます。";
+        let cards = template_rescue_cards(&["葉緑体".to_string()], ja);
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].back, "この反応は葉緑体で行われます。");
+
+        let hi = "पौधे प्रकाश ऊर्जा को रासायनिक ऊर्जा में बदलते हैं। यह प्रक्रिया पत्तियों के हरित लवक में होती है।";
+        let cards = template_rescue_cards(&["हरित लवक".to_string()], hi);
+        assert_eq!(cards[0].back, "यह प्रक्रिया पत्तियों के हरित लवक में होती है।");
+
+        let ar = "تحول النباتات الطاقة الضوئية إلى طاقة كيميائية. تحدث هذه العملية داخل البلاستيدات الخضراء؟ نعم.";
+        let cards = template_rescue_cards(&["البلاستيدات".to_string()], ar);
+        assert_eq!(cards[0].back, "تحدث هذه العملية داخل البلاستيدات الخضراء؟");
     }
 
     #[test]

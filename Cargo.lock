@@ -3274,8 +3274,10 @@ dependencies = [
 name = "protocol"
 version = "0.4.6"
 dependencies = [
+ "hex",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
 ]
 
@@ -4893,7 +4895,7 @@ dependencies = [
  "http",
  "http-body-util",
  "hyper",
- "hyper-util",
+ "omlx",
  "protocol",
  "quick-xml",
  "serde",

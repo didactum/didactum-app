@@ -626,8 +626,8 @@ async fn full_command_dispatcher_and_tutor_round_trip() {
     let due_before = dispatch_command(&state, "list_due_flashcards", json!({}))
         .await
         .expect("list_due_flashcards");
-    // Two Fourier cards plus the 12 bundled starter cards every new learner begins with.
-    assert_eq!(due_before.as_array().unwrap().len(), 2 + 12);
+    // Two Fourier cards plus the 24 bundled starter cards every new learner begins with.
+    assert_eq!(due_before.as_array().unwrap().len(), 2 + 24);
     let card_id = due_before
         .as_array()
         .unwrap()
@@ -656,7 +656,7 @@ async fn full_command_dispatcher_and_tutor_round_trip() {
     let due_after = dispatch_command(&state, "list_due_flashcards", json!({}))
         .await
         .expect("list_due_flashcards after rating");
-    assert_eq!(due_after.as_array().unwrap().len(), 1 + 12);
+    assert_eq!(due_after.as_array().unwrap().len(), 1 + 24);
 
     let step_res = dispatch_command(
         &state,
@@ -1573,7 +1573,7 @@ async fn learners_are_fully_partitioned_and_switching_back_finds_everything_inta
     assert_eq!(announced.name, "Leo");
 
     assert_eq!(count(&state, "list_conversations").await, 0);
-    assert_eq!(count(&state, "list_explainers").await, 3, "a new learner starts with the bundled starters");
+    assert_eq!(count(&state, "list_explainers").await, 6, "a new learner starts with the bundled starters");
     assert_eq!(call(&state, "get_settings", json!({})).await["theme"], "light");
     assert_eq!(call(&state, "get_settings", json!({})).await["skin"], "classic");
     assert_eq!(state.showings.locale().code, "en", "the language is the learner's own");
@@ -1583,14 +1583,14 @@ async fn learners_are_fully_partitioned_and_switching_back_finds_everything_inta
         .await
         .unwrap_err();
     write_explainer(&state, "Volcanoes", "volcanoes").await;
-    assert_eq!(count(&state, "list_explainers").await, 4);
+    assert_eq!(count(&state, "list_explainers").await, 7);
 
     call(&state, "profiles_switch", json!({ "id": maya_id })).await;
     let convs = call(&state, "list_conversations", json!({})).await;
     assert_eq!(convs.as_array().unwrap().len(), 1);
     assert_eq!(convs[0]["title"], "Maya's fractions");
     let explainers = call(&state, "list_explainers", json!({})).await;
-    assert_eq!(explainers.as_array().unwrap().len(), 4);
+    assert_eq!(explainers.as_array().unwrap().len(), 7);
     assert!(explainers.as_array().unwrap().iter().any(|e| e["slug"] == "fractions"));
     assert!(!explainers.as_array().unwrap().iter().any(|e| e["slug"] == "volcanoes"), "Leo's lesson stays Leo's");
     assert_eq!(call(&state, "get_settings", json!({})).await["theme"], "dark");
@@ -1620,7 +1620,7 @@ async fn learners_are_fully_partitioned_and_switching_back_finds_everything_inta
     let listed = call(&state, "profiles_list", json!({})).await;
     assert_eq!(listed["activeProfileId"], maya_id.as_str());
     assert_eq!(state.showings.locale().code, "ar");
-    assert_eq!(count(&state, "list_explainers").await, 4);
+    assert_eq!(count(&state, "list_explainers").await, 7);
     state.shutdown().await;
 }
 
@@ -1705,7 +1705,7 @@ async fn the_last_learner_cannot_be_deleted_and_deleting_the_active_one_switches
     assert_eq!(after["activeProfileId"], "default");
     assert_eq!(after["profiles"].as_array().unwrap().len(), 1);
     assert!(!leo_dir.exists(), "a deleted learner's files are gone");
-    assert_eq!(count(&state, "list_explainers").await, 3);
+    assert_eq!(count(&state, "list_explainers").await, 6);
     state.shutdown().await;
 }
 
@@ -3465,4 +3465,132 @@ async fn send_recovers_dropped_vision_cache_off_the_runtime_and_writes_it_back()
     let first = serde_json::to_string(&recorded_reqs.lock().unwrap()[0]).unwrap();
     assert!(first.contains("data:image/jpeg;base64,"));
     assert!(state.attachment_gates.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn text_only_endpoint_and_persisted_vision_sidecar_skip_blob_reprocessing() {
+    let dir = TestDir::new("vision-sidecar-textonly");
+    let (mock_url, recorded_reqs) = spawn_mock_omlx_serving("sidecar-test-model").await;
+    let state = init_state(&dir, Some(mock_url.clone())).await;
+    dispatch_command(
+        &state,
+        "update_settings",
+        json!({ "onboardingCompleted": true, "activeModel": "sidecar-test-model" }),
+    )
+    .await
+    .unwrap();
+    let conv = dispatch_command(&state, "create_conversation", json!({}))
+        .await
+        .unwrap();
+    let conv_id = conv["id"].as_str().unwrap().to_string();
+
+    let photo_bytes = include_bytes!("../../crates/tutor/tests/fixtures/two_lines.png");
+    let png_att = dispatch_command(
+        &state,
+        "upload_attachment",
+        json!({
+            "conversationId": conv_id,
+            "filename": "notes_photo.png",
+            "mimeType": "image/png",
+            "dataBase64": base64::engine::general_purpose::STANDARD.encode(photo_bytes),
+        }),
+    )
+    .await
+    .unwrap();
+    let png_id = png_att["id"].as_str().unwrap().to_string();
+    let png_storage = png_att["storagePath"].as_str().unwrap().to_string();
+    #[cfg(target_os = "macos")]
+    assert!(
+        png_att["extractedText"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Photosynthesis"),
+        "expected OCR extracted text on photo, got: {png_att}"
+    );
+
+    let pdf_bytes = make_minimal_pdf("Didactum offline study notes with enough native text to skip OCR");
+    let pdf_att = dispatch_command(
+        &state,
+        "upload_attachment",
+        json!({
+            "conversationId": conv_id,
+            "filename": "notes.pdf",
+            "mimeType": "application/pdf",
+            "dataBase64": base64::engine::general_purpose::STANDARD.encode(&pdf_bytes),
+        }),
+    )
+    .await
+    .unwrap();
+    let pdf_id = pdf_att["id"].as_str().unwrap().to_string();
+    let pdf_storage = pdf_att["storagePath"].as_str().unwrap().to_string();
+
+    // Remove the raw attachment files so only the persisted `.didactum-vision-uris.json`
+    // sidecar remains; clearing RAM cache must still recover the PNG data URI for a VLM.
+    let blobs_root = state.blobs().root().to_path_buf();
+    std::fs::remove_file(blobs_root.join(&png_storage)).expect("remove raw png");
+    std::fs::remove_file(blobs_root.join(&pdf_storage)).expect("remove raw pdf");
+    state.vision_cache.lock().unwrap().clear();
+
+    let mut events_rx = state.event_tx.subscribe();
+    dispatch_command(
+        &state,
+        "send_chat_message",
+        json!({ "conversationId": conv_id, "content": "Explain", "attachmentIds": [png_id, pdf_id] }),
+    )
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(10), async {
+        loop {
+            match events_rx.recv().await.unwrap() {
+                AppEvent::TutorEvent(TutorStreamEvent::Done { .. }) => break,
+                AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }) => {
+                    panic!("unexpected tutor error: {message}")
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for VLM turn");
+
+    let req0 = serde_json::to_string(&recorded_reqs.lock().unwrap()[0]).unwrap();
+    assert!(req0.contains("data:image/jpeg;base64,"), "expected sidecar JPEG URI: {req0}");
+    assert!(req0.contains("Didactum offline study notes"));
+
+    // Mark endpoint text-only, clear both RAM cache and sidecar, and verify the turn skips
+    // Vision/ImageIO regeneration and still sends stored extracted text.
+    let png_dir = blobs_root.join(&png_storage).parent().unwrap().to_path_buf();
+    let _ = std::fs::remove_file(png_dir.join(".didactum-vision-uris.json"));
+    state.vision_cache.lock().unwrap().clear();
+    recorded_reqs.lock().unwrap().clear();
+    tutor::mark_text_only_endpoint(&mock_url, "sidecar-test-model");
+
+    dispatch_command(
+        &state,
+        "send_chat_message",
+        json!({ "conversationId": conv_id, "content": "Summarize", "attachmentIds": [png_id, pdf_id] }),
+    )
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(10), async {
+        loop {
+            match events_rx.recv().await.unwrap() {
+                AppEvent::TutorEvent(TutorStreamEvent::Done { .. }) => break,
+                AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }) => {
+                    panic!("unexpected tutor error: {message}")
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for text-only turn");
+
+    let req1 = serde_json::to_string(&recorded_reqs.lock().unwrap()[0]).unwrap();
+    assert!(!req1.contains("image_url"));
+    assert!(req1.contains("Didactum offline study notes"));
+    #[cfg(target_os = "macos")]
+    assert!(req1.contains("Photosynthesis"));
+    tutor::clear_text_only_endpoints();
+    state.shutdown().await;
 }

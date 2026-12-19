@@ -1,6 +1,5 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use db::DidactumDb;
 use protocol::{ApiError, ErrorCode, KioskStatus};
@@ -370,13 +369,6 @@ fn backoff_duration_ms(failed_attempts: u32) -> Option<i64> {
     }
 }
 
-fn system_now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
-        .unwrap_or(0)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SecretMatch {
     Password,
@@ -422,7 +414,7 @@ impl Default for KioskManager {
 
 impl KioskManager {
     pub fn new() -> Self {
-        Self::with_clock(Arc::new(system_now_ms))
+        Self::with_clock(Arc::new(protocol::clock::now_millis))
     }
 
     pub fn with_clock(clock: ClockFn) -> Self {
@@ -772,7 +764,7 @@ impl KioskManager {
         }
     }
 
-    fn now_ms(&self) -> i64 {
+    fn clock_ms(&self) -> i64 {
         (self.inner.clock)()
     }
 
@@ -799,7 +791,7 @@ impl KioskManager {
     }
 
     fn read_status_locked(&self, db: &DidactumDb) -> Result<KioskStatus, ApiError> {
-        let now_ms = self.now_ms();
+        let now_ms = self.clock_ms();
         let has_password = read_optional_string(db, SETTING_PASSWORD_HASH)?.is_some();
         let auto_enter = has_password && read_bool(db, SETTING_AUTO_ENTER)?;
         let failed_attempts = read_u32(db, SETTING_FAILED_ATTEMPTS)?;
@@ -820,7 +812,7 @@ impl KioskManager {
         secret: &str,
         allow_recovery_code: bool,
     ) -> Result<SecretMatch, ApiError> {
-        let now_ms = self.now_ms();
+        let now_ms = self.clock_ms();
         if let Some(locked_until) = self.read_clamped_locked_until_locked(db, now_ms)? {
             let remaining_ms = locked_until.saturating_sub(now_ms);
             let remaining_secs = remaining_ms.saturating_add(999) / 1000;

@@ -32,6 +32,7 @@ pub struct SaveAttachmentInput {
     pub storage_path: String,
     pub extracted_text: Option<String>,
     pub page_count: Option<i64>,
+    pub source_app: Option<String>,
 }
 
 impl DidactumDb {
@@ -261,7 +262,7 @@ impl DidactumDb {
 
             let mut att_stmt = conn.prepare(
                 "SELECT id, conversation_id, message_id, filename, mime_type, byte_size,
-                        sha256, storage_path, extracted_text, page_count, created_at
+                        sha256, storage_path, extracted_text, page_count, source_app, created_at
                  FROM attachments
                  WHERE conversation_id = ?1
                  ORDER BY created_at ASC, rowid ASC",
@@ -317,8 +318,8 @@ impl DidactumDb {
             tx.execute(
                 "INSERT INTO attachments (
                     id, conversation_id, message_id, filename, mime_type, byte_size,
-                    sha256, storage_path, extracted_text, page_count, created_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    sha256, storage_path, extracted_text, page_count, source_app, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     id,
                     input.conversation_id,
@@ -330,6 +331,7 @@ impl DidactumDb {
                     input.storage_path,
                     input.extracted_text,
                     input.page_count,
+                    input.source_app,
                     now,
                 ],
             )?;
@@ -353,6 +355,24 @@ impl DidactumDb {
     /// Fetches an attachment record by ID.
     pub fn get_attachment(&self, id: &str) -> Result<AttachmentRecord, DbError> {
         self.read(|conn| load_attachment(conn, id))
+    }
+
+    /// Lists ingested sources/attachments, newest first.
+    pub fn list_attachments(&self, limit: Option<usize>) -> Result<Vec<AttachmentRecord>, DbError> {
+        let cap = limit.unwrap_or(100).clamp(1, 500) as i64;
+        self.read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, conversation_id, message_id, filename, mime_type, byte_size,
+                        sha256, storage_path, extracted_text, page_count, source_app, created_at
+                 FROM attachments
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt
+                .query_map(params![cap], row_to_attachment)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
     }
 
     /// Links existing attachments to `message_id` and syncs `attachments_fts.conversation_id`.
@@ -492,14 +512,15 @@ fn row_to_attachment(row: &rusqlite::Row<'_>) -> rusqlite::Result<AttachmentReco
         storage_path: row.get(7)?,
         extracted_text: row.get(8)?,
         page_count: row.get(9)?,
-        created_at: row.get(10)?,
+        source_app: row.get(10)?,
+        created_at: row.get(11)?,
     })
 }
 
 fn load_attachment(conn: &Connection, id: &str) -> Result<AttachmentRecord, DbError> {
     conn.query_row(
         "SELECT id, conversation_id, message_id, filename, mime_type, byte_size,
-                sha256, storage_path, extracted_text, page_count, created_at
+                sha256, storage_path, extracted_text, page_count, source_app, created_at
          FROM attachments
          WHERE id = ?1",
         params![id],
@@ -515,7 +536,7 @@ fn load_attachments_for_message(
 ) -> Result<Vec<AttachmentRecord>, DbError> {
     let mut stmt = conn.prepare(
         "SELECT id, conversation_id, message_id, filename, mime_type, byte_size,
-                sha256, storage_path, extracted_text, page_count, created_at
+                sha256, storage_path, extracted_text, page_count, source_app, created_at
          FROM attachments
          WHERE message_id = ?1
          ORDER BY created_at ASC, rowid ASC",

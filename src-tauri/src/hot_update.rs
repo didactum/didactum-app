@@ -6,17 +6,17 @@
 //! and activates it in-place with zero further downloads, zero app restart, zero Kiosk unlock,
 //! and zero oMLX restart.
 
+use protocol::clock::now_secs;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::{Mutex, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use content::{RuntimeAssetsOverride, RuntimeAssetsSlot};
+use protocol::fs::{write_json_atomic, JsonFileMode};
 use protocol::{ApiError, ErrorCode};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::updater::{self, Channel, Location, Manifest, ReleaseMark, UpdateSource};
 
@@ -317,7 +317,7 @@ impl HotBundleManager {
                     };
                 }
                 pending.attempts += 1;
-                let _ = write_json_atomic(&self.pending_boot_path(), &pending);
+                let _ = write_json_atomic(&self.pending_boot_path(), &pending, JsonFileMode::Standard);
             }
         }
 
@@ -571,7 +571,7 @@ impl HotBundleManager {
             bundle_dir: staged.bundle_dir_name.clone(),
             attempts: 0,
         };
-        write_json_atomic(&self.pending_boot_path(), &pending)?;
+        write_json_atomic(&self.pending_boot_path(), &pending, JsonFileMode::Standard)?;
         let previous = self.read_active_pointer_locked().map(|p| p.bundle_dir);
 
         let pointer = ActiveHotPointer {
@@ -585,7 +585,7 @@ impl HotBundleManager {
             activated_at: now_secs(),
             channel: staged.release.map(|r| r.channel.as_str().to_string()),
         };
-        write_json_atomic(&self.active_pointer_path(), &pointer)?;
+        write_json_atomic(&self.active_pointer_path(), &pointer, JsonFileMode::Standard)?;
 
         content::write_runtime_override(runtime_slot, Some(override_assets));
         self.prune_staged_locked(previous.as_deref(), false);
@@ -668,7 +668,7 @@ impl HotBundleManager {
                         return not_found(Some(rolled_version));
                     }
                     pending.attempts += 1;
-                    let _ = write_json_atomic(&self.pending_boot_path(), &pending);
+                    let _ = write_json_atomic(&self.pending_boot_path(), &pending, JsonFileMode::Standard);
                 }
             }
 
@@ -777,13 +777,6 @@ fn integrity(message: String) -> ApiError {
     ApiError::new(ErrorCode::Conflict, message)
 }
 
-fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
-}
-
 fn sanitize_dir_token(raw: &str) -> String {
     raw.trim()
         .chars()
@@ -797,33 +790,6 @@ fn is_safe_dir_name(name: &str) -> bool {
         && name != ".."
         && !name.starts_with('.')
         && !name.contains(['/', '\\', '\0'])
-}
-
-fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), ApiError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            ApiError::internal(format!("cannot create {}: {e}", parent.display()))
-        })?;
-    }
-    let bytes = serde_json::to_vec_pretty(value)
-        .map_err(|e| ApiError::internal(format!("cannot serialize hot update state: {e}")))?;
-    let tmp = path.with_file_name(format!(
-        ".{}.tmp-{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("state"),
-        uuid::Uuid::new_v4().simple()
-    ));
-    std::fs::write(&tmp, bytes)
-        .map_err(|e| ApiError::internal(format!("cannot write {}: {e}", tmp.display())))?;
-    if let Err(err) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(ApiError::internal(format!(
-            "cannot commit {}: {err}",
-            path.display()
-        )));
-    }
-    Ok(())
 }
 
 fn load_runtime_override(bundle_dir: &Path, bundle_version: &str) -> Result<RuntimeAssetsOverride, ApiError> {
@@ -844,22 +810,8 @@ fn load_runtime_override(bundle_dir: &Path, bundle_version: &str) -> Result<Runt
 }
 
 fn sha256_file_sync(path: &Path) -> Result<(String, u64), ApiError> {
-    let mut file = std::fs::File::open(path)
-        .map_err(|e| ApiError::internal(format!("cannot read hot bundle: {e}")))?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut size = 0u64;
-    loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(|e| ApiError::internal(format!("cannot read hot bundle: {e}")))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        size += n as u64;
-    }
-    Ok((hex::encode(hasher.finalize()), size))
+    protocol::sha256::sha256_file(path)
+        .map_err(|e| ApiError::internal(format!("cannot read hot bundle: {e}")))
 }
 
 fn validate_relative_subpath(raw: &str) -> Option<PathBuf> {

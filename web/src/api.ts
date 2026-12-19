@@ -60,7 +60,7 @@ function toApiError(raw: unknown, fallback: string): ApiError {
 export async function call<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
   if (isTauri()) {
     try {
-      return await invoke<T>(cmd, args);
+      return await invoke<T>('didactum_invoke', { cmd, args });
     } catch (error) {
       throw toApiError(error, `${cmd} failed`);
     }
@@ -220,9 +220,10 @@ export const EVENTS = {
   resync: `${BRAND.MSG_PREFIX}resync`,
 } as const;
 
-/** A native menu pick (`{ action: 'kiosk_toggle' }`) forwarded by the desktop shell. */
+/** A native menu pick (`{ action: 'kiosk_toggle' }`) forwarded by the desktop shell; a Dock menu pick may name a lesson. */
 export interface MenuEvent {
   action: string;
+  explainerId?: string;
 }
 
 export interface EventHandlers {

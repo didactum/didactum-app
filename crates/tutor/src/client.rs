@@ -1,14 +1,12 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use http::{header, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::client::legacy::Client;
-use hyper_util::rt::{TokioExecutor, TokioTimer};
+use omlx::http::OutboundClient;
 use protocol::constants::omlx_defaults;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -440,7 +438,6 @@ pub fn to_canonical_json_string(value: &Value) -> Result<String, TutorError> {
 
 const HTTP_STATUS_PREFIX: &str = "oMLX returned HTTP ";
 const ERROR_BODY_READ_TIMEOUT: Duration = Duration::from_secs(5);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_STREAM_ERROR_CHARS: usize = 500;
 /// The one timeout that is not silence: keepalives arrived, output did not.
 const STREAM_READ_ERROR: &str = "SSE stream read error";
@@ -482,32 +479,17 @@ pub fn http_status_of(err: &TutorError) -> Option<u16> {
         .ok()
 }
 
-/// One pool for every client, so a new turn reuses the previous turn's connection.
-fn shared_http() -> Client<HttpConnector, Full<Bytes>> {
-    static HTTP: OnceLock<Client<HttpConnector, Full<Bytes>>> = OnceLock::new();
-    HTTP.get_or_init(|| {
-        let mut connector = HttpConnector::new();
-        connector.set_nodelay(true);
-        connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
-        Client::builder(TokioExecutor::new())
-            .pool_timer(TokioTimer::new())
-            .pool_idle_timeout(Duration::from_secs(30))
-            .build(connector)
-    })
-    .clone()
-}
-
 #[derive(Clone)]
 pub struct InklingClient {
     config: InklingClientConfig,
-    http: Client<HttpConnector, Full<Bytes>>,
+    http: OutboundClient,
 }
 
 impl InklingClient {
     pub fn new(config: InklingClientConfig) -> Self {
         Self {
             config,
-            http: shared_http(),
+            http: OutboundClient::shared(),
         }
     }
 
@@ -1437,5 +1419,43 @@ mod tests {
             matches!(proto_err, TutorError::Protocol(ref m) if m.contains("malformed SSE JSON chunk")),
             "{proto_err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn stream_chat_completion_initiates_tls_handshake_for_https_endpoints() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 64];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let _ = tx.send(buf[..n].to_vec());
+        });
+
+        let client = InklingClient::new(InklingClientConfig::new(
+            format!("https://{addr}/v1"),
+            "k",
+            "m",
+        ));
+        let err = client
+            .stream_chat_completion(
+                &[ChatCompletionMessage::user_text("hi")],
+                &[],
+                &CancelToken::new(),
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+
+        let wire = rx.await.unwrap();
+        assert!(
+            wire.len() >= 2 && wire[0] == 0x16 && wire[1] == 0x03,
+            "expected TLS ClientHello (0x16 0x03), got {wire:?}"
+        );
+        assert_eq!(resend_limit(&err), 4, "expected retryable Http error: {err:?}");
     }
 }

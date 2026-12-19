@@ -26,6 +26,8 @@ export interface CastStageProps {
   status: CastStatus;
   frameTick: number;
   tutorName: string;
+  focus?: boolean;
+  onToggleFocus?: () => void;
   onStop: () => void | Promise<void>;
   onClose?: () => void | Promise<void>;
   onToggleSight?: (enabled: boolean, intervalSecs?: number) => void;
@@ -50,7 +52,7 @@ function verdictLabel(verdict: SightVerdict): string {
 
 export function CastStage(props: CastStageProps) {
   useLocale();
-  const { status, frameTick, onStop } = props;
+  const { status, frameTick, onStop, onClose } = props;
   const [mode, setMode] = useState<'receive' | 'send'>(props.initialMode ?? 'receive');
   const [snapshots, setSnapshots] = useState<CastSnapshot[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -419,6 +421,11 @@ export function CastStage(props: CastStageProps) {
 
   const handleCloseStage = useCallback(async () => {
     if (stoppingRef.current) return;
+    if (onClose) {
+      clearCanvas();
+      await onClose();
+      return;
+    }
     stoppingRef.current = true;
     setStopping(true);
     clearCanvas();
@@ -431,7 +438,7 @@ export function CastStage(props: CastStageProps) {
       stoppingRef.current = false;
       setStopping(false);
     }
-  }, [isSending, onStop, clearCanvas]);
+  }, [onClose, isSending, onStop, clearCanvas]);
 
   const cancelPin = useCallback(() => {
     setPendingTarget(null);
@@ -638,6 +645,14 @@ export function CastStage(props: CastStageProps) {
               <Icon name="stop" size={12} />
               <span>{stopping ? t('cast.stopping') : t('cast.stopCasting')}</span>
             </button>
+          )}
+          {props.onToggleFocus && (
+            <IconButton
+              icon={props.focus ? 'unfocus' : 'focus'}
+              label={props.focus ? t('stage.leaveFocus') : t('stage.focus')}
+              pressed={Boolean(props.focus)}
+              onClick={props.onToggleFocus}
+            />
           )}
           <IconButton
             icon="close"

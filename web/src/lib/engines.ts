@@ -5,6 +5,7 @@ import { call } from '../api';
 import type {
   AgyEffort,
   AgyStatus,
+  AirDropArrival,
   AppInfo,
   CastStatus,
   Conversation,
@@ -182,6 +183,7 @@ export interface Bootstrap extends AppInfo {
   /** Null while CLI discovery is still running. */
   engines: Record<string, unknown> | null;
   castStatus: CastStatus;
+  pendingArrivals?: AirDropArrival[];
 }
 
 /** Null when the app underneath predates the snapshot (a live web update) or it failed. */

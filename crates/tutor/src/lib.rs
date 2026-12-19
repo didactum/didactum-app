@@ -1,3 +1,4 @@
+pub mod answer_guard;
 pub mod client;
 pub mod docx;
 pub mod engine;
@@ -12,6 +13,10 @@ pub mod steward;
 pub mod tools;
 pub mod zip;
 
+pub use answer_guard::{
+    is_explicit_solution_request, AnswerGuardContext, AnswerSource, AnswerTarget,
+    ExplainerKeyContext, GuardCheckResult,
+};
 pub use client::{
     canonicalize_json, http_status_of, to_canonical_json_string, AssistantToolCall, CancelToken,
     ChatCompletionMessage, CompletionResponse, ContentPart, FunctionCall, ImageUrlPart,
@@ -57,7 +62,7 @@ pub use tools::{
     execute_load_skill_with_registry,
     parse_create_slideshow_args, resolve_slide_patch, slide_patch_target, tutor_tool_definitions,
     BoxFuture, CreateExplainerRequest, CreateFlashcardsRequest, CreateQuizRequest, ExplainerReadResult,
-    ExplainerWriteResult, FlashcardInput, FlashcardsWriteResult, InferenceSample, LibraryOutline,
+    ExplainerWriteResult, FlashcardInput, FlashcardsWriteResult, GuardBlockEvent, InferenceSample, LibraryOutline,
     LinkConceptsRequest, LinkConceptsResult, LogMasteryRequest, LogMasteryResult,
     OrganizeLibraryRequest, OrganizeLibraryResult, PatchExplainerRequest, QuizQuestionInput,
     SanitizerTally, SaveLearnerProfileRequest, SlideInput, SlideshowBuild, SyllabusOutline,
