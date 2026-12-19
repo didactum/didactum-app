@@ -164,6 +164,8 @@ pub async fn dispatch_command(
             to_json(state.db().weakest_prerequisite(req_str(&args, "explainerId")?)?)
         }
         "export_explainer_html" => cmd_export_explainer_html(state, args),
+        "build_cheatsheet" => cmd_build_cheatsheet(state, args).await,
+        "enrich_cheatsheet" => cmd_enrich_cheatsheet(state, args).await,
         "search_library" => cmd_search_library(state, args),
         "explainer_store_patch" => cmd_explainer_store_patch(state, args),
         "explainer_action" => cmd_explainer_action(state, args),
@@ -2899,6 +2901,346 @@ fn cmd_draft_flashcards_from_attachment(
     }))
 }
 
+async fn cmd_build_cheatsheet(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let subject = opt_str(&args, "subject")
+        .or_else(|| opt_str(&args, "subjectId"))
+        .or_else(|| opt_str(&args, "subjectSlug"))
+        .map(str::to_string);
+    let topic = opt_str(&args, "topic")
+        .or_else(|| opt_str(&args, "topicId"))
+        .or_else(|| opt_str(&args, "topicSlug"))
+        .map(str::to_string);
+    let explainer_id = opt_str(&args, "explainerId").map(str::to_string);
+    let title = opt_str(&args, "title").map(str::to_string);
+    let exam_result: Option<db::ExamResult> = args
+        .get("examResult")
+        .filter(|v| !v.is_null())
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()
+        .map_err(|e| ApiError::bad_request(format!("invalid examResult: {e}")))?;
+    let enrich = args
+        .get("enrich")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let profile = state.profiles.active();
+    let db = profile.db.clone();
+    let blobs = Arc::clone(&profile.blobs);
+    let locale = state.showings.locale();
+
+    let base = db.synthesize_cheatsheet(
+        &db::CheatsheetRequest {
+            subject,
+            topic,
+            explainer_id,
+            exam_result,
+            title,
+        },
+        locale,
+        exam_html(state),
+    )?;
+
+    let source_ids = base.source_explainer_ids.clone();
+    let mut create_input = base.clone().into_create_input();
+    let sanitized = tutor::sanitize_explainer_html(&create_input.html_body);
+    if !sanitized.errors.is_empty() {
+        return Err(ApiError::internal(format!(
+            "synthesized cheatsheet failed validation: {}",
+            sanitized.errors.join("; ")
+        )));
+    }
+    create_input.html_body = sanitized.html;
+
+    let detail = state
+        .persist_new_lesson(&db, &blobs, create_input, "cheatsheet page")
+        .map_err(ApiError::internal)?;
+
+    for src_id in source_ids.iter().take(4) {
+        if src_id != &detail.summary.id {
+            let _ = db.link_explainers(
+                &detail.summary.id,
+                src_id,
+                protocol::LinkRelation::Related,
+            );
+        }
+    }
+    let detail = db.get_explainer(&detail.summary.id)?;
+    state.announce_lesson(&detail);
+
+    let backend = if enrich {
+        resolve_cheatsheet_enrichment_backend(state, false).await?
+    } else {
+        None
+    };
+    let enriching = backend.is_some();
+    if let Some(backend) = backend {
+        let bg_state = Arc::clone(state);
+        let bg_id = detail.summary.id.clone();
+        tokio::spawn(async move {
+            let _ = enrich_cheatsheet_with_backend(
+                &bg_state,
+                &db,
+                &blobs,
+                &bg_id,
+                &base,
+                backend,
+                None,
+                true,
+            )
+            .await;
+        });
+    }
+
+    Ok(json!({
+        "explainer": detail,
+        "explainerId": detail.summary.id,
+        "slug": detail.summary.slug,
+        "title": detail.summary.title,
+        "version": detail.summary.current_version,
+        "enriching": enriching,
+    }))
+}
+
+async fn cmd_enrich_cheatsheet(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let explainer_id = req_str(&args, "explainerId")?;
+    let instruction = opt_str(&args, "instruction").map(str::to_string);
+    let backend = resolve_cheatsheet_enrichment_backend(state, true)
+        .await?
+        .ok_or_else(|| {
+            ApiError::unavailable(
+                "No local or CLI model is currently running to enrich this cheatsheet.",
+            )
+        })?;
+
+    let profile = state.profiles.active();
+    let db = profile.db.clone();
+    let blobs = Arc::clone(&profile.blobs);
+    let locale = state.showings.locale();
+    let (canonical_id, base) = db.cheatsheet_enrichment_base(explainer_id, locale, exam_html(state))?;
+
+    let updated = enrich_cheatsheet_with_backend(
+        state,
+        &db,
+        &blobs,
+        &canonical_id,
+        &base,
+        backend,
+        instruction.as_deref(),
+        false,
+    )
+    .await?;
+
+    Ok(json!({
+        "explainer": updated,
+        "explainerId": updated.summary.id,
+        "slug": updated.summary.slug,
+        "title": updated.summary.title,
+        "version": updated.summary.current_version,
+        "enriched": true,
+    }))
+}
+
+async fn resolve_cheatsheet_enrichment_backend(
+    state: &Arc<AppState>,
+    strict: bool,
+) -> Result<Option<EngineBackend>, ApiError> {
+    let settings = state.get_settings()?;
+    if settings.engine_provider == crate::agy::PROVIDER_OMLX {
+        let status = state.omlx.status();
+        if status.running && !status.loading {
+            if let Some(ep) = crate::background::Endpoint::local(state) {
+                return Ok(Some(EngineBackend::Omlx {
+                    base_url: ep.base_url,
+                    api_key: ep.api_key,
+                    model: ep.model,
+                }));
+            }
+        }
+        if strict {
+            return Err(ApiError::unavailable(
+                "Start Local AI or choose an online tutor model to enrich this cheatsheet.",
+            ));
+        }
+        return Ok(None);
+    }
+
+    if settings.offline_mode {
+        if strict {
+            return Err(ApiError::new(
+                ErrorCode::Forbidden,
+                if settings.engine_provider == crate::agy::PROVIDER_AGY {
+                    crate::agy::OFFLINE_FORBIDDEN_MSG
+                } else {
+                    crate::claude_cli::OFFLINE_FORBIDDEN_MSG
+                },
+            ));
+        }
+        return Ok(None);
+    }
+
+    match resolve_engine_backend(state, &settings, EngineSurface::Chat).await {
+        Ok(backend) => Ok(Some(backend)),
+        Err(err) => {
+            if strict {
+                Err(err)
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn enrich_cheatsheet_with_backend(
+    state: &Arc<AppState>,
+    db: &db::DidactumDb,
+    blobs: &Arc<content::BlobStore>,
+    explainer_id: &str,
+    base: &db::SynthesizedCheatsheet,
+    backend: EngineBackend,
+    instruction: Option<&str>,
+    background_only: bool,
+) -> Result<protocol::ExplainerDetail, ApiError> {
+    let profile_lang = load_learner_profile(db).language;
+    let locale = protocol::locale::resolve_locale(&profile_lang);
+    let system_prompt = format!(
+        "You distill a student's studied material into a sharper one-page cheatsheet enrichment. \
+         Write in {}. Reply with ONE valid JSON object only (no markdown fences, no commentary): \
+         {{\"summary\":\"1-2 sentence focus\",\"synthesis\":[\"3-5 crisp high-yield mental models or formulas\"],\
+         \"mnemonics\":[{{\"concept\":\"...\",\"hook\":\"...\"}}],\
+         \"traps\":[{{\"concept\":\"...\",\"wrongBelief\":\"...\",\"correction\":\"...\"}}],\
+         \"cards\":[{{\"front\":\"...\",\"back\":\"...\",\"hint\":\"...\"}}],\
+         \"questions\":[{{\"q\":\"...\",\"options\":[\"...\",\"...\"],\"answer\":0,\"explanation\":\"...\",\"concept\":\"...\"}}]}}",
+        locale.english
+    );
+    let user_prompt = match instruction.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(extra) => format!("{}\n\nLearner instruction: {extra}", base.context_digest),
+        None => base.context_digest.clone(),
+    };
+
+    let (reply, version_note) = match backend {
+        EngineBackend::Omlx {
+            base_url,
+            api_key,
+            model,
+        } => {
+            let messages = vec![
+                tutor::ChatCompletionMessage::system(system_prompt),
+                tutor::ChatCompletionMessage::user_text(user_prompt),
+            ];
+            let text = if background_only {
+                let endpoint = crate::background::Endpoint {
+                    base_url,
+                    api_key,
+                    model: model.clone(),
+                };
+                let job = crate::background::Job {
+                    affinity_key: "didactum-cheatsheet-enrich",
+                    max_tokens: 1800,
+                    temperature: 0.25,
+                };
+                crate::background::YieldSignal::tutor_turns(state).idle().await;
+                let mut signal = crate::background::YieldSignal::tutor_turns(state);
+                crate::background::complete(
+                    &endpoint,
+                    job,
+                    &messages,
+                    &mut signal,
+                    &CancelToken::new(),
+                )
+                .await
+                .map_err(|e| ApiError::unavailable(format!("Cheatsheet enrichment cancelled: {e}")))?
+            } else {
+                let mut cfg = InklingClientConfig::new(&base_url, &api_key, &model)
+                    .with_thinking(false)
+                    .with_affinity_key("didactum-cheatsheet-enrich");
+                cfg.max_tokens = 1800;
+                cfg.temperature = 0.25;
+                let client = InklingClient::new(cfg);
+                client
+                    .stream_chat_completion(&messages, &[], &CancelToken::new(), |_| {})
+                    .await
+                    .map_err(|e| ApiError::unavailable(format!("Cheatsheet enrichment failed: {e}")))?
+                    .content
+            };
+            (text, format!("Tutor enrichment ({model})"))
+        }
+        EngineBackend::Cli(cfg) => {
+            let model_name = cfg.model.clone();
+            let text = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+            let sink = std::sync::Arc::clone(&text);
+            run_cli_provider_turn(
+                state,
+                cfg,
+                format!("{system_prompt}\n\n"),
+                user_prompt,
+                Vec::new(),
+                CancelToken::new(),
+                Box::new(move |ev| {
+                    if let tutor::ExternalDelta::Text(t) = ev {
+                        sink.lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push_str(&t);
+                    }
+                }),
+            )
+            .await
+            .map_err(|e| ApiError::unavailable(format!("Cheatsheet enrichment failed: {e}")))?;
+            let content = text
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            (content, format!("Tutor enrichment ({model_name})"))
+        }
+    };
+
+    let json = tutor::extract_json_object(&reply)
+        .ok_or_else(|| ApiError::internal("Tutor reply did not contain valid JSON enrichment."))?;
+    let enrichment = db::parse_cheatsheet_enrichment(&json);
+    let has_content = enrichment.summary.is_some()
+        || !enrichment.synthesis.is_empty()
+        || !enrichment.mnemonics.is_empty()
+        || !enrichment.traps.is_empty()
+        || !enrichment.cards.is_empty()
+        || !enrichment.questions.is_empty();
+    if !has_content {
+        return Err(ApiError::internal("Tutor enrichment returned no cheatsheet additions."));
+    }
+
+    if background_only {
+        let current = db.get_explainer(explainer_id)?;
+        if current.summary.current_version != 1 {
+            return Ok(current);
+        }
+    }
+
+    let (raw_html, enriched_summary) = base.render_enriched_html(&enrichment, locale);
+    let sanitized = tutor::sanitize_explainer_html(&raw_html);
+    if !sanitized.errors.is_empty() {
+        return Err(ApiError::internal(format!(
+            "Enriched cheatsheet failed validation: {}",
+            sanitized.errors.join("; ")
+        )));
+    }
+
+    let updated = state
+        .persist_lesson_version(
+            db,
+            blobs,
+            explainer_id,
+            &sanitized.html,
+            crate::state::LessonVersionMeta {
+                note: &version_note,
+                title: None,
+                summary: Some(&enriched_summary),
+                what: "cheatsheet page",
+            },
+        )
+        .map_err(ApiError::internal)?;
+    state.announce_lesson(&updated);
+    Ok(updated)
+}
+
 /// Attaches a file the AirDrop watcher (or "Open with Didactum", or macOS Services) announced,
 /// read straight from disk: no base64 round-trip through the WebView, and no lock shared with a running turn.
 async fn cmd_ingest_airdrop_file(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
@@ -5061,6 +5403,147 @@ mod tests {
         assert!(state.attachment_gates.lock().unwrap().is_empty());
 
         tutor::clear_text_only_endpoints();
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn build_and_enrich_cheatsheet_commands_work_offline_and_upgrade_version() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "didactum-cmd-sheet-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+
+        // Local mock oMLX server returning JSON enrichment.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 16 * 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("/v1/models") {
+                    let body = r#"{"data":[{"id":"qwen-test"}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"summary\\\":\\\"Enriched Newton focus.\\\",\\\"synthesis\\\":[\\\"Net force drives acceleration, not velocity.\\\"],\\\"mnemonics\\\":[{\\\"concept\\\":\\\"F=ma\\\",\\\"hook\\\":\\\"Push changes pace.\\\"}]}\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let state = Arc::new(
+            AppState::init(crate::state::AppStateConfig {
+                data_dir: dir.clone(),
+                extra_app_origins: Vec::new(),
+                external_omlx_url: Some(format!("http://{addr}")),
+                external_omlx_api_key: None,
+                omlx_binary_override: None,
+            })
+            .await
+            .expect("init state"),
+        );
+
+        let db = state.db();
+        let blobs = state.blobs();
+        let lesson = state
+            .persist_new_lesson(
+                &db,
+                &blobs,
+                db::CreateExplainerInput {
+                    title: "Newtonian Dynamics".into(),
+                    kind: ExplainerKind::Lesson,
+                    summary: "F = ma relates net force to acceleration.".into(),
+                    subject: Some("Physics".into()),
+                    topic: Some("Dynamics".into()),
+                    html_body: r#"<!doctype html><html><body><p>Force equals mass times acceleration.</p><didactum-quiz>[{"q":"What is F_net when velocity is constant?","options":["0","ma"],"answer":0,"concept":"Equilibrium","explanation":"Zero acceleration means zero net force."}]</didactum-quiz></body></html>"#.into(),
+                    ..Default::default()
+                },
+                "lesson",
+            )
+            .unwrap();
+        db.add_flashcards(
+            &lesson.summary.id,
+            vec![db::NewFlashcard {
+                front: "Newton's 2nd law?".into(),
+                back: "F_net = m * a".into(),
+                hint: Some("Net force, not just one force".into()),
+            }],
+        )
+        .unwrap();
+        db.record_misconception(
+            &lesson.summary.id,
+            "Equilibrium",
+            "Constant velocity requires a constant net force",
+            "Constant velocity means zero acceleration and zero net force.",
+        )
+        .unwrap();
+
+        // 1. Offline deterministic synthesis (enrich: false / no model needed).
+        let built = dispatch_command(
+            &state,
+            "build_cheatsheet",
+            json!({
+                "subject": "Physics",
+                "topic": "Dynamics",
+                "enrich": false,
+            }),
+        )
+        .await
+        .expect("build_cheatsheet offline");
+        let sheet_id = built["explainerId"].as_str().unwrap().to_string();
+        assert_eq!(built["version"].as_i64(), Some(1));
+        assert_eq!(built["enriching"].as_bool(), Some(false));
+
+        let exported = dispatch_command(&state, "export_explainer_html", json!({ "explainerId": sheet_id }))
+            .await
+            .expect("export cheatsheet");
+        let exported_html = exported["html"].as_str().unwrap();
+        assert!(exported_html.contains("Newtonian Dynamics"));
+        assert!(exported_html.contains("Constant velocity requires a constant net force"));
+
+        // 2. CLI provider is blocked in offline mode.
+        state.set_setting("engine_provider", &json!("agy")).unwrap();
+        state.set_setting("offline_mode", &json!(true)).unwrap();
+        let offline_err = dispatch_command(&state, "enrich_cheatsheet", json!({ "explainerId": sheet_id }))
+            .await
+            .expect_err("offline mode blocks CLI enrichment");
+        assert_eq!(offline_err.code, ErrorCode::Forbidden);
+
+        // 3. Local oMLX enrichment creates v2 cleanly even when offline_mode is true.
+        state.set_setting("engine_provider", &json!("omlx")).unwrap();
+        let _ = state.omlx.refresh_health().await;
+        let enriched = dispatch_command(&state, "enrich_cheatsheet", json!({ "explainerId": sheet_id }))
+            .await
+            .expect("enrich_cheatsheet with local omlx");
+        assert_eq!(enriched["version"].as_i64(), Some(2));
+        assert_eq!(enriched["enriched"].as_bool(), Some(true));
+
+        let detail = db.get_explainer(&sheet_id).unwrap();
+        assert_eq!(detail.summary.current_version, 2);
+        assert_eq!(detail.versions.len(), 2);
+        let v2_html = explainer_source(&state, &sheet_id, 2).unwrap();
+        assert!(v2_html.contains("Net force drives acceleration, not velocity."));
+        assert!(v2_html.contains("Push changes pace."));
+
+        srv.abort();
         state.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
