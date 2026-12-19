@@ -146,7 +146,9 @@ pub async fn dispatch_command(
         "syllabus_list" => cmd_syllabus_list(state),
         "syllabus_get_active" => to_json(state.db().active_syllabus()?),
         "get_syllabus_coverage" => to_json(state.db().syllabus_coverage()?),
+        "get_exam_readiness" => to_json(state.db().exam_readiness()?),
         "syllabus_set_active" => cmd_syllabus_set_active(state, args),
+        "syllabus_set_target_date" => cmd_syllabus_set_target_date(state, args),
         "syllabus_import_text" => cmd_syllabus_import_text(state, args),
         "syllabus_import_file" => cmd_syllabus_import_file(state, args).await,
         "syllabus_delete" => cmd_syllabus_delete(state, args),
@@ -169,6 +171,7 @@ pub async fn dispatch_command(
         "explainer_action" => cmd_explainer_action(state, args),
 
         "list_due_flashcards" => cmd_list_due_flashcards(state, args),
+        "pre_exam_sprint" => cmd_pre_exam_sprint(state, args),
         "list_practice_candidates" => cmd_list_practice_candidates(state, args),
         "list_open_misconceptions" => to_json(
             state
@@ -2012,6 +2015,35 @@ fn cmd_syllabus_set_active(state: &Arc<AppState>, args: Value) -> Result<Value, 
     to_json(active)
 }
 
+fn parse_optional_target_date(val: Option<&Value>) -> Result<Option<i64>, ApiError> {
+    match val {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(db::parse_target_date(s)?),
+        Some(Value::Number(n)) => {
+            let ts = n
+                .as_i64()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| ApiError::bad_request("targetDate must be a positive timestamp"))?;
+            Ok(Some(ts))
+        }
+        Some(_) => Err(ApiError::bad_request(
+            "targetDate must be YYYY-MM-DD, Unix seconds, or null",
+        )),
+    }
+}
+
+fn cmd_syllabus_set_target_date(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let target_date = parse_optional_target_date(
+        args.get("targetDate").or_else(|| args.get("target_date")),
+    )?;
+    let result = match opt_str(&args, "id") {
+        Some(id) => Some(state.db().set_syllabus_target_date(id, target_date)?),
+        None => state.db().set_active_syllabus_target_date(target_date)?,
+    };
+    state.emit(AppEvent::library_changed(None, None, None));
+    to_json(result)
+}
+
 /// Parses an outline offline and stores it (active unless `activate: false`).
 fn import_syllabus_text(
     db: &db::DidactumDb,
@@ -2615,6 +2647,14 @@ fn card_scope(args: &Value) -> (db::DueScope<'_>, Option<usize>) {
 fn cmd_list_due_flashcards(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let (scope, limit) = card_scope(&args);
     to_json(state.db().list_due_flashcards_scoped(scope, limit)?)
+}
+
+fn cmd_pre_exam_sprint(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let (scope, limit) = card_scope(&args);
+    let target_date = parse_optional_target_date(
+        args.get("targetDate").or_else(|| args.get("target_date")),
+    )?;
+    to_json(state.db().pre_exam_sprint(scope, target_date, limit)?)
 }
 
 fn cmd_list_practice_candidates(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {

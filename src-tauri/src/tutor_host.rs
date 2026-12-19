@@ -369,8 +369,13 @@ fn map_db_err(err: db::DbError) -> TutorError {
 }
 
 fn syllabus_outline(syllabus: &Syllabus) -> SyllabusOutline {
+    let now = protocol::clock::now_secs();
     SyllabusOutline {
         name: syllabus.name.clone(),
+        target_date: syllabus.target_date,
+        days_remaining: syllabus
+            .target_date
+            .map(|ts| (ts - now).div_euclid(db::SECONDS_PER_DAY)),
         subjects: syllabus
             .subjects
             .iter()
@@ -1258,9 +1263,18 @@ impl TutorHost for AppTutorHost {
         req: SaveLearnerProfileRequest,
     ) -> BoxFuture<'_, Result<LearnerProfile, String>> {
         Box::pin(async move {
+            let exam_date = req.exam_date.clone();
             let base = load_learner_profile(&self.profile.db);
             let saved = store_learner_profile(&self.profile.db, req.apply_to(base))
                 .map_err(|e| e.to_string())?;
+            if let Some(raw_date) = exam_date {
+                let parsed = db::parse_target_date(&raw_date).map_err(|e| e.to_string())?;
+                self.profile
+                    .db
+                    .set_active_syllabus_target_date(parsed)
+                    .map_err(|e| e.to_string())?;
+                self.state.emit(AppEvent::library_changed(None, None, None));
+            }
             self.state.set_learner_language(&saved.language);
             Ok(saved)
         })

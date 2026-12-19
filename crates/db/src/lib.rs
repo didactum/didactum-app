@@ -31,7 +31,7 @@ pub use syllabus::{
 pub use telemetry::{TelemetryRow, TELEMETRY_QUEUE_CAP};
 pub use sm2::{
     compute_sm2, DueScope, FlashcardSnapshot, NewFlashcard, PreExamSprintItem, Sm2Step,
-    EASE_FLOOR, MAX_INTERVAL_DAYS,
+    EASE_FLOOR, MAX_INTERVAL_DAYS, SECONDS_PER_DAY,
 };
 pub use starters::{FLAGSHIP_STARTER_SLUG, STARTER_REVISION_KEY, STARTER_SEEDED_KEY};
 pub use recall::retrievability;

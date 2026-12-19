@@ -1603,35 +1603,44 @@ async fn execute_tool(
             Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
         },
         TOOL_SAVE_LEARNER_PROFILE => match parse_save_learner_profile_args(args) {
-            Ok(req) => match host.save_learner_profile(req).await {
-                Ok(profile) => ToolOutcome {
-                    compact_json: json!({
-                        "ok": true,
-                        "profile": {
-                            "who": profile.who,
-                            "location": profile.location,
-                            "useCase": profile.use_case,
-                            "level": profile.level,
-                            "answerLength": profile.answer_length,
-                            "sources": profile.sources,
-                            "hates": profile.hates,
-                            "risk": profile.risk,
-                            "language": profile.language,
+            Ok(req) => {
+                let exam_date = req.exam_date.clone();
+                let exam_changed = exam_date.is_some();
+                match host.save_learner_profile(req).await {
+                    Ok(profile) => ToolOutcome {
+                        compact_json: json!({
+                            "ok": true,
+                            "profile": {
+                                "who": profile.who,
+                                "location": profile.location,
+                                "useCase": profile.use_case,
+                                "level": profile.level,
+                                "answerLength": profile.answer_length,
+                                "sources": profile.sources,
+                                "hates": profile.hates,
+                                "risk": profile.risk,
+                                "language": profile.language,
+                            },
+                            "examDate": exam_date,
+                        })
+                        .to_string(),
+                        record: ToolCallRecord {
+                            id: tool_id.to_string(),
+                            name: tool_name.to_string(),
+                            summary: match exam_date.as_deref() {
+                                Some("") => "Cleared exam target date".to_string(),
+                                Some(d) => format!("Saved exam target date ({d})"),
+                                None => format!("Saved learner profile ({}, {})", profile.who, profile.location),
+                            },
+                            explainer_id: None,
+                            ok: true,
                         },
-                    })
-                    .to_string(),
-                    record: ToolCallRecord {
-                        id: tool_id.to_string(),
-                        name: tool_name.to_string(),
-                        summary: format!("Saved learner profile ({}, {})", profile.who, profile.location),
-                        explainer_id: None,
-                        ok: true,
+                        updated_explainer: None,
+                        library_changed: exam_changed,
                     },
-                    updated_explainer: None,
-                    library_changed: false,
-                },
-                Err(err) => tool_error_outcome(tool_id, tool_name, &err),
-            },
+                    Err(err) => tool_error_outcome(tool_id, tool_name, &err),
+                }
+            }
             Err(msg) => tool_error_outcome(tool_id, tool_name, &msg),
         },
         TOOL_LOG_MASTERY => match parse_log_mastery_args(args) {

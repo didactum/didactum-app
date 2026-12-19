@@ -1207,11 +1207,12 @@ async fn learner_profile_ipc_merges_persists_and_is_shared_with_the_tutor_host()
         .await
         .unwrap_err();
 
-    // A save from the tutor's tool lands in the same row the editor reads.
+    // A save from the tutor's tool lands in the same row the editor reads, and exam_date sets the active syllabus target.
     let host = AppTutorHost::new(Arc::clone(&state));
     let from_tool = host
         .save_learner_profile(SaveLearnerProfileRequest {
             language: Some("Español".to_string()),
+            exam_date: Some("2026-12-26".to_string()),
             ..Default::default()
         })
         .await
@@ -1220,6 +1221,13 @@ async fn learner_profile_ipc_merges_persists_and_is_shared_with_the_tutor_host()
     assert_eq!(from_tool.language, "es");
     assert_eq!(state.showings.locale().code, "es");
     assert_eq!(from_tool.who, "nursing student, Dallas", "the tool layers over the editor's brackets");
+    let readiness = dispatch_command(&state, "get_exam_readiness", json!({})).await.unwrap();
+    assert!(readiness["targetDate"].as_i64().is_some());
+    let outline = host.list_library_outline().await.unwrap();
+    assert!(outline.syllabus.as_ref().and_then(|s| s.target_date).is_some());
+    dispatch_command(&state, "syllabus_set_target_date", json!({ "targetDate": null })).await.unwrap();
+    assert!(dispatch_command(&state, "get_exam_readiness", json!({})).await.unwrap().is_null());
+    assert_eq!(dispatch_command(&state, "pre_exam_sprint", json!({})).await.unwrap(), json!([]));
     let seen_by_tutor = host.get_learner_profile().await.unwrap().unwrap();
     assert_eq!(seen_by_tutor, from_tool);
     let reread = dispatch_command(&state, "get_learner_profile", json!({})).await.unwrap();
