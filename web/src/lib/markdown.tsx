@@ -3,7 +3,10 @@
 
 import type { ComponentChildren } from 'preact';
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
+import { call } from '../api';
 import { t } from '../i18n';
+import { searchQuery } from './format';
+import type { ExplainerSummary } from '../types';
 // The study kit's formatter, plus the commands only replies need.
 import { typeset } from './math';
 
@@ -55,22 +58,72 @@ function prose(text: string): ComponentChildren[] {
 
 const unwrap = (token: string) => token.replace(/^(\$+|\\[([])|(\$+|\\[)\]])$/g, '').trim();
 
-function inline(text: string): ComponentChildren[] {
+interface LinkOpener {
+  resolve: Resolve;
+  open: (id: string) => void;
+}
+
+type Resolve = (href: string, label: string) => ExplainerSummary | null;
+
+const LIBRARY_TTL_MS = 30_000;
+let library: { at: number; items: Promise<ExplainerSummary[]> } | null = null;
+
+/** The learner's library, fetched once and reused while replies stream in. */
+function libraryItems(): Promise<ExplainerSummary[]> {
+  if (!library || Date.now() - library.at > LIBRARY_TTL_MS) {
+    const items = call<ExplainerSummary[]>('list_explainers', { query: searchQuery() }).catch(() => []);
+    library = { at: Date.now(), items };
+  }
+  return library.items;
+}
+
+const norm = (s: string) => s.trim().toLowerCase();
+
+/** A link names a library item by id, slug or title: `lesson:fourier`, `/explainer/ab12`, or just its label. */
+export function resolveLibraryLink(items: ExplainerSummary[], href: string, label: string): ExplainerSummary | null {
+  const key = norm(decodeURIComponent(href.replace(/^[a-z]+:\/*|^\/+/i, '').replace(/^(?:explainers?|lessons?|quizzes|quiz|decks?|flashcards?|cheatsheets?)\//i, '')));
+  const byKey = items.find((i) => i.id === key || norm(i.slug) === key || norm(i.title) === key);
+  return byKey ?? items.find((i) => norm(i.title) === norm(label)) ?? null;
+}
+
+function useResolver(active: boolean): Resolve | null {
+  const [items, setItems] = useState<ExplainerSummary[] | null>(null);
+  useEffect(() => {
+    if (!active) return;
+    let live = true;
+    void libraryItems().then((found) => live && setItems(found));
+    return () => void (live = false);
+  }, [active]);
+  return items ? (href, label) => resolveLibraryLink(items, href, label) : null;
+}
+
+const HAS_LINK = /\[[^\]\n]+\]\([^)\s]+\)/;
+
+function inline(text: string, opener?: LinkOpener): ComponentChildren[] {
   const out: ComponentChildren[] = [];
   let last = 0;
   for (const match of text.matchAll(INLINE)) {
-    const [token, code, strong, em, math, link] = match;
+    const [token, code, strong, em, math, anchor] = match;
     if (match.index > last) out.push(...prose(text.slice(last, match.index)));
     if (code) out.push(<code dir="ltr">{token.slice(1, -1)}</code>);
-    else if (strong) out.push(<strong>{inline(token.slice(2, -2))}</strong>);
-    else if (em) out.push(<em>{inline(token.slice(1, -1))}</em>);
+    else if (strong) out.push(<strong>{inline(token.slice(2, -2), opener)}</strong>);
+    else if (em) out.push(<em>{inline(token.slice(1, -1), opener)}</em>);
     else if (math) out.push(<Formula source={unwrap(token)} />);
-    else if (link) {
+    else if (anchor) {
       const close = token.indexOf('](');
+      const label = token.slice(1, close);
+      const href = token.slice(close + 2, -1);
+      const hit = opener?.resolve(href, label);
       out.push(
-        <span class="md-link" title={token.slice(close + 2, -1)}>
-          {token.slice(1, close)}
-        </span>,
+        hit ? (
+          <button type="button" class="md-link open" title={hit.title} onClick={() => opener!.open(hit.id)}>
+            {label}
+          </button>
+        ) : (
+          <span class="md-link" title={href}>
+            {label}
+          </span>
+        ),
       );
     }
     last = match.index + token.length;
@@ -107,7 +160,9 @@ function displayMath(lines: string[], from: number): { source: string; next: num
 const startsBlock = (line: string) =>
   [FENCE, HEADING, BULLET, NUMBERED, QUOTE, TABLE, DISPLAY].some((pattern) => pattern.test(line));
 
-export function Markdown({ text, copyable = false }: { text: string; copyable?: boolean }) {
+export function Markdown({ text, copyable = false, onOpen }: { text: string; copyable?: boolean; onOpen?: (id: string) => void }) {
+  const resolve = useResolver(!!onOpen && HAS_LINK.test(text));
+  const opener: LinkOpener | undefined = onOpen && resolve ? { resolve, open: onOpen } : undefined;
   const lines = text.split(/\r?\n/);
   const blocks: ComponentChildren[] = [];
   let i = 0;
@@ -144,13 +199,13 @@ export function Markdown({ text, copyable = false }: { text: string; copyable?: 
     } else if (HEADING.test(line)) {
       const [, hashes, title] = HEADING.exec(line)!;
       const Tag = hashes!.length <= 2 ? 'h3' : 'h4';
-      blocks.push(<Tag dir="auto">{inline(title!)}</Tag>);
+      blocks.push(<Tag dir="auto">{inline(title!, opener)}</Tag>);
       i++;
     } else if (BULLET.test(line)) {
       blocks.push(
         <ul>
           {take(BULLET).map((item) => (
-            <li dir="auto">{inline(item)}</li>
+            <li dir="auto">{inline(item, opener)}</li>
           ))}
         </ul>,
       );
@@ -158,12 +213,12 @@ export function Markdown({ text, copyable = false }: { text: string; copyable?: 
       blocks.push(
         <ol>
           {take(NUMBERED).map((item) => (
-            <li dir="auto">{inline(item)}</li>
+            <li dir="auto">{inline(item, opener)}</li>
           ))}
         </ol>,
       );
     } else if (QUOTE.test(line)) {
-      blocks.push(<blockquote dir="auto">{inline(take(QUOTE).join(' '))}</blockquote>);
+      blocks.push(<blockquote dir="auto">{inline(take(QUOTE).join(' '), opener)}</blockquote>);
     } else if (TABLE.test(line)) {
       const rows: string[][] = [];
       while (i < lines.length && TABLE.test(lines[i]!)) {
@@ -175,7 +230,7 @@ export function Markdown({ text, copyable = false }: { text: string; copyable?: 
           <table>
             <tbody>
               {body.map((cells, r) => (
-                <tr>{cells.map((c) => (r === 0 ? <th dir="auto">{inline(c)}</th> : <td dir="auto">{inline(c)}</td>))}</tr>
+                <tr>{cells.map((c) => (r === 0 ? <th dir="auto">{inline(c, opener)}</th> : <td dir="auto">{inline(c, opener)}</td>))}</tr>
               ))}
             </tbody>
           </table>
@@ -184,7 +239,7 @@ export function Markdown({ text, copyable = false }: { text: string; copyable?: 
     } else {
       const para = [line];
       for (i++; i < lines.length && lines[i]!.trim() && !startsBlock(lines[i]!); i++) para.push(lines[i]!);
-      blocks.push(<p dir="auto">{inline(para.join('\n'))}</p>);
+      blocks.push(<p dir="auto">{inline(para.join('\n'), opener)}</p>);
     }
   }
   return <div class="md">{blocks}</div>;

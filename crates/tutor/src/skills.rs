@@ -415,7 +415,8 @@ const SOCRATIC_COACH: &str = r#"SOCRATIC COACH CRAFT
 - Probe the reasoning, not only the result: "How did you get that?", "What would change if...?", "Where does that rule stop working?"
 - When an answer is wrong, name the specific misconception kindly, offer a counterexample, and let the learner repair it before you explain.
 - Fade worked examples: a full worked example, then the same structure with one step blank, then a fresh problem solved alone.
-- Adapt the pace: two quick correct answers raise the difficulty; a miss gets a smaller step and a hint, never the bare answer.
+- Adapt the pace: two quick correct answers raise the difficulty; a miss gets a smaller step and a hint, never the bare answer — even on an explicit solution request after two hinted attempts, keep the final step faded for the learner.
+- Never hand over the exact problem answer or final solution directly on captured selections or homework problems; guide step-by-step with one focused question.
 - One question per chat turn, short. Record strengths and misses with `log_mastery`; turn repeated misses into `create_flashcards`.
 - With attached notes, screenshots or live snapshots, anchor each question to what is visible there and cite it."#;
 
@@ -500,6 +501,9 @@ pub const BUILTIN_SKILLS: &[AgentSkill] = &[
             "check my reasoning",
             "check my answer",
             "walk me through",
+            "guide me",
+            "solve this",
+            "without giving away",
         ],
         instructions: SOCRATIC_COACH,
     },
@@ -744,7 +748,7 @@ mod tests {
             hot_skills.iter().map(|s| s.id.as_str()).collect::<Vec<_>>()
         );
 
-        for expected_id in ["lesson", "visual-explainer", "interactive-lab", "slideshow", "slide-to-lesson", "learning-game"] {
+        for expected_id in ["lesson", "visual-explainer", "interactive-lab", "slideshow", "slide-to-lesson", "learning-game", "teach-back"] {
             let spec = registry
                 .find(expected_id)
                 .unwrap_or_else(|| panic!("expected hot skill '{expected_id}' to be loaded"));
@@ -815,6 +819,13 @@ mod tests {
             "expected 'lesson' to activate for lesson prompt, got {:?}",
             lesson_hits
         );
+
+        let teach_back: Vec<&str> = registry
+            .match_message("/teach-back Heat: I keep thinking cold flows in")
+            .into_iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(teach_back.first(), Some(&"teach-back"), "got {teach_back:?}");
 
         let lab_hits: Vec<&str> = registry
             .match_message("build an animated mini-video simulation of orbits")

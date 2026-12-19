@@ -1,36 +1,39 @@
 import { useEffect, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
 import { type MessageKey, t, tn } from '../i18n';
-import { type LibrarySort, percent, relativeTime, searchQuery, sortExplainers } from '../lib/format';
-import type { ExplainerDetail, ExplainerKind, ExplainerSummary, SearchQuery, Subject } from '../types';
+import { coverageKey, useSyllabusCoverage } from '../lib/coverage';
+import { isFading, kindLabel, type LibrarySort, percent, relativeTime, searchQuery, sortExplainers } from '../lib/format';
+import type { AttachmentRecord, ExplainerDetail, ExplainerSummary, Misconception, PracticeItem, SearchQuery, Subject } from '../types';
 import { Icon } from './Icons';
 import { type LibraryFilter, subjectColor } from './NavRail';
-import { SyllabusModal } from './SyllabusModal';
-import { EmptyState, KindBadge, MasteryRing, notify, SubjectPill } from './ui';
+import type { ReviewScope } from './ReviewDeck';
+import { EmptyState, MasteryRing, notify, SubjectPill } from './ui';
 
-const KIND_TABS: [ExplainerKind | null, MessageKey][] = [
-  [null, 'library.all'],
+/** What the shelf holds: each option is a library view. */
+const KIND_VIEW_OPTIONS: [LibraryFilter['view'], MessageKey][] = [
+  ['all', 'library.all'],
   ['lesson', 'nav.lessons'],
   ['quiz', 'nav.quizzes'],
   ['flashcards', 'nav.flashcards'],
-  ['explainer', 'library.explainers'],
-  ['cheatsheet', 'library.cheatsheets'],
+  ['sources', 'library.sources'],
+  ['weak', 'nav.weak'],
 ];
 
 const SORTS: [LibrarySort, MessageKey][] = [
   ['recent', 'library.recent'],
   ['mastery', 'library.mastery'],
   ['due', 'library.dueCards'],
+  ['fading', 'library.fading'],
 ];
 
 const KIND_VIEWS = ['lesson', 'quiz', 'flashcards'] as const;
 
-function queryFor(filter: LibraryFilter, kind: ExplainerKind | null): SearchQuery {
+function queryFor(filter: LibraryFilter): SearchQuery {
   const viewKind = KIND_VIEWS.find((k) => k === filter.view);
   return searchQuery({
     subject: filter.subjectId,
     topic: filter.topicId,
-    kind: viewKind ?? kind ?? undefined,
+    kind: viewKind,
     pinnedOnly: filter.view === 'pinned',
     limit: 500,
   });
@@ -43,21 +46,48 @@ function titleFor(filter: LibraryFilter, subjects: Subject[]): string {
     lesson: 'nav.lessons',
     quiz: 'nav.quizzes',
     flashcards: 'library.flashcardDecks',
+    sources: 'library.sources',
     weak: 'library.weak',
     pinned: 'nav.pinned',
   };
   return t(titles[filter.view] ?? 'library.yours');
 }
 
+/** A topic's (or topicless subject's) first lesson carries its quizzes and decks; position follows the best-sorted member. */
+function cluster(items: ExplainerSummary[]): { item: ExplainerSummary; companions: ExplainerSummary[] }[] {
+  const shelf = (item: ExplainerSummary) => item.topicId ?? item.subjectId;
+  const isCompanion = (item: ExplainerSummary) => item.kind === 'quiz' || item.kind === 'flashcards';
+  const leads = new Map<string, ExplainerSummary>();
+  for (const item of items) {
+    const key = shelf(item);
+    if (key && item.kind === 'lesson' && !leads.has(key)) leads.set(key, item);
+  }
+  const leadOf = (item: ExplainerSummary) => (isCompanion(item) ? (leads.get(shelf(item) ?? '') ?? item) : item);
+  const groups = new Map<ExplainerSummary, ExplainerSummary[]>();
+  for (const item of items) {
+    const lead = leadOf(item);
+    const companions = groups.get(lead) ?? [];
+    if (lead !== item) companions.push(item);
+    groups.set(lead, companions);
+  }
+  return [...groups].map(([item, companions]) => ({ item, companions }));
+}
+
 function Card({
   item,
+  companions,
+  showTopic,
   showKind,
   pinning,
   onOpen,
   onReview,
   onTogglePin,
+  fading,
 }: {
+  fading: boolean;
   item: ExplainerSummary;
+  companions: ExplainerSummary[];
+  showTopic: boolean;
   showKind: boolean;
   pinning: boolean;
   onOpen: (id: string) => void;
@@ -68,7 +98,9 @@ function Card({
     <li>
       <article class="card" onClick={() => onOpen(item.id)}>
         <div class="card-top">
-          <SubjectPill name={item.topicName ?? item.subjectName} color={item.subjectColor && subjectColor(item.subjectColor)} />
+          {showTopic && (
+            <SubjectPill name={item.topicName ?? item.subjectName} color={item.subjectColor && subjectColor(item.subjectColor)} />
+          )}
           <button
             type="button"
             class="icon-button card-pin-btn"
@@ -98,15 +130,46 @@ function Card({
           </button>
         </h2>
         {item.summary && <span class="card-summary" dir="auto">{item.summary}</span>}
-        <span class="card-tags">
-          {item.tags.slice(0, 4).map((tag) => (
-            <span key={tag} class="tag">
-              #{tag}
-            </span>
-          ))}
-        </span>
+        {companions.length > 0 && (
+          <ul class="card-companions">
+            {companions.map((companion) => {
+              const deck = companion.kind === 'flashcards';
+              const alone = companions.filter((c) => c.kind === companion.kind).length === 1;
+              const verb = t(deck ? 'library.practice' : 'kind.quiz');
+              return (
+                <li key={companion.id}>
+                  <button
+                    type="button"
+                    class="button small"
+                    title={companion.title}
+                    aria-label={`${verb}: ${companion.title}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (deck && companion.dueCards > 0) onReview(companion.id);
+                      else onOpen(companion.id);
+                    }}
+                  >
+                    <Icon name={companion.kind} size={13} />
+                    <span dir="auto">{alone ? verb : companion.title}</span>
+                  </button>
+                  {companion.dueCards > 0 && (
+                    <button
+                      type="button"
+                      class="badge due"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onReview(companion.id);
+                      }}
+                    >
+                      {t('nav.cardsDue', { cards: tn('count.card', companion.dueCards) })}
+                    </button>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        )}
         <div class="card-foot">
-          {showKind && <KindBadge kind={item.kind} />}
           {item.dueCards > 0 && (
             <button
               type="button"
@@ -119,10 +182,65 @@ function Card({
               {t('nav.cardsDue', { cards: tn('count.card', item.dueCards) })}
             </button>
           )}
-          <span class="card-when">
-            {item.lastStudiedAt
-              ? t('library.studiedWhen', { when: relativeTime(item.lastStudiedAt) })
-              : relativeTime(item.updatedAt)}
+          <span class="card-meta">
+            {showKind && `${kindLabel(item.kind)} · `}
+            {fading && `${t('library.fading')} · `}
+            <span class="card-when">
+              {item.lastStudiedAt
+                ? t('library.studiedWhen', { when: relativeTime(item.lastStudiedAt) })
+                : relativeTime(item.updatedAt)}
+            </span>
+          </span>
+        </div>
+      </article>
+    </li>
+  );
+}
+
+function sourceDisplayName(att: AttachmentRecord): string {
+  const name = att.filename;
+  if (att.sourceApp) {
+    const prefix = `${att.sourceApp} - `;
+    const stripped = name.startsWith(prefix) ? name.slice(prefix.length) : name;
+    return stripped.replace(/\.txt$/i, '') || name;
+  }
+  return name;
+}
+
+function sourceExcerpt(att: AttachmentRecord): string {
+  const raw = att.extractedText?.trim();
+  if (!raw) return '';
+  const body = raw.split('\n\n[Truncated:')[0]!.replace(/\s+/g, ' ').trim();
+  return body.length > 140 ? `${body.slice(0, 139).trimEnd()}…` : body;
+}
+
+function SourceCard({ att, onOpen }: { att: AttachmentRecord; onOpen?: (attachmentId: string) => void }) {
+  const title = sourceDisplayName(att);
+  const excerpt = sourceExcerpt(att);
+  return (
+    <li>
+      <article class="card source-card" onClick={() => onOpen?.(att.id)}>
+        <div class="card-top">
+          {att.sourceApp && <span class="source-app-pill">{att.sourceApp}</span>}
+          <Icon name="file" size={14} class="source-card-icon" />
+        </div>
+        <h2 class="card-title" dir="auto">
+          <button
+            type="button"
+            class="card-open"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpen?.(att.id);
+            }}
+          >
+            {title}
+          </button>
+        </h2>
+        {excerpt && <span class="card-summary" dir="auto">{excerpt}</span>}
+        <div class="card-foot">
+          <span class="card-meta">
+            {att.pageCount ? `${tn('count.page', att.pageCount)} · ` : ''}
+            <span class="card-when">{relativeTime(att.createdAt)}</span>
           </span>
         </div>
       </article>
@@ -136,46 +254,85 @@ export function LibraryView(props: {
   revision: number;
   onFilter: (filter: LibraryFilter) => void;
   onOpen: (id: string) => void;
-  onReview: (scope: { subjectSlug?: string; topicId?: string; explainerId?: string }) => void;
+  onOpenSource?: (attachmentId: string) => void;
+  onReview: (scope: ReviewScope) => void;
   /** A prompt seeded from the shelf the learner is standing in front of. */
   onStartLesson: (prompt: string) => void;
   onLibraryChanged?: () => void;
+  /** Opens the app's one Syllabus drawer. */
+  onSyllabus?: () => void;
   tutorName: string;
 }) {
   const { filter } = props;
-  const [kind, setKind] = useState<ExplainerKind | null>(null);
   const [sort, setSort] = useState<LibrarySort>('recent');
   const [items, setItems] = useState<ExplainerSummary[] | null>(null);
+  const [sources, setSources] = useState<AttachmentRecord[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [retry, setRetry] = useState(0);
-  const [syllabusOpen, setSyllabusOpen] = useState(false);
+  const [recall, setRecall] = useState<Record<string, number>>({});
+  const [practiceItems, setPracticeItems] = useState<PracticeItem[]>([]);
+  const [traps, setTraps] = useState<Misconception[]>([]);
   const [pinningId, setPinningId] = useState<string | null>(null);
+  const coverage = useSyllabusCoverage(props.revision);
   const fixedKind = KIND_VIEWS.some((k) => k === filter.view);
 
   useEffect(() => {
-    setKind(null);
     setSort(filter.view === 'weak' ? 'mastery' : 'recent');
   }, [filter.view, filter.subjectId, filter.topicId]);
 
   useEffect(() => {
     let stale = false;
     setError(null);
-    call<ExplainerSummary[]>('list_explainers', { query: queryFor(filter, kind) }).then(
+    call<ExplainerSummary[]>('list_explainers', { query: queryFor(filter) }).then(
       (list) => !stale && setItems(list),
       (reason) => !stale && setError(errorText(reason)),
     );
     return () => {
       stale = true;
     };
-  }, [filter.view, filter.subjectId, filter.topicId, kind, props.revision, props.subjects, retry]);
+  }, [filter.view, filter.subjectId, filter.topicId, props.revision, props.subjects, retry]);
 
+  // The pulse is a refinement: a failed read leaves the cards without it.
+  useEffect(() => {
+    let stale = false;
+    call<Record<string, number>>('list_retrievability').then(
+      (map) => !stale && setRecall(map),
+      () => {},
+    );
+    call<PracticeItem[]>('list_practice_candidates', { limit: 500 }).then(
+      (list) => !stale && Array.isArray(list) && setPracticeItems(list),
+      () => {},
+    );
+    call<Misconception[]>('list_open_misconceptions').then(
+      (list) => !stale && Array.isArray(list) && setTraps(list),
+      () => {},
+    );
+    call<AttachmentRecord[]>('list_attachments', { limit: 100 }).then(
+      (list) => !stale && Array.isArray(list) && setSources(list),
+      () => {},
+    );
+    return () => {
+      stale = true;
+    };
+  }, [props.revision]);
+
+  const missed = new Set(practiceItems.filter((x) => x.missed).map((x) => x.explainerId));
+  const scopedIds = filter.subjectId || filter.topicId ? new Set((items ?? []).map((x) => x.id)) : null;
+  const fadingItems = scopedIds ? practiceItems.filter((x) => scopedIds.has(x.explainerId)) : practiceItems;
   const subject = props.subjects.find((s) => s.id === filter.subjectId);
   // Weakest: things the student has touched or can be tested on, lowest first.
   const shown = sortExplainers(
     (items ?? []).filter((item) => filter.view !== 'weak' || item.masteryScore < 0.6),
     sort,
+    recall,
+    missed,
   );
   const topic = subject?.topics.find((x) => x.id === filter.topicId);
+  const subjectCoverage =
+    subject && coverage ? coverage.subjects.find((c) => coverageKey(c.name) === coverageKey(subject.name)) : undefined;
+  const coverTotal = subjectCoverage ? subjectCoverage.units.length : (coverage?.unitCount ?? 0);
+  const coverCovered = subjectCoverage ? coverTotal - subjectCoverage.uncovered.length : (coverage?.coveredCount ?? 0);
+  const uncoveredUnits = filter.topicId ? [] : (subjectCoverage?.uncovered ?? []);
   const seed =
     filter.view === 'weak'
       ? t('app.quizWeak')
@@ -187,6 +344,8 @@ export function LibraryView(props: {
   const due = shown.reduce((sum, item) => sum + item.dueCards, 0);
   const avgMastery =
     shown.length > 0 ? percent(shown.reduce((sum, item) => sum + item.masteryScore, 0) / shown.length) : 0;
+  // The whole shelf counts every open trap; a subject counts those of its lessons.
+  const trapCount = subject ? traps.filter((x) => shown.some((item) => item.id === x.explainerId)).length : traps.length;
   const nextTarget =
     shown.length > 0
       ? [...shown].sort(
@@ -198,6 +357,12 @@ export function LibraryView(props: {
             b.updatedAt - a.updatedAt,
         )[0]!
       : null;
+
+  const isFadingItem = (item: ExplainerSummary) => isFading(recall[item.id], missed.has(item.id));
+  const clusters = filter.view === 'all' ? cluster(shown) : shown.map((item) => ({ item, companions: [] }));
+  // Coverage counts a whole subject, so a single topic's shelf leaves it out.
+  const showCoverage = shown.length > 0 && !filter.topicId && coverTotal > 0;
+  const coverageText = t('syllabus.coverage', { covered: coverCovered, total: coverTotal });
 
   const togglePin = async (item: ExplainerSummary) => {
     if (pinningId === item.id) return;
@@ -255,11 +420,35 @@ export function LibraryView(props: {
                 )}
                 <span class="pulse-sep" aria-hidden="true">·</span>
                 {filter.view !== 'weak' ? (
-                  <button type="button" class="pulse-link pulse-weak" onClick={() => props.onFilter({ view: 'weak' })}>
+                  <button type="button" class="pulse-link pulse-weak" onClick={() => props.onFilter({ view: 'weak', subjectId: filter.subjectId, topicId: filter.topicId })}>
                     {t('library.pulseMastery', { value: avgMastery })}
                   </button>
                 ) : (
                   <span class="pulse-stat">{t('library.pulseMastery', { value: avgMastery })}</span>
+                )}
+                {showCoverage && (
+                  <>
+                    <span class="pulse-sep" aria-hidden="true">·</span>
+                    {props.onSyllabus ? (
+                      <button type="button" class="pulse-link pulse-coverage" onClick={props.onSyllabus}>
+                        {coverageText}
+                      </button>
+                    ) : (
+                      <span class="pulse-stat pulse-coverage">{coverageText}</span>
+                    )}
+                  </>
+                )}
+                {trapCount > 0 && (
+                  <>
+                    <span class="pulse-sep" aria-hidden="true">·</span>
+                    <button
+                      type="button"
+                      class="pulse-link pulse-traps"
+                      onClick={() => props.onReview({ subjectSlug: subject?.slug, topicId: filter.topicId, trap: Date.now() })}
+                    >
+                      {t('trap.open', { n: trapCount })}
+                    </button>
+                  </>
                 )}
                 {nextTarget && (
                   <>
@@ -278,45 +467,100 @@ export function LibraryView(props: {
             )}
           </div>
           <div class="panel-actions">
-            <button type="button" class="button ghost" onClick={() => setSyllabusOpen(true)}>
-              <Icon name="library" />
-              {t('syllabus.title')}
-            </button>
-            {due > 0 && (
-              <button type="button" class="button primary" onClick={() => props.onReview({ subjectSlug: subject?.slug, topicId: filter.topicId })}>
+            {props.onSyllabus && !showCoverage && !filter.topicId && (
+              <button type="button" class="button ghost" onClick={props.onSyllabus}>
+                <Icon name="library" />
+                {t('syllabus.title')}
+              </button>
+            )}
+            {filter.view === 'weak' && fadingItems.length > 0 && (
+              <button
+                type="button"
+                class="button primary practice-open"
+                onClick={() => props.onReview({ subjectSlug: subject?.slug, topicId: filter.topicId, practice: Date.now() })}
+              >
                 <Icon name="flashcards" />
-                {t('library.review', { cards: tn('count.card', due) })}
+                {t('review.fadingOpen', { n: fadingItems.length })}
+              </button>
+            )}
+            {shown.length > 0 && (
+              <button
+                type="button"
+                class="button"
+                onClick={() => props.onReview({ subjectSlug: subject?.slug, topicId: filter.topicId, exam: Date.now() })}
+              >
+                <Icon name="check" />
+                {t('library.exam')}
               </button>
             )}
           </div>
         </div>
-        {syllabusOpen && (
-          <SyllabusModal
-            onClose={() => setSyllabusOpen(false)}
-            onLibraryChanged={props.onLibraryChanged}
-          />
-        )}
         <div class="filter-bar">
-          {!fixedKind && (
-            <div class="segmented" role="group" aria-label={t('library.kind')}>
-              {KIND_TABS.map(([value, label]) => (
-                <button key={label} type="button" aria-pressed={kind === value} onClick={() => setKind(value)}>
-                  {t(label)}
-                </button>
-              ))}
-            </div>
-          )}
-          <div class="segmented sort" role="group" aria-label={t('library.sortBy')}>
-            {SORTS.map(([value, label]) => (
-              <button key={value} type="button" aria-pressed={sort === value} onClick={() => setSort(value)}>
+          <select
+            aria-label={t('library.kind')}
+            value={filter.view}
+            onChange={(e) =>
+              props.onFilter({
+                view: e.currentTarget.value as LibraryFilter['view'],
+                subjectId: filter.subjectId,
+                topicId: filter.topicId,
+              })
+            }
+          >
+            {KIND_VIEW_OPTIONS.map(([view, label]) => (
+              <option key={view} value={view}>
                 {t(label)}
-              </button>
+              </option>
             ))}
-          </div>
+            {filter.view === 'pinned' && <option value="pinned">{t('nav.pinned')}</option>}
+          </select>
+          <select aria-label={t('library.sortBy')} value={sort} onChange={(e) => setSort(e.currentTarget.value as LibrarySort)}>
+            {SORTS.map(([value, label]) => (
+              <option key={value} value={value}>
+                {t(label)}
+              </option>
+            ))}
+          </select>
         </div>
       </header>
 
-      {error ? (
+      {uncoveredUnits.length > 0 && subject && (
+        <details key={subject.id} class="unit-launch">
+          <summary>
+            <Icon name="chevron" size={12} />
+            {t('library.nextUnits', { n: uncoveredUnits.length })}
+          </summary>
+          <ul aria-label={t('syllabus.title')}>
+            {uncoveredUnits.map((unit) => (
+              <li key={unit}>
+                <button
+                  type="button"
+                  class="button ghost small"
+                  onClick={() => props.onStartLesson(t('app.teachTopic', { topic: unit, subject: subject.name }))}
+                >
+                  {unit}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+
+      {filter.view === 'sources' ? (
+        sources.length === 0 ? (
+          <EmptyState title={t('library.sourcesEmpty')}>
+            <p>{t('library.sourcesHint')}</p>
+          </EmptyState>
+        ) : (
+          <section class="sources-shelf" aria-label={t('library.sources')}>
+            <ul class="card-grid sources-grid">
+              {sources.map((att) => (
+                <SourceCard key={att.id} att={att} onOpen={props.onOpenSource} />
+              ))}
+            </ul>
+          </section>
+        )
+      ) : error ? (
         <EmptyState title={t('library.loadFailed')}>
           <p>{error}</p>
           <button type="button" class="button" onClick={() => setRetry((n) => n + 1)}>
@@ -329,7 +573,7 @@ export function LibraryView(props: {
             <li key={n} class="card skeleton" />
           ))}
         </ul>
-      ) : shown.length === 0 ? (
+      ) : shown.length === 0 && (filter.view !== 'all' || filter.subjectId || filter.topicId || sources.length === 0) ? (
         <EmptyState title={t(filter.view === 'weak' ? 'library.noWeak' : 'library.emptyShelf')}>
           <p>
             {filter.view === 'weak'
@@ -343,19 +587,36 @@ export function LibraryView(props: {
           </button>
         </EmptyState>
       ) : (
-        <ul class="card-grid">
-          {shown.map((item) => (
-            <Card
-              key={item.id}
-              item={item}
-              showKind={!fixedKind && kind === null}
-              pinning={pinningId === item.id}
-              onOpen={props.onOpen}
-              onReview={(explainerId) => props.onReview({ explainerId })}
-              onTogglePin={(it) => void togglePin(it)}
-            />
-          ))}
-        </ul>
+        <>
+          {shown.length > 0 && (
+            <ul class="card-grid">
+              {clusters.map(({ item, companions }) => (
+                <Card
+                  key={item.id}
+                  item={item}
+                  companions={companions}
+                  showTopic={!filter.topicId}
+                  showKind={!fixedKind}
+                  pinning={pinningId === item.id}
+                  fading={[item, ...companions].some(isFadingItem)}
+                  onOpen={props.onOpen}
+                  onReview={(explainerId) => props.onReview({ explainerId })}
+                  onTogglePin={(it) => void togglePin(it)}
+                />
+              ))}
+            </ul>
+          )}
+          {filter.view === 'all' && !filter.subjectId && !filter.topicId && sources.length > 0 && (
+            <section class="sources-shelf" aria-label={t('library.sources')}>
+              <h2 class="sources-shelf-title">{t('library.sources')}</h2>
+              <ul class="card-grid sources-grid">
+                {sources.map((att) => (
+                  <SourceCard key={att.id} att={att} onOpen={props.onOpenSource} />
+                ))}
+              </ul>
+            </section>
+          )}
+        </>
       )}
     </section>
   );

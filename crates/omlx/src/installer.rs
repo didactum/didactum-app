@@ -3,6 +3,9 @@
 //! The primary path is the official release disk image, because it ships the
 //! precompiled custom Metal kernels that a source build needs full Xcode for.
 
+use protocol::version::plist_string;
+pub use protocol::version::compare_versions;
+pub(crate) use protocol::version::extract_semver;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -12,8 +15,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use protocol::{InstallProgress, OmlxUpdateInfo};
-use tokio::process::Command;
 
+use crate::bundle::{clear_quarantine as clear_bundle_quarantine, run_bounded, swap_bundle};
 use crate::error::{OmlxError, Result};
 use crate::hardware::{free_disk_bytes, macos_major, probe_macos_version};
 use crate::http;
@@ -317,7 +320,8 @@ impl OmlxInstaller {
         let installed = self.omlx_dir.join(APP_NAME);
 
         self.stage_app_dmg(&staging, false, progress).await?;
-        let swap = swap_app_bundle(&staging, &installed, &previous);
+        let swap = swap_bundle(&staging, &installed, &previous)
+            .map_err(OmlxError::io("install oMLX.app"));
         cleanup_temp_app(&staging);
         cleanup_temp_app(&previous);
         swap?;
@@ -380,7 +384,7 @@ impl OmlxInstaller {
         .await?;
 
         emit(progress, "mounting", "Opening the disk image", None);
-        let plist = run(
+        let plist = run_bounded(
             &self.hdiutil_cmd,
             &[
                 "attach".as_ref(),
@@ -423,17 +427,7 @@ impl OmlxInstaller {
             "Allowing oMLX to launch",
             None,
         );
-        let cleared = run(
-            &self.xattr_cmd,
-            &[
-                "-dr".as_ref(),
-                "com.apple.quarantine".as_ref(),
-                app.as_os_str(),
-            ],
-            Duration::from_secs(120),
-        )
-        .await;
-        if let Err(error) = cleared {
+        if let Err(error) = clear_bundle_quarantine(&self.xattr_cmd, app).await {
             tracing::warn!(%error, "could not clear the quarantine attribute");
         }
     }
@@ -458,7 +452,7 @@ impl OmlxInstaller {
             std::fs::remove_dir_all(staging_app)
                 .map_err(OmlxError::io("clear previous staged oMLX.app"))?;
         }
-        run(
+        run_bounded(
             &self.ditto_cmd,
             &[source.as_os_str(), staging_app.as_os_str()],
             Duration::from_secs(900),
@@ -475,11 +469,11 @@ impl OmlxInstaller {
     async fn detach(&self, mount: &Path) {
         let timeout = Duration::from_secs(60);
         let polite = ["detach".as_ref(), mount.as_os_str()];
-        if run(&self.hdiutil_cmd, &polite, timeout).await.is_ok() {
+        if run_bounded(&self.hdiutil_cmd, &polite, timeout).await.is_ok() {
             return;
         }
         let forced = ["detach".as_ref(), mount.as_os_str(), "-force".as_ref()];
-        if let Err(error) = run(&self.hdiutil_cmd, &forced, timeout).await {
+        if let Err(error) = run_bounded(&self.hdiutil_cmd, &forced, timeout).await {
             tracing::warn!(%error, "could not detach the disk image");
         }
     }
@@ -590,7 +584,7 @@ impl OmlxInstaller {
             "Creating a Python environment",
             None,
         );
-        run(
+        run_bounded(
             &self.uv_cmd,
             &[
                 "venv".as_ref(),
@@ -604,7 +598,7 @@ impl OmlxInstaller {
 
         emit(progress, "installing", "Installing oMLX with uv", None);
         let python = venv.join("bin/python");
-        run(
+        run_bounded(
             &self.uv_cmd,
             &[
                 "pip".as_ref(),
@@ -691,42 +685,9 @@ fn mount_points(plist: &str) -> Vec<PathBuf> {
         .skip(1)
         .filter_map(|rest| {
             let value = rest.split_once("<string>")?.1.split_once("</string>")?.0;
-            Some(PathBuf::from(
-                value
-                    .replace("&lt;", "<")
-                    .replace("&gt;", ">")
-                    .replace("&quot;", "\"")
-                    .replace("&apos;", "'")
-                    .replace("&amp;", "&"),
-            ))
+            Some(PathBuf::from(protocol::markup::decode_entities(value)))
         })
         .collect()
-}
-
-/// Run a tool with no stdin (so it can never wait on a prompt) and return stdout.
-async fn run(program: &Path, args: &[&std::ffi::OsStr], limit: Duration) -> Result<String> {
-    let name = program.file_name().unwrap_or_default().to_string_lossy();
-    let mut command = Command::new(program);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let output = tokio::time::timeout(limit, command.output())
-        .await
-        .map_err(|_| OmlxError::Unavailable(format!("{name} timed out")))?
-        .map_err(OmlxError::io(format!("run {name}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let tail: Vec<&str> = stderr.lines().rev().take(4).collect();
-        return Err(OmlxError::Unavailable(format!(
-            "{name} failed ({}): {}",
-            output.status,
-            tail.into_iter().rev().collect::<Vec<_>>().join(" / ")
-        )));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 fn find_uv() -> PathBuf {
@@ -739,25 +700,6 @@ fn find_uv() -> PathBuf {
         .into_iter()
         .find(|p| p.is_file())
         .unwrap_or_else(|| "uv".into())
-}
-
-/// Atomically swap `staged` into `installed`, moving any existing bundle to `backup`
-/// first and rolling back if the replacement rename fails.
-pub(crate) fn swap_app_bundle(staged: &Path, installed: &Path, backup: &Path) -> Result<()> {
-    if backup.exists() {
-        std::fs::remove_dir_all(backup).map_err(OmlxError::io("remove stale oMLX backup"))?;
-    }
-    let had_previous = installed.exists();
-    if had_previous {
-        std::fs::rename(installed, backup).map_err(OmlxError::io("set aside the old oMLX"))?;
-    }
-    if let Err(e) = std::fs::rename(staged, installed) {
-        if had_previous {
-            std::fs::rename(backup, installed).map_err(OmlxError::io("restore the old oMLX"))?;
-        }
-        return Err(OmlxError::io("install oMLX.app")(e));
-    }
-    Ok(())
 }
 
 pub(crate) fn cleanup_temp_app(path: &Path) {
@@ -839,13 +781,8 @@ fn detect_omlx_version_fast(binary_path: &Path) -> Option<String> {
 }
 
 fn parse_plist_short_version(plist: &str) -> Option<String> {
-    let (_, after_key) = plist.split_once("<key>CFBundleShortVersionString</key>")?;
-    let (_, after_open) = after_key.split_once("<string>")?;
-    let (raw, _) = after_open.split_once("</string>")?;
-    extract_semver(raw.trim()).or_else(|| {
-        let trimmed = raw.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_string())
-    })
+    let raw = plist_string(plist, "CFBundleShortVersionString")?;
+    Some(extract_semver(&raw).unwrap_or(raw))
 }
 
 fn detect_venv_version(venv_root: &Path) -> Option<String> {
@@ -940,77 +877,6 @@ fn is_prerelease_tag(tag: &str) -> bool {
         .any(|marker| lower.match_indices(marker).any(|(at, _)| marker_at(at, marker.len())))
 }
 
-/// Extract a semver token matching `v?(\d+\.\d+\.\d+...)` (at least `major.minor.patch`
-/// or `major.minor`) without pulling in a regex crate.
-pub(crate) fn extract_semver(input: &str) -> Option<String> {
-    let bytes = input.as_bytes();
-    for i in 0..bytes.len() {
-        if !bytes[i].is_ascii_digit() {
-            continue;
-        }
-        // Only start at a boundary (not mid-word like `py3.12`), or right after 'v'/'V'.
-        if i > 0 && bytes[i - 1].is_ascii_alphanumeric() && !matches!(bytes[i - 1], b'v' | b'V') {
-            continue;
-        }
-        let mut end = i;
-        let mut dots = 0usize;
-        while end < bytes.len() {
-            let b = bytes[end];
-            if b.is_ascii_digit() {
-                end += 1;
-            } else if b == b'.' && end + 1 < bytes.len() && bytes[end + 1].is_ascii_digit() {
-                dots += 1;
-                end += 1;
-            } else {
-                break;
-            }
-        }
-        if dots >= 2 {
-            return Some(input[i..end].to_string());
-        }
-    }
-    None
-}
-
-fn parse_version_parts(raw: &str) -> Option<(Vec<u64>, bool)> {
-    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
-    let (core, has_prerelease) = match trimmed.split_once(['-', '+']) {
-        Some((c, suffix)) => (c, !suffix.is_empty() && trimmed.contains('-')),
-        None => (trimmed, false),
-    };
-    let mut parts = Vec::new();
-    for seg in core.split('.') {
-        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        parts.push(seg.parse::<u64>().ok()?);
-    }
-    if parts.is_empty() {
-        return None;
-    }
-    Some((parts, !has_prerelease))
-}
-
-/// Compare two numeric semver strings (ignoring a leading `v`).
-pub fn compare_versions(a: &str, b: &str) -> Ordering {
-    let Some((pa, stable_a)) = parse_version_parts(a) else {
-        return a.cmp(b);
-    };
-    let Some((pb, stable_b)) = parse_version_parts(b) else {
-        return a.cmp(b);
-    };
-    let len = pa.len().max(pb.len());
-    for idx in 0..len {
-        let va = pa.get(idx).copied().unwrap_or(0);
-        let vb = pb.get(idx).copied().unwrap_or(0);
-        match va.cmp(&vb) {
-            Ordering::Equal => continue,
-            other => return other,
-        }
-    }
-    stable_a.cmp(&stable_b)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1101,5 +967,14 @@ mod tests {
         assert_eq!(pick(27), Some(names[1]));
         assert_eq!(pick(30), Some(names[1]));
         assert_eq!(pick(14), None);
+    }
+
+    #[test]
+    fn mount_points_decodes_xml_entities_once() {
+        let plist = "<plist><dict><key>mount-point</key><string>/Volumes/oMLX &amp; Co &apos;Test&apos; &amp;lt;</string></dict></plist>";
+        assert_eq!(
+            mount_points(plist),
+            vec![PathBuf::from("/Volumes/oMLX & Co 'Test' &lt;")]
+        );
     }
 }

@@ -6,7 +6,7 @@ import type { Conversation, Subject, Topic } from '../types';
 import { BrandMark, Icon, type IconName } from './Icons';
 import { ConfirmButton, notify } from './ui';
 
-export type SmartView = 'all' | 'due' | 'lesson' | 'quiz' | 'flashcards' | 'weak' | 'pinned' | 'graph';
+export type SmartView = 'all' | 'due' | 'lesson' | 'quiz' | 'flashcards' | 'sources' | 'weak' | 'pinned' | 'graph';
 
 export interface LibraryFilter {
   view: SmartView;
@@ -17,12 +17,8 @@ export interface LibraryFilter {
 const VIEWS: [SmartView, MessageKey, IconName][] = [
   ['all', 'nav.all', 'library'],
   ['due', 'nav.due', 'due'],
-  ['lesson', 'nav.lessons', 'lesson'],
-  ['quiz', 'nav.quizzes', 'quiz'],
-  ['flashcards', 'nav.flashcards', 'flashcards'],
-  ['weak', 'nav.weak', 'weak'],
-  ['pinned', 'nav.pinned', 'pin'],
   ['graph', 'nav.graph', 'graph'],
+  ['pinned', 'nav.pinned', 'pin'],
 ];
 
 /** Subject colours are free text in the database; only plain hex reaches the page. */

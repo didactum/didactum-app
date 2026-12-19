@@ -5,6 +5,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use protocol::text::{clip, reading_len, sentences as split_sentences};
+
+use crate::reply_json::extract_json_object;
+
 /// Token ceiling for every Steward model call.
 pub const MAX_TOKENS: u32 = 350;
 /// Quiet time after a tutor turn ends before the Steward may call a model.
@@ -134,13 +138,8 @@ pub struct CardDraft {
 const FRONT_MAX: usize = 200;
 const BACK_MAX: usize = 400;
 
-fn clip(text: &str, max: usize) -> String {
-    let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    one_line.chars().take(max).collect()
-}
-
 fn sentences(text: &str) -> impl Iterator<Item = &str> {
-    text.split(['.', '!', '?', '\n']).map(str::trim).filter(|s| s.len() >= 20)
+    split_sentences(text).into_iter().filter(|s| reading_len(s) >= 20)
 }
 
 /// Rescue cards without a model: for each missed concept, the lesson's own sentence that names it.
@@ -186,12 +185,9 @@ pub fn rescue_user_prompt(title: &str, concepts: &[String], lesson_text: &str) -
     format!("Lesson: {title}\nMissed concepts: {}\nLesson text: {excerpt}", concepts.join("; "))
 }
 
-/// Cards from a model reply; tolerates code fences and prose around the JSON.
+/// Cards from a model reply.
 pub fn parse_cards(reply: &str) -> Vec<CardDraft> {
-    let (Some(start), Some(end)) = (reply.find('{'), reply.rfind('}')) else {
-        return Vec::new();
-    };
-    let Ok(value) = serde_json::from_str::<Value>(&reply[start..=end]) else {
+    let Some(value) = extract_json_object(reply) else {
         return Vec::new();
     };
     let field = |card: &Value, key: &str| card.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
@@ -220,6 +216,14 @@ pub fn rescue_starter(concepts: &[String]) -> String {
 /// The prompt a strong quiz leaves when no next lesson exists to link.
 pub fn frontier_starter(title: &str) -> String {
     format!("I have {title} down. Show me the next idea that builds on it.")
+}
+
+/// A wrong belief seen this many times is worth a repair session of its own.
+pub const REPAIR_AT: i64 = 2;
+
+/// The prompt the Repair Lab leaves for a belief that keeps coming back.
+pub fn repair_starter(concept: &str, wrong_belief: &str) -> String {
+    format!("/teach-back {concept}: I keep thinking \"{wrong_belief}\". Test me until it sticks.")
 }
 
 /// The JSON a hint is stored as; the web reads `prompt`.
@@ -338,6 +342,22 @@ mod tests {
         let reply = "```json\n{\"cards\":[{\"front\":\"a?\",\"back\":\"b\"},{\"front\":\"\",\"back\":\"x\"}]}\n```";
         assert_eq!(parse_cards(reply).len(), 1);
         assert!(parse_cards("no json").is_empty());
+    }
+
+    #[test]
+    fn rescue_cards_quote_the_lessons_own_sentence_in_every_script() {
+        let ja = "光合成は植物が光エネルギーを使って糖を作る反応です。この反応は葉緑体で行われます。";
+        let cards = template_rescue_cards(&["葉緑体".to_string()], ja);
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].back, "この反応は葉緑体で行われます。");
+
+        let hi = "पौधे प्रकाश ऊर्जा को रासायनिक ऊर्जा में बदलते हैं। यह प्रक्रिया पत्तियों के हरित लवक में होती है।";
+        let cards = template_rescue_cards(&["हरित लवक".to_string()], hi);
+        assert_eq!(cards[0].back, "यह प्रक्रिया पत्तियों के हरित लवक में होती है।");
+
+        let ar = "تحول النباتات الطاقة الضوئية إلى طاقة كيميائية. تحدث هذه العملية داخل البلاستيدات الخضراء؟ نعم.";
+        let cards = template_rescue_cards(&["البلاستيدات".to_string()], ar);
+        assert_eq!(cards[0].back, "تحدث هذه العملية داخل البلاستيدات الخضراء؟");
     }
 
     #[test]

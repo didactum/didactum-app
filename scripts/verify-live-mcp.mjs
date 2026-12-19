@@ -36,6 +36,17 @@ const EXPECTED_TOOLS = [
   'didactum_command',
 ];
 
+const STUDY_TOOLS = [
+  'search_library',
+  'get_explainer',
+  'list_due_flashcards',
+  'list_open_misconceptions',
+  'get_syllabus_coverage',
+  'get_study_stats',
+  'list_conversations',
+];
+const ALL_TOOLS = [...EXPECTED_TOOLS, ...STUDY_TOOLS];
+
 function parseArgs(argv) {
   const opts = { attach: false, liveCli: false, controlFile: null };
   for (let i = 0; i < argv.length; i++) {
@@ -251,6 +262,7 @@ async function spawnHeadless(headlessBin, dataDir) {
       DIDACTUM_BIND: '127.0.0.1:0',
       DIDACTUM_MCP: '1',
       DIDACTUM_TELEMETRY_URL: 'off',
+      DIDACTUM_ALLOW_UNSIGNED_LOCAL: '1',
     },
   });
 
@@ -384,6 +396,66 @@ function synthesizeLocalHotUpdateDist({ version, kitMarker, webMarker }) {
   return { distDir, entryJs };
 }
 
+function assertAntiSpoilerInstructions(init) {
+  assert.ok(init.capabilities?.resources, 'resources capability missing');
+  assert.ok(init.capabilities?.prompts, 'prompts capability missing');
+  const text = String(init.instructions || '');
+  assert.match(text, /never to hand over answers/i, 'initialize.instructions lacks the anti-spoiler rule');
+  assert.match(text, /one question at a time/i, 'initialize.instructions lacks the Socratic rule');
+}
+
+function assertNoSpoilers(value, label) {
+  const walk = (v) => {
+    if (Array.isArray(v)) return v.forEach(walk);
+    if (v && typeof v === 'object') {
+      for (const [k, child] of Object.entries(v)) {
+        assert.ok(k !== 'back' && k !== 'correction', `${label} leaks '${k}'`);
+        walk(child);
+      }
+    }
+  };
+  walk(value);
+}
+
+async function assertStudyMemory(client) {
+  const stats = await client.callTool('get_study_stats');
+  assert.equal(stats.isError, false, stats.text);
+  assert.equal(typeof stats.data.totalExplainers, 'number');
+  assert.ok(stats.data.totalExplainers > 0, 'starter lessons should be in the library');
+
+  const hits = await client.callTool('search_library', { query: 'a', limit: 5 });
+  assert.equal(hits.isError, false, hits.text);
+  assert.ok(Array.isArray(hits.data));
+
+  const resources = await client.request('resources/list');
+  const uris = resources.resources.map((r) => r.uri);
+  for (const u of ['didactum://study/stats', 'didactum://study/due-flashcards', 'didactum://study/misconceptions']) {
+    assert.ok(uris.includes(u), `resources/list missing ${u}`);
+  }
+  const lessonUri = uris.find((u) => u.startsWith('didactum://explainer/'));
+  assert.ok(lessonUri, 'resources/list lists no lessons');
+  const lesson = await client.request('resources/read', { uri: lessonUri });
+  const lessonJson = JSON.parse(lesson.contents[0].text);
+  assert.ok(lessonJson.title, 'explainer resource has no title');
+  const direct = await client.callTool('get_explainer', { id: lessonUri.split('/').pop() });
+  assert.equal(direct.isError, false, direct.text);
+  assertNoSpoilers(direct.data, 'get_explainer');
+
+  for (const name of ['list_due_flashcards', 'list_open_misconceptions', 'list_conversations']) {
+    const r = await client.callTool(name, {});
+    assert.equal(r.isError, false, `${name}: ${r.text}`);
+    assert.ok(Array.isArray(r.data), `${name} should return a list`);
+    assertNoSpoilers(r.data, name);
+  }
+  const cov = await client.callTool('get_syllabus_coverage');
+  assert.equal(cov.isError, false, cov.text);
+
+  const prompts = await client.request('prompts/list');
+  assert.ok(prompts.prompts.some((p) => p.name === 'socratic_tutor'), 'prompts/list lacks socratic_tutor');
+  const prompt = await client.request('prompts/get', { name: 'quiz_me' });
+  assert.match(prompt.messages[0].content.text, /never to hand over answers/i);
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const expectedVersion = readPackageVersion();
@@ -432,18 +504,23 @@ async function main() {
       assert.equal(init.serverInfo?.name, 'didactum');
       assert.equal(init.serverInfo?.version, expectedVersion);
       assert.ok(init.capabilities?.tools, 'tools capability missing');
+      assertAntiSpoilerInstructions(init);
       client.notify('notifications/initialized');
       const pong = await client.request('ping');
       assert.deepEqual(pong, {});
     });
 
-    await step('tools/list exposes all 12 Didactum MCP tools', async () => {
+    await step('tools/list exposes all 19 Didactum MCP tools', async () => {
       const list = await client.request('tools/list');
       const names = (list.tools || []).map((t) => t.name);
-      for (const expected of EXPECTED_TOOLS) {
+      for (const expected of ALL_TOOLS) {
         assert.ok(names.includes(expected), `missing tool '${expected}' in tools/list`);
       }
-      assert.equal(names.length, EXPECTED_TOOLS.length);
+      assert.equal(names.length, ALL_TOOLS.length);
+    });
+
+    await step('study-history tools, resources and prompts answer from the active profile', async () => {
+      await assertStudyMemory(client);
     });
 
     let initialState;
@@ -803,6 +880,23 @@ async function main() {
       await step('graceful shutdown removes mcp-control.json', async () => {
         const removed = await waitForRemoval(controlFile);
         assert.equal(removed, true, `mcp-control.json was not removed on shutdown: ${controlFile}`);
+      });
+
+      await step('offline: study history answers from SQLite with the app closed', async () => {
+        const offline = new McpStdioClient(mcpBin, ['--control-file', controlFile], {});
+        try {
+          const init = await offline.request('initialize', {
+            protocolVersion: '2024-11-05',
+            capabilities: {},
+            clientInfo: { name: 'verify-live-mcp-offline', version: '1.0.0' },
+          });
+          assertAntiSpoilerInstructions(init);
+          await assertStudyMemory(offline);
+          const live = await offline.callTool('didactum_state');
+          assert.equal(live.isError, true, 'live tools must report the app as closed');
+        } finally {
+          await offline.close();
+        }
       });
     }
 

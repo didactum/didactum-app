@@ -21,6 +21,7 @@ use tutor::{
     InferenceSample, OrganizeLibraryResult, PatchExplainerRequest, SanitizerTally,
     SaveLearnerProfileRequest,
     SyllabusOutline, SyllabusOutlineSubject, TurnFault, TutorError, TutorHost,
+    GuardBlockEvent,
 };
 
 use crate::profiles::ActiveProfile;
@@ -454,6 +455,10 @@ impl TutorHost for AppTutorHost {
         );
     }
 
+    fn record_guard(&self, event: GuardBlockEvent) {
+        self.state.telemetry.record_guard(&self.model, event);
+    }
+
     fn list_library_outline(&self) -> BoxFuture<'_, Result<LibraryOutline, TutorError>> {
         Box::pin(async move {
             let subjects = self
@@ -477,11 +482,28 @@ impl TutorHost for AppTutorHost {
                     None
                 }
             };
+            let active_misconceptions = match self.profile.db.list_open_misconceptions(None) {
+                Ok(open) => open
+                    .into_iter()
+                    .map(|m| tutor::ActiveMisconception {
+                        id: m.id,
+                        concept: m.concept,
+                        wrong_belief: m.wrong_belief,
+                        correction: m.correction,
+                        hits: m.hits,
+                    })
+                    .collect(),
+                Err(err) => {
+                    tracing::warn!(error = %err, "could not read open misconceptions");
+                    Vec::new()
+                }
+            };
             Ok(LibraryOutline {
                 subjects,
                 recent_explainers,
                 stats,
                 syllabus,
+                active_misconceptions,
             })
         })
     }
@@ -493,43 +515,30 @@ impl TutorHost for AppTutorHost {
         Box::pin(async move {
             // `parse_create_explainer_args` already sanitized `req.html`.
             let (subject, topic) = self.canonical_category(req.subject_name, req.topic_name)?;
-            let html = req.html;
             let detail = self
-                .profile
-                .db
-                .create_explainer(CreateExplainerInput {
-                    title: req.title,
-                    slug: Some(req.slug),
-                    kind: req.kind,
-                    difficulty: req.difficulty,
-                    summary: req.summary,
-                    subject,
-                    topic,
-                    tags: req.tags,
-                    pinned: false,
-                    html_body: html.clone(),
-                    version_note: Some(req.version_note),
-                    state: None,
-                    store: None,
-                })
-                .map_err(|e| TutorError::Host(e.to_string()))?;
-
-            if let Err(err) = self.profile.blobs.write_explainer_files(
-                &detail.summary.id,
-                detail.summary.current_version,
-                &[("index.html".to_string(), html.into_bytes())],
-            ) {
-                let _ = self.profile.db.delete_explainer(&detail.summary.id);
-                return Err(TutorError::Host(format!(
-                    "failed to persist explainer HTML: {err}"
-                )));
-            }
-
-            self.state.emit(AppEvent::library_changed(
-                Some(detail.summary.id.clone()),
-                Some(detail.summary.slug.clone()),
-                Some(detail.summary.current_version),
-            ));
+                .state
+                .persist_new_lesson(
+                    &self.profile.db,
+                    &self.profile.blobs,
+                    CreateExplainerInput {
+                        title: req.title,
+                        slug: Some(req.slug),
+                        kind: req.kind,
+                        difficulty: req.difficulty,
+                        summary: req.summary,
+                        subject,
+                        topic,
+                        tags: req.tags,
+                        pinned: false,
+                        html_body: req.html,
+                        version_note: Some(req.version_note),
+                        state: None,
+                        store: None,
+                    },
+                    "explainer HTML",
+                )
+                .map_err(TutorError::Host)?;
+            self.state.announce_lesson(&detail);
 
             Ok(ExplainerWriteResult {
                 explainer_id: detail.summary.id,
@@ -562,42 +571,22 @@ impl TutorHost for AppTutorHost {
                     .map_err(|e| TutorError::Host(e.to_string()))?;
             }
 
-            // Durable bytes first: a blob failure must leave `current_version` pointing at a
-            // version whose HTML exists. A same-version retry replaces any orphaned directory.
-            let current = self
-                .profile
-                .db
-                .get_explainer(&req.explainer_id)
-                .map_err(|e| TutorError::Host(e.to_string()))?;
-            let next_version = current.summary.current_version + 1;
-            self.profile
-                .blobs
-                .write_explainer_files(
-                    &current.summary.id,
-                    next_version,
-                    &[("index.html".to_string(), req.html.clone().into_bytes())],
-                )
-                .map_err(|e| TutorError::Host(format!("failed to persist patched HTML: {e}")))?;
-
             let detail = self
-                .profile
-                .db
-                .record_explainer_version(
+                .state
+                .persist_lesson_version(
+                    &self.profile.db,
+                    &self.profile.blobs,
                     &req.explainer_id,
                     &req.html,
-                    &req.version_note,
-                    req.title.as_deref(),
-                    req.summary.as_deref(),
+                    crate::state::LessonVersionMeta {
+                        note: &req.version_note,
+                        title: req.title.as_deref(),
+                        summary: req.summary.as_deref(),
+                        what: "patched HTML",
+                    },
                 )
-                .map_err(|e| TutorError::Host(e.to_string()))?;
-            debug_assert_eq!(detail.summary.current_version, next_version);
-
-            self.state.refresh_showings_for_explainer(&detail);
-            self.state.emit(AppEvent::library_changed(
-                Some(detail.summary.id.clone()),
-                Some(detail.summary.slug.clone()),
-                Some(detail.summary.current_version),
-            ));
+                .map_err(TutorError::Host)?;
+            self.state.announce_lesson(&detail);
 
             Ok(ExplainerWriteResult {
                 explainer_id: detail.summary.id,
@@ -631,35 +620,28 @@ impl TutorHost for AppTutorHost {
             };
 
             let detail = self
-                .profile
-                .db
-                .create_explainer(CreateExplainerInput {
-                    title: req.title,
-                    slug: Some(req.slug),
-                    kind: ExplainerKind::Quiz,
-                    difficulty: req.difficulty,
-                    summary: req.summary,
-                    subject,
-                    topic,
-                    tags: req.tags,
-                    pinned: false,
-                    html_body: html.clone(),
-                    version_note: Some("Interactive mastery quiz".to_string()),
-                    state: None,
-                    store: None,
-                })
-                .map_err(|e| TutorError::Host(e.to_string()))?;
-
-            if let Err(err) = self.profile.blobs.write_explainer_files(
-                &detail.summary.id,
-                detail.summary.current_version,
-                &[("index.html".to_string(), html.into_bytes())],
-            ) {
-                let _ = self.profile.db.delete_explainer(&detail.summary.id);
-                return Err(TutorError::Host(format!(
-                    "failed to persist quiz HTML: {err}"
-                )));
-            }
+                .state
+                .persist_new_lesson(
+                    &self.profile.db,
+                    &self.profile.blobs,
+                    CreateExplainerInput {
+                        title: req.title,
+                        slug: Some(req.slug),
+                        kind: ExplainerKind::Quiz,
+                        difficulty: req.difficulty,
+                        summary: req.summary,
+                        subject,
+                        topic,
+                        tags: req.tags,
+                        pinned: false,
+                        html_body: html,
+                        version_note: Some("Interactive mastery quiz".to_string()),
+                        state: None,
+                        store: None,
+                    },
+                    "quiz HTML",
+                )
+                .map_err(TutorError::Host)?;
 
             if let Some(parent_id) = req.source_explainer_id.as_deref() {
                 if let Err(err) = self.profile.db.link_explainers(
@@ -676,11 +658,7 @@ impl TutorHost for AppTutorHost {
                 }
             }
 
-            self.state.emit(AppEvent::library_changed(
-                Some(detail.summary.id.clone()),
-                Some(detail.summary.slug.clone()),
-                Some(detail.summary.current_version),
-            ));
+            self.state.announce_lesson(&detail);
 
             Ok(ExplainerWriteResult {
                 explainer_id: detail.summary.id,
@@ -738,38 +716,31 @@ impl TutorHost for AppTutorHost {
                     });
 
                     let detail = self
-                        .profile
-                        .db
-                        .create_explainer(CreateExplainerInput {
-                            title,
-                            slug: req.slug,
-                            kind: ExplainerKind::Flashcards,
-                            difficulty: protocol::Difficulty::Intermediate,
-                            summary: format!(
-                                "Spaced-repetition deck with {} active-recall cards.",
-                                req.cards.len()
-                            ),
-                            subject,
-                            topic,
-                            tags: req.tags,
-                            pinned: false,
-                            html_body: html.clone(),
-                            version_note: Some("Flashcard study deck".to_string()),
-                            state: None,
-                            store: None,
-                        })
-                        .map_err(|e| TutorError::Host(e.to_string()))?;
-
-                    if let Err(err) = self.profile.blobs.write_explainer_files(
-                        &detail.summary.id,
-                        detail.summary.current_version,
-                        &[("index.html".to_string(), html.into_bytes())],
-                    ) {
-                        let _ = self.profile.db.delete_explainer(&detail.summary.id);
-                        return Err(TutorError::Host(format!(
-                            "failed to persist flashcard deck HTML: {err}"
-                        )));
-                    }
+                        .state
+                        .persist_new_lesson(
+                            &self.profile.db,
+                            &self.profile.blobs,
+                            CreateExplainerInput {
+                                title,
+                                slug: req.slug,
+                                kind: ExplainerKind::Flashcards,
+                                difficulty: protocol::Difficulty::Intermediate,
+                                summary: format!(
+                                    "Spaced-repetition deck with {} active-recall cards.",
+                                    req.cards.len()
+                                ),
+                                subject,
+                                topic,
+                                tags: req.tags,
+                                pinned: false,
+                                html_body: html,
+                                version_note: Some("Flashcard study deck".to_string()),
+                                state: None,
+                                store: None,
+                            },
+                            "flashcard deck HTML",
+                        )
+                        .map_err(TutorError::Host)?;
 
                     (
                         detail.summary.id,
@@ -1244,6 +1215,19 @@ impl TutorHost for AppTutorHost {
                 .db
                 .log_mastery(&req.explainer_id, req.mastery_score)
                 .map_err(|e| TutorError::Host(e.to_string()))?;
+            let mut misconceptions_recorded = 0usize;
+            for note in &req.misconceptions {
+                self.profile
+                    .db
+                    .record_misconception(&req.explainer_id, &note.concept, &note.wrong_belief, &note.correction)
+                    .map_err(|e| TutorError::Host(e.to_string()))?;
+                misconceptions_recorded += 1;
+            }
+            let misconceptions_resolved = self
+                .profile
+                .db
+                .resolve_misconceptions_for(&req.explainer_id, &req.resolved_misconceptions)
+                .map_err(|e| TutorError::Host(e.to_string()))?;
             let detail = self
                 .profile
                 .db
@@ -1259,6 +1243,8 @@ impl TutorHost for AppTutorHost {
             Ok(LogMasteryResult {
                 explainer_id: detail.summary.id,
                 mastery_score: score,
+                misconceptions_recorded,
+                misconceptions_resolved,
             })
         })
     }

@@ -1,10 +1,16 @@
+use std::collections::HashSet;
+
 use protocol::validation::slugify;
 use protocol::types::{Flashcard, FlashcardRating, QuizAttempt, StudyStats};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use crate::db::{new_id, now_secs, resolve_explainer_id, DidactumDb};
+use crate::db::{
+    explainer_floor, new_id, now_secs, resolve_explainer_id, stamp_after, stamp_card, stamp_explainer,
+    DidactumDb,
+};
 use crate::error::DbError;
+use crate::recall::{card_mastery_score, due_sql, live_mastery_sql};
 
 pub const EASE_FLOOR: f64 = 1.3;
 pub const SECONDS_PER_DAY: i64 = 86_400;
@@ -26,6 +32,36 @@ pub struct DueScope<'a> {
     pub explainer: Option<&'a str>,
     pub subject: Option<&'a str>,
     pub topic: Option<&'a str>,
+}
+
+pub(crate) const SCOPE_JOINS: &str = "LEFT JOIN subjects s ON s.id = e.subject_id
+                 LEFT JOIN topics t ON t.id = e.topic_id";
+pub(crate) const SCOPE_FILTER: &str = "(?2 IS NULL OR e.id = ?2)
+                   AND (?3 IS NULL OR s.id = ?3 OR lower(s.name) = lower(?3) OR s.slug = ?4)
+                   AND (?5 IS NULL OR t.id = ?5 OR lower(t.name) = lower(?5) OR t.slug = ?6)";
+
+/// A [`DueScope`] with blanks dropped, ready to bind to [`SCOPE_FILTER`].
+pub(crate) struct ScopeArgs {
+    pub(crate) explainer: Option<String>,
+    pub(crate) subject: Option<String>,
+    pub(crate) subject_slug: Option<String>,
+    pub(crate) topic: Option<String>,
+    pub(crate) topic_slug: Option<String>,
+}
+
+impl ScopeArgs {
+    pub(crate) fn new(scope: DueScope<'_>) -> Self {
+        let clean = |v: Option<&str>| v.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let subject = clean(scope.subject);
+        let topic = clean(scope.topic);
+        Self {
+            explainer: clean(scope.explainer),
+            subject_slug: subject.as_deref().map(slugify),
+            topic_slug: topic.as_deref().map(slugify),
+            subject,
+            topic,
+        }
+    }
 }
 
 /// Computed next state for a single SM-2 review step.
@@ -135,15 +171,6 @@ pub fn compute_sm2(
     }
 }
 
-fn card_mastery_score(repetitions: i64, ease_factor: f64, last_reviewed_at: Option<i64>) -> f64 {
-    if last_reviewed_at.is_none() || repetitions <= 0 {
-        return 0.0;
-    }
-    let base = 1.0 - 0.6_f64.powi(repetitions.min(10) as i32);
-    let ease_scale = (ease_factor / 2.5).clamp(0.75, 1.05);
-    (base * ease_scale).clamp(0.0, 1.0)
-}
-
 impl DidactumDb {
     /// Adds flashcards to an explainer and indexes them in `flashcards_fts`.
     pub fn add_flashcards(
@@ -225,39 +252,99 @@ impl DidactumDb {
         scope: DueScope<'_>,
         limit: Option<usize>,
     ) -> Result<Vec<Flashcard>, DbError> {
-        let now = now_secs();
         let cap = limit.unwrap_or(100).clamp(1, 500) as i64;
-        let clean = |v: Option<&str>| v.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-        let subject = clean(scope.subject);
-        let topic = clean(scope.topic);
+        self.query_cards(scope, Some(now_secs()), cap)
+    }
+
+    /// How many flashcards are due at or before now, across the whole library.
+    pub fn count_due_flashcards(&self) -> Result<i64, DbError> {
+        let now = now_secs();
+        self.read(|conn| count_due(conn, now))
+    }
+
+    /// The earliest `due_at` still in the future: when the due count next grows by itself.
+    pub fn next_flashcard_due_at(&self) -> Result<Option<i64>, DbError> {
+        let now = now_secs();
         self.read(|conn| {
-            let explainer_id = clean(scope.explainer)
+            Ok(conn.query_row(
+                &format!("SELECT MIN(f.due_at) FROM flashcards f WHERE NOT ({})", due_sql("f", 1)),
+                params![now],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
+    /// The lesson the learner worked on last: most recently studied, else most recently changed.
+    pub fn last_active_explainer_id(&self) -> Result<Option<String>, DbError> {
+        self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT id FROM explainers
+                     ORDER BY COALESCE(last_studied_at, updated_at) DESC, rowid DESC
+                     LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        })
+    }
+
+    /// Every card in scope, due or not.
+    pub(crate) fn list_cards_scoped(&self, scope: DueScope<'_>) -> Result<Vec<Flashcard>, DbError> {
+        self.query_cards(scope, None, -1)
+    }
+
+    fn query_cards(
+        &self,
+        scope: DueScope<'_>,
+        due_by: Option<i64>,
+        cap: i64,
+    ) -> Result<Vec<Flashcard>, DbError> {
+        let ScopeArgs { explainer, subject, subject_slug, topic, topic_slug } = ScopeArgs::new(scope);
+        self.read(|conn| {
+            let explainer_id = explainer
                 .map(|s| resolve_explainer_id(conn, &s))
                 .transpose()?;
-            let subject_slug = subject.as_deref().map(slugify);
-            let topic_slug = topic.as_deref().map(slugify);
-            let mut stmt = conn.prepare(
+            let due = due_sql("f", 1);
+            let mut stmt = conn.prepare(&format!(
                 "SELECT f.id, f.explainer_id, e.title, f.front, f.back, f.hint,
                         f.ease_factor, f.interval_days, f.repetitions, f.lapses,
                         f.due_at, f.last_reviewed_at
                  FROM flashcards f
                  JOIN explainers e ON e.id = f.explainer_id
-                 LEFT JOIN subjects s ON s.id = e.subject_id
-                 LEFT JOIN topics t ON t.id = e.topic_id
-                 WHERE f.due_at <= ?1
-                   AND (?2 IS NULL OR f.explainer_id = ?2)
-                   AND (?3 IS NULL OR s.id = ?3 OR lower(s.name) = lower(?3) OR s.slug = ?4)
-                   AND (?5 IS NULL OR t.id = ?5 OR lower(t.name) = lower(?5) OR t.slug = ?6)
+                 {SCOPE_JOINS}
+                 WHERE (?1 IS NULL OR {due}) AND {SCOPE_FILTER}
                  ORDER BY f.due_at ASC, f.created_at ASC, f.rowid ASC
-                 LIMIT ?7",
-            )?;
+                 LIMIT ?7"
+            ))?;
             let rows = stmt
                 .query_map(
-                    params![now, explainer_id, subject, subject_slug, topic, topic_slug, cap],
+                    params![due_by, explainer_id, subject, subject_slug, topic, topic_slug, cap],
                     row_to_flashcard,
                 )?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
+        })
+    }
+
+    /// Ids of the explainers a scope covers, with or without cards.
+    pub(crate) fn scoped_explainer_ids(&self, scope: DueScope<'_>) -> Result<HashSet<String>, DbError> {
+        let ScopeArgs { explainer, subject, subject_slug, topic, topic_slug } = ScopeArgs::new(scope);
+        self.read(|conn| {
+            let explainer_id = explainer
+                .map(|s| resolve_explainer_id(conn, &s))
+                .transpose()?;
+            // `?1` is unused here; binding it keeps the numbering shared with the card query.
+            let mut stmt = conn.prepare(&format!(
+                "SELECT e.id FROM explainers e {SCOPE_JOINS} WHERE ?1 IS NULL AND {SCOPE_FILTER}"
+            ))?;
+            let ids = stmt
+                .query_map(
+                    params![None::<i64>, explainer_id, subject, subject_slug, topic, topic_slug],
+                    |r| r.get(0),
+                )?
+                .collect::<Result<HashSet<String>, _>>()?;
+            Ok(ids)
         })
     }
 
@@ -279,7 +366,6 @@ impl DidactumDb {
         flashcard_id: &str,
         rating: FlashcardRating,
     ) -> Result<(Flashcard, FlashcardSnapshot), DbError> {
-        let now = now_secs();
         let snapshot = self.write_tx(|tx| {
             let (
                 explainer_id,
@@ -339,6 +425,7 @@ impl DidactumDb {
                 explainer_last_studied_at,
             };
 
+            let now = stamp_card(tx, flashcard_id)?;
             let step = compute_sm2(ease, interval, reps, lapses, rating, now);
             tx.execute(
                 "UPDATE flashcards
@@ -420,7 +507,6 @@ impl DidactumDb {
             ));
         }
 
-        let now = now_secs();
         self.write_tx(|tx| {
             let actual_explainer_id: String = tx
                 .query_row(
@@ -439,6 +525,7 @@ impl DidactumDb {
                 ));
             }
 
+            let now = stamp_card(tx, &snapshot.card_id)?;
             tx.execute(
                 "UPDATE flashcards
                  SET ease_factor = ?1,
@@ -495,57 +582,10 @@ impl DidactumDb {
                     .to_string(),
             ));
         }
-        let score = (correct_count as f64 / total_count as f64).clamp(0.0, 1.0);
         let now = now_secs();
-        let attempt_id = new_id();
-        let missed_json = serde_json::to_string(&missed_concepts)?;
-
-        let explainer_id = self.write_tx(|tx| {
+        self.write_tx(|tx| {
             let explainer_id = resolve_explainer_id(tx, explainer_id_or_slug)?;
-            let (current_mastery, last_studied): (f64, Option<i64>) = tx.query_row(
-                "SELECT mastery_score, last_studied_at FROM explainers WHERE id = ?1",
-                params![explainer_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-
-            tx.execute(
-                "INSERT INTO quiz_attempts
-                 (id, explainer_id, score, correct_count, total_count, missed_concepts_json, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    attempt_id,
-                    explainer_id,
-                    score,
-                    correct_count,
-                    total_count,
-                    missed_json,
-                    now,
-                ],
-            )?;
-
-            let updated_mastery = if last_studied.is_none() && current_mastery == 0.0 {
-                score
-            } else {
-                (current_mastery * 0.4 + score * 0.6).clamp(0.0, 1.0)
-            };
-
-            tx.execute(
-                "UPDATE explainers
-                 SET mastery_score = ?1, last_studied_at = ?2, updated_at = ?2
-                 WHERE id = ?3",
-                params![updated_mastery, now, explainer_id],
-            )?;
-            Ok(explainer_id)
-        })?;
-
-        Ok(QuizAttempt {
-            id: attempt_id,
-            explainer_id,
-            score,
-            correct_count,
-            total_count,
-            missed_concepts,
-            created_at: now,
+            insert_quiz_attempt(tx, explainer_id, correct_count, total_count, missed_concepts, now)
         })
     }
 
@@ -561,10 +601,10 @@ impl DidactumDb {
         } else {
             score.clamp(0.0, 1.0)
         };
-        let now = now_secs();
 
         self.write_tx(|tx| {
             let explainer_id = resolve_explainer_id(tx, explainer_id_or_slug)?;
+            let now = stamp_explainer(tx, &explainer_id)?;
             tx.execute(
                 "UPDATE explainers
                  SET mastery_score = ?1, last_studied_at = ?2, updated_at = ?2
@@ -585,13 +625,12 @@ impl DidactumDb {
                 conn.query_row("SELECT COUNT(*) FROM subjects", [], |r| r.get(0))?;
             let total_flashcards: i64 =
                 conn.query_row("SELECT COUNT(*) FROM flashcards", [], |r| r.get(0))?;
-            let due_flashcards: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM flashcards WHERE due_at <= ?1",
-                params![now],
-                |r| r.get(0),
-            )?;
+            let due_flashcards = count_due(conn, now)?;
             let average_mastery: f64 = conn.query_row(
-                "SELECT COALESCE(AVG(mastery_score), 0.0) FROM explainers",
+                &format!(
+                    "SELECT COALESCE(AVG({}), 0.0) FROM explainers e",
+                    live_mastery_sql("e", now)
+                ),
                 [],
                 |r| r.get(0),
             )?;
@@ -608,6 +647,64 @@ impl DidactumDb {
             })
         })
     }
+}
+
+/// Logs one attempt against a resolved explainer id and rolls its score into the mastery.
+pub(crate) fn insert_quiz_attempt(
+    tx: &Connection,
+    explainer_id: String,
+    correct_count: i64,
+    total_count: i64,
+    missed_concepts: Vec<String>,
+    now: i64,
+) -> Result<QuizAttempt, DbError> {
+    let score = (correct_count as f64 / total_count as f64).clamp(0.0, 1.0);
+    let attempt_id = new_id();
+    let missed_json = serde_json::to_string(&missed_concepts)?;
+    let (current_mastery, last_studied): (f64, Option<i64>) = tx.query_row(
+        "SELECT mastery_score, last_studied_at FROM explainers WHERE id = ?1",
+        params![explainer_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let now = stamp_after(now, explainer_floor(tx, &explainer_id)?);
+
+    tx.execute(
+        "INSERT INTO quiz_attempts
+         (id, explainer_id, score, correct_count, total_count, missed_concepts_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![attempt_id, explainer_id, score, correct_count, total_count, missed_json, now],
+    )?;
+
+    let updated_mastery = if last_studied.is_none() && current_mastery == 0.0 {
+        score
+    } else {
+        (current_mastery * 0.4 + score * 0.6).clamp(0.0, 1.0)
+    };
+
+    tx.execute(
+        "UPDATE explainers
+         SET mastery_score = ?1, last_studied_at = ?2, updated_at = ?2
+         WHERE id = ?3",
+        params![updated_mastery, now, explainer_id],
+    )?;
+    Ok(QuizAttempt {
+        id: attempt_id,
+        explainer_id,
+        score,
+        correct_count,
+        total_count,
+        missed_concepts,
+        created_at: now,
+    })
+}
+
+/// Cards due at or before `now`: the one count behind the Dock badge, Library total and stats.
+fn count_due(conn: &Connection, now: i64) -> Result<i64, DbError> {
+    Ok(conn.query_row(
+        &format!("SELECT COUNT(*) FROM flashcards f WHERE {}", due_sql("f", 1)),
+        params![now],
+        |r| r.get(0),
+    )?)
 }
 
 fn row_to_flashcard(row: &rusqlite::Row<'_>) -> rusqlite::Result<Flashcard> {

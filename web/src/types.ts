@@ -66,6 +66,30 @@ export interface SyllabusSummary {
   topicCount: number;
 }
 
+export interface CoverageUnit {
+  name: string;
+  lessonCount: number;
+  avgMastery: number;
+  dueCards: number;
+}
+
+export interface CoverageSubject {
+  name: string;
+  lessonCount: number;
+  avgMastery: number;
+  dueCards: number;
+  units: CoverageUnit[];
+  uncovered: string[];
+}
+
+export interface SyllabusCoverage {
+  syllabusId: string;
+  syllabusName: string;
+  unitCount: number;
+  coveredCount: number;
+  subjects: CoverageSubject[];
+}
+
 export interface SyllabusList {
   syllabi: SyllabusSummary[];
   pendingUndoBatchId: string | null;
@@ -128,6 +152,52 @@ export interface Flashcard {
   lapses: number;
   dueAt: number;
   lastReviewedAt: number | null;
+}
+
+/** A card in an off-schedule drill; a `missed:` id is a quiz concept with no card to rate. */
+export interface PracticeItem extends Flashcard {
+  missed: boolean;
+}
+
+/** A recorded wrong belief that is still open. */
+export interface Misconception {
+  id: string;
+  explainerId: string;
+  concept: string;
+  wrongBelief: string;
+  correction: string;
+  hits: number;
+  lastHitAt: number;
+  resolvedAt: number | null;
+}
+
+/** One Trap Check question: the correction among recorded wrong beliefs. */
+export interface TrapQuestion {
+  misconceptionId: string;
+  explainerId: string;
+  concept: string;
+  /** `isTrap` marks the learner's own wrong belief. */
+  options: { text: string; isTrap: boolean }[];
+  correctIndex: number;
+}
+
+/** One practice exam question; nothing in it says which option is right. */
+export interface ExamQuestion {
+  id: string;
+  explainerId: string;
+  explainerTitle: string;
+  concept: string;
+  /** Empty for an open misconception: which statement about `concept` holds up. */
+  prompt: string;
+  options: string[];
+}
+
+export interface ExamResult {
+  correct: number;
+  total: number;
+  /** Weakest first. */
+  topics: { name: string; correct: number; total: number }[];
+  misses: { id: string; explainerId: string; concept: string; prompt: string; picked: string }[];
 }
 
 export interface FlashcardSnapshot {
@@ -222,8 +292,19 @@ export interface AttachmentRecord {
   filename: string;
   mimeType: string;
   byteSize: number;
+  extractedText?: string | null;
   pageCount: number | null;
+  sourceApp?: string | null;
   createdAt: number;
+}
+
+export interface SourceShowing {
+  attachment: AttachmentRecord;
+  kind: 'pdf' | 'image' | 'text' | 'pptx';
+  /** Each page's text, in order. */
+  pages: string[];
+  /** Page `n` is the image at this address followed by `n`; absent when there is only text. */
+  pageImageBase: string | null;
 }
 
 export interface ChatMessage {
@@ -409,9 +490,13 @@ export interface AirDropArrival {
   path: string;
   filename: string;
   sizeBytes: number;
-  kind: 'image' | 'pdf' | 'docx' | string;
+  kind: 'image' | 'pdf' | 'docx' | 'pptx' | string;
   viaAirdrop?: boolean;
   title?: string | null;
+  sourceApp?: string | null;
+  serviceAction?: 'flashcards' | 'ask' | string | null;
+  originalChars?: number | null;
+  keptChars?: number | null;
 }
 
 export type UpdateChannel = 'stable' | 'beta' | 'nightly';
@@ -506,9 +591,38 @@ export interface LibraryChanged {
   explainerId?: string;
   slug?: string;
   version?: number;
+  /** The explainer is the recap of a Cast session that just ended. */
+  castRecap?: boolean;
 }
 
 export type AirPlayTrustPolicy = 'lan_peers' | 'paired_only' | 'disabled';
+
+export interface StudySlidePulse {
+  slideIndex: number;
+  gotIt: number;
+  lost: number;
+}
+
+export interface StudyConceptMiss {
+  concept: string;
+  count: number;
+}
+
+export interface StudyPulseSummary {
+  gotIt: number;
+  lost: number;
+  slides?: StudySlidePulse[];
+  missedConcepts?: StudyConceptMiss[];
+}
+
+export interface CastStudyStatus {
+  explainerId: string;
+  title: string;
+  url: string;
+  qrSvg: string;
+  followers?: number;
+  pulse?: StudyPulseSummary;
+}
 
 export interface CastStatus {
   running: boolean;
@@ -535,6 +649,8 @@ export interface CastStatus {
   activeVersion?: string;
   trustedDeviceCount?: number;
   airplayPolicy?: AirPlayTrustPolicy;
+  /** The lesson followers can open at `/study`. */
+  study?: CastStudyStatus | null;
 }
 
 export interface CastFrameEvent {
@@ -617,6 +733,7 @@ export interface SightFeedback {
   observation: string;
   suggestedPrompt: string | null;
   topic: string | null;
+  wrongBelief?: string | null;
 }
 
 export interface SightBeat {

@@ -12,28 +12,35 @@
 //! - Maintains a compact rolling timeline of the last 8 factual observations (~150 tokens).
 //! - Honors Strict Offline Mode (never spawns cloud CLIs when offline; uses local oMLX seamlessly).
 
+use protocol::clock::{now_millis, now_secs};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
-use base64::Engine as _;
+use protocol::text::{collapse_whitespace, first_sentence, take_sentences};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{broadcast, watch, Notify};
 use tokio::task::JoinHandle;
-use tutor::{CancelToken, ChatCompletionMessage, InklingClient, InklingClientConfig, TutorError};
+use tutor::{
+    extract_json_object, strip_code_fence, strip_think_blocks, CancelToken, ChatCompletionMessage,
+    TutorError,
+};
 
-use crate::cast::{CastReceiver, CastSnapshot, CastTranscriptEvent, MAJOR_SCENE_JUMP_BITS};
+use crate::background::{self, Endpoint, Job, YieldSignal};
+
+use crate::cast::{
+    CastReceiver, CastSnapshot, CastTranscriptEvent, CoachCue, MAJOR_SCENE_JUMP_BITS,
+};
 use crate::state::{AppEvent, AppState};
 
 pub const EVENT_CAST_SIGHT_UPDATE: &str = "didactum:cast-sight-update";
 pub const MAX_TIMELINE_BEATS: usize = 8;
 pub const MAX_AUDIO_UTTERANCES: usize = 16;
-pub const SIGHT_MAX_TOKENS: u32 = 220;
+pub const SIGHT_MAX_TOKENS: u32 = 340;
 pub const SIGHT_TEMPERATURE: f32 = 0.2;
 
 pub const SEMANTIC_SKIP_MAX_CHANGE_SCORE: u32 = 12;
@@ -50,6 +57,10 @@ pub const AUDIO_SOURCE_LOCAL_MIC: &str = "local_mic";
 
 const MAX_OCR_CACHE_ENTRIES: usize = 32;
 const MAX_AUDIO_GATE_SECS: usize = 30;
+const MAX_SESSION_NOTES: usize = 64;
+const MAX_SESSION_UTTERANCES: usize = 128;
+const MAX_RECAP_SNAPSHOTS: usize = 6;
+const RECAP_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 const PREEMPT_GRACE: Duration = Duration::from_millis(120);
 const YIELD_POLL_INTERVAL: Duration = Duration::from_millis(150);
@@ -107,6 +118,18 @@ pub struct SightFeedback {
     pub observation: String,
     pub suggested_prompt: Option<String>,
     pub topic: Option<String>,
+    /// The mistaken belief on screen, when the verdict is a misconception.
+    #[serde(default)]
+    pub wrong_belief: Option<String>,
+}
+
+/// A wrong belief Teacher Sight saw, with what is true instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MisconceptionNote {
+    pub topic: String,
+    pub concept: String,
+    pub wrong_belief: String,
+    pub correction: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -371,9 +394,9 @@ impl AudioTranscriber for PlatformAudioTranscriber {
 
     fn transcribe<'a>(
         &'a self,
-        _samples: Vec<f32>,
-        _sample_rate_hz: u32,
-        _language: String,
+        samples: Vec<f32>,
+        sample_rate_hz: u32,
+        language: String,
     ) -> BoxFuture<'a, Result<String, AudioTranscriberError>> {
         Box::pin(async move {
             if !self.is_available() {
@@ -382,10 +405,11 @@ impl AudioTranscriber for PlatformAudioTranscriber {
                         .to_string(),
                 ));
             }
-            Err(AudioTranscriberError::Unavailable(
-                "Direct PCM transcription delegates to the Web Speech Think-Aloud bridge."
-                    .to_string(),
-            ))
+            // The recognizer blocks until it has heard the whole clip.
+            tokio::task::spawn_blocking(move || tutor::transcribe_pcm(&samples, sample_rate_hz, &language))
+                .await
+                .map_err(|e| AudioTranscriberError::Failed(e.to_string()))?
+                .map_err(AudioTranscriberError::Failed)
         })
     }
 }
@@ -420,8 +444,61 @@ pub struct SensoryTimeline {
     beats: Vec<SightBeat>,
     utterances: Vec<AudioUtterance>,
     next_utterance_seq: u64,
+    misconceptions: Vec<(i64, MisconceptionNote)>,
     ocr_by_snapshot: HashMap<String, String>,
     ocr_order: Vec<String>,
+    session: SessionLog,
+}
+
+/// Everything seen and heard since the last recap; the rolling timeline above keeps only the
+/// latest few entries.
+#[derive(Debug, Default, Clone)]
+struct SessionLog {
+    notes: Vec<SightFeedback>,
+    utterances: Vec<AudioUtterance>,
+    misconceptions: Vec<(i64, MisconceptionNote)>,
+}
+
+impl SessionLog {
+    fn log_note(&mut self, note: SightFeedback) {
+        match self.notes.last_mut() {
+            Some(last) if last.seq == note.seq => *last = note,
+            _ => self.notes.push(note),
+        }
+        trim_front(&mut self.notes, MAX_SESSION_NOTES);
+    }
+
+    fn log_utterance(&mut self, utt: &AudioUtterance) {
+        match self.utterances.iter_mut().rev().find(|u| u.seq == utt.seq) {
+            Some(found) => *found = utt.clone(),
+            None => self.utterances.push(utt.clone()),
+        }
+        trim_front(&mut self.utterances, MAX_SESSION_UTTERANCES);
+    }
+
+    /// Puts back a session whose recap failed to save, ahead of anything logged since.
+    fn restore(&mut self, mut earlier: SessionLog) {
+        earlier.notes.append(&mut self.notes);
+        earlier.utterances.append(&mut self.utterances);
+        earlier.misconceptions.append(&mut self.misconceptions);
+        *self = earlier;
+    }
+}
+
+fn trim_front<T>(items: &mut Vec<T>, max: usize) {
+    let excess = items.len().saturating_sub(max);
+    items.drain(..excess);
+}
+
+/// One finished Cast session, ready to be kept in the learner's Library.
+#[derive(Debug, Clone)]
+pub struct CastRecap {
+    pub device_name: String,
+    /// Distinct keyframes with their bytes; `ocr_text` holds what was read on each.
+    pub snapshots: Vec<(CastSnapshot, Vec<u8>)>,
+    pub notes: Vec<SightFeedback>,
+    pub utterances: Vec<AudioUtterance>,
+    pub misconceptions: Vec<(i64, MisconceptionNote)>,
 }
 
 impl SensoryTimeline {
@@ -447,6 +524,15 @@ impl SensoryTimeline {
             while self.beats.len() > MAX_TIMELINE_BEATS {
                 self.beats.remove(0);
             }
+        }
+    }
+
+    /// Keeps one note per topic and concept, so re-reading the same screen adds nothing.
+    pub fn push_misconception(&mut self, captured_at: i64, note: MisconceptionNote) {
+        self.session.misconceptions.push((captured_at, note.clone()));
+        self.misconceptions.push((captured_at, note));
+        while self.misconceptions.len() > MAX_TIMELINE_BEATS {
+            self.misconceptions.remove(0);
         }
     }
 
@@ -498,6 +584,7 @@ impl SensoryTimeline {
                     if resolved_snapshot.is_some() {
                         last.linked_snapshot_id = resolved_snapshot;
                     }
+                    self.session.log_utterance(last);
                     return last.clone();
                 }
             }
@@ -509,6 +596,7 @@ impl SensoryTimeline {
                 if resolved_snapshot.is_some() {
                     last.linked_snapshot_id = resolved_snapshot;
                 }
+                self.session.log_utterance(last);
                 return last.clone();
             }
         }
@@ -524,6 +612,7 @@ impl SensoryTimeline {
             linked_snapshot_id: resolved_snapshot,
         };
         self.utterances.push(utt.clone());
+        self.session.log_utterance(&utt);
         while self.utterances.len() > MAX_AUDIO_UTTERANCES {
             self.utterances.remove(0);
         }
@@ -569,8 +658,10 @@ impl SensoryTimeline {
         self.beats.clear();
         self.utterances.clear();
         self.next_utterance_seq = 0;
+        self.misconceptions.clear();
         self.ocr_by_snapshot.clear();
         self.ocr_order.clear();
+        self.session = SessionLog::default();
     }
 }
 
@@ -616,12 +707,13 @@ pub fn should_skip_vlm_semantic(
         && ocr_jaccard(prev, curr) > SEMANTIC_SKIP_MIN_OCR_JACCARD
 }
 
-/// Compact serializable entry exported from [`SensoryTimeline`] (visual beats + spoken utterances)
+/// Compact serializable entry exported from [`SensoryTimeline`] (beats, utterances, misconceptions)
 /// for full-session Cast-to-Interactive-Deck synthesis.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SensoryObservation {
-    /// `"visual"` (Teacher Sight frame beat) or `"voice"` (spoken think-aloud utterance).
+    /// `"visual"` (Teacher Sight frame beat), `"voice"` (spoken think-aloud utterance) or
+    /// `"misconception"` (a wrong belief and its correction).
     pub source: String,
     pub seq: u64,
     pub captured_at: i64,
@@ -690,6 +782,7 @@ pub struct SightAnalysisOutput {
     pub observation: String,
     pub suggested_prompt: Option<String>,
     pub topic: Option<String>,
+    pub misconception: Option<MisconceptionNote>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -728,6 +821,27 @@ pub trait SightAnalyzer: Send + Sync {
         false
     }
 
+    /// Saves a wrong belief to the learner's library so it can be revisited.
+    fn persist_misconception(&self, _note: &MisconceptionNote) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Keeps a finished session in the learner's Library.
+    fn persist_recap(&self, _recap: &CastRecap) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Keeps a finished session in a specific learner's Library (`(db, blobs)` captured prior to
+    /// a profile switch).
+    fn persist_recap_to_profile(
+        &self,
+        _db: &db::DidactumDb,
+        _blobs: &Arc<content::BlobStore>,
+        recap: &CastRecap,
+    ) -> Result<(), String> {
+        self.persist_recap(recap)
+    }
+
     /// Preferred language of the active learner (e.g. `"English"`, `"Spanish"`, `"ja"`).
     fn learner_language(&self) -> String {
         "English".to_string()
@@ -754,6 +868,192 @@ pub trait SightAnalyzer: Send + Sync {
 struct SightRuntime {
     stop_tx: watch::Sender<bool>,
     task: JoinHandle<()>,
+    recap_task: JoinHandle<()>,
+}
+
+/// Turns what a session left behind into a [`CastRecap`], each part of it exactly once.
+#[derive(Clone)]
+struct RecapRecorder {
+    sensory: Arc<Mutex<SensoryTimeline>>,
+    receiver: Arc<CastReceiver>,
+    /// Snapshot ids already covered by a recap; the receiver keeps them after a session ends.
+    recapped: Arc<Mutex<HashSet<String>>>,
+}
+
+struct PendingRecap {
+    device_name: String,
+    selected: Vec<CastSnapshot>,
+    snapshot_ids: Vec<String>,
+    notes: Vec<SightFeedback>,
+    utterances: Vec<AudioUtterance>,
+    log: SessionLog,
+}
+
+struct TakenRecap {
+    recap: CastRecap,
+    snapshot_ids: Vec<String>,
+    log: SessionLog,
+}
+
+/// Session state taken under in-memory locks for lock-free disk reads and recap persistence.
+pub struct PreparedRecap {
+    recorder: RecapRecorder,
+    analyzer: Arc<dyn SightAnalyzer>,
+    pending: PendingRecap,
+}
+
+impl PreparedRecap {
+    /// Reads snapshot bytes and persists the recap outside all synchronous mutex guards.
+    pub fn persist(self) {
+        let taken = RecapRecorder::read_pending_snapshots(self.pending);
+        self.recorder.persist(self.analyzer.as_ref(), taken);
+    }
+
+    /// Reads snapshot bytes and persists the recap into an explicit learner's `(db, blobs)`
+    /// outside all synchronous mutex guards.
+    pub fn persist_to_profile(
+        self,
+        db: &db::DidactumDb,
+        blobs: &Arc<content::BlobStore>,
+    ) {
+        let taken = RecapRecorder::read_pending_snapshots(self.pending);
+        self.recorder.persist_with(taken, |recap| {
+            self.analyzer.persist_recap_to_profile(db, blobs, recap)
+        });
+    }
+}
+
+impl RecapRecorder {
+    fn take_pending(&self) -> Option<PendingRecap> {
+        let all_snapshots = self.receiver.list_snapshots();
+        let (fresh, notes, utterances, snapshot_ids, log, ocr_by_id) = {
+            let mut recapped = self.recapped.lock().unwrap_or_else(PoisonError::into_inner);
+            let fresh: Vec<CastSnapshot> = all_snapshots
+                .into_iter()
+                .filter(|s| !recapped.contains(&s.id))
+                .collect();
+            let mut sensory = self.sensory.lock().unwrap_or_else(PoisonError::into_inner);
+            let log = std::mem::take(&mut sensory.session);
+            // An analysis that finished after its frame was already recapped adds no second lesson.
+            let notes: Vec<SightFeedback> = log
+                .notes
+                .iter()
+                .filter(|n| !recapped.contains(&n.snapshot_id))
+                .cloned()
+                .collect();
+            let utterances: Vec<AudioUtterance> = log
+                .utterances
+                .iter()
+                .filter(|u| u.is_final && !u.text.is_empty())
+                .cloned()
+                .collect();
+            if fresh.is_empty() && notes.is_empty() && utterances.is_empty() {
+                return None;
+            }
+            let snapshot_ids: Vec<String> = fresh.iter().map(|s| s.id.clone()).collect();
+            let ocr_by_id: HashMap<String, String> = fresh
+                .iter()
+                .filter_map(|s| {
+                    sensory
+                        .ocr_for_snapshot(&s.id)
+                        .map(|text| (s.id.clone(), text.to_string()))
+                })
+                .collect();
+            recapped.extend(snapshot_ids.iter().cloned());
+            (fresh, notes, utterances, snapshot_ids, log, ocr_by_id)
+        };
+        let device_name = fresh
+            .last()
+            .map(|s| s.device_name.clone())
+            .or_else(|| notes.last().map(|n| n.device_name.clone()))
+            .unwrap_or_default();
+        let mut selected = crate::cast::select_diverse_snapshots(&fresh, MAX_RECAP_SNAPSHOTS);
+        for snap in &mut selected {
+            if let Some(text) = ocr_by_id.get(&snap.id) {
+                snap.ocr_text = Some(text.clone());
+            }
+        }
+        Some(PendingRecap {
+            device_name,
+            selected,
+            snapshot_ids,
+            notes,
+            utterances,
+            log,
+        })
+    }
+
+    fn read_pending_snapshots(pending: PendingRecap) -> TakenRecap {
+        let snapshots: Vec<(CastSnapshot, Vec<u8>)> = pending
+            .selected
+            .into_iter()
+            .filter_map(|snap| {
+                let bytes = std::fs::read(&snap.path).ok().filter(|b| !b.is_empty())?;
+                Some((snap, bytes))
+            })
+            .collect();
+        let recap = CastRecap {
+            device_name: pending.device_name,
+            snapshots,
+            notes: pending.notes,
+            utterances: pending.utterances,
+            misconceptions: pending.log.misconceptions.clone(),
+        };
+        TakenRecap {
+            recap,
+            snapshot_ids: pending.snapshot_ids,
+            log: pending.log,
+        }
+    }
+
+    #[allow(dead_code)]
+    fn take(&self) -> Option<TakenRecap> {
+        self.take_pending().map(Self::read_pending_snapshots)
+    }
+
+    fn persist_with(
+        &self,
+        taken: TakenRecap,
+        op: impl FnOnce(&CastRecap) -> Result<(), String>,
+    ) {
+        if let Err(error) = op(&taken.recap) {
+            tracing::warn!(%error, "failed to save cast recap");
+            let mut recapped = self.recapped.lock().unwrap_or_else(PoisonError::into_inner);
+            for id in &taken.snapshot_ids {
+                recapped.remove(id);
+            }
+            self.sensory
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .session
+                .restore(taken.log);
+        }
+    }
+
+    fn persist(&self, analyzer: &dyn SightAnalyzer, taken: TakenRecap) {
+        self.persist_with(taken, |recap| analyzer.persist_recap(recap));
+    }
+
+    /// Reads the text of frames Teacher Sight never got to, then saves the session.
+    async fn save(&self, analyzer: &Arc<dyn SightAnalyzer>) {
+        let Some(pending) = self.take_pending() else {
+            return;
+        };
+        let Ok(mut taken) =
+            tokio::task::spawn_blocking(move || Self::read_pending_snapshots(pending)).await
+        else {
+            return;
+        };
+        for (snap, bytes) in &mut taken.recap.snapshots {
+            if snap.ocr_text.is_none() {
+                snap.ocr_text = analyzer.extract_ocr(bytes.clone()).await;
+            }
+        }
+        let recorder = self.clone();
+        let analyzer = Arc::clone(analyzer);
+        let _ = tokio::task::spawn_blocking(move || recorder.persist(analyzer.as_ref(), taken))
+            .await;
+    }
 }
 
 pub type SensoryPresence = CastSightEngine;
@@ -764,6 +1064,8 @@ pub struct CastSightEngine {
     event_tx: broadcast::Sender<AppEvent>,
     receiver: Arc<CastReceiver>,
     runtime: tokio::sync::Mutex<Option<SightRuntime>>,
+    recorder: RecapRecorder,
+    analyzer: Mutex<Option<Arc<dyn SightAnalyzer>>>,
     manual_trigger: Arc<Notify>,
     voice_trigger: Arc<Notify>,
     resume_notify: Arc<Notify>,
@@ -777,15 +1079,23 @@ pub struct CastSightEngine {
 impl CastSightEngine {
     pub fn new(receiver: Arc<CastReceiver>, event_tx: broadcast::Sender<AppEvent>) -> Self {
         let initial_enabled = receiver.status().sight_enabled;
+        let sensory = Arc::new(Mutex::new(SensoryTimeline::new()));
+        let recorder = RecapRecorder {
+            sensory: Arc::clone(&sensory),
+            receiver: Arc::clone(&receiver),
+            recapped: Arc::default(),
+        };
         Self {
             state: Arc::new(Mutex::new(CastSightState {
                 enabled: initial_enabled,
                 ..CastSightState::default()
             })),
-            sensory: Arc::new(Mutex::new(SensoryTimeline::new())),
+            sensory,
             event_tx,
             receiver,
             runtime: tokio::sync::Mutex::new(None),
+            recorder,
+            analyzer: Mutex::new(None),
             manual_trigger: Arc::new(Notify::new()),
             voice_trigger: Arc::new(Notify::new()),
             resume_notify: Arc::new(Notify::new()),
@@ -830,7 +1140,27 @@ impl CastSightEngine {
         };
         self.emit_state(next_status.clone());
 
+        *self.analyzer.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&analyzer));
         let (stop_tx, stop_rx) = watch::channel(false);
+        let recap_task = {
+            let recorder = self.recorder.clone();
+            let analyzer = Arc::clone(&analyzer);
+            let mut gone_rx = self.receiver.subscribe_sender_gone();
+            let mut stop_rx = stop_rx.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        gone = gone_rx.changed() => {
+                            if gone.is_err() {
+                                break;
+                            }
+                            recorder.save(&analyzer).await;
+                        }
+                    }
+                }
+            })
+        };
         let settled_rx = self.receiver.subscribe_settled();
         let transcript_rx = self.receiver.subscribe_transcript();
         let ctx = WorkerCtx {
@@ -852,11 +1182,37 @@ impl CastSightEngine {
             run_sight_worker(ctx, settled_rx, transcript_rx, stop_rx).await;
         });
 
-        *rt_guard = Some(SightRuntime { stop_tx, task });
+        *rt_guard = Some(SightRuntime { stop_tx, task, recap_task });
         next_status
     }
 
-    /// Stops the background sight worker cleanly and transitions status to `idle`.
+    /// Takes any un-recapped session state under in-memory locks without performing disk I/O,
+    /// returning a [`PreparedRecap`] that can be persisted off mutexes and hot paths.
+    pub fn take_recap_for_persist(&self) -> Option<PreparedRecap> {
+        let analyzer = self.analyzer.lock().unwrap_or_else(PoisonError::into_inner).clone()?;
+        let pending = self.recorder.take_pending()?;
+        Some(PreparedRecap {
+            recorder: self.recorder.clone(),
+            analyzer,
+            pending,
+        })
+    }
+
+    /// Saves the session without waiting for OCR, for a caller about to swap the Library.
+    /// Reads snapshot files and persists outside synchronous mutex guards, offloading onto
+    /// `tokio::task::spawn_blocking` when called within a Tokio runtime.
+    pub fn save_recap_now(&self) {
+        let Some(prepared) = self.take_recap_for_persist() else {
+            return;
+        };
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn_blocking(move || prepared.persist());
+        } else {
+            prepared.persist();
+        }
+    }
+
+    /// Stops the background sight worker, saves the session's recap and transitions to `idle`.
     pub async fn stop(&self) -> CastSightState {
         let runtime = {
             let mut rt_guard = self.runtime.lock().await;
@@ -865,6 +1221,11 @@ impl CastSightEngine {
         if let Some(rt) = runtime {
             let _ = rt.stop_tx.send(true);
             let _ = tokio::time::timeout(Duration::from_secs(2), rt.task).await;
+            let _ = tokio::time::timeout(RECAP_STOP_TIMEOUT, rt.recap_task).await;
+        }
+        let analyzer = self.analyzer.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(analyzer) = analyzer {
+            self.recorder.save(&analyzer).await;
         }
         let next = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -882,6 +1243,9 @@ impl CastSightEngine {
         analyzer: Option<Arc<dyn SightAnalyzer>>,
     ) -> CastSightState {
         self.enabled_flag.store(enabled, Ordering::SeqCst);
+        if !enabled {
+            self.receiver.publish_coach_cue(None);
+        }
         let next = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             guard.enabled = enabled;
@@ -945,6 +1309,7 @@ impl CastSightEngine {
             guard.current_feedback = None;
             guard.clone()
         };
+        self.receiver.publish_coach_cue(None);
         self.emit_state(next.clone());
         next
     }
@@ -977,6 +1342,7 @@ impl CastSightEngine {
             }
             guard.clone()
         };
+        self.receiver.publish_coach_cue(None);
         self.emit_state(next.clone());
         next
     }
@@ -1061,6 +1427,17 @@ impl CastSightEngine {
                     text: utt.text.clone(),
                 });
             }
+        }
+        for (i, (captured_at, note)) in timeline.misconceptions.iter().enumerate() {
+            observations.push(SensoryObservation {
+                source: "misconception".to_string(),
+                seq: i as u64 + 1,
+                captured_at: *captured_at,
+                text: format!(
+                    "{}: learner believes \"{}\"; correct: \"{}\"",
+                    note.concept, note.wrong_belief, note.correction
+                ),
+            });
         }
         observations.sort_by_key(|o| (o.captured_at, o.seq));
         observations
@@ -1187,6 +1564,8 @@ async fn run_sight_worker(
     let mut pending_snap: Option<CastSnapshot> = settled_rx.borrow_and_update().clone();
     let mut last_vlm_ocr: Option<String> = None;
     let mut last_analyzed_voice_seq: u64 = 0;
+    // Topic + concept pairs already saved this cast session.
+    let mut saved_misconceptions: HashSet<(String, String)> = HashSet::new();
 
     loop {
         if *stop_rx.borrow() {
@@ -1529,7 +1908,38 @@ async fn run_sight_worker(
                     observation: output.observation,
                     suggested_prompt: output.suggested_prompt,
                     topic: output.topic,
+                    wrong_belief: output.misconception.as_ref().map(|m| m.wrong_belief.clone()),
                 };
+                if let Some(note) = output.misconception {
+                    let key = (note.topic.to_lowercase(), note.concept.to_lowercase());
+                    if !saved_misconceptions.contains(&key) {
+                        match ctx.analyzer.persist_misconception(&note) {
+                            Ok(()) => {
+                                saved_misconceptions.insert(key);
+                                ctx.sensory
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .push_misconception(snap.captured_at, note);
+                            }
+                            Err(err) => {
+                                tracing::warn!(error = %err, "failed to save cast misconception");
+                            }
+                        }
+                    }
+                }
+                ctx.sensory
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .session
+                    .log_note(feedback.clone());
+                if ctx.enabled_flag.load(Ordering::SeqCst) {
+                    ctx.receiver.publish_coach_cue(Some(CoachCue {
+                        seq: feedback.seq,
+                        verdict: feedback.verdict,
+                        headline: feedback.headline.clone(),
+                        feedback: feedback.feedback.clone(),
+                    }));
+                }
                 ctx.last_attempted_seq.fetch_max(snap.seq, Ordering::SeqCst);
                 let is_paused_now = ctx.paused_flag.load(Ordering::SeqCst);
                 let is_enabled_now = ctx.enabled_flag.load(Ordering::SeqCst);
@@ -1572,7 +1982,10 @@ async fn run_sight_worker(
                 }
             }
             Err(SightAnalyzeError::Cancelled) => {
-                // Cancelled cleanly (preempted or paused). Loop immediately.
+                // Preempted, paused or yielded to a tutor turn: a manual look still happens after.
+                if forced && ctx.analyzer.should_yield() {
+                    ctx.force_analyze.store(true, Ordering::SeqCst);
+                }
             }
             Err(SightAnalyzeError::BackendBusy) => {
                 tokio::select! {
@@ -1621,7 +2034,8 @@ pub fn build_sight_system_prompt(language: &str) -> String {
         "You are Didactum's live Teacher Sight coach quietly watching the learner's cast screen.\n\
          Respond ONLY with a single compact JSON object (no markdown fences, no extra prose) using these exact keys:\n\
          {{\"verdict\":\"on_track|nudge|misconception|milestone|observing\",\"headline\":\"<=12 words\",\"feedback\":\"2-3 crisp encouraging teacher sentences directly addressing what is on screen right now\",\"observation\":\"1 short factual sentence for rolling memory\",\"suggestedPrompt\":\"1 short follow-up question the learner can tap\",\"topic\":\"short subject/topic or null\"}}\n\
-         Write headline, feedback, observation, suggestedPrompt, and topic in {lang}.\n\
+         Only when the screen shows a genuine wrong belief (verdict misconception), also include \"concept\":\"2-5 words\", \"wrongBelief\":\"the mistaken idea, 1 sentence\" and \"correction\":\"what is true instead, 1 sentence\".\n\
+         Write every value except verdict in {lang}.\n\
          Be warm, concrete, and specific to the visible work on screen. Never invent unseen content."
     )
 }
@@ -1673,14 +2087,14 @@ pub fn build_sight_user_prompt(req: &SightAnalysisRequest, ocr_text: Option<&str
 /// fences first, and gracefully falling back to plain prose if a small model skips JSON.
 pub fn parse_sight_analysis_output(raw: &str) -> Result<SightAnalysisOutput, SightAnalyzeError> {
     let cleaned = strip_think_blocks(raw);
-    let trimmed = strip_code_fences(&cleaned);
+    let trimmed = strip_code_fence(&cleaned);
     if trimmed.is_empty() {
         return Err(SightAnalyzeError::Failed(
             "empty response from sight analyzer".to_string(),
         ));
     }
 
-    if let Some(val) = try_parse_json_object(&trimmed) {
+    if let Some(val) = extract_json_object(raw) {
         let verdict = val
             .get("verdict")
             .and_then(Value::as_str)
@@ -1696,7 +2110,8 @@ pub fn parse_sight_analysis_output(raw: &str) -> Result<SightAnalysisOutput, Sig
             &val,
             &["suggestedPrompt", "suggested_prompt", "followUp", "prompt"],
         );
-        let topic = pick_str(&val, &["topic", "subject"]);
+        let topic = pick_str(&val, &["topic", "subject"])
+            .filter(|t| !t.eq_ignore_ascii_case("null"));
 
         let final_feedback = if !feedback.is_empty() {
             feedback
@@ -1724,6 +2139,18 @@ pub fn parse_sight_analysis_output(raw: &str) -> Result<SightAnalysisOutput, Sig
             first_sentence(&final_feedback).to_string()
         };
 
+        let misconception = (verdict == SightVerdict::Misconception)
+            .then(|| {
+                let concept = pick_str(&val, &["concept"]).or_else(|| topic.clone())?;
+                Some(MisconceptionNote {
+                    topic: topic.clone().unwrap_or_else(|| concept.clone()),
+                    concept,
+                    wrong_belief: pick_str(&val, &["wrongBelief", "wrong_belief"])?,
+                    correction: pick_str(&val, &["correction"])?,
+                })
+            })
+            .flatten();
+
         return Ok(SightAnalysisOutput {
             verdict,
             headline: final_headline,
@@ -1731,11 +2158,12 @@ pub fn parse_sight_analysis_output(raw: &str) -> Result<SightAnalysisOutput, Sig
             observation: final_observation,
             suggested_prompt,
             topic,
+            misconception,
         });
     }
 
     // Clean plain-text prose fallback for smaller models that omit JSON framing.
-    let collapsed = collapse_whitespace(&trimmed);
+    let collapsed = collapse_whitespace(trimmed);
     if collapsed.is_empty() {
         return Err(SightAnalyzeError::Failed(
             "empty prose response from sight analyzer".to_string(),
@@ -1744,7 +2172,7 @@ pub fn parse_sight_analysis_output(raw: &str) -> Result<SightAnalysisOutput, Sig
     let first = first_sentence(&collapsed);
     let headline = cap_words(first, 12);
     let observation = cap_words(first, 24);
-    let feedback = take_sentences(&collapsed, 3);
+    let feedback = take_sentences(&collapsed, 3).to_string();
 
     Ok(SightAnalysisOutput {
         verdict: SightVerdict::Observing,
@@ -1753,63 +2181,8 @@ pub fn parse_sight_analysis_output(raw: &str) -> Result<SightAnalysisOutput, Sig
         observation,
         suggested_prompt: None,
         topic: None,
+        misconception: None,
     })
-}
-
-fn strip_think_blocks(raw: &str) -> String {
-    let mut out = raw.to_string();
-    for (open, close) in [
-        ("<think>", "</think>"),
-        ("<thought>", "</thought>"),
-        ("<|thought|>", "<|/thought|>"),
-    ] {
-        while let Some(start) = out.find(open) {
-            if let Some(end_rel) = out[start + open.len()..].find(close) {
-                let end = start + open.len() + end_rel + close.len();
-                out.replace_range(start..end, " ");
-            } else {
-                out.truncate(start);
-                break;
-            }
-        }
-        // Strip any stray closing tag whose opening tag lived in the prompt template.
-        if let Some(end_idx) = out.find(close) {
-            out = out[end_idx + close.len()..].to_string();
-        }
-    }
-    out
-}
-
-fn strip_code_fences(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("```") {
-        let after_lang = rest
-            .find('\n')
-            .map(|idx| &rest[idx + 1..])
-            .unwrap_or(rest);
-        let body = after_lang
-            .rfind("```")
-            .map(|idx| &after_lang[..idx])
-            .unwrap_or(after_lang);
-        body.trim().to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-fn try_parse_json_object(text: &str) -> Option<Value> {
-    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(text) {
-        return Some(Value::Object(map));
-    }
-    let start = text.find('{')?;
-    let end = text.rfind('}')?;
-    if end <= start {
-        return None;
-    }
-    match serde_json::from_str::<Value>(&text[start..=end]).ok()? {
-        Value::Object(map) => Some(Value::Object(map)),
-        _ => None,
-    }
 }
 
 fn pick_str(val: &Value, keys: &[&str]) -> Option<String> {
@@ -1822,38 +2195,6 @@ fn pick_str(val: &Value, keys: &[&str]) -> Option<String> {
         }
     }
     None
-}
-
-fn collapse_whitespace(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn first_sentence(text: &str) -> &str {
-    let trimmed = text.trim();
-    for (idx, ch) in trimmed.char_indices() {
-        if matches!(ch, '.' | '!' | '?' | '\n') {
-            let candidate = trimmed[..=idx].trim();
-            if candidate.len() >= 4 {
-                return candidate;
-            }
-        }
-    }
-    trimmed
-}
-
-fn take_sentences(text: &str, max_sentences: usize) -> String {
-    let mut end_idx = text.len();
-    let mut count = 0usize;
-    for (idx, ch) in text.char_indices() {
-        if matches!(ch, '.' | '!' | '?') {
-            count += 1;
-            if count >= max_sentences {
-                end_idx = idx + ch.len_utf8();
-                break;
-            }
-        }
-    }
-    text[..end_idx].trim().to_string()
 }
 
 fn cap_words(text: &str, max_words: usize) -> String {
@@ -1883,6 +2224,32 @@ impl AppSightAnalyzer {
 }
 
 impl SightAnalyzer for AppSightAnalyzer {
+    fn persist_misconception(&self, note: &MisconceptionNote) -> Result<(), String> {
+        let Some(state) = self.state.upgrade() else {
+            return Ok(());
+        };
+        crate::cast_lesson::save_misconception(&state, note)
+    }
+
+    fn persist_recap(&self, recap: &CastRecap) -> Result<(), String> {
+        let Some(state) = self.state.upgrade() else {
+            return Err("app is shutting down".to_string());
+        };
+        crate::cast_lesson::save_recap(&state, recap)
+    }
+
+    fn persist_recap_to_profile(
+        &self,
+        db: &db::DidactumDb,
+        blobs: &Arc<content::BlobStore>,
+        recap: &CastRecap,
+    ) -> Result<(), String> {
+        let Some(state) = self.state.upgrade() else {
+            return Err("app is shutting down".to_string());
+        };
+        crate::cast_lesson::save_recap_to_profile(&state, db, blobs, recap)
+    }
+
     fn should_yield(&self) -> bool {
         self.state
             .upgrade()
@@ -1909,89 +2276,27 @@ impl SightAnalyzer for AppSightAnalyzer {
             let settings = state
                 .get_settings()
                 .map_err(|e| SightAnalyzeError::Failed(e.to_string()))?;
-
-            let omlx_base_url = state.omlx.base_url();
-            let omlx_model = state.resolve_active_model();
-            let omlx_ready = omlx_base_url.is_some() && omlx_model.is_some();
-
-            // Strict Offline Mode: NEVER spawn cloud CLIs (`claude` or `agy`).
-            if settings.offline_mode {
-                if let (Some(base_url), Some(model)) = (omlx_base_url, omlx_model) {
-                    let api_key = state.omlx.api_key().unwrap_or_default();
-                    return analyze_via_omlx(base_url, api_key, model, req, cancel).await;
+            let backend = crate::commands::resolve_engine_backend(
+                &state,
+                &settings,
+                crate::commands::EngineSurface::Sight,
+            )
+            .await
+            .map_err(|e| SightAnalyzeError::OfflineUnavailable(e.message))?;
+            match backend {
+                crate::commands::EngineBackend::Omlx {
+                    base_url,
+                    api_key,
+                    model,
+                } => {
+                    analyze_via_omlx(base_url, api_key, model, req, cancel, YieldSignal::tutor_turns(&state))
+                        .await
                 }
-                return Err(SightAnalyzeError::OfflineUnavailable(
-                    "Start local AI (oMLX) to use Teacher Sight in Strict Offline Mode."
-                        .to_string(),
-                ));
+                crate::commands::EngineBackend::Cli(mut cfg) => {
+                    cfg.effort = "low".to_string();
+                    analyze_via_cli(&state, cfg, req, cancel).await
+                }
             }
-
-            // Online mode: respect the learner's explicitly selected engine_provider instead of
-            // letting a background oMLX server hijack Claude/agy selections.
-            if settings.engine_provider == crate::agy::PROVIDER_OMLX {
-                if let (Some(base_url), Some(model)) = (omlx_base_url, omlx_model) {
-                    let api_key = state.omlx.api_key().unwrap_or_default();
-                    return analyze_via_omlx(base_url, api_key, model, req, cancel).await;
-                }
-                return Err(SightAnalyzeError::OfflineUnavailable(
-                    "Start local AI (oMLX) or switch Tutor Engine to enable Teacher Sight."
-                        .to_string(),
-                ));
-            }
-
-            if settings.engine_provider == crate::claude_cli::PROVIDER_CLAUDE {
-                let claude_status = state.claude.status().await;
-                if claude_status.installed {
-                    let model = settings
-                        .claude_model
-                        .clone()
-                        .or(claude_status.default_model)
-                        .unwrap_or_else(|| crate::claude_cli::DEFAULT_CLAUDE_MODEL.to_string());
-                    let binary_path = claude_status.binary_path.map(PathBuf::from);
-                    return analyze_via_claude(model, binary_path, req, cancel).await;
-                }
-                if omlx_ready {
-                    if let (Some(base_url), Some(model)) = (omlx_base_url, omlx_model) {
-                        let api_key = state.omlx.api_key().unwrap_or_default();
-                        return analyze_via_omlx(base_url, api_key, model, req, cancel).await;
-                    }
-                }
-                return Err(SightAnalyzeError::OfflineUnavailable(
-                    "Claude Code CLI is not installed and local oMLX is not running."
-                        .to_string(),
-                ));
-            }
-
-            if settings.engine_provider == crate::agy::PROVIDER_AGY {
-                let agy_status = state.agy.status().await;
-                if agy_status.installed {
-                    let available_raw_ids = agy_status.available_raw_model_ids();
-                    if let Some(model) = settings.agy_model.clone().or(agy_status.default_model) {
-                        let binary_path = agy_status.binary_path.map(PathBuf::from);
-                        return analyze_via_agy(model, binary_path, available_raw_ids, req, cancel)
-                            .await;
-                    }
-                }
-                if omlx_ready {
-                    if let (Some(base_url), Some(model)) = (omlx_base_url, omlx_model) {
-                        let api_key = state.omlx.api_key().unwrap_or_default();
-                        return analyze_via_omlx(base_url, api_key, model, req, cancel).await;
-                    }
-                }
-                return Err(SightAnalyzeError::OfflineUnavailable(
-                    "The agy CLI is not installed and local oMLX is not running.".to_string(),
-                ));
-            }
-
-            // Unspecified/fallback provider: use local oMLX if ready.
-            if let (Some(base_url), Some(model)) = (omlx_base_url, omlx_model) {
-                let api_key = state.omlx.api_key().unwrap_or_default();
-                return analyze_via_omlx(base_url, api_key, model, req, cancel).await;
-            }
-
-            Err(SightAnalyzeError::OfflineUnavailable(
-                "No AI engine is ready for Teacher Sight.".to_string(),
-            ))
         })
     }
 }
@@ -2012,15 +2317,17 @@ fn text_only_no_ocr_fallback_output() -> SightAnalysisOutput {
         observation: "Screen visible without readable OCR text while using text-only AI.".to_string(),
         suggested_prompt: None,
         topic: None,
+        misconception: None,
     }
 }
 
-async fn analyze_via_omlx(
+pub(crate) async fn analyze_via_omlx(
     base_url: String,
     api_key: String,
     model: String,
     req: SightAnalysisRequest,
     cancel: CancelToken,
+    mut signal: YieldSignal,
 ) -> Result<SightAnalysisOutput, SightAnalyzeError> {
     if cancel.is_cancelled() {
         return Err(SightAnalyzeError::Cancelled);
@@ -2029,13 +2336,12 @@ async fn analyze_via_omlx(
     let system = build_sight_system_prompt(&req.language);
     let user = build_sight_user_prompt(&req, req.ocr_text.as_deref());
 
-    let mut cfg = InklingClientConfig::new(base_url.clone(), api_key, model.clone())
-        .with_thinking(false)
-        .with_priority("background")
-        .with_affinity_key("didactum-cast-sight");
-    cfg.max_tokens = SIGHT_MAX_TOKENS;
-    cfg.temperature = SIGHT_TEMPERATURE;
-    let client = InklingClient::new(cfg);
+    let endpoint = Endpoint { base_url: base_url.clone(), api_key, model: model.clone() };
+    let job = Job {
+        affinity_key: "didactum-cast-sight",
+        max_tokens: SIGHT_MAX_TOKENS,
+        temperature: SIGHT_TEMPERATURE,
+    };
 
     let known_text_only = tutor::is_known_text_only_endpoint(&base_url, &model);
     if !known_text_only {
@@ -2051,8 +2357,7 @@ async fn analyze_via_omlx(
                         Err(_) => (mime, raw_bytes),
                     }
                 };
-            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            format!("data:{out_mime};base64,{b64}")
+            tutor::data_uri(&out_mime, &bytes)
         })
         .await
         .map_err(|e| SightAnalyzeError::Failed(format!("image prep failed: {e}")))?;
@@ -2066,11 +2371,8 @@ async fn analyze_via_omlx(
             ChatCompletionMessage::user_multimodal(user.clone(), &[data_uri]),
         ];
 
-        match client
-            .stream_chat_completion(&multimodal_messages, &[], &cancel, |_| {})
-            .await
-        {
-            Ok(resp) => return parse_sight_analysis_output(&resp.content),
+        match background::complete(&endpoint, job, &multimodal_messages, &mut signal, &cancel).await {
+            Ok(reply) => return parse_sight_analysis_output(&reply),
             Err(TutorError::Cancelled) => return Err(SightAnalyzeError::Cancelled),
             Err(err) if tutor::is_image_rejection_http_400(&err) => {
                 tracing::warn!(
@@ -2096,20 +2398,19 @@ async fn analyze_via_omlx(
         ChatCompletionMessage::system(system),
         ChatCompletionMessage::user_text(user),
     ];
-    let resp = client
-        .stream_chat_completion(&text_only_messages, &[], &cancel, |_| {})
+    let reply = background::complete(&endpoint, job, &text_only_messages, &mut signal, &cancel)
         .await
         .map_err(|err| match err {
             TutorError::Cancelled => SightAnalyzeError::Cancelled,
             other => SightAnalyzeError::Failed(other.to_string()),
         })?;
 
-    parse_sight_analysis_output(&resp.content)
+    parse_sight_analysis_output(&reply)
 }
 
-async fn analyze_via_claude(
-    model: String,
-    binary_path: Option<PathBuf>,
+async fn analyze_via_cli(
+    state: &Arc<AppState>,
+    cfg: crate::commands::CliTurnConfig,
     req: SightAnalysisRequest,
     cancel: CancelToken,
 ) -> Result<SightAnalysisOutput, SightAnalyzeError> {
@@ -2121,75 +2422,28 @@ async fn analyze_via_claude(
     }
     let system = build_sight_system_prompt(&req.language);
     let user = build_sight_user_prompt(&req, req.ocr_text.as_deref());
-    let chat_req = crate::claude_cli::ClaudeChatRequest {
-        prompt: user,
-        system_prompt: Some(system),
-        model,
-        effort: "low".to_string(),
-        offline_mode: false,
-        binary_path,
-        images: Vec::new(),
-    };
-    let resp = crate::claude_cli::stream_claude_chat_events(chat_req, &cancel, |_| {})
-        .await
-        .map_err(|err| match err {
-            crate::claude_cli::ClaudeChatError::Cancelled => SightAnalyzeError::Cancelled,
-            crate::claude_cli::ClaudeChatError::OfflineBlocked => {
-                SightAnalyzeError::OfflineUnavailable(err.to_string())
+    let text = Arc::new(Mutex::new(String::new()));
+    let sink = Arc::clone(&text);
+    crate::commands::run_cli_provider_turn(
+        state,
+        cfg,
+        format!("{system}\n\n"),
+        user,
+        Vec::new(),
+        cancel,
+        Box::new(move |ev| {
+            if let tutor::ExternalDelta::Text(t) = ev {
+                sink.lock().unwrap_or_else(PoisonError::into_inner).push_str(&t);
             }
-            other => SightAnalyzeError::Failed(other.to_string()),
-        })?;
-    parse_sight_analysis_output(&resp.text)
-}
-
-async fn analyze_via_agy(
-    model: String,
-    binary_path: Option<PathBuf>,
-    available_raw_ids: Vec<String>,
-    req: SightAnalysisRequest,
-    cancel: CancelToken,
-) -> Result<SightAnalysisOutput, SightAnalyzeError> {
-    if cancel.is_cancelled() {
-        return Err(SightAnalyzeError::Cancelled);
-    }
-    if !has_non_visual_sight_context(&req) {
-        return Ok(text_only_no_ocr_fallback_output());
-    }
-    let system = build_sight_system_prompt(&req.language);
-    let user = build_sight_user_prompt(&req, req.ocr_text.as_deref());
-    let chat_req = crate::agy::AgyChatRequest {
-        prompt: format!("{system}\n\n{user}"),
-        model,
-        effort: "low".to_string(),
-        offline_mode: false,
-        binary_path,
-        available_raw_ids,
-        images: Vec::new(),
-    };
-    let resp = crate::agy::stream_agy_chat_events(chat_req, &cancel, |_| {})
-        .await
-        .map_err(|err| match err {
-            crate::agy::AgyChatError::Cancelled => SightAnalyzeError::Cancelled,
-            crate::agy::AgyChatError::OfflineBlocked => {
-                SightAnalyzeError::OfflineUnavailable(err.to_string())
-            }
-            other => SightAnalyzeError::Failed(other.to_string()),
-        })?;
-    parse_sight_analysis_output(&resp.text)
-}
-
-fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
-}
-
-fn now_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
+        }),
+    )
+    .await
+    .map_err(|err| match err {
+        TutorError::Cancelled => SightAnalyzeError::Cancelled,
+        other => SightAnalyzeError::Failed(other.to_string()),
+    })?;
+    let text = text.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    parse_sight_analysis_output(&text)
 }
 
 #[cfg(test)]
@@ -2268,6 +2522,7 @@ mod omlx_fallback_tests {
             model.clone(),
             make_req(Some("Solve x^2 - 4 = 0")),
             CancelToken::new(),
+            YieldSignal::never(),
         )
         .await
         .expect("cluster HTTP 400 must recover via OCR text-only fallback");
@@ -2282,6 +2537,7 @@ mod omlx_fallback_tests {
             model.clone(),
             make_req(Some("x = 2 or x = -2")),
             CancelToken::new(),
+            YieldSignal::never(),
         )
         .await
         .expect("cached text-only sight call must succeed directly");
@@ -2289,12 +2545,92 @@ mod omlx_fallback_tests {
         assert_eq!(total_hits.load(Ordering::SeqCst), 3);
 
         // Call 3: text-only endpoint with empty OCR returns a non-error Observing fallback (0 extra hits).
-        let out3 = analyze_via_omlx(base_url, String::new(), model, make_req(None), CancelToken::new())
+        let out3 = analyze_via_omlx(base_url, String::new(), model, make_req(None), CancelToken::new(), YieldSignal::never())
             .await
             .expect("empty OCR on text-only model must not pause Sight on error");
         assert_eq!(out3.verdict, SightVerdict::Observing);
         assert_eq!(total_hits.load(Ordering::SeqCst), 3);
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn recap_recorder_take_and_save_recap_now_run_off_mutexes_and_tokio_worker() {
+        let dir = std::env::temp_dir().join(format!(
+            "didactum-recap-offload-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = broadcast::channel(16);
+        let receiver = Arc::new(CastReceiver::new(dir.join("cast_snapshots"), tx.clone()));
+        let jpeg = vec![
+            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x01, 0xE0, 0x02, 0x80, 0x01, 0x01, 0x11,
+            0x00, 0xFF, 0xD9,
+        ];
+        receiver
+            .ingest_frame("Test iPad", Some("image/jpeg"), jpeg)
+            .expect("ingest");
+
+        let engine = Arc::new(CastSightEngine::new(Arc::clone(&receiver), tx));
+        let caller_thread = std::thread::current().id();
+        let saved_done = Arc::new(Notify::new());
+        let saved_count = Arc::new(AtomicUsize::new(0));
+
+        struct ProbeAnalyzer {
+            engine: Weak<CastSightEngine>,
+            receiver: Arc<CastReceiver>,
+            caller_thread: std::thread::ThreadId,
+            done: Arc<Notify>,
+            count: Arc<AtomicUsize>,
+        }
+
+        impl SightAnalyzer for ProbeAnalyzer {
+            fn analyze<'a>(
+                &'a self,
+                _req: SightAnalysisRequest,
+                _cancel: CancelToken,
+            ) -> BoxFuture<'a, Result<SightAnalysisOutput, SightAnalyzeError>> {
+                Box::pin(async { Err(SightAnalyzeError::Cancelled) })
+            }
+
+            fn persist_recap(&self, recap: &CastRecap) -> Result<(), String> {
+                assert_ne!(
+                    std::thread::current().id(),
+                    self.caller_thread,
+                    "save_recap_now must persist off the Tokio worker thread"
+                );
+                let eng = self.engine.upgrade().expect("engine alive");
+                assert!(
+                    eng.recorder.recapped.try_lock().is_ok(),
+                    "recapped mutex must not be held during persist_recap"
+                );
+                assert!(
+                    eng.sensory.try_lock().is_ok(),
+                    "sensory mutex must not be held during persist_recap"
+                );
+                assert_eq!(self.receiver.list_snapshots().len(), 1);
+                assert_eq!(recap.snapshots.len(), 1);
+                self.count.fetch_add(1, Ordering::SeqCst);
+                self.done.notify_one();
+                Ok(())
+            }
+        }
+
+        let probe = Arc::new(ProbeAnalyzer {
+            engine: Arc::downgrade(&engine),
+            receiver: Arc::clone(&receiver),
+            caller_thread,
+            done: Arc::clone(&saved_done),
+            count: Arc::clone(&saved_count),
+        });
+        *engine.analyzer.lock().unwrap_or_else(PoisonError::into_inner) = Some(probe);
+
+        engine.save_recap_now();
+        tokio::time::timeout(Duration::from_secs(2), saved_done.notified())
+            .await
+            .expect("save_recap_now must complete off-thread");
+        assert_eq!(saved_count.load(Ordering::SeqCst), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

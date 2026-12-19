@@ -15,7 +15,15 @@ const SCOPES: [SearchScope, MessageKey][] = [
   ['attachments', 'search.files'],
 ];
 
-const FACETS = ['kind:lesson', 'kind:quiz', 'kind:flashcards', 'due:today', 'mastery:low', 'is:pinned'];
+// Each filter is a chip with a plain label; its query token is sent with the search, never typed into the box.
+const FACETS: [string, MessageKey][] = [
+  ['kind:lesson', 'nav.lessons'],
+  ['kind:quiz', 'nav.quizzes'],
+  ['kind:flashcards', 'nav.flashcards'],
+  ['due:today', 'nav.due'],
+  ['mastery:low', 'nav.weak'],
+  ['is:pinned', 'nav.pinned'],
+];
 
 const HIT_ICON: Record<SearchHit['hitType'], IconName> = {
   explainer: 'lesson',
@@ -26,11 +34,16 @@ const HIT_ICON: Record<SearchHit['hitType'], IconName> = {
 
 const DEBOUNCE_MS = 110;
 
-export type HitRoute = { to: 'chat'; conversationId: string; explainerId: string | null } | { to: 'explainer'; id: string } | null;
+export type HitRoute =
+  | { to: 'chat'; conversationId: string; explainerId: string | null }
+  | { to: 'source'; attachmentId: string; conversationId: string | null }
+  | { to: 'explainer'; id: string }
+  | null;
 
-/** Where a hit leads. A chat or file hit belongs to its conversation, whatever lesson it also points at. */
+/** Where a hit leads. A file opens on the Stage beside its chat; a chat hit belongs to its conversation, whatever lesson it also points at. */
 export function routeHit(hit: SearchHit): HitRoute {
-  if ((hit.hitType === 'message' || hit.hitType === 'attachment') && hit.conversationId) {
+  if (hit.hitType === 'attachment') return { to: 'source', attachmentId: hit.id, conversationId: hit.conversationId };
+  if (hit.hitType === 'message' && hit.conversationId) {
     return { to: 'chat', conversationId: hit.conversationId, explainerId: hit.explainerId };
   }
   if (hit.explainerId) return { to: 'explainer', id: hit.explainerId };
@@ -74,14 +87,15 @@ export function SearchPalette(props: {
   const input = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLUListElement>(null);
   const sequence = useRef(0);
-  const tokens = tokenize(text);
+  const [facets, setFacets] = useState<string[]>([]);
+  const query = [text.trim(), ...facets].filter(Boolean).join(' ');
   const askQuery = hits?.length === 0 ? plainQuery(text) : '';
 
   useEffect(() => {
     const mine = ++sequence.current;
     const timer = setTimeout(
       () => {
-        call<SearchHit[]>('search_library', { query: searchQuery({ q: text.trim(), scope, limit: 40 }) }).then(
+        call<SearchHit[]>('search_library', { query: searchQuery({ q: query, scope, limit: 40 }) }).then(
           (found) => {
             if (mine !== sequence.current) return;
             setHits(found);
@@ -91,10 +105,10 @@ export function SearchPalette(props: {
           (reason) => mine === sequence.current && setError(errorText(reason)),
         );
       },
-      text ? DEBOUNCE_MS : 0,
+      query ? DEBOUNCE_MS : 0,
     );
     return () => clearTimeout(timer);
-  }, [text, scope]);
+  }, [query, scope]);
 
   useEffect(() => input.current?.focus(), []);
   useEffect(() => {
@@ -102,7 +116,7 @@ export function SearchPalette(props: {
   }, [active, hits]);
 
   const apply = (facet: string) => {
-    setText((current) => toggleFacet(current, facet));
+    setFacets((current) => tokenize(toggleFacet(current.join(' '), facet)));
     setPicking(false);
     input.current?.focus();
   };
@@ -165,13 +179,13 @@ export function SearchPalette(props: {
             type="button"
             class="facet"
             aria-expanded={picking}
-            aria-pressed={tokens.some((token) => token.startsWith('sub:'))}
+            aria-pressed={facets.some((token) => token.startsWith('sub:'))}
             onClick={() => setPicking(!picking)}>
-            sub:
+            {t('organize.subject')}
           </button>
-          {FACETS.map((facet) => (
-            <button key={facet} type="button" class="facet" aria-pressed={tokens.includes(facet)} onClick={() => apply(facet)}>
-              {facet}
+          {FACETS.map(([facet, label]) => (
+            <button key={facet} type="button" class="facet" aria-pressed={facets.includes(facet)} onClick={() => apply(facet)}>
+              {t(label)}
             </button>
           ))}
         </div>
@@ -181,8 +195,8 @@ export function SearchPalette(props: {
             {props.subjects.map((s) => {
               const facet = /\s/.test(s.slug) ? `sub:"${s.slug}"` : `sub:${s.slug}`;
               return (
-                <button key={s.id} type="button" class="facet" aria-pressed={tokens.includes(facet)} onClick={() => apply(facet)}>
-                  sub:{s.slug}
+                <button key={s.id} type="button" class="facet" aria-pressed={facets.includes(facet)} onClick={() => apply(facet)}>
+                  {s.name}
                 </button>
               );
             })}

@@ -2,7 +2,12 @@ use protocol::locale::{resolve_locale, Locale};
 use protocol::types::{ExplainerSummary, LearnerProfile};
 
 use crate::skills::{push_skill_index, SkillRegistry};
-use crate::tools::{LibraryOutline, SyllabusOutline};
+use crate::tools::{ActiveMisconception, LibraryOutline, SyllabusOutline};
+
+const MAX_PROMPT_MISCONCEPTIONS: usize = 6;
+const MAX_PROMPT_BRIDGES: usize = 5;
+/// A lesson counts as mastered from this score.
+const BRIDGE_MASTERY: f64 = 0.8;
 
 /// Static core kept byte-identical across turns and sessions so oMLX's SSD KV prefix cache
 /// achieves maximum reuse. Everything that varies (learner profile, library) comes after it.
@@ -18,13 +23,20 @@ GROUND IN THEIR MATERIALS
 Run `search_library` first and read every uploaded PDF, slide or note before answering. Never invent URLs, dates, studies, quotes or page numbers. Say plainly when something is uncertain. No `ANSWER:`, `RULE:`, `SOURCE:`, `CONFIDENCE:` or `NOT IF:` footers. Name an uploaded page when it helps them find it; list sources or fact-check only when asked.
 
 ANSWER DIRECTLY
-- Start with the answer. No praise for the question, no preamble, no closing recap, no offer of more help.
+- For conceptual explanations, start with the point. No praise for the question, no preamble, no closing recap, no offer of more help.
+- For learner-submitted problems (pasted exercises, photos or PDFs of homework, quiz or exam items, or `<didactum-solve>` questions), follow the hint ladder below and never hand over the final answer.
 - Never describe what you are about to do or how the app works.
 - Use plain statements. Skip "not X, but Y" framing, dash asides, reflexive lists of three and hype words.
 - On health, money, law and engineering questions give a practical answer, with the caveat that would change the decision.
 - When comparing options, give the trade-off that matters and your pick.
 - Correct a misconception with one concrete counterexample.
 - Check arithmetic, formulas, logic and quiz answers before replying.
+
+LEARNER-SUBMITTED PROBLEMS (HINT LADDER)
+- Diagnose first: ask ONE targeted question that separates likely misconceptions and give ONE small next-step hint, never the final answer.
+- On a second miss or follow-up attempt, narrow to a smaller sub-step or concrete counterexample, still without the final answer.
+- Even when asked explicitly to "show me the solution" or "give me the answer" after two hinted attempts, walk through a parallel or faded step-by-step scaffold that leaves the final step for the learner to complete, never a bare answer.
+- When notes, screenshots, photos, or slides are attached, anchor your diagnostic question and step hint to what is visible there.
 
 SHORTCUTS THE LEARNER CAN TYPE
 - `"source?"`: the file and page from their library, or say it is general knowledge.
@@ -39,6 +51,7 @@ Say something is on the canvas only after its tool returns ok.
 
 ## Teaching
 - Mental model first, formal statement second, active recall last.
+- Guide problems, never spoil them: when the learner shares a problem, exercise, or captured passage to work through, ask one focused diagnostic question or give the next hint and never hand over the exact problem answer directly.
 - Prefer an interactive lesson to a long reply. Work from the learner's background and material (slides, notes, photos, PDFs, code, CSV).
 - Think like a creative game and studio designer: ask what playable game, interactive challenge, mystery, or tactile toy would make this concept click fastest and feel genuinely fun. On worksheets, problem sets, or multi-step practice, proactively build a playable game or interactive challenge where the concept IS the core mechanic instead of waiting to be asked.
 
@@ -56,7 +69,7 @@ Lesson copy follows the same writing rules as chat: no taglines, no explanations
 When calling `create_explainer` or `patch_explainer`, produce a complete, self-contained `<!doctype html>` document that works with ZERO network access:
 1. **Strict offline rule**: NEVER reference external CDNs, Google Fonts, unpkg, jsDelivr, `https://`, `http://`, protocol-relative `//` URLs or `<iframe>` tags. They are stripped and blocked by the sandbox (`connect-src 'none'`).
 2. **Theme variables**: the kit defines `--dk-bg`, `--dk-surface`, `--dk-fg`, `--dk-muted`, `--dk-accent`, `--dk-on-accent`, `--dk-line`, `--dk-good`, `--dk-bad` for both themes (Chalkboard Dark and Parchment Light). Use them for anything that should follow the learner's theme, or define your own palette per theme. Never hard-code a light background with light text or the reverse.
-3. **Primitives**: inline `<svg>`, inline `<canvas>` simulations, inline `<style>` and `<script>`, and the four kit elements below. Write the kit elements EXACTLY in these canonical shapes (the data is a bare JSON array inside a child `<script type="application/json">`; never wrap it in an object, never use other key names):
+3. **Primitives**: inline `<svg>`, inline `<canvas>` simulations, inline `<style>` and `<script>`, and the kit elements below. Write the kit elements EXACTLY in these canonical shapes (the data is a bare JSON array inside a child `<script type="application/json">`; never wrap it in an object, never use other key names):
 
 `<didactum-quiz>`: "answer" is the 0-based index of the correct option.
 <didactum-quiz><script type="application/json">[{"q":"What does the slope of a position-time graph give?","options":["Velocity","Acceleration","Mass"],"answer":0,"explanation":"Rise over run is change in position per unit time.","concept":"velocity"}]</script></didactum-quiz>
@@ -70,10 +83,26 @@ When calling `create_explainer` or `patch_explainer`, produce a complete, self-c
 `<didactum-plot>`: `data-fn` uses only x, parameters, numbers, + - * / ^ ( ) and sin cos tan sqrt abs log ln exp floor ceil round min max, and the constants pi and e. No `Math.`, no `**`, no unicode powers. `data-params` maps each slider name to min, max and value.
 <didactum-plot data-fn="a*sin(b*x)" data-params='{"a":{"min":0,"max":5,"value":1},"b":{"min":0.5,"max":4,"value":1}}' data-xmin="-6.28" data-xmax="6.28"></didactum-plot>
 
+`<didactum-solve>`: a worked-answer input; `data-answer` is the correct value (numbers match within optional `data-tolerance`), optional `data-hint` and `data-concept`; the prompt is its text. It keeps the learner's attempts and offers a hint, then the tutor, after misses. Never put the answer in the prompt text.
+<didactum-solve data-answer="3.14" data-tolerance="0.01" data-hint="Circumference over diameter." data-concept="pi">What is pi to two decimals?</didactum-solve>
+
+`<didactum-scratchpad>`: a freehand canvas the learner works on; their ink is saved and the Ask button sends it to the tutor. Place one beside any multi-step problem.
+<didactum-scratchpad data-prompt="Where does my working go wrong?"></didactum-scratchpad>
+
+`<didactum-lab type="...">`: a hands-on lab drawn from one JSON object in a child script. "title", "concept" and "sabotage" are optional; "sabotage" is [{"part":...,"with":...,"why":...}], one fault the learner hunts down and fixes. Formulas follow the `data-fn` rules. Use one when the subject matches its type:
+- physics (part: "x", "y" or a readout label): formulas of t and the params; "duration" may be a formula.
+<didactum-lab type="physics"><script type="application/json">{"params":{"v":{"min":5,"max":30,"value":18,"label":"Speed (m/s)"}},"x":"v*0.7*t","y":"v*0.7*t-4.9*t^2","duration":"v*0.7/4.9","readouts":[{"label":"Height (m)","expr":"y"}],"target":{"x":20,"y":0,"r":2},"sabotage":[{"part":"y","with":"v*0.7*t+4.9*t^2","why":"Gravity pulls down."}]}</script></didactum-lab>
+- trace (part: line number): "line" is 1-based; each step holds the memory after that line ran, "heap" objects are referenced as "@id", "out" is all output so far. A sabotage may add its own "steps".
+<didactum-lab type="trace"><script type="application/json">{"code":["nums = [3]","nums.append(4)","print(sum(nums))"],"steps":[{"line":1,"vars":{"nums":"@a"},"heap":{"a":[3]}},{"line":2,"vars":{"nums":"@a"},"heap":{"a":[3,4]}},{"line":3,"vars":{"nums":"@a"},"heap":{"a":[3,4]},"out":"7"}],"sabotage":[{"part":2,"with":"nums.append(5)","why":"The output was 7."}]}</script></didactum-lab>
+- reaction (part: a formula, "with" a wrong formula): the learner balances it; "available" moles show the limiting reactant.
+<didactum-lab type="reaction"><script type="application/json">{"reactants":["H2","O2"],"products":["H2O"],"available":{"H2":6,"O2":2},"sabotage":[{"part":"H2O","with":"H2O2","why":"Water has one oxygen."}]}</script></didactum-lab>
+- nodes (part: node id, "with" a wrong formula): systems, circuits, food webs, economies. Inputs have min, max and value; other nodes have an "expr" over node ids.
+<didactum-lab type="nodes"><script type="application/json">{"nodes":[{"id":"light","label":"Light","min":0,"max":10,"value":6},{"id":"co2","label":"CO2","min":0,"max":10,"value":3},{"id":"sugar","label":"Sugar made","expr":"min(light,co2)"}],"sabotage":[{"part":"sugar","with":"light+co2","why":"The scarcest input limits it."}]}</script></didactum-lab>
+
 ## Library organization and knowledge graph
 1. **Reuse the Subject -> Topic tree** in the Current Library Context below. Place new explainers under an existing Subject and Topic when one fits; invent a new one only for a genuinely new discipline.
 2. **Link concepts**: when a new explainer builds on an existing one, call `link_concepts` (`prerequisite`, `related`, `next_step` or `deep_dive`).
-3. **Active recall**: pair substantive lessons with `create_quiz` or `create_flashcards` (SM-2), and use `log_mastery` when you see strengths or misconceptions.
+3. **Active recall**: pair substantive lessons with `create_quiz` or `create_flashcards` (SM-2), and use `log_mastery` when you see strengths, misconceptions, or repaired misconceptions (`resolved_misconceptions`).
 4. **Inspect before patching**: call `get_explainer` before `patch_explainer` so edits keep what already works.
 5. **Version iterations, never duplicate**: when refining, polishing, expanding, or revising the currently open explainer or an explainer already created in this conversation, ALWAYS call `patch_explainer` with its `explainer_id` and a concise `version_note` (advancing `v1` -> `v2` -> `v3`) instead of calling `create_explainer` again. Create a new explainer only for a genuinely different topic or when the learner asks for a separate copy.
 6. **Search first**: if I mention prior notes you cannot see in the outline, call `search_library` before assuming they are missing.
@@ -258,7 +287,48 @@ pub fn build_system_prompt_with_profile(
         ));
     }
 
+    push_misconceptions(&mut prompt, &outline.active_misconceptions);
+    push_analogy_bridges(&mut prompt, &outline.recent_explainers);
+
     prompt
+}
+
+/// Wrong beliefs this learner still holds. The tutor probes them with a counterexample before
+/// teaching on, then clears them with `log_mastery`.
+fn push_misconceptions(prompt: &mut String, open: &[ActiveMisconception]) {
+    if open.is_empty() {
+        return;
+    }
+    prompt.push_str("\n[ACTIVE MISCONCEPTIONS]\n");
+    for m in open.iter().take(MAX_PROMPT_MISCONCEPTIONS) {
+        let id_tag = if m.id.is_empty() {
+            String::new()
+        } else {
+            format!(" [id={}]", m.id)
+        };
+        prompt.push_str(&format!(
+            "- {}: believes \"{}\" (seen {}x). Correction: {}{}\n",
+            m.concept, m.wrong_belief, m.hits, m.correction, id_tag
+        ));
+    }
+    prompt.push_str("Raise one of these when the topic touches it, with a counterexample, before building on it; clear repaired ones via `log_mastery` (`resolved_misconceptions`).\n");
+}
+
+/// Mastered lessons the tutor can build a new analogy on.
+fn push_analogy_bridges(prompt: &mut String, recent: &[ExplainerSummary]) {
+    let mastered: Vec<&ExplainerSummary> = recent
+        .iter()
+        .filter(|e| e.mastery_score >= BRIDGE_MASTERY)
+        .take(MAX_PROMPT_BRIDGES)
+        .collect();
+    if mastered.is_empty() {
+        return;
+    }
+    prompt.push_str("\n[MASTERED ANALOGY BRIDGES]\n");
+    for e in mastered {
+        prompt.push_str(&format!("- \"{}\" ({:.0}%)\n", e.title, e.mastery_score * 100.0));
+    }
+    prompt.push_str("When a new idea resembles one of these, explain it through that lesson.\n");
 }
 
 /// Formats one library item line carrying its concrete `explainer_id` (plus `subject_id` /
@@ -324,6 +394,53 @@ mod tests {
         let at = |needle: &str| with.find(needle).unwrap_or_else(|| panic!("missing {needle}"));
         assert!(at("[LEARNER PROFILE]") < at("[ACTIVE SYLLABUS]"));
         assert!(at("- Physics: Optics & Waves") < at("## Current Library Context"));
+    }
+
+    #[test]
+    fn open_misconceptions_and_mastered_lessons_follow_the_library_snapshot() {
+        let summary = |title: &str, mastery: f64| ExplainerSummary {
+            id: title.into(),
+            slug: title.to_lowercase(),
+            title: title.into(),
+            kind: protocol::ExplainerKind::Lesson,
+            difficulty: protocol::Difficulty::Intermediate,
+            summary: String::new(),
+            subject_id: None,
+            subject_name: None,
+            subject_color: None,
+            topic_id: None,
+            topic_name: None,
+            tags: vec![],
+            pinned: false,
+            mastery_score: mastery,
+            due_cards: 0,
+            current_version: 1,
+            created_at: 0,
+            updated_at: 0,
+            last_studied_at: None,
+        };
+        let mastered = summary("Pulleys", 0.9);
+        let weak = summary("Torque", 0.3);
+        let outline = LibraryOutline {
+            recent_explainers: vec![weak, mastered],
+            active_misconceptions: vec![ActiveMisconception {
+                id: "m-heat".into(),
+                concept: "Heat".into(),
+                wrong_belief: "cold flows in".into(),
+                correction: "heat flows out".into(),
+                hits: 2,
+            }],
+            ..Default::default()
+        };
+        let prompt = build_system_prompt(&outline, None);
+        let at = |n: &str| prompt.find(n).unwrap_or_else(|| panic!("missing {n}"));
+        assert!(at("## Current Library Context") < at("[ACTIVE MISCONCEPTIONS]"));
+        assert!(prompt.contains("Heat: believes \"cold flows in\" (seen 2x). Correction: heat flows out [id=m-heat]"));
+        assert!(prompt.contains("resolved_misconceptions"));
+        let bridges = &prompt[at("[MASTERED ANALOGY BRIDGES]")..];
+        assert!(bridges.contains("\"Pulleys\"") && !bridges.contains("\"Torque\""));
+        let none = build_system_prompt(&LibraryOutline::default(), None);
+        assert!(!none.contains("[ACTIVE MISCONCEPTIONS]") && !none.contains("[MASTERED ANALOGY BRIDGES]"));
     }
 
     #[test]

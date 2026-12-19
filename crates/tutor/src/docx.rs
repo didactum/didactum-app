@@ -1,118 +1,24 @@
-//! Pure-Rust `.docx` text extraction: a bounded ZIP central-directory reader plus a
+//! Pure-Rust `.docx` text extraction: the bounded [`crate::zip`] reader plus a
 //! WordprocessingML walker. No native code, so it behaves the same on every platform.
-
-use std::io::Read;
 
 use quick_xml::events::Event;
 use quick_xml::Reader;
 
 use crate::error::TutorError;
+use crate::zip::{self, Entry};
 
 /// Ceiling on the bytes inflated across every entry read from one document (zip-bomb guard).
 pub const MAX_DOCX_INFLATED_BYTES: u64 = 10 * 1024 * 1024;
 
-const EOCD_SIG: u32 = 0x0605_4b50;
-const CDIR_SIG: u32 = 0x0201_4b50;
-const LOCAL_SIG: u32 = 0x0403_4b50;
 const MAIN_PART: &str = "word/document.xml";
-
-fn u16_at(b: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?))
-}
-
-fn u32_at(b: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
-}
 
 fn corrupt(what: &str) -> TutorError {
     TutorError::Media(format!("not a readable .docx: {what}"))
 }
 
-struct Entry {
-    name: String,
-    method: u16,
-    compressed: u64,
-    inflated: u64,
-    local_offset: usize,
-}
-
-/// Lists the archive's entries from its central directory.
-fn central_directory(zip: &[u8]) -> Result<Vec<Entry>, TutorError> {
-    // The end record sits in the last 22 bytes plus a comment of at most 64 KiB.
-    let floor = zip.len().saturating_sub(22 + u16::MAX as usize);
-    let eocd = (floor..=zip.len().saturating_sub(22))
-        .rev()
-        .find(|&i| u32_at(zip, i) == Some(EOCD_SIG))
-        .ok_or_else(|| corrupt("no ZIP end-of-central-directory record"))?;
-    let count = u16_at(zip, eocd + 10).ok_or_else(|| corrupt("truncated end record"))?;
-    let mut at = u32_at(zip, eocd + 16).ok_or_else(|| corrupt("truncated end record"))? as usize;
-    if count == u16::MAX || at == u32::MAX as usize {
-        return Err(corrupt("ZIP64 archives are not supported"));
-    }
-
-    let mut entries = Vec::with_capacity(usize::from(count));
-    for _ in 0..count {
-        if u32_at(zip, at) != Some(CDIR_SIG) {
-            return Err(corrupt("bad central directory entry"));
-        }
-        let field = |off: usize| u32_at(zip, at + off).ok_or_else(|| corrupt("truncated entry"));
-        let short = |off: usize| u16_at(zip, at + off).ok_or_else(|| corrupt("truncated entry"));
-        let (name_len, extra_len, comment_len) =
-            (usize::from(short(28)?), usize::from(short(30)?), usize::from(short(32)?));
-        let name = zip
-            .get(at + 46..at + 46 + name_len)
-            .ok_or_else(|| corrupt("truncated entry name"))?;
-        entries.push(Entry {
-            name: String::from_utf8_lossy(name).into_owned(),
-            method: short(10)?,
-            compressed: u64::from(field(20)?),
-            inflated: u64::from(field(24)?),
-            local_offset: field(42)? as usize,
-        });
-        at += 46 + name_len + extra_len + comment_len;
-    }
-    Ok(entries)
-}
-
-/// Reads one entry, inflating at most `budget` bytes; a larger entry is refused, whatever
-/// size its header claims.
-fn read_entry(zip: &[u8], entry: &Entry, budget: u64) -> Result<Vec<u8>, TutorError> {
-    let at = entry.local_offset;
-    if u32_at(zip, at) != Some(LOCAL_SIG) {
-        return Err(corrupt("bad local file header"));
-    }
-    let name_len = usize::from(u16_at(zip, at + 26).ok_or_else(|| corrupt("truncated header"))?);
-    let extra_len = usize::from(u16_at(zip, at + 28).ok_or_else(|| corrupt("truncated header"))?);
-    let start = at + 30 + name_len + extra_len;
-    let data = usize::try_from(entry.compressed)
-        .ok()
-        .and_then(|len| zip.get(start..start.checked_add(len)?))
-        .ok_or_else(|| corrupt("entry data runs past the end of the file"))?;
-
-    let too_big = || {
-        TutorError::InvalidInput(format!(
-            "document expands past the {} MiB limit",
-            MAX_DOCX_INFLATED_BYTES / (1024 * 1024)
-        ))
-    };
-    if entry.inflated > budget {
-        return Err(too_big());
-    }
-    let mut out = Vec::new();
-    match entry.method {
-        0 => out.extend_from_slice(data),
-        8 => {
-            flate2::read::DeflateDecoder::new(data)
-                .take(budget + 1)
-                .read_to_end(&mut out)
-                .map_err(|e| corrupt(&format!("deflate error in {}: {e}", entry.name)))?;
-        }
-        other => return Err(corrupt(&format!("unsupported compression method {other}"))),
-    }
-    if out.len() as u64 > budget {
-        return Err(too_big());
-    }
-    Ok(out)
+/// Reads one entry, inflating at most `budget` bytes; a larger entry is refused.
+fn read_entry(bytes: &[u8], entry: &Entry, budget: u64) -> Result<Vec<u8>, TutorError> {
+    zip::read_entry_bounded(bytes, entry, budget, MAX_DOCX_INFLATED_BYTES, "docx")
 }
 
 /// Appends the readable text of one WordprocessingML part.
@@ -158,20 +64,7 @@ fn append_part_text(xml: &str, out: &mut String) -> Result<(), TutorError> {
                 _ => {}
             },
             Event::Text(t) if in_text => out.push_str(&t),
-            Event::GeneralRef(r) if in_text => {
-                let ch = match r.resolve_char_ref() {
-                    Ok(Some(ch)) => Some(ch),
-                    _ => match &*r {
-                        "amp" => Some('&'),
-                        "lt" => Some('<'),
-                        "gt" => Some('>'),
-                        "quot" => Some('"'),
-                        "apos" => Some('\''),
-                        _ => None,
-                    },
-                };
-                out.extend(ch);
-            }
+            Event::GeneralRef(r) if in_text => out.extend(zip::xml_ref_char(&r)),
             Event::Eof => return Ok(()),
             _ => {}
         }
@@ -182,10 +75,7 @@ fn append_part_text(xml: &str, out: &mut String) -> Result<(), TutorError> {
 /// lines and table cells separated by tabs. Never inflates more than
 /// [`MAX_DOCX_INFLATED_BYTES`] in total.
 pub fn extract_docx_text(bytes: &[u8]) -> Result<String, TutorError> {
-    if !bytes.starts_with(b"PK\x03\x04") {
-        return Err(corrupt("missing ZIP signature"));
-    }
-    let entries = central_directory(bytes)?;
+    let entries = zip::open_entries(bytes, "docx")?;
     let wanted = |name: &str| {
         name == MAIN_PART
             || name == "word/footnotes.xml"
@@ -212,22 +102,7 @@ pub fn extract_docx_text(bytes: &[u8]) -> Result<String, TutorError> {
         text.push('\n');
     }
 
-    // Collapse the blank runs empty paragraphs leave behind.
-    let mut clean = String::with_capacity(text.len());
-    let mut blank = 0;
-    for line in text.lines().map(str::trim_end) {
-        if line.trim().is_empty() {
-            blank += 1;
-            if blank > 1 || clean.is_empty() {
-                continue;
-            }
-        } else {
-            blank = 0;
-        }
-        clean.push_str(line);
-        clean.push('\n');
-    }
-    Ok(clean.trim_end().to_string())
+    Ok(zip::collapse_blank_lines(&text))
 }
 
 #[cfg(test)]

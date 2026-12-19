@@ -5,6 +5,7 @@ import { notify } from '../components/ui';
 import { stageFocusFor } from '../lib/stageFocus';
 import { attachmentProblem, mimeTypeOf, toBase64 } from '../lib/files';
 import { type LiveTurn, newTurn, normalizeTutorEvent, reduceTurn, type TutorEvent, turnActive } from '../lib/stream';
+import type { SourcePage } from '../lib/stageFocus';
 import type { AttachmentRecord, ChatMessage, Conversation } from '../types';
 
 export interface PendingAttachment {
@@ -19,6 +20,9 @@ export interface QueuedFollowUp {
   activeExplainerId?: string | null;
   attach?: AttachmentRecord[];
   castDeckMode?: boolean;
+  diagnostic?: string;
+  sourcePage?: SourcePage;
+  serviceGuided?: boolean;
 }
 
 interface SendOptions {
@@ -27,6 +31,11 @@ interface SendOptions {
   fromComposer?: boolean;
   attach?: AttachmentRecord[];
   castDeckMode?: boolean;
+  /** Sent with the turn, never shown: the page error behind an Auto-Fix request. */
+  diagnostic?: string;
+  /** The page on the Stage: the tutor reads it with this turn. */
+  sourcePage?: SourcePage;
+  serviceGuided?: boolean;
 }
 
 const SETTLE_TRIES = 6;
@@ -82,7 +91,7 @@ const localMessage = (conversationId: string, role: string, content: string, ext
 });
 
 /** `tutorName` is only copy (`Qwen4 is still answering`); it never reaches the backend. */
-export function useChat(_tutorName = t('ai.tutor')) {
+export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promise<Conversation[] | undefined>) {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Record<string, ChatMessage[]>>({});
@@ -100,6 +109,8 @@ export function useChat(_tutorName = t('ai.tutor')) {
   const settling = useRef(new Set<string>());
   activeRef.current = activeId;
   queuedRef.current = queued;
+  const aiReadyRef = useRef(aiReady);
+  aiReadyRef.current = aiReady;
   // Deltas arrive 60-150+ times a second; they render once per frame, never one by one.
   const pendingDeltas = useRef(new Map<string, PendingDeltas>());
   /** Conversations whose turn was dropped (done, stopped, deleted): a late delta must not reopen one. */
@@ -169,7 +180,32 @@ export function useChat(_tutorName = t('ai.tutor')) {
     await Promise.all(tasks);
   }, [refreshConversations]);
 
-  useEffect(() => void refreshConversations(), [refreshConversations]);
+  /** After dropped events: a turn the backend already finished (reply persisted) is swapped for it. */
+  const resync = useCallback(async () => {
+    await refresh();
+    for (const [id, turn] of Object.entries(turnsRef.current)) {
+      if (!turnActive(turn)) continue;
+      try {
+        const list = await call<ChatMessage[]>('list_messages', { conversationId: id });
+        if (!mountedRef.current || !turnActive(turnsRef.current[id])) continue;
+        if (list[list.length - 1]?.role === 'assistant') {
+          setMessages((all) => ({ ...all, [id]: list }));
+          dropTurn(id);
+        }
+      } catch {
+        // The streamed turn stays on screen.
+      }
+    }
+  }, [refresh, dropTurn]);
+
+  useEffect(() => {
+    if (!seed) return void refreshConversations();
+    void seed.then((list) => {
+      if (!list) void refreshConversations();
+      // A conversation created meanwhile is newer than the snapshot.
+      else setConversations((current) => (current.length ? current : list));
+    });
+  }, [refreshConversations]);
 
   const clearQueued = useCallback((onlyForId?: string) => {
     if (onlyForId && queuedRef.current?.conversationId !== onlyForId) return;
@@ -189,9 +225,18 @@ export function useChat(_tutorName = t('ai.tutor')) {
       activeExplainerId: item.activeExplainerId,
       attach: item.attach,
       castDeckMode: item.castDeckMode,
+      diagnostic: item.diagnostic,
+      sourcePage: item.sourcePage,
+      serviceGuided: item.serviceGuided,
     });
     return true;
   }, []);
+
+  // The tutor turning ready sends whatever was staged while it was down.
+  useEffect(() => {
+    const id = activeRef.current;
+    if (aiReady && id && !turnActive(turnsRef.current[id])) flushQueued(id);
+  }, [aiReady, flushQueued, activeId]);
 
   const select = useCallback(
     async (id: string | null) => {
@@ -250,7 +295,9 @@ export function useChat(_tutorName = t('ai.tutor')) {
           // `done` can arrive just before the reply is written.
           if (list[list.length - 1]?.role === 'assistant' && turnsRef.current[id] && !turnActive(turnsRef.current[id])) {
             setMessages((all) => ({ ...all, [id]: list }));
+            // A failed turn stays for its notice; what it streamed is now in the saved reply.
             if (turnsRef.current[id]!.status !== 'error') dropTurn(id);
+            else patchTurns((all) => ({ ...all, [id]: { ...all[id]!, text: '', thinking: '', tools: [] } }));
             return;
           }
           if (turn?.status !== 'done') return;
@@ -263,7 +310,7 @@ export function useChat(_tutorName = t('ai.tutor')) {
         if (mountedRef.current) void refreshConversations();
       }
     },
-    [dropTurn, refreshConversations],
+    [dropTurn, patchTurns, refreshConversations],
   );
 
   const handleEvent = useCallback(
@@ -327,13 +374,17 @@ export function useChat(_tutorName = t('ai.tutor')) {
           return;
         }
       }
-      if (turnActive(turnsRef.current[id])) {
+      // With no tutor running a question waits in the queued chip and goes out the moment one is ready.
+      if (!aiReadyRef.current || turnActive(turnsRef.current[id])) {
         const next: QueuedFollowUp = {
           conversationId: id,
           text: content,
           activeExplainerId: options.activeExplainerId,
           attach: ready,
           castDeckMode: options.castDeckMode,
+          diagnostic: options.diagnostic,
+          sourcePage: options.sourcePage,
+          serviceGuided: options.serviceGuided,
         };
         queuedRef.current = next;
         setQueued(next);
@@ -374,7 +425,10 @@ export function useChat(_tutorName = t('ai.tutor')) {
           attachmentIds: ready.map((a) => a.id),
           activeExplainerId: options.activeExplainerId ?? undefined,
           ...(options.castDeckMode ? { castDeckMode: true } : {}),
+          ...(options.diagnostic ? { diagnostic: options.diagnostic } : {}),
           ...(stageFocus ? { stageFocus } : {}),
+          ...(options.sourcePage ? { sourcePage: options.sourcePage } : {}),
+          ...(options.serviceGuided ? { serviceGuided: true } : {}),
         });
         setMessages((all) => ({
           ...all,
@@ -390,7 +444,7 @@ export function useChat(_tutorName = t('ai.tutor')) {
 
   /** Asks the last question again, with its attachments. */
   const retry = useCallback(
-    (activeExplainerId?: string | null) => {
+    (activeExplainerId?: string | null, sourcePage?: SourcePage) => {
       const id = activeRef.current;
       const last = id ? [...(messages[id] ?? [])].reverse().find((m) => m.role === 'user') : undefined;
       if (!id || !last) return;
@@ -398,7 +452,7 @@ export function useChat(_tutorName = t('ai.tutor')) {
       if (last.id.startsWith('local-')) {
         setMessages((all) => ({ ...all, [id]: (all[id] ?? []).filter((m) => m.id !== last.id) }));
       }
-      void send(last.content, { activeExplainerId, attach: last.attachments });
+      void send(last.content, { activeExplainerId, attach: last.attachments, sourcePage });
     },
     [messages, send],
   );
@@ -524,6 +578,7 @@ export function useChat(_tutorName = t('ai.tutor')) {
     remove,
     handleEvent,
     refresh,
+    resync,
     refreshConversations,
   };
 }

@@ -49,7 +49,7 @@ DidactumKit.animate(document.getElementById('stage'), (ctx, { t, dt, w, h, progr
 ```
 - Under `prefers-reduced-motion`, render a settled still frame (`progress = 0.65`) instead of looping.
 
-2. Pointer/Drag Physics Lab & Micro-Game (`.dk-lab` + `.dk-hud-bar`)
+2. Lab (`<didactum-lab>` first) or Game (`.dk-lab` + `.dk-hud-bar`)
 - Wrap in `<section class="dk-wide dk-lab">` with `<div class="dk-hud-bar">` for live readouts, score/streak pills, and Reset.
 - Set `touch-action: none` on `<canvas>`; wire `pointerdown/move/up` with `setPointerCapture` for mouse, trackpad, and touch dragging.
 - Read `--dk-*` tokens via `getComputedStyle(document.documentElement)` for Chalkboard/Parchment contrast.

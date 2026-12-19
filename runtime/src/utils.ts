@@ -1,14 +1,11 @@
 import { PROTOCOL } from './protocol.generated.js';
 
 export function generateId(prefix: string): string {
-  let hex = '';
   try {
-    const bytes = crypto.getRandomValues(new Uint8Array(8));
-    hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    return `${prefix}_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
   } catch {
-    hex = Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+    return `${prefix}_${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`;
   }
-  return `${prefix}_${hex}`;
 }
 
 export const byteLength = (text: string): number => new TextEncoder().encode(text).length;

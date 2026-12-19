@@ -512,7 +512,7 @@ async fn stages_over_loopback_and_activates_live_with_zero_network_calls() {
 
     let js_resp = state.serve_hot_protocol("/web/assets/index-hot.js");
     assert_eq!(js_resp.status, 200);
-    assert!(js_resp.content_type.contains("application/javascript"));
+    assert!(js_resp.content_type.contains("text/javascript"));
     assert_eq!(js_resp.body, hot_entry_js);
 
     let css_resp = state.serve_hot_protocol("/web/assets/index-hot.css");
@@ -890,6 +890,38 @@ async fn newer_native_binary_automatically_supersedes_and_prunes_older_hot_bundl
         "superseded older hot bundle directory should be pruned automatically"
     );
     assert_eq!(manager.serve_protocol_request("/manifest.json", &slot).status, 404);
+}
+
+#[test]
+fn startup_keeps_the_active_and_one_previous_staged_bundle() {
+    let tmp = TempDir::new("prune");
+    let manager = HotBundleManager::new(tmp.path());
+    let staged = manager.staged_root();
+    // Oldest first; the active bundle is deliberately the oldest.
+    for (age, name) in [(400, "1.0.0-active"), (300, "0.8.0-old"), (200, "0.9.0-previous"), (100, ".tmp-abandoned")] {
+        let dir = staged.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::File::open(&dir)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age))
+            .unwrap();
+    }
+    let pointer = json!({
+        "version": "1.0.0", "buildSha": "abc", "minNativeVersion": "0.1.0",
+        "bundleDir": "1.0.0-active", "entryJs": "a.js", "entryCss": "a.css",
+        "notes": "", "activatedAt": 0
+    });
+    std::fs::write(manager.active_pointer_path(), pointer.to_string()).unwrap();
+    assert!(manager.active_pointer().is_some());
+
+    manager.startup_sync("1.0.0", &content::RuntimeAssetsSlot::default());
+
+    let mut left: Vec<String> = std::fs::read_dir(&staged)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["0.9.0-previous", "1.0.0-active"]);
 }
 
 #[tokio::test]

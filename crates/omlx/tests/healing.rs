@@ -409,6 +409,43 @@ async fn a_crashed_server_heals_three_times_then_the_circuit_opens() {
     assert_eq!(crashes, 4);
 }
 
+#[tokio::test]
+async fn a_turn_right_after_a_crash_gets_a_live_server_from_one_restart() {
+    let root = tempfile::tempdir().unwrap();
+    // One restart allowed: a second one for the same crash would trip the circuit.
+    let supervisor = managed(root.path()).with_heal_policy(HealPolicy {
+        max_restarts: 1,
+        backoff: vec![Duration::ZERO],
+        ..HealPolicy::default()
+    });
+    let faults = record_faults(&supervisor);
+    supervisor.start().await.unwrap();
+    let before = omlx_pid(&supervisor);
+    let dead = supervisor.base_url().unwrap();
+
+    kill(before);
+    until("the dead server is no longer offered", || {
+        supervisor.base_url().is_none_or(|url| url != dead)
+    })
+    .await;
+
+    // The turn and the heal loop notice the same crash.
+    let (ready, _) = tokio::join!(
+        supervisor.await_ready(Duration::from_secs(20)),
+        supervisor.heal_if_crashed()
+    );
+    assert!(ready);
+    assert_ne!(omlx_pid(&supervisor), before);
+    let faults = faults.lock().unwrap().clone();
+    assert!(faults.contains(&OmlxFault::SelfHealed { attempt: 1 }), "{faults:?}");
+    assert!(
+        !faults.iter().any(|f| matches!(f, OmlxFault::HealCircuitOpen { .. })),
+        "{faults:?}"
+    );
+    supervisor.stop().await.unwrap();
+    assert!(!supervisor.await_ready(Duration::from_secs(20)).await, "a user stop stays stopped");
+}
+
 fn loads(root: &Path) -> String {
     std::fs::read_to_string(root.join("base/loads.log")).unwrap_or_default()
 }
@@ -495,4 +532,255 @@ async fn an_external_server_is_reattached_when_it_comes_back() {
     let mut remote = OmlxConfig::new(root.path().join("base"), root.path().join("models"));
     remote.external_base_url = Some("http://omlx.example:8000".into());
     assert_eq!(OmlxSupervisor::new(remote).heal_if_crashed().await, HealOutcome::Offline);
+}
+
+#[tokio::test]
+async fn crash_backoff_does_not_block_external_attach_or_is_serving_and_yields_promptly() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().join("base");
+    let models = root.path().join("models");
+    let cli = base.join("oMLX.app/Contents/MacOS/omlx-cli");
+    std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+    script(&cli, MOCK_OMLX);
+
+    let ext_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ext_port = ext_listener.local_addr().unwrap().port();
+    let ext_url = format!("http://127.0.0.1:{ext_port}");
+    drop(ext_listener);
+
+    let mut config = OmlxConfig::new(&base, &models);
+    config.port = 0;
+    config.auto_discover = true;
+    let supervisor = OmlxSupervisor::new(config)
+        .with_timeouts(Duration::from_secs(30), Duration::from_millis(500))
+        .with_heal_policy(HealPolicy {
+            max_restarts: 3,
+            backoff: vec![Duration::from_secs(30)],
+            ..HealPolicy::default()
+        })
+        .with_discovery_candidates(vec![omlx::DiscoveryCandidate {
+            base_url: ext_url.clone(),
+            api_keys: vec![],
+            source: "late external oMLX".into(),
+        }]);
+
+    supervisor.start().await.unwrap();
+    crash(&supervisor).await;
+
+    let healer = supervisor.clone();
+    let heal_task = tokio::spawn(async move { healer.heal_if_crashed().await });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // External oMLX appears while crash backoff sleep is pending.
+    let ext = Scripted::serve(TcpListener::bind(("127.0.0.1", ext_port)).await.unwrap());
+    ext.play("/health", [json_body(json!({"status": "healthy"}))]);
+    ext.play(
+        "/v1/models/status",
+        [json_body(json!({"models": [{"id": "tiny", "loaded": true}]}))],
+    );
+    ext.play("/v1/models", [json_body(json!({"data": [{"id": "tiny"}]}))]);
+
+    let status = tokio::time::timeout(Duration::from_secs(2), supervisor.refresh_health())
+        .await
+        .expect("refresh_health must not wait behind 30s crash backoff");
+    assert!(status.running);
+    assert_eq!(status.base_url.as_deref(), Some(ext_url.as_str()));
+    assert!(
+        supervisor.is_serving(),
+        "is_serving must not be blocked while a stale backoff sleep yields"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), supervisor.await_ready(Duration::from_secs(2)))
+            .await
+            .expect("await_ready/recover must not block behind backoff")
+    );
+    let outcome = tokio::time::timeout(Duration::from_secs(2), heal_task)
+        .await
+        .expect("pending crash backoff must yield promptly when external server attaches")
+        .unwrap();
+    assert_eq!(outcome, HealOutcome::NotManaged);
+}
+
+#[tokio::test]
+async fn pending_crash_backoff_cancels_promptly_on_stop_start_and_model_switch() {
+    let root = tempfile::tempdir().unwrap();
+    let supervisor = managed(root.path()).with_heal_policy(HealPolicy {
+        max_restarts: 5,
+        backoff: vec![Duration::from_secs(30)],
+        ..HealPolicy::default()
+    });
+
+    // 1. Explicit stop() cancels pending backoff promptly.
+    supervisor.start().await.unwrap();
+    crash(&supervisor).await;
+    let h_stop = tokio::spawn({
+        let s = supervisor.clone();
+        async move { s.heal_if_crashed().await }
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    tokio::time::timeout(Duration::from_secs(2), supervisor.stop())
+        .await
+        .expect("stop() must not wait on backoff")
+        .unwrap();
+    let out_stop = tokio::time::timeout(Duration::from_secs(2), h_stop)
+        .await
+        .expect("heal_if_crashed must wake promptly on stop()")
+        .unwrap();
+    assert_eq!(out_stop, HealOutcome::UserStopped);
+
+    // 2. Explicit start() cancels pending backoff promptly.
+    supervisor.start().await.unwrap();
+    crash(&supervisor).await;
+    let h_start = tokio::spawn({
+        let s = supervisor.clone();
+        async move { s.heal_if_crashed().await }
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    tokio::time::timeout(Duration::from_secs(5), supervisor.start())
+        .await
+        .expect("start() must not wait on backoff")
+        .unwrap();
+    let out_start = tokio::time::timeout(Duration::from_secs(2), h_start)
+        .await
+        .expect("heal_if_crashed must wake promptly on start()")
+        .unwrap();
+    assert_eq!(out_start, HealOutcome::Healthy);
+    assert!(supervisor.status().running);
+
+    // 3. Switching models cancels pending backoff promptly without restoring the stale model.
+    supervisor.restore_active_model(Some("tiny".into()));
+    crash(&supervisor).await;
+    let h_model = tokio::spawn({
+        let s = supervisor.clone();
+        async move { s.heal_if_crashed().await }
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let switched = tokio::time::timeout(
+        Duration::from_secs(5),
+        supervisor.set_active_model("tiny"),
+    )
+    .await
+    .expect("set_active_model must not wait on backoff")
+    .unwrap();
+    assert!(switched.running);
+    let out_model = tokio::time::timeout(Duration::from_secs(2), h_model)
+        .await
+        .expect("heal_if_crashed must wake promptly on set_active_model")
+        .unwrap();
+    assert_eq!(out_model, HealOutcome::Healthy);
+    supervisor.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn slow_model_reload_does_not_hold_recovery_mutex_ahead_of_is_serving_or_recover() {
+    let slow_mock = r#"#!/usr/bin/env python3
+import http.server, json, os, socketserver, sys, threading, time
+
+expiry = threading.Timer(90, os._exit, [3])
+expiry.daemon = True
+expiry.start()
+
+argv = sys.argv[1:]
+flags = dict(zip(argv[2::2], argv[3::2]))
+base = flags["--base-path"]
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def reply(self, status, body):
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self):
+        if self.path.endswith("/load"):
+            open(os.path.join(base, "load-started"), "w").close()
+            deadline = time.time() + 15
+            while not os.path.exists(os.path.join(base, "allow-load")) and time.time() < deadline:
+                time.sleep(0.05)
+            self.reply(200, {})
+        else:
+            self.reply(404, {})
+
+    def do_GET(self):
+        if self.path == "/health":
+            self.reply(200, {"status": "healthy"})
+        elif self.path == "/v1/models/status":
+            self.reply(200, {"models": [{"id": "slow-model", "loaded": True}]})
+        else:
+            self.reply(404, {})
+
+    def log_message(self, *args):
+        pass
+
+class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    daemon_threads = True
+
+Server((flags["--host"], int(flags["--port"])), Handler).serve_forever()
+"#;
+
+    let root = tempfile::tempdir().unwrap();
+    let binary = root.path().join("slow-mock-omlx");
+    script(&binary, slow_mock);
+    let mut config = OmlxConfig::new(root.path().join("base"), root.path().join("models"));
+    config.port = 0;
+    config.binary_override = Some(binary);
+    let supervisor = OmlxSupervisor::new(config)
+        .with_timeouts(Duration::from_secs(30), Duration::from_millis(500));
+    supervisor.restore_active_model(Some("slow-model".into()));
+
+    let warmer = supervisor.clone();
+    let warm_task = tokio::spawn(async move { warmer.ensure_started().await });
+
+    until("reload_model HTTP request has started", || {
+        root.path().join("base/load-started").exists()
+    })
+    .await;
+
+    assert!(
+        supervisor.is_serving(),
+        "is_serving must not be blocked behind reload_model holding recovery mutex"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), supervisor.await_ready(Duration::from_secs(2)))
+            .await
+            .expect("await_ready/recover must not block behind reload_model"),
+        "await_ready should confirm healthy server immediately while reload_model runs"
+    );
+
+    std::fs::write(root.path().join("base/allow-load"), "").unwrap();
+    assert!(warm_task.await.unwrap().unwrap());
+    supervisor.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn await_ready_expedites_pending_backoff_sleep_without_double_admission() {
+    let root = tempfile::tempdir().unwrap();
+    let supervisor = managed(root.path()).with_heal_policy(HealPolicy {
+        max_restarts: 1,
+        backoff: vec![Duration::from_secs(30)],
+        ..HealPolicy::default()
+    });
+    supervisor.start().await.unwrap();
+    let before = omlx_pid(&supervisor);
+    crash(&supervisor).await;
+
+    let healer = supervisor.clone();
+    let heal_task = tokio::spawn(async move { healer.heal_if_crashed().await });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let ready = tokio::time::timeout(
+        Duration::from_secs(5),
+        supervisor.await_ready(Duration::from_secs(5)),
+    )
+    .await
+    .expect("turn dispatch must not stall behind 30s backoff sleep");
+    assert!(ready);
+    assert_ne!(omlx_pid(&supervisor), before);
+    let outcome = tokio::time::timeout(Duration::from_secs(2), heal_task)
+        .await
+        .expect("expedited heal finishes promptly")
+        .unwrap();
+    assert_eq!(outcome, HealOutcome::Healed { attempt: 1 });
+    supervisor.stop().await.unwrap();
 }

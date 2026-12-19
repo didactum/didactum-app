@@ -49,3 +49,33 @@ export function stageFocusLine(focus: StageFocus): string {
 export function stageFocusFor(explainerId: string | null | undefined): string | undefined {
   return explainerId && current?.explainerId === explainerId ? stageFocusLine(current) : undefined;
 }
+
+/** The page of a learner's own file a turn is about. */
+export interface SourcePage {
+  attachmentId: string;
+  page: number;
+}
+
+export interface SourceFocus extends SourcePage {
+  filename: string;
+  pages: number;
+}
+
+let source: SourceFocus | null = null;
+const sourceListeners = new Set<() => void>();
+
+export function setSourceFocus(next: SourceFocus | null): void {
+  source = next;
+  for (const listener of sourceListeners) listener();
+}
+
+export function useSourceFocus(): SourceFocus | null {
+  const [value, setValue] = useState(source);
+  useEffect(() => {
+    const listener = () => setValue(source);
+    sourceListeners.add(listener);
+    listener();
+    return () => void sourceListeners.delete(listener);
+  }, []);
+  return value;
+}

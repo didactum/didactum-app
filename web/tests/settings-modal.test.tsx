@@ -219,7 +219,6 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
     await act(() => {
       render(
         <OmlxSetupModal
-          firstRun={false}
           status={status}
           engines={agyEngines()}
           progress={null}
@@ -235,7 +234,7 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
 
     // Header reflects the true active tutor (agy), not oMLX.
     const subtitle = root.querySelector('.drawer-head p')?.textContent ?? '';
-    expect(subtitle).toBe('Gemini 4 Neon · via agy');
+    expect(subtitle).toBe('Gemini 4 Neon · via Antigravity');
 
     // Loaded oMLX model must NOT say "In use" while agy is answering.
     const picker = root.querySelector('.model-picker')!;
@@ -265,7 +264,6 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
     await act(() => {
       render(
         <OmlxSetupModal
-          firstRun={false}
           status={status}
           engines={claudeEngines()}
           progress={null}
@@ -299,7 +297,6 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
     await act(() => {
       render(
         <OmlxSetupModal
-          firstRun={false}
           status={status}
           engines={localEngines()}
           progress={null}
@@ -329,7 +326,6 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
     await act(() => {
       render(
         <OmlxSetupModal
-          firstRun={false}
           status={status}
           engines={localEngines()}
           progress={null}
@@ -369,7 +365,6 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
     await act(() => {
       render(
         <OmlxSetupModal
-          firstRun={false}
           status={status}
           engines={localEngines()}
           progress={null}
@@ -420,7 +415,6 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
     await act(() => {
       render(
         <OmlxSetupModal
-          firstRun={false}
           status={status}
           engines={localEngines()}
           progress={null}
@@ -442,7 +436,7 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
     expect(mainText).not.toMatch(/uv/i);
     expect(mainText).not.toMatch(/detect again/i);
 
-    expect(details.textContent).toMatch(/uv/i);
+    expect(details.textContent).toMatch(/another install method/i);
     expect(details.textContent).toMatch(/detect again/i);
   });
 
@@ -518,7 +512,6 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
     await act(() => {
       render(
         <OmlxSetupModal
-          firstRun={false}
           status={status}
           engines={agyEngines()}
           progress={null}
@@ -587,7 +580,6 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
     await act(() => {
       render(
         <OmlxSetupModal
-          firstRun={false}
           status={stoppedStatus}
           engines={localEngines()}
           progress={null}
@@ -647,7 +639,6 @@ describe('OmlxSetupModal — truthful active tutor & learner-first simplificatio
     await act(() => {
       render(
         <OmlxSetupModal
-          firstRun={false}
           status={status}
           engines={localEngines()}
           progress={null}

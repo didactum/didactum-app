@@ -178,7 +178,9 @@ fn create_slideshow_compiles_json_into_a_verified_deck() {
     assert_eq!(parse_create_slideshow_args(&dupes, DEFAULT_LOCALE).unwrap().slide_ids, ["a", "a-2", "slide-3"]);
     let bad = json!({ "title": "T", "slides": [{ "title": "Q", "quiz": { "q": "?", "options": ["x", "y"], "answer": 2 } }] });
     let err = parse_create_slideshow_args(&bad, DEFAULT_LOCALE).unwrap_err();
-    assert!(err.contains("slides[0].quiz answer 2 is out of range"), "{err}");
+    assert!(err.contains("slides[0].quiz has answer 2 but only 2 options"), "{err}");
+    let lettered = json!({ "title": "T", "slides": [{ "title": "Q", "quiz": { "prompt": "?", "choices": [{"text": "x"}, {"text": "y"}], "answer": "B" } }] });
+    assert!(parse_create_slideshow_args(&lettered, DEFAULT_LOCALE).unwrap().request.html.contains("\"answer\":1"));
     assert!(parse_create_slideshow_args(&json!({ "title": "T", "slides": [] }), DEFAULT_LOCALE).is_err());
     let too_many: Vec<Value> = (0..=MAX_SLIDES).map(|n| json!({ "title": format!("S{n}") })).collect();
     assert!(parse_create_slideshow_args(&json!({ "title": "T", "slides": too_many }), DEFAULT_LOCALE).is_err());
@@ -482,7 +484,7 @@ async fn a_slideshow_turn_auto_loads_the_skill_compiles_the_deck_and_patches_one
         [
             ("Loaded skill \"visual-explainer\"", true),
             ("Created slideshow \"Hohmann Transfers\" (4 slides)", true),
-            ("Updated explainer \"Hohmann Transfers\" to v2", true),
+            ("Updated lesson \"Hohmann Transfers\" to v2", true),
         ]
     );
     assert_eq!(output.updated_explainer_ids, ["exp_1"]);
@@ -497,7 +499,7 @@ async fn a_slideshow_turn_auto_loads_the_skill_compiles_the_deck_and_patches_one
     for body in bodies.iter() {
         assert_eq!(body["messages"][0], bodies[0]["messages"][0]);
         assert_eq!(body["tools"], bodies[0]["tools"]);
-        assert_eq!(body["tools"].as_array().unwrap().len(), 12);
+        assert_eq!(body["tools"].as_array().unwrap().len(), 13);
     }
     let tool_results: Vec<Value> = bodies[1]["messages"]
         .as_array()

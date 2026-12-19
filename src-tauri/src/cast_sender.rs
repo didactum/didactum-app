@@ -4,37 +4,32 @@
 //! and tears down immediately when stopped locally or remotely via `/api/cast/events` SSE.
 
 use std::collections::HashMap;
-use std::io::ErrorKind;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use http::{Method, Request, StatusCode};
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
-use hyper::client::conn::http1;
-use hyper_util::rt::TokioIo;
+use omlx::http::{
+    collect_limited_body, format_host_port, is_lan_host, BodyReadError, OutboundClient,
+};
+#[cfg(test)]
+use omlx::http::{format_lan_connect_error, sort_connect_addrs};
 use protocol::ApiError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tokio::net::TcpStream;
 use tokio::sync::{broadcast, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
-use tokio_rustls::rustls::client::danger::{
-    HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
-};
-use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use tokio_rustls::rustls::{
-    self, ClientConfig, DigitallySignedStruct, Error as RustlsError, SignatureScheme,
-};
-use tokio_rustls::TlsConnector;
 
-use crate::cast::{is_local_lan_peer, DEFAULT_CAST_PORT};
+use crate::cast::DEFAULT_CAST_PORT;
 use crate::state::AppEvent;
 
 pub const EVENT_CAST_SEND_STATUS: &str = "didactum:cast-send-status";
@@ -43,7 +38,6 @@ const DEFAULT_SOURCE: &str = "display";
 const ACTIVE_FRAME_INTERVAL: Duration = Duration::from_millis(200);
 const IDLE_FRAME_INTERVAL: Duration = Duration::from_millis(1_000);
 const ACTIVE_HOLD_DURATION: Duration = Duration::from_millis(1_200);
-const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(2_500);
 const DISCOVERY_BROWSE_TIMEOUT: Duration = Duration::from_millis(1_400);
@@ -187,243 +181,6 @@ pub fn parse_cast_target(raw: &str) -> Result<ParsedCastTarget, ApiError> {
     })
 }
 
-fn format_host_port(host: &str, port: u16) -> String {
-    if host.contains(':') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    }
-}
-
-fn is_lan_host(host: &str) -> bool {
-    let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    if clean == "localhost" || clean.ends_with(".local") {
-        return true;
-    }
-    clean
-        .parse::<IpAddr>()
-        .is_ok_and(is_local_lan_peer)
-}
-
-#[derive(Debug)]
-struct LanSelfSignedVerifier {
-    provider: Arc<rustls::crypto::CryptoProvider>,
-}
-
-impl ServerCertVerifier for LanSelfSignedVerifier {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, RustlsError> {
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, RustlsError> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, RustlsError> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
-fn build_lan_tls_connector() -> Result<TlsConnector, String> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let verifier = Arc::new(LanSelfSignedVerifier {
-        provider: Arc::clone(&provider),
-    });
-    let mut cfg = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("TLS config error: {e}"))?
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(TlsConnector::from(Arc::new(cfg)))
-}
-
-async fn execute_http1_request<I>(
-    io: TokioIo<I>,
-    req: Request<Full<Bytes>>,
-    req_timeout: Duration,
-    proto_label: &str,
-) -> Result<(StatusCode, Vec<u8>), String>
-where
-    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
-    let (mut sender, conn) = timeout(HTTP_CONNECT_TIMEOUT, http1::handshake(io))
-        .await
-        .map_err(|_| format!("{proto_label} handshake timed out"))?
-        .map_err(|e| format!("{proto_label} handshake failed: {e}"))?;
-    let conn_task = tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    let resp = timeout(req_timeout, sender.send_request(req))
-        .await
-        .map_err(|_| "Request timed out".to_string())?
-        .map_err(|e| format!("{proto_label} request failed: {e}"))?;
-    let status = resp.status();
-    let limited = Limited::new(resp.into_body(), MAX_HTTP_RESPONSE_BYTES);
-    let bytes = timeout(req_timeout, limited.collect())
-        .await
-        .map_err(|_| "Response body timed out".to_string())?
-        .map_err(|e| format!("Failed to read {proto_label} response: {e}"))?
-        .to_bytes()
-        .to_vec();
-    conn_task.abort();
-    Ok((status, bytes))
-}
-
-const LOCAL_NETWORK_PERMISSION_MSG: &str = "macOS blocked Local Network access for Didactum. Open System Settings → Privacy & Security → Local Network and enable Didactum (if already on, toggle it off and back on after updating).";
-
-fn is_ipv6_link_local(addr: &std::net::Ipv6Addr) -> bool {
-    (addr.segments()[0] & 0xffc0) == 0xfe80
-}
-
-/// Orders resolved socket addresses so IPv4 is attempted first, then global/ULA IPv6, and
-/// link-local IPv6 (`fe80::`) last. macOS mDNS frequently returns multiple link-local IPv6
-/// addresses (including inactive/AWDL interfaces) ahead of IPv4, which otherwise burn the
-/// entire probe timeout before IPv4 is even attempted.
-fn sort_connect_addrs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
-    let mut ranked: Vec<(u8, usize, SocketAddr)> = addrs
-        .into_iter()
-        .enumerate()
-        .map(|(idx, addr)| {
-            let bucket = match addr {
-                SocketAddr::V4(_) => 0,
-                SocketAddr::V6(v6) if !is_ipv6_link_local(v6.ip()) => 1,
-                SocketAddr::V6(_) => 2,
-            };
-            (bucket, idx, addr)
-        })
-        .collect();
-    ranked.sort_by_key(|(bucket, idx, _)| (*bucket, *idx));
-    let mut out = Vec::with_capacity(ranked.len());
-    for (_, _, addr) in ranked {
-        if !out.contains(&addr) {
-            out.push(addr);
-        }
-    }
-    out
-}
-
-fn is_local_network_block_io(host: &str, err: &std::io::Error) -> bool {
-    if !is_lan_host(host) {
-        return false;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if err.raw_os_error() == Some(65) {
-            return true;
-        }
-    }
-    err.kind() == ErrorKind::PermissionDenied
-}
-
-fn format_lan_connect_error(host: &str, connect_addr: &str, err: &std::io::Error) -> String {
-    if is_local_network_block_io(host, err) {
-        LOCAL_NETWORK_PERMISSION_MSG.to_string()
-    } else {
-        format!("Could not connect to {connect_addr}: {err}")
-    }
-}
-
-async fn connect_lan_tcp(
-    host: &str,
-    port: u16,
-    total_timeout: Duration,
-) -> Result<TcpStream, String> {
-    let connect_addr = format_host_port(host, port);
-    let deadline = Instant::now() + total_timeout;
-
-    let addrs = if let Ok(ip) = host.parse::<IpAddr>() {
-        vec![SocketAddr::new(ip, port)]
-    } else {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(format!("Timed out resolving {connect_addr}"));
-        }
-        let resolved: Vec<SocketAddr> =
-            timeout(remaining, tokio::net::lookup_host((host, port)))
-                .await
-                .map_err(|_| format!("Timed out resolving {connect_addr}"))?
-                .map_err(|e| format_lan_connect_error(host, &connect_addr, &e))?
-                .collect();
-        sort_connect_addrs(resolved)
-    };
-
-    if addrs.is_empty() {
-        return Err(format!("Could not resolve host '{host}'"));
-    }
-
-    let mut local_net_blocked = false;
-    let mut last_err: Option<std::io::Error> = None;
-
-    for (idx, addr) in addrs.iter().enumerate() {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        let has_more = idx + 1 < addrs.len();
-        let attempt_budget = if has_more {
-            remaining.min(Duration::from_millis(1_200))
-        } else {
-            remaining
-        };
-        match timeout(attempt_budget, TcpStream::connect(*addr)).await {
-            Ok(Ok(stream)) => {
-                let _ = stream.set_nodelay(true);
-                return Ok(stream);
-            }
-            Ok(Err(err)) => {
-                if is_local_network_block_io(host, &err) {
-                    local_net_blocked = true;
-                }
-                last_err = Some(err);
-            }
-            Err(_) => {}
-        }
-    }
-
-    if local_net_blocked {
-        return Err(LOCAL_NETWORK_PERMISSION_MSG.to_string());
-    }
-    if let Some(err) = last_err {
-        return Err(format_lan_connect_error(host, &connect_addr, &err));
-    }
-    Err(format!("Timed out connecting to {connect_addr}"))
-}
-
 async fn send_http_once(
     target: &ParsedCastTarget,
     use_https: bool,
@@ -433,15 +190,17 @@ async fn send_http_once(
     body: Vec<u8>,
     req_timeout: Duration,
 ) -> Result<(StatusCode, Vec<u8>), String> {
-    let connect_addr = format_host_port(&target.host, target.port);
-    let connect_budget = req_timeout.min(HTTP_CONNECT_TIMEOUT);
-    let tcp = connect_lan_tcp(&target.host, target.port, connect_budget).await?;
+    if use_https && !is_lan_host(&target.host) {
+        return Err("HTTPS self-signed casting is restricted to local network devices.".to_string());
+    }
+    let proto_label = if use_https { "HTTPS" } else { "HTTP" };
+    let scheme = if use_https { "https" } else { "http" };
+    let url = format!(
+        "{scheme}://{}{path}",
+        format_host_port(&target.host, target.port)
+    );
 
-    let mut req_builder = Request::builder()
-        .method(method)
-        .uri(path)
-        .header("host", &connect_addr)
-        .header("connection", "close");
+    let mut req_builder = Request::builder().method(method).uri(&url);
     for (k, v) in headers {
         req_builder = req_builder.header(*k, *v);
     }
@@ -449,22 +208,27 @@ async fn send_http_once(
         .body(Full::new(Bytes::from(body)))
         .map_err(|e| format!("Failed to build HTTP request: {e}"))?;
 
-    if use_https {
-        if !is_lan_host(&target.host) {
-            return Err("HTTPS self-signed casting is restricted to local network devices.".to_string());
-        }
-        let connector = build_lan_tls_connector()?;
-        let server_name = ServerName::try_from(target.host.clone())
-            .map_err(|_| format!("Invalid TLS host '{}'", target.host))?;
-        let tls_stream = timeout(connect_budget, connector.connect(server_name, tcp))
-            .await
-            .map_err(|_| format!("TLS handshake timed out with {connect_addr}"))?
-            .map_err(|e| format!("TLS handshake failed with {connect_addr}: {e}"))?;
+    let resp = timeout(req_timeout, OutboundClient::shared_lan().request(req))
+        .await
+        .map_err(|_| "Request timed out".to_string())?
+        .map_err(|e| {
+            if e.is_connect {
+                e.message
+            } else {
+                format!("{proto_label} request failed: {}", e.message)
+            }
+        })?;
 
-        execute_http1_request(TokioIo::new(tls_stream), req, req_timeout, "HTTPS").await
-    } else {
-        execute_http1_request(TokioIo::new(tcp), req, req_timeout, "HTTP").await
-    }
+    let status = resp.status();
+    let bytes = collect_limited_body(resp.into_body(), MAX_HTTP_RESPONSE_BYTES, req_timeout)
+        .await
+        .map_err(|err| match err {
+            BodyReadError::TimedOut => "Response body timed out".to_string(),
+            BodyReadError::TooLarge | BodyReadError::Transport(_) => {
+                format!("Failed to read {proto_label} response: {err}")
+            }
+        })?;
+    Ok((status, bytes.to_vec()))
 }
 
 async fn send_http(
@@ -507,6 +271,9 @@ async fn listen_for_receiver_stop(
     auth_pin: Option<String>,
     mut stop_rx: watch::Receiver<bool>,
 ) -> bool {
+    if target.https && !is_lan_host(&target.host) {
+        return false;
+    }
     let query = if let Some(ref tok) = auth_token {
         format!("/api/cast/events?token={tok}")
     } else if let Some(ref pin) = auth_pin {
@@ -514,16 +281,11 @@ async fn listen_for_receiver_stop(
     } else {
         "/api/cast/events".to_string()
     };
-
-    let connect_addr = format_host_port(&target.host, target.port);
-    let Ok(tcp) = connect_lan_tcp(&target.host, target.port, HTTP_CONNECT_TIMEOUT).await else {
-        return false;
-    };
+    let url = format!("{}{query}", target.base_url);
 
     let mut req_builder = Request::builder()
         .method(Method::GET)
-        .uri(&query)
-        .header("host", &connect_addr)
+        .uri(&url)
         .header("accept", "text/event-stream");
     if let Some(ref tok) = auth_token {
         req_builder = req_builder.header("x-cast-token", tok.as_str());
@@ -535,48 +297,10 @@ async fn listen_for_receiver_stop(
         return false;
     };
 
-    if target.https && is_lan_host(&target.host) {
-        let Ok(connector) = build_lan_tls_connector() else {
-            return false;
-        };
-        let Ok(server_name) = ServerName::try_from(target.host.clone()) else {
-            return false;
-        };
-        let Ok(Ok(tls_stream)) =
-            timeout(HTTP_CONNECT_TIMEOUT, connector.connect(server_name, tcp)).await
-        else {
-            return false;
-        };
-        let Ok((mut sender, conn)) = http1::handshake(TokioIo::new(tls_stream)).await else {
-            return false;
-        };
-        let conn_task = tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        let stopped = read_sse_until_stop(&mut sender, req, &mut stop_rx).await;
-        conn_task.abort();
-        stopped
-    } else {
-        let Ok((mut sender, conn)) = http1::handshake(TokioIo::new(tcp)).await else {
-            return false;
-        };
-        let conn_task = tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        let stopped = read_sse_until_stop(&mut sender, req, &mut stop_rx).await;
-        conn_task.abort();
-        stopped
-    }
-}
-
-async fn read_sse_until_stop(
-    sender: &mut http1::SendRequest<Full<Bytes>>,
-    req: Request<Full<Bytes>>,
-    stop_rx: &mut watch::Receiver<bool>,
-) -> bool {
+    let client = OutboundClient::shared_lan();
     let resp = tokio::select! {
         _ = stop_rx.changed() => return false,
-        res = timeout(HTTP_REQUEST_TIMEOUT, sender.send_request(req)) => match res {
+        res = timeout(HTTP_REQUEST_TIMEOUT, client.request(req)) => match res {
             Ok(Ok(r)) => r,
             _ => return false,
         },
@@ -1002,7 +726,12 @@ impl Drop for TempFileGuard {
     }
 }
 
-type FrameCapturer = Arc<dyn Fn() -> Result<Vec<u8>, String> + Send + Sync>;
+type Frame = Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send>>;
+type FrameCapturer = Arc<dyn Fn() -> Frame + Send + Sync>;
+
+/// Longest one screen grab may take before the cast stops with an error.
+#[cfg(target_os = "macos")]
+const CAPTURE_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn default_screen_capturer(source: &str) -> FrameCapturer {
     let _mode = source.to_string();
@@ -1012,37 +741,45 @@ fn default_screen_capturer(source: &str) -> FrameCapturer {
     ));
     let guard = Arc::new(TempFileGuard(tmp_path.clone()));
     Arc::new(move || {
-        let _keep_guard = Arc::clone(&guard);
-        #[cfg(target_os = "macos")]
-        {
-            let status = std::process::Command::new("/usr/sbin/screencapture")
-                .args(["-x", "-t", "jpg", "-C"])
-                .arg(&tmp_path)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map_err(|e| format!("Failed to run screencapture: {e}"))?;
-            if !status.success() {
-                return Err(
-                    "Screen capture failed — grant Screen Recording permission in System Settings."
-                        .to_string(),
-                );
-            }
-            let raw = std::fs::read(&tmp_path)
-                .map_err(|e| format!("Failed to read captured screen frame: {e}"))?;
-            if raw.is_empty() {
-                return Err("Captured screen frame was empty.".to_string());
-            }
-            tutor::normalize_image_to_jpeg(&raw, MAX_FRAME_DIM)
-                .map_err(|e| format!("Failed to normalize screen frame: {e}"))
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = &tmp_path;
-            Err("Screen casting from this device requires macOS.".to_string())
-        }
+        let guard = Arc::clone(&guard);
+        Box::pin(capture_screen(guard))
     })
+}
+
+#[cfg(target_os = "macos")]
+async fn capture_screen(file: Arc<TempFileGuard>) -> Result<Vec<u8>, String> {
+    let mut command = tokio::process::Command::new("/usr/sbin/screencapture");
+    command
+        .args(["-x", "-t", "jpg", "-C"])
+        .arg(&file.0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let status = crate::cli_sandbox::status_within(command, CAPTURE_TIMEOUT)
+        .await
+        .map_err(|e| format!("Failed to run screencapture: {e}"))?;
+    if !status.success() {
+        return Err(
+            "Screen capture failed — grant Screen Recording permission in System Settings."
+                .to_string(),
+        );
+    }
+    tokio::task::spawn_blocking(move || {
+        let raw = std::fs::read(&file.0)
+            .map_err(|e| format!("Failed to read captured screen frame: {e}"))?;
+        if raw.is_empty() {
+            return Err("Captured screen frame was empty.".to_string());
+        }
+        tutor::normalize_image_to_jpeg(&raw, MAX_FRAME_DIM)
+            .map_err(|e| format!("Failed to normalize screen frame: {e}"))
+    })
+    .await
+    .map_err(|e| format!("Failed to normalize screen frame: {e}"))?
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn capture_screen(_file: Arc<TempFileGuard>) -> Result<Vec<u8>, String> {
+    Err("Screen casting from this device requires macOS.".to_string())
 }
 
 struct ActiveSender {
@@ -1577,15 +1314,15 @@ async fn run_send_loop(
         let captured = tokio::select! {
             _ = stop_rx.changed() => break,
             _ = sse_stop_rx.changed() => { remote_stopped = true; break; }
-            res = tokio::task::spawn_blocking(move || cap()) => res,
+            res = cap() => res,
         };
         let jpeg_bytes = match captured {
-            Ok(Ok(bytes)) if !bytes.is_empty() => bytes,
-            Ok(Err(err)) => {
+            Ok(bytes) if !bytes.is_empty() => bytes,
+            Err(err) => {
                 final_error = Some(err);
                 break;
             }
-            Ok(Ok(_)) => {
+            Ok(_) => {
                 // Empty capture: retry on next tick.
                 tokio::select! {
                     _ = stop_rx.changed() => break,
@@ -1593,7 +1330,6 @@ async fn run_send_loop(
                     _ = tokio::time::sleep(IDLE_FRAME_INTERVAL) => continue,
                 }
             }
-            Err(_) => break,
         };
 
         let hash: [u8; 32] = Sha256::digest(&jpeg_bytes).into();
@@ -1825,7 +1561,7 @@ mod tests {
         let cap_count = Arc::clone(&captures);
         let capturer: FrameCapturer = Arc::new(move || {
             cap_count.fetch_add(1, Ordering::SeqCst);
-            Ok(minimal_jpeg_with_tag(1))
+            Box::pin(async { Ok(minimal_jpeg_with_tag(1)) })
         });
 
         // 1. Non-401 error (500) during no-PIN verify must fail closed and never start sending.
@@ -1919,13 +1655,23 @@ Lookup Didactum Sephira._didactum-cast._tcp.local
         assert_eq!(peer.name, "Didactum Lab");
         assert_eq!(peer.port, port);
 
+        // HTTPS LAN transport via shared OutboundClient::shared_lan() completes TLS on same port.
+        let https_target = parse_cast_target(&format!("https://127.0.0.1:{port}")).expect("https target");
+        let (https_status, https_body) =
+            send_http(&https_target, Method::GET, "/api/cast/info", &[], Vec::new(), PROBE_TIMEOUT)
+                .await
+                .expect("HTTPS LAN info");
+        assert_eq!(https_status, StatusCode::OK);
+        let https_info: Value = serde_json::from_slice(&https_body).expect("https info json");
+        assert_eq!(https_info["displayName"], "Didactum Lab");
+
         let (tx_ev, _tx_rx) = broadcast::channel(64);
         let sender = CastSender::new(tx_ev);
         let counter = Arc::new(AtomicUsize::new(0));
         let counter_cb = Arc::clone(&counter);
         let capturer: FrameCapturer = Arc::new(move || {
             let n = counter_cb.fetch_add(1, Ordering::SeqCst) as u8;
-            Ok(minimal_jpeg_with_tag(n))
+            Box::pin(async move { Ok(minimal_jpeg_with_tag(n)) })
         });
 
         // 1. Calling start without PIN returns clean needsPin: true (not sending).
@@ -2045,7 +1791,7 @@ Lookup Didactum Sephira._didactum-cast._tcp.local
             let non_lan = format_lan_connect_error("example.com", "example.com:7788", &err);
             assert!(!non_lan.contains("Local Network"), "non-LAN error must not claim Local Network block");
         }
-        let denied = std::io::Error::new(ErrorKind::PermissionDenied, "permission denied");
+        let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied");
         let msg = format_lan_connect_error(&lan_ip, &lan_addr, &denied);
         assert!(msg.contains("Local Network"), "expected Local Network guidance, got: {msg}");
     }

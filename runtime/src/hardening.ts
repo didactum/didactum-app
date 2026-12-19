@@ -1,21 +1,25 @@
 import { BRAND } from './brand.generated.js';
 
+const BAD_SCHEME = /^(javascript|data|blob):/;
+const EXTERNAL_SCHEME = /^(mailto|tel|sms):/;
+
 export function installSandboxHardening(
   openUrl: (url: string) => void,
   reportFault: (message: string) => void,
 ): () => void {
+  const hasDoc = typeof document !== 'undefined';
+  const hasWin = typeof window !== 'undefined';
+
   // 1. Force no-referrer meta
-  if (typeof document !== 'undefined') {
+  if (hasDoc) {
     try {
       let meta = document.querySelector('meta[name="referrer"]');
       if (!meta) {
         meta = document.createElement('meta');
         meta.setAttribute('name', 'referrer');
-        meta.setAttribute('content', 'no-referrer');
         (document.head || document.documentElement).appendChild(meta);
-      } else {
-        meta.setAttribute('content', 'no-referrer');
       }
+      meta.setAttribute('content', 'no-referrer');
     } catch {
       // Ignore
     }
@@ -23,70 +27,43 @@ export function installSandboxHardening(
 
   // 2. Click interceptor for links
   function handleClick(e: MouseEvent): void {
-    const target = e.target as Element;
-    if (!target || typeof target.closest !== 'function') return;
-
-    const anchor = target.closest('a');
+    const anchor = (e.target as Element | null)?.closest?.('a');
     if (!anchor) return;
-
-    if (anchor.hasAttribute('ping')) {
-      anchor.removeAttribute('ping');
-    }
+    anchor.removeAttribute('ping');
 
     const href = anchor.getAttribute('href');
     if (!href) return;
 
     const lower = href.trim().toLowerCase();
-    if (lower.startsWith('javascript:') || lower.startsWith('data:') || lower.startsWith('blob:')) {
+    if (BAD_SCHEME.test(lower)) {
       e.preventDefault();
       e.stopPropagation();
       return;
     }
-
-    if (lower.startsWith('mailto:') || lower.startsWith('tel:') || lower.startsWith('sms:')) {
+    if (EXTERNAL_SCHEME.test(lower)) {
       e.preventDefault();
       e.stopPropagation();
       openUrl(href);
       return;
     }
-
-    if (lower.startsWith('http://') || lower.startsWith('https://') || lower.startsWith('//')) {
+    if (/^(https?:)?\/\//.test(lower)) {
       anchor.setAttribute('target', '_blank');
-      const currentRel = (anchor.getAttribute('rel') || '').toLowerCase();
-      const parts = new Set(currentRel.split(/\s+/).filter(Boolean));
+      const parts = new Set((anchor.getAttribute('rel') || '').toLowerCase().split(/\s+/).filter(Boolean));
       parts.add('noopener');
       parts.add('noreferrer');
-      anchor.setAttribute('rel', Array.from(parts).join(' '));
-    }
-  }
-
-  if (typeof document !== 'undefined') {
-    try {
-      document.addEventListener('click', handleClick, true);
-    } catch {
-      // Ignore
+      anchor.setAttribute('rel', [...parts].join(' '));
     }
   }
 
   // 3. Patch window.open
-  if (typeof window !== 'undefined') {
+  if (hasWin) {
     try {
       window.open = function (url?: string | URL): Window | null {
         if (!url) return null;
         const urlStr = typeof url === 'string' ? url : url.toString();
         const lower = urlStr.trim().toLowerCase();
-        if (lower.startsWith('javascript:') || lower.startsWith('data:') || lower.startsWith('blob:')) {
-          return null;
-        }
-        if (
-          lower.startsWith('http://') ||
-          lower.startsWith('https://') ||
-          lower.startsWith('mailto:') ||
-          lower.startsWith('tel:') ||
-          lower.startsWith('sms:')
-        ) {
+        if (!BAD_SCHEME.test(lower) && (EXTERNAL_SCHEME.test(lower) || /^https?:/.test(lower))) {
           openUrl(urlStr);
-          return null;
         }
         return null;
       } as any;
@@ -97,47 +74,27 @@ export function installSandboxHardening(
 
   // 4. Fault reporting (up to 3 faults <= 300 chars)
   let faultCount = 0;
-  const MAX_FAULTS = 3;
-
-  function handleError(event: ErrorEvent): void {
-    if (faultCount >= MAX_FAULTS) return;
-    faultCount++;
-    const text = event.message || String(event.error || 'Error');
-    reportFault(text.slice(0, 300));
-  }
-
-  function handleRejection(event: PromiseRejectionEvent): void {
-    if (faultCount >= MAX_FAULTS) return;
-    faultCount++;
-    const reason = event.reason;
-    const text = reason?.message || String(reason || 'Unhandled rejection');
-    reportFault(text.slice(0, 300));
-  }
-
-  if (typeof window !== 'undefined') {
-    try {
-      window.addEventListener('error', handleError);
-      window.addEventListener('unhandledrejection', handleRejection);
-    } catch {
-      // Ignore
+  const report = (text: unknown) => {
+    if (faultCount < 3) {
+      faultCount++;
+      reportFault(String(text || 'Error').slice(0, 300));
     }
-  }
+  };
+  const handleError = (e: ErrorEvent) => report(e.message || e.error);
+  const handleRejection = (e: PromiseRejectionEvent) =>
+    report(e.reason?.message || e.reason || 'Unhandled rejection');
+
+  if (hasDoc) try { document.addEventListener('click', handleClick, true); } catch {}
+  if (hasWin) try {
+    window.addEventListener('error', handleError);
+    window.addEventListener('unhandledrejection', handleRejection);
+  } catch {}
 
   return function cleanup() {
-    if (typeof document !== 'undefined') {
-      try {
-        document.removeEventListener('click', handleClick, true);
-      } catch {
-        // Ignore
-      }
-    }
-    if (typeof window !== 'undefined') {
-      try {
-        window.removeEventListener('error', handleError);
-        window.removeEventListener('unhandledrejection', handleRejection);
-      } catch {
-        // Ignore
-      }
-    }
+    if (hasDoc) try { document.removeEventListener('click', handleClick, true); } catch {}
+    if (hasWin) try {
+      window.removeEventListener('error', handleError);
+      window.removeEventListener('unhandledrejection', handleRejection);
+    } catch {}
   };
 }

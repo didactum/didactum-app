@@ -357,7 +357,7 @@ describe('SensoryPresence UI', () => {
     expect(root.querySelector('.cast-presence-pill')).toBeNull();
   });
 
-  it('renders localized ChatPane labels for create_slideshow, load_skill, and save_learner_profile', async () => {
+  it('renders localized ChatPane labels for create_slideshow and save_learner_profile while suppressing load_skill', async () => {
     const stubChat: Chat = {
       conversations: [],
       activeId: 'conv-1',
@@ -370,6 +370,7 @@ describe('SensoryPresence UI', () => {
           { id: 't1', name: 'create_slideshow', summary: '', running: true, ok: true, explainerId: null },
           { id: 't2', name: 'load_skill', summary: '', running: true, ok: true, explainerId: null },
           { id: 't3', name: 'save_learner_profile', summary: '', running: true, ok: true, explainerId: null },
+          { id: 't4', name: 'inspect_attachment', summary: '', running: true, ok: true, explainerId: null },
         ],
         error: null,
       },
@@ -397,6 +398,7 @@ describe('SensoryPresence UI', () => {
       stop: async () => {},
       handleEvent: () => null,
       refresh: async () => {},
+      resync: async () => {},
       refreshConversations: async () => {},
     };
 
@@ -418,10 +420,11 @@ describe('SensoryPresence UI', () => {
 
     const pills = [...root.querySelectorAll('.tool-pill')].map((el) => el.textContent ?? '');
     expect(pills).toContain('Building a slide deck…');
-    expect(pills).toContain('Loading a teaching skill…');
+    expect(pills).not.toContain('Loading a teaching skill…');
     expect(pills).toContain('Saving your learning profile…');
-    expect(pills.join(' ')).not.toContain('Running create_slideshow');
-    expect(pills.join(' ')).not.toContain('Running load_skill');
+    expect(pills).toContain('Reading your file…');
+    expect(pills).toHaveLength(3);
+    expect(pills.join(' ')).not.toContain('_');
   });
 
   it('replays a clicked moment screenshot in CastStage and fires 1-tap Ask Tutor about this moment', async () => {
@@ -517,6 +520,8 @@ describe('SensoryPresence UI', () => {
         ),
     );
     await settle();
+
+    await act(() => void root.querySelector<HTMLButtonElement>('.cast-sight-toggle')!.click());
 
     // Session arc brief & voice transcript are visible.
     expect(root.textContent).toContain('Watched 2 steps · Caught up');

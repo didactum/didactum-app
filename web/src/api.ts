@@ -60,7 +60,7 @@ function toApiError(raw: unknown, fallback: string): ApiError {
 export async function call<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
   if (isTauri()) {
     try {
-      return await invoke<T>(cmd, args);
+      return await invoke<T>('didactum_invoke', { cmd, args });
     } catch (error) {
       throw toApiError(error, `${cmd} failed`);
     }
@@ -217,11 +217,13 @@ export const EVENTS = {
   castSightUpdate: `${BRAND.MSG_PREFIX}cast-sight-update`,
   deckCommand: `${BRAND.MSG_PREFIX}deck-command`,
   phoneDropAttached: `${BRAND.MSG_PREFIX}phone-drop-attached`,
+  resync: `${BRAND.MSG_PREFIX}resync`,
 } as const;
 
-/** A native menu pick (`{ action: 'kiosk_toggle' }`) forwarded by the desktop shell. */
+/** A native menu pick (`{ action: 'kiosk_toggle' }`) forwarded by the desktop shell; a Dock menu pick may name a lesson. */
 export interface MenuEvent {
   action: string;
+  explainerId?: string;
 }
 
 export interface EventHandlers {
@@ -283,6 +285,7 @@ export function subscribeEvents(handlers: EventHandlers): () => void {
     [EVENTS.castSightUpdate, handlers.castSightUpdate],
     [EVENTS.deckCommand, handlers.deckCommand],
     [EVENTS.phoneDropAttached, handlers.phoneDropAttached],
+    [EVENTS.resync, handlers.reconnected && (() => handlers.reconnected?.())],
   ];
 
   if (isTauri()) {

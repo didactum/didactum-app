@@ -6,9 +6,7 @@ use std::time::Duration;
 use http::{header, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::client::legacy::Client;
-use hyper_util::rt::TokioExecutor;
+use omlx::http::OutboundClient;
 use protocol::constants::omlx_defaults;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -75,9 +73,11 @@ pub struct StreamTimeouts {
 impl Default for StreamTimeouts {
     fn default() -> Self {
         Self {
-            first_byte: Duration::from_secs(600),
-            idle: Duration::from_secs(300),
-            stall: Duration::from_secs(1800),
+            first_byte: Duration::from_secs(90),
+            idle: Duration::from_secs(60),
+            // A tool call is buffered behind keepalives while it is written, so a long
+            // lesson needs minutes without a frame of output.
+            stall: Duration::from_secs(600),
         }
     }
 }
@@ -438,11 +438,32 @@ pub fn to_canonical_json_string(value: &Value) -> Result<String, TutorError> {
 
 const HTTP_STATUS_PREFIX: &str = "oMLX returned HTTP ";
 const ERROR_BODY_READ_TIMEOUT: Duration = Duration::from_secs(5);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_STREAM_ERROR_CHARS: usize = 500;
+/// The one timeout that is not silence: keepalives arrived, output did not.
+const STREAM_READ_ERROR: &str = "SSE stream read error";
+const ENDED_EARLY: &str = "stream ended early";
+const NO_PROGRESS: &str = "the model made no progress";
 
 fn timed_out(what: &str, after: Duration) -> TutorError {
     TutorError::Timeout(format!("{what} for {} s", after.as_secs()))
+}
+
+/// How many times a request that failed this way, before showing anything, is worth sending
+/// again. `0` for failures that would only repeat.
+pub(crate) fn resend_limit(err: &TutorError) -> usize {
+    match err {
+        // Never reached the server, or the connection dropped under the reply.
+        TutorError::Http(m) if m.starts_with("request to ") || m.starts_with(STREAM_READ_ERROR) => 4,
+        TutorError::Protocol(m) if m == ENDED_EARLY => 4,
+        // A wedged server has already cost the learner the full wait: try it once more.
+        TutorError::Timeout(m) if !m.starts_with(NO_PROGRESS) => 1,
+        _ => match http_status_of(err) {
+            Some(500 | 502 | 503 | 504) => 4,
+            // Out of memory: once, after making room.
+            Some(507) => 1,
+            _ => 0,
+        },
+    }
 }
 
 /// The status oMLX answered with, when `err` is a non-200 answer (not a transport failure).
@@ -461,20 +482,27 @@ pub fn http_status_of(err: &TutorError) -> Option<u16> {
 #[derive(Clone)]
 pub struct InklingClient {
     config: InklingClientConfig,
-    http: Client<HttpConnector, Full<Bytes>>,
+    http: OutboundClient,
 }
 
 impl InklingClient {
     pub fn new(config: InklingClientConfig) -> Self {
-        let mut connector = HttpConnector::new();
-        connector.set_nodelay(true);
-        connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
-        let http = Client::builder(TokioExecutor::new()).build(connector);
-        Self { config, http }
+        Self {
+            config,
+            http: OutboundClient::shared(),
+        }
     }
 
     pub fn config(&self) -> &InklingClientConfig {
         &self.config
+    }
+
+    /// The same client aimed at a server that came back on a new port or key.
+    pub fn with_endpoint(&self, base_url: String, api_key: String) -> Self {
+        let mut client = self.clone();
+        client.config.base_url = base_url;
+        client.config.api_key = api_key;
+        client
     }
 
     /// The same endpoint and connection pool with the thinking pass switched off.
@@ -616,7 +644,7 @@ impl InklingClient {
                 () = cancel.cancelled() => return Err(TutorError::Cancelled),
                 () = tokio::time::sleep_until(quiet_at.min(stall_at)) => {
                     return Err(if stall_at < quiet_at {
-                        timed_out("the model made no progress", timeouts.stall)
+                        timed_out(NO_PROGRESS, timeouts.stall)
                     } else {
                         timed_out(what, quiet)
                     });
@@ -629,7 +657,7 @@ impl InklingClient {
             };
 
             let frame =
-                frame_res.map_err(|e| TutorError::Http(format!("SSE stream read error: {e}")))?;
+                frame_res.map_err(|e| TutorError::Http(format!("{STREAM_READ_ERROR}: {e}")))?;
 
             if let Some(chunk) = frame.data_ref() {
                 line_buf.extend_from_slice(chunk);
@@ -666,7 +694,7 @@ impl InklingClient {
             done = acc.feed_sse_line(&line, &mut on_delta)?;
         }
         if !done && acc.finish_reason.is_none() {
-            return Err(TutorError::Protocol("stream ended early".to_string()));
+            return Err(TutorError::Protocol(ENDED_EARLY.to_string()));
         }
 
         acc.flush(&mut on_delta);
@@ -754,11 +782,12 @@ impl ThinkSplitter {
     }
 }
 
-/// Length of the longest suffix of `buf` that is a proper prefix of `tag`.
-fn partial_tag_suffix(buf: &str, tag: &str) -> usize {
+/// Length of the longest suffix of `text` that is a proper prefix of `tag`, on a char boundary:
+/// the bytes a streaming splitter holds back until the next chunk shows whether a tag is opening.
+pub(crate) fn partial_tag_suffix(text: &str, tag: &str) -> usize {
     (1..tag.len())
         .rev()
-        .find(|&n| n <= buf.len() && buf.is_char_boundary(buf.len() - n) && buf.ends_with(&tag[..n]))
+        .find(|&n| n <= text.len() && text.is_char_boundary(text.len() - n) && text.ends_with(&tag[..n]))
         .unwrap_or(0)
 }
 
@@ -1390,5 +1419,43 @@ mod tests {
             matches!(proto_err, TutorError::Protocol(ref m) if m.contains("malformed SSE JSON chunk")),
             "{proto_err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn stream_chat_completion_initiates_tls_handshake_for_https_endpoints() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 64];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let _ = tx.send(buf[..n].to_vec());
+        });
+
+        let client = InklingClient::new(InklingClientConfig::new(
+            format!("https://{addr}/v1"),
+            "k",
+            "m",
+        ));
+        let err = client
+            .stream_chat_completion(
+                &[ChatCompletionMessage::user_text("hi")],
+                &[],
+                &CancelToken::new(),
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+
+        let wire = rx.await.unwrap();
+        assert!(
+            wire.len() >= 2 && wire[0] == 0x16 && wire[1] == 0x03,
+            "expected TLS ClientHello (0x16 0x03), got {wire:?}"
+        );
+        assert_eq!(resend_limit(&err), 4, "expected retryable Http error: {err:?}");
     }
 }

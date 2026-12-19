@@ -46,6 +46,49 @@
   font-variant-numeric: tabular-nums;
 }
 
+.unit-launch {
+  margin: 0 0 14px;
+}
+
+.unit-launch summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  font-size: 13px;
+  color: var(--ink-muted);
+  cursor: pointer;
+  list-style: none;
+}
+
+.unit-launch summary::-webkit-details-marker {
+  display: none;
+}
+
+.unit-launch[open] summary .icon {
+  transform: rotate(90deg);
+}
+
+/* The exam screen lists its units bare; the Library folds them under a summary. */
+ul.unit-launch,
+.unit-launch ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0;
+  list-style-type: none;
+}
+
+.unit-launch ul {
+  max-height: 160px;
+  margin: 4px 0 0;
+  overflow-y: auto;
+}
+
+.node-uncovered .node-body {
+  stroke-dasharray: 4 4;
+}
+
 .pulse-link {
   color: inherit;
   text-align: start;
@@ -73,6 +116,42 @@
   flex-wrap: wrap;
   justify-content: space-between;
   gap: 8px;
+}
+
+.filter-bar select {
+  width: auto;
+  max-width: 100%;
+}
+
+.card-companions {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 8px 0 0;
+  border-top: 1px solid var(--line);
+  list-style: none;
+}
+
+.card-companions li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.card-companions .button {
+  min-width: 0;
+}
+
+.card-companions .button span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Without a topic pill the pin and ring keep to the card's end. */
+.card-top > .card-pin-btn:first-child {
+  margin-inline-start: auto;
 }
 
 .card-grid {
@@ -182,14 +261,44 @@
   margin-top: auto;
 }
 
-.card-when {
+.card-meta {
   margin-inline-start: auto;
+  text-align: end;
   font-size: 11.5px;
   color: var(--ink-muted);
 }
 
 .skeleton {
   animation: breathe 0.9s ease-in-out infinite alternate;
+}
+
+.sources-shelf {
+  margin-top: 22px;
+}
+
+.sources-shelf-title {
+  margin: 0 0 10px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.source-app-pill,
+.source-app-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--ink);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.source-card-icon {
+  margin-inline-start: auto;
+  color: var(--ink-muted);
 }
 
 /* ---- review ---- */
@@ -205,15 +314,35 @@
 
 .review-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 14px;
+  gap: 10px 14px;
+}
+
+.review-heading {
+  min-width: 0;
+}
+
+.review-scope {
+  margin-top: 2px;
+  font-size: 13px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 34ch;
 }
 
 .review-head .progress {
   flex: 1;
+  min-width: 100px;
 }
 
-.review-head .button {
+.review-head-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
   margin-inline-start: auto;
 }
 
@@ -364,6 +493,149 @@
   overflow-wrap: anywhere;
 }
 
+.trap-concept {
+  text-align: center;
+  font: 22px/1.4 var(--font-display);
+}
+
+.trap-ask,
+.trap-verdict {
+  text-align: center;
+  color: var(--ink-muted);
+  font-size: 13px;
+}
+
+.trap-verdict {
+  min-height: 20px;
+}
+
+.trap-options {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.trap-option {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 12px 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: var(--card);
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.trap-option:hover:not(:disabled) {
+  background: var(--card-hover);
+  border-color: var(--accent);
+}
+
+.trap-option.is-right {
+  border-color: var(--good);
+  color: var(--good);
+}
+
+.trap-option.is-wrong {
+  border-color: var(--bad);
+  color: var(--bad);
+}
+
+.trap-option.is-picked {
+  border-color: var(--accent);
+  background: var(--card-hover);
+}
+
+/* One 44px target per question; filled means answered, the ring marks where you are. */
+.exam-dots {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.exam-dot {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+}
+
+.exam-dot span {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border: 1px solid var(--line-strong);
+  border-radius: 50%;
+  color: var(--ink-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.exam-dot.is-answered span {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--panel);
+}
+
+.exam-dot[aria-current='step'] span {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.exam-result {
+  align-content: start;
+}
+
+.exam-result .rating-bar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+.exam-result h2 {
+  text-align: center;
+  font-size: 30px;
+}
+
+.exam-topics,
+.exam-misses {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.exam-topics li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+}
+
+.exam-misses li {
+  padding: 12px 0;
+  border-top: 1px solid var(--line-strong);
+  overflow-wrap: anywhere;
+}
+
+.exam-picked {
+  color: var(--ink-muted);
+  font-size: 13px;
+}
+
 .celebrate {
   flex: 1;
   display: grid;
@@ -380,6 +652,8 @@
 }
 
 .celebrate .row {
+  flex-wrap: wrap;
+  justify-content: center;
   margin-top: 10px;
 }
 
@@ -591,7 +865,7 @@ dialog::backdrop {
   padding: 2px 8px;
   border-radius: 5px;
   border: 1px solid var(--line-strong);
-  font: 11.5px var(--mono);
+  font-size: 12px;
   color: var(--ink-muted);
 }
 
@@ -843,12 +1117,6 @@ dialog::backdrop {
   flex: none;
 }
 
-@container (max-width: 520px) {
-  .filter-bar .segmented button {
-    padding-inline: 8px;
-  }
-}
-
 /* ---- kiosk dialog and shared form pieces ---- */
 
 .panel-dialog {
@@ -986,42 +1254,6 @@ dialog::backdrop {
 .profile-form {
   display: grid;
   gap: 12px;
-}
-
-.bracket-preview {
-  padding: 12px 14px;
-  border-radius: var(--radius);
-  background: var(--card);
-}
-
-.bracket-preview dl {
-  display: grid;
-  gap: 6px;
-}
-
-.bracket-preview dl > div {
-  display: grid;
-  grid-template-columns: 9.5em minmax(0, 1fr);
-  gap: 10px;
-}
-
-.bracket-preview dt {
-  font-size: 12px;
-  color: var(--ink-muted);
-}
-
-.bracket-preview dd {
-  overflow-wrap: anywhere;
-}
-
-.bracket-preview dd.blank {
-  color: var(--ink-muted);
-}
-
-.bracket {
-  color: var(--accent);
-  font-weight: 700;
-  padding-inline: 2px;
 }
 
 /* ---- local AI: updates ---- */
@@ -1317,4 +1549,176 @@ dialog::backdrop {
 
 .deck-meta {
   flex-wrap: wrap;
+}
+
+.graph-selection {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 8px 24px;
+  color: var(--ink-muted);
+}
+
+/* ---- skins on cards and review ---- */
+
+:root[data-skin='modern'] .library {
+  padding-block: 24px 32px;
+  padding-inline: 24px 28px;
+}
+
+:root[data-skin='modern'] .card {
+  gap: 10px;
+}
+
+:root[data-skin='modern'] .deck {
+  gap: 20px;
+  padding-top: 32px;
+}
+
+:root[data-skin='modern'] .rating-bar {
+  gap: 12px;
+}
+
+/* Minimalist: a ruled list of cards, a flashcard with no frame. */
+:root[data-skin='minimalist'] .card {
+  gap: 6px;
+  padding-inline: 2px;
+  background: transparent;
+}
+
+:root[data-skin='minimalist'] .card:not(.skeleton):hover {
+  background: var(--card-hover);
+}
+
+:root[data-skin='minimalist'] .card-grid {
+  column-gap: 20px;
+}
+
+:root[data-skin='minimalist'] .face {
+  border-width: 1px 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+:root[data-skin='minimalist'] .rate {
+  border-width: 0 0 1px;
+  border-radius: 0;
+  background: transparent;
+}
+
+
+/* ---- typed & teach-back recall ---- */
+.reveal-bar {
+  grid-auto-columns: minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 1fr);
+}
+
+.teach-back-open {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.teach-back-status {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-small);
+  background: var(--panel);
+  color: var(--ink-muted);
+  font-size: 12.5px;
+}
+
+.teach-back-status.is-settled {
+  color: var(--good);
+  border-color: var(--line-strong);
+}
+
+.recall-bar {
+  grid-auto-columns: minmax(0, 1fr) auto;
+}
+
+.recall-bar.teach-back-bar {
+  display: flex;
+  flex-wrap: wrap;
+}
+
+.recall-bar.teach-back-bar .input {
+  flex: 1 1 100%;
+}
+
+.recall-bar.teach-back-bar .button {
+  flex: 1 1 auto;
+}
+
+.recall-bar.has-check {
+  display: flex;
+  flex-wrap: wrap;
+}
+
+.recall-bar.has-check .input {
+  flex: 1 1 100%;
+}
+
+.recall-bar.has-check .button {
+  flex: 1 1 auto;
+}
+
+/* The check sits on the answer side without nesting a button inside the card's button. */
+.card-stage {
+  display: grid;
+  position: relative;
+  perspective: 1600px;
+}
+
+.card-stage.has-check .face.back {
+  padding-bottom: 64px;
+}
+
+.card-check {
+  position: absolute;
+  bottom: 16px;
+  left: 50%;
+  translate: -50% 0;
+}
+
+.recall-check {
+  display: grid;
+  gap: 8px;
+  max-width: 100%;
+  font: 14px/1.5 var(--font-ui, inherit);
+  overflow-wrap: anywhere;
+}
+
+.recall-row {
+  display: grid;
+  gap: 2px;
+}
+
+.recall-label {
+  color: var(--ink-muted);
+  font-size: 12px;
+}
+
+.recall-check mark {
+  background: transparent;
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 3px;
+}
+
+.recall-extra {
+  color: var(--bad);
+  text-decoration-style: wavy;
+}
+
+.recall-missed {
+  color: var(--accent);
+}
+
+.graph-mastery {
+  font-variant-numeric: tabular-nums;
 }
