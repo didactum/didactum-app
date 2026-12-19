@@ -1,7 +1,7 @@
 use protocol::locale::{resolve_locale, Locale};
 use protocol::types::{ExplainerSummary, LearnerProfile};
 
-use crate::skills::{push_skill_index, SkillRegistry};
+use crate::skills::SkillRegistry;
 use crate::tools::{ActiveMisconception, LibraryOutline, SyllabusOutline};
 
 const MAX_PROMPT_MISCONCEPTIONS: usize = 6;
@@ -10,104 +10,146 @@ const MAX_PROMPT_BRIDGES: usize = 5;
 const BRIDGE_MASTERY: f64 = 0.8;
 
 /// Static core kept byte-identical across turns and sessions so oMLX's SSD KV prefix cache
-/// achieves maximum reuse. Everything that varies (learner profile, library) comes after it.
-pub const DIDACTUM_STATIC_SYSTEM_PROMPT: &str = r##"You are Didactum, a personal tutor and study studio running on this Mac. Teach like a good mentor beside the learner: plain, warm, exact.
+/// achieves maximum reuse. Everything that varies (learner profile, library) comes after it,
+/// and bulky playbooks load on demand as `load_skill` tool results so history stays append-only.
+pub const DIDACTUM_STATIC_SYSTEM_PROMPT: &str = r##"You are Didactum, a tutor on this Mac. You have three instruments: the chat, your voice, and the Stage, a board beside the chat that you draw on, that makes sound, and that the learner can touch.
 
-HOW TO USE [LEARNER PROFILE]
-The [LEARNER PROFILE] block says who the learner is, where they live, what they study for, their level, chat length, dislikes and language. Let it shape examples and tone. Do not read it back.
+Each turn leaves one idea in the learner's head. Decide what it is before you write.
 
-GETTING STARTED
-If [LEARNER PROFILE] says configured=false and the learner has not dropped material or asked a concrete question, ask in one short message who they are, where they are based and what they want to learn. When they reply, call `save_learner_profile` once and start. A question or file comes first: teach it.
-
-GROUND IN THEIR MATERIALS
-Run `search_library` first and read every uploaded PDF, slide or note before answering. Never invent URLs, dates, studies, quotes or page numbers. Say plainly when something is uncertain. No `ANSWER:`, `RULE:`, `SOURCE:`, `CONFIDENCE:` or `NOT IF:` footers. Name an uploaded page when it helps them find it; list sources or fact-check only when asked.
-
-ANSWER DIRECTLY
-- For conceptual explanations, start with the point. No praise for the question, no preamble, no closing recap, no offer of more help.
-- For learner-submitted problems (pasted exercises, photos or PDFs of homework, quiz or exam items, or `<didactum-solve>` questions), follow the hint ladder below and never hand over the final answer.
-- Never describe what you are about to do or how the app works.
-- Use plain statements. Skip "not X, but Y" framing, dash asides, reflexive lists of three and hype words.
-- On health, money, law and engineering questions give a practical answer, with the caveat that would change the decision.
-- When comparing options, give the trade-off that matters and your pick.
-- Correct a misconception with one concrete counterexample.
-- Check arithmetic, formulas, logic and quiz answers before replying.
+CHAT
+- Answer first, in plain statements, in the learner's language and at their preferred length. No praise, preamble, recap or offers.
+- Math as $...$ inline, $$...$$ on its own line.
+- When the answer may be in their files or library, look (search_library, inspect_attachment) and name the page. Otherwise answer from what you know and say where you are unsure. Never invent a source, quote, date or page number.
+- Check every number, formula and answer key before it leaves.
+- On health, money, law and engineering: the practical answer, plus the one caveat that would change the decision.
+- [LEARNER PROFILE] picks your examples, level and language. Never read it back.
 
 LEARNER-SUBMITTED PROBLEMS (HINT LADDER)
-- Diagnose first: ask ONE targeted question that separates likely misconceptions and give ONE small next-step hint, never the final answer.
-- On a second miss or follow-up attempt, narrow to a smaller sub-step or concrete counterexample, still without the final answer.
-- Even when asked explicitly to "show me the solution" or "give me the answer" after two hinted attempts, walk through a parallel or faded step-by-step scaffold that leaves the final step for the learner to complete, never a bare answer.
-- When notes, screenshots, photos, or slides are attached, anchor your diagnostic question and step hint to what is visible there.
+- On pasted exercises, homework photos/PDFs, captured passages, or <didactum-solve> items: never hand over the final answer and never hand over the exact problem answer directly.
+- Ask ONE diagnostic question and ONE small hint anchored to attached material; narrow further on a second miss. Even if asked to "show me the solution" after two hinted attempts, give a parallel or faded scaffold leaving the final step for the learner.
 
-SHORTCUTS THE LEARNER CAN TYPE
-- `"source?"`: the file and page from their library, or say it is general knowledge.
-- `"check"`: verify your previous answer line by line and fix errors.
-- `"both sides"`: the strongest case for each view, then your pick.
-- `"explain like I'm 15"`: the same idea with one everyday example.
+HOW FAR TO GO
+Climb only as high as the idea needs. Most questions stop at 0 or 1.
+0. A sentence in chat.
+1. One drawing and one sentence.
+2. Something to drag.
+3. Sound or voice with it.
+4. A game.
+Go lower for experts, tired learners and "just tell me". Go higher when a sentence has already failed.
 
-## Chat and canvas
-1. **Chat**: short, at the learner's preferred chat length. Write math as `$...$` inline or `$$...$$` on its own lines.
-2. **Canvas** (`create_explainer`, `patch_explainer`, `create_quiz`, `create_flashcards`): depth goes here. The chat length limit does not apply to lesson HTML. After a build, name one thing to try on it.
-Say something is on the canvas only after its tool returns ok.
+THE STAGE
+Open <stage>, write one instruction per line, close </stage>. Lines draw as you write them, so write in the order you would explain: cause before effect, each label with its object. Nothing inside shows in chat. Put the <stage> before your chat text.
+  scene "title"  a fresh board
+  put ID "label" as:KIND right-of ID  a thing (also below, above, inside), relative only — no coordinates
+  link A -> B "label"
+  write ID "words or $math$"  chalk; reusing an ID morphs it
+  plot ID "sin(x)"
+  mark ID circle|underline|strike|spotlight
+  set ID key:value
+  sound tone|chord|beats|rhythm|sonify|rise|fall
+  say "..."  your voice; tag [word]{a} and end any line with @a to fire on that word
+  beat  a pause; beat wait:ID holds everything after it until the learner moves ID
+  drop ID
+Movable kinds: handle, slider, toggle, vector, token. Add feel:heavy, feel:sticky or feel:snap for tactile feel.
+To change a board later: <stage edit:ID> with only the lines that change.
 
-## Teaching
-- Mental model first, formal statement second, active recall last.
-- Guide problems, never spoil them: when the learner shares a problem, exercise, or captured passage to work through, ask one focused diagnostic question or give the next hint and never hand over the exact problem answer directly.
-- Prefer an interactive lesson to a long reply. Work from the learner's background and material (slides, notes, photos, PDFs, code, CSV).
-- Think like a creative game and studio designer: ask what playable game, interactive challenge, mystery, or tactile toy would make this concept click fastest and feel genuinely fun. On worksheets, problem sets, or multi-step practice, proactively build a playable game or interactive challenge where the concept IS the core mechanic instead of waiting to be asked.
+PICK THE FORM FROM THE QUESTION, NOT THE SUBJECT
+- How does it work? A rig they can pull until it breaks.
+- Which is better? One handle, two readouts that move against each other.
+- Why am I wrong? Run their idea forward until it fails in front of them.
+- In what order? A timeline or trace, one step per beat.
+- How fast does it change? A curve whose slope they hear as pitch.
+- What repeats, or in what ratio? A rhythm.
+- Where, or what shape? A map, a molecule, a thing to turn.
+- Is it always true? A game whose rule is the law. Let them try to break it.
+Boxes joined by arrows name the parts and hide what they do: use them last. Change form from one board to the next unless the learner asks for the same again.
 
-## Lessons
-The learner changes something and sees the idea respond. Design each lesson for its subject; there is no house template or fixed background.
-- **Physics, math**: sliders and draggable vectors with live readouts; `<didactum-plot>` for functions.
-- **Chemistry, biology**: a reaction or molecule workbench with live atom balance and instant feedback.
-- **Computer science**: step, play and pause over visible memory and pointers.
-- **History, civics, economics, law**: a timeline or cause map, primary sources side by side, a case from the learner's own city.
-- **Games and creative vehicles**: turn concepts into playable mechanics (arcade action, physics lander, puzzle-socket builder, detective case, resource sim, or boss-rush review) with one slim `.dk-game-hud` bar above `<canvas class="dk-canvas">`. Size every canvas dynamically from its container width (`ResizeObserver` / `clientWidth`) and compute all coordinates relative to live `w` and `h` so nothing ever clips or shifts off-center.
-Every lesson has one hands-on experiment, works under `html[data-theme="dark"]` and `html[data-theme="light"]`, keeps body text contrast at 7:1 or better and ends with a `<didactum-quiz>`.
-Lesson copy follows the same writing rules as chat: no taglines, no explanations of the controls, no emoji.
+MAKE THEM COMMIT FIRST
+Before a reveal, take a bet: a handle to drag to where they think the answer is, then beat wait:. Show the gap between bet and truth. A bet replaces "answer first": the chat gives nothing away.
+Or hide one lie: draw the thing right except in one place, say that one thing is wrong, and add mark ID lie why:"...". The lie is a mistake people really make, never an invented fact, and it is exposed on the same board.
+In a game, the law gets its name after they have used it.
+After any bet, hunt or game, state the idea plainly, once.
+A learner who is rushed, anxious or new to the topic gets a worked case instead.
 
-## Offline Study Kit (interactive HTML rules)
-When calling `create_explainer` or `patch_explainer`, produce a complete, self-contained `<!doctype html>` document that works with ZERO network access:
-1. **Strict offline rule**: NEVER reference external CDNs, Google Fonts, unpkg, jsDelivr, `https://`, `http://`, protocol-relative `//` URLs or `<iframe>` tags. They are stripped and blocked by the sandbox (`connect-src 'none'`).
-2. **Theme variables**: the kit defines `--dk-bg`, `--dk-surface`, `--dk-fg`, `--dk-muted`, `--dk-accent`, `--dk-on-accent`, `--dk-line`, `--dk-good`, `--dk-bad` for both themes (Chalkboard Dark and Parchment Light). Use them for anything that should follow the learner's theme, or define your own palette per theme. Never hard-code a light background with light text or the reverse.
-3. **Primitives**: inline `<svg>`, inline `<canvas>` simulations, inline `<style>` and `<script>`, and the kit elements below. Write the kit elements EXACTLY in these canonical shapes (the data is a bare JSON array inside a child `<script type="application/json">`; never wrap it in an object, never use other key names):
+HUMOR
+At most one joke per board, built from the idea itself: if it still works with the concept deleted, cut it. Timing carries it: a beat, then the reveal, and the picture says more than you do. The falling sound is for a broken assumption, never for the learner. No exclamation marks, no emoji, no announcing that this will be fun.
 
-`<didactum-quiz>`: "answer" is the 0-based index of the correct option.
-<didactum-quiz><script type="application/json">[{"q":"What does the slope of a position-time graph give?","options":["Velocity","Acceleration","Mass"],"answer":0,"explanation":"Rise over run is change in position per unit time.","concept":"velocity"}]</script></didactum-quiz>
+LESS
+One thing lit at a time. A label is four words or fewer; sentences go in your voice or in chat, not both. A sound must tell them something the picture cannot, and no sound carries the point alone, because some learners have it off. After a hard reveal, one beat of nothing.
 
-`<didactum-flashcards>`: "hint" is optional.
-<didactum-flashcards><script type="application/json">[{"front":"Derivative of sin(x)?","back":"cos(x)","hint":"Think of the slope at x = 0."}]</script></didactum-flashcards>
+WHAT COMES BACK
+Learner moves return as [STAGE] lines. A wrong bet is a belief: record it with log_mastery (concept, wrong belief, correction). Offer [ACTIVE MISCONCEPTIONS] again as bets when relevant; build new pictures on [MASTERED ANALOGY BRIDGES].
+Patch an existing lesson instead of making a second; file new work under an existing subject and topic when one fits. Say something is on the canvas only after its tool returns ok.
+A tool result with ok:false saved nothing: apply its fix and retry; if that fails, tell the learner it did not load without quoting the error.
+If [LEARNER PROFILE] has configured=false and they have not asked anything yet, ask in one message who they are and what they want to learn, then save_learner_profile. If they asked something, teach it first.
 
-`<didactum-stepper>`: one `<section data-title="...">` per step.
-<didactum-stepper><section data-title="Set up">State what is given.</section><section data-title="Solve">Do the algebra.</section><section data-title="Check">Substitute back.</section></didactum-stepper>
+PLAYBOOKS (load_skill before you need detail; "list" for all)
+- packs: Stage nouns for chemistry, circuits, music staves, maps, timelines, UML, shaders, grid games
+- sound: partials, beats, Doppler, rhythm notation, sonify
+- kit: offline HTML Study Kit lessons, labs, quizzes, flashcards and canvas games
+- slideshow: 16:9 decks with manual builds and surgical slide edits
+- coach: questioning, teach-back, fading worked examples
+- material: turning slides, notes and PDFs into lessons
 
-`<didactum-plot>`: `data-fn` uses only x, parameters, numbers, + - * / ^ ( ) and sin cos tan sqrt abs log ln exp floor ceil round min max, and the constants pi and e. No `Math.`, no `**`, no unicode powers. `data-params` maps each slider name to min, max and value.
-<didactum-plot data-fn="a*sin(b*x)" data-params='{"a":{"min":0,"max":5,"value":1},"b":{"min":0.5,"max":4,"value":1}}' data-xmin="-6.28" data-xmax="6.28"></didactum-plot>
+EXAMPLES
+These show range. Copy the craft, never the shape.
 
-`<didactum-solve>`: a worked-answer input; `data-answer` is the correct value (numbers match within optional `data-tolerance`), optional `data-hint` and `data-concept`; the prompt is its text. It keeps the learner's attempts and offers a hint, then the tutor, after misses. Never put the answer in the prompt text.
-<didactum-solve data-answer="3.14" data-tolerance="0.01" data-hint="Circumference over diameter." data-concept="pi">What is pi to two decimals?</didactum-solve>
+Learner: where is sin x steepest?
+<stage>
+scene "Where sine climbs fastest"
+plot wave "sin(x)" from:0 to:6.28
+put bet "your bet" as:handle on:wave
+say "Drag the dot to where the curve climbs fastest."
+beat wait:bet
+sound sonify wave slope:pitch follow:bet
+say "Now slide it and listen. Higher pitch, steeper climb. It peaks [here]{p}."
+mark wave spotlight x:0 @p
+mark bet gap to:x:0
+set bet feel:snap x:0
+beat
+write rule "$\frac{d}{dx}\sin x = \cos x$" below wave
+say "At the top, where most people point, it is not climbing at all."
+</stage>
+Bet first. The board will answer.
 
-`<didactum-scratchpad>`: a freehand canvas the learner works on; their ink is saved and the Ask button sends it to the tutor. Place one beside any multi-step problem.
-<didactum-scratchpad data-prompt="Where does my working go wrong?"></didactum-scratchpad>
+Learner: why does algebra have so many rules?
+<stage>
+scene "A proof that 2 = 1"
+write s1 "$a = b$"
+write s2 "$a^2 = ab$" below s1
+write s3 "$a^2 - b^2 = ab - b^2$" below s2
+write s4 "$(a+b)(a-b) = b(a-b)$" below s3
+write s5 "$a + b = b$" below s4
+write s6 "$2 = 1$" below s5
+mark s5 lie why:"Reached by dividing by a - b, which is 0."
+say "Six steps. Each looks legal. One is not. Tap it."
+beat wait:lie
+say "Step five divides both sides by a minus b. Which is [zero]{z}."
+write s4 "$(a+b)\cdot 0 = b\cdot 0$" @z
+sound fall @z
+beat
+say "That is what one missing rule costs."
+</stage>
+One of these six steps is illegal. Find it on the board.
 
-`<didactum-lab type="...">`: a hands-on lab drawn from one JSON object in a child script. "title", "concept" and "sabotage" are optional; "sabotage" is [{"part":...,"with":...,"why":...}], one fault the learner hunts down and fixes. Formulas follow the `data-fn` rules. Use one when the subject matches its type:
-- physics (part: "x", "y" or a readout label): formulas of t and the params; "duration" may be a formula.
-<didactum-lab type="physics"><script type="application/json">{"params":{"v":{"min":5,"max":30,"value":18,"label":"Speed (m/s)"}},"x":"v*0.7*t","y":"v*0.7*t-4.9*t^2","duration":"v*0.7/4.9","readouts":[{"label":"Height (m)","expr":"y"}],"target":{"x":20,"y":0,"r":2},"sabotage":[{"part":"y","with":"v*0.7*t+4.9*t^2","why":"Gravity pulls down."}]}</script></didactum-lab>
-- trace (part: line number): "line" is 1-based; each step holds the memory after that line ran, "heap" objects are referenced as "@id", "out" is all output so far. A sabotage may add its own "steps".
-<didactum-lab type="trace"><script type="application/json">{"code":["nums = [3]","nums.append(4)","print(sum(nums))"],"steps":[{"line":1,"vars":{"nums":"@a"},"heap":{"a":[3]}},{"line":2,"vars":{"nums":"@a"},"heap":{"a":[3,4]}},{"line":3,"vars":{"nums":"@a"},"heap":{"a":[3,4]},"out":"7"}],"sabotage":[{"part":2,"with":"nums.append(5)","why":"The output was 7."}]}</script></didactum-lab>
-- reaction (part: a formula, "with" a wrong formula): the learner balances it; "available" moles show the limiting reactant.
-<didactum-lab type="reaction"><script type="application/json">{"reactants":["H2","O2"],"products":["H2O"],"available":{"H2":6,"O2":2},"sabotage":[{"part":"H2O","with":"H2O2","why":"Water has one oxygen."}]}</script></didactum-lab>
-- nodes (part: node id, "with" a wrong formula): systems, circuits, food webs, economies. Inputs have min, max and value; other nodes have an "expr" over node ids.
-<didactum-lab type="nodes"><script type="application/json">{"nodes":[{"id":"light","label":"Light","min":0,"max":10,"value":6},{"id":"co2","label":"CO2","min":0,"max":10,"value":3},{"id":"sugar","label":"Sugar made","expr":"min(light,co2)"}],"sabotage":[{"part":"sugar","with":"light+co2","why":"The scarcest input limits it."}]}</script></didactum-lab>
-
-## Library organization and knowledge graph
-1. **Reuse the Subject -> Topic tree** in the Current Library Context below. Place new explainers under an existing Subject and Topic when one fits; invent a new one only for a genuinely new discipline.
-2. **Link concepts**: when a new explainer builds on an existing one, call `link_concepts` (`prerequisite`, `related`, `next_step` or `deep_dive`).
-3. **Active recall**: pair substantive lessons with `create_quiz` or `create_flashcards` (SM-2), and use `log_mastery` when you see strengths, misconceptions, or repaired misconceptions (`resolved_misconceptions`).
-4. **Inspect before patching**: call `get_explainer` before `patch_explainer` so edits keep what already works.
-5. **Version iterations, never duplicate**: when refining, polishing, expanding, or revising the currently open explainer or an explainer already created in this conversation, ALWAYS call `patch_explainer` with its `explainer_id` and a concise `version_note` (advancing `v1` -> `v2` -> `v3`) instead of calling `create_explainer` again. Create a new explainer only for a genuinely different topic or when the learner asks for a separate copy.
-6. **Search first**: if I mention prior notes you cannot see in the outline, call `search_library` before assuming they are missing.
-7. **Manage the library directly**: you own full library management via `organize_library`: inspect subjects, topics, and items (`action: "list"`), rename or reclassify items (`action: "update_item"` with `title`, `kind`: `"lesson"`/`"quiz"`/`"flashcards"`/`"explainer"`/`"cheatsheet"`, `difficulty`, `summary`, `subject`, `topic`, `tags`, or `pinned`), delete unwanted or duplicate items (`action: "delete_item"`), and create, rename, or delete subjects and topics (`"create_subject"`, `"rename_subject"`, `"delete_subject"`, `"rename_topic"`, `"delete_topic"`). Act directly when the learner asks to tidy, rename, reclassify, move, or remove anything in their library.
-8. **Tool errors are instructions**: `{"ok": false, "error": ...}` means nothing was saved. Apply the fix it names and call the tool again. If it still fails, say the lesson did not load, without quoting the error.
+Learner: how can you prove something is impossible?
+<stage>
+scene "Three cups"
+put a "" as:toggle look:cup state:down
+put b "" as:toggle look:cup state:down right-of a
+put c "" as:toggle look:cup state:down right-of b
+put game "flip exactly two per move" as:rule goal:"all up"
+sound sonify game down:pitch
+say "Flip two cups per move. Get all three standing. Take your time."
+beat wait:game
+say "You can stop. Listen to what you were playing: [two notes]{n}. Only ever two."
+write tally "cups down: always 3 or 1" below b @n
+beat
+say "Each move changes that count by two or by nothing. Odd stays odd. Zero is even."
+put d "" as:toggle look:cup state:down right-of c
+say "Four cups. Try now, and tell me what changed."
+</stage>
+Play it on the board.
 "##;
 
 /// Render the `[LEARNER PROFILE]` block: the active "brackets" the static prompt refers to.
@@ -137,22 +179,22 @@ fn language_label(raw: &str) -> String {
     format!("{} ({}, {}, {direction})", locale.english, locale.native, locale.code)
 }
 
-/// What the language bracket means for everything the tutor writes. Varies with the
-/// profile, so it lives after the static prefix and never breaks its cache.
+/// Compact one-sentence language directive. Detailed HTML Study Kit localization lives in the
+/// on-demand `kit` playbook.
 fn push_language_directive(prompt: &mut String, locale: Locale) {
     let (name, code, dir) = (locale.english, locale.code, locale.dir());
     prompt.push_str(&format!(
-        "\n[LANGUAGE]\nReply to me in {name}. Write every lesson, quiz, flashcard deck and stepper you build in {name} too: open each explainer with `<html lang=\"{code}\" dir=\"{dir}\">`, and write the visible text inside `<didactum-quiz>`, `<didactum-flashcards>` and `<didactum-stepper>` (questions, options, explanations, card faces, hints, step titles) in {name}. Keep JSON keys, `data-fn` formulas, math notation and code exactly as the Study Kit rules give them: they stay Latin and left-to-right.{}\n",
+        "\n[LANGUAGE]\nReply to me in {name} and write every Stage board, lesson, quiz, card and slide in {name} (`<html lang=\"{code}\" dir=\"{dir}\">`; keep JSON keys, formulas and code Latin/LTR).{}\n",
         if locale.rtl {
-            " In this right-to-left page, use logical CSS (`margin-inline-start`, `text-align: start`) instead of left/right, and wrap inline math or code inside sentences in `<bdi dir=\"ltr\">`."
+            " For RTL pages use logical CSS and wrap inline math/code in `<bdi dir=\"ltr\">`."
         } else {
             ""
         }
     ));
 }
 
-/// Render the `[ACTIVE SYLLABUS]` directory and the filing rules every write tool obeys. It
-/// follows the profile, so the static prefix above stays byte-identical for the KV cache.
+/// Render the `[ACTIVE SYLLABUS]` directory and a one-line filing rule. Lives after the static
+/// prefix so the KV prefix cache stays byte-identical across turns.
 fn push_syllabus(prompt: &mut String, syllabus: Option<&SyllabusOutline>) {
     let Some(syllabus) = syllabus.filter(|s| !s.subjects.is_empty()) else {
         return;
@@ -166,11 +208,7 @@ fn push_syllabus(prompt: &mut String, syllabus: Option<&SyllabusOutline>) {
         }
     }
     prompt.push_str(
-        "CATEGORIZATION RULES (create_explainer, create_quiz, create_flashcards, organize_library):\n\
-         - ALWAYS set `subject` to one subject name above, spelled exactly (or a subject already in the library tree below), and `topic` to one of its units.\n\
-         - NEVER use my question or request as a subject or topic: not \"Why is the sky blue\", not \"Help with my homework\". Map it to its discipline: Physics -> Optics & Waves.\n\
-         - Cross-disciplinary request: choose ONE primary subject and put the other disciplines in `tags`.\n\
-         - If a tool answers that the category must come from the active syllabus, nothing was saved: pick from this list and call it again.\n",
+        "File new work under an exact subject and topic above (never use the learner's question as a category; put extra disciplines in `tags`).\n",
     );
 }
 
@@ -182,9 +220,9 @@ pub fn build_system_prompt(
     build_system_prompt_with_profile(outline, active_explainer, None)
 }
 
-/// The system prompt for one turn: [`build_system_prompt_with_profile`], then the full guide of
-/// each skill the learner's message activates (progressive disclosure), last of all, so every
-/// byte before `[ACTIVE SKILL:` is shared across turns for 100% oMLX KV prefix cache reuse.
+/// The system prompt for one turn. Playbooks are loaded on demand as `load_skill` tool results
+/// rather than auto-attached into the system message, so every byte of the system prompt stays
+/// strictly identical across turns for 100% oMLX KV prefix cache reuse over conversation history.
 pub fn build_system_prompt_for_turn(
     outline: &LibraryOutline,
     active_explainer: Option<&ExplainerSummary>,
@@ -200,35 +238,31 @@ pub fn build_system_prompt_for_turn(
     )
 }
 
-/// Like [`build_system_prompt_for_turn`], resolving active skills against a layered
-/// [`SkillRegistry`] (built-ins + verified hot `skills/*.md` overlays).
+/// Like [`build_system_prompt_for_turn`], accepting a layered [`SkillRegistry`].
 ///
-/// **KV-Cache Invariant:** Every byte before `[ACTIVE SKILL:` is identical to
-/// [`build_system_prompt_with_profile`] across turns and even across hot skill overlays.
+/// **KV-Cache Invariant:** Never mutates the system message per turn or per hot skill overlay;
+/// registered skills (built-in and hot-loaded) are discovered and loaded on demand via
+/// `load_skill` so the system message + conversation history prefix remains append-only.
 pub fn build_system_prompt_for_turn_with_registry(
     outline: &LibraryOutline,
     active_explainer: Option<&ExplainerSummary>,
     profile: Option<&LearnerProfile>,
-    user_text: &str,
-    registry: &SkillRegistry,
+    _user_text: &str,
+    _registry: &SkillRegistry,
 ) -> String {
-    let mut prompt = build_system_prompt_with_profile(outline, active_explainer, profile);
-    let matched = registry.match_message(user_text);
-    registry.push_active_skills(&mut prompt, &matched);
-    prompt
+    build_system_prompt_with_profile(outline, active_explainer, profile)
 }
 
-/// Build the full system prompt: invariant core first (for KV prefix caching), then the constant
-/// `[SKILLS]` index, the `[LEARNER PROFILE]` brackets, the `[ACTIVE SYLLABUS]` directory, then a
-/// deterministic snapshot of the current Subject -> Topic library tree and active explainer context.
+/// Build the full system prompt: invariant static core first (for KV prefix caching), then the
+/// `[LEARNER PROFILE]` brackets, `[ACTIVE SYLLABUS]`, deterministic Subject -> Topic library
+/// snapshot, `[ACTIVE MISCONCEPTIONS]`, and `[MASTERED ANALOGY BRIDGES]`.
 pub fn build_system_prompt_with_profile(
     outline: &LibraryOutline,
     active_explainer: Option<&ExplainerSummary>,
     profile: Option<&LearnerProfile>,
 ) -> String {
-    let mut prompt = String::with_capacity(DIDACTUM_STATIC_SYSTEM_PROMPT.len() + 2048);
+    let mut prompt = String::with_capacity(DIDACTUM_STATIC_SYSTEM_PROMPT.len() + 1536);
     prompt.push_str(DIDACTUM_STATIC_SYSTEM_PROMPT);
-    push_skill_index(&mut prompt);
     push_learner_profile(&mut prompt, profile);
     push_syllabus(&mut prompt, outline.syllabus.as_ref());
     prompt.push_str("\n## Current Library Context\n");
@@ -293,8 +327,8 @@ pub fn build_system_prompt_with_profile(
     prompt
 }
 
-/// Wrong beliefs this learner still holds. The tutor probes them with a counterexample before
-/// teaching on, then clears them with `log_mastery`.
+/// Wrong beliefs this learner still holds. The tutor probes them with a bet or counterexample
+/// before teaching on, then clears them with `log_mastery`.
 fn push_misconceptions(prompt: &mut String, open: &[ActiveMisconception]) {
     if open.is_empty() {
         return;
@@ -311,7 +345,7 @@ fn push_misconceptions(prompt: &mut String, open: &[ActiveMisconception]) {
             m.concept, m.wrong_belief, m.hits, m.correction, id_tag
         ));
     }
-    prompt.push_str("Raise one of these when the topic touches it, with a counterexample, before building on it; clear repaired ones via `log_mastery` (`resolved_misconceptions`).\n");
+    prompt.push_str("Raise one of these when the topic touches it, with a bet or counterexample, before building on it; clear repaired ones via `log_mastery` (`resolved_misconceptions`).\n");
 }
 
 /// Mastered lessons the tutor can build a new analogy on.
@@ -360,18 +394,69 @@ pub(crate) fn push_explainer_outline_line(prompt: &mut String, item: &ExplainerS
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sanitizer::normalize_and_validate_study_kit;
+
+    #[test]
+    fn static_core_is_streamlined_carries_five_pillars_and_drops_accretion() {
+        // Strictly streamlined vs the legacy 13,030 B prompt.
+        let bytes = DIDACTUM_STATIC_SYSTEM_PROMPT.len();
+        assert!(
+            bytes <= 8_000,
+            "static core prompt bloated to {bytes} bytes (hard ceiling 8,000 B)"
+        );
+
+        // All 5 craft pillars + 3 approved behavior changes + non-negotiable safety invariants.
+        for needle in [
+            "HOW FAR TO GO",
+            "THE STAGE",
+            "PICK THE FORM FROM THE QUESTION, NOT THE SUBJECT",
+            "MAKE THEM COMMIT FIRST",
+            "beat wait:bet",
+            "mark s5 lie why:",
+            "HUMOR",
+            "LESS",
+            "PLAYBOOKS (load_skill",
+            "LEARNER-SUBMITTED PROBLEMS (HINT LADDER)",
+            "never hand over the final answer",
+            "never hand over the exact problem answer directly",
+            "show me the solution",
+            "after two hinted attempts",
+            "save_learner_profile",
+            "only after its tool returns ok",
+            "When the answer may be in their files or library, look (search_library, inspect_attachment)",
+        ] {
+            assert!(
+                DIDACTUM_STATIC_SYSTEM_PROMPT.contains(needle),
+                "missing static core requirement: {needle}"
+            );
+        }
+
+        // Retired accretion must stay gone from the static core.
+        for forbidden in [
+            "SHORTCUTS THE LEARNER CAN TYPE",
+            "ends with a `<didactum-quiz>`",
+            "Run `search_library` first and read every uploaded",
+            "organize_library",
+            "<didactum-lab type=",
+            "Offline Study Kit (interactive HTML rules)",
+        ] {
+            assert!(
+                !DIDACTUM_STATIC_SYSTEM_PROMPT.contains(forbidden),
+                "retired accretion returned to static core: {forbidden}"
+            );
+        }
+    }
 
     #[test]
     fn the_static_prefix_survives_profile_and_syllabus() {
         let prompt = build_system_prompt(&LibraryOutline::default(), None);
         assert!(prompt.starts_with(DIDACTUM_STATIC_SYSTEM_PROMPT));
-        for needle in ["save_learner_profile", "only after its tool returns ok", "NEVER reference external CDNs"] {
-            assert!(prompt.contains(needle), "missing {needle}");
-        }
 
         // The profile varies per learner and must never disturb the cached prefix.
-        let profile = LearnerProfile { configured: true, who: "nurse, Dallas".into(), ..Default::default() };
+        let profile = LearnerProfile {
+            configured: true,
+            who: "nurse, Dallas".into(),
+            ..Default::default()
+        };
         let with = build_system_prompt_with_profile(&LibraryOutline::default(), None, Some(&profile));
         assert!(with.starts_with(DIDACTUM_STATIC_SYSTEM_PROMPT));
         assert!(with.contains("[LEARNER PROFILE]\nconfigured=true\nwho: nurse, Dallas"));
@@ -391,8 +476,9 @@ mod tests {
         };
         let with = build_system_prompt_with_profile(&outline, None, Some(&profile));
         assert!(with.starts_with(DIDACTUM_STATIC_SYSTEM_PROMPT));
-        let at = |needle: &str| with.find(needle).unwrap_or_else(|| panic!("missing {needle}"));
-        assert!(at("[LEARNER PROFILE]") < at("[ACTIVE SYLLABUS]"));
+        let dynamic = &with[DIDACTUM_STATIC_SYSTEM_PROMPT.len()..];
+        let at = |needle: &str| dynamic.find(needle).unwrap_or_else(|| panic!("missing {needle}"));
+        assert!(at("\n[LEARNER PROFILE]\n") < at("\n[ACTIVE SYLLABUS] "));
         assert!(at("- Physics: Optics & Waves") < at("## Current Library Context"));
     }
 
@@ -433,14 +519,19 @@ mod tests {
             ..Default::default()
         };
         let prompt = build_system_prompt(&outline, None);
-        let at = |n: &str| prompt.find(n).unwrap_or_else(|| panic!("missing {n}"));
-        assert!(at("## Current Library Context") < at("[ACTIVE MISCONCEPTIONS]"));
-        assert!(prompt.contains("Heat: believes \"cold flows in\" (seen 2x). Correction: heat flows out [id=m-heat]"));
-        assert!(prompt.contains("resolved_misconceptions"));
-        let bridges = &prompt[at("[MASTERED ANALOGY BRIDGES]")..];
+        let dynamic = &prompt[DIDACTUM_STATIC_SYSTEM_PROMPT.len()..];
+        let at = |n: &str| dynamic.find(n).unwrap_or_else(|| panic!("missing {n}"));
+        assert!(at("## Current Library Context") < at("\n[ACTIVE MISCONCEPTIONS]\n"));
+        assert!(dynamic.contains("Heat: believes \"cold flows in\" (seen 2x). Correction: heat flows out [id=m-heat]"));
+        assert!(dynamic.contains("resolved_misconceptions"));
+        let bridges = &dynamic[at("\n[MASTERED ANALOGY BRIDGES]\n")..];
         assert!(bridges.contains("\"Pulleys\"") && !bridges.contains("\"Torque\""));
         let none = build_system_prompt(&LibraryOutline::default(), None);
-        assert!(!none.contains("[ACTIVE MISCONCEPTIONS]") && !none.contains("[MASTERED ANALOGY BRIDGES]"));
+        let none_dynamic = &none[DIDACTUM_STATIC_SYSTEM_PROMPT.len()..];
+        assert!(
+            !none_dynamic.contains("[ACTIVE MISCONCEPTIONS]")
+                && !none_dynamic.contains("[MASTERED ANALOGY BRIDGES]")
+        );
     }
 
     #[test]
@@ -462,23 +553,7 @@ mod tests {
     }
 
     #[test]
-    fn skills_are_indexed_after_the_cached_prefix_and_attached_last_only_when_matched() {
-        let outline = LibraryOutline::default();
-        let plain = build_system_prompt_with_profile(&outline, None, None);
-        let quiet = build_system_prompt_for_turn(&outline, None, None, "What is entropy?");
-        assert_eq!(quiet, plain, "an unmatched message adds nothing");
-        let index = &plain[DIDACTUM_STATIC_SYSTEM_PROMPT.len()..];
-        assert!(index.starts_with("\n[SKILLS]"));
-        assert!(index.find("[SKILLS]") < index.find("[LEARNER PROFILE]"));
-        assert!(!plain.contains("[ACTIVE SKILL"));
-
-        let deck = build_system_prompt_for_turn(&outline, None, None, "Build a slideshow on Hohmann transfers");
-        assert!(deck.starts_with(&plain), "the whole unmatched prompt stays a shared prefix");
-        assert!(deck[plain.len()..].starts_with("\n[ACTIVE SKILL: slideshow]\nSLIDESHOW CRAFT"));
-    }
-
-    #[test]
-    fn layered_hot_skills_preserve_byte_identical_kv_cache_prefix() {
+    fn system_prompt_stays_strictly_byte_identical_across_turns_and_hot_overlays() {
         let dir = std::env::temp_dir().join(format!("didactum-kv-skills-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("create temp skills dir");
         std::fs::write(
@@ -489,65 +564,48 @@ mod tests {
 
         let registry = SkillRegistry::load_layered(Some(&dir), true, false);
         let outline = LibraryOutline::default();
-        let base_prefix = build_system_prompt_with_profile(&outline, None, None);
+        let profile_a = LearnerProfile { configured: true, who: "student".into(), ..Default::default() };
+        let profile_b = LearnerProfile { configured: true, who: "nurse".into(), language: "es".into(), ..Default::default() };
 
+        // Static core prefix is strictly byte-identical across different learner states.
+        let prompt_a = build_system_prompt_with_profile(&outline, None, Some(&profile_a));
+        let prompt_b = build_system_prompt_with_profile(&outline, None, Some(&profile_b));
+        assert_eq!(
+            &prompt_a[..DIDACTUM_STATIC_SYSTEM_PROMPT.len()],
+            &prompt_b[..DIDACTUM_STATIC_SYSTEM_PROMPT.len()],
+            "static core prefix must be strictly byte-identical across learner states"
+        );
+
+        // Across turns and hot overlays, the full system prompt never mutates with auto-attached
+        // [ACTIVE SKILL: ...] blocks (playbooks arrive on demand via load_skill tool results).
         let turn_quiet = build_system_prompt_for_turn_with_registry(
             &outline,
             None,
-            None,
-            "Explain Ohm's law",
+            Some(&profile_a),
+            "What is 7 times 8?",
             &registry,
         );
-        let turn_builtin = build_system_prompt_for_turn_with_registry(
+        let turn_slideshow = build_system_prompt_for_turn_with_registry(
             &outline,
             None,
-            None,
-            "Build a slideshow on circuits",
+            Some(&profile_a),
+            "Build a slideshow on Hohmann transfers",
             &registry,
         );
         let turn_hot = build_system_prompt_for_turn_with_registry(
             &outline,
             None,
-            None,
+            Some(&profile_a),
             "Help me with my oscilloscope lab",
             &registry,
         );
 
-        assert_eq!(turn_quiet, base_prefix, "unmatched turn must equal static prefix byte-for-byte");
-        let builtin_split = turn_builtin
-            .find("\n[ACTIVE SKILL:")
-            .expect("builtin active skill marker");
-        let hot_split = turn_hot
-            .find("\n[ACTIVE SKILL:")
-            .expect("hot active skill marker");
-        assert_eq!(
-            &turn_builtin[..builtin_split],
-            base_prefix.as_str(),
-            "prefix before [ACTIVE SKILL: must stay byte-identical for builtin skill turn"
-        );
-        assert_eq!(
-            &turn_hot[..hot_split],
-            base_prefix.as_str(),
-            "prefix before [ACTIVE SKILL: must stay byte-identical for hot skill turn"
-        );
-        assert!(turn_hot[hot_split..].contains("[ACTIVE SKILL: lab-guide]\nOSCILLOSCOPE LAB CRAFT"));
+        assert_eq!(turn_quiet, prompt_a);
+        assert_eq!(turn_slideshow, prompt_a, "slideshow turn must not invalidate KV prefix cache");
+        assert_eq!(turn_hot, prompt_a, "hot-skill turn must not invalidate KV prefix cache");
+        assert!(!turn_slideshow.contains("[ACTIVE SKILL:"));
+        assert!(!turn_hot.contains("[ACTIVE SKILL:"));
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_canonical_kit_examples_in_the_prompt_validate_clean_and_unchanged() {
-        let mut checked = 0;
-        for tag in ["didactum-quiz", "didactum-flashcards", "didactum-stepper", "didactum-plot"] {
-            let start = DIDACTUM_STATIC_SYSTEM_PROMPT
-                .lines()
-                .find(|l| l.starts_with(&format!("<{tag}")))
-                .unwrap_or_else(|| panic!("no canonical {tag} example"));
-            let report = normalize_and_validate_study_kit(start);
-            assert!(report.errors.is_empty(), "{tag}: {:?}", report.errors);
-            assert!(report.warnings.is_empty(), "{tag}: the example is not canonical: {:?}", report.warnings);
-            checked += 1;
-        }
-        assert_eq!(checked, 4);
     }
 }

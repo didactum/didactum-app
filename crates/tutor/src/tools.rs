@@ -544,7 +544,11 @@ pub const MAX_SLIDES: usize = 40;
 /// Return all 13 Didactum tutor tool definitions in deterministic alphabetical order
 /// with canonical sorted JSON schema keys for maximum oMLX SSD KV prefix cache hits.
 pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
-    let skill_ids: Vec<&str> = std::iter::once("list").chain(all_skills().iter().map(|s| s.id)).collect();
+    let builtin_playbooks: Vec<&str> = all_skills().iter().map(|s| s.id).collect();
+    let load_skill_description = format!(
+        "Load an on-demand playbook or craft guide into this turn as a tool result (preserves KV cache). Pass \"list\" to enumerate every registered playbook, hot skill, and alias. Built-in playbooks: {}.",
+        builtin_playbooks.join(", ")
+    );
     let mut defs = vec![
         ToolDefinition::function(
             TOOL_CREATE_EXPLAINER,
@@ -820,13 +824,16 @@ pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::function(
             TOOL_LOAD_SKILL,
-            "Load a craft guide (skill) into this turn: its full instructions come back as the result. Use skill_id \"list\" to see every skill.",
+            load_skill_description,
             json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["skill_id"],
                 "properties": {
-                    "skill_id": { "type": "string", "enum": skill_ids }
+                    "skill_id": {
+                        "type": "string",
+                        "description": "Playbook or skill id, alias, hot-loaded skill id, or \"list\" to enumerate every registered skill."
+                    }
                 }
             }),
         ),
@@ -1447,7 +1454,13 @@ pub fn execute_load_skill_with_registry(
         let skills: Vec<Value> = registry
             .all()
             .iter()
-            .map(|s| json!({ "id": s.id, "title": s.title, "summary": s.summary }))
+            .map(|s| {
+                let mut item = json!({ "id": s.id, "title": s.title, "summary": s.summary });
+                if !s.aliases.is_empty() {
+                    item["aliases"] = json!(s.aliases);
+                }
+                item
+            })
             .collect();
         return Ok(json!({ "ok": true, "skills": skills }));
     }
@@ -2835,10 +2848,18 @@ mod tests {
         let again = serde_json::to_string(&tutor_tool_definitions()).unwrap();
         assert_eq!(serde_json::to_string(&defs).unwrap(), again);
         let load = defs.iter().find(|d| d.function.name == TOOL_LOAD_SKILL).unwrap();
-        assert_eq!(
-            load.function.parameters["properties"]["skill_id"]["enum"],
-            json!(["list", "slideshow", "visual-explainer", "socratic-coach", "slide-to-lesson", "learning-game"])
+        assert_eq!(load.function.parameters["properties"]["skill_id"]["type"], json!("string"));
+        assert!(
+            load.function.parameters["properties"]["skill_id"].get("enum").is_none(),
+            "skill_id must stay a free string so hot-loaded skills and aliases are never blocked by a stale enum"
         );
+        for id in ["packs", "sound", "kit", "coach", "material", "slideshow"] {
+            assert!(
+                load.function.description.contains(id),
+                "load_skill description should dynamically enumerate '{id}': {}",
+                load.function.description
+            );
+        }
     }
 
     #[test]
