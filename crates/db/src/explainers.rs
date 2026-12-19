@@ -627,12 +627,16 @@ impl DidactumDb {
             drop(conv_stmt);
 
             let mut att_stmt = tx.prepare(
-                "SELECT a.id FROM attachments a
+                "SELECT a.id, a.storage_path FROM attachments a
                  JOIN conversations c ON c.id = a.conversation_id
                  WHERE c.deleted_at IS NOT NULL AND c.deleted_at <= ?1",
             )?;
             let attachment_ids: Vec<String> = att_stmt
-                .query_map(params![cutoff], |r| r.get(0))?
+                .query_map(params![cutoff], |r| {
+                    let att_id: String = r.get(0)?;
+                    let storage_path: String = r.get(1)?;
+                    Ok(crate::chat::attachment_blob_id(&att_id, &storage_path))
+                })?
                 .collect::<Result<Vec<_>, _>>()?;
             drop(att_stmt);
 

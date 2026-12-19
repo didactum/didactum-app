@@ -217,12 +217,16 @@ impl DidactumDb {
         self.read(|conn| load_conversation(conn, id))
     }
 
-    /// Permanently deletes a conversation (active or soft-deleted), returning its attachment IDs for blob purge.
+    /// Permanently deletes a conversation (active or soft-deleted), returning its attachment blob IDs for blob purge.
     pub fn purge_conversation(&self, id: &str) -> Result<Vec<String>, DbError> {
         self.write_tx(|tx| {
-            let mut stmt = tx.prepare("SELECT id FROM attachments WHERE conversation_id = ?1")?;
+            let mut stmt = tx.prepare("SELECT id, storage_path FROM attachments WHERE conversation_id = ?1")?;
             let att_ids: Vec<String> = stmt
-                .query_map(params![id], |r| r.get(0))?
+                .query_map(params![id], |r| {
+                    let att_id: String = r.get(0)?;
+                    let storage_path: String = r.get(1)?;
+                    Ok(attachment_blob_id(&att_id, &storage_path))
+                })?
                 .collect::<Result<Vec<_>, _>>()?;
             drop(stmt);
 
@@ -242,12 +246,16 @@ impl DidactumDb {
         })
     }
 
-    /// Lists attachment IDs linked to a conversation (used to trash/restore attachment blobs).
+    /// Lists attachment blob IDs linked to a conversation (used to trash/restore attachment blobs).
     pub fn list_conversation_attachment_ids(&self, conversation_id: &str) -> Result<Vec<String>, DbError> {
         self.read(|conn| {
-            let mut stmt = conn.prepare("SELECT id FROM attachments WHERE conversation_id = ?1")?;
+            let mut stmt = conn.prepare("SELECT id, storage_path FROM attachments WHERE conversation_id = ?1")?;
             let rows = stmt
-                .query_map(params![conversation_id], |r| r.get(0))?
+                .query_map(params![conversation_id], |r| {
+                    let att_id: String = r.get(0)?;
+                    let storage_path: String = r.get(1)?;
+                    Ok(attachment_blob_id(&att_id, &storage_path))
+                })?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         })
@@ -522,6 +530,14 @@ impl DidactumDb {
             Ok(())
         })
     }
+}
+
+pub(crate) fn attachment_blob_id(id: &str, storage_path: &str) -> String {
+    storage_path
+        .strip_prefix("attachments/")
+        .and_then(|rest| rest.split_once('/'))
+        .map(|(blob_id, _)| blob_id.to_string())
+        .unwrap_or_else(|| id.to_string())
 }
 
 fn link_attachments_tx(

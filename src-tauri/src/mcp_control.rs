@@ -399,6 +399,7 @@ pub fn is_read_only_command(cmd: &str) -> bool {
             | "syllabus_get_active"
             | "get_syllabus_coverage"
             | "list_explainers"
+            | "list_recently_deleted"
             | "get_explainer"
             | "list_concept_graph"
             | "list_retrievability"

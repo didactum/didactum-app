@@ -165,7 +165,7 @@ fn conversation_soft_delete_restore_and_30_day_purge_boundary() {
             mime_type: "application/pdf".to_string(),
             byte_size: 42,
             sha256: "a".repeat(64),
-            storage_path: format!("attachments/{}/thermo.pdf", conv.id),
+            storage_path: "attachments/blob-thermo/thermo.pdf".to_string(),
             extracted_text: Some("Carnot efficiency".to_string()),
             page_count: Some(1),
             source_app: None,
@@ -233,6 +233,6 @@ fn conversation_soft_delete_restore_and_30_day_purge_boundary() {
         .expect("purge at 30d");
     assert_eq!(expired.explainer_ids, vec![lesson.summary.id]);
     assert_eq!(expired.conversation_ids, vec![conv.id]);
-    assert_eq!(expired.attachment_ids, vec![att.id]);
+    assert_eq!(expired.attachment_ids, vec!["blob-thermo".to_string()]);
     assert!(db.list_recently_deleted().unwrap().is_empty());
 }

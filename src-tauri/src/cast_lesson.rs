@@ -165,7 +165,7 @@ pub fn save_recap_to_profile(
     )?;
     let (id, slug) = (made.summary.id, made.summary.slug);
     if let Err(e) = db.add_flashcards(&id, starter_cards(&title, recap)) {
-        let _ = db.delete_explainer(&id);
+        let _ = db.purge_explainer(&id);
         return Err(e.to_string());
     }
     state.emit(AppEvent::cast_recap(id.clone(), slug));

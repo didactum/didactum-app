@@ -298,6 +298,7 @@ ul.unit-launch,
 
 .source-card-icon {
   margin-inline-start: auto;
+  color: var(--ink-muted);
 }
 
 .deleted-card {
@@ -319,8 +320,6 @@ ul.unit-launch,
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-}
-  color: var(--ink-muted);
 }
 
 /* ---- review ---- */
