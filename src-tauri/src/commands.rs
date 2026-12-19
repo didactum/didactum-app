@@ -76,7 +76,7 @@ pub async fn dispatch_command(
 
     match cmd {
         "get_app_info" => cmd_get_app_info(state, &args).await,
-        "get_settings" => off_state(state, |s| cmd_get_settings(s)).await,
+        "get_settings" => off_state(state, cmd_get_settings).await,
         "update_settings" => cmd_update_settings(state, args).await,
 
         "omlx_status" => cmd_omlx_status(state).await,
@@ -133,7 +133,7 @@ pub async fn dispatch_command(
         "app_hot_boot_ok" => cmd_app_hot_boot_ok(state),
         "app_hot_boot_failed" => cmd_app_hot_boot_failed(state, &args),
 
-        "kiosk_status" => off_state(state, |s| cmd_kiosk_status(s)).await,
+        "kiosk_status" => off_state(state, cmd_kiosk_status).await,
         "kiosk_set_password" => off_state(state, move |s| cmd_kiosk_set_password(s, args)).await,
         "kiosk_set_auto_enter" => off_state(state, move |s| cmd_kiosk_set_auto_enter(s, args)).await,
         "kiosk_enable" => off_state(state, move |s| cmd_kiosk_enable(s, args)).await,
@@ -145,16 +145,16 @@ pub async fn dispatch_command(
         "profiles_rename" => cmd_profiles_rename(state, args).await,
         "profiles_delete" => cmd_profiles_delete(state, args).await,
 
-        "get_learner_profile" => off_state(state, |s| cmd_get_learner_profile(s)).await,
+        "get_learner_profile" => off_state(state, cmd_get_learner_profile).await,
         "update_learner_profile" => cmd_update_learner_profile(state, args).await,
 
-        "list_subjects_tree" => off_state(state, |s| cmd_list_subjects_tree(s)).await,
+        "list_subjects_tree" => off_state(state, cmd_list_subjects_tree).await,
         "upsert_subject" => off_state(state, move |s| cmd_upsert_subject(s, args)).await,
         "upsert_topic" => off_state(state, move |s| cmd_upsert_topic(s, args)).await,
         "delete_subject" => off_state(state, move |s| cmd_delete_subject(s, args)).await,
         "delete_topic" => off_state(state, move |s| cmd_delete_topic(s, args)).await,
 
-        "syllabus_list" => off_state(state, |s| cmd_syllabus_list(s)).await,
+        "syllabus_list" => off_state(state, cmd_syllabus_list).await,
         "syllabus_get_active" => off_state(state, |s| to_json(s.db().active_syllabus()?)).await,
         "get_syllabus_coverage" => off_state(state, |s| to_json(s.db().syllabus_coverage()?)).await,
         "syllabus_set_active" => off_state(state, move |s| cmd_syllabus_set_active(s, args)).await,
@@ -162,7 +162,7 @@ pub async fn dispatch_command(
         "syllabus_import_file" => cmd_syllabus_import_file(state, args).await,
         "syllabus_delete" => off_state(state, move |s| cmd_syllabus_delete(s, args)).await,
         "reclassify_uncategorized_explainers" => {
-            off_state(state, |s| cmd_reclassify_uncategorized(s)).await
+            off_state(state, cmd_reclassify_uncategorized).await
         }
         "reclassify_undo" => off_state(state, move |s| cmd_reclassify_undo(s, args)).await,
 
@@ -215,9 +215,9 @@ pub async fn dispatch_command(
         "undo_flashcard_rating" => {
             off_state(state, move |s| cmd_undo_flashcard_rating(s, args)).await
         }
-        "get_study_stats" => off_state(state, |s| cmd_get_study_stats(s)).await,
+        "get_study_stats" => off_state(state, cmd_get_study_stats).await,
 
-        "list_conversations" => off_state(state, |s| cmd_list_conversations(s)).await,
+        "list_conversations" => off_state(state, cmd_list_conversations).await,
         "create_conversation" => off_state(state, move |s| cmd_create_conversation(s, args)).await,
         "delete_conversation" => off_state(state, move |s| cmd_delete_conversation(s, args)).await,
         "list_messages" => off_state(state, move |s| cmd_list_messages(s, args)).await,
@@ -1388,12 +1388,12 @@ fn running_exe() -> Result<std::path::PathBuf, ApiError> {
 }
 
 async fn cmd_app_update_check(state: &Arc<AppState>) -> Result<Value, ApiError> {
-    let (setting, offline) = off_state(state, |s| update_inputs(s)).await?;
+    let (setting, offline) = off_state(state, update_inputs).await?;
     to_json(state.updater.check(setting.as_deref(), offline).await?)
 }
 
 async fn cmd_app_update_stage(state: &Arc<AppState>) -> Result<Value, ApiError> {
-    let (setting, offline) = off_state(state, |s| update_inputs(s)).await?;
+    let (setting, offline) = off_state(state, update_inputs).await?;
     let exe = running_exe()?;
     let source_kind = crate::telemetry::update_source_kind(setting.as_deref());
     let staged = match state
