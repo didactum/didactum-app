@@ -18,7 +18,10 @@ pub use chat::{AppendMessageInput, SaveAttachmentInput};
 pub use checkpoint::{SessionCheckpoint, CHECKPOINT_KINDS, MAX_CHECKPOINT_BYTES};
 pub use db::DidactumDb;
 pub use error::DbError;
-pub use explainers::{ConceptGraph, CreateExplainerInput, OrganizeExplainerInput};
+pub use explainers::{
+    ConceptGraph, CreateExplainerInput, OrganizeExplainerInput, PurgeReport, RETENTION_DAYS,
+    RETENTION_SECS,
+};
 pub use export::{export_standalone_html, ExportAppearance, ExportAssets};
 pub use html_text::extract_plain_text;
 pub use search::{build_fts_match, parse_search_query, MasteryBand, ParsedSearchQuery};

@@ -199,3 +199,64 @@ fn traversal_limits_and_disk_guard_are_enforced() {
         Err(ContentError::StorageUnavailable(_))
     ));
 }
+
+#[test]
+fn trash_restore_and_purge_move_blobs_and_return_byte_identical() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = open(&tmp);
+    let html = b"<h1>Hello</h1>\x00\xff";
+    let asset = b"binary-asset-payload";
+    let att_bytes = b"pdf-content";
+
+    store
+        .write_explainer_files(
+            "exp1",
+            1,
+            &[
+                ("index.html".to_string(), html.to_vec()),
+                ("assets/data.bin".to_string(), asset.to_vec()),
+            ],
+        )
+        .unwrap();
+    store
+        .write_attachment("att1", "notes.pdf", att_bytes)
+        .unwrap();
+
+    // Trash moves blobs out of active directories into trash/.
+    store.trash_explainer("exp1").unwrap();
+    store.trash_attachment("att1").unwrap();
+    assert!(matches!(
+        store.read_explainer_file("exp1", 1, "index.html"),
+        Err(ContentError::NotFound(_))
+    ));
+    assert!(matches!(
+        store.read_attachment("att1", "notes.pdf"),
+        Err(ContentError::NotFound(_))
+    ));
+    assert!(tmp.path().join("store/trash/explainers/exp1/v1/index.html").exists());
+    assert!(tmp.path().join("store/trash/attachments/att1/notes.pdf").exists());
+
+    // Restore returns them byte-identical.
+    store.restore_explainer("exp1").unwrap();
+    store.restore_attachment("att1").unwrap();
+    assert_eq!(
+        store.read_explainer_file("exp1", 1, "index.html").unwrap().bytes,
+        html
+    );
+    assert_eq!(
+        store.read_explainer_file("exp1", 1, "assets/data.bin").unwrap().bytes,
+        asset
+    );
+    assert_eq!(
+        store.read_attachment("att1", "notes.pdf").unwrap().bytes,
+        att_bytes
+    );
+
+    // Purge from trash removes files completely.
+    store.trash_explainer("exp1").unwrap();
+    store.trash_attachment("att1").unwrap();
+    store.purge_explainer("exp1").unwrap();
+    store.purge_attachment("att1").unwrap();
+    assert!(!tmp.path().join("store/trash/explainers/exp1").exists());
+    assert!(!tmp.path().join("store/trash/attachments/att1").exists());
+}

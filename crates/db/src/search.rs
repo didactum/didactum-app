@@ -227,6 +227,7 @@ pub(crate) fn append_explainer_filters(
     clauses: &mut Vec<String>,
     params: &mut Vec<SqlValue>,
 ) {
+    clauses.push("e.deleted_at IS NULL".to_string());
     if let Some(ref sub) = parsed.subject {
         let trimmed = sub.trim();
         let slug = slugify(trimmed);
@@ -544,7 +545,7 @@ fn search_messages(
     parsed: &ParsedSearchQuery,
     out: &mut Vec<SearchHit>,
 ) -> Result<(), DbError> {
-    let mut clauses = Vec::new();
+    let mut clauses = vec!["c.deleted_at IS NULL".to_string()];
     let mut params: Vec<SqlValue> = Vec::new();
 
     let (from_join, snippet_expr, rank_expr) = if let Some(ref fts) = parsed.fts_match {
@@ -641,7 +642,7 @@ fn search_attachments(
     parsed: &ParsedSearchQuery,
     out: &mut Vec<SearchHit>,
 ) -> Result<(), DbError> {
-    let mut clauses = Vec::new();
+    let mut clauses = vec!["(c.id IS NULL OR c.deleted_at IS NULL)".to_string()];
     let mut params: Vec<SqlValue> = Vec::new();
 
     let (from_join, snippet_expr, rank_expr) = if let Some(ref fts) = parsed.fts_match {
