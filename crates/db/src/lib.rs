@@ -1,4 +1,5 @@
 pub mod chat;
+pub mod checkpoint;
 pub mod db;
 pub mod error;
 pub mod explainers;
@@ -14,6 +15,7 @@ pub mod taxonomy;
 pub mod telemetry;
 
 pub use chat::{AppendMessageInput, SaveAttachmentInput};
+pub use checkpoint::{SessionCheckpoint, CHECKPOINT_KINDS, MAX_CHECKPOINT_BYTES};
 pub use db::DidactumDb;
 pub use error::DbError;
 pub use explainers::{ConceptGraph, CreateExplainerInput, OrganizeExplainerInput};

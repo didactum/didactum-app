@@ -13,6 +13,7 @@ const SYLLABUS_SQL: &str = include_str!("../migrations/003_syllabus.sql");
 const TELEMETRY_DIAGNOSTICS_SQL: &str = include_str!("../migrations/004_telemetry_diagnostics.sql");
 const MISCONCEPTIONS_SQL: &str = include_str!("../migrations/005_misconceptions.sql");
 const ATTACHMENT_SOURCE_APP_SQL: &str = include_str!("../migrations/006_attachment_source_app.sql");
+const SESSION_CHECKPOINTS_SQL: &str = include_str!("../migrations/007_session_checkpoints.sql");
 
 /// Thread-safe handle to Didactum's local SQLite + FTS5 knowledge database.
 ///
@@ -163,6 +164,7 @@ fn apply_migrations(conn: &Connection) -> Result<(), DbError> {
         TELEMETRY_DIAGNOSTICS_SQL,
         MISCONCEPTIONS_SQL,
         ATTACHMENT_SOURCE_APP_SQL,
+        SESSION_CHECKPOINTS_SQL,
     ];
     for (version, sql) in (1_i64..).zip(steps) {
         if user_version(conn)? >= version {
