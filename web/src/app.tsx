@@ -15,12 +15,13 @@ import { OmlxSetupModal } from './components/OmlxSetupModal';
 import { SyllabusModal } from './components/SyllabusModal';
 import { DECK_STARTER_SLUG, FLAGSHIP_STARTER_SLUG, GAME_STARTER_SLUG, LAB_STARTER_SLUG, SOLVE_STARTER_SLUG } from './lib/starters';
 import { ProfileSwitcher } from './components/ProfileSwitcher';
-import { type MasteryUpdate, type ReviewScope, ReviewDeck, reviewLeft, useReviewSession } from './components/ReviewDeck';
+import { type MasteryUpdate, type ReviewScope, ReviewDeck, restoredReviewScope, reviewLeft, useReviewSession } from './components/ReviewDeck';
 import { routeHit, SearchPalette } from './components/SearchPalette';
 import { deriveStageCrafting, StageCraftingOverlay } from './components/StageCraftingOverlay';
 import { SourceWorkbench } from './components/SourceWorkbench';
 import { StudioMenu } from './components/StudioMenu';
 import { IconButton, notify, Toasts } from './components/ui';
+import { loadCheckpoints, takeRestored, useCheckpoint } from './lib/checkpoint';
 import { consumeHotReloadState, useAppUpdate, useHotUpdateReload } from './hooks/useAppUpdate';
 import { useChat } from './hooks/useChat';
 import { detectLocale, hasChosenLocale, isRtl, type Locale, matchLocale, setLocale, t, tn, useLocale } from './i18n';
@@ -202,7 +203,7 @@ function Studio(props: StudioProps) {
   const [filter, setFilter] = useState<LibraryFilter>({ view: 'all' });
   const [reviewScope, setReviewScope] = useState<ReviewScope | null>(null);
   // The learner's place in a review lives here, so asking the tutor or opening a lesson never loses it.
-  const reviewSession = useReviewSession(reviewScope ?? {}, reviewScope !== null);
+  const reviewSession = useReviewSession(reviewScope ?? {}, reviewScope !== null, true);
   /** A second review started while one is paused, so the paused queue is left alone. */
   const [sideScope, setSideScope] = useState<ReviewScope | null>(null);
   const sideSession = useReviewSession(sideScope ?? {}, sideScope !== null);
@@ -792,37 +793,62 @@ function Studio(props: StudioProps) {
     draft: chat.draft,
   });
 
-  // Restore full study session state after a live hot reload or silent native relaunch.
-  const resumed = useRef<{ hot: boolean; conversation: Promise<boolean> }>();
+  const [checkpointing, setCheckpointing] = useState(false);
+  // The window and the half-written message are kept as they change, so a crash resumes like an update does.
+  useCheckpoint(
+    'shell',
+    '',
+    checkpointing
+      ? { conversationId: chat.activeId, activeExplainerId: target?.idOrSlug ?? null, mode, filter, castStageOpen, focus, draft: '' }
+      : null,
+  );
+  useCheckpoint('chat_draft', '', checkpointing && chat.draft.trim() !== '' ? { text: chat.draft } : null);
+
+  // Restore the study session after a live hot reload, a silent native relaunch or a crash:
+  // one path, from the checkpoints the last run left in the database.
+  const resumed = useRef<{ hot: Promise<{ had: boolean; conversationId: string | null }>; conversation: Promise<boolean> }>();
   useEffect(() => {
-    const hotState = consumeHotReloadState();
-    if (hotState) {
-      if (hotState.conversationId) void chat.select(hotState.conversationId);
-      setFilter(hotState.filter);
-      if (hotState.activeExplainerId) {
-        openExplainer(hotState.activeExplainerId);
-        if (hotState.focus) setFocus(true);
-      } else if (hotState.castStageOpen) {
-        setCastStageOpen(true);
-        if (hotState.focus) setFocus(true);
+    const hot = consumeHotReloadState().then(async (hotState) => {
+      await loadCheckpoints();
+      const review = restoredReviewScope();
+      const typed = takeRestored<{ text?: string }>('chat_draft')?.text;
+      if (hotState) {
+        if (hotState.conversationId) void chat.select(hotState.conversationId);
+        setFilter(hotState.filter);
+        if (hotState.activeExplainerId) {
+          openExplainer(hotState.activeExplainerId);
+          if (hotState.focus) setFocus(true);
+        } else if (hotState.castStageOpen) {
+          setCastStageOpen(true);
+          if (hotState.focus) setFocus(true);
+        }
       }
-      if (hotState.mode === 'review') setReviewScope((scope) => scope ?? {});
-      if (hotState.mode !== 'studio') setMode(hotState.mode);
-      if (hotState.draft) chat.setDraft(hotState.draft);
-      notify(
-        hotState.updatedVersion
-          ? t('update.liveApplied', { version: hotState.updatedVersion })
-          : t('update.liveAppliedGeneric'),
-      );
-    }
+      if (review) setReviewScope(review);
+      if (hotState?.mode === 'review') setReviewScope((scope) => scope ?? review ?? {});
+      if (hotState && hotState.mode !== 'studio') setMode(hotState.mode);
+      // A crash can land before the window state was ever written: the unfinished review is still the place.
+      else if (!hotState && review) setMode('review');
+      const draft = hotState?.draft || typed;
+      if (draft) chat.setDraft(draft);
+      if (hotState?.reloaded) {
+        notify(
+          hotState.updatedVersion
+            ? t('update.liveApplied', { version: hotState.updatedVersion })
+            : t('update.liveAppliedGeneric'),
+        );
+      }
+      setCheckpointing(true);
+      return { had: Boolean(hotState), conversationId: hotState?.conversationId ?? null };
+    });
     const conversation = call<{ conversationId: string | null }>('app_update_resume').then(
-      ({ conversationId }) => {
-        if (conversationId && !hotState?.conversationId) void chat.select(conversationId);
+      async ({ conversationId }) => {
+        const hotState = await hot;
+        if (conversationId && !hotState.conversationId) void chat.select(conversationId);
         return Boolean(conversationId);
       },
       () => false,
     );
-    resumed.current = { hot: Boolean(hotState), conversation };
+    resumed.current = { hot, conversation };
   }, [chat.select, chat.setDraft, openExplainer]);
 
   // A normal cold launch reopens the last chat and lesson. Anything the learner opened first wins,
@@ -842,7 +868,7 @@ function Studio(props: StudioProps) {
     const saved = readLastSession(profileId);
     const restore = async () => {
       const boot = resumed.current;
-      if (!boot || boot.hot) return;
+      if (!boot || (await boot.hot).had) return;
       const relaunched = await boot.conversation;
       if (saved.conversationId && !relaunched) {
         const list = await call<{ id: string }[]>('list_conversations').catch(() => []);

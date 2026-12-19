@@ -45,7 +45,7 @@ vi.mock('../src/api', () => ({
 }));
 
 vi.mock('../src/hooks/useAppUpdate', () => ({
-  consumeHotReloadState: () => {
+  consumeHotReloadState: async () => {
     const next = hotReloadSeed.current;
     hotReloadSeed.current = null;
     return next;
@@ -458,6 +458,7 @@ describe('StageCraftingOverlay & ExplainerStage polish in App', () => {
       castStageOpen: false,
       focus: false,
       draft: 'keep my draft',
+      reloaded: true,
       updatedVersion: '0.3.1',
     };
 
