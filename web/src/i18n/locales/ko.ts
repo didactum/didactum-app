@@ -304,6 +304,8 @@ export const ko: Messages = {
   'review.stuckNudge': '이번 세션에서 {n}회 놓침',
   'review.askTutorHook': '{tutor}에게 암기 팁 묻기',
   'review.hookPrompt': '이 카드를 계속 틀리고 있습니다 (이번 세션에서 {n}회).\n\n앞면: {front}\n\n뒷면: {back}\n\n기억에 남는 짧은 연상 팁이나 핵심 모델을 알려주세요.',
+  'review.hookHintPrompt': '이 카드를 계속 틀리고 있습니다 (이번 세션에서 {n}회).\n\n앞면: {front}\n\n정답을 말하지 말고 짧은 연상 팁이나 힌트를 알려주세요.',
+  'review.openLesson': '수업 열기',
   'review.drillMissed.one': '틀린 개념 {n}개 다시 연습',
   'review.drillMissed.other': '틀린 개념 {n}개 다시 연습',
 
@@ -332,6 +334,8 @@ export const ko: Messages = {
   'graph.askPrompt': '“{title}”와 내가 아는 내용의 연결을 이해하도록 도와줘.',
   'graph.askTutor': '{tutor}에게 묻기',
   'graph.node': '{title}, {subject}, 숙련도 {value}%',
+  'graph.focusFrontier': '다음: {title}',
+  'graph.allSubjects': '모든 과목',
 
   'airdrop.photo': '사진',
   'airdrop.pdf': 'PDF',
@@ -706,7 +710,8 @@ export const ko: Messages = {
   'chat.queued': '대기 중: “{preview}”',
   'chat.cancelQueued': '대기 중인 질문 취소',
   'review.askTutor': '{tutor}에게 질문',
-  'review.askPrompt': '이 카드에서 막혔어요.\n\n앞면: {front}\n\n뒷면: {back}\n\n제대로 이해하도록 도와주세요.',
+  'review.askPrompt': '정답을 보지 않고 이 카드를 떠올려 보고 있어요.\n\n앞면: {front}\n\n정답을 알려주지 말고 소크라테스식 힌트를 주세요.',
+  'review.askAttemptPrompt': '정답을 보지 않고 이 카드를 풀고 있어요.\n\n앞면: {front}\n\n내 시도: {attempt}\n\n정답을 알려주지 말고 맞은 부분이나 빠진 부분에 대한 힌트를 주세요.',
   'review.intervalSoon': '<1일',
   'review.intervalDays': '{n}일',
   'review.intervalMonths': '{n}개월',

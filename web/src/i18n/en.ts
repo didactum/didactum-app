@@ -315,6 +315,8 @@ export const en = {
   'review.stuckNudge': 'Missed {n}× this session',
   'review.askTutorHook': 'Ask {tutor} for a memory hook',
   'review.hookPrompt': 'I keep missing this flashcard ({n} times this session).\n\nFront: {front}\n\nBack: {back}\n\nGive me a brief memory hook or mental model so it sticks.',
+  'review.hookHintPrompt': 'I keep missing this flashcard ({n} times this session).\n\nFront: {front}\n\nGive me a brief memory hook or cue without giving away the answer.',
+  'review.openLesson': 'Open lesson',
   'review.drillMissed.one': 'Drill {n} missed concept',
   'review.drillMissed.other': 'Drill {n} missed concepts',
 
@@ -343,6 +345,8 @@ export const en = {
   'graph.askPrompt': 'Help me understand “{title}” and how it connects to what I already know.',
   'graph.askTutor': 'Ask {tutor}',
   'graph.node': '{title}, {subject}, mastery {value}%',
+  'graph.focusFrontier': 'Next: {title}',
+  'graph.allSubjects': 'All subjects',
 
   'airdrop.photo': 'Photo',
   'airdrop.pdf': 'PDF',
@@ -707,7 +711,8 @@ export const en = {
   'chat.queued': 'Queued: “{preview}”',
   'chat.cancelQueued': 'Cancel queued follow-up',
   'review.askTutor': 'Ask {tutor}',
-  'review.askPrompt': 'I’m stuck on this flashcard.\n\nFront: {front}\n\nBack: {back}\n\nHelp me really understand it.',
+  'review.askPrompt': 'I’m trying to recall this flashcard without peeking.\n\nFront: {front}\n\nGive me a Socratic hint without giving away the answer.',
+  'review.askAttemptPrompt': 'I’m working on this flashcard without peeking.\n\nFront: {front}\n\nMy attempt: {attempt}\n\nGive me a Socratic hint on what I got right or missed without giving away the answer.',
   'review.intervalSoon': '<1d',
   'review.intervalDays': '{n}d',
   'review.intervalMonths': '{n}mo',

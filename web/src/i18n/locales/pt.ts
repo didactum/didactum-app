@@ -304,6 +304,8 @@ export const pt: Messages = {
   'review.stuckNudge': 'Errou {n}× nesta sessão',
   'review.askTutorHook': 'Pedir dica de memória a {tutor}',
   'review.hookPrompt': 'Continuo errando este flashcard ({n} vezes nesta sessão).\n\nFrente: {front}\n\nVerso: {back}\n\nMe dê um gancho de memória breve ou modelo mental para fixá-lo.',
+  'review.hookHintPrompt': 'Continuo errando este flashcard ({n} vezes nesta sessão).\n\nFrente: {front}\n\nMe dê um gancho de memória breve ou uma pista sem entregar a resposta.',
+  'review.openLesson': 'Abrir aula',
   'review.drillMissed.one': 'Praticar {n} conceito errado',
   'review.drillMissed.other': 'Praticar {n} conceitos errados',
 
@@ -332,6 +334,8 @@ export const pt: Messages = {
   'graph.askPrompt': 'Ajude-me a entender “{title}” e como se conecta ao que já sei.',
   'graph.askTutor': 'Perguntar a {tutor}',
   'graph.node': '{title}, {subject}, domínio {value}%',
+  'graph.focusFrontier': 'Próximo: {title}',
+  'graph.allSubjects': 'Todas as matérias',
 
   'airdrop.photo': 'Foto',
   'airdrop.pdf': 'PDF',
@@ -706,7 +710,8 @@ export const pt: Messages = {
   'chat.queued': 'Na fila: “{preview}”',
   'chat.cancelQueued': 'Cancelar pergunta na fila',
   'review.askTutor': 'Perguntar a {tutor}',
-  'review.askPrompt': 'Estou travado neste flashcard.\n\nFrente: {front}\n\nVerso: {back}\n\nAjude-me a entender de verdade.',
+  'review.askPrompt': 'Estou tentando lembrar este flashcard sem espiar a resposta.\n\nFrente: {front}\n\nMe dê uma pista socrática sem revelar a resposta.',
+  'review.askAttemptPrompt': 'Estou trabalhando neste flashcard sem espiar a resposta.\n\nFrente: {front}\n\nMinha tentativa: {attempt}\n\nMe dê uma pista socrática sobre o que acertei ou deixei faltar sem revelar a resposta.',
   'review.intervalSoon': '<1 d',
   'review.intervalDays': '{n} d',
   'review.intervalMonths': '{n} m',

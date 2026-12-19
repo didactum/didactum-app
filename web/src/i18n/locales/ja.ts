@@ -304,6 +304,8 @@ export const ja: Messages = {
   'review.stuckNudge': 'このセッションで {n} 回ミス',
   'review.askTutorHook': '{tutor} に覚え方のコツを聞く',
   'review.hookPrompt': 'このカードで何度もつまずいています（このセッションで {n} 回）。\n\n表: {front}\n\n裏: {back}\n\n定着する短い覚え方やイメージを教えてください。',
+  'review.hookHintPrompt': 'このカードで何度もつまずいています（このセッションで {n} 回）。\n\n表: {front}\n\n答えを明かさずに、短い覚え方のコツやヒントを教えてください。',
+  'review.openLesson': 'レッスンを開く',
   'review.drillMissed.one': '間違えた {n} 個の概念を練習',
   'review.drillMissed.other': '間違えた {n} 個の概念を練習',
 
@@ -332,6 +334,8 @@ export const ja: Messages = {
   'graph.askPrompt': '「{title}」と、既に知っていることとのつながりを理解させて。',
   'graph.askTutor': '{tutor}に聞く',
   'graph.node': '{title}、{subject}、習熟度 {value}%',
+  'graph.focusFrontier': '次へ: {title}',
+  'graph.allSubjects': 'すべての科目',
 
   'airdrop.photo': '写真',
   'airdrop.pdf': 'PDF',
@@ -706,7 +710,8 @@ export const ja: Messages = {
   'chat.queued': '送信予約：「{preview}」',
   'chat.cancelQueued': '予約中の質問を取り消す',
   'review.askTutor': '{tutor}に聞く',
-  'review.askPrompt': 'このカードでつまずいています。\n\n表: {front}\n\n裏: {back}\n\n本当に理解できるよう助けてください。',
+  'review.askPrompt': '答えを見ずにこのカードを思い出そうとしています。\n\n表: {front}\n\n答えを明かさずにソクラテス式のヒントを出してください。',
+  'review.askAttemptPrompt': '答えを見ずにこのカードに取り組んでいます。\n\n表: {front}\n\n自分の回答: {attempt}\n\n答えを明かさずに、合っている点や抜けている点のヒントを出してください。',
   'review.intervalSoon': '<1日',
   'review.intervalDays': '{n}日',
   'review.intervalMonths': '{n}か月',

@@ -304,6 +304,8 @@ export const zhHans: Messages = {
   'review.stuckNudge': '本次已错 {n} 次',
   'review.askTutorHook': '请 {tutor} 给一个记忆技巧',
   'review.hookPrompt': '这张卡片我总是答错（本次已错 {n} 次）。\n\n正面：{front}\n\n背面：{back}\n\n请给我一个简短的记忆钩子或心智模型，帮我记住它。',
+  'review.hookHintPrompt': '这张卡片我总是答错（本次已错 {n} 次）。\n\n正面：{front}\n\n请不要直接透露答案，给我一个简短的记忆钩子或提示。',
+  'review.openLesson': '打开课程',
   'review.drillMissed.one': '强化练习 {n} 个错题概念',
   'review.drillMissed.other': '强化练习 {n} 个错题概念',
 
@@ -332,6 +334,8 @@ export const zhHans: Messages = {
   'graph.askPrompt': '帮我理解“{title}”，以及它与我已掌握内容的联系。',
   'graph.askTutor': '问 {tutor}',
   'graph.node': '{title}，{subject}，掌握度 {value}%',
+  'graph.focusFrontier': '下一步：{title}',
+  'graph.allSubjects': '全部科目',
 
   'airdrop.photo': '照片',
   'airdrop.pdf': 'PDF',
@@ -706,7 +710,8 @@ export const zhHans: Messages = {
   'chat.queued': '待发送：“{preview}”',
   'chat.cancelQueued': '取消待发送的追问',
   'review.askTutor': '问 {tutor}',
-  'review.askPrompt': '这张闪卡我卡住了。\n\n正面：{front}\n\n背面：{back}\n\n请帮我真正理解它。',
+  'review.askPrompt': '我正在不看答案的情况下回忆这张闪卡。\n\n正面：{front}\n\n请不要直接给出答案，给我一个苏格拉底式提示。',
+  'review.askAttemptPrompt': '我正在不看答案的情况下练习这张闪卡。\n\n正面：{front}\n\n我的尝试：{attempt}\n\n请不要直接给出答案，给我一个提示，指出哪些对了或遗漏了什么。',
   'review.intervalSoon': '<1天',
   'review.intervalDays': '{n}天',
   'review.intervalMonths': '{n}个月',
