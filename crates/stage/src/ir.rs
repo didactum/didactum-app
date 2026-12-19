@@ -43,6 +43,10 @@ pub enum Rel {
     LeftOf,
     Above,
     Below,
+    BelowRightOf,
+    BelowLeftOf,
+    AboveRightOf,
+    AboveLeftOf,
     Inside,
 }
 

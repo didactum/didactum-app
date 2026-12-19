@@ -336,7 +336,7 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
       const current = turnsRef.current[id];
       const ending = event.type === 'done' || event.type === 'error';
       // Only new content opens a turn: a late notice after `done` must not look like a reply in progress.
-      const opens = event.type === 'tool_started';
+      const opens = event.type === 'tool_started' || event.type === 'stage_ops';
       if (!current && !opens) return event;
       if (opens) closedTurns.current.delete(id);
       patchTurns((all) => ({ ...all, [id]: reduceTurn(all[id] ?? newTurn(), event) }));
@@ -555,6 +555,20 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
     setFocusRequest((n) => n + 1);
   }, []);
 
+  /** Releases held chat prose after a learner commits on a bet/lie Stage gate or clicks reveal. */
+  const revealBetGate = useCallback(
+    (conversationId?: string) => {
+      const id = conversationId ?? activeRef.current;
+      if (!id) return;
+      patchTurns((all) => {
+        const cur = all[id];
+        if (!cur || cur.betGateRevealed) return all;
+        return { ...all, [id]: { ...cur, betGateRevealed: true } };
+      });
+    },
+    [patchTurns],
+  );
+
   return {
     conversations,
     activeId,
@@ -571,6 +585,7 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
     removeAttachment,
     focusRequest,
     prefill,
+    revealBetGate,
     select,
     send,
     retry,
@@ -583,8 +598,9 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
   };
 }
 
-export type Chat = Omit<ReturnType<typeof useChat>, 'queued' | 'cancelQueued' | 'appendAttachment'> & {
+export type Chat = Omit<ReturnType<typeof useChat>, 'queued' | 'cancelQueued' | 'appendAttachment' | 'revealBetGate'> & {
   queued?: QueuedFollowUp | null;
   cancelQueued?: () => void;
   appendAttachment?: (record: AttachmentRecord) => void;
+  revealBetGate?: (conversationId?: string) => void;
 };

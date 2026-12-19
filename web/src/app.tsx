@@ -5,7 +5,7 @@ import { AirDropToast } from './components/AirDropToast';
 import { CastStage } from './components/CastStage';
 import { ChatPane } from './components/ChatPane';
 import { ConceptGraph, type GraphMemory } from './components/ConceptGraph';
-import { ExplainerStage, type StageTarget } from './components/ExplainerStage';
+import { ExplainerStage, LiveStageView, type StageTarget } from './components/ExplainerStage';
 import { Icon } from './components/Icons';
 import { KioskModal } from './components/KioskModal';
 import { LearnerProfileModal } from './components/LearnerProfileModal';
@@ -1471,6 +1471,8 @@ function Studio(props: StudioProps) {
                 focus={focused}
                 tutorName={tutorName}
                 crafting={crafting}
+                liveStageOps={chat.turn?.stageOps}
+                onBetCommit={() => chat.revealBetGate?.()}
                 onToggleFocus={() => setFocus((f) => !f)}
                 onClose={closeExplainer}
                 onLoaded={handleExplainerLoaded}
@@ -1501,6 +1503,14 @@ function Studio(props: StudioProps) {
                 shareOpen={shareOpen}
                 onShareOpen={setShareOpen}
                 onShared={applyCastStatus}
+              />
+            ) : (chat.turn?.stageOps?.length ?? 0) > 0 ? (
+              <LiveStageView
+                deltas={chat.turn?.stageOps ?? []}
+                focus={focused}
+                onToggleFocus={() => setFocus((f) => !f)}
+                onClose={closeExplainer}
+                onBetCommit={() => chat.revealBetGate?.()}
               />
             ) : castStageOpen && cast?.running ? (
               <CastStage

@@ -42,7 +42,26 @@ pub fn export_standalone_html(
     let csp = offline_csp();
 
     let mut lazy = String::new();
+    let has_stage = contains_start_tag(raw_html, "didactum-stage");
     for (name, js) in assets.siblings {
+        if *name == "stage.css" {
+            if has_stage && !js.is_empty() {
+                lazy.push_str(&format!(
+                    "\n<style data-didactum-kit data-didactum-lazy=\"stage\">\n{}\n</style>",
+                    escape_style_end_tags(js)
+                ));
+            }
+            continue;
+        }
+        if *name == "stage" {
+            if has_stage && !js.is_empty() {
+                lazy.push_str(&format!(
+                    "\n<script data-didactum-kit data-didactum-lazy=\"stage\">\n{}\n</script>",
+                    escape_script_end_tags(js)
+                ));
+            }
+            continue;
+        }
         let needed = LAZY_ELEMENTS
             .iter()
             .any(|(tag, bundle)| bundle == name && contains_start_tag(raw_html, tag));

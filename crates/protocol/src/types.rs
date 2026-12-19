@@ -514,6 +514,14 @@ pub enum TutorStreamEvent {
         conversation_id: String,
         record: ToolCallRecord,
     },
+    StageOps {
+        conversation_id: String,
+        /// Serialized `stage::StageDelta` JSON payload (`{ stageId, seq, ir, frame, ops }`).
+        delta: serde_json::Value,
+        /// True when the active `<stage>` turn contains a bet/lie hold (`beat wait:ID` or `mark ID lie`).
+        #[serde(default)]
+        bet_gate: bool,
+    },
     ExplainerUpdated {
         conversation_id: String,
         explainer_id: String,

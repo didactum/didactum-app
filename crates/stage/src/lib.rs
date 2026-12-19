@@ -20,7 +20,7 @@ pub use ir::{AnchorSpan, Feel, Finding, Ir, KitTag, Layout, Op, Place, PulseKind
 pub use layout::{LayoutState, PlacedRect, STAGE_SIZE};
 pub use registry::{registry, Registry};
 pub use session::{Session, StageDelta};
-pub use tagstream::{Piece, Route, TagRouter};
+pub use tagstream::{Piece, Route, StageBlockDeduper, TagRouter};
 
 /// Declares a form: the unit struct, its `FORM` static (what the build script collects) and
 /// `card()`. The module still writes `compile_to_ir` (and `audit` when it has meaning to check).

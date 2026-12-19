@@ -158,6 +158,26 @@ impl LayoutState {
                         Rel::LeftOf => (anchor.x - anchor.w * 0.5 - GAP_X - w * 0.5, anchor.y, None),
                         Rel::Below => (anchor.x, anchor.y + anchor.h * 0.5 + GAP_Y + h * 0.5, None),
                         Rel::Above => (anchor.x, anchor.y - anchor.h * 0.5 - GAP_Y - h * 0.5, None),
+                        Rel::BelowRightOf => (
+                            anchor.x + anchor.w * 0.5 + GAP_X + w * 0.5,
+                            anchor.y + anchor.h * 0.5 + GAP_Y + h * 0.5,
+                            None,
+                        ),
+                        Rel::BelowLeftOf => (
+                            anchor.x - anchor.w * 0.5 - GAP_X - w * 0.5,
+                            anchor.y + anchor.h * 0.5 + GAP_Y + h * 0.5,
+                            None,
+                        ),
+                        Rel::AboveRightOf => (
+                            anchor.x + anchor.w * 0.5 + GAP_X + w * 0.5,
+                            anchor.y - anchor.h * 0.5 - GAP_Y - h * 0.5,
+                            None,
+                        ),
+                        Rel::AboveLeftOf => (
+                            anchor.x - anchor.w * 0.5 - GAP_X - w * 0.5,
+                            anchor.y - anchor.h * 0.5 - GAP_Y - h * 0.5,
+                            None,
+                        ),
                         Rel::Inside => (anchor.x, anchor.y, Some(of.clone())),
                     }
                 } else {

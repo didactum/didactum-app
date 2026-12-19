@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText, subscribeEvents } from '../api';
-import { createExplainerHost, type DeckState, type ExplainerHost, type Shortcut, type StageContext } from '../channel';
+import { createExplainerHost, type DeckState, type ExplainerHost, type Shortcut, type StageContext, type StageDeltaPayload } from '../channel';
 import { useVoiceInput } from '../hooks/useVoiceInput';
 import { t, tn, useLocale } from '../i18n';
 import { learnerError } from '../lib/format';
@@ -234,6 +234,109 @@ export interface ExplainerStageProps {
   tutorName: string;
   /** Live crafting state while the tutor builds or patches on the board. */
   crafting?: StageCraftingState | null;
+  /** Streaming `StageDelta`s arriving live before the persisted `v<n>/index.html` saves. */
+  liveStageOps?: Record<string, unknown>[];
+  /** Called when the learner commits on a bet/lie gate inside the Stage. */
+  onBetCommit?: () => void;
+}
+
+function isBetCommitContext(stage?: string): boolean {
+  return Boolean(
+    stage &&
+      (stage.includes('wait:') || stage.includes('hunt found=') || stage.includes('hunt revealed=')),
+  );
+}
+
+/**
+ * Lightweight live `<didactum-stage>` surface shown while `<stage>` tokens stream before a
+ * saved `explainers/<id>/v<n>/index.html` opens in the sandboxed iframe.
+ * Dynamically loads sibling `stage.ts` + `stage.css` assets with zero main-bundle bloat.
+ */
+export function LiveStageView(props: {
+  deltas: Record<string, unknown>[];
+  focus: boolean;
+  onToggleFocus: () => void;
+  onClose: () => void;
+  onBetCommit?: () => void;
+}) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const stageElRef = useRef<(HTMLElement & { applyDelta: (d: Record<string, unknown>) => void; haptics?: { setPulseSink?: (cb: (kind: string) => void) => void } }) | null>(null);
+  const appliedRef = useRef(0);
+  const onBetCommitRef = useRef(props.onBetCommit);
+  onBetCommitRef.current = props.onBetCommit;
+
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+    let cancelled = false;
+    void Promise.all([
+      import('../../../runtime/src/stage.ts' as string),
+      import('../../../runtime/src/stage.css' as string),
+    ]).then(([mod]) => {
+      if (cancelled || !containerRef.current) return;
+      const mount = (mod as { mountStage?: (target: Element, opts?: Record<string, unknown>) => HTMLElement & { applyDelta: (d: Record<string, unknown>) => void; haptics?: { setPulseSink?: (cb: (kind: string) => void) => void } } }).mountStage;
+      const el = mount
+        ? mount(containerRef.current, {
+            onContext: (ctx: { stage?: string }) => {
+              if (isBetCommitContext(ctx.stage)) {
+                onBetCommitRef.current?.();
+              }
+            },
+          })
+        : null;
+      if (!el) return;
+      el.haptics?.setPulseSink?.((kind) => {
+        void call('stage_pulse', { kind }).catch(() => {});
+      });
+      stageElRef.current = el;
+      appliedRef.current = 0;
+      for (const delta of props.deltas) {
+        el.applyDelta(delta);
+        appliedRef.current += 1;
+      }
+    });
+    return () => {
+      cancelled = true;
+      stageElRef.current?.remove();
+      stageElRef.current = null;
+      appliedRef.current = 0;
+    };
+  }, []);
+
+  useEffect(() => {
+    const el = stageElRef.current;
+    if (!el) return;
+    while (appliedRef.current < props.deltas.length) {
+      el.applyDelta(props.deltas[appliedRef.current]!);
+      appliedRef.current += 1;
+    }
+  }, [props.deltas]);
+
+  return (
+    <section class="stage" aria-label={t('stage.label')}>
+      <header class="stage-head">
+        <div class="crumbs">
+          <span class="stage-title">
+            <h1 class="ellipsis" dir="auto">{t('stage.label')}</h1>
+          </span>
+        </div>
+        <div class="stage-actions">
+          <IconButton
+            icon={props.focus ? 'unfocus' : 'focus'}
+            label={props.focus ? t('stage.leaveFocus') : t('stage.focus')}
+            pressed={props.focus}
+            onClick={props.onToggleFocus}
+          />
+          <IconButton icon="close" label={t('stage.close')} onClick={props.onClose} />
+        </div>
+      </header>
+      <div class="board">
+        <div class="board-viewport">
+          <div class="board-surface" ref={containerRef} data-stage-live="true" />
+        </div>
+      </div>
+    </section>
+  );
 }
 
 /** The live link, held beside the lesson so the presenter keeps teaching while followers join. */
@@ -445,6 +548,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
   const frame = useRef<HTMLIFrameElement>(null);
   const zoom = ZOOM_STEPS[zoomIdx];
   const host = useRef<ExplainerHost | null>(null);
+  const sentStageOpsRef = useRef(0);
   /** One per showing received: the frame must be rebuilt even if the token repeats. */
   const generation = useRef(0);
   const latest = useRef(props);
@@ -556,6 +660,12 @@ export function ExplainerStage(props: ExplainerStageProps) {
       onStageContext: (widgets) => {
         live.current.widgets = widgets;
         publishFocus();
+        if (isBetCommitContext(widgets.stage)) {
+          latest.current.onBetCommit?.();
+        }
+      },
+      onStagePulse: (pulse) => {
+        void call('stage_pulse', { ...pulse }).catch(() => {});
       },
       onReadableText: (text) => {
         live.current.readable = text;
@@ -577,12 +687,19 @@ export function ExplainerStage(props: ExplainerStageProps) {
         }
       },
       onReady: () => {
-        if (rendered) return;
-        rendered = true;
-        reportExplainer(kind, { renderMs: performance.now() - openedAt });
+        if (!rendered) {
+          rendered = true;
+          reportExplainer(kind, { renderMs: performance.now() - openedAt });
+        }
+        const pending = latest.current.liveStageOps ?? [];
+        while (sentStageOpsRef.current < pending.length) {
+          created.sendStageOps(pending[sentStageOpsRef.current] as unknown as StageDeltaPayload);
+          sentStageOpsRef.current += 1;
+        }
       },
     });
     host.current = created;
+    sentStageOpsRef.current = 0;
     live.current = { deck: null, widgets: {}, readable: '' };
     window.addEventListener('message', created.handleWindowMessage);
     const unsubDeckCmd = subscribeEvents({
@@ -626,6 +743,16 @@ export function ExplainerStage(props: ExplainerStageProps) {
   useEffect(() => () => setStageFocus(null), []);
 
   useEffect(() => host.current?.setTheme({ theme: props.theme, skin: props.skin ?? 'classic' }), [props.theme, props.skin]);
+
+  useEffect(() => {
+    const ops = props.liveStageOps ?? [];
+    if (ops.length < sentStageOpsRef.current) sentStageOpsRef.current = 0;
+    if (!host.current) return;
+    while (sentStageOpsRef.current < ops.length) {
+      host.current.sendStageOps(ops[sentStageOpsRef.current] as unknown as StageDeltaPayload);
+      sentStageOpsRef.current += 1;
+    }
+  }, [props.liveStageOps]);
 
   // Library changes refresh the header. Only a new version reloads the frame: anything
   // else would throw away a half-finished quiz.

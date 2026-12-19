@@ -5,16 +5,66 @@ use crate::script::{
     extract_anchors, is_raw_vibration_spec, option, split_cue_anchor, words, RAW_VIBRATION_ERROR,
 };
 
-fn parse_rel(rel: &str, of: &str, ir: &Ir) -> Option<Place> {
-    let kind = match rel {
+fn parse_rel_kind(rel: &str) -> Option<Rel> {
+    Some(match rel {
         "right-of" => Rel::RightOf,
         "left-of" => Rel::LeftOf,
         "above" => Rel::Above,
         "below" => Rel::Below,
+        "below-right-of" => Rel::BelowRightOf,
+        "below-left-of" => Rel::BelowLeftOf,
+        "above-right-of" => Rel::AboveRightOf,
+        "above-left-of" => Rel::AboveLeftOf,
         "inside" => Rel::Inside,
         _ => return None,
-    };
-    Some(Place::Rel { rel: kind, of: ir.id(of) })
+    })
+}
+
+fn parse_rel(rel: &str, of: &str, self_id: &str, ir: &Ir) -> Option<Place> {
+    let kind = parse_rel_kind(rel)?;
+    let target = ir.id(of);
+    // Ignore self-referential placement (e.g. `write line3 "..." below line3`).
+    if of == self_id || target == ir.id(self_id) {
+        return Some(Place::Auto);
+    }
+    Some(Place::Rel { rel: kind, of: target })
+}
+
+/// Extract placement from either spaced (`below pivot`) or colon (`below:pivot`) syntax,
+/// skipping unrelated `key:value` modifiers like `as:anchor` or `feel:heavy`.
+fn extract_place(tokens: &[&str], self_id: &str, ir: &Ir) -> Place {
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if let Some((rel, of)) = tok.split_once(':') {
+            if !of.is_empty() && parse_rel_kind(rel).is_some() {
+                return parse_rel(rel, of, self_id, ir).unwrap_or(Place::Auto);
+            }
+        } else if parse_rel_kind(tok).is_some() {
+            if let Some(of) = tokens.get(i + 1) {
+                return parse_rel(tok, of, self_id, ir).unwrap_or(Place::Auto);
+            }
+        }
+        i += 1;
+    }
+    Place::Auto
+}
+
+fn is_modifier_token(tok: &str) -> bool {
+    if let Some((k, v)) = tok.split_once(':') {
+        !v.is_empty()
+            && (matches!(k, "as" | "feel" | "min" | "max" | "value" | "x" | "start" | "from" | "to" | "on" | "look" | "state" | "goal")
+                || parse_rel_kind(k).is_some())
+    } else {
+        parse_rel_kind(tok).is_some()
+    }
+}
+
+fn normalize_mark(mark: &str) -> &str {
+    match mark {
+        "spot" => "spotlight",
+        other => other,
+    }
 }
 
 fn parse_feel_opt(n: u32, tokens: &[String], ir: &mut Ir) -> Option<Option<Feel>> {
@@ -60,6 +110,52 @@ crate::form!(
             }
 
             match w.as_slice() {
+                ["put", id, third, rest @ ..] if is_modifier_token(third) => {
+                    // Optional quoted label omitted before modifiers (e.g. `put d1 as:token below:pivot`).
+                    let rest_toks = &toks[2..];
+                    let rest_w = &w[2..];
+                    let Some(feel) = parse_feel_opt(n, rest_toks, ir) else {
+                        continue;
+                    };
+                    if let Some(kind) = option(rest_toks, "as") {
+                        if is_interactive_kind(kind) {
+                            let min = option(rest_toks, "min").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                            let max = option(rest_toks, "max").and_then(|v| v.parse().ok()).unwrap_or(1.0);
+                            let value = option(rest_toks, "value")
+                                .or_else(|| option(rest_toks, "start"))
+                                .or_else(|| option(rest_toks, "x"))
+                                .and_then(|v| v.parse().ok())
+                                .unwrap_or((min + max) * 0.5);
+                            ir.push(
+                                Op::Handle {
+                                    id: ir.id(id),
+                                    param: (*id).to_string(),
+                                    min,
+                                    max,
+                                    value,
+                                    label: String::new(),
+                                    feel,
+                                    at: None,
+                                }
+                                .with_anchor(at),
+                            );
+                            continue;
+                        }
+                    }
+                    let _ = rest;
+                    let place = extract_place(rest_w, id, ir);
+                    ir.push(
+                        Op::Put {
+                            id: ir.id(id),
+                            label: String::new(),
+                            glyph: String::new(),
+                            place,
+                            feel,
+                            at: None,
+                        }
+                        .with_anchor(at),
+                    );
+                }
                 ["put", id, label, rest @ ..] => {
                     let rest_toks = &toks[3..];
                     let Some(feel) = parse_feel_opt(n, rest_toks, ir) else {
@@ -70,6 +166,7 @@ crate::form!(
                             let min = option(rest_toks, "min").and_then(|v| v.parse().ok()).unwrap_or(0.0);
                             let max = option(rest_toks, "max").and_then(|v| v.parse().ok()).unwrap_or(1.0);
                             let value = option(rest_toks, "value")
+                                .or_else(|| option(rest_toks, "start"))
                                 .or_else(|| option(rest_toks, "x"))
                                 .and_then(|v| v.parse().ok())
                                 .unwrap_or((min + max) * 0.5);
@@ -89,10 +186,7 @@ crate::form!(
                             continue;
                         }
                     }
-                    let place = match rest {
-                        [rel, of, ..] => parse_rel(rel, of, ir).unwrap_or(Place::Auto),
-                        _ => Place::Auto,
-                    };
+                    let place = extract_place(rest, id, ir);
                     ir.push(
                         Op::Put {
                             id: ir.id(id),
@@ -127,10 +221,7 @@ crate::form!(
                     .with_anchor(at),
                 ),
                 ["write", id, text, rest @ ..] => {
-                    let place = match rest {
-                        [rel, of, ..] => parse_rel(rel, of, ir).unwrap_or(Place::Auto),
-                        _ => Place::Auto,
-                    };
+                    let place = extract_place(rest, id, ir);
                     ir.push(
                         Op::Text { id: ir.id(id), text: (*text).to_string(), place, at: None }
                             .with_anchor(at),
@@ -168,7 +259,7 @@ crate::form!(
                 ["mark", id, mark, ..] => ir.push(
                     Op::Mark {
                         target: ir.id(id),
-                        mark: (*mark).to_string(),
+                        mark: normalize_mark(mark).to_string(),
                         why: None,
                         hidden: false,
                         at: None,

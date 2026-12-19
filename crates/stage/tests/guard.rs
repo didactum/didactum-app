@@ -758,3 +758,110 @@ fn three_tools_serve_any_number_of_forms() {
     );
     assert!(removed.ok && stages.session(&id).is_none());
 }
+
+#[test]
+fn p0_empirical_normalizations_overlay_ops_dedup_and_offline_page() {
+    // 1. `@form ` prefix strip + all 5 board.rs normalizers.
+    let mut s = Session::new("p0-norm");
+    let deltas = s.feed(concat!(
+        "scene \"P0\"\n",
+        "@form board\n",
+        "put pivot \"Pivot\" as:anchor\n",
+        "put d1 as:box below:pivot\n",
+        "put t1 as:token below:pivot\n",
+        "put dr \"DR\" below-right-of pivot\n",
+        "put dl \"DL\" below-left-of pivot\n",
+        "put ar \"AR\" above-right-of pivot\n",
+        "put al \"AL\" above-left-of pivot\n",
+        "write line3 \"Self\" below line3\n",
+        "mark d1 spot\n",
+        "mark line3 lie why:\"HIDDEN_LIE_REASON\"\n",
+    ));
+    assert!(!deltas.is_empty());
+    let scene = s.scene();
+    let has_op = |pred: &dyn Fn(&Op) -> bool| scene.iter().any(|(_, op)| pred(op));
+
+    // `@form board` stripped `@form ` and opened the `board` frame (namespacing ids as `board.*`).
+    // Optional label omitted -> defaults to "", colon form below:pivot -> Place::Rel.
+    assert!(has_op(&|op| matches!(
+        op,
+        Op::Put { id, label, place: Place::Rel { rel: Rel::Below, of }, .. }
+            if id == "board.d1" && label.is_empty() && of == "board.pivot"
+    )), "{scene:?}");
+    assert!(has_op(&|op| matches!(
+        op,
+        Op::Handle { id, label, .. } if id == "board.t1" && label.is_empty()
+    )), "{scene:?}");
+    // Four diagonal placements preserved as distinct Rel variants.
+    assert!(has_op(&|op| matches!(op, Op::Put { id, place: Place::Rel { rel: Rel::BelowRightOf, .. }, .. } if id == "board.dr")));
+    assert!(has_op(&|op| matches!(op, Op::Put { id, place: Place::Rel { rel: Rel::BelowLeftOf, .. }, .. } if id == "board.dl")));
+    assert!(has_op(&|op| matches!(op, Op::Put { id, place: Place::Rel { rel: Rel::AboveRightOf, .. }, .. } if id == "board.ar")));
+    assert!(has_op(&|op| matches!(op, Op::Put { id, place: Place::Rel { rel: Rel::AboveLeftOf, .. }, .. } if id == "board.al")));
+    // Self-referential placement -> Place::Auto.
+    assert!(has_op(&|op| matches!(op, Op::Text { id, place: Place::Auto, .. } if id == "board.line3")));
+    // `spot` -> `spotlight`.
+    assert!(has_op(&|op| matches!(op, Op::Mark { target, mark, .. } if target == "board.d1" && mark == "spotlight")));
+
+    // 2. Universal overlay ops without `@end` inside specialized `@form` blocks.
+    let mut ov = Session::new("p0-overlay");
+    ov.feed(concat!(
+        "@shader.wave\n",
+        "k = 2\n",
+        "say \"Look at the [wave]{w}.\"\n",
+        "sound rise @w\n",
+        "mark k spotlight\n",
+        "beat wait:kslider\n",
+        "field sin(k * x)\n",
+        "put kslider \"k\" as:slider min:0 max:4 start:2\n",
+    ));
+    ov.finish();
+    assert!(ov.scene().iter().any(|(f, op)| f == "wave" && matches!(op, Op::Field { .. })),
+        "overlay ops must keep @shader.wave open so `field` still compiles there: {:?}", ov.scene());
+    assert!(ov.scene().iter().any(|(f, op)| f.is_empty() && matches!(op, Op::Say { .. })));
+    assert!(ov.scene().iter().any(|(f, op)| f.is_empty() && matches!(op, Op::Gate { wait, .. } if wait == "kslider")));
+    assert!(ov.scene().iter().any(|(f, op)| f.is_empty() && matches!(op, Op::Handle { id, value, .. } if id == "kslider" && (*value - 2.0).abs() < 1e-6)));
+
+    // 3. StageBlockDeduper suppresses identical consecutive blocks (even with trailing newline)
+    // while streaming divergent blocks and prose-separated repeats immediately.
+    let mut dedup = StageBlockDeduper::new();
+    let mut out = String::new();
+    dedup.open();
+    dedup.push("scene \"A\"\nput x \"X\"\n", |c| out.push_str(c));
+    assert!(!dedup.close(|c| out.push_str(c)));
+    assert_eq!(out, "scene \"A\"\nput x \"X\"\n");
+
+    let mut dup_out = String::new();
+    dedup.open();
+    dedup.push("\nscene \"A\"\n", |c| dup_out.push_str(c));
+    dedup.push("put x \"X\"\n", |c| dup_out.push_str(c));
+    assert!(dedup.close(|c| dup_out.push_str(c)));
+    assert!(dup_out.is_empty(), "identical consecutive block with trailing newline must be dropped");
+
+    let mut div_out = String::new();
+    dedup.open();
+    dedup.push("scene \"A\"\nput x \"X\"\n", |c| div_out.push_str(c));
+    assert!(div_out.is_empty(), "held only while matching prefix");
+    dedup.push("put y \"Y\"\n", |c| div_out.push_str(c));
+    assert_eq!(div_out, "scene \"A\"\nput x \"X\"\nput y \"Y\"\n");
+    assert!(!dedup.close(|c| div_out.push_str(c)));
+
+    dedup.note_text("After prose explanation:");
+    let mut after_prose = String::new();
+    dedup.open();
+    dedup.push("scene \"A\"\nput x \"X\"\nput y \"Y\"\n", |c| after_prose.push_str(c));
+    assert!(!dedup.close(|c| after_prose.push_str(c)));
+    assert_eq!(after_prose, "scene \"A\"\nput x \"X\"\nput y \"Y\"\n");
+
+    // 4. Persisted v<n>/index.html is completely self-contained (zero external URLs, no lie leak).
+    let html = page::stage_html(&s, "P0", "en", "ltr");
+    assert!(!html.contains("http://") && !html.contains("https://"), "stage HTML must have zero external URLs");
+    assert!(html.contains("<script type=\"text/x-didactum-stage\">"));
+    assert!(html.contains("<script type=\"application/json\">"));
+    assert!(html.contains("<noscript>"));
+    let noscript = html
+        .split("<noscript>")
+        .nth(1)
+        .and_then(|rest| rest.split("</noscript>").next())
+        .expect("noscript transcript");
+    assert!(!noscript.contains("HIDDEN_LIE_REASON"), "transcript must not leak hidden lie reason");
+}

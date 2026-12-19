@@ -44,10 +44,19 @@ const SAFE_BIND_ATTRS = new Set([
 /* ---- Wire types (mirrors crates/stage ir.rs + session.rs) ---- */
 
 export type LayoutKind = 'flow' | 'layered' | 'lanes' | 'axis' | 'free';
-export type RelKind = 'right-of' | 'left-of' | 'above' | 'below' | 'inside';
+export type RelKind =
+  | 'right-of'
+  | 'left-of'
+  | 'above'
+  | 'below'
+  | 'below-right-of'
+  | 'below-left-of'
+  | 'above-right-of'
+  | 'above-left-of'
+  | 'inside';
 export type PulseKind = 'tick' | 'snap' | 'thud';
 export type SemanticFeel = 'heavy' | 'sticky' | 'snap';
-export type HapticKind = PulseKind | SemanticFeel;
+export type HapticKind = PulseKind | SemanticFeel | 'detent';
 export type KitTag =
   | 'didactum-quiz'
   | 'didactum-flashcards'
@@ -78,14 +87,15 @@ export type WireOp =
       options?: string[];
       answer?: string | number;
     }
+  | { op: 'gate'; n: number; wait: string }
   | { op: 'drop'; id: string }
   | { op: 'frame'; form: string; layout?: LayoutKind }
   | { op: 'clear' }
   | { op: 'glyph'; name: string; viewBox: [number, number, number, number]; d: string }
-  | { op: 'put'; id: string; label: string; glyph?: string; place?: PlaceSpec }
-  | { op: 'link'; id: string; from: string; to: string; label?: string }
-  | { op: 'text'; id: string; text: string; place?: PlaceSpec }
-  | { op: 'mark'; target: string; mark: string; why?: string; at?: string; feel?: SemanticFeel }
+  | { op: 'put'; id: string; label: string; glyph?: string; place?: PlaceSpec; feel?: SemanticFeel | 'detent'; at?: string }
+  | { op: 'link'; id: string; from: string; to: string; label?: string; at?: string }
+  | { op: 'text'; id: string; text: string; place?: PlaceSpec; at?: string }
+  | { op: 'mark'; target: string; mark: string; why?: string; hidden?: boolean; at?: string; feel?: SemanticFeel | 'detent' }
   | {
       op: 'handle';
       id: string;
@@ -93,15 +103,23 @@ export type WireOp =
       min: number;
       max: number;
       value: number;
-      feel?: SemanticFeel;
+      label?: string;
+      feel?: SemanticFeel | 'detent';
       detent?: number;
+      at?: string;
     }
   | { op: 'bind'; target: string; attr: string; expr: string }
-  | { op: 'note'; id: string; atMs: number; durMs: number; hz: number; voice?: string }
+  | { op: 'note'; id: string; atMs: number; durMs: number; hz: number; voice?: string; at?: string }
   | { op: 'field'; id: string; expr: string; params?: [string, number][] }
-  | { op: 'pulse'; atMs: number; kind: PulseKind; feel?: SemanticFeel }
+  | { op: 'pulse'; atMs: number; kind: PulseKind; feel?: SemanticFeel | 'detent'; at?: string }
   | { op: 'embed'; id: string; tag: KitTag; json: unknown }
-  | { op: 'say'; text: string; marks?: SayMarks; durationMs?: number }
+  | {
+      op: 'say';
+      text: string;
+      marks?: SayMarks;
+      anchors?: Record<string, { word: string; start: number; end: number }>;
+      durationMs?: number;
+    }
   | { op: string; [key: string]: unknown };
 
 export interface StageDelta {
@@ -609,6 +627,7 @@ export class HapticDispatcher {
   private _now: () => number;
   private _minIntervalMs: number;
   private _windowMax: number;
+  private _onPulse?: (kind: HapticKind) => void;
   private _timers = new WeakMap<Element, ReturnType<typeof setTimeout>>();
 
   constructor(opts?: {
@@ -616,11 +635,17 @@ export class HapticDispatcher {
     now?: () => number;
     minIntervalMs?: number;
     windowMax?: number;
+    onPulse?: (kind: HapticKind) => void;
   }) {
     this._muted = opts?.muted ?? false;
     this._now = opts?.now ?? (() => (typeof performance !== 'undefined' ? performance.now() : Date.now()));
     this._minIntervalMs = opts?.minIntervalMs ?? HAPTIC_MIN_INTERVAL_MS;
     this._windowMax = opts?.windowMax ?? HAPTIC_WINDOW_MAX;
+    this._onPulse = opts?.onPulse;
+  }
+
+  setPulseSink(cb: ((kind: HapticKind) => void) | undefined): void {
+    this._onPulse = cb;
   }
 
   get muted(): boolean {
@@ -660,7 +685,7 @@ export class HapticDispatcher {
     this._lastMs = now;
     this._window.push(now);
 
-    // 1. macOS Force Touch bridge callback (injected by native host if available).
+    // 1. macOS Force Touch bridge callback (injected by native host or MessagePort).
     let nativeFired = false;
     const bridge =
       typeof window !== 'undefined'
@@ -672,6 +697,13 @@ export class HapticDispatcher {
         nativeFired = true;
       } catch {
         nativeFired = false;
+      }
+    }
+    if (!nativeFired && this._onPulse) {
+      try {
+        this._onPulse(kind);
+      } catch {
+        // Closed host port — fall through to audio + visual.
       }
     }
 
@@ -836,6 +868,14 @@ function relOffset(of: StageNode, rel: RelKind): { x: number; y: number } {
       return { x: of.x, y: round2(Math.max(60, of.y - 108)) };
     case 'below':
       return { x: of.x, y: round2(Math.min(STAGE_H - 60, of.y + 108)) };
+    case 'below-right-of':
+      return { x: round2(Math.min(STAGE_W - 90, of.x + 210)), y: round2(Math.min(STAGE_H - 60, of.y + 108)) };
+    case 'below-left-of':
+      return { x: round2(Math.max(90, of.x - 210)), y: round2(Math.min(STAGE_H - 60, of.y + 108)) };
+    case 'above-right-of':
+      return { x: round2(Math.min(STAGE_W - 90, of.x + 210)), y: round2(Math.max(60, of.y - 108)) };
+    case 'above-left-of':
+      return { x: round2(Math.max(90, of.x - 210)), y: round2(Math.max(60, of.y - 108)) };
     case 'inside':
       return { x: of.x, y: round2(Math.min(STAGE_H - 60, of.y + 22)) };
   }
@@ -894,7 +934,8 @@ export function applyDeltaToState(state: StageSceneState, delta: StageDelta): Ap
       case 'scene':
         if (typeof op.title === 'string') state.title = op.title;
         break;
-      case 'beat': {
+      case 'beat':
+      case 'gate': {
         const n = typeof op.n === 'number' && fin(op.n) ? op.n : state.beat + 1;
         state.beat = n;
         if (n > state.maxBeat) state.maxBeat = n;
@@ -1105,12 +1146,33 @@ export function applyDeltaToState(state: StageSceneState, delta: StageDelta): Ap
       }
       case 'say': {
         const baseStart = state.sayHistory.reduce((acc, s) => acc + s.durationMs, 0);
+        const text = String(op.text ?? '');
+        const explicitMarks = (op.marks && typeof op.marks === 'object' ? op.marks : undefined) as SayMarks | undefined;
         const parsed = parseSayAnchors(
-          String(op.text ?? ''),
+          text,
           baseStart,
-          (op.marks && typeof op.marks === 'object' ? op.marks : undefined) as SayMarks | undefined,
+          explicitMarks,
           typeof op.durationMs === 'number' ? op.durationMs : undefined,
         );
+        // Accept pre-extracted `anchors` from `crates/stage` (`Op::Say { text, anchors }`).
+        if (!parsed.anchors.length && op.anchors && typeof op.anchors === 'object') {
+          const totalChars = Math.max(1, parsed.cleanText.length);
+          const spanMs = parsed.durationMs;
+          for (const [id, span] of Object.entries(op.anchors as Record<string, { word?: string; start?: number; end?: number }>)) {
+            if (!span || typeof span.start !== 'number' || typeof span.end !== 'number') continue;
+            const charStart = clamp(Math.round(span.start), 0, parsed.cleanText.length);
+            const charEnd = clamp(Math.round(span.end), charStart, parsed.cleanText.length);
+            parsed.anchors.push({
+              id,
+              phrase: typeof span.word === 'string' ? span.word : parsed.cleanText.slice(charStart, charEnd),
+              charStart,
+              charEnd,
+              startMs: Math.round(baseStart + (charStart / totalChars) * spanMs),
+              endMs: Math.round(baseStart + (charEnd / totalChars) * spanMs),
+            });
+          }
+          parsed.anchors.sort((a, b) => a.charStart - b.charStart);
+        }
         state.sayHistory.push(parsed);
         effects.newSay = parsed;
         break;
@@ -1365,11 +1427,25 @@ export class DidactumStage extends BASE_ELEMENT {
 
   constructor(opts?: StageOptions) {
     super();
-    this.haptics = opts?.haptics ?? new HapticDispatcher({ muted: opts?.muted ?? false });
+    this.haptics =
+      opts?.haptics ??
+      new HapticDispatcher({
+        muted: opts?.muted ?? false,
+        onPulse: (kind) => this._emitPulse(kind),
+      });
     this.clock = opts?.clock ?? new StageClock();
     this._onContext = opts?.onContext;
     this._audioEnabled = opts?.audioEnabled ?? true;
     if (opts?.port) this.attachPort(opts.port);
+  }
+
+  private _emitPulse(kind: HapticKind): void {
+    if (!this._port) return;
+    try {
+      this._port.postMessage({ type: `${MSG_PREFIX}stage_pulse`, kind });
+    } catch {
+      // Closed port — ignore cleanly.
+    }
   }
 
   connectedCallback(): void {
@@ -1446,7 +1522,7 @@ export class DidactumStage extends BASE_ELEMENT {
     if (t === `${MSG_PREFIX}stage_pulse` || t === 'stage_pulse') {
       const rawKind = (msg.feel ?? msg.kind) as string | undefined;
       const kind: HapticKind =
-        rawKind === 'heavy' || rawKind === 'sticky' || rawKind === 'snap' || rawKind === 'tick' || rawKind === 'thud'
+        rawKind === 'heavy' || rawKind === 'sticky' || rawKind === 'snap' || rawKind === 'tick' || rawKind === 'thud' || rawKind === 'detent'
           ? rawKind
           : 'tick';
       const targetId = typeof msg.target === 'string' ? msg.target : undefined;

@@ -235,6 +235,12 @@ impl Session {
         // The kernel owns three words: `@`, `scene` and `beat`. Every other line belongs to a form.
         if let Some(rest) = line.strip_prefix('@') {
             self.close_block();
+            // Strip accidental leading `@form ` prefix emitted by models (e.g. `@form math.derivation`).
+            let rest = rest
+                .trim_start()
+                .strip_prefix("form")
+                .filter(|after| after.starts_with(char::is_whitespace))
+                .map_or(rest.trim_start(), str::trim_start);
             let mut parts = rest.splitn(3, char::is_whitespace);
             let id = parts.next().unwrap_or("");
             if id.is_empty() || id == "end" {
@@ -315,6 +321,22 @@ impl Session {
                 vec![Op::Scene { title: title.trim().trim_matches('"').to_string() }],
             );
         }
+        if let Some(active) = self.block.as_ref() {
+            if let Some(kind) = overlay_verb_kind(line) {
+                if !form_accepts_line(active, line) {
+                    if matches!(kind, OverlayVerb::Board) {
+                        // Auto-close code/shader/specialized blocks when the model omits `@end`
+                        // and resumes drawing board objects (`put`, `link`, `write`, `set`, `drop`).
+                        self.close_block();
+                    }
+                    self.board.body.push_str(line);
+                    self.board.body.push('\n');
+                    let (frame, ops) = Self::recompile(&mut self.board);
+                    self.emit(&frame, ops);
+                    return;
+                }
+            }
+        }
         let block = self.block.as_mut().unwrap_or(&mut self.board);
         block.body.push_str(line);
         block.body.push('\n');
@@ -373,4 +395,33 @@ impl Session {
         block.emitted = ir.ops;
         (block.name.clone(), ops)
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OverlayVerb {
+    /// Universal stage overlays that leave an open `@form` block active.
+    Overlay,
+    /// Board drawing verbs that auto-close an open `@form` block when `@end` was omitted.
+    Board,
+}
+
+fn overlay_verb_kind(line: &str) -> Option<OverlayVerb> {
+    let verb = line.split_whitespace().next()?;
+    match verb {
+        "say" | "sound" | "mark" => Some(OverlayVerb::Overlay),
+        "put" | "link" | "write" | "set" | "drop" => Some(OverlayVerb::Board),
+        _ => None,
+    }
+}
+
+fn form_accepts_line(block: &OpenBlock, line: &str) -> bool {
+    let view = Block { name: &block.name, args: &block.args, body: line };
+    let mut probe = Ir::new(&block.name);
+    block.form.compile_to_ir(&view, &mut probe);
+    let skipped = probe.ops.is_empty()
+        && probe
+            .findings
+            .iter()
+            .any(|f| f.severity == Severity::Warn && f.message.starts_with("Skipped "));
+    !skipped
 }

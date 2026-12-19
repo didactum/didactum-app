@@ -519,6 +519,28 @@ pub trait TutorHost: Send + Sync {
     fn skill_registry(&self) -> SkillRegistry {
         SkillRegistry::builtin()
     }
+
+    /// Persist a streamed `<stage>` session as a single `explainers/<id>/v<n>/index.html` page
+    /// (source script + delta log + transcript — no sidecar files). Default is a no-op for hosts
+    /// without persistent library storage.
+    fn save_stage_session(
+        &self,
+        _req: SaveStageSessionRequest,
+    ) -> BoxFuture<'_, Result<Option<ExplainerWriteResult>, TutorError>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+/// Request to persist a live `<stage>` turn into a single-file `explainers/<id>/v<n>/index.html`.
+#[derive(Debug, Clone)]
+pub struct SaveStageSessionRequest {
+    /// Target explainer id or slug when `<stage edit:ID>` was used.
+    pub edit_target: Option<String>,
+    pub stage_id: String,
+    pub title: String,
+    pub html: String,
+    pub lang: String,
+    pub summary: String,
 }
 
 pub const TOOL_CREATE_EXPLAINER: &str = "create_explainer";

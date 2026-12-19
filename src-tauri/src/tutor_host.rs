@@ -19,13 +19,54 @@ use tutor::{
     ExplainerWriteResult, FlashcardsWriteResult, LibraryOutline, LinkConceptsRequest,
     LinkConceptsResult, LogMasteryRequest, LogMasteryResult, OrganizeLibraryRequest,
     InferenceSample, OrganizeLibraryResult, PatchExplainerRequest, SanitizerTally,
-    SaveLearnerProfileRequest,
+    SaveLearnerProfileRequest, SaveStageSessionRequest,
     SyllabusOutline, SyllabusOutlineSubject, TurnFault, TutorError, TutorHost,
     GuardBlockEvent,
 };
 
 use crate::profiles::ActiveProfile;
 use crate::state::{AppEvent, AppState};
+
+/// Minimum cooldown between native `stage_pulse` haptic callbacks (per P0 spec: >= 40 ms).
+pub const STAGE_PULSE_MIN_INTERVAL_MS: u64 = 40;
+
+const ALLOWED_STAGE_PULSES: &[&str] = &["tick", "snap", "thud", "heavy", "sticky", "detent"];
+
+/// Rate-limiter for native `stage_pulse` callbacks (>= 40 ms cooldown, semantic allowlist only).
+pub fn allow_stage_pulse(kind: &str, now_ms: u64) -> Option<&'static str> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST_PULSE_MS: AtomicU64 = AtomicU64::new(0);
+
+    let canonical = ALLOWED_STAGE_PULSES
+        .iter()
+        .copied()
+        .find(|allowed| allowed.eq_ignore_ascii_case(kind.trim()))?;
+    loop {
+        let prev = LAST_PULSE_MS.load(Ordering::Relaxed);
+        if prev != 0 && now_ms.saturating_sub(prev) < STAGE_PULSE_MIN_INTERVAL_MS {
+            return None;
+        }
+        if LAST_PULSE_MS
+            .compare_exchange_weak(prev, now_ms.max(1), Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return Some(canonical);
+        }
+    }
+}
+
+/// Callback hook for semantic `stage_pulse` haptic events from the Stage iframe.
+/// Validates the semantic allowlist and enforces the >= 40 ms cooldown before dispatching.
+pub fn handle_stage_pulse(kind: &str) -> bool {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    let Some(pulse) = allow_stage_pulse(kind, now_ms) else {
+        return false;
+    };
+    tracing::debug!(pulse, "stage_pulse semantic haptic dispatched");
+    true
+}
 
 /// SQLite `settings` key holding the learner's bracketed profile.
 pub const SETTING_LEARNER_PROFILE: &str = "learner_profile";
@@ -1270,6 +1311,92 @@ impl TutorHost for AppTutorHost {
         let hot_dir = self.state.hot_updates.active_skills_dir();
         let kiosk_active = self.state.kiosk.is_active();
         tutor::SkillRegistry::load_layered(hot_dir.as_deref(), true, kiosk_active)
+    }
+
+    fn save_stage_session(
+        &self,
+        req: SaveStageSessionRequest,
+    ) -> BoxFuture<'_, Result<Option<ExplainerWriteResult>, TutorError>> {
+        Box::pin(async move {
+            // Single-file persistence inside existing `explainers/<id>/v<n>/index.html`
+            // (source script + delta log + transcript — zero sidecar files).
+            let note = format!("Live stage update ({})", req.stage_id);
+            let detail = if let Some(target) = req.edit_target.as_deref() {
+                if let Ok(existing) = self.profile.db.get_explainer(target) {
+                    self.state
+                        .persist_lesson_version(
+                            &self.profile.db,
+                            &self.profile.blobs,
+                            &existing.summary.id,
+                            &req.html,
+                            crate::state::LessonVersionMeta {
+                                note: &note,
+                                title: Some(&req.title),
+                                summary: (!req.summary.trim().is_empty())
+                                    .then_some(req.summary.as_str()),
+                                what: "stage HTML",
+                            },
+                        )
+                        .map_err(TutorError::Host)?
+                } else {
+                    self.state
+                        .persist_new_lesson(
+                            &self.profile.db,
+                            &self.profile.blobs,
+                            CreateExplainerInput {
+                                title: req.title.clone(),
+                                slug: Some(slugify(target)),
+                                kind: ExplainerKind::Lesson,
+                                difficulty: protocol::Difficulty::Intermediate,
+                                summary: req.summary.clone(),
+                                subject: None,
+                                topic: None,
+                                tags: vec!["stage".to_string()],
+                                pinned: false,
+                                html_body: req.html,
+                                version_note: Some(note),
+                                state: None,
+                                store: None,
+                            },
+                            "stage HTML",
+                        )
+                        .map_err(TutorError::Host)?
+                }
+            } else {
+                let slug = slugify(&format!("{}-{}", req.title, &req.stage_id[..req.stage_id.len().min(12)]));
+                self.state
+                    .persist_new_lesson(
+                        &self.profile.db,
+                        &self.profile.blobs,
+                        CreateExplainerInput {
+                            title: req.title.clone(),
+                            slug: Some(slug),
+                            kind: ExplainerKind::Lesson,
+                            difficulty: protocol::Difficulty::Intermediate,
+                            summary: req.summary.clone(),
+                            subject: None,
+                            topic: None,
+                            tags: vec!["stage".to_string()],
+                            pinned: false,
+                            html_body: req.html,
+                            version_note: Some("Streamed stage board".to_string()),
+                            state: None,
+                            store: None,
+                        },
+                        "stage HTML",
+                    )
+                    .map_err(TutorError::Host)?
+            };
+            self.state.announce_lesson(&detail);
+            Ok(Some(ExplainerWriteResult {
+                explainer_id: detail.summary.id,
+                slug: detail.summary.slug,
+                title: detail.summary.title,
+                version: detail.summary.current_version,
+                subject_name: detail.summary.subject_name,
+                topic_name: detail.summary.topic_name,
+            }))
+        })
     }
 }
 

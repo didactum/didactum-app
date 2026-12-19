@@ -297,3 +297,89 @@ impl<K: Copy + 'static> TagRouter<K> {
         }
     }
 }
+
+/// Zero-latency streaming deduplicator for identical consecutive `<stage>` blocks in one turn.
+///
+/// Block 1 streams immediately. If block 2 opens with only whitespace since block 1 closed,
+/// chunks are held only while they remain a prefix of block 1; the instant block 2 diverges,
+/// buffered text flushes and streams live. If block 2 closes equal to block 1, it is dropped.
+#[derive(Debug, Default)]
+pub struct StageBlockDeduper {
+    prev_block: Option<String>,
+    only_ws_since_prev: bool,
+    comparing: bool,
+    current: String,
+}
+
+impl StageBlockDeduper {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record visible prose emitted outside `<stage>` so intentionally repeated blocks separated
+    /// by explanation text are not collapsed.
+    pub fn note_text(&mut self, text: &str) {
+        if !text.trim().is_empty() {
+            self.only_ws_since_prev = false;
+        }
+    }
+
+    pub fn open(&mut self) {
+        self.current.clear();
+        self.comparing = self.only_ws_since_prev && self.prev_block.is_some();
+    }
+
+    pub fn push(&mut self, chunk: &str, mut emit: impl FnMut(&str)) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.current.push_str(chunk);
+        if !self.comparing {
+            emit(chunk);
+            return;
+        }
+        let prev = self.prev_block.as_deref().unwrap_or("").trim();
+        let cur_trimmed = self.current.trim_start();
+        if prev.starts_with(cur_trimmed.trim_end()) {
+            return;
+        }
+        self.comparing = false;
+        emit(&self.current);
+    }
+
+    /// Close the current block. Returns `true` when the block was an exact consecutive duplicate
+    /// and was suppressed.
+    pub fn close(&mut self, mut emit: impl FnMut(&str)) -> bool {
+        let raw = std::mem::take(&mut self.current);
+        let trimmed = raw.trim();
+        if self.comparing {
+            self.comparing = false;
+            let prev = self.prev_block.as_deref().unwrap_or("").trim();
+            if trimmed == prev {
+                self.only_ws_since_prev = true;
+                return true;
+            }
+            if !raw.is_empty() {
+                emit(&raw);
+            }
+        }
+        if !trimmed.is_empty() {
+            self.prev_block = Some(trimmed.to_string());
+            self.only_ws_since_prev = true;
+        }
+        false
+    }
+
+    /// Stream ended or cancelled mid-block. Suppresses an in-flight exact prefix of the previous
+    /// consecutive block so partial duplicates never re-emit.
+    pub fn finish_unclosed(&mut self) -> bool {
+        let raw = std::mem::take(&mut self.current);
+        let was_dup_prefix = self.comparing;
+        self.comparing = false;
+        if !was_dup_prefix && !raw.trim().is_empty() {
+            self.prev_block = Some(raw.trim().to_string());
+            self.only_ws_since_prev = true;
+        }
+        was_dup_prefix
+    }
+}

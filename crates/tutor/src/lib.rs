@@ -65,6 +65,7 @@ pub use tools::{
     ExplainerWriteResult, FlashcardInput, FlashcardsWriteResult, GuardBlockEvent, InferenceSample, LibraryOutline,
     LinkConceptsRequest, LinkConceptsResult, LogMasteryRequest, LogMasteryResult,
     OrganizeLibraryRequest, OrganizeLibraryResult, PatchExplainerRequest, QuizQuestionInput,
-    SanitizerTally, SaveLearnerProfileRequest, SlideInput, SlideshowBuild, SyllabusOutline,
-    SyllabusOutlineSubject, TurnFault, TutorHost, SLIDESHOW_TAG, TOOL_CREATE_SLIDESHOW, TOOL_LOAD_SKILL,
+    SanitizerTally, SaveLearnerProfileRequest, SaveStageSessionRequest, SlideInput, SlideshowBuild,
+    SyllabusOutline, SyllabusOutlineSubject, TurnFault, TutorHost, SLIDESHOW_TAG,
+    TOOL_CREATE_SLIDESHOW, TOOL_LOAD_SKILL,
 };

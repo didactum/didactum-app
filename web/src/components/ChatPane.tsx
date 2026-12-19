@@ -8,7 +8,7 @@ import { ACCEPT, collectDroppedFiles } from '../lib/files';
 import { CopyButton, Markdown } from '../lib/markdown';
 import { learnerError } from '../lib/format';
 import { DECK_STARTER_SLUG, GAME_STARTER_SLUG, LAB_STARTER_SLUG, SOLVE_STARTER_SLUG } from '../lib/starters';
-import { type LiveTurn, type ToolActivity, turnActive, unsavedWork } from '../lib/stream';
+import { type LiveTurn, splitBetHold, type ToolActivity, turnActive, unsavedWork } from '../lib/stream';
 import { type MessageKey, t, tn, useLocale } from '../i18n';
 import type { AttachmentRecord, ChatMessage, InstallProgress, PhoneDropSession } from '../types';
 import { Icon } from './Icons';
@@ -273,21 +273,38 @@ function Live({
   onOpen,
   tutorName,
   onRetry,
+  onRevealBetGate,
 }: {
   turn: LiveTurn;
   onOpen: (id: string) => void;
   tutorName: string;
   onRetry: () => void;
+  onRevealBetGate?: () => void;
 }) {
   const active = turnActive(turn);
+  const holdActive = Boolean(turn.betGateActive && !turn.betGateRevealed && turn.text);
+  const parts = holdActive ? splitBetHold(turn.text) : null;
   return (
     <article class="msg msg-tutor" aria-label={tutorName} aria-busy={active}>
       {turn.thinking && <Thinking text={turn.thinking} live={active && !turn.text} />}
       {turn.tools.filter(shown).map((t) => (
         <ToolPill key={t.id} tool={t} onOpen={onOpen} />
       ))}
-      {turn.text && <Markdown text={turn.text} copyable onOpen={onOpen} />}
-      {active && !turn.text && !turn.thinking && !turn.tools.some((t) => t.running) && (
+      {turn.text && (
+        <>
+          <Markdown text={parts ? parts.first : turn.text} copyable onOpen={onOpen} />
+          {parts && parts.rest && (
+            <button
+              type="button"
+              class="button small stage-bet-hold"
+              onClick={() => onRevealBetGate?.()}
+            >
+              Commit on the board to reveal
+            </button>
+          )}
+        </>
+      )}
+      {active && !turn.text && !turn.thinking && !turn.tools.some((t) => t.running) && !(turn.stageOps?.length) && (
         <p class="chat-waiting">
           <span />
           <span />
@@ -704,12 +721,13 @@ export function ChatPane(props: {
                 onRetry={!chat.turn && i === chat.messages.length - 1 ? () => chat.retry(activeExplainer?.id, sourcePage) : undefined}
               />
             ))}
-            {chat.turn && (chat.turn.status !== 'error' || chat.turn.text || chat.turn.thinking || chat.turn.tools.length > 0) && (
+            {chat.turn && (chat.turn.status !== 'error' || chat.turn.text || chat.turn.thinking || chat.turn.tools.length > 0 || (chat.turn.stageOps?.length ?? 0) > 0) && (
               <Live
                 turn={chat.turn}
                 onOpen={props.onOpenExplainer}
                 tutorName={props.tutorName}
                 onRetry={() => chat.retry(activeExplainer?.id, sourcePage)}
+                onRevealBetGate={() => chat.revealBetGate?.()}
               />
             )}
             {chat.turn?.status === 'error' && (

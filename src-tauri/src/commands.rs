@@ -154,6 +154,11 @@ pub async fn dispatch_command(
         "search_library" => cmd_search_library(state, args),
         "explainer_store_patch" => cmd_explainer_store_patch(state, args),
         "explainer_action" => cmd_explainer_action(state, args),
+        "stage_pulse" => {
+            let kind = opt_str(&args, "kind").unwrap_or("tick");
+            let fired = crate::tutor_host::handle_stage_pulse(kind);
+            Ok(json!({ "fired": fired }))
+        }
 
         "list_due_flashcards" => cmd_list_due_flashcards(state, args),
         "list_practice_candidates" => cmd_list_practice_candidates(state, args),
@@ -2300,6 +2305,8 @@ fn standalone_html(state: &Arc<AppState>, detail: &protocol::ExplainerDetail, ra
     let siblings = [
         ("solve", std::str::from_utf8(content::SOLVE_JS).unwrap_or("")),
         ("labs", std::str::from_utf8(content::LABS_JS).unwrap_or("")),
+        ("stage", std::str::from_utf8(content::STAGE_JS).unwrap_or("")),
+        ("stage.css", std::str::from_utf8(content::STAGE_CSS).unwrap_or("")),
     ];
     db::export_standalone_html(
         detail,

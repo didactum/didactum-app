@@ -710,85 +710,62 @@ struct ToolCallBuilder {
     arguments: String,
 }
 
-/// Splits inline `<think>...</think>` out of `delta.content` as the stream arrives.
-///
-/// A standalone oMLX that does not separate `reasoning_content` streams the model's thinking in
-/// the answer text, in chunks that can cut a tag in half (`<thi` + `nk>`). Whatever could still
-/// become a tag is held back until the next chunk settles it, so raw tags never reach the learner.
-#[derive(Default)]
+/// Splits inline `<think>...</think>` out of `delta.content` as the stream arrives, delegating
+/// chunk-boundary buffering and stray close swallowing to `stage::TagRouter`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThinkRouteKey {
+    Think,
+}
+
+const THINK_ROUTES: &[stage::Route<ThinkRouteKey>] = &[stage::Route {
+    key: ThinkRouteKey::Think,
+    open: &["<think", "<thought", "<|thought|>"],
+    close: &["</think>", "</thought>", "<|/thought|>"],
+    stream: true,
+    swallow_stray_close: true,
+}];
+
 struct ThinkSplitter {
-    inside: bool,
-    held: String,
+    router: stage::TagRouter<ThinkRouteKey>,
+}
+
+impl Default for ThinkSplitter {
+    fn default() -> Self {
+        Self {
+            router: stage::TagRouter::new(THINK_ROUTES),
+        }
+    }
 }
 
 impl ThinkSplitter {
-    const OPEN_TAGS: &'static [&'static str] = &["<think>", "<thought>", "<|thought|>"];
-    const CLOSE_TAGS: &'static [&'static str] = &["</think>", "</thought>", "<|/thought|>"];
-    const ALL_TAGS: &'static [&'static str] = &[
-        "<think>",
-        "</think>",
-        "<thought>",
-        "</thought>",
-        "<|thought|>",
-        "<|/thought|>",
-    ];
-
     /// Feed one content chunk; returns `(is_thinking, text)` pieces in stream order.
     fn push(&mut self, chunk: &str) -> Vec<(bool, String)> {
-        let mut buf = std::mem::take(&mut self.held);
-        buf.push_str(chunk);
-        let mut out = Vec::new();
-        loop {
-            // Outside, a stray closing tag (the opening tag lived in the prompt template) is
-            // swallowed rather than shown.
-            let tags: &[&str] = if self.inside {
-                Self::CLOSE_TAGS
-            } else {
-                Self::ALL_TAGS
-            };
-            let found = tags
-                .iter()
-                .filter_map(|tag| buf.find(tag).map(|at| (at, *tag)))
-                .min_by_key(|(at, _)| *at);
-            if let Some((at, tag)) = found {
-                if at > 0 {
-                    out.push((self.inside, buf[..at].to_string()));
-                }
-                if Self::OPEN_TAGS.contains(&tag) {
-                    self.inside = true;
-                } else if self.inside {
-                    self.inside = false;
-                }
-                buf.drain(..at + tag.len());
-                continue;
-            }
-            let keep = tags
-                .iter()
-                .map(|tag| partial_tag_suffix(&buf, tag))
-                .max()
-                .unwrap_or(0);
-            let emit = buf.len() - keep;
-            if emit > 0 {
-                out.push((self.inside, buf[..emit].to_string()));
-            }
-            self.held = buf[emit..].to_string();
-            return out;
-        }
+        let mut pieces = Vec::new();
+        self.router.push(chunk, &mut pieces);
+        pieces
+            .into_iter()
+            .filter_map(|p| match p {
+                stage::Piece::Text(t) => Some((false, t)),
+                stage::Piece::Inner(ThinkRouteKey::Think, t) => Some((true, t)),
+                stage::Piece::Open(..) | stage::Piece::Close(..) | stage::Piece::Unclosed(..) => None,
+            })
+            .collect()
     }
 
-    /// The stream ended: whatever was held back was never a tag.
-    fn finish(&mut self) -> Option<(bool, String)> {
-        (!self.held.is_empty()).then(|| (self.inside, std::mem::take(&mut self.held)))
+    /// The stream ended: flush whatever was held back without leaking raw tags.
+    fn finish(&mut self) -> Vec<(bool, String)> {
+        let router = std::mem::replace(&mut self.router, stage::TagRouter::new(THINK_ROUTES));
+        let mut pieces = Vec::new();
+        router.finish(&mut pieces);
+        pieces
+            .into_iter()
+            .filter_map(|p| match p {
+                stage::Piece::Text(t) => Some((false, t)),
+                stage::Piece::Inner(ThinkRouteKey::Think, t) => Some((true, t)),
+                stage::Piece::Open(..) | stage::Piece::Close(..) | stage::Piece::Unclosed(..) => None,
+            })
+            .collect()
     }
-}
-
-/// Length of the longest suffix of `text` that is a proper prefix of `tag`, on a char boundary:
-/// the bytes a streaming splitter holds back until the next chunk shows whether a tag is opening.
-pub(crate) fn partial_tag_suffix(text: &str, tag: &str) -> usize {
-    (1..tag.len())
-        .rev()
-        .find(|&n| n <= text.len() && text.is_char_boundary(text.len() - n) && text.ends_with(&tag[..n]))
-        .unwrap_or(0)
 }
 
 struct SseAccumulator {
@@ -968,7 +945,7 @@ impl SseAccumulator {
     where
         F: FnMut(StreamDelta),
     {
-        if let Some((thinking, piece)) = self.think.finish() {
+        for (thinking, piece) in self.think.finish() {
             self.emit(thinking, piece, on_delta);
         }
     }

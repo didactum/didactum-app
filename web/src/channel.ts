@@ -47,6 +47,36 @@ export interface StageContext {
   stepCount?: number;
   params?: Record<string, number>;
   missedConcepts?: string[];
+  stage?: string;
+}
+
+export type StagePulseKind = 'tick' | 'snap' | 'thud' | 'heavy' | 'sticky' | 'detent';
+
+export interface StagePulse {
+  kind: StagePulseKind;
+  target?: string;
+}
+
+export interface StageDeltaPayload {
+  stageId?: string;
+  stage_id?: string;
+  seq: number;
+  ir: number;
+  frame: string;
+  ops: Record<string, unknown>[];
+}
+
+export const STAGE_PULSE_MIN_INTERVAL_MS = 40;
+const ALLOWED_STAGE_PULSES = new Set<string>(['tick', 'snap', 'thud', 'heavy', 'sticky', 'detent']);
+
+export function cleanStagePulse(raw: unknown): StagePulse | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const candidate = typeof r.feel === 'string' ? r.feel : typeof r.kind === 'string' ? r.kind : '';
+  const kind = candidate.trim().toLowerCase();
+  if (!ALLOWED_STAGE_PULSES.has(kind)) return null;
+  const target = typeof r.target === 'string' && r.target.trim() ? r.target.trim().slice(0, 80) : undefined;
+  return target ? { kind: kind as StagePulseKind, target } : { kind: kind as StagePulseKind };
 }
 
 const PARAMS_HELD = 8;
@@ -76,6 +106,9 @@ export function cleanStageContext(raw: unknown): StageContext {
       .slice(0, MISSED_HELD)
       .map((c) => c.replace(/\s+/g, ' ').trim().slice(0, 80));
     if (missed.length) out.missedConcepts = missed;
+  }
+  if (typeof s.stage === 'string' && s.stage.trim()) {
+    out.stage = s.stage.replace(/\s+/g, ' ').trim().slice(0, 240);
   }
   return out;
 }
@@ -107,6 +140,8 @@ export interface ExplainerHostDeps {
   onDeckState?: (state: DeckState | null) => void;
   /** The page's own widgets moved: step, plot parameters, missed quiz concepts. */
   onStageContext?: (context: StageContext) => void;
+  /** Semantic haptic pulse requested by `<didactum-stage>` (rate-limited >= 40 ms). */
+  onStagePulse?: (pulse: StagePulse) => void;
   /** Bounded visible prose from the active non-deck lesson section or stepper. */
   onReadableText?: (text: string) => void;
   /** The page said hello and got its port: it is up. Once per document. */
@@ -120,6 +155,10 @@ export interface ExplainerHost {
   setSkin: (skin: Skin) => void;
   /** Forward a remote presenter clicker action into the sandboxed `<didactum-deck>`. */
   sendDeckCommand: (action: DeckCommandAction) => void;
+  /** Stream one `StageDelta` into a live `<didactum-stage>` inside the iframe. */
+  sendStageOps: (delta: StageDeltaPayload) => void;
+  /** Send a semantic `stage_pulse` cue into the iframe's `<didactum-stage>`. */
+  sendStagePulse: (pulse: StagePulse) => void;
   /** Ask the page for a fresh snapshot of its visible readable text. */
   requestReadableText: () => void;
   dispose: () => void;
@@ -163,6 +202,7 @@ export function createExplainerHost(deps: ExplainerHostDeps): ExplainerHost {
   let port: MessagePort | null = null;
   let doc: unknown;
   let disposed = false;
+  let lastPulseMs = -Infinity;
   const send = (target: MessagePort, message: Record<string, unknown>) => {
     try {
       target.postMessage(message);
@@ -225,6 +265,15 @@ export function createExplainerHost(deps: ExplainerHostDeps): ExplainerHost {
       case type('stage_context'):
         deps.onStageContext?.(cleanStageContext(data.context));
         break;
+      case type('stage_pulse'): {
+        const pulse = cleanStagePulse(data);
+        if (!pulse) break;
+        const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        if (now - lastPulseMs < STAGE_PULSE_MIN_INTERVAL_MS) break;
+        lastPulseMs = now;
+        deps.onStagePulse?.(pulse);
+        break;
+      }
       case type('readable_text'):
         deps.onReadableText?.(cleanReadableText(data.text));
         break;
@@ -303,6 +352,12 @@ export function createExplainerHost(deps: ExplainerHostDeps): ExplainerHost {
     },
     sendDeckCommand(action) {
       if (port) send(port, { type: type('deck_cmd'), action });
+    },
+    sendStageOps(delta) {
+      if (port) send(port, { type: type('stage_ops'), delta });
+    },
+    sendStagePulse(pulse) {
+      if (port) send(port, { type: type('stage_pulse'), ...pulse });
     },
     requestReadableText() {
       if (port) send(port, { type: type('read_text') });
