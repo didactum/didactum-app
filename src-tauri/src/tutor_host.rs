@@ -392,6 +392,8 @@ pub struct AppTutorHost {
     /// The model and Deep Reasoning switch this turn runs with, for diagnostics.
     model: String,
     thinking: bool,
+    /// Source `(attachment_id, page)` references in view when this turn began.
+    source_refs: Vec<(String, i64)>,
 }
 
 impl AppTutorHost {
@@ -406,6 +408,7 @@ impl AppTutorHost {
             profile,
             model: String::new(),
             thinking: false,
+            source_refs: Vec::new(),
         }
     }
 
@@ -413,6 +416,29 @@ impl AppTutorHost {
         self.model = model.into();
         self.thinking = thinking;
         self
+    }
+
+    pub fn with_sources(mut self, source_refs: Vec<(String, i64)>) -> Self {
+        self.source_refs = source_refs;
+        self
+    }
+
+    fn link_sources_to_explainer(&self, explainer_id: &str) {
+        for (attachment_id, page) in &self.source_refs {
+            if let Err(err) = self
+                .profile
+                .db
+                .link_source_explainer(attachment_id, *page, explainer_id)
+            {
+                tracing::warn!(
+                    attachment_id = %attachment_id,
+                    page = *page,
+                    explainer_id = %explainer_id,
+                    error = %err,
+                    "could not link source page to explainer"
+                );
+            }
+        }
     }
 
     /// The canonical (subject, topic) for a write tool, or the self-repair error.
@@ -538,6 +564,7 @@ impl TutorHost for AppTutorHost {
                     "explainer HTML",
                 )
                 .map_err(TutorError::Host)?;
+            self.link_sources_to_explainer(&detail.summary.id);
             self.state.announce_lesson(&detail);
 
             Ok(ExplainerWriteResult {
@@ -586,6 +613,7 @@ impl TutorHost for AppTutorHost {
                     },
                 )
                 .map_err(TutorError::Host)?;
+            self.link_sources_to_explainer(&detail.summary.id);
             self.state.announce_lesson(&detail);
 
             Ok(ExplainerWriteResult {
@@ -658,6 +686,7 @@ impl TutorHost for AppTutorHost {
                 }
             }
 
+            self.link_sources_to_explainer(&detail.summary.id);
             self.state.announce_lesson(&detail);
 
             Ok(ExplainerWriteResult {
@@ -756,6 +785,7 @@ impl TutorHost for AppTutorHost {
                 .add_flashcards(&explainer_id, new_cards)
                 .map_err(|e| TutorError::Host(e.to_string()))?;
 
+            self.link_sources_to_explainer(&explainer_id);
             self.state.emit(AppEvent::library_changed(
                 Some(explainer_id.clone()),
                 slug.clone(),
