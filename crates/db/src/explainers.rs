@@ -11,11 +11,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::db::{
-    new_id, now_secs, resolve_explainer_id, resolve_or_create_subject, resolve_or_create_topic,
+    new_id, now_secs, resolve_explainer_id, stamp_explainer, resolve_or_create_subject, resolve_or_create_topic,
     sync_explainer_fts, DidactumDb,
 };
 use crate::error::DbError;
 use crate::html_text::extract_plain_text;
+use crate::recall::{due_cards_sql, live_mastery_sql};
 use crate::search::{append_explainer_filters, append_explainer_substring, parse_search_query};
 
 /// Input payload for [`DidactumDb::create_explainer`].
@@ -188,6 +189,7 @@ impl DidactumDb {
 
         let explainer_id = self.write_tx(|tx| {
             let id = resolve_explainer_id(tx, id_or_slug)?;
+            let now = stamp_explainer(tx, &id)?;
             let current_version: i64 = tx.query_row(
                 "SELECT current_version FROM explainers WHERE id = ?1",
                 params![id],
@@ -290,11 +292,13 @@ impl DidactumDb {
             let limit_idx = params.len() + 1;
             params.push(SqlValue::Integer(parsed.limit as i64));
 
+            let mastery = live_mastery_sql("e", now);
+            let due_cards = due_cards_sql("e.id", now_idx);
             let sql = format!(
                 "SELECT e.id, e.slug, e.title, e.kind, e.difficulty, e.summary,
                         e.subject_id, s.name, s.color, e.topic_id, t.name,
-                        e.tags_json, e.pinned, e.mastery_score, e.current_version,
-                        (SELECT COUNT(*) FROM flashcards f WHERE f.explainer_id = e.id AND f.due_at <= ?{now_idx}) AS due_cards,
+                        e.tags_json, e.pinned, {mastery}, e.current_version,
+                        {due_cards} AS due_cards,
                         e.created_at, e.updated_at, e.last_studied_at
                  {from_join}
                  {where_sql}
@@ -320,6 +324,7 @@ impl DidactumDb {
         let now = now_secs();
         let explainer_id = self.write_tx(|tx| {
             let id = resolve_explainer_id(tx, id_or_slug)?;
+            let now = stamp_explainer(tx, &id)?;
             let (mut subject_id, mut topic_id): (Option<String>, Option<String>) = tx.query_row(
                 "SELECT subject_id, topic_id FROM explainers WHERE id = ?1",
                 params![id],
@@ -437,10 +442,10 @@ impl DidactumDb {
     ) -> Result<i64, DbError> {
         validate_state_value(&state)?;
         let state_json = serde_json::to_string(&state)?;
-        let now = now_secs();
 
         self.write_tx(|tx| {
             let id = resolve_explainer_id(tx, id_or_slug)?;
+            let now = stamp_explainer(tx, &id)?;
             let current_rev: i64 = tx.query_row(
                 "SELECT state_revision FROM explainers WHERE id = ?1",
                 params![id],
@@ -484,9 +489,9 @@ impl DidactumDb {
             }
         }
 
-        let now = now_secs();
         self.write_tx(|tx| {
             let id = resolve_explainer_id(tx, id_or_slug)?;
+            let now = stamp_explainer(tx, &id)?;
             let store_json: String = tx.query_row(
                 "SELECT store_json FROM explainers WHERE id = ?1",
                 params![id],
@@ -561,10 +566,13 @@ impl DidactumDb {
 
         self.read(|conn| {
             conn.query_row(
-                "SELECT l.source_id, l.target_id, t.slug, t.title, t.kind, t.mastery_score, l.relation
+                &format!(
+                    "SELECT l.source_id, l.target_id, t.slug, t.title, t.kind, {}, l.relation
                  FROM explainer_links l
                  JOIN explainers t ON t.id = l.target_id
                  WHERE l.source_id = ?1 AND l.target_id = ?2 AND l.relation = ?3",
+                    live_mastery_sql("t", now)
+                ),
                 params![source_id, target_id, relation.as_str()],
                 row_to_explainer_link,
             )
@@ -582,13 +590,15 @@ impl DidactumDb {
         let nodes = self.list_explainers(&query)?;
         let node_ids: HashSet<String> = nodes.iter().map(|n| n.id.clone()).collect();
 
+        let now = now_secs();
         let edges = self.read(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT l.source_id, l.target_id, t.slug, t.title, t.kind, t.mastery_score, l.relation
+            let mut stmt = conn.prepare(&format!(
+                "SELECT l.source_id, l.target_id, t.slug, t.title, t.kind, {}, l.relation
                  FROM explainer_links l
                  JOIN explainers t ON t.id = l.target_id
                  ORDER BY l.created_at ASC",
-            )?;
+                live_mastery_sql("t", now)
+            ))?;
             let all = stmt
                 .query_map([], row_to_explainer_link)?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -756,16 +766,20 @@ pub(crate) fn load_explainer_detail(
 ) -> Result<ExplainerDetail, DbError> {
     let (summary, state_json, state_revision, store_json) = conn
         .query_row(
-            "SELECT e.id, e.slug, e.title, e.kind, e.difficulty, e.summary,
+            &format!(
+                "SELECT e.id, e.slug, e.title, e.kind, e.difficulty, e.summary,
                     e.subject_id, s.name, s.color, e.topic_id, t.name,
-                    e.tags_json, e.pinned, e.mastery_score, e.current_version,
-                    (SELECT COUNT(*) FROM flashcards f WHERE f.explainer_id = e.id AND f.due_at <= ?2) AS due_cards,
+                    e.tags_json, e.pinned, {}, e.current_version,
+                    {} AS due_cards,
                     e.created_at, e.updated_at, e.last_studied_at,
                     e.state_json, e.state_revision, e.store_json
              FROM explainers e
              LEFT JOIN subjects s ON s.id = e.subject_id
              LEFT JOIN topics t ON t.id = e.topic_id
              WHERE e.id = ?1",
+                live_mastery_sql("e", now),
+                due_cards_sql("e.id", 2),
+            ),
             params![explainer_id, now],
             |row| {
                 let sum = row_to_explainer_summary(row)?;
@@ -794,13 +808,14 @@ pub(crate) fn load_explainer_detail(
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
-    let mut link_stmt = conn.prepare(
-        "SELECT l.source_id, l.target_id, t.slug, t.title, t.kind, t.mastery_score, l.relation
+    let mut link_stmt = conn.prepare(&format!(
+        "SELECT l.source_id, l.target_id, t.slug, t.title, t.kind, {}, l.relation
          FROM explainer_links l
          JOIN explainers t ON t.id = l.target_id
          WHERE l.source_id = ?1
          ORDER BY l.created_at ASC",
-    )?;
+        live_mastery_sql("t", now)
+    ))?;
     let links = link_stmt
         .query_map(params![explainer_id], row_to_explainer_link)?
         .collect::<Result<Vec<_>, _>>()?;

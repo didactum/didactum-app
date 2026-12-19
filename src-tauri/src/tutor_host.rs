@@ -21,6 +21,7 @@ use tutor::{
     InferenceSample, OrganizeLibraryResult, PatchExplainerRequest, SanitizerTally,
     SaveLearnerProfileRequest,
     SyllabusOutline, SyllabusOutlineSubject, TurnFault, TutorError, TutorHost,
+    GuardBlockEvent,
 };
 
 use crate::profiles::ActiveProfile;
@@ -454,6 +455,10 @@ impl TutorHost for AppTutorHost {
         );
     }
 
+    fn record_guard(&self, event: GuardBlockEvent) {
+        self.state.telemetry.record_guard(&self.model, event);
+    }
+
     fn list_library_outline(&self) -> BoxFuture<'_, Result<LibraryOutline, TutorError>> {
         Box::pin(async move {
             let subjects = self
@@ -481,6 +486,7 @@ impl TutorHost for AppTutorHost {
                 Ok(open) => open
                     .into_iter()
                     .map(|m| tutor::ActiveMisconception {
+                        id: m.id,
                         concept: m.concept,
                         wrong_belief: m.wrong_belief,
                         correction: m.correction,
@@ -1209,12 +1215,19 @@ impl TutorHost for AppTutorHost {
                 .db
                 .log_mastery(&req.explainer_id, req.mastery_score)
                 .map_err(|e| TutorError::Host(e.to_string()))?;
+            let mut misconceptions_recorded = 0usize;
             for note in &req.misconceptions {
                 self.profile
                     .db
                     .record_misconception(&req.explainer_id, &note.concept, &note.wrong_belief, &note.correction)
                     .map_err(|e| TutorError::Host(e.to_string()))?;
+                misconceptions_recorded += 1;
             }
+            let misconceptions_resolved = self
+                .profile
+                .db
+                .resolve_misconceptions_for(&req.explainer_id, &req.resolved_misconceptions)
+                .map_err(|e| TutorError::Host(e.to_string()))?;
             let detail = self
                 .profile
                 .db
@@ -1230,6 +1243,8 @@ impl TutorHost for AppTutorHost {
             Ok(LogMasteryResult {
                 explainer_id: detail.summary.id,
                 mastery_score: score,
+                misconceptions_recorded,
+                misconceptions_resolved,
             })
         })
     }

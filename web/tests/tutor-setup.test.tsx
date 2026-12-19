@@ -15,7 +15,7 @@ vi.mock('../src/api', () => ({
 }));
 
 const model = (over: Partial<ModelCatalogItem>): ModelCatalogItem => ({
-  id: 'm', displayName: 'M', repoId: 'org/m', family: 'f', sizeGb: 2, minRamGb: 8,
+  id: 'm', displayName: 'M', repoId: 'org/m', family: 'f', shortName: 'M', familyLabel: '', shortOfRam: false, sizeGb: 2, minRamGb: 8,
   supportsVision: false, recommendedForHost: false, fitLabel: '', installed: false, localPath: null, ...over,
 });
 

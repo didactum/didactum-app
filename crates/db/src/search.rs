@@ -1,9 +1,10 @@
 use protocol::types::{ExplainerKind, SearchHit, SearchQuery, SearchScope};
-use protocol::validation::slugify;
+use protocol::validation::{has_unspaced_script, slugify, tokenize_raw_query};
 use rusqlite::{params_from_iter, types::Value as SqlValue, Connection};
 
 use crate::db::{now_secs, DidactumDb};
 use crate::error::DbError;
+use crate::recall::{has_due_card_sql, live_mastery_sql, due_sql};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MasteryBand {
@@ -32,32 +33,6 @@ pub struct ParsedSearchQuery {
     /// never match them. ANDed with `fts_match` when both are present.
     pub substring_terms: Vec<String>,
     pub limit: usize,
-}
-
-/// Splits `q` into raw tokens, preserving double-quoted spans (including facet values
-/// like `sub:"quantum physics"` or `"O(n^2)"`).
-fn tokenize_raw_query(q: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-
-    for ch in q.chars() {
-        match ch {
-            '"' => {
-                in_quotes = !in_quotes;
-            }
-            c if c.is_whitespace() && !in_quotes => {
-                if !current.is_empty() {
-                    tokens.push(std::mem::take(&mut current));
-                }
-            }
-            c => current.push(c),
-        }
-    }
-    if !current.is_empty() {
-        tokens.push(current);
-    }
-    tokens
 }
 
 /// Parses inline facets (`sub:`, `topic:`, `kind:`, `tag:`, `due:today`,
@@ -187,17 +162,9 @@ pub fn build_fts_match(tokens: &[String]) -> Option<String> {
 }
 
 /// True for a token the FTS5 `unicode61` tokenizer cannot usefully segment:
-/// it contains Han, Hiragana, Katakana, Hangul or Arabic letters.
+/// it contains Han, Hiragana, Katakana, Hangul, Arabic, or Thai letters.
 pub fn needs_substring_match(token: &str) -> bool {
-    token.chars().any(|c| {
-        matches!(c as u32,
-            0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF // Arabic
-            | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF                 // Arabic presentation forms
-            | 0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF // Hangul
-            | 0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F // Kana
-            | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF // Han
-            | 0x20000..=0x2FA1F)
-    })
+    has_unspaced_script(token)
 }
 
 /// One `(col LIKE ? OR ...)` group per term, ANDed, with `%`/`_`/`\` escaped so
@@ -301,30 +268,29 @@ pub(crate) fn append_explainer_filters(
     if parsed.due_only {
         let idx = params.len() + 1;
         params.push(SqlValue::Integer(now));
-        clauses.push(format!(
-            "EXISTS (SELECT 1 FROM flashcards f WHERE f.explainer_id = e.id AND f.due_at <= ?{idx})"
-        ));
+        clauses.push(has_due_card_sql("e.id", idx));
     }
 
     if parsed.pinned_only {
         clauses.push("e.pinned = 1".to_string());
     }
 
+    let mastery = live_mastery_sql("e", now);
     match parsed.mastery_band {
         Some(MasteryBand::Low) => {
-            clauses.push("e.mastery_score < 0.4".to_string());
+            clauses.push(format!("{mastery} < 0.4"));
         }
         Some(MasteryBand::Medium) => {
-            clauses.push("(e.mastery_score >= 0.4 AND e.mastery_score < 0.75)".to_string());
+            clauses.push(format!("({mastery} >= 0.4 AND {mastery} < 0.75)"));
         }
         Some(MasteryBand::High) => {
-            clauses.push("e.mastery_score >= 0.75".to_string());
+            clauses.push(format!("{mastery} >= 0.75"));
         }
         None => {
             if let Some(max_m) = parsed.max_mastery {
                 let idx = params.len() + 1;
                 params.push(SqlValue::Real(max_m));
-                clauses.push(format!("e.mastery_score <= ?{idx}"));
+                clauses.push(format!("{mastery} <= ?{idx}"));
             }
         }
     }
@@ -433,9 +399,10 @@ fn search_explainers(
     let limit_idx = params.len() + 1;
     params.push(SqlValue::Integer(parsed.limit as i64));
 
+    let mastery = live_mastery_sql("e", now);
     let sql = format!(
         "SELECT e.id, e.slug, e.title, {snippet_expr} AS snip,
-                s.name, t.name, e.kind, e.tags_json, e.mastery_score, {rank_expr} AS rank
+                s.name, t.name, e.kind, e.tags_json, {mastery} AS mastery, {rank_expr} AS rank
          {from_join}
          {where_sql}
          ORDER BY rank ASC, e.pinned DESC, e.updated_at DESC
@@ -524,7 +491,7 @@ fn search_flashcards(
     if parsed.due_only {
         let idx = params.len() + 1;
         params.push(SqlValue::Integer(now));
-        clauses.push(format!("fc.due_at <= ?{idx}"));
+        clauses.push(due_sql("fc", idx));
     }
 
     let where_sql = if clauses.is_empty() {
@@ -535,9 +502,10 @@ fn search_flashcards(
     let limit_idx = params.len() + 1;
     params.push(SqlValue::Integer(parsed.limit as i64));
 
+    let mastery = live_mastery_sql("e", now);
     let sql = format!(
         "SELECT fc.id, fc.explainer_id, e.slug, fc.front, {snippet_expr} AS snip,
-                s.name, t.name, e.kind, e.tags_json, e.mastery_score, {rank_expr} AS rank
+                s.name, t.name, e.kind, e.tags_json, {mastery} AS mastery, {rank_expr} AS rank
          {from_join}
          {where_sql}
          ORDER BY rank ASC, fc.due_at ASC
@@ -763,4 +731,32 @@ fn search_attachments(
         out.push(row?);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CreateExplainerInput;
+
+    #[test]
+    fn thai_unspaced_script_matches_as_substring() {
+        let db = DidactumDb::open_in_memory().expect("in-memory db");
+        let exp = db
+            .create_explainer(CreateExplainerInput {
+                title: "การตลาดและการเงิน".to_string(),
+                html_body: "<p>การวางแผนการตลาด</p>".to_string(),
+                ..Default::default()
+            })
+            .expect("create explainer");
+
+        let hits = db
+            .search(&SearchQuery {
+                q: "ตลาด".to_string(),
+                scope: Some(SearchScope::Explainers),
+                ..Default::default()
+            })
+            .expect("thai substring search");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, exp.summary.id);
+    }
 }

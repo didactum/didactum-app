@@ -2,8 +2,11 @@
 //! how it calibrates the learner profile. Pure functions only; the worker, the database and the
 //! model call live in the desktop crate.
 
+use protocol::validation::{clip_text, has_unspaced_script, normalized_words};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use protocol::text::{reading_len, sentences as split_sentences};
 
 use crate::reply_json::extract_json_object;
 
@@ -136,13 +139,8 @@ pub struct CardDraft {
 const FRONT_MAX: usize = 200;
 const BACK_MAX: usize = 400;
 
-fn clip(text: &str, max: usize) -> String {
-    let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    one_line.chars().take(max).collect()
-}
-
 fn sentences(text: &str) -> impl Iterator<Item = &str> {
-    text.split(['.', '!', '?', '\n']).map(str::trim).filter(|s| s.len() >= 20)
+    split_sentences(text).into_iter().filter(|s| reading_len(s) >= 20)
 }
 
 /// Rescue cards without a model: for each missed concept, the lesson's own sentence that names it.
@@ -157,8 +155,8 @@ pub fn template_rescue_cards(concepts: &[String], lesson_text: &str) -> Vec<Card
             continue;
         };
         out.push(CardDraft {
-            front: clip(&format!("What should you remember about {concept}?"), FRONT_MAX),
-            back: clip(sentence, BACK_MAX),
+            front: clip_text(&format!("What should you remember about {concept}?"), FRONT_MAX),
+            back: clip_text(sentence, BACK_MAX),
             hint: None,
         });
     }
@@ -167,7 +165,7 @@ pub fn template_rescue_cards(concepts: &[String], lesson_text: &str) -> Vec<Card
 
 /// A companion for a card that keeps lapsing: the same fact asked from the other side.
 pub fn template_lapse_card(front: &str, back: &str) -> Option<CardDraft> {
-    let (front, back) = (clip(front, FRONT_MAX), clip(back, FRONT_MAX));
+    let (front, back) = (clip_text(front, FRONT_MAX), clip_text(back, FRONT_MAX));
     if front.is_empty() || back.is_empty() || back.chars().count() > 160 {
         return None;
     }
@@ -184,7 +182,7 @@ pub fn rescue_system_prompt(language: &str) -> String {
 }
 
 pub fn rescue_user_prompt(title: &str, concepts: &[String], lesson_text: &str) -> String {
-    let excerpt = clip(lesson_text, 1800);
+    let excerpt = clip_text(lesson_text, 1800);
     format!("Lesson: {title}\nMissed concepts: {}\nLesson text: {excerpt}", concepts.join("; "))
 }
 
@@ -201,9 +199,9 @@ pub fn parse_cards(reply: &str) -> Vec<CardDraft> {
         .flatten()
         .filter_map(|card| {
             Some(CardDraft {
-                front: clip(&field(card, "front")?, FRONT_MAX),
-                back: clip(&field(card, "back")?, BACK_MAX),
-                hint: field(card, "hint").map(|h| clip(&h, FRONT_MAX)),
+                front: clip_text(&field(card, "front")?, FRONT_MAX),
+                back: clip_text(&field(card, "back")?, BACK_MAX),
+                hint: field(card, "hint").map(|h| clip_text(&h, FRONT_MAX)),
             })
         })
         .take(MAX_RESCUE_CARDS)
@@ -234,12 +232,16 @@ pub fn hint_json(kind: &str, prompt: &str, now_secs: i64) -> String {
     serde_json::json!({ "kind": kind, "prompt": prompt, "at": now_secs }).to_string()
 }
 
-/// Search terms for related lessons: the title and tags, punctuation removed.
+/// Search terms for related lessons: normalized words from the title and tags,
+/// short stop-words dropped (from 2 chars for unspaced scripts, 4 otherwise).
 pub fn overlap_query(title: &str, tags: &[String]) -> String {
     let mut terms: Vec<String> = Vec::new();
-    for word in title.split_whitespace().chain(tags.iter().flat_map(|t| t.split_whitespace())) {
-        let w: String = word.chars().filter(|c| c.is_alphanumeric()).collect();
-        if w.chars().count() >= 4 && !terms.iter().any(|t| t.eq_ignore_ascii_case(&w)) {
+    for w in normalized_words(title)
+        .into_iter()
+        .chain(tags.iter().flat_map(|t| normalized_words(t)))
+    {
+        let min_len = if has_unspaced_script(&w) { 2 } else { 4 };
+        if w.chars().count() >= min_len && !terms.iter().any(|t| t == &w) {
             terms.push(w);
         }
     }
@@ -348,6 +350,22 @@ mod tests {
     }
 
     #[test]
+    fn rescue_cards_quote_the_lessons_own_sentence_in_every_script() {
+        let ja = "光合成は植物が光エネルギーを使って糖を作る反応です。この反応は葉緑体で行われます。";
+        let cards = template_rescue_cards(&["葉緑体".to_string()], ja);
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].back, "この反応は葉緑体で行われます。");
+
+        let hi = "पौधे प्रकाश ऊर्जा को रासायनिक ऊर्जा में बदलते हैं। यह प्रक्रिया पत्तियों के हरित लवक में होती है।";
+        let cards = template_rescue_cards(&["हरित लवक".to_string()], hi);
+        assert_eq!(cards[0].back, "यह प्रक्रिया पत्तियों के हरित लवक में होती है।");
+
+        let ar = "تحول النباتات الطاقة الضوئية إلى طاقة كيميائية. تحدث هذه العملية داخل البلاستيدات الخضراء؟ نعم.";
+        let cards = template_rescue_cards(&["البلاستيدات".to_string()], ar);
+        assert_eq!(cards[0].back, "تحدث هذه العملية داخل البلاستيدات الخضراء؟");
+    }
+
+    #[test]
     fn calibration_waits_for_evidence_and_skips_edited_fields() {
         let mut c = Calibration::default();
         for _ in 0..4 {
@@ -363,5 +381,17 @@ mod tests {
             weak.record(0.2, true, true);
         }
         assert_eq!(weak.answer_length.as_deref(), Some("medium, one screen"));
+    }
+
+    #[test]
+    fn overlap_query_splits_cjk_punctuation_and_keeps_short_unspaced_terms() {
+        assert_eq!(
+            overlap_query("量子力学、波動入門", &["量子".into(), "の".into()]),
+            "量子力学 波動入門 量子"
+        );
+        assert_eq!(
+            overlap_query("Newton's Laws: Motion & Force", &["Physics".into(), "laws".into()]),
+            "newtons laws motion force physics"
+        );
     }
 }

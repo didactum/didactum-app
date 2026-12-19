@@ -292,7 +292,9 @@ export interface AttachmentRecord {
   filename: string;
   mimeType: string;
   byteSize: number;
+  extractedText?: string | null;
   pageCount: number | null;
+  sourceApp?: string | null;
   createdAt: number;
 }
 
@@ -331,10 +333,16 @@ export interface ModelCatalogItem {
   displayName: string;
   repoId: string;
   family: string;
+  /** What the tutor is called when this model serves (`Gemma 4`), else the folder name. */
+  shortName: string;
+  /** The family's brand name for grouping; empty for any other family. */
+  familyLabel: string;
   sizeGb: number;
   minRamGb: number;
   supportsVision: boolean;
   recommendedForHost: boolean;
+  /** This Mac has less memory than `minRamGb`. */
+  shortOfRam: boolean;
   fitLabel: string;
   installed: boolean;
   localPath: string | null;
@@ -352,6 +360,8 @@ export interface OmlxStatus {
   baseUrl: string | null;
   activeModel: string | null;
   loadedModels: string[];
+  /** Short name of the served model, from the backend's own naming. */
+  servedModelName?: string | null;
   hardware: HardwareProfile;
   lastError: string | null;
 }
@@ -491,6 +501,10 @@ export interface AirDropArrival {
   kind: 'image' | 'pdf' | 'docx' | 'pptx' | string;
   viaAirdrop?: boolean;
   title?: string | null;
+  sourceApp?: string | null;
+  serviceAction?: 'flashcards' | 'ask' | string | null;
+  originalChars?: number | null;
+  keptChars?: number | null;
 }
 
 export type UpdateChannel = 'stable' | 'beta' | 'nightly';
@@ -575,6 +589,33 @@ export interface LibraryChanged {
 
 export type AirPlayTrustPolicy = 'lan_peers' | 'paired_only' | 'disabled';
 
+export interface StudySlidePulse {
+  slideIndex: number;
+  gotIt: number;
+  lost: number;
+}
+
+export interface StudyConceptMiss {
+  concept: string;
+  count: number;
+}
+
+export interface StudyPulseSummary {
+  gotIt: number;
+  lost: number;
+  slides?: StudySlidePulse[];
+  missedConcepts?: StudyConceptMiss[];
+}
+
+export interface CastStudyStatus {
+  explainerId: string;
+  title: string;
+  url: string;
+  qrSvg: string;
+  followers?: number;
+  pulse?: StudyPulseSummary;
+}
+
 export interface CastStatus {
   running: boolean;
   port: number | null;
@@ -601,7 +642,7 @@ export interface CastStatus {
   trustedDeviceCount?: number;
   airplayPolicy?: AirPlayTrustPolicy;
   /** The lesson followers can open at `/study`. */
-  study?: { explainerId: string; title: string; url: string; qrSvg: string } | null;
+  study?: CastStudyStatus | null;
 }
 
 export interface CastFrameEvent {
