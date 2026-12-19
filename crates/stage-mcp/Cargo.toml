@@ -1,0 +1,39 @@
+[workspace]
+
+[package]
+name = "stage-mcp"
+version = "0.4.6"
+edition = "2021"
+license = "MIT"
+description = "Standalone pure-Rust O(1) 3-tool MCP server for Didactum Stage"
+rust-version = "1.88"
+
+[features]
+default = ["stdio", "http"]
+stdio = ["rmcp/transport-io", "tokio/io-std"]
+http = [
+    "rmcp/transport-streamable-http-server",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:http",
+    "dep:http-body-util",
+]
+eyes = ["dep:resvg"]
+
+[dependencies]
+stage = { path = "../stage" }
+rmcp = { version = "3.16", default-features = false, features = ["server"] }
+tokio = { version = "1", features = ["rt", "macros", "net", "io-util", "time", "sync"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+hyper = { version = "1", features = ["http1", "server"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio", "service"], optional = true }
+http = { version = "1", optional = true }
+http-body-util = { version = "0.1", optional = true }
+resvg = { version = "0.51", default-features = false, optional = true }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+opt-level = "s"
