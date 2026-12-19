@@ -184,16 +184,8 @@ pub fn collapse_blank_lines(text: &str) -> String {
 
 /// Normalizes a document title: strips control chars, collapses whitespace, caps at 200 chars.
 pub fn normalize_title(raw: &str) -> Option<String> {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.is_empty() {
-        return None;
-    }
-    let truncated: String = collapsed.chars().take(200).collect();
-    Some(truncated.trim().to_string()).filter(|s| !s.is_empty())
+    let normalized = protocol::validation::clip_text(raw, 200);
+    (!normalized.is_empty()).then_some(normalized)
 }
 
 /// Extracts `<dc:title>` from an OOXML `docProps/core.xml` payload.

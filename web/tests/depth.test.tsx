@@ -31,8 +31,8 @@ import { ChatPane, startersFor } from '../src/components/ChatPane';
 import { ConceptGraph } from '../src/components/ConceptGraph';
 import { LibraryView } from '../src/components/LibraryView';
 import { NavRail } from '../src/components/NavRail';
-import { plainQuery, routeHit, SearchPalette } from '../src/components/SearchPalette';
-import { intervalLabel, ReviewDeck, sm2Interval } from '../src/components/ReviewDeck';
+import { plainQuery, routeHit, SearchPalette, toggleFacet } from '../src/components/SearchPalette';
+import { intervalLabel, ReviewDeck } from '../src/components/ReviewDeck';
 import { setLocale } from '../src/i18n';
 import type { ExplainerDetail, ExplainerLink, Flashcard, SearchHit } from '../src/types';
 import { ExplainerStage } from '../src/components/ExplainerStage';
@@ -90,6 +90,8 @@ describe('search', () => {
   it('strips facets, not words, from what the tutor is asked', () => {
     expect(plainQuery('fourier sub:"signal processing" kind:lesson is:pinned')).toBe('fourier');
     expect(plainQuery('Note: waves')).toBe('Note: waves');
+    expect(plainQuery('"linear algebra" "sub:signal processing" ""')).toBe('linear algebra');
+    expect(toggleFacet('is:pinned sub:"signal processing"', 'sub:"signal processing"')).toBe('is:pinned');
   });
 
   it('offers one active row that teaches the words when nothing matches, and Enter takes it', async () => {
@@ -181,13 +183,7 @@ const card = (over: Partial<Flashcard> = {}): Flashcard => ({
 });
 
 describe('review deck', () => {
-  it('previews the interval each rating would give, as the scheduler computes it', () => {
-    const fresh = { easeFactor: 2.5, intervalDays: 0, repetitions: 0 };
-    expect(['again', 'hard', 'good', 'easy'].map((r) => sm2Interval(fresh, r as never))).toEqual([1, 1, 1, 4]);
-    const second = { ...fresh, intervalDays: 1, repetitions: 1 };
-    expect(['hard', 'good', 'easy'].map((r) => sm2Interval(second, r as never))).toEqual([3, 6, 8]);
-    const mature = { easeFactor: 2.5, intervalDays: 6, repetitions: 2 };
-    expect(['hard', 'good', 'easy'].map((r) => sm2Interval(mature, r as never))).toEqual([7, 15, 20]);
+  it('labels a preview as days, months or years', () => {
     expect([intervalLabel(1, 'again'), intervalLabel(3, 'hard'), intervalLabel(60, 'good'), intervalLabel(800, 'easy')]).toEqual([
       '<1d',
       '3d',

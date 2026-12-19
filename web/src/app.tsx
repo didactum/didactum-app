@@ -15,7 +15,7 @@ import { OmlxSetupModal } from './components/OmlxSetupModal';
 import { SyllabusModal } from './components/SyllabusModal';
 import { DECK_STARTER_SLUG, FLAGSHIP_STARTER_SLUG, GAME_STARTER_SLUG, LAB_STARTER_SLUG, SOLVE_STARTER_SLUG } from './lib/starters';
 import { ProfileSwitcher } from './components/ProfileSwitcher';
-import { type ReviewScope, ReviewDeck, reviewLeft, useReviewSession } from './components/ReviewDeck';
+import { type MasteryUpdate, type ReviewScope, ReviewDeck, reviewLeft, useReviewSession } from './components/ReviewDeck';
 import { routeHit, SearchPalette } from './components/SearchPalette';
 import { deriveStageCrafting, StageCraftingOverlay } from './components/StageCraftingOverlay';
 import { SourceWorkbench } from './components/SourceWorkbench';
@@ -233,6 +233,7 @@ function Studio(props: StudioProps) {
   const [castStageOpen, setCastStageOpen] = useState(false);
   const [castFrameTick, setCastFrameTick] = useState(0);
   const [unreadCoachNotes, setUnreadCoachNotes] = useState(0);
+  const [lastMastery, setLastMastery] = useState<MasteryUpdate | null>(null);
   const castWasConnectedRef = useRef(false);
   const lastCoachNoteKeyRef = useRef<string | null>(null);
   const locked = kiosk?.active === true;
@@ -609,6 +610,18 @@ function Studio(props: StudioProps) {
       const found = info?.engines ? normalizeEngines(info.engines) : await fetchEngines().catch(() => null);
       if (cancelled) return;
       if (found) setEngines(found);
+      const bootCli = activeCli(found ?? null) !== null;
+      const bootOffline = omlx?.offlineMode ?? found?.offlineMode ?? true;
+      const bootReady = bootCli ? !bootOffline : aiStatus(omlx).state === 'ready';
+      const pending = Array.isArray(info?.pendingArrivals) ? info.pendingArrivals : [];
+      const latePending = await call<AirDropArrival[]>('list_pending_arrivals').catch(() => []);
+      if (cancelled) return;
+      const seen = new Set<string>();
+      for (const arrival of [...pending, ...(Array.isArray(latePending) ? latePending : [])]) {
+        if (!arrival?.id || seen.has(arrival.id)) continue;
+        seen.add(arrival.id);
+        handleAirDropRef.current(arrival, bootReady);
+      }
     };
     start().catch((reason) => {
       if (!cancelled) notify(errorText(reason), 'bad');
@@ -638,7 +651,7 @@ function Studio(props: StudioProps) {
 
   const handlers = useRef({
     tutor: chat.handleEvent,
-    menu: (_action: string) => {},
+    menu: (_action: string, _explainerId?: string) => {},
     phoneDrop: (_ev: PhoneDropAttachedEvent) => {},
   });
   handlers.current.tutor = chat.handleEvent;
@@ -650,6 +663,15 @@ function Studio(props: StudioProps) {
           if (!event) return;
           if (event.type === 'tool_started') {
             currentToolRef.current = event.name;
+          } else if (event.type === 'tool_finished') {
+            if (event.record.ok && event.record.name === 'log_mastery' && event.record.explainerId) {
+              setLastMastery((prev) => ({
+                explainerId: event.record.explainerId!,
+                summary: event.record.summary,
+                nonce: (prev?.nonce ?? 0) + 1,
+              }));
+              scheduleLibraryReload();
+            }
           } else if (event.type === 'explainer_updated') {
             scheduleLibraryReload();
             const idOrSlug = event.explainerId || event.slug;
@@ -696,9 +718,8 @@ function Studio(props: StudioProps) {
         kioskUnlockRequested: () => {
           if (lockedRef.current) setKioskDialog('unlock');
         },
-        menu: (event) => handlers.current.menu(event.action),
-        airdropReceived: (arrival) =>
-          setArrivals((all) => (all.some((a) => a.id === arrival.id) ? all : [...all, arrival])),
+        menu: (event) => handlers.current.menu(event.action, event.explainerId),
+        airdropReceived: (arrival) => handleAirDropRef.current(arrival),
         airdropWarning: ({ message }) => notify(message, 'bad'),
         phoneDropAttached: (ev) => handlers.current.phoneDrop(ev),
         castStatus: applyCastStatus,
@@ -831,7 +852,7 @@ function Studio(props: StudioProps) {
       }
       if (saved.explainerId) {
         const found = await call('get_explainer', { idOrSlug: saved.explainerId }).then(Boolean, () => false);
-        if (!stale && found && !targetRef.current && !sourceRef.current && modeRef.current === 'studio') openExplainer(saved.explainerId);
+        if (!stale && found && !serviceLaunchedRef.current && !targetRef.current && !sourceRef.current && modeRef.current === 'studio') openExplainer(saved.explainerId);
       }
       if (!stale && saved.draft && !draftRef.current) chat.setDraft(saved.draft);
     };
@@ -857,8 +878,10 @@ function Studio(props: StudioProps) {
     void chat.select(null);
   }, [chat.select]);
 
-  handlers.current.menu = (action) => {
+  handlers.current.menu = (action, explainerId) => {
     if (action === 'kiosk_toggle') toggleKiosk();
+    else if (action === 'dock_review') startReview({});
+    else if (action === 'dock_continue' && explainerId) openExplainer(explainerId);
     else if (action === 'new_chat') newChat();
     else if (action === 'search_library') setSearching((open) => !open);
     else if (action === 'toggle_sidebar') setRailCollapsed((c) => !c);
@@ -1085,8 +1108,81 @@ function Studio(props: StudioProps) {
   };
 
   const ready = cliActive ? !offlineMode : aiStatus(status).state === 'ready';
-  // With no tutor running there is nothing to send a new file to: it opens to be worked on.
+  const readyRef = useRef(ready);
+  readyRef.current = status !== null && ready;
+  const handledServicesRef = useRef(new Set<string>());
+  const handlingServicesRef = useRef(new Set<string>());
+  const serviceLaunchedRef = useRef(false);
+  const handleAirDropRef = useRef<(arrival: AirDropArrival, readyOverride?: boolean) => void>(() => {});
   const arrived = useRef(new Set<string>());
+  // With no tutor running there is nothing to send a new file to: it opens to be worked on.
+  handleAirDropRef.current = (arrival: AirDropArrival, readyOverride?: boolean) => {
+    if (!arrival.serviceAction) {
+      setArrivals((all) => (all.some((a) => a.id === arrival.id) ? all : [...all, arrival]));
+      return;
+    }
+    if (handledServicesRef.current.has(arrival.id) || handlingServicesRef.current.has(arrival.id)) {
+      return;
+    }
+    handlingServicesRef.current.add(arrival.id);
+    serviceLaunchedRef.current = true;
+    void (async () => {
+      try {
+        if (
+          typeof arrival.originalChars === 'number' &&
+          typeof arrival.keptChars === 'number' &&
+          arrival.originalChars > arrival.keptChars
+        ) {
+          notify(
+            t('airdrop.truncated', {
+              kept: arrival.keptChars.toLocaleString(),
+              total: arrival.originalChars.toLocaleString(),
+            }),
+            'note',
+          );
+        }
+        const record = await chat.ingestAirDrop(arrival.path);
+        handledServicesRef.current.add(arrival.id);
+        reloadLibraryNow();
+        if (arrival.serviceAction === 'flashcards') {
+          arrived.current.add(record.id);
+          const drafted = await call<{ explainerId: string; cardCount: number } | null>(
+            'draft_flashcards_from_attachment',
+            { attachmentId: record.id },
+          );
+          reloadLibraryNow();
+          setMode('studio');
+          setFocus(false);
+          chat.appendAttachment?.(record);
+          if (drafted?.explainerId) {
+            openExplainer(drafted.explainerId);
+          } else {
+            openSource(record.id);
+          }
+        } else {
+          setMode('studio');
+          setFocus(false);
+          const prompt = arrival.sourceApp
+            ? t('service.askFromAppPrompt', { app: arrival.sourceApp })
+            : t('service.askPrompt');
+          const canSendNow = readyOverride ?? readyRef.current;
+          if (!activeTurnRef.current && canSendNow) {
+            void chat.send(prompt, { attach: [record], serviceGuided: true });
+          } else {
+            arrived.current.add(record.id);
+            chat.appendAttachment?.(record);
+            chat.prefill(prompt);
+            openSource(record.id);
+          }
+        }
+      } catch (reason) {
+        notify(errorText(reason), 'bad');
+      } finally {
+        handlingServicesRef.current.delete(arrival.id);
+      }
+    })();
+  };
+
   useEffect(() => {
     const fresh = chat.attachments.flatMap((a) => (a.record && !arrived.current.has(a.record.id) ? [a.record.id] : []));
     for (const id of fresh) arrived.current.add(id);
@@ -1266,6 +1362,7 @@ function Studio(props: StudioProps) {
               tutorName={tutorName}
               mode={mode}
               activeExplainer={onStage && { id: onStage.id, title: onStage.title, hint: stewardHint(onStage.store) }}
+              fallbackExplainerId={mode === 'review' ? (sideScope ? sideSession : reviewSession).queue?.[0]?.explainerId : undefined}
               onOpenExplainer={openExplainer}
               onOpenAttachment={openSource}
               onSetupAi={locked ? undefined : openSetup}
@@ -1319,6 +1416,7 @@ function Studio(props: StudioProps) {
                 topicName={reviewTopic?.name}
                 explainerTitle={reviewLessonTitle}
                 revision={revision}
+                lastMastery={lastMastery}
                 onExit={endReview}
                 onOpenExplainer={openExplainer}
                 onAskTutor={askAboutCard}
@@ -1438,6 +1536,7 @@ function Studio(props: StudioProps) {
                 revision={revision}
                 onFilter={applyFilter}
                 onOpen={openExplainer}
+                onOpenSource={openSource}
                 onReview={startReview}
                 onSyllabus={() => setSyllabusOpen(true)}
                 onStartLesson={chat.prefill}

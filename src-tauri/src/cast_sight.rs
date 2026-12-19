@@ -12,13 +12,15 @@
 //! - Maintains a compact rolling timeline of the last 8 factual observations (~150 tokens).
 //! - Honors Strict Offline Mode (never spawns cloud CLIs when offline; uses local oMLX seamlessly).
 
+use protocol::clock::{now_millis, now_secs};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
+use protocol::text::{collapse_whitespace, first_sentence, take_sentences};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{broadcast, watch, Notify};
@@ -2170,7 +2172,7 @@ pub fn parse_sight_analysis_output(raw: &str) -> Result<SightAnalysisOutput, Sig
     let first = first_sentence(&collapsed);
     let headline = cap_words(first, 12);
     let observation = cap_words(first, 24);
-    let feedback = take_sentences(&collapsed, 3);
+    let feedback = take_sentences(&collapsed, 3).to_string();
 
     Ok(SightAnalysisOutput {
         verdict: SightVerdict::Observing,
@@ -2193,38 +2195,6 @@ fn pick_str(val: &Value, keys: &[&str]) -> Option<String> {
         }
     }
     None
-}
-
-fn collapse_whitespace(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn first_sentence(text: &str) -> &str {
-    let trimmed = text.trim();
-    for (idx, ch) in trimmed.char_indices() {
-        if matches!(ch, '.' | '!' | '?' | '\n') {
-            let candidate = trimmed[..=idx].trim();
-            if candidate.len() >= 4 {
-                return candidate;
-            }
-        }
-    }
-    trimmed
-}
-
-fn take_sentences(text: &str, max_sentences: usize) -> String {
-    let mut end_idx = text.len();
-    let mut count = 0usize;
-    for (idx, ch) in text.char_indices() {
-        if matches!(ch, '.' | '!' | '?') {
-            count += 1;
-            if count >= max_sentences {
-                end_idx = idx + ch.len_utf8();
-                break;
-            }
-        }
-    }
-    text[..end_idx].trim().to_string()
 }
 
 fn cap_words(text: &str, max_words: usize) -> String {
@@ -2474,20 +2444,6 @@ async fn analyze_via_cli(
     })?;
     let text = text.lock().unwrap_or_else(PoisonError::into_inner).clone();
     parse_sight_analysis_output(&text)
-}
-
-fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
-}
-
-fn now_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

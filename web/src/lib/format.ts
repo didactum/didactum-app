@@ -54,26 +54,24 @@ export interface ModelGroup<T> {
   models: T[];
 }
 
-const FAMILY_LABEL: Record<string, string> = {
-  gemma4: 'Gemma 4',
-  qwen: 'Qwen',
-  qwen4: 'Qwen4',
-  inkling: 'Inkling',
-};
 const FAMILY_ORDER = ['gemma4', 'qwen', 'qwen4', 'inkling'];
 
 /** Catalog models grouped by family: Gemma 4, Qwen, Qwen4, Inkling, then anything else. */
-export function groupModelsByFamily<T extends { family: string }>(models: T[]): ModelGroup<T>[] {
-  const by = new Map<string, T[]>();
+export function groupModelsByFamily<T extends { family: string; familyLabel: string }>(models: T[]): ModelGroup<T>[] {
+  const by = new Map<string, ModelGroup<T>>();
   for (const model of models) {
-    const family = FAMILY_LABEL[model.family] ? model.family : 'mlx';
-    by.set(family, [...(by.get(family) ?? []), model]);
+    const family = model.familyLabel ? model.family : 'mlx';
+    const group = by.get(family) ?? { family, label: model.familyLabel || t('ai.otherModels'), models: [] };
+    group.models.push(model);
+    by.set(family, group);
   }
-  const order = [...FAMILY_ORDER, 'mlx'];
-  return order
-    .filter((family) => by.has(family))
-    .map((family) => ({ family, label: FAMILY_LABEL[family] ?? t('ai.otherModels'), models: by.get(family)! }));
+  const rank = (family: string) => (FAMILY_ORDER.includes(family) ? FAMILY_ORDER.indexOf(family) : FAMILY_ORDER.length);
+  return [...by.values()].sort((a, b) => rank(a.family) - rank(b.family));
 }
+
+/** `6.77` -> `6.8 GB`, in the reader's own number format. */
+export const gigabytes = (value: number): string =>
+  `${new Intl.NumberFormat(getLocale(), { maximumFractionDigits: value >= 100 ? 0 : 1 }).format(value)} GB`;
 
 /** `0.8.5` and `v0.8.5` both read `v0.8.5`. */
 export const versionLabel = (version: string | null | undefined): string =>
@@ -81,26 +79,13 @@ export const versionLabel = (version: string | null | undefined): string =>
 
 export type AiState = 'setup' | 'loading' | 'ready' | 'offline' | 'stopped' | 'unknown';
 
-/** `gemma-4-12B-it-MLX-4bit` -> `Gemma 4`, `Qwen3.5-9B-MLX-4bit` -> `Qwen 3.5`, `Qwen4-35B-A3B-oQ4e-mtp` -> `Qwen4`, `Inkling-2-Mini-oQ4e-mtp` -> `Inkling`, else the leaf name. */
-export function modelShortName(id?: string | null): string {
-  const raw = (id ?? '').trim().replace(/\/+$/, '');
-  if (!raw) return '';
-  if (/gemma-?4/i.test(raw)) return 'Gemma 4';
-  if (/qwen-?4/i.test(raw)) return 'Qwen4';
-  if (/qwen-?3[._-]?5/i.test(raw)) return 'Qwen 3.5';
-  if (/qwen/i.test(raw)) return 'Qwen';
-  if (/inkling/i.test(raw)) return 'Inkling';
-  const leaf = raw.split('/').pop()?.trim();
-  return leaf || raw;
-}
-
 /** The model the tutor is actually running on, from the engine's own report. */
 export const servedModel = (status: OmlxStatus | null): string | null =>
   status?.activeModel || status?.loadedModels.find(Boolean) || null;
 
 /** What to call the tutor in copy: the loaded model's family, or `Tutor` while none is loaded. */
 export function tutorDisplayName(status: OmlxStatus | null): string {
-  return modelShortName(status?.running ? servedModel(status) : null) || t('ai.tutor');
+  return (status?.running && status.servedModelName) || t('ai.tutor');
 }
 
 /** True when no model is loaded and copy should say "your tutor" instead of a model name. */
@@ -114,7 +99,7 @@ export function aiStatus(status: OmlxStatus | null): { state: AiState; label: st
   if (!status.installed) return { state: 'setup', label: t('ai.setup') };
   if (status.loading) return { state: 'loading', label: t('ai.loading') };
   if (status.running) {
-    const name = modelShortName(servedModel(status));
+    const name = status.servedModelName;
     return { state: 'ready', label: name ? t('ai.readyModel', { name }) : t('ai.ready') };
   }
   if (status.offlineMode) return { state: 'offline', label: t('ai.offline') };

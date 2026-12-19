@@ -19,8 +19,8 @@ use protocol::{HardwareProfile, OmlxStatus};
 use rand::RngCore;
 
 use crate::catalog::{
-    model_family, scan_models_dir, validate_model_dir, GEMMA4_FAMILY, INKLING_FAMILY, QWEN4_FAMILY,
-    QWEN_FAMILY,
+    model_family, model_short_name, scan_models_dir, validate_model_dir, GEMMA4_FAMILY,
+    INKLING_FAMILY, QWEN4_FAMILY, QWEN_FAMILY,
 };
 use crate::discover::{
     self, discover_running_omlx, probe_candidates, DiscoveredServer, DiscoveryCandidate,
@@ -159,7 +159,9 @@ impl BackoffControl {
     }
 
     fn mark_done(&self) {
-        let _ = self.done_tx.send(true);
+        // `done_tx` drops its initial receiver in `new()`, so use `send_replace` so
+        // callers invoking `wait_done()` after completion never wedge.
+        self.done_tx.send_replace(true);
     }
 
     async fn wait_done(&self) {
@@ -887,7 +889,14 @@ impl OmlxSupervisor {
                 &self.inner.config.models_dir,
             )
         });
+        let served_model_name = state
+            .active_model
+            .as_ref()
+            .filter(|m| !m.is_empty())
+            .or_else(|| state.loaded_models.iter().find(|m| !m.is_empty()))
+            .map(|m| model_short_name(m));
         OmlxStatus {
+            served_model_name,
             installed: external || binary.is_some(),
             install_source,
             binary_path: binary.map(|b| b.path.display().to_string()),
@@ -3171,5 +3180,14 @@ mod learner_tests {
         assert!(!is_stale_discovered_version(Some("0.9.0"), Some("0.8.6.4")));
         assert!(!is_stale_discovered_version(None, Some("0.8.6.4")));
         assert!(!is_stale_discovered_version(Some("0.8.5"), None));
+    }
+
+    #[tokio::test]
+    async fn backoff_control_mark_done_before_wait_done_does_not_hang() {
+        let control = BackoffControl::new();
+        control.mark_done();
+        tokio::time::timeout(std::time::Duration::from_millis(200), control.wait_done())
+            .await
+            .expect("wait_done() after mark_done() with zero receivers must not hang");
     }
 }

@@ -30,7 +30,6 @@ pub const INKLING_FAMILY: &str = "inkling";
 pub const QWEN4_FAMILY: &str = "qwen4";
 
 /// True when `lower` holds `base`, an optional `-`, then `tail` (`gemma4`/`gemma-4`).
-/// The one matcher rule, mirrored by `web/src/lib/format.ts` as `/base-?tail/i`.
 fn has_versioned(lower: &str, base: &str, tail: &str) -> bool {
     lower.match_indices(base).any(|(at, _)| {
         let rest = &lower[at + base.len()..];
@@ -38,7 +37,7 @@ fn has_versioned(lower: &str, base: &str, tail: &str) -> bool {
     })
 }
 
-/// `qwen3.5` in any spelling the web matches with `/qwen-?3[._-]?5/i`.
+/// `qwen3.5` in any spelling (`Qwen3_5`, `qwen-3.5`, `Qwen35`).
 fn is_qwen_3_5(lower: &str) -> bool {
     lower.match_indices("qwen").any(|(at, _)| {
         let rest = &lower[at + 4..];
@@ -84,6 +83,17 @@ pub fn model_short_name(model_id: &str) -> String {
                 leaf.to_string()
             }
         }
+    }
+}
+
+/// The brand name of a [`model_family`], empty for families the catalog does not know.
+pub fn family_label(family: &str) -> &'static str {
+    match family {
+        GEMMA4_FAMILY => "Gemma 4",
+        QWEN_FAMILY => "Qwen",
+        QWEN4_FAMILY => "Qwen4",
+        INKLING_FAMILY => "Inkling",
+        _ => "",
     }
 }
 
@@ -234,10 +244,13 @@ pub fn model_catalog_with_pressure(
             display_name: entry.display_name.to_string(),
             repo_id: entry.repo_id.to_string(),
             family: entry.family.to_string(),
+            short_name: model_short_name(name),
+            family_label: family_label(entry.family).to_string(),
             size_gb: entry.size_gb,
             min_ram_gb: entry.min_ram_gb,
             supports_vision: true,
             recommended_for_host: recommended,
+            short_of_ram: short_of_ram(hw, entry.min_ram_gb),
             fit_label: fit_label(
                 hw,
                 entry.size_gb,
@@ -258,6 +271,7 @@ pub fn model_catalog_with_pressure(
             continue;
         }
         let mut item = local_item(&model);
+        item.short_of_ram = short_of_ram(hw, item.min_ram_gb);
         item.fit_label = fit_label(
             hw,
             item.size_gb,
@@ -304,15 +318,22 @@ fn local_item(model: &LocalModel) -> ModelCatalogItem {
         id: model.id.clone(),
         display_name: model.id.clone(),
         repo_id: model.relative.clone(),
+        short_name: model_short_name(&model.id),
+        family_label: family_label(&family).to_string(),
         family,
         size_gb,
         min_ram_gb,
         supports_vision: model.supports_vision,
         recommended_for_host: false,
+        short_of_ram: false,
         fit_label: "Local model".to_string(),
         installed: true,
         local_path: Some(model.path.display().to_string()),
     }
+}
+
+fn short_of_ram(hw: &HardwareProfile, min_ram_gb: u32) -> bool {
+    hw.total_ram_gb + 0.5 < f64::from(min_ram_gb)
 }
 
 fn fit_label(
@@ -327,7 +348,7 @@ fn fit_label(
     if hw.tier == TIER_UNSUPPORTED {
         return "Needs an Apple Silicon Mac on macOS 15 or later".to_string();
     }
-    let short_of_ram = hw.total_ram_gb + 0.5 < f64::from(min_ram_gb);
+    let short_of_ram = short_of_ram(hw, min_ram_gb);
     let budget_gb = hw.recommended_ram_budget_gb * (1u64 << 30) as f64 / 1e9;
     let compact_constrained = is_compact_memory_constrained(hw, swap_used_mb, memory_pressure);
     let mut label = if !installed && compact_constrained && size_gb >= 5.0 {

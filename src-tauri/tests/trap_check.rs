@@ -7,7 +7,9 @@ use didactum_desktop_lib::state::{AppState, AppStateConfig};
 use didactum_desktop_lib::tutor_host::AppTutorHost;
 use protocol::{Difficulty, ExplainerKind};
 use serde_json::json;
-use tutor::{CreateExplainerRequest, TutorHost};
+use tutor::{
+    CreateExplainerRequest, LogMasteryRequest, MisconceptionNote, TutorHost,
+};
 
 #[tokio::test]
 async fn trap_check_commands_scope_to_the_lesson_and_resolve() {
@@ -145,6 +147,54 @@ async fn trap_check_commands_scope_to_the_lesson_and_resolve() {
         .expect("opts")
         .iter()
         .any(|o| o["text"] == "x^2 + 9" && o["isTrap"] == true));
+
+    // TutorHost::log_mastery records misconceptions, surfaces IDs in list_library_outline, and clears repaired ones.
+    let logged = host
+        .log_mastery(LogMasteryRequest {
+            explainer_id: ids[0].clone(),
+            mastery_score: 0.45,
+            notes: None,
+            missed_concepts: vec![],
+            misconceptions: vec![MisconceptionNote {
+                concept: "Free fall".into(),
+                wrong_belief: "Heavy falls faster".into(),
+                correction: "All objects share g in vacuum".into(),
+            }],
+            resolved_misconceptions: vec![],
+        })
+        .await
+        .expect("log misconception");
+    assert_eq!(logged.misconceptions_recorded, 1);
+    assert_eq!(logged.misconceptions_resolved, 0);
+
+    let outline = host.list_library_outline().await.expect("outline");
+    let open_m = outline
+        .active_misconceptions
+        .iter()
+        .find(|m| m.concept == "Free fall")
+        .expect("open misconception in outline");
+    assert!(!open_m.id.is_empty());
+
+    let repaired = host
+        .log_mastery(LogMasteryRequest {
+            explainer_id: ids[0].clone(),
+            mastery_score: 0.9,
+            notes: None,
+            missed_concepts: vec![],
+            misconceptions: vec![],
+            resolved_misconceptions: vec![open_m.id.clone()],
+        })
+        .await
+        .expect("resolve via log_mastery");
+    assert_eq!(repaired.misconceptions_resolved, 1);
+    assert_eq!(
+        state.db().list_open_misconceptions(Some(&ids[0])).expect("open").len(),
+        0
+    );
+    assert!(
+        (state.db().get_explainer(&ids[0]).expect("explainer").summary.mastery_score - 0.9).abs()
+            < 1e-6
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -88,6 +88,11 @@ fn trap_exam_is_deterministic_and_marks_the_correction() {
     }
     db.resolve_misconception(&open[0].id).expect("resolve");
     assert_eq!(db.list_open_misconceptions(Some(&e)).expect("list").len(), 1);
+    let cleared = db
+        .resolve_misconceptions_for(&e, &["motion".into(), "nonexistent".into()])
+        .expect("resolve by concept");
+    assert_eq!(cleared, 1);
+    assert!(db.list_open_misconceptions(Some(&e)).expect("list").is_empty());
 }
 
 /// Outcome guard: with nothing due there is still something to recall.

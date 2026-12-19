@@ -1061,6 +1061,54 @@ button.tool-pill:hover {
   font-size: 12px;
 }
 
+.stage-quiz-teach-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.stage-teach-back {
+  flex: 1 1 100%;
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+
+.stage-teach-back-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.stage-teach-back-prompt {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+  min-width: 0;
+}
+
+.stage-teach-back-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.stage-teach-back-row .input {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.stage-teach-back-mic.mic-active {
+  color: var(--bad);
+}
+
 .stage-zoom {
   display: inline-flex;
   align-items: center;
@@ -2049,6 +2097,11 @@ button.studio-row:hover:not(:disabled) {
   inset-inline-end: 8px;
   color: var(--ink-muted);
   pointer-events: none;
+}
+
+.studio-tutor .model-picker-select select {
+  padding-block: 5px;
+  font-size: 12.5px;
 }
 
 .studio-language > .icon:first-child {

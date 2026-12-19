@@ -1,3 +1,4 @@
+use protocol::clock::now_millis;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -90,6 +91,10 @@ pub enum AppEvent {
         kind: String,
         via_airdrop: bool,
         title: Option<String>,
+        source_app: Option<String>,
+        service_action: Option<String>,
+        original_chars: Option<usize>,
+        kept_chars: Option<usize>,
     },
     /// The AirDrop watcher cannot do its job (for example, no access to Downloads).
     AirDropWarning {
@@ -166,15 +171,33 @@ impl AppEvent {
                 kind,
                 via_airdrop,
                 title,
-            } => json!({
-                "id": id,
-                "path": path,
-                "filename": filename,
-                "sizeBytes": size_bytes,
-                "kind": kind,
-                "viaAirdrop": via_airdrop,
-                "title": title,
-            }),
+                source_app,
+                service_action,
+                original_chars,
+                kept_chars,
+            } => {
+                let mut map = serde_json::Map::new();
+                map.insert("id".into(), json!(id));
+                map.insert("path".into(), json!(path));
+                map.insert("filename".into(), json!(filename));
+                map.insert("sizeBytes".into(), json!(size_bytes));
+                map.insert("kind".into(), json!(kind));
+                map.insert("viaAirdrop".into(), json!(via_airdrop));
+                map.insert("title".into(), json!(title));
+                if let Some(app) = source_app {
+                    map.insert("sourceApp".into(), json!(app));
+                }
+                if let Some(action) = service_action {
+                    map.insert("serviceAction".into(), json!(action));
+                }
+                if let Some(orig) = original_chars {
+                    map.insert("originalChars".into(), json!(orig));
+                }
+                if let Some(kept) = kept_chars {
+                    map.insert("keptChars".into(), json!(kept));
+                }
+                Value::Object(map)
+            }
             Self::AirDropWarning { message } => json!({ "message": message }),
             Self::AppUpdateReady { version, notes } => json!({ "version": version, "notes": notes }),
             Self::HotUpdateApplied {
@@ -394,7 +417,9 @@ impl AppStateGate {
     }
 
     pub fn resolve(&self, outcome: Result<Arc<AppState>, ApiError>) {
-        let _ = self.tx.send(Some(outcome));
+        // `send()` is a no-op when zero receivers exist (dropping the initial `_` receiver),
+        // which would leave `None` stored forever and wedge every subsequent `wait()`.
+        self.tx.send_replace(Some(outcome));
     }
 
     pub fn get_ready(&self) -> Option<Arc<AppState>> {
@@ -423,34 +448,36 @@ impl Default for AppStateGate {
     }
 }
 
+/// A variable's trimmed value; unset or blank is `None`.
+pub fn env_non_empty(key: &str) -> Option<String> {
+    std::env::var(key).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// The first of `keys` that holds a non-blank value.
+pub fn first_env_non_empty(keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|k| env_non_empty(k))
+}
+
+/// The library folder: `DIDACTUM_DATA_DIR`, else `didactum` in the platform data directory.
+/// The app, the headless server and the MCP sidecar all open the library through this.
+pub fn resolve_data_dir() -> PathBuf {
+    std::env::var_os("DIDACTUM_DATA_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("didactum"))
+}
+
+/// Where the running app publishes its MCP control file.
+pub fn default_control_file_path() -> PathBuf {
+    resolve_data_dir().join(crate::mcp_control::CONTROL_FILENAME)
+}
+
 impl AppStateConfig {
     pub fn from_env() -> Self {
-        let data_dir = std::env::var_os("DIDACTUM_DATA_DIR")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                dirs::data_dir()
-                    .unwrap_or_else(|| PathBuf::from("."))
-                    .join("didactum")
-            });
-
-        let external_omlx_url = ["DIDACTUM_OMLX_URL", "OMLX_BASE_URL", "OMLX_URL"]
-            .into_iter()
-            .find_map(|k| {
-                std::env::var(k)
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            });
-
-        let external_omlx_api_key = ["DIDACTUM_OMLX_API_KEY", "OMLX_API_KEY"]
-            .into_iter()
-            .find_map(|k| {
-                std::env::var(k)
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            });
+        let data_dir = resolve_data_dir();
+        let external_omlx_url =
+            first_env_non_empty(&["DIDACTUM_OMLX_URL", "OMLX_BASE_URL", "OMLX_URL"]);
+        let external_omlx_api_key = first_env_non_empty(&["DIDACTUM_OMLX_API_KEY", "OMLX_API_KEY"]);
 
         Self {
             data_dir,
@@ -524,13 +551,6 @@ pub struct AppState {
 }
 
 pub type SystemIdleProbe = Box<dyn Fn() -> Option<Duration> + Send + Sync>;
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
-}
 
 struct ProfileSwitchCleanup {
     leaving_db: DidactumDb,
@@ -786,7 +806,7 @@ impl AppState {
             cast_sight,
             steward: StewardEngine::new(),
             phone_drop: PhoneDropServer::new(),
-            last_activity_ms: AtomicI64::new(now_ms()),
+            last_activity_ms: AtomicI64::new(now_millis()),
             system_idle_probe: OnceLock::new(),
             sleep_notify: tokio::sync::Notify::new(),
             updater_relaunching: AtomicBool::new(false),
@@ -797,13 +817,13 @@ impl AppState {
 
     /// A learner did something: a silent update waits another full idle period.
     pub fn touch_activity(&self) {
-        self.last_activity_ms.fetch_max(now_ms(), Ordering::SeqCst);
+        self.last_activity_ms.fetch_max(now_millis(), Ordering::SeqCst);
     }
 
     /// How long nobody has used Didactum — nor, where the OS says, the Mac at all: a
     /// learner reading a lesson moves the mouse, one in another app is not idle either.
     pub fn idle_duration(&self) -> Duration {
-        let since = now_ms().saturating_sub(self.last_activity_ms.load(Ordering::SeqCst));
+        let since = now_millis().saturating_sub(self.last_activity_ms.load(Ordering::SeqCst));
         let in_app = Duration::from_millis(u64::try_from(since).unwrap_or(0));
         match self.system_idle_probe.get().and_then(|probe| probe()) {
             Some(system) => in_app.min(system),
@@ -1490,5 +1510,18 @@ mod settings_tests {
         gate.resolve(Err(protocol::ApiError::unavailable("init failed")));
         let res = task.await.unwrap();
         assert!(matches!(res, Err(err) if err.message == "init failed"));
+    }
+
+    #[tokio::test]
+    async fn app_state_gate_resolve_before_wait_does_not_hang() {
+        // Scar: AppStateGate::new drops the initial watch::Receiver, so resolving before any
+        // WebView IPC command subscribes must still store the outcome via send_replace().
+        let gate = super::AppStateGate::new();
+        gate.resolve(Err(protocol::ApiError::unavailable("ready before wait")));
+
+        let res = tokio::time::timeout(std::time::Duration::from_millis(200), gate.wait())
+            .await
+            .expect("wait() after resolve() with zero receivers must not hang");
+        assert!(matches!(res, Err(err) if err.message == "ready before wait"));
     }
 }

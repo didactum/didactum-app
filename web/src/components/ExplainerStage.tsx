@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText, subscribeEvents } from '../api';
 import { createExplainerHost, type DeckState, type ExplainerHost, type Shortcut, type StageContext } from '../channel';
+import { useVoiceInput } from '../hooks/useVoiceInput';
 import { t, tn, useLocale } from '../i18n';
 import { learnerError } from '../lib/format';
 import { downloadText } from '../lib/files';
@@ -60,6 +61,7 @@ function buildPostQuizAction(opts: {
   onRepair: (prompt: string, explainer: ExplainerDetail, diagnostic: string) => void;
   onReview: (explainerId: string, trap?: number) => void;
   onOpenLink: (idOrSlug: string) => void;
+  onTeachBack?: (detail: ExplainerDetail, missedConcepts: string[]) => void;
 }) {
   const { detail, outcome, traps, tutorName, onDismiss } = opts;
   if (!detail || !outcome) return null;
@@ -68,6 +70,15 @@ function buildPostQuizAction(opts: {
     typeof outcome.correctCount === 'number' && typeof outcome.totalCount === 'number' && outcome.totalCount > 0
       ? t('stage.quizScoreCount', { correct: outcome.correctCount, total: outcome.totalCount, percent: pct })
       : t('stage.quizScore', { percent: pct });
+  const teachBack = opts.onTeachBack
+    ? {
+        label: t('teachBack.action'),
+        run: () => {
+          onDismiss();
+          opts.onTeachBack!(detail, outcome.missedConcepts);
+        },
+      }
+    : undefined;
 
   if (outcome.score < 0.7) {
     const topics = outcome.missedConcepts.length > 0 ? outcome.missedConcepts.join(', ') : detail.title;
@@ -78,6 +89,7 @@ function buildPostQuizAction(opts: {
         onDismiss();
         opts.onRepair(t('stage.quizRepairPrompt', { title: detail.title, topics }), detail, '');
       },
+      teachBack,
     };
   }
   if (traps > 0) {
@@ -88,6 +100,7 @@ function buildPostQuizAction(opts: {
         onDismiss();
         opts.onReview(detail.id, Date.now());
       },
+      teachBack,
     };
   }
   if (detail.dueCards > 0) {
@@ -98,6 +111,7 @@ function buildPostQuizAction(opts: {
         onDismiss();
         opts.onReview(detail.id);
       },
+      teachBack,
     };
   }
   const nextLink = detail.links.find((l) => l.relation === 'next_step') ?? detail.links.find((l) => l.relation === 'deep_dive');
@@ -109,6 +123,14 @@ function buildPostQuizAction(opts: {
         onDismiss();
         opts.onOpenLink(nextLink.targetId);
       },
+      teachBack,
+    };
+  }
+  if (teachBack) {
+    return {
+      scoreLabel,
+      label: teachBack.label,
+      run: teachBack.run,
     };
   }
   return {
@@ -402,6 +424,22 @@ export function ExplainerStage(props: ExplainerStageProps) {
   const [quizNonce, setQuizNonce] = useState(0);
   const [zoomIdx, setZoomIdx] = useState<number>(DEFAULT_ZOOM_IDX);
   const [listening, setListening] = useState(false);
+  const [teachBackOpen, setTeachBackOpen] = useState(false);
+  const [teachBackText, setTeachBackText] = useState('');
+  const [teachBackConcepts, setTeachBackConcepts] = useState<string[]>([]);
+  const teachBackSpoken = useRef('');
+  const teachBackVoice = useVoiceInput({
+    lang: locale,
+    onTranscript: (text, isFinal) => {
+      const base = teachBackSpoken.current;
+      const joined = base ? `${base} ${text}` : text;
+      setTeachBackText(joined);
+      if (isFinal) teachBackSpoken.current = joined;
+    },
+    onError: () => notify(t('chat.micDenied'), 'bad'),
+  });
+  const stopTeachBackVoiceRef = useRef(teachBackVoice.stop);
+  stopTeachBackVoiceRef.current = teachBackVoice.stop;
   const listeningRef = useRef(false);
   listeningRef.current = listening;
   const frame = useRef<HTMLIFrameElement>(null);
@@ -440,6 +478,11 @@ export function ExplainerStage(props: ExplainerStageProps) {
   useEffect(() => {
     setVersion(props.target.version);
     setZoomIdx(DEFAULT_ZOOM_IDX);
+    stopTeachBackVoiceRef.current();
+    teachBackSpoken.current = '';
+    setTeachBackOpen(false);
+    setTeachBackText('');
+    setTeachBackConcepts([]);
   }, [props.target.idOrSlug, props.target.version]);
 
   const adopt = useCallback((next: ExplainerDetail) => {
@@ -665,6 +708,53 @@ export function ExplainerStage(props: ExplainerStageProps) {
     }
   }, []);
 
+  const openTeachBack = useCallback(
+    (concepts: string[] = []) => {
+      stopNarration();
+      stopTeachBackVoiceRef.current();
+      teachBackSpoken.current = '';
+      setTeachBackConcepts(concepts);
+      setTeachBackText('');
+      setTeachBackOpen(true);
+    },
+    [stopNarration],
+  );
+
+  const closeTeachBack = useCallback(() => {
+    stopTeachBackVoiceRef.current();
+    teachBackSpoken.current = '';
+    setTeachBackOpen(false);
+    setTeachBackText('');
+    setTeachBackConcepts([]);
+  }, []);
+
+  const toggleTeachBackMic = () => {
+    if (!teachBackVoice.listening) teachBackSpoken.current = teachBackText.trim();
+    teachBackVoice.toggle();
+  };
+
+  const submitTeachBack = () => {
+    const clean = teachBackText.trim();
+    if (!detail || !clean) return;
+    teachBackVoice.stop();
+    teachBackSpoken.current = '';
+    const promptBody =
+      teachBackConcepts.length > 0
+        ? t('teachBack.stageExplainConceptsPrompt', {
+            title: detail.title,
+            concepts: teachBackConcepts.join(', '),
+            explanation: clean,
+          })
+        : t('teachBack.stageExplainPrompt', {
+            title: detail.title,
+            explanation: clean,
+          });
+    setTeachBackOpen(false);
+    setTeachBackText('');
+    setTeachBackConcepts([]);
+    props.onRepair(`/teach-back ${promptBody}`, detail, '');
+  };
+
   narrateBeatRef.current = () => {
     if (!listeningRef.current) return;
     const deck = live.current.deck;
@@ -758,6 +848,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
     onRepair: props.onRepair,
     onReview: props.onReview,
     onOpenLink: props.onOpenLink,
+    onTeachBack: (_target, missedConcepts) => openTeachBack(missedConcepts),
   });
   const trigger = useRef<HTMLSpanElement>(null);
   const closeMenu = () => {
@@ -906,6 +997,18 @@ export function ExplainerStage(props: ExplainerStageProps) {
                       </button>
                       <button
                         type="button"
+                        class="lesson-menu-item lesson-teach-back"
+                        aria-label={t('teachBack.action')}
+                        onClick={() => {
+                          closeMenu();
+                          openTeachBack();
+                        }}
+                      >
+                        <Icon name="mic" size={14} />
+                        <span>{t('teachBack.action')}</span>
+                      </button>
+                      <button
+                        type="button"
                         class="lesson-menu-item"
                         aria-label={t('stage.restart')}
                         onClick={() => {
@@ -1032,7 +1135,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
           />
         )}
       </div>
-      {(moreLinks.length > 0 || postQuizAction) && (
+      {(moreLinks.length > 0 || postQuizAction || teachBackOpen) && (
         <footer class="stage-foot" aria-label={t('stage.footer')}>
           {moreLinks.length > 0 && (
             <div class="lesson-links">
@@ -1049,8 +1152,57 @@ export function ExplainerStage(props: ExplainerStageProps) {
               <button type="button" class="button primary small stage-quiz-cta" onClick={postQuizAction.run}>
                 {postQuizAction.label}
               </button>
+              {postQuizAction.teachBack && (
+                <button type="button" class="button small stage-quiz-teach-back" onClick={postQuizAction.teachBack.run}>
+                  <Icon name="mic" size={13} />
+                  <span>{postQuizAction.teachBack.label}</span>
+                </button>
+              )}
               <IconButton icon="close" label={t('common.dismiss')} onClick={() => setQuizOutcome(null)} />
             </div>
+          )}
+          {teachBackOpen && detail && (
+            <form
+              class="stage-teach-back"
+              onSubmit={(e) => {
+                e.preventDefault();
+                submitTeachBack();
+              }}
+            >
+              <div class="stage-teach-back-head">
+                <span class="stage-teach-back-prompt" dir="auto">
+                  {teachBackConcepts.length > 0
+                    ? t('teachBack.stagePromptConcepts', { title: detail.title, concepts: teachBackConcepts.join(', ') })
+                    : t('teachBack.stagePrompt', { title: detail.title })}
+                </span>
+                <IconButton icon="close" label={t('common.dismiss')} onClick={closeTeachBack} />
+              </div>
+              <div class="stage-teach-back-row">
+                <input
+                  class="input"
+                  autoFocus
+                  dir="auto"
+                  value={teachBackText}
+                  placeholder={t('teachBack.placeholder')}
+                  aria-label={t('teachBack.placeholder')}
+                  onInput={(e) => setTeachBackText((e.target as HTMLInputElement).value)}
+                />
+                {teachBackVoice.supported && (
+                  <button
+                    type="button"
+                    class={`button ghost small stage-teach-back-mic ${teachBackVoice.listening ? 'mic-active' : ''}`}
+                    aria-pressed={teachBackVoice.listening}
+                    onClick={toggleTeachBackMic}
+                  >
+                    <Icon name="mic" size={14} />
+                    <span>{teachBackVoice.listening ? t('chat.micStop') : t('chat.mic')}</span>
+                  </button>
+                )}
+                <button type="submit" class="button primary small stage-teach-back-submit" disabled={!teachBackText.trim()}>
+                  {t('teachBack.submit')}
+                </button>
+              </div>
+            </form>
           )}
         </footer>
       )}

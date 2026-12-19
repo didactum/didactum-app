@@ -12,6 +12,7 @@ pub mod cast_webrtc;
 pub mod claude_cli;
 pub mod cli_sandbox;
 pub mod commands;
+pub mod dock;
 pub mod headless;
 pub mod hot_update;
 pub mod kiosk;
@@ -143,6 +144,181 @@ fn apply_native_kiosk_on_main_thread(handle: &tauri::AppHandle, lock: bool) -> R
             kiosk::native::exit(ns_win)
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+mod services_native {
+    use std::ffi::c_char;
+
+    extern "C" {
+        pub fn didactum_services_install(
+            cb: Option<extern "C" fn(i32, *const c_char, *const c_char)>,
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+static SERVICE_APP_HANDLE: OnceLock<Mutex<Option<tauri::AppHandle>>> = OnceLock::new();
+#[cfg(target_os = "macos")]
+static PENDING_SERVICE_CAPTURES: OnceLock<Mutex<Vec<airdrop::ServiceSelectionInput>>> =
+    OnceLock::new();
+
+#[cfg(target_os = "macos")]
+fn focus_main_window(handle: &tauri::AppHandle) {
+    let win = handle
+        .get_webview_window("main")
+        .or_else(|| handle.webview_windows().into_values().next());
+    if let Some(win) = win {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn dispatch_service_selection(state: &Arc<AppState>, input: airdrop::ServiceSelectionInput) {
+    let staging_dir = state.data_dir.join("service-inbox");
+    match state.airdrop.register_service_selection(&staging_dir, input) {
+        Ok(received) => {
+            tracing::info!(
+                file = %received.filename,
+                source_app = received.source_app.as_deref().unwrap_or("unknown"),
+                action = received.service_action.map(|a| a.as_str()).unwrap_or(""),
+                "macOS Service selection queued"
+            );
+            state.emit(received.event());
+        }
+        Err(message) => {
+            tracing::warn!(%message, "macOS Service selection rejected");
+            state.emit(AppEvent::AirDropWarning { message });
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+extern "C" fn on_native_service_selection(
+    mode: i32,
+    text_utf8: *const std::ffi::c_char,
+    source_app_utf8: *const std::ffi::c_char,
+) {
+    use std::ffi::CStr;
+
+    let Some(action) = airdrop::ServiceAction::from_mode(mode) else {
+        return;
+    };
+    if text_utf8.is_null() {
+        return;
+    }
+    // SAFETY: `macos_services.m` passes valid NUL-terminated UTF-8 pointers for the duration
+    // of this synchronous callback.
+    let text = unsafe { CStr::from_ptr(text_utf8) }
+        .to_string_lossy()
+        .into_owned();
+    let source_app = if source_app_utf8.is_null() {
+        None
+    } else {
+        // SAFETY: same as `text_utf8` above when non-null.
+        let s = unsafe { CStr::from_ptr(source_app_utf8) }
+            .to_string_lossy()
+            .trim()
+            .to_string();
+        (!s.is_empty()).then_some(s)
+    };
+    let input = airdrop::ServiceSelectionInput {
+        action,
+        text,
+        source_app,
+    };
+
+    let handle = SERVICE_APP_HANDLE
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| g.clone());
+
+    if let Some(handle) = handle {
+        focus_main_window(&handle);
+        if let Some(state) = handle.try_state::<Arc<AppState>>() {
+            let st = state.inner().clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || dispatch_service_selection(&st, input))
+                    .await;
+            });
+            return;
+        }
+    }
+
+    let queue = PENDING_SERVICE_CAPTURES.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut pending) = queue.lock() {
+        pending.push(input);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn install_macos_services(handle: &tauri::AppHandle) {
+    let slot = SERVICE_APP_HANDLE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(handle.clone());
+    }
+    // SAFETY: called on the main thread during `setup`, registering our C callback once.
+    unsafe { services_native::didactum_services_install(Some(on_native_service_selection)) };
+}
+
+#[cfg(target_os = "macos")]
+static DOCK_APP_HANDLE: OnceLock<tauri::AppHandle> = OnceLock::new();
+
+/// A Dock menu pick: the web app opens the review or the lesson, as from its own menu.
+#[cfg(target_os = "macos")]
+extern "C" fn on_native_dock_action(action: i32) {
+    let Some(handle) = DOCK_APP_HANDLE.get() else {
+        return;
+    };
+    let Some(state) = handle.try_state::<Arc<AppState>>() else {
+        return;
+    };
+    if state.kiosk.is_active() {
+        return;
+    }
+    let payload = match action {
+        1 => json!({ "action": dock::ACTION_REVIEW }),
+        2 => match state.db().last_active_explainer_id() {
+            Ok(Some(id)) => json!({ "action": dock::ACTION_CONTINUE, "explainerId": id }),
+            _ => return,
+        },
+        _ => return,
+    };
+    focus_main_window(handle);
+    let _ = handle.emit("didactum:menu", payload);
+}
+
+#[cfg(target_os = "macos")]
+fn install_macos_dock(handle: &tauri::AppHandle) {
+    let _ = DOCK_APP_HANDLE.set(handle.clone());
+    dock::native::install(on_native_dock_action);
+}
+
+fn dock_sink() -> dock::DockSink {
+    #[cfg(target_os = "macos")]
+    return Box::new(dock::native::show);
+    #[cfg(not(target_os = "macos"))]
+    Box::new(|_| {})
+}
+
+#[cfg(target_os = "macos")]
+fn drain_pending_service_captures(handle: &tauri::AppHandle, state: &Arc<AppState>) {
+    let pending = PENDING_SERVICE_CAPTURES
+        .get()
+        .and_then(|q| q.lock().ok())
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default();
+    if pending.is_empty() {
+        return;
+    }
+    for input in pending {
+        dispatch_service_selection(state, input);
+    }
+    focus_main_window(handle);
 }
 
 #[cfg(target_os = "macos")]
@@ -279,6 +455,9 @@ async fn finish_desktop_setup(
         return;
     }
 
+    #[cfg(target_os = "macos")]
+    drain_pending_service_captures(&app_handle, &state);
+
     app_handle.manage(Arc::clone(&state));
     gate.resolve(Ok(Arc::clone(&state)));
 
@@ -290,9 +469,24 @@ async fn finish_desktop_setup(
     // From here on a Rust panic is written to machine.db before the process dies.
     telemetry::install_panic_hook(state.telemetry.clone(), Some(state.omlx.log_ring()));
 
+    // The Dock badge follows the due count: on every library, profile or language change, and
+    // when the next card falls due.
+    let dock = dock::Dock::new(dock_sink());
+    let dock_loop = (Arc::clone(&dock), Arc::clone(&state));
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let (dock, state) = (Arc::clone(&dock_loop.0), Arc::clone(&dock_loop.1));
+            let rest = tauri::async_runtime::spawn_blocking(move || dock.tick(&state))
+                .await
+                .unwrap_or(std::time::Duration::from_secs(60));
+            tokio::time::sleep(rest).await;
+        }
+    });
+
     // Bridge all backend AppEvents to Tauri window listeners.
     let mut rx = state.event_tx.subscribe();
     let bridge_handle = app_handle.clone();
+    let bridge_dock = (Arc::clone(&dock), Arc::clone(&state));
     tauri::async_runtime::spawn(async move {
         loop {
             match rx.recv().await {
@@ -301,6 +495,12 @@ async fn finish_desktop_setup(
                         if let Some(state) = bridge_handle.try_state::<Arc<AppState>>() {
                             state.touch_activity();
                         }
+                    }
+                    if dock::event_changes_dock(&ev) {
+                        let (dock, state) = (Arc::clone(&bridge_dock.0), Arc::clone(&bridge_dock.1));
+                        tauri::async_runtime::spawn_blocking(move || {
+                            dock.tick(&state);
+                        });
                     }
                     if let AppEvent::LanguageChanged(locale) = &ev {
                         let (handle, locale) = (bridge_handle.clone(), *locale);
@@ -519,6 +719,12 @@ pub fn run() {
 
             #[cfg(target_os = "macos")]
             spawn_macos_self_unquarantine();
+
+            #[cfg(target_os = "macos")]
+            install_macos_services(app.handle());
+
+            #[cfg(target_os = "macos")]
+            install_macos_dock(app.handle());
 
             let app_handle = app.handle().clone();
             let shut_down = Arc::clone(&shut_down_for_setup);

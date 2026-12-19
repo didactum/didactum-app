@@ -169,6 +169,7 @@ export function SourceWorkbench(props: {
             </>
           )}
           <h1 class="ellipsis" dir="auto">{filename ?? t('stage.opening')}</h1>
+          {shown?.attachment.sourceApp && <span class="source-app-tag">{shown.attachment.sourceApp}</span>}
         </div>
         <div class="stage-actions">
           {total > 1 && (

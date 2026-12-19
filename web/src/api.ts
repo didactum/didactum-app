@@ -220,9 +220,10 @@ export const EVENTS = {
   resync: `${BRAND.MSG_PREFIX}resync`,
 } as const;
 
-/** A native menu pick (`{ action: 'kiosk_toggle' }`) forwarded by the desktop shell. */
+/** A native menu pick (`{ action: 'kiosk_toggle' }`) forwarded by the desktop shell; a Dock menu pick may name a lesson. */
 export interface MenuEvent {
   action: string;
+  explainerId?: string;
 }
 
 export interface EventHandlers {

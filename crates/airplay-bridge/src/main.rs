@@ -33,6 +33,7 @@ const MAX_BRIDGE_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const VIDEO_CHANNEL_CAPACITY: usize = 256;
 const SOCKET_CONNECT_RETRIES: usize = 5;
 const SOCKET_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(50);
+const SOCKET_RECONNECT_MAX_DELAY: Duration = Duration::from_millis(1000);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CliConfig {
@@ -193,6 +194,7 @@ impl AudioSession for NoopAudioSession {
 }
 
 enum BridgeCmd {
+    AvcC(Vec<u8>),
     Frame(Vec<u8>),
     Bye,
 }
@@ -246,7 +248,7 @@ impl VideoSession for BridgeVideoSession {
                     self.sps_pps = sps_pps.clone();
                     // Deliver SPS/PPS reliably: if the channel is transiently full, mark pending
                     // so the next Payload prepends the stored parameter sets unconditionally.
-                    self.sps_pps_pending = tx.try_send(BridgeCmd::Frame(sps_pps)).is_err();
+                    self.sps_pps_pending = tx.try_send(BridgeCmd::AvcC(sps_pps)).is_err();
                 }
             }
             PacketKind::Payload => {
@@ -282,55 +284,162 @@ impl VideoSession for BridgeVideoSession {
     }
 }
 
-async fn connect_with_retry(socket_path: &PathBuf) -> Option<UnixStream> {
-    for attempt in 0..SOCKET_CONNECT_RETRIES {
-        match UnixStream::connect(socket_path).await {
-            Ok(stream) => return Some(stream),
-            Err(err) => {
-                if attempt + 1 == SOCKET_CONNECT_RETRIES {
-                    eprintln!(
-                        "didactum-airplay-bridge: failed to connect to {}: {err}",
-                        socket_path.display()
-                    );
-                    return None;
+async fn connect_and_write(
+    socket_path: &PathBuf,
+    last_sps_pps_wire: Option<&[u8]>,
+    is_avcc: bool,
+    wire: &[u8],
+) -> std::io::Result<UnixStream> {
+    let mut conn = UnixStream::connect(socket_path).await?;
+    conn.write_all(&encode_hello(HELLO_DEVICE_LABEL)).await?;
+    if !is_avcc {
+        if let Some(sps_wire) = last_sps_pps_wire {
+            conn.write_all(sps_wire).await?;
+        }
+    }
+    conn.write_all(wire).await?;
+    Ok(conn)
+}
+
+/// Sleeps until `deadline` while watching `rx` so `Bye`/channel-close cancels backoff immediately
+/// and newer video frames coalesce in place without queueing stale data.
+async fn wait_for_reconnect_slot(
+    deadline: tokio::time::Instant,
+    rx: &mut mpsc::Receiver<BridgeCmd>,
+    last_sps_pps_wire: &mut Option<Vec<u8>>,
+    mut wire: Vec<u8>,
+    mut is_avcc: bool,
+) -> Option<(Vec<u8>, bool)> {
+    let sleep = tokio::time::sleep_until(deadline);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            _ = &mut sleep => return Some((wire, is_avcc)),
+            cmd = rx.recv() => match cmd {
+                Some(BridgeCmd::AvcC(sps_pps)) => {
+                    if let Some(encoded) = encode_wire_frame(&sps_pps) {
+                        *last_sps_pps_wire = Some(encoded.clone());
+                        wire = encoded;
+                        is_avcc = true;
+                    }
                 }
-                tokio::time::sleep(SOCKET_CONNECT_RETRY_DELAY).await;
+                Some(BridgeCmd::Frame(annexb)) => {
+                    if let Some(encoded) = encode_wire_frame(&annexb) {
+                        wire = encoded;
+                        is_avcc = false;
+                    }
+                }
+                Some(BridgeCmd::Bye) | None => return None,
             }
         }
     }
-    None
 }
 
 async fn run_socket_writer(socket_path: PathBuf, mut rx: mpsc::Receiver<BridgeCmd>) {
     // Defer connecting to airplay-ingest.sock until the first actual video frame arrives so a
     // speculative SETUP without a TCP stream never preempts an active mirroring session.
     let mut stream: Option<UnixStream> = None;
+    let mut last_sps_pps_wire: Option<Vec<u8>> = None;
+    let mut backoff = SOCKET_CONNECT_RETRY_DELAY;
+    let mut next_retry_at: Option<tokio::time::Instant> = None;
+    let mut disconnected_logged = false;
 
     while let Some(cmd) = rx.recv().await {
-        match cmd {
-            BridgeCmd::Frame(annexb) => {
-                let Some(wire) = encode_wire_frame(&annexb) else {
+        let (mut wire, mut is_avcc) = match cmd {
+            BridgeCmd::AvcC(sps_pps) => {
+                let Some(encoded) = encode_wire_frame(&sps_pps) else {
                     continue;
                 };
-                if stream.is_none() {
-                    let Some(mut conn) = connect_with_retry(&socket_path).await else {
-                        return;
-                    };
-                    let hello = encode_hello(HELLO_DEVICE_LABEL);
-                    if conn.write_all(&hello).await.is_err() {
-                        return;
-                    }
+                last_sps_pps_wire = Some(encoded.clone());
+                (encoded, true)
+            }
+            BridgeCmd::Frame(annexb) => {
+                let Some(encoded) = encode_wire_frame(&annexb) else {
+                    continue;
+                };
+                (encoded, false)
+            }
+            BridgeCmd::Bye => break,
+        };
+
+        if let Some(conn) = stream.as_mut() {
+            match conn.write_all(&wire).await {
+                Ok(()) => continue,
+                Err(err) => {
+                    eprintln!(
+                        "didactum-airplay-bridge: ingest socket write failed ({err}); reconnecting"
+                    );
+                    stream = None;
+                    next_retry_at = None;
+                }
+            }
+        }
+
+        if let Some(deadline) = next_retry_at {
+            if tokio::time::Instant::now() < deadline {
+                let Some((next_wire, next_avcc)) = wait_for_reconnect_slot(
+                    deadline,
+                    &mut rx,
+                    &mut last_sps_pps_wire,
+                    wire,
+                    is_avcc,
+                )
+                .await
+                else {
+                    break;
+                };
+                wire = next_wire;
+                is_avcc = next_avcc;
+            }
+            next_retry_at = None;
+        }
+
+        let mut last_err = None;
+        for attempt in 0..SOCKET_CONNECT_RETRIES {
+            if attempt > 0 {
+                let delay = backoff;
+                backoff = (backoff * 2).min(SOCKET_RECONNECT_MAX_DELAY);
+                let Some((next_wire, next_avcc)) = wait_for_reconnect_slot(
+                    tokio::time::Instant::now() + delay,
+                    &mut rx,
+                    &mut last_sps_pps_wire,
+                    wire,
+                    is_avcc,
+                )
+                .await
+                else {
+                    return;
+                };
+                wire = next_wire;
+                is_avcc = next_avcc;
+            }
+
+            match connect_and_write(&socket_path, last_sps_pps_wire.as_deref(), is_avcc, &wire).await
+            {
+                Ok(conn) => {
                     stream = Some(conn);
+                    backoff = SOCKET_CONNECT_RETRY_DELAY;
+                    next_retry_at = None;
+                    disconnected_logged = false;
+                    last_err = None;
+                    break;
                 }
-                if let Some(conn) = stream.as_mut() {
-                    if conn.write_all(&wire).await.is_err() {
-                        return;
-                    }
+                Err(err) => {
+                    last_err = Some(err);
                 }
             }
-            BridgeCmd::Bye => {
-                break;
+        }
+
+        if let Some(err) = last_err {
+            if !disconnected_logged {
+                eprintln!(
+                    "didactum-airplay-bridge: failed to connect to {}: {err}; retrying with backoff",
+                    socket_path.display()
+                );
+                disconnected_logged = true;
             }
+            next_retry_at = Some(tokio::time::Instant::now() + backoff);
+            backoff = (backoff * 2).min(SOCKET_RECONNECT_MAX_DELAY);
         }
     }
 
@@ -394,7 +503,32 @@ async fn start_server(
     }
 }
 
-async fn wait_for_shutdown_signal() {
+fn spawn_stdin_eof_watcher() -> tokio::sync::oneshot::Receiver<()> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if let Err(err) = std::thread::Builder::new()
+        .name("stdin-eof-watchdog".to_string())
+        .spawn(move || {
+            use std::io::Read;
+            let mut stdin = std::io::stdin().lock();
+            let mut buf = [0u8; 64];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            let _ = tx.send(());
+        })
+    {
+        eprintln!("didactum-airplay-bridge: failed to spawn stdin EOF watchdog: {err}");
+    }
+    rx
+}
+
+async fn wait_for_shutdown_signal_with<F: std::future::Future<Output = ()>>(stdin_eof: F) {
+    tokio::pin!(stdin_eof);
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
@@ -405,23 +539,46 @@ async fn wait_for_shutdown_signal() {
                 tokio::select! {
                     _ = term.recv() => {}
                     _ = int.recv() => {}
+                    _ = &mut stdin_eof => {}
                 }
             }
             (Ok(mut term), Err(_)) => {
-                let _ = term.recv().await;
+                tokio::select! {
+                    _ = term.recv() => {}
+                    _ = &mut stdin_eof => {}
+                }
             }
             (Err(_), Ok(mut int)) => {
-                let _ = int.recv().await;
+                tokio::select! {
+                    _ = int.recv() => {}
+                    _ = &mut stdin_eof => {}
+                }
             }
             (Err(_), Err(_)) => {
-                let _ = tokio::signal::ctrl_c().await;
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = &mut stdin_eof => {}
+                }
             }
         }
     }
     #[cfg(not(unix))]
     {
-        let _ = tokio::signal::ctrl_c().await;
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = &mut stdin_eof => {}
+        }
     }
+}
+
+async fn wait_for_shutdown_signal() {
+    let eof_rx = spawn_stdin_eof_watcher();
+    wait_for_shutdown_signal_with(async move {
+        if eof_rx.await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    })
+    .await;
 }
 
 #[tokio::main]
@@ -586,6 +743,119 @@ mod tests {
         expected_idr.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00, 0x11]);
         assert_eq!(frames[2], expected_idr);
         assert_eq!(frames[3], b"DACT\x02");
+
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[tokio::test]
+    async fn run_socket_writer_reconnects_after_write_error_and_replays_sps_pps() {
+        let sock_path = PathBuf::from(format!(
+            "/tmp/dact-ab-reconn-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).expect("bind test unix socket");
+
+        let handler = BridgeVideoHandler::new(sock_path.clone(), tokio::runtime::Handle::current());
+        let mut session = handler.video_init();
+
+        let sps = [0x67u8, 0x42, 0xC0, 0x0A];
+        let pps = [0x68u8, 0xCE, 0x38, 0x80];
+        let mut avcc = vec![0x01, 0x42, 0xC0, 0x0A, 0xFF, 0xE1];
+        avcc.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+        avcc.extend_from_slice(&sps);
+        avcc.push(1);
+        avcc.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+        avcc.extend_from_slice(&pps);
+        session.on_video(VideoPacket {
+            kind: PacketKind::AvcC,
+            timestamp: 1,
+            payload: Bytes::from(avcc),
+        });
+
+        let pframe1 = [0x41u8, 0x9A, 0x01, 0x02];
+        let mut p1_avcc = Vec::new();
+        p1_avcc.extend_from_slice(&(pframe1.len() as u32).to_be_bytes());
+        p1_avcc.extend_from_slice(&pframe1);
+        session.on_video(VideoPacket {
+            kind: PacketKind::Payload,
+            timestamp: 2,
+            payload: Bytes::from(p1_avcc),
+        });
+
+        let (mut peer1, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("accept peer1 timeout")
+            .expect("accept peer1");
+
+        // Read Hello + AvcC + Frame 1 from peer1, then abruptly close peer1.
+        let mut buf1 = [0u8; 256];
+        let mut read1 = Vec::new();
+        while read1.len() < 30 {
+            let n = tokio::time::timeout(Duration::from_secs(2), peer1.read(&mut buf1))
+                .await
+                .expect("read peer1 timeout")
+                .expect("read peer1");
+            assert!(n > 0, "peer1 closed unexpectedly");
+            read1.extend_from_slice(&buf1[..n]);
+        }
+        drop(peer1);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // First write after peer1 drop hits EPIPE; writer must reconnect and deliver frame 2 + Bye.
+        let pframe2 = [0x41u8, 0x9A, 0x03, 0x04];
+        let mut p2_avcc = Vec::new();
+        p2_avcc.extend_from_slice(&(pframe2.len() as u32).to_be_bytes());
+        p2_avcc.extend_from_slice(&pframe2);
+        session.on_video(VideoPacket {
+            kind: PacketKind::Payload,
+            timestamp: 3,
+            payload: Bytes::from(p2_avcc.clone()),
+        });
+        // Send an extra frame to ensure write error fires even if OS buffered one write before FIN.
+        session.on_video(VideoPacket {
+            kind: PacketKind::Payload,
+            timestamp: 4,
+            payload: Bytes::from(p2_avcc),
+        });
+        session.on_video_end();
+        drop(session);
+
+        let (mut peer2, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .expect("writer must reconnect on second peer instead of terminating")
+            .expect("accept peer2");
+
+        let mut received2 = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), peer2.read_to_end(&mut received2))
+            .await
+            .expect("read peer2 timeout")
+            .expect("read peer2");
+
+        let mut frames2 = Vec::new();
+        let mut pos = 0usize;
+        while pos + 4 <= received2.len() {
+            let len = u32::from_be_bytes([
+                received2[pos],
+                received2[pos + 1],
+                received2[pos + 2],
+                received2[pos + 3],
+            ]) as usize;
+            pos += 4;
+            frames2.push(received2[pos..pos + len].to_vec());
+            pos += len;
+        }
+        assert_eq!(pos, received2.len(), "reconnected stream must end cleanly on frame boundary");
+        assert_eq!(frames2.first().map(Vec::as_slice), Some(&b"DACT\x01AirPlay Screen"[..]));
+        assert!(
+            frames2.iter().any(|f| f == &[0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xC0, 0x0A, 0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x38, 0x80]),
+            "reconnected stream must replay SPS/PPS for the fresh decoder"
+        );
+        assert!(
+            frames2.iter().any(|f| f == &[0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x03, 0x04]),
+            "reconnected stream must deliver post-drop frames"
+        );
+        assert_eq!(frames2.last().map(Vec::as_slice), Some(&b"DACT\x02"[..]));
 
         let _ = std::fs::remove_file(&sock_path);
     }

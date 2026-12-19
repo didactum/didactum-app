@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::{new_id, now_secs, resolve_explainer_id, DidactumDb};
 use crate::error::DbError;
+use crate::recall::{live_mastery_sql, retrievability};
 use crate::sm2::{
     insert_quiz_attempt, DueScope, ScopeArgs, SCOPE_FILTER, SCOPE_JOINS, SECONDS_PER_DAY,
 };
@@ -251,15 +252,6 @@ fn upsert_misconception(
     Ok(())
 }
 
-/// Probability of recalling a card now: `0.9` at its due date, decaying as `0.9^(elapsed/interval)`.
-/// A card never reviewed is `0.0`; a clock that ran backwards counts as just reviewed.
-pub fn retrievability(interval_days: i64, last_reviewed_at: Option<i64>, now: i64) -> f64 {
-    let Some(last) = last_reviewed_at else { return 0.0 };
-    let elapsed_days = (now.saturating_sub(last)).max(0) as f64 / SECONDS_PER_DAY as f64;
-    let stability = interval_days.max(1) as f64;
-    0.9_f64.powf(elapsed_days / stability).clamp(0.0, 1.0)
-}
-
 fn clean(field: &str, label: &str) -> Result<String, DbError> {
     let v = field.trim();
     if v.is_empty() {
@@ -352,6 +344,43 @@ impl DidactumDb {
                 return Err(DbError::NotFound(format!("misconception '{id}' not found")));
             }
             Ok(())
+        })
+    }
+
+    /// Resolves open misconceptions matching `targets` (either misconception IDs or case-insensitive
+    /// `concept` names within `explainer_id_or_slug`) and returns the number of rows cleared.
+    pub fn resolve_misconceptions_for(
+        &self,
+        explainer_id_or_slug: &str,
+        targets: &[String],
+    ) -> Result<usize, DbError> {
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        let now = now_secs();
+        self.write_tx(|tx| {
+            let explainer_id = resolve_explainer_id(tx, explainer_id_or_slug)?;
+            let mut cleared = 0usize;
+            for raw in targets {
+                let target = raw.trim();
+                if target.is_empty() {
+                    continue;
+                }
+                let by_id = tx.execute(
+                    "UPDATE misconceptions SET resolved_at = ?1 WHERE id = ?2 AND resolved_at IS NULL",
+                    params![now, target],
+                )?;
+                if by_id > 0 {
+                    cleared += by_id;
+                    continue;
+                }
+                cleared += tx.execute(
+                    "UPDATE misconceptions SET resolved_at = ?1
+                     WHERE explainer_id = ?2 AND LOWER(TRIM(concept)) = LOWER(?3) AND resolved_at IS NULL",
+                    params![now, explainer_id, target],
+                )?;
+            }
+            Ok(cleared)
         })
     }
 
@@ -767,9 +796,10 @@ impl DidactumDb {
             } else {
                 ("NULL", "")
             };
+            let live_mastery = live_mastery_sql("e", now);
             let mut stmt = conn.prepare(&format!(
                 "SELECT e.id, e.title, e.current_version, COALESCE(t.id, s.id, e.id),
-                        COALESCE(t.name, s.name, e.title), e.mastery_score,
+                        COALESCE(t.name, s.name, e.title), {live_mastery},
                         COALESCE((SELECT CASE WHEN q.created_at >= ?7 THEN q.missed_concepts_json END
                                   FROM quiz_attempts q WHERE q.explainer_id = e.id
                                   ORDER BY q.created_at DESC, q.rowid DESC LIMIT 1), '[]'),
