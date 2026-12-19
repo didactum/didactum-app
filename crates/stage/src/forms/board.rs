@@ -1,0 +1,241 @@
+//! The whiteboard: the form bare lines belong to.
+use crate::form::{Block, FormCard, RendererKind, Senses};
+use crate::ir::{Feel, Ir, Op, Place, Rel};
+use crate::script::{
+    extract_anchors, is_raw_vibration_spec, option, split_cue_anchor, words, RAW_VIBRATION_ERROR,
+};
+
+fn parse_rel(rel: &str, of: &str, ir: &Ir) -> Option<Place> {
+    let kind = match rel {
+        "right-of" => Rel::RightOf,
+        "left-of" => Rel::LeftOf,
+        "above" => Rel::Above,
+        "below" => Rel::Below,
+        "inside" => Rel::Inside,
+        _ => return None,
+    };
+    Some(Place::Rel { rel: kind, of: ir.id(of) })
+}
+
+fn parse_feel_opt(n: u32, tokens: &[String], ir: &mut Ir) -> Option<Option<Feel>> {
+    let Some(raw) = option(tokens, "feel") else {
+        return Some(None);
+    };
+    match Feel::parse(raw) {
+        Some(feel) => Some(Some(feel)),
+        None => {
+            ir.error(
+                n,
+                format!("Unknown feel \"{raw}\". Use feel:heavy, feel:sticky, feel:snap, or feel:detent."),
+            );
+            None
+        }
+    }
+}
+
+fn is_interactive_kind(kind: &str) -> bool {
+    matches!(kind, "handle" | "slider" | "toggle" | "vector" | "token")
+}
+
+crate::form!(
+    Board,
+    FormCard {
+        id: "board",
+        senses: Senses::VISUAL.and(Senses::MOTION).and(Senses::INTERACTIVE),
+        renderer: RendererKind::Scene,
+        when_to_use: "Sketch any idea as labelled things, arrows, handles, bets, lies and word-anchored cues.",
+        keywords: &["draw", "sketch", "diagram", "whiteboard", "show me"],
+        syntax_hint: "put ID \"Label\" [rel OF] [as:handle feel:heavy|sticky|snap|detent] · link A -> B \"lbl\" · write ID \"text\" · mark ID NAME|lie why:\"…\"|reveal · set ID feel:… · sound rise|fall · say \"… [w]{a}\" · drop ID · trailing @a",
+        example: "put sun \"Sun\"\nput earth \"Earth\" right-of sun\nlink sun -> earth \"sunlight\"\nsay \"The tilt makes [summer]{s}.\"\nmark earth spotlight @s",
+    },
+    fn compile_to_ir(&self, block: &Block<'_>, ir: &mut Ir) {
+        for (n, raw_line) in block.lines() {
+            let (line, at) = split_cue_anchor(raw_line);
+            let toks = words(line);
+            let w: Vec<&str> = toks.iter().map(String::as_str).collect();
+
+            if is_raw_vibration_spec(&toks) {
+                ir.error(n, RAW_VIBRATION_ERROR);
+                continue;
+            }
+
+            match w.as_slice() {
+                ["put", id, label, rest @ ..] => {
+                    let rest_toks = &toks[3..];
+                    let Some(feel) = parse_feel_opt(n, rest_toks, ir) else {
+                        continue;
+                    };
+                    if let Some(kind) = option(rest_toks, "as") {
+                        if is_interactive_kind(kind) {
+                            let min = option(rest_toks, "min").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                            let max = option(rest_toks, "max").and_then(|v| v.parse().ok()).unwrap_or(1.0);
+                            let value = option(rest_toks, "value")
+                                .or_else(|| option(rest_toks, "x"))
+                                .and_then(|v| v.parse().ok())
+                                .unwrap_or((min + max) * 0.5);
+                            ir.push(
+                                Op::Handle {
+                                    id: ir.id(id),
+                                    param: (*id).to_string(),
+                                    min,
+                                    max,
+                                    value,
+                                    label: (*label).to_string(),
+                                    feel,
+                                    at: None,
+                                }
+                                .with_anchor(at),
+                            );
+                            continue;
+                        }
+                    }
+                    let place = match rest {
+                        [rel, of, ..] => parse_rel(rel, of, ir).unwrap_or(Place::Auto),
+                        _ => Place::Auto,
+                    };
+                    ir.push(
+                        Op::Put {
+                            id: ir.id(id),
+                            label: (*label).to_string(),
+                            glyph: String::new(),
+                            place,
+                            feel,
+                            at: None,
+                        }
+                        .with_anchor(at),
+                    );
+                }
+                ["put", id] => ir.push(
+                    Op::Put {
+                        id: ir.id(id),
+                        label: (*id).to_string(),
+                        glyph: String::new(),
+                        place: Place::Auto,
+                        feel: None,
+                        at: None,
+                    }
+                    .with_anchor(at),
+                ),
+                ["link", from, "->", to, rest @ ..] => ir.push(
+                    Op::Link {
+                        id: ir.id(&format!("{from}>{to}")),
+                        from: ir.id(from),
+                        to: ir.id(to),
+                        label: rest.first().copied().unwrap_or("").to_string(),
+                        at: None,
+                    }
+                    .with_anchor(at),
+                ),
+                ["write", id, text, rest @ ..] => {
+                    let place = match rest {
+                        [rel, of, ..] => parse_rel(rel, of, ir).unwrap_or(Place::Auto),
+                        _ => Place::Auto,
+                    };
+                    ir.push(
+                        Op::Text { id: ir.id(id), text: (*text).to_string(), place, at: None }
+                            .with_anchor(at),
+                    );
+                }
+                ["mark", id, "lie", ..] => {
+                    let why = option(&toks[3..], "why").map(str::trim).filter(|s| !s.is_empty());
+                    if why.is_none() {
+                        ir.warn(
+                            n,
+                            "mark lie should include why:\"...\" so the saved lesson keeps the resolution.",
+                        );
+                    }
+                    ir.push(
+                        Op::Mark {
+                            target: ir.id(id),
+                            mark: "lie".into(),
+                            why: why.map(str::to_string),
+                            hidden: true,
+                            at: None,
+                        }
+                        .with_anchor(at),
+                    );
+                }
+                ["mark", id, "reveal"] => ir.push(
+                    Op::Mark {
+                        target: ir.id(id),
+                        mark: "reveal".into(),
+                        why: None,
+                        hidden: false,
+                        at: None,
+                    }
+                    .with_anchor(at),
+                ),
+                ["mark", id, mark, ..] => ir.push(
+                    Op::Mark {
+                        target: ir.id(id),
+                        mark: (*mark).to_string(),
+                        why: None,
+                        hidden: false,
+                        at: None,
+                    }
+                    .with_anchor(at),
+                ),
+                ["mark", id] if at.is_some() => ir.push(
+                    Op::Mark {
+                        target: ir.id(id),
+                        mark: "spotlight".into(),
+                        why: None,
+                        hidden: false,
+                        at: None,
+                    }
+                    .with_anchor(at),
+                ),
+                ["set", id, ..] => {
+                    let opts = &toks[2..];
+                    let Some(feel) = parse_feel_opt(n, opts, ir) else {
+                        continue;
+                    };
+                    let min = option(opts, "min").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                    let max = option(opts, "max").and_then(|v| v.parse().ok()).unwrap_or(1.0);
+                    let value = option(opts, "value")
+                        .or_else(|| option(opts, "x"))
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0.0);
+                    ir.push(
+                        Op::Handle {
+                            id: ir.id(id),
+                            param: (*id).to_string(),
+                            min,
+                            max,
+                            value,
+                            label: String::new(),
+                            feel,
+                            at: None,
+                        }
+                        .with_anchor(at),
+                    );
+                }
+                ["sound", kind @ ("rise" | "fall")] => {
+                    let hz = if *kind == "rise" { 660.0 } else { 220.0 };
+                    ir.push(
+                        Op::Note {
+                            id: ir.id(&format!("sfx{n}")),
+                            at_ms: 0,
+                            dur_ms: 350,
+                            hz,
+                            voice: (*kind).to_string(),
+                            at: None,
+                        }
+                        .with_anchor(at),
+                    );
+                }
+                ["say", text] => {
+                    let (clean, anchors) = extract_anchors(text);
+                    ir.push(Op::Say { text: clean, anchors });
+                }
+                ["drop", id] => ir.push(Op::Drop { id: ir.id(id) }),
+                _ => ir.warn(
+                    n,
+                    format!(
+                        "Skipped \"{raw_line}\". Board lines start with put, link, write, mark, set, sound, say or drop."
+                    ),
+                ),
+            }
+        }
+    }
+);

@@ -6,6 +6,7 @@ members = [
   "crates/db",
   "crates/omlx",
   "crates/tutor",
+  "crates/stage",
   "src-tauri",
 ]
 exclude = ["crates/airplay-bridge"]
@@ -27,6 +28,7 @@ content = { path = "crates/content" }
 db = { path = "crates/db" }
 omlx = { path = "crates/omlx" }
 tutor = { path = "crates/tutor" }
+stage = { path = "crates/stage" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

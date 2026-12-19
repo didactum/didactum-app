@@ -1,0 +1,299 @@
+//! One streaming tag splitter for model text. Replaces `ThinkSplitter` (client.rs),
+//! `ExternalActionFilter` / `ExplainerTagFilter` (engine.rs), and carries the `<stage>` route.
+//!
+//! Handles arbitrary chunk splits (even 1 byte at a time), paired tags with optional attributes
+//! (like `<stage id="orbit">`), exact delimiter tags (like `<|thought|>`), same-route nested
+//! tags, cross-route literals inside an open block, stray close swallowing, and clean EOF flush.
+
+const MAX_PENDING_OPEN_ATTRS: usize = 96;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Route<K: Copy> {
+    pub key: K,
+    /// Opening tags: prefix form without `>` (e.g. `<think`, `<stage`, allowing attributes up to
+    /// `>`), or exact delimiter form ending with `>` (e.g. `<|thought|>`).
+    pub open: &'static [&'static str],
+    pub close: &'static [&'static str],
+    /// `true`: body streams out via `Piece::Inner` as it arrives. `false`: held and delivered whole.
+    pub stream: bool,
+    /// A closing tag met outside a block is dropped instead of shown in chat text.
+    pub swallow_stray_close: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Piece<K> {
+    /// Text for the learner.
+    Text(String),
+    /// A block opened; `attrs` is whatever followed the tag name before `>`.
+    Open(K, String),
+    /// More of a streamed block.
+    Inner(K, String),
+    /// A block closed. Held blocks deliver their whole body here; streamed ones an empty string.
+    Close(K, String),
+    /// The stream ended inside a block. Held blocks deliver what they had.
+    Unclosed(K, String),
+}
+
+pub struct TagRouter<K: Copy + 'static> {
+    routes: &'static [Route<K>],
+    held: String,
+    inside: Option<(usize, usize, String)>,
+}
+
+/// Length of the longest suffix of `buf` that is a proper prefix of `tag`.
+fn partial_suffix(buf: &str, tag: &str) -> usize {
+    (1..tag.len())
+        .rev()
+        .find(|&n| {
+            n <= buf.len() && buf.is_char_boundary(buf.len() - n) && buf.ends_with(&tag[..n])
+        })
+        .unwrap_or(0)
+}
+
+/// Locate the earliest complete opening match for `tag` in `buf`.
+/// Returns `(start, end, attrs)`.
+fn find_open_tag(buf: &str, tag: &str) -> Option<(usize, usize, String)> {
+    if tag.ends_with('>') {
+        let i = buf.find(tag)?;
+        return Some((i, i + tag.len(), String::new()));
+    }
+    let mut from = 0;
+    while let Some(rel) = buf[from..].find(tag) {
+        let i = from + rel;
+        let after = &buf[i + tag.len()..];
+        let boundary = after
+            .chars()
+            .next()
+            .is_none_or(|c| c == '>' || c.is_whitespace());
+        if boundary {
+            if let Some(end) = after.find('>') {
+                return Some((i, i + tag.len() + end + 1, after[..end].trim().to_string()));
+            }
+            return None;
+        }
+        from = i + tag.len();
+    }
+    None
+}
+
+/// Bytes at the tail of `buf` that must be held back because they could still complete `tag`.
+fn pending_open_len(buf: &str, tag: &str) -> usize {
+    let mut keep = partial_suffix(buf, tag);
+    if !tag.ends_with('>') {
+        let mut from = 0;
+        while let Some(rel) = buf[from..].find(tag) {
+            let i = from + rel;
+            let after = &buf[i + tag.len()..];
+            let pending = !after.contains('>')
+                && after.chars().next().is_none_or(char::is_whitespace)
+                && after.len() < MAX_PENDING_OPEN_ATTRS;
+            if pending {
+                keep = keep.max(buf.len() - i);
+                break;
+            }
+            from = i + tag.len();
+        }
+    }
+    keep
+}
+
+impl<K: Copy + 'static> TagRouter<K> {
+    pub fn new(routes: &'static [Route<K>]) -> Self {
+        Self { routes, held: String::new(), inside: None }
+    }
+
+    pub fn is_inside(&self) -> bool {
+        self.inside.is_some()
+    }
+
+    pub fn active_key(&self) -> Option<K> {
+        self.inside.as_ref().map(|(at, _, _)| self.routes[*at].key)
+    }
+
+    pub fn push(&mut self, chunk: &str, out: &mut Vec<Piece<K>>) {
+        let mut buf = std::mem::take(&mut self.held);
+        buf.push_str(chunk);
+        loop {
+            match self.inside.take() {
+                Some((at, mut depth, mut body)) => {
+                    let route = &self.routes[at];
+                    let next_close = route
+                        .close
+                        .iter()
+                        .filter_map(|tag| buf.find(tag).map(|i| (i, i + tag.len())))
+                        .min_by_key(|(start, _)| *start);
+                    let next_open = route
+                        .open
+                        .iter()
+                        .filter_map(|tag| find_open_tag(&buf, tag))
+                        .min_by_key(|(start, _, _)| *start);
+
+                    enum InsideHit {
+                        Open(usize),
+                        Close(usize, usize),
+                    }
+                    let hit = match (next_open, next_close) {
+                        (Some((_, open_end, _)), Some((cs, _))) if open_end <= cs => {
+                            Some(InsideHit::Open(open_end))
+                        }
+                        (Some((os, open_end, _)), Some((cs, _))) if os < cs => {
+                            Some(InsideHit::Open(open_end))
+                        }
+                        (_, Some((cs, ce))) => Some(InsideHit::Close(cs, ce)),
+                        (Some((_, open_end, _)), None) => Some(InsideHit::Open(open_end)),
+                        (None, None) => None,
+                    };
+
+                    if let Some(hit) = hit {
+                        match hit {
+                            InsideHit::Open(open_end) => {
+                                depth += 1;
+                                if route.stream {
+                                    out.push(Piece::Inner(route.key, buf[..open_end].to_string()));
+                                } else {
+                                    body.push_str(&buf[..open_end]);
+                                }
+                                buf.drain(..open_end);
+                                self.inside = Some((at, depth, body));
+                                continue;
+                            }
+                            InsideHit::Close(cs, ce) => {
+                                depth = depth.saturating_sub(1);
+                                if depth > 0 {
+                                    if route.stream {
+                                        out.push(Piece::Inner(route.key, buf[..ce].to_string()));
+                                    } else {
+                                        body.push_str(&buf[..ce]);
+                                    }
+                                    buf.drain(..ce);
+                                    self.inside = Some((at, depth, body));
+                                    continue;
+                                }
+                                if route.stream {
+                                    if cs > 0 {
+                                        out.push(Piece::Inner(route.key, buf[..cs].to_string()));
+                                    }
+                                    out.push(Piece::Close(route.key, String::new()));
+                                } else {
+                                    body.push_str(&buf[..cs]);
+                                    out.push(Piece::Close(route.key, body));
+                                }
+                                buf.drain(..ce);
+                                continue;
+                            }
+                        }
+                    }
+
+                    let mut keep = route
+                        .close
+                        .iter()
+                        .map(|tag| partial_suffix(&buf, tag))
+                        .max()
+                        .unwrap_or(0);
+                    for tag in route.open {
+                        keep = keep.max(pending_open_len(&buf, tag));
+                    }
+                    let ready = buf.len().saturating_sub(keep);
+                    if ready > 0 {
+                        if route.stream {
+                            out.push(Piece::Inner(route.key, buf[..ready].to_string()));
+                        } else {
+                            body.push_str(&buf[..ready]);
+                        }
+                    }
+                    self.held = buf[ready..].to_string();
+                    self.inside = Some((at, depth, body));
+                    return;
+                }
+                None => {
+                    // Earliest complete opening tag (name, then attributes up to `>`), or stray close.
+                    struct TagHit {
+                        start: usize,
+                        end: usize,
+                        opened: Option<(usize, String)>,
+                    }
+                    let mut first: Option<TagHit> = None;
+                    for (at, route) in self.routes.iter().enumerate() {
+                        for tag in route.open {
+                            if let Some((start, end, attrs)) = find_open_tag(&buf, tag) {
+                                if first.as_ref().is_none_or(|f| start < f.start) {
+                                    first = Some(TagHit { start, end, opened: Some((at, attrs)) });
+                                }
+                            }
+                        }
+                        if route.swallow_stray_close {
+                            for tag in route.close {
+                                if let Some(start) = buf.find(tag) {
+                                    if first.as_ref().is_none_or(|f| start < f.start) {
+                                        first = Some(TagHit {
+                                            start,
+                                            end: start + tag.len(),
+                                            opened: None,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(hit) = first {
+                        if hit.start > 0 {
+                            out.push(Piece::Text(buf[..hit.start].to_string()));
+                        }
+                        if let Some((at, attrs)) = hit.opened {
+                            out.push(Piece::Open(self.routes[at].key, attrs));
+                            self.inside = Some((at, 1, String::new()));
+                        }
+                        buf.drain(..hit.end);
+                        continue;
+                    }
+                    // Hold back anything that could still become a tag: a partial name, or a
+                    // whole name still waiting for its `>`.
+                    let mut keep = 0;
+                    for route in self.routes {
+                        for tag in route.open {
+                            keep = keep.max(pending_open_len(&buf, tag));
+                        }
+                        if route.swallow_stray_close {
+                            for tag in route.close {
+                                keep = keep.max(partial_suffix(&buf, tag));
+                            }
+                        }
+                    }
+                    let ready = buf.len().saturating_sub(keep);
+                    if ready > 0 {
+                        out.push(Piece::Text(buf[..ready].to_string()));
+                    }
+                    self.held = buf[ready..].to_string();
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The stream ended: flush trailing plain text, or signal an unclosed block without leaking
+    /// raw tag text into chat.
+    pub fn finish(mut self, out: &mut Vec<Piece<K>>) {
+        let rest = std::mem::take(&mut self.held);
+        match self.inside.take() {
+            Some((at, _, mut body)) => {
+                let route = &self.routes[at];
+                if route.stream {
+                    let is_partial_close = !rest.is_empty()
+                        && route
+                            .close
+                            .iter()
+                            .any(|tag| partial_suffix(&rest, tag) == rest.len());
+                    if !rest.is_empty() && !is_partial_close {
+                        out.push(Piece::Inner(route.key, rest));
+                    }
+                    out.push(Piece::Unclosed(route.key, String::new()));
+                } else {
+                    body.push_str(&rest);
+                    out.push(Piece::Unclosed(route.key, body));
+                }
+            }
+            None if !rest.is_empty() => out.push(Piece::Text(rest)),
+            None => {}
+        }
+    }
+}
