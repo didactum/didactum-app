@@ -712,9 +712,12 @@ impl Telemetry {
     }
 
     /// The learner turned sharing off: nothing already waiting may leave later.
-    pub fn forget_pending(&self) {
-        let _ = self.db.clear_telemetry();
-        let _ = self.db.clear_diagnostics();
+    pub async fn forget_pending(&self) {
+        let _ = db_blocking(&self.db, |db| {
+            let _ = db.clear_telemetry();
+            let _ = db.clear_diagnostics();
+        })
+        .await;
     }
 
     /// Ship forever: a random 5-45 s after launch, then whenever there is something to send.
@@ -827,7 +830,22 @@ impl Telemetry {
         true
     }
 
+    fn enqueue_off_worker(&self, work: impl FnOnce(Self) + Send + 'static) {
+        let this = self.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || work(this));
+        } else {
+            work(this);
+        }
+    }
+
     pub fn record_inference(&self, model_id: &str, thinking: bool, sample: &InferenceSample) {
+        let model_id = model_id.to_string();
+        let sample = sample.clone();
+        self.enqueue_off_worker(move |this| this.record_inference_sync(&model_id, thinking, &sample));
+    }
+
+    fn record_inference_sync(&self, model_id: &str, thinking: bool, sample: &InferenceSample) {
         let mut raw = model_fields(model_id);
         raw.insert("thinking_enabled".into(), thinking.into());
         let finish = match sample.finish_reason.as_deref() {
@@ -866,6 +884,12 @@ impl Telemetry {
         self.record(Source::Inference, raw);
     }
 
+    pub async fn record_error_async(&self, category: &str, extra: Map<String, Value>) {
+        let this = self.clone();
+        let category = category.to_string();
+        let _ = tokio::task::spawn_blocking(move || this.record_error(&category, extra)).await;
+    }
+
     pub fn record_error(&self, category: &str, extra: Map<String, Value>) {
         let mut raw = extra;
         raw.insert("category".into(), category.into());
@@ -877,6 +901,10 @@ impl Telemetry {
     }
 
     pub fn record_omlx_fault(&self, fault: OmlxFault) {
+        self.enqueue_off_worker(move |this| this.record_omlx_fault_sync(fault));
+    }
+
+    fn record_omlx_fault_sync(&self, fault: OmlxFault) {
         let mut extra = Map::new();
         let category = match fault {
             OmlxFault::CrashExit { exit_code, signal, uptime_s } => {
@@ -917,6 +945,10 @@ impl Telemetry {
     }
 
     pub fn record_turn_fault(&self, fault: TurnFault, turn_index: usize) {
+        self.enqueue_off_worker(move |this| this.record_turn_fault_sync(fault, turn_index));
+    }
+
+    fn record_turn_fault_sync(&self, fault: TurnFault, turn_index: usize) {
         let mut extra = Map::new();
         extra.insert("turn_index".into(), turn_index.into());
         let category = match fault {
@@ -946,6 +978,50 @@ impl Telemetry {
         locale: Option<&str>,
         sanitizer: Option<(usize, bool)>,
     ) {
+        let kit_fault_kind = kit_fault_kind.map(str::to_string);
+        let locale = locale.map(str::to_string);
+        self.enqueue_off_worker(move |this| {
+            this.record_explainer_sync(
+                kind,
+                render_ms,
+                kit_fault_kind.as_deref(),
+                locale.as_deref(),
+                sanitizer,
+            );
+        });
+    }
+
+    pub async fn record_explainer_async(
+        &self,
+        kind: ExplainerKind,
+        render_ms: Option<u64>,
+        kit_fault_kind: Option<&str>,
+        locale: Option<&str>,
+        sanitizer: Option<(usize, bool)>,
+    ) {
+        let this = self.clone();
+        let kit_fault_kind = kit_fault_kind.map(str::to_string);
+        let locale = locale.map(str::to_string);
+        let _ = tokio::task::spawn_blocking(move || {
+            this.record_explainer_sync(
+                kind,
+                render_ms,
+                kit_fault_kind.as_deref(),
+                locale.as_deref(),
+                sanitizer,
+            );
+        })
+        .await;
+    }
+
+    fn record_explainer_sync(
+        &self,
+        kind: ExplainerKind,
+        render_ms: Option<u64>,
+        kit_fault_kind: Option<&str>,
+        locale: Option<&str>,
+        sanitizer: Option<(usize, bool)>,
+    ) {
         let mut raw = Map::new();
         raw.insert("explainer_kind".into(), kind.as_str().into());
         raw.insert("app_version".into(), app_version().into());
@@ -965,6 +1041,29 @@ impl Telemetry {
         self.record(Source::Explainer, raw);
     }
 
+    pub async fn record_update_async(
+        &self,
+        to_version: Option<&str>,
+        source_kind: &str,
+        outcome: &str,
+        error_code: Option<&str>,
+    ) {
+        let this = self.clone();
+        let to_version = to_version.map(str::to_string);
+        let source_kind = source_kind.to_string();
+        let outcome = outcome.to_string();
+        let error_code = error_code.map(str::to_string);
+        let _ = tokio::task::spawn_blocking(move || {
+            this.record_update(
+                to_version.as_deref(),
+                &source_kind,
+                &outcome,
+                error_code.as_deref(),
+            );
+        })
+        .await;
+    }
+
     pub fn record_update(&self, to_version: Option<&str>, source_kind: &str, outcome: &str, error_code: Option<&str>) {
         let mut raw = Map::new();
         raw.insert("from_version".into(), app_version().into());
@@ -980,6 +1079,11 @@ impl Telemetry {
     }
 
     pub fn record_guard(&self, model_id: &str, event: GuardBlockEvent) {
+        let model_id = model_id.to_string();
+        self.enqueue_off_worker(move |this| this.record_guard_sync(&model_id, event));
+    }
+
+    fn record_guard_sync(&self, model_id: &str, event: GuardBlockEvent) {
         let mut raw = if model_id.trim().is_empty() {
             Map::new()
         } else {
@@ -1003,6 +1107,26 @@ impl Telemetry {
     /// [`DIAGNOSTIC_LOG_LINES`] of `log_lines` are scrubbed, and the report carries only the
     /// install id, versions and coarse host facts besides. An unknown kind or category is
     /// dropped. Returns whether it was queued.
+    pub async fn record_diagnostic_async(
+        &self,
+        kind: &str,
+        category: &str,
+        summary: &str,
+        log_lines: &[String],
+        uptime_s: Option<u64>,
+    ) -> bool {
+        let this = self.clone();
+        let kind = kind.to_string();
+        let category = category.to_string();
+        let summary = summary.to_string();
+        let log_lines = log_lines.to_vec();
+        tokio::task::spawn_blocking(move || {
+            this.record_diagnostic(&kind, &category, &summary, &log_lines, uptime_s)
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     pub fn record_diagnostic(
         &self,
         kind: &str,
@@ -1103,6 +1227,23 @@ impl Telemetry {
     /// A JavaScript error from the app window: at most [`FRONTEND_ERRORS_PER_MINUTE`] a minute,
     /// queued as an `app.error` event and a scrubbed report. `category` is `frontend_error`
     /// unless the window names `kiosk_error`.
+    pub async fn report_frontend_error_async(
+        &self,
+        category: Option<&str>,
+        summary: &str,
+        stack_frame: Option<&str>,
+    ) -> bool {
+        let this = self.clone();
+        let category = category.map(str::to_string);
+        let summary = summary.to_string();
+        let stack_frame = stack_frame.map(str::to_string);
+        tokio::task::spawn_blocking(move || {
+            this.report_frontend_error(category.as_deref(), &summary, stack_frame.as_deref())
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     pub fn report_frontend_error(&self, category: Option<&str>, summary: &str, stack_frame: Option<&str>) -> bool {
         if !Consent::read(&self.db).enabled || !self.take_frontend_slot(Instant::now()) {
             return false;
@@ -1581,14 +1722,14 @@ mod tests {
                 .clone(),
             1_000,
         ).await;
-        telemetry.record_inference("mlx-community/Inkling-2-Mini-4bit", false, &InferenceSample::default());
+        telemetry.record_inference_sync("mlx-community/Inkling-2-Mini-4bit", false, &InferenceSample::default());
         telemetry.record_error("rust_panic", Map::new());
-        telemetry.record_explainer(ExplainerKind::Explainer, Some(12), None, None, Some((3, true)));
+        telemetry.record_explainer_sync(ExplainerKind::Explainer, Some(12), None, None, Some((3, true)));
         telemetry.record(
             Source::Update,
             json!({ "outcome": "applied", "trigger": "idle", "in_kiosk": false }).as_object().unwrap().clone(),
         );
-        telemetry.record_guard(
+        telemetry.record_guard_sync(
             "mlx-community/Inkling-2-Mini-4bit",
             GuardBlockEvent {
                 answer_source: "quiz",
