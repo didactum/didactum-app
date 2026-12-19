@@ -8,7 +8,7 @@ use protocol::{ApiError, ErrorCode};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
@@ -23,6 +23,7 @@ const MAX_CMD_BODY_BYTES: usize = 96 * 1024 * 1024;
 const HEAD_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(60);
 const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const MAX_CONNECTIONS: usize = 128;
 
 struct ServerContext {
     state: Arc<AppState>,
@@ -128,8 +129,18 @@ impl HeadlessServer {
 async fn accept_loop(
     listener: TcpListener,
     ctx: Arc<ServerContext>,
-    mut stop_rx: watch::Receiver<bool>,
+    stop_rx: watch::Receiver<bool>,
 ) {
+    accept_loop_with_limit(listener, ctx, stop_rx, MAX_CONNECTIONS).await;
+}
+
+async fn accept_loop_with_limit(
+    listener: TcpListener,
+    ctx: Arc<ServerContext>,
+    mut stop_rx: watch::Receiver<bool>,
+    max_connections: usize,
+) {
+    let permits = Arc::new(Semaphore::new(max_connections));
     let mut conns = JoinSet::new();
     loop {
         tokio::select! {
@@ -137,9 +148,14 @@ async fn accept_loop(
             Some(_) = conns.join_next(), if !conns.is_empty() => {}
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
+                    let Ok(permit) = permits.clone().try_acquire_owned() else {
+                        tracing::warn!("headless server is at its connection limit");
+                        continue;
+                    };
                     let _ = stream.set_nodelay(true);
                     let conn_ctx = Arc::clone(&ctx);
                     conns.spawn(async move {
+                        let _permit = permit;
                         serve_connection(stream, conn_ctx).await;
                     });
                 }
@@ -681,5 +697,78 @@ mod resync_tests {
     fn lag_frame_names_the_resync_event() {
         let frame = super::resync_frame();
         assert!(frame.starts_with("event: didactum:resync\n"), "{frame}");
+    }
+
+    #[tokio::test]
+    async fn accept_loop_enforces_connection_semaphore_cap() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        assert_eq!(super::MAX_CONNECTIONS, 128);
+        let dir = std::env::temp_dir().join(format!(
+            "didactum-headless-sem-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state = std::sync::Arc::new(
+            crate::state::AppState::init(crate::state::AppStateConfig {
+                data_dir: dir.clone(),
+                extra_app_origins: Vec::new(),
+                external_omlx_url: None,
+                external_omlx_api_key: None,
+                omlx_binary_override: None,
+            })
+            .await
+            .expect("init AppState"),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let ctx = std::sync::Arc::new(super::ServerContext {
+            state: std::sync::Arc::clone(&state),
+            web_dist: dir.join("missing-web-dist"),
+            stop: stop_rx.clone(),
+        });
+        let task = tokio::spawn(super::accept_loop_with_limit(listener, ctx, stop_rx, 2));
+
+        let c1 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let c2 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        let mut c3 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        c3.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut rejected = Vec::new();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), c3.read_to_end(&mut rejected))
+            .await
+            .expect("capped headless connection must close promptly");
+        assert!(
+            rejected.is_empty(),
+            "3rd headless connection past Semaphore limit must be dropped, got: {}",
+            String::from_utf8_lossy(&rejected)
+        );
+
+        drop(c1);
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let mut c4 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        c4.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut ok_buf = Vec::new();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), c4.read_to_end(&mut ok_buf))
+            .await
+            .expect("admitted headless response");
+        assert!(
+            String::from_utf8_lossy(&ok_buf).starts_with("HTTP/1.1 "),
+            "expected HTTP response once permit freed, got: {}",
+            String::from_utf8_lossy(&ok_buf)
+        );
+
+        drop(c2);
+        let _ = stop_tx.send(true);
+        let _ = task.await;
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

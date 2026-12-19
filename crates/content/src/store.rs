@@ -16,9 +16,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use protocol::constants::limits;
+use protocol::sha256::sha256_hex;
 use protocol::validation::is_safe_path;
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 
 use crate::error::ContentError;
 use crate::fsat::{self, Kind};
@@ -522,10 +522,6 @@ fn list_into(
         }
     }
     Ok(())
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
 }
 
 fn stored_file(path: &str, bytes: &[u8]) -> StoredFile {

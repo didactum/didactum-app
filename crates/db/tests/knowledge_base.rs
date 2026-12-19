@@ -524,6 +524,7 @@ fn conversations_messages_attachments_settings_and_fts_cleanup() {
             storage_path: "blobs/carnot-notes.pdf".to_string(),
             extracted_text: Some("Adiabatic expansion and isothermal compression.".to_string()),
             page_count: Some(3),
+            source_app: None,
         })
         .expect("save attachment");
 
@@ -748,6 +749,7 @@ fn cjk_and_arabic_search_match_substrings_across_scopes() {
             storage_path: "blobs/n.pdf".to_string(),
             extracted_text: Some("熱力学の第二法則".to_string()),
             page_count: Some(1),
+            source_app: None,
         })
         .expect("attachment");
     let msg = db

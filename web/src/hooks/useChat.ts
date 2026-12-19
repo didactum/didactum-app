@@ -22,6 +22,7 @@ export interface QueuedFollowUp {
   castDeckMode?: boolean;
   diagnostic?: string;
   sourcePage?: SourcePage;
+  serviceGuided?: boolean;
 }
 
 interface SendOptions {
@@ -34,6 +35,7 @@ interface SendOptions {
   diagnostic?: string;
   /** The page on the Stage: the tutor reads it with this turn. */
   sourcePage?: SourcePage;
+  serviceGuided?: boolean;
 }
 
 const SETTLE_TRIES = 6;
@@ -225,6 +227,7 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
       castDeckMode: item.castDeckMode,
       diagnostic: item.diagnostic,
       sourcePage: item.sourcePage,
+      serviceGuided: item.serviceGuided,
     });
     return true;
   }, []);
@@ -381,6 +384,7 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
           castDeckMode: options.castDeckMode,
           diagnostic: options.diagnostic,
           sourcePage: options.sourcePage,
+          serviceGuided: options.serviceGuided,
         };
         queuedRef.current = next;
         setQueued(next);
@@ -424,6 +428,7 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
           ...(options.diagnostic ? { diagnostic: options.diagnostic } : {}),
           ...(stageFocus ? { stageFocus } : {}),
           ...(options.sourcePage ? { sourcePage: options.sourcePage } : {}),
+          ...(options.serviceGuided ? { serviceGuided: true } : {}),
         });
         setMessages((all) => ({
           ...all,

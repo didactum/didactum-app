@@ -4,6 +4,7 @@ use rusqlite::{params_from_iter, types::Value as SqlValue, Connection};
 
 use crate::db::{now_secs, DidactumDb};
 use crate::error::DbError;
+use crate::recall::{has_due_card_sql, live_mastery_sql, due_sql};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MasteryBand {
@@ -301,30 +302,29 @@ pub(crate) fn append_explainer_filters(
     if parsed.due_only {
         let idx = params.len() + 1;
         params.push(SqlValue::Integer(now));
-        clauses.push(format!(
-            "EXISTS (SELECT 1 FROM flashcards f WHERE f.explainer_id = e.id AND f.due_at <= ?{idx})"
-        ));
+        clauses.push(has_due_card_sql("e.id", idx));
     }
 
     if parsed.pinned_only {
         clauses.push("e.pinned = 1".to_string());
     }
 
+    let mastery = live_mastery_sql("e", now);
     match parsed.mastery_band {
         Some(MasteryBand::Low) => {
-            clauses.push("e.mastery_score < 0.4".to_string());
+            clauses.push(format!("{mastery} < 0.4"));
         }
         Some(MasteryBand::Medium) => {
-            clauses.push("(e.mastery_score >= 0.4 AND e.mastery_score < 0.75)".to_string());
+            clauses.push(format!("({mastery} >= 0.4 AND {mastery} < 0.75)"));
         }
         Some(MasteryBand::High) => {
-            clauses.push("e.mastery_score >= 0.75".to_string());
+            clauses.push(format!("{mastery} >= 0.75"));
         }
         None => {
             if let Some(max_m) = parsed.max_mastery {
                 let idx = params.len() + 1;
                 params.push(SqlValue::Real(max_m));
-                clauses.push(format!("e.mastery_score <= ?{idx}"));
+                clauses.push(format!("{mastery} <= ?{idx}"));
             }
         }
     }
@@ -433,9 +433,10 @@ fn search_explainers(
     let limit_idx = params.len() + 1;
     params.push(SqlValue::Integer(parsed.limit as i64));
 
+    let mastery = live_mastery_sql("e", now);
     let sql = format!(
         "SELECT e.id, e.slug, e.title, {snippet_expr} AS snip,
-                s.name, t.name, e.kind, e.tags_json, e.mastery_score, {rank_expr} AS rank
+                s.name, t.name, e.kind, e.tags_json, {mastery} AS mastery, {rank_expr} AS rank
          {from_join}
          {where_sql}
          ORDER BY rank ASC, e.pinned DESC, e.updated_at DESC
@@ -524,7 +525,7 @@ fn search_flashcards(
     if parsed.due_only {
         let idx = params.len() + 1;
         params.push(SqlValue::Integer(now));
-        clauses.push(format!("fc.due_at <= ?{idx}"));
+        clauses.push(due_sql("fc", idx));
     }
 
     let where_sql = if clauses.is_empty() {
@@ -535,9 +536,10 @@ fn search_flashcards(
     let limit_idx = params.len() + 1;
     params.push(SqlValue::Integer(parsed.limit as i64));
 
+    let mastery = live_mastery_sql("e", now);
     let sql = format!(
         "SELECT fc.id, fc.explainer_id, e.slug, fc.front, {snippet_expr} AS snip,
-                s.name, t.name, e.kind, e.tags_json, e.mastery_score, {rank_expr} AS rank
+                s.name, t.name, e.kind, e.tags_json, {mastery} AS mastery, {rank_expr} AS rank
          {from_join}
          {where_sql}
          ORDER BY rank ASC, fc.due_at ASC

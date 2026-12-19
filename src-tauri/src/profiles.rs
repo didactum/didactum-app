@@ -8,9 +8,9 @@
 //!
 //! Kiosk Mode lives only in `machine.db`, so no profile operation can reset or bypass it.
 
+use protocol::clock::now_millis;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use content::BlobStore;
 use db::DidactumDb;
@@ -74,13 +74,6 @@ pub struct ProfileManager {
     data_dir: PathBuf,
     registry: Mutex<ProfilesState>,
     active: RwLock<ActiveProfile>,
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
 }
 
 fn io_err(what: &str, path: &Path, e: std::io::Error) -> ApiError {
@@ -186,7 +179,7 @@ fn migrate_single_learner(data_dir: &Path, machine: &DidactumDb) -> Result<(), A
         }
     }
 
-    let now = now_ms();
+    let now = now_millis();
     write_registry(
         data_dir,
         &ProfilesState {
@@ -203,19 +196,11 @@ fn migrate_single_learner(data_dir: &Path, machine: &DidactumDb) -> Result<(), A
 }
 
 fn write_registry(data_dir: &Path, registry: &ProfilesState) -> Result<(), ApiError> {
-    let path = data_dir.join(REGISTRY_FILE);
-    let tmp = data_dir.join(format!(
-        ".{REGISTRY_FILE}.tmp-{}",
-        uuid::Uuid::new_v4().simple()
-    ));
-    let bytes = serde_json::to_vec_pretty(registry)
-        .map_err(|e| ApiError::internal(format!("failed to encode profiles: {e}")))?;
-    std::fs::write(&tmp, bytes).map_err(|e| io_err("failed to write", &tmp, e))?;
-    if let Err(e) = std::fs::rename(&tmp, &path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(io_err("failed to write", &path, e));
-    }
-    Ok(())
+    protocol::fs::write_json_atomic(
+        &data_dir.join(REGISTRY_FILE),
+        registry,
+        protocol::fs::JsonFileMode::Standard,
+    )
 }
 
 fn read_registry(data_dir: &Path) -> Result<ProfilesState, ApiError> {
@@ -266,7 +251,7 @@ impl ProfileManager {
         let color = normalize_color(color)?;
         let id = uuid::Uuid::new_v4().to_string();
         open_profile(&self.data_dir, &id)?;
-        let now = now_ms();
+        let now = now_millis();
         let summary = ProfileSummary {
             id,
             name,
@@ -299,7 +284,7 @@ impl ProfileManager {
                 .iter_mut()
                 .find(|p| p.id == profile.id)
                 .ok_or_else(|| ApiError::not_found("That learner no longer exists."))?;
-            entry.last_used_at = now_ms();
+            entry.last_used_at = now_millis();
             entry.clone()
         };
         write_registry(&self.data_dir, &next)?;

@@ -137,6 +137,36 @@ describe('LibraryView Study Pulse and non-nested card actions', () => {
     expect(onLibraryChanged).toHaveBeenCalledTimes(1);
     expect(onOpen).not.toHaveBeenCalled();
   });
+
+  it('surfaces direct Fading Recall entry in Weakest view even while due cards remain', async () => {
+    const items = [summary({ id: 'e1', title: 'Wave Mechanics', masteryScore: 0.35, dueCards: 4 })];
+    call.mockImplementation(async (cmd: string) => {
+      if (cmd === 'list_explainers') return items;
+      if (cmd === 'list_practice_candidates') return [{ ...card({ id: 'p1', explainerId: 'e1' }), missed: true }];
+      return [];
+    });
+    const onReview = vi.fn();
+    render(
+      <LibraryView
+        filter={{ view: 'weak' }}
+        subjects={[]}
+        revision={0}
+        onFilter={() => {}}
+        onOpen={() => {}}
+        onReview={onReview}
+        onStartLesson={() => {}}
+        tutorName="Qwen"
+      />,
+      root,
+    );
+    await flush();
+
+    const fadingBtn = root.querySelector<HTMLButtonElement>('.panel-actions .practice-open');
+    expect(fadingBtn).not.toBeNull();
+    expect(fadingBtn!.textContent).toContain('Fading Recall · 1');
+    await act(() => void fadingBtn!.click());
+    expect(onReview).toHaveBeenCalledWith({ subjectSlug: undefined, topicId: undefined, practice: expect.any(Number) });
+  });
 });
 
 describe('LibraryView topic clusters', () => {
@@ -301,6 +331,18 @@ describe('ReviewDeck SM-2 Undo, >=2-miss rescue, and Drill missed', () => {
     await flush();
     const rescue = root.querySelector('.review-rescue')!;
     expect(rescue.textContent).toContain('Missed 2× this session · Second hint');
+    // Consolidates Ask Tutor and memory-hook links into one escalating tutor action (no duplicate in .deck-meta).
+    const tutorButtons = [...root.querySelectorAll<HTMLButtonElement>('.deck button')].filter((b) =>
+      b.textContent?.includes('Qwen'),
+    );
+    expect(tutorButtons).toHaveLength(1);
+    expect(tutorButtons[0]).toBe(rescue.querySelector('button'));
+    await key(document, 'a');
+    expect(onAskTutor).toHaveBeenLastCalledWith(
+      expect.objectContaining({ id: 'c2' }),
+      expect.stringContaining('memory hook'),
+    );
+    onAskTutor.mockClear();
     await act(() => void rescue.querySelector<HTMLButtonElement>('button')!.click());
     expect(onAskTutor).toHaveBeenCalledWith(expect.objectContaining({ id: 'c2' }), expect.stringContaining('Q2'));
 
@@ -315,5 +357,67 @@ describe('ReviewDeck SM-2 Undo, >=2-miss rescue, and Drill missed', () => {
     await act(() => void drillBtn.click());
     expect(root.querySelector('.review-count')!.textContent).toBe('0 / 1');
     expect(root.querySelector('.flashcard .front')!.textContent).toContain('Q2');
+  });
+
+  it('shows active scope in .review-head and launches Fading Recall directly while due cards remain', async () => {
+    const dueCard = card({ id: 'c1', front: 'Due front', explainerTitle: 'Wave Mechanics' });
+    const fadingCard = { ...card({ id: 'p1', front: 'Fading front', explainerTitle: 'Wave Mechanics' }), missed: true };
+    call.mockImplementation(async (cmd: string) => {
+      if (cmd === 'list_due_flashcards') return [dueCard];
+      if (cmd === 'list_practice_candidates') return [fadingCard];
+      if (cmd === 'forge_trap_exam') {
+        return [{ misconceptionId: 'm1', explainerId: 'e1', concept: 'Phase', options: [{ text: 'A', isTrap: false }], correctIndex: 0 }];
+      }
+      return [];
+    });
+
+    render(
+      <ReviewDeck explainerId="e1" tutorName="Qwen" onExit={() => {}} onOpenExplainer={() => {}} onAskTutor={() => {}} onRated={() => {}} />,
+      root,
+    );
+    await flush();
+
+    // Active scope indicator in .review-head and direct Fading Recall entry while 1 due card remains.
+    expect(root.querySelector('.review-head .review-scope')?.textContent).toBe('Wave Mechanics');
+    expect(root.querySelector('.review-count')!.textContent).toBe('0 / 1');
+    const practiceBtn = root.querySelector<HTMLButtonElement>('.review-head .practice-open');
+    expect(practiceBtn).not.toBeNull();
+    expect(practiceBtn!.textContent).toContain('Fading Recall · 1');
+
+    // Scope persists across Trap Check and Practice.
+    await act(() => void root.querySelector<HTMLButtonElement>('.review-head .trap-open')!.click());
+    expect(root.querySelector('.review-head .review-scope')?.textContent).toBe('Wave Mechanics');
+    await act(() => void root.querySelector<HTMLButtonElement>('.trap-option')!.click());
+    await flush();
+    await act(() => void [...root.querySelectorAll('button')].find((b) => b.textContent?.includes('Next'))!.click());
+    await act(() => void [...root.querySelectorAll('button')].find((b) => b.textContent?.includes('Back to review'))!.click());
+
+    // Jump straight into Fading Recall without clearing the due card.
+    await act(() => void root.querySelector<HTMLButtonElement>('.review-head .practice-open')!.click());
+    expect(root.querySelector('.review-head h1')?.textContent).toBe('Practice');
+    expect(root.querySelector('.review-head .review-scope')?.textContent).toBe('Wave Mechanics');
+    expect(root.querySelector('.flashcard .front')!.textContent).toContain('Fading front');
+
+    // Direct practice={1} launch (from LibraryView Weakest) starts in Practice with subject · topic scope.
+    render(null, root);
+    render(
+      <ReviewDeck
+        subjectSlug="physics"
+        subjectName="Physics"
+        topicId="t1"
+        topicName="Waves"
+        practice={1}
+        tutorName="Qwen"
+        onExit={() => {}}
+        onOpenExplainer={() => {}}
+        onAskTutor={() => {}}
+        onRated={() => {}}
+      />,
+      root,
+    );
+    await flush();
+    expect(root.querySelector('.review-head h1')?.textContent).toBe('Practice');
+    expect(root.querySelector('.review-head .review-scope')?.textContent).toBe('Physics · Waves');
+    expect(root.querySelector('.flashcard .front')!.textContent).toContain('Fading front');
   });
 });

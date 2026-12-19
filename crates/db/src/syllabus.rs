@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
+use protocol::text::{collapse_whitespace, truncate_chars};
 use serde_json::Value;
 
 use crate::db::{
@@ -18,6 +19,7 @@ use crate::db::{
     resolve_topic_id, sync_explainer_fts, DidactumDb,
 };
 use crate::error::DbError;
+use crate::recall::{due_cards_sql, live_mastery_sql};
 
 pub const STANDARD_SYLLABUS_NAME: &str = "Standard Syllabus";
 const STANDARD_PACK: &str = include_str!("../syllabus/standard.txt");
@@ -406,9 +408,9 @@ enum OutlineLine {
 }
 
 fn clip(text: &str) -> String {
-    let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let one_line = collapse_whitespace(text);
     let trimmed = one_line.trim_matches(|c: char| c == ':' || c == '-' || c == '–' || c == '.' || c.is_whitespace());
-    trimmed.chars().take(MAX_NAME_CHARS).collect::<String>().trim().to_string()
+    truncate_chars(trimmed, MAX_NAME_CHARS).trim().to_string()
 }
 
 fn is_number_like(token: &str) -> bool {
@@ -887,13 +889,14 @@ impl DidactumDb {
         let Some(syllabus) = self.active_syllabus()? else { return Ok(None) };
         let now = now_secs();
         let rows: Vec<(String, Option<String>, f64, i64)> = self.read(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT s.name, t.name, e.mastery_score,
-                        (SELECT COUNT(*) FROM flashcards f WHERE f.explainer_id = e.id AND f.due_at <= ?1)
+            let mut stmt = conn.prepare(&format!(
+                "SELECT s.name, t.name, {}, {}
                  FROM explainers e
                  JOIN subjects s ON s.id = e.subject_id
                  LEFT JOIN topics t ON t.id = e.topic_id",
-            )?;
+                live_mastery_sql("e", now),
+                due_cards_sql("e.id", 1),
+            ))?;
             let rows = stmt
                 .query_map(params![now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
                 .collect::<Result<Vec<_>, _>>()?;

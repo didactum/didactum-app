@@ -162,4 +162,46 @@ describe('Practice exam', () => {
     expect(prompt).not.toContain('Light');
     expect(prompt).not.toContain('Moon');
   });
+
+  it('shows active scope in .review-head and supports ArrowLeft/ArrowRight stepping and Enter submit-when-complete', async () => {
+    call.mockImplementation(async (cmd: string) => {
+      if (cmd === 'forge_subject_exam') return [question('q1', ['Moon', 'Wind']), question('q2', ['Lead', 'Gold'])];
+      if (cmd === 'submit_subject_exam') {
+        return { correct: 2, total: 2, topics: [{ name: 'Physics', correct: 2, total: 2 }], misses: [] };
+      }
+      return [];
+    });
+    await act(() =>
+      void render(
+        <ReviewDeck subjectSlug="physics" subjectName="Physics" exam={1} tutorName="Tutor" onExit={() => {}} onOpenExplainer={() => {}} onAskTutor={() => {}} onRated={() => {}} />,
+        root,
+      ),
+    );
+    await flush();
+
+    expect(root.querySelector('.review-head .review-scope')?.textContent).toBe('Physics');
+    const step = () => [...root.querySelectorAll('.exam-dot')].findIndex((b) => b.getAttribute('aria-current') === 'step');
+    expect(step()).toBe(0);
+
+    const press = (k: string) =>
+      act(() => void document.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true })));
+
+    await press('ArrowRight');
+    expect(step()).toBe(1);
+    await press('ArrowLeft');
+    expect(step()).toBe(0);
+
+    // Enter must not submit before all questions are answered.
+    await press('1'); // answers q1 and advances to q2
+    await press('Enter');
+    expect(sent('submit_subject_exam')).toEqual([]);
+
+    await press('2'); // answers q2 (2/2 complete)
+    await press('Enter');
+    await flush();
+    expect(sent('submit_subject_exam')).toEqual([
+      { subjectSlug: 'physics', topicId: undefined, explainerId: undefined, answers: [{ id: 'q1', choice: 'Moon' }, { id: 'q2', choice: 'Gold' }] },
+    ]);
+    expect(root.textContent).toContain('2 of 2 right');
+  });
 });
