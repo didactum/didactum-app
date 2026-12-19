@@ -155,7 +155,8 @@ interface StepSpec {
 }
 
 function parseTraps(raw: unknown, fallbackConcept: string): TrapSpec[] {
-  if (raw === null || raw === undefined || raw === '') return [];
+  if (raw === null || raw === undefined) return [];
+  if (typeof raw === 'string' && !raw.trim()) return [];
   const data = typeof raw === 'string' ? JSON.parse(raw) : raw;
   const out: TrapSpec[] = [];
   const pushEntry = (key: unknown, val: unknown) => {
@@ -362,7 +363,7 @@ function mountSolve(host: HTMLElement): void {
   });
   const askButton = btn(kitText('ask'), 'dk-button dk-ask', () => {
     const step = current();
-    const q = [leadText, step.promptText].filter(Boolean).join(' — ');
+    const q = leadText && step.promptText && leadText !== step.promptText ? `${leadText} — ${step.promptText}` : step.promptText || leadText;
     const context: Record<string, unknown> = {
       attempts,
       missedConcepts: step.concept ? [step.concept] : [],
@@ -415,7 +416,7 @@ function mountSolve(host: HTMLElement): void {
     const right = matches(given, step.answer, step.tolerance);
 
     if (right) {
-      stepValues[currentStep] = given;
+      stepValues[currentStep] = given.trim();
       lastTrapBelief = '';
       if (currentStep < steps.length - 1) {
         currentStep++;

@@ -132,7 +132,7 @@ describe('didactum-solve symbolic grading, multi-step checkpoints, and traps', (
 
   it('supports data-steps JSON and pattern-1b intermediate checkpoints with outer data-answer', () => {
     const jsonSolve = mount(
-      `<didactum-solve data-concept="chain rule" data-steps='[{"prompt":"Inner u\x27(x)?","answer":"2*x","traps":{"x":"Bring down the exponent 2."}},{"prompt":"Outer derivative at u?","answer":"6*x*(x^2+1)^2"}]'>Differentiate (x^2+1)^3</didactum-solve>`,
+      `<didactum-solve data-concept="chain rule" data-steps='[{"prompt":"Inner u&#39;(x)?","answer":"2*x","traps":{"x":"Bring down the exponent 2."}},{"prompt":"Outer derivative at u?","answer":"6*x*(x^2+1)^2"}]'>Differentiate (x^2+1)^3</didactum-solve>`,
     );
     submit(jsonSolve, 'x');
     expect(jsonSolve.querySelectorAll('.dk-count')[1]?.textContent).toBe('Bring down the exponent 2.');
@@ -141,6 +141,7 @@ describe('didactum-solve symbolic grading, multi-step checkpoints, and traps', (
     submit(jsonSolve, '6*x*(x^2+1)**2');
     expect(reports.at(-1)).toMatchObject({ kind: 'quiz_submit', score: 1 });
 
+    stored = {};
     const hybrid = mount(`
       <didactum-solve data-answer="4" data-concept="linear">
         <p>Solve 2x + 6 = 14</p>
