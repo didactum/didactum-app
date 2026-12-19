@@ -7,7 +7,7 @@ import { speakText, spokenText, stopSpeech } from '../lib/speech';
 import { ACCEPT, collectDroppedFiles } from '../lib/files';
 import { CopyButton, Markdown } from '../lib/markdown';
 import { learnerError } from '../lib/format';
-import { LAB_STARTER_SLUG, SOLVE_STARTER_SLUG } from '../lib/starters';
+import { DECK_STARTER_SLUG, GAME_STARTER_SLUG, LAB_STARTER_SLUG, SOLVE_STARTER_SLUG } from '../lib/starters';
 import { type LiveTurn, type ToolActivity, turnActive, unsavedWork } from '../lib/stream';
 import { type MessageKey, t, tn, useLocale } from '../i18n';
 import type { AttachmentRecord, ChatMessage, InstallProgress, PhoneDropSession } from '../types';
@@ -34,6 +34,7 @@ export function startersFor(context: {
   explainer: boolean;
   cast: boolean;
   library: boolean;
+  mode?: 'studio' | 'review' | 'graph';
   hint?: string;
   due?: number;
   /** No tutor running: only what works without one. */
@@ -43,13 +44,36 @@ export function startersFor(context: {
 }): Starter[] {
   const due: Starter[] = (context.due ?? 0) > 0 ? [{ key: 'chat.starterDue', review: true }] : [];
   if (context.offline) {
+    if (context.mode === 'review') return [];
+    if (context.mode === 'graph') return due;
     const has = (slug: string) => context.lessons?.includes(slug) === true;
     return [
       ...(has(LAB_STARTER_SLUG) ? [{ key: 'chat.starterLab', lesson: LAB_STARTER_SLUG } as Starter] : []),
+      ...(has(GAME_STARTER_SLUG) ? [{ key: 'chat.starterGame', lesson: GAME_STARTER_SLUG } as Starter] : []),
+      ...(has(DECK_STARTER_SLUG) ? [{ key: 'chat.starterDeck', lesson: DECK_STARTER_SLUG } as Starter] : []),
       ...(has(SOLVE_STARTER_SLUG) ? [{ key: 'chat.starterSolve', lesson: SOLVE_STARTER_SLUG } as Starter] : []),
       ...due,
       { key: 'syllabus.import', syllabus: true },
     ];
+  }
+  if (context.mode === 'review') {
+    return [
+      { key: 'chat.starterReviewHook' },
+      ...(context.library ? [{ key: 'chat.starterWeak' } as Starter] : []),
+      { key: 'chat.starterReviewRepair' },
+    ];
+  }
+  if (context.mode === 'graph') {
+    return context.library
+      ? [
+          { key: 'chat.starterGraphNext' },
+          { key: 'chat.starterGraphGaps' },
+          { key: 'chat.starterGraphPath' },
+        ]
+      : [
+          { key: 'chat.starterAttach', attach: true },
+          { key: 'chat.starterLearn' },
+        ];
   }
   if (context.explainer) {
     const warm: Starter[] = context.hint ? [{ key: 'chat.starterQuiz', text: context.hint }] : [];
@@ -99,7 +123,6 @@ const TOOLS = new Set([
   'search_library',
   'get_explainer',
   'log_mastery',
-  'load_skill',
   'save_learner_profile',
 ]);
 
@@ -139,11 +162,14 @@ function ToolPill({ tool, onOpen }: { tool: ToolActivity; onOpen: (id: string) =
   );
 }
 
-/** Lookups and bookkeeping the learner never asked to see: only their running state shows. */
-const PLUMBING = new Set(['load_skill', 'search_library', 'get_explainer', 'log_mastery', 'save_learner_profile', 'inspect_attachment', 'create_subject']);
+/** Internal skill loading is never surfaced in chat, even while running. */
+const HIDDEN_TOOLS = new Set(['load_skill']);
 
-/** Failed calls never show as pills: their detail is for the model, which may still retry. */
-const shown = (tool: ToolActivity) => tool.running || (tool.ok && !PLUMBING.has(tool.name));
+/** Lookups and bookkeeping the learner never asked to see: only their running state shows. */
+const PLUMBING = new Set(['search_library', 'get_explainer', 'log_mastery', 'save_learner_profile', 'inspect_attachment', 'create_subject']);
+
+/** Failed or hidden calls never show as pills: their detail is for the model, which may still retry. */
+const shown = (tool: ToolActivity) => !HIDDEN_TOOLS.has(tool.name) && (tool.running || (tool.ok && !PLUMBING.has(tool.name)));
 
 function Unsaved({ tools, onRetry }: { tools: ToolActivity[]; onRetry?: () => void }) {
   const kind = unsavedWork(tools);
@@ -280,7 +306,10 @@ export function ChatPane(props: {
   aiReady: boolean;
   /** What to call the tutor in copy: the loaded model's family, or `Tutor`. */
   tutorName: string;
+  mode?: 'studio' | 'review' | 'graph';
   activeExplainer: { id: string; title: string; hint?: string } | null;
+  /** Used when no lesson is on the Stage (e.g. reviewing flashcards in ReviewDeck). */
+  fallbackExplainerId?: string;
   onOpenExplainer: (id: string) => void;
   /** Opens one of the learner's files on the Stage. */
   onOpenAttachment?: (attachmentId: string) => void;
@@ -410,6 +439,8 @@ export function ChatPane(props: {
   uploadingRef.current = uploading;
   const activeExplainerRef = useRef(activeExplainer);
   activeExplainerRef.current = activeExplainer;
+  const fallbackExplainerIdRef = useRef(props.fallbackExplainerId);
+  fallbackExplainerIdRef.current = props.fallbackExplainerId;
 
   const clearVoiceSubmitTimer = useCallback(() => {
     if (voiceSubmitTimerRef.current !== null) {
@@ -522,7 +553,7 @@ export function ChatPane(props: {
         speakNextReplyRef.current = true;
         pinned.current = true;
         void chat.send(prompt, {
-          activeExplainerId: activeExplainerRef.current?.id,
+          activeExplainerId: activeExplainerRef.current?.id ?? fallbackExplainerIdRef.current,
           fromComposer: true,
           sourcePage: sourcePageRef.current,
         });
@@ -574,7 +605,11 @@ export function ChatPane(props: {
     clearVoiceSubmitTimer();
     voiceDraftRef.current = '';
     pinned.current = true;
-    void chat.send(chat.draft, { activeExplainerId: activeExplainer?.id, fromComposer: true, sourcePage });
+    void chat.send(chat.draft, {
+      activeExplainerId: activeExplainer?.id ?? props.fallbackExplainerId,
+      fromComposer: true,
+      sourcePage,
+    });
     setUnlinked(null);
   };
 
@@ -593,7 +628,12 @@ export function ChatPane(props: {
     if (starter.review) return props.onReview?.();
     if (starter.syllabus) return props.onSyllabus?.();
     const prompt = starter.text ?? t(starter.prompt ?? starter.key);
-    if (props.aiReady && !busy) void chat.send(prompt, { activeExplainerId: activeExplainer?.id, castDeckMode: starter.castDeckMode });
+    if (props.aiReady && !busy) {
+      void chat.send(prompt, {
+        activeExplainerId: activeExplainer?.id ?? props.fallbackExplainerId,
+        castDeckMode: starter.castDeckMode,
+      });
+    }
     else chat.prefill(prompt);
   };
 
@@ -641,9 +681,8 @@ export function ChatPane(props: {
         {empty ? (
           <div class="chat-empty">
             <h1>{t('chat.emptyTitle')}</h1>
-            {props.aiReady && <p>{t('chat.emptyBody')}</p>}
             <ul>
-              {startersFor({ explainer: activeExplainer !== null, cast: props.castActive === true, library: !props.libraryEmpty, hint: activeExplainer?.hint, due: props.dueCount, offline: !props.aiReady, lessons: props.offlineLessons }).map((starter) => (
+              {startersFor({ explainer: activeExplainer !== null, cast: props.castActive === true, library: !props.libraryEmpty, mode: props.mode, hint: activeExplainer?.hint, due: props.dueCount, offline: !props.aiReady, lessons: props.offlineLessons }).map((starter) => (
                 <li key={starter.text ?? starter.key}>
                   <button type="button" onClick={() => startWith(starter)}>
                     <Icon name={starter.attach ? 'attach' : starter.review ? 'flashcards' : starter.syllabus ? 'library' : 'spark'} />
@@ -696,6 +735,7 @@ export function ChatPane(props: {
 
       <div class="composer-wrap">
         {!props.aiReady &&
+          (!empty || Boolean(props.oneTap) || Boolean(props.agyOfflineBlocked)) &&
           (props.onSetupAi ? (
             <button
               type="button"

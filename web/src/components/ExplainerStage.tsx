@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText, subscribeEvents } from '../api';
 import { createExplainerHost, type DeckState, type ExplainerHost, type Shortcut, type StageContext } from '../channel';
+import { useVoiceInput } from '../hooks/useVoiceInput';
 import { t, tn, useLocale } from '../i18n';
 import { learnerError } from '../lib/format';
 import { downloadText } from '../lib/files';
@@ -15,9 +16,132 @@ import { IconButton, MasteryRing, notify } from './ui';
 
 /** Never add allow-same-origin: the explainer is generated code. */
 const linkLabel = (link: ExplainerLink) =>
-  t(link.relation === 'prerequisite' ? 'stage.linkPrereq' : link.relation === 'next_step' ? 'stage.linkNext' : 'stage.linkRelated', {
-    title: link.targetTitle,
-  });
+  t(
+    link.relation === 'prerequisite'
+      ? 'stage.linkPrereq'
+      : link.relation === 'next_step'
+        ? 'stage.linkNext'
+        : link.relation === 'deep_dive'
+          ? 'stage.linkDeepDive'
+          : 'stage.linkRelated',
+    {
+      title: link.targetTitle,
+    },
+  );
+
+interface QuizOutcome {
+  score: number;
+  correctCount?: number;
+  totalCount?: number;
+  missedConcepts: string[];
+}
+
+function parseQuizOutcome(payload: unknown): QuizOutcome {
+  const p = (payload && typeof payload === 'object' ? payload : {}) as Record<string, unknown>;
+  const correctCount = typeof p.correctCount === 'number' ? p.correctCount : typeof p.correct_count === 'number' ? p.correct_count : undefined;
+  const totalCount = typeof p.totalCount === 'number' ? p.totalCount : typeof p.total_count === 'number' ? p.total_count : undefined;
+  const rawScore =
+    typeof p.score === 'number' && Number.isFinite(p.score)
+      ? p.score
+      : totalCount && totalCount > 0 && typeof correctCount === 'number'
+        ? correctCount / totalCount
+        : 1;
+  const score = Math.max(0, Math.min(1, rawScore > 1 && rawScore <= 100 && totalCount === undefined ? rawScore / 100 : rawScore));
+  const rawMissed = Array.isArray(p.missedConcepts) ? p.missedConcepts : Array.isArray(p.missed_concepts) ? p.missed_concepts : [];
+  const missedConcepts = rawMissed.filter((c): c is string => typeof c === 'string' && c.trim() !== '').map((c) => c.trim());
+  return { score, correctCount, totalCount, missedConcepts };
+}
+
+function buildPostQuizAction(opts: {
+  detail: ExplainerDetail | null;
+  outcome: QuizOutcome | null;
+  traps: number;
+  tutorName: string;
+  onDismiss: () => void;
+  onRepair: (prompt: string, explainer: ExplainerDetail, diagnostic: string) => void;
+  onReview: (explainerId: string, trap?: number) => void;
+  onOpenLink: (idOrSlug: string) => void;
+  onTeachBack?: (detail: ExplainerDetail, missedConcepts: string[]) => void;
+}) {
+  const { detail, outcome, traps, tutorName, onDismiss } = opts;
+  if (!detail || !outcome) return null;
+  const pct = Math.round(outcome.score * 100);
+  const scoreLabel =
+    typeof outcome.correctCount === 'number' && typeof outcome.totalCount === 'number' && outcome.totalCount > 0
+      ? t('stage.quizScoreCount', { correct: outcome.correctCount, total: outcome.totalCount, percent: pct })
+      : t('stage.quizScore', { percent: pct });
+  const teachBack = opts.onTeachBack
+    ? {
+        label: t('teachBack.action'),
+        run: () => {
+          onDismiss();
+          opts.onTeachBack!(detail, outcome.missedConcepts);
+        },
+      }
+    : undefined;
+
+  if (outcome.score < 0.7) {
+    const topics = outcome.missedConcepts.length > 0 ? outcome.missedConcepts.join(', ') : detail.title;
+    return {
+      scoreLabel,
+      label: t('exam.repair'),
+      run: () => {
+        onDismiss();
+        opts.onRepair(t('stage.quizRepairPrompt', { title: detail.title, topics }), detail, '');
+      },
+      teachBack,
+    };
+  }
+  if (traps > 0) {
+    return {
+      scoreLabel,
+      label: t('trap.open', { n: traps }),
+      run: () => {
+        onDismiss();
+        opts.onReview(detail.id, Date.now());
+      },
+      teachBack,
+    };
+  }
+  if (detail.dueCards > 0) {
+    return {
+      scoreLabel,
+      label: t('library.review', { cards: tn('count.card', detail.dueCards) }),
+      run: () => {
+        onDismiss();
+        opts.onReview(detail.id);
+      },
+      teachBack,
+    };
+  }
+  const nextLink = detail.links.find((l) => l.relation === 'next_step') ?? detail.links.find((l) => l.relation === 'deep_dive');
+  if (nextLink) {
+    return {
+      scoreLabel,
+      label: linkLabel(nextLink),
+      run: () => {
+        onDismiss();
+        opts.onOpenLink(nextLink.targetId);
+      },
+      teachBack,
+    };
+  }
+  if (teachBack) {
+    return {
+      scoreLabel,
+      label: teachBack.label,
+      run: teachBack.run,
+    };
+  }
+  return {
+    scoreLabel,
+    label: t('library.ask', { tutor: tutorName }),
+    run: () => {
+      onDismiss();
+      opts.onRepair(t('stage.quizNextPrompt', { title: detail.title, percent: pct }), detail, '');
+    },
+  };
+}
 
 /** The one step worth offering: onward once the lesson is learned, back to the groundwork until then. */
 function primaryJump(detail: ExplainerDetail): ExplainerLink | undefined {
@@ -116,6 +240,7 @@ export interface ExplainerStageProps {
 function SharePopover(props: {
   study: NonNullable<CastStatus['study']>;
   lessonId: string;
+  onAddressGap?: (prompt: string, explainerId: string, title: string) => void;
   onStopped: (status: CastStatus) => void;
   onClose: () => void;
 }) {
@@ -164,6 +289,24 @@ function SharePopover(props: {
     }
   };
 
+  const followers = study.followers ?? 0;
+  const pulse = study.pulse;
+  const gotIt = pulse?.gotIt ?? 0;
+  const lost = pulse?.lost ?? 0;
+  const slides = [...(pulse?.slides ?? [])]
+    .filter((s) => s.gotIt > 0 || s.lost > 0)
+    .sort((a, b) => b.lost - a.lost || a.slideIndex - b.slideIndex);
+  const missedConcepts = pulse?.missedConcepts ?? [];
+  const hasGap = lost > 0 || missedConcepts.length > 0;
+  const gapDetails = [
+    ...slides
+      .filter((s) => s.lost > 0)
+      .slice(0, 3)
+      .map((s) => `${t('stage.shareSlide', { n: s.slideIndex + 1 })} (${t('stage.shareLostCount', { n: s.lost })})`),
+    ...missedConcepts.slice(0, 4).map((c) => `${c.concept} (${c.count})`),
+  ].join(', ');
+  const gapPrompt = t('stage.addressGapPrompt', { title: study.title, details: gapDetails });
+
   return (
     <div class="popover share-popover" role="dialog" aria-label={t('stage.shareLive')} ref={ref}>
       {study.explainerId !== props.lessonId && <strong dir="auto">{study.title}</strong>}
@@ -181,6 +324,55 @@ function SharePopover(props: {
           <span>{t('cast.copyUrl')}</span>
         </span>
       </button>
+      <div class="share-telemetry">
+        <div class="share-room-row">
+          <span class="share-followers">
+            <span class={followers > 0 ? 'share-dot is-live' : 'share-dot'} aria-hidden="true" />
+            <span>{tn('stage.shareFollowers', followers)}</span>
+          </span>
+          {(gotIt > 0 || lost > 0) && (
+            <span class="share-counts">
+              {gotIt > 0 && <span class="share-tally good">{t('stage.shareGotItCount', { n: gotIt })}</span>}
+              {lost > 0 && <span class="share-tally warn">{t('stage.shareLostCount', { n: lost })}</span>}
+            </span>
+          )}
+        </div>
+        {slides.length > 0 && (
+          <div class="share-slides">
+            {slides.slice(0, 3).map((s) => (
+              <div key={s.slideIndex} class="share-slide-row">
+                <span>{t('stage.shareSlide', { n: s.slideIndex + 1 })}</span>
+                <span class="share-counts">
+                  {s.gotIt > 0 && <span class="share-tally good">{t('stage.shareGotItCount', { n: s.gotIt })}</span>}
+                  {s.lost > 0 && <span class="share-tally warn">{t('stage.shareLostCount', { n: s.lost })}</span>}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+        {missedConcepts.length > 0 && (
+          <div class="share-concepts">
+            <span class="share-concepts-label">{t('stage.shareMissedConcepts')}</span>
+            <div class="share-concept-chips">
+              {missedConcepts.slice(0, 4).map((c) => (
+                <span key={c.concept} class="share-concept-chip" dir="auto">
+                  {c.concept} · {c.count}
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+        {hasGap && props.onAddressGap && (
+          <button
+            type="button"
+            class="button primary small share-address-gap"
+            onClick={() => props.onAddressGap?.(gapPrompt, study.explainerId, study.title)}
+          >
+            <Icon name="spark" size={12} />
+            <span>{t('stage.addressGap')}</span>
+          </button>
+        )}
+      </div>
       <button type="button" class="button small share-stop" disabled={stopping} onClick={() => void stop()}>
         <Icon name="stop" size={12} />
         <span>{t('stage.stopShare')}</span>
@@ -228,8 +420,26 @@ export function ExplainerStage(props: ExplainerStageProps) {
   const [organizing, setOrganizing] = useState(false);
   const [frameReady, setFrameReady] = useState(false);
   const [traps, setTraps] = useState(0);
+  const [quizOutcome, setQuizOutcome] = useState<QuizOutcome | null>(null);
+  const [quizNonce, setQuizNonce] = useState(0);
   const [zoomIdx, setZoomIdx] = useState<number>(DEFAULT_ZOOM_IDX);
   const [listening, setListening] = useState(false);
+  const [teachBackOpen, setTeachBackOpen] = useState(false);
+  const [teachBackText, setTeachBackText] = useState('');
+  const [teachBackConcepts, setTeachBackConcepts] = useState<string[]>([]);
+  const teachBackSpoken = useRef('');
+  const teachBackVoice = useVoiceInput({
+    lang: locale,
+    onTranscript: (text, isFinal) => {
+      const base = teachBackSpoken.current;
+      const joined = base ? `${base} ${text}` : text;
+      setTeachBackText(joined);
+      if (isFinal) teachBackSpoken.current = joined;
+    },
+    onError: () => notify(t('chat.micDenied'), 'bad'),
+  });
+  const stopTeachBackVoiceRef = useRef(teachBackVoice.stop);
+  stopTeachBackVoiceRef.current = teachBackVoice.stop;
   const listeningRef = useRef(false);
   listeningRef.current = listening;
   const frame = useRef<HTMLIFrameElement>(null);
@@ -268,6 +478,11 @@ export function ExplainerStage(props: ExplainerStageProps) {
   useEffect(() => {
     setVersion(props.target.version);
     setZoomIdx(DEFAULT_ZOOM_IDX);
+    stopTeachBackVoiceRef.current();
+    teachBackSpoken.current = '';
+    setTeachBackOpen(false);
+    setTeachBackText('');
+    setTeachBackConcepts([]);
   }, [props.target.idOrSlug, props.target.version]);
 
   const adopt = useCallback((next: ExplainerDetail) => {
@@ -281,6 +496,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
     setError(null);
     setFault(null);
     setLink(null);
+    setQuizOutcome(null);
     call<Showing>('open_explainer_showing', {
       idOrSlug: props.target.idOrSlug,
       version,
@@ -323,7 +539,11 @@ export function ExplainerStage(props: ExplainerStageProps) {
         if (name === 'ask_tutor') {
           const prompt = (payload as { prompt?: unknown }).prompt;
           if (typeof prompt === 'string' && prompt.trim()) latest.current.onAskTutor(prompt, showing.explainer);
-        } else if (name === 'quiz_submit' || name === 'flashcard_rate') {
+        } else if (name === 'quiz_submit') {
+          setQuizOutcome(parseQuizOutcome(payload));
+          setQuizNonce((n) => n + 1);
+          latest.current.onLibraryChanged();
+        } else if (name === 'flashcard_rate') {
           latest.current.onLibraryChanged();
         }
       },
@@ -447,7 +667,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
     return () => {
       stale = true;
     };
-  }, [detail?.id, props.libraryRevision]);
+  }, [detail?.id, props.libraryRevision, quizNonce]);
 
   const togglePin = async () => {
     if (!detail) return;
@@ -487,6 +707,53 @@ export function ExplainerStage(props: ExplainerStageProps) {
       void stopSpeech();
     }
   }, []);
+
+  const openTeachBack = useCallback(
+    (concepts: string[] = []) => {
+      stopNarration();
+      stopTeachBackVoiceRef.current();
+      teachBackSpoken.current = '';
+      setTeachBackConcepts(concepts);
+      setTeachBackText('');
+      setTeachBackOpen(true);
+    },
+    [stopNarration],
+  );
+
+  const closeTeachBack = useCallback(() => {
+    stopTeachBackVoiceRef.current();
+    teachBackSpoken.current = '';
+    setTeachBackOpen(false);
+    setTeachBackText('');
+    setTeachBackConcepts([]);
+  }, []);
+
+  const toggleTeachBackMic = () => {
+    if (!teachBackVoice.listening) teachBackSpoken.current = teachBackText.trim();
+    teachBackVoice.toggle();
+  };
+
+  const submitTeachBack = () => {
+    const clean = teachBackText.trim();
+    if (!detail || !clean) return;
+    teachBackVoice.stop();
+    teachBackSpoken.current = '';
+    const promptBody =
+      teachBackConcepts.length > 0
+        ? t('teachBack.stageExplainConceptsPrompt', {
+            title: detail.title,
+            concepts: teachBackConcepts.join(', '),
+            explanation: clean,
+          })
+        : t('teachBack.stageExplainPrompt', {
+            title: detail.title,
+            explanation: clean,
+          });
+    setTeachBackOpen(false);
+    setTeachBackText('');
+    setTeachBackConcepts([]);
+    props.onRepair(`/teach-back ${promptBody}`, detail, '');
+  };
 
   narrateBeatRef.current = () => {
     if (!listeningRef.current) return;
@@ -572,6 +839,17 @@ export function ExplainerStage(props: ExplainerStageProps) {
   };
   const jump = detail ? primaryJump(detail) : undefined;
   const moreLinks = detail?.links.filter((l) => l !== jump) ?? [];
+  const postQuizAction = buildPostQuizAction({
+    detail,
+    outcome: quizOutcome,
+    traps,
+    tutorName: props.tutorName,
+    onDismiss: () => setQuizOutcome(null),
+    onRepair: props.onRepair,
+    onReview: props.onReview,
+    onOpenLink: props.onOpenLink,
+    onTeachBack: (_target, missedConcepts) => openTeachBack(missedConcepts),
+  });
   const trigger = useRef<HTMLSpanElement>(null);
   const closeMenu = () => {
     // Keyboard users return to where they were; a click elsewhere keeps its own focus.
@@ -607,7 +885,10 @@ export function ExplainerStage(props: ExplainerStageProps) {
               <Icon name="chevron" size={12} />
             </>
           )}
-          <h1 class="ellipsis" dir="auto">{detail?.title ?? t('stage.opening')}</h1>
+          <span class="stage-title">
+            <h1 class="ellipsis" dir="auto">{detail?.title ?? t('stage.opening')}</h1>
+            {detail && <MasteryRing score={detail.masteryScore} size={26} />}
+          </span>
         </div>
         <div class="stage-actions">
           {props.resume && (
@@ -632,46 +913,37 @@ export function ExplainerStage(props: ExplainerStageProps) {
                   {linkLabel(jump)}
                 </button>
               )}
-              <span class="lesson-tools">
-                {detail.versions.length > 1 && (
-                  <VersionStepper
-                    versions={detail.versions}
-                    shown={shownVersion ?? detail.currentVersion}
-                    current={detail.currentVersion}
-                    onPick={(chosen) => setVersion(chosen === detail.currentVersion ? undefined : chosen)}
+              <IconButton
+                icon={listening ? 'stop' : 'volume'}
+                class="stage-listen"
+                label={listening ? t('stage.stopListen') : t('stage.listen')}
+                pressed={listening}
+                onClick={toggleListen}
+              />
+              <span class="share-anchor">
+                <IconButton icon="cast" label={t('stage.shareLive')} pressed={sharing} onClick={() => void shareLive()} />
+                {props.study && props.shareOpen && (
+                  <SharePopover
+                    study={props.study}
+                    lessonId={detail.id}
+                    onAddressGap={(prompt, explainerId, title) => {
+                      props.onShareOpen?.(false);
+                      const target = detail.id === explainerId ? detail : { ...detail, id: explainerId, title };
+                      props.onRepair(prompt, target, '');
+                    }}
+                    onClose={() => props.onShareOpen?.(false)}
+                    onStopped={(status) => {
+                      props.onShareOpen?.(false);
+                      props.onShared?.(status);
+                    }}
                   />
                 )}
-                <ZoomControl index={zoomIdx} onChange={setZoomIdx} />
-                <IconButton
-                  icon={listening ? 'stop' : 'volume'}
-                  class="stage-listen"
-                  label={listening ? t('stage.stopListen') : t('stage.listen')}
-                  pressed={listening}
-                  onClick={toggleListen}
-                />
-                <IconButton icon="pin" label={detail.pinned ? t('stage.unpin') : t('stage.pin')} pressed={detail.pinned} onClick={() => void togglePin()} />
-                <span class="share-anchor">
-                  <IconButton icon="cast" label={t('stage.shareLive')} pressed={sharing} onClick={() => void shareLive()} />
-                  {props.study && props.shareOpen && (
-                    <SharePopover
-                      study={props.study}
-                      lessonId={detail.id}
-                      onClose={() => props.onShareOpen?.(false)}
-                      onStopped={(status) => {
-                        props.onShareOpen?.(false);
-                        props.onShared?.(status);
-                      }}
-                    />
-                  )}
-                </span>
-                <IconButton icon="download" label={t('stage.export')} onClick={() => void exportHtml()} />
-                <IconButton icon="reload" label={t('stage.restart')} onClick={() => setReload((n) => n + 1)} />
               </span>
               <span class="organize-anchor" ref={trigger}>
                 <IconButton
-                  icon="tag"
-                  label={t('stage.organize')}
-                  class="organize-toggle"
+                  icon="settings"
+                  label={t('stage.actions')}
+                  class="organize-toggle lesson-actions-toggle"
                   pressed={organizing}
                   onClick={() => setOrganizing(!organizing)}
                 />
@@ -679,6 +951,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
                   <OrganizePopover
                     explainer={detail}
                     subjects={props.subjects}
+                    label={t('stage.actions')}
                     onClose={closeMenu}
                     onSaved={(next) => {
                       adopt(next);
@@ -689,16 +962,64 @@ export function ExplainerStage(props: ExplainerStageProps) {
                       props.onClose();
                     }}
                   >
-                    <MasteryRing score={detail.masteryScore} size={28} />
-                    {moreLinks.length > 0 && (
-                      <div class="lesson-links">
-                        {moreLinks.map((l) => (
-                          <button key={`${l.targetId}-${l.relation}`} type="button" class="tag link-chip" dir="auto" onClick={() => props.onOpenLink(l.targetId)}>
-                            {linkLabel(l)}
-                          </button>
-                        ))}
+                    <div class="lesson-menu" role="group" aria-label={t('stage.actions')}>
+                      <div class="lesson-menu-bar">
+                        {detail.versions.length > 1 && (
+                          <VersionStepper
+                            versions={detail.versions}
+                            shown={shownVersion ?? detail.currentVersion}
+                            current={detail.currentVersion}
+                            onPick={(chosen) => setVersion(chosen === detail.currentVersion ? undefined : chosen)}
+                          />
+                        )}
+                        <ZoomControl index={zoomIdx} onChange={setZoomIdx} />
                       </div>
-                    )}
+                      <button
+                        type="button"
+                        class="lesson-menu-item"
+                        aria-pressed={detail.pinned}
+                        onClick={() => void togglePin()}
+                      >
+                        <Icon name="pin" size={14} />
+                        <span>{detail.pinned ? t('stage.unpin') : t('stage.pin')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        class="lesson-menu-item"
+                        aria-label={t('stage.export')}
+                        onClick={() => {
+                          closeMenu();
+                          void exportHtml();
+                        }}
+                      >
+                        <Icon name="download" size={14} />
+                        <span>{t('stage.export')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        class="lesson-menu-item lesson-teach-back"
+                        aria-label={t('teachBack.action')}
+                        onClick={() => {
+                          closeMenu();
+                          openTeachBack();
+                        }}
+                      >
+                        <Icon name="mic" size={14} />
+                        <span>{t('teachBack.action')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        class="lesson-menu-item"
+                        aria-label={t('stage.restart')}
+                        onClick={() => {
+                          closeMenu();
+                          setReload((n) => n + 1);
+                        }}
+                      >
+                        <Icon name="reload" size={14} />
+                        <span>{t('stage.restart')}</span>
+                      </button>
+                    </div>
                   </OrganizePopover>
                 )}
               </span>
@@ -814,6 +1135,77 @@ export function ExplainerStage(props: ExplainerStageProps) {
           />
         )}
       </div>
+      {(moreLinks.length > 0 || postQuizAction || teachBackOpen) && (
+        <footer class="stage-foot" aria-label={t('stage.footer')}>
+          {moreLinks.length > 0 && (
+            <div class="lesson-links">
+              {moreLinks.map((l) => (
+                <button key={`${l.targetId}-${l.relation}`} type="button" class="tag link-chip" dir="auto" title={linkLabel(l)} onClick={() => props.onOpenLink(l.targetId)}>
+                  {linkLabel(l)}
+                </button>
+              ))}
+            </div>
+          )}
+          {postQuizAction && (
+            <div class="stage-quiz-next" role="status" aria-live="polite">
+              <span class="stage-quiz-score">{postQuizAction.scoreLabel}</span>
+              <button type="button" class="button primary small stage-quiz-cta" onClick={postQuizAction.run}>
+                {postQuizAction.label}
+              </button>
+              {postQuizAction.teachBack && (
+                <button type="button" class="button small stage-quiz-teach-back" onClick={postQuizAction.teachBack.run}>
+                  <Icon name="mic" size={13} />
+                  <span>{postQuizAction.teachBack.label}</span>
+                </button>
+              )}
+              <IconButton icon="close" label={t('common.dismiss')} onClick={() => setQuizOutcome(null)} />
+            </div>
+          )}
+          {teachBackOpen && detail && (
+            <form
+              class="stage-teach-back"
+              onSubmit={(e) => {
+                e.preventDefault();
+                submitTeachBack();
+              }}
+            >
+              <div class="stage-teach-back-head">
+                <span class="stage-teach-back-prompt" dir="auto">
+                  {teachBackConcepts.length > 0
+                    ? t('teachBack.stagePromptConcepts', { title: detail.title, concepts: teachBackConcepts.join(', ') })
+                    : t('teachBack.stagePrompt', { title: detail.title })}
+                </span>
+                <IconButton icon="close" label={t('common.dismiss')} onClick={closeTeachBack} />
+              </div>
+              <div class="stage-teach-back-row">
+                <input
+                  class="input"
+                  autoFocus
+                  dir="auto"
+                  value={teachBackText}
+                  placeholder={t('teachBack.placeholder')}
+                  aria-label={t('teachBack.placeholder')}
+                  onInput={(e) => setTeachBackText((e.target as HTMLInputElement).value)}
+                />
+                {teachBackVoice.supported && (
+                  <button
+                    type="button"
+                    class={`button ghost small stage-teach-back-mic ${teachBackVoice.listening ? 'mic-active' : ''}`}
+                    aria-pressed={teachBackVoice.listening}
+                    onClick={toggleTeachBackMic}
+                  >
+                    <Icon name="mic" size={14} />
+                    <span>{teachBackVoice.listening ? t('chat.micStop') : t('chat.mic')}</span>
+                  </button>
+                )}
+                <button type="submit" class="button primary small stage-teach-back-submit" disabled={!teachBackText.trim()}>
+                  {t('teachBack.submit')}
+                </button>
+              </div>
+            </form>
+          )}
+        </footer>
+      )}
     </section>
   );
 }

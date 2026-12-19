@@ -306,6 +306,8 @@ impl TutorHost for MockHost {
             let res = LogMasteryResult {
                 explainer_id: req.explainer_id.clone(),
                 mastery_score: req.mastery_score,
+                misconceptions_recorded: req.misconceptions.len(),
+                misconceptions_resolved: req.resolved_misconceptions.len(),
             };
             guard.mastery_logs.push(req);
             Ok(res)

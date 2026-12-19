@@ -11,6 +11,7 @@ const parseTags = (text: string) => [...new Set(text.split(',').map((t) => t.tri
 export function OrganizePopover(props: {
   explainer: ExplainerDetail;
   subjects: Subject[];
+  label?: string;
   onSaved: (explainer: ExplainerDetail) => void;
   onDeleted: () => void;
   onClose: () => void;
@@ -80,7 +81,7 @@ export function OrganizePopover(props: {
     <form
       ref={ref}
       class="popover organize"
-      aria-label={t('organize.label')}
+      aria-label={props.label ?? t('organize.label')}
       onSubmit={save}
       onKeyDown={(e) => e.key === 'Escape' && (e.stopPropagation(), props.onClose())}
     >

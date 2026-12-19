@@ -174,6 +174,9 @@ pub async fn dispatch_command(
         "create_conversation" => cmd_create_conversation(state, args),
         "delete_conversation" => cmd_delete_conversation(state, args),
         "list_messages" => cmd_list_messages(state, args),
+        "list_attachments" => cmd_list_attachments(state, args),
+        "list_pending_arrivals" => cmd_list_pending_arrivals(state),
+        "draft_flashcards_from_attachment" => cmd_draft_flashcards_from_attachment(state, args),
         "upload_attachment" => cmd_upload_attachment(state, args).await,
         "open_attachment_showing" => cmd_open_attachment_showing(state, args).await,
         "phone_drop_start" => cmd_phone_drop_start(state, args).await,
@@ -197,9 +200,9 @@ pub async fn dispatch_command(
         "cast_set_sight_enabled" => cmd_cast_set_sight_enabled(state, args).await,
         "cast_latest_frame" => cmd_cast_latest_frame(state),
         "cast_list_snapshots" => cmd_cast_list_snapshots(state),
-        "cast_get_snapshot" => cmd_cast_get_snapshot(state, args),
-        "cast_capture_now" => cmd_cast_capture_now(state),
-        "cast_clear_snapshots" => cmd_cast_clear_snapshots(state),
+        "cast_get_snapshot" => cmd_cast_get_snapshot(state, args).await,
+        "cast_capture_now" => cmd_cast_capture_now(state).await,
+        "cast_clear_snapshots" => cmd_cast_clear_snapshots(state).await,
         "cast_prepare_deck_context" => cmd_cast_prepare_deck_context(state, args).await,
         "cast_build_deck" => cmd_cast_build_deck(state, args).await,
         "cast_reset_trusted_devices" => cmd_cast_reset_trusted_devices(state),
@@ -316,6 +319,7 @@ async fn cmd_get_app_info(state: &Arc<AppState>, args: &Value) -> Result<Value, 
         "kioskStatus": state.kiosk.status(&state.machine_db)?,
         "learnerProfile": load_learner_profile(&db),
         "profiles": state.list_profiles(),
+        "pendingArrivals": pending_arrival_payloads(state),
     }))
 }
 
@@ -1799,7 +1803,7 @@ async fn cmd_profiles_create(state: &Arc<AppState>, args: Value) -> Result<Value
     let color = opt_str(&args, "color").unwrap_or(crate::profiles::DEFAULT_PROFILE_COLOR);
     let mut profile = state.profiles.create(name, color)?;
     if args.get("switchTo").and_then(Value::as_bool).unwrap_or(false) {
-        profile = state.switch_profile(&profile.id)?;
+        profile = state.switch_profile_async(&profile.id).await?;
         state
             .cast
             .set_display_name(&cast_display_name_for_profile(&profile.name))
@@ -1809,7 +1813,7 @@ async fn cmd_profiles_create(state: &Arc<AppState>, args: Value) -> Result<Value
 }
 
 async fn cmd_profiles_switch(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
-    let profile = state.switch_profile(req_str(&args, "id")?)?;
+    let profile = state.switch_profile_async(req_str(&args, "id")?).await?;
     state
         .cast
         .set_display_name(&cast_display_name_for_profile(&profile.name))
@@ -1841,7 +1845,7 @@ async fn cmd_profiles_delete(state: &Arc<AppState>, args: Value) -> Result<Value
         ));
     }
     let prev_active = state.active_profile_id();
-    let profiles = state.delete_profile(req_str(&args, "id")?)?;
+    let profiles = state.delete_profile_async(req_str(&args, "id")?).await?;
     if profiles.active_profile_id != prev_active {
         state
             .cast
@@ -2552,13 +2556,18 @@ fn cmd_resolve_misconception(state: &Arc<AppState>, args: Value) -> Result<Value
 }
 
 /// A lesson version's stored HTML in the canonical Study Kit shape the exam engine reads.
+/// Returns `Some("")` when the file exists without Study Kit tags so the empty quiz list is
+/// indexed once instead of re-reading `index.html` on every exam.
 fn exam_html(state: &Arc<AppState>) -> impl FnMut(&str, i64) -> Option<String> {
     let blobs = state.blobs();
     move |id, version| {
         let blob = blobs.read_explainer_file(id, version, "index.html").ok()?;
         let html = String::from_utf8_lossy(&blob.bytes);
-        html.contains("<didactum-")
-            .then(|| tutor::normalize_and_validate_study_kit(&html).html)
+        Some(if html.contains("<didactum-") {
+            tutor::normalize_and_validate_study_kit(&html).html
+        } else {
+            String::new()
+        })
     }
 }
 
@@ -2686,32 +2695,160 @@ async fn cmd_upload_attachment(state: &Arc<AppState>, args: Value) -> Result<Val
     store_attachment(state, conversation_id, safe_filename, mime_type, raw_bytes).await
 }
 
-/// Attaches a file the AirDrop watcher (or "Open with Didactum") announced, read straight from
-/// disk: no base64 round-trip through the WebView, and no lock shared with a running turn.
+fn pending_arrival_payloads(state: &Arc<AppState>) -> Vec<Value> {
+    state
+        .airdrop
+        .pending_service_announcements()
+        .into_iter()
+        .map(|received| received.event().payload())
+        .collect()
+}
+
+fn cmd_list_pending_arrivals(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    Ok(Value::Array(pending_arrival_payloads(state)))
+}
+
+fn cmd_list_attachments(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok());
+    let list = state.db().list_attachments(limit)?;
+    to_json(list)
+}
+
+/// Builds an offline flashcard deck + SM-2 cards directly from a stored source attachment.
+/// Requires zero network access so macOS Services flashcards work completely offline.
+fn cmd_draft_flashcards_from_attachment(
+    state: &Arc<AppState>,
+    args: Value,
+) -> Result<Value, ApiError> {
+    let attachment_id = req_str(&args, "attachmentId")?;
+    let db = state.db();
+    let blobs = state.blobs();
+    let record = db.get_attachment(attachment_id)?;
+
+    let passage = match record.extracted_text.clone() {
+        Some(text) if !text.trim().is_empty() => text,
+        _ => {
+            let (blob_id, fname) = record
+                .storage_path
+                .strip_prefix("attachments/")
+                .and_then(|rest| rest.split_once('/'))
+                .ok_or_else(|| ApiError::not_found("That source is no longer stored."))?;
+            let blob = blobs
+                .read_attachment(blob_id, fname)
+                .map_err(content_error_to_api)?;
+            String::from_utf8(blob.bytes).map_err(|_| {
+                ApiError::bad_request("That source has no readable text for flashcards.")
+            })?
+        }
+    };
+
+    let cards = tutor::tools::draft_flashcards_from_passage(&passage, record.source_app.as_deref());
+    if cards.is_empty() {
+        return Err(ApiError::bad_request(
+            "That source has no readable text for flashcards.",
+        ));
+    }
+
+    let title = opt_str(&args, "title")
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            tutor::tools::draft_flashcard_deck_title(&passage, record.source_app.as_deref())
+        });
+    let locale = state.showings.locale();
+    let raw_html = tutor::compile_flashcards_html(&title, &cards, locale);
+    let sanitized = tutor::sanitize_explainer_html(&raw_html);
+
+    let mut tags = vec!["flashcards".to_string()];
+    if let Some(app) = record.source_app.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        tags.push(app.to_string());
+    }
+    let summary = match record.source_app.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(app) => format!("{} flashcards drafted from {app}.", cards.len()),
+        None => format!("{} flashcards drafted from source.", cards.len()),
+    };
+
+    let detail = state.persist_new_lesson(
+        &db,
+        &blobs,
+        db::CreateExplainerInput {
+            title: title.clone(),
+            slug: None,
+            kind: ExplainerKind::Flashcards,
+            difficulty: Difficulty::Intermediate,
+            summary,
+            subject: None,
+            topic: None,
+            tags,
+            pinned: false,
+            html_body: sanitized.html,
+            version_note: Some("Flashcard draft from source".to_string()),
+            state: None,
+            store: None,
+        },
+        "flashcard deck HTML",
+    )
+    .map_err(ApiError::internal)?;
+
+    let new_cards: Vec<db::NewFlashcard> = cards
+        .iter()
+        .map(|c| db::NewFlashcard {
+            front: c.front.clone(),
+            back: c.back.clone(),
+            hint: c.hint.clone(),
+        })
+        .collect();
+    let inserted = db.add_flashcards(&detail.summary.id, new_cards)?;
+
+    state.emit(AppEvent::library_changed(
+        Some(detail.summary.id.clone()),
+        Some(detail.summary.slug.clone()),
+        Some(detail.summary.current_version),
+    ));
+
+    Ok(json!({
+        "explainerId": detail.summary.id,
+        "slug": detail.summary.slug,
+        "title": detail.summary.title,
+        "cardCount": inserted.len(),
+    }))
+}
+
+/// Attaches a file the AirDrop watcher (or "Open with Didactum", or macOS Services) announced,
+/// read straight from disk: no base64 round-trip through the WebView, and no lock shared with a running turn.
 async fn cmd_ingest_airdrop_file(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let conversation_id = opt_str(&args, "conversationId").map(str::to_string);
     let path = std::path::PathBuf::from(req_str(&args, "path")?);
-    let received = state.airdrop.get(&path).ok_or_else(|| {
-        ApiError::new(
-            ErrorCode::Forbidden,
-            "Only files Didactum announced as received can be studied this way.",
-        )
-    })?;
-
-    let source = received.path.clone();
-    let bytes = tokio::task::spawn_blocking(move || {
-        crate::airdrop::classify(&source)?;
-        std::fs::read(&source).map_err(|e| format!("{}: {e}", source.display()))
-    })
-    .await
-    .map_err(|e| ApiError::internal(format!("AirDrop read task failed: {e}")))?
-    .map_err(ApiError::bad_request)?;
+    let inbox = Arc::clone(&state.airdrop);
+    let path_for_read = path.clone();
+    let (received, bytes) = tokio::task::spawn_blocking(move || inbox.read_for_ingest(&path_for_read))
+        .await
+        .map_err(|e| ApiError::internal(format!("AirDrop read task failed: {e}")))?
+        .map_err(|message| {
+            if message.starts_with("Only files Didactum announced") {
+                ApiError::new(ErrorCode::Forbidden, message)
+            } else {
+                ApiError::bad_request(message)
+            }
+        })?;
 
     let filename = sanitize_filename(&received.filename)?;
     let mime_type = protocol::constants::files::mime_type(&filename)
         .unwrap_or("application/octet-stream")
         .to_string();
-    store_attachment(state, conversation_id, filename, mime_type, bytes).await
+    let record = store_attachment_record_with_source(
+        state,
+        conversation_id,
+        filename,
+        mime_type,
+        bytes,
+        received.source_app,
+    )
+    .await?;
+    state.airdrop.mark_ingested(&path);
+    to_json(record)
 }
 
 /// Writes the blob, extracts its text and images off the async threads, and records it.
@@ -2734,6 +2871,25 @@ pub(crate) async fn store_attachment_record(
     safe_filename: String,
     mime_type: String,
     raw_bytes: Vec<u8>,
+) -> Result<protocol::AttachmentRecord, ApiError> {
+    store_attachment_record_with_source(
+        state,
+        conversation_id,
+        safe_filename,
+        mime_type,
+        raw_bytes,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn store_attachment_record_with_source(
+    state: &Arc<AppState>,
+    conversation_id: Option<String>,
+    safe_filename: String,
+    mime_type: String,
+    raw_bytes: Vec<u8>,
+    source_app: Option<String>,
 ) -> Result<protocol::AttachmentRecord, ApiError> {
     let blob_id = uuid::Uuid::new_v4().to_string();
     let blobs = state.blobs();
@@ -2769,11 +2925,22 @@ pub(crate) async fn store_attachment_record(
         storage_path,
         extracted_text: processed.extracted_text,
         page_count: processed.page_count,
+        source_app,
     })?;
 
     // A PDF read in full keeps its page text for the Stage, so opening it parses nothing again.
     if !pages.is_empty() {
         state.showings.issue_attachment(&blob_id, &record_name, pages);
+    }
+
+    if matches!(processed.kind, AttachmentKind::Image | AttachmentKind::Pdf) {
+        let blobs = state.blobs();
+        let blob_id = blob_id.clone();
+        let uris_to_persist = processed.image_data_uris.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            persist_vision_uris(&blobs, &blob_id, &uris_to_persist);
+        })
+        .await;
     }
 
     if !processed.image_data_uris.is_empty() {
@@ -2923,7 +3090,11 @@ fn render_source_page(filename: &str, bytes: &[u8], page: u32) -> Option<Vec<u8>
 
 /// The page the learner has on the Stage, as an attachment of this turn only. The text and image
 /// are read from the stored file, so the tutor sees the page itself (handwriting included).
-async fn source_page_attachment(state: &Arc<AppState>, source: &Value) -> Option<ProcessedAttachment> {
+async fn source_page_attachment(
+    state: &Arc<AppState>,
+    source: &Value,
+    supports_vision: bool,
+) -> Option<ProcessedAttachment> {
     let id = source.get("attachmentId")?.as_str()?;
     let number = u32::try_from(source.get("page")?.as_u64()?).ok().filter(|p| *p > 0)?;
     let record = state.db().get_attachment(id).ok()?;
@@ -2943,12 +3114,16 @@ async fn source_page_attachment(state: &Arc<AppState>, source: &Value) -> Option
         };
         let text = pages.get(number as usize - 1)?.clone();
         // The page image the Stage already fetched is the one the tutor sees.
-        let image = match kind {
-            AttachmentKind::Text | AttachmentKind::Pptx => None,
-            _ => registry.render_page(&blob_id, number, || {
-                let blob = blobs.read_attachment(&blob_id, &fname).ok()?;
-                render_source_page(&fname, &blob.bytes, number)
-            }),
+        let image = if !supports_vision {
+            None
+        } else {
+            match kind {
+                AttachmentKind::Text | AttachmentKind::Pptx => None,
+                _ => registry.render_page(&blob_id, number, || {
+                    let blob = blobs.read_attachment(&blob_id, &fname).ok()?;
+                    render_source_page(&fname, &blob.bytes, number)
+                }),
+            }
         };
         Some((text, image, pages.len()))
     })
@@ -3192,6 +3367,7 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
     let thinking_enabled = settings.thinking_enabled;
 
     let backend = resolve_engine_backend(state, &settings, EngineSurface::Chat).await?;
+    let supports_vision = backend_supports_vision(&backend);
 
     let history = db.list_messages(&conversation_id)?;
 
@@ -3208,8 +3384,13 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         attachment_ids,
     })?;
 
-    let mut processed_attachments =
-        build_processed_attachments(state, &profile.blobs, &user_message.attachments).await;
+    let mut processed_attachments = build_processed_attachments(
+        state,
+        &profile.blobs,
+        &user_message.attachments,
+        supports_vision,
+    )
+    .await;
     let mut turn_user_text = content.clone();
     let has_voice = state.cast_sight.has_recent_utterances();
     let explicit_deck_mode = args
@@ -3281,10 +3462,30 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         };
     }
     if let Some(source) = args.get("sourcePage").filter(|v| !v.is_null()) {
-        processed_attachments.extend(source_page_attachment(state, source).await);
+        processed_attachments
+            .extend(source_page_attachment(state, source, supports_vision).await);
     }
     if let Some(note) = diagnostic_note(opt_str(&args, "diagnostic")) {
         turn_user_text = format!("{note}\n\n{turn_user_text}");
+    }
+    let service_guided = args
+        .get("serviceGuided")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || user_message
+            .attachments
+            .iter()
+            .any(|att| att.source_app.is_some());
+    if service_guided {
+        let source_label = user_message
+            .attachments
+            .iter()
+            .find_map(|att| att.source_app.as_deref())
+            .unwrap_or("the learner's selection");
+        let guided_note = format!(
+            "[GUIDED STUDY MODE ({source_label}): Guide the learner step by step through this passage or problem with one focused question or small hint. NEVER hand over the exact problem answer, final numeric result, or completed solution directly.]"
+        );
+        turn_user_text = format!("{guided_note}\n\n{turn_user_text}");
     }
     let effective_explainer_id = active_explainer_id.or_else(|| conv.active_explainer_id.clone());
     let active_explainer = effective_explainer_id
@@ -3607,9 +3808,9 @@ fn cmd_cast_list_snapshots(state: &Arc<AppState>) -> Result<Value, ApiError> {
     to_json(state.cast.list_snapshots())
 }
 
-fn cmd_cast_get_snapshot(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+async fn cmd_cast_get_snapshot(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let id = req_str(&args, "id")?;
-    let (snapshot, bytes) = state.cast.get_snapshot(id)?;
+    let (snapshot, bytes) = state.cast.get_snapshot_async(id).await?;
     let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
     Ok(json!({
         "snapshot": snapshot,
@@ -3617,13 +3818,13 @@ fn cmd_cast_get_snapshot(state: &Arc<AppState>, args: Value) -> Result<Value, Ap
     }))
 }
 
-fn cmd_cast_capture_now(state: &Arc<AppState>) -> Result<Value, ApiError> {
-    let snap = state.cast.capture_now()?;
+async fn cmd_cast_capture_now(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    let snap = state.cast.capture_now_async().await?;
     to_json(snap)
 }
 
-fn cmd_cast_clear_snapshots(state: &Arc<AppState>) -> Result<Value, ApiError> {
-    let status = state.cast.clear_snapshots();
+async fn cmd_cast_clear_snapshots(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    let status = state.cast.clear_snapshots_async().await;
     state.cast_sight.clear();
     to_json(status)
 }
@@ -3673,7 +3874,7 @@ fn cmd_cast_sight_pause(state: &Arc<AppState>, args: Value) -> Result<Value, Api
 
 async fn cmd_cast_sight_analyze_now(state: &Arc<AppState>) -> Result<Value, ApiError> {
     if state.cast.latest_settled().is_none() && state.cast.has_live_frame() {
-        let _ = state.cast.capture_now();
+        let _ = state.cast.capture_now_async().await;
     }
     let analyzer = Arc::new(crate::cast_sight::AppSightAnalyzer::new(Arc::downgrade(state)));
     state.cast_sight.start(analyzer).await;
@@ -3964,7 +4165,7 @@ pub async fn prepare_cast_deck_context(
 ) -> Result<(CastDeckContext, Vec<ProcessedAttachment>), ApiError> {
     let cap = max_count.clamp(1, crate::cast::DEFAULT_DECK_MAX_SNAPSHOTS);
     if state.cast.list_snapshots().is_empty() && state.cast.has_live_frame() {
-        let _ = state.cast.capture_now();
+        let _ = state.cast.capture_now_async().await;
     }
     let snapshots = state.cast.list_snapshots();
     if snapshots.is_empty() {
@@ -4236,23 +4437,153 @@ fn resolve_active_model(state: &Arc<AppState>) -> Result<String, ApiError> {
         .ok_or_else(|| ApiError::unavailable("No local model is loaded in oMLX yet."))
 }
 
+const ATTACHMENT_RECOVERY_CONCURRENCY: usize = 4;
+const VISION_URIS_SIDECAR: &str = ".didactum-vision-uris.json";
+
+fn backend_supports_vision(backend: &EngineBackend) -> bool {
+    match backend {
+        EngineBackend::Omlx { base_url, model, .. } => {
+            !tutor::is_known_text_only_endpoint(base_url, model)
+        }
+        EngineBackend::Cli(cli) => {
+            let provider = match cli.provider {
+                CliProvider::Agy => crate::agy::PROVIDER_AGY,
+                CliProvider::Claude => crate::claude_cli::PROVIDER_CLAUDE,
+            };
+            !tutor::is_known_text_only_endpoint(provider, &cli.model)
+        }
+    }
+}
+
+fn persist_vision_uris(blobs: &content::BlobStore, blob_id: &str, uris: &[String]) {
+    let Ok(bytes) = serde_json::to_vec(uris) else {
+        return;
+    };
+    if let Err(err) = blobs.write_attachment(blob_id, VISION_URIS_SIDECAR, &bytes) {
+        tracing::debug!(blob_id = %blob_id, error = %err, "failed to persist vision page URIs");
+    }
+}
+
+fn read_persisted_vision_uris(blobs: &content::BlobStore, blob_id: &str) -> Option<Vec<String>> {
+    let blob = blobs.read_attachment(blob_id, VISION_URIS_SIDECAR).ok()?;
+    let uris: Vec<String> = serde_json::from_slice(&blob.bytes).ok()?;
+    uris.iter()
+        .all(|u| tutor::media::is_valid_image_data_uri(u.trim()))
+        .then_some(uris)
+}
+
+fn cached_vision_uris(
+    state: &Arc<AppState>,
+    attachment_id: &str,
+    supports_vision: bool,
+) -> Option<Vec<String>> {
+    if !supports_vision {
+        return Some(Vec::new());
+    }
+    state
+        .vision_cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_recent(attachment_id)
+}
+
+struct AttachmentGateCleanup {
+    state: Arc<AppState>,
+    id: String,
+    gate: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl AttachmentGateCleanup {
+    fn acquire(state: &Arc<AppState>, id: &str) -> Self {
+        let gate = {
+            let mut gates = state
+                .attachment_gates
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(gates.entry(id.to_string()).or_default())
+        };
+        Self {
+            state: Arc::clone(state),
+            id: id.to_string(),
+            gate,
+        }
+    }
+}
+
+impl Drop for AttachmentGateCleanup {
+    fn drop(&mut self) {
+        let mut gates = self
+            .state
+            .attachment_gates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if gates
+            .get(&self.id)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.gate))
+            && Arc::strong_count(&self.gate) == 2
+        {
+            gates.remove(&self.id);
+        }
+    }
+}
+
 async fn build_processed_attachments(
     state: &Arc<AppState>,
     blobs: &Arc<content::BlobStore>,
     records: &[protocol::AttachmentRecord],
+    supports_vision: bool,
 ) -> Vec<ProcessedAttachment> {
-    let mut out = Vec::with_capacity(records.len());
-    for rec in records {
-        // Brief lock: a hit also refreshes the entry's recency.
-        let cached = state
-            .vision_cache
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get_recent(&rec.id)
-            .unwrap_or_default();
-        out.push(processed_attachment_for(state, blobs, rec, cached).await);
+    if records.is_empty() {
+        return Vec::new();
     }
-    out
+    if records.len() == 1 {
+        let rec = &records[0];
+        let cached = cached_vision_uris(state, &rec.id, supports_vision);
+        return vec![processed_attachment_for(state, blobs, rec, cached, supports_vision).await];
+    }
+
+    let sem = Arc::new(tokio::sync::Semaphore::new(ATTACHMENT_RECOVERY_CONCURRENCY));
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, rec) in records.iter().cloned().enumerate() {
+        let cached = cached_vision_uris(state, &rec.id, supports_vision);
+        let state = Arc::clone(state);
+        let blobs = Arc::clone(blobs);
+        let sem = Arc::clone(&sem);
+        set.spawn(async move {
+            let _permit = sem.acquire_owned().await;
+            let processed =
+                processed_attachment_for(&state, &blobs, &rec, cached, supports_vision).await;
+            (idx, processed)
+        });
+    }
+
+    let mut slots: Vec<Option<ProcessedAttachment>> = vec![None; records.len()];
+    while let Some(joined) = set.join_next().await {
+        if let Ok((idx, processed)) = joined {
+            slots[idx] = Some(processed);
+        }
+    }
+    slots
+        .into_iter()
+        .enumerate()
+        .map(|(idx, slot)| {
+            slot.unwrap_or_else(|| processed_fallback(&records[idx]))
+        })
+        .collect()
+}
+
+fn processed_fallback(rec: &protocol::AttachmentRecord) -> ProcessedAttachment {
+    ProcessedAttachment {
+        filename: rec.filename.clone(),
+        mime_type: rec.mime_type.clone(),
+        kind: attachment_kind(rec),
+        sha256: rec.sha256.clone(),
+        byte_size: rec.byte_size.max(0) as usize,
+        extracted_text: rec.extracted_text.clone(),
+        page_count: rec.page_count,
+        image_data_uris: Vec::new(),
+        normalized_bytes: None,
+    }
 }
 
 fn attachment_kind(rec: &protocol::AttachmentRecord) -> AttachmentKind {
@@ -4263,72 +4594,110 @@ async fn processed_attachment_for(
     state: &Arc<AppState>,
     blobs: &Arc<content::BlobStore>,
     rec: &protocol::AttachmentRecord,
-    mut image_data_uris: Vec<String>,
+    mut cached_uris: Option<Vec<String>>,
+    supports_vision: bool,
 ) -> ProcessedAttachment {
     let kind = attachment_kind(rec);
+    if !supports_vision {
+        cached_uris = Some(Vec::new());
+    }
 
     let mut extracted_text = rec.extracted_text.clone();
-    let needs_recovery = |uris: &[String], text: &Option<String>| {
-        matches!(kind, AttachmentKind::Image | AttachmentKind::Pdf)
-            && (uris.is_empty() || (matches!(kind, AttachmentKind::Image) && text.is_none()))
+    let needs_images = |uris: &Option<Vec<String>>| supports_vision && uris.is_none();
+    let needs_text = |text: &Option<String>| {
+        text.is_none()
+            && (matches!(kind, AttachmentKind::Image)
+                || (matches!(kind, AttachmentKind::Pdf) && !supports_vision))
     };
+    let needs_recovery = |uris: &Option<Vec<String>>, text: &Option<String>| {
+        matches!(kind, AttachmentKind::Image | AttachmentKind::Pdf)
+            && (needs_images(uris) || needs_text(text))
+    };
+
     // Recover vision pages (and on-device OCR text for legacy image rows) from disk after restart.
-    if needs_recovery(&image_data_uris, &extracted_text) {
+    if needs_recovery(&cached_uris, &extracted_text) {
         if let Some((blob_id, fname)) = rec
             .storage_path
             .strip_prefix("attachments/")
             .and_then(|rest| rest.split_once('/'))
         {
             // One extraction per attachment: concurrent turns wait here, then hit the cache.
-            let gate = {
-                let mut gates = state
-                    .attachment_gates
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                Arc::clone(gates.entry(rec.id.clone()).or_default())
-            };
-            let guard = gate.lock().await;
-            if image_data_uris.is_empty() {
+            let cleanup = AttachmentGateCleanup::acquire(state, &rec.id);
+            let guard = cleanup.gate.lock().await;
+            if needs_images(&cached_uris) {
                 if let Some(hit) = state
                     .vision_cache
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .get_recent(&rec.id)
                 {
-                    image_data_uris = hit;
+                    cached_uris = Some(hit);
                 }
             }
-            if needs_recovery(&image_data_uris, &extracted_text) {
+            if needs_recovery(&cached_uris, &extracted_text) {
+                let want_images = needs_images(&cached_uris);
+                let want_text = needs_text(&extracted_text);
                 let blobs = Arc::clone(blobs);
                 let (blob_id, fname) = (blob_id.to_string(), fname.to_string());
                 let (name, mime) = (rec.filename.clone(), rec.mime_type.clone());
-                let reproc = tokio::task::spawn_blocking(move || {
-                    let blob = blobs.read_attachment(&blob_id, &fname).ok()?;
-                    tutor::process_attachment(&name, &mime, &blob.bytes).ok()
+                let recovered = tokio::task::spawn_blocking(move || {
+                    let mut persisted_uris = if want_images {
+                        read_persisted_vision_uris(&blobs, &blob_id)
+                    } else {
+                        None
+                    };
+                    let need_reprocess = want_text || (want_images && persisted_uris.is_none());
+                    let mut recovered_text = None;
+                    if need_reprocess {
+                        let render_images = want_images && persisted_uris.is_none();
+                        if let Ok(blob) = blobs.read_attachment(&blob_id, &fname) {
+                            let opts = tutor::media::AttachmentProcessOptions {
+                                extract_text: want_text,
+                                render_images,
+                            };
+                            if let Ok(reproc) = tutor::media::process_attachment_with_options(
+                                &name,
+                                &mime,
+                                &blob.bytes,
+                                opts,
+                            ) {
+                                if render_images {
+                                    persist_vision_uris(
+                                        &blobs,
+                                        &blob_id,
+                                        &reproc.image_data_uris,
+                                    );
+                                    persisted_uris = Some(reproc.image_data_uris);
+                                }
+                                if want_text {
+                                    recovered_text = reproc.extracted_text;
+                                }
+                            }
+                        }
+                    }
+                    (persisted_uris, recovered_text)
                 })
                 .await
-                .ok()
-                .flatten();
-                if let Some(reproc) = reproc {
-                    if image_data_uris.is_empty() && !reproc.image_data_uris.is_empty() {
-                        image_data_uris = reproc.image_data_uris;
-                        state
-                            .vision_cache
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .insert(rec.id.clone(), image_data_uris.clone());
+                .ok();
+                if let Some((persisted_uris, recovered_text)) = recovered {
+                    if supports_vision {
+                        if let Some(uris) = persisted_uris {
+                            if !uris.is_empty() {
+                                state
+                                    .vision_cache
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .insert(rec.id.clone(), uris.clone());
+                            }
+                            cached_uris = Some(uris);
+                        }
                     }
                     if extracted_text.is_none() {
-                        extracted_text = reproc.extracted_text;
+                        extracted_text = recovered_text;
                     }
                 }
             }
             drop(guard);
-            state
-                .attachment_gates
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&rec.id);
         }
     }
 
@@ -4340,7 +4709,11 @@ async fn processed_attachment_for(
         byte_size: rec.byte_size.max(0) as usize,
         extracted_text,
         page_count: rec.page_count,
-        image_data_uris,
+        image_data_uris: if supports_vision {
+            cached_uris.unwrap_or_default()
+        } else {
+            Vec::new()
+        },
         normalized_bytes: None,
     }
 }
@@ -4362,981 +4735,38 @@ fn derive_conversation_title(user_text: &str) -> Option<String> {
     }
 }
 
-/* ---------------- Tauri IPC command wrappers ---------------- */
+/* ---------------- Tauri IPC command entrypoint ---------------- */
 
 #[tauri::command]
 pub async fn didactum_invoke(
-    state: State<'_, Arc<AppState>>,
+    app: tauri::AppHandle,
+    state: State<'_, crate::state::AppStateGate>,
     cmd: String,
     args: Option<Value>,
 ) -> Result<Value, ApiError> {
-    dispatch_command(&state, &cmd, args.unwrap_or_else(|| json!({}))).await
-}
-
-#[tauri::command]
-pub async fn get_app_info(
-    state: State<'_, Arc<AppState>>,
-    probe_slugs: Option<Vec<String>>,
-) -> Result<Value, ApiError> {
-    dispatch_command(&state, "get_app_info", json!({ "probeSlugs": probe_slugs })).await
-}
-
-#[tauri::command]
-pub async fn get_settings(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "get_settings", json!({})).await
-}
-
-#[tauri::command]
-#[allow(clippy::too_many_arguments)] // Tauri maps each setting to its own argument.
-pub async fn update_settings(
-    state: State<'_, Arc<AppState>>,
-    theme: Option<String>,
-    skin: Option<String>,
-    offline_mode: Option<bool>,
-    active_model: Option<Value>,
-    onboarding_completed: Option<bool>,
-    update_url: Option<Value>,
-    thinking_enabled: Option<bool>,
-    telemetry_enabled: Option<bool>,
-    kiosk_allow_airdrop: Option<bool>,
-) -> Result<Value, ApiError> {
-    let mut map = serde_json::Map::new();
-    if let Some(v) = update_url {
-        map.insert("updateUrl".to_string(), v);
-    }
-    for (key, flag) in [
-        ("thinkingEnabled", thinking_enabled),
-        ("telemetryEnabled", telemetry_enabled),
-        ("kioskAllowAirdrop", kiosk_allow_airdrop),
-    ] {
-        if let Some(v) = flag {
-            map.insert(key.to_string(), Value::Bool(v));
+    let state = state.wait().await?;
+    let args = args.unwrap_or_else(|| json!({}));
+    match cmd.as_str() {
+        "app_update_apply" => {
+            let result = dispatch_command(&state, "app_update_apply", args).await?;
+            if result.get("relaunching").and_then(Value::as_bool) == Some(true) {
+                // The relaunch helper waits for this process to be gone before it starts the new build.
+                state
+                    .updater_relaunching
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                app.exit(0);
+            }
+            Ok(result)
         }
+        "share_app_via_airdrop" => share_app_via_airdrop_native(&app, &state).await,
+        _ => dispatch_command(&state, &cmd, args).await,
     }
-    if let Some(v) = theme {
-        map.insert("theme".to_string(), Value::String(v));
-    }
-    if let Some(v) = skin {
-        map.insert("skin".to_string(), Value::String(v));
-    }
-    if let Some(v) = offline_mode {
-        map.insert("offlineMode".to_string(), Value::Bool(v));
-    }
-    if let Some(v) = active_model {
-        map.insert("activeModel".to_string(), v);
-    }
-    if let Some(v) = onboarding_completed {
-        map.insert("onboardingCompleted".to_string(), Value::Bool(v));
-    }
-    dispatch_command(&state, "update_settings", Value::Object(map)).await
-}
-
-#[tauri::command]
-pub async fn omlx_status(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "omlx_status", json!({})).await
-}
-
-#[tauri::command]
-pub async fn omlx_models(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "omlx_models", json!({})).await
-}
-
-#[tauri::command]
-pub async fn omlx_install(
-    state: State<'_, Arc<AppState>>,
-    method: Option<String>,
-) -> Result<Value, ApiError> {
-    dispatch_command(&state, "omlx_install", json!({ "method": method })).await
-}
-
-#[tauri::command]
-pub async fn omlx_start(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "omlx_start", json!({})).await
-}
-
-#[tauri::command]
-pub async fn omlx_stop(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "omlx_stop", json!({})).await
-}
-
-#[tauri::command]
-pub async fn omlx_download_model(
-    state: State<'_, Arc<AppState>>,
-    repo_id: String,
-) -> Result<Value, ApiError> {
-    dispatch_command(&state, "omlx_download_model", json!({ "repoId": repo_id })).await
-}
-
-#[tauri::command]
-pub async fn omlx_import_local_model(
-    state: State<'_, Arc<AppState>>,
-    path: String,
-) -> Result<Value, ApiError> {
-    dispatch_command(&state, "omlx_import_local_model", json!({ "path": path })).await
-}
-
-#[tauri::command]
-pub async fn omlx_set_offline_mode(
-    state: State<'_, Arc<AppState>>,
-    offline: bool,
-) -> Result<Value, ApiError> {
-    dispatch_command(&state, "omlx_set_offline_mode", json!({ "offline": offline })).await
-}
-
-#[tauri::command]
-pub async fn omlx_set_api_key(
-    state: State<'_, Arc<AppState>>,
-    api_key: Option<String>,
-) -> Result<Value, ApiError> {
-    dispatch_command(&state, "omlx_set_api_key", json!({ "apiKey": api_key })).await
-}
-
-#[tauri::command]
-pub async fn omlx_set_active_model(
-    state: State<'_, Arc<AppState>>,
-    model_id: String,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "omlx_set_active_model",
-        json!({ "modelId": model_id }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn agy_status(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "agy_status", json!({})).await
-}
-
-#[tauri::command]
-pub async fn agy_refresh_models(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "agy_refresh_models", json!({})).await
-}
-
-#[tauri::command]
-pub async fn claude_status(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "claude_status", json!({})).await
-}
-
-#[tauri::command]
-pub async fn engines_status(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "engines_status", json!({})).await
-}
-
-#[tauri::command]
-pub async fn set_inference_selection(
-    state: State<'_, Arc<AppState>>,
-    provider: String,
-    omlx_model: Option<String>,
-    agy_model: Option<String>,
-    agy_effort: Option<String>,
-    claude_model: Option<String>,
-    claude_effort: Option<String>,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "set_inference_selection",
-        json!({
-            "provider": provider,
-            "omlxModel": omlx_model,
-            "agyModel": agy_model,
-            "agyEffort": agy_effort,
-            "claudeModel": claude_model,
-            "claudeEffort": claude_effort,
-        }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn app_update_status(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "app_update_status", json!({})).await
-}
-
-#[tauri::command]
-pub async fn app_update_check(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "app_update_check", json!({})).await
-}
-
-#[tauri::command]
-pub async fn app_update_stage(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "app_update_stage", json!({})).await
-}
-
-#[tauri::command]
-pub async fn app_update_apply(
-    app: tauri::AppHandle,
-    state: State<'_, Arc<AppState>>,
-) -> Result<Value, ApiError> {
-    let result = dispatch_command(&state, "app_update_apply", json!({})).await?;
-    if result.get("relaunching").and_then(Value::as_bool) == Some(true) {
-        // The relaunch helper waits for this process to be gone before it starts the new build.
-        state
-            .updater_relaunching
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        app.exit(0);
-    }
-    Ok(result)
-}
-
-#[tauri::command]
-pub async fn app_update_open_installer(
-    state: State<'_, Arc<AppState>>,
-) -> Result<Value, ApiError> {
-    dispatch_command(&state, "app_update_open_installer", json!({})).await
-}
-
-#[tauri::command]
-pub async fn app_hot_boot_ok(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "app_hot_boot_ok", json!({})).await
-}
-
-#[tauri::command]
-pub async fn app_hot_boot_failed(
-    state: State<'_, Arc<AppState>>,
-    reason: Option<String>,
-) -> Result<Value, ApiError> {
-    dispatch_command(&state, "app_hot_boot_failed", json!({ "reason": reason })).await
-}
-
-#[tauri::command]
-pub async fn app_update_resume(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "app_update_resume", json!({})).await
-}
-
-#[tauri::command]
-pub async fn app_update_set_source(
-    state: State<'_, Arc<AppState>>,
-    source: Option<String>,
-) -> Result<Value, ApiError> {
-    dispatch_command(&state, "app_update_set_source", json!({ "source": source })).await
-}
-
-#[tauri::command]
-pub async fn app_update_set_channel(
-    state: State<'_, Arc<AppState>>,
-    channel: String,
-) -> Result<Value, ApiError> {
-    dispatch_command(&state, "app_update_set_channel", json!({ "channel": channel })).await
-}
-
-#[tauri::command]
-pub async fn omlx_check_update(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "omlx_check_update", json!({})).await
-}
-
-#[tauri::command]
-pub async fn omlx_update(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "omlx_update", json!({})).await
-}
-
-#[tauri::command]
-pub async fn kiosk_status(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "kiosk_status", json!({})).await
-}
-
-#[tauri::command]
-pub async fn kiosk_set_password(
-    state: State<'_, Arc<AppState>>,
-    current_password: Option<String>,
-    new_password: String,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "kiosk_set_password",
-        json!({ "currentPassword": current_password, "newPassword": new_password }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn kiosk_set_auto_enter(
-    state: State<'_, Arc<AppState>>,
-    password: String,
-    auto_enter: bool,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "kiosk_set_auto_enter",
-        json!({ "password": password, "autoEnter": auto_enter }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn kiosk_enable(
-    state: State<'_, Arc<AppState>>,
-    password: Option<String>,
-    auto_enter: Option<bool>,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "kiosk_enable",
-        json!({ "password": password, "autoEnter": auto_enter }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn kiosk_disable(
-    state: State<'_, Arc<AppState>>,
-    secret: Option<String>,
-    password: Option<String>,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "kiosk_disable",
-        json!({ "secret": secret, "password": password }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn get_learner_profile(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "get_learner_profile", json!({})).await
-}
-
-#[tauri::command]
-#[allow(clippy::too_many_arguments)]
-pub async fn update_learner_profile(
-    state: State<'_, Arc<AppState>>,
-    who: Option<String>,
-    location: Option<String>,
-    use_case: Option<String>,
-    level: Option<String>,
-    answer_length: Option<String>,
-    sources: Option<String>,
-    hates: Option<String>,
-    risk: Option<String>,
-    language: Option<String>,
-    configured: Option<bool>,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "update_learner_profile",
-        json!({
-            "who": who,
-            "location": location,
-            "useCase": use_case,
-            "level": level,
-            "answerLength": answer_length,
-            "sources": sources,
-            "hates": hates,
-            "risk": risk,
-            "language": language,
-            "configured": configured,
-        }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn profiles_list(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "profiles_list", json!({})).await
-}
-
-#[tauri::command]
-pub async fn profiles_create(
-    state: State<'_, Arc<AppState>>,
-    name: String,
-    color: Option<String>,
-    switch_to: Option<bool>,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "profiles_create",
-        json!({ "name": name, "color": color, "switchTo": switch_to }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn profiles_switch(state: State<'_, Arc<AppState>>, id: String) -> Result<Value, ApiError> {
-    dispatch_command(&state, "profiles_switch", json!({ "id": id })).await
-}
-
-#[tauri::command]
-pub async fn profiles_rename(
-    state: State<'_, Arc<AppState>>,
-    id: String,
-    name: Option<String>,
-    color: Option<String>,
-) -> Result<Value, ApiError> {
-    dispatch_command(&state, "profiles_rename", json!({ "id": id, "name": name, "color": color }))
-        .await
-}
-
-#[tauri::command]
-pub async fn profiles_delete(state: State<'_, Arc<AppState>>, id: String) -> Result<Value, ApiError> {
-    dispatch_command(&state, "profiles_delete", json!({ "id": id })).await
-}
-
-#[tauri::command]
-pub async fn list_subjects_tree(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "list_subjects_tree", json!({})).await
-}
-
-#[tauri::command]
-pub async fn upsert_subject(
-    state: State<'_, Arc<AppState>>,
-    name: String,
-    color: Option<String>,
-    icon: Option<String>,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "upsert_subject",
-        json!({ "name": name, "color": color, "icon": icon }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn upsert_topic(
-    state: State<'_, Arc<AppState>>,
-    subject_id: String,
-    name: String,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "upsert_topic",
-        json!({ "subjectId": subject_id, "name": name }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn delete_subject(
-    state: State<'_, Arc<AppState>>,
-    id: String,
-) -> Result<Value, ApiError> {
-    dispatch_command(&state, "delete_subject", json!({ "id": id })).await
-}
-
-#[tauri::command]
-pub async fn delete_topic(
-    state: State<'_, Arc<AppState>>,
-    id: String,
-) -> Result<Value, ApiError> {
-    dispatch_command(&state, "delete_topic", json!({ "id": id })).await
-}
-
-#[tauri::command]
-pub async fn syllabus_list(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "syllabus_list", json!({})).await
-}
-
-#[tauri::command]
-pub async fn get_syllabus_coverage(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "get_syllabus_coverage", json!({})).await
-}
-
-#[tauri::command]
-pub async fn syllabus_get_active(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "syllabus_get_active", json!({})).await
-}
-
-#[tauri::command]
-pub async fn syllabus_set_active(
-    state: State<'_, Arc<AppState>>,
-    id: Option<String>,
-) -> Result<Value, ApiError> {
-    dispatch_command(&state, "syllabus_set_active", json!({ "id": id })).await
-}
-
-#[tauri::command]
-pub async fn syllabus_import_text(
-    state: State<'_, Arc<AppState>>,
-    text: String,
-    name: Option<String>,
-    activate: Option<bool>,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "syllabus_import_text",
-        json!({ "text": text, "name": name, "activate": activate }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn syllabus_import_file(
-    state: State<'_, Arc<AppState>>,
-    filename: String,
-    mime_type: Option<String>,
-    data_base64: String,
-    name: Option<String>,
-    activate: Option<bool>,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "syllabus_import_file",
-        json!({
-            "filename": filename,
-            "mimeType": mime_type,
-            "dataBase64": data_base64,
-            "name": name,
-            "activate": activate,
-        }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn syllabus_delete(state: State<'_, Arc<AppState>>, id: String) -> Result<Value, ApiError> {
-    dispatch_command(&state, "syllabus_delete", json!({ "id": id })).await
-}
-
-#[tauri::command]
-pub async fn reclassify_uncategorized_explainers(
-    state: State<'_, Arc<AppState>>,
-) -> Result<Value, ApiError> {
-    dispatch_command(&state, "reclassify_uncategorized_explainers", json!({})).await
-}
-
-#[tauri::command]
-pub async fn reclassify_undo(
-    state: State<'_, Arc<AppState>>,
-    batch_id: Option<String>,
-) -> Result<Value, ApiError> {
-    dispatch_command(&state, "reclassify_undo", json!({ "batchId": batch_id })).await
-}
-
-#[tauri::command]
-pub async fn list_explainers(
-    state: State<'_, Arc<AppState>>,
-    query: Option<Value>,
-) -> Result<Value, ApiError> {
-    dispatch_command(&state, "list_explainers", json!({ "query": query })).await
-}
-
-#[tauri::command]
-pub async fn get_explainer(
-    state: State<'_, Arc<AppState>>,
-    id_or_slug: String,
-) -> Result<Value, ApiError> {
-    dispatch_command(&state, "get_explainer", json!({ "idOrSlug": id_or_slug })).await
-}
-
-#[tauri::command]
-pub async fn open_explainer_showing(
-    state: State<'_, Arc<AppState>>,
-    id_or_slug: String,
-    version: Option<i64>,
-    theme: Option<String>,
-    skin: Option<String>,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "open_explainer_showing",
-        json!({ "idOrSlug": id_or_slug, "version": version, "theme": theme, "skin": skin }),
-    )
-    .await
-}
-
-#[tauri::command]
-#[allow(clippy::too_many_arguments)]
-pub async fn organize_explainer(
-    state: State<'_, Arc<AppState>>,
-    explainer_id: String,
-    subject: Option<Value>,
-    topic: Option<Value>,
-    kind: Option<String>,
-    difficulty: Option<String>,
-    tags: Option<Vec<String>>,
-    pinned: Option<bool>,
-) -> Result<Value, ApiError> {
-    let mut map = serde_json::Map::new();
-    map.insert("explainerId".to_string(), Value::String(explainer_id));
-    if let Some(v) = subject {
-        map.insert("subject".to_string(), v);
-    }
-    if let Some(v) = topic {
-        map.insert("topic".to_string(), v);
-    }
-    if let Some(v) = kind {
-        map.insert("kind".to_string(), Value::String(v));
-    }
-    if let Some(v) = difficulty {
-        map.insert("difficulty".to_string(), Value::String(v));
-    }
-    if let Some(v) = tags {
-        map.insert("tags".to_string(), json!(v));
-    }
-    if let Some(v) = pinned {
-        map.insert("pinned".to_string(), Value::Bool(v));
-    }
-    dispatch_command(&state, "organize_explainer", Value::Object(map)).await
-}
-
-#[tauri::command]
-pub async fn delete_explainer(
-    state: State<'_, Arc<AppState>>,
-    explainer_id: String,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "delete_explainer",
-        json!({ "explainerId": explainer_id }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn list_concept_graph(
-    state: State<'_, Arc<AppState>>,
-    subject: Option<String>,
-) -> Result<Value, ApiError> {
-    dispatch_command(&state, "list_concept_graph", json!({ "subject": subject })).await
-}
-
-#[tauri::command]
-pub async fn list_retrievability(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "list_retrievability", json!({})).await
-}
-
-#[tauri::command]
-pub async fn weakest_prerequisite(
-    state: State<'_, Arc<AppState>>,
-    explainer_id: String,
-) -> Result<Value, ApiError> {
-    dispatch_command(&state, "weakest_prerequisite", json!({ "explainerId": explainer_id })).await
-}
-
-#[tauri::command]
-pub async fn list_open_misconceptions(
-    state: State<'_, Arc<AppState>>,
-    explainer_id: Option<String>,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "list_open_misconceptions",
-        json!({ "explainerId": explainer_id }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn forge_trap_exam(
-    state: State<'_, Arc<AppState>>,
-    explainer_id: Option<String>,
-    count: Option<usize>,
-    seed: Option<u64>,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "forge_trap_exam",
-        json!({ "explainerId": explainer_id, "count": count, "seed": seed }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn resolve_misconception(
-    state: State<'_, Arc<AppState>>,
-    id: String,
-) -> Result<Value, ApiError> {
-    dispatch_command(&state, "resolve_misconception", json!({ "id": id })).await
-}
-
-#[tauri::command]
-pub async fn forge_subject_exam(
-    state: State<'_, Arc<AppState>>,
-    subject_slug: Option<String>,
-    topic_id: Option<String>,
-    explainer_id: Option<String>,
-    count: Option<usize>,
-    seed: Option<u64>,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "forge_subject_exam",
-        json!({
-            "subjectSlug": subject_slug,
-            "topicId": topic_id,
-            "explainerId": explainer_id,
-            "count": count,
-            "seed": seed,
-        }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn submit_subject_exam(
-    state: State<'_, Arc<AppState>>,
-    subject_slug: Option<String>,
-    topic_id: Option<String>,
-    explainer_id: Option<String>,
-    answers: Value,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "submit_subject_exam",
-        json!({
-            "subjectSlug": subject_slug,
-            "topicId": topic_id,
-            "explainerId": explainer_id,
-            "answers": answers,
-        }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn export_explainer_html(
-    state: State<'_, Arc<AppState>>,
-    explainer_id: String,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "export_explainer_html",
-        json!({ "explainerId": explainer_id }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn search_library(
-    state: State<'_, Arc<AppState>>,
-    query: Value,
-) -> Result<Value, ApiError> {
-    dispatch_command(&state, "search_library", json!({ "query": query })).await
-}
-
-#[tauri::command]
-pub async fn explainer_store_patch(
-    state: State<'_, Arc<AppState>>,
-    explainer_id: String,
-    changes: Value,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "explainer_store_patch",
-        json!({ "explainerId": explainer_id, "changes": changes }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn explainer_action(
-    state: State<'_, Arc<AppState>>,
-    explainer_id: String,
-    name: String,
-    payload: Value,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "explainer_action",
-        json!({ "explainerId": explainer_id, "name": name, "payload": payload }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn list_due_flashcards(
-    state: State<'_, Arc<AppState>>,
-    subject_slug: Option<String>,
-    topic_id: Option<String>,
-    explainer_id: Option<String>,
-    limit: Option<usize>,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "list_due_flashcards",
-        json!({
-            "subjectSlug": subject_slug,
-            "topicId": topic_id,
-            "explainerId": explainer_id,
-            "limit": limit,
-        }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn list_practice_candidates(
-    state: State<'_, Arc<AppState>>,
-    subject_slug: Option<String>,
-    topic_id: Option<String>,
-    explainer_id: Option<String>,
-    limit: Option<usize>,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "list_practice_candidates",
-        json!({
-            "subjectSlug": subject_slug,
-            "topicId": topic_id,
-            "explainerId": explainer_id,
-            "limit": limit,
-        }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn rate_flashcard(
-    state: State<'_, Arc<AppState>>,
-    card_id: String,
-    rating: Value,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "rate_flashcard",
-        json!({ "cardId": card_id, "rating": rating }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn undo_flashcard_rating(
-    state: State<'_, Arc<AppState>>,
-    snapshot: Value,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "undo_flashcard_rating",
-        json!({ "snapshot": snapshot }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn get_study_stats(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "get_study_stats", json!({})).await
-}
-
-#[tauri::command]
-pub async fn list_conversations(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "list_conversations", json!({})).await
-}
-
-#[tauri::command]
-pub async fn create_conversation(
-    state: State<'_, Arc<AppState>>,
-    title: Option<String>,
-    subject_id: Option<String>,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "create_conversation",
-        json!({ "title": title, "subjectId": subject_id }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn delete_conversation(
-    state: State<'_, Arc<AppState>>,
-    id: String,
-) -> Result<Value, ApiError> {
-    dispatch_command(&state, "delete_conversation", json!({ "id": id })).await
-}
-
-#[tauri::command]
-pub async fn list_messages(
-    state: State<'_, Arc<AppState>>,
-    conversation_id: String,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "list_messages",
-        json!({ "conversationId": conversation_id }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn upload_attachment(
-    state: State<'_, Arc<AppState>>,
-    conversation_id: Option<String>,
-    filename: String,
-    mime_type: String,
-    data_base64: String,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "upload_attachment",
-        json!({
-            "conversationId": conversation_id,
-            "filename": filename,
-            "mimeType": mime_type,
-            "dataBase64": data_base64,
-        }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn open_attachment_showing(
-    state: State<'_, Arc<AppState>>,
-    attachment_id: String,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "open_attachment_showing",
-        json!({ "attachmentId": attachment_id }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn telemetry_record_explainer(
-    state: State<'_, Arc<AppState>>,
-    explainer_kind: String,
-    render_ms: Option<f64>,
-    kit_fault_kind: Option<String>,
-    locale: Option<String>,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "telemetry_record_explainer",
-        json!({
-            "explainerKind": explainer_kind,
-            "renderMs": render_ms,
-            "kitFaultKind": kit_fault_kind,
-            "locale": locale,
-        }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn telemetry_report_frontend_error(
-    state: State<'_, Arc<AppState>>,
-    category: Option<String>,
-    summary: String,
-    stack_frame: Option<String>,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "telemetry_report_frontend_error",
-        json!({ "category": category, "summary": summary, "stackFrame": stack_frame }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn ingest_airdrop_file(
-    state: State<'_, Arc<AppState>>,
-    path: String,
-    conversation_id: Option<String>,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "ingest_airdrop_file",
-        json!({ "path": path, "conversationId": conversation_id }),
-    )
-    .await
 }
 
 /// Builds (or reuses) the Didactum installer image and opens the AirDrop sheet for it.
-#[tauri::command]
-pub async fn share_app_via_airdrop(
-    app: tauri::AppHandle,
-    state: State<'_, Arc<AppState>>,
+async fn share_app_via_airdrop_native(
+    app: &tauri::AppHandle,
+    state: &Arc<AppState>,
 ) -> Result<Value, ApiError> {
     #[cfg(target_os = "macos")]
     {
@@ -5372,341 +4802,8 @@ pub async fn share_app_via_airdrop(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = app;
-        dispatch_command(&state, "share_app_via_airdrop", json!({})).await
+        dispatch_command(state, "share_app_via_airdrop", json!({})).await
     }
-}
-
-#[tauri::command]
-#[allow(clippy::too_many_arguments)]
-pub async fn send_chat_message(
-    state: State<'_, Arc<AppState>>,
-    conversation_id: String,
-    content: String,
-    attachment_ids: Option<Vec<String>>,
-    active_explainer_id: Option<String>,
-    cast_deck_mode: Option<bool>,
-    diagnostic: Option<String>,
-    stage_focus: Option<String>,
-    source_page: Option<Value>,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "send_chat_message",
-        json!({
-            "conversationId": conversation_id,
-            "content": content,
-            "attachmentIds": attachment_ids,
-            "activeExplainerId": active_explainer_id,
-            "castDeckMode": cast_deck_mode,
-            "diagnostic": diagnostic,
-            "stageFocus": stage_focus,
-            "sourcePage": source_page,
-        }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn stop_chat_generation(
-    state: State<'_, Arc<AppState>>,
-    conversation_id: String,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "stop_chat_generation",
-        json!({ "conversationId": conversation_id }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn cast_status(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_status", json!({})).await
-}
-
-#[tauri::command]
-pub async fn cast_start(
-    state: State<'_, Arc<AppState>>,
-    port: Option<u16>,
-) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_start", json!({ "port": port })).await
-}
-
-#[tauri::command]
-pub async fn cast_stop(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_stop", json!({})).await
-}
-
-#[tauri::command]
-pub async fn cast_set_sight_enabled(
-    state: State<'_, Arc<AppState>>,
-    enabled: bool,
-    capture_interval_secs: Option<u64>,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "cast_set_sight_enabled",
-        json!({ "enabled": enabled, "captureIntervalSecs": capture_interval_secs }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn cast_latest_frame(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_latest_frame", json!({})).await
-}
-
-#[tauri::command]
-pub async fn cast_list_snapshots(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_list_snapshots", json!({})).await
-}
-
-#[tauri::command]
-pub async fn cast_get_snapshot(
-    state: State<'_, Arc<AppState>>,
-    id: String,
-) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_get_snapshot", json!({ "id": id })).await
-}
-
-#[tauri::command]
-pub async fn cast_capture_now(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_capture_now", json!({})).await
-}
-
-#[tauri::command]
-pub async fn cast_clear_snapshots(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_clear_snapshots", json!({})).await
-}
-
-#[tauri::command]
-pub async fn cast_prepare_deck_context(
-    state: State<'_, Arc<AppState>>,
-    max_count: Option<usize>,
-    instruction: Option<String>,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "cast_prepare_deck_context",
-        json!({ "maxCount": max_count, "instruction": instruction }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn cast_build_deck(
-    state: State<'_, Arc<AppState>>,
-    conversation_id: Option<String>,
-    instruction: Option<String>,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "cast_build_deck",
-        json!({ "conversationId": conversation_id, "instruction": instruction }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn cast_reset_trusted_devices(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_reset_trusted_devices", json!({})).await
-}
-
-#[tauri::command]
-pub async fn cast_set_airplay_policy(
-    state: State<'_, Arc<AppState>>,
-    policy: String,
-) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_set_airplay_policy", json!({ "policy": policy })).await
-}
-
-#[tauri::command]
-pub async fn cast_update_deck_state(
-    state: State<'_, Arc<AppState>>,
-    deck_state: Option<crate::cast::DeckState>,
-    explainer_id: Option<String>,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "cast_update_deck_state",
-        json!({ "deckState": deck_state, "explainerId": explainer_id }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn cast_share_lesson(
-    state: State<'_, Arc<AppState>>,
-    explainer_id: String,
-    version: Option<i64>,
-    deck_state: Option<crate::cast::DeckState>,
-    refresh: Option<bool>,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "cast_share_lesson",
-        json!({ "explainerId": explainer_id, "version": version, "deckState": deck_state, "refresh": refresh }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn cast_unshare_lesson(
-    state: State<'_, Arc<AppState>>,
-    explainer_id: String,
-) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_unshare_lesson", json!({ "explainerId": explainer_id })).await
-}
-
-#[tauri::command]
-pub async fn cast_sight_status(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_sight_status", json!({})).await
-}
-
-#[tauri::command]
-pub async fn cast_sight_pause(
-    state: State<'_, Arc<AppState>>,
-    paused: bool,
-) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_sight_pause", json!({ "paused": paused })).await
-}
-
-#[tauri::command]
-pub async fn cast_sight_analyze_now(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_sight_analyze_now", json!({})).await
-}
-
-#[tauri::command]
-pub async fn cast_sight_dismiss(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_sight_dismiss", json!({})).await
-}
-
-#[tauri::command]
-pub async fn cast_sight_clear(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_sight_clear", json!({})).await
-}
-
-#[tauri::command]
-pub async fn cast_sight_transcript(
-    state: State<'_, Arc<AppState>>,
-    text: String,
-    source: Option<String>,
-    is_final: Option<bool>,
-    started_at_ms: Option<i64>,
-    ended_at_ms: Option<i64>,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "cast_sight_transcript",
-        json!({
-            "text": text,
-            "source": source,
-            "isFinal": is_final.unwrap_or(true),
-            "startedAtMs": started_at_ms,
-            "endedAtMs": ended_at_ms,
-        }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn cast_speech_status(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_speech_status", json!({})).await
-}
-
-#[tauri::command]
-pub async fn speak_text(
-    state: State<'_, Arc<AppState>>,
-    text: String,
-    lang: Option<String>,
-    rate: Option<f64>,
-) -> Result<Value, ApiError> {
-    dispatch_command(&state, "speak_text", json!({ "text": text, "lang": lang, "rate": rate })).await
-}
-
-#[tauri::command]
-pub async fn speak_stop(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "speak_stop", json!({})).await
-}
-
-#[tauri::command]
-pub async fn voice_dictation_start(
-    state: State<'_, Arc<AppState>>,
-    lang: Option<String>,
-) -> Result<Value, ApiError> {
-    dispatch_command(&state, "voice_dictation_start", json!({ "lang": lang })).await
-}
-
-#[tauri::command]
-pub async fn voice_dictation_stop(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "voice_dictation_stop", json!({})).await
-}
-
-#[tauri::command]
-pub async fn voice_dictation_poll(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "voice_dictation_poll", json!({})).await
-}
-
-#[tauri::command]
-pub async fn cast_discover_peers(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_discover_peers", json!({})).await
-}
-
-#[tauri::command]
-pub async fn cast_send_status(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_send_status", json!({})).await
-}
-
-#[tauri::command]
-pub async fn cast_send_start(
-    state: State<'_, Arc<AppState>>,
-    url: String,
-    target_name: Option<String>,
-    pin: Option<String>,
-    source: Option<String>,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "cast_send_start",
-        json!({
-            "url": url,
-            "targetName": target_name,
-            "pin": pin,
-            "source": source,
-        }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn cast_send_stop(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "cast_send_stop", json!({})).await
-}
-
-#[tauri::command]
-pub async fn open_privacy_settings(
-    state: State<'_, Arc<AppState>>,
-    pane: Option<String>,
-) -> Result<Value, ApiError> {
-    dispatch_command(&state, "open_privacy_settings", json!({ "pane": pane })).await
-}
-
-#[tauri::command]
-pub async fn phone_drop_start(
-    state: State<'_, Arc<AppState>>,
-    conversation_id: Option<String>,
-) -> Result<Value, ApiError> {
-    dispatch_command(
-        &state,
-        "phone_drop_start",
-        json!({ "conversationId": conversation_id }),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn phone_drop_stop(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
-    dispatch_command(&state, "phone_drop_stop", json!({})).await
 }
 
 #[cfg(test)]
@@ -5786,5 +4883,102 @@ mod tests {
         );
         assert!(!fallback_images);
         assert_eq!(fallback, vec!["Slide one", "Slide two"]);
+    }
+
+    #[tokio::test]
+    async fn attachment_gates_keep_waiters_and_text_only_model_or_cli_skips_recovery() {
+        let dir = std::env::temp_dir().join(format!(
+            "didactum-cmd-att-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let state = Arc::new(
+            AppState::init(crate::state::AppStateConfig {
+                data_dir: dir.clone(),
+                extra_app_origins: Vec::new(),
+                external_omlx_url: Some("http://127.0.0.1:9".to_string()),
+                external_omlx_api_key: None,
+                omlx_binary_override: None,
+            })
+            .await
+            .expect("init state"),
+        );
+
+        // 1. AttachmentGateCleanup must keep the gate entry alive while a second waiter holds it.
+        let first = AttachmentGateCleanup::acquire(&state, "att-race");
+        let second = AttachmentGateCleanup::acquire(&state, "att-race");
+        assert!(Arc::ptr_eq(&first.gate, &second.gate));
+        drop(first);
+        {
+            let gates = state.attachment_gates.lock().unwrap();
+            let current = gates.get("att-race").expect("gate kept for second waiter");
+            assert!(Arc::ptr_eq(current, &second.gate));
+        }
+        drop(second);
+        assert!(state.attachment_gates.lock().unwrap().is_empty());
+
+        // 2. Active model and CLI vision capability propagation.
+        let cli_backend = EngineBackend::Cli(CliTurnConfig {
+            provider: CliProvider::Agy,
+            model: "text-cli-test-model".to_string(),
+            effort: "low".to_string(),
+            binary_path: None,
+            available_raw_ids: Vec::new(),
+        });
+        assert!(backend_supports_vision(&cli_backend));
+        tutor::mark_text_only_endpoint(crate::agy::PROVIDER_AGY, "text-cli-test-model");
+        assert!(!backend_supports_vision(&cli_backend));
+
+        // 3. Text-only turn bypasses blob reads / Vision regeneration when extracted_text is stored,
+        //    while multi-attachment recovery runs with bounded concurrency and preserves order.
+        let blobs = state.blobs();
+        let mut records = Vec::new();
+        for idx in 0..5 {
+            let blob_id = uuid::Uuid::new_v4().to_string();
+            let filename = format!("note-{idx}.txt");
+            blobs
+                .write_attachment(&blob_id, &filename, format!("body-{idx}").as_bytes())
+                .expect("write text");
+            persist_vision_uris(
+                &blobs,
+                &blob_id,
+                &[format!("data:image/jpeg;base64,{}", "AAAA")],
+            );
+            records.push(protocol::AttachmentRecord {
+                id: format!("id-{idx}"),
+                conversation_id: None,
+                message_id: None,
+                filename: format!("img-{idx}.png"),
+                mime_type: "image/png".to_string(),
+                byte_size: 42,
+                sha256: "00".repeat(32),
+                // Deliberately missing raw png on disk: text-only bypass and sidecar recovery
+                // must both succeed without reading/reprocessing the raw image blob.
+                storage_path: format!("attachments/{blob_id}/missing-{idx}.png"),
+                extracted_text: Some(format!("OCR text {idx}")),
+                page_count: None,
+                source_app: None,
+                created_at: 1,
+            });
+        }
+        let text_only_out = build_processed_attachments(&state, &blobs, &records, false).await;
+        assert_eq!(text_only_out.len(), 5);
+        for (idx, att) in text_only_out.iter().enumerate() {
+            assert_eq!(att.filename, format!("img-{idx}.png"));
+            assert_eq!(att.extracted_text.as_deref(), Some(format!("OCR text {idx}").as_str()));
+            assert!(att.image_data_uris.is_empty());
+        }
+
+        let vision_out = build_processed_attachments(&state, &blobs, &records, true).await;
+        assert_eq!(vision_out.len(), 5);
+        for (idx, att) in vision_out.iter().enumerate() {
+            assert_eq!(att.filename, format!("img-{idx}.png"));
+            assert_eq!(att.image_data_uris, vec!["data:image/jpeg;base64,AAAA"]);
+        }
+        assert!(state.attachment_gates.lock().unwrap().is_empty());
+
+        tutor::clear_text_only_endpoints();
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
