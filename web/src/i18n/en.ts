@@ -790,6 +790,20 @@ export const en = {
   'airdrop.truncated': 'Selection truncated to {kept} of {total} characters.',
   'service.askPrompt': 'Guide me through this passage step by step. Ask me a question or give a hint without giving away the answer.',
   'service.askFromAppPrompt': 'Guide me through this passage from {app} step by step. Ask me a question or give a hint without giving away the answer.',
+  'syllabus.targetDate': 'Exam target date',
+  'syllabus.targetDateClear': 'Clear',
+  'syllabus.targetDateSaved': 'Exam target set for {date}.',
+  'syllabus.targetDateCleared': 'Exam target date cleared.',
+  'exam.countdown.one': 'Exam in {n} day',
+  'exam.countdown.other': 'Exam in {n} days',
+  'exam.today': 'Exam today',
+  'exam.passed': 'Exam date passed',
+  'exam.readiness': '{value}% ready',
+  'exam.sprintOpen': 'Pre-Exam Sprint · {n}',
+  'exam.sprintTitle': 'Pre-Exam Sprint',
+  'exam.pulledForward': 'Pulled ahead for exam',
+  'exam.sprintDone': 'Sprint complete',
+  'exam.sprintStart': 'Start Pre-Exam Sprint',
 } as const;
 
 export type MessageKey = keyof typeof en;

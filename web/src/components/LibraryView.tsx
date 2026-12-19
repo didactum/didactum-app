@@ -2,8 +2,26 @@ import { useEffect, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
 import { type MessageKey, t, tn } from '../i18n';
 import { coverageKey, useSyllabusCoverage } from '../lib/coverage';
-import { isFading, kindLabel, type LibrarySort, percent, relativeTime, searchQuery, sortExplainers } from '../lib/format';
-import type { AttachmentRecord, ExplainerDetail, ExplainerSummary, Misconception, PracticeItem, SearchQuery, Subject } from '../types';
+import {
+  examCountdownText,
+  isFading,
+  kindLabel,
+  type LibrarySort,
+  percent,
+  relativeTime,
+  searchQuery,
+  sortExplainers,
+} from '../lib/format';
+import type {
+  AttachmentRecord,
+  ExplainerDetail,
+  ExplainerSummary,
+  Misconception,
+  PracticeItem,
+  PreExamSprintItem,
+  SearchQuery,
+  Subject,
+} from '../types';
 import { Icon } from './Icons';
 import { type LibraryFilter, subjectColor } from './NavRail';
 import type { ReviewScope } from './ReviewDeck';
@@ -271,9 +289,11 @@ export function LibraryView(props: {
   const [retry, setRetry] = useState(0);
   const [recall, setRecall] = useState<Record<string, number>>({});
   const [practiceItems, setPracticeItems] = useState<PracticeItem[]>([]);
+  const [sprintItems, setSprintItems] = useState<PreExamSprintItem[] | null>(null);
   const [traps, setTraps] = useState<Misconception[]>([]);
   const [pinningId, setPinningId] = useState<string | null>(null);
   const coverage = useSyllabusCoverage(props.revision);
+  const readiness = coverage?.readiness ?? null;
   const fixedKind = KIND_VIEWS.some((k) => k === filter.view);
 
   useEffect(() => {
@@ -320,6 +340,25 @@ export function LibraryView(props: {
   const scopedIds = filter.subjectId || filter.topicId ? new Set((items ?? []).map((x) => x.id)) : null;
   const fadingItems = scopedIds ? practiceItems.filter((x) => scopedIds.has(x.explainerId)) : practiceItems;
   const subject = props.subjects.find((s) => s.id === filter.subjectId);
+  useEffect(() => {
+    if (!readiness) {
+      setSprintItems(null);
+      return;
+    }
+    let stale = false;
+    call<PreExamSprintItem[]>('pre_exam_sprint', {
+      subjectSlug: subject?.slug,
+      topicId: filter.topicId,
+      limit: 500,
+    }).then(
+      (list) => !stale && Array.isArray(list) && setSprintItems(list),
+      () => !stale && setSprintItems(null),
+    );
+    return () => {
+      stale = true;
+    };
+  }, [readiness?.targetDate, subject?.slug, filter.topicId, props.revision]);
+  const sprintCount = sprintItems !== null ? sprintItems.length : (readiness?.sprintCount ?? 0);
   // Weakest: things the student has touched or can be tested on, lowest first.
   const shown = sortExplainers(
     (items ?? []).filter((item) => filter.view !== 'weak' || item.masteryScore < 0.6),
@@ -448,6 +487,32 @@ export function LibraryView(props: {
                     >
                       {t('trap.open', { n: trapCount })}
                     </button>
+                  </>
+                )}
+                {readiness && (
+                  <>
+                    <span class="pulse-sep" aria-hidden="true">·</span>
+                    {props.onSyllabus ? (
+                      <button type="button" class="pulse-link pulse-exam" onClick={props.onSyllabus}>
+                        {examCountdownText(readiness.daysRemaining)} · {t('exam.readiness', { value: readiness.readinessPct })}
+                      </button>
+                    ) : (
+                      <span class="pulse-stat pulse-exam">
+                        {examCountdownText(readiness.daysRemaining)} · {t('exam.readiness', { value: readiness.readinessPct })}
+                      </span>
+                    )}
+                    {sprintCount > 0 && readiness.daysRemaining >= 0 && (
+                      <>
+                        <span class="pulse-sep" aria-hidden="true">·</span>
+                        <button
+                          type="button"
+                          class="pulse-link pulse-sprint"
+                          onClick={() => props.onReview({ subjectSlug: subject?.slug, topicId: filter.topicId, sprint: Date.now() })}
+                        >
+                          {t('exam.sprintOpen', { n: sprintCount })}
+                        </button>
+                      </>
+                    )}
                   </>
                 )}
                 {nextTarget && (

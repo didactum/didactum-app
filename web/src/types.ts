@@ -53,6 +53,7 @@ export interface Syllabus {
   isActive: boolean;
   isBuiltin: boolean;
   createdAt: number;
+  targetDate?: number | null;
   subjects: SyllabusSubject[];
 }
 
@@ -62,8 +63,23 @@ export interface SyllabusSummary {
   isActive: boolean;
   isBuiltin: boolean;
   createdAt: number;
+  targetDate?: number | null;
   subjectCount: number;
   topicCount: number;
+}
+
+export interface ExamReadiness {
+  targetDate: number;
+  daysRemaining: number;
+  readinessPct: number;
+  coveragePct: number;
+  recallPct: number;
+  dueBeforeExam: number;
+  pulledForward: number;
+  sprintCount: number;
+  openTraps: number;
+  uncoveredUnits: number;
+  dailyTarget: number;
 }
 
 export interface CoverageUnit {
@@ -87,6 +103,8 @@ export interface SyllabusCoverage {
   syllabusName: string;
   unitCount: number;
   coveredCount: number;
+  targetDate?: number | null;
+  readiness?: ExamReadiness | null;
   subjects: CoverageSubject[];
 }
 
@@ -157,6 +175,13 @@ export interface Flashcard {
 /** A card in an off-schedule drill; a `missed:` id is a quiz concept with no card to rate. */
 export interface PracticeItem extends Flashcard {
   missed: boolean;
+}
+
+/** A card queued in a Pre-Exam Sprint, pulling forward cards due after the exam target date. */
+export interface PreExamSprintItem extends Flashcard {
+  pulledForward: boolean;
+  retrievability: number;
+  openTraps: number;
 }
 
 /** A recorded wrong belief that is still open. */
