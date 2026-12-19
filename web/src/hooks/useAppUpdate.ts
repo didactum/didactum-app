@@ -6,9 +6,9 @@ import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText, subscribeEvents } from '../api';
 import type { LibraryFilter, SmartView } from '../components/NavRail';
 import { notify } from '../components/ui';
+import { clearCheckpoint, flushCheckpoints, loadCheckpoints, saveCheckpoint, takeRestored } from '../lib/checkpoint';
 import type { AppUpdateReady, AppUpdateStatus, HotUpdateApplied, UpdateChannel } from '../types';
 
-export const HOT_RELOAD_STATE_KEY = 'didactum.hotReloadState';
 export const UPDATE_CHECK_INTERVAL_MS = 15 * 60_000;
 
 export type HotReloadMode = 'studio' | 'review' | 'graph';
@@ -57,6 +57,8 @@ export interface HotReloadSessionState {
   castStageOpen: boolean;
   focus: boolean;
   draft: string;
+  /** Set when the window was reloaded for a live update, as opposed to a crash. */
+  reloaded?: boolean;
   updatedVersion?: string;
 }
 
@@ -71,21 +73,18 @@ function parseFilter(raw: unknown): LibraryFilter {
   return out;
 }
 
-export function saveHotReloadState(state: HotReloadSessionState): void {
-  try {
-    sessionStorage.setItem(HOT_RELOAD_STATE_KEY, JSON.stringify(state));
-  } catch {
-    // Ignore storage quota / privacy mode failures.
-  }
+/** Parks the window state in the session checkpoint, so a reload and a crash share one restore path. */
+export async function saveHotReloadState(state: HotReloadSessionState): Promise<void> {
+  saveCheckpoint('shell', '', state);
+  await flushCheckpoints();
 }
 
-export function consumeHotReloadState(): HotReloadSessionState | null {
+export async function consumeHotReloadState(): Promise<HotReloadSessionState | null> {
   try {
-    const raw = sessionStorage.getItem(HOT_RELOAD_STATE_KEY);
-    if (!raw) return null;
-    sessionStorage.removeItem(HOT_RELOAD_STATE_KEY);
-    const parsed = JSON.parse(raw) as Partial<HotReloadSessionState> | null;
+    await loadCheckpoints();
+    const parsed = takeRestored<Partial<HotReloadSessionState>>('shell');
     if (!parsed || typeof parsed !== 'object') return null;
+    void clearCheckpoint('shell');
     const mode: HotReloadMode =
       typeof parsed.mode === 'string' && VALID_MODES.has(parsed.mode as HotReloadMode)
         ? (parsed.mode as HotReloadMode)
@@ -99,6 +98,7 @@ export function consumeHotReloadState(): HotReloadSessionState | null {
       focus: parsed.focus === true,
       draft: typeof parsed.draft === 'string' ? parsed.draft : '',
     };
+    if (parsed.reloaded === true) state.reloaded = true;
     if (typeof parsed.updatedVersion === 'string' && parsed.updatedVersion.trim().length > 0) {
       state.updatedVersion = parsed.updatedVersion.trim();
     }
@@ -334,7 +334,7 @@ export function useHotUpdateReload(opts: {
     };
   }, [opts.isStreaming]);
 
-  const performReload = useCallback((version?: string) => {
+  const performReload = useCallback(async (version?: string) => {
     const updatedVersion = version ?? pendingVersionRef.current;
     pendingVersionRef.current = undefined;
     const state: HotReloadSessionState = {
@@ -345,11 +345,12 @@ export function useHotUpdateReload(opts: {
       castStageOpen: latest.current.castStageOpen,
       focus: latest.current.focus,
       draft: latest.current.draft,
+      reloaded: true,
     };
     if (typeof updatedVersion === 'string' && updatedVersion.trim().length > 0) {
       state.updatedVersion = updatedVersion.trim();
     }
-    saveHotReloadState(state);
+    await saveHotReloadState(state);
     if (latest.current.reload) latest.current.reload();
     else window.location.reload();
   }, []);

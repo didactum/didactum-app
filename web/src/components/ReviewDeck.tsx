@@ -6,6 +6,7 @@ import { useVoiceInput } from '../hooks/useVoiceInput';
 import { toggleSpeech } from '../lib/speech';
 import { searchQuery } from '../lib/format';
 import { Markdown } from '../lib/markdown';
+import { takeRestored, peekRestored, useCheckpoint } from '../lib/checkpoint';
 import { diffRecall, type RecallWord } from '../lib/recall';
 import type { ExamQuestion, ExamResult, ExplainerSummary, Flashcard, FlashcardRating, FlashcardSnapshot, PracticeItem, TrapQuestion } from '../types';
 import { Icon } from './Icons';
@@ -169,8 +170,49 @@ function parseMasteryPercent(summary: string): number | undefined {
   return Number.isFinite(n) ? Math.max(0, Math.min(1, n / 100)) : undefined;
 }
 
+
+/** The lessons a review covers; every checkpoint of a round carries it so a relaunch reopens the same one. */
+type RoundScope = Pick<ReviewScope, 'subjectSlug' | 'topicId' | 'explainerId'>;
+
+interface RoundCheckpoint {
+  scope: RoundScope;
+  queue: string[];
+  done: number;
+  lapses: number;
+  misses: Record<string, number>;
+  missedCards: Flashcard[];
+  flipped: boolean;
+  hinted: boolean;
+}
+
+interface DraftCheckpoint {
+  scope: RoundScope;
+  id: string;
+  text: string;
+  mode: 'type' | 'teach';
+}
+
+interface QuizCheckpoint {
+  scope: RoundScope;
+  trap?: TrapRound;
+  exam?: Pick<ExamRound, 'questions' | 'at' | 'picks'>;
+}
+
+const roundScope = ({ subjectSlug, topicId, explainerId }: ReviewScope): RoundScope => ({ subjectSlug, topicId, explainerId });
+const sameScope = (a: RoundScope | undefined, b: RoundScope) =>
+  !!a && a.subjectSlug === b.subjectSlug && a.topicId === b.topicId && a.explainerId === b.explainerId;
+
+/** The review the last launch left unfinished, if any. */
+export function restoredReviewScope(): ReviewScope | null {
+  for (const kind of ['review_round', 'recall_draft', 'teachback_draft', 'quiz_progress'] as const) {
+    const saved = peekRestored<{ scope?: RoundScope }>(kind, 'review');
+    if (saved?.scope && typeof saved.scope === 'object') return { ...saved.scope };
+  }
+  return null;
+}
+
 /** The learner's place in a review: held by the app so it outlives the deck's own mount. */
-export function useReviewSession(scope: ReviewScope, enabled = true) {
+export function useReviewSession(scope: ReviewScope, enabled = true, persist = false) {
   const [queue, setQueue] = useState<Flashcard[] | null>(null);
   const [done, setDone] = useState(0);
   const [lapses, setLapses] = useState(0);
@@ -217,9 +259,36 @@ export function useReviewSession(scope: ReviewScope, enabled = true) {
     setTeachBackRound(null);
     if (!enabled) return;
     const { subjectSlug, topicId, explainerId } = scope;
+    const here = roundScope(scope);
+    const round = persist ? takeRestored<RoundCheckpoint>('review_round', 'review') : null;
+    const recall = persist ? takeRestored<DraftCheckpoint>('recall_draft', 'review') : null;
+    const teach = persist ? takeRestored<DraftCheckpoint>('teachback_draft', 'review') : null;
+    const quiz = persist ? takeRestored<QuizCheckpoint>('quiz_progress', 'review') : null;
     call<Flashcard[]>('list_due_flashcards', { subjectSlug, topicId, explainerId, limit: 200 }).then(
-      // A backend that does not narrow by lesson still must not show another lesson's cards.
-      (cards) => !stale && !practiceRef.current && setQueue(explainerId ? cards.filter((c) => c.explainerId === explainerId) : cards),
+      (all) => {
+        if (stale || practiceRef.current) return;
+        // A backend that does not narrow by lesson still must not show another lesson's cards.
+        const cards = explainerId ? all.filter((c) => c.explainerId === explainerId) : all;
+        // Resume only what is still due: a card rated before the kill is already scheduled forward.
+        const byId = new Map(cards.map((c) => [c.id, c]));
+        const left = sameScope(round?.scope, here) ? (round!.queue ?? []).flatMap((id) => byId.get(id) ?? []) : [];
+        if (round && left.length > 0) {
+          setQueue(left);
+          setDone(round.done);
+          setLapses(round.lapses);
+          setMisses(round.misses ?? {});
+          setMissedCards(round.missedCards ?? []);
+          setFlipped(round.flipped === true);
+          setHinted(round.hinted === true);
+        } else setQueue(cards);
+        const front = (round && left.length > 0 ? left : cards)[0];
+        const draft = [recall, teach].find((d) => d && sameScope(d.scope, here) && d.id === front?.id && d.text);
+        if (draft) setDraft({ id: draft.id, text: draft.text, mode: draft.mode === 'teach' ? 'teach' : 'type' });
+        if (sameScope(quiz?.scope, here)) {
+          if (quiz!.trap?.questions?.length) setTrap(quiz!.trap);
+          else if (quiz!.exam?.questions?.length) setExam({ ...NEW_EXAM, ...quiz!.exam });
+        }
+      },
       (reason) => !stale && setError(errorText(reason)),
     );
     return () => {
@@ -249,6 +318,27 @@ export function useReviewSession(scope: ReviewScope, enabled = true) {
       stale = true;
     };
   }, [enabled, scope.exam, scope.subjectSlug, scope.topicId, scope.explainerId, attempt]);
+
+  const inRound = persist && queue !== null && queue.length > 0 && !practice && !trap && !exam;
+  const here = roundScope(scope);
+  useCheckpoint(
+    'review_round',
+    'review',
+    inRound && (done > 0 || missedCards.length > 0)
+      ? { scope: here, queue: queue.map((c) => c.id), done, lapses, misses, missedCards, flipped, hinted }
+      : null,
+  );
+  const typing = persist && draft && draft.text.trim() !== '' ? draft : null;
+  useCheckpoint('recall_draft', 'review', typing && typing.mode !== 'teach' ? { scope: here, ...typing, mode: 'type' } : null);
+  useCheckpoint('teachback_draft', 'review', typing && typing.mode === 'teach' ? { scope: here, ...typing, mode: 'teach' } : null);
+  const quizPlace: QuizCheckpoint | null = !persist
+    ? null
+    : trap && trap.at < trap.questions.length
+      ? { scope: here, trap }
+      : exam?.questions?.length && !exam.result
+        ? { scope: here, exam: { questions: exam.questions, at: exam.at, picks: exam.picks } }
+        : null;
+  useCheckpoint('quiz_progress', 'review', quizPlace);
 
   return {
     queue, setQueue, done, setDone, lapses, setLapses, misses, setMisses, missedCards, setMissedCards,

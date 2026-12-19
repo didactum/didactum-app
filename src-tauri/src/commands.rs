@@ -106,6 +106,19 @@ pub async fn dispatch_command(
         "app_update_set_source" => cmd_app_update_set_source(state, args).await,
         "app_update_set_channel" => cmd_app_update_set_channel(state, args).await,
         "app_update_resume" => Ok(json!({ "conversationId": state.take_resume_conversation() })),
+        "session_checkpoint_save" => {
+            state.db().save_session_checkpoint(
+                req_str(&args, "kind")?,
+                opt_str(&args, "scope").unwrap_or(""),
+                req_str(&args, "payload")?,
+            )?;
+            Ok(Value::Null)
+        }
+        "session_checkpoint_clear" => {
+            state.db().clear_session_checkpoint(req_str(&args, "kind")?, opt_str(&args, "scope").unwrap_or(""))?;
+            Ok(Value::Null)
+        }
+        "session_checkpoint_list" => to_json(state.db().take_session_checkpoints()?),
         "app_hot_boot_ok" => cmd_app_hot_boot_ok(state),
         "app_hot_boot_failed" => cmd_app_hot_boot_failed(state, &args),
 
