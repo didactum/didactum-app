@@ -1,4 +1,5 @@
 pub mod chat;
+pub mod cheatsheet;
 pub mod checkpoint;
 pub mod db;
 pub mod error;
@@ -15,6 +16,10 @@ pub mod taxonomy;
 pub mod telemetry;
 
 pub use chat::{AppendMessageInput, SaveAttachmentInput};
+pub use cheatsheet::{
+    parse_cheatsheet_enrichment, CheatsheetCard, CheatsheetEnrichment, CheatsheetLessonSummary,
+    CheatsheetMisconception, CheatsheetMnemonic, CheatsheetRequest, SynthesizedCheatsheet,
+};
 pub use checkpoint::{SessionCheckpoint, CHECKPOINT_KINDS, MAX_CHECKPOINT_BYTES};
 pub use db::DidactumDb;
 pub use error::DbError;
