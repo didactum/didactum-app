@@ -14,7 +14,7 @@ pub mod syllabus;
 pub mod taxonomy;
 pub mod telemetry;
 
-pub use chat::{AppendMessageInput, SaveAttachmentInput};
+pub use chat::{AppendMessageInput, SaveAttachmentInput, SaveSourceWorkInput};
 pub use checkpoint::{SessionCheckpoint, CHECKPOINT_KINDS, MAX_CHECKPOINT_BYTES};
 pub use db::DidactumDb;
 pub use error::DbError;

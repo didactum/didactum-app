@@ -12,7 +12,7 @@ import { type LiveTurn, type ToolActivity, turnActive, unsavedWork } from '../li
 import { type MessageKey, t, tn, useLocale } from '../i18n';
 import type { AttachmentRecord, ChatMessage, InstallProgress, PhoneDropSession } from '../types';
 import { Icon } from './Icons';
-import { useSourceFocus, useStageFocus } from '../lib/stageFocus';
+import { setPendingSourceInk, takePendingSourceInk, useSourceFocus, useStageFocus } from '../lib/stageFocus';
 import { notify, Progress } from './ui';
 
 interface Starter {
@@ -556,6 +556,9 @@ export function ChatPane(props: {
           activeExplainerId: activeExplainerRef.current?.id ?? fallbackExplainerIdRef.current,
           fromComposer: true,
           sourcePage: sourcePageRef.current,
+          ink: sourcePageRef.current
+            ? takePendingSourceInk(sourcePageRef.current.attachmentId, sourcePageRef.current.page)
+            : undefined,
         });
         setUnlinked(null);
       }, 1000);
@@ -609,6 +612,7 @@ export function ChatPane(props: {
       activeExplainerId: activeExplainer?.id ?? props.fallbackExplainerId,
       fromComposer: true,
       sourcePage,
+      ink: sourcePage ? takePendingSourceInk(sourcePage.attachmentId, sourcePage.page) : undefined,
     });
     setUnlinked(null);
   };
@@ -817,6 +821,7 @@ export function ChatPane(props: {
                 aria-label={t('chat.unlink', { title: source.filename })}
                 title={t('chat.unlink', { title: source.filename })}
                 onClick={() => {
+                  if (sourcePage) setPendingSourceInk(sourcePage.attachmentId, sourcePage.page, undefined);
                   setUnlinked(sourceKey);
                   input.current?.focus();
                 }}

@@ -3,7 +3,7 @@ use std::time::Instant;
 use db::{
     export_standalone_html, extract_plain_text, parse_search_query, AppendMessageInput,
     CreateExplainerInput, DbError, DidactumDb, MasteryBand, NewFlashcard, OrganizeExplainerInput,
-    SaveAttachmentInput, ExportAppearance, ExportAssets, EASE_FLOOR,
+    SaveAttachmentInput, SaveSourceWorkInput, ExportAppearance, ExportAssets, EASE_FLOOR,
 };
 use protocol::locale::resolve_locale;
 use protocol::types::{
@@ -898,4 +898,111 @@ fn rate_flashcard_snapshot_and_transactional_undo_restore_exact_state() {
         db.undo_flashcard_rating(&bad),
         Err(DbError::InvalidInput(_))
     ));
+}
+
+#[test]
+fn source_work_persists_notes_ink_view_state_and_bidirectional_lesson_links() {
+    let db = DidactumDb::open_in_memory().expect("in-memory db");
+    let att = db
+        .save_attachment(SaveAttachmentInput {
+            conversation_id: None,
+            message_id: None,
+            filename: "worksheet.pdf".to_string(),
+            mime_type: "application/pdf".to_string(),
+            byte_size: 128,
+            sha256: "a".repeat(64),
+            storage_path: "attachments/b1/worksheet.pdf".to_string(),
+            extracted_text: Some("Page 1".to_string()),
+            page_count: Some(3),
+            source_app: None,
+        })
+        .expect("save attachment");
+
+    let initial = db.get_source_work(&att.id).expect("initial work");
+    assert_eq!(initial.last_page, 1);
+    assert!((initial.zoom - 1.0).abs() < 1e-9);
+    assert!(!initial.has_view_state);
+    assert!(initial.pages.is_empty());
+    assert!(initial.lessons.is_empty());
+
+    let saved = db
+        .save_source_work(SaveSourceWorkInput {
+            attachment_id: att.id.clone(),
+            last_page: Some(2),
+            zoom: Some(1.3),
+            page: Some(2),
+            notes: Some("x = 4".to_string()),
+            ink_strokes: Some(vec![vec![[10.0, 20.0], [30.0, 40.0]]]),
+        })
+        .expect("save page 2 work");
+    assert_eq!(saved.last_page, 2);
+    assert!((saved.zoom - 1.3).abs() < 1e-9);
+    assert!(saved.has_view_state);
+    assert_eq!(saved.pages.len(), 1);
+    assert_eq!(saved.pages[0].page, 2);
+    assert_eq!(saved.pages[0].notes, "x = 4");
+    assert_eq!(saved.pages[0].ink_strokes, vec![vec![[10.0, 20.0], [30.0, 40.0]]]);
+
+    // Updating only notes preserves existing ink strokes on that page, and vice versa.
+    let updated_notes = db
+        .save_source_work(SaveSourceWorkInput {
+            attachment_id: att.id.clone(),
+            page: Some(2),
+            notes: Some("x = 5".to_string()),
+            ..Default::default()
+        })
+        .expect("update notes");
+    assert_eq!(updated_notes.pages[0].notes, "x = 5");
+    assert_eq!(
+        updated_notes.pages[0].ink_strokes,
+        vec![vec![[10.0, 20.0], [30.0, 40.0]]]
+    );
+    assert_eq!(updated_notes.last_page, 2);
+    assert!((updated_notes.zoom - 1.3).abs() < 1e-9);
+
+    // Clearing both notes and ink removes the empty page row cleanly.
+    let cleared = db
+        .save_source_work(SaveSourceWorkInput {
+            attachment_id: att.id.clone(),
+            page: Some(2),
+            notes: Some(String::new()),
+            ink_strokes: Some(Vec::new()),
+            ..Default::default()
+        })
+        .expect("clear page 2");
+    assert!(cleared.pages.is_empty());
+
+    // Bidirectional links between a source page and derived lessons.
+    let exp = db
+        .create_explainer(CreateExplainerInput {
+            title: "Quadratic Equations".to_string(),
+            kind: ExplainerKind::Lesson,
+            html_body: "<p>Solve x^2 = 16</p>".to_string(),
+            ..Default::default()
+        })
+        .expect("create explainer");
+
+    db.link_source_explainer(&att.id, 2, &exp.summary.id)
+        .expect("link source to lesson");
+    // Idempotent duplicate link does not fail or duplicate.
+    db.link_source_explainer(&att.id, 2, &exp.summary.id)
+        .expect("link idempotent");
+
+    let work = db.get_source_work(&att.id).expect("work with lesson");
+    assert_eq!(work.lessons.len(), 1);
+    assert_eq!(work.lessons[0].page, 2);
+    assert_eq!(work.lessons[0].explainer_id, exp.summary.id);
+    assert_eq!(work.lessons[0].explainer_title, "Quadratic Equations");
+
+    let sources = db
+        .list_explainer_sources(&exp.summary.id)
+        .expect("list explainer sources");
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].attachment_id, att.id);
+    assert_eq!(sources[0].filename, "worksheet.pdf");
+    assert_eq!(sources[0].page, 2);
+
+    // Deleting the explainer cascades the link cleanly.
+    db.delete_explainer(&exp.summary.id).expect("delete explainer");
+    assert!(db.get_source_work(&att.id).unwrap().lessons.is_empty());
 }

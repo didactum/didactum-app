@@ -259,3 +259,110 @@ async fn an_image_is_studied_and_cast_whatever_its_container() {
     drop(state);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// 1x1 transparent PNG data URI for testing ink attachments.
+const TINY_PNG_DATA_URI: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+
+#[tokio::test]
+async fn source_work_is_profile_scoped_attaches_ink_and_links_bidirectionally() {
+    let (url, mut asked) = omlx().await;
+    let dir = std::env::temp_dir().join(format!("didactum-source-work-{}", uuid::Uuid::new_v4().simple()));
+    let state = Arc::new(
+        AppState::init(AppStateConfig {
+            data_dir: dir.clone(),
+            extra_app_origins: Vec::new(),
+            external_omlx_url: Some(url),
+            external_omlx_api_key: None,
+            omlx_binary_override: None,
+        })
+        .await
+        .unwrap(),
+    );
+    let run = |cmd: &'static str, args: Value| {
+        let state = Arc::clone(&state);
+        async move { dispatch_command(&state, cmd, args).await.unwrap() }
+    };
+    run("update_settings", json!({ "activeModel": "mock" })).await;
+
+    let sheet: String = (1..=130).map(|n| format!("problem-{n:03}\n")).collect();
+    let record = run(
+        "upload_attachment",
+        json!({
+            "filename": "calculus.txt",
+            "mimeType": "text/plain",
+            "dataBase64": base64::engine::general_purpose::STANDARD.encode(sheet),
+        }),
+    )
+    .await;
+    let att_id = record["id"].as_str().unwrap().to_string();
+
+    // Save per-profile notes, ink strokes, lastPage, and zoom.
+    let saved = run(
+        "save_source_work",
+        json!({
+            "attachmentId": att_id,
+            "lastPage": 2,
+            "zoom": 1.3,
+            "page": 2,
+            "notes": "u = x^2",
+            "inkStrokes": [[[10, 12], [24, 30]]],
+        }),
+    )
+    .await;
+    assert_eq!(saved["lastPage"], 2);
+    assert_eq!(saved["zoom"], 1.3);
+    assert_eq!(saved["pages"][0]["notes"], "u = x^2");
+
+    // Reopening the attachment returns the persisted work.
+    let shown = run("open_attachment_showing", json!({ "attachmentId": att_id })).await;
+    assert_eq!(shown["work"]["lastPage"], 2);
+    assert_eq!(shown["work"]["pages"][0]["inkStrokes"][0][1], json!([24.0, 30.0]));
+
+    // Switching to another learner profile isolates source work and attachments completely.
+    let p2 = run("profiles_create", json!({ "name": "Leo", "color": "#22c55e" })).await;
+    let p2_id = p2["profile"]["id"].as_str().unwrap().to_string();
+    run("profiles_switch", json!({ "id": p2_id })).await;
+    assert!(dispatch_command(&state, "get_source_work", json!({ "attachmentId": att_id })).await.is_err());
+
+    // Switching back restores Profile 1's source work intact.
+    run("profiles_switch", json!({ "id": "default" })).await;
+    let back = run("get_source_work", json!({ "attachmentId": att_id })).await;
+    assert_eq!(back["pages"][0]["notes"], "u = x^2");
+
+    // Sending Check my step attaches ink alongside sourcePage.
+    let conversation = run("create_conversation", json!({})).await;
+    run(
+        "send_chat_message",
+        json!({
+            "conversationId": conversation["id"],
+            "content": "Check my step on page 2.",
+            "sourcePage": { "attachmentId": att_id, "page": 2 },
+            "ink": TINY_PNG_DATA_URI,
+        }),
+    )
+    .await;
+    let request = tokio::time::timeout(Duration::from_secs(10), asked.recv()).await.unwrap().unwrap();
+    assert!(request.contains("problem-061"), "page in view must reach tutor");
+    assert!(request.contains(TINY_PNG_DATA_URI), "ink image must reach vision tutor alongside sourcePage");
+
+    // Drafting flashcards or linking an explainer creates bidirectional links.
+    let drafted = run(
+        "draft_flashcards_from_attachment",
+        json!({ "attachmentId": att_id, "page": 2 }),
+    )
+    .await;
+    let explainer_id = drafted["explainerId"].as_str().unwrap();
+
+    let work = run("get_source_work", json!({ "attachmentId": att_id })).await;
+    assert_eq!(work["lessons"].as_array().unwrap().len(), 1);
+    assert_eq!(work["lessons"][0]["explainerId"], explainer_id);
+    assert_eq!(work["lessons"][0]["page"], 2);
+
+    let showing = run("open_explainer_showing", json!({ "idOrSlug": explainer_id })).await;
+    assert_eq!(showing["sources"].as_array().unwrap().len(), 1);
+    assert_eq!(showing["sources"][0]["attachmentId"], att_id);
+    assert_eq!(showing["sources"][0]["page"], 2);
+
+    state.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}

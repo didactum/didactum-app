@@ -193,6 +193,10 @@ pub async fn dispatch_command(
         "purge_conversation" => cmd_purge_conversation(state, args),
         "list_messages" => cmd_list_messages(state, args),
         "list_attachments" => cmd_list_attachments(state, args),
+        "get_source_work" => cmd_get_source_work(state, args),
+        "save_source_work" => cmd_save_source_work(state, args),
+        "link_source_explainer" => cmd_link_source_explainer(state, args),
+        "list_explainer_sources" => cmd_list_explainer_sources(state, args),
         "list_pending_arrivals" => cmd_list_pending_arrivals(state),
         "draft_flashcards_from_attachment" => cmd_draft_flashcards_from_attachment(state, args),
         "upload_attachment" => cmd_upload_attachment(state, args).await,
@@ -2175,11 +2179,16 @@ fn cmd_open_explainer_showing(state: &Arc<AppState>, args: Value) -> Result<Valu
         "{}/s/{}/v/{}/",
         state.content_origin, showing.token, showing.version
     );
+    let sources = state
+        .db()
+        .list_explainer_sources(&detail.summary.id)
+        .unwrap_or_default();
 
     Ok(json!({
         "token": showing.token,
         "url": url,
         "explainer": detail,
+        "sources": sources,
     }))
 }
 
@@ -2891,6 +2900,76 @@ fn cmd_list_attachments(state: &Arc<AppState>, args: Value) -> Result<Value, Api
     to_json(list)
 }
 
+fn cmd_get_source_work(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let attachment_id = req_str(&args, "attachmentId")?;
+    let work = state.db().get_source_work(attachment_id)?;
+    to_json(work)
+}
+
+fn cmd_save_source_work(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let attachment_id = req_str(&args, "attachmentId")?.to_string();
+    let last_page = match args.get("lastPage").filter(|v| !v.is_null()) {
+        Some(v) => Some(
+            v.as_i64()
+                .ok_or_else(|| ApiError::bad_request("lastPage must be an integer"))?,
+        ),
+        None => None,
+    };
+    let zoom = match args.get("zoom").filter(|v| !v.is_null()) {
+        Some(v) => Some(
+            v.as_f64()
+                .ok_or_else(|| ApiError::bad_request("zoom must be a number"))?,
+        ),
+        None => None,
+    };
+    let page = match args.get("page").filter(|v| !v.is_null()) {
+        Some(v) => Some(
+            v.as_i64()
+                .ok_or_else(|| ApiError::bad_request("page must be an integer"))?,
+        ),
+        None => None,
+    };
+    let notes = args
+        .get("notes")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let ink_strokes = match args.get("inkStrokes").filter(|v| !v.is_null()) {
+        Some(v) => Some(
+            serde_json::from_value::<Vec<Vec<[f64; 2]>>>(v.clone())
+                .map_err(|e| ApiError::bad_request(format!("invalid inkStrokes: {e}")))?,
+        ),
+        None => None,
+    };
+    let work = state.db().save_source_work(db::SaveSourceWorkInput {
+        attachment_id,
+        last_page,
+        zoom,
+        page,
+        notes,
+        ink_strokes,
+    })?;
+    to_json(work)
+}
+
+fn cmd_link_source_explainer(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let attachment_id = req_str(&args, "attachmentId")?;
+    let explainer_id = req_str(&args, "explainerId")?;
+    let page = args
+        .get("page")
+        .and_then(Value::as_i64)
+        .unwrap_or(1);
+    let link = state
+        .db()
+        .link_source_explainer(attachment_id, page, explainer_id)?;
+    to_json(link)
+}
+
+fn cmd_list_explainer_sources(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let explainer_id = req_str(&args, "explainerId")?;
+    let sources = state.db().list_explainer_sources(explainer_id)?;
+    to_json(sources)
+}
+
 /// Builds an offline flashcard deck + SM-2 cards directly from a stored source attachment.
 /// Requires zero network access so macOS Services flashcards work completely offline.
 fn cmd_draft_flashcards_from_attachment(
@@ -2975,6 +3054,8 @@ fn cmd_draft_flashcards_from_attachment(
         })
         .collect();
     let inserted = db.add_flashcards(&detail.summary.id, new_cards)?;
+    let page = args.get("page").and_then(Value::as_i64).unwrap_or(1).max(1);
+    let _ = db.link_source_explainer(attachment_id, page, &detail.summary.id);
 
     state.emit(AppEvent::library_changed(
         Some(detail.summary.id.clone()),
@@ -3163,6 +3244,7 @@ async fn cmd_open_attachment_showing(
     let shown = state.showings.issue_attachment(&blob_id, filename, pages);
     let page_image_base =
         images.then(|| format!("{}/a/{}/p/", state.content_origin, shown.token));
+    let work = state.db().get_source_work(&record.id)?;
     Ok(json!({
         "attachment": record,
         "kind": match kind {
@@ -3173,6 +3255,7 @@ async fn cmd_open_attachment_showing(
         },
         "pages": shown.pages.as_ref(),
         "pageImageBase": page_image_base,
+        "work": work,
     }))
 }
 
@@ -3318,6 +3401,42 @@ async fn source_page_attachment(
         extracted_text: (!text.trim().is_empty()).then_some(text),
         page_count: None,
         image_data_uris,
+        normalized_bytes: None,
+    })
+}
+
+const MAX_INK_DATA_URI_BYTES: usize = 512 * 1024;
+
+/// Freehand ink working drawn on the SourceWorkbench scratchpad, attached alongside `sourcePage`.
+fn source_ink_attachment(
+    uri: &str,
+    source: Option<&Value>,
+    supports_vision: bool,
+) -> Result<ProcessedAttachment, ApiError> {
+    if uri.len() > MAX_INK_DATA_URI_BYTES || !tutor::media::is_valid_image_data_uri(uri) {
+        return Err(ApiError::bad_request("invalid ink image data URI"));
+    }
+    let page = source
+        .and_then(|s| s.get("page"))
+        .and_then(Value::as_u64)
+        .filter(|p| *p > 0);
+    let filename = match page {
+        Some(n) => format!("Handwritten ink working (page {n}, open on screen).png"),
+        None => "Handwritten ink working.png".to_string(),
+    };
+    Ok(ProcessedAttachment {
+        filename,
+        mime_type: "image/png".to_string(),
+        kind: AttachmentKind::Image,
+        sha256: String::new(),
+        byte_size: uri.len(),
+        extracted_text: Some("[Learner's handwritten scratchpad working attached]".to_string()),
+        page_count: None,
+        image_data_uris: if supports_vision {
+            vec![uri.to_string()]
+        } else {
+            Vec::new()
+        },
         normalized_bytes: None,
     })
 }
@@ -3639,6 +3758,39 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         processed_attachments
             .extend(source_page_attachment(state, source, supports_vision).await);
     }
+    let ink_uri = args
+        .get("ink")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            args.get("sourcePage")
+                .and_then(|s| s.get("ink"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(uri) = ink_uri {
+        processed_attachments.push(source_ink_attachment(
+            uri,
+            args.get("sourcePage").filter(|v| !v.is_null()),
+            supports_vision,
+        )?);
+    }
+    let mut source_refs: Vec<(String, i64)> = Vec::new();
+    if let Some(source) = args.get("sourcePage").filter(|v| !v.is_null()) {
+        if let (Some(att_id), Some(page)) = (
+            source.get("attachmentId").and_then(Value::as_str),
+            source.get("page").and_then(Value::as_i64),
+        ) {
+            if !att_id.trim().is_empty() && page >= 1 {
+                source_refs.push((att_id.trim().to_string(), page));
+            }
+        }
+    }
+    for att in &user_message.attachments {
+        if !source_refs.iter().any(|(id, _)| id == &att.id) {
+            source_refs.push((att.id.clone(), 1));
+        }
+    }
     if let Some(note) = diagnostic_note(opt_str(&args, "diagnostic")) {
         turn_user_text = format!("{note}\n\n{turn_user_text}");
     }
@@ -3710,7 +3862,8 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                 model,
             } => {
                 let host = AppTutorHost::for_profile(Arc::clone(&bg_state), profile)
-                    .for_model(model.clone(), thinking_enabled);
+                    .for_model(model.clone(), thinking_enabled)
+                    .with_sources(source_refs);
                 let client_cfg = InklingClientConfig::new(base_url, api_key, model)
                     .with_affinity_key(format!("didactum-{bg_conv_id}"))
                     .with_thinking(thinking_enabled);
@@ -3739,7 +3892,8 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                     CliProvider::Claude => format!("claude:{model}"),
                 };
                 let host = AppTutorHost::for_profile(Arc::clone(&bg_state), profile)
-                    .for_model(host_model, effort != "low");
+                    .for_model(host_model, effort != "low")
+                    .with_sources(source_refs);
                 let cancel_for_cli = cancel.clone();
                 let telemetry_state = Arc::clone(&bg_state);
                 tutor::run_external_turn_multimodal(
