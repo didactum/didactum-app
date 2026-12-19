@@ -63,10 +63,27 @@ export interface SourceFocus extends SourcePage {
 
 let source: SourceFocus | null = null;
 const sourceListeners = new Set<() => void>();
+let pendingSourceInk: { attachmentId: string; page: number; dataUri: string } | null = null;
 
 export function setSourceFocus(next: SourceFocus | null): void {
   source = next;
+  if (!next || (pendingSourceInk && (pendingSourceInk.attachmentId !== next.attachmentId || pendingSourceInk.page !== next.page))) {
+    pendingSourceInk = null;
+  }
   for (const listener of sourceListeners) listener();
+}
+
+export function setPendingSourceInk(attachmentId: string, page: number, dataUri: string | undefined): void {
+  pendingSourceInk = dataUri ? { attachmentId, page, dataUri } : null;
+}
+
+export function takePendingSourceInk(attachmentId: string, page: number): string | undefined {
+  if (!pendingSourceInk || pendingSourceInk.attachmentId !== attachmentId || pendingSourceInk.page !== page) {
+    return undefined;
+  }
+  const { dataUri } = pendingSourceInk;
+  pendingSourceInk = null;
+  return dataUri;
 }
 
 export function useSourceFocus(): SourceFocus | null {

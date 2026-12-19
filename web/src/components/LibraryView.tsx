@@ -351,6 +351,7 @@ export function LibraryView(props: {
   const coverage = useSyllabusCoverage(props.revision);
   const fixedKind = KIND_VIEWS.some((k) => k === filter.view);
   const isTrash = filter.view === 'trash';
+  const isSourcesView = filter.view === 'sources';
 
   useEffect(() => {
     setSort(filter.view === 'weak' ? 'mastery' : 'recent');
@@ -405,7 +406,6 @@ export function LibraryView(props: {
   const scopedIds = filter.subjectId || filter.topicId ? new Set((items ?? []).map((x) => x.id)) : null;
   const fadingItems = scopedIds ? practiceItems.filter((x) => scopedIds.has(x.explainerId)) : practiceItems;
   const subject = props.subjects.find((s) => s.id === filter.subjectId);
-  // Weakest: things the student has touched or can be tested on, lowest first.
   const shown = isTrash
     ? []
     : sortExplainers(
@@ -531,69 +531,77 @@ export function LibraryView(props: {
         <div class="library-title">
           <div class="library-heading">
             <h1>{titleFor(filter, props.subjects)}</h1>
-            {shown.length > 0 && (
-              <p class="study-pulse">
-                {due > 0 ? (
-                  <button
-                    type="button"
-                    class="pulse-link pulse-due"
-                    onClick={() => props.onReview({ subjectSlug: subject?.slug, topicId: filter.topicId })}
-                  >
-                    {t('library.pulseDue', { n: due })}
-                  </button>
-                ) : (
-                  <span class="pulse-stat">{t('library.pulseDue', { n: due })}</span>
-                )}
-                <span class="pulse-sep" aria-hidden="true">·</span>
-                {filter.view !== 'weak' ? (
-                  <button type="button" class="pulse-link pulse-weak" onClick={() => props.onFilter({ view: 'weak', subjectId: filter.subjectId, topicId: filter.topicId })}>
-                    {t('library.pulseMastery', { value: avgMastery })}
-                  </button>
-                ) : (
-                  <span class="pulse-stat">{t('library.pulseMastery', { value: avgMastery })}</span>
-                )}
-                {showCoverage && (
-                  <>
-                    <span class="pulse-sep" aria-hidden="true">·</span>
-                    {props.onSyllabus ? (
-                      <button type="button" class="pulse-link pulse-coverage" onClick={props.onSyllabus}>
-                        {coverageText}
+            {isSourcesView ? (
+              sources.length > 0 && (
+                <p class="study-pulse">
+                  <span class="pulse-stat">{tn('library.sourcesCount', sources.length)}</span>
+                </p>
+              )
+            ) : (
+              shown.length > 0 && (
+                <p class="study-pulse">
+                  {due > 0 ? (
+                    <button
+                      type="button"
+                      class="pulse-link pulse-due"
+                      onClick={() => props.onReview({ subjectSlug: subject?.slug, topicId: filter.topicId })}
+                    >
+                      {t('library.pulseDue', { n: due })}
+                    </button>
+                  ) : (
+                    <span class="pulse-stat">{t('library.pulseDue', { n: due })}</span>
+                  )}
+                  <span class="pulse-sep" aria-hidden="true">·</span>
+                  {filter.view !== 'weak' ? (
+                    <button type="button" class="pulse-link pulse-weak" onClick={() => props.onFilter({ view: 'weak', subjectId: filter.subjectId, topicId: filter.topicId })}>
+                      {t('library.pulseMastery', { value: avgMastery })}
+                    </button>
+                  ) : (
+                    <span class="pulse-stat">{t('library.pulseMastery', { value: avgMastery })}</span>
+                  )}
+                  {showCoverage && (
+                    <>
+                      <span class="pulse-sep" aria-hidden="true">·</span>
+                      {props.onSyllabus ? (
+                        <button type="button" class="pulse-link pulse-coverage" onClick={props.onSyllabus}>
+                          {coverageText}
+                        </button>
+                      ) : (
+                        <span class="pulse-stat pulse-coverage">{coverageText}</span>
+                      )}
+                    </>
+                  )}
+                  {trapCount > 0 && (
+                    <>
+                      <span class="pulse-sep" aria-hidden="true">·</span>
+                      <button
+                        type="button"
+                        class="pulse-link pulse-traps"
+                        onClick={() => props.onReview({ subjectSlug: subject?.slug, topicId: filter.topicId, trap: Date.now() })}
+                      >
+                        {t('trap.open', { n: trapCount })}
                       </button>
-                    ) : (
-                      <span class="pulse-stat pulse-coverage">{coverageText}</span>
-                    )}
-                  </>
-                )}
-                {trapCount > 0 && (
-                  <>
-                    <span class="pulse-sep" aria-hidden="true">·</span>
-                    <button
-                      type="button"
-                      class="pulse-link pulse-traps"
-                      onClick={() => props.onReview({ subjectSlug: subject?.slug, topicId: filter.topicId, trap: Date.now() })}
-                    >
-                      {t('trap.open', { n: trapCount })}
-                    </button>
-                  </>
-                )}
-                {nextTarget && (
-                  <>
-                    <span class="pulse-sep" aria-hidden="true">·</span>
-                    <button
-                      type="button"
-                      class="pulse-link pulse-next"
-                      title={nextTarget.title}
-                      onClick={() => props.onOpen(nextTarget.id)}
-                    >
-                      {t('library.pulseNext', { topic: nextTarget.title })}
-                    </button>
-                  </>
-                )}
-              </p>
+                    </>
+                  )}
+                  {nextTarget && (
+                    <>
+                      <span class="pulse-sep" aria-hidden="true">·</span>
+                      <button
+                        type="button"
+                        class="pulse-link pulse-next"
+                        title={nextTarget.title}
+                        onClick={() => props.onOpen(nextTarget.id)}
+                      >
+                        {t('library.pulseNext', { topic: nextTarget.title })}
+                      </button>
+                    </>
+                  )}
+                </p>
+              )
             )}
           </div>
           <div class="panel-actions">
-            {props.onSyllabus && !showCoverage && !filter.topicId && !isTrash && (
+            {!isSourcesView && !isTrash && props.onSyllabus && !showCoverage && !filter.topicId && (
               <button type="button" class="button ghost" onClick={props.onSyllabus}>
                 <Icon name="library" />
                 {t('syllabus.title')}
@@ -609,7 +617,7 @@ export function LibraryView(props: {
                 {t('review.fadingOpen', { n: fadingItems.length })}
               </button>
             )}
-            {shown.length > 0 && (
+            {!isSourcesView && !isTrash && shown.length > 0 && (
               <button
                 type="button"
                 class="button"
@@ -641,7 +649,7 @@ export function LibraryView(props: {
             ))}
             {filter.view === 'pinned' && <option value="pinned">{t('nav.pinned')}</option>}
           </select>
-          {!isTrash && (
+          {!isSourcesView && !isTrash && (
             <select aria-label={t('library.sortBy')} value={sort} onChange={(e) => setSort(e.currentTarget.value as LibrarySort)}>
               {SORTS.map(([value, label]) => (
                 <option key={value} value={value}>
