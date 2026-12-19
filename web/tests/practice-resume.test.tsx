@@ -222,6 +222,43 @@ describe('flashcard answer privacy and recall check', () => {
     await act(() => root.querySelector<HTMLButtonElement>('.card-check')!.click());
     expect(onAskTutor.mock.calls[3]![1]).toContain('blue light scatters more');
   });
+
+  it('withholds card.back on unflipped >=2-miss memory hook rescue and reveals it only after flipping', async () => {
+    const regularCard = due('c-miss', 'Why is the sky blue?', 'Rayleigh scattering of shorter wavelengths');
+    call.mockImplementation(async (cmd: string) => {
+      if (cmd === 'list_due_flashcards') return [regularCard];
+      if (cmd === 'rate_flashcard') return { card: { ...regularCard, lapses: regularCard.lapses + 1 } };
+      return [];
+    });
+    const onAskTutor = vi.fn();
+    await act(() =>
+      void render(
+        <ReviewDeck explainerId="e1" tutorName="Tutor" onExit={() => {}} onOpenExplainer={() => {}} onAskTutor={onAskTutor} onRated={() => {}} />,
+        root,
+      ),
+    );
+    await flush();
+
+    for (let i = 0; i < 2; i++) {
+      await press(' ');
+      await press('1');
+      await flush();
+    }
+
+    // Before flipping on >=2 misses, memory hook prompt must withhold card.back.
+    await act(() => root.querySelector<HTMLButtonElement>('.review-rescue button')!.click());
+    expect(onAskTutor).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'c-miss' }),
+      expect.stringContaining('Why is the sky blue?'),
+    );
+    expect(onAskTutor.mock.calls[0]![1]).toContain('memory hook');
+    expect(onAskTutor.mock.calls[0]![1]).not.toContain('Rayleigh scattering');
+
+    // After flipping, the hook prompt may include card.back.
+    await press(' ');
+    await act(() => root.querySelector<HTMLButtonElement>('.review-rescue button')!.click());
+    expect(onAskTutor.mock.calls[1]![1]).toContain('Rayleigh scattering');
+  });
 });
 
 describe('review continuity during tutor turns and Concept Graph round-trip', () => {

@@ -1020,6 +1020,7 @@ function Studio(props: StudioProps) {
    */
   const openChat = (conversationId: string, explainerId?: string | null, lessonToo = true) => {
     setMode('studio');
+    modeRef.current = 'studio';
     setFocus(false);
     setFromGraph(false);
     void chat.select(conversationId);
@@ -1043,6 +1044,7 @@ function Studio(props: StudioProps) {
   const askFromSearch = (query: string) => {
     setSearching(false);
     setMode('studio');
+    modeRef.current = 'studio';
     setFocus(false);
     sendOrPrefill(`${t('app.teachMe')}${query}`);
   };
@@ -1282,6 +1284,7 @@ function Studio(props: StudioProps) {
     if (!sideLeft) setSideScope(null);
     setFocus(false);
     setMode('review');
+    modeRef.current = 'review';
   };
   const reviewing = sideScope ?? reviewScope;
   const reviewSubject = reviewing?.subjectSlug
@@ -1299,6 +1302,7 @@ function Studio(props: StudioProps) {
     else setReviewScope(null);
     setPendingReviewLesson(null);
     setMode(reviewReturn.current);
+    modeRef.current = reviewReturn.current;
     // Back where the learner was: only the review pseudo-views have nowhere to land.
     if (reviewReturn.current !== 'graph') {
       setFilter((f) => (f.view === 'due' || f.view === 'graph' ? { view: 'all' } : f));
@@ -1532,6 +1536,7 @@ function Studio(props: StudioProps) {
                         setFocus(false);
                         setFromGraph(false);
                         setMode('graph');
+                        modeRef.current = 'graph';
                         setFilter((f) => ({ view: 'graph', subjectId: f.subjectId }));
                       }
                     : undefined
