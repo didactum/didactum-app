@@ -88,8 +88,12 @@ impl Dock {
         Arc::new(Self { sink, shown: Mutex::new(None) })
     }
 
-    /// Refreshes from the active learner's library and returns how long the badge can rest.
+    /// Refreshes from the active learner's library, purges expired trash (30+ days), and returns
+    /// how long the badge can rest.
     pub fn tick(&self, state: &AppState) -> Duration {
+        if let Err(err) = state.purge_expired_deleted() {
+            tracing::warn!(error = %err, "could not purge expired deleted items");
+        }
         let db = state.db();
         self.refresh(&db, state.showings.locale());
         wake_delay(protocol::clock::now_secs(), db.next_flashcard_due_at().ok().flatten())

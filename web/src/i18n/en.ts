@@ -7,6 +7,7 @@ export const en = {
   'common.save': 'Save',
   'common.delete': 'Delete',
   'common.deleteConfirm': 'Delete?',
+  'common.undo': 'Undo',
   'common.tryAgain': 'Try again',
   'common.dismiss': 'Dismiss',
   'common.checking': 'Checking…',
@@ -252,7 +253,6 @@ export const en = {
   'organize.difficulty': 'Difficulty',
   'organize.tags': 'Tags, separated by commas',
   'organize.tagsExample': 'exam, optics',
-  'organize.deleteForGood': 'Delete for good?',
 
   'rate.again': 'Again',
   'rate.hard': 'Hard',
@@ -790,6 +790,19 @@ export const en = {
   'airdrop.truncated': 'Selection truncated to {kept} of {total} characters.',
   'service.askPrompt': 'Guide me through this passage step by step. Ask me a question or give a hint without giving away the answer.',
   'service.askFromAppPrompt': 'Guide me through this passage from {app} step by step. Ask me a question or give a hint without giving away the answer.',
+  'library.recentlyDeleted': 'Recently Deleted',
+  'library.trashEmpty': 'Nothing in Recently Deleted',
+  'library.trashHint': 'Deleted lessons and chats stay here for 30 days.',
+  'trash.deleted': 'Deleted “{title}”.',
+  'trash.deletedChat': 'Chat deleted.',
+  'trash.restored': 'Restored “{title}”.',
+  'trash.restore': 'Restore',
+  'trash.deleteForever': 'Delete now',
+  'trash.chat': 'Chat',
+  'trash.daysLeft.one': '{n} day left',
+  'trash.daysLeft.other': '{n} days left',
+  'trash.messageCount.one': '{n} message',
+  'trash.messageCount.other': '{n} messages',
 } as const;
 
 export type MessageKey = keyof typeof en;

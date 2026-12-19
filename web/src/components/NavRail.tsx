@@ -6,7 +6,17 @@ import type { Conversation, Subject, Topic } from '../types';
 import { BrandMark, Icon, type IconName } from './Icons';
 import { ConfirmButton, notify } from './ui';
 
-export type SmartView = 'all' | 'due' | 'lesson' | 'quiz' | 'flashcards' | 'sources' | 'weak' | 'pinned' | 'graph';
+export type SmartView =
+  | 'all'
+  | 'due'
+  | 'lesson'
+  | 'quiz'
+  | 'flashcards'
+  | 'sources'
+  | 'weak'
+  | 'pinned'
+  | 'graph'
+  | 'trash';
 
 export interface LibraryFilter {
   view: SmartView;
@@ -322,12 +332,18 @@ export function NavRail(props: NavRailProps) {
                   <Icon name="chat" size={14} />
                   <span class="ellipsis" dir="auto">{c.title}</span>
                 </button>
-                <ConfirmButton
-                  class="row-action"
-                  label={t('nav.deleteChat', { name: c.title })}
-                  confirmLabel={t('nav.confirmDelete', { name: c.title })}
-                  onConfirm={() => props.onDeleteChat(c.id)}
-                />
+                <button
+                  type="button"
+                  class="icon-button danger row-action"
+                  aria-label={t('nav.deleteChat', { name: c.title })}
+                  title={t('nav.deleteChat', { name: c.title })}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    props.onDeleteChat(c.id);
+                  }}
+                >
+                  <Icon name="trash" size={14} />
+                </button>
               </li>
             ))}
           </ul>

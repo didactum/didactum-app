@@ -281,6 +281,29 @@ pub struct Conversation {
     pub updated_at: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeletedItemKind {
+    Explainer,
+    Conversation,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeletedItem {
+    pub item_type: DeletedItemKind,
+    pub id: String,
+    pub title: String,
+    pub kind: Option<ExplainerKind>,
+    pub summary: String,
+    pub subject_name: Option<String>,
+    pub subject_color: Option<String>,
+    pub topic_name: Option<String>,
+    pub item_count: i64,
+    pub deleted_at: i64,
+    pub expires_at: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolCallRecord {
