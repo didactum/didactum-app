@@ -52,7 +52,7 @@ mod tests {
         );
 
         let payload = br#"{"version":"0.4.6"}"#;
-        let mut hasher = http::Sha256::new().unwrap();
+        let mut hasher = http::Sha256::new();
         hasher.update(payload);
         let good_sha = hasher.finish();
 

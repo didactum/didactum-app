@@ -3,9 +3,10 @@
 //! on the explainer); nothing is announced. A model is used only when the machine has room for it,
 //! otherwise full-text templates write the same result.
 
+use protocol::clock::now_secs;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use db::{DidactumDb, NewFlashcard};
 use protocol::{LinkRelation, SearchQuery};
@@ -60,10 +61,6 @@ struct Ledger {
 pub struct StewardEngine {
     worker: Mutex<Option<Worker>>,
     ledger: Mutex<Ledger>,
-}
-
-fn now_secs() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
 impl StewardEngine {

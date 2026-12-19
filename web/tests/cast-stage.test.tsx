@@ -591,7 +591,7 @@ describe('CastStage unified Receive + Send UI', () => {
     expect(onAsk).toHaveBeenCalledWith(expect.stringContaining('A term keeps its sign'));
   });
 
-  it('calls onStop with double-click protection on Stop Casting and close X', async () => {
+  it('calls onStop with double-click protection on Stop Casting while close X calls onClose non-destructively', async () => {
     let resolveStop!: () => void;
     const onStop = vi.fn(
       () =>
@@ -599,6 +599,7 @@ describe('CastStage unified Receive + Send UI', () => {
           resolveStop = resolve;
         }),
     );
+    const onClose = vi.fn();
 
     await act(
       () =>
@@ -608,7 +609,7 @@ describe('CastStage unified Receive + Send UI', () => {
             frameTick={1}
             tutorName="Tutor"
             onStop={onStop}
-            onClose={vi.fn()}
+            onClose={onClose}
             onAskAboutScreen={() => {}}
             onBuildDeck={() => {}}
           />,
@@ -616,6 +617,11 @@ describe('CastStage unified Receive + Send UI', () => {
         ),
     );
     await settle();
+
+    const closeBtn = root.querySelector<HTMLButtonElement>('button[aria-label="Close Cast Stage"]')!;
+    await act(() => void closeBtn.click());
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onStop).not.toHaveBeenCalled();
 
     const stopBtn = root.querySelector<HTMLButtonElement>('[data-action="stop-casting"]')!;
     await act(() => {
@@ -631,32 +637,9 @@ describe('CastStage unified Receive + Send UI', () => {
       resolveStop();
       await Promise.resolve();
     });
-
-    // Fresh instance: close (`X`) button ALSO calls onStop.
-    const onStopViaClose = vi.fn();
-    await act(
-      () =>
-        void render(
-          <CastStage
-            key="close-check"
-            status={liveStatus}
-            frameTick={1}
-            tutorName="Tutor"
-            onStop={onStopViaClose}
-            onAskAboutScreen={() => {}}
-            onBuildDeck={() => {}}
-          />,
-          root,
-        ),
-    );
-    await settle();
-
-    const closeBtn = root.querySelector<HTMLButtonElement>('button[aria-label="Close Cast Stage"]')!;
-    await act(() => void closeBtn.click());
-    expect(onStopViaClose).toHaveBeenCalledTimes(1);
   });
 
-  it('in App, clicking X on CastStage stops the cast server cleanly and remote running:false clears stage and presence pill', async () => {
+  it('in App, supports Focus Mode and clicking X returns to Library via presence pill while Stop Casting stops the server', async () => {
     await act(() => void render(<App />, root));
     await settle();
 
@@ -677,10 +660,35 @@ describe('CastStage unified Receive + Send UI', () => {
     await settle();
     expect(root.querySelector('.cast-stage')).not.toBeNull();
 
+    // Focus Mode toggle works from CastStage header.
+    const focusBtn = root.querySelector<HTMLButtonElement>('.cast-head-right button[aria-label="Focus Mode"]')!;
+    expect(focusBtn).not.toBeNull();
+    await act(() => void focusBtn.click());
+    await settle();
+    expect(root.querySelector('.app')?.classList.contains('focused')).toBe(true);
+    expect(focusBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(focusBtn.getAttribute('aria-label')).toBe('Leave Focus Mode');
+
+    // Close X returns to Library while keeping Cast running via the titlebar presence pill.
     const closeBtn = root.querySelector<HTMLButtonElement>('button[aria-label="Close Cast Stage"]')!;
     await act(() => void closeBtn.click());
     await settle();
 
+    expect(stopCast).not.toHaveBeenCalled();
+    expect(root.querySelector('.cast-stage')).toBeNull();
+    expect(root.querySelector('.app')?.classList.contains('focused')).toBe(false);
+    const pill = root.querySelector<HTMLButtonElement>('.cast-presence-pill');
+    expect(pill).not.toBeNull();
+
+    // Clicking the presence pill reopens CastStage; Stop Casting explicitly stops the server.
+    await act(() => void pill!.click());
+    await settle();
+    expect(root.querySelector('.cast-stage')).not.toBeNull();
+    expect(root.querySelector('.cast-presence-pill')).toBeNull();
+
+    const stopBtn = root.querySelector<HTMLButtonElement>('[data-action="stop-casting"]')!;
+    await act(() => void stopBtn.click());
+    await settle();
     expect(stopCast).toHaveBeenCalledTimes(1);
     expect(root.querySelector('.cast-stage')).toBeNull();
     expect(root.querySelector('.cast-presence-pill')).toBeNull();
@@ -748,6 +756,122 @@ describe('CastStage unified Receive + Send UI', () => {
     expect(stopCast).not.toHaveBeenCalled();
     expect(root.querySelector('.share-popover')).toBeNull();
     expect(root.querySelector('.stage iframe')).toBe(frame);
+  });
+
+  it('surfaces live follower pulse telemetry in presence pill and SharePopover, launches Address gap repair, and refreshes /study on new version', async () => {
+    let version = 1;
+    const makeLesson = (v: number) => ({
+      id: 'e1', slug: 'tides', title: 'Tides', kind: 'lesson', difficulty: 'intermediate', tags: [], versions: [{ version: 1, note: 'v1', createdAt: 1 }],
+      links: [], flashcards: [], store: {}, currentVersion: v, masteryScore: 0, dueCards: 0,
+    });
+    const baseStudy = {
+      explainerId: 'e1',
+      title: 'Tides',
+      url: 'http://192.0.2.2:49200/study?key=abc',
+      qrSvg: '<svg></svg>',
+      followers: 0,
+      pulse: { gotIt: 0, lost: 0, slides: [], missedConcepts: [] },
+    };
+    const sendCalls: Array<Record<string, unknown>> = [];
+    const base = call.getMockImplementation()!;
+    call.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'open_explainer_showing') return { token: `t-${version}`, url: 'about:blank', explainer: makeLesson(version) };
+      if (cmd === 'get_explainer' && args?.idOrSlug === 'e1') return makeLesson(version);
+      if (cmd === 'cast_share_lesson') return args?.refresh ? {} : { ...waitingStatus, study: baseStudy };
+      if (cmd === 'create_conversation') return { id: 'conv-1', title: 'Tides', subjectId: null, activeExplainerId: 'e1', messageCount: 0, createdAt: 1, updatedAt: 1 };
+      if (cmd === 'send_chat_message') {
+        sendCalls.push(args ?? {});
+        return {
+          userMessage: {
+            id: 'm1',
+            conversationId: 'conv-1',
+            role: 'user',
+            content: String(args?.content ?? ''),
+            reasoning: null,
+            toolCalls: [],
+            attachments: [],
+            createdAt: 1,
+          },
+        };
+      }
+      return base(cmd, args);
+    });
+
+    await act(() => void render(<App />, root));
+    await settle();
+    await act(async () => {
+      for (const sub of [...subscribers]) {
+        sub.tutorEvent?.({ type: 'explainer_updated', conversation_id: 'conv-1', explainerId: 'e1', slug: 'tides', title: 'Tides', version: 1 });
+      }
+    });
+    await settle();
+
+    await act(() => void root.querySelector<HTMLButtonElement>('[aria-label="Share live"]')!.click());
+    await settle();
+    expect(root.querySelector('.share-address-gap')).toBeNull();
+
+    // Followers join -> presence pill and SharePopover show live follower count.
+    await act(async () => {
+      for (const sub of [...subscribers]) {
+        sub.castStatus?.({ ...waitingStatus, study: { ...baseStudy, followers: 3 } });
+      }
+    });
+    await settle();
+    const pill = root.querySelector('.cast-presence-pill')!;
+    expect(pill.textContent).toContain('Casting · 3 watching');
+    expect(pill.classList.contains('has-gap')).toBe(false);
+    expect(root.querySelector('.share-popover')?.textContent).toContain('3 connected');
+
+    // Comprehension signals + quiz misses arrive -> SharePopover renders telemetry and Address gap button.
+    await act(async () => {
+      for (const sub of [...subscribers]) {
+        sub.castStatus?.({
+          ...waitingStatus,
+          study: {
+            ...baseStudy,
+            followers: 3,
+            pulse: {
+              gotIt: 4,
+              lost: 2,
+              slides: [{ slideIndex: 1, gotIt: 1, lost: 2 }],
+              missedConcepts: [{ concept: 'Lunar torque', count: 2 }],
+            },
+          },
+        });
+      }
+    });
+    await settle();
+    expect(pill.textContent).toContain('Casting · 2 explain again');
+    expect(pill.classList.contains('has-gap')).toBe(true);
+    const popoverText = root.querySelector('.share-popover')?.textContent ?? '';
+    expect(popoverText).toContain('4 got it');
+    expect(popoverText).toContain('2 explain again');
+    expect(popoverText).toContain('Slide 2');
+    expect(popoverText).toContain('Lunar torque · 2');
+
+    // Clicking Address gap closes the popover and sends a targeted repair prompt to the tutor.
+    await act(() => void root.querySelector<HTMLButtonElement>('.share-address-gap')!.click());
+    await settle();
+    expect(root.querySelector('.share-popover')).toBeNull();
+    expect(sendCalls).toHaveLength(1);
+    expect(sendCalls[0]!.activeExplainerId).toBe('e1');
+    expect(sendCalls[0]!.diagnostic).toBeUndefined();
+    expect(String(sendCalls[0]!.content)).toContain('Slide 2');
+    expect(String(sendCalls[0]!.content)).toContain('Lunar torque (2)');
+
+    // When the tutor saves v2, ExplainerStage loads v2 and refreshes /study so SSE pushes the update.
+    version = 2;
+    await act(async () => {
+      for (const sub of [...subscribers]) {
+        sub.tutorEvent?.({ type: 'explainer_updated', conversation_id: 'conv-1', explainerId: 'e1', slug: 'tides', title: 'Tides', version: 2 });
+      }
+    });
+    await settle();
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    await settle();
+    expect(call).toHaveBeenCalledWith('cast_share_lesson', { explainerId: 'e1', version: 2, refresh: true });
   });
 
   it('renders .cast-pair-card and .cast-url-button cleanly with very long profile names and URLs without losing elements', async () => {

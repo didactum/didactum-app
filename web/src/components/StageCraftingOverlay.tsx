@@ -103,12 +103,6 @@ function craftingMessage(crafting: StageCraftingState, mode: 'stage' | 'pill'): 
   if (crafting.toolName === 'create_explainer') {
     return mode === 'pill' ? t('stage.crafting.newLesson') : t('stage.crafting.lesson');
   }
-  if (crafting.toolName === 'load_skill') {
-    if (crafting.phase === 'building') {
-      return mode === 'pill' ? t('stage.crafting.newLesson') : t('stage.crafting.lesson');
-    }
-    return t('stage.crafting.skill');
-  }
   if (crafting.phase === 'building') {
     return mode === 'pill' ? t('stage.crafting.newLesson') : t('stage.crafting.lesson');
   }
@@ -135,19 +129,12 @@ function craftingSteps(crafting: StageCraftingState, message: string): CraftingS
   }
   const buildLabel =
     crafting.toolName && crafting.toolName !== SKILL_TOOL ? message : t('stage.crafting.lesson');
-  const thinkingDone = Boolean(crafting.toolName) || crafting.phase === 'building';
-  const skillActive = crafting.toolName === SKILL_TOOL && crafting.phase === 'thinking';
   const buildingActive = crafting.phase === 'building';
   return [
     {
       id: 'thinking',
       label: t('stage.crafting.thinking'),
-      status: thinkingDone ? 'done' : 'active',
-    },
-    {
-      id: 'skill',
-      label: t('stage.crafting.skill'),
-      status: buildingActive ? 'done' : skillActive ? 'active' : 'pending',
+      status: buildingActive ? 'done' : 'active',
     },
     {
       id: 'building',
@@ -160,12 +147,12 @@ function craftingSteps(crafting: StageCraftingState, message: string): CraftingS
 export interface StageCraftingOverlayProps {
   mode: 'stage' | 'pill';
   crafting: StageCraftingState;
-  tutorName: string;
+  tutorName?: string;
   onBrowseLibrary?: () => void;
 }
 
 export function StageCraftingOverlay(props: StageCraftingOverlayProps) {
-  const { mode, crafting, tutorName, onBrowseLibrary } = props;
+  const { mode, crafting, onBrowseLibrary } = props;
   const message = craftingMessage(crafting, mode);
 
   if (mode === 'pill') {
@@ -227,7 +214,6 @@ export function StageCraftingOverlay(props: StageCraftingOverlayProps) {
                 <h2 class="crafting-title" dir="auto">
                   {message}
                 </h2>
-                <p class="crafting-sub">{t('stage.crafting.subtitle', { tutor: tutorName })}</p>
               </div>
             </div>
             <div class="progress indeterminate crafting-progress" aria-hidden="true">

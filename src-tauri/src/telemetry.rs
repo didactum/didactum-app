@@ -10,12 +10,13 @@
 //! They wait in the `telemetry_diagnostics` ring under the same consent rules, so a panic written
 //! while the process dies ships on the next online launch.
 
+use protocol::clock::now_secs;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use db::DidactumDb;
 use omlx::{OmlxFault, PostOutcome};
@@ -23,7 +24,7 @@ use protocol::{ExplainerKind, HardwareProfile};
 use rand::Rng;
 use regex::{Captures, Regex};
 use serde_json::{json, Map, Value};
-use tutor::{InferenceSample, TurnFault};
+use tutor::{GuardBlockEvent, InferenceSample, TurnFault};
 
 use crate::state::AppSettings;
 
@@ -65,7 +66,7 @@ pub const DIAGNOSTIC_KINDS: &[&str] = &[
 /// How long a panic waits for its report to reach SQLite before the process goes on dying.
 const PANIC_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// The five sources the server accepts from the Mac app.
+/// The six sources the server accepts from the Mac app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     Hardware,
@@ -73,6 +74,7 @@ pub enum Source {
     Error,
     Explainer,
     Update,
+    Guard,
 }
 
 impl Source {
@@ -83,6 +85,7 @@ impl Source {
             Self::Error => "app.error",
             Self::Explainer => "app.explainer",
             Self::Update => "app.update",
+            Self::Guard => "app.guard",
         }
     }
 }
@@ -208,6 +211,17 @@ fn fields(source: Source) -> &'static [(&'static str, Rule)] {
             ("error_code", Rule::Token),
             ("trigger", Rule::OneOf(&["quit", "sleep", "idle", "manual"])),
             ("in_kiosk", Rule::Bool),
+            ("install_id", Rule::InstallId),
+        ],
+        Source::Guard => &[
+            ("guard", Rule::OneOf(&["answer_leak"])),
+            ("answer_source", Rule::OneOf(&["quiz", "exam", "attachment_key", "solve", "flashcard", "misconception"])),
+            ("action", Rule::OneOf(&["rewritten"])),
+            ("attempt_rung", Rule::Int(1, 100)),
+            ("explicit_solution_request", Rule::Bool),
+            ("model_family", Rule::Token),
+            ("model_quant", Rule::Token),
+            ("app_version", Rule::Version),
             ("install_id", Rule::InstallId),
         ],
     }
@@ -893,6 +907,24 @@ impl Telemetry {
         self.record(Source::Update, raw);
     }
 
+    pub fn record_guard(&self, model_id: &str, event: GuardBlockEvent) {
+        let mut raw = if model_id.trim().is_empty() {
+            Map::new()
+        } else {
+            model_fields(model_id)
+        };
+        raw.insert("guard".into(), "answer_leak".into());
+        raw.insert("answer_source".into(), event.answer_source.into());
+        raw.insert("action".into(), "rewritten".into());
+        raw.insert("attempt_rung".into(), (event.attempt_rung.max(1) as i64).into());
+        raw.insert(
+            "explicit_solution_request".into(),
+            event.explicit_solution_request.into(),
+        );
+        raw.insert("app_version".into(), app_version().into());
+        self.record(Source::Guard, raw);
+    }
+
     /* ---- crash and error reports ---- */
 
     /// Queue a crash or error report, if the learner consented: `summary` and the newest
@@ -1221,13 +1253,6 @@ pub fn hardware_snapshot(
     raw
 }
 
-pub fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
-}
-
 /// `2026-12-05T17:21:00Z`, from Unix seconds (UTC, proleptic Gregorian).
 pub fn iso8601(secs: i64) -> String {
     let days = secs.div_euclid(86_400);
@@ -1477,11 +1502,19 @@ mod tests {
             Source::Update,
             json!({ "outcome": "applied", "trigger": "idle", "in_kiosk": false }).as_object().unwrap().clone(),
         );
+        telemetry.record_guard(
+            "mlx-community/Inkling-2-Mini-4bit",
+            GuardBlockEvent {
+                answer_source: "quiz",
+                attempt_rung: 2,
+                explicit_solution_request: false,
+            },
+        );
         let rows = telemetry.db.peek_telemetry(10).unwrap();
         let events: Vec<Value> = rows.iter().map(|r| serde_json::from_str(&r.payload_json).unwrap()).collect();
         let id = telemetry.install_id().unwrap();
         let types: Vec<&str> = events.iter().map(|e| e["type"].as_str().unwrap()).collect();
-        assert_eq!(types, ["app.hardware", "app.inference", "app.error", "app.explainer", "app.update"]);
+        assert_eq!(types, ["app.hardware", "app.inference", "app.error", "app.explainer", "app.update", "app.guard"]);
         assert!(events.iter().all(|e| e["install_id"] == id.as_str()), "{events:?}");
         assert_eq!(
             (&events[0]["swap_used_mb"], &events[0]["thermal_state"], &events[0]["low_power_mode"]),
@@ -1489,6 +1522,13 @@ mod tests {
         );
         assert_eq!((&events[3]["sanitizer_stripped_count"], &events[3]["sanitizer_rejected"]), (&json!(3), &json!(true)));
         assert_eq!((&events[4]["trigger"], &events[4]["in_kiosk"]), (&json!("idle"), &json!(false)));
+        assert_eq!(
+            (&events[5]["guard"], &events[5]["answer_source"], &events[5]["action"], &events[5]["attempt_rung"], &events[5]["explicit_solution_request"]),
+            (&json!("answer_leak"), &json!("quiz"), &json!("rewritten"), &json!(2), &json!(false))
+        );
+        let leaked = json!({ "guard": "answer_leak", "answer_source": "exam", "action": "rewritten", "answer_text": "42", "prompt": "solve x" });
+        let guard_out = sanitize(Source::Guard, leaked.as_object().unwrap()).unwrap();
+        assert!(!guard_out.contains_key("answer_text") && !guard_out.contains_key("prompt"));
         let hot = json!({ "thermal_state": "on fire", "swap_used_mb": -5 });
         let out = sanitize(Source::Hardware, hot.as_object().unwrap()).unwrap();
         assert_eq!(Value::Object(out), json!({ "swap_used_mb": 0 }));

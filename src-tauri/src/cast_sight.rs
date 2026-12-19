@@ -12,13 +12,15 @@
 //! - Maintains a compact rolling timeline of the last 8 factual observations (~150 tokens).
 //! - Honors Strict Offline Mode (never spawns cloud CLIs when offline; uses local oMLX seamlessly).
 
+use protocol::clock::{now_millis, now_secs};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
+use protocol::text::{collapse_whitespace, first_sentence, take_sentences};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{broadcast, watch, Notify};
@@ -829,6 +831,17 @@ pub trait SightAnalyzer: Send + Sync {
         Ok(())
     }
 
+    /// Keeps a finished session in a specific learner's Library (`(db, blobs)` captured prior to
+    /// a profile switch).
+    fn persist_recap_to_profile(
+        &self,
+        _db: &db::DidactumDb,
+        _blobs: &Arc<content::BlobStore>,
+        recap: &CastRecap,
+    ) -> Result<(), String> {
+        self.persist_recap(recap)
+    }
+
     /// Preferred language of the active learner (e.g. `"English"`, `"Spanish"`, `"ja"`).
     fn learner_language(&self) -> String {
         "English".to_string()
@@ -867,69 +880,143 @@ struct RecapRecorder {
     recapped: Arc<Mutex<HashSet<String>>>,
 }
 
+struct PendingRecap {
+    device_name: String,
+    selected: Vec<CastSnapshot>,
+    snapshot_ids: Vec<String>,
+    notes: Vec<SightFeedback>,
+    utterances: Vec<AudioUtterance>,
+    log: SessionLog,
+}
+
 struct TakenRecap {
     recap: CastRecap,
     snapshot_ids: Vec<String>,
     log: SessionLog,
 }
 
+/// Session state taken under in-memory locks for lock-free disk reads and recap persistence.
+pub struct PreparedRecap {
+    recorder: RecapRecorder,
+    analyzer: Arc<dyn SightAnalyzer>,
+    pending: PendingRecap,
+}
+
+impl PreparedRecap {
+    /// Reads snapshot bytes and persists the recap outside all synchronous mutex guards.
+    pub fn persist(self) {
+        let taken = RecapRecorder::read_pending_snapshots(self.pending);
+        self.recorder.persist(self.analyzer.as_ref(), taken);
+    }
+
+    /// Reads snapshot bytes and persists the recap into an explicit learner's `(db, blobs)`
+    /// outside all synchronous mutex guards.
+    pub fn persist_to_profile(
+        self,
+        db: &db::DidactumDb,
+        blobs: &Arc<content::BlobStore>,
+    ) {
+        let taken = RecapRecorder::read_pending_snapshots(self.pending);
+        self.recorder.persist_with(taken, |recap| {
+            self.analyzer.persist_recap_to_profile(db, blobs, recap)
+        });
+    }
+}
+
 impl RecapRecorder {
-    fn take(&self) -> Option<TakenRecap> {
-        let mut recapped = self.recapped.lock().unwrap_or_else(PoisonError::into_inner);
-        let fresh: Vec<CastSnapshot> = self
-            .receiver
-            .list_snapshots()
-            .into_iter()
-            .filter(|s| !recapped.contains(&s.id))
-            .collect();
-        let mut sensory = self.sensory.lock().unwrap_or_else(PoisonError::into_inner);
-        let log = std::mem::take(&mut sensory.session);
-        // An analysis that finished after its frame was already recapped adds no second lesson.
-        let notes: Vec<SightFeedback> = log
-            .notes
-            .iter()
-            .filter(|n| !recapped.contains(&n.snapshot_id))
-            .cloned()
-            .collect();
-        let utterances: Vec<AudioUtterance> = log
-            .utterances
-            .iter()
-            .filter(|u| u.is_final && !u.text.is_empty())
-            .cloned()
-            .collect();
-        if fresh.is_empty() && notes.is_empty() && utterances.is_empty() {
-            return None;
-        }
-        let snapshots: Vec<(CastSnapshot, Vec<u8>)> =
-            crate::cast::select_diverse_snapshots(&fresh, MAX_RECAP_SNAPSHOTS)
+    fn take_pending(&self) -> Option<PendingRecap> {
+        let all_snapshots = self.receiver.list_snapshots();
+        let (fresh, notes, utterances, snapshot_ids, log, ocr_by_id) = {
+            let mut recapped = self.recapped.lock().unwrap_or_else(PoisonError::into_inner);
+            let fresh: Vec<CastSnapshot> = all_snapshots
                 .into_iter()
-                .filter_map(|mut snap| {
-                    let bytes = std::fs::read(&snap.path).ok().filter(|b| !b.is_empty())?;
-                    if let Some(text) = sensory.ocr_for_snapshot(&snap.id) {
-                        snap.ocr_text = Some(text.to_string());
-                    }
-                    Some((snap, bytes))
+                .filter(|s| !recapped.contains(&s.id))
+                .collect();
+            let mut sensory = self.sensory.lock().unwrap_or_else(PoisonError::into_inner);
+            let log = std::mem::take(&mut sensory.session);
+            // An analysis that finished after its frame was already recapped adds no second lesson.
+            let notes: Vec<SightFeedback> = log
+                .notes
+                .iter()
+                .filter(|n| !recapped.contains(&n.snapshot_id))
+                .cloned()
+                .collect();
+            let utterances: Vec<AudioUtterance> = log
+                .utterances
+                .iter()
+                .filter(|u| u.is_final && !u.text.is_empty())
+                .cloned()
+                .collect();
+            if fresh.is_empty() && notes.is_empty() && utterances.is_empty() {
+                return None;
+            }
+            let snapshot_ids: Vec<String> = fresh.iter().map(|s| s.id.clone()).collect();
+            let ocr_by_id: HashMap<String, String> = fresh
+                .iter()
+                .filter_map(|s| {
+                    sensory
+                        .ocr_for_snapshot(&s.id)
+                        .map(|text| (s.id.clone(), text.to_string()))
                 })
                 .collect();
+            recapped.extend(snapshot_ids.iter().cloned());
+            (fresh, notes, utterances, snapshot_ids, log, ocr_by_id)
+        };
         let device_name = fresh
             .last()
             .map(|s| s.device_name.clone())
             .or_else(|| notes.last().map(|n| n.device_name.clone()))
             .unwrap_or_default();
-        let snapshot_ids: Vec<String> = fresh.into_iter().map(|s| s.id).collect();
-        recapped.extend(snapshot_ids.iter().cloned());
-        let recap = CastRecap {
+        let mut selected = crate::cast::select_diverse_snapshots(&fresh, MAX_RECAP_SNAPSHOTS);
+        for snap in &mut selected {
+            if let Some(text) = ocr_by_id.get(&snap.id) {
+                snap.ocr_text = Some(text.clone());
+            }
+        }
+        Some(PendingRecap {
             device_name,
-            snapshots,
+            selected,
+            snapshot_ids,
             notes,
             utterances,
-            misconceptions: log.misconceptions.clone(),
-        };
-        Some(TakenRecap { recap, snapshot_ids, log })
+            log,
+        })
     }
 
-    fn persist(&self, analyzer: &dyn SightAnalyzer, taken: TakenRecap) {
-        if let Err(error) = analyzer.persist_recap(&taken.recap) {
+    fn read_pending_snapshots(pending: PendingRecap) -> TakenRecap {
+        let snapshots: Vec<(CastSnapshot, Vec<u8>)> = pending
+            .selected
+            .into_iter()
+            .filter_map(|snap| {
+                let bytes = std::fs::read(&snap.path).ok().filter(|b| !b.is_empty())?;
+                Some((snap, bytes))
+            })
+            .collect();
+        let recap = CastRecap {
+            device_name: pending.device_name,
+            snapshots,
+            notes: pending.notes,
+            utterances: pending.utterances,
+            misconceptions: pending.log.misconceptions.clone(),
+        };
+        TakenRecap {
+            recap,
+            snapshot_ids: pending.snapshot_ids,
+            log: pending.log,
+        }
+    }
+
+    #[allow(dead_code)]
+    fn take(&self) -> Option<TakenRecap> {
+        self.take_pending().map(Self::read_pending_snapshots)
+    }
+
+    fn persist_with(
+        &self,
+        taken: TakenRecap,
+        op: impl FnOnce(&CastRecap) -> Result<(), String>,
+    ) {
+        if let Err(error) = op(&taken.recap) {
             tracing::warn!(%error, "failed to save cast recap");
             let mut recapped = self.recapped.lock().unwrap_or_else(PoisonError::into_inner);
             for id in &taken.snapshot_ids {
@@ -943,9 +1030,18 @@ impl RecapRecorder {
         }
     }
 
+    fn persist(&self, analyzer: &dyn SightAnalyzer, taken: TakenRecap) {
+        self.persist_with(taken, |recap| analyzer.persist_recap(recap));
+    }
+
     /// Reads the text of frames Teacher Sight never got to, then saves the session.
-    async fn save(&self, analyzer: &dyn SightAnalyzer) {
-        let Some(mut taken) = self.take() else {
+    async fn save(&self, analyzer: &Arc<dyn SightAnalyzer>) {
+        let Some(pending) = self.take_pending() else {
+            return;
+        };
+        let Ok(mut taken) =
+            tokio::task::spawn_blocking(move || Self::read_pending_snapshots(pending)).await
+        else {
             return;
         };
         for (snap, bytes) in &mut taken.recap.snapshots {
@@ -953,7 +1049,10 @@ impl RecapRecorder {
                 snap.ocr_text = analyzer.extract_ocr(bytes.clone()).await;
             }
         }
-        self.persist(analyzer, taken);
+        let recorder = self.clone();
+        let analyzer = Arc::clone(analyzer);
+        let _ = tokio::task::spawn_blocking(move || recorder.persist(analyzer.as_ref(), taken))
+            .await;
     }
 }
 
@@ -1056,7 +1155,7 @@ impl CastSightEngine {
                             if gone.is_err() {
                                 break;
                             }
-                            recorder.save(analyzer.as_ref()).await;
+                            recorder.save(&analyzer).await;
                         }
                     }
                 }
@@ -1087,13 +1186,29 @@ impl CastSightEngine {
         next_status
     }
 
+    /// Takes any un-recapped session state under in-memory locks without performing disk I/O,
+    /// returning a [`PreparedRecap`] that can be persisted off mutexes and hot paths.
+    pub fn take_recap_for_persist(&self) -> Option<PreparedRecap> {
+        let analyzer = self.analyzer.lock().unwrap_or_else(PoisonError::into_inner).clone()?;
+        let pending = self.recorder.take_pending()?;
+        Some(PreparedRecap {
+            recorder: self.recorder.clone(),
+            analyzer,
+            pending,
+        })
+    }
+
     /// Saves the session without waiting for OCR, for a caller about to swap the Library.
+    /// Reads snapshot files and persists outside synchronous mutex guards, offloading onto
+    /// `tokio::task::spawn_blocking` when called within a Tokio runtime.
     pub fn save_recap_now(&self) {
-        let analyzer = self.analyzer.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        if let Some(analyzer) = analyzer {
-            if let Some(taken) = self.recorder.take() {
-                self.recorder.persist(analyzer.as_ref(), taken);
-            }
+        let Some(prepared) = self.take_recap_for_persist() else {
+            return;
+        };
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn_blocking(move || prepared.persist());
+        } else {
+            prepared.persist();
         }
     }
 
@@ -1110,7 +1225,7 @@ impl CastSightEngine {
         }
         let analyzer = self.analyzer.lock().unwrap_or_else(PoisonError::into_inner).clone();
         if let Some(analyzer) = analyzer {
-            self.recorder.save(analyzer.as_ref()).await;
+            self.recorder.save(&analyzer).await;
         }
         let next = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2057,7 +2172,7 @@ pub fn parse_sight_analysis_output(raw: &str) -> Result<SightAnalysisOutput, Sig
     let first = first_sentence(&collapsed);
     let headline = cap_words(first, 12);
     let observation = cap_words(first, 24);
-    let feedback = take_sentences(&collapsed, 3);
+    let feedback = take_sentences(&collapsed, 3).to_string();
 
     Ok(SightAnalysisOutput {
         verdict: SightVerdict::Observing,
@@ -2080,38 +2195,6 @@ fn pick_str(val: &Value, keys: &[&str]) -> Option<String> {
         }
     }
     None
-}
-
-fn collapse_whitespace(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn first_sentence(text: &str) -> &str {
-    let trimmed = text.trim();
-    for (idx, ch) in trimmed.char_indices() {
-        if matches!(ch, '.' | '!' | '?' | '\n') {
-            let candidate = trimmed[..=idx].trim();
-            if candidate.len() >= 4 {
-                return candidate;
-            }
-        }
-    }
-    trimmed
-}
-
-fn take_sentences(text: &str, max_sentences: usize) -> String {
-    let mut end_idx = text.len();
-    let mut count = 0usize;
-    for (idx, ch) in text.char_indices() {
-        if matches!(ch, '.' | '!' | '?') {
-            count += 1;
-            if count >= max_sentences {
-                end_idx = idx + ch.len_utf8();
-                break;
-            }
-        }
-    }
-    text[..end_idx].trim().to_string()
 }
 
 fn cap_words(text: &str, max_words: usize) -> String {
@@ -2153,6 +2236,18 @@ impl SightAnalyzer for AppSightAnalyzer {
             return Err("app is shutting down".to_string());
         };
         crate::cast_lesson::save_recap(&state, recap)
+    }
+
+    fn persist_recap_to_profile(
+        &self,
+        db: &db::DidactumDb,
+        blobs: &Arc<content::BlobStore>,
+        recap: &CastRecap,
+    ) -> Result<(), String> {
+        let Some(state) = self.state.upgrade() else {
+            return Err("app is shutting down".to_string());
+        };
+        crate::cast_lesson::save_recap_to_profile(&state, db, blobs, recap)
     }
 
     fn should_yield(&self) -> bool {
@@ -2351,20 +2446,6 @@ async fn analyze_via_cli(
     parse_sight_analysis_output(&text)
 }
 
-fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
-}
-
-fn now_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
-}
-
 #[cfg(test)]
 mod omlx_fallback_tests {
     use super::*;
@@ -2471,5 +2552,85 @@ mod omlx_fallback_tests {
         assert_eq!(total_hits.load(Ordering::SeqCst), 3);
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn recap_recorder_take_and_save_recap_now_run_off_mutexes_and_tokio_worker() {
+        let dir = std::env::temp_dir().join(format!(
+            "didactum-recap-offload-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = broadcast::channel(16);
+        let receiver = Arc::new(CastReceiver::new(dir.join("cast_snapshots"), tx.clone()));
+        let jpeg = vec![
+            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x01, 0xE0, 0x02, 0x80, 0x01, 0x01, 0x11,
+            0x00, 0xFF, 0xD9,
+        ];
+        receiver
+            .ingest_frame("Test iPad", Some("image/jpeg"), jpeg)
+            .expect("ingest");
+
+        let engine = Arc::new(CastSightEngine::new(Arc::clone(&receiver), tx));
+        let caller_thread = std::thread::current().id();
+        let saved_done = Arc::new(Notify::new());
+        let saved_count = Arc::new(AtomicUsize::new(0));
+
+        struct ProbeAnalyzer {
+            engine: Weak<CastSightEngine>,
+            receiver: Arc<CastReceiver>,
+            caller_thread: std::thread::ThreadId,
+            done: Arc<Notify>,
+            count: Arc<AtomicUsize>,
+        }
+
+        impl SightAnalyzer for ProbeAnalyzer {
+            fn analyze<'a>(
+                &'a self,
+                _req: SightAnalysisRequest,
+                _cancel: CancelToken,
+            ) -> BoxFuture<'a, Result<SightAnalysisOutput, SightAnalyzeError>> {
+                Box::pin(async { Err(SightAnalyzeError::Cancelled) })
+            }
+
+            fn persist_recap(&self, recap: &CastRecap) -> Result<(), String> {
+                assert_ne!(
+                    std::thread::current().id(),
+                    self.caller_thread,
+                    "save_recap_now must persist off the Tokio worker thread"
+                );
+                let eng = self.engine.upgrade().expect("engine alive");
+                assert!(
+                    eng.recorder.recapped.try_lock().is_ok(),
+                    "recapped mutex must not be held during persist_recap"
+                );
+                assert!(
+                    eng.sensory.try_lock().is_ok(),
+                    "sensory mutex must not be held during persist_recap"
+                );
+                assert_eq!(self.receiver.list_snapshots().len(), 1);
+                assert_eq!(recap.snapshots.len(), 1);
+                self.count.fetch_add(1, Ordering::SeqCst);
+                self.done.notify_one();
+                Ok(())
+            }
+        }
+
+        let probe = Arc::new(ProbeAnalyzer {
+            engine: Arc::downgrade(&engine),
+            receiver: Arc::clone(&receiver),
+            caller_thread,
+            done: Arc::clone(&saved_done),
+            count: Arc::clone(&saved_count),
+        });
+        *engine.analyzer.lock().unwrap_or_else(PoisonError::into_inner) = Some(probe);
+
+        engine.save_recap_now();
+        tokio::time::timeout(Duration::from_secs(2), saved_done.notified())
+            .await
+            .expect("save_recap_now must complete off-thread");
+        assert_eq!(saved_count.load(Ordering::SeqCst), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

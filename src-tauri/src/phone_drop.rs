@@ -22,14 +22,15 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
+use tokio::sync::{oneshot, Semaphore};
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::state::{AppEvent, AppState};
 
 pub const EVENT_PHONE_DROP_ATTACHED: &str = "didactum:phone-drop-attached";
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_CONNECTIONS: usize = 128;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -111,36 +112,18 @@ impl PhoneDropServer {
         let url = format!("http://{lan_ip}:{port}/d/{token}");
         let qr_svg = crate::cast::render_qr_svg(&url);
 
-        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let token_for_task = token.clone();
         let state_for_task = Arc::clone(&state);
 
-        let task = tokio::spawn(async move {
-            let deadline = tokio::time::sleep(IDLE_TIMEOUT);
-            tokio::pin!(deadline);
-
-            loop {
-                tokio::select! {
-                    _ = &mut shutdown_rx => break,
-                    _ = &mut deadline => break,
-                    accepted = listener.accept() => {
-                        let Ok((stream, _peer)) = accepted else {
-                            break;
-                        };
-                        let io = TokioIo::new(stream);
-                        let tok = token_for_task.clone();
-                        let st = Arc::clone(&state_for_task);
-                        let conv = conversation_id.clone();
-                        tokio::spawn(async move {
-                            let svc = service_fn(move |req| {
-                                handle_request(req, tok.clone(), Arc::clone(&st), conv.clone())
-                            });
-                            let _ = http1::Builder::new().serve_connection(io, svc).await;
-                        });
-                    }
-                }
-            }
-        });
+        let task = tokio::spawn(run_phone_drop_accept_loop(
+            listener,
+            token_for_task,
+            state_for_task,
+            conversation_id,
+            shutdown_rx,
+            MAX_CONNECTIONS,
+        ));
 
         let mut guard = self.active.lock().unwrap_or_else(PoisonError::into_inner);
         *guard = Some(ActiveDrop {
@@ -166,6 +149,49 @@ impl Drop for PhoneDropServer {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+async fn run_phone_drop_accept_loop(
+    listener: TcpListener,
+    token: String,
+    state: Arc<AppState>,
+    conversation_id: Option<String>,
+    mut shutdown_rx: oneshot::Receiver<()>,
+    max_connections: usize,
+) {
+    let permits = Arc::new(Semaphore::new(max_connections));
+    let mut connections = JoinSet::new();
+    let deadline = tokio::time::sleep(IDLE_TIMEOUT);
+    tokio::pin!(deadline);
+
+    loop {
+        tokio::select! {
+            _ = &mut shutdown_rx => break,
+            _ = &mut deadline => break,
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+            accepted = listener.accept() => {
+                let Ok((stream, _peer)) = accepted else {
+                    break;
+                };
+                let Ok(permit) = permits.clone().try_acquire_owned() else {
+                    tracing::warn!("phone-drop server is at its connection limit");
+                    continue;
+                };
+                let io = TokioIo::new(stream);
+                let tok = token.clone();
+                let st = Arc::clone(&state);
+                let conv = conversation_id.clone();
+                connections.spawn(async move {
+                    let _permit = permit;
+                    let svc = service_fn(move |req| {
+                        handle_request(req, tok.clone(), Arc::clone(&st), conv.clone())
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        }
+    }
+    connections.shutdown().await;
 }
 
 fn text_response(status: StatusCode, content_type: &'static str, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
@@ -460,6 +486,65 @@ mod tests {
         assert_eq!(ev.attachment.filename, "notes.txt");
 
         state.phone_drop.stop();
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn phone_drop_enforces_connection_semaphore_cap() {
+        assert_eq!(MAX_CONNECTIONS, 128);
+        let tmp = std::env::temp_dir().join(format!("didactum-pdrop-sem-{}", uuid::Uuid::new_v4()));
+        let state = Arc::new(
+            AppState::init(AppStateConfig {
+                data_dir: tmp.clone(),
+                extra_app_origins: Vec::new(),
+                external_omlx_url: None,
+                external_omlx_api_key: None,
+                omlx_binary_override: None,
+            })
+            .await
+            .expect("init state"),
+        );
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = "tok-cap-test".to_string();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let task = tokio::spawn(run_phone_drop_accept_loop(
+            listener,
+            token.clone(),
+            Arc::clone(&state),
+            None,
+            shutdown_rx,
+            2,
+        ));
+
+        let c1 = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+        let c2 = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let req = format!("GET /d/{token} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        let mut c3 = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+        c3.write_all(req.as_bytes()).await.unwrap();
+        let mut rejected = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(1), c3.read_to_end(&mut rejected))
+            .await
+            .expect("capped phone-drop connection must close promptly");
+        assert!(
+            rejected.is_empty(),
+            "3rd phone-drop connection past Semaphore limit must be dropped, got: {}",
+            String::from_utf8_lossy(&rejected)
+        );
+
+        drop(c1);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let ok = http_raw(port, req.as_bytes()).await;
+        assert!(ok.starts_with("HTTP/1.1 200 OK"), "unexpected: {ok}");
+
+        drop(c2);
+        let _ = shutdown_tx.send(());
+        let _ = task.await;
         state.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp);
     }

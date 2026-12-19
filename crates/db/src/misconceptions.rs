@@ -9,7 +9,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::{new_id, now_secs, resolve_explainer_id, DidactumDb};
 use crate::error::DbError;
-use crate::sm2::{insert_quiz_attempt, DueScope, SECONDS_PER_DAY};
+use crate::recall::{live_mastery_sql, retrievability};
+use crate::sm2::{
+    insert_quiz_attempt, DueScope, ScopeArgs, SCOPE_FILTER, SCOPE_JOINS, SECONDS_PER_DAY,
+};
 
 /// A prerequisite whose live retrievability is below this is worth revisiting first.
 const BACKTRACK_BELOW: f64 = 0.7;
@@ -147,12 +150,21 @@ struct BankItem {
     clears: Vec<String>,
 }
 
+#[derive(Serialize, Deserialize)]
 struct SavedQuestion {
     prompt: String,
     options: Vec<String>,
     answer: usize,
     concept: String,
 }
+
+const CREATE_EXAM_QUIZ_INDEX_SQL: &str = "
+    CREATE TABLE IF NOT EXISTS exam_quiz_index (
+        explainer_id TEXT NOT NULL REFERENCES explainers(id) ON DELETE CASCADE,
+        version INTEGER NOT NULL,
+        items_json TEXT NOT NULL,
+        PRIMARY KEY (explainer_id, version)
+    )";
 
 /// The questions of every `<didactum-quiz>` in a lesson's Study Kit HTML, in any shape the sanitizer
 /// accepts (aliased keys, wrapped JSON, inline markup). Malformed ones are skipped.
@@ -238,15 +250,6 @@ fn upsert_misconception(
         params![new_id(), explainer_id, concept, wrong_belief, correction, now],
     )?;
     Ok(())
-}
-
-/// Probability of recalling a card now: `0.9` at its due date, decaying as `0.9^(elapsed/interval)`.
-/// A card never reviewed is `0.0`; a clock that ran backwards counts as just reviewed.
-pub fn retrievability(interval_days: i64, last_reviewed_at: Option<i64>, now: i64) -> f64 {
-    let Some(last) = last_reviewed_at else { return 0.0 };
-    let elapsed_days = (now.saturating_sub(last)).max(0) as f64 / SECONDS_PER_DAY as f64;
-    let stability = interval_days.max(1) as f64;
-    0.9_f64.powf(elapsed_days / stability).clamp(0.0, 1.0)
 }
 
 fn clean(field: &str, label: &str) -> Result<String, DbError> {
@@ -341,6 +344,43 @@ impl DidactumDb {
                 return Err(DbError::NotFound(format!("misconception '{id}' not found")));
             }
             Ok(())
+        })
+    }
+
+    /// Resolves open misconceptions matching `targets` (either misconception IDs or case-insensitive
+    /// `concept` names within `explainer_id_or_slug`) and returns the number of rows cleared.
+    pub fn resolve_misconceptions_for(
+        &self,
+        explainer_id_or_slug: &str,
+        targets: &[String],
+    ) -> Result<usize, DbError> {
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        let now = now_secs();
+        self.write_tx(|tx| {
+            let explainer_id = resolve_explainer_id(tx, explainer_id_or_slug)?;
+            let mut cleared = 0usize;
+            for raw in targets {
+                let target = raw.trim();
+                if target.is_empty() {
+                    continue;
+                }
+                let by_id = tx.execute(
+                    "UPDATE misconceptions SET resolved_at = ?1 WHERE id = ?2 AND resolved_at IS NULL",
+                    params![now, target],
+                )?;
+                if by_id > 0 {
+                    cleared += by_id;
+                    continue;
+                }
+                cleared += tx.execute(
+                    "UPDATE misconceptions SET resolved_at = ?1
+                     WHERE explainer_id = ?2 AND LOWER(TRIM(concept)) = LOWER(?3) AND resolved_at IS NULL",
+                    params![now, explainer_id, target],
+                )?;
+            }
+            Ok(cleared)
         })
     }
 
@@ -734,55 +774,127 @@ impl DidactumDb {
             topic_name: String,
             mastery: f64,
             missed_json: String,
+            indexed_json: Option<String>,
         }
-        let in_scope = self.scoped_explainer_ids(scope)?;
+        let ScopeArgs { explainer, subject, subject_slug, topic, topic_slug } = ScopeArgs::new(scope);
         let now = now_secs();
-        let lessons = self.read(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT e.id, e.title, e.current_version, COALESCE(t.id, s.id, e.id),
-                        COALESCE(t.name, s.name, e.title), e.mastery_score,
-                        COALESCE((SELECT CASE WHEN q.created_at >= ?1 THEN q.missed_concepts_json END
-                                  FROM quiz_attempts q WHERE q.explainer_id = e.id
-                                  ORDER BY q.created_at DESC, q.rowid DESC LIMIT 1), '[]')
-                 FROM explainers e
-                 LEFT JOIN subjects s ON s.id = e.subject_id
-                 LEFT JOIN topics t ON t.id = e.topic_id
-                 ORDER BY e.created_at, e.rowid",
+        let missed_since = now - MISSED_WINDOW_DAYS * SECONDS_PER_DAY;
+        let (lessons, cards, recall, open) = self.read(|conn| {
+            let explainer_id = explainer
+                .map(|s| resolve_explainer_id(conn, &s))
+                .transpose()?;
+            let has_quiz_index: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'exam_quiz_index')",
+                [],
+                |r| r.get(0),
             )?;
-            let rows = stmt
-                .query_map(params![now - MISSED_WINDOW_DAYS * SECONDS_PER_DAY], |r| {
-                    Ok(Lesson {
-                        id: r.get(0)?,
-                        title: r.get(1)?,
-                        version: r.get(2)?,
-                        topic_key: r.get(3)?,
-                        topic_name: r.get(4)?,
-                        mastery: r.get(5)?,
-                        missed_json: r.get(6)?,
-                    })
-                })?
+            let (index_col, index_join) = if has_quiz_index {
+                (
+                    "eq.items_json",
+                    "LEFT JOIN exam_quiz_index eq ON eq.explainer_id = e.id AND eq.version = e.current_version",
+                )
+            } else {
+                ("NULL", "")
+            };
+            let live_mastery = live_mastery_sql("e", now);
+            let mut stmt = conn.prepare(&format!(
+                "SELECT e.id, e.title, e.current_version, COALESCE(t.id, s.id, e.id),
+                        COALESCE(t.name, s.name, e.title), {live_mastery},
+                        COALESCE((SELECT CASE WHEN q.created_at >= ?7 THEN q.missed_concepts_json END
+                                  FROM quiz_attempts q WHERE q.explainer_id = e.id
+                                  ORDER BY q.created_at DESC, q.rowid DESC LIMIT 1), '[]'),
+                        {index_col}
+                 FROM explainers e
+                 {SCOPE_JOINS}
+                 {index_join}
+                 WHERE ?1 IS NULL AND {SCOPE_FILTER}
+                 ORDER BY e.created_at, e.rowid",
+            ))?;
+            let lessons = stmt
+                .query_map(
+                    params![
+                        None::<i64>,
+                        explainer_id,
+                        subject,
+                        subject_slug,
+                        topic,
+                        topic_slug,
+                        missed_since
+                    ],
+                    |r| {
+                        Ok(Lesson {
+                            id: r.get(0)?,
+                            title: r.get(1)?,
+                            version: r.get(2)?,
+                            topic_key: r.get(3)?,
+                            topic_name: r.get(4)?,
+                            mastery: r.get(5)?,
+                            missed_json: r.get(6)?,
+                            indexed_json: r.get(7)?,
+                        })
+                    },
+                )?
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(rows)
-        })?;
-        let recall = self.retrievability_by_explainer()?;
-        // (id, lesson, front, back) of every card in scope, in creation order.
-        let cards: Vec<(String, String, String, String)> = self.read(|conn| {
-            let mut stmt = conn.prepare("SELECT id, explainer_id, front, back FROM flashcards ORDER BY rowid")?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(rows)
-        })?;
-        let cards: Vec<_> = cards.into_iter().filter(|c| in_scope.contains(&c.1)).collect();
-        let open: Vec<Misconception> = self
-            .list_open_misconceptions(None)?
-            .into_iter()
-            .filter(|m| in_scope.contains(&m.explainer_id))
-            .collect();
 
+            // (id, lesson, front, back) of every card in scope, in creation order, plus recall rollup.
+            let mut stmt = conn.prepare(&format!(
+                "SELECT f.id, f.explainer_id, f.front, f.back, f.interval_days, f.last_reviewed_at
+                 FROM flashcards f
+                 JOIN explainers e ON e.id = f.explainer_id
+                 {SCOPE_JOINS}
+                 WHERE ?1 IS NULL AND {SCOPE_FILTER}
+                 ORDER BY f.rowid",
+            ))?;
+            let mut cards = Vec::new();
+            let mut sums: HashMap<String, (f64, u32)> = HashMap::new();
+            for row in stmt.query_map(
+                params![None::<i64>, explainer_id, subject, subject_slug, topic, topic_slug],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, Option<i64>>(5)?,
+                    ))
+                },
+            )? {
+                let (id, eid, front, back, interval_days, last_reviewed_at) = row?;
+                let r = retrievability(interval_days, last_reviewed_at, now);
+                let entry = sums.entry(eid.clone()).or_insert((0.0, 0));
+                entry.0 += r;
+                entry.1 += 1;
+                cards.push((id, eid, front, back));
+            }
+            let recall: HashMap<String, f64> = sums
+                .into_iter()
+                .map(|(id, (sum, n))| (id, sum / f64::from(n)))
+                .collect();
+
+            let mut stmt = conn.prepare(&format!(
+                "SELECT m.id, m.explainer_id, m.concept, m.wrong_belief, m.correction,
+                        m.hits, m.last_hit_at, m.resolved_at
+                 FROM misconceptions m
+                 JOIN explainers e ON e.id = m.explainer_id
+                 {SCOPE_JOINS}
+                 WHERE m.resolved_at IS NULL AND ?1 IS NULL AND {SCOPE_FILTER}
+                 ORDER BY m.hits DESC, m.last_hit_at DESC, m.id ASC",
+            ))?;
+            let open = stmt
+                .query_map(
+                    params![None::<i64>, explainer_id, subject, subject_slug, topic, topic_slug],
+                    row_to_misconception,
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+
+            Ok((lessons, cards, recall, open))
+        })?;
+
+        let mut to_persist: Vec<(String, i64, String)> = Vec::new();
         let mut bank = Vec::new();
         let mut asked = HashSet::new();
-        for lesson in lessons.iter().filter(|l| in_scope.contains(&l.id)) {
+        for lesson in &lessons {
             // A lesson without cards is judged by its mastery instead.
             let strength = recall.get(&lesson.id).copied().unwrap_or(lesson.mastery);
             let base = 1.0 + 2.0 * (1.0 - strength.clamp(0.0, 1.0));
@@ -800,8 +912,24 @@ impl DidactumDb {
             };
 
             let mut covered = HashSet::new();
-            let html = read_html(&lesson.id, lesson.version).unwrap_or_default();
-            for saved in saved_quiz_questions(&html) {
+            let saved_items = match lesson
+                .indexed_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Vec<SavedQuestion>>(raw).ok())
+                .filter(|items| items.iter().all(|q| q.answer < q.options.len()))
+            {
+                Some(cached) => cached,
+                None => match read_html(&lesson.id, lesson.version) {
+                    Some(html) => {
+                        let parsed = saved_quiz_questions(&html);
+                        let json = serde_json::to_string(&parsed)?;
+                        to_persist.push((lesson.id.clone(), lesson.version, json));
+                        parsed
+                    }
+                    None => Vec::new(),
+                },
+            };
+            for saved in saved_items {
                 let hash = question_hash(&saved);
                 if !asked.insert(hash) {
                     continue;
@@ -892,6 +1020,28 @@ impl DidactumDb {
                 };
                 let weight = base + 3.0 + m.hits.min(3) as f64;
                 bank.push(item(question, m.correction.clone(), weight, vec![m.id.clone()]));
+            }
+        }
+        if !to_persist.is_empty() {
+            match self.write_tx(|tx| {
+                tx.execute_batch(CREATE_EXAM_QUIZ_INDEX_SQL)?;
+                for (id, version, items_json) in &to_persist {
+                    tx.execute(
+                        "DELETE FROM exam_quiz_index WHERE explainer_id = ?1 AND version != ?2",
+                        params![id, version],
+                    )?;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO exam_quiz_index (explainer_id, version, items_json)
+                         VALUES (?1, ?2, ?3)",
+                        params![id, version, items_json],
+                    )?;
+                }
+                Ok(())
+            }) {
+                Ok(()) => {}
+                Err(DbError::Sqlite(ref err))
+                    if err.sqlite_error_code() == Some(rusqlite::ErrorCode::ReadOnly) => {}
+                Err(err) => return Err(err),
             }
         }
         Ok(bank)

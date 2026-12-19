@@ -27,6 +27,8 @@ export function splitSlidePage(text: string): { body: string; notes: string | nu
 export function SourceWorkbench(props: {
   attachmentId: string;
   tutorName: string;
+  focus?: boolean;
+  onToggleFocus?: () => void;
   onAsk: (prompt: string, page: SourcePage) => void;
   onClose: () => void;
   /** Set when a lesson was on the Stage before the file was opened. */
@@ -40,8 +42,10 @@ export function SourceWorkbench(props: {
   const [asked, setPage] = useState(() => Number(readPref(`scratchPage:${attachmentId}`)) || 1);
   const [imageFailed, setImageFailed] = useState(false);
   const [step, setStep] = useState('');
+  const [deskOpen, setDeskOpen] = useState(false);
   const [zoomIdx, setZoomIdx] = useState<number>(DEFAULT_ZOOM_IDX);
   const [reading, setReading] = useState(false);
+  const scratchRef = useRef<HTMLTextAreaElement>(null);
   const readingRef = useRef(false);
   readingRef.current = reading;
   const zoom = ZOOM_STEPS[zoomIdx]!;
@@ -65,6 +69,10 @@ export function SourceWorkbench(props: {
     setStep(readPref(scratchKey) ?? '');
     setImageFailed(false);
   }, [scratchKey]);
+
+  useEffect(() => {
+    if (deskOpen) scratchRef.current?.focus();
+  }, [deskOpen]);
 
   // The neighbours load while this page is read, so a flip lands on a cached image.
   const imageBase = shown?.pageImageBase;
@@ -161,6 +169,7 @@ export function SourceWorkbench(props: {
             </>
           )}
           <h1 class="ellipsis" dir="auto">{filename ?? t('stage.opening')}</h1>
+          {shown?.attachment.sourceApp && <span class="source-app-tag">{shown.attachment.sourceApp}</span>}
         </div>
         <div class="stage-actions">
           {total > 1 && (
@@ -181,6 +190,14 @@ export function SourceWorkbench(props: {
             />
           )}
           {shown && <ZoomControl index={zoomIdx} onChange={setZoomIdx} />}
+          {props.onToggleFocus && (
+            <IconButton
+              icon={props.focus ? 'unfocus' : 'focus'}
+              label={props.focus ? t('stage.leaveFocus') : t('stage.focus')}
+              pressed={Boolean(props.focus)}
+              onClick={props.onToggleFocus}
+            />
+          )}
           <IconButton icon="close" label={t('common.close')} onClick={close} />
         </div>
       </header>
@@ -193,19 +210,15 @@ export function SourceWorkbench(props: {
           {shown?.pageImageBase && !imageFailed ? (
             <img src={`${shown.pageImageBase}${page}`} alt={text || filename} onError={() => setImageFailed(true)} />
           ) : slide ? (
-            <div class="source-slide" style={{ maxWidth: '900px', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '16px' }}>
+            <div class="source-slide">
               {slide.body && <pre dir="auto">{slide.body}</pre>}
               {slide.notes && (
-                <aside
-                  class="source-notes"
-                  aria-label="Speaker notes"
-                  style={{ paddingTop: '12px', borderTop: '1px solid var(--line)', color: 'var(--ink-muted)' }}
-                >
-                  <div style={{ fontSize: '12px', fontWeight: 600, marginBottom: '4px' }}>Speaker notes</div>
+                <aside class="source-notes" aria-label={t('source.speakerNotes')}>
+                  <div class="source-notes-label">{t('source.speakerNotes')}</div>
                   <pre dir="auto">{slide.notes}</pre>
                 </aside>
               )}
-              {!slide.body && !slide.notes && <pre class="rail-hint" dir="auto">(Empty slide)</pre>}
+              {!slide.body && !slide.notes && <p class="source-slide-empty" dir="auto">{t('source.emptySlide')}</p>}
             </div>
           ) : (
             shown && <pre dir="auto">{text}</pre>
@@ -214,29 +227,54 @@ export function SourceWorkbench(props: {
       )}
       {shown && (
         <div class="source-desk">
-          <textarea
-            aria-label={t('source.scratch')}
-            placeholder={t('source.scratch')}
-            dir="auto"
-            rows={4}
-            value={step}
-            onInput={(e) => {
-              setStep(e.currentTarget.value);
-              writePref(scratchKey, e.currentTarget.value);
-            }}
-          />
+          {deskOpen && (
+            <textarea
+              ref={scratchRef}
+              aria-label={t('source.scratch')}
+              placeholder={t('source.scratch')}
+              dir="auto"
+              rows={4}
+              value={step}
+              onInput={(e) => {
+                setStep(e.currentTarget.value);
+                writePref(scratchKey, e.currentTarget.value);
+              }}
+            />
+          )}
           <div class="source-actions">
+            {deskOpen && (
+              <button
+                type="button"
+                class="button ghost source-desk-toggle"
+                aria-expanded={true}
+                aria-label={t('common.close')}
+                onClick={() => setDeskOpen(false)}
+              >
+                <Icon name="down" size={14} />
+              </button>
+            )}
             <button type="button" class="button" onClick={() => ask(t('source.askPrompt', { n: page, file: filename! }))}>
               {t('source.ask', { tutor: props.tutorName })}
             </button>
-            <button
-              type="button"
-              class="button primary"
-              disabled={!step.trim()}
-              onClick={() => ask(t('source.checkPrompt', { n: page, file: filename!, step: step.trim() }))}
-            >
-              {t('source.check')}
-            </button>
+            {deskOpen ? (
+              <button
+                type="button"
+                class="button primary"
+                disabled={!step.trim()}
+                onClick={() => ask(t('source.checkPrompt', { n: page, file: filename!, step: step.trim() }))}
+              >
+                {t('source.check')}
+              </button>
+            ) : (
+              <button
+                type="button"
+                class="button source-desk-toggle"
+                aria-expanded={false}
+                onClick={() => setDeskOpen(true)}
+              >
+                {t('source.check')}
+              </button>
+            )}
           </div>
         </div>
       )}

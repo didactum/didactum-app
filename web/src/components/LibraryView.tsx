@@ -3,9 +3,10 @@ import { call, errorText } from '../api';
 import { type MessageKey, t, tn } from '../i18n';
 import { coverageKey, useSyllabusCoverage } from '../lib/coverage';
 import { isFading, kindLabel, type LibrarySort, percent, relativeTime, searchQuery, sortExplainers } from '../lib/format';
-import type { ExplainerDetail, ExplainerSummary, Misconception, PracticeItem, SearchQuery, Subject } from '../types';
+import type { AttachmentRecord, ExplainerDetail, ExplainerSummary, Misconception, PracticeItem, SearchQuery, Subject } from '../types';
 import { Icon } from './Icons';
 import { type LibraryFilter, subjectColor } from './NavRail';
+import type { ReviewScope } from './ReviewDeck';
 import { EmptyState, MasteryRing, notify, SubjectPill } from './ui';
 
 /** What the shelf holds: each option is a library view. */
@@ -14,6 +15,7 @@ const KIND_VIEW_OPTIONS: [LibraryFilter['view'], MessageKey][] = [
   ['lesson', 'nav.lessons'],
   ['quiz', 'nav.quizzes'],
   ['flashcards', 'nav.flashcards'],
+  ['sources', 'library.sources'],
   ['weak', 'nav.weak'],
 ];
 
@@ -44,6 +46,7 @@ function titleFor(filter: LibraryFilter, subjects: Subject[]): string {
     lesson: 'nav.lessons',
     quiz: 'nav.quizzes',
     flashcards: 'library.flashcardDecks',
+    sources: 'library.sources',
     weak: 'library.weak',
     pinned: 'nav.pinned',
   };
@@ -194,13 +197,65 @@ function Card({
   );
 }
 
+function sourceDisplayName(att: AttachmentRecord): string {
+  const name = att.filename;
+  if (att.sourceApp) {
+    const prefix = `${att.sourceApp} - `;
+    const stripped = name.startsWith(prefix) ? name.slice(prefix.length) : name;
+    return stripped.replace(/\.txt$/i, '') || name;
+  }
+  return name;
+}
+
+function sourceExcerpt(att: AttachmentRecord): string {
+  const raw = att.extractedText?.trim();
+  if (!raw) return '';
+  const body = raw.split('\n\n[Truncated:')[0]!.replace(/\s+/g, ' ').trim();
+  return body.length > 140 ? `${body.slice(0, 139).trimEnd()}…` : body;
+}
+
+function SourceCard({ att, onOpen }: { att: AttachmentRecord; onOpen?: (attachmentId: string) => void }) {
+  const title = sourceDisplayName(att);
+  const excerpt = sourceExcerpt(att);
+  return (
+    <li>
+      <article class="card source-card" onClick={() => onOpen?.(att.id)}>
+        <div class="card-top">
+          {att.sourceApp && <span class="source-app-pill">{att.sourceApp}</span>}
+          <Icon name="file" size={14} class="source-card-icon" />
+        </div>
+        <h2 class="card-title" dir="auto">
+          <button
+            type="button"
+            class="card-open"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpen?.(att.id);
+            }}
+          >
+            {title}
+          </button>
+        </h2>
+        {excerpt && <span class="card-summary" dir="auto">{excerpt}</span>}
+        <div class="card-foot">
+          <span class="card-meta">
+            {att.pageCount ? `${tn('count.page', att.pageCount)} · ` : ''}
+            <span class="card-when">{relativeTime(att.createdAt)}</span>
+          </span>
+        </div>
+      </article>
+    </li>
+  );
+}
+
 export function LibraryView(props: {
   filter: LibraryFilter;
   subjects: Subject[];
   revision: number;
   onFilter: (filter: LibraryFilter) => void;
   onOpen: (id: string) => void;
-  onReview: (scope: { subjectSlug?: string; topicId?: string; explainerId?: string; trap?: number; exam?: number }) => void;
+  onOpenSource?: (attachmentId: string) => void;
+  onReview: (scope: ReviewScope) => void;
   /** A prompt seeded from the shelf the learner is standing in front of. */
   onStartLesson: (prompt: string) => void;
   onLibraryChanged?: () => void;
@@ -211,10 +266,11 @@ export function LibraryView(props: {
   const { filter } = props;
   const [sort, setSort] = useState<LibrarySort>('recent');
   const [items, setItems] = useState<ExplainerSummary[] | null>(null);
+  const [sources, setSources] = useState<AttachmentRecord[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [retry, setRetry] = useState(0);
   const [recall, setRecall] = useState<Record<string, number>>({});
-  const [missed, setMissed] = useState<ReadonlySet<string>>(new Set());
+  const [practiceItems, setPracticeItems] = useState<PracticeItem[]>([]);
   const [traps, setTraps] = useState<Misconception[]>([]);
   const [pinningId, setPinningId] = useState<string | null>(null);
   const coverage = useSyllabusCoverage(props.revision);
@@ -244,12 +300,15 @@ export function LibraryView(props: {
       () => {},
     );
     call<PracticeItem[]>('list_practice_candidates', { limit: 500 }).then(
-      (list) =>
-        !stale && Array.isArray(list) && setMissed(new Set(list.filter((x) => x.missed).map((x) => x.explainerId))),
+      (list) => !stale && Array.isArray(list) && setPracticeItems(list),
       () => {},
     );
     call<Misconception[]>('list_open_misconceptions').then(
       (list) => !stale && Array.isArray(list) && setTraps(list),
+      () => {},
+    );
+    call<AttachmentRecord[]>('list_attachments', { limit: 100 }).then(
+      (list) => !stale && Array.isArray(list) && setSources(list),
       () => {},
     );
     return () => {
@@ -257,6 +316,9 @@ export function LibraryView(props: {
     };
   }, [props.revision]);
 
+  const missed = new Set(practiceItems.filter((x) => x.missed).map((x) => x.explainerId));
+  const scopedIds = filter.subjectId || filter.topicId ? new Set((items ?? []).map((x) => x.id)) : null;
+  const fadingItems = scopedIds ? practiceItems.filter((x) => scopedIds.has(x.explainerId)) : practiceItems;
   const subject = props.subjects.find((s) => s.id === filter.subjectId);
   // Weakest: things the student has touched or can be tested on, lowest first.
   const shown = sortExplainers(
@@ -411,6 +473,16 @@ export function LibraryView(props: {
                 {t('syllabus.title')}
               </button>
             )}
+            {filter.view === 'weak' && fadingItems.length > 0 && (
+              <button
+                type="button"
+                class="button primary practice-open"
+                onClick={() => props.onReview({ subjectSlug: subject?.slug, topicId: filter.topicId, practice: Date.now() })}
+              >
+                <Icon name="flashcards" />
+                {t('review.fadingOpen', { n: fadingItems.length })}
+              </button>
+            )}
             {shown.length > 0 && (
               <button
                 type="button"
@@ -474,7 +546,21 @@ export function LibraryView(props: {
         </details>
       )}
 
-      {error ? (
+      {filter.view === 'sources' ? (
+        sources.length === 0 ? (
+          <EmptyState title={t('library.sourcesEmpty')}>
+            <p>{t('library.sourcesHint')}</p>
+          </EmptyState>
+        ) : (
+          <section class="sources-shelf" aria-label={t('library.sources')}>
+            <ul class="card-grid sources-grid">
+              {sources.map((att) => (
+                <SourceCard key={att.id} att={att} onOpen={props.onOpenSource} />
+              ))}
+            </ul>
+          </section>
+        )
+      ) : error ? (
         <EmptyState title={t('library.loadFailed')}>
           <p>{error}</p>
           <button type="button" class="button" onClick={() => setRetry((n) => n + 1)}>
@@ -487,7 +573,7 @@ export function LibraryView(props: {
             <li key={n} class="card skeleton" />
           ))}
         </ul>
-      ) : shown.length === 0 ? (
+      ) : shown.length === 0 && (filter.view !== 'all' || filter.subjectId || filter.topicId || sources.length === 0) ? (
         <EmptyState title={t(filter.view === 'weak' ? 'library.noWeak' : 'library.emptyShelf')}>
           <p>
             {filter.view === 'weak'
@@ -501,22 +587,36 @@ export function LibraryView(props: {
           </button>
         </EmptyState>
       ) : (
-        <ul class="card-grid">
-          {clusters.map(({ item, companions }) => (
-            <Card
-              key={item.id}
-              item={item}
-              companions={companions}
-              showTopic={!filter.topicId}
-              showKind={!fixedKind}
-              pinning={pinningId === item.id}
-              fading={[item, ...companions].some(isFadingItem)}
-              onOpen={props.onOpen}
-              onReview={(explainerId) => props.onReview({ explainerId })}
-              onTogglePin={(it) => void togglePin(it)}
-            />
-          ))}
-        </ul>
+        <>
+          {shown.length > 0 && (
+            <ul class="card-grid">
+              {clusters.map(({ item, companions }) => (
+                <Card
+                  key={item.id}
+                  item={item}
+                  companions={companions}
+                  showTopic={!filter.topicId}
+                  showKind={!fixedKind}
+                  pinning={pinningId === item.id}
+                  fading={[item, ...companions].some(isFadingItem)}
+                  onOpen={props.onOpen}
+                  onReview={(explainerId) => props.onReview({ explainerId })}
+                  onTogglePin={(it) => void togglePin(it)}
+                />
+              ))}
+            </ul>
+          )}
+          {filter.view === 'all' && !filter.subjectId && !filter.topicId && sources.length > 0 && (
+            <section class="sources-shelf" aria-label={t('library.sources')}>
+              <h2 class="sources-shelf-title">{t('library.sources')}</h2>
+              <ul class="card-grid sources-grid">
+                {sources.map((att) => (
+                  <SourceCard key={att.id} att={att} onOpen={props.onOpenSource} />
+                ))}
+              </ul>
+            </section>
+          )}
+        </>
       )}
     </section>
   );
