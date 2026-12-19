@@ -400,9 +400,7 @@ async fn cmd_update_settings(state: &Arc<AppState>, args: Value) -> Result<Value
         let offline = offline_val
             .as_bool()
             .ok_or_else(|| ApiError::bad_request("offlineMode must be a boolean"))?;
-        let status = state.omlx.set_offline_mode(offline).await?;
-        state.set_setting("offline_mode", &Value::Bool(offline))?;
-        state.emit(AppEvent::OmlxStatus(status));
+        state.set_offline_mode(offline).await?;
     }
 
     if let Some(model_val) = obj.get("activeModel") {
@@ -652,9 +650,7 @@ async fn cmd_omlx_set_offline_mode(state: &Arc<AppState>, args: Value) -> Result
         .ok_or_else(|| ApiError::bad_request("missing boolean field 'offline'"))?;
     refuse_while_kiosk_locked(state)?;
 
-    let status = state.omlx.set_offline_mode(offline).await?;
-    state.set_setting("offline_mode", &Value::Bool(offline))?;
-    state.emit(AppEvent::OmlxStatus(status.clone()));
+    let status = state.set_offline_mode(offline).await?;
     to_json(status)
 }
 
