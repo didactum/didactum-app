@@ -206,7 +206,7 @@ export function SourceWorkbench(props: {
           <p>{t('source.failed', { error })}</p>
         </div>
       ) : (
-        <div class="source-page" style={{ '--zoom': zoom }}>
+        <div class="source-page board" style={{ '--zoom': zoom }}>
           {shown?.pageImageBase && !imageFailed ? (
             <img src={`${shown.pageImageBase}${page}`} alt={text || filename} onError={() => setImageFailed(true)} />
           ) : slide ? (

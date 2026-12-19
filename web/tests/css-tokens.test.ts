@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import shellCss from '../src/styles/shell.css?raw';
-import tokensCss from '../src/styles/tokens.css?raw';
-import viewsCss from '../src/styles/views.css?raw';
+import { readFileSync } from 'node:fs';
+
+// Vitest hands back an empty string for `?raw` stylesheets, so read them from disk.
+const css = (name: string) => readFileSync(new URL(`../src/styles/${name}`, import.meta.url), 'utf8');
+const [tokensCss, shellCss, viewsCss] = ['tokens.css', 'shell.css', 'views.css'].map(css);
 
 // Custom properties set dynamically via inline element styles in TSX.
 const RUNTIME_BOUND_VARS = new Set(['--chat-width', '--efforts']);
@@ -33,5 +35,19 @@ describe('CSS custom property integrity', () => {
     }
 
     expect(undefinedRefs).toEqual([]);
+  });
+
+  it('keeps card and dialog radii on skin tokens', () => {
+    const SELECTORS = ['.msg-user > p', '.composer', '.drop-veil', '.cast-send-live-card', '.cast-sight-card', '.cast-voice-strip', '.queued-chip', '.palette', '.panel-dialog'];
+    const bypass: string[] = [];
+    for (const [file, text] of STYLESHEETS) {
+      for (const [, selector, body] of text.matchAll(/(^[^{}\n@:][^{}]*)\{([^{}]*)\}/gm)) {
+        const names = selector.split(',').map((x) => x.trim());
+        if (!SELECTORS.some((x) => names.includes(x))) continue;
+        const radius = body.match(/border-radius:\s*([^;]+);/)?.[1];
+        if (radius && /\d+px/.test(radius.replace(/\b4px\b/, ''))) bypass.push(`${file}: ${selector.trim()} ${radius}`);
+      }
+    }
+    expect(bypass).toEqual([]);
   });
 });
