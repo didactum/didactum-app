@@ -602,7 +602,7 @@ impl DidactumDb {
                 })?;
                 let (id, version) = (made.summary.id, made.summary.current_version);
                 if let Err(e) = persist(&id, version, s.html) {
-                    self.delete_explainer(&id)?;
+                    let _ = self.purge_explainer(&id);
                     return Err(DbError::InvalidInput(format!("starter page not stored: {e}")));
                 }
                 self.add_flashcards(

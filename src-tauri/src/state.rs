@@ -1341,10 +1341,33 @@ impl AppState {
         let html = input.html_body.clone();
         let detail = db.create_explainer(input).map_err(|e| e.to_string())?;
         if let Err(err) = write_lesson_page(blobs, &detail.summary.id, detail.summary.current_version, html) {
-            let _ = db.delete_explainer(&detail.summary.id);
+            let _ = db.purge_explainer(&detail.summary.id);
             return Err(format!("failed to persist {what}: {err}"));
         }
         Ok(detail)
+    }
+
+    /// Hard-purges expired soft-deleted lessons, chats, and their trashed blobs (30+ days old).
+    pub fn purge_expired_deleted(&self) -> Result<db::PurgeReport, ApiError> {
+        self.purge_expired_deleted_at(protocol::clock::now_secs())
+    }
+
+    /// Hard-purges soft-deleted lessons and chats expired as of `now` (Unix seconds).
+    pub fn purge_expired_deleted_at(&self, now: i64) -> Result<db::PurgeReport, ApiError> {
+        let profile = self.profiles.active();
+        let report = profile.db.purge_expired_deleted_at(now)?;
+        for id in &report.explainer_ids {
+            self.revoke_showings(id);
+            self.cast.unpublish_study(id);
+            let _ = profile.blobs.purge_explainer(id);
+        }
+        for att_id in &report.attachment_ids {
+            let _ = profile.blobs.purge_attachment(att_id);
+        }
+        if !report.explainer_ids.is_empty() || !report.conversation_ids.is_empty() {
+            self.emit(AppEvent::library_changed(None, None, None));
+        }
+        Ok(report)
     }
 
     /// The one write path for a new version of an existing lesson: bytes first, so a blob failure

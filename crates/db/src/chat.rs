@@ -106,6 +106,7 @@ impl DidactumDb {
                         COUNT(m.id) AS message_count, c.created_at, c.updated_at
                  FROM conversations c
                  LEFT JOIN messages m ON m.conversation_id = c.id
+                 WHERE c.deleted_at IS NULL
                  GROUP BY c.id
                  ORDER BY c.updated_at DESC, c.rowid DESC
                  LIMIT ?1",
@@ -138,7 +139,7 @@ impl DidactumDb {
                 Option<String>,
             ) = tx
                 .query_row(
-                    "SELECT title, subject_id, active_explainer_id FROM conversations WHERE id = ?1",
+                    "SELECT title, subject_id, active_explainer_id FROM conversations WHERE id = ?1 AND deleted_at IS NULL",
                     params![id],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
@@ -176,9 +177,79 @@ impl DidactumDb {
         self.read(|conn| load_conversation(conn, id))
     }
 
-    /// Deletes a conversation and cleans up `messages_fts` and `attachments_fts`.
+    /// Soft-deletes a conversation (`deleted_at = now`) and cleans up `messages_fts` and `attachments_fts`.
     pub fn delete_conversation(&self, id: &str) -> Result<(), DbError> {
+        let now = now_secs();
         self.write_tx(|tx| {
+            let updated = tx.execute(
+                "UPDATE conversations SET deleted_at = ?1 WHERE id = ?2 AND deleted_at IS NULL",
+                params![now, id],
+            )?;
+            if updated == 0 {
+                return Err(DbError::NotFound(format!("conversation '{id}' not found")));
+            }
+            tx.execute(
+                "DELETE FROM messages_fts WHERE conversation_id = ?1",
+                params![id],
+            )?;
+            tx.execute(
+                "DELETE FROM attachments_fts WHERE conversation_id = ?1",
+                params![id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Restores a soft-deleted conversation and rebuilds its `messages_fts` and `attachments_fts` rows.
+    pub fn restore_conversation(&self, id: &str) -> Result<Conversation, DbError> {
+        self.write_tx(|tx| {
+            let updated = tx.execute(
+                "UPDATE conversations SET deleted_at = NULL WHERE id = ?1 AND deleted_at IS NOT NULL",
+                params![id],
+            )?;
+            if updated == 0 {
+                return Err(DbError::NotFound(format!("deleted conversation '{id}' not found")));
+            }
+            tx.execute(
+                "DELETE FROM messages_fts WHERE conversation_id = ?1",
+                params![id],
+            )?;
+            tx.execute(
+                "INSERT INTO messages_fts (message_id, conversation_id, content)
+                 SELECT id, conversation_id, content
+                 FROM messages
+                 WHERE conversation_id = ?1",
+                params![id],
+            )?;
+            tx.execute(
+                "DELETE FROM attachments_fts WHERE conversation_id = ?1",
+                params![id],
+            )?;
+            tx.execute(
+                "INSERT INTO attachments_fts (attachment_id, conversation_id, filename, extracted_text)
+                 SELECT id, COALESCE(conversation_id, ''), filename, COALESCE(extracted_text, '')
+                 FROM attachments
+                 WHERE conversation_id = ?1",
+                params![id],
+            )?;
+            Ok(())
+        })?;
+        self.read(|conn| load_conversation(conn, id))
+    }
+
+    /// Permanently deletes a conversation (active or soft-deleted), returning its attachment blob IDs for blob purge.
+    pub fn purge_conversation(&self, id: &str) -> Result<Vec<String>, DbError> {
+        self.write_tx(|tx| {
+            let mut stmt = tx.prepare("SELECT id, storage_path FROM attachments WHERE conversation_id = ?1")?;
+            let att_ids: Vec<String> = stmt
+                .query_map(params![id], |r| {
+                    let att_id: String = r.get(0)?;
+                    let storage_path: String = r.get(1)?;
+                    Ok(attachment_blob_id(&att_id, &storage_path))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+
             tx.execute(
                 "DELETE FROM messages_fts WHERE conversation_id = ?1",
                 params![id],
@@ -191,7 +262,22 @@ impl DidactumDb {
             if deleted == 0 {
                 return Err(DbError::NotFound(format!("conversation '{id}' not found")));
             }
-            Ok(())
+            Ok(att_ids)
+        })
+    }
+
+    /// Lists attachment blob IDs linked to a conversation (used to trash/restore attachment blobs).
+    pub fn list_conversation_attachment_ids(&self, conversation_id: &str) -> Result<Vec<String>, DbError> {
+        self.read(|conn| {
+            let mut stmt = conn.prepare("SELECT id, storage_path FROM attachments WHERE conversation_id = ?1")?;
+            let rows = stmt
+                .query_map(params![conversation_id], |r| {
+                    let att_id: String = r.get(0)?;
+                    let storage_path: String = r.get(1)?;
+                    Ok(attachment_blob_id(&att_id, &storage_path))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
         })
     }
 
@@ -208,7 +294,7 @@ impl DidactumDb {
         self.write_tx(|tx| {
             let exists: Option<String> = tx
                 .query_row(
-                    "SELECT id FROM conversations WHERE id = ?1",
+                    "SELECT id FROM conversations WHERE id = ?1 AND deleted_at IS NULL",
                     params![input.conversation_id],
                     |row| row.get(0),
                 )
@@ -269,7 +355,7 @@ impl DidactumDb {
         self.read(|conn| {
             let exists: Option<String> = conn
                 .query_row(
-                    "SELECT id FROM conversations WHERE id = ?1",
+                    "SELECT id FROM conversations WHERE id = ?1 AND deleted_at IS NULL",
                     params![conversation_id],
                     |row| row.get(0),
                 )
@@ -377,15 +463,17 @@ impl DidactumDb {
         self.read(|conn| load_attachment(conn, id))
     }
 
-    /// Lists ingested sources/attachments, newest first.
+    /// Lists ingested sources/attachments, newest first, skipping those from deleted chats.
     pub fn list_attachments(&self, limit: Option<usize>) -> Result<Vec<AttachmentRecord>, DbError> {
         let cap = limit.unwrap_or(100).clamp(1, 500) as i64;
         self.read(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, conversation_id, message_id, filename, mime_type, byte_size,
-                        sha256, storage_path, extracted_text, page_count, source_app, created_at
-                 FROM attachments
-                 ORDER BY created_at DESC, rowid DESC
+                "SELECT a.id, a.conversation_id, a.message_id, a.filename, a.mime_type, a.byte_size,
+                        a.sha256, a.storage_path, a.extracted_text, a.page_count, a.source_app, a.created_at
+                 FROM attachments a
+                 LEFT JOIN conversations c ON c.id = a.conversation_id
+                 WHERE c.id IS NULL OR c.deleted_at IS NULL
+                 ORDER BY a.created_at DESC, a.rowid DESC
                  LIMIT ?1",
             )?;
             let rows = stmt
@@ -407,7 +495,9 @@ impl DidactumDb {
         self.write_tx(|tx| {
             let conversation_id: String = tx
                 .query_row(
-                    "SELECT conversation_id FROM messages WHERE id = ?1",
+                    "SELECT m.conversation_id FROM messages m
+                     JOIN conversations c ON c.id = m.conversation_id
+                     WHERE m.id = ?1 AND c.deleted_at IS NULL",
                     params![message_id],
                     |row| row.get(0),
                 )
@@ -637,7 +727,8 @@ impl DidactumDb {
                 "SELECT l.attachment_id, a.filename, l.page, a.page_count, a.source_app, l.created_at
                  FROM source_explainer_links l
                  JOIN attachments a ON a.id = l.attachment_id
-                 WHERE l.explainer_id = ?1
+                 LEFT JOIN conversations c ON c.id = a.conversation_id
+                 WHERE l.explainer_id = ?1 AND (c.id IS NULL OR c.deleted_at IS NULL)
                  ORDER BY l.created_at DESC, l.page ASC",
             )?;
             let rows = stmt
@@ -655,6 +746,14 @@ impl DidactumDb {
             Ok(rows)
         })
     }
+}
+
+pub(crate) fn attachment_blob_id(id: &str, storage_path: &str) -> String {
+    storage_path
+        .strip_prefix("attachments/")
+        .and_then(|rest| rest.split_once('/'))
+        .map(|(blob_id, _)| blob_id.to_string())
+        .unwrap_or_else(|| id.to_string())
 }
 
 fn link_attachments_tx(
@@ -706,7 +805,7 @@ fn load_conversation(conn: &Connection, id: &str) -> Result<Conversation, DbErro
                 COUNT(m.id) AS message_count, c.created_at, c.updated_at
          FROM conversations c
          LEFT JOIN messages m ON m.conversation_id = c.id
-         WHERE c.id = ?1
+         WHERE c.id = ?1 AND c.deleted_at IS NULL
          GROUP BY c.id",
         params![id],
         row_to_conversation,
@@ -734,10 +833,11 @@ fn row_to_attachment(row: &rusqlite::Row<'_>) -> rusqlite::Result<AttachmentReco
 
 fn load_attachment(conn: &Connection, id: &str) -> Result<AttachmentRecord, DbError> {
     conn.query_row(
-        "SELECT id, conversation_id, message_id, filename, mime_type, byte_size,
-                sha256, storage_path, extracted_text, page_count, source_app, created_at
-         FROM attachments
-         WHERE id = ?1",
+        "SELECT a.id, a.conversation_id, a.message_id, a.filename, a.mime_type, a.byte_size,
+                a.sha256, a.storage_path, a.extracted_text, a.page_count, a.source_app, a.created_at
+         FROM attachments a
+         LEFT JOIN conversations c ON c.id = a.conversation_id
+         WHERE a.id = ?1 AND (c.id IS NULL OR c.deleted_at IS NULL)",
         params![id],
         row_to_attachment,
     )
@@ -826,7 +926,7 @@ fn load_source_work(conn: &Connection, attachment_id: &str, now: i64) -> Result<
         "SELECT l.attachment_id, l.page, l.explainer_id, e.slug, e.title, e.kind, {}, l.created_at
          FROM source_explainer_links l
          JOIN explainers e ON e.id = l.explainer_id
-         WHERE l.attachment_id = ?1
+         WHERE l.attachment_id = ?1 AND e.deleted_at IS NULL
          ORDER BY l.created_at DESC, l.page ASC",
         live_mastery_sql("e", now)
     ))?;

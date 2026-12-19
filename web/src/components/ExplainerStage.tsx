@@ -999,6 +999,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
                       props.onLibraryChanged();
                       props.onClose();
                     }}
+                    onRestored={props.onLibraryChanged}
                   >
                     <div class="lesson-menu" role="group" aria-label={t('stage.actions')}>
                       <div class="lesson-menu-bar">

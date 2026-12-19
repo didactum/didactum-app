@@ -811,3 +811,19 @@ export interface PhoneDropAttachedEvent {
   conversationId?: string | null;
   attachment: AttachmentRecord;
 }
+
+export type DeletedItemKind = 'explainer' | 'conversation';
+
+export interface DeletedItem {
+  itemType: DeletedItemKind;
+  id: string;
+  title: string;
+  kind: ExplainerKind | null;
+  summary: string;
+  subjectName: string | null;
+  subjectColor: string | null;
+  topicName: string | null;
+  itemCount: number;
+  deletedAt: number;
+  expiresAt: number;
+}

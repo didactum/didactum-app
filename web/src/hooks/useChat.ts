@@ -107,11 +107,13 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
   const activeRef = useRef(activeId);
   const turnsRef = useRef(turns);
   const queuedRef = useRef(queued);
+  const conversationsRef = useRef(conversations);
   const sendRef = useRef<(text: string, options?: SendOptions) => Promise<void>>(async () => {});
   const creating = useRef<Promise<string> | null>(null);
   const settling = useRef(new Set<string>());
   activeRef.current = activeId;
   queuedRef.current = queued;
+  conversationsRef.current = conversations;
   const aiReadyRef = useRef(aiReady);
   aiReadyRef.current = aiReady;
   // Deltas arrive 60-150+ times a second; they render once per frame, never one by one.
@@ -495,20 +497,38 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
     }
   }, [flushQueued, patchTurns, settle]);
 
-  const remove = useCallback(
-    async (id: string) => {
+  const restore = useCallback(
+    async (id: string, selectAfter = false) => {
       try {
-        clearQueued(id);
-        if (turnActive(turnsRef.current[id])) await call('stop_chat_generation', { conversationId: id });
-        await call('delete_conversation', { id });
-        dropTurn(id);
-        if (activeRef.current === id) await select(null);
+        await call<Conversation>('restore_conversation', { id });
         await refreshConversations();
+        if (selectAfter && !activeRef.current) await select(id);
       } catch (error) {
         notify(errorText(error), 'bad');
       }
     },
-    [clearQueued, dropTurn, refreshConversations, select],
+    [refreshConversations, select],
+  );
+
+  const remove = useCallback(
+    async (id: string) => {
+      try {
+        const title = conversationsRef.current.find((c) => c.id === id)?.title;
+        const wasActive = activeRef.current === id;
+        clearQueued(id);
+        if (turnActive(turnsRef.current[id])) await call('stop_chat_generation', { conversationId: id });
+        await call('delete_conversation', { id });
+        dropTurn(id);
+        if (wasActive) await select(null);
+        await refreshConversations();
+        notify(title ? t('trash.deleted', { title }) : t('trash.deletedChat'), 'note', [
+          { label: t('common.undo'), run: () => void restore(id, wasActive) },
+        ]);
+      } catch (error) {
+        notify(errorText(error), 'bad');
+      }
+    },
+    [clearQueued, dropTurn, refreshConversations, restore, select],
   );
 
   const addFiles = useCallback(
