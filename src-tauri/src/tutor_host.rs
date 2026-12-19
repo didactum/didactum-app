@@ -1298,6 +1298,7 @@ mod tests {
             is_active: true,
             is_builtin: true,
             created_at: 0,
+            target_date: None,
             subjects: db::standard_syllabus(),
         }
     }
