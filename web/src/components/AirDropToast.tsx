@@ -9,8 +9,10 @@ import type { AirDropArrival, AttachmentRecord } from '../types';
 import { Icon } from './Icons';
 import { notify } from './ui';
 
-const KIND_LABEL = { image: 'airdrop.photo', pdf: 'airdrop.pdf', docx: 'airdrop.docx' } as const;
+const KIND_LABEL = { image: 'airdrop.photo', pdf: 'airdrop.pdf', docx: 'airdrop.docx', apkg: 'airdrop.apkg' } as const;
 const kindLabel = (kind: string) => t(KIND_LABEL[kind as keyof typeof KIND_LABEL] ?? 'airdrop.file');
+const isApkg = (arrival: AirDropArrival) => arrival.kind === 'apkg' || /\.apkg$/i.test(arrival.filename);
+const isDeckText = (arrival: AirDropArrival) => /\.(tsv|csv)$/i.test(arrival.filename);
 
 const sizeLabel = (bytes: number): string =>
   bytes >= 1024 * 1024 ? `${(bytes / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
@@ -41,6 +43,8 @@ export interface AirDropToastProps {
   study: (records: AttachmentRecord[]) => void;
   /** Stops the answer in progress. */
   stop: () => unknown;
+  /** Imports an `.apkg` / `.tsv` / `.csv` arrival directly into ReviewDeck without requiring AI. */
+  onImportDeck?: (arrival: AirDropArrival) => Promise<void>;
   /** The arrival was taken or dismissed. */
   onDone: (id: string) => void;
 }
@@ -122,6 +126,23 @@ export function AirDropToast(props: AirDropToastProps) {
       return next;
     });
 
+  const importArrival = async (arrival: AirDropArrival) => {
+    if (!live.current.onImportDeck) return;
+    setWorking((all) => new Set(all).add(arrival.id));
+    try {
+      await live.current.onImportDeck(arrival);
+      live.current.onDone(arrival.id);
+    } catch (error) {
+      notify(t('airdrop.unreadable', { file: arrival.filename, error: errorText(error) }), 'bad');
+    } finally {
+      setWorking((all) => {
+        const next = new Set(all);
+        next.delete(arrival.id);
+        return next;
+      });
+    }
+  };
+
   if (props.arrivals.length === 0 && staged.length === 0) return null;
 
   const isMulti = props.arrivals.length >= 2;
@@ -161,15 +182,21 @@ export function AirDropToast(props: AirDropToastProps) {
                     </span>
                   </label>
                   <div class="airdrop-row-actions">
-                    {props.streaming ? (
-                      <button type="button" class="button ghost small" disabled={busy} onClick={() => void takeMany([arrival], 'queue')}>
-                        {t('airdrop.queue')}
-                      </button>
-                    ) : (
-                      <button type="button" class="button ghost small" disabled={busy} onClick={() => void takeMany([arrival], 'study')}>
-                        {t('airdrop.study')}
+                    {(isApkg(arrival) || isDeckText(arrival)) && props.onImportDeck && (
+                      <button type="button" class="button ghost small" disabled={busy} onClick={() => void importArrival(arrival)}>
+                        {t('deck.importStudy')}
                       </button>
                     )}
+                    {!isApkg(arrival) &&
+                      (props.streaming ? (
+                        <button type="button" class="button ghost small" disabled={busy} onClick={() => void takeMany([arrival], 'queue')}>
+                          {t('airdrop.queue')}
+                        </button>
+                      ) : (
+                        <button type="button" class="button ghost small" disabled={busy} onClick={() => void takeMany([arrival], 'study')}>
+                          {t('airdrop.study')}
+                        </button>
+                      ))}
                     <button
                       type="button"
                       class="button ghost small"
@@ -237,19 +264,37 @@ export function AirDropToast(props: AirDropToastProps) {
                 <small>{arrivalMeta(arrival, true)}</small>
               </div>
               <div class="airdrop-actions">
-                {props.streaming ? (
-                  <>
-                    <button type="button" class="button primary" disabled={busy} onClick={() => void takeMany([arrival], 'queue')}>
-                      {t('airdrop.queue')}
-                    </button>
-                    <button type="button" class="button" disabled={busy} onClick={() => void takeMany([arrival], 'interrupt')}>
-                      {t('airdrop.interrupt')}
-                    </button>
-                  </>
-                ) : (
-                  <button type="button" class="button primary" disabled={busy} onClick={() => void takeMany([arrival], 'study')}>
-                    {t('airdrop.study')}
+                {isApkg(arrival) && props.onImportDeck ? (
+                  <button type="button" class="button primary" disabled={busy} onClick={() => void importArrival(arrival)}>
+                    {t('deck.importStudy')}
                   </button>
+                ) : (
+                  <>
+                    {isDeckText(arrival) && props.onImportDeck && (
+                      <button type="button" class="button primary" disabled={busy} onClick={() => void importArrival(arrival)}>
+                        {t('deck.importStudy')}
+                      </button>
+                    )}
+                    {props.streaming ? (
+                      <>
+                        <button type="button" class="button primary" disabled={busy} onClick={() => void takeMany([arrival], 'queue')}>
+                          {t('airdrop.queue')}
+                        </button>
+                        <button type="button" class="button" disabled={busy} onClick={() => void takeMany([arrival], 'interrupt')}>
+                          {t('airdrop.interrupt')}
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        class={isDeckText(arrival) && props.onImportDeck ? 'button' : 'button primary'}
+                        disabled={busy}
+                        onClick={() => void takeMany([arrival], 'study')}
+                      >
+                        {t('airdrop.study')}
+                      </button>
+                    )}
+                  </>
                 )}
                 <button type="button" class="button ghost" disabled={busy} onClick={() => props.onDone(arrival.id)}>
                   {t('common.dismiss')}

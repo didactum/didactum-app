@@ -779,7 +779,7 @@ pub fn run() {
                     };
                     for path in paths {
                         let st = Arc::clone(&state);
-                        let _ = tokio::task::spawn_blocking(move || match st.airdrop.register(&path) {
+                        let _ = tokio::task::spawn_blocking(move || match st.airdrop.register_opened(&path) {
                             Ok(received) => st.emit(received.event()),
                             Err(message) => st.emit(AppEvent::AirDropWarning { message }),
                         })

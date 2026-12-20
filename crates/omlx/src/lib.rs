@@ -14,12 +14,13 @@ pub mod remote;
 pub mod supervisor;
 
 pub use catalog::{
-    import_local_model_dir, model_catalog, model_catalog_with_pressure, model_family,
+    family_label, import_local_model_dir, model_catalog, model_catalog_with_pressure, model_family,
     model_short_name,
 };
 pub use discover::{
-    api_keys_in_home, discover_running_omlx, env_configured_server, local_api_keys,
-    probe_candidates, DiscoveredServer, DiscoveryCandidate,
+    api_keys_in_home, discover_local_engines, discover_running_omlx, env_configured_server,
+    is_loopback_url, local_api_keys, probe_candidates, probe_local_engines, probe_openai_models,
+    DiscoveredServer, DiscoveryCandidate, LocalEngine, LocalEngineKind,
 };
 pub use error::{OmlxError, Result};
 pub use hardware::{classify_hardware, memory_pressure, probe_hardware, swap_used_mb};

@@ -98,6 +98,56 @@ async fn trap_check_commands_scope_to_the_lesson_and_resolve() {
     .expect("submit exam");
     assert_eq!((&graded["correct"], &graded["total"]), (&json!(1), &json!(1)));
 
+    // Solve trap misses via explainer_action persist into misconceptions and surface in Trap Check.
+    let trap_payload = json!({
+        "explainerId": ids[1],
+        "name": "quiz_submit",
+        "payload": {
+            "correctCount": 0,
+            "totalCount": 1,
+            "missedConcepts": ["binomial expansion"],
+            "traps": [{
+                "concept": "binomial expansion",
+                "wrongBelief": "x^2 + 9",
+                "correction": "Try x = 1: (1+3)^2 = 16, not 10."
+            }]
+        }
+    });
+    dispatch_command(&state, "explainer_action", trap_payload.clone())
+        .await
+        .expect("first trap miss");
+    let second = dispatch_command(&state, "explainer_action", trap_payload)
+        .await
+        .expect("recurring trap miss");
+    assert_eq!(second["result"]["recordedTraps"][0]["hits"], 2);
+
+    let traps_open = dispatch_command(&state, "list_open_misconceptions", json!({ "explainerId": ids[1] }))
+        .await
+        .expect("list solve traps");
+    let binomial = traps_open
+        .as_array()
+        .expect("array")
+        .iter()
+        .find(|m| m["concept"] == "binomial expansion")
+        .expect("persisted solve trap");
+    assert_eq!(binomial["hits"], 2);
+    assert_eq!(binomial["wrongBelief"], "x^2 + 9");
+
+    let trap_exam = dispatch_command(&state, "forge_trap_exam", json!({ "explainerId": ids[1], "seed": 1 }))
+        .await
+        .expect("forge trap exam");
+    let trap_q = trap_exam
+        .as_array()
+        .expect("exam array")
+        .iter()
+        .find(|q| q["concept"] == "binomial expansion")
+        .expect("solve trap in Trap Check");
+    assert!(trap_q["options"]
+        .as_array()
+        .expect("opts")
+        .iter()
+        .any(|o| o["text"] == "x^2 + 9" && o["isTrap"] == true));
+
     // TutorHost::log_mastery records misconceptions, surfaces IDs in list_library_outline, and clears repaired ones.
     let logged = host
         .log_mastery(LogMasteryRequest {

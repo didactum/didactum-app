@@ -267,3 +267,140 @@ async fn startup_sweep_runs_automatically_on_headless_boot() {
 
     server.shutdown().await;
 }
+
+fn minimal_text_pdf() -> Vec<u8> {
+    let objects: [&[u8]; 5] = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n",
+        b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+        b"5 0 obj\n<< /Length 44 >>\nstream\nBT /F1 12 Tf 10 100 Td (Hello sweep) Tj ET\nendstream\nendobj\n",
+    ];
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut offsets = vec![0usize];
+    for obj in objects {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(obj);
+    }
+    let xref_pos = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()).as_bytes());
+    for off in &offsets[1..] {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+            offsets.len()
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_upload_and_orphan_sweep_never_deletes_saved_blob() {
+    let tmp = TempDir::new("upload-vs-sweep");
+    let state = state_in(tmp.path()).await;
+    let profile_id = state.active_profile_id();
+    let blobs_root = tmp.path().join("profiles").join(&profile_id).join("blobs");
+    let db = state.db();
+    let blobs = state.blobs();
+
+    // Seed 150 existing rows + blobs so each sweep scans real DB and directory state.
+    for i in 0..150 {
+        let blob_id = format!("seed-{i:03}");
+        let fname = format!("seed-{i:03}.txt");
+        let content = format!("seed payload {i}");
+        blobs.write_attachment(&blob_id, &fname, content.as_bytes()).unwrap();
+        db.save_attachment(db::SaveAttachmentInput {
+            conversation_id: None,
+            message_id: None,
+            filename: fname.clone(),
+            mime_type: "text/plain".to_string(),
+            byte_size: content.len() as i64,
+            sha256: format!("{i:064x}"),
+            storage_path: format!("attachments/{blob_id}/{fname}"),
+            extracted_text: Some(content),
+            page_count: None,
+            source_app: None,
+        })
+        .unwrap();
+    }
+
+    let pdf_b64 = base64::engine::general_purpose::STANDARD.encode(minimal_text_pdf());
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_for_sweeper = Arc::clone(&done);
+    let state_for_sweeper = Arc::clone(&state);
+    let bg_sweeper = tokio::spawn(async move {
+        let mut sweeps = 0usize;
+        while !done_for_sweeper.load(std::sync::atomic::Ordering::Relaxed) {
+            state_for_sweeper
+                .sweep_active_profile_orphans()
+                .await
+                .expect("background sweep");
+            sweeps += 1;
+        }
+        sweeps
+    });
+
+    let iterations = 80usize;
+    let mut saved_paths = Vec::with_capacity(iterations);
+    for i in 0..iterations {
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+        let (b_up, b_sw1, b_sw2) = (Arc::clone(&barrier), Arc::clone(&barrier), Arc::clone(&barrier));
+        let (s_up, s_sw1, s_sw2) = (Arc::clone(&state), Arc::clone(&state), Arc::clone(&state));
+        let payload = pdf_b64.clone();
+        let upload_task = tokio::spawn(async move {
+            b_up.wait().await;
+            dispatch_command(
+                &s_up,
+                "upload_attachment",
+                json!({
+                    "filename": format!("race-{i}.pdf"),
+                    "mimeType": "application/pdf",
+                    "dataBase64": payload,
+                }),
+            )
+            .await
+            .expect("upload_attachment")
+        });
+        let sweep_task1 = tokio::spawn(async move {
+            b_sw1.wait().await;
+            s_sw1
+                .sweep_active_profile_orphans()
+                .await
+                .expect("concurrent sweep 1")
+        });
+        let sweep_task2 = tokio::spawn(async move {
+            b_sw2.wait().await;
+            s_sw2
+                .sweep_active_profile_orphans()
+                .await
+                .expect("concurrent sweep 2")
+        });
+        let (uploaded, _sweep1, _sweep2) = tokio::join!(upload_task, sweep_task1, sweep_task2);
+        let rec = uploaded.expect("upload join");
+        saved_paths.push(rec["storagePath"].as_str().expect("storagePath").to_string());
+    }
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _bg_sweeps = bg_sweeper.await.expect("sweeper join");
+
+    // Final sweep after all uploads finish must also leave every saved row's blob intact.
+    state.sweep_active_profile_orphans().await.unwrap();
+
+    let missing: Vec<&str> = saved_paths
+        .iter()
+        .map(String::as_str)
+        .filter(|rel| !blobs_root.join(rel).is_file())
+        .collect();
+    assert_eq!(
+        missing.len(),
+        0,
+        "saved_rows_with_missing_blob={} out of {} (first missing: {:?})",
+        missing.len(),
+        saved_paths.len(),
+        missing.first()
+    );
+
+    state.shutdown().await;
+}

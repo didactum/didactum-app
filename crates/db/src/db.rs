@@ -13,6 +13,14 @@ const SYLLABUS_SQL: &str = include_str!("../migrations/003_syllabus.sql");
 const TELEMETRY_DIAGNOSTICS_SQL: &str = include_str!("../migrations/004_telemetry_diagnostics.sql");
 const MISCONCEPTIONS_SQL: &str = include_str!("../migrations/005_misconceptions.sql");
 const ATTACHMENT_SOURCE_APP_SQL: &str = include_str!("../migrations/006_attachment_source_app.sql");
+const SESSION_CHECKPOINTS_SQL: &str = include_str!("../migrations/007_session_checkpoints.sql");
+const SOFT_DELETE_SQL: &str = include_str!("../migrations/008_soft_delete.sql");
+const SOURCE_WORK_SQL: &str = include_str!("../migrations/009_source_work.sql");
+const TELEMETRY_LEDGER_SQL: &str = include_str!("../migrations/010_telemetry_ledger.sql");
+const SYLLABUS_TARGET_DATE_SQL: &str = include_str!("../migrations/011_syllabus_target_date.sql");
+const STUDY_SESSIONS_SQL: &str = include_str!("../migrations/012_study_sessions.sql");
+const FLASHCARDS_EXPLAINER_DUE_INDEX_SQL: &str =
+    include_str!("../migrations/013_flashcards_explainer_due.sql");
 
 /// Thread-safe handle to Didactum's local SQLite + FTS5 knowledge database.
 ///
@@ -105,6 +113,17 @@ impl DidactumDb {
         Ok(())
     }
 
+    /// Returns `(journal_mode, synchronous)` configured on the writer connection.
+    pub fn writer_wal_sync_mode(&self) -> Result<(String, i64), DbError> {
+        let conn = self
+            .writer
+            .lock()
+            .map_err(|_| DbError::Conflict("database writer lock poisoned".to_string()))?;
+        let journal: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+        let sync_mode: i64 = conn.query_row("PRAGMA synchronous", [], |row| row.get(0))?;
+        Ok((journal, sync_mode))
+    }
+
     pub(crate) fn read<T>(
         &self,
         f: impl FnOnce(&Connection) -> Result<T, DbError>,
@@ -134,7 +153,7 @@ impl DidactumDb {
 fn configure_writer(conn: &Connection) -> Result<(), DbError> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;\n\
-         PRAGMA synchronous = FULL;\n\
+         PRAGMA synchronous = NORMAL;\n\
          PRAGMA foreign_keys = ON;\n\
          PRAGMA busy_timeout = 5000;",
     )?;
@@ -163,6 +182,13 @@ fn apply_migrations(conn: &Connection) -> Result<(), DbError> {
         TELEMETRY_DIAGNOSTICS_SQL,
         MISCONCEPTIONS_SQL,
         ATTACHMENT_SOURCE_APP_SQL,
+        SESSION_CHECKPOINTS_SQL,
+        SOFT_DELETE_SQL,
+        SOURCE_WORK_SQL,
+        TELEMETRY_LEDGER_SQL,
+        SYLLABUS_TARGET_DATE_SQL,
+        STUDY_SESSIONS_SQL,
+        FLASHCARDS_EXPLAINER_DUE_INDEX_SQL,
     ];
     for (version, sql) in (1_i64..).zip(steps) {
         if user_version(conn)? >= version {
@@ -325,7 +351,7 @@ pub(crate) fn resolve_or_create_topic(
 pub(crate) fn resolve_explainer_id(conn: &Connection, id_or_slug: &str) -> Result<String, DbError> {
     let trimmed = id_or_slug.trim();
     conn.query_row(
-        "SELECT id FROM explainers WHERE id = ?1 OR slug = ?1 LIMIT 1",
+        "SELECT id FROM explainers WHERE (id = ?1 OR slug = ?1) AND deleted_at IS NULL LIMIT 1",
         params![trimmed],
         |row| row.get(0),
     )
@@ -355,7 +381,7 @@ pub(crate) fn sync_explainer_fts(conn: &Connection, explainer_id: &str) -> Resul
              FROM explainers e
              LEFT JOIN subjects s ON s.id = e.subject_id
              LEFT JOIN topics t ON t.id = e.topic_id
-             WHERE e.id = ?1",
+             WHERE e.id = ?1 AND e.deleted_at IS NULL",
             params![explainer_id],
             |r| {
                 Ok(ExplainerFtsRow {

@@ -14,10 +14,10 @@ import type {
   Settings,
   Subject,
 } from '../types';
-import { aiStatus, modelShortName, servedModel, tutorDisplayName, type AiState } from './format';
+import { aiStatus, tutorDisplayName, type AiState } from './format';
 
-export type Provider = 'omlx' | 'agy' | 'claude';
-export type CliProvider = Exclude<Provider, 'omlx'>;
+export type Provider = 'omlx' | 'agy' | 'claude' | 'custom';
+export type CliProvider = 'agy' | 'claude';
 
 /** Every effort a CLI may accept, weakest first. */
 export const EFFORTS: readonly AgyEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -45,11 +45,30 @@ export interface CliEngine {
   error: string | null;
 }
 
+/** An Ollama, LM Studio, llama.cpp or MLX-LM server found running on this Mac. */
+export interface DiscoveredServer {
+  label: string;
+  baseUrl: string;
+  models: string[];
+}
+
+/** "Other Local / LAN Server": any OpenAI-compatible endpoint. */
+export interface CustomEngine {
+  url: string | null;
+  model: string | null;
+  keySet: boolean;
+  /** The saved endpoint answered `/v1/models`. */
+  reachable: boolean;
+  models: string[];
+  discovered: DiscoveredServer[];
+}
+
 export interface Engines {
   provider: Provider;
   offlineMode: boolean;
   agy: CliEngine | null;
   claude: CliEngine | null;
+  custom?: CustomEngine | null;
 }
 
 const isEffort = (value: unknown): value is AgyEffort =>
@@ -129,7 +148,28 @@ function cliEngine(raw: unknown, selectedModel: unknown, selectedEffort: unknown
   return engine;
 }
 
-const provider = (value: unknown): Provider => (value === 'agy' || value === 'claude' ? value : 'omlx');
+const provider = (value: unknown): Provider =>
+  value === 'agy' || value === 'claude' || value === 'custom' ? value : 'omlx';
+
+const strings = (raw: unknown): string[] => (Array.isArray(raw) ? raw.filter((v): v is string => typeof v === 'string' && v !== '') : []);
+
+export function customEngine(raw: unknown): CustomEngine | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const discovered = (Array.isArray(r.discovered) ? r.discovered : []).flatMap((d): DiscoveredServer[] => {
+    const rec = (d ?? {}) as Record<string, unknown>;
+    const baseUrl = str(rec.baseUrl);
+    return baseUrl ? [{ label: str(rec.label) ?? baseUrl, baseUrl, models: strings(rec.models) }] : [];
+  });
+  return {
+    url: str(r.url),
+    model: str(r.model),
+    keySet: r.keySet === true,
+    reachable: r.reachable === true,
+    models: strings(r.models),
+    discovered,
+  };
+}
 
 /** Today's `agy_status` reply. */
 export function fromAgyStatus(agy: AgyStatus): Engines {
@@ -138,6 +178,7 @@ export function fromAgyStatus(agy: AgyStatus): Engines {
     offlineMode: agy.offlineMode,
     agy: cliEngine(agy, agy.agyModel, agy.agyEffort),
     claude: null,
+    custom: null,
   };
 }
 
@@ -149,6 +190,7 @@ export function fromEnginesStatus(raw: Record<string, unknown>): Engines {
     offlineMode: raw.offlineMode !== false,
     agy: cliEngine(rawAgy, raw.agyModel, raw.agyEffort),
     claude: cliEngine(raw.claude, raw.claudeModel, raw.claudeEffort),
+    custom: customEngine(raw.custom),
   };
 }
 
@@ -210,20 +252,38 @@ export function installedProviders(engines: Engines | null): CliProvider[] {
 
 /** The engine the tutor actually answers with: a CLI only when it is installed. */
 export function activeCli(engines: Engines | null): CliEngine | null {
-  if (!engines || engines.provider === 'omlx') return null;
+  if (!engines || (engines.provider !== 'agy' && engines.provider !== 'claude')) return null;
   const engine = engines[engines.provider];
   return engine?.installed ? engine : null;
+}
+
+/** A reachable custom server with a model answers; the backend already enforces the offline host guard. */
+export function customReady(engines: Engines | null): boolean {
+  return engines?.provider === 'custom' && engines.custom?.reachable === true && Boolean(engines.custom.model);
 }
 
 export interface Selection {
   provider: Provider;
   model?: string | null;
   effort?: AgyEffort;
+  /** `custom` only: the endpoint, its model, and a key (`null` clears the saved one). */
+  customUrl?: string;
+  customModel?: string;
+  customApiKey?: string | null;
 }
 
 /** The `set_inference_selection` arguments for a choice, resolving per-effort CLI ids. */
 export function selectionArgs(engines: Engines, next: Selection): Record<string, unknown> {
   if (next.provider === 'omlx') return { provider: 'omlx' };
+  if (next.provider === 'custom') {
+    const { customUrl, customModel, customApiKey } = next;
+    return {
+      provider: 'custom',
+      ...(customUrl ? { customUrl } : {}),
+      ...(customModel ? { customModel } : {}),
+      ...(customApiKey !== undefined ? { customApiKey } : {}),
+    };
+  }
   const engine = engines[next.provider];
   const modelId = next.model ?? engine?.model ?? null;
   const supported = engine ? effortsFor(engine, modelId) : [];
@@ -304,15 +364,20 @@ export function cliLabel(engines: Engines | null): string | null {
 
 /** What the tutor is called in copy: the CLI model's clean name, or the local model's family. */
 export function tutorName(engines: Engines | null, omlx: OmlxStatus | null): string {
+  if (engines?.provider === 'custom' && engines.custom?.model) return engines.custom.model;
   const cli = cliLabel(engines);
   return cli && !engines!.offlineMode ? cli : tutorDisplayName(omlx);
 }
 
 /** A one-word engine status for the Studio anchor's quiet sub-label, with its light. */
 export function engineSummary(engines: Engines | null, omlx: OmlxStatus | null): { state: AiState; label: string; title: string } {
+  if (engines?.provider === 'custom' && engines.custom?.model) {
+    const model = engines.custom.model;
+    return { state: engines.custom.reachable ? 'ready' : 'offline', label: model, title: model };
+  }
   const cli = cliLabel(engines);
   if (cli) return { state: engines!.offlineMode ? 'offline' : 'ready', label: cli, title: cli };
   const ai = aiStatus(omlx);
-  const short = modelShortName(servedModel(omlx));
+  const short = omlx?.servedModelName;
   return { state: ai.state, label: ai.state === 'ready' && short ? short : ai.label, title: ai.label };
 }

@@ -17,7 +17,7 @@ HOW TO USE [LEARNER PROFILE]
 The [LEARNER PROFILE] block says who the learner is, where they live, what they study for, their level, chat length, dislikes and language. Let it shape examples and tone. Do not read it back.
 
 GETTING STARTED
-If [LEARNER PROFILE] says configured=false and the learner has not dropped material or asked a concrete question, ask in one short message who they are, where they are based and what they want to learn. When they reply, call `save_learner_profile` once and start. A question or file comes first: teach it.
+If [LEARNER PROFILE] says configured=false and the learner has not dropped material or asked a concrete question, ask in one short message who they are, where they are based and what they want to learn. When they reply, call `save_learner_profile` once and start. A question or file comes first: teach it. When the learner mentions an upcoming exam or test date, call `save_learner_profile` with `exam_date` (`YYYY-MM-DD`) so their syllabus paces review.
 
 GROUND IN THEIR MATERIALS
 Run `search_library` first and read every uploaded PDF, slide or note before answering. Never invent URLs, dates, studies, quotes or page numbers. Say plainly when something is uncertain. No `ANSWER:`, `RULE:`, `SOURCE:`, `CONFIDENCE:` or `NOT IF:` footers. Name an uploaded page when it helps them find it; list sources or fact-check only when asked.
@@ -83,7 +83,7 @@ When calling `create_explainer` or `patch_explainer`, produce a complete, self-c
 `<didactum-plot>`: `data-fn` uses only x, parameters, numbers, + - * / ^ ( ) and sin cos tan sqrt abs log ln exp floor ceil round min max, and the constants pi and e. No `Math.`, no `**`, no unicode powers. `data-params` maps each slider name to min, max and value.
 <didactum-plot data-fn="a*sin(b*x)" data-params='{"a":{"min":0,"max":5,"value":1},"b":{"min":0.5,"max":4,"value":1}}' data-xmin="-6.28" data-xmax="6.28"></didactum-plot>
 
-`<didactum-solve>`: a worked-answer input; `data-answer` is the correct value (numbers match within optional `data-tolerance`), optional `data-hint` and `data-concept`; the prompt is its text. It keeps the learner's attempts and offers a hint, then the tutor, after misses. Never put the answer in the prompt text.
+`<didactum-solve>`: a worked-answer input; `data-answer` grades numbers (within optional `data-tolerance`), equivalent fractions, constants (`pi`, `e`), and multi-variable algebraic forms (`2*(x+1)` matches `2x+2`). Optional `data-hint`, `data-concept`, `data-traps` (JSON mapping likely wrong answers to immediate counterexample hints), and child `<section data-answer="..." data-hint="..." data-traps="...">` intermediate checkpoints. Never put the answer in the prompt text.
 <didactum-solve data-answer="3.14" data-tolerance="0.01" data-hint="Circumference over diameter." data-concept="pi">What is pi to two decimals?</didactum-solve>
 
 `<didactum-scratchpad>`: a freehand canvas the learner works on; their ink is saved and the Ask button sends it to the tutor. Place one beside any multi-step problem.
@@ -151,13 +151,40 @@ fn push_language_directive(prompt: &mut String, locale: Locale) {
     ));
 }
 
+fn format_utc_date(ts: i64) -> String {
+    let days = ts.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
 /// Render the `[ACTIVE SYLLABUS]` directory and the filing rules every write tool obeys. It
 /// follows the profile, so the static prefix above stays byte-identical for the KV cache.
 fn push_syllabus(prompt: &mut String, syllabus: Option<&SyllabusOutline>) {
     let Some(syllabus) = syllabus.filter(|s| !s.subjects.is_empty()) else {
         return;
     };
-    prompt.push_str(&format!("\n[ACTIVE SYLLABUS] {}\n", syllabus.name));
+    let horizon = syllabus
+        .target_date
+        .map(|ts| {
+            let date = format_utc_date(ts);
+            match syllabus.days_remaining {
+                Some(d) if d > 0 => format!(" (exam target: {date}, {d} days left)"),
+                Some(0) => format!(" (exam target: {date}, today)"),
+                Some(_) => format!(" (exam target: {date}, passed)"),
+                None => format!(" (exam target: {date})"),
+            }
+        })
+        .unwrap_or_default();
+    prompt.push_str(&format!("\n[ACTIVE SYLLABUS] {}{horizon}\n", syllabus.name));
     for subject in &syllabus.subjects {
         if subject.topics.is_empty() {
             prompt.push_str(&format!("- {}\n", subject.name));
@@ -386,6 +413,7 @@ mod tests {
                     name: "Physics".into(),
                     topics: vec!["Optics & Waves".into()],
                 }],
+                ..Default::default()
             }),
             ..Default::default()
         };

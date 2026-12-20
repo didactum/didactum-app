@@ -6,6 +6,7 @@ import { coverageKey, useSyllabusCoverage } from '../lib/coverage';
 import { percent } from '../lib/format';
 import { layoutGraph, type Point } from '../lib/graph';
 import type { ConceptGraph as Graph, LinkRelation, Misconception, SyllabusCoverage } from '../types';
+import { Icon } from './Icons';
 import { IconButton, EmptyState } from './ui';
 import { subjectColor } from './NavRail';
 
@@ -130,6 +131,9 @@ export function ConceptGraph(props: {
   revision: number;
   /** Narrows the map to one subject, in step with the rail. */
   subjectId?: string;
+  subjectName?: string;
+  onClearSubject?: () => void;
+  onOpenLibrary?: () => void;
   onOpen: (id: string) => void;
   onAskTutor?: (node: { id: string; title: string }) => void;
   /** Starts a lesson on a syllabus unit with nothing studied yet. */
@@ -161,6 +165,11 @@ export function ConceptGraph(props: {
   }, [props.memory, selected, view]);
   const [focus, setFocus] = useState<string | null>(null);
   const drag = useRef<{ x: number; y: number } | null>(null);
+  const userClearedRef = useRef(false);
+
+  useEffect(() => {
+    userClearedRef.current = false;
+  }, [props.subjectId]);
 
   useEffect(() => {
     let stale = false;
@@ -218,6 +227,20 @@ export function ConceptGraph(props: {
         : null,
     [graph],
   );
+  const frontierNode = graph?.nodes.find((n) => n.id === frontierId) ?? null;
+  const subjectLabel =
+    props.subjectId ? (props.subjectName ?? graph?.nodes.find((n) => n.subjectId === props.subjectId)?.subjectName) : undefined;
+
+  useEffect(() => {
+    if (!graph) return;
+    if (selected !== null && !graph.nodes.some((n) => n.id === selected)) {
+      setSelected(frontierId ?? null);
+      return;
+    }
+    if (selected === null && !userClearedRef.current && frontierId) {
+      setSelected(frontierId);
+    }
+  }, [graph, selected, frontierId]);
 
   const studyPrompt = (node: { title: string; subjectName?: string | null }) =>
     t('app.teachTopic', { topic: node.title, subject: node.subjectName ?? t('common.unfiled') });
@@ -227,7 +250,22 @@ export function ConceptGraph(props: {
   };
 
   const zoomBy = (factor: number) => setView((v) => ({ ...v, zoom: Math.min(4, Math.max(0.4, v.zoom * factor)) }));
-  const resetView = () => setView({ zoom: 1, x: 0, y: 0 });
+  const resetView = () => {
+    setFocus(null);
+    setView({ zoom: 1, x: 0, y: 0 });
+  };
+  const focusNode = (id: string) => {
+    const p = layout?.points.get(id);
+    if (!p || !layout) return;
+    userClearedRef.current = false;
+    setSelected(id);
+    setFocus(id);
+    setView((v) => ({
+      zoom: v.zoom,
+      x: layout.width / 2 - p.x * v.zoom - (layout.width / 2) * (1 - v.zoom),
+      y: layout.height / 2 - p.y * v.zoom - (layout.height / 2) * (1 - v.zoom),
+    }));
+  };
 
   const neighbours = new Set<string>();
   if (focus && graph) {
@@ -261,21 +299,49 @@ export function ConceptGraph(props: {
           resetView();
         } else if (e.key === 'Escape' && (focus !== null || selected !== null)) {
           e.preventDefault();
+          userClearedRef.current = true;
           setFocus(null);
           setSelected(null);
         }
       }}
     >
-      <header class="library-title">
-        <h1>{t('app.conceptGraph')}</h1>
-        <div class="row">
-          <IconButton icon="plus" label={t('graph.zoomIn')} onClick={() => zoomBy(1.25)} />
-          <button type="button" class="button ghost small" onClick={() => zoomBy(0.8)} aria-label={t('graph.zoomOut')} title={t('graph.zoomOut')}>
-            −
-          </button>
-          <button type="button" class="button ghost small" onClick={resetView} title={t('graph.fit')}>
-            {t('graph.fit')}
-          </button>
+      <header class="library-head">
+        {(props.subjectId || props.onOpenLibrary) && (
+          <nav class="crumbs" aria-label={t('library.breadcrumb')}>
+            {props.onOpenLibrary && (
+              <button type="button" onClick={props.onOpenLibrary}>
+                {t('nav.library')}
+              </button>
+            )}
+            {props.onOpenLibrary && props.subjectId && props.onClearSubject && <Icon name="chevron" size={12} />}
+            {props.subjectId && props.onClearSubject && (
+              <button type="button" onClick={props.onClearSubject}>
+                {t('graph.allSubjects')}
+              </button>
+            )}
+          </nav>
+        )}
+        <div class="library-title">
+          <h1>{subjectLabel ? `${t('app.conceptGraph')} · ${subjectLabel}` : t('app.conceptGraph')}</h1>
+          <div class="row">
+            {frontierNode && (
+              <button
+                type="button"
+                class="button ghost small pulse-next"
+                title={frontierNode.title}
+                onClick={() => focusNode(frontierNode.id)}
+              >
+                {t('graph.focusFrontier', { title: frontierNode.title })}
+              </button>
+            )}
+            <IconButton icon="plus" label={t('graph.zoomIn')} onClick={() => zoomBy(1.25)} />
+            <button type="button" class="button ghost small" onClick={() => zoomBy(0.8)} aria-label={t('graph.zoomOut')} title={t('graph.zoomOut')}>
+              −
+            </button>
+            <button type="button" class="button ghost small" onClick={resetView} title={t('graph.fit')}>
+              {t('graph.fit')}
+            </button>
+          </div>
         </div>
       </header>
 
@@ -395,7 +461,10 @@ export function ConceptGraph(props: {
                     tabIndex={0}
                     role="button"
                     aria-label={label}
-                    onClick={() => setSelected(node.id)}
+                    onClick={() => {
+                      userClearedRef.current = false;
+                      setSelected(node.id);
+                    }}
                     onDblClick={() => openNode(node)}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {

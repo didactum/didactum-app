@@ -1,57 +1,38 @@
 import { describe, expect, it } from 'vitest';
-import { aiStatus, groupModelsByFamily, modelShortName, tutorDisplayName } from '../src/lib/format';
+import { aiStatus, groupModelsByFamily, tutorDisplayName } from '../src/lib/format';
 import type { OmlxStatus } from '../src/types';
 
-const running = (activeModel: string | null, loadedModels: string[] = []): OmlxStatus =>
+const running = (servedModelName: string | null): OmlxStatus =>
   ({
     installed: true,
     running: true,
     loading: false,
     offlineMode: true,
-    activeModel,
-    loadedModels,
-  }) as OmlxStatus;
+    activeModel: 'mlx-community/some-folder',
+    loadedModels: [],
+    servedModelName,
+  }) as unknown as OmlxStatus;
 
 describe('tutor branding follows the model that is actually loaded', () => {
-  it('names the model family, never a fixed brand', () => {
-    expect(modelShortName('lmstudio-community/gemma-4-12B-it-MLX-4bit')).toBe('Gemma 4');
-    expect(modelShortName('mlx-community/Qwen3.5-9B-MLX-4bit')).toBe('Qwen 3.5');
-    expect(modelShortName('Qwen-2.5-7B')).toBe('Qwen');
-    expect(modelShortName('Qwen4-35B-A3B-oQ4e-mtp')).toBe('Qwen4');
-    expect(modelShortName('Inkling-2-Mini-oQ4e-mtp')).toBe('Inkling');
-    expect(modelShortName('mlx-community/Llama-3.2-3B')).toBe('Llama-3.2-3B');
-    // Same spellings, same answers as `model_short_name` in crates/omlx/src/catalog.rs.
-    expect(modelShortName('Qwen3-5-9B')).toBe('Qwen 3.5');
-    expect(modelShortName('Qwen-3_5-9B')).toBe('Qwen 3.5');
-    expect(modelShortName('qwen-3.5-9b')).toBe('Qwen 3.5');
-    expect(modelShortName('Qwen35-9B')).toBe('Qwen 3.5');
-    expect(modelShortName('Gemma4-12B')).toBe('Gemma 4');
-    expect(modelShortName('GEMMA-4-12B')).toBe('Gemma 4');
-    expect(modelShortName('qwen-4B')).toBe('Qwen4');
-    expect(modelShortName('Qwen-2.5-7B')).toBe('Qwen');
-    expect(modelShortName('gemma-3-4b')).toBe('gemma-3-4b');
-
-    expect(tutorDisplayName(running('gemma-4-12B-it-MLX-4bit'))).toBe('Gemma 4');
-    expect(tutorDisplayName(running('Qwen4-35B-A3B-oQ4e-mtp'))).toBe('Qwen4');
-    expect(tutorDisplayName(running(null, ['Inkling-2-Mini-oQ4e-mtp']))).toBe('Inkling');
-    expect(aiStatus(running('gemma-4-12B-it-MLX-4bit')).label).toBe('Ready · Gemma 4');
-    expect(aiStatus(running('Qwen4-35B-A3B-oQ4e-mtp')).label).toBe('Ready · Qwen4');
-    expect(aiStatus(running('Inkling-2-Mini-oQ4e-mtp')).label).toBe('Ready · Inkling');
+  // The names themselves are the backend's: `crates/omlx/tests/hardware_catalog.rs`.
+  it('uses the name the backend gave the served model', () => {
+    expect(tutorDisplayName(running('Gemma 4'))).toBe('Gemma 4');
+    expect(aiStatus(running('Qwen4')).label).toBe('Ready · Qwen4');
   });
 
   it('says Tutor, not a model name, while nothing is loaded', () => {
     expect(tutorDisplayName(null)).toBe('Tutor');
-    expect(tutorDisplayName({ ...running(null), running: false })).toBe('Tutor');
+    expect(tutorDisplayName({ ...running('Inkling'), running: false })).toBe('Tutor');
     expect(tutorDisplayName(running(null))).toBe('Tutor');
   });
 
   it('groups the catalog Gemma 4, Qwen, Qwen4, Inkling, everything else last', () => {
     const groups = groupModelsByFamily([
-      { id: 'a', family: 'mlx' },
-      { id: 'b', family: 'inkling' },
-      { id: 'c', family: 'qwen4' },
-      { id: 'd', family: 'qwen' },
-      { id: 'e', family: 'gemma4' },
+      { family: 'llama', familyLabel: '' },
+      { family: 'inkling', familyLabel: 'Inkling' },
+      { family: 'qwen4', familyLabel: 'Qwen4' },
+      { family: 'qwen', familyLabel: 'Qwen' },
+      { family: 'gemma4', familyLabel: 'Gemma 4' },
     ]);
     expect(groups.map((g) => g.label)).toEqual(['Gemma 4', 'Qwen', 'Qwen4', 'Inkling', 'Other MLX models']);
   });

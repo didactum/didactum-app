@@ -21,11 +21,13 @@ import {
   type Provider,
   type Selection,
 } from '../lib/engines';
-import { modelShortName } from '../lib/format';
+import { servedModel } from '../lib/format';
 import type { AgyEffort, CastStatus, InstallProgress, ModelCatalogItem, OmlxStatus, ProfilesState, Skin, Theme } from '../types';
+import { CustomServerPicker } from './CustomServerPicker';
 import { Icon, type IconName } from './Icons';
+import { findLocalModel, LocalModelPicker } from './LocalModelPicker';
 import { profileColor } from './ProfileSwitcher';
-import { notify, Progress } from './ui';
+import { notify } from './ui';
 
 export interface StudioMenuProps {
   profiles: ProfilesState | null;
@@ -62,7 +64,7 @@ const FOCUSABLE = 'button:not(:disabled), select:not(:disabled), [tabindex="0"]'
 const effortLabel = (effort: AgyEffort, short = false): string =>
   t((short && effort === 'medium' ? 'engine.effort.mediumShort' : `engine.effort.${effort}`) as MessageKey);
 
-const PROVIDER_LABEL: Record<Provider, MessageKey> = { omlx: 'engine.localShort', agy: 'engine.agy', claude: 'engine.claude' };
+const PROVIDER_LABEL: Record<Provider, MessageKey> = { omlx: 'engine.localShort', agy: 'engine.agy', claude: 'engine.claude', custom: 'engine.custom' };
 
 /** `Leo` -> `L`; a name that starts with an emoji or a non-Latin letter keeps its first character. */
 const initial = (name: string): string => [...name.trim()][0]?.toLocaleUpperCase() ?? '';
@@ -107,42 +109,6 @@ function Row(props: {
   );
 }
 
-const gigabytes = (value: number) => (value >= 100 ? `${Math.round(value)} GB` : `${value.toFixed(1)} GB`);
-
-function modelLeaf(id: string | null | undefined): string {
-  const trimmed = (id ?? '').trim();
-  if (!trimmed) return '';
-  const slash = trimmed.lastIndexOf('/');
-  return (slash >= 0 ? trimmed.slice(slash + 1) : trimmed).toLowerCase();
-}
-
-function sameLocalModel(a: string | null | undefined, b: string | null | undefined): boolean {
-  if (!a || !b) return false;
-  return a === b || modelLeaf(a) === modelLeaf(b);
-}
-
-function ramHint(fitLabel: string | undefined): string | null {
-  const clean = (fitLabel ?? '').trim();
-  if (!clean) return null;
-  if (/^needs\s+\d+\s*gb\s+ram/i.test(clean)) return clean.split('·')[0].trim();
-  return null;
-}
-
-function readyOptionLabel(model: ModelCatalogItem): string {
-  const base = model.displayName || modelShortName(model.id) || model.id;
-  const hint = ramHint(model.fitLabel);
-  return hint ? `${base} · ${hint}` : base;
-}
-
-function downloadOptionLabel(model: ModelCatalogItem): string {
-  const base = model.displayName || modelShortName(model.id) || model.id;
-  const parts = [base];
-  if (model.sizeGb > 0) parts.push(gigabytes(model.sizeGb));
-  const hint = ramHint(model.fitLabel);
-  if (hint) parts.push(hint);
-  return parts.join(' · ');
-}
-
 /** Provider, model and effort. Only CLIs installed on this Mac appear; Kiosk Mode never hides them. */
 function TutorPanel(props: {
   engines: Engines | null;
@@ -162,6 +128,11 @@ function TutorPanel(props: {
   const providers = installedProviders(engines);
   const cli = activeCli(engines);
   const offline = engines?.offlineMode ?? omlx?.offlineMode ?? false;
+  const custom = engines?.custom ?? null;
+  const [customOpen, setCustomOpen] = useState(false);
+  const customActive = engines?.provider === 'custom';
+  const showCustom = Boolean(custom) && (customActive || customOpen);
+  const localShown = (!cli || offline) && !showCustom;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -274,49 +245,30 @@ function TutorPanel(props: {
   const supported = cli ? effortsFor(cli, cli.model) : [];
   const provider = (engines?.provider ?? 'omlx') as CliProvider;
 
-  const fallbackLocalIds = Array.from(
-    new Set(
-      [omlx?.activeModel, ...(omlx?.loadedModels ?? [])].filter(
-        (id): id is string => typeof id === 'string' && id.trim().length > 0,
-      ),
-    ),
-  );
-  const currentLocal = omlx?.activeModel || omlx?.loadedModels[0] || '';
-  const baseReadyOptions: { id: string; label: string }[] =
-    localModels.length > 0
-      ? localModels
-          .filter((m) => m.installed)
-          .map((m) => ({ id: m.id, label: readyOptionLabel(m) }))
-      : fallbackLocalIds.map((id) => ({ id, label: modelShortName(id) || id }));
-  const matchedReady = currentLocal ? baseReadyOptions.find((m) => sameLocalModel(m.id, currentLocal)) : undefined;
-  const readyLocalOptions: { id: string; label: string }[] =
-    currentLocal && !matchedReady
-      ? [{ id: currentLocal, label: modelShortName(currentLocal) || currentLocal }, ...baseReadyOptions]
-      : baseReadyOptions;
-  const downloadableLocalOptions: { id: string; label: string }[] = localModels
-    .filter((m) => !m.installed)
-    .map((m) => ({ id: m.id, label: downloadOptionLabel(m) }));
-  const hasLocalOptions = readyLocalOptions.length > 0 || downloadableLocalOptions.length > 0;
-  const selectedLocalModel = downloadingModel
-    ? downloadingModel.id
-    : matchedReady
-      ? matchedReady.id
-      : currentLocal
-        ? currentLocal
-        : (readyLocalOptions[0]?.id ?? '');
+  const activeLocal = findLocalModel(localModels, servedModel(omlx));
+  const selectedLocalModel =
+    downloadingModel?.id ??
+    activeLocal?.id ??
+    servedModel(omlx) ??
+    localModels.find((m) => m.installed)?.id ??
+    '';
 
   return (
     <div class="studio-tutor" id="studio-tutor-panel">
-      {engines && providers.length > 0 && (
+      {engines && (providers.length > 0 || custom) && (
         <div class="segmented studio-providers" role="group" aria-label={t('engine.title')}>
-          {(['omlx', ...providers] as Provider[]).map((p) => (
+          {(['omlx', ...providers, ...(custom ? (['custom'] as const) : [])] as Provider[]).map((p) => (
             <button
               key={p}
               type="button"
-              aria-pressed={(cli && !offline ? engines.provider : 'omlx') === p}
-              disabled={busy || (p !== 'omlx' && offline)}
-              title={p !== 'omlx' && offline ? t('engine.offlineBlocked') : undefined}
-              onClick={() => void choose({ provider: p })}
+              aria-pressed={(showCustom ? 'custom' : cli && !offline ? engines.provider : 'omlx') === p}
+              disabled={busy || (p !== 'omlx' && p !== 'custom' && offline)}
+              title={p !== 'omlx' && p !== 'custom' && offline ? t('engine.offlineBlocked') : undefined}
+              onClick={() => {
+                if (p === 'custom') return setCustomOpen(true);
+                setCustomOpen(false);
+                void choose({ provider: p });
+              }}
             >
               {t(PROVIDER_LABEL[p])}
             </button>
@@ -336,77 +288,20 @@ function TutorPanel(props: {
         </p>
       )}
 
-      {(!cli || offline) && hasLocalOptions && (
-        <div class="studio-field">
-          <span class="studio-field-label" id="studio-local-model-label">
-            {t('engine.model')}
-          </span>
-          <span class="studio-select">
-            <select
-              aria-labelledby="studio-local-model-label"
-              value={selectedLocalModel}
-              disabled={busy}
-              onChange={(e) => void chooseLocalModel(e.currentTarget.value)}
-            >
-              {selectedLocalModel === '' && (
-                <option value="" disabled>
-                  {t('engine.model')}
-                </option>
-              )}
-              {readyLocalOptions.length > 0 && downloadableLocalOptions.length > 0 ? (
-                <>
-                  <optgroup label={t('omlx.modelReady')}>
-                    {readyLocalOptions.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.label}
-                      </option>
-                    ))}
-                  </optgroup>
-                  <optgroup label={t('studio.available')}>
-                    {downloadableLocalOptions.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.label}
-                      </option>
-                    ))}
-                  </optgroup>
-                </>
-              ) : readyLocalOptions.length > 0 ? (
-                readyLocalOptions.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.label}
-                  </option>
-                ))
-              ) : (
-                downloadableLocalOptions.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.label}
-                  </option>
-                ))
-              )}
-            </select>
-            <Icon name="down" size={13} />
-          </span>
-        </div>
+      {localShown && (
+        <LocalModelPicker
+          labelled
+          models={localModels}
+          status={omlx}
+          selectedId={selectedLocalModel}
+          disabled={busy}
+          onPick={(id) => void chooseLocalModel(id)}
+          downloading={downloadingModel}
+          progress={props.progress}
+        />
       )}
 
-      {(!cli || offline) && downloadingModel && (
-        <div class="install-progress" data-testid="studio-model-progress">
-          <Progress
-            value={props.progress && !props.progress.error ? props.progress.percent : null}
-            label={t('omlx.downloadingModel', { name: downloadingModel.displayName })}
-          />
-          <p class="studio-note">
-            {props.progress && !props.progress.error && props.progress.message
-              ? props.progress.message
-              : t('omlx.downloadingModel', { name: downloadingModel.displayName })}
-            {props.progress && !props.progress.error && props.progress.percent !== null
-              ? ` · ${Math.round(props.progress.percent)}%`
-              : ''}
-          </p>
-        </div>
-      )}
-
-      {(!cli || offline) && omlx?.installed && !omlx.running && !omlx.loading && (
+      {localShown && omlx?.installed && !omlx.running && !omlx.loading && (
         <div class="studio-field" data-testid="studio-local-start">
           <span class="studio-note">{t('ai.stopped')}</span>
           <button
@@ -421,7 +316,9 @@ function TutorPanel(props: {
         </div>
       )}
 
-      {cli && !offline && (
+      {showCustom && custom && <CustomServerPicker custom={custom} busy={busy} onUse={(next) => void choose(next)} />}
+
+      {cli && !offline && !showCustom && (
         <>
           <div class="studio-field">
             <span class="studio-field-label" id="studio-model-label">
@@ -646,7 +543,7 @@ export function StudioMenu(props: StudioMenuProps) {
           </div>
 
           <div class="studio-group" role="group" aria-label={t('studio.aiTutor')}>
-            {providers.length > 0 || Boolean(props.omlx?.installed) ? (
+            {providers.length > 0 || Boolean(props.omlx?.installed) || Boolean(props.engines?.custom) ? (
               <>
                 <button
                   type="button"
