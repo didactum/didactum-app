@@ -234,6 +234,17 @@ fn render_panel(out: &mut String, ox: f32, panel_label: &str, slice: &[(String, 
             Op::Text { id, text, .. } => {
                 node_meta.insert(id.as_str(), NodeVisual::TextBlock { text: text.as_str() });
             }
+            Op::Svg { id, label, svg, width, height, .. } => {
+                node_meta.insert(
+                    id.as_str(),
+                    NodeVisual::Svg {
+                        label: if label.is_empty() { id.as_str() } else { label.as_str() },
+                        svg: svg.as_str(),
+                        width: *width,
+                        height: *height,
+                    },
+                );
+            }
             Op::Handle {
                 id,
                 param,
@@ -364,6 +375,37 @@ fn render_panel(out: &mut String, ox: f32, panel_label: &str, slice: &[(String, 
                     escape_html(&truncate_label(text, 24))
                 ));
             }
+            Some(NodeVisual::Svg { label, svg, width, height }) => {
+                let header_h = if h >= 36.0 { 13.0 } else { 0.0 };
+                out.push_str(&format!(
+                    "<rect x=\"{x:.1}\" y=\"{y:.1}\" width=\"{w:.1}\" height=\"{h:.1}\" rx=\"6\" fill=\"#f8fafc\" stroke=\"{stroke}\" stroke-width=\"1.6\"{dash}/>"
+                ));
+                if header_h > 0.0 {
+                    out.push_str(&format!(
+                        "<rect x=\"{x:.1}\" y=\"{y:.1}\" width=\"{w:.1}\" height=\"{header_h:.1}\" rx=\"4\" fill=\"{NODE_FILL}\"/>"
+                    ));
+                    out.push_str(&format!(
+                        "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\" fill=\"{TEXT_FILL}\" font-size=\"8.5\" font-family=\"Helvetica, Arial, sans-serif\">{}</text>",
+                        x + w * 0.5,
+                        y + 9.5,
+                        escape_html(&truncate_label(label, 28))
+                    ));
+                }
+                let inner_x = x + 3.0;
+                let inner_y = y + header_h + 2.0;
+                let inner_w = (w - 6.0).max(16.0);
+                let inner_h = (h - header_h - 4.0).max(14.0);
+                if let Some(nested) = embed_nested_svg(svg, inner_x, inner_y, inner_w, inner_h, *width, *height) {
+                    out.push_str(&nested);
+                } else {
+                    out.push_str(&format!(
+                        "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\" fill=\"#0f172a\" font-size=\"9.5\" font-family=\"Helvetica, Arial, sans-serif\">{}</text>",
+                        x + w * 0.5,
+                        inner_y + inner_h * 0.5 + 3.0,
+                        escape_html(&truncate_label(label, 24))
+                    ));
+                }
+            }
             Some(NodeVisual::Card { label, feel }) => {
                 out.push_str(&format!(
                     "<rect x=\"{x:.1}\" y=\"{y:.1}\" width=\"{w:.1}\" height=\"{h:.1}\" rx=\"6\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"1.6\"{dash}/>"
@@ -441,7 +483,76 @@ fn render_panel(out: &mut String, ox: f32, panel_label: &str, slice: &[(String, 
 enum NodeVisual<'a> {
     Card { label: &'a str, feel: Option<String> },
     TextBlock { text: &'a str },
+    Svg { label: &'a str, svg: &'a str, width: f32, height: f32 },
     Handle { label: &'a str, ratio: f32, value: f64 },
+}
+
+fn embed_nested_svg(
+    raw_svg: &str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    fallback_w: f32,
+    fallback_h: f32,
+) -> Option<String> {
+    let svg_start = raw_svg.find("<svg")?;
+    let rest = &raw_svg[svg_start..];
+    let open_end = rest.find('>')?;
+    let open_tag = &rest[..open_end];
+    let after_open = &rest[open_end + 1..];
+    let close_idx = after_open.rfind("</svg>")?;
+    let inner = &after_open[..close_idx];
+
+    let view_box = extract_attr(open_tag, "viewBox").unwrap_or_else(|| {
+        let vw = if fallback_w.is_finite() && fallback_w > 0.0 {
+            fallback_w
+        } else {
+            240.0
+        };
+        let vh = if fallback_h.is_finite() && fallback_h > 0.0 {
+            fallback_h
+        } else {
+            120.0
+        };
+        format!("0 0 {vw:.1} {vh:.1}")
+    });
+
+    Some(format!(
+        "<svg x=\"{x:.1}\" y=\"{y:.1}\" width=\"{w:.1}\" height=\"{h:.1}\" viewBox=\"{}\" preserveAspectRatio=\"xMidYMid meet\">{inner}</svg>",
+        escape_html(&view_box)
+    ))
+}
+
+fn extract_attr(tag: &str, name: &str) -> Option<String> {
+    let bytes = tag.as_bytes();
+    let needle = name.as_bytes();
+    let mut i = 0;
+    while i + needle.len() < bytes.len() {
+        if &bytes[i..i + needle.len()] == needle
+            && (i == 0 || bytes[i - 1].is_ascii_whitespace())
+        {
+            let mut j = i + needle.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'=' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                    let quote = bytes[j];
+                    let start = j + 1;
+                    if let Some(rel) = bytes[start..].iter().position(|&b| b == quote) {
+                        return Some(tag[start..start + rel].to_string());
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 fn revealed_targets(scene: &[(String, Op)]) -> BTreeSet<&str> {

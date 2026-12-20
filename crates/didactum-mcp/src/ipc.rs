@@ -233,12 +233,33 @@ impl ControlSockListener {
                     .map_err(|e| IpcError::Io(format!("create socket dir: {e}")))?;
                 #[cfg(unix)]
                 {
-                    let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                    // Lock the parent directory to `0700` and verify zero group/other bits BEFORE
+                    // binding the socket. Because no other local user can traverse a `0700` parent
+                    // directory, this eliminates the bind-then-chmod exposure window without
+                    // mutating process-global `umask` (which is not thread-safe).
+                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                        .map_err(|e| {
+                            IpcError::Io(format!("chmod 0700 {}: {e}", parent.display()))
+                        })?;
+                    let mode = std::fs::metadata(parent)
+                        .map_err(|e| {
+                            IpcError::Io(format!("stat socket dir {}: {e}", parent.display()))
+                        })?
+                        .permissions()
+                        .mode();
+                    if mode & 0o077 != 0 {
+                        return Err(IpcError::Io(format!(
+                            "socket parent dir {} has insecure permissions {:o} (expected 0700)",
+                            parent.display(),
+                            mode & 0o777
+                        )));
+                    }
                 }
             }
         }
         if path.exists() {
-            let _ = std::fs::remove_file(&path);
+            std::fs::remove_file(&path)
+                .map_err(|e| IpcError::Io(format!("remove stale socket {}: {e}", path.display())))?;
         }
         let listener = UnixListener::bind(&path)
             .map_err(|e| IpcError::Io(format!("bind {}: {e}", path.display())))?;

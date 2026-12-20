@@ -4,11 +4,35 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{RenderError, RenderResult};
+use crate::{RenderError, RenderResult, SvgAsset};
 
 // ---------------------------------------------------------------------------
 // 1. Deterministic SVG -> PNG / RGBA Rasterization (`resvg` + `tiny-skia`)
 // ---------------------------------------------------------------------------
+
+/// Validate an SVG document with `resvg::usvg` and return a normalized [`SvgAsset`]
+/// carrying parsed intrinsic dimensions.
+pub fn validate_svg(svg: &str) -> RenderResult<SvgAsset> {
+    let trimmed = svg.trim();
+    if trimmed.is_empty() {
+        return Err(RenderError::InvalidInput(
+            "SVG input must not be empty".to_string(),
+        ));
+    }
+    let opt = resvg::usvg::Options::default();
+    let resolvers = resvg::usvg::Resolvers::default();
+    let tree = resvg::usvg::Tree::from_str(trimmed, &opt, &resolvers)
+        .map_err(|e| RenderError::Raster(format!("SVG parse failed: {e}")))?;
+    let mut asset = SvgAsset::from_svg(trimmed.to_string());
+    let sz = tree.size();
+    if asset.width <= 0.0 && sz.width().is_finite() && sz.width() > 0.0 {
+        asset.width = sz.width() as f64;
+    }
+    if asset.height <= 0.0 && sz.height().is_finite() && sz.height() > 0.0 {
+        asset.height = sz.height() as f64;
+    }
+    Ok(asset)
+}
 
 /// Rasterize an SVG document deterministically into RGBA8 pixels (`width * height * 4` bytes).
 pub fn rasterize_svg_rgba(svg: &str, width: u32, height: u32) -> RenderResult<Vec<u8>> {

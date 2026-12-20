@@ -84,15 +84,13 @@ impl ScopeSet {
     /// Parse comma- or whitespace-separated scopes. Always includes `tutor` unless empty fails.
     pub fn parse_list(raw: &str) -> Result<Self, String> {
         let mut scopes = BTreeSet::new();
+        scopes.insert(Scope::Tutor);
         for token in raw.split([',', ' ', ';']).filter(|t| !t.trim().is_empty()) {
             let scope = Scope::parse(token)?;
             if scope == Scope::KioskAdmin {
                 scopes.insert(Scope::AppControl);
             }
             scopes.insert(scope);
-        }
-        if scopes.is_empty() {
-            scopes.insert(Scope::Tutor);
         }
         Ok(Self { scopes })
     }

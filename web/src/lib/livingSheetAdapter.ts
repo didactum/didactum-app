@@ -713,6 +713,19 @@ export function adaptLiveStageOps(
         continue;
       }
 
+      if (norm === 'svg') {
+        const id = asString(op.id) ?? `svg-${++autoCounter}`;
+        const label = asString(op.label) ?? asString(op.title) ?? id;
+        const w = asFiniteNumber(op.width);
+        const h = asFiniteNumber(op.height);
+        const dims = w !== undefined && h !== undefined ? `${Math.round(w)}×${Math.round(h)} vector graphic` : 'Vector graphic';
+        const body = asString(op.body) ?? asString(op.text) ?? dims;
+        const truthClass = parseTruthClass(op.truthClass ?? op.truth_class);
+        const coords = parseCoords(op);
+        upsertLiveOp({ id, label, body, ...(truthClass ? { truthClass } : {}), ...coords }, false);
+        continue;
+      }
+
       if (norm === 'link') {
         const from = asString(op.from);
         const to = asString(op.to);

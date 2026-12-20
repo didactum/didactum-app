@@ -18,7 +18,7 @@ pub fn generic_with_layout(
         scene.iter().any(|(_, op)| {
             matches!(
                 op,
-                Op::Put { id, .. } | Op::Text { id, .. } | Op::Handle { id, .. } if id == wanted
+                Op::Put { id, .. } | Op::Text { id, .. } | Op::Svg { id, .. } | Op::Handle { id, .. } if id == wanted
             )
         })
     };

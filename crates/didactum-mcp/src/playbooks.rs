@@ -47,15 +47,21 @@ pub const CRAFT_PLAYBOOKS: &[CraftPlaybook] = &[
     CraftPlaybook {
         id: "packs",
         title: "Stage Packs & Registered Forms",
-        summary: "Registered @form blocks for board, arch.k8s, audio.strudel, chem.molecule, haptics.motif, shader.wave, and study.quiz.",
-        keywords: &["packs", "forms", "stage", "blocks", "registered", "syntax"],
+        summary: "Registered @form blocks for board, math, mermaid, svg, plot, html, arch.k8s, audio.strudel, chem.molecule, haptics.motif, shader.wave, and study.quiz.",
+        keywords: &[
+            "packs", "forms", "stage", "blocks", "registered", "syntax",
+            "math", "mermaid", "flowchart", "svg", "plot", "chart", "html", "music",
+        ],
         raw_markdown: PACKS_MD,
     },
     CraftPlaybook {
         id: "sound",
         title: "Sound, Rhythm & Word-Anchored Cues",
-        summary: "Stage earcons (sound rise|fall), @audio.strudel note cycles, @haptics.motif cues, and @anchor word timing.",
-        keywords: &["sound", "earcon", "anchor", "voice", "rhythm", "audio", "haptics", "cue", "narration"],
+        summary: "Stage earcons (sound rise|fall), @audio.strudel note cycles, music staff/melody cues, @haptics.motif cues, and @anchor word timing.",
+        keywords: &[
+            "sound", "earcon", "anchor", "voice", "rhythm", "audio", "haptics",
+            "cue", "narration", "music", "melody", "chord", "staff",
+        ],
         raw_markdown: SOUND_MD,
     },
     CraftPlaybook {

@@ -1285,3 +1285,323 @@ async fn persistence_roundtrip_and_cli_config_parsing() {
     }
     let _ = std::fs::remove_file(&state_file);
 }
+
+#[tokio::test]
+async fn registry_contract_guard_all_advertised_core_forms_express_look_security_and_find() {
+    let server = DidactumMcpServer::standalone_tutor();
+    let tools = server.visible_tools();
+    let express_tool = tools
+        .iter()
+        .find(|t| t.name == "express")
+        .expect("express tool must exist");
+    let express_desc = express_tool
+        .description
+        .as_deref()
+        .expect("express description");
+    let form_desc = express_tool
+        .input_schema
+        .get("properties")
+        .and_then(|p| p.get("form"))
+        .and_then(|f| f.get("description"))
+        .and_then(Value::as_str)
+        .expect("express form schema description");
+
+    // 1. Permanent registry-contract guard: EVERY core form advertised in EXPRESS_DESC,
+    //    the `form` schema description, and UNIFIED_INSTRUCTIONS must resolve in `stage::registry()`.
+    let core_forms = ["board", "mermaid", "svg", "math", "plot", "html"];
+    for id in core_forms {
+        assert!(
+            express_desc.contains(id),
+            "express description must advertise core form `{id}`"
+        );
+        assert!(
+            form_desc.contains(id),
+            "express `form` property description must advertise core form `{id}`"
+        );
+        assert!(
+            UNIFIED_INSTRUCTIONS.contains(id),
+            "UNIFIED_INSTRUCTIONS must advertise core form `{id}`"
+        );
+        assert!(
+            stage::registry().get(id).is_some(),
+            "advertised form `{id}` MUST be registered in stage::registry()"
+        );
+    }
+
+    // Helper to assert an `express` call succeeds with >0 objects and `look` returns valid PNG bytes.
+    let parse_object_count = |summary: &str| -> usize {
+        summary
+            .split(" objects on stage")
+            .next()
+            .and_then(|prefix| prefix.rsplit([',', ' ']).next())
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or(0)
+    };
+
+    let cases: Vec<(&str, Option<&str>, &str)> = vec![
+        ("core-math-plain", Some("math"), "x^2 - 4 = 0"),
+        (
+            "core-math-latex",
+            Some("math"),
+            "\\frac{a}{b} + \\sqrt{x^2 + 1} = 0\n(x - 2)(x + 2) = 0",
+        ),
+        (
+            "core-mermaid",
+            Some("mermaid"),
+            "flowchart LR\n  A[Start] --> B[End]",
+        ),
+        (
+            "core-svg",
+            Some("svg"),
+            "<svg viewBox=\"0 0 100 100\"><circle cx=\"50\" cy=\"50\" r=\"30\" fill=\"#38bdf8\"/></svg>",
+        ),
+        (
+            "core-plot",
+            Some("plot"),
+            "{\"mark\":\"line\",\"data\":{\"values\":[{\"x\":0,\"y\":0},{\"x\":1,\"y\":2}]}}",
+        ),
+        (
+            "core-html",
+            Some("html"),
+            "<div><label>Gain <input type=\"range\" min=\"0\" max=\"10\" value=\"5\"/></label><button>Check</button></div>",
+        ),
+        (
+            "core-blend-math-mermaid",
+            None,
+            "scene \"Blend\"\nput prompt \"Solve\"\n@math\nx^2 - 4 = 0\n@end\n@mermaid\nflowchart LR\n  A[Factor] --> B[Roots]\n@end",
+        ),
+    ];
+
+    for (sheet_id, form, source) in cases {
+        let mut args = json!({
+            "id": sheet_id,
+            "source": source,
+            "wait_for_learner": false
+        });
+        if let Some(f) = form {
+            args["form"] = json!(f);
+        }
+
+        let res = server
+            .execute_tool("express", args)
+            .await
+            .expect("express tool call");
+        assert_ne!(
+            res.is_error,
+            Some(true),
+            "express failed for {sheet_id} ({form:?}): {res:?}"
+        );
+        let sc = res.structured_content.expect("structured content");
+        assert_eq!(
+            sc["ok"], true,
+            "express ok!=true for {sheet_id} ({form:?}): {sc}"
+        );
+        let summary = sc["summary"].as_str().unwrap_or("");
+        let objs = parse_object_count(summary);
+        assert!(
+            objs > 0,
+            "expected objects > 0 for {sheet_id} ({form:?}), got summary={summary:?}"
+        );
+
+        // Default `look` (filmstrip mode) MUST return valid non-empty PNG bytes via resvg 0.51 Eyes.
+        let look = server
+            .execute_tool("look", json!({ "sheet_id": sheet_id }))
+            .await
+            .expect("look tool call");
+        assert_ne!(look.is_error, Some(true), "look failed for {sheet_id}");
+        let look_sc = look.structured_content.expect("look structured content");
+        assert_eq!(look_sc["ok"], true);
+        assert_eq!(
+            look_sc["has_filmstrip"], true,
+            "look must produce resvg PNG filmstrip for {sheet_id}"
+        );
+        let img_b64 = look
+            .content
+            .iter()
+            .find_map(|block| match block {
+                ContentBlock::Image(img) if img.mime_type == "image/png" => Some(img.data.as_str()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing image/png block for {sheet_id}"));
+        let png = base64_decode(img_b64).expect("valid base64 PNG");
+        assert!(
+            png.starts_with(b"\x89PNG\r\n\x1a\n") && png.len() > 1000,
+            "invalid or empty PNG for {sheet_id} ({} bytes)",
+            png.len()
+        );
+    }
+
+    // 2. Dangerous SVG and HTML payloads MUST be rejected cleanly without panicking or emitting `<script`.
+    let dangerous_cases = [
+        ("bad-svg-script", "svg", "<svg><script>alert(1)</script></svg>"),
+        (
+            "bad-svg-onload",
+            "svg",
+            "<svg onload=\"alert(1)\"><circle cx=\"5\" cy=\"5\" r=\"5\"/></svg>",
+        ),
+        (
+            "bad-svg-foreign",
+            "svg",
+            "<svg><foreignObject><div>x</div></foreignObject></svg>",
+        ),
+        (
+            "bad-svg-js-uri",
+            "svg",
+            "<svg><a href=\"javascript:alert(1)\"><circle cx=\"5\" cy=\"5\" r=\"5\"/></a></svg>",
+        ),
+        (
+            "bad-svg-ext-url",
+            "svg",
+            "<svg><image href=\"https://evil.example/a.png\"/></svg>",
+        ),
+        ("bad-html-script", "html", "<script>alert(1)</script>"),
+        (
+            "bad-html-onclick",
+            "html",
+            "<button onclick=\"alert(1)\">Click</button>",
+        ),
+        (
+            "bad-html-js-href",
+            "html",
+            "<a href=\"javascript:alert(1)\">Link</a>",
+        ),
+    ];
+
+    for (sheet_id, form, payload) in dangerous_cases {
+        let res = server
+            .execute_tool(
+                "express",
+                json!({
+                    "id": sheet_id,
+                    "form": form,
+                    "source": payload,
+                    "wait_for_learner": false
+                }),
+            )
+            .await
+            .expect("dangerous payload must not crash");
+        let sc = res.structured_content.expect("structured content");
+        assert_eq!(
+            sc["ok"], false,
+            "dangerous payload {sheet_id} ({form}) MUST be rejected: {sc}"
+        );
+        assert_eq!(res.is_error, Some(true));
+        if let Some(snap) = server.backend().sheet_snapshot(Some(sheet_id)).await {
+            let serialized = serde_json::to_string(&snap.log).unwrap();
+            assert!(
+                !serialized.to_ascii_lowercase().contains("<script"),
+                "delta log for {sheet_id} must NEVER emit <script: {serialized}"
+            );
+        }
+    }
+
+    // 3. Invalid syntax and weird/empty inputs must fail gracefully without panicking.
+    for (sheet_id, form, source) in [
+        ("bad-math", "math", "\\frac{unclosed"),
+        ("bad-plot-json", "plot", "{\"mark\":\"line\", bad json"),
+        ("empty-math", "math", "   \n\n  "),
+        ("empty-mermaid", "mermaid", ""),
+        ("empty-svg", "svg", "  "),
+        ("empty-plot", "plot", ""),
+        ("empty-html", "html", "<div></div>"),
+    ] {
+        let _ = server
+            .execute_tool(
+                "express",
+                json!({
+                    "id": sheet_id,
+                    "form": form,
+                    "source": source,
+                    "wait_for_learner": false
+                }),
+            )
+            .await
+            .expect("weird/empty input must never panic");
+    }
+
+    // 4. `find {"need": "flowchart of steps"}` must NOT return "Nothing matches" and MUST mention `mermaid`.
+    let find_flow = server
+        .execute_tool("find", json!({ "need": "flowchart of steps" }))
+        .await
+        .expect("find flowchart");
+    let find_flow_text = find_flow.structured_content.unwrap()["result"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        !find_flow_text.contains("Nothing matches"),
+        "find(\"flowchart of steps\") returned Nothing matches: {find_flow_text}"
+    );
+    assert!(
+        find_flow_text.to_ascii_lowercase().contains("mermaid"),
+        "find(\"flowchart of steps\") must mention mermaid: {find_flow_text}"
+    );
+
+    for (query, expected) in [
+        ("latex math derivation", "math"),
+        ("inline vector svg circle", "svg"),
+        ("vega-lite line chart plot", "plot"),
+        ("interactive html slider widget", "html"),
+        ("music melody notes", "strudel"),
+    ] {
+        let r = server
+            .execute_tool("find", json!({ "need": query }))
+            .await
+            .expect("find core form");
+        let txt = r.structured_content.unwrap()["result"]
+            .as_str()
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(
+            !txt.contains("nothing matches") && txt.contains(expected),
+            "find({query:?}) should mention {expected}: {txt}"
+        );
+    }
+}
+
+#[test]
+fn scopes_parse_list_always_includes_tutor_and_ipc_enforces_0700_parent_dir() {
+    // 1. ScopeSet::parse_list always includes `tutor` even when only `app:control` or `kiosk:admin` is listed.
+    let app_only = ScopeSet::parse_list("app:control").expect("parse app:control");
+    assert!(app_only.has_tutor(), "parse_list must always include tutor");
+    assert!(app_only.has_app_control());
+    assert!(!app_only.has_kiosk_admin());
+
+    let admin_only = ScopeSet::parse_list("kiosk:admin").expect("parse kiosk:admin");
+    assert!(admin_only.has_tutor(), "parse_list must always include tutor");
+    assert!(admin_only.has_app_control());
+    assert!(admin_only.has_kiosk_admin());
+
+    let empty = ScopeSet::parse_list("   ").expect("parse empty");
+    assert!(empty.has_tutor());
+
+    // 2. ControlSockListener::bind sets and verifies 0700 parent dir + 0600 socket permissions.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        rt.block_on(async {
+            let dir = PathBuf::from(format!(
+                "/tmp/didactum_ipc_perm_test_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create dir");
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))
+                .expect("set permissive 0755 before bind");
+
+            let sock_path = dir.join("control.sock");
+            let listener =
+                ControlSockListener::bind(sock_path.clone(), PeerAuthPolicy::SameUserStrictValid)
+                    .expect("bind inside user dir");
+
+            let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            let sock_mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "parent dir must be tightened to 0700");
+            assert_eq!(sock_mode, 0o600, "socket must be 0600");
+
+            drop(listener);
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+}

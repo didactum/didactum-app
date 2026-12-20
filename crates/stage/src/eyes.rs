@@ -56,6 +56,13 @@ pub fn text_map_with_reveal(scene: &[(String, Op)], force_reveal: bool) -> Strin
                 }
                 s
             }
+            Op::Svg { id, label, width, height, at, .. } => {
+                let mut s = format!("  {id} svg {label:?} ({width:.0}x{height:.0})");
+                if let Some(a) = at {
+                    s.push_str(&format!(" @{a}"));
+                }
+                s
+            }
             Op::Mark { target, mark, why, hidden, at } => {
                 if *hidden && !force_reveal && !revealed.contains(target.as_str()) {
                     // Never leak `why` or expose which element holds the hidden lie before reveal.

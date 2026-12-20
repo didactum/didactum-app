@@ -71,6 +71,7 @@ pub fn transcript(scene: &[(String, Op)]) -> String {
                 format!("<li>{}</li>", escape_html(label))
             }
             Op::Text { text, .. } => format!("<p>{}</p>", escape_html(text)),
+            Op::Svg { label, .. } if !label.is_empty() => format!("<li>{}</li>", escape_html(label)),
             Op::Say { text, .. } => format!("<p>{}</p>", escape_html(text)),
             Op::Handle { label, .. } if !label.is_empty() => {
                 format!("<li>{}</li>", escape_html(label))
