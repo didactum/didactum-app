@@ -167,6 +167,36 @@ describe('adaptLiveStageOps', () => {
     expect(res.liveOps[1].svgDataUri).toBeUndefined();
     expect(res.liveOps[1].body).toBe('100×80 vector graphic');
   });
+
+  it('ignores shader form-switch markers (zero duplicate field-1) and humanizes raw developer labels', () => {
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"></svg>';
+    const res = adaptLiveStageOps([
+      {
+        stageId: 'sheet-polish',
+        ops: [
+          { op: 'scene', title: 'Wave Superposition' },
+          { op: 'svg', id: 'math.eq1', label: '\\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}', svg, width: 320, height: 84 },
+          { op: 'svg', id: 'mermaid.diagram', label: 'Mermaid: flowchart LR', svg, width: 440, height: 110 },
+          { op: 'svg', id: 'svg.graphic', label: 'SVG (180x180)', svg, width: 180, height: 180 },
+          { op: 'svg', id: 'math.named', label: 'Quadratic Formula', svg, width: 320, height: 84 },
+          { op: 'form', form: 'shader.wave' },
+          { op: 'field', id: 'wave.field', expr: 'sin(k*x - w*t)', params: { k: 6, w: 2 } },
+        ],
+      },
+    ]);
+
+    // Exactly one field (no duplicate `field-1` from `{ op: 'form', form: 'shader.wave' }`).
+    expect(res.fields.map((f) => f.id)).toEqual(['wave.field']);
+    // Static sheet without cues/maxBeat has hasTimeline=false.
+    expect(res.hasTimeline).toBe(false);
+    // Raw developer/LaTeX labels are stripped from visible captions while preserving altLabel & svgKind.
+    expect(res.liveOps[0]).toMatchObject({ id: 'math.eq1', label: '', svgKind: 'math' });
+    expect(res.liveOps[0].altLabel).toContain('\\frac');
+    expect(res.liveOps[1]).toMatchObject({ id: 'mermaid.diagram', label: '', svgKind: 'diagram' });
+    expect(res.liveOps[2]).toMatchObject({ id: 'svg.graphic', label: '', svgKind: 'svg' });
+    // Real human-readable headings stay intact.
+    expect(res.liveOps[3]).toMatchObject({ id: 'math.named', label: 'Quadratic Formula', svgKind: 'math' });
+  });
 });
 
 describe('buildPinnedExplainerArtifact', () => {

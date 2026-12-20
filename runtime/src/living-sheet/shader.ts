@@ -379,26 +379,21 @@ export function renderScalarFieldRgba(
       // Normalize to [0, 1]; if field is constant, add subtle coordinate gradient so
       // it never false-triggers blank frame while still visually indicating flat field.
       const norm = invRange > 0 ? (v - minVal) * invRange : 0.5;
-      const band = Math.floor(norm * contourLevels);
-      let isContour = false;
-      if (px + 1 < w) {
-        const rightNorm = invRange > 0 ? (grid[i + 1] - minVal) * invRange : 0.5;
-        if (Math.floor(rightNorm * contourLevels) !== band) isContour = true;
-      }
-      if (!isContour && py + 1 < h) {
-        const downNorm = invRange > 0 ? (grid[i + w] - minVal) * invRange : 0.5;
-        if (Math.floor(downNorm * contourLevels) !== band) isContour = true;
-      }
+      // Smooth anti-aliased iso-contour sheen (zero jagged stair-steps).
+      const phase = (norm * contourLevels) % 1;
+      const edgeDist = Math.min(phase, 1 - phase);
+      const contourAlpha = edgeDist < 0.055 ? (1 - edgeDist / 0.055) * 0.48 : 0;
 
-      // Chalkboard-harmonious viridis-warm ramp (deep slate teal -> sage -> warm gold).
+      // Scientific perceptually smooth palette (deep slate-blue -> teal -> sage -> warm amber).
       const r = Math.round(24 + norm * 212);
       const g = Math.round(58 + Math.sin(norm * Math.PI * 0.85) * 145);
       const b = Math.round(78 + (1 - norm) * 90);
       const off = i * 4;
-      if (isContour) {
-        out[off] = Math.min(255, Math.round(r * 0.55 + 245 * 0.45));
-        out[off + 1] = Math.min(255, Math.round(g * 0.55 + 241 * 0.45));
-        out[off + 2] = Math.min(255, Math.round(b * 0.55 + 232 * 0.45));
+      if (contourAlpha > 0) {
+        const keep = 1 - contourAlpha;
+        out[off] = Math.min(255, Math.round(r * keep + 248 * contourAlpha));
+        out[off + 1] = Math.min(255, Math.round(g * keep + 245 * contourAlpha));
+        out[off + 2] = Math.min(255, Math.round(b * keep + 236 * contourAlpha));
       } else {
         out[off] = r;
         out[off + 1] = g;
@@ -441,8 +436,10 @@ export class FieldShaderRenderer {
   private _glProgram: WebGLProgram | null = null;
   private _glUbo: WebGLBuffer | null = null;
 
-  // 2D canvas handle
+  // 2D canvas handle + offscreen scaling scratch buffer (prevents partial top-left stamps when watchdog scales resolution)
   private _ctx2d: CanvasRenderingContext2D | null = null;
+  private _scratchCanvas: HTMLCanvasElement | null = null;
+  private _scratchCtx: CanvasRenderingContext2D | null = null;
 
   // Latest packed uniform buffer snapshot (useful for inspection & GPU upload)
   private _lastUniformBytes: ArrayBuffer | null = null;
@@ -484,19 +481,32 @@ export class FieldShaderRenderer {
 
   /**
    * Detects the strongest supported backend in order: WebGPU -> WebGL2 -> Canvas2D.
+   *
+   * Pure scalar-formula fields (`expr` without explicit `wgsl`/`glsl`/`uniformBlocks`)
+   * route directly to the exact `canvas2d` contour evaluator so the learner sees their
+   * real formula evaluated faithfully rather than a generic GPU fallback shader.
    */
   async init(): Promise<ShaderBackend> {
     if (this._initialized) return this._backend;
     this._initialized = true;
 
     const preferred = this._opts.preferredBackend;
+    const hasGpuShader = Boolean(
+      this._spec.wgsl || this._spec.glsl || (this._spec.uniformBlocks && this._spec.uniformBlocks.length > 0),
+    );
     const secure =
       this._opts.isSecureContext ??
       (typeof globalThis !== 'undefined' && 'isSecureContext' in globalThis
         ? Boolean((globalThis as { isSecureContext?: boolean }).isSecureContext)
         : false);
 
-    if ((!preferred || preferred === 'webgpu') && secure) {
+    if (!preferred && !hasGpuShader && this._spec.expr) {
+      this._initCanvas2d();
+      this._backend = 'canvas2d';
+      return this._backend;
+    }
+
+    if ((!preferred || preferred === 'webgpu') && secure && (hasGpuShader || preferred === 'webgpu')) {
       const ok = await this._tryInitWebGpu();
       if (ok) {
         this._backend = 'webgpu';
@@ -504,7 +514,7 @@ export class FieldShaderRenderer {
       }
     }
 
-    if (!preferred || preferred === 'webgpu' || preferred === 'webgl2') {
+    if ((!preferred || preferred === 'webgpu' || preferred === 'webgl2') && (hasGpuShader || preferred === 'webgl2')) {
       if (this._tryInitWebGl2()) {
         this._backend = 'webgl2';
         return this._backend;
@@ -627,6 +637,8 @@ export class FieldShaderRenderer {
     this._glUbo = null;
     this._glProgram = null;
     this._ctx2d = null;
+    this._scratchCanvas = null;
+    this._scratchCtx = null;
   }
 
   private _downgradeBackend(reason: string): void {
@@ -668,8 +680,21 @@ export class FieldShaderRenderer {
       } | null;
       const wgsl =
         this._spec.wgsl ??
-        `@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
-@fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(0.3, 0.7, 0.6, 1.0); }`;
+        `struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+@vertex fn vs(@builtin(vertex_index) i: u32) -> VsOut {
+  var pts = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+  var out: VsOut;
+  let p = pts[i];
+  out.pos = vec4<f32>(p, 0.0, 1.0);
+  out.uv = p * 0.5 + vec2<f32>(0.5, 0.5);
+  return out;
+}
+@fragment fn fs(in: VsOut) -> @location(0) vec4<f32> {
+  let p = (in.uv * 2.0 - vec2<f32>(1.0, 1.0)) * 3.0;
+  let v = sin(p.x * 2.0) * cos(p.y * 2.0) * 0.5 + 0.5;
+  let col = mix(vec3<f32>(0.10, 0.30, 0.42), vec3<f32>(0.95, 0.78, 0.38), v);
+  return vec4<f32>(col, 1.0);
+}`;
       const module = device.createShaderModule({ code: wgsl });
       const blockSize = Math.max(16, this._spec.uniformBlocks?.[0]?.byteSize ?? 64);
       const uniformBuffer = device.createBuffer({
@@ -744,6 +769,8 @@ export class FieldShaderRenderer {
       this._ctx2d = this._canvas.getContext?.('2d') ?? null;
     } catch {
       this._ctx2d = null;
+    this._scratchCanvas = null;
+    this._scratchCtx = null;
     }
   }
 
@@ -824,6 +851,26 @@ export class FieldShaderRenderer {
     );
     if (this._ctx2d && typeof this._ctx2d.createImageData === 'function') {
       try {
+        const destW = this._canvas.width || width;
+        const destH = this._canvas.height || height;
+        if ((width !== destW || height !== destH) && typeof document !== 'undefined') {
+          if (!this._scratchCanvas) {
+            this._scratchCanvas = document.createElement('canvas');
+            this._scratchCtx = this._scratchCanvas.getContext('2d');
+          }
+          if (this._scratchCanvas && this._scratchCtx) {
+            if (this._scratchCanvas.width !== width || this._scratchCanvas.height !== height) {
+              this._scratchCanvas.width = width;
+              this._scratchCanvas.height = height;
+            }
+            const img = this._scratchCtx.createImageData(width, height);
+            img.data.set(rgba);
+            this._scratchCtx.putImageData(img, 0, 0);
+            this._ctx2d.imageSmoothingEnabled = true;
+            this._ctx2d.drawImage(this._scratchCanvas, 0, 0, destW, destH);
+            return rgba;
+          }
+        }
         const img = this._ctx2d.createImageData(width, height);
         img.data.set(rgba);
         this._ctx2d.putImageData(img, 0, 0);

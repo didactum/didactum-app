@@ -8,6 +8,7 @@ import {
   SheetAuthoringEngine,
   TimelineForkController,
   cameraToCssTransform,
+  prefersReducedMotion,
   type BoundingBox,
   type CameraTransform,
   type ControlChangeEvent,
@@ -24,7 +25,12 @@ import './living-sheet.css';
 export interface LiveSheetOpItem {
   id: string;
   label: string;
+  /** Accessible description for images when the visible label is intentionally omitted. */
+  altLabel?: string;
+  /** Visual category of embedded SVG for contrast-aware dark-theme presentation. */
+  svgKind?: 'math' | 'diagram' | 'plot' | 'svg';
   body?: string;
+  /** Safe `data:image/svg+xml;charset=utf-8,...` URI rendered via isolated `<img>` (zero `innerHTML`). */
   svgDataUri?: string;
   width?: number;
   height?: number;
@@ -58,6 +64,8 @@ export interface LivingSheetProps {
   durationMs?: number;
   /** Total beats on the narration timeline. */
   maxBeat?: number;
+  /** Whether the sheet carries narration/multi-step timeline playback. Defaults to `maxBeat > 1`. */
+  hasTimeline?: boolean;
   /** Initial fork branch ID (default `'main'`). */
   initialBranchId?: string;
   /** Initial fork revision ID (default `'rev:0'`). */
@@ -66,22 +74,21 @@ export interface LivingSheetProps {
   expanded?: boolean;
   /** Audio muted state (when true, every cue emits a visual pulse equivalent). */
   muted?: boolean;
-  /** Transient semantic visual pulse kind from host `didactum:stage-pulse` events. */
-  pulseKind?: string | null;
   /** Optional external IslandLayout for cross-sheet spatial persistence. */
   islandLayout?: IslandLayout;
   /** Optional external AudioMasterClock. */
   audioClock?: AudioMasterClock;
+  /** Active visual stage-pulse kind from `didactum:stage-pulse` (reduced-motion gated by caller). */
+  pulseKind?: string | null;
   /** Callbacks */
   onOpenKcMap?: (bounds: BoundingBox | null) => void;
   onTeachBack?: (sheetId: string) => void;
+  onOpenPinnedArtifact?: (artifact: PinnedStudyKitArtifact) => void;
   onToggleExpand?: (expanded: boolean) => void;
   onControlChange?: (ev: ControlChangeEvent) => void;
   onAuthoringEvent?: (ev: SheetAuthoringEvent) => void;
   onForkBranch?: (dag: ForkDagState) => void;
   onTimelineChange?: (timeline: NarrationTimelineState) => void;
-  /** Optional non-destructive toggle to inspect the full legacy Study Kit artifact. */
-  onOpenPinnedArtifact?: (artifact: PinnedStudyKitArtifact) => void;
 }
 
 function strokeToSvgPath(stroke: InkStroke): string {
@@ -102,6 +109,126 @@ function formatMs(ms: number): string {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
+function formatVersionLabel(branchId: string): string {
+  if (branchId === 'main') return 'Original';
+  const match = /^remix-(\d+)$/i.exec(branchId);
+  if (match) return `Remix ${match[1]}`;
+  return branchId;
+}
+
+function formatFieldCaption(expr?: string): string {
+  const clean = (expr ?? '').trim();
+  if (!clean || clean.length > 72) return '';
+  return clean;
+}
+
+/** Crisp, uniform 15px inline SVG icons (zero raw Unicode/bracket placeholders). */
+function SheetIcon({ name }: { name: 'play' | 'pause' | 'prev' | 'next' | 'ink' | 'audio' | 'muted' | 'map' | 'teach' | 'expand' | 'collapse' | 'remix' | 'reset' }) {
+  const common = {
+    width: 15,
+    height: 15,
+    viewBox: '0 0 16 16',
+    fill: 'none',
+    stroke: 'currentColor',
+    'stroke-width': 1.6,
+    'stroke-linecap': 'round' as const,
+    'stroke-linejoin': 'round' as const,
+    'aria-hidden': true,
+  };
+  switch (name) {
+    case 'play':
+      return (
+        <svg {...common} fill="currentColor" stroke="none">
+          <path d="M4.5 3.2a.7.7 0 0 1 1.05-.6l7.2 4.8a.7.7 0 0 1 0 1.2l-7.2 4.8A.7.7 0 0 1 4.5 12.8V3.2Z" />
+        </svg>
+      );
+    case 'pause':
+      return (
+        <svg {...common} fill="currentColor" stroke="none">
+          <rect x="4" y="3" width="3" height="10" rx="0.8" />
+          <rect x="9.5" y="3" width="3" height="10" rx="0.8" />
+        </svg>
+      );
+    case 'prev':
+      return (
+        <svg {...common}>
+          <path d="M10.5 3.5 6 8l4.5 4.5" />
+          <path d="M4.5 4v8" />
+        </svg>
+      );
+    case 'next':
+      return (
+        <svg {...common}>
+          <path d="M5.5 3.5 10 8l-4.5 4.5" />
+          <path d="M11.5 4v8" />
+        </svg>
+      );
+    case 'ink':
+      return (
+        <svg {...common}>
+          <path d="M11.8 2.6a1.5 1.5 0 0 1 2.1 2.1L6.4 12.2 3 13l.8-3.4 8-7Z" />
+        </svg>
+      );
+    case 'audio':
+      return (
+        <svg {...common}>
+          <path d="M2.5 6.3h2.6L8.5 3.5v9L5.1 9.7H2.5V6.3Z" />
+          <path d="M11 5.6a3.4 3.4 0 0 1 0 4.8" />
+          <path d="M12.8 4a5.6 5.6 0 0 1 0 8" />
+        </svg>
+      );
+    case 'muted':
+      return (
+        <svg {...common}>
+          <path d="M2.5 6.3h2.6L8.5 3.5v9L5.1 9.7H2.5V6.3Z" />
+          <path d="m11 6 3 4" />
+          <path d="m14 6-3 4" />
+        </svg>
+      );
+    case 'map':
+      return (
+        <svg {...common}>
+          <circle cx="4" cy="4.5" r="1.7" />
+          <circle cx="12" cy="4.5" r="1.7" />
+          <circle cx="8" cy="11.8" r="1.7" />
+          <path d="M5.7 4.5h4.6M4.9 6l2.3 4.3M11.1 6l-2.3 4.3" />
+        </svg>
+      );
+    case 'teach':
+      return (
+        <svg {...common}>
+          <path d="M2.5 4.2A1.7 1.7 0 0 1 4.2 2.5h7.6a1.7 1.7 0 0 1 1.7 1.7v5.6a1.7 1.7 0 0 1-1.7 1.7H6.8L3.5 14v-2.5h-.3a.7.7 0 0 1-.7-.7V4.2Z" />
+        </svg>
+      );
+    case 'expand':
+      return (
+        <svg {...common}>
+          <path d="M9.5 2.5h4v4M13.5 2.5 9 7M6.5 13.5h-4v-4M2.5 13.5 7 9" />
+        </svg>
+      );
+    case 'collapse':
+      return (
+        <svg {...common}>
+          <path d="M13 6.5H9.5V3M9.5 6.5 13.5 2.5M3 9.5h3.5V13M6.5 9.5 2.5 13.5" />
+        </svg>
+      );
+    case 'remix':
+      return (
+        <svg {...common}>
+          <rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1.6" />
+          <path d="M10.5 5.5V4.2A1.7 1.7 0 0 0 8.8 2.5H4.2A1.7 1.7 0 0 0 2.5 4.2v4.6a1.7 1.7 0 0 0 1.7 1.7h1.3" />
+        </svg>
+      );
+    case 'reset':
+      return (
+        <svg {...common}>
+          <path d="M3 8a5 5 0 1 1 1.5 3.6" />
+          <path d="M3 4.5V8h3.5" />
+        </svg>
+      );
+  }
+}
+
 export function LivingSheet(props: LivingSheetProps) {
   const {
     sheetId,
@@ -112,24 +239,27 @@ export function LivingSheet(props: LivingSheetProps) {
     pinnedArtifacts = [],
     durationMs = 12000,
     maxBeat = 4,
+    hasTimeline: explicitHasTimeline,
     initialBranchId = 'main',
     initialRev = 'rev:0',
     expanded: controlledExpanded,
     muted: initialMuted = false,
-    pulseKind = null,
     islandLayout: externalLayout,
     audioClock: externalClock,
+    pulseKind = null,
     onOpenKcMap,
     onTeachBack,
+    onOpenPinnedArtifact,
     onToggleExpand,
     onControlChange,
     onAuthoringEvent,
     onForkBranch,
     onTimelineChange,
-    onOpenPinnedArtifact,
   } = props;
 
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const controlsHostRef = useRef<HTMLDivElement | null>(null);
   const fieldCanvasRefs = useRef<Map<string, HTMLCanvasElement>>(new Map());
   const fieldRenderersRef = useRef<Map<string, FieldShaderRenderer>>(new Map());
@@ -155,24 +285,128 @@ export function LivingSheet(props: LivingSheetProps) {
 
   const [camTransform, setCamTransform] = useState<CameraTransform>(() => camera.transform);
   const [viewport, setViewport] = useState<{ width: number; height: number }>({
-    width: 960,
+    width: 720,
     height: 600,
   });
+  const [stageHeight, setStageHeight] = useState<number>(360);
   const [timelineState, setTimelineState] = useState<NarrationTimelineState>(() => timelineFork.timeline);
   const [dagState, setDagState] = useState<ForkDagState>(() => timelineFork.dag);
   const [internalExpanded, setInternalExpanded] = useState(Boolean(controlledExpanded));
   const [muted, setMuted] = useState(Boolean(initialMuted));
+  const [motionPaused, setMotionPaused] = useState(false);
   const [inkMode, setInkMode] = useState(false);
   const [inkStrokes, setInkStrokes] = useState<InkStroke[]>([]);
   const [liveAnnouncement, setLiveAnnouncement] = useState('');
   const [lastVisualPulse, setLastVisualPulse] = useState<VisualPulseDescriptor | null>(null);
 
   const expanded = controlledExpanded !== undefined ? controlledExpanded : internalExpanded;
+  const showTimeline = explicitHasTimeline !== undefined ? explicitHasTimeline : maxBeat > 1;
+  const branchNames = Object.keys(dagState.branches);
+  const showBranchSwitcher = branchNames.length > 1;
+  const showBottomDock = showTimeline || showBranchSwitcher;
+  const isCompactViewport = viewport.width < 520;
+  const isWideViewport = viewport.width >= 760;
+  const isHeroField = fields.length === 1 && liveOps.length === 0;
+  const isCameraMoved =
+    Math.abs(camTransform.x) > 4 ||
+    Math.abs(camTransform.y) > 4 ||
+    Math.abs(camTransform.scale - 1) > 0.02;
+
+  // Responsive stage width adapts live to any window/split size with generous breathing room.
+  const horizontalPad = isCompactViewport ? 18 : 32;
+  const maxStageWidth = expanded ? 1140 : 880;
+  const stageWidth = Math.max(260, Math.min(viewport.width - horizontalPad * 2, maxStageWidth));
 
   // Register this sheet stably on the spatial island atlas (never moves existing islands).
   useEffect(() => {
-    islandLayout.placeOrGet(sheetId, title, { minX: -360, minY: -240, maxX: 360, maxY: 240 });
-  }, [islandLayout, sheetId, title]);
+    const halfW = stageWidth / 2;
+    const halfH = Math.max(200, stageHeight / 2);
+    islandLayout.placeOrGet(sheetId, title, {
+      minX: -halfW,
+      minY: -halfH,
+      maxX: halfW,
+      maxY: halfH,
+    });
+  }, [islandLayout, sheetId, title, stageWidth, stageHeight]);
+
+  // Live ResizeObserver on viewport and stage (rAF-scheduled to prevent WebKit ResizeObserver loops).
+  useEffect(() => {
+    const vpEl = viewportRef.current ?? rootRef.current;
+    if (!vpEl) return;
+
+    let rafId: number | null = null;
+    const measureNow = () => {
+      const rect = vpEl.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setViewport((prev) =>
+          Math.abs(prev.width - rect.width) > 0.5 || Math.abs(prev.height - rect.height) > 0.5
+            ? { width: rect.width, height: rect.height }
+            : prev,
+        );
+      }
+    };
+    const scheduleMeasure = () => {
+      if (typeof requestAnimationFrame !== 'function') {
+        measureNow();
+        return;
+      }
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        measureNow();
+      });
+    };
+    measureNow();
+
+    let vpRo: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      vpRo = new ResizeObserver(scheduleMeasure);
+      vpRo.observe(vpEl);
+    }
+    window.addEventListener('resize', scheduleMeasure);
+
+    return () => {
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId);
+      }
+      vpRo?.disconnect();
+      window.removeEventListener('resize', scheduleMeasure);
+    };
+  }, [expanded]);
+
+  useEffect(() => {
+    const stEl = stageRef.current;
+    if (!stEl) return;
+    let rafId: number | null = null;
+    const measureNow = () => {
+      const rect = stEl.getBoundingClientRect();
+      if (rect.height > 0) {
+        const nextH = rect.height / (camTransform.scale || 1);
+        setStageHeight((prev) => (Math.abs(prev - nextH) > 1 ? nextH : prev));
+      }
+    };
+    const scheduleMeasure = () => {
+      if (typeof requestAnimationFrame !== 'function') {
+        measureNow();
+        return;
+      }
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        measureNow();
+      });
+    };
+    measureNow();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(scheduleMeasure);
+    ro.observe(stEl);
+    return () => {
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId);
+      }
+      ro.disconnect();
+    };
+  }, [liveOps, fields, controlOps, pinnedArtifacts, stageWidth, camTransform.scale]);
 
   // Sync mute state with AudioMasterClock and listen for visual equivalence pulses.
   useEffect(() => {
@@ -201,7 +435,7 @@ export function LivingSheet(props: LivingSheetProps) {
       if (typeof ev.value === 'number') {
         for (const renderer of fieldRenderersRef.current.values()) {
           if (renderer.onHandleChange(ev.controlId, ev.value) || renderer.onHandleChange(ev.param, ev.value)) {
-            renderer.renderFrame(timelineFork.timeline.timelineMs / 1000);
+            renderer.renderFrame(timelineFork.timeline.timelineMs / 1000 + 0.75);
           }
         }
       }
@@ -238,30 +472,59 @@ export function LivingSheet(props: LivingSheetProps) {
     }
   }, [controlOps, controlSurface]);
 
-  // Initialize and render live shader fields (WebGPU -> WebGL2 -> deterministic 2D fallback).
+  // Initialize, render, and animate live shader fields (zero black screens!).
   useEffect(() => {
     let cancelled = false;
+    let rafId: number | null = null;
     const active = new Map<string, FieldShaderRenderer>();
+    const startWallMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const reduced = prefersReducedMotion();
 
+    const initPromises: Promise<void>[] = [];
     for (const spec of fields) {
       const canvas = fieldCanvasRefs.current.get(spec.id);
       if (!canvas) continue;
       const renderer = new FieldShaderRenderer(canvas, spec);
       active.set(spec.id, renderer);
-      void renderer.init().then(() => {
-        if (!cancelled) {
-          renderer.renderFrame(timelineFork.timeline.timelineMs / 1000);
-        }
-      });
+      initPromises.push(
+        renderer.init().then(() => {
+          if (!cancelled) {
+            renderer.renderFrame(timelineFork.timeline.timelineMs / 1000 + 0.75);
+          }
+        }),
+      );
     }
     fieldRenderersRef.current = active;
 
+    if (!reduced && !motionPaused && active.size > 0 && typeof requestAnimationFrame === 'function') {
+      void Promise.all(initPromises).then(() => {
+        if (cancelled) return;
+        let lastDrawMs = 0;
+        const tick = (nowMs: number) => {
+          if (cancelled) return;
+          // ~30fps cap keeps scalar-field contour evaluation silky-smooth with minimal CPU.
+          if (nowMs - lastDrawMs >= 33) {
+            lastDrawMs = nowMs;
+            const elapsedSec = (nowMs - startWallMs) / 1000 + 0.75;
+            for (const r of active.values()) {
+              r.renderFrame(elapsedSec);
+            }
+          }
+          rafId = requestAnimationFrame(tick);
+        };
+        rafId = requestAnimationFrame(tick);
+      });
+    }
+
     return () => {
       cancelled = true;
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId);
+      }
       for (const r of active.values()) r.destroy();
       fieldRenderersRef.current.clear();
     };
-  }, [fields, timelineFork]);
+  }, [fields, timelineFork, motionPaused]);
 
   const setExpandedState = useCallback(
     (next: boolean) => {
@@ -275,6 +538,14 @@ export function LivingSheet(props: LivingSheetProps) {
   );
 
   const handlePlayPause = useCallback(() => {
+    if (!showTimeline && fields.length > 0) {
+      setMotionPaused((paused) => {
+        const nextPaused = !paused;
+        setLiveAnnouncement(nextPaused ? 'Animation paused.' : 'Animation playing.');
+        return nextPaused;
+      });
+      return;
+    }
     const nowPlaying = timelineFork.togglePlay();
     const next = timelineFork.timeline;
     setTimelineState(next);
@@ -282,7 +553,7 @@ export function LivingSheet(props: LivingSheetProps) {
     else audioClock.pause();
     onTimelineChange?.(next);
     setLiveAnnouncement(nowPlaying ? 'Narration playing.' : 'Narration paused.');
-  }, [timelineFork, audioClock, onTimelineChange]);
+  }, [showTimeline, fields.length, timelineFork, audioClock, onTimelineChange]);
 
   const handleBeatStep = useCallback(
     (delta: -1 | 1) => {
@@ -301,7 +572,7 @@ export function LivingSheet(props: LivingSheetProps) {
       setTimelineState(next);
       audioClock.seek(next.timelineMs);
       for (const r of fieldRenderersRef.current.values()) {
-        r.renderFrame(next.timelineMs / 1000);
+        r.renderFrame(next.timelineMs / 1000 + 0.75);
       }
       onTimelineChange?.(next);
     },
@@ -317,7 +588,7 @@ export function LivingSheet(props: LivingSheetProps) {
     setDagState(nextDag);
     authoring.recordRemixFork({ branchId: nextBranch, parentRev: fromRev });
     onForkBranch?.(nextDag);
-    setLiveAnnouncement(`Forked branch ${nextBranch} from ${fromRev}.`);
+    setLiveAnnouncement(`Created ${formatVersionLabel(nextBranch)}.`);
   }, [timelineFork, authoring, onForkBranch]);
 
   const handleSwitchBranch = useCallback(
@@ -325,15 +596,20 @@ export function LivingSheet(props: LivingSheetProps) {
       const nextDag = timelineFork.switchBranch(branchId);
       setDagState(nextDag);
       onForkBranch?.(nextDag);
-      setLiveAnnouncement(`Switched to branch ${branchId}.`);
+      setLiveAnnouncement(`Switched to ${formatVersionLabel(branchId)}.`);
     },
     [timelineFork, onForkBranch],
   );
 
+  const handleResetView = useCallback(() => {
+    camera.setTransform({ x: 0, y: 0, scale: 1 }, true);
+    setLiveAnnouncement('Reset view to center.');
+  }, [camera]);
+
   const handleOpenKcMap = useCallback(() => {
     const bounds = islandLayout.allBounds();
     if (bounds) {
-      camera.fitBounds(bounds, 64, viewport, true);
+      camera.fitBounds(bounds, 48, viewport, true);
     }
     onOpenKcMap?.(bounds);
     setLiveAnnouncement('Opened KC Map overview.');
@@ -344,19 +620,12 @@ export function LivingSheet(props: LivingSheetProps) {
     const el = rootRef.current;
     if (!el) return;
 
-    const measure = () => {
-      const rect = el.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) {
-        setViewport({ width: rect.width, height: rect.height });
-      }
-    };
-    measure();
-
     const unsubCam = camera.subscribe((t) => setCamTransform(t));
     const detach = camera.attach(
       el,
       () => {
-        const rect = el.getBoundingClientRect();
+        const vpEl = viewportRef.current ?? el;
+        const rect = vpEl.getBoundingClientRect();
         return rect.width > 0 && rect.height > 0 ? { width: rect.width, height: rect.height } : viewport;
       },
       {
@@ -364,7 +633,12 @@ export function LivingSheet(props: LivingSheetProps) {
         onBeatStep: handleBeatStep,
         onExitFocus: () => setExpandedState(false),
         onToggleExpand: () => setExpandedState(!expanded),
-        getFitBounds: () => islandLayout.allBounds() ?? { minX: -360, minY: -240, maxX: 360, maxY: 240 },
+        getFitBounds: () => ({
+          minX: -stageWidth / 2,
+          minY: -Math.max(180, stageHeight / 2),
+          maxX: stageWidth / 2,
+          maxY: Math.max(180, stageHeight / 2),
+        }),
       },
     );
 
@@ -372,14 +646,14 @@ export function LivingSheet(props: LivingSheetProps) {
       unsubCam();
       detach();
     };
-  }, [camera, expanded, handleBeatStep, handlePlayPause, islandLayout, setExpandedState, viewport]);
+  }, [camera, expanded, handleBeatStep, handlePlayPause, setExpandedState, viewport, stageWidth, stageHeight]);
 
   // Freehand ink pointer capture when ink mode is enabled.
   const handleViewportPointerDown = useCallback(
     (ev: PointerEvent) => {
-      if (!inkMode || !rootRef.current) return;
+      if (!inkMode || !viewportRef.current) return;
       ev.stopPropagation();
-      const rect = rootRef.current.getBoundingClientRect();
+      const rect = viewportRef.current.getBoundingClientRect();
       const worldPt = camera.screenToWorld(
         { x: ev.clientX - rect.left, y: ev.clientY - rect.top },
         viewport,
@@ -395,10 +669,10 @@ export function LivingSheet(props: LivingSheetProps) {
 
   const handleViewportPointerMove = useCallback(
     (ev: PointerEvent) => {
-      if (!inkMode || !rootRef.current) return;
+      if (!inkMode || !viewportRef.current) return;
       if (ev.buttons === 0) return;
       ev.stopPropagation();
-      const rect = rootRef.current.getBoundingClientRect();
+      const rect = viewportRef.current.getBoundingClientRect();
       const worldPt = camera.screenToWorld(
         { x: ev.clientX - rect.left, y: ev.clientY - rect.top },
         viewport,
@@ -416,11 +690,26 @@ export function LivingSheet(props: LivingSheetProps) {
     }
   }, [inkMode, authoring]);
 
+  // World-space placement: horizontally centered around world x=0, vertically optically centered
+  // when shorter than the viewport or anchored cleanly below the whisper header when taller.
+  const topSafePx = 66;
+  const bottomSafePx = showBottomDock ? 96 : 28;
+  const usableHeight = Math.max(200, viewport.height - topSafePx - bottomSafePx);
+  const stageOverflows = stageHeight > usableHeight;
+  const stageTopWorld = !stageOverflows
+    ? -viewport.height / 2 + topSafePx + (usableHeight - stageHeight) / 2
+    : -viewport.height / 2 + topSafePx;
+
   const worldStyle = {
     transform: cameraToCssTransform(camTransform, viewport),
   };
 
-  const branchNames = Object.keys(dagState.branches);
+  const stageStyle = {
+    width: `${Math.round(stageWidth)}px`,
+    top: `${Math.round(stageTopWorld)}px`,
+  };
+
+  const isPlayingVisual = showTimeline ? timelineState.playing : !motionPaused;
 
   return (
     <section
@@ -434,65 +723,98 @@ export function LivingSheet(props: LivingSheetProps) {
       data-branch-id={dagState.branchId}
       data-timeline-ms={String(Math.round(timelineState.timelineMs))}
       data-pulse-kind={pulseKind ?? undefined}
+      data-compact={String(isCompactViewport)}
     >
-      {/* Subtle whisper bar: zero settings gear, zero zoom strip, zero modal dialogs */}
+      {/* Quiet floating top bar: editorial title + compact icon capsule (never wraps or clips) */}
       <header class="ls-whisper-bar">
         <div class="ls-sheet-identity">
-          <span class="ls-sheet-title">{title}</span>
-          <span class="ls-live-pill" data-role="live-indicator">
-            Live
-          </span>
+          <h2 class="ls-sheet-title">{title}</h2>
         </div>
 
-        <div class="ls-whisper-actions">
-          <button
-            type="button"
-            class="ls-whisper-btn"
-            data-action="open-kc-map"
-            onClick={handleOpenKcMap}
-          >
-            Open KC Map
-          </button>
-
-          {onTeachBack && (
+        <div class="ls-whisper-actions" role="toolbar" aria-label="Sheet tools">
+          {isCameraMoved && (
             <button
               type="button"
-              class="ls-whisper-btn"
-              data-action="teach-back"
-              onClick={() => onTeachBack(sheetId)}
+              class="ls-icon-btn"
+              data-action="reset-view"
+              aria-label="Center view"
+              title="Center view"
+              onClick={handleResetView}
             >
-              Teach back
+              <SheetIcon name="reset" />
             </button>
           )}
 
           <button
             type="button"
-            class="ls-whisper-btn"
+            class="ls-icon-btn"
+            data-action="open-kc-map"
+            aria-label="Concept map"
+            title="Concept map"
+            onClick={handleOpenKcMap}
+          >
+            <SheetIcon name="map" />
+          </button>
+
+          {onTeachBack && (
+            <button
+              type="button"
+              class="ls-icon-btn ls-icon-btn-labeled"
+              data-action="teach-back"
+              aria-label="Teach back"
+              title="Explain this back in your own words"
+              onClick={() => onTeachBack(sheetId)}
+            >
+              <SheetIcon name="teach" />
+              {!isCompactViewport && <span class="ls-btn-label">Teach back</span>}
+            </button>
+          )}
+
+          <button
+            type="button"
+            class="ls-icon-btn"
             data-action="toggle-ink"
+            aria-label={inkMode ? 'Stop sketching' : 'Sketch on sheet'}
+            title={inkMode ? 'Stop sketching' : 'Sketch on sheet'}
             aria-pressed={inkMode}
             onClick={() => setInkMode((v) => !v)}
           >
-            Ink
+            <SheetIcon name="ink" />
           </button>
 
           <button
             type="button"
-            class="ls-whisper-btn"
+            class="ls-icon-btn"
             data-action="toggle-mute"
+            aria-label={muted ? 'Unmute audio' : 'Mute audio'}
+            title={muted ? 'Unmute audio' : 'Mute audio'}
             aria-pressed={muted}
             onClick={() => setMuted((m) => !m)}
           >
-            {muted ? 'Muted' : 'Audio'}
+            <SheetIcon name={muted ? 'muted' : 'audio'} />
           </button>
 
           <button
             type="button"
-            class="ls-whisper-btn"
+            class="ls-icon-btn"
+            data-action="fork-branch"
+            aria-label="Remix sheet"
+            title="Create an editable remix copy"
+            onClick={handleForkBranch}
+          >
+            <SheetIcon name="remix" />
+          </button>
+
+          <button
+            type="button"
+            class="ls-icon-btn"
             data-action="toggle-expand"
+            aria-label={expanded ? 'Exit focus view' : 'Expand sheet'}
+            title={expanded ? 'Exit focus view (Esc)' : 'Expand sheet (⌘⇧F)'}
             aria-pressed={expanded}
             onClick={() => setExpandedState(!expanded)}
           >
-            {expanded ? 'Exit Focus' : 'Expand'}
+            <SheetIcon name={expanded ? 'collapse' : 'expand'} />
           </button>
         </div>
       </header>
@@ -505,93 +827,138 @@ export function LivingSheet(props: LivingSheetProps) {
         </div>
       )}
 
-      {/* Full-bleed infinite spatial canvas */}
+      {/* Full-bleed responsive infinite spatial canvas */}
       <div
-        class="ls-viewport"
+        ref={viewportRef}
+        class={`ls-viewport${showBottomDock && stageOverflows ? ' has-bottom-fade' : ''}`}
         data-role="sheet-viewport"
+        data-ink-active={String(inkMode)}
         onPointerDown={handleViewportPointerDown}
         onPointerMove={handleViewportPointerMove}
         onPointerUp={handleViewportPointerUp}
       >
         <div class="ls-world" data-role="sheet-world" style={worldStyle}>
-          {/* Live Tutor / MCP Ops Layer — ALWAYS visible, never hidden by pinned Study Kits */}
-          <div class="ls-ops-layer" data-role="live-ops-layer">
-            {liveOps.map((item) => (
-              <article
-                key={item.id}
-                class="ls-op-card"
-                data-op-id={item.id}
-                data-truth-class={item.truthClass ?? 'class_b'}
-              >
-                <h3 class="ls-op-label">{item.label}</h3>
-                {item.svgDataUri && (
-                  <img
-                    class="ls-op-svg"
-                    src={item.svgDataUri}
-                    alt={item.label}
-                    width={item.width}
-                    height={item.height}
-                  />
-                )}
-                {item.body && <p class="ls-op-body">{item.body}</p>}
-              </article>
-            ))}
-
-            {/* Live Shader Fields (WebGPU -> WebGL2 -> 2D Contour) */}
-            {fields.map((field) => (
-              <div key={field.id} class="ls-field-card" data-field-id={field.id}>
-                <div class="ls-field-head">
-                  <span>{field.id}</span>
-                  <span>{field.expr ?? 'shader field'}</span>
-                </div>
-                <canvas
-                  class="ls-field-canvas"
-                  width={320}
-                  height={160}
-                  ref={(el) => {
-                    if (el) fieldCanvasRefs.current.set(field.id, el);
-                    else fieldCanvasRefs.current.delete(field.id);
-                  }}
-                />
+          {/* Centered, responsive, borderless Living Sheet stage */}
+          <div
+            ref={stageRef}
+            class={`ls-sheet-stage${isWideViewport ? ' is-wide' : ''}${isHeroField ? ' is-hero' : ''}${showBottomDock && stageOverflows ? ' has-dock-clearance' : ''}`}
+            data-role="live-ops-layer"
+            style={stageStyle}
+          >
+            {/* Editorial live visuals: math, flowcharts, graphics, notes — NO stacked card chrome */}
+            {liveOps.length > 0 && (
+              <div class={`ls-visual-flow${liveOps.length >= 2 && isWideViewport ? ' is-multi' : ''}`}>
+                {liveOps.map((item) => {
+                  const isWideFigure =
+                    item.svgKind === 'diagram' ||
+                    item.svgKind === 'plot' ||
+                    (item.width !== undefined && item.width >= 360) ||
+                    liveOps.length === 1;
+                  return (
+                    <figure
+                      key={item.id}
+                      class={`ls-op-item${isWideFigure ? ' is-wide' : ''}${item.svgKind ? ` is-${item.svgKind}` : ''}`}
+                      data-op-id={item.id}
+                      data-truth-class={item.truthClass ?? 'class_b'}
+                    >
+                      {item.label && <figcaption class="ls-op-label">{item.label}</figcaption>}
+                      {item.svgDataUri && (
+                        <div class={`ls-svg-frame${item.svgKind ? ` is-${item.svgKind}` : ''}`}>
+                          <img
+                            class="ls-op-svg"
+                            data-svg-kind={item.svgKind ?? 'svg'}
+                            src={item.svgDataUri}
+                            alt={item.altLabel || item.label || 'Visual figure'}
+                            width={item.width}
+                            height={item.height}
+                          />
+                        </div>
+                      )}
+                      {item.body && <p class="ls-op-body">{item.body}</p>}
+                    </figure>
+                  );
+                })}
               </div>
-            ))}
+            )}
+
+            {/* Live animated shader / scalar-field figures (zero black screens, zero raw IDs) */}
+            {fields.map((field, fieldIndex) => {
+              const caption = formatFieldCaption(field.expr);
+              return (
+                <figure
+                  key={field.id}
+                  class={`ls-field-figure${isHeroField ? ' is-hero' : ''}`}
+                  data-field-id={field.id}
+                >
+                  <div class="ls-field-canvas-wrap">
+                    <canvas
+                      class="ls-field-canvas"
+                      width={isHeroField ? 480 : 400}
+                      height={isHeroField ? 270 : 210}
+                      ref={(el) => {
+                        if (el) fieldCanvasRefs.current.set(field.id, el);
+                        else fieldCanvasRefs.current.delete(field.id);
+                      }}
+                    />
+                    {!showTimeline && fieldIndex === 0 && (
+                      <button
+                        type="button"
+                        class="ls-field-motion-btn"
+                        data-action="play-pause"
+                        aria-label={isPlayingVisual ? 'Pause motion' : 'Play motion'}
+                        title={isPlayingVisual ? 'Pause motion (Space)' : 'Play motion (Space)'}
+                        onClick={handlePlayPause}
+                      >
+                        <SheetIcon name={isPlayingVisual ? 'pause' : 'play'} />
+                      </button>
+                    )}
+                  </div>
+                  {caption && <figcaption class="ls-field-caption">{caption}</figcaption>}
+                </figure>
+              );
+            })}
 
             {/* Distinct Interactive Controls mounted via ControlSurface (zero innerHTML) */}
-            <div ref={controlsHostRef} class="ls-controls-layer" data-role="controls-layer" />
-          </div>
+            <div
+              ref={controlsHostRef}
+              class="ls-controls-layer"
+              data-role="controls-layer"
+              hidden={controlOps.length === 0}
+            />
 
-          {/* Pinned Read-Only Legacy Study Kit Artifacts (coexist smoothly alongside live ops) */}
-          {pinnedArtifacts.map((artifact, idx) => (
-            <aside
-              key={artifact.id}
-              class="ls-pinned-artifact"
-              aria-label={`Pinned ${artifact.kind}: ${artifact.title}`}
-              data-artifact-id={artifact.id}
-              data-artifact-kind={artifact.kind}
-              data-readonly="true"
-              style={{
-                left: `${artifact.x ?? 420}px`,
-                top: `${artifact.y ?? idx * 160}px`,
-              }}
-            >
-              <div class="ls-pinned-header">
-                <span class="ls-pinned-badge">Read-only · {artifact.kind}</span>
-                {artifact.sourceLabel && <span class="ls-pinned-badge">{artifact.sourceLabel}</span>}
+            {/* Pinned Read-Only Legacy Study Kit Artifacts (cleanly integrated, never hiding live ops) */}
+            {pinnedArtifacts.length > 0 && (
+              <div class="ls-pinned-strip">
+                {pinnedArtifacts.map((artifact) => (
+                  <aside
+                    key={artifact.id}
+                    class="ls-pinned-artifact"
+                    aria-label={`Pinned ${artifact.kind}: ${artifact.title}`}
+                    data-artifact-id={artifact.id}
+                    data-artifact-kind={artifact.kind}
+                    data-readonly="true"
+                  >
+                    <div class="ls-pinned-header">
+                      <span class="ls-pinned-badge">Read-only · {artifact.kind}</span>
+                      {artifact.sourceLabel && <span class="ls-pinned-badge">{artifact.sourceLabel}</span>}
+                    </div>
+                    <h4 class="ls-pinned-title">{artifact.title}</h4>
+                    <p class="ls-pinned-summary">{artifact.summary}</p>
+                    {onOpenPinnedArtifact && (
+                      <button
+                        type="button"
+                        class="ls-pinned-open-btn"
+                        data-action="open-pinned-artifact"
+                        onClick={() => onOpenPinnedArtifact(artifact)}
+                      >
+                        Open full lesson
+                      </button>
+                    )}
+                  </aside>
+                ))}
               </div>
-              <h4 class="ls-pinned-title">{artifact.title}</h4>
-              <p class="ls-pinned-summary">{artifact.summary}</p>
-              {onOpenPinnedArtifact && (
-                <button
-                  type="button"
-                  class="ls-pinned-open-btn"
-                  data-action="open-pinned-artifact"
-                  onClick={() => onOpenPinnedArtifact(artifact)}
-                >
-                  Open full lesson
-                </button>
-              )}
-            </aside>
-          ))}
+            )}
+          </div>
 
           {/* Freehand Learner Ink SVG overlay */}
           <svg class="ls-ink-svg" aria-hidden="true" data-role="ink-layer">
@@ -610,83 +977,80 @@ export function LivingSheet(props: LivingSheetProps) {
         </div>
       </div>
 
-      {/* Bottom Floating Dock: Narration Timeline Scrubber STRICTLY SEPARATED from Fork Branch Selector */}
-      <footer class="ls-bottom-dock">
-        <div class="ls-timeline-bar" data-section="narration-timeline">
-          <button
-            type="button"
-            class="ls-whisper-btn"
-            data-action="play-pause"
-            aria-label={timelineState.playing ? 'Pause narration' : 'Play narration'}
-            onClick={handlePlayPause}
-          >
-            {timelineState.playing ? 'Pause' : 'Play'}
-          </button>
+      {/* Bottom Floating Dock: calm, single-line, icon-driven transport (zero git jargon!) */}
+      {showBottomDock && (
+        <footer class="ls-bottom-dock">
+          {showTimeline && (
+            <div class="ls-timeline-bar" data-section="narration-timeline">
+              <button
+                type="button"
+                class="ls-transport-btn ls-transport-primary"
+                data-action="play-pause"
+                aria-label={isPlayingVisual ? 'Pause' : 'Play'}
+                title={isPlayingVisual ? 'Pause (Space)' : 'Play (Space)'}
+                onClick={handlePlayPause}
+              >
+                <SheetIcon name={isPlayingVisual ? 'pause' : 'play'} />
+              </button>
 
-          <button
-            type="button"
-            class="ls-whisper-btn"
-            data-action="beat-prev"
-            aria-label="Previous beat"
-            onClick={() => handleBeatStep(-1)}
-          >
-            [
-          </button>
+              <button
+                type="button"
+                class="ls-transport-btn"
+                data-action="beat-prev"
+                aria-label="Previous step"
+                title="Previous step"
+                onClick={() => handleBeatStep(-1)}
+              >
+                <SheetIcon name="prev" />
+              </button>
 
-          <input
-            type="range"
-            class="ls-timeline-scrubber"
-            aria-label="Narration timeline"
-            min={0}
-            max={Math.max(100, timelineState.durationMs)}
-            step={100}
-            value={Math.round(timelineState.timelineMs)}
-            onInput={(ev) => handleTimelineScrub(Number((ev.currentTarget as HTMLInputElement).value))}
-          />
+              <input
+                type="range"
+                class="ls-timeline-scrubber"
+                aria-label="Lesson timeline"
+                min={0}
+                max={Math.max(100, timelineState.durationMs)}
+                step={100}
+                value={Math.round(timelineState.timelineMs)}
+                onInput={(ev) => handleTimelineScrub(Number((ev.currentTarget as HTMLInputElement).value))}
+              />
 
-          <button
-            type="button"
-            class="ls-whisper-btn"
-            data-action="beat-next"
-            aria-label="Next beat"
-            onClick={() => handleBeatStep(1)}
-          >
-            ]
-          </button>
+              <button
+                type="button"
+                class="ls-transport-btn"
+                data-action="beat-next"
+                aria-label="Next step"
+                title="Next step"
+                onClick={() => handleBeatStep(1)}
+              >
+                <SheetIcon name="next" />
+              </button>
 
-          <span class="ls-timeline-meta" data-role="timeline-readout">
-            {formatMs(timelineState.timelineMs)} · Beat {timelineState.beat}/{timelineState.maxBeat}
-          </span>
-        </div>
+              <span class="ls-timeline-meta" data-role="timeline-readout">
+                {formatMs(timelineState.timelineMs)} · {timelineState.beat}/{timelineState.maxBeat}
+              </span>
+            </div>
+          )}
 
-        <div class="ls-fork-bar" data-section="fork-dag">
-          <select
-            class="ls-fork-select"
-            aria-label="Fork branch"
-            value={dagState.branchId}
-            onChange={(ev) => handleSwitchBranch((ev.currentTarget as HTMLSelectElement).value)}
-          >
-            {branchNames.map((name) => (
-              <option key={name} value={name}>
-                {name}
-              </option>
-            ))}
-          </select>
-
-          <span class="ls-fork-rev" data-role="fork-rev">
-            {dagState.parentRev ? `from ${dagState.parentRev}` : dagState.headRev}
-          </span>
-
-          <button
-            type="button"
-            class="ls-whisper-btn"
-            data-action="fork-branch"
-            onClick={handleForkBranch}
-          >
-            Fork
-          </button>
-        </div>
-      </footer>
+          {/* Version switcher appears ONLY once the learner has actually created a remix copy */}
+          {showBranchSwitcher && (
+            <div class="ls-fork-bar" data-section="fork-dag">
+              <select
+                class="ls-fork-select"
+                aria-label="Sheet version"
+                value={dagState.branchId}
+                onChange={(ev) => handleSwitchBranch((ev.currentTarget as HTMLSelectElement).value)}
+              >
+                {branchNames.map((name) => (
+                  <option key={name} value={name}>
+                    {formatVersionLabel(name)}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+        </footer>
+      )}
 
       {/* Accessible live region */}
       <div class="ls-live-region" role="status" aria-live="polite" aria-atomic="true">

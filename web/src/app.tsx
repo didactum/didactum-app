@@ -1684,6 +1684,7 @@ function Studio(props: StudioProps) {
                 pinnedArtifacts={pinnedArtifacts}
                 durationMs={adaptedSheet.durationMs}
                 maxBeat={adaptedSheet.maxBeat}
+                hasTimeline={adaptedSheet.hasTimeline}
                 expanded={focused}
                 pulseKind={stagePulse?.kind ?? null}
                 onOpenKcMap={openKcMap}

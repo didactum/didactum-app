@@ -38,6 +38,8 @@ export interface AdaptedLivingSheet {
   durationMs: number;
   maxBeat: number;
   hasBetGate: boolean;
+  /** True only when the sheet explicitly carries narration/beat cues or multi-step playback. */
+  hasTimeline: boolean;
 }
 
 const DEFAULT_DURATION_MS = 12_000;
@@ -174,6 +176,11 @@ function looksLikeWgslSource(source?: string): boolean {
 
 function isShaderOp(op: Record<string, unknown>, opName: string): boolean {
   const norm = opName.toLowerCase();
+  // Stage emits `{ op: "form", form: "shader.wave" }` as a block-switch marker before the
+  // actual `{ op: "field", id: "wave.field", expr: ... }` op. Never mint a duplicate empty field!
+  if (norm === 'form') {
+    return false;
+  }
   if (norm === 'field' || norm === 'shader' || norm.startsWith('@shader') || norm.startsWith('shader.')) {
     return true;
   }
@@ -191,6 +198,42 @@ function isShaderOp(op: Record<string, unknown>, opName: string): boolean {
     return true;
   }
   return false;
+}
+
+/**
+ * Strips raw machine/developer labels (`SVG (180x180)`, `Mermaid: flowchart LR`, raw LaTeX,
+ * `math.eq1`, `wave.field`) so learner-facing headings only show genuine human titles.
+ */
+function humanizeVisualLabel(rawLabel: string | undefined, id: string, svgKind?: 'math' | 'diagram' | 'plot' | 'svg'): string {
+  const trimmed = (rawLabel ?? '').trim();
+  if (!trimmed) return '';
+  if (trimmed === id) return '';
+  if (svgKind === 'math' && (trimmed.includes('\\') || /^[a-zA-Z0-9_^+\-*/=().\s{}]+$/.test(trimmed) && /[=^\\_]/.test(trimmed))) {
+    return '';
+  }
+  if (
+    /^(?:SVG\s*\(\d+\s*[x×]\s*\d+\)|Mermaid:\s*[\w\s-]+|Vega-Lite|field-\d+|wave\.field|math\.eq\d+|mermaid\.diagram|svg\.graphic|plot\.\w+)$/i.test(
+      trimmed,
+    )
+  ) {
+    return '';
+  }
+  return trimmed;
+}
+
+function inferSvgKind(id: string, rawLabel: string | undefined, rawSvg: string): 'math' | 'diagram' | 'plot' | 'svg' {
+  const lowId = id.toLowerCase();
+  const lowLabel = (rawLabel ?? '').toLowerCase();
+  if (lowId.startsWith('math.') || lowLabel.includes('\\frac') || lowLabel.includes('\\sqrt') || lowLabel.includes('\\sum') || rawSvg.includes('ratex')) {
+    return 'math';
+  }
+  if (lowId.startsWith('mermaid.') || lowLabel.startsWith('mermaid:')) {
+    return 'diagram';
+  }
+  if (lowId.startsWith('plot.')) {
+    return 'plot';
+  }
+  return 'svg';
 }
 
 function buildFieldSpec(op: Record<string, unknown>, fallbackId: string): FieldShaderSpec {
@@ -443,6 +486,8 @@ export function adaptLiveStageOps(
       liveOpMap.set(item.id, {
         ...existing,
         ...(item.label ? { label: item.label } : {}),
+        ...(item.altLabel ? { altLabel: item.altLabel } : {}),
+        ...(item.svgKind ? { svgKind: item.svgKind } : {}),
         ...(item.body !== undefined ? { body: item.body } : {}),
         ...(item.svgDataUri !== undefined ? { svgDataUri: item.svgDataUri } : {}),
         ...(item.width !== undefined ? { width: item.width } : {}),
@@ -718,10 +763,13 @@ export function adaptLiveStageOps(
 
       if (norm === 'svg') {
         const id = asString(op.id) ?? `svg-${++autoCounter}`;
-        const label = asString(op.label) ?? asString(op.title) ?? id;
+        const rawLabel = asString(op.label) ?? asString(op.title);
         const w = asFiniteNumber(op.width);
         const h = asFiniteNumber(op.height);
         const rawSvg = typeof op.svg === 'string' ? op.svg.trim() : '';
+        const svgKind = inferSvgKind(id, rawLabel, rawSvg);
+        const label = humanizeVisualLabel(rawLabel, id, svgKind);
+        const altLabel = (rawLabel ?? '').trim() || (svgKind === 'math' ? 'Equation' : svgKind === 'diagram' ? 'Diagram' : svgKind === 'plot' ? 'Chart' : 'Graphic');
         const svgDataUri = rawSvg.startsWith('<svg')
           ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(rawSvg)}`
           : undefined;
@@ -733,6 +781,8 @@ export function adaptLiveStageOps(
           {
             id,
             label,
+            altLabel,
+            svgKind,
             ...(body ? { body } : {}),
             ...(svgDataUri ? { svgDataUri } : {}),
             ...(w !== undefined && w > 0 ? { width: Math.round(w) } : {}),
@@ -792,6 +842,7 @@ export function adaptLiveStageOps(
   const finalDurationMs = explicitDuration
     ? Math.max(durationMs, maxCueMs)
     : Math.max(DEFAULT_DURATION_MS, maxCueMs);
+  const hasTimeline = explicitDuration || maxCueMs > 0 || maxBeat > 1;
 
   return {
     sheetId,
@@ -802,6 +853,7 @@ export function adaptLiveStageOps(
     durationMs: finalDurationMs,
     maxBeat: maxBeat > 0 ? maxBeat : DEFAULT_MAX_BEAT,
     hasBetGate,
+    hasTimeline,
   };
 }
 

@@ -93,8 +93,10 @@ describe('<LivingSheet /> unified canvas UI', () => {
     });
 
     const scrubber = el.querySelector<HTMLInputElement>('input.ls-timeline-scrubber')!;
-    const forkSelect = el.querySelector<HTMLSelectElement>('select.ls-fork-select')!;
     const forkBtn = el.querySelector<HTMLButtonElement>('button[data-action="fork-branch"]')!;
+
+    // Untouched sheet hides the version dropdown so raw git plumbing never bleeds into learner UI.
+    expect(el.querySelector('select.ls-fork-select')).toBeNull();
 
     // Scrub narration timeline -> branchId remains 'main'!
     await act(async () => {
@@ -112,9 +114,11 @@ describe('<LivingSheet /> unified canvas UI', () => {
     expect(el.getAttribute('data-branch-id')).toBe('remix-1');
     expect(el.getAttribute('data-timeline-ms')).toBe('4500');
     expect(forkEvents[0]).toEqual({ branchId: 'remix-1', parentRev: 'rev:7' });
+    const forkSelect = el.querySelector<HTMLSelectElement>('select.ls-fork-select')!;
+    expect(forkSelect).not.toBeNull();
     expect(forkSelect.value).toBe('remix-1');
 
-    // Switch back to main -> timelineMs STILL 4500!
+    // Switch back to Original (`main`) -> timelineMs STILL 4500!
     await act(async () => {
       forkSelect.value = 'main';
       forkSelect.dispatchEvent(new Event('change', { bubbles: true }));
@@ -181,7 +185,7 @@ describe('<LivingSheet /> unified canvas UI', () => {
     await act(async () => {
       el.dispatchEvent(new KeyboardEvent('keydown', { key: ']', bubbles: true }));
     });
-    expect(el.querySelector('[data-role="timeline-readout"]')?.textContent).toContain('Beat 1/3');
+    expect(el.querySelector('[data-role="timeline-readout"]')?.textContent).toContain('1/3');
     expect(el.querySelector('[aria-live="polite"]')?.textContent).toContain('Beat 1 of 3');
 
     // Keyboard ArrowRight on bet handle does NOT early-commit; Enter commits and reveals gap!
