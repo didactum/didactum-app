@@ -76,7 +76,7 @@ pub async fn dispatch_command(
 
     match cmd {
         "get_app_info" => cmd_get_app_info(state, &args).await,
-        "get_settings" => cmd_get_settings(state),
+        "get_settings" => off_state(state, cmd_get_settings).await,
         "update_settings" => cmd_update_settings(state, args).await,
 
         "omlx_status" => cmd_omlx_status(state).await,
@@ -107,25 +107,36 @@ pub async fn dispatch_command(
         "app_update_set_channel" => cmd_app_update_set_channel(state, args).await,
         "app_update_resume" => Ok(json!({ "conversationId": state.take_resume_conversation() })),
         "session_checkpoint_save" => {
-            state.db().save_session_checkpoint(
-                req_str(&args, "kind")?,
-                opt_str(&args, "scope").unwrap_or(""),
-                req_str(&args, "payload")?,
-            )?;
-            Ok(Value::Null)
+            off_state(state, move |s| {
+                s.db().save_session_checkpoint(
+                    req_str(&args, "kind")?,
+                    opt_str(&args, "scope").unwrap_or(""),
+                    req_str(&args, "payload")?,
+                )?;
+                Ok(Value::Null)
+            })
+            .await
         }
         "session_checkpoint_clear" => {
-            state.db().clear_session_checkpoint(req_str(&args, "kind")?, opt_str(&args, "scope").unwrap_or(""))?;
-            Ok(Value::Null)
+            off_state(state, move |s| {
+                s.db().clear_session_checkpoint(
+                    req_str(&args, "kind")?,
+                    opt_str(&args, "scope").unwrap_or(""),
+                )?;
+                Ok(Value::Null)
+            })
+            .await
         }
-        "session_checkpoint_list" => to_json(state.db().take_session_checkpoints()?),
+        "session_checkpoint_list" => {
+            off_state(state, |s| to_json(s.db().take_session_checkpoints()?)).await
+        }
         "app_hot_boot_ok" => cmd_app_hot_boot_ok(state),
         "app_hot_boot_failed" => cmd_app_hot_boot_failed(state, &args),
 
-        "kiosk_status" => cmd_kiosk_status(state),
-        "kiosk_set_password" => cmd_kiosk_set_password(state, args),
-        "kiosk_set_auto_enter" => cmd_kiosk_set_auto_enter(state, args),
-        "kiosk_enable" => cmd_kiosk_enable(state, args),
+        "kiosk_status" => off_state(state, cmd_kiosk_status).await,
+        "kiosk_set_password" => off_state(state, move |s| cmd_kiosk_set_password(s, args)).await,
+        "kiosk_set_auto_enter" => off_state(state, move |s| cmd_kiosk_set_auto_enter(s, args)).await,
+        "kiosk_enable" => off_state(state, move |s| cmd_kiosk_enable(s, args)).await,
         "kiosk_disable" => cmd_kiosk_disable(state, args).await,
 
         "profiles_list" => to_json(state.list_profiles()),
@@ -134,79 +145,112 @@ pub async fn dispatch_command(
         "profiles_rename" => cmd_profiles_rename(state, args).await,
         "profiles_delete" => cmd_profiles_delete(state, args).await,
 
-        "get_learner_profile" => cmd_get_learner_profile(state),
+        "get_learner_profile" => off_state(state, cmd_get_learner_profile).await,
         "update_learner_profile" => cmd_update_learner_profile(state, args).await,
 
-        "list_subjects_tree" => cmd_list_subjects_tree(state),
-        "upsert_subject" => cmd_upsert_subject(state, args),
-        "upsert_topic" => cmd_upsert_topic(state, args),
-        "delete_subject" => cmd_delete_subject(state, args),
-        "delete_topic" => cmd_delete_topic(state, args),
+        "list_subjects_tree" => off_state(state, cmd_list_subjects_tree).await,
+        "upsert_subject" => off_state(state, move |s| cmd_upsert_subject(s, args)).await,
+        "upsert_topic" => off_state(state, move |s| cmd_upsert_topic(s, args)).await,
+        "delete_subject" => off_state(state, move |s| cmd_delete_subject(s, args)).await,
+        "delete_topic" => off_state(state, move |s| cmd_delete_topic(s, args)).await,
 
-        "syllabus_list" => cmd_syllabus_list(state),
-        "syllabus_get_active" => to_json(state.db().active_syllabus()?),
-        "get_syllabus_coverage" => to_json(state.db().syllabus_coverage()?),
-        "get_exam_readiness" => to_json(state.db().exam_readiness()?),
-        "syllabus_set_active" => cmd_syllabus_set_active(state, args),
-        "syllabus_set_target_date" => cmd_syllabus_set_target_date(state, args),
-        "syllabus_import_text" => cmd_syllabus_import_text(state, args),
-        "syllabus_import_file" => cmd_syllabus_import_file(state, args).await,
-        "syllabus_delete" => cmd_syllabus_delete(state, args),
-        "reclassify_uncategorized_explainers" => cmd_reclassify_uncategorized(state),
-        "reclassify_undo" => cmd_reclassify_undo(state, args),
-
-        "list_explainers" => cmd_list_explainers(state, args),
-        "get_explainer" => cmd_get_explainer(state, args),
-        "open_explainer_showing" => cmd_open_explainer_showing(state, args),
-        "organize_explainer" => cmd_organize_explainer(state, args),
-        "delete_explainer" => cmd_delete_explainer(state, args),
-        "restore_explainer" => cmd_restore_explainer(state, args),
-        "purge_explainer" => cmd_purge_explainer(state, args),
-        "list_recently_deleted" => cmd_list_recently_deleted(state),
-        "list_concept_graph" => cmd_list_concept_graph(state, args),
-        "list_retrievability" => to_json(state.db().retrievability_by_explainer()?),
-        "weakest_prerequisite" => {
-            to_json(state.db().weakest_prerequisite(req_str(&args, "explainerId")?)?)
+        "syllabus_list" => off_state(state, cmd_syllabus_list).await,
+        "syllabus_get_active" => off_state(state, |s| to_json(s.db().active_syllabus()?)).await,
+        "get_syllabus_coverage" => off_state(state, |s| to_json(s.db().syllabus_coverage()?)).await,
+        "get_exam_readiness" => off_state(state, |s| to_json(s.db().exam_readiness()?)).await,
+        "syllabus_set_active" => off_state(state, move |s| cmd_syllabus_set_active(s, args)).await,
+        "syllabus_set_target_date" => {
+            off_state(state, move |s| cmd_syllabus_set_target_date(s, args)).await
         }
-        "export_explainer_html" => cmd_export_explainer_html(state, args),
+        "syllabus_import_text" => off_state(state, move |s| cmd_syllabus_import_text(s, args)).await,
+        "syllabus_import_file" => cmd_syllabus_import_file(state, args).await,
+        "syllabus_delete" => off_state(state, move |s| cmd_syllabus_delete(s, args)).await,
+        "reclassify_uncategorized_explainers" => {
+            off_state(state, cmd_reclassify_uncategorized).await
+        }
+        "reclassify_undo" => off_state(state, move |s| cmd_reclassify_undo(s, args)).await,
+
+        "list_explainers" => off_state(state, move |s| cmd_list_explainers(s, args)).await,
+        "get_explainer" => off_state(state, move |s| cmd_get_explainer(s, args)).await,
+        "open_explainer_showing" => {
+            off_state(state, move |s| cmd_open_explainer_showing(s, args)).await
+        }
+        "organize_explainer" => off_state(state, move |s| cmd_organize_explainer(s, args)).await,
+        "delete_explainer" => off_state(state, move |s| cmd_delete_explainer(s, args)).await,
+        "restore_explainer" => off_state(state, move |s| cmd_restore_explainer(s, args)).await,
+        "purge_explainer" => off_state(state, move |s| cmd_purge_explainer(s, args)).await,
+        "list_recently_deleted" => off_state(state, cmd_list_recently_deleted).await,
+        "list_concept_graph" => off_state(state, move |s| cmd_list_concept_graph(s, args)).await,
+        "list_retrievability" => {
+            off_state(state, |s| to_json(s.db().retrievability_by_explainer()?)).await
+        }
+        "weakest_prerequisite" => {
+            off_state(state, move |s| {
+                to_json(s.db().weakest_prerequisite(req_str(&args, "explainerId")?)?)
+            })
+            .await
+        }
+        "export_explainer_html" => {
+            off_state(state, move |s| cmd_export_explainer_html(s, args)).await
+        }
         "build_cheatsheet" => cmd_build_cheatsheet(state, args).await,
         "enrich_cheatsheet" => cmd_enrich_cheatsheet(state, args).await,
-        "search_library" => cmd_search_library(state, args),
-        "explainer_store_patch" => cmd_explainer_store_patch(state, args),
-        "explainer_action" => cmd_explainer_action(state, args),
+        "search_library" => off_state(state, move |s| cmd_search_library(s, args)).await,
+        "explainer_store_patch" => {
+            off_state(state, move |s| cmd_explainer_store_patch(s, args)).await
+        }
+        "explainer_action" => off_state(state, move |s| cmd_explainer_action(s, args)).await,
 
-        "list_due_flashcards" => cmd_list_due_flashcards(state, args),
-        "pre_exam_sprint" => cmd_pre_exam_sprint(state, args),
-        "list_practice_candidates" => cmd_list_practice_candidates(state, args),
-        "list_open_misconceptions" => to_json(
-            state
-                .db()
-                .list_open_misconceptions(opt_str(&args, "explainerId"))?,
-        ),
-        "forge_trap_exam" => cmd_forge_trap_exam(state, args),
-        "resolve_misconception" => cmd_resolve_misconception(state, args),
-        "forge_subject_exam" => cmd_forge_subject_exam(state, args),
-        "submit_subject_exam" => cmd_submit_subject_exam(state, args),
-        "rate_flashcard" => cmd_rate_flashcard(state, args),
-        "undo_flashcard_rating" => cmd_undo_flashcard_rating(state, args),
-        "get_study_stats" => cmd_get_study_stats(state),
-        "record_study_session" => cmd_record_study_session(state, args),
-        "get_study_digest" => cmd_get_study_digest(state, args),
-        "export_study_digest_html" => cmd_export_study_digest_html(state, args),
+        "list_due_flashcards" => off_state(state, move |s| cmd_list_due_flashcards(s, args)).await,
+        "pre_exam_sprint" => off_state(state, move |s| cmd_pre_exam_sprint(s, args)).await,
+        "list_practice_candidates" => {
+            off_state(state, move |s| cmd_list_practice_candidates(s, args)).await
+        }
+        "list_open_misconceptions" => {
+            off_state(state, move |s| {
+                to_json(
+                    s.db()
+                        .list_open_misconceptions(opt_str(&args, "explainerId"))?,
+                )
+            })
+            .await
+        }
+        "forge_trap_exam" => off_state(state, move |s| cmd_forge_trap_exam(s, args)).await,
+        "resolve_misconception" => {
+            off_state(state, move |s| cmd_resolve_misconception(s, args)).await
+        }
+        "forge_subject_exam" => off_state(state, move |s| cmd_forge_subject_exam(s, args)).await,
+        "submit_subject_exam" => off_state(state, move |s| cmd_submit_subject_exam(s, args)).await,
+        "rate_flashcard" => off_state(state, move |s| cmd_rate_flashcard(s, args)).await,
+        "undo_flashcard_rating" => {
+            off_state(state, move |s| cmd_undo_flashcard_rating(s, args)).await
+        }
+        "get_study_stats" => off_state(state, cmd_get_study_stats).await,
+        "record_study_session" => off_state(state, move |s| cmd_record_study_session(s, args)).await,
+        "get_study_digest" => off_state(state, move |s| cmd_get_study_digest(s, args)).await,
+        "export_study_digest_html" => {
+            off_state(state, move |s| cmd_export_study_digest_html(s, args)).await
+        }
 
-        "list_conversations" => cmd_list_conversations(state),
-        "create_conversation" => cmd_create_conversation(state, args),
-        "delete_conversation" => cmd_delete_conversation(state, args),
-        "restore_conversation" => cmd_restore_conversation(state, args),
-        "purge_conversation" => cmd_purge_conversation(state, args),
-        "list_messages" => cmd_list_messages(state, args),
-        "list_attachments" => cmd_list_attachments(state, args),
-        "get_source_work" => cmd_get_source_work(state, args),
-        "save_source_work" => cmd_save_source_work(state, args),
-        "link_source_explainer" => cmd_link_source_explainer(state, args),
-        "list_explainer_sources" => cmd_list_explainer_sources(state, args),
+        "list_conversations" => off_state(state, cmd_list_conversations).await,
+        "create_conversation" => off_state(state, move |s| cmd_create_conversation(s, args)).await,
+        "delete_conversation" => off_state(state, move |s| cmd_delete_conversation(s, args)).await,
+        "restore_conversation" => off_state(state, move |s| cmd_restore_conversation(s, args)).await,
+        "purge_conversation" => off_state(state, move |s| cmd_purge_conversation(s, args)).await,
+        "list_messages" => off_state(state, move |s| cmd_list_messages(s, args)).await,
+        "list_attachments" => off_state(state, move |s| cmd_list_attachments(s, args)).await,
+        "get_source_work" => off_state(state, move |s| cmd_get_source_work(s, args)).await,
+        "save_source_work" => off_state(state, move |s| cmd_save_source_work(s, args)).await,
+        "link_source_explainer" => {
+            off_state(state, move |s| cmd_link_source_explainer(s, args)).await
+        }
+        "list_explainer_sources" => {
+            off_state(state, move |s| cmd_list_explainer_sources(s, args)).await
+        }
         "list_pending_arrivals" => cmd_list_pending_arrivals(state),
-        "draft_flashcards_from_attachment" => cmd_draft_flashcards_from_attachment(state, args),
+        "draft_flashcards_from_attachment" => {
+            off_state(state, move |s| cmd_draft_flashcards_from_attachment(s, args)).await
+        }
         "upload_attachment" => cmd_upload_attachment(state, args).await,
         "open_attachment_showing" => cmd_open_attachment_showing(state, args).await,
         "phone_drop_start" => cmd_phone_drop_start(state, args).await,
@@ -214,7 +258,10 @@ pub async fn dispatch_command(
         "ingest_airdrop_file" => {
             let result = cmd_ingest_airdrop_file(state, args).await;
             if result.is_err() {
-                state.telemetry.record_error("airdrop_error", serde_json::Map::new());
+                state
+                    .telemetry
+                    .record_error_async("airdrop_error", serde_json::Map::new())
+                    .await;
             }
             result
         }
@@ -267,9 +314,13 @@ pub async fn dispatch_command(
         "cast_send_stop" => cmd_cast_send_stop(state).await,
         "open_privacy_settings" => cmd_open_privacy_settings(state, &args),
 
-        "telemetry_record_explainer" => cmd_telemetry_record_explainer(state, &args),
-        "telemetry_record_study" => cmd_telemetry_record_study(state, &args),
-        "telemetry_report_frontend_error" => cmd_telemetry_report_frontend_error(state, &args),
+        "telemetry_record_explainer" => cmd_telemetry_record_explainer(state, &args).await,
+        "telemetry_record_study" => {
+            off_state(state, move |s| cmd_telemetry_record_study(s, &args)).await
+        }
+        "telemetry_report_frontend_error" => {
+            off_state(state, move |s| cmd_telemetry_report_frontend_error(s, &args)).await
+        }
 
         unknown => Err(ApiError::not_found(format!("unknown command '{unknown}'"))),
     }
@@ -314,22 +365,53 @@ const BOOT_CLI_WAIT: Duration = Duration::from_millis(150);
 
 /// Everything the Studio needs to render, in one reply.
 async fn cmd_get_app_info(state: &Arc<AppState>, args: &Value) -> Result<Value, ApiError> {
-    let (omlx, clis) = tokio::join!(boot_omlx_status(state), boot_cli_status(state));
-    let (omlx_status, omlx_pending) = omlx;
-    let settings = state.get_settings()?;
-    let engines = clis.map(|(agy, claude)| {
-        engines_status_payload(&omlx_status, &agy, &claude, &settings)
-    });
-    let db = state.db();
-    // Which of the lessons the caller offers are still in this learner's library.
-    let found_slugs: Vec<&str> = args
+    let probe_slugs: Vec<String> = args
         .get("probeSlugs")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .filter(|slug| db.get_explainer(slug).is_ok())
+        .map(str::to_string)
         .collect();
+    let (omlx, clis, db_snapshot) = tokio::join!(
+        boot_omlx_status(state),
+        boot_cli_status(state),
+        off_state(state, move |s| {
+            let settings = s.get_settings()?;
+            let db = s.db();
+            let found_slugs: Vec<String> = probe_slugs
+                .into_iter()
+                .filter(|slug| db.get_explainer(slug).is_ok())
+                .collect();
+            let study_stats = db.get_study_stats()?;
+            let subjects = db.list_subjects_tree()?;
+            let conversations = db.list_conversations(None)?;
+            let kiosk_status = s.kiosk.status(&s.machine_db)?;
+            let learner_profile = load_learner_profile(&db);
+            Ok((
+                settings,
+                found_slugs,
+                study_stats,
+                subjects,
+                conversations,
+                kiosk_status,
+                learner_profile,
+            ))
+        })
+    );
+    let (omlx_status, omlx_pending) = omlx;
+    let (
+        settings,
+        found_slugs,
+        study_stats,
+        subjects,
+        conversations,
+        kiosk_status,
+        learner_profile,
+    ) = db_snapshot?;
+    let engines = clis.map(|(agy, claude)| {
+        engines_status_payload(&omlx_status, &agy, &claude, &settings)
+    });
     let runtime_override = state.runtime_override();
     Ok(json!({
         "contentOrigin": state.content_origin,
@@ -340,16 +422,16 @@ async fn cmd_get_app_info(state: &Arc<AppState>, args: &Value) -> Result<Value, 
         "theme": settings.theme,
         "skin": settings.skin,
         "settings": settings,
-        "studyStats": db.get_study_stats()?,
-        "subjects": db.list_subjects_tree()?,
-        "conversations": db.list_conversations(None)?,
+        "studyStats": study_stats,
+        "subjects": subjects,
+        "conversations": conversations,
         "foundSlugs": found_slugs,
         "omlxStatus": omlx_status,
         "omlxPending": omlx_pending,
         "engines": engines,
         "castStatus": state.cast.status(),
-        "kioskStatus": state.kiosk.status(&state.machine_db)?,
-        "learnerProfile": load_learner_profile(&db),
+        "kioskStatus": kiosk_status,
+        "learnerProfile": learner_profile,
         "profiles": state.list_profiles(),
         "pendingArrivals": pending_arrival_payloads(state),
     }))
@@ -386,59 +468,73 @@ fn cmd_get_settings(state: &Arc<AppState>) -> Result<Value, ApiError> {
 async fn cmd_update_settings(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let obj = args
         .as_object()
-        .ok_or_else(|| ApiError::bad_request("update_settings expects a JSON object"))?;
+        .ok_or_else(|| ApiError::bad_request("update_settings expects a JSON object"))?
+        .clone();
 
     // Refused before anything in the request is applied.
     if ["offlineMode", "kioskAllowAirdrop", "updateUrl"].iter().any(|key| obj.contains_key(*key)) {
         refuse_while_kiosk_locked(state)?;
     }
 
-    if let Some(theme_val) = obj.get("theme") {
-        let theme = theme_val
-            .as_str()
-            .map(str::trim)
-            .filter(|t| matches!(*t, "light" | "dark" | "system"))
-            .ok_or_else(|| {
-                ApiError::bad_request("theme must be one of 'light', 'dark', or 'system'")
-            })?;
-        state.set_setting("theme", &Value::String(theme.to_string()))?;
-    }
+    let theme = match obj.get("theme") {
+        Some(theme_val) => Some(
+            theme_val
+                .as_str()
+                .map(str::trim)
+                .filter(|t| matches!(*t, "light" | "dark" | "system"))
+                .ok_or_else(|| {
+                    ApiError::bad_request("theme must be one of 'light', 'dark', or 'system'")
+                })?
+                .to_string(),
+        ),
+        None => None,
+    };
 
-    if let Some(skin_val) = obj.get("skin") {
-        let skin = skin_val
-            .as_str()
-            .map(str::trim)
-            .filter(|s| matches!(*s, "classic" | "modern" | "minimalist"))
-            .ok_or_else(|| {
-                ApiError::bad_request("skin must be one of 'classic', 'modern', or 'minimalist'")
-            })?;
-        state.set_setting("skin", &Value::String(skin.to_string()))?;
-    }
+    let skin = match obj.get("skin") {
+        Some(skin_val) => Some(
+            skin_val
+                .as_str()
+                .map(str::trim)
+                .filter(|s| matches!(*s, "classic" | "modern" | "minimalist"))
+                .ok_or_else(|| {
+                    ApiError::bad_request("skin must be one of 'classic', 'modern', or 'minimalist'")
+                })?
+                .to_string(),
+        ),
+        None => None,
+    };
 
-    if let Some(offline_val) = obj.get("offlineMode") {
-        let offline = offline_val
-            .as_bool()
-            .ok_or_else(|| ApiError::bad_request("offlineMode must be a boolean"))?;
-        state.set_offline_mode(offline).await?;
-    }
+    let offline_mode = match obj.get("offlineMode") {
+        Some(offline_val) => Some(
+            offline_val
+                .as_bool()
+                .ok_or_else(|| ApiError::bad_request("offlineMode must be a boolean"))?,
+        ),
+        None => None,
+    };
 
-    if let Some(model_val) = obj.get("activeModel") {
-        if model_val.is_null() {
-            state.set_setting("active_model", &Value::Null)?;
-        } else if let Some(model) = model_val.as_str() {
-            let trimmed = model.trim();
-            if trimmed.is_empty() {
-                state.set_setting("active_model", &Value::Null)?;
+    let active_model = match obj.get("activeModel") {
+        Some(model_val) => {
+            if model_val.is_null() {
+                Some(Value::Null)
+            } else if let Some(model) = model_val.as_str() {
+                let trimmed = model.trim();
+                if trimmed.is_empty() {
+                    Some(Value::Null)
+                } else {
+                    Some(Value::String(trimmed.to_string()))
+                }
             } else {
-                state.set_setting("active_model", &Value::String(trimmed.to_string()))?;
+                return Err(ApiError::bad_request(
+                    "activeModel must be a string or null",
+                ));
             }
-        } else {
-            return Err(ApiError::bad_request(
-                "activeModel must be a string or null",
-            ));
         }
-    }
+        None => None,
+    };
 
+    let mut bool_settings = Vec::new();
+    let mut forgot_telemetry = false;
     for (key, column) in [
         ("telemetryEnabled", "telemetry_enabled"),
         ("kioskAllowAirdrop", "kiosk_allow_airdrop"),
@@ -448,28 +544,79 @@ async fn cmd_update_settings(state: &Arc<AppState>, args: Value) -> Result<Value
             let flag = val
                 .as_bool()
                 .ok_or_else(|| ApiError::bad_request(format!("{key} must be a boolean")))?;
-            state.set_setting(column, &Value::Bool(flag))?;
-            if column == "kiosk_allow_airdrop" {
-                state.kiosk.set_allow_airdrop(flag);
-            }
+            bool_settings.push((column, flag));
             if column == "telemetry_enabled" && !flag {
-                state.telemetry.forget_pending();
+                forgot_telemetry = true;
             }
         }
     }
 
-    if let Some(url_val) = obj.get("updateUrl") {
-        store_update_source(state, url_val)?;
+    let update_url = obj.get("updateUrl").cloned();
+    let onboarding_completed = match obj.get("onboardingCompleted") {
+        Some(onboard_val) => Some(
+            onboard_val
+                .as_bool()
+                .ok_or_else(|| ApiError::bad_request("onboardingCompleted must be a boolean"))?,
+        ),
+        None => None,
+    };
+
+    if theme.is_some() || skin.is_some() {
+        off_state(state, move |s| {
+            if let Some(theme) = theme {
+                s.set_setting("theme", &Value::String(theme))?;
+            }
+            if let Some(skin) = skin {
+                s.set_setting("skin", &Value::String(skin))?;
+            }
+            Ok(())
+        })
+        .await?;
     }
 
-    if let Some(onboard_val) = obj.get("onboardingCompleted") {
-        let done = onboard_val
-            .as_bool()
-            .ok_or_else(|| ApiError::bad_request("onboardingCompleted must be a boolean"))?;
-        state.set_setting("onboarding_completed", &Value::Bool(done))?;
+    if let Some(offline) = offline_mode {
+        state.set_offline_mode(offline).await?;
     }
 
-    to_json(state.get_settings()?)
+    let needs_post_offline_writes = active_model.is_some()
+        || !bool_settings.is_empty()
+        || update_url.is_some()
+        || onboarding_completed.is_some();
+
+    if needs_post_offline_writes {
+        let maybe_settings = off_state(state, move |s| {
+            if let Some(val) = active_model {
+                s.set_setting("active_model", &val)?;
+            }
+            for (column, flag) in bool_settings {
+                s.set_setting(column, &Value::Bool(flag))?;
+                if column == "kiosk_allow_airdrop" {
+                    s.kiosk.set_allow_airdrop(flag);
+                }
+            }
+            if let Some(url_val) = update_url {
+                store_update_source(s, &url_val)?;
+            }
+            if let Some(done) = onboarding_completed {
+                s.set_setting("onboarding_completed", &Value::Bool(done))?;
+            }
+            if forgot_telemetry {
+                Ok(None)
+            } else {
+                to_json(s.get_settings()?).map(Some)
+            }
+        })
+        .await?;
+        if let Some(settings) = maybe_settings {
+            return Ok(settings);
+        }
+    }
+
+    if forgot_telemetry {
+        state.telemetry.forget_pending().await;
+    }
+
+    off_state(state, |s| to_json(s.get_settings()?)).await
 }
 
 /* ---------------- oMLX ---------------- */
@@ -674,9 +821,12 @@ async fn cmd_omlx_set_offline_mode(state: &Arc<AppState>, args: Value) -> Result
 }
 
 async fn cmd_omlx_set_active_model(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
-    let model_id = req_str(&args, "modelId")?;
-    let status = state.omlx.set_active_model(model_id).await?;
-    state.set_setting("active_model", &Value::String(model_id.to_string()))?;
+    let model_id = req_str(&args, "modelId")?.to_string();
+    let status = state.omlx.set_active_model(&model_id).await?;
+    off_state(state, move |s| {
+        s.set_setting("active_model", &Value::String(model_id))
+    })
+    .await?;
     state.emit(AppEvent::OmlxStatus(status.clone()));
     to_json(status)
 }
@@ -695,10 +845,11 @@ async fn cmd_omlx_set_api_key(state: &Arc<AppState>, args: Value) -> Result<Valu
         Some(Value::String(key)) => Some(key.trim().to_string()).filter(|k| !k.is_empty()),
         Some(_) => return Err(ApiError::bad_request("apiKey must be a string or null")),
     };
-    state.set_setting(
-        crate::state::SETTING_OMLX_API_KEY,
-        &key.clone().map_or(Value::Null, Value::String),
-    )?;
+    let stored = key.clone().map_or(Value::Null, Value::String);
+    off_state(state, move |s| {
+        s.set_setting(crate::state::SETTING_OMLX_API_KEY, &stored)
+    })
+    .await?;
     state.omlx.set_external_api_key(key);
     let status = state.omlx.refresh_health().await;
     state.emit(AppEvent::OmlxStatus(status.clone()));
@@ -842,35 +993,41 @@ fn engines_status_payload(
 }
 
 async fn cmd_agy_status(state: &Arc<AppState>) -> Result<Value, ApiError> {
-    let status = state.agy.status().await;
-    let settings = state.get_settings()?;
-    Ok(agy_status_payload(&status, &settings))
+    let (status, settings) =
+        tokio::join!(state.agy.status(), off_state(state, |s| s.get_settings()));
+    Ok(agy_status_payload(&status, &settings?))
 }
 
 async fn cmd_agy_refresh_models(state: &Arc<AppState>) -> Result<Value, ApiError> {
-    let status = state.agy.refresh().await;
-    let settings = state.get_settings()?;
-    Ok(agy_status_payload(&status, &settings))
+    let (status, settings) =
+        tokio::join!(state.agy.refresh(), off_state(state, |s| s.get_settings()));
+    Ok(agy_status_payload(&status, &settings?))
 }
 
 async fn cmd_claude_status(state: &Arc<AppState>) -> Result<Value, ApiError> {
-    let status = state.claude.status().await;
-    let settings = state.get_settings()?;
-    Ok(claude_status_payload(&status, &settings))
+    let (status, settings) =
+        tokio::join!(state.claude.status(), off_state(state, |s| s.get_settings()));
+    Ok(claude_status_payload(&status, &settings?))
 }
 
-fn record_dependency_healed(state: &Arc<AppState>, dependency: &str, recovery: &str) {
+async fn record_dependency_healed(state: &Arc<AppState>, dependency: &str, recovery: &str) {
     let mut extra = serde_json::Map::new();
     extra.insert("dependency".into(), json!(dependency));
     extra.insert("recovery".into(), json!(recovery));
-    state.telemetry.record_error("dependency_healed", extra);
+    state
+        .telemetry
+        .record_error_async("dependency_healed", extra)
+        .await;
 }
 
-fn record_dependency_incident(state: &Arc<AppState>, dependency: &str, kind: &str) {
+async fn record_dependency_incident(state: &Arc<AppState>, dependency: &str, kind: &str) {
     let mut extra = serde_json::Map::new();
     extra.insert("dependency".into(), json!(dependency));
     extra.insert("kind".into(), json!(kind));
-    state.telemetry.record_error("dependency_incident", extra);
+    state
+        .telemetry
+        .record_error_async("dependency_incident", extra)
+        .await;
 }
 
 /// A re-probed CLI binary, handed to the retry attempt of [`run_cli_turn_with_reprobe`].
@@ -920,18 +1077,18 @@ where
                 "{dependency} spawn failed before output; invalidating cache and re-probing"
             );
             let Some(refreshed) = reprobe().await else {
-                record_dependency_incident(state, dependency, "unavailable");
+                record_dependency_incident(state, dependency, "unavailable").await;
                 return Err(tutor::TutorError::Host(format!(
                     "{display} is unavailable and could not be found after re-probing. You can switch to Local AI in the Studio menu."
                 )));
             };
             match attempt(Some(refreshed), make_emit()).await {
                 Ok(result) => {
-                    record_dependency_healed(state, dependency, "reprobe");
+                    record_dependency_healed(state, dependency, "reprobe").await;
                     Ok(result)
                 }
                 Err(retry_err) if retry_err.is_launch_failure() => {
-                    record_dependency_incident(state, dependency, "unavailable");
+                    record_dependency_incident(state, dependency, "unavailable").await;
                     return Err(tutor::TutorError::Host(format!(
                         "{display} could not be launched after re-probing. You can switch to Local AI in the Studio menu."
                     )));
@@ -942,14 +1099,15 @@ where
         other => other,
     };
 
-    outcome.map_err(|err| {
+    if let Err(ref err) = outcome {
         if err.is_security_violation() {
             state
                 .telemetry
-                .record_error("kiosk_error", serde_json::Map::new());
+                .record_error_async("kiosk_error", serde_json::Map::new())
+                .await;
         }
-        err.to_tutor_error()
-    })
+    }
+    outcome.map_err(|err| err.to_tutor_error())
 }
 
 /// Everything one external-CLI chat turn needs besides the prompts.
@@ -1057,23 +1215,35 @@ pub(crate) async fn run_cli_provider_turn(
 
 async fn cmd_engines_status(state: &Arc<AppState>) -> Result<Value, ApiError> {
     let cached_omlx = state.omlx.status();
-    let (omlx, agy, claude) = if cached_omlx.running && cached_omlx.last_error.is_none() {
+    let settings_fut = off_state(state, |s| s.get_settings());
+    let ((omlx, agy, claude), settings) = if cached_omlx.running && cached_omlx.last_error.is_none() {
         // Already known running and healthy: return the instant cached snapshot and refresh
         // health asynchronously so opening StudioMenu never stalls on an HTTP roundtrip.
         let bg_state = Arc::clone(state);
         tokio::spawn(async move {
             let _ = bg_state.omlx.refresh_health().await;
         });
-        let (agy, claude) = tokio::join!(state.agy.status(), state.claude.status());
-        (cached_omlx, agy, claude)
+        let (engines, settings) = tokio::join!(
+            async {
+                let (agy, claude) = tokio::join!(state.agy.status(), state.claude.status());
+                (cached_omlx, agy, claude)
+            },
+            settings_fut,
+        );
+        (engines, settings?)
     } else {
-        tokio::join!(
-            state.omlx.refresh_health(),
-            state.agy.status(),
-            state.claude.status()
-        )
+        let (engines, settings) = tokio::join!(
+            async {
+                tokio::join!(
+                    state.omlx.refresh_health(),
+                    state.agy.status(),
+                    state.claude.status()
+                )
+            },
+            settings_fut,
+        );
+        (engines, settings?)
     };
-    let settings = state.get_settings()?;
     Ok(engines_status_payload(&omlx, &agy, &claude, &settings))
 }
 
@@ -1131,8 +1301,12 @@ async fn cmd_set_inference_selection(state: &Arc<AppState>, args: Value) -> Resu
         }
     }
 
-    let current_settings = state.get_settings()?;
-    let (agy_status, claude_status) = tokio::join!(state.agy.status(), state.claude.status());
+    let (current_settings, agy_status, claude_status) = tokio::join!(
+        off_state(state, |s| s.get_settings()),
+        state.agy.status(),
+        state.claude.status(),
+    );
+    let current_settings = current_settings?;
 
     if provider == crate::agy::PROVIDER_AGY {
         if current_settings.offline_mode {
@@ -1160,45 +1334,60 @@ async fn cmd_set_inference_selection(state: &Arc<AppState>, args: Value) -> Resu
         }
     }
 
+    let mut active_omlx_model = None;
     if provider == crate::agy::PROVIDER_OMLX {
         if let Some(model_id) = omlx_model {
             let status = state.omlx.set_active_model(model_id).await?;
-            state.set_setting("active_model", &Value::String(model_id.to_string()))?;
+            active_omlx_model = Some(model_id.to_string());
             state.emit(AppEvent::OmlxStatus(status));
         }
     }
 
-    state.set_setting("engine_provider", &Value::String(provider.to_string()))?;
+    let provider_owned = provider.to_string();
+    let agy_model_owned = agy_model.map(str::to_string);
+    let agy_effort_owned = agy_effort.map(str::to_string);
+    let claude_model_owned = claude_model.map(str::to_string);
+    let claude_effort_owned = claude_effort.map(str::to_string);
+    let agy_default_model = agy_status.default_model.clone();
+    let claude_default_model = claude_status.default_model.clone();
 
-    if let Some(model) = agy_model {
-        state.set_setting("agy_model", &Value::String(model.to_string()))?;
-    } else if provider == crate::agy::PROVIDER_AGY && current_settings.agy_model.is_none() {
-        if let Some(default_model) = agy_status.default_model.as_deref() {
-            state.set_setting("agy_model", &Value::String(default_model.to_string()))?;
+    let updated = off_state(state, move |s| {
+        if let Some(model_id) = active_omlx_model {
+            s.set_setting("active_model", &Value::String(model_id))?;
         }
-    }
+        s.set_setting("engine_provider", &Value::String(provider_owned.clone()))?;
 
-    if let Some(effort) = agy_effort {
-        state.set_setting("agy_effort", &Value::String(effort.to_string()))?;
-    }
+        if let Some(model) = agy_model_owned {
+            s.set_setting("agy_model", &Value::String(model))?;
+        } else if provider_owned == crate::agy::PROVIDER_AGY && current_settings.agy_model.is_none()
+        {
+            if let Some(default_model) = agy_default_model.as_deref() {
+                s.set_setting("agy_model", &Value::String(default_model.to_string()))?;
+            }
+        }
 
-    if let Some(model) = claude_model {
-        state.set_setting("claude_model", &Value::String(model.to_string()))?;
-    } else if provider == crate::claude_cli::PROVIDER_CLAUDE
-        && current_settings.claude_model.is_none()
-    {
-        let fallback = claude_status
-            .default_model
-            .as_deref()
-            .unwrap_or(crate::claude_cli::DEFAULT_CLAUDE_MODEL);
-        state.set_setting("claude_model", &Value::String(fallback.to_string()))?;
-    }
+        if let Some(effort) = agy_effort_owned {
+            s.set_setting("agy_effort", &Value::String(effort))?;
+        }
 
-    if let Some(effort) = claude_effort {
-        state.set_setting("claude_effort", &Value::String(effort.to_string()))?;
-    }
+        if let Some(model) = claude_model_owned {
+            s.set_setting("claude_model", &Value::String(model))?;
+        } else if provider_owned == crate::claude_cli::PROVIDER_CLAUDE
+            && current_settings.claude_model.is_none()
+        {
+            let fallback = claude_default_model
+                .as_deref()
+                .unwrap_or(crate::claude_cli::DEFAULT_CLAUDE_MODEL);
+            s.set_setting("claude_model", &Value::String(fallback.to_string()))?;
+        }
 
-    let updated = state.get_settings()?;
+        if let Some(effort) = claude_effort_owned {
+            s.set_setting("claude_effort", &Value::String(effort))?;
+        }
+
+        s.get_settings()
+    })
+    .await?;
     // Keep backwards-compatible AgyStatus fields at top level while also returning unified
     // provider fields (`provider`, `agy`, `claude`) so callers never drop `agy` on switch.
     let mut payload = agy_status_payload(&agy_status, &updated);
@@ -1228,23 +1417,30 @@ fn running_exe() -> Result<std::path::PathBuf, ApiError> {
 }
 
 async fn cmd_app_update_check(state: &Arc<AppState>) -> Result<Value, ApiError> {
-    let (setting, offline) = update_inputs(state)?;
+    let (setting, offline) = off_state(state, update_inputs).await?;
     to_json(state.updater.check(setting.as_deref(), offline).await?)
 }
 
 async fn cmd_app_update_stage(state: &Arc<AppState>) -> Result<Value, ApiError> {
-    let (setting, offline) = update_inputs(state)?;
+    let (setting, offline) = off_state(state, update_inputs).await?;
     let exe = running_exe()?;
     let source_kind = crate::telemetry::update_source_kind(setting.as_deref());
-    let staged = state
+    let staged = match state
         .updater
         .check_and_stage_two_tier(setting.as_deref(), offline, &exe, updater::current_version())
         .await
-        .inspect_err(|error| record_update_failure(state, source_kind, error))?;
+    {
+        Ok(staged) => staged,
+        Err(error) => {
+            record_update_failure(state, source_kind, &error).await;
+            return Err(error);
+        }
+    };
     if let Some(staged) = staged {
         state
             .telemetry
-            .record_update(Some(staged.version()), source_kind, "staged", None);
+            .record_update_async(Some(staged.version()), source_kind, "staged", None)
+            .await;
         state.emit(AppEvent::AppUpdateReady {
             version: staged.version().to_string(),
             notes: staged.notes().to_string(),
@@ -1271,6 +1467,15 @@ async fn off_worker<T: Send + 'static>(
     tokio::task::spawn_blocking(work)
         .await
         .map_err(|e| ApiError::internal(format!("that did not finish: {e}")))?
+}
+
+/// Runs a synchronous state/DB/BlobStore handler on Tokio's blocking pool.
+async fn off_state<T: Send + 'static>(
+    state: &Arc<AppState>,
+    work: impl FnOnce(&Arc<AppState>) -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    let state = Arc::clone(state);
+    off_worker(move || work(&state)).await
 }
 
 /// [`apply_live_hot_update`] for async callers: activation reads and writes the bundle.
@@ -1424,20 +1629,26 @@ pub async fn apply_staged_update(
         .strip_prefix(&app)
         .map(Path::to_path_buf)
         .map_err(|_| ApiError::internal("the running executable is outside its bundle"))?;
-    let source_kind = crate::telemetry::update_source_kind(update_inputs(state)?.0.as_deref());
+    let staged_version = staged.version.clone();
+    let relaunches = trigger.relaunches();
+    let trigger_str = trigger.as_str().to_string();
     let in_kiosk = state.kiosk.is_active();
-
-    let db = &state.machine_db;
-    let put = |key: &str, value: Value| db.set_setting(key, &value).map_err(ApiError::from);
-    put(updater::PENDING_FROM, json!(updater::current_version()))?;
-    put(updater::PENDING_TO, json!(staged.version))?;
-    put(updater::PENDING_TRIGGER, json!(trigger.as_str()))?;
-    put(updater::PENDING_IN_KIOSK, json!(in_kiosk))?;
-    if trigger.relaunches() {
-        put(updater::RESUME_KIOSK, json!(in_kiosk))?;
-        put(updater::RESUME_PROFILE, json!(state.active_profile_id()))?;
-        put(updater::RESUME_CONVERSATION, json!(state.open_conversation()))?;
-    }
+    let source_kind = off_state(state, move |s| {
+        let source_kind = crate::telemetry::update_source_kind(update_inputs(s)?.0.as_deref());
+        let db = &s.machine_db;
+        let put = |key: &str, value: Value| db.set_setting(key, &value).map_err(ApiError::from);
+        put(updater::PENDING_FROM, json!(updater::current_version()))?;
+        put(updater::PENDING_TO, json!(staged_version))?;
+        put(updater::PENDING_TRIGGER, json!(trigger_str))?;
+        put(updater::PENDING_IN_KIOSK, json!(in_kiosk))?;
+        if relaunches {
+            put(updater::RESUME_KIOSK, json!(in_kiosk))?;
+            put(updater::RESUME_PROFILE, json!(s.active_profile_id()))?;
+            put(updater::RESUME_CONVERSATION, json!(s.open_conversation()))?;
+        }
+        Ok(source_kind)
+    })
+    .await?;
 
     // The swap goes first: if it fails, nothing has been stopped and the learner keeps
     // a working app. The engine and the databases live in the data folder, not the bundle.
@@ -1446,12 +1657,23 @@ pub async fn apply_staged_update(
     let stale = match updater::swap_in_fast(&staged.staged_app, &app, &prev) {
         Ok(stale) => stale,
         Err(e) => {
-            clear_settings(state, updater::PENDING_KEYS);
-            clear_settings(state, &[updater::RESUME_KIOSK, updater::RESUME_PROFILE, updater::RESUME_CONVERSATION]);
+            let _ = off_state(state, |s| {
+                clear_settings(s, updater::PENDING_KEYS);
+                clear_settings(
+                    s,
+                    &[
+                        updater::RESUME_KIOSK,
+                        updater::RESUME_PROFILE,
+                        updater::RESUME_CONVERSATION,
+                    ],
+                );
+                Ok(())
+            })
+            .await;
             let error = ApiError::internal(format!(
                 "could not install the update ({e}); restart Didactum to continue"
             ));
-            record_update_failure(state, source_kind, &error);
+            record_update_failure(state, source_kind, &error).await;
             return Err(error);
         }
     };
@@ -1638,7 +1860,7 @@ pub fn resume_after_update(state: &Arc<AppState>, app: Option<&Path>) -> ResumeR
 
 /// A failed update: its error code (never its message) as `app.update` and `app.error`.
 /// Refusals (no source, Strict Offline Mode, Kiosk Mode, a dev build) are not failures.
-fn record_update_failure(state: &Arc<AppState>, source_kind: &str, error: &ApiError) {
+async fn record_update_failure(state: &Arc<AppState>, source_kind: &str, error: &ApiError) {
     if matches!(
         error.code,
         ErrorCode::NotFound | ErrorCode::Forbidden | ErrorCode::Conflict
@@ -1647,17 +1869,30 @@ fn record_update_failure(state: &Arc<AppState>, source_kind: &str, error: &ApiEr
     }
     let code = serde_json::to_value(error.code).ok();
     let code = code.as_ref().and_then(Value::as_str);
-    state.telemetry.record_update(None, source_kind, "failed", code);
-    state.telemetry.record_error("updater_error", serde_json::Map::new());
+    state
+        .telemetry
+        .record_update_async(None, source_kind, "failed", code)
+        .await;
+    state
+        .telemetry
+        .record_error_async("updater_error", serde_json::Map::new())
+        .await;
     // The message is scrubbed of paths, URLs and secrets before it is queued.
     let summary = format!("update failed: {}", code.unwrap_or("unknown"));
     state
         .telemetry
-        .record_diagnostic("updater_failure", "updater_error", &summary, std::slice::from_ref(&error.message), None);
+        .record_diagnostic_async(
+            "updater_failure",
+            "updater_error",
+            &summary,
+            std::slice::from_ref(&error.message),
+            None,
+        )
+        .await;
 }
 
 /// Render timing and a classified fault from the explainer stage: numbers and enums only.
-fn cmd_telemetry_record_explainer(state: &Arc<AppState>, args: &Value) -> Result<Value, ApiError> {
+async fn cmd_telemetry_record_explainer(state: &Arc<AppState>, args: &Value) -> Result<Value, ApiError> {
     let kind: ExplainerKind = args
         .get("explainerKind")
         .cloned()
@@ -1672,7 +1907,8 @@ fn cmd_telemetry_record_explainer(state: &Arc<AppState>, args: &Value) -> Result
         .filter(|k| crate::telemetry::KIT_FAULT_KINDS.contains(k));
     state
         .telemetry
-        .record_explainer(kind, render_ms, fault, opt_str(args, "locale"), None);
+        .record_explainer_async(kind, render_ms, fault, opt_str(args, "locale"), None)
+        .await;
     Ok(json!({ "ok": true }))
 }
 
@@ -1732,8 +1968,12 @@ async fn cmd_app_update_set_channel(state: &Arc<AppState>, args: Value) -> Resul
 
 async fn cmd_app_update_set_source(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     refuse_while_kiosk_locked(state)?;
-    store_update_source(state, args.get("source").unwrap_or(&Value::Null))?;
-    to_json(state.get_settings()?)
+    let source = args.get("source").cloned().unwrap_or(Value::Null);
+    off_state(state, move |s| {
+        store_update_source(s, &source)?;
+        to_json(s.get_settings()?)
+    })
+    .await
 }
 
 /// 15 s after launch, then every four hours (plus up to 20 minutes of jitter, so a
@@ -1846,10 +2086,16 @@ fn active_cast_display_name(state: &Arc<AppState>) -> String {
 }
 
 async fn cmd_profiles_create(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
-    let name = req_str(&args, "name")?;
-    let color = opt_str(&args, "color").unwrap_or(crate::profiles::DEFAULT_PROFILE_COLOR);
-    let mut profile = state.profiles.create(name, color)?;
-    if args.get("switchTo").and_then(Value::as_bool).unwrap_or(false) {
+    let name = req_str(&args, "name")?.to_string();
+    let color = opt_str(&args, "color")
+        .unwrap_or(crate::profiles::DEFAULT_PROFILE_COLOR)
+        .to_string();
+    let switch_to = args
+        .get("switchTo")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut profile = off_state(state, move |s| s.profiles.create(&name, &color)).await?;
+    if switch_to {
         profile = state.switch_profile_async(&profile.id).await?;
         state
             .cast
@@ -1870,10 +2116,13 @@ async fn cmd_profiles_switch(state: &Arc<AppState>, args: Value) -> Result<Value
 
 async fn cmd_profiles_rename(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     // A blank name is a mistake to report, not a field left out.
-    let raw = |key: &str| args.get(key).and_then(Value::as_str);
-    let profile = state
-        .profiles
-        .rename(req_str(&args, "id")?, raw("name"), raw("color"))?;
+    let id = req_str(&args, "id")?.to_string();
+    let name = args.get("name").and_then(Value::as_str).map(str::to_string);
+    let color = args.get("color").and_then(Value::as_str).map(str::to_string);
+    let profile = off_state(state, move |s| {
+        s.profiles.rename(&id, name.as_deref(), color.as_deref())
+    })
+    .await?;
     if profile.id == state.active_profile_id() {
         state
             .cast
@@ -1934,8 +2183,12 @@ fn cmd_kiosk_enable(state: &Arc<AppState>, args: Value) -> Result<Value, ApiErro
 async fn cmd_kiosk_disable(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let secret = opt_secret(&args, "secret")
         .or_else(|| opt_secret(&args, "password"))
-        .unwrap_or("");
-    let (status, used_recovery_code) = state.kiosk.disable_detailed(&state.machine_db, secret)?;
+        .unwrap_or("")
+        .to_string();
+    let (status, used_recovery_code) = off_state(state, move |s| {
+        s.kiosk.disable_detailed(&s.machine_db, &secret)
+    })
+    .await?;
     let mut out = to_json(status)?;
     if let Some(obj) = out.as_object_mut() {
         obj.insert("usedRecoveryCode".to_string(), Value::Bool(used_recovery_code));
@@ -1956,38 +2209,42 @@ fn cmd_get_learner_profile(state: &Arc<AppState>) -> Result<Value, ApiError> {
 }
 
 async fn cmd_update_learner_profile(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
-    let obj = args
-        .as_object()
-        .ok_or_else(|| ApiError::bad_request("update_learner_profile expects a JSON object"))?;
-    let mut profile = load_learner_profile(&state.db());
+    let saved = off_state(state, move |s| {
+        let obj = args
+            .as_object()
+            .ok_or_else(|| ApiError::bad_request("update_learner_profile expects a JSON object"))?;
+        let db = s.db();
+        let mut profile = load_learner_profile(&db);
 
-    for (key, slot) in [
-        ("who", &mut profile.who),
-        ("location", &mut profile.location),
-        ("useCase", &mut profile.use_case),
-        ("level", &mut profile.level),
-        ("answerLength", &mut profile.answer_length),
-        ("sources", &mut profile.sources),
-        ("hates", &mut profile.hates),
-        ("risk", &mut profile.risk),
-        ("language", &mut profile.language),
-    ] {
-        match obj.get(key) {
-            None | Some(Value::Null) => {}
-            Some(Value::String(text)) => *slot = text.clone(),
-            Some(_) => {
-                return Err(ApiError::bad_request(format!("{key} must be a string")));
+        for (key, slot) in [
+            ("who", &mut profile.who),
+            ("location", &mut profile.location),
+            ("useCase", &mut profile.use_case),
+            ("level", &mut profile.level),
+            ("answerLength", &mut profile.answer_length),
+            ("sources", &mut profile.sources),
+            ("hates", &mut profile.hates),
+            ("risk", &mut profile.risk),
+            ("language", &mut profile.language),
+        ] {
+            match obj.get(key) {
+                None | Some(Value::Null) => {}
+                Some(Value::String(text)) => *slot = text.clone(),
+                Some(_) => {
+                    return Err(ApiError::bad_request(format!("{key} must be a string")));
+                }
             }
         }
-    }
 
-    profile.configured = match obj.get("configured") {
-        None | Some(Value::Null) => true,
-        Some(Value::Bool(flag)) => *flag,
-        Some(_) => return Err(ApiError::bad_request("configured must be a boolean")),
-    };
+        profile.configured = match obj.get("configured") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => return Err(ApiError::bad_request("configured must be a boolean")),
+        };
 
-    let saved = store_learner_profile(&state.db(), profile)?;
+        store_learner_profile(&db, profile)
+    })
+    .await?;
     state.set_learner_language(&saved.language);
     state
         .cast
@@ -2129,8 +2386,8 @@ async fn cmd_syllabus_import_file(state: &Arc<AppState>, args: Value) -> Result<
         )));
     }
     let stem = filename.rsplit_once('.').map_or(filename.as_str(), |(stem, _)| stem);
-    let name = opt_str(&args, "name").unwrap_or(stem);
-    let imported = import_syllabus_text(&db, &text, Some(name), activate)?;
+    let name = opt_str(&args, "name").unwrap_or(stem).to_string();
+    let imported = off_worker(move || import_syllabus_text(&db, &text, Some(&name), activate)).await?;
     state.emit(AppEvent::library_changed(None, None, None));
     Ok(imported)
 }
@@ -3704,18 +3961,23 @@ pub(crate) async fn store_attachment_record_with_source(
 
     let storage_path = format!("attachments/{blob_id}/{safe_filename}");
     let record_name = safe_filename.clone();
-    let record = state.db().save_attachment(SaveAttachmentInput {
-        conversation_id,
-        message_id: None,
-        filename: safe_filename,
-        mime_type: processed.mime_type,
-        byte_size: processed.byte_size as i64,
-        sha256: processed.sha256,
-        storage_path,
-        extracted_text: processed.extracted_text,
-        page_count: processed.page_count,
-        source_app,
-    })?;
+    let record = off_state(state, move |s| {
+        s.db()
+            .save_attachment(SaveAttachmentInput {
+                conversation_id,
+                message_id: None,
+                filename: safe_filename,
+                mime_type: processed.mime_type,
+                byte_size: processed.byte_size as i64,
+                sha256: processed.sha256,
+                storage_path,
+                extracted_text: processed.extracted_text,
+                page_count: processed.page_count,
+                source_app,
+            })
+            .map_err(ApiError::from)
+    })
+    .await?;
 
     // A PDF read in full keeps its page text for the Stage, so opening it parses nothing again.
     if !pages.is_empty() {
@@ -3748,34 +4010,40 @@ async fn cmd_open_attachment_showing(
     state: &Arc<AppState>,
     args: Value,
 ) -> Result<Value, ApiError> {
-    let id = req_str(&args, "attachmentId")?;
-    let record = state.db().get_attachment(id)?;
-    let kind = attachment_kind(&record);
-    let (blob_id, filename) = record
-        .storage_path
-        .strip_prefix("attachments/")
-        .and_then(|rest| rest.split_once('/'))
-        .ok_or_else(|| ApiError::not_found("That file is no longer stored."))?;
-    let (blobs, blob_id, fname) = (state.blobs(), blob_id.to_string(), filename.to_string());
-    let extracted = record.extracted_text.clone().unwrap_or_default();
-    // A file already shown keeps its page text: reopening reads and parses nothing.
-    let known = state.showings.attachment(&blob_id).map(|shown| shown.pages);
-    let has_images = matches!(kind, AttachmentKind::Pdf | AttachmentKind::Image);
-    let (pages, images, blob_id) = tokio::task::spawn_blocking(move || {
-        if let Some(pages) = known {
-            return Ok((pages.as_ref().clone(), has_images, blob_id));
-        }
-        let blob = blobs.read_attachment(&blob_id, &fname)?;
-        let (pages, images) = source_pages(kind, &blob.bytes, extracted);
-        Ok::<_, content::ContentError>((pages, images, blob_id))
+    let id = req_str(&args, "attachmentId")?.to_string();
+    let state_for_work = Arc::clone(state);
+    let (record, kind, pages, images, blob_id, filename) = off_worker(move || {
+        let record = state_for_work.db().get_attachment(&id)?;
+        let kind = attachment_kind(&record);
+        let (blob_id, filename) = record
+            .storage_path
+            .strip_prefix("attachments/")
+            .and_then(|rest| rest.split_once('/'))
+            .ok_or_else(|| ApiError::not_found("That file is no longer stored."))?;
+        let (blobs, blob_id, fname) =
+            (state_for_work.blobs(), blob_id.to_string(), filename.to_string());
+        let extracted = record.extracted_text.clone().unwrap_or_default();
+        // A file already shown keeps its page text: reopening reads and parses nothing.
+        let known = state_for_work
+            .showings
+            .attachment(&blob_id)
+            .map(|shown| shown.pages);
+        let has_images = matches!(kind, AttachmentKind::Pdf | AttachmentKind::Image);
+        let (pages, images) = if let Some(pages) = known {
+            (pages.as_ref().clone(), has_images)
+        } else {
+            let blob = blobs
+                .read_attachment(&blob_id, &fname)
+                .map_err(content_error_to_api)?;
+            source_pages(kind, &blob.bytes, extracted)
+        };
+        Ok((record, kind, pages, images, blob_id, fname))
     })
-    .await
-    .map_err(|e| ApiError::internal(format!("file open task failed: {e}")))?
-    .map_err(content_error_to_api)?;
+    .await?;
 
     state.showings.set_page_renderer(Arc::new(render_source_page));
     // Tokens are keyed by the blob, which is what the server reads.
-    let shown = state.showings.issue_attachment(&blob_id, filename, pages);
+    let shown = state.showings.issue_attachment(&blob_id, &filename, pages);
     let page_image_base =
         images.then(|| format!("{}/a/{}/p/", state.content_origin, shown.token));
     let work = state.db().get_source_work(&record.id)?;
@@ -3886,16 +4154,16 @@ async fn source_page_attachment(
     source: &Value,
     supports_vision: bool,
 ) -> Option<ProcessedAttachment> {
-    let id = source.get("attachmentId")?.as_str()?;
+    let id = source.get("attachmentId")?.as_str()?.to_string();
     let number = u32::try_from(source.get("page")?.as_u64()?).ok().filter(|p| *p > 0)?;
-    let record = state.db().get_attachment(id).ok()?;
-    let kind = attachment_kind(&record);
-    let (blob_id, fname) = record.storage_path.strip_prefix("attachments/")?.split_once('/')?;
-    let (blobs, blob_id, fname) = (state.blobs(), blob_id.to_string(), fname.to_string());
-    let extracted = record.extracted_text.clone().unwrap_or_default();
-    let shown = state.showings.attachment(&blob_id).map(|s| s.pages);
-    let registry = Arc::clone(&state.showings);
-    let (text, image, total) = tokio::task::spawn_blocking(move || {
+    let state = Arc::clone(state);
+    let (record, kind, text, image, total) = tokio::task::spawn_blocking(move || {
+        let record = state.db().get_attachment(&id).ok()?;
+        let kind = attachment_kind(&record);
+        let (blob_id, fname) = record.storage_path.strip_prefix("attachments/")?.split_once('/')?;
+        let (blobs, blob_id, fname) = (state.blobs(), blob_id.to_string(), fname.to_string());
+        let extracted = record.extracted_text.clone().unwrap_or_default();
+        let shown = state.showings.attachment(&blob_id).map(|s| s.pages);
         let pages = match shown {
             Some(pages) => pages,
             None => {
@@ -3910,13 +4178,13 @@ async fn source_page_attachment(
         } else {
             match kind {
                 AttachmentKind::Text | AttachmentKind::Pptx => None,
-                _ => registry.render_page(&blob_id, number, || {
+                _ => state.showings.render_page(&blob_id, number, || {
                     let blob = blobs.read_attachment(&blob_id, &fname).ok()?;
                     render_source_page(&fname, &blob.bytes, number)
                 }),
             }
         };
-        Some((text, image, pages.len()))
+        Some((record, kind, text, image, pages.len()))
     })
     .await
     .ok()
@@ -4189,27 +4457,46 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
     // The whole turn stays with the learner who sent it, even if another one is switched to.
     let profile = state.profiles.active();
     let db = profile.db.clone();
-    let conv = db.get_conversation(&conversation_id)?;
-    let settings = state.get_settings()?;
+    let conv_id_lookup = conversation_id.clone();
+    let db_lookup = db.clone();
+    let state_lookup = Arc::clone(state);
+    let (conv, settings) = off_worker(move || {
+        let conv = db_lookup.get_conversation(&conv_id_lookup)?;
+        let settings = state_lookup.get_settings()?;
+        Ok((conv, settings))
+    })
+    .await?;
     let thinking_enabled = settings.thinking_enabled;
 
     let backend = resolve_engine_backend(state, &settings, EngineSurface::Chat).await?;
     let supports_vision = backend_supports_vision(&backend);
 
-    let history = db.list_messages(&conversation_id)?;
-
-    if let Some(ref eid) = active_explainer_id {
-        let _ = db.update_conversation(&conversation_id, None, None, Some(Some(eid.as_str())));
-    }
-
-    let user_message = db.append_message(AppendMessageInput {
-        conversation_id: conversation_id.clone(),
-        role: "user".to_string(),
-        content: content.clone(),
-        reasoning: None,
-        tool_calls: Vec::new(),
-        attachment_ids,
-    })?;
+    let db_turn = db.clone();
+    let conv_id_turn = conversation_id.clone();
+    let content_turn = content.clone();
+    let active_explainer_lookup = active_explainer_id.clone();
+    let effective_explainer_id = active_explainer_id.or_else(|| conv.active_explainer_id.clone());
+    let effective_explainer_lookup = effective_explainer_id.clone();
+    let (history, user_message, active_explainer) = off_worker(move || {
+        let history = db_turn.list_messages(&conv_id_turn)?;
+        if let Some(ref eid) = active_explainer_lookup {
+            let _ = db_turn.update_conversation(&conv_id_turn, None, None, Some(Some(eid.as_str())));
+        }
+        let user_message = db_turn.append_message(AppendMessageInput {
+            conversation_id: conv_id_turn,
+            role: "user".to_string(),
+            content: content_turn,
+            reasoning: None,
+            tool_calls: Vec::new(),
+            attachment_ids,
+        })?;
+        let active_explainer = effective_explainer_lookup
+            .as_deref()
+            .and_then(|id| db_turn.get_explainer(id).ok())
+            .map(|d| d.summary);
+        Ok((history, user_message, active_explainer))
+    })
+    .await?;
 
     let mut processed_attachments = build_processed_attachments(
         state,
@@ -4347,12 +4634,6 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         );
         turn_user_text = format!("{guided_note}\n\n{turn_user_text}");
     }
-    let effective_explainer_id = active_explainer_id.or_else(|| conv.active_explainer_id.clone());
-    let active_explainer = effective_explainer_id
-        .as_deref()
-        .and_then(|id| db.get_explainer(id).ok())
-        .map(|d| d.summary);
-
     let cancel = CancelToken::new();
     state.register_turn(&conversation_id, &cancel);
 
@@ -4454,7 +4735,9 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         let partial = fwd_handle.await.unwrap_or_default();
 
         // The title and open lesson follow a saved reply, whole or partial.
-        let follow_reply = |last_explainer: Option<&str>| {
+        let follow_reply = move |db: &db::DidactumDb,
+                                 conv_id: &str,
+                                 last_explainer: Option<String>| {
             let new_title = if is_first_turn
                 && (original_title == DEFAULT_CONVERSATION_TITLE
                     || original_title == "New Conversation")
@@ -4465,33 +4748,54 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
             };
             if new_title.is_some() || last_explainer.is_some() {
                 let _ = db.update_conversation(
-                    &bg_conv_id,
+                    conv_id,
                     new_title.as_deref(),
                     None,
-                    last_explainer.map(Some),
+                    last_explainer.as_deref().map(Some),
                 );
             }
         };
 
         match result {
             Ok(output) => {
-                match db.append_message(AppendMessageInput {
-                    conversation_id: bg_conv_id.clone(),
-                    role: "assistant".to_string(),
-                    content: output.content,
-                    reasoning: output.reasoning,
-                    tool_calls: output.tool_calls,
-                    attachment_ids: Vec::new(),
-                }) {
-                    Ok(saved) => {
-                        follow_reply(output.updated_explainer_ids.last().map(String::as_str));
+                let db_save = db.clone();
+                let conv_id_save = bg_conv_id.clone();
+                let last_explainer = output.updated_explainer_ids.last().cloned();
+                let saved = tokio::task::spawn_blocking(move || {
+                    let saved = db_save.append_message(AppendMessageInput {
+                        conversation_id: conv_id_save.clone(),
+                        role: "assistant".to_string(),
+                        content: output.content,
+                        reasoning: output.reasoning,
+                        tool_calls: output.tool_calls,
+                        attachment_ids: Vec::new(),
+                    })?;
+                    follow_reply(&db_save, &conv_id_save, last_explainer);
+                    Ok::<_, db::DbError>(saved)
+                })
+                .await;
+                match saved {
+                    Ok(Ok(saved)) => {
                         bg_state.emit(AppEvent::TutorEvent(TutorStreamEvent::Done {
                             conversation_id: bg_conv_id.clone(),
                             message_id: saved.id,
                         }));
                     }
+                    Ok(Err(err)) => {
+                        bg_state
+                            .telemetry
+                            .record_error_async("db_error", serde_json::Map::new())
+                            .await;
+                        bg_state.emit(AppEvent::TutorEvent(TutorStreamEvent::Error {
+                            conversation_id: bg_conv_id.clone(),
+                            message: format!("failed to persist assistant response: {err}"),
+                        }));
+                    }
                     Err(err) => {
-                        bg_state.telemetry.record_error("db_error", serde_json::Map::new());
+                        bg_state
+                            .telemetry
+                            .record_error_async("db_error", serde_json::Map::new())
+                            .await;
                         bg_state.emit(AppEvent::TutorEvent(TutorStreamEvent::Error {
                             conversation_id: bg_conv_id.clone(),
                             message: format!("failed to persist assistant response: {err}"),
@@ -4502,23 +4806,38 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
             Err(err) => {
                 tracing::debug!(conversation_id = %bg_conv_id, error = %err, "tutor turn ended with error");
                 // A newer question already in the conversation must not get this reply under it.
-                let still_latest = db.list_messages(&bg_conv_id).is_ok_and(|all| {
-                    all.last().is_some_and(|m| m.id == user_message_id)
-                });
-                if still_latest && (!partial.content.trim().is_empty() || !partial.tool_calls.is_empty()) {
-                    match db.append_message(AppendMessageInput {
-                        conversation_id: bg_conv_id.clone(),
-                        role: "assistant".to_string(),
-                        content: partial.content,
-                        reasoning: (!partial.reasoning.is_empty()).then_some(partial.reasoning),
-                        tool_calls: partial.tool_calls,
-                        attachment_ids: Vec::new(),
-                    }) {
-                        Ok(_) => follow_reply(partial.last_explainer.as_deref()),
-                        Err(err) => {
-                            tracing::warn!(conversation_id = %bg_conv_id, error = %err, "could not save the partial reply");
-                            bg_state.telemetry.record_error("db_error", serde_json::Map::new());
+                if !partial.content.trim().is_empty() || !partial.tool_calls.is_empty() {
+                    let db_save = db.clone();
+                    let conv_id_save = bg_conv_id.clone();
+                    let last_explainer = partial.last_explainer.clone();
+                    let content = partial.content;
+                    let reasoning = (!partial.reasoning.is_empty()).then_some(partial.reasoning);
+                    let tool_calls = partial.tool_calls;
+                    let partial_res = tokio::task::spawn_blocking(move || {
+                        let still_latest = db_save.list_messages(&conv_id_save).is_ok_and(|all| {
+                            all.last().is_some_and(|m| m.id == user_message_id)
+                        });
+                        if !still_latest {
+                            return Ok(());
                         }
+                        db_save.append_message(AppendMessageInput {
+                            conversation_id: conv_id_save.clone(),
+                            role: "assistant".to_string(),
+                            content,
+                            reasoning,
+                            tool_calls,
+                            attachment_ids: Vec::new(),
+                        })?;
+                        follow_reply(&db_save, &conv_id_save, last_explainer);
+                        Ok::<_, db::DbError>(())
+                    })
+                    .await;
+                    if let Ok(Err(err)) = partial_res {
+                        tracing::warn!(conversation_id = %bg_conv_id, error = %err, "could not save the partial reply");
+                        bg_state
+                            .telemetry
+                            .record_error_async("db_error", serde_json::Map::new())
+                            .await;
                     }
                 }
                 if let Some(event) = partial.error {
@@ -4589,9 +4908,12 @@ async fn cmd_cast_start(state: &Arc<AppState>, args: Value) -> Result<Value, Api
 /// Publishes a lesson to `/study`, starting the cast when needed. With `refresh`, only the lesson
 /// already shared is updated (the Stage calls this whenever it shows a lesson).
 async fn cmd_cast_share_lesson(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
-    let explainer_id = req_str(&args, "explainerId")?;
+    let explainer_id = req_str(&args, "explainerId")?.to_string();
     let refresh = args.get("refresh").and_then(Value::as_bool).unwrap_or(false);
-    let mut detail = state.db().get_explainer(explainer_id)?;
+    let mut detail = off_state(state, move |s| {
+        s.db().get_explainer(&explainer_id).map_err(ApiError::from)
+    })
+    .await?;
     if refresh && state.cast.study_explainer_id().as_deref() != Some(detail.summary.id.as_str()) {
         return to_json(state.cast.status());
     }
@@ -4604,8 +4926,12 @@ async fn cmd_cast_share_lesson(state: &Arc<AppState>, args: Value) -> Result<Val
     }
     detail.state = json!({});
     detail.store = json!({});
-    let source = explainer_source(state, &detail.summary.id, detail.summary.current_version)?;
-    let exported = standalone_html(state, &detail, &crate::cast_study::seal_lesson(&source));
+    let (detail, exported) = off_state(state, move |s| {
+        let source = explainer_source(s, &detail.summary.id, detail.summary.current_version)?;
+        let exported = standalone_html(s, &detail, &crate::cast_study::seal_lesson(&source));
+        Ok((detail, exported))
+    })
+    .await?;
     state.cast.publish_study(
         &detail.summary.id,
         &detail.summary.title,
@@ -5146,7 +5472,12 @@ async fn cmd_cast_build_deck(state: &Arc<AppState>, args: Value) -> Result<Value
     let conversation_id = match args.get("conversationId").and_then(Value::as_str) {
         Some(id) if !id.trim().is_empty() => id.trim().to_string(),
         _ => {
-            let conv = state.db().create_conversation("Cast Interactive Deck", None, None)?;
+            let conv = off_state(state, |s| {
+                s.db()
+                    .create_conversation("Cast Interactive Deck", None, None)
+                    .map_err(ApiError::from)
+            })
+            .await?;
             conv.id
         }
     };
@@ -5840,6 +6171,195 @@ mod tests {
         assert!(state.attachment_gates.lock().unwrap().is_empty());
 
         tutor::clear_text_only_endpoints();
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn concurrent_ipc_reads_writes_blobs_and_telemetry_do_not_stall_tokio_ticks() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join(format!(
+            "didactum-cmd-nonblock-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let state = Arc::new(
+            AppState::init(crate::state::AppStateConfig {
+                data_dir: dir.clone(),
+                extra_app_origins: Vec::new(),
+                external_omlx_url: Some("http://127.0.0.1:9".to_string()),
+                external_omlx_api_key: None,
+                omlx_binary_override: None,
+            })
+            .await
+            .expect("init state"),
+        );
+
+        let profile = state.profiles.active();
+        let mut target_explainer = String::new();
+        for i in 0..20 {
+            let detail = profile
+                .db
+                .create_explainer(db::CreateExplainerInput {
+                    title: format!("Nonblock Lesson {i}"),
+                    subject: Some("Physics".to_string()),
+                    html_body: format!("<p>Lesson body {i} {}</p>", "x".repeat(512)),
+                    ..Default::default()
+                })
+                .expect("seed explainer");
+            profile
+                .blobs
+                .write_explainer_files(
+                    &detail.summary.id,
+                    1,
+                    &[(
+                        "index.html".to_string(),
+                        format!("<!doctype html><html><body><p>Lesson {i}</p></body></html>")
+                            .into_bytes(),
+                    )],
+                )
+                .expect("seed blob");
+            profile
+                .db
+                .add_flashcards(
+                    &detail.summary.id,
+                    vec![db::NewFlashcard {
+                        front: format!("Q {i}"),
+                        back: format!("A {i}"),
+                        hint: None,
+                    }],
+                )
+                .expect("seed card");
+            if i == 0 {
+                target_explainer = detail.summary.id;
+            }
+        }
+
+        async fn measure_ticks(
+            work: impl std::future::Future<Output = ()> + Send + 'static,
+        ) -> usize {
+            let done = Arc::new(AtomicBool::new(false));
+            let ticks = Arc::new(AtomicUsize::new(0));
+            let done_tick = Arc::clone(&done);
+            let ticks_tick = Arc::clone(&ticks);
+            let ticker = tokio::spawn(async move {
+                while !done_tick.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    ticks_tick.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            let runner = tokio::spawn(async move {
+                work.await;
+                done.store(true, Ordering::Relaxed);
+            });
+            let (r1, r2) = tokio::join!(runner, ticker);
+            r1.expect("runner");
+            r2.expect("ticker");
+            ticks.load(Ordering::Relaxed)
+        }
+
+        // Single-task sequential loops on a 1-worker runtime: if any command executes synchronously
+        // without yielding to `spawn_blocking`, it monopolizes the worker and starves the ticker (0 ticks).
+        let s = Arc::clone(&state);
+        let read_ticks = measure_ticks(async move {
+            for _ in 0..80 {
+                dispatch_command(&s, "list_explainers", json!({})).await.expect("list_explainers");
+            }
+        })
+        .await;
+        assert!(read_ticks >= 3, "list_explainers stalled Tokio ticks (ticks={read_ticks})");
+
+        let s = Arc::clone(&state);
+        let write_ticks = measure_ticks(async move {
+            for i in 0..100 {
+                dispatch_command(&s, "create_conversation", json!({ "title": format!("C{i}") }))
+                    .await
+                    .expect("create_conversation");
+            }
+        })
+        .await;
+        assert!(write_ticks >= 3, "create_conversation stalled Tokio ticks (ticks={write_ticks})");
+
+        let s = Arc::clone(&state);
+        let eid = target_explainer.clone();
+        let blob_ticks = measure_ticks(async move {
+            for _ in 0..40 {
+                dispatch_command(&s, "export_explainer_html", json!({ "explainerId": eid }))
+                    .await
+                    .expect("export_explainer_html");
+            }
+        })
+        .await;
+        assert!(blob_ticks >= 3, "export_explainer_html stalled Tokio ticks (ticks={blob_ticks})");
+
+        let s = Arc::clone(&state);
+        let telemetry_ticks = measure_ticks(async move {
+            for _ in 0..100 {
+                dispatch_command(
+                    &s,
+                    "telemetry_record_explainer",
+                    json!({ "explainerKind": "lesson", "renderMs": 12 }),
+                )
+                .await
+                .expect("telemetry_record_explainer");
+            }
+        })
+        .await;
+        assert!(
+            telemetry_ticks >= 3,
+            "telemetry_record_explainer stalled Tokio ticks (ticks={telemetry_ticks})"
+        );
+
+        // Concurrent mixed IPC burst alongside timer ticks.
+        let s1 = Arc::clone(&state);
+        let s2 = Arc::clone(&state);
+        let s3 = Arc::clone(&state);
+        let eid = target_explainer.clone();
+        let concurrent_ticks = measure_ticks(async move {
+            let reads = tokio::spawn(async move {
+                for _ in 0..20 {
+                    dispatch_command(&s1, "get_explainer", json!({ "idOrSlug": eid }))
+                        .await
+                        .expect("get_explainer");
+                    dispatch_command(&s1, "get_study_stats", json!({}))
+                        .await
+                        .expect("get_study_stats");
+                }
+            });
+            let writes = tokio::spawn(async move {
+                for i in 0..20 {
+                    dispatch_command(
+                        &s2,
+                        "session_checkpoint_save",
+                        json!({ "kind": "chat_draft", "scope": format!("s{i}"), "payload": "{}" }),
+                    )
+                    .await
+                    .expect("checkpoint save");
+                }
+            });
+            let telemetry = tokio::spawn(async move {
+                for _ in 0..20 {
+                    dispatch_command(
+                        &s3,
+                        "telemetry_record_explainer",
+                        json!({ "explainerKind": "lesson", "renderMs": 5 }),
+                    )
+                    .await
+                    .expect("telemetry");
+                }
+            });
+            let (a, b, c) = tokio::join!(reads, writes, telemetry);
+            a.unwrap();
+            b.unwrap();
+            c.unwrap();
+        })
+        .await;
+        assert!(
+            concurrent_ticks >= 3,
+            "concurrent IPC burst stalled Tokio ticks (ticks={concurrent_ticks})"
+        );
+
         state.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

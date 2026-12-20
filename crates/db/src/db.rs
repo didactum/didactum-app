@@ -19,6 +19,8 @@ const SOURCE_WORK_SQL: &str = include_str!("../migrations/009_source_work.sql");
 const TELEMETRY_LEDGER_SQL: &str = include_str!("../migrations/010_telemetry_ledger.sql");
 const SYLLABUS_TARGET_DATE_SQL: &str = include_str!("../migrations/011_syllabus_target_date.sql");
 const STUDY_SESSIONS_SQL: &str = include_str!("../migrations/012_study_sessions.sql");
+const FLASHCARDS_EXPLAINER_DUE_INDEX_SQL: &str =
+    include_str!("../migrations/013_flashcards_explainer_due.sql");
 
 /// Thread-safe handle to Didactum's local SQLite + FTS5 knowledge database.
 ///
@@ -111,6 +113,17 @@ impl DidactumDb {
         Ok(())
     }
 
+    /// Returns `(journal_mode, synchronous)` configured on the writer connection.
+    pub fn writer_wal_sync_mode(&self) -> Result<(String, i64), DbError> {
+        let conn = self
+            .writer
+            .lock()
+            .map_err(|_| DbError::Conflict("database writer lock poisoned".to_string()))?;
+        let journal: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+        let sync_mode: i64 = conn.query_row("PRAGMA synchronous", [], |row| row.get(0))?;
+        Ok((journal, sync_mode))
+    }
+
     pub(crate) fn read<T>(
         &self,
         f: impl FnOnce(&Connection) -> Result<T, DbError>,
@@ -140,7 +153,7 @@ impl DidactumDb {
 fn configure_writer(conn: &Connection) -> Result<(), DbError> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;\n\
-         PRAGMA synchronous = FULL;\n\
+         PRAGMA synchronous = NORMAL;\n\
          PRAGMA foreign_keys = ON;\n\
          PRAGMA busy_timeout = 5000;",
     )?;
@@ -175,6 +188,7 @@ fn apply_migrations(conn: &Connection) -> Result<(), DbError> {
         TELEMETRY_LEDGER_SQL,
         SYLLABUS_TARGET_DATE_SQL,
         STUDY_SESSIONS_SQL,
+        FLASHCARDS_EXPLAINER_DUE_INDEX_SQL,
     ];
     for (version, sql) in (1_i64..).zip(steps) {
         if user_version(conn)? >= version {
