@@ -308,7 +308,7 @@ impl DidactumDb {
 
         // Files move inside the transaction: an I/O failure undoes them and rolls the rows back.
         let mut report = self.write_tx(|tx| {
-            let (mut report, files) = merge_rows(tx, archive)?;
+            let (mut report, files) = merge_rows(tx, archive, blobs_dir)?;
             if let Some(root) = blobs_dir {
                 apply_files(root, &planned, &files, &mut report)?;
             }
@@ -419,11 +419,70 @@ fn write_files(
     Ok(())
 }
 
-fn merge_rows(tx: &Connection, a: &Archive) -> Result<(MergeReport, FileMoves), DbError> {
+fn req<'a>(row: &'a Row, key: &str) -> Result<&'a Value, DbError> {
+    row.get(key).ok_or_else(|| DbError::InvalidInput(format!("archive row is missing field: {key}")))
+}
+
+fn hash_dir_files(base: &Path, dir: &Path, out: &mut BTreeMap<String, String>) -> Result<(), DbError> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<_, _>>()?;
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if kind.is_dir() {
+            hash_dir_files(base, &path, out)?;
+        } else if kind.is_file() {
+            let rel = path
+                .strip_prefix(base)
+                .map_err(|_| DbError::InvalidInput("blob outside version directory".to_string()))?
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            out.insert(rel, sha_hex(&std::fs::read(&path)?));
+        }
+    }
+    Ok(())
+}
+
+fn fingerprint_files(files: &BTreeMap<String, String>) -> String {
+    if files.is_empty() {
+        return String::new();
+    }
+    let mut h = Sha256::new();
+    for (rel, sha) in files {
+        h.update(rel.as_bytes());
+        h.update([0]);
+        h.update(sha.as_bytes());
+        h.update([b'\n']);
+    }
+    hex::encode(h.finalize())
+}
+
+fn merge_rows(tx: &Connection, a: &Archive, blobs_dir: Option<&Path>) -> Result<(MergeReport, FileMoves), DbError> {
     let mut files = FileMoves::default();
     let mut lesson_map: HashMap<String, String> = HashMap::new();
     let mut report = MergeReport::default();
     let mut touched: BTreeSet<String> = BTreeSet::new();
+    let mut inc_blob_map: HashMap<(String, i64), BTreeMap<String, String>> = HashMap::new();
+    for blob in &a.blobs {
+        let parts: Vec<&str> = blob.path.split('/').collect();
+        if parts.len() >= 4 && parts[0] == "explainers" {
+            if let Some(no) = parts[2].strip_prefix('v').and_then(|n| n.parse::<i64>().ok()) {
+                inc_blob_map
+                    .entry((parts[1].to_string(), no))
+                    .or_default()
+                    .insert(parts[3..].join("/"), blob.sha256.to_ascii_lowercase());
+            }
+        }
+    }
 
     // Subjects and topics: matched by id, then by name slug, so two Macs that each created
     // "Physics" end up with one.
@@ -496,20 +555,43 @@ fn merge_rows(tx: &Connection, a: &Archive) -> Result<(MergeReport, FileMoves), 
         };
 
         // Versions: union by id (a version both sides numbered differently keeps the lower number),
-        // merge identical number + text, then move clashes to fresh numbers.
+        // merge identical number + text + page files, then move clashes to fresh numbers.
         let before: BTreeSet<String> = local_versions.iter().map(|v| s(v, "id")).collect();
-        let mut by_id: BTreeMap<String, Row> = BTreeMap::new();
-        for v in local_versions.iter().chain(inc_versions.iter()) {
-            let slot = by_id.entry(s(v, "id")).or_insert_with(|| v.clone());
-            if i(v, "version") < i(slot, "version") {
-                *slot = v.clone();
+        let local_fp = |ver: i64| -> Result<String, DbError> {
+            let Some(root) = blobs_dir else {
+                return Ok(String::new());
+            };
+            let dir = root.join("explainers").join(&id).join(format!("v{ver}"));
+            if !dir.is_dir() {
+                return Ok(String::new());
+            }
+            let mut map = BTreeMap::new();
+            hash_dir_files(&dir, &dir, &mut map)?;
+            Ok(fingerprint_files(&map))
+        };
+        let inc_fp = |ver: i64| -> String {
+            inc_blob_map.get(&(inc_id.clone(), ver)).map_or_else(String::new, fingerprint_files)
+        };
+        let mut by_id: BTreeMap<String, (Row, String)> = BTreeMap::new();
+        for v in &local_versions {
+            let fp = local_fp(i(v, "version"))?;
+            let slot = by_id.entry(s(v, "id")).or_insert_with(|| (v.clone(), fp.clone()));
+            if i(v, "version") < i(&slot.0, "version") {
+                *slot = (v.clone(), fp);
+            }
+        }
+        for v in &inc_versions {
+            let fp = inc_fp(i(v, "version"));
+            let slot = by_id.entry(s(v, "id")).or_insert_with(|| (v.clone(), fp.clone()));
+            if i(v, "version") < i(&slot.0, "version") {
+                *slot = (v.clone(), fp);
             }
         }
         let mut union: BTreeMap<String, Row> = BTreeMap::new();
         let mut alias: HashMap<String, String> = HashMap::new();
-        let mut by_content: HashMap<(i64, String), String> = HashMap::new();
-        for (vid, v) in by_id {
-            let key = (i(&v, "version"), s(&v, "body_text"));
+        let mut by_content: HashMap<(i64, String, String), String> = HashMap::new();
+        for (vid, (v, fp)) in by_id {
+            let key = (i(&v, "version"), s(&v, "body_text"), fp);
             if let Some(canon) = by_content.get(&key) {
                 alias.insert(vid, canon.clone());
                 continue;
@@ -566,9 +648,11 @@ fn merge_rows(tx: &Connection, a: &Archive) -> Result<(MergeReport, FileMoves), 
                         && l.get(*c) != inc.get(*c)
                 });
                 let mut row = if content_inc { inc.clone() } else { l.clone() };
-                row.insert("slug".into(), l["slug"].clone());
+                row.insert("slug".into(), req(l, "slug")?.clone());
                 row.insert("id".into(), Value::String(id.clone()));
-                row.insert("deleted_at".into(), if row_inc_newer { inc.get("deleted_at") } else { l.get("deleted_at") }.cloned().unwrap_or(Value::Null));
+                let del_inc = (i(&inc, "updated_at"), oi(&inc, "deleted_at").is_some(), oi(&inc, "deleted_at").unwrap_or(0))
+                    > (i(l, "updated_at"), oi(l, "deleted_at").is_some(), oi(l, "deleted_at").unwrap_or(0));
+                row.insert("deleted_at".into(), if del_inc { inc.get("deleted_at") } else { l.get("deleted_at") }.cloned().unwrap_or(Value::Null));
                 row.insert("mastery_score".into(), Value::from(f(l, "mastery_score").max(f(&inc, "mastery_score"))));
                 row.insert("last_studied_at".into(), opt_max(oi(l, "last_studied_at"), oi(&inc, "last_studied_at")));
                 row.insert("created_at".into(), Value::from(i(l, "created_at").min(i(&inc, "created_at"))));
@@ -602,7 +686,7 @@ fn merge_rows(tx: &Connection, a: &Archive) -> Result<(MergeReport, FileMoves), 
         }
         if local.is_some() {
             let sets = EXPLAINER_COLS[1..].iter().enumerate().map(|(n, c)| format!("{c} = ?{}", n + 2)).collect::<Vec<_>>().join(", ");
-            let mut vals = vec![json_to_sql(&row["id"])];
+            let mut vals = vec![json_to_sql(req(&row, "id")?)];
             vals.extend(EXPLAINER_COLS[1..].iter().map(|c| json_to_sql(row.get(*c).unwrap_or(&Value::Null))));
             tx.execute(&format!("UPDATE explainers SET {sets} WHERE id = ?1"), params_from_iter(vals))?;
         } else {
@@ -614,29 +698,56 @@ fn merge_rows(tx: &Connection, a: &Archive) -> Result<(MergeReport, FileMoves), 
         touched.insert(id);
     }
 
-    // Concept links: additive; a prerequisite that would close a loop with links already here is skipped.
-    let mut links: Vec<&Row> = a.explainer_links.iter().collect();
-    links.sort_by_key(|l| (s(l, "source_id"), s(l, "target_id"), s(l, "relation")));
-    for l in links {
+    // Concept links: union in canonical slug order so conflicting prerequisites break cycles
+    // identically on every Mac regardless of merge order.
+    let mut id_to_slug: HashMap<String, String> = HashMap::new();
+    {
+        let mut stmt = tx.prepare("SELECT id, slug FROM explainers")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for pair in rows {
+            let (lid, slug) = pair?;
+            id_to_slug.insert(lid, slug);
+        }
+    }
+    let existing_links = select_rows(tx, "explainer_links", LINK_COLS, "source_id, target_id, relation")?;
+    let mut local_keys: BTreeSet<(String, String, String)> = BTreeSet::new();
+    let mut all_links: BTreeMap<(String, String, String), (String, String, i64)> = BTreeMap::new();
+    for l in &existing_links {
+        let (src, dst, rel) = (s(l, "source_id"), s(l, "target_id"), s(l, "relation"));
+        if let (Some(ss), Some(ds)) = (id_to_slug.get(&src), id_to_slug.get(&dst)) {
+            let key = (ss.clone(), ds.clone(), rel);
+            local_keys.insert(key.clone());
+            all_links.insert(key, (src, dst, i(l, "created_at")));
+        }
+    }
+    for l in &a.explainer_links {
         let (src, dst, rel) = (s(l, "source_id"), s(l, "target_id"), s(l, "relation"));
         let (src, dst) = (lesson_map.get(&src).cloned().unwrap_or(src), lesson_map.get(&dst).cloned().unwrap_or(dst));
-        let known: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM explainers WHERE id IN (?1, ?2)",
-            [&src, &dst],
-            |r| r.get(0),
-        )?;
-        if known < 2 || src == dst {
+        if src == dst {
             continue;
         }
-        if rel == "prerequisite" && reaches(tx, &dst, &src)? {
-            continue;
+        if let (Some(ss), Some(ds)) = (id_to_slug.get(&src), id_to_slug.get(&dst)) {
+            let key = (ss.clone(), ds.clone(), rel);
+            let ts = i(l, "created_at");
+            all_links
+                .entry(key)
+                .and_modify(|e| e.2 = e.2.min(ts))
+                .or_insert((src, dst, ts));
         }
-        let n = tx.execute(
-            "INSERT OR IGNORE INTO explainer_links (source_id, target_id, relation, created_at) VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![src, dst, rel, i(l, "created_at")],
-        )?;
-        report.links_added += n as u32;
     }
+    tx.execute("DELETE FROM explainer_links", [])?;
+    let mut kept_keys: BTreeSet<(String, String, String)> = BTreeSet::new();
+    for (key, (src, dst, created_at)) in all_links {
+        if key.2 == "prerequisite" && reaches(tx, &dst, &src)? {
+            continue;
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO explainer_links (source_id, target_id, relation, created_at) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![src, dst, key.2, created_at],
+        )?;
+        kept_keys.insert(key);
+    }
+    report.links_added = kept_keys.difference(&local_keys).count() as u32;
 
     // Cards: one card per id (or per same text on the same lesson); the furthest review wins.
     let mut cards: Vec<&Row> = a.flashcards.iter().collect();
@@ -673,10 +784,12 @@ fn merge_rows(tx: &Connection, a: &Archive) -> Result<(MergeReport, FileMoves), 
         let (sched, text) = (if rank(inc) > rank(&l) { inc } else { &l }, if (i(inc, "updated_at"), s(inc, "back")) > (i(&l, "updated_at"), s(&l, "back")) { inc } else { &l });
         let mut m = text.clone();
         for k in ["ease_factor", "interval_days", "repetitions", "due_at"] {
-            m.insert(k.into(), sched[k].clone());
+            m.insert(k.into(), req(sched, k)?.clone());
         }
         if m.get("stage_uuid").is_none_or(Value::is_null) {
-            m.insert("stage_uuid".into(), if l["stage_uuid"].is_null() { inc["stage_uuid"].clone() } else { l["stage_uuid"].clone() });
+            let local_stage = l.get("stage_uuid").filter(|v| !v.is_null());
+            let inc_stage = inc.get("stage_uuid").filter(|v| !v.is_null());
+            m.insert("stage_uuid".into(), local_stage.or(inc_stage).cloned().unwrap_or(Value::Null));
         }
         m.insert("lapses".into(), Value::from(i(inc, "lapses").max(i(&l, "lapses"))));
         m.insert("last_reviewed_at".into(), opt_max(oi(inc, "last_reviewed_at"), oi(&l, "last_reviewed_at")));
