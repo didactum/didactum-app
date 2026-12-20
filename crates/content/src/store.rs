@@ -13,7 +13,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use protocol::constants::limits;
 use protocol::sha256::sha256_hex;
@@ -72,9 +72,33 @@ pub struct BlobStore {
     /// Readers share it; swapping or removing a directory takes it exclusively.
     swap: RwLock<()>,
     keep_free: u64,
-    /// Staging/trash names and attachment IDs currently held by an in-progress write.
-    active_staging: Mutex<HashMap<String, usize>>,
-    active_attachments: Mutex<HashMap<String, usize>>,
+    /// Staging/trash names and attachment IDs held by an in-progress write. Shared by every
+    /// handle on the same root, so a sweep through a fresh handle (profile switch) sees them.
+    active: Arc<ActiveSets>,
+    /// Where the previous bounded sweep stopped, per bucket; the next one resumes after it.
+    cursors: Mutex<SweepCursors>,
+}
+
+#[derive(Debug, Default)]
+struct ActiveSets {
+    staging: Mutex<HashMap<String, usize>>,
+    attachments: Mutex<HashMap<String, usize>>,
+}
+
+#[derive(Debug, Default)]
+struct SweepCursors {
+    attachments: Option<CString>,
+    explainers: Option<CString>,
+}
+
+fn active_sets_for(root: &Path) -> Arc<ActiveSets> {
+    static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Arc<ActiveSets>>>> = OnceLock::new();
+    let key = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut map = REGISTRY
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    map.entry(key).or_default().clone()
 }
 
 impl BlobStore {
@@ -94,13 +118,14 @@ impl BlobStore {
             Err(e) => return Err(e.into()),
         }
         let fd = fsat::open_root(&root).map_err(|e| map_io(e, "store root"))?;
+        let active = active_sets_for(&root);
         Ok(Self {
             root_path: root,
             root: fd,
             swap: RwLock::new(()),
             keep_free: DEFAULT_KEEP_FREE_BYTES,
-            active_staging: Mutex::new(HashMap::new()),
-            active_attachments: Mutex::new(HashMap::new()),
+            active,
+            cursors: Mutex::new(SweepCursors::default()),
         })
     }
 
@@ -136,7 +161,7 @@ impl BlobStore {
 
         let staging = temp_name(STAGING_PREFIX)?;
         let _staging_guard =
-            ActiveKeyGuard::acquire(&self.active_staging, staging.to_string_lossy().into_owned());
+            ActiveKeyGuard::acquire(&self.active.staging, staging.to_string_lossy().into_owned());
         fsat::mkdir_at(parent.as_fd(), &staging).map_err(|e| map_io(e, "staging dir"))?;
         let written = self
             .fill_staging(parent.as_fd(), &staging, files)
@@ -225,8 +250,11 @@ impl BlobStore {
         }
     }
 
-    /// Prunes up to `max_entries` inspected entries across unreferenced attachment directories
-    /// and stale `.tmp-*` / `.trash-*` leftovers while skipping any in-flight operations.
+    /// Prunes unreferenced attachment directories and `.tmp-*` / `.trash-*` leftovers, skipping
+    /// in-flight operations. `attachments/` and `explainers/` each inspect at most `max_entries`
+    /// top-level entries per pass and resume after where the previous pass stopped, so repeated
+    /// passes cover every entry however large the library is. Leftovers inside an entry are
+    /// checked as part of inspecting that entry and are not charged.
     pub fn prune_orphans(
         &self,
         referenced_attachment_ids: &HashSet<String>,
@@ -237,7 +265,7 @@ impl BlobStore {
         if max_entries == 0 {
             return Ok(report);
         }
-        self.prune_leftover_temps_in_dir(self.root.as_fd(), max_entries, &mut report);
+        self.prune_leftover_temps_in_dir(self.root.as_fd(), &mut report);
         self.prune_attachments(
             referenced_attachment_ids,
             in_flight_attachment_ids,
@@ -246,6 +274,15 @@ impl BlobStore {
         )?;
         self.prune_explainer_temps(max_entries, &mut report)?;
         Ok(report)
+    }
+
+    /// Entry names after `cursor` in sorted order, wrapping around, at most `max` of them.
+    fn window(mut names: Vec<CString>, cursor: Option<&CString>, max: usize) -> Vec<CString> {
+        names.sort();
+        let start = cursor.map_or(0, |c| names.partition_point(|n| n <= c));
+        names.rotate_left(start);
+        names.truncate(max);
+        names
     }
 
     fn prune_attachments(
@@ -264,10 +301,13 @@ impl BlobStore {
             Ok(entries) => entries,
             Err(e) => return Err(map_io(e, "attachments")),
         };
-        for name in entries {
-            if report.inspected >= max_entries {
-                break;
-            }
+        let mut cursors = self.cursors.lock().unwrap_or_else(PoisonError::into_inner);
+        let window = Self::window(entries, cursors.attachments.as_ref(), max_entries);
+        if let Some(last) = window.last() {
+            cursors.attachments = Some(last.clone());
+        }
+        drop(cursors);
+        for name in window {
             report.inspected += 1;
             let Ok(text) = name.to_str() else {
                 continue;
@@ -289,10 +329,9 @@ impl BlobStore {
                 || self.is_attachment_active(text)
             {
                 if let Ok(dir) = fsat::open_dir_at(parent.as_fd(), &name) {
-                    self.prune_leftover_temps_in_dir(dir.as_fd(), max_entries, report);
+                    self.prune_leftover_temps_in_dir(dir.as_fd(), report);
                 }
-            } else if !self.is_attachment_active(text) && remove_tree(parent.as_fd(), &name).is_ok()
-            {
+            } else if remove_tree(parent.as_fd(), &name).is_ok() {
                 report.removed_attachments += 1;
             }
         }
@@ -313,10 +352,13 @@ impl BlobStore {
             Ok(entries) => entries,
             Err(e) => return Err(map_io(e, "explainers")),
         };
-        for name in entries {
-            if report.inspected >= max_entries {
-                break;
-            }
+        let mut cursors = self.cursors.lock().unwrap_or_else(PoisonError::into_inner);
+        let window = Self::window(entries, cursors.explainers.as_ref(), max_entries);
+        if let Some(last) = window.last() {
+            cursors.explainers = Some(last.clone());
+        }
+        drop(cursors);
+        for name in window {
             report.inspected += 1;
             let Ok(text) = name.to_str() else {
                 continue;
@@ -333,27 +375,18 @@ impl BlobStore {
             let _guard = self.swap.read().unwrap_or_else(PoisonError::into_inner);
             if fsat::kind_at(parent.as_fd(), &name).ok() == Some(Kind::Dir) {
                 if let Ok(dir) = fsat::open_dir_at(parent.as_fd(), &name) {
-                    self.prune_leftover_temps_in_dir(dir.as_fd(), max_entries, report);
+                    self.prune_leftover_temps_in_dir(dir.as_fd(), report);
                 }
             }
         }
         Ok(())
     }
 
-    fn prune_leftover_temps_in_dir(
-        &self,
-        dir: BorrowedFd<'_>,
-        max_entries: usize,
-        report: &mut PruneReport,
-    ) {
+    fn prune_leftover_temps_in_dir(&self, dir: BorrowedFd<'_>, report: &mut PruneReport) {
         let Ok(entries) = fsat::read_dir(dir) else {
             return;
         };
         for name in entries {
-            if report.inspected >= max_entries {
-                break;
-            }
-            report.inspected += 1;
             let Ok(text) = name.to_str() else {
                 continue;
             };
@@ -367,14 +400,16 @@ impl BlobStore {
     }
 
     fn is_staging_active(&self, name: &str) -> bool {
-        self.active_staging
+        self.active
+            .staging
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .contains_key(name)
     }
 
     fn is_attachment_active(&self, id: &str) -> bool {
-        self.active_attachments
+        self.active
+            .attachments
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .contains_key(id)
@@ -392,7 +427,10 @@ impl BlobStore {
 
     /// Permanently removes an attachment from both active storage and trash.
     pub fn purge_attachment(&self, attachment_id: &str) -> Result<(), ContentError> {
-        self.purge_entry(&[&["attachments"], &["trash", "attachments"]], attachment_id)
+        self.purge_entry(
+            &[&["attachments"], &["trash", "attachments"]],
+            attachment_id,
+        )
     }
 
     pub fn write_attachment(
@@ -412,14 +450,14 @@ impl BlobStore {
         }
         self.ensure_free(size)?;
 
-        let _att_guard = ActiveKeyGuard::acquire(&self.active_attachments, attachment_id);
+        let _att_guard = ActiveKeyGuard::acquire(&self.active.attachments, attachment_id);
         let dir = self.descend(&["attachments", attachment_id], true)?;
         let target = fsat::cstring(filename)?;
         reject_symlink(dir.as_fd(), &target)?;
 
         let temp = temp_name(STAGING_PREFIX)?;
         let _temp_guard =
-            ActiveKeyGuard::acquire(&self.active_staging, temp.to_string_lossy().into_owned());
+            ActiveKeyGuard::acquire(&self.active.staging, temp.to_string_lossy().into_owned());
         let result = write_new(dir.as_fd(), &temp, bytes)
             .and_then(|()| fsat::rename_at(dir.as_fd(), &temp, &target))
             .map_err(|e| map_io(e, filename));
@@ -519,7 +557,12 @@ impl BlobStore {
         Ok(())
     }
 
-    fn read_blob(&self, parts: &[&str], label: &str, limit: u64) -> Result<StoredBlob, ContentError> {
+    fn read_blob(
+        &self,
+        parts: &[&str],
+        label: &str,
+        limit: u64,
+    ) -> Result<StoredBlob, ContentError> {
         let (file_name, dirs) = parts
             .split_last()
             .ok_or_else(|| ContentError::BadPath(label.into()))?;
@@ -568,7 +611,7 @@ impl BlobStore {
         let _guard = self.swap.write().unwrap_or_else(PoisonError::into_inner);
         let trash = temp_name(TRASH_PREFIX)?;
         let _trash_guard =
-            ActiveKeyGuard::acquire(&self.active_staging, trash.to_string_lossy().into_owned());
+            ActiveKeyGuard::acquire(&self.active.staging, trash.to_string_lossy().into_owned());
         let had_previous = match fsat::kind_at(parent, target) {
             Ok(Kind::Symlink) => {
                 return Err(ContentError::Forbidden("symlink in store".into()));

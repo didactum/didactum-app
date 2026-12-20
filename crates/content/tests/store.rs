@@ -108,7 +108,9 @@ fn symlinks_are_never_followed() {
         store.read_explainer_file("exp1", 1, "leak.txt").map(drop)
     ));
     assert!(forbidden(
-        store.read_explainer_file("exp1", 1, "dir/secret.txt").map(drop)
+        store
+            .read_explainer_file("exp1", 1, "dir/secret.txt")
+            .map(drop)
     ));
     assert!(forbidden(
         store.read_explainer_file("evil", 1, "secret.txt").map(drop)
@@ -242,7 +244,9 @@ fn prune_orphans_reclaims_unreferenced_attachments_and_temp_leftovers_bounded() 
     let tmp = tempfile::tempdir().unwrap();
     let store = open(&tmp);
     store.write_attachment("keep", "a.txt", b"keep").unwrap();
-    store.write_attachment("inflight", "b.txt", b"busy").unwrap();
+    store
+        .write_attachment("inflight", "b.txt", b"busy")
+        .unwrap();
     store.write_attachment("orphan1", "c.txt", b"gone").unwrap();
     store.write_attachment("orphan2", "d.txt", b"gone").unwrap();
     store
@@ -258,7 +262,7 @@ fn prune_orphans_reclaims_unreferenced_attachments_and_temp_leftovers_bounded() 
     let in_flight = HashSet::from(["inflight".to_string()]);
 
     let capped = store.prune_orphans(&referenced, &in_flight, 2).unwrap();
-    assert!(capped.inspected <= 2);
+    assert!(capped.inspected <= 4, "two buckets, two entries each");
 
     let full = store.prune_orphans(&referenced, &in_flight, 64).unwrap();
     assert!(full.removed_attachments + capped.removed_attachments >= 2);
@@ -305,18 +309,30 @@ fn trash_restore_and_purge_move_blobs_and_return_byte_identical() {
         store.read_attachment("att1", "notes.pdf"),
         Err(ContentError::NotFound(_))
     ));
-    assert!(tmp.path().join("store/trash/explainers/exp1/v1/index.html").exists());
-    assert!(tmp.path().join("store/trash/attachments/att1/notes.pdf").exists());
+    assert!(tmp
+        .path()
+        .join("store/trash/explainers/exp1/v1/index.html")
+        .exists());
+    assert!(tmp
+        .path()
+        .join("store/trash/attachments/att1/notes.pdf")
+        .exists());
 
     // Restore returns them byte-identical.
     store.restore_explainer("exp1").unwrap();
     store.restore_attachment("att1").unwrap();
     assert_eq!(
-        store.read_explainer_file("exp1", 1, "index.html").unwrap().bytes,
+        store
+            .read_explainer_file("exp1", 1, "index.html")
+            .unwrap()
+            .bytes,
         html
     );
     assert_eq!(
-        store.read_explainer_file("exp1", 1, "assets/data.bin").unwrap().bytes,
+        store
+            .read_explainer_file("exp1", 1, "assets/data.bin")
+            .unwrap()
+            .bytes,
         asset
     );
     assert_eq!(
@@ -331,4 +347,70 @@ fn trash_restore_and_purge_move_blobs_and_return_byte_identical() {
     store.purge_attachment("att1").unwrap();
     assert!(!tmp.path().join("store/trash/explainers/exp1").exists());
     assert!(!tmp.path().join("store/trash/attachments/att1").exists());
+}
+
+#[test]
+fn bounded_sweeps_converge_past_the_per_pass_budget() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = open(&tmp);
+    let root = tmp.path().join("store");
+    let mut referenced = HashSet::new();
+    for i in 0..300 {
+        let id = format!("ref{i:03}");
+        store.write_attachment(&id, "a.txt", id.as_bytes()).unwrap();
+        referenced.insert(id);
+    }
+    for i in 0..40 {
+        store
+            .write_attachment(&format!("zorph{i:02}"), "a.txt", b"x")
+            .unwrap();
+    }
+    store
+        .write_explainer_files("exp1", 1, &[file("index.html", "<p>ok</p>")])
+        .unwrap();
+    std::fs::create_dir_all(root.join("explainers/exp1/.tmp-crash")).unwrap();
+
+    let none = HashSet::new();
+    for _ in 0..8 {
+        let r = store.prune_orphans(&referenced, &none, 64).unwrap();
+        assert!(r.inspected <= 128);
+    }
+    for i in 0..40 {
+        assert!(
+            !root.join(format!("attachments/zorph{i:02}")).exists(),
+            "zorph{i:02}"
+        );
+    }
+    assert!(!root.join("explainers/exp1/.tmp-crash").exists());
+    for id in &referenced {
+        assert!(root.join(format!("attachments/{id}/a.txt")).exists());
+    }
+    assert!(root.join("explainers/exp1/v1/index.html").exists());
+}
+
+#[test]
+fn sweep_spares_staging_in_progress_even_through_another_handle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let writer = std::sync::Arc::new(open(&tmp));
+    let sweeper = open(&tmp); // fresh handle on the same root, as after a profile switch
+    let root = tmp.path().join("store");
+    let none = HashSet::new();
+    let files: Vec<_> = (0..120)
+        .map(|i| (format!("assets/f{i}.bin"), vec![7u8; 16 * 1024]))
+        .collect();
+    let w = writer.clone();
+    let t = std::thread::spawn(move || {
+        for v in 1..=15 {
+            w.write_explainer_files("exp1", v, &files)
+                .expect("write survives sweeps");
+        }
+    });
+    while !t.is_finished() {
+        sweeper.prune_orphans(&none, &none, 64).unwrap();
+    }
+    t.join().unwrap();
+    // Crash leftovers are still reclaimed once nothing is writing.
+    std::fs::create_dir_all(root.join("explainers/exp1/.tmp-crash")).unwrap();
+    sweeper.prune_orphans(&none, &none, 64).unwrap();
+    assert!(!root.join("explainers/exp1/.tmp-crash").exists());
 }
