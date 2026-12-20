@@ -769,7 +769,15 @@ export function adaptLiveStageOps(
         const rawSvg = typeof op.svg === 'string' ? op.svg.trim() : '';
         const svgKind = inferSvgKind(id, rawLabel, rawSvg);
         const label = humanizeVisualLabel(rawLabel, id, svgKind);
-        const altLabel = (rawLabel ?? '').trim() || (svgKind === 'math' ? 'Equation' : svgKind === 'diagram' ? 'Diagram' : svgKind === 'plot' ? 'Chart' : 'Graphic');
+        const altLabel =
+          label ||
+          (svgKind === 'math'
+            ? 'Mathematical equation'
+            : svgKind === 'diagram'
+              ? 'Diagram'
+              : svgKind === 'plot'
+                ? 'Chart'
+                : 'Vector graphic');
         const svgDataUri = rawSvg.startsWith('<svg')
           ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(rawSvg)}`
           : undefined;

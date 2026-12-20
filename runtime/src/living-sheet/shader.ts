@@ -370,19 +370,33 @@ export function renderScalarFieldRgba(
 
   const range = maxVal - minVal;
   const invRange = range > 1e-6 ? 1 / range : 0;
-  const contourLevels = 8;
+  const contourLevels = 7;
 
   for (let py = 0; py < h; py++) {
+    const pyUp = py > 0 ? py - 1 : py;
+    const pyDn = py + 1 < h ? py + 1 : py;
     for (let px = 0; px < w; px++) {
       const i = py * w + px;
       const v = grid[i];
-      // Normalize to [0, 1]; if field is constant, add subtle coordinate gradient so
-      // it never false-triggers blank frame while still visually indicating flat field.
+      // Normalize to [0, 1]; if field is constant, fall back cleanly to mid-tone.
       const norm = invRange > 0 ? (v - minVal) * invRange : 0.5;
-      // Smooth anti-aliased iso-contour sheen (zero jagged stair-steps).
-      const phase = (norm * contourLevels) % 1;
-      const edgeDist = Math.min(phase, 1 - phase);
-      const contourAlpha = edgeDist < 0.055 ? (1 - edgeDist / 0.055) * 0.48 : 0;
+      // Gradient-normalized screen-space anti-aliased iso-contours (continuous ribbons, zero speckle!).
+      let contourAlpha = 0;
+      if (invRange > 0) {
+        const pxL = px > 0 ? px - 1 : px;
+        const pxR = px + 1 < w ? px + 1 : px;
+        const ddx = (grid[py * w + pxR] - grid[py * w + pxL]) * invRange * contourLevels * 0.5;
+        const ddy = (grid[pyDn * w + px] - grid[pyUp * w + px]) * invRange * contourLevels * 0.5;
+        const gradPx = Math.hypot(ddx, ddy);
+        if (gradPx > 1e-4) {
+          const scaled = norm * contourLevels;
+          const distLevels = Math.abs(scaled - Math.round(scaled));
+          const distPx = distLevels / gradPx;
+          // Smooth ~1.1px ribbon with soft feathering
+          const edge = Math.max(0, 1 - distPx / 1.15);
+          contourAlpha = edge * edge * (3 - 2 * edge) * 0.34;
+        }
+      }
 
       // Scientific perceptually smooth palette (deep slate-blue -> teal -> sage -> warm amber).
       const r = Math.round(24 + norm * 212);

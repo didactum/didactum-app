@@ -83,8 +83,6 @@ function loadPlaywright() {
     'playwright',
     'playwright-core',
     ...npxCandidates.map((c) => c.candidate),
-    resolve(ROOT, '..', 'api-research', 'node_modules', 'playwright'),
-    resolve(ROOT, '..', 'embryx-v2', 'node_modules', 'playwright'),
   ].filter(Boolean);
 
   for (const candidate of candidates) {
@@ -517,6 +515,15 @@ async function inspectLivingSheet(page, label, { expectAnimated = false, expectT
       canvasMetrics.push({ id, width: Math.round(rect.width), height: Math.round(rect.height), meanLum, variance, nonDarkPct, sampleErr });
       if (variance >= 0 && (variance < 25 || (meanLum < 38 && nonDarkPct < 15))) {
         issues.push(`Black/flat canvas "${id}": meanLum=${meanLum}, variance=${variance}, nonDark=${nonDarkPct}%`);
+      }
+      if (rect.width > 0 && rect.height > 0 && c.width > 0 && c.height > 0) {
+        const displayAspect = rect.width / rect.height;
+        const bufferAspect = c.width / c.height;
+        if (Math.abs(displayAspect - bufferAspect) / bufferAspect > 0.08) {
+          issues.push(
+            `Stretched canvas "${id}": display ${Math.round(rect.width)}x${Math.round(rect.height)} (${displayAspect.toFixed(2)}) != buffer ${c.width}x${c.height} (${bufferAspect.toFixed(2)})`,
+          );
+        }
       }
     }
 

@@ -7,6 +7,7 @@ import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AudioMasterClock } from '../../runtime/src/living-sheet/audio_clock.ts';
+import { FieldShaderRenderer } from '../../runtime/src/living-sheet/shader.ts';
 import { LivingSheet, type LivingSheetProps } from '../src/components/LivingSheet';
 
 let root: HTMLDivElement;
@@ -249,5 +250,67 @@ describe('<LivingSheet /> unified canvas UI', () => {
       }
     }
     expect(undefinedVars).toEqual([]);
+  });
+
+  it('preserves slider params and accumulated animation time across pause/resume, and honors narrated scrub when paused', async () => {
+    const renderSpy = vi.spyOn(FieldShaderRenderer.prototype, 'renderFrame');
+    const destroySpy = vi.spyOn(FieldShaderRenderer.prototype, 'destroy');
+    const handleSpy = vi.spyOn(FieldShaderRenderer.prototype, 'onHandleChange');
+
+    // 1. Static-canvas live field: pausing/resuming NEVER destroys the renderer or discards slider params!
+    const el = await mountSheet({
+      sheetId: 'sheet-pause-state',
+      title: 'Live Wave',
+      hasTimeline: false,
+      fields: [{ id: 'wave', expr: 'sin(k*x - t)', params: { k: 6 } }],
+      controlOps: [
+        { op: 'control', spec: { id: 'k', kind: 'handle', label: 'Wave number k', param: 'k', min: 1, max: 12, value: 6, step: 1 } },
+      ],
+    });
+    const slider = el.querySelector<HTMLInputElement>('[data-control-id="k"] input[type="range"]')!;
+    await act(async () => {
+      slider.value = '9';
+      slider.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(handleSpy).toHaveBeenCalledWith('k', 9);
+
+    const destroysBeforePause = destroySpy.mock.calls.length;
+    const pauseBtn = el.querySelector<HTMLButtonElement>('button[data-action="play-pause"]')!;
+    expect(pauseBtn.getAttribute('aria-label')).toBe('Pause motion');
+    await act(async () => {
+      pauseBtn.click();
+    });
+    expect(pauseBtn.getAttribute('aria-label')).toBe('Play motion');
+    // Pausing MUST NOT destroy & recreate the shader renderer (which would wipe `k=9` back to `6`)!
+    expect(destroySpy.mock.calls.length).toBe(destroysBeforePause);
+
+    await act(async () => {
+      pauseBtn.click();
+    });
+    expect(pauseBtn.getAttribute('aria-label')).toBe('Pause motion');
+    expect(destroySpy.mock.calls.length).toBe(destroysBeforePause);
+
+    // 2. Narrated sheet (`hasTimeline=true`): scrubbing while paused stays pinned to scrubbed time!
+    renderSpy.mockClear();
+    const narrated = await mountSheet({
+      sheetId: 'sheet-narrated-scrub',
+      title: 'Narrated Beats',
+      hasTimeline: true,
+      durationMs: 12000,
+      maxBeat: 4,
+      fields: [{ id: 'beat-wave', expr: 'sin(x - t)' }],
+    });
+    const scrubber = narrated.querySelector<HTMLInputElement>('input.ls-timeline-scrubber')!;
+    await act(async () => {
+      scrubber.value = '6000';
+      scrubber.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(renderSpy).toHaveBeenCalledWith(6.75);
+    const callsAfterScrub = renderSpy.mock.calls.length;
+    await new Promise((r) => setTimeout(r, 80));
+    // Must remain pinned at scrubbed frame while paused (zero background rAF overwrite!).
+    expect(renderSpy.mock.calls.length).toBe(callsAfterScrub);
+
+    vi.restoreAllMocks();
   });
 });

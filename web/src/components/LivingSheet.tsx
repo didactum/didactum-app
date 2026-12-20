@@ -293,7 +293,8 @@ export function LivingSheet(props: LivingSheetProps) {
   const [dagState, setDagState] = useState<ForkDagState>(() => timelineFork.dag);
   const [internalExpanded, setInternalExpanded] = useState(Boolean(controlledExpanded));
   const [muted, setMuted] = useState(Boolean(initialMuted));
-  const [motionPaused, setMotionPaused] = useState(false);
+  const [motionPaused, setMotionPaused] = useState(() => prefersReducedMotion());
+  const motionTimeRef = useRef<number>(0.75);
   const [inkMode, setInkMode] = useState(false);
   const [inkStrokes, setInkStrokes] = useState<InkStroke[]>([]);
   const [liveAnnouncement, setLiveAnnouncement] = useState('');
@@ -433,9 +434,12 @@ export function LivingSheet(props: LivingSheetProps) {
   useEffect(() => {
     return controlSurface.onChange((ev) => {
       if (typeof ev.value === 'number') {
+        const currentTimeSec = showTimeline
+          ? timelineFork.timeline.timelineMs / 1000 + 0.75
+          : motionTimeRef.current;
         for (const renderer of fieldRenderersRef.current.values()) {
           if (renderer.onHandleChange(ev.controlId, ev.value) || renderer.onHandleChange(ev.param, ev.value)) {
-            renderer.renderFrame(timelineFork.timeline.timelineMs / 1000 + 0.75);
+            renderer.renderFrame(currentTimeSec);
           }
         }
       }
@@ -453,7 +457,7 @@ export function LivingSheet(props: LivingSheetProps) {
       }
       onControlChange?.(ev);
     });
-  }, [controlSurface, authoring, timelineFork, onControlChange]);
+  }, [controlSurface, authoring, timelineFork, showTimeline, onControlChange]);
 
   // Apply incoming controlOps safely via ControlSurface and mount DOM widgets (zero innerHTML).
   useEffect(() => {
@@ -472,59 +476,71 @@ export function LivingSheet(props: LivingSheetProps) {
     }
   }, [controlOps, controlSurface]);
 
-  // Initialize, render, and animate live shader fields (zero black screens!).
+  // 1. Field renderer lifecycle: stays alive across pause/resume so slider-bound params & time NEVER reset!
   useEffect(() => {
     let cancelled = false;
-    let rafId: number | null = null;
     const active = new Map<string, FieldShaderRenderer>();
-    const startWallMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    const reduced = prefersReducedMotion();
+    const initialSec = showTimeline ? timelineFork.timeline.timelineMs / 1000 + 0.75 : motionTimeRef.current;
 
-    const initPromises: Promise<void>[] = [];
     for (const spec of fields) {
       const canvas = fieldCanvasRefs.current.get(spec.id);
       if (!canvas) continue;
       const renderer = new FieldShaderRenderer(canvas, spec);
       active.set(spec.id, renderer);
-      initPromises.push(
-        renderer.init().then(() => {
-          if (!cancelled) {
-            renderer.renderFrame(timelineFork.timeline.timelineMs / 1000 + 0.75);
-          }
-        }),
-      );
+      void renderer.init().then(() => {
+        if (!cancelled) {
+          renderer.renderFrame(initialSec);
+        }
+      });
     }
     fieldRenderersRef.current = active;
 
-    if (!reduced && !motionPaused && active.size > 0 && typeof requestAnimationFrame === 'function') {
-      void Promise.all(initPromises).then(() => {
-        if (cancelled) return;
-        let lastDrawMs = 0;
-        const tick = (nowMs: number) => {
-          if (cancelled) return;
-          // ~30fps cap keeps scalar-field contour evaluation silky-smooth with minimal CPU.
-          if (nowMs - lastDrawMs >= 33) {
-            lastDrawMs = nowMs;
-            const elapsedSec = (nowMs - startWallMs) / 1000 + 0.75;
-            for (const r of active.values()) {
-              r.renderFrame(elapsedSec);
-            }
-          }
-          rafId = requestAnimationFrame(tick);
-        };
-        rafId = requestAnimationFrame(tick);
-      });
+    return () => {
+      cancelled = true;
+      for (const r of active.values()) r.destroy();
+      fieldRenderersRef.current.clear();
+    };
+  }, [fields, timelineFork, showTimeline]);
+
+  // 2. Animation loop: decoupled from renderer lifecycle so pause freezes in-place, and on narrated
+  //    sheets (`showTimeline`), the timeline strictly drives `t` (scrubbing when paused sticks!).
+  useEffect(() => {
+    const shouldAnimate = showTimeline ? timelineState.playing : !motionPaused;
+    if (!shouldAnimate || fields.length === 0 || typeof requestAnimationFrame !== 'function') {
+      return;
     }
+
+    let cancelled = false;
+    let rafId: number | null = null;
+    const startWallMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const baseSec = showTimeline
+      ? timelineFork.timeline.timelineMs / 1000 + 0.75
+      : motionTimeRef.current;
+    let lastDrawMs = 0;
+
+    const tick = (nowMs: number) => {
+      if (cancelled) return;
+      if (nowMs - lastDrawMs >= 33) {
+        lastDrawMs = nowMs;
+        const nextSec = baseSec + (nowMs - startWallMs) / 1000;
+        if (!showTimeline) {
+          motionTimeRef.current = nextSec;
+        }
+        for (const r of fieldRenderersRef.current.values()) {
+          r.renderFrame(nextSec);
+        }
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
 
     return () => {
       cancelled = true;
       if (rafId !== null && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(rafId);
       }
-      for (const r of active.values()) r.destroy();
-      fieldRenderersRef.current.clear();
     };
-  }, [fields, timelineFork, motionPaused]);
+  }, [fields, showTimeline, motionPaused, timelineState.playing, timelineFork]);
 
   const setExpandedState = useCallback(
     (next: boolean) => {
@@ -893,8 +909,8 @@ export function LivingSheet(props: LivingSheetProps) {
                   <div class="ls-field-canvas-wrap">
                     <canvas
                       class="ls-field-canvas"
-                      width={isHeroField ? 480 : 400}
-                      height={isHeroField ? 270 : 210}
+                      width={isHeroField ? 480 : 416}
+                      height={isHeroField ? 270 : 234}
                       ref={(el) => {
                         if (el) fieldCanvasRefs.current.set(field.id, el);
                         else fieldCanvasRefs.current.delete(field.id);

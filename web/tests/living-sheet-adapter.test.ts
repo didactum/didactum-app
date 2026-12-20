@@ -189,13 +189,12 @@ describe('adaptLiveStageOps', () => {
     expect(res.fields.map((f) => f.id)).toEqual(['wave.field']);
     // Static sheet without cues/maxBeat has hasTimeline=false.
     expect(res.hasTimeline).toBe(false);
-    // Raw developer/LaTeX labels are stripped from visible captions while preserving altLabel & svgKind.
-    expect(res.liveOps[0]).toMatchObject({ id: 'math.eq1', label: '', svgKind: 'math' });
-    expect(res.liveOps[0].altLabel).toContain('\\frac');
-    expect(res.liveOps[1]).toMatchObject({ id: 'mermaid.diagram', label: '', svgKind: 'diagram' });
-    expect(res.liveOps[2]).toMatchObject({ id: 'svg.graphic', label: '', svgKind: 'svg' });
+    // Raw developer/LaTeX labels are stripped from visible captions and replaced with clean accessible alt text.
+    expect(res.liveOps[0]).toMatchObject({ id: 'math.eq1', label: '', altLabel: 'Mathematical equation', svgKind: 'math' });
+    expect(res.liveOps[1]).toMatchObject({ id: 'mermaid.diagram', label: '', altLabel: 'Diagram', svgKind: 'diagram' });
+    expect(res.liveOps[2]).toMatchObject({ id: 'svg.graphic', label: '', altLabel: 'Vector graphic', svgKind: 'svg' });
     // Real human-readable headings stay intact.
-    expect(res.liveOps[3]).toMatchObject({ id: 'math.named', label: 'Quadratic Formula', svgKind: 'math' });
+    expect(res.liveOps[3]).toMatchObject({ id: 'math.named', label: 'Quadratic Formula', altLabel: 'Quadratic Formula', svgKind: 'math' });
   });
 });
 

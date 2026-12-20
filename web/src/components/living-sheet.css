@@ -304,24 +304,22 @@
 
 .ls-field-canvas-wrap {
   position: relative;
-  width: 100%;
+  width: min(100%, 640px);
+  margin-inline: auto;
+}
+
+.ls-field-figure.is-hero .ls-field-canvas-wrap {
+  width: min(100%, 840px);
 }
 
 .ls-field-canvas {
   display: block;
   width: 100%;
   aspect-ratio: 16 / 9;
-  min-height: 180px;
-  max-height: 340px;
   height: auto;
   border-radius: var(--radius-card);
   border: 1px solid var(--line);
   background: var(--panel);
-}
-
-.ls-field-figure.is-hero .ls-field-canvas {
-  min-height: 260px;
-  max-height: 480px;
 }
 
 .ls-field-motion-btn {
