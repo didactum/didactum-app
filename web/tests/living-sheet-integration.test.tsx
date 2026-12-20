@@ -360,6 +360,9 @@ describe('<App /> LivingSheet coexistence & stage-pulse subscription', () => {
     await act(async () => {
       render(<App />, root);
     });
+    await vi.waitFor(() => {
+      expect(subscribedHandlers.current.length).toBeGreaterThan(0);
+    });
     await flush();
 
     await act(async () => {
@@ -376,7 +379,9 @@ describe('<App /> LivingSheet coexistence & stage-pulse subscription', () => {
         });
       }
     });
-    await flush();
+    await vi.waitFor(() => {
+      expect(root.querySelector('img.ls-op-svg')).not.toBeNull();
+    });
 
     const img = root.querySelector<HTMLImageElement>('img.ls-op-svg');
     expect(img).not.toBeNull();
