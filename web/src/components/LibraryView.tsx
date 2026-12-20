@@ -2,7 +2,7 @@ import { useEffect, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
 import { type MessageKey, t, tn } from '../i18n';
 import { coverageKey, useSyllabusCoverage } from '../lib/coverage';
-import { downloadText } from '../lib/files';
+import { downloadBase64, downloadText } from '../lib/files';
 import {
   examCountdownText,
   isFading,
@@ -108,6 +108,7 @@ function Card({
   onOpen,
   onReview,
   onTogglePin,
+  onExportDeck,
   fading,
 }: {
   fading: boolean;
@@ -119,6 +120,7 @@ function Card({
   onOpen: (id: string) => void;
   onReview: (explainerId: string) => void;
   onTogglePin: (item: ExplainerSummary) => void;
+  onExportDeck: (explainerId: string, format: 'apkg' | 'tsv') => void;
 }) {
   return (
     <li>
@@ -190,6 +192,34 @@ function Card({
                       {t('nav.cardsDue', { cards: tn('count.card', companion.dueCards) })}
                     </button>
                   )}
+                  {deck && (
+                    <>
+                      <button
+                        type="button"
+                        class="button ghost small"
+                        aria-label={`${t('deck.exportApkg')}: ${companion.title}`}
+                        title={t('deck.exportApkg')}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onExportDeck(companion.id, 'apkg');
+                        }}
+                      >
+                        .apkg
+                      </button>
+                      <button
+                        type="button"
+                        class="button ghost small"
+                        aria-label={`${t('deck.exportTsv')}: ${companion.title}`}
+                        title={t('deck.exportTsv')}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onExportDeck(companion.id, 'tsv');
+                        }}
+                      >
+                        .tsv
+                      </button>
+                    </>
+                  )}
                 </li>
               );
             })}
@@ -207,6 +237,34 @@ function Card({
             >
               {t('nav.cardsDue', { cards: tn('count.card', item.dueCards) })}
             </button>
+          )}
+          {item.kind === 'flashcards' && (
+            <>
+              <button
+                type="button"
+                class="button ghost small"
+                aria-label={`${t('deck.exportApkg')}: ${item.title}`}
+                title={t('deck.exportApkg')}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onExportDeck(item.id, 'apkg');
+                }}
+              >
+                .apkg
+              </button>
+              <button
+                type="button"
+                class="button ghost small"
+                aria-label={`${t('deck.exportTsv')}: ${item.title}`}
+                title={t('deck.exportTsv')}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onExportDeck(item.id, 'tsv');
+                }}
+              >
+                .tsv
+              </button>
+            </>
           )}
           <span class="card-meta">
             {showKind && `${kindLabel(item.kind)} · `}
@@ -699,6 +757,20 @@ export function LibraryView(props: {
     }
   };
 
+  const exportDeck = async (explainerId: string, format: 'apkg' | 'tsv') => {
+    try {
+      const { filename, mimeType, dataBase64 } = await call<{
+        filename: string;
+        mimeType: string;
+        dataBase64: string;
+      }>('export_flashcard_deck', { explainerId, format });
+      downloadBase64(filename, dataBase64, mimeType);
+      notify(t('stage.exported', { file: filename }));
+    } catch (reason) {
+      notify(errorText(reason), 'bad');
+    }
+  };
+
   const buildCheatsheet = async () => {
     if (buildingCheatsheet || (!subject && !topic)) return;
     setBuildingCheatsheet(true);
@@ -1094,6 +1166,7 @@ export function LibraryView(props: {
                   onOpen={props.onOpen}
                   onReview={(explainerId) => props.onReview({ explainerId })}
                   onTogglePin={(it) => void togglePin(it)}
+                  onExportDeck={(id, fmt) => void exportDeck(id, fmt)}
                 />
               ))}
             </ul>

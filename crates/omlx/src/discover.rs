@@ -94,6 +94,108 @@ pub async fn discover_running_omlx() -> Option<DiscoveredServer> {
     probe_candidates(&candidates).await
 }
 
+/// Which local inference engine answered a probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalEngineKind {
+    Ollama,
+    LmStudio,
+    /// llama.cpp `llama-server` or MLX-LM (`mlx_lm.server`): both default to 8080.
+    LlamaCpp,
+}
+
+impl LocalEngineKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ollama => "Ollama",
+            Self::LmStudio => "LM Studio",
+            Self::LlamaCpp => "llama.cpp / MLX-LM",
+        }
+    }
+}
+
+/// A non-oMLX OpenAI-compatible server found on this Mac, with the models it serves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalEngine {
+    pub kind: LocalEngineKind,
+    pub base_url: String,
+    pub models: Vec<String>,
+}
+
+/// Loopback ports of the engines Didactum can use besides oMLX.
+pub const LOCAL_ENGINE_PORTS: [(LocalEngineKind, u16); 3] = [
+    (LocalEngineKind::Ollama, 11434),
+    (LocalEngineKind::LmStudio, 1234),
+    (LocalEngineKind::LlamaCpp, 8080),
+];
+
+/// Model ids from an OpenAI `/v1/models` list, or `None` when the body is not one.
+pub fn parse_openai_model_ids(body: &Value) -> Option<Vec<String>> {
+    let data = body.get("data")?.as_array()?;
+    if !is_openai_models_list(body) {
+        return None;
+    }
+    Some(
+        data.iter()
+            .filter_map(|m| m.get("id").and_then(Value::as_str))
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+/// Ask `base_url` for `/v1/models`. `Some(ids)` only when it answers like an OpenAI server.
+pub async fn probe_openai_models(base_url: &str, api_key: Option<&str>) -> Option<Vec<String>> {
+    let server = Server {
+        base_url: normalize_base_url(base_url),
+        api_key: api_key.map(str::to_string).filter(|k| !k.is_empty()),
+    };
+    match server
+        .call_within(Method::GET, "/v1/models", None, PROBE_TIMEOUT)
+        .await
+    {
+        Ok((200, body)) => parse_openai_model_ids(&body),
+        _ => None,
+    }
+}
+
+/// Probe loopback `ports` for Ollama, LM Studio and llama.cpp / MLX-LM servers.
+pub async fn probe_local_engines(ports: &[(LocalEngineKind, u16)]) -> Vec<LocalEngine> {
+    let mut found = Vec::new();
+    for &(kind, port) in ports {
+        let base_url = format!("http://127.0.0.1:{port}");
+        if let Some(models) = probe_openai_models(&base_url, None).await {
+            found.push(LocalEngine { kind, base_url, models });
+        }
+    }
+    found
+}
+
+/// Running Ollama / LM Studio / llama.cpp / MLX-LM servers on this Mac.
+/// Honors `DIDACTUM_DISABLE_AUTODISCOVER=1`.
+pub async fn discover_local_engines() -> Vec<LocalEngine> {
+    if autodiscover_disabled() {
+        return Vec::new();
+    }
+    probe_local_engines(&LOCAL_ENGINE_PORTS).await
+}
+
+/// Whether `url` points at this machine. Strict Offline Mode allows nothing else.
+pub fn is_loopback_url(url: &str) -> bool {
+    let rest = url.trim().split("://").nth(1).unwrap_or("");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or("");
+    let host = if let Some(v6) = authority.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let host = host.to_ascii_lowercase();
+    host == "localhost"
+        || host == "::1"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 /// Probe every candidate at once under one [`PROBE_TIMEOUT`], returning the first in
 /// priority (list) order that proves itself to be an oMLX / OpenAI-compatible model server.
 pub async fn probe_candidates(candidates: &[DiscoveryCandidate]) -> Option<DiscoveredServer> {
@@ -510,6 +612,46 @@ mod tests {
         .await
         .expect("generic ok + OpenAI /v1/models list must match");
         assert_eq!(fallback.source, "openai-fallback");
+    }
+
+    #[tokio::test]
+    async fn discovers_fake_ollama_and_lm_studio_on_loopback_and_skips_non_openai() {
+        let models = r#"{"object":"list","data":[{"id":"llama3.2:3b"},{"id":"qwen3:8b"}]}"#;
+        let ollama = spawn_one_shot_http(vec![("/v1/models", 200, models)]).await;
+        let lms = spawn_one_shot_http(vec![(
+            "/v1/models",
+            200,
+            r#"{"object":"list","data":[{"id":"gemma-4-12b"}]}"#,
+        )])
+        .await;
+        let other = spawn_one_shot_http(vec![("/v1/models", 200, r#"{"hello":"world"}"#)]).await;
+        let found = probe_local_engines(&[
+            (LocalEngineKind::Ollama, ollama),
+            (LocalEngineKind::LmStudio, lms),
+            (LocalEngineKind::LlamaCpp, other),
+        ])
+        .await;
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found[0].kind, LocalEngineKind::Ollama);
+        assert_eq!(found[0].models, ["llama3.2:3b", "qwen3:8b"]);
+        assert_eq!(found[1].kind, LocalEngineKind::LmStudio);
+        assert_eq!(found[1].base_url, format!("http://127.0.0.1:{lms}"));
+    }
+
+    #[test]
+    fn loopback_check_blocks_lan_hosts_and_userinfo_tricks() {
+        for ok in ["http://127.0.0.1:11434", "http://localhost:1234/v1", "http://[::1]:8080", "http://127.5.5.5"] {
+            assert!(is_loopback_url(ok), "{ok}");
+        }
+        for bad in [
+            "http://192.0.2.20:1234",
+            "https://llm.example.com/v1",
+            "http://localhost@evil.example:80",
+            "http://127.0.0.1.evil.example",
+            "not a url",
+        ] {
+            assert!(!is_loopback_url(bad), "{bad}");
+        }
     }
 
     #[tokio::test]

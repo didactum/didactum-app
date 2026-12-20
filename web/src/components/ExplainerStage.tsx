@@ -4,7 +4,7 @@ import { createExplainerHost, type DeckState, type ExplainerHost, type Shortcut,
 import { useVoiceInput } from '../hooks/useVoiceInput';
 import { t, tn, useLocale } from '../i18n';
 import { learnerError } from '../lib/format';
-import { downloadText } from '../lib/files';
+import { downloadBase64, downloadText } from '../lib/files';
 import { speakText, stopSpeech } from '../lib/speech';
 import { setStageFocus } from '../lib/stageFocus';
 import { reportExplainer } from '../lib/telemetry';
@@ -741,6 +741,21 @@ export function ExplainerStage(props: ExplainerStageProps) {
     }
   };
 
+  const exportDeck = async (format: 'apkg' | 'tsv') => {
+    if (!detail) return;
+    try {
+      const { filename, mimeType, dataBase64 } = await call<{
+        filename: string;
+        mimeType: string;
+        dataBase64: string;
+      }>('export_flashcard_deck', { explainerId: detail.id, format });
+      downloadBase64(filename, dataBase64, mimeType);
+      notify(t('stage.exported', { file: filename }));
+    } catch (reason) {
+      notify(errorText(reason), 'bad');
+    }
+  };
+
   const printLesson = () => {
     if (host.current?.print()) return;
     try {
@@ -1074,6 +1089,36 @@ export function ExplainerStage(props: ExplainerStageProps) {
                         <Icon name="download" size={14} />
                         <span>{t('stage.export')}</span>
                       </button>
+                      {(detail.kind === 'flashcards' || detail.flashcards.length > 0) && (
+                        <>
+                          <button
+                            type="button"
+                            class="lesson-menu-item"
+                            aria-label={t('deck.exportApkg')}
+                            title={t('deck.exportApkg')}
+                            onClick={() => {
+                              closeMenu();
+                              void exportDeck('apkg');
+                            }}
+                          >
+                            <Icon name="download" size={14} />
+                            <span>{t('deck.exportApkg')}</span>
+                          </button>
+                          <button
+                            type="button"
+                            class="lesson-menu-item"
+                            aria-label={t('deck.exportTsv')}
+                            title={t('deck.exportTsv')}
+                            onClick={() => {
+                              closeMenu();
+                              void exportDeck('tsv');
+                            }}
+                          >
+                            <Icon name="download" size={14} />
+                            <span>{t('deck.exportTsv')}</span>
+                          </button>
+                        </>
+                      )}
                       <button
                         type="button"
                         class="lesson-menu-item lesson-print"

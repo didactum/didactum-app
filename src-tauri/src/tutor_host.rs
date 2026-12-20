@@ -487,7 +487,7 @@ impl TutorHost for AppTutorHost {
     }
 
     fn record_guard(&self, event: GuardBlockEvent) {
-        self.state.telemetry.record_guard(&self.model, event);
+        self.state.telemetry.enqueue_guard(&self.model, event);
     }
 
     fn list_library_outline(&self) -> BoxFuture<'_, Result<LibraryOutline, TutorError>> {

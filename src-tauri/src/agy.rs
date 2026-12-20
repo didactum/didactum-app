@@ -35,6 +35,7 @@ use crate::cli_sandbox::{
 
 pub const PROVIDER_OMLX: &str = "omlx";
 pub const PROVIDER_AGY: &str = "agy";
+pub const PROVIDER_CUSTOM: &str = "custom";
 
 pub const ENV_AGY_BIN: &str = "DIDACTUM_AGY_BIN";
 pub const ENV_NO_SEATBELT: &str = "DIDACTUM_AGY_NO_SEATBELT";
