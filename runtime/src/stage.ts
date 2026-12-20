@@ -1477,7 +1477,13 @@ export class DidactumStage extends BASE_ELEMENT {
     // Watch for the embedded JSON script via microtask + MutationObserver + DOMContentLoaded!
     if (this._log.length === 0) {
       if (typeof queueMicrotask === 'function') {
-        queueMicrotask(() => this._hydrateEmbeddedScript());
+        queueMicrotask(() => {
+          this._hydrateEmbeddedScript();
+          if (this._log.length > 0 || (typeof document !== 'undefined' && document.readyState !== 'loading')) {
+            this._hydrateObserver?.disconnect();
+            this._hydrateObserver = null;
+          }
+        });
       }
       if (typeof MutationObserver !== 'undefined' && !this._hydrateObserver) {
         this._hydrateObserver = new MutationObserver(() => {

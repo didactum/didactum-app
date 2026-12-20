@@ -2622,32 +2622,37 @@ fn emit_stage_delta(
     }
 }
 
+/// Strips only inline `[phrase]{anchor}` timing markers while preserving ordinary brackets like `[0, 1]`.
+fn strip_stage_say_markers(text: &str) -> String {
+    let mut clean = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            if let Some(rel_close) = text[i + 1..].find(']') {
+                let phrase_end = i + 1 + rel_close;
+                let phrase = &text[i + 1..phrase_end];
+                if !phrase.contains('[') && text[phrase_end + 1..].starts_with('{') {
+                    if let Some(rel_brace) = text[phrase_end + 2..].find('}') {
+                        clean.push_str(phrase);
+                        i = phrase_end + 2 + rel_brace + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        clean.push(ch);
+        i += ch.len_utf8();
+    }
+    clean
+}
+
 fn stage_session_summary(session: &stage::Session, title: &str) -> String {
     let mut parts: Vec<String> = Vec::new();
     for (_, op) in session.scene() {
         let candidate = match op {
-            stage::Op::Say { text, .. } => {
-                // Strip only inline `[phrase]{anchor}` timing markers; preserve ordinary brackets like `[0, 1]`.
-                let mut clean = String::with_capacity(text.len());
-                let bytes = text.as_bytes();
-                let mut i = 0;
-                while i < bytes.len() {
-                    if bytes[i] == b'[' {
-                        if let Some(rel_close) = text[i + 1..].find("]{") {
-                            let phrase_end = i + 1 + rel_close;
-                            if let Some(rel_brace) = text[phrase_end + 2..].find('}') {
-                                clean.push_str(&text[i + 1..phrase_end]);
-                                i = phrase_end + 2 + rel_brace + 1;
-                                continue;
-                            }
-                        }
-                    }
-                    let ch = text[i..].chars().next().unwrap();
-                    clean.push(ch);
-                    i += ch.len_utf8();
-                }
-                clean
-            }
+            stage::Op::Say { text, .. } => strip_stage_say_markers(text),
             stage::Op::Text { text, .. } => text.clone(),
             stage::Op::Put { label, .. } => label.clone(),
             _ => continue,
@@ -4320,6 +4325,22 @@ mark s2 lie why:\"bad\"";
         let unit_errs = verify_stage_truth(broken_unit);
         assert!(!unit_errs.is_empty(), "kg*m/s != N must be refuted");
         assert_eq!(unit_errs[0].line, 2);
+    }
+
+    #[test]
+    fn strip_stage_say_markers_preserves_plain_brackets_alongside_anchor_markers() {
+        assert_eq!(
+            strip_stage_say_markers("On [0, 1] the [slope]{s1} rises"),
+            "On [0, 1] the slope rises"
+        );
+        assert_eq!(
+            strip_stage_say_markers("[a [b]{x}] stays clean"),
+            "[a b] stays clean"
+        );
+        assert_eq!(
+            strip_stage_say_markers("Plain [interval] with no markers"),
+            "Plain [interval] with no markers"
+        );
     }
 
 }

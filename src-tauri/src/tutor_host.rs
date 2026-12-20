@@ -2028,8 +2028,8 @@ mod tests {
     #[test]
     fn infer_stage_category_refuses_thin_evidence_ties_and_substring_false_positives() {
         let syl = standard();
-        // Single common word with no syllabus stays Unfiled rather than misfiling.
-        let thin = infer_stage_category("Weekly market note", "A short personal reminder", None, &[]);
+        // Single common keyword hit ("wave" -> 1 hit < 2) with no syllabus stays Unfiled rather than misfiling.
+        let thin = infer_stage_category("Wave goodbye", "A short personal reminder", None, &[]);
         assert_eq!(thin.subject, None);
 
         // Exact 2-vs-2 tie between two domains stays Unfiled instead of picking by table order.
