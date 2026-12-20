@@ -1042,6 +1042,22 @@ function Studio(props: StudioProps) {
     [closeExplainer],
   );
 
+  const jumpToImportedDeck = useCallback(
+    (detail: ExplainerDetail) => {
+      reloadLibraryNow();
+      if (detail.dueCards > 0) {
+        startReview({ explainerId: detail.id });
+      } else {
+        applyFilter({
+          view: 'flashcards',
+          subjectId: detail.subjectId ?? undefined,
+          topicId: detail.topicId ?? undefined,
+        });
+      }
+    },
+    [applyFilter, reloadLibraryNow, startReview],
+  );
+
   /**
    * Opens a past chat on the lesson it was about, so the composer's "Asking about" line is the
    * truth and the next message does not quietly re-point the chat. A lesson that is gone is skipped.
@@ -1451,6 +1467,7 @@ function Studio(props: StudioProps) {
               offlineLessons={offlineLessons}
               phoneAttachAllowed={!(locked && !allowAirdrop)}
               phoneDropCloseSeq={phoneDropCloseSeq}
+              onImportedDeck={jumpToImportedDeck}
             />
             <div
               class="splitter"
@@ -1685,6 +1702,11 @@ function Studio(props: StudioProps) {
         arrivals={arrivals}
         streaming={turnActive(chat.turn)}
         ingest={(arrival) => chat.ingestAirDrop(arrival.path)}
+        onImportDeck={async (arrival) => {
+          const detail = await call<ExplainerDetail>('import_flashcard_deck', { path: arrival.path });
+          notify(t('deck.imported', { title: detail.title, cards: tn('count.card', detail.flashcards.length) }));
+          jumpToImportedDeck(detail);
+        }}
         study={(records) => {
           setMode('studio');
           setFocus(false);

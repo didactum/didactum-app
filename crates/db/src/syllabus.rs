@@ -1496,6 +1496,65 @@ impl DidactumDb {
             .get_setting(SETTING_RECLASSIFY_UNDO)?
             .and_then(|v: Value| v.get("batchId").and_then(Value::as_str).map(str::to_string)))
     }
+
+    /// Matches a candidate lesson or deck against the active syllabus using the same
+    /// deterministic keyword scorer as [`Self::reclassify_uncategorized_explainers`].
+    pub fn classify_under_active_syllabus(
+        &self,
+        title: &str,
+        summary: &str,
+        tags: &[String],
+        placement: &str,
+        body: &str,
+    ) -> Result<Option<(String, Option<String>)>, DbError> {
+        let Some(syllabus) = self.active_syllabus()? else {
+            return Ok(None);
+        };
+        let item = UnfiledExplainer {
+            id: String::new(),
+            title: title.to_string(),
+            summary: summary.to_string(),
+            tags: tags.join(", "),
+            placement: placement.to_string(),
+            body: body.chars().take(2000).collect(),
+            subject_id: None,
+            topic_id: None,
+        };
+        Ok(classify_explainer(&syllabus, &item)
+            .map(|(subject, topic)| (subject.name.clone(), topic.map(|t| t.name.clone()))))
+    }
+
+    /// Snaps explicit subject/topic overrides onto the active syllabus's canonical names when matched.
+    pub fn snap_category_to_active_syllabus(
+        &self,
+        subject: Option<&str>,
+        topic: Option<&str>,
+    ) -> Result<(Option<String>, Option<String>), DbError> {
+        let clean_sub = subject.map(str::trim).filter(|s| !s.is_empty());
+        let clean_top = topic.map(str::trim).filter(|s| !s.is_empty());
+        let Some(syllabus) = self.active_syllabus()? else {
+            return Ok((clean_sub.map(str::to_string), clean_top.map(str::to_string)));
+        };
+        if let Some(sub_raw) = clean_sub {
+            if let Some(sub) = syllabus.find_subject(sub_raw) {
+                let snapped_topic = clean_top.map(|top_raw| {
+                    syllabus
+                        .find_topic(sub, top_raw)
+                        .map(|t| t.name.clone())
+                        .unwrap_or_else(|| top_raw.to_string())
+                });
+                return Ok((Some(sub.name.clone()), snapped_topic));
+            }
+            return Ok((Some(sub_raw.to_string()), clean_top.map(str::to_string)));
+        }
+        if let Some(top_raw) = clean_top {
+            if let Some((sub, top)) = syllabus.find_topic_anywhere(top_raw) {
+                return Ok((Some(sub.name.clone()), Some(top.name.clone())));
+            }
+            return Ok((None, Some(top_raw.to_string())));
+        }
+        Ok((None, None))
+    }
 }
 
 fn existing(tx: &Transaction<'_>, table: &str, id: Option<&str>) -> Result<Option<String>, DbError> {
