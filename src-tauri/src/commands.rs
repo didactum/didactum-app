@@ -173,9 +173,21 @@ pub async fn dispatch_command(
         "export_flashcard_deck" => cmd_export_flashcard_deck(state, args).await,
         "stage_pulse" => {
             let kind = opt_str(&args, "kind").unwrap_or("tick");
-            let fired = crate::tutor_host::handle_stage_pulse(kind);
-            Ok(json!({ "fired": fired }))
+            let target = opt_str(&args, "target").map(str::to_string);
+            let pulse = crate::tutor_host::handle_stage_pulse(kind);
+            if let Some(canonical) = pulse {
+                state.emit(AppEvent::StagePulse {
+                    kind: canonical.to_string(),
+                    target,
+                });
+            }
+            Ok(json!({
+                "accepted": pulse.is_some(),
+                "emitted": pulse.is_some(),
+                "pulse": pulse,
+            }))
         }
+        "stage_rpc" => cmd_stage_rpc(state, args),
 
         "list_explainers" => off_state(state, move |s| cmd_list_explainers(s, args)).await,
         "get_explainer" => off_state(state, move |s| cmd_get_explainer(s, args)).await,
@@ -6257,6 +6269,50 @@ async fn share_app_via_airdrop_native(
     }
 }
 
+struct AppStageHost<'a> {
+    state: &'a AppState,
+    conversation_id: String,
+    bet_gate: bool,
+}
+
+impl stage::StageHost for AppStageHost<'_> {
+    fn deliver(&mut self, delta: &stage::StageDelta) {
+        if delta
+            .ops
+            .iter()
+            .any(|op| matches!(op, stage::Op::Gate { .. } | stage::Op::Mark { hidden: true, .. }))
+        {
+            self.bet_gate = true;
+        }
+        if let Ok(json_delta) = serde_json::to_value(delta) {
+            self.state.emit(AppEvent::TutorEvent(TutorStreamEvent::StageOps {
+                conversation_id: self.conversation_id.clone(),
+                delta: json_delta,
+                bet_gate: self.bet_gate,
+            }));
+        }
+    }
+}
+
+fn cmd_stage_rpc(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let request: stage::StageRequest = serde_json::from_value(args)
+        .map_err(|e| ApiError::bad_request(format!("invalid stage_rpc request: {e}")))?;
+    let conversation_id = state
+        .open_conversation()
+        .unwrap_or_else(|| "stage-mcp".to_string());
+    let mut host = AppStageHost {
+        state,
+        conversation_id,
+        bet_gate: false,
+    };
+    let mut stages = state
+        .stages
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let response = stages.handle(request, &mut host);
+    to_json(response)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6759,6 +6815,114 @@ mod tests {
         assert!(v2_html.contains("Push changes pace."));
 
         srv.abort();
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stage_rpc_and_stage_pulse_dispatch_cleanly_end_to_end() {
+        let dir = std::env::temp_dir().join(format!(
+            "didactum-cmd-stage-rpc-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+
+        let state = Arc::new(
+            AppState::init(crate::state::AppStateConfig {
+                data_dir: dir.clone(),
+                extra_app_origins: Vec::new(),
+                external_omlx_url: None,
+                external_omlx_api_key: None,
+                omlx_binary_override: None,
+            })
+            .await
+            .expect("init state"),
+        );
+
+        let mut rx = state.event_tx.subscribe();
+
+        // 1. stage_find lists registered forms cleanly via dispatch_command("stage_rpc", ...).
+        let find_val = dispatch_command(
+            &state,
+            "stage_rpc",
+            json!({ "tool": "stage_find", "need": "wave" }),
+        )
+        .await
+        .expect("stage_find succeeds");
+        let find_resp: stage::StageResponse =
+            serde_json::from_value(find_val).expect("valid StageResponse");
+        assert!(find_resp.ok);
+        assert!(find_resp.text.contains("shader.wave"), "{}", find_resp.text);
+
+        // 2. stage_show compiles a stage, emits StageOps on the event bus, and returns stage_id.
+        let show_val = dispatch_command(
+            &state,
+            "stage_rpc",
+            json!({
+                "tool": "stage_show",
+                "aim": "Show pendulum bob",
+                "form": "board",
+                "source": "scene \"Pendulum\"\nput pivot \"Pivot\"\nput bob \"Bob\" as:handle feel:detent\nbeat wait:bob\n"
+            }),
+        )
+        .await
+        .expect("stage_show succeeds");
+        let show_resp: stage::StageResponse =
+            serde_json::from_value(show_val).expect("valid StageResponse");
+        assert!(show_resp.ok);
+        let stage_id = show_resp.stage_id.expect("assigned stage_id");
+
+        let mut saw_stage_ops = false;
+        let mut saw_bet_gate = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let AppEvent::TutorEvent(TutorStreamEvent::StageOps { bet_gate, .. }) = ev {
+                saw_stage_ops = true;
+                saw_bet_gate |= bet_gate;
+            }
+        }
+        assert!(saw_stage_ops, "stage_rpc stage_show must broadcast StageOps");
+        assert!(saw_bet_gate, "beat wait:bob must set bet_gate");
+
+        // 3. stage_look inspects the live session created by stage_show.
+        let look_val = dispatch_command(
+            &state,
+            "stage_rpc",
+            json!({ "tool": "stage_look", "stage_id": stage_id, "mode": "summary" }),
+        )
+        .await
+        .expect("stage_look succeeds");
+        let look_resp: stage::StageResponse =
+            serde_json::from_value(look_val).expect("valid StageResponse");
+        assert!(look_resp.ok);
+        assert!(look_resp.text.contains("Pendulum"), "{}", look_resp.text);
+
+        // 4. Invalid stage_rpc payload returns BadRequest.
+        let bad = dispatch_command(&state, "stage_rpc", json!({ "tool": "unknown" }))
+            .await
+            .expect_err("unknown tool rejected");
+        assert_eq!(bad.code, ErrorCode::BadRequest);
+
+        // 5. stage_pulse emits an honest AppEvent::StagePulse without claiming native fire.
+        let pulse_val = dispatch_command(
+            &state,
+            "stage_pulse",
+            json!({ "kind": "detent", "target": "bob" }),
+        )
+        .await
+        .expect("stage_pulse succeeds");
+        assert!(pulse_val.get("fired").is_none(), "must not claim fake fired:true");
+        if pulse_val["accepted"].as_bool() == Some(true) {
+            let mut saw_pulse_event = false;
+            while let Ok(ev) = rx.try_recv() {
+                if let AppEvent::StagePulse { kind, target } = ev {
+                    if kind == "detent" && target.as_deref() == Some("bob") {
+                        saw_pulse_event = true;
+                    }
+                }
+            }
+            assert!(saw_pulse_event, "accepted stage_pulse must broadcast AppEvent::StagePulse");
+        }
+
         state.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

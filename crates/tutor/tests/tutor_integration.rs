@@ -261,13 +261,35 @@ impl TutorHost for MockHost {
         explainer_id: &str,
     ) -> BoxFuture<'_, Result<ExplainerReadResult, TutorError>> {
         let id = explainer_id.to_string();
+        let state = self.state.clone();
         Box::pin(async move {
+            let (title, slug, html) = {
+                let guard = state.lock().unwrap();
+                if let Some(idx) = id
+                    .strip_prefix("stage_exp_")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .and_then(|n| n.checked_sub(1))
+                    .and_then(|i| guard.saved_stages.get(i))
+                {
+                    (
+                        idx.title.clone(),
+                        format!("live-stage-{}", id.strip_prefix("stage_exp_").unwrap_or("1")),
+                        idx.html.clone(),
+                    )
+                } else {
+                    (
+                        "Sample".to_string(),
+                        "sample".to_string(),
+                        "<!doctype html><html><body>hi</body></html>".to_string(),
+                    )
+                }
+            };
             Ok(ExplainerReadResult {
                 detail: ExplainerDetail {
                     summary: ExplainerSummary {
                         id: id.clone(),
-                        slug: "sample".to_string(),
-                        title: "Sample".to_string(),
+                        slug,
+                        title,
                         kind: ExplainerKind::Explainer,
                         difficulty: Difficulty::Intermediate,
                         summary: "Sample".to_string(),
@@ -293,7 +315,7 @@ impl TutorHost for MockHost {
                     flashcards: Vec::new(),
                     recent_quizzes: Vec::new(),
                 },
-                html: "<!doctype html><html><body>hi</body></html>".to_string(),
+                html,
             })
         })
     }
@@ -1670,4 +1692,247 @@ async fn duplicate_consecutive_stage_blocks_deduplicate_and_unclosed_stage_does_
     assert_eq!(visible, "Intro ");
     assert_eq!(leaked, "Intro ");
     assert!(!ops.is_empty());
+}
+
+#[tokio::test]
+async fn stage_only_reply_counts_as_non_empty_saves_once_and_skips_retry() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let req_counter = Arc::clone(&requests);
+
+    let server = tokio::spawn(async move {
+        // Serve at most 2 connections so a broken retry loop would be detected rather than hang.
+        for _ in 0..2 {
+            let Ok(Ok((mut sock, _))) =
+                tokio::time::timeout(Duration::from_millis(400), listener.accept()).await
+            else {
+                break;
+            };
+            req_counter.fetch_add(1, Ordering::SeqCst);
+            let _req = read_http_request(&mut sock).await;
+            let body = concat!(
+                "<stage>\n",
+                "scene \"Only Board\"\n",
+                "put a \"Alpha\"\n",
+                "</stage>"
+            );
+            let payload = format!(
+                "{}{}data: [DONE]\n\n",
+                sse_data(&json!({"choices":[{"delta":{"content": body}}]})),
+                sse_data(&json!({"choices":[{"delta":{},"finish_reason":"stop"}]})),
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+        }
+    });
+
+    let engine = engine_at(&format!("http://{addr}"));
+    let host = MockHost::default();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let out = engine
+        .run_turn(
+            TurnRequest {
+                conversation_id: "conv_stage_only".to_string(),
+                history: Vec::new(),
+                user_text: "Show alpha".to_string(),
+                attachments: Vec::new(),
+                active_explainer: None,
+                cancel: CancelToken::new(),
+            },
+            &host,
+            &tx,
+        )
+        .await
+        .expect("stage-only reply must succeed without EmptyReply");
+    server.await.unwrap();
+
+    assert_eq!(requests.load(Ordering::SeqCst), 1, "stage-only reply must not trigger thinking-off retry");
+    assert_eq!(out.turns_used, 1);
+    assert_eq!(out.updated_explainer_ids, vec!["stage_exp_1"]);
+
+    let mut stage_ids = Vec::new();
+    let mut saw_done = false;
+    let mut saw_error = false;
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            TutorStreamEvent::StageOps { delta, .. } => {
+                if let Some(sid) = delta.get("stageId").and_then(|v| v.as_str()) {
+                    stage_ids.push(sid.to_string());
+                }
+            }
+            TutorStreamEvent::Done { .. } => saw_done = true,
+            TutorStreamEvent::Error { .. } => saw_error = true,
+            _ => {}
+        }
+    }
+    assert!(saw_done && !saw_error);
+    assert!(!stage_ids.is_empty());
+    assert!(
+        stage_ids.iter().all(|id| id == "stage-conv_stage_only-t1"),
+        "stage ops must emit once under turn 1 only: {stage_ids:?}"
+    );
+    {
+        let saved = host.state.lock().unwrap();
+        assert_eq!(saved.saved_stages.len(), 1, "stage-only reply must save exactly once");
+    }
+
+    // External turn path must also treat a `<stage>`-only reply as non-empty.
+    let ext_host = MockHost::default();
+    let (etx, _erx) = mpsc::unbounded_channel();
+    let ext_out = tutor::run_external_turn_with_callbacks(
+        TurnRequest {
+            conversation_id: "conv_stage_only_ext".to_string(),
+            history: Vec::new(),
+            user_text: "Show beta".to_string(),
+            attachments: Vec::new(),
+            active_explainer: None,
+            cancel: CancelToken::new(),
+        },
+        &ext_host,
+        &etx,
+        |_sys, _user, mut emit| async move {
+            emit(tutor::ExternalDelta::Text(
+                "<stage>\nscene \"Ext Only\"\nput b \"Beta\"\n</stage>".to_string(),
+            ));
+            Ok(tutor::ExternalTurnResult::default())
+        },
+    )
+    .await
+    .expect("external stage-only reply must succeed without EmptyReply");
+    assert_eq!(ext_out.updated_explainer_ids, vec!["stage_exp_1"]);
+    assert_eq!(ext_host.state.lock().unwrap().saved_stages.len(), 1);
+}
+
+#[tokio::test]
+async fn stage_edit_loads_prior_source_and_patches_existing_lesson() {
+    let host = MockHost::default();
+    let (tx1, _rx1) = mpsc::unbounded_channel();
+
+    // Turn 1: create initial board with `sun` and `earth`.
+    let out1 = tutor::run_external_turn_with_callbacks(
+        TurnRequest {
+            conversation_id: "conv_stage_edit".to_string(),
+            history: Vec::new(),
+            user_text: "Draw sun and earth".to_string(),
+            attachments: Vec::new(),
+            active_explainer: None,
+            cancel: CancelToken::new(),
+        },
+        &host,
+        &tx1,
+        |_sys, _user, mut emit| async move {
+            emit(tutor::ExternalDelta::Text(
+                "<stage>\nscene \"Orbit\"\nput sun \"Sun\"\nput earth \"Earth\" right-of sun\n</stage>\nInitial board."
+                    .to_string(),
+            ));
+            Ok(tutor::ExternalTurnResult::default())
+        },
+    )
+    .await
+    .expect("initial turn succeeds");
+    assert_eq!(out1.updated_explainer_ids, vec!["stage_exp_1"]);
+
+    // Turn 2: `<stage edit:stage_exp_1>` sends ONLY the changed line (active_explainer NOT set,
+    // exercising the fallback loader in `persist_stage_capture`).
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let _out2 = tutor::run_external_turn_with_callbacks(
+        TurnRequest {
+            conversation_id: "conv_stage_edit".to_string(),
+            history: Vec::new(),
+            user_text: "Rename earth".to_string(),
+            attachments: Vec::new(),
+            active_explainer: None,
+            cancel: CancelToken::new(),
+        },
+        &host,
+        &tx2,
+        |_sys, _user, mut emit| async move {
+            emit(tutor::ExternalDelta::Text(
+                "<stage edit:stage_exp_1>\nput earth \"Blue Marble\" right-of sun\n</stage>\nRenamed."
+                    .to_string(),
+            ));
+            Ok(tutor::ExternalTurnResult::default())
+        },
+    )
+    .await
+    .expect("edit turn succeeds");
+
+    // Turn 3: `<stage edit:stage_exp_1>` WITH `active_explainer` preloaded (live edit seeding).
+    let active = ExplainerSummary {
+        id: "stage_exp_1".to_string(),
+        slug: "live-stage-1".to_string(),
+        title: "Orbit".to_string(),
+        kind: ExplainerKind::Lesson,
+        difficulty: Difficulty::Intermediate,
+        summary: String::new(),
+        subject_id: None,
+        subject_name: None,
+        subject_color: None,
+        topic_id: None,
+        topic_name: None,
+        tags: Vec::new(),
+        pinned: false,
+        mastery_score: 0.0,
+        current_version: 1,
+        due_cards: 0,
+        created_at: 0,
+        updated_at: 0,
+        last_studied_at: None,
+    };
+    let (tx3, mut rx3) = mpsc::unbounded_channel();
+    let _out3 = tutor::run_external_turn_with_callbacks(
+        TurnRequest {
+            conversation_id: "conv_stage_edit".to_string(),
+            history: Vec::new(),
+            user_text: "Add moon".to_string(),
+            attachments: Vec::new(),
+            active_explainer: Some(active),
+            cancel: CancelToken::new(),
+        },
+        &host,
+        &tx3,
+        |_sys, _user, mut emit| async move {
+            emit(tutor::ExternalDelta::Text(
+                "<stage edit:stage_exp_1>\nput moon \"Moon\" below earth\n</stage>\nAdded moon."
+                    .to_string(),
+            ));
+            Ok(tutor::ExternalTurnResult::default())
+        },
+    )
+    .await
+    .expect("preloaded edit turn succeeds");
+
+    // Live deltas on turn 3 only stream the new `moon` op (not re-streaming `sun`), while the
+    // saved HTML preserves the entire lesson (`Orbit`, `Sun`, `Earth`, `Moon`).
+    let mut live_ops = Vec::new();
+    while let Ok(ev) = rx3.try_recv() {
+        if let TutorStreamEvent::StageOps { delta, .. } = ev {
+            live_ops.push(delta);
+        }
+    }
+    let live_str = serde_json::to_string(&live_ops).unwrap();
+    assert!(live_str.contains("Moon") && !live_str.contains("\"Sun\""), "{live_str}");
+
+    let saved = host.state.lock().unwrap();
+    assert_eq!(saved.saved_stages.len(), 3);
+    // Turn 2 saved stage must retain `Orbit` and `Sun` alongside updated `Blue Marble`.
+    let v2 = &saved.saved_stages[1];
+    assert_eq!(v2.edit_target.as_deref(), Some("stage_exp_1"));
+    assert_eq!(v2.title, "Orbit");
+    assert!(v2.html.contains("put sun \"Sun\""), "edit must not wipe prior sun: {}", v2.html);
+    assert!(v2.html.contains("Blue Marble"), "edit must include updated label: {}", v2.html);
+
+    // Turn 3 saved stage must retain `Orbit`, `Sun`, `Earth` alongside newly added `Moon`.
+    let v3 = &saved.saved_stages[2];
+    assert_eq!(v3.title, "Orbit");
+    assert!(v3.html.contains("put sun \"Sun\""));
+    assert!(v3.html.contains("put earth \"Earth\""));
+    assert!(v3.html.contains("put moon \"Moon\""));
 }

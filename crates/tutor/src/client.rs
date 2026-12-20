@@ -743,6 +743,7 @@ const THINK_ROUTES: &[stage::Route<ThinkRouteKey>] = &[stage::Route {
     close: &["</think>", "</thought>", "<|/thought|>"],
     stream: true,
     swallow_stray_close: true,
+    nestable: false,
 }];
 
 struct ThinkSplitter {
@@ -1511,5 +1512,31 @@ mod tests {
             "expected TLS ClientHello (0x16 0x03), got {wire:?}"
         );
         assert_eq!(resend_limit(&err), 4, "expected retryable Http error: {err:?}");
+    }
+
+    #[test]
+    fn think_splitter_closes_on_first_close_tag_without_same_route_nesting() {
+        let mut splitter = ThinkSplitter::default();
+        let mut thinking = String::new();
+        let mut visible = String::new();
+        let input = "<think><think>plan</think>The answer is 4.";
+        for (i, ch) in input.char_indices() {
+            for (is_think, chunk) in splitter.push(&input[i..i + ch.len_utf8()]) {
+                if is_think {
+                    thinking.push_str(&chunk);
+                } else {
+                    visible.push_str(&chunk);
+                }
+            }
+        }
+        for (is_think, chunk) in splitter.finish() {
+            if is_think {
+                thinking.push_str(&chunk);
+            } else {
+                visible.push_str(&chunk);
+            }
+        }
+        assert_eq!(thinking, "<think>plan");
+        assert_eq!(visible, "The answer is 4.");
     }
 }

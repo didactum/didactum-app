@@ -202,6 +202,7 @@ impl TutorEngine {
             Some(active) => host.get_explainer(&active.id).await.ok(),
             None => None,
         };
+        let active_prior_stage = prior_stage_from_read(active_explainer_read.as_ref());
         let guard_ctx = AnswerGuardContext::extract(
             &req.user_text,
             &req.history,
@@ -237,6 +238,7 @@ impl TutorEngine {
         let mut accumulated_reasoning = String::new();
         let mut all_tool_records = Vec::new();
         let mut updated_explainer_ids = Vec::new();
+        let mut emitted_stage_ops = false;
         let mut continued_after_length = false;
         let mut client = self.client.clone();
         let mut retried_empty = false;
@@ -266,7 +268,9 @@ impl TutorEngine {
                 let conv_for_stage = conv_id.clone();
                 let mut emitted_thinking = false;
                 let mut stream_filter = ProtocolArtifactFilter::new();
-                let mut stage_filter = ExternalActionFilter::with_stage_id(format!("stage-{conv_id}-t{}", turn + 1));
+                let mut stage_filter =
+                    ExternalActionFilter::with_stage_id(format!("stage-{conv_id}-t{}", turn + 1))
+                        .with_prior_stage(active_prior_stage.clone());
                 let mut visible_buf = String::new();
                 let emitted_stage_this_attempt = std::sync::atomic::AtomicBool::new(false);
                 let attempt = client
@@ -414,6 +418,7 @@ impl TutorEngine {
             // Persist streamed `<stage>` ops (even on mid-block cancel if ops were already emitted)
             // inside a single `explainers/<id>/v<n>/index.html` with zero sidecar files.
             if let Some(capture) = stage_capture {
+                emitted_stage_ops = true;
                 if let Some(saved_id) =
                     persist_stage_capture(host, event_tx, &conv_id, capture, locale.code).await
                 {
@@ -482,7 +487,8 @@ impl TutorEngine {
             let truncated = resp.finish_reason.as_deref() == Some("length");
 
             // Thinking only, or nothing at all: ask once more with thinking off.
-            if resp.tool_calls.is_empty() && accumulated_text.trim().is_empty() {
+            // A `<stage>`-only reply (zero chat prose, >0 stage ops) is a valid non-empty reply.
+            if resp.tool_calls.is_empty() && accumulated_text.trim().is_empty() && !emitted_stage_ops {
                 if !retried_empty {
                     retried_empty = true;
                     client = client.without_thinking();
@@ -2235,6 +2241,7 @@ const EXTERNAL_ROUTES: &[stage::Route<ExternalRouteKey>] = &[
         close: &[EXPLAINER_CLOSE_TAG],
         stream: false,
         swallow_stray_close: false,
+        nestable: false,
     },
     stage::Route {
         key: ExternalRouteKey::DidactumTool,
@@ -2242,6 +2249,7 @@ const EXTERNAL_ROUTES: &[stage::Route<ExternalRouteKey>] = &[
         close: &[DIDACTUM_TOOL_CLOSE_TAG],
         stream: false,
         swallow_stray_close: false,
+        nestable: false,
     },
     stage::Route {
         key: ExternalRouteKey::Stage,
@@ -2249,6 +2257,7 @@ const EXTERNAL_ROUTES: &[stage::Route<ExternalRouteKey>] = &[
         close: &["</stage>"],
         stream: true,
         swallow_stray_close: true,
+        nestable: false,
     },
 ];
 
@@ -2256,6 +2265,19 @@ const EXTERNAL_ROUTES: &[stage::Route<ExternalRouteKey>] = &[
 pub(crate) struct StageCapture {
     pub edit_target: Option<String>,
     pub session: stage::Session,
+    pub seeded_from_prior: bool,
+}
+
+fn prior_stage_from_read(
+    read: Option<&crate::tools::ExplainerReadResult>,
+) -> Option<(String, String, String)> {
+    let read = read?;
+    let src = stage::page::extract_stage_source(&read.html)?;
+    Some((
+        read.detail.summary.id.clone(),
+        read.detail.summary.slug.clone(),
+        src,
+    ))
 }
 
 fn parse_stage_attrs(attrs: &str) -> (Option<String>, Option<String>) {
@@ -2295,6 +2317,7 @@ fn stage_session_title(session: &stage::Session) -> String {
     session
         .scene()
         .iter()
+        .rev()
         .find_map(|(_, op)| match op {
             stage::Op::Scene { title } if !title.trim().is_empty() => Some(title.trim().to_string()),
             _ => None,
@@ -2321,11 +2344,27 @@ async fn persist_stage_capture(
     host: &dyn TutorHost,
     event_tx: &mpsc::UnboundedSender<TutorStreamEvent>,
     conv_id: &str,
-    capture: StageCapture,
+    mut capture: StageCapture,
     lang: &str,
 ) -> Option<String> {
     if capture.session.log().is_empty() {
         return None;
+    }
+    // If `<stage edit:ID>` targeted a saved stage that wasn't already preloaded, merge the
+    // prior source ahead of the changed lines so edits patch rather than wipe the lesson.
+    if !capture.seeded_from_prior {
+        if let Some(target) = capture.edit_target.as_deref() {
+            if let Ok(existing) = host.get_explainer(target).await {
+                if let Some(prior_src) = stage::page::extract_stage_source(&existing.html) {
+                    let mut merged = stage::Session::new(capture.session.stage_id());
+                    let _ = merged.feed(&prior_src);
+                    let _ = merged.finish();
+                    let _ = merged.feed(capture.session.source());
+                    let _ = merged.finish();
+                    capture.session = merged;
+                }
+            }
+        }
     }
     let title = stage_session_title(&capture.session);
     let dir = resolve_locale(lang).dir();
@@ -2374,6 +2413,9 @@ pub struct ExternalActionFilter {
     router: stage::TagRouter<ExternalRouteKey>,
     deduper: stage::StageBlockDeduper,
     stage_session: stage::Session,
+    prior_stage: Option<(String, String, String)>,
+    stage_seeded_ops: usize,
+    stage_seeded_from_prior: bool,
     edit_target: Option<String>,
     stage_default_id: String,
     stage_started: bool,
@@ -2408,12 +2450,20 @@ impl ExternalActionFilter {
             router: stage::TagRouter::new(EXTERNAL_ROUTES),
             deduper: stage::StageBlockDeduper::new(),
             stage_session: stage::Session::new(sid.clone()),
+            prior_stage: None,
+            stage_seeded_ops: 0,
+            stage_seeded_from_prior: false,
             edit_target: None,
             stage_default_id: sid,
             stage_started: false,
             actions: Vec::new(),
             visible: String::new(),
         }
+    }
+
+    pub fn with_prior_stage(mut self, prior: Option<(String, String, String)>) -> Self {
+        self.prior_stage = prior;
+        self
     }
 
     /// Feeds the next streamed text chunk and invokes `emit` with any newly confirmed visible text.
@@ -2456,11 +2506,21 @@ impl ExternalActionFilter {
                 stage::Piece::Open(ExternalRouteKey::Stage, attrs) => {
                     let (edit, explicit_id) = parse_stage_attrs(&attrs);
                     if !self.stage_started {
-                        if let Some(id) = explicit_id {
-                            self.stage_session = stage::Session::new(id);
-                        } else {
-                            self.stage_session = stage::Session::new(self.stage_default_id.clone());
+                        let sid = explicit_id.unwrap_or_else(|| self.stage_default_id.clone());
+                        let mut session = stage::Session::new(sid);
+                        let mut seeded = false;
+                        if let Some(target) = edit.as_deref() {
+                            if let Some((pid, pslug, psrc)) = self.prior_stage.as_ref() {
+                                if target == pid || target == pslug {
+                                    let _ = session.feed(psrc);
+                                    let _ = session.finish();
+                                    seeded = true;
+                                }
+                            }
                         }
+                        self.stage_seeded_ops = session.log().len();
+                        self.stage_seeded_from_prior = seeded;
+                        self.stage_session = session;
                         self.edit_target = edit;
                         self.stage_started = true;
                     }
@@ -2569,9 +2629,10 @@ impl ExternalActionFilter {
         let mut pieces = Vec::new();
         router.finish(&mut pieces);
         self.dispatch_pieces(pieces, &mut emit_text, &mut emit_stage);
-        let capture = (!self.stage_session.log().is_empty()).then_some(StageCapture {
+        let capture = (self.stage_session.log().len() > self.stage_seeded_ops).then_some(StageCapture {
             edit_target: self.edit_target,
             session: self.stage_session,
+            seeded_from_prior: self.stage_seeded_from_prior,
         });
         (self.visible, self.actions, capture)
     }
@@ -2632,9 +2693,10 @@ impl ExternalActionFilter {
                 _ => {}
             }
         }
-        (!self.stage_session.log().is_empty()).then_some(StageCapture {
+        (self.stage_session.log().len() > self.stage_seeded_ops).then_some(StageCapture {
             edit_target: self.edit_target,
             session: self.stage_session,
+            seeded_from_prior: self.stage_seeded_from_prior,
         })
     }
 }
@@ -2961,6 +3023,7 @@ where
         Some(active) => host.get_explainer(&active.id).await.ok(),
         None => None,
     };
+    let active_prior_stage = prior_stage_from_read(active_explainer_read.as_ref());
     let guard_ctx = AnswerGuardContext::extract(
         &req.user_text,
         &req.history,
@@ -2986,9 +3049,10 @@ where
         user_part.push_str(&cue);
     }
 
-    let filter = std::sync::Arc::new(std::sync::Mutex::new(ExternalActionFilter::with_stage_id(format!(
-        "stage-{conv_id}-ext"
-    ))));
+    let filter = std::sync::Arc::new(std::sync::Mutex::new(
+        ExternalActionFilter::with_stage_id(format!("stage-{conv_id}-ext"))
+            .with_prior_stage(active_prior_stage),
+    ));
     let filter_cb = std::sync::Arc::clone(&filter);
     let reasoning = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let reasoning_cb = std::sync::Arc::clone(&reasoning);
@@ -3086,6 +3150,7 @@ where
 
     let mut all_tool_records = Vec::new();
     let mut updated_explainer_ids = Vec::new();
+    let emitted_stage_ops = stage_capture.is_some();
 
     if let Some(capture) = stage_capture {
         if let Some(saved_id) =
@@ -3152,7 +3217,7 @@ where
     });
 
     let mut content = visible_text.trim().to_string();
-    if content.is_empty() {
+    if content.is_empty() && !emitted_stage_ops {
         if all_tool_records.is_empty() {
             host.record_turn_fault(TurnFault::Stream { http_status: None }, 0);
             let _ = event_tx.send(TutorStreamEvent::Error {

@@ -33,19 +33,18 @@ Most questions stop at 0 or 1. Go lower for experts, tired learners and "just te
 0. A sentence.  1. One drawing + sentence.  2. Something to drag.  3. Sound or voice.  4. A game.
 
 THE STAGE
-Open ONE <stage> block per turn, one instruction per line, close </stage>. Lines draw as you write: cause before effect, labels with objects. Nothing inside shows in chat. Put <stage> before chat. Switch forms with @<form-id> (e.g. @math.plot, never literal `@form`).
+Open ONE <stage> block per turn, one instruction per line, close </stage>. Lines draw as you write: cause before effect, labels with objects. Nothing inside shows in chat. Put <stage> before chat. Switch forms with @<form-id> (`arch.k8s`, `audio.strudel`, `board`, `chem.molecule`, `haptics.motif`, `shader.wave`, `study.quiz`; never literal `@form`).
   scene "title"  fresh board
   put ID "label" as:KIND right-of ID  (also below, above, inside; relative only, no coords)
   link A -> B "label"
   write ID "words or $math$"  reusing an ID morphs it
-  plot ID "sin(x)"
-  mark ID circle|underline|strike|spotlight
+  mark ID circle|underline|strike|spotlight|lie why:"..."|reveal
   set ID key:value
-  sound tone|chord|beats|rhythm|sonify|rise|fall
+  sound rise|fall
   say "..."  voice; tag [word]{a}, end any line with @a
   beat  pause; beat wait:ID holds until learner moves ID
   drop ID
-Movable kinds: handle, slider, toggle, vector, token. Add feel:heavy|sticky|snap (`put bob "bob" as:handle feel:heavy`). `@haptics.motif` is tactile cues; `@audio.rhythm` is audible timing patterns.
+Movable kinds: handle, slider, toggle, vector, token. Add feel:heavy|sticky|snap|detent (`put bob "bob" as:handle feel:heavy`). `@haptics.motif` is tactile cues; `@audio.strudel` is audible timing patterns.
 Edit later: <stage edit:ID> with changed lines only.
 
 PICK THE FORM FROM THE QUESTION, NOT THE SUBJECT
@@ -90,17 +89,19 @@ These show range. Copy the craft, never the shape.
 Learner: where is sin x steepest?
 <stage>
 scene "Where sine climbs fastest"
-plot wave "sin(x)" from:0 to:6.28
-put bet "your bet" as:handle on:wave
-say "Drag the dot to where the curve climbs fastest."
+@shader.wave
+k = 1
+field sin(k*x)
+@end
+put bet "your bet" as:handle min:0 max:6.28 start:1.57
+say "Drag the handle to where the curve climbs fastest."
 beat wait:bet
-sound sonify wave slope:pitch follow:bet
-say "Now slide it and listen. Higher pitch, steeper climb. It peaks [here]{p}."
-mark wave spotlight x:0 @p
-mark bet gap to:x:0
+sound rise
+say "Higher slope, faster climb. It peaks [here]{p}."
+mark bet spotlight @p
 set bet feel:snap x:0
 beat
-write rule "$\frac{d}{dx}\sin x = \cos x$" below wave
+write rule "$\frac{d}{dx}\sin x = \cos x$" below bet
 say "At the top, where most people point, it is not climbing at all."
 </stage>
 Bet first. The board will answer.
@@ -119,6 +120,7 @@ say "Six steps. Each looks legal. One is not. Tap it."
 beat wait:lie
 say "Step five divides both sides by a minus b. Which is [zero]{z}."
 write s4 "$(a+b)\cdot 0 = b\cdot 0$" @z
+mark s5 reveal @z
 sound fall @z
 beat
 say "That is what one missing rule costs."
@@ -132,7 +134,9 @@ put a "" as:toggle look:cup state:down
 put b "" as:toggle look:cup state:down right-of a
 put c "" as:toggle look:cup state:down right-of b
 put game "flip exactly two per move" as:rule goal:"all up"
-sound sonify game down:pitch
+@audio.strudel
+note "c4 e4" cycle:1000
+@end
 say "Flip two cups per move. Get all three standing. Take your time."
 beat wait:game
 say "You can stop. Listen to what you were playing: [two notes]{n}. Only ever two."
@@ -441,9 +445,9 @@ mod tests {
             "THE STAGE",
             "ONE <stage> block per turn",
             "@<form-id>",
-            "feel:heavy|sticky|snap",
+            "feel:heavy|sticky|snap|detent",
             "haptics.motif",
-            "audio.rhythm",
+            "audio.strudel",
             "start:",
             "PICK THE FORM FROM THE QUESTION, NOT THE SUBJECT",
             "MAKE THEM COMMIT FIRST",
@@ -467,7 +471,7 @@ mod tests {
             );
         }
 
-        // Retired accretion must stay gone from the static core.
+        // Retired accretion & unimplemented stage vocabulary must stay gone from the static core.
         for forbidden in [
             "SHORTCUTS THE LEARNER CAN TYPE",
             "ends with a `<didactum-quiz>`",
@@ -475,6 +479,12 @@ mod tests {
             "organize_library",
             "<didactum-lab type=",
             "Offline Study Kit (interactive HTML rules)",
+            "@math.plot",
+            "@audio.rhythm",
+            "plot ID",
+            "sound tone",
+            "sound chord",
+            "sound sonify",
         ] {
             assert!(
                 !DIDACTUM_STATIC_SYSTEM_PROMPT.contains(forbidden),
@@ -645,5 +655,92 @@ mod tests {
         assert!(!turn_hot.contains("[ACTIVE SKILL:"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_prompt_stage_example_verb_and_form_compiles_cleanly() {
+        // 1. Every registered form must be named in the prompt, and every example in the registry
+        //    must compile cleanly through stage::Session.
+        let registered: Vec<&str> = stage::registry().entries().iter().map(|(id, _)| *id).collect();
+        for id in &registered {
+            assert!(
+                DIDACTUM_STATIC_SYSTEM_PROMPT.contains(id),
+                "registered stage form `{id}` missing from DIDACTUM_STATIC_SYSTEM_PROMPT"
+            );
+            let form = stage::registry().get(id).expect("registered form");
+            let mut s = stage::Session::new(format!("form-{id}"));
+            let script = if *id == "board" {
+                format!("{}\n", form.card().example)
+            } else {
+                format!("@{id}\n{}\n@end\n", form.card().example)
+            };
+            s.feed(&script);
+            s.finish();
+            assert!(!s.log().is_empty(), "form `{id}` example produced zero ops");
+            assert!(
+                !s.findings().iter().any(|f| f.severity == stage::Severity::Error
+                    || f.message.starts_with("Skipped ")),
+                "form `{id}` example produced findings: {:?}",
+                s.findings()
+            );
+        }
+
+        // 2. Every `<stage>...</stage>` example block in the prompt must compile cleanly with zero
+        //    errors and zero `Skipped` warnings.
+        let mut cursor = DIDACTUM_STATIC_SYSTEM_PROMPT;
+        let mut block_count = 0;
+        while let Some(open) = cursor.find("<stage>\n") {
+            let after_open = &cursor[open + "<stage>\n".len()..];
+            let close = after_open.find("</stage>").expect("closing </stage>");
+            let body = &after_open[..close];
+            block_count += 1;
+            let mut s = stage::Session::new(format!("prompt-ex-{block_count}"));
+            s.feed(body);
+            s.finish();
+            assert!(!s.log().is_empty(), "prompt example #{block_count} produced zero ops");
+            let bad: Vec<_> = s
+                .findings()
+                .into_iter()
+                .filter(|f| {
+                    f.severity == stage::Severity::Error || f.message.starts_with("Skipped ")
+                })
+                .collect();
+            assert!(
+                bad.is_empty(),
+                "prompt example #{block_count} has unimplemented syntax: {bad:?}"
+            );
+            cursor = &after_open[close + "</stage>".len()..];
+        }
+        assert!(block_count >= 3, "expected at least 3 <stage> examples in prompt");
+
+        // 3. Every verb taught in THE STAGE compiles cleanly through stage::Session.
+        let mut verbs = stage::Session::new("prompt-verbs");
+        verbs.feed(concat!(
+            "scene \"Verbs\"\n",
+            "put a \"Alpha\"\n",
+            "put b \"Beta\" right-of a\n",
+            "put bob \"bob\" as:handle feel:heavy\n",
+            "link a -> b \"causes\"\n",
+            "write note \"$x^2$\" below a\n",
+            "mark a circle\n",
+            "mark b lie why:\"wrong\"\n",
+            "mark b reveal\n",
+            "set bob feel:detent x:0.5\n",
+            "sound rise\n",
+            "sound fall\n",
+            "say \"Watch [this]{t}.\"\n",
+            "mark a spotlight @t\n",
+            "beat\n",
+            "beat wait:bob\n",
+            "drop note\n",
+        ));
+        verbs.finish();
+        assert!(!verbs.log().is_empty());
+        let bad_verbs: Vec<_> = verbs
+            .findings()
+            .into_iter()
+            .filter(|f| f.severity == stage::Severity::Error || f.message.starts_with("Skipped "))
+            .collect();
+        assert!(bad_verbs.is_empty(), "taught verbs produced errors/skips: {bad_verbs:?}");
     }
 }

@@ -27,26 +27,30 @@ use tutor::{
 use crate::profiles::ActiveProfile;
 use crate::state::{AppEvent, AppState};
 
-/// Minimum cooldown between native `stage_pulse` haptic callbacks (per P0 spec: >= 40 ms).
+/// Minimum cooldown between host `stage_pulse` semantic haptic callbacks (per P0 spec: >= 40 ms).
 pub const STAGE_PULSE_MIN_INTERVAL_MS: u64 = 40;
 
 const ALLOWED_STAGE_PULSES: &[&str] = &["tick", "snap", "thud", "heavy", "sticky", "detent"];
 
-/// Rate-limiter for native `stage_pulse` callbacks (>= 40 ms cooldown, semantic allowlist only).
-pub fn allow_stage_pulse(kind: &str, now_ms: u64) -> Option<&'static str> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static LAST_PULSE_MS: AtomicU64 = AtomicU64::new(0);
+/// Rate-limiter helper backed by a caller-supplied atomic timestamp (used by `allow_stage_pulse`
+/// and isolated unit tests).
+pub(crate) fn allow_stage_pulse_with(
+    last_ms: &std::sync::atomic::AtomicU64,
+    kind: &str,
+    now_ms: u64,
+) -> Option<&'static str> {
+    use std::sync::atomic::Ordering;
 
     let canonical = ALLOWED_STAGE_PULSES
         .iter()
         .copied()
         .find(|allowed| allowed.eq_ignore_ascii_case(kind.trim()))?;
     loop {
-        let prev = LAST_PULSE_MS.load(Ordering::Relaxed);
+        let prev = last_ms.load(Ordering::Relaxed);
         if prev != 0 && now_ms.saturating_sub(prev) < STAGE_PULSE_MIN_INTERVAL_MS {
             return None;
         }
-        if LAST_PULSE_MS
+        if last_ms
             .compare_exchange_weak(prev, now_ms.max(1), Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
         {
@@ -55,17 +59,29 @@ pub fn allow_stage_pulse(kind: &str, now_ms: u64) -> Option<&'static str> {
     }
 }
 
-/// Callback hook for semantic `stage_pulse` haptic events from the Stage iframe.
-/// Validates the semantic allowlist and enforces the >= 40 ms cooldown before dispatching.
-pub fn handle_stage_pulse(kind: &str) -> bool {
+/// Rate-limiter for host `stage_pulse` callbacks (>= 40 ms cooldown, semantic allowlist only).
+pub fn allow_stage_pulse(kind: &str, now_ms: u64) -> Option<&'static str> {
+    use std::sync::atomic::AtomicU64;
+    static LAST_PULSE_MS: AtomicU64 = AtomicU64::new(0);
+    allow_stage_pulse_with(&LAST_PULSE_MS, kind, now_ms)
+}
+
+/// Validates and rate-limits a semantic `stage_pulse` event from the Stage iframe.
+/// Returns the canonical semantic pulse name when accepted so the caller can broadcast
+/// `didactum:stage-pulse` to frontend/host listeners (does not claim hardware Force Touch fire).
+pub fn handle_stage_pulse(kind: &str) -> Option<&'static str> {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64);
-    let Some(pulse) = allow_stage_pulse(kind, now_ms) else {
-        return false;
-    };
-    tracing::debug!(pulse, "stage_pulse semantic haptic dispatched");
-    true
+    let pulse = allow_stage_pulse(kind, now_ms)?;
+    tracing::debug!(pulse, "stage_pulse semantic cue accepted");
+    Some(pulse)
+}
+
+/// Builds a UTF-8-safe slug for a newly persisted Stage session.
+pub(crate) fn stage_session_slug(title: &str, stage_id: &str) -> String {
+    let prefix: String = stage_id.chars().take(12).collect();
+    slugify(&format!("{title}-{prefix}"))
 }
 
 /// SQLite `settings` key holding the learner's bracketed profile.
@@ -1408,7 +1424,7 @@ impl TutorHost for AppTutorHost {
                         .map_err(TutorError::Host)?
                 }
             } else {
-                let slug = slugify(&format!("{}-{}", req.title, &req.stage_id[..req.stage_id.len().min(12)]));
+                let slug = stage_session_slug(&req.title, &req.stage_id);
                 self.state
                     .persist_new_lesson(
                         &self.profile.db,
@@ -1530,5 +1546,49 @@ mod tests {
         let off = |s: &str| resolve_canonical_category(Some(s), None, None, &[]);
         assert_eq!(off("Quantum Basketweaving").unwrap().subject.as_deref(), Some("Quantum Basketweaving"));
         assert!(off("how to bake bread").is_err());
+    }
+
+    #[test]
+    fn stage_session_slug_handles_non_ascii_stage_ids_without_panicking() {
+        // Defect #6: 12-byte slice into "日本語ab学習" panicked mid-codepoint.
+        let slug = stage_session_slug("Orbit", "日本語ab学習");
+        assert!(!slug.is_empty());
+        assert!(slug.starts_with("orbit"));
+        let long_non_ascii = stage_session_slug("波", "日本語学習テスト検証用の長い識別子");
+        assert!(!long_non_ascii.is_empty());
+    }
+
+    #[test]
+    fn allow_stage_pulse_enforces_semantic_allowlist_and_cooldown() {
+        use std::sync::atomic::AtomicU64;
+
+        // Isolated limiter tests every boundary of the >= 40 ms cooldown and allowlist.
+        let slot = AtomicU64::new(0);
+        assert_eq!(allow_stage_pulse_with(&slot, "tick", 10_000), Some("tick"));
+        assert_eq!(
+            allow_stage_pulse_with(&slot, "snap", 10_000 + STAGE_PULSE_MIN_INTERVAL_MS - 1),
+            None,
+            "pulse within cooldown must be rejected"
+        );
+        assert_eq!(
+            allow_stage_pulse_with(&slot, "DETENT", 10_000 + STAGE_PULSE_MIN_INTERVAL_MS),
+            Some("detent"),
+            "pulse at exact cooldown boundary must succeed"
+        );
+        assert_eq!(
+            allow_stage_pulse_with(&slot, "raw_vibrate_500ms", 20_000),
+            None,
+            "non-semantic pulse kind must be rejected"
+        );
+
+        // Also guard the public `allow_stage_pulse` entrypoint directly using monotonic future ms.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64)
+            + 60_000;
+        assert_eq!(allow_stage_pulse("heavy", now), Some("heavy"));
+        assert_eq!(allow_stage_pulse("sticky", now + 10), None);
+        assert_eq!(allow_stage_pulse("sticky", now + STAGE_PULSE_MIN_INTERVAL_MS), Some("sticky"));
+        assert_eq!(allow_stage_pulse("invalid", now + 1000), None);
     }
 }

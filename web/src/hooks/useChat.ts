@@ -99,6 +99,7 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
   const [activeId, setActiveId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Record<string, ChatMessage[]>>({});
   const [turns, setTurns] = useState<Record<string, LiveTurn>>({});
+  const [heldBetMessages, setHeldBetMessages] = useState<Record<string, string>>({});
   const [draft, setDraft] = useState('');
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const [queued, setQueued] = useState<QueuedFollowUp | null>(null);
@@ -299,10 +300,16 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
           const list = await call<ChatMessage[]>('list_messages', { conversationId: id });
           if (!mountedRef.current) return;
           // `done` can arrive just before the reply is written.
-          if (list[list.length - 1]?.role === 'assistant' && turnsRef.current[id] && !turnActive(turnsRef.current[id])) {
+          const lastMsg = list[list.length - 1];
+          const settledTurn = turnsRef.current[id];
+          if (lastMsg?.role === 'assistant' && settledTurn && !turnActive(settledTurn)) {
             setMessages((all) => ({ ...all, [id]: list }));
+            // Carry an unrevealed bet/lie hold onto the settled message until `revealBetGate` fires.
+            if (settledTurn.betGateActive && !settledTurn.betGateRevealed) {
+              setHeldBetMessages((all) => ({ ...all, [id]: lastMsg.id }));
+            }
             // A failed turn stays for its notice; what it streamed is now in the saved reply.
-            if (turnsRef.current[id]!.status !== 'error') dropTurn(id);
+            if (settledTurn.status !== 'error') dropTurn(id);
             else patchTurns((all) => ({ ...all, [id]: { ...all[id]!, text: '', thinking: '', tools: [] } }));
             return;
           }
@@ -419,6 +426,12 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
       });
       const stageFocus = stageFocusFor(options.activeExplainerId);
       closedTurns.current.delete(id);
+      setHeldBetMessages((all) => {
+        if (!(id in all)) return all;
+        const next = { ...all };
+        delete next[id];
+        return next;
+      });
       patchTurns((all) => ({ ...all, [id]: newTurn() }));
       if (options.fromComposer) {
         setDraft('');
@@ -519,6 +532,12 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
         if (turnActive(turnsRef.current[id])) await call('stop_chat_generation', { conversationId: id });
         await call('delete_conversation', { id });
         dropTurn(id);
+        setHeldBetMessages((all) => {
+          if (!(id in all)) return all;
+          const next = { ...all };
+          delete next[id];
+          return next;
+        });
         if (wasActive) await select(null);
         await refreshConversations();
         notify(title ? t('trash.deleted', { title }) : t('trash.deletedChat'), 'note', [
@@ -586,6 +605,12 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
     (conversationId?: string) => {
       const id = conversationId ?? activeRef.current;
       if (!id) return;
+      setHeldBetMessages((all) => {
+        if (!(id in all)) return all;
+        const next = { ...all };
+        delete next[id];
+        return next;
+      });
       patchTurns((all) => {
         const cur = all[id];
         if (!cur || cur.betGateRevealed) return all;
@@ -600,6 +625,7 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
     activeId,
     messages: activeId ? (messages[activeId] ?? []) : [],
     turn: activeId ? turns[activeId] : undefined,
+    heldBetMessageId: activeId ? (heldBetMessages[activeId] ?? null) : null,
     draft,
     setDraft,
     attachments,
@@ -624,9 +650,13 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
   };
 }
 
-export type Chat = Omit<ReturnType<typeof useChat>, 'queued' | 'cancelQueued' | 'appendAttachment' | 'revealBetGate'> & {
+export type Chat = Omit<
+  ReturnType<typeof useChat>,
+  'queued' | 'cancelQueued' | 'appendAttachment' | 'revealBetGate' | 'heldBetMessageId'
+> & {
   queued?: QueuedFollowUp | null;
   cancelQueued?: () => void;
   appendAttachment?: (record: AttachmentRecord) => void;
   revealBetGate?: (conversationId?: string) => void;
+  heldBetMessageId?: string | null;
 };

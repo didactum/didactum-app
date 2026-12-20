@@ -443,6 +443,7 @@ static ROUTES: &[Route<Tag>] = &[
         close: &["</think>", "</thought>", "<|/thought|>"],
         stream: true,
         swallow_stray_close: true,
+        nestable: false,
     },
     Route {
         key: Tag::Stage,
@@ -450,6 +451,7 @@ static ROUTES: &[Route<Tag>] = &[
         close: &["</stage>"],
         stream: true,
         swallow_stray_close: false,
+        nestable: false,
     },
     Route {
         key: Tag::Tool,
@@ -457,6 +459,7 @@ static ROUTES: &[Route<Tag>] = &[
         close: &["</didactum_tool>", "</explainer_json>"],
         stream: false,
         swallow_stray_close: false,
+        nestable: false,
     },
 ];
 
@@ -482,7 +485,7 @@ fn route_chunks(chunks: &[&str]) -> (String, String, String, Vec<Piece<Tag>>) {
 #[test]
 fn tag_router_survives_1_byte_splits_nesting_and_mid_block_cancel() {
     let full = concat!(
-        "</think>Hi <think>plan <think>nested</think> tail</think>",
+        "</think>Hi <think>plan <think>nested</think>",
         "<|thought|>ok<|/thought|>",
         "Look: <stage id=\"orbit\">\nput sun \"Sun\"\n</stage> a < b ",
         "<didactum_tool>{\"name\":\"x\"}</didactum_tool> done <stagecraft>",
@@ -490,7 +493,7 @@ fn tag_router_survives_1_byte_splits_nesting_and_mid_block_cancel() {
     );
     let whole = route_chunks(&[full]);
     assert_eq!(whole.0, "Hi Look:  a < b  done <stagecraft> 日本語");
-    assert_eq!(whole.1, "plan <think>nested</think> tailokx");
+    assert_eq!(whole.1, "plan <think>nestedokx");
     assert_eq!(whole.2, "\nput sun \"Sun\"\n");
     assert!(whole.3.contains(&Piece::Open(Tag::Stage, "id=\"orbit\"".into())));
     assert!(whole.3.contains(&Piece::Close(Tag::Tool, "{\"name\":\"x\"}".into())));
@@ -864,4 +867,97 @@ fn p0_empirical_normalizations_overlay_ops_dedup_and_offline_page() {
         .and_then(|rest| rest.split("</noscript>").next())
         .expect("noscript transcript");
     assert!(!noscript.contains("HIDDEN_LIE_REASON"), "transcript must not leak hidden lie reason");
+}
+
+#[test]
+fn non_nestable_routes_close_on_first_close_tag_and_drop_partial_trailing_open() {
+    // Defect #10: `<think><think>plan</think>The answer is 4.` must close at the FIRST `</think>`.
+    let think = route_chunks(&["<think><think>plan</think>The answer is 4."]);
+    assert_eq!(think.0, "The answer is 4.");
+    assert_eq!(think.1, "<think>plan");
+
+    // 1-byte split parity for non-nestable <think> and literal `<stage ` inside `<stage>`.
+    let stage_lit = "<stage>\nwrite t \"literal <stage inside\"\n</stage>Visible chat.";
+    let chars: Vec<&str> = stage_lit
+        .char_indices()
+        .map(|(i, c)| &stage_lit[i..i + c.len_utf8()])
+        .collect();
+    let streamed = route_chunks(&chars);
+    assert_eq!(streamed.0, "Visible chat.");
+    assert!(streamed.2.contains("literal <stage inside"));
+
+    // Defect #11: Normal finish drops incomplete trailing `<stag` / `<stage id="x"` fragments
+    // instead of leaking raw partial tag syntax into visible chat.
+    let partial_name = route_chunks(&["Hello world <stag"]);
+    assert_eq!(partial_name.0, "Hello world ");
+    let partial_attrs = route_chunks(&["Hello world <stage id=\"x\""]);
+    assert_eq!(partial_attrs.0, "Hello world ");
+    // Plain math trailing `<` is still preserved.
+    let plain_lt = route_chunks(&["a <"]);
+    assert_eq!(plain_lt.0, "a <");
+}
+
+#[test]
+fn stage_html_escapes_html_comment_and_script_close_as_valid_json() {
+    // Defect #5: `<!--` and `</script>` inside stage ops must produce valid JSON in `stage_html`
+    // that round-trips cleanly through `serde_json` without HTML script breakout.
+    let mut s = Session::new("json-escape");
+    s.feed("scene \"HTML <!-- comments --> & </script>\"\nwrite t \"HTML comments start with <!-- and end </script>\"\n");
+    s.finish();
+    let html = page::stage_html(&s, "Comments", "en", "ltr");
+
+    // Extract the embedded JSON block.
+    let json_start = html
+        .find("<script type=\"application/json\">")
+        .expect("json script tag")
+        + "<script type=\"application/json\">".len();
+    let json_end = json_start + html[json_start..].find("</script>").expect("json script close");
+    let raw_json = &html[json_start..json_end];
+
+    assert!(!raw_json.contains("<!--"), "raw HTML comment must be escaped in script JSON");
+    assert!(!raw_json.contains("</"), "raw </ must be escaped in script JSON");
+    assert!(!raw_json.contains("<\\!--"), "invalid JSON escape <\\!-- must never be emitted");
+
+    let parsed: Vec<stage::StageDelta> =
+        serde_json::from_str(raw_json).expect("embedded stage JSON must be valid JSON");
+    assert_eq!(parsed, s.log());
+
+    // Source extraction also round-trips `<!--` and `</script>` cleanly (Defect #7).
+    let extracted = page::extract_stage_source(&html).expect("extracted stage source");
+    assert!(extracted.contains("HTML comments start with <!-- and end </script>"));
+}
+
+#[test]
+fn stage_wire_json_matches_runtime_contract_for_gate_reveal_and_detent() {
+    let mut s = Session::new("wire-contract");
+    s.feed(concat!(
+        "put a \"A\"\n",
+        "beat\n",
+        "put b \"B\"\n",
+        "put bob \"Bob\" as:handle feel:detent\n",
+        "beat wait:bob\n",
+        "mark b lie why:\"Divided by zero.\"\n",
+        "mark b reveal\n",
+    ));
+    s.finish();
+
+    let deltas = serde_json::to_value(s.log()).expect("serialize deltas");
+    let ops: Vec<&serde_json::Value> = deltas
+        .as_array()
+        .expect("array of deltas")
+        .iter()
+        .flat_map(|d| d["ops"].as_array().into_iter().flatten())
+        .collect();
+
+    assert!(ops.iter().any(|op| op["op"] == "gate" && op["n"] == 2 && op["wait"] == "bob"));
+    assert!(ops.iter().any(|op| op["op"] == "handle" && op["id"] == "bob" && op["feel"] == "detent"));
+    assert!(ops.iter().any(|op| {
+        op["op"] == "mark" && op["target"] == "b" && op["mark"] == "lie" && op["hidden"] == true
+    }));
+    assert!(ops.iter().any(|op| {
+        op["op"] == "mark"
+            && op["target"] == "b"
+            && op["mark"] == "reveal"
+            && op.get("hidden").is_none()
+    }));
 }

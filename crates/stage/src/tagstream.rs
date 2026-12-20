@@ -18,6 +18,8 @@ pub struct Route<K: Copy> {
     pub stream: bool,
     /// A closing tag met outside a block is dropped instead of shown in chat text.
     pub swallow_stray_close: bool,
+    /// `true`: same-route opening tags nest and track depth. `false`: close on the first close tag.
+    pub nestable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,11 +124,15 @@ impl<K: Copy + 'static> TagRouter<K> {
                         .iter()
                         .filter_map(|tag| buf.find(tag).map(|i| (i, i + tag.len())))
                         .min_by_key(|(start, _)| *start);
-                    let next_open = route
-                        .open
-                        .iter()
-                        .filter_map(|tag| find_open_tag(&buf, tag))
-                        .min_by_key(|(start, _, _)| *start);
+                    let next_open = if route.nestable {
+                        route
+                            .open
+                            .iter()
+                            .filter_map(|tag| find_open_tag(&buf, tag))
+                            .min_by_key(|(start, _, _)| *start)
+                    } else {
+                        None
+                    };
 
                     enum InsideHit {
                         Open(usize),
@@ -190,8 +196,10 @@ impl<K: Copy + 'static> TagRouter<K> {
                         .map(|tag| partial_suffix(&buf, tag))
                         .max()
                         .unwrap_or(0);
-                    for tag in route.open {
-                        keep = keep.max(pending_open_len(&buf, tag));
+                    if route.nestable {
+                        for tag in route.open {
+                            keep = keep.max(pending_open_len(&buf, tag));
+                        }
                     }
                     let ready = buf.len().saturating_sub(keep);
                     if ready > 0 {
@@ -292,7 +300,22 @@ impl<K: Copy + 'static> TagRouter<K> {
                     out.push(Piece::Unclosed(route.key, body));
                 }
             }
-            None if !rest.is_empty() => out.push(Piece::Text(rest)),
+            None if !rest.is_empty() => {
+                // Drop incomplete trailing tag fragments (e.g. `<stag`, `<stage id="x"`, `</sta`)
+                // instead of leaking raw partial tag syntax into visible chat.
+                let is_partial_tag = rest.len() >= 2
+                    && self.routes.iter().any(|route| {
+                        route.open.iter().any(|tag| pending_open_len(&rest, tag) == rest.len())
+                            || (route.swallow_stray_close
+                                && route
+                                    .close
+                                    .iter()
+                                    .any(|tag| partial_suffix(&rest, tag) == rest.len()))
+                    });
+                if !is_partial_tag {
+                    out.push(Piece::Text(rest));
+                }
+            }
             None => {}
         }
     }

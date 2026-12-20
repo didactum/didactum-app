@@ -55,8 +55,8 @@ export type RelKind =
   | 'above-left-of'
   | 'inside';
 export type PulseKind = 'tick' | 'snap' | 'thud';
-export type SemanticFeel = 'heavy' | 'sticky' | 'snap';
-export type HapticKind = PulseKind | SemanticFeel | 'detent';
+export type SemanticFeel = 'heavy' | 'sticky' | 'snap' | 'detent';
+export type HapticKind = PulseKind | SemanticFeel;
 export type KitTag =
   | 'didactum-quiz'
   | 'didactum-flashcards'
@@ -320,7 +320,7 @@ export function escapeHtml(input: string): string {
 }
 
 export function escapeScript(raw: string): string {
-  return String(raw).replace(/<\//g, '<\\/').replace(/<!--/g, '<\\!--');
+  return String(raw).replace(/<\//g, '\\u003c/').replace(/<!--/g, '\\u003c!--');
 }
 
 function parseSayMarkSpec(markRaw: string, explicitWhy?: string): { name: string; why?: string; feel?: SemanticFeel } {
@@ -335,7 +335,7 @@ function parseSayMarkSpec(markRaw: string, explicitWhy?: string): { name: string
     name = (name.slice(0, whyMatch.index) + name.slice(whyMatch.index + whyMatch[0].length)).trim();
   }
 
-  const feelMatch = /^(?:feel:)?(heavy|sticky|snap)$/i.exec(name);
+  const feelMatch = /^(?:feel:)?(heavy|sticky|snap|detent)$/i.exec(name);
   if (feelMatch) {
     feel = feelMatch[1].toLowerCase() as SemanticFeel;
     name = `feel:${feel}`;
@@ -606,6 +606,7 @@ const CLICK_FREQ: Record<HapticKind, number> = {
   heavy: 170,
   thud: 135,
   sticky: 410,
+  detent: 880,
   snap: 1200,
   tick: 1850,
 };
@@ -614,6 +615,7 @@ const CLICK_DUR_SEC: Record<HapticKind, number> = {
   heavy: 0.004,
   thud: 0.004,
   sticky: 0.003,
+  detent: 0.0025,
   snap: 0.0025,
   tick: 0.002,
 };
@@ -671,6 +673,8 @@ export class HapticDispatcher {
         return rawDelta * (nearDetent ? 0.25 : 0.75);
       case 'snap':
         return rawDelta * (nearDetent ? 0.35 : 1.15);
+      case 'detent':
+        return rawDelta * (nearDetent ? 0.3 : 1.0);
       default:
         return rawDelta;
     }
@@ -945,8 +949,8 @@ export function applyDeltaToState(state: StageSceneState, delta: StageDelta): Ap
           const wait: StageWait = {
             id: waitId,
             beat: n,
-            prompt: typeof op.prompt === 'string' ? op.prompt : '',
-            options: Array.isArray(op.options) ? op.options.map(String) : [],
+            prompt: 'prompt' in op && typeof op.prompt === 'string' ? op.prompt : '',
+            options: 'options' in op && Array.isArray(op.options) ? op.options.map(String) : [],
             resolved: false,
           };
           state.waits.set(waitId, wait);
@@ -1083,7 +1087,9 @@ export function applyDeltaToState(state: StageSceneState, delta: StageDelta): Ap
         const value = clamp(fin(Number(op.value)) ? Number(op.value) : min, min, max);
         const param = String(op.param ?? id);
         const feel =
-          op.feel === 'heavy' || op.feel === 'sticky' || op.feel === 'snap' ? op.feel : undefined;
+          op.feel === 'heavy' || op.feel === 'sticky' || op.feel === 'snap' || op.feel === 'detent'
+            ? op.feel
+            : undefined;
         const detent = typeof op.detent === 'number' && fin(op.detent) ? op.detent : undefined;
         state.handles.set(id, { id, frame, param, min, max, value, feel, detent });
         state.params[param] = value;
@@ -1128,7 +1134,7 @@ export function applyDeltaToState(state: StageSceneState, delta: StageDelta): Ap
       }
       case 'pulse': {
         const kind =
-          op.feel === 'heavy' || op.feel === 'sticky' || op.feel === 'snap'
+          op.feel === 'heavy' || op.feel === 'sticky' || op.feel === 'snap' || op.feel === 'detent'
             ? op.feel
             : op.kind === 'tick' || op.kind === 'snap' || op.kind === 'thud'
               ? op.kind
@@ -1200,6 +1206,13 @@ function applyMarkNow(
       revealed: false,
       found: false,
     });
+  } else if (mark === 'reveal') {
+    const lie = state.lies.get(target);
+    if (lie) lie.revealed = true;
+    const node = state.nodes.get(target);
+    if (node && !node.marks.includes('reveal')) node.marks.push('reveal');
+    const link = state.links.get(target);
+    if (link && !link.marks.includes('reveal')) link.marks.push('reveal');
   } else {
     const node = state.nodes.get(target);
     if (node) {
@@ -1228,7 +1241,7 @@ export function replayStageState(deltas: readonly StageDelta[], beatLimit?: numb
   for (const delta of deltas) {
     for (const op of delta.ops ?? []) {
       pending.push({ delta, op });
-      if (op.op === 'beat') {
+      if (op.op === 'beat' || op.op === 'gate') {
         const n = typeof op.n === 'number' && fin(op.n) ? op.n : lastBeat + 1;
         lastBeat = n;
         if (n <= beatLimit) {

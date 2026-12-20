@@ -11,9 +11,26 @@ pub fn escape_html(input: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// JSON or script body that cannot end the `<script>` it sits in.
+/// JSON or script body that cannot end the `<script>` it sits in while remaining valid JSON.
 pub fn escape_script(raw: &str) -> String {
-    raw.replace("</", "<\\/").replace("<!--", "<\\!--")
+    raw.replace("</", "\\u003c/").replace("<!--", "\\u003c!--")
+}
+
+/// Extracts the embedded Stage source script from a saved `stage_html` page so `<stage edit:ID>`
+/// can patch an existing lesson instead of wiping it.
+pub fn extract_stage_source(html: &str) -> Option<String> {
+    const OPEN: &str = "<script type=\"text/x-didactum-stage\">";
+    const CLOSE: &str = "</script>";
+    let start = html.find(OPEN)? + OPEN.len();
+    let rest = &html[start..];
+    let end = rest.find(CLOSE)?;
+    let body = rest[..end].strip_prefix('\n').unwrap_or(&rest[..end]);
+    let unescaped = body
+        .replace("\\u003c/", "</")
+        .replace("\\u003c!--", "<!--")
+        .replace("<\\/", "</")
+        .replace("<\\!--", "<!--");
+    (!unescaped.trim().is_empty()).then_some(unescaped)
 }
 
 pub struct Shell<'a> {

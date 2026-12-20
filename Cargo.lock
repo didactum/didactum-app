@@ -976,6 +976,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "socket2",
+ "stage",
  "str0m",
  "tauri",
  "tauri-build",

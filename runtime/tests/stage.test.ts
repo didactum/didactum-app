@@ -3,7 +3,9 @@ import {
   DidactumStage,
   HapticDispatcher,
   StageClock,
+  applyDeltaToState,
   computeSceneHash,
+  createEmptyState,
   mountStage,
   parseSayAnchors,
   replayStageState,
@@ -452,12 +454,13 @@ describe('<didactum-stage>', () => {
     expect(stage.querySelector('symbol')).toBeNull();
 
     // Offline self-contained HTML serialization escapes tags, scripts, and uses zero external CDNs.
-    const html = serializeStageHtml({ title: xssTitle, deltas, source: 'put a "</script><b>"' });
+    const html = serializeStageHtml({ title: xssTitle, deltas, source: 'put a "</script><!-- comment --><b>"' });
     expect(html).not.toContain('https://');
     expect(html).not.toContain('http://');
     expect(html).toContain('&lt;script&gt;window.__xss=1&lt;/script&gt;');
     expect(html).toContain('&lt;img src=x onerror=&quot;window.__xss=2&quot;&gt;');
-    expect(html).toContain('<\\/script>');
+    expect(html).toContain('\\u003c/script>');
+    expect(html).not.toContain('<\\!--');
     // Parsing serialized HTML produces zero executable scripts, zero imgs, zero event handlers.
     const doc = new DOMParser().parseFromString(html, 'text/html');
     expect(doc.querySelector('img')).toBeNull();
@@ -466,6 +469,136 @@ describe('<didactum-stage>', () => {
     expect(scripts.every((s) => s.type === 'application/json' || s.type === 'text/x-didactum-stage')).toBe(true);
     expect(doc.title).toBe(xssTitle);
 
+    // Defect #5: embedded JSON with `<!--` and `</script>` round-trips cleanly via JSON.parse.
+    const commentDeltas: StageDelta[] = [
+      {
+        stageId: 'comments',
+        seq: 1,
+        ir: 1,
+        frame: '',
+        ops: [
+          { op: 'text', id: 't', text: 'HTML comments start with <!-- and close </script>', place: { at: 'auto' } },
+        ],
+      },
+    ];
+    const commentHtml = serializeStageHtml({ title: 'Comments', deltas: commentDeltas });
+    const commentDoc = new DOMParser().parseFromString(commentHtml, 'text/html');
+    const jsonScript = commentDoc.querySelector('script[type="application/json"]')?.textContent ?? '';
+    expect(jsonScript).not.toContain('<!--');
+    expect(jsonScript).not.toContain('</');
+    expect(jsonScript).not.toContain('<\\!--');
+    const parsed = JSON.parse(jsonScript) as StageDelta[];
+    expect(parsed).toEqual(commentDeltas);
+
+    stage.destroy();
+  });
+
+  it('handles crates/stage wire JSON for gate boundaries, mark reveal, and detent handles', () => {
+    // Exact JSON delta shapes serialized by `crates/stage::Session` (zero wire drift!).
+    const rustGateDeltas: StageDelta[] = JSON.parse(
+      JSON.stringify([
+        {
+          stageId: 'rust-wire',
+          seq: 1,
+          ir: 1,
+          frame: '',
+          ops: [
+            { op: 'put', id: 'a', label: 'A', glyph: '', place: { at: 'auto' } },
+            { op: 'beat', n: 1 },
+          ],
+        },
+        {
+          stageId: 'rust-wire',
+          seq: 2,
+          ir: 1,
+          frame: '',
+          ops: [
+            { op: 'put', id: 'b', label: 'B', glyph: '', place: { at: 'auto' } },
+            { op: 'handle', id: 'bob', param: 'bob', min: 0, max: 1, value: 0.5, label: 'Bob', feel: 'detent' },
+            { op: 'gate', n: 2, wait: 'bob' },
+          ],
+        },
+        {
+          stageId: 'rust-wire',
+          seq: 3,
+          ir: 1,
+          frame: '',
+          ops: [
+            { op: 'put', id: 'c', label: 'C', glyph: '', place: { at: 'auto' } },
+            { op: 'beat', n: 3 },
+          ],
+        },
+      ]),
+    );
+
+    // 1. Live `applyDeltaToState` must honor `gate` (kills deleting `case 'gate':`).
+    const live = createEmptyState();
+    applyDeltaToState(live, rustGateDeltas[0]);
+    expect(live.beat).toBe(1);
+    expect(live.waits.size).toBe(0);
+    applyDeltaToState(live, rustGateDeltas[1]);
+    expect(live.beat).toBe(2);
+    expect(live.waits.get('bob')).toMatchObject({ id: 'bob', beat: 2, resolved: false });
+    expect(live.handles.get('bob')?.feel).toBe('detent');
+
+    // 2. Scrubbing/replaying treats `gate` as a real beat boundary.
+    const atBeat1 = replayStageState(rustGateDeltas, 1);
+    const atBeat2 = replayStageState(rustGateDeltas, 2);
+    const atBeat3 = replayStageState(rustGateDeltas, 3);
+    expect([...atBeat1.nodes.keys()]).toEqual(['a']);
+    expect(atBeat1.waits.size).toBe(0);
+    expect([...atBeat2.nodes.keys()].sort()).toEqual(['a', 'b']);
+    expect(atBeat2.waits.has('bob')).toBe(true);
+    expect(atBeat2.beat).toBe(2);
+    expect(computeSceneHash(atBeat1)).not.toBe(computeSceneHash(atBeat2));
+    expect([...atBeat3.nodes.keys()].sort()).toEqual(['a', 'b', 'c']);
+    expect(atBeat3.beat).toBe(3);
+
+    // 3. `mark ID reveal` (as emitted by `board.rs`) flips `lie.revealed = true` and lifts the hunt bar.
+    const stage = new DidactumStage({ muted: true });
+    document.body.append(stage);
+    const lieDeltas: StageDelta[] = [
+      {
+        stageId: 'rust-lie',
+        seq: 1,
+        ir: 1,
+        frame: '',
+        ops: [
+          { op: 'text', id: 's1', text: 'a = b', place: { at: 'auto' } },
+          { op: 'text', id: 's2', text: '2 = 1', place: { at: 'auto' } },
+          { op: 'mark', target: 's2', mark: 'lie', why: 'Divided by zero.', hidden: true },
+          { op: 'gate', n: 1, wait: 'lie' },
+        ],
+      },
+      {
+        stageId: 'rust-lie',
+        seq: 2,
+        ir: 1,
+        frame: '',
+        ops: [{ op: 'mark', target: 's2', mark: 'reveal' }],
+      },
+    ];
+    stage.applyDelta(lieDeltas[0]);
+    expect(stage.state.lies.get('s2')?.revealed).toBe(false);
+    expect(stage.querySelector('.ds-hunt-prompt')?.textContent).toContain('Spot the lie');
+    expect(stage.textContent).not.toContain('Divided by zero.');
+
+    stage.applyDelta(lieDeltas[1]);
+    expect(stage.state.lies.get('s2')?.revealed).toBe(true);
+    expect(stage.querySelector('.ds-hunt-prompt')).toBeNull();
+    expect(stage.querySelector('.ds-hunt-note')?.textContent).toContain('Divided by zero.');
+    expect(stage.querySelector('g.ds-node[data-id="s2"]')?.classList.contains('is-lie-revealed')).toBe(true);
+
+    // 4. `detent` haptic kind works end-to-end without missing frequency/duration table entries.
+    const haptics = new HapticDispatcher({ now: () => 5000 });
+    const target = document.createElement('div');
+    document.body.append(target);
+    const detentRes = haptics.trigger('detent', target);
+    expect(detentRes.kind).toBe('detent');
+    expect(detentRes.visualFired).toBe(true);
+    expect(haptics.applyPointerGain(10, 'detent', true)).toBeCloseTo(3.0);
+
+    haptics.destroy();
     stage.destroy();
   });
 });

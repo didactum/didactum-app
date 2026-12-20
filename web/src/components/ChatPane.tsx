@@ -237,6 +237,8 @@ function Message({
   tutorName,
   onRetry,
   onOpenAttachment,
+  betHoldActive,
+  onRevealBetGate,
 }: {
   message: ChatMessage;
   onOpenAttachment?: (attachmentId: string) => void;
@@ -244,6 +246,8 @@ function Message({
   tutorName: string;
   /** Only the newest reply can be asked for again. */
   onRetry?: () => void;
+  betHoldActive?: boolean;
+  onRevealBetGate?: () => void;
 }) {
   if (message.role === 'user') {
     return (
@@ -261,15 +265,27 @@ function Message({
   }
   if (message.role !== 'assistant') return null;
   const tools = message.toolCalls.map((t) => ({ ...t, running: false }));
+  const holdActive = Boolean(betHoldActive && message.content);
+  const parts = holdActive ? splitBetHold(message.content) : null;
+  const visibleText = parts ? parts.first : message.content;
   return (
     <article class="msg msg-tutor" aria-label={tutorName}>
       {message.reasoning && <Thinking text={message.reasoning} live={false} />}
       {tools.filter(shown).map((t) => (
         <ToolPill key={t.id} tool={t} onOpen={onOpen} />
       ))}
-      <Markdown text={message.content} copyable onOpen={onOpen} />
-      {message.content && <CopyButton text={message.content} class="msg-copy" />}
-      {message.content && <ReadAloud text={message.content} class="copy-btn read-aloud" />}
+      <Markdown text={visibleText} copyable onOpen={onOpen} />
+      {parts && parts.rest && (
+        <button
+          type="button"
+          class="button small stage-bet-hold"
+          onClick={() => onRevealBetGate?.()}
+        >
+          Commit on the board to reveal
+        </button>
+      )}
+      {visibleText && <CopyButton text={visibleText} class="msg-copy" />}
+      {visibleText && <ReadAloud text={visibleText} class="copy-btn read-aloud" />}
       <Unsaved tools={tools} onRetry={onRetry} />
     </article>
   );
@@ -792,6 +808,8 @@ export function ChatPane(props: {
                 onOpen={props.onOpenExplainer}
                 onOpenAttachment={props.onOpenAttachment}
                 tutorName={props.tutorName}
+                betHoldActive={chat.heldBetMessageId === m.id}
+                onRevealBetGate={() => chat.revealBetGate?.()}
                 onRetry={!chat.turn && i === chat.messages.length - 1 ? () => chat.retry(activeExplainer?.id, sourcePage) : undefined}
               />
             ))}
