@@ -461,7 +461,7 @@ fn fingerprint_files(files: &BTreeMap<String, String>) -> String {
         h.update(rel.as_bytes());
         h.update([0]);
         h.update(sha.as_bytes());
-        h.update([b'\n']);
+        h.update(b"\n");
     }
     hex::encode(h.finalize())
 }
