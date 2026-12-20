@@ -865,6 +865,15 @@ export function ReviewDeck(props: {
       setHinted(false);
       setDraft(null);
       setTeachBackRound(null);
+      if (rating !== 'again' && queue && queue.length === 1) {
+        void call('record_study_session', {
+          kind: 'flashcards',
+          explainerId: props.explainerId ?? card.explainerId,
+          subjectSlug: props.subjectSlug,
+          title: scopeParts.length > 0 ? scopeParts.join(' · ') : (card.explainerTitle ?? undefined),
+          cardsReviewed: history.length + 1,
+        }).catch(() => {});
+      }
       props.onRated(persists && rating !== 'again' ? card.id : undefined);
       root.current?.focus();
     } catch (reason) {

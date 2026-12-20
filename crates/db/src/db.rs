@@ -18,6 +18,7 @@ const SOFT_DELETE_SQL: &str = include_str!("../migrations/008_soft_delete.sql");
 const SOURCE_WORK_SQL: &str = include_str!("../migrations/009_source_work.sql");
 const TELEMETRY_LEDGER_SQL: &str = include_str!("../migrations/010_telemetry_ledger.sql");
 const SYLLABUS_TARGET_DATE_SQL: &str = include_str!("../migrations/011_syllabus_target_date.sql");
+const STUDY_SESSIONS_SQL: &str = include_str!("../migrations/012_study_sessions.sql");
 
 /// Thread-safe handle to Didactum's local SQLite + FTS5 knowledge database.
 ///
@@ -173,6 +174,7 @@ fn apply_migrations(conn: &Connection) -> Result<(), DbError> {
         SOURCE_WORK_SQL,
         TELEMETRY_LEDGER_SQL,
         SYLLABUS_TARGET_DATE_SQL,
+        STUDY_SESSIONS_SQL,
     ];
     for (version, sql) in (1_i64..).zip(steps) {
         if user_version(conn)? >= version {

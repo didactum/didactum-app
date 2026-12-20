@@ -22,7 +22,7 @@ pub use explainers::{
     ConceptGraph, CreateExplainerInput, OrganizeExplainerInput, PurgeReport, RETENTION_DAYS,
     RETENTION_SECS,
 };
-pub use export::{export_standalone_html, ExportAppearance, ExportAssets};
+pub use export::{export_standalone_html, export_weekly_digest_html, ExportAppearance, ExportAssets};
 pub use html_text::extract_plain_text;
 pub use search::{build_fts_match, parse_search_query, MasteryBand, ParsedSearchQuery};
 pub use syllabus::{
@@ -33,8 +33,8 @@ pub use syllabus::{
 };
 pub use telemetry::{DailyCounterRow, TelemetryRow, TELEMETRY_QUEUE_CAP};
 pub use sm2::{
-    compute_sm2, DueScope, FlashcardSnapshot, NewFlashcard, PreExamSprintItem, Sm2Step,
-    EASE_FLOOR, MAX_INTERVAL_DAYS, SECONDS_PER_DAY,
+    compute_sm2, DueScope, FlashcardSnapshot, NewFlashcard, PreExamSprintItem,
+    RecordStudySessionInput, Sm2Step, EASE_FLOOR, MAX_INTERVAL_DAYS, SECONDS_PER_DAY,
 };
 pub use starters::{FLAGSHIP_STARTER_SLUG, STARTER_REVISION_KEY, STARTER_SEEDED_KEY};
 pub use recall::retrievability;

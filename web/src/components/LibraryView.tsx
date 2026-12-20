@@ -2,6 +2,7 @@ import { useEffect, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
 import { type MessageKey, t, tn } from '../i18n';
 import { coverageKey, useSyllabusCoverage } from '../lib/coverage';
+import { downloadText } from '../lib/files';
 import {
   examCountdownText,
   isFading,
@@ -21,12 +22,14 @@ import type {
   PracticeItem,
   PreExamSprintItem,
   SearchQuery,
+  StudyDigest,
+  StudySessionKind,
   Subject,
 } from '../types';
 import { Icon } from './Icons';
 import { type LibraryFilter, subjectColor } from './NavRail';
 import type { ReviewScope } from './ReviewDeck';
-import { EmptyState, MasteryRing, notify, SubjectPill } from './ui';
+import { EmptyState, IconButton, MasteryRing, notify, SubjectPill } from './ui';
 
 /** What the shelf holds: each option is a library view. */
 const KIND_VIEW_OPTIONS: [LibraryFilter['view'], MessageKey][] = [
@@ -269,6 +272,187 @@ function SourceCard({ att, onOpen }: { att: AttachmentRecord; onOpen?: (attachme
   );
 }
 
+const tzOffsetSecs = () => -new Date().getTimezoneOffset() * 60;
+
+const sessionKindLabel = (kind: StudySessionKind): string => t(`digest.kind.${kind}` as MessageKey);
+
+export function WeeklyDigestDrawer(props: {
+  id?: string;
+  digest: StudyDigest;
+  profileId?: string;
+  learnerName?: string;
+  onOpenExplainer?: (id: string) => void;
+  onClose: () => void;
+}) {
+  const { digest } = props;
+  const [exporting, setExporting] = useState(false);
+  const maxDay = Math.max(1, ...digest.days.map((d) => d.sessionsCompleted));
+
+  const handleExport = async () => {
+    if (exporting) return;
+    setExporting(true);
+    try {
+      const { filename, html } = await call<{ filename: string; html: string }>('export_study_digest_html', {
+        ...(props.profileId ? { profileId: props.profileId } : {}),
+        tzOffsetSecs: tzOffsetSecs(),
+      });
+      downloadText(filename, html);
+      notify(t('digest.exported', { file: filename }));
+    } catch (reason) {
+      notify(errorText(reason), 'bad');
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  return (
+    <section id={props.id} class="digest-drawer" aria-label={t('digest.title')}>
+      <header class="digest-head">
+        <div>
+          <h2>{props.learnerName ? t('digest.titleFor', { name: props.learnerName }) : t('digest.title')}</h2>
+          <p class="digest-note">{t('digest.privacyNote')}</p>
+        </div>
+        <div class="digest-actions">
+          <button
+            type="button"
+            class="button small digest-export"
+            disabled={exporting}
+            onClick={() => void handleExport()}
+          >
+            <Icon name="download" size={14} />
+            <span>{t('digest.export')}</span>
+          </button>
+          <IconButton icon="close" label={t('common.close')} onClick={props.onClose} />
+        </div>
+      </header>
+
+      <div class="digest-rhythm" aria-label={t('digest.rhythm')}>
+        {digest.days.map((day) => {
+          const pct = day.sessionsCompleted > 0 ? Math.max(24, Math.round((day.sessionsCompleted / maxDay) * 100)) : 8;
+          return (
+            <div
+              key={day.date}
+              class={`digest-day ${day.sessionsCompleted > 0 ? 'is-active' : ''}`}
+              title={`${day.date}: ${day.sessionsCompleted}`}
+            >
+              <span class="digest-day-track" aria-hidden="true">
+                <span class="digest-day-fill" style={{ height: `${pct}%` }} />
+              </span>
+              <span class="digest-day-count">{day.sessionsCompleted}</span>
+              <span class="digest-day-date">{day.date.slice(5)}</span>
+            </div>
+          );
+        })}
+      </div>
+
+      <table class="digest-table">
+        <thead>
+          <tr>
+            <th>{t('digest.metric')}</th>
+            <th class="num">{t('digest.week')}</th>
+            <th class="num">{t('digest.month')}</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>{t('digest.sessions')}</td>
+            <td class="num"><strong>{digest.week.sessionsCompleted}</strong></td>
+            <td class="num">{digest.month.sessionsCompleted}</td>
+          </tr>
+          <tr>
+            <td>{t('digest.activeDays')}</td>
+            <td class="num"><strong>{digest.week.activeDays} / 7</strong></td>
+            <td class="num">{digest.month.activeDays} / 30</td>
+          </tr>
+          <tr>
+            <td>{t('digest.cards')}</td>
+            <td class="num"><strong>{digest.week.cardsReviewed}</strong></td>
+            <td class="num">{digest.month.cardsReviewed}</td>
+          </tr>
+          <tr>
+            <td>{t('digest.quizzes')}</td>
+            <td class="num"><strong>{digest.week.quizzesPassed}</strong></td>
+            <td class="num">{digest.month.quizzesPassed}</td>
+          </tr>
+          <tr>
+            <td>{t('digest.cleared')}</td>
+            <td class="num"><strong>{digest.week.misconceptionsCleared}</strong></td>
+            <td class="num">{digest.month.misconceptionsCleared}</td>
+          </tr>
+        </tbody>
+      </table>
+
+      {digest.subjects.length > 0 && (
+        <div class="digest-section">
+          <h3>{t('digest.subjects')}</h3>
+          <ul class="digest-list">
+            {digest.subjects.map((sub) => (
+              <li key={sub.subjectId || sub.subjectName} class="digest-row">
+                <span class="subject-pill">
+                  <span class="dot" style={{ background: subjectColor(sub.subjectColor) }} />
+                  <span>{sub.subjectName}</span>
+                </span>
+                <span class="digest-meta">
+                  {tn('count.lesson', sub.lessonCount)} · {percent(sub.averageMastery)}%
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {digest.repairedMisconceptions.length > 0 && (
+        <div class="digest-section">
+          <h3>{t('digest.repaired')}</h3>
+          <ul class="digest-list">
+            {digest.repairedMisconceptions.map((item) => (
+              <li key={item.id} class="digest-misconception">
+                <div class="digest-row">
+                  <strong>{item.concept}</strong>
+                  <span class="digest-meta">{relativeTime(item.resolvedAt)}</span>
+                </div>
+                <p>{item.correction}</p>
+                {props.onOpenExplainer ? (
+                  <button type="button" class="link digest-source" onClick={() => props.onOpenExplainer!(item.explainerId)}>
+                    {item.explainerTitle}
+                  </button>
+                ) : (
+                  <span class="digest-meta">{item.explainerTitle}</span>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {digest.recentSessions.length > 0 ? (
+        <div class="digest-section">
+          <h3>{t('digest.recent')}</h3>
+          <ul class="digest-list">
+            {digest.recentSessions.slice(0, 6).map((s) => (
+              <li key={s.id} class="digest-row">
+                <span class="digest-session-title">
+                  <span class="badge">{sessionKindLabel(s.kind)}</span>
+                  <span class="ellipsis" dir="auto">{s.title}</span>
+                </span>
+                <span class="digest-meta">
+                  {s.cardsReviewed > 0 ? `${tn('count.card', s.cardsReviewed)} · ` : ''}
+                  {s.score !== null ? `${percent(s.score)}% · ` : ''}
+                  {relativeTime(s.createdAt)}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : (
+        digest.subjects.length === 0 && digest.repairedMisconceptions.length === 0 && (
+          <p class="digest-note">{t('digest.empty')}</p>
+        )
+      )}
+    </section>
+  );
+}
+
 function daysRemaining(expiresAt: number): number {
   const now = Math.floor(Date.now() / 1000);
   return Math.max(0, Math.ceil((expiresAt - now) / 86_400));
@@ -358,6 +542,8 @@ export function LibraryView(props: {
   const [practiceItems, setPracticeItems] = useState<PracticeItem[]>([]);
   const [sprintItems, setSprintItems] = useState<PreExamSprintItem[] | null>(null);
   const [traps, setTraps] = useState<Misconception[]>([]);
+  const [digest, setDigest] = useState<StudyDigest | null>(null);
+  const [digestOpen, setDigestOpen] = useState(false);
   const [pinningId, setPinningId] = useState<string | null>(null);
   const coverage = useSyllabusCoverage(props.revision);
   const readiness = coverage?.readiness ?? null;
@@ -407,6 +593,14 @@ export function LibraryView(props: {
     );
     call<AttachmentRecord[]>('list_attachments', { limit: 100 }).then(
       (list) => !stale && Array.isArray(list) && setSources(list),
+      () => {},
+    );
+    call<StudyDigest>('get_study_digest', { tzOffsetSecs: tzOffsetSecs() }).then(
+      (reply) => {
+        if (!stale && reply && typeof reply === 'object' && reply.week && Array.isArray(reply.days)) {
+          setDigest(reply);
+        }
+      },
       () => {},
     );
     return () => {
@@ -654,6 +848,37 @@ export function LibraryView(props: {
                       </button>
                     </>
                   )}
+                  {digest && (
+                    <>
+                      <span class="pulse-sep" aria-hidden="true">·</span>
+                      <button
+                        type="button"
+                        class="pulse-link pulse-rhythm"
+                        aria-expanded={digestOpen}
+                        aria-controls="library-weekly-digest"
+                        onClick={() => setDigestOpen((open) => !open)}
+                      >
+                        <span class="rhythm-bars" aria-hidden="true">
+                          {digest.days.map((day) => {
+                            const level = day.sessionsCompleted > 0 ? Math.min(4, day.sessionsCompleted) : 0;
+                            return (
+                              <span
+                                key={day.date}
+                                class={`rhythm-bar ${level > 0 ? 'is-active' : ''}`}
+                                style={{ height: `${level === 0 ? 3 : 4 + level * 2}px` }}
+                              />
+                            );
+                          })}
+                        </span>
+                        <span>
+                          {t('digest.pulseSummary', {
+                            days: digest.week.activeDays,
+                            sessions: digest.week.sessionsCompleted,
+                          })}
+                        </span>
+                      </button>
+                    </>
+                  )}
                 </p>
               )
             )}
@@ -718,6 +943,15 @@ export function LibraryView(props: {
           )}
         </div>
       </header>
+
+      {digestOpen && digest && (
+        <WeeklyDigestDrawer
+          id="library-weekly-digest"
+          digest={digest}
+          onOpenExplainer={props.onOpen}
+          onClose={() => setDigestOpen(false)}
+        />
+      )}
 
       {uncoveredUnits.length > 0 && subject && (
         <details key={subject.id} class="unit-launch">
