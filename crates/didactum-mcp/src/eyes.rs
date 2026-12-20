@@ -487,6 +487,78 @@ enum NodeVisual<'a> {
     Handle { label: &'a str, ratio: f32, value: f64 },
 }
 
+fn find_tag_end(tag_slice: &str) -> Option<usize> {
+    let bytes = tag_slice.as_bytes();
+    let mut quote: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn extract_xmlns_attrs(open_tag: &str) -> Vec<(String, String)> {
+    let bytes = open_tag.as_bytes();
+    let mut out = Vec::new();
+    // Skip `<svg`
+    let mut i = 0;
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+            && bytes[i] != b'>'
+        {
+            i += 1;
+        }
+        if i == name_start {
+            break;
+        }
+        let name = &open_tag[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || (bytes[i] != b'"' && bytes[i] != b'\'') {
+            continue;
+        }
+        let q = bytes[i];
+        i += 1;
+        let val_start = i;
+        while i < bytes.len() && bytes[i] != q {
+            i += 1;
+        }
+        let val = &open_tag[val_start..i];
+        if i < bytes.len() {
+            i += 1;
+        }
+        if name.starts_with("xmlns:") {
+            out.push((name.to_string(), val.to_string()));
+        }
+    }
+    out
+}
+
 fn embed_nested_svg(
     raw_svg: &str,
     x: f32,
@@ -498,11 +570,16 @@ fn embed_nested_svg(
 ) -> Option<String> {
     let svg_start = raw_svg.find("<svg")?;
     let rest = &raw_svg[svg_start..];
-    let open_end = rest.find('>')?;
+    let open_end = find_tag_end(rest)?;
     let open_tag = &rest[..open_end];
-    let after_open = &rest[open_end + 1..];
-    let close_idx = after_open.rfind("</svg>")?;
-    let inner = &after_open[..close_idx];
+    let is_self_closing = open_tag.trim_end().ends_with('/');
+    let inner = if is_self_closing {
+        ""
+    } else {
+        let after_open = &rest[open_end + 1..];
+        let close_idx = after_open.rfind("</svg>")?;
+        &after_open[..close_idx]
+    };
 
     let view_box = extract_attr(open_tag, "viewBox").unwrap_or_else(|| {
         let vw = if fallback_w.is_finite() && fallback_w > 0.0 {
@@ -518,8 +595,17 @@ fn embed_nested_svg(
         format!("0 0 {vw:.1} {vh:.1}")
     });
 
+    let mut ns_attrs = String::new();
+    for (ns_name, ns_val) in extract_xmlns_attrs(open_tag) {
+        ns_attrs.push(' ');
+        ns_attrs.push_str(&ns_name);
+        ns_attrs.push_str("=\"");
+        ns_attrs.push_str(&escape_html(&ns_val));
+        ns_attrs.push('"');
+    }
+
     Some(format!(
-        "<svg x=\"{x:.1}\" y=\"{y:.1}\" width=\"{w:.1}\" height=\"{h:.1}\" viewBox=\"{}\" preserveAspectRatio=\"xMidYMid meet\">{inner}</svg>",
+        "<svg x=\"{x:.1}\" y=\"{y:.1}\" width=\"{w:.1}\" height=\"{h:.1}\" viewBox=\"{}\" preserveAspectRatio=\"xMidYMid meet\"{ns_attrs}>{inner}</svg>",
         escape_html(&view_box)
     ))
 }
@@ -622,35 +708,61 @@ fn beat_snapshots(
     snapshots
 }
 
-/// Renders a real PNG filmstrip (raw PNG bytes starting with `\x89PNG\r\n\x1a\n`) via `resvg 0.51`
-/// + `tiny-skia 0.12` using cached system fonts for crisp real labels.
+/// Rasterizes a filmstrip SVG string into PNG bytes using cached system fonts and hardened
+/// `render::eyes::safe_usvg_options()` / `safe_usvg_resolvers_with_font()` (never default resolvers).
 #[cfg(feature = "eyes")]
-pub fn render_filmstrip_png_bytes(session: &Session, beat: Option<u32>) -> Option<Vec<u8>> {
+pub fn rasterize_filmstrip_svg_png(svg: &str) -> Result<Vec<u8>, String> {
     static FONT_RESOLVER: OnceLock<resvg::usvg::FontdbResolver> = OnceLock::new();
     let font_resolver = FONT_RESOLVER.get_or_init(resvg::usvg::FontdbResolver::system);
 
-    let svg = render_filmstrip_svg(session, beat);
-    let resolvers = resvg::usvg::Resolvers {
-        font: font_resolver,
-        ..resvg::usvg::Resolvers::default()
-    };
-    let tree =
-        resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default(), &resolvers).ok()?;
+    let options = render::eyes::safe_usvg_options();
+    let resolvers = render::eyes::safe_usvg_resolvers_with_font(font_resolver);
+    let tree = resvg::usvg::Tree::from_str(svg, &options, &resolvers)
+        .map_err(|e| format!("SVG parse failed: {e}"))?;
     let size = tree.size().to_int_size();
-    let mut pixmap = tiny_skia::Pixmap::new(size.width(), size.height())?;
+    let mut pixmap = tiny_skia::Pixmap::new(size.width(), size.height()).ok_or_else(|| {
+        format!(
+            "failed to allocate tiny-skia pixmap ({}x{})",
+            size.width(),
+            size.height()
+        )
+    })?;
     resvg::render(&tree, tiny_skia::Transform::default(), &mut pixmap.as_mut());
-    pixmap.encode_png().ok()
+    pixmap
+        .encode_png()
+        .map_err(|e| format!("PNG encode failed: {e}"))
 }
 
 #[cfg(not(feature = "eyes"))]
-pub fn render_filmstrip_png_bytes(_session: &Session, _beat: Option<u32>) -> Option<Vec<u8>> {
-    None
+pub fn rasterize_filmstrip_svg_png(_svg: &str) -> Result<Vec<u8>, String> {
+    Err("eyes feature is disabled".to_string())
+}
+
+/// Renders a real PNG filmstrip (raw PNG bytes starting with `\x89PNG\r\n\x1a\n`) via `resvg 0.51`
+/// + `tiny-skia 0.12`, returning an explicit error when SVG parsing or PNG encoding fails.
+pub fn try_render_filmstrip_png_bytes(
+    session: &Session,
+    beat: Option<u32>,
+) -> Result<Vec<u8>, String> {
+    let svg = render_filmstrip_svg(session, beat);
+    rasterize_filmstrip_svg_png(&svg)
+}
+
+/// Renders the PNG filmstrip encoded as standard base64, returning an explicit error on failure.
+pub fn try_render_filmstrip_png_b64(session: &Session, beat: Option<u32>) -> Result<String, String> {
+    let png = try_render_filmstrip_png_bytes(session, beat)?;
+    Ok(base64_encode(&png))
+}
+
+/// Renders a real PNG filmstrip (raw PNG bytes starting with `\x89PNG\r\n\x1a\n`) via `resvg 0.51`
+/// + `tiny-skia 0.12` using cached system fonts for crisp real labels.
+pub fn render_filmstrip_png_bytes(session: &Session, beat: Option<u32>) -> Option<Vec<u8>> {
+    try_render_filmstrip_png_bytes(session, beat).ok()
 }
 
 /// Renders the PNG filmstrip encoded as standard base64 for MCP `ContentBlock::image`.
 pub fn render_filmstrip_png_b64(session: &Session, beat: Option<u32>) -> Option<String> {
-    let png = render_filmstrip_png_bytes(session, beat)?;
-    Some(base64_encode(&png))
+    try_render_filmstrip_png_b64(session, beat).ok()
 }
 
 /// Standard base64 encoder (zero extra dependencies).

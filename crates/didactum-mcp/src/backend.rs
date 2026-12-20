@@ -18,7 +18,9 @@ use stage::{
 };
 use tokio::sync::{broadcast, Notify};
 
-use crate::eyes::{analyze_visuals, redact_findings, render_filmstrip_png_b64};
+use crate::eyes::{
+    analyze_visuals, redact_findings, render_filmstrip_png_b64, try_render_filmstrip_png_b64,
+};
 use crate::ipc::ControlSockClient;
 use crate::pedagogy::Tier2Context;
 use crate::spoilers::strip_spoilers;
@@ -713,10 +715,10 @@ impl SheetHostBackend for InMemoryBackend {
             };
 
             let slice = scene_at_beat(session.scene(), args.beat);
-            let findings = redact_findings(session.scene(), &session.findings());
+            let mut findings = redact_findings(session.scene(), &session.findings());
             let diag = analyze_visuals(&slice);
 
-            let (text, film_png) = match args.mode {
+            let (ok, text, film_png) = match args.mode {
                 LookMode::Summary => {
                     let mut text = stage::eyes::text_map(&slice);
                     let occ = stage::eyes::occupancy_map(&LayoutState::from_scene(&slice));
@@ -724,7 +726,7 @@ impl SheetHostBackend for InMemoryBackend {
                         text.push_str(&occ);
                     }
                     text.push_str(&format!("contrast: {}\n", diag.contrast_hint));
-                    (text, None)
+                    (true, text, None)
                 }
                 LookMode::Audit => {
                     let mut text = stage::eyes::audit_report(&findings, session.layout());
@@ -737,7 +739,7 @@ impl SheetHostBackend for InMemoryBackend {
                             .collect();
                         text.push_str(&format!("overlaps: {}\n", pairs.join(", ")));
                     }
-                    (text, None)
+                    (true, text, None)
                 }
                 LookMode::Filmstrip => {
                     let mut text = stage::eyes::text_map(&slice);
@@ -746,13 +748,24 @@ impl SheetHostBackend for InMemoryBackend {
                         text.push_str(&occ);
                     }
                     text.push_str(&format!("contrast: {}\n", diag.contrast_hint));
-                    let png = render_filmstrip_png_b64(session, args.beat);
-                    (text, png)
+                    match try_render_filmstrip_png_b64(session, args.beat) {
+                        Ok(png) => (true, text, Some(png)),
+                        Err(err) => {
+                            let msg = format!("Failed to render filmstrip PNG: {err}");
+                            text.push_str(&format!("error: {msg}\n"));
+                            findings.push(Finding {
+                                severity: Severity::Error,
+                                line: 0,
+                                message: msg,
+                            });
+                            (false, text, None)
+                        }
+                    }
                 }
             };
 
             Ok(LookOutcome {
-                ok: true,
+                ok,
                 sheet_id: args.sheet_id,
                 rev: session.rev(),
                 mode: args.mode,

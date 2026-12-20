@@ -1840,10 +1840,10 @@ pub(crate) fn exec_sheet_look(
         }
         None => session.scene().to_vec(),
     };
-    let findings = didactum_mcp::eyes::redact_findings(session.scene(), &session.findings());
+    let mut findings = didactum_mcp::eyes::redact_findings(session.scene(), &session.findings());
     let diag = didactum_mcp::eyes::analyze_visuals(&slice);
 
-    let (text, filmstrip_png_b64) = match args.mode {
+    let (ok, text, filmstrip_png_b64) = match args.mode {
         stage::LookMode::Summary => {
             let mut text = stage::eyes::text_map(&slice);
             let occ = stage::eyes::occupancy_map(&stage::layout::LayoutState::from_scene(&slice));
@@ -1851,23 +1851,34 @@ pub(crate) fn exec_sheet_look(
                 text.push_str(&occ);
             }
             text.push_str(&format!("contrast: {}\n", diag.contrast_hint));
-            (text, None)
+            (true, text, None)
         }
         stage::LookMode::Audit => {
             let mut text = stage::eyes::audit_report(&findings, session.layout());
             text.push_str(&format!("contrast: {}\n", diag.contrast_hint));
-            (text, None)
+            (true, text, None)
         }
         stage::LookMode::Filmstrip => {
             let mut text = stage::eyes::text_map(&slice);
             text.push_str(&format!("contrast: {}\n", diag.contrast_hint));
-            let png = didactum_mcp::eyes::render_filmstrip_png_b64(session, args.beat);
-            (text, png)
+            match didactum_mcp::eyes::try_render_filmstrip_png_b64(session, args.beat) {
+                Ok(png) => (true, text, Some(png)),
+                Err(err) => {
+                    let msg = format!("Failed to render filmstrip PNG: {err}");
+                    text.push_str(&format!("error: {msg}\n"));
+                    findings.push(stage::Finding {
+                        severity: stage::Severity::Error,
+                        line: 0,
+                        message: msg,
+                    });
+                    (false, text, None)
+                }
+            }
         }
     };
 
     Ok(didactum_mcp::backend::LookOutcome {
-        ok: true,
+        ok,
         sheet_id: args.sheet_id,
         rev: session.rev(),
         mode: args.mode,

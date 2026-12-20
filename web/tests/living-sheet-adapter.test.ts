@@ -141,6 +141,32 @@ describe('adaptLiveStageOps', () => {
     ]);
     expect(cleared.liveOps.map((o) => o.id)).toEqual(['fresh']);
   });
+
+  it('produces safe data:image/svg+xml;charset=utf-8 URI for Op::Svg and rejects non-<svg markup', () => {
+    const svgMarkup = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><circle cx="50" cy="50" r="20"/></svg>';
+    const res = adaptLiveStageOps([
+      {
+        stageId: 'sheet-svg',
+        ops: [
+          { op: 'svg', id: 'fig-1', label: 'Unit Circle', svg: svgMarkup, width: 120, height: 120 },
+          { op: 'svg', id: 'fig-bad', label: 'Invalid', svg: '<script>alert(1)</script>', width: 100, height: 80 },
+        ],
+      },
+    ]);
+
+    expect(res.liveOps).toHaveLength(2);
+    expect(res.liveOps[0].id).toBe('fig-1');
+    expect(res.liveOps[0].svgDataUri).toBe(
+      `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgMarkup)}`,
+    );
+    expect(res.liveOps[0].svgDataUri?.startsWith('data:image/svg+xml;charset=utf-8,')).toBe(true);
+    expect(res.liveOps[0].width).toBe(120);
+    expect(res.liveOps[0].height).toBe(120);
+
+    // Non-<svg markup must NOT produce an svgDataUri.
+    expect(res.liveOps[1].svgDataUri).toBeUndefined();
+    expect(res.liveOps[1].body).toBe('100×80 vector graphic');
+  });
 });
 
 describe('buildPinnedExplainerArtifact', () => {

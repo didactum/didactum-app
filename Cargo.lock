@@ -5457,6 +5457,7 @@ dependencies = [
  "ratex-svg",
  "resvg",
  "roughr",
+ "roxmltree",
  "rust-sugiyama",
  "serde",
  "thiserror 2.0.21",

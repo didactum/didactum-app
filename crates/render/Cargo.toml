@@ -47,4 +47,5 @@ naga = { version = "31.0.1", features = ["wgsl-in", "glsl-out", "msl-out"] }
 
 # 7. Deterministic Rasterizer & Numeric Eyes (MIT / Apache-2.0 / BSD-3-Clause)
 resvg = "0.51.0"
+roxmltree = "0.21"
 tiny-skia = "0.12.0"

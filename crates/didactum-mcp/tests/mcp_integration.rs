@@ -1605,3 +1605,197 @@ fn scopes_parse_list_always_includes_tutor_and_ipc_enforces_0700_parent_dir() {
         });
     }
 }
+
+#[tokio::test]
+async fn svg_sanitizer_hardening_usvg_no_local_file_read_and_xlink_filmstrip_guard() {
+    let server = DidactumMcpServer::standalone_tutor();
+
+    // 1. S2 & S3: Entity-encoded URIs, local file <image>, custom xlink prefix,
+    //    CSS @import / CSS escape, SMIL <set>, data:image/svg+xml <use>, DOCTYPE/ENTITY, and PIs
+    //    MUST ALL BE REJECTED by the `svg` form.
+    let bypass_payloads = [
+        (
+            "s2-entity-dec",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"><a href=\"&#106;avascript:alert(1)\"><circle cx=\"10\" cy=\"10\" r=\"5\"/></a></svg>",
+        ),
+        (
+            "s2-entity-hex",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"><use href=\"&#x6A;avascript:alert(1)\"/></svg>",
+        ),
+        (
+            "s2-entity-colon",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"><use href=\"javascript&#58;alert(1)\"/></svg>",
+        ),
+        (
+            "s2-entity-tab",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"><use href=\"java&#9;script:alert(1)\"/></svg>",
+        ),
+        (
+            "s1-image-local-path",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"><image href=\"/tmp/some-secret.png\" width=\"40\" height=\"40\"/></svg>",
+        ),
+        (
+            "s2-custom-xl-prefix",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xl=\"http://www.w3.org/1999/xlink\"><use xl:href=\"https://evil.example/x\"/></svg>",
+        ),
+        (
+            "s2-style-import",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"><style>@import \"https://evil.example/a.css\";</style><circle cx=\"10\" cy=\"10\" r=\"5\"/></svg>",
+        ),
+        (
+            "s2-css-escape-url",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"><style>circle { fill: url(\\68ttps://evil.example/x); }</style><circle cx=\"10\" cy=\"10\" r=\"5\"/></svg>",
+        ),
+        (
+            "s2-style-attr-escape",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"><circle cx=\"10\" cy=\"10\" r=\"5\" style=\"fill: url(\\68ttps://evil.example/x)\"/></svg>",
+        ),
+        (
+            "s3-smil-set-handler",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"><circle cx=\"10\" cy=\"10\" r=\"5\"><set attributeName=\"onmouseover\" to=\"alert(1)\"/></circle></svg>",
+        ),
+        (
+            "s2-use-data-svg",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"><use href=\"data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=\"/></svg>",
+        ),
+        (
+            "s2-doctype-entity",
+            "<!DOCTYPE svg [<!ENTITY xxe \"boom\">]><svg xmlns=\"http://www.w3.org/2000/svg\"><text>&xxe;</text></svg>",
+        ),
+        (
+            "s2-xml-stylesheet-pi",
+            "<?xml-stylesheet type=\"text/xsl\" href=\"https://evil.example/x.xsl\"?><svg xmlns=\"http://www.w3.org/2000/svg\"><circle cx=\"10\" cy=\"10\" r=\"5\"/></svg>",
+        ),
+    ];
+
+    for (sheet_id, payload) in bypass_payloads {
+        let res = server
+            .execute_tool(
+                "express",
+                json!({
+                    "id": sheet_id,
+                    "form": "svg",
+                    "source": payload,
+                    "wait_for_learner": false
+                }),
+            )
+            .await
+            .expect("express must not panic on malicious SVG");
+        let sc = res.structured_content.expect("structured content");
+        assert_eq!(
+            sc["ok"], false,
+            "bypass payload `{sheet_id}` MUST be rejected: {sc}"
+        );
+        assert_eq!(
+            res.is_error,
+            Some(true),
+            "bypass payload `{sheet_id}` MUST set is_error=true"
+        );
+    }
+
+    // 2. S1 direct proof-by-effect: `render::eyes::safe_usvg_options` + `rasterize_svg_rgba` /
+    //    `rasterize_svg_png` MUST refuse local file paths (zero pixels leaked from disk!).
+    let opts = render::eyes::safe_usvg_options();
+    assert!(
+        opts.resources_dir.is_none(),
+        "safe_usvg_options must set resources_dir = None"
+    );
+    let resolvers = render::eyes::safe_usvg_resolvers();
+    assert!(
+        (resolvers.image_href.resolve_string)("/tmp/some-secret.png", &opts, &resolvers).is_none(),
+        "resolve_string must refuse local file paths"
+    );
+    assert!(
+        (resolvers.image_href.resolve_string)("file:///etc/passwd", &opts, &resolvers).is_none(),
+        "resolve_string must refuse file:// URIs"
+    );
+    assert!(
+        (resolvers.image_href.resolve_string)("https://evil.example/x.png", &opts, &resolvers)
+            .is_none(),
+        "resolve_string must refuse https:// URLs"
+    );
+    assert!(
+        (resolvers.image_href.resolve_data)(
+            "image/svg+xml",
+            Arc::new(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>".to_vec()),
+            &opts,
+            &resolvers
+        )
+        .is_none(),
+        "resolve_data must refuse image/svg+xml recursive SVG payloads"
+    );
+
+    // Write a real opaque red PNG to a temp file and verify `rasterize_svg_rgba` refuses to read it.
+    let secret_png_path = PathBuf::from(format!(
+        "/tmp/didactum_s1_secret_{}.png",
+        std::process::id()
+    ));
+    let red_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"32\" height=\"32\" viewBox=\"0 0 32 32\"><rect width=\"32\" height=\"32\" fill=\"#ff0000\"/></svg>";
+    let red_png = render::eyes::rasterize_svg_png(red_svg, 32, 32).expect("generate red PNG");
+    std::fs::write(&secret_png_path, &red_png).expect("write temp secret PNG");
+
+    let exfil_svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"32\" height=\"32\" viewBox=\"0 0 32 32\"><image href=\"{}\" width=\"32\" height=\"32\"/></svg>",
+        secret_png_path.display()
+    );
+    let exfil_rgba =
+        render::eyes::rasterize_svg_rgba(&exfil_svg, 32, 32).expect("rasterize returns empty canvas");
+    assert!(
+        render::eyes::detect_blank_frame(&exfil_rgba, 32, 32),
+        "rasterize_svg_rgba MUST NOT read local PNG from disk into rendered pixels!"
+    );
+    let _ = std::fs::remove_file(&secret_png_path);
+
+    // 3. D1: Legitimate SVG using `xmlns:xlink` + `<use xlink:href="#c"/>` MUST be accepted
+    //    AND `look` MUST preserve `xmlns:xlink` and return `has_filmstrip: true` with real PNG bytes!
+    let valid_xlink_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" viewBox=\"0 0 100 100\"><defs><circle id=\"c\" cx=\"50\" cy=\"50\" r=\"20\" fill=\"#38bdf8\"/></defs><use xlink:href=\"#c\"/></svg>";
+    let exp_res = server
+        .execute_tool(
+            "express",
+            json!({
+                "id": "valid-xlink-svg",
+                "form": "svg",
+                "source": valid_xlink_svg,
+                "wait_for_learner": false
+            }),
+        )
+        .await
+        .expect("express valid xlink SVG");
+    assert_ne!(exp_res.is_error, Some(true), "valid xlink SVG must succeed: {exp_res:?}");
+    let exp_sc = exp_res.structured_content.expect("express structured content");
+    assert_eq!(exp_sc["ok"], true);
+
+    let look_res = server
+        .execute_tool("look", json!({ "sheet_id": "valid-xlink-svg" }))
+        .await
+        .expect("look valid xlink SVG");
+    assert_ne!(look_res.is_error, Some(true), "look on valid xlink SVG must succeed: {look_res:?}");
+    let look_sc = look_res.structured_content.expect("look structured content");
+    assert_eq!(look_sc["ok"], true);
+    assert_eq!(
+        look_sc["has_filmstrip"], true,
+        "look MUST preserve xmlns:xlink and render PNG filmstrip: {look_sc}"
+    );
+    let img_b64 = look_res
+        .content
+        .iter()
+        .find_map(|block| match block {
+            ContentBlock::Image(img) if img.mime_type == "image/png" => Some(img.data.as_str()),
+            _ => None,
+        })
+        .expect("look must include image/png block");
+    let png = base64_decode(img_b64).expect("valid base64 PNG");
+    assert!(
+        png.starts_with(b"\x89PNG\r\n\x1a\n") && png.len() > 1000,
+        "filmstrip PNG must be real PNG bytes, got {} bytes",
+        png.len()
+    );
+
+    // 4. D1 honest failure: broken composite SVG returns explicit Err from `rasterize_filmstrip_svg_png`.
+    let broken_err = didactum_mcp::eyes::rasterize_filmstrip_svg_png("<svg><use xlink:href=\"#c\"/></svg>")
+        .expect_err("undeclared xlink prefix must fail SVG parse honestly");
+    assert!(
+        broken_err.contains("SVG parse failed"),
+        "expected explicit SVG parse error, got: {broken_err}"
+    );
+}

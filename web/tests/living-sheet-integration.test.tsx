@@ -354,4 +354,35 @@ describe('<App /> LivingSheet coexistence & stage-pulse subscription', () => {
     expect(root.querySelector('.app')?.getAttribute('data-stage-pulse')).toBeNull();
     vi.unstubAllGlobals();
   });
+
+  it('renders Op::Svg items on LivingSheet as isolated <img class="ls-op-svg" src="data:image/svg+xml,..."> without innerHTML', async () => {
+    const svgMarkup = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><circle cx="50" cy="50" r="24" fill="#38bdf8"/></svg>';
+    await act(async () => {
+      render(<App />, root);
+    });
+    await flush();
+
+    await act(async () => {
+      for (const h of subscribedHandlers.current) {
+        h.stageRpcOps?.({
+          delta: {
+            stageId: 'sheet-svg-view',
+            seq: 1,
+            ops: [
+              { op: 'scene', title: 'Vector Proof' },
+              { op: 'svg', id: 'svg-circle', label: 'Circle Proof', svg: svgMarkup, width: 100, height: 100 },
+            ],
+          },
+        });
+      }
+    });
+    await flush();
+
+    const img = root.querySelector<HTMLImageElement>('img.ls-op-svg');
+    expect(img).not.toBeNull();
+    expect(img?.getAttribute('alt')).toBe('Circle Proof');
+    expect(img?.getAttribute('src')?.startsWith('data:image/svg+xml;charset=utf-8,')).toBe(true);
+    expect(img?.getAttribute('width')).toBe('100');
+    expect(img?.getAttribute('height')).toBe('100');
+  });
 });

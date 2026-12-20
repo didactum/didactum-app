@@ -179,6 +179,14 @@
   color: var(--ink-muted);
 }
 
+.ls-op-svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin-top: 6px;
+  border-radius: var(--radius-small);
+}
+
 /* ---- Live Shader Field Canvas ---- */
 
 .ls-field-card {

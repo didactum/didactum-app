@@ -1,4 +1,5 @@
-//! Safe inline SVG (and concise vector shorthand) form validated by `render::eyes::validate_svg`.
+//! Safe inline SVG (and concise vector shorthand) form validated by
+//! `render::eyes::sanitize_and_validate_svg` (strict parsed-tree `roxmltree` allowlist + hardened `usvg`).
 use crate::form::{Block, FormCard, RendererKind, Senses};
 use crate::ir::{Ir, Op, Place};
 use crate::page::escape_html;
@@ -22,180 +23,42 @@ fn looks_like_stage_directive(line: &str) -> bool {
     }
 }
 
-/// Strictly rejects dangerous SVG/XML markup: `<script>`, inline `on*=` event handlers,
-/// `javascript:` / `vbscript:` / `data:text/html`, `<foreignObject>`, embedded active tags,
-/// and external `http://` / `https://` / `//` references in `href`, `xlink:href`, `src`, or `url(...)`.
-fn check_svg_safety(src: &str) -> Result<(), (u32, String)> {
-    let lower = src.to_ascii_lowercase();
-    let line_of = |byte_idx: usize| -> u32 {
-        src[..byte_idx.min(src.len())]
-            .bytes()
-            .filter(|&b| b == b'\n')
-            .count() as u32
-            + 1
-    };
-
-    // 1. Forbidden elements (including whitespace tricks like `< script`).
-    const FORBIDDEN_TAGS: &[&str] = &[
-        "script",
-        "foreignobject",
-        "iframe",
-        "object",
-        "embed",
-        "applet",
-        "meta",
-        "link",
-        "handler",
-    ];
-    let bytes = lower.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'<' {
-            let mut j = i + 1;
-            while j < bytes.len() && (bytes[j].is_ascii_whitespace() || bytes[j] == b'/') {
-                j += 1;
-            }
-            let start = j;
-            while j < bytes.len()
-                && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-' || bytes[j] == b':')
-            {
-                j += 1;
-            }
-            let tag = &lower[start..j];
-            let local = tag.rsplit(':').next().unwrap_or(tag);
-            if FORBIDDEN_TAGS.contains(&local) {
-                return Err((
-                    line_of(i),
-                    format!("forbidden <{local}> element in SVG"),
-                ));
-            }
-        }
-        i += 1;
-    }
-
-    // 2. Inline `on[a-z]+=` event handler attributes.
-    let mut k = 0;
-    while k + 3 < bytes.len() {
-        let prev_boundary = k == 0
-            || bytes[k - 1].is_ascii_whitespace()
-            || bytes[k - 1] == b'/'
-            || bytes[k - 1] == b'<'
-            || bytes[k - 1] == b'"'
-            || bytes[k - 1] == b'\'';
-        if prev_boundary && bytes[k] == b'o' && bytes[k + 1] == b'n' && bytes[k + 2].is_ascii_alphabetic() {
-            let mut m = k + 2;
-            while m < bytes.len() && bytes[m].is_ascii_alphabetic() {
-                m += 1;
-            }
-            let attr_end = m;
-            while m < bytes.len() && bytes[m].is_ascii_whitespace() {
-                m += 1;
-            }
-            if m < bytes.len() && bytes[m] == b'=' {
-                let attr = &lower[k..attr_end];
-                return Err((
-                    line_of(k),
-                    format!("forbidden inline event handler `{attr}=` in SVG"),
-                ));
-            }
-        }
-        k += 1;
-    }
-
-    // 3. Dangerous URI schemes (`javascript:`, `vbscript:`, `data:text/html`) even with whitespace.
-    let compact: String = lower
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace() && !c.is_ascii_control())
-        .collect();
-    for scheme in ["javascript:", "vbscript:", "data:text/html"] {
-        if compact.contains(scheme) {
-            let line = lower.find(scheme).map(line_of).unwrap_or(1);
-            return Err((line, format!("forbidden `{scheme}` URI in SVG")));
-        }
-    }
-
-    // 4. External URLs in `href`, `xlink:href`, `src`, `action`, `formaction`, or CSS `url(...)`.
-    // Note: XML namespace declarations (`xmlns="http://www.w3.org/2000/svg"`) are permitted.
-    for attr_name in ["xlink:href", "href", "src", "action", "formaction"] {
-        let needle = attr_name.as_bytes();
-        let mut pos = 0;
-        while pos + needle.len() < bytes.len() {
-            if &bytes[pos..pos + needle.len()] == needle {
-                let prev_ok = pos == 0
-                    || bytes[pos - 1].is_ascii_whitespace()
-                    || bytes[pos - 1] == b'/';
-                if prev_ok {
-                    let mut p = pos + needle.len();
-                    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
-                        p += 1;
-                    }
-                    if p < bytes.len() && bytes[p] == b'=' {
-                        p += 1;
-                        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
-                            p += 1;
-                        }
-                        if p < bytes.len() && (bytes[p] == b'"' || bytes[p] == b'\'') {
-                            let quote = bytes[p];
-                            let vstart = p + 1;
-                            let vend = bytes[vstart..]
-                                .iter()
-                                .position(|&b| b == quote)
-                                .map_or(bytes.len(), |r| vstart + r);
-                            let val = lower[vstart..vend].trim();
-                            if val.starts_with("http://")
-                                || val.starts_with("https://")
-                                || val.starts_with("//")
-                            {
-                                return Err((
-                                    line_of(pos),
-                                    format!("forbidden external URL in `{attr_name}` attribute"),
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-            pos += 1;
-        }
-    }
-
-    // CSS `url(...)` referencing external URLs.
-    let mut u = 0;
-    while let Some(rel) = lower[u..].find("url(") {
-        let idx = u + rel;
-        let rest = lower[idx + 4..].trim_start().trim_start_matches(['"', '\'']).trim_start();
-        if rest.starts_with("http://") || rest.starts_with("https://") || rest.starts_with("//") {
-            return Err((line_of(idx), "forbidden external URL in CSS url(...)".into()));
-        }
-        u = idx + 4;
-    }
-
-    Ok(())
-}
-
-fn strip_xml_prolog(src: &str) -> &str {
-    let mut s = src.trim();
-    loop {
-        if let Some(after) = s.strip_prefix("<?xml") {
+/// Strips only a standard XML declaration (`<?xml ...?>`), preserving `<!DOCTYPE`,
+/// `<!ENTITY`, and other processing instructions (like `<?xml-stylesheet ...?>`) so
+/// `render::eyes::sanitize_and_validate_svg` explicitly rejects them.
+fn strip_xml_declaration(src: &str) -> &str {
+    let s = src.trim();
+    if let Some(after) = s.strip_prefix("<?xml") {
+        if after.starts_with(|c: char| c.is_ascii_whitespace()) {
             if let Some(end) = after.find("?>") {
-                s = after[end + 2..].trim_start();
-                continue;
+                return after[end + 2..].trim_start();
             }
         }
-        if s.len() >= 9 && s[..9].eq_ignore_ascii_case("<!doctype") {
-            if let Some(end) = s.find('>') {
-                s = s[end + 1..].trim_start();
-                continue;
-            }
-        }
-        break;
     }
     s
 }
 
+fn find_svg_open_tag(s: &str) -> Option<usize> {
+    let lower = s.to_ascii_lowercase();
+    let mut offset = 0;
+    while let Some(rel) = lower[offset..].find("<svg") {
+        let idx = offset + rel;
+        let next = lower.as_bytes().get(idx + 4).copied();
+        if matches!(next, Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')) {
+            return Some(idx);
+        }
+        offset = idx + 4;
+    }
+    None
+}
+
 fn ensure_svg_xmlns(svg: &str) -> String {
-    let clean = strip_xml_prolog(svg);
-    let Some(start) = clean.find("<svg") else {
+    let clean = strip_xml_declaration(svg);
+    let clean_lower = clean.to_ascii_lowercase();
+    if clean_lower.contains("<!doctype") || clean_lower.contains("<!entity") {
+        return clean.to_string();
+    }
+    let Some(start) = find_svg_open_tag(clean) else {
         return clean.to_string();
     };
     let rest = &clean[start..];
@@ -319,17 +182,17 @@ crate::form!(
             return;
         }
 
-        if let Err((line, reason)) = check_svg_safety(trimmed) {
-            ir.error(line, format!("Rejected unsafe SVG markup: {reason}."));
-            return;
-        }
-
-        let candidate_svg = if trimmed.contains("<svg") {
+        let candidate_svg = if find_svg_open_tag(trimmed).is_some() {
             ensure_svg_xmlns(trimmed)
         } else if trimmed.contains('<') {
-            format!(
-                "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 240 160\">{trimmed}</svg>"
-            )
+            let trimmed_lower = trimmed.to_ascii_lowercase();
+            if trimmed_lower.contains("<!doctype") || trimmed_lower.contains("<!entity") {
+                trimmed.to_string()
+            } else {
+                format!(
+                    "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 240 160\">{trimmed}</svg>"
+                )
+            }
         } else {
             match parse_concise_vector_fallback(block) {
                 Ok(Some(svg)) => svg,
@@ -347,7 +210,7 @@ crate::form!(
             }
         };
 
-        match render::eyes::validate_svg(&candidate_svg) {
+        match render::eyes::sanitize_and_validate_svg(&candidate_svg) {
             Ok(asset) => {
                 let width = if asset.width > 0.0 { asset.width as f32 } else { 240.0 };
                 let height = if asset.height > 0.0 { asset.height as f32 } else { 160.0 };
@@ -363,7 +226,7 @@ crate::form!(
                 });
             }
             Err(err) => {
-                ir.error(1, format!("Invalid SVG markup: {err}"));
+                ir.error(1, format!("Rejected unsafe or invalid SVG markup: {err}"));
             }
         }
     }

@@ -25,6 +25,9 @@ export interface LiveSheetOpItem {
   id: string;
   label: string;
   body?: string;
+  svgDataUri?: string;
+  width?: number;
+  height?: number;
   truthClass?: 'class_a' | 'class_b';
   x?: number;
   y?: number;
@@ -521,6 +524,15 @@ export function LivingSheet(props: LivingSheetProps) {
                 data-truth-class={item.truthClass ?? 'class_b'}
               >
                 <h3 class="ls-op-label">{item.label}</h3>
+                {item.svgDataUri && (
+                  <img
+                    class="ls-op-svg"
+                    src={item.svgDataUri}
+                    alt={item.label}
+                    width={item.width}
+                    height={item.height}
+                  />
+                )}
                 {item.body && <p class="ls-op-body">{item.body}</p>}
               </article>
             ))}
