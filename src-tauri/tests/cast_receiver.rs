@@ -1435,14 +1435,14 @@ async fn select_diverse_snapshots_and_prepare_cast_deck_context_capture_full_12_
     assert_eq!(attachments.len(), ctx.selected_count);
     assert!(ctx.prompt.contains("conservation of energy"));
 
-    // Verify the assembled prompt explicitly triggers BOTH `slide-to-lesson` and `slideshow`!
+    // Verify the assembled prompt explicitly triggers BOTH `material` (formerly `slide-to-lesson`) and `slideshow`.
     let matched_ids: Vec<&str> = tutor::match_skills(&ctx.prompt)
         .into_iter()
         .map(|s| s.id)
         .collect();
     assert!(
-        matched_ids.contains(&"slide-to-lesson"),
-        "deck prompt must trigger slide-to-lesson, got: {matched_ids:?}"
+        matched_ids.contains(&"material"),
+        "deck prompt must trigger material, got: {matched_ids:?}"
     );
     assert!(
         matched_ids.contains(&"slideshow"),

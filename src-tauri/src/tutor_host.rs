@@ -19,13 +19,78 @@ use tutor::{
     ExplainerWriteResult, FlashcardsWriteResult, LibraryOutline, LinkConceptsRequest,
     LinkConceptsResult, LogMasteryRequest, LogMasteryResult, OrganizeLibraryRequest,
     InferenceSample, OrganizeLibraryResult, PatchExplainerRequest, SanitizerTally,
-    SaveLearnerProfileRequest,
+    SaveLearnerProfileRequest, SaveStageSessionRequest,
     SyllabusOutline, SyllabusOutlineSubject, TurnFault, TutorError, TutorHost,
     GuardBlockEvent,
 };
 
 use crate::profiles::ActiveProfile;
 use crate::state::{AppEvent, AppState};
+
+/// Minimum cooldown between host `stage_pulse` semantic haptic callbacks (per P0 spec: >= 40 ms).
+pub const STAGE_PULSE_MIN_INTERVAL_MS: u64 = 40;
+
+const ALLOWED_STAGE_PULSES: &[&str] = &["tick", "snap", "thud", "heavy", "sticky", "detent"];
+
+/// Rate-limiter helper backed by a caller-supplied atomic timestamp (used by `allow_stage_pulse`
+/// and isolated unit tests).
+pub(crate) fn allow_stage_pulse_with(
+    last_ms: &std::sync::atomic::AtomicU64,
+    kind: &str,
+    now_ms: u64,
+) -> Option<&'static str> {
+    use std::sync::atomic::Ordering;
+
+    let canonical = ALLOWED_STAGE_PULSES
+        .iter()
+        .copied()
+        .find(|allowed| allowed.eq_ignore_ascii_case(kind.trim()))?;
+    loop {
+        let prev = last_ms.load(Ordering::Relaxed);
+        if prev != 0 && now_ms.saturating_sub(prev) < STAGE_PULSE_MIN_INTERVAL_MS {
+            return None;
+        }
+        if last_ms
+            .compare_exchange_weak(prev, now_ms.max(1), Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return Some(canonical);
+        }
+    }
+}
+
+static LAST_STAGE_PULSE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) static STAGE_PULSE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn reset_stage_pulse_limiter() {
+    LAST_STAGE_PULSE_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Rate-limiter for host `stage_pulse` callbacks (>= 40 ms cooldown, semantic allowlist only).
+pub fn allow_stage_pulse(kind: &str, now_ms: u64) -> Option<&'static str> {
+    allow_stage_pulse_with(&LAST_STAGE_PULSE_MS, kind, now_ms)
+}
+
+/// Validates and rate-limits a semantic `stage_pulse` event from the Stage iframe.
+/// Returns the canonical semantic pulse name when accepted so the caller can broadcast
+/// `didactum:stage-pulse` to frontend/host listeners (does not claim hardware Force Touch fire).
+pub fn handle_stage_pulse(kind: &str) -> Option<&'static str> {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    let pulse = allow_stage_pulse(kind, now_ms)?;
+    tracing::debug!(pulse, "stage_pulse semantic cue accepted");
+    Some(pulse)
+}
+
+/// Builds a UTF-8-safe slug for a newly persisted Stage session.
+pub(crate) fn stage_session_slug(title: &str, stage_id: &str) -> String {
+    let prefix: String = stage_id.chars().take(12).collect();
+    slugify(&format!("{title}-{prefix}"))
+}
 
 /// SQLite `settings` key holding the learner's bracketed profile.
 pub const SETTING_LEARNER_PROFILE: &str = "learner_profile";
@@ -1316,6 +1381,112 @@ impl TutorHost for AppTutorHost {
         let kiosk_active = self.state.kiosk.is_active();
         tutor::SkillRegistry::load_layered(hot_dir.as_deref(), true, kiosk_active)
     }
+
+    fn save_stage_session(
+        &self,
+        req: SaveStageSessionRequest,
+    ) -> BoxFuture<'_, Result<Option<ExplainerWriteResult>, TutorError>> {
+        Box::pin(async move {
+            // Single-file persistence inside existing `explainers/<id>/v<n>/index.html`
+            // (source script + delta log + transcript — zero sidecar files).
+            let note = format!("Live stage update ({})", req.stage_id);
+            let detail = if let Some(target) = req.edit_target.as_deref() {
+                let existing_stage = self.profile.db.get_explainer(target).ok().filter(|existing| {
+                    // Only overwrite an existing explainer when it is actually a Stage lesson;
+                    // never clobber or rename a Study Kit lesson into "Live Stage" (Defect E).
+                    self.profile
+                        .blobs
+                        .read_explainer_file(
+                            &existing.summary.id,
+                            existing.summary.current_version,
+                            "index.html",
+                        )
+                        .ok()
+                        .and_then(|blob| String::from_utf8(blob.bytes).ok())
+                        .and_then(|html| stage::page::extract_stage_source(&html))
+                        .is_some()
+                });
+                if let Some(existing) = existing_stage {
+                    self.state
+                        .persist_lesson_version(
+                            &self.profile.db,
+                            &self.profile.blobs,
+                            &existing.summary.id,
+                            &req.html,
+                            crate::state::LessonVersionMeta {
+                                note: &note,
+                                title: Some(&req.title),
+                                summary: (!req.summary.trim().is_empty())
+                                    .then_some(req.summary.as_str()),
+                                what: "stage HTML",
+                            },
+                        )
+                        .map_err(TutorError::Host)?
+                } else {
+                    let slug = if self.profile.db.get_explainer(target).is_ok() {
+                        stage_session_slug(&req.title, &req.stage_id)
+                    } else {
+                        slugify(target)
+                    };
+                    self.state
+                        .persist_new_lesson(
+                            &self.profile.db,
+                            &self.profile.blobs,
+                            CreateExplainerInput {
+                                title: req.title.clone(),
+                                slug: Some(slug),
+                                kind: ExplainerKind::Lesson,
+                                difficulty: protocol::Difficulty::Intermediate,
+                                summary: req.summary.clone(),
+                                subject: None,
+                                topic: None,
+                                tags: vec!["stage".to_string()],
+                                pinned: false,
+                                html_body: req.html,
+                                version_note: Some(note),
+                                state: None,
+                                store: None,
+                            },
+                            "stage HTML",
+                        )
+                        .map_err(TutorError::Host)?
+                }
+            } else {
+                let slug = stage_session_slug(&req.title, &req.stage_id);
+                self.state
+                    .persist_new_lesson(
+                        &self.profile.db,
+                        &self.profile.blobs,
+                        CreateExplainerInput {
+                            title: req.title.clone(),
+                            slug: Some(slug),
+                            kind: ExplainerKind::Lesson,
+                            difficulty: protocol::Difficulty::Intermediate,
+                            summary: req.summary.clone(),
+                            subject: None,
+                            topic: None,
+                            tags: vec!["stage".to_string()],
+                            pinned: false,
+                            html_body: req.html,
+                            version_note: Some("Streamed stage board".to_string()),
+                            state: None,
+                            store: None,
+                        },
+                        "stage HTML",
+                    )
+                    .map_err(TutorError::Host)?
+            };
+            self.state.announce_lesson(&detail);
+            Ok(Some(ExplainerWriteResult {
+                explainer_id: detail.summary.id,
+                slug: detail.summary.slug,
+                title: detail.summary.title,
+                version: detail.summary.current_version,
+                subject_name: detail.summary.subject_name,
+                topic_name: detail.summary.topic_name,
+            }))
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1403,5 +1574,138 @@ mod tests {
         let off = |s: &str| resolve_canonical_category(Some(s), None, None, &[]);
         assert_eq!(off("Quantum Basketweaving").unwrap().subject.as_deref(), Some("Quantum Basketweaving"));
         assert!(off("how to bake bread").is_err());
+    }
+
+    #[test]
+    fn stage_session_slug_handles_non_ascii_stage_ids_without_panicking() {
+        // Defect #6: 12-byte slice into "日本語ab学習" panicked mid-codepoint.
+        let slug = stage_session_slug("Orbit", "日本語ab学習");
+        assert!(!slug.is_empty());
+        assert!(slug.starts_with("orbit"));
+        let long_non_ascii = stage_session_slug("波", "日本語学習テスト検証用の長い識別子");
+        assert!(!long_non_ascii.is_empty());
+    }
+
+    #[test]
+    fn allow_stage_pulse_enforces_semantic_allowlist_and_cooldown() {
+        use std::sync::atomic::AtomicU64;
+
+        // Isolated limiter tests every boundary of the >= 40 ms cooldown and allowlist.
+        let slot = AtomicU64::new(0);
+        assert_eq!(allow_stage_pulse_with(&slot, "tick", 10_000), Some("tick"));
+        assert_eq!(
+            allow_stage_pulse_with(&slot, "snap", 10_000 + STAGE_PULSE_MIN_INTERVAL_MS - 1),
+            None,
+            "pulse within cooldown must be rejected"
+        );
+        assert_eq!(
+            allow_stage_pulse_with(&slot, "DETENT", 10_000 + STAGE_PULSE_MIN_INTERVAL_MS),
+            Some("detent"),
+            "pulse at exact cooldown boundary must succeed"
+        );
+        assert_eq!(
+            allow_stage_pulse_with(&slot, "raw_vibrate_500ms", 20_000),
+            None,
+            "non-semantic pulse kind must be rejected"
+        );
+
+        // Also guard the public `allow_stage_pulse` entrypoint directly under test lock and reset
+        // afterwards so parallel tests (`stage_rpc_and_stage_pulse_dispatch_cleanly_end_to_end`)
+        // never observe a stale future timestamp in the shared static limiter (Mutant #9).
+        let _guard = STAGE_PULSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_stage_pulse_limiter();
+        let base = 50_000;
+        assert_eq!(allow_stage_pulse("heavy", base), Some("heavy"));
+        assert_eq!(allow_stage_pulse("sticky", base + 10), None);
+        assert_eq!(allow_stage_pulse("sticky", base + STAGE_PULSE_MIN_INTERVAL_MS), Some("sticky"));
+        assert_eq!(allow_stage_pulse("invalid", base + 1000), None);
+        reset_stage_pulse_limiter();
+    }
+
+    #[tokio::test]
+    async fn save_stage_session_does_not_overwrite_non_stage_kit_lesson() {
+        // Defect E: `<stage edit:kit_id>` targeting a Study Kit lesson must leave the kit lesson
+        // untouched at v1 with its original title and HTML, creating a new stage lesson instead.
+        let dir = std::env::temp_dir().join(format!(
+            "didactum-stage-kit-guard-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let state = Arc::new(
+            AppState::init(crate::state::AppStateConfig {
+                data_dir: dir.clone(),
+                extra_app_origins: Vec::new(),
+                external_omlx_url: None,
+                external_omlx_api_key: None,
+                omlx_binary_override: None,
+            })
+            .await
+            .expect("init state"),
+        );
+        let profile = state.profiles.active();
+        let kit_html = "<!doctype html><html><body><h1>Photosynthesis Kit</h1></body></html>";
+        let kit = state
+            .persist_new_lesson(
+                &profile.db,
+                &profile.blobs,
+                CreateExplainerInput {
+                    title: "Photosynthesis Kit".to_string(),
+                    slug: Some("photosynthesis-kit".to_string()),
+                    kind: ExplainerKind::Lesson,
+                    difficulty: protocol::Difficulty::Intermediate,
+                    summary: "Kit summary".to_string(),
+                    subject: None,
+                    topic: None,
+                    tags: vec!["kit".to_string()],
+                    pinned: false,
+                    html_body: kit_html.to_string(),
+                    version_note: Some("Initial kit".to_string()),
+                    state: None,
+                    store: None,
+                },
+                "kit HTML",
+            )
+            .expect("create kit lesson");
+
+        let host = AppTutorHost::for_profile(Arc::clone(&state), profile.clone());
+        let mut s = stage::Session::new("stage-1");
+        s.feed("put leaf \"Leaf\"\n");
+        s.finish();
+        let stage_html = stage::page::stage_html(&s, "Live Stage", "en", "ltr");
+
+        let written = host
+            .save_stage_session(SaveStageSessionRequest {
+                edit_target: Some(kit.summary.id.clone()),
+                stage_id: "stage-1".to_string(),
+                title: "Live Stage".to_string(),
+                html: stage_html,
+                lang: "en".to_string(),
+                summary: "Leaf".to_string(),
+            })
+            .await
+            .expect("save_stage_session succeeds")
+            .expect("explainer write result");
+
+        assert_ne!(
+            written.explainer_id, kit.summary.id,
+            "editing a non-stage kit lesson must create a new lesson rather than overwriting it"
+        );
+        let reloaded_kit = profile
+            .db
+            .get_explainer(&kit.summary.id)
+            .expect("kit lesson still exists");
+        assert_eq!(reloaded_kit.summary.title, "Photosynthesis Kit");
+        assert_eq!(reloaded_kit.summary.current_version, 1);
+        let stored_kit_html = String::from_utf8(
+            profile
+                .blobs
+                .read_explainer_file(&kit.summary.id, 1, "index.html")
+                .expect("read kit html")
+                .bytes,
+        )
+        .unwrap();
+        assert_eq!(stored_kit_html, kit_html);
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

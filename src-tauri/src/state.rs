@@ -52,6 +52,8 @@ pub const EVENT_APP_UPDATE_READY: &str = "didactum:app-update-ready";
 pub const EVENT_HOT_UPDATE_APPLIED: &str = "didactum:hot-update-applied";
 pub const EVENT_PROFILE_SWITCHED: &str = "didactum:profile-switched";
 pub const EVENT_LANGUAGE_CHANGED: &str = "didactum:language-changed";
+pub const EVENT_STAGE_PULSE: &str = "didactum:stage-pulse";
+pub const EVENT_STAGE_RPC_OPS: &str = "didactum:stage-rpc-ops";
 
 const DEFAULT_APP_ORIGINS: &[&str] = &[
     "tauri://localhost",
@@ -126,6 +128,17 @@ pub enum AppEvent {
     DeckCommand(DeckCommandEvent),
     /// A file uploaded over local Wi-Fi via "Attach → From phone" landed and was stored.
     PhoneDropAttached(PhoneDropAttachedEvent),
+    /// A validated, rate-limited semantic Stage haptic pulse event broadcast to frontend listeners.
+    StagePulse {
+        kind: String,
+        target: Option<String>,
+    },
+    /// Live Stage delta pushed by an external `stage_rpc` client (e.g. `stage-mcp --attach`),
+    /// delivered off the tutor-turn stream so open chats never hang in `streaming` state.
+    StageRpcOps {
+        delta: Value,
+        bet_gate: bool,
+    },
     /// The event bus dropped events for a slow reader; reload everything that events keep fresh.
     Resync,
 }
@@ -151,6 +164,8 @@ impl AppEvent {
             Self::CastSightUpdate(_) => EVENT_CAST_SIGHT_UPDATE,
             Self::DeckCommand(_) => EVENT_DECK_COMMAND,
             Self::PhoneDropAttached(_) => EVENT_PHONE_DROP_ATTACHED,
+            Self::StagePulse { .. } => EVENT_STAGE_PULSE,
+            Self::StageRpcOps { .. } => EVENT_STAGE_RPC_OPS,
             Self::Resync => EVENT_RESYNC,
         }
     }
@@ -215,6 +230,10 @@ impl AppEvent {
             Self::CastSightUpdate(s) => serde_json::to_value(s).unwrap_or_else(|_| json!({})),
             Self::DeckCommand(c) => serde_json::to_value(c).unwrap_or_else(|_| json!({})),
             Self::PhoneDropAttached(e) => serde_json::to_value(e).unwrap_or_else(|_| json!({})),
+            Self::StagePulse { kind, target } => json!({ "kind": kind, "target": target }),
+            Self::StageRpcOps { delta, bet_gate } => {
+                json!({ "delta": delta, "betGate": bet_gate })
+            }
             Self::Resync => json!({}),
         }
     }
@@ -589,6 +608,8 @@ pub struct AppState {
     open_conversation: Mutex<Option<String>>,
     /// The conversation to reopen after an update relaunch, handed to the UI once.
     resume_conversation: Mutex<Option<String>>,
+    /// Live Stage sessions driven by attached `stage-mcp` (`/mcp/cmd/stage_rpc`).
+    pub stages: Mutex<stage::Stages>,
 }
 
 pub type SystemIdleProbe = Box<dyn Fn() -> Option<Duration> + Send + Sync>;
@@ -857,6 +878,7 @@ impl AppState {
             updater_relaunching: AtomicBool::new(false),
             open_conversation: Mutex::new(None),
             resume_conversation: Mutex::new(None),
+            stages: Mutex::new(stage::Stages::default()),
         })
     }
 

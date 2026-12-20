@@ -5,7 +5,7 @@ import { AirDropToast } from './components/AirDropToast';
 import { CastStage } from './components/CastStage';
 import { ChatPane } from './components/ChatPane';
 import { ConceptGraph, type GraphMemory } from './components/ConceptGraph';
-import { ExplainerStage, type StageTarget } from './components/ExplainerStage';
+import { ExplainerStage, LiveStageView, type StageTarget } from './components/ExplainerStage';
 import { Icon } from './components/Icons';
 import { KioskModal } from './components/KioskModal';
 import { LearnerProfileModal } from './components/LearnerProfileModal';
@@ -340,23 +340,27 @@ function Studio(props: StudioProps) {
 
   useEffect(() => () => clearTimeout(timer.current), []);
 
-  const openExplainer = useCallback((idOrSlug: string, version?: number) => {
-    if (modeRef.current === 'review' && reviewReturn.current === 'graph') {
-      setFromGraph(true);
-    }
-    setPendingReviewLesson(null);
-    setMode('studio');
-    modeRef.current = 'studio';
-    setCastStageOpen(false);
-    castStageOpenRef.current = false;
-    setSource(null);
-    setTarget((current) => {
-      if (current && current.idOrSlug === idOrSlug && current.version === version) return current;
-      const next: StageTarget = version === undefined ? { idOrSlug } : { idOrSlug, version };
-      targetRef.current = next;
-      return next;
-    });
-  }, []);
+  const openExplainer = useCallback(
+    (idOrSlug: string, version?: number) => {
+      if (modeRef.current === 'review' && reviewReturn.current === 'graph') {
+        setFromGraph(true);
+      }
+      setPendingReviewLesson(null);
+      setMode('studio');
+      modeRef.current = 'studio';
+      setCastStageOpen(false);
+      castStageOpenRef.current = false;
+      setSource(null);
+      chat.clearRpcStageOps();
+      setTarget((current) => {
+        if (current && current.idOrSlug === idOrSlug && current.version === version) return current;
+        const next: StageTarget = version === undefined ? { idOrSlug } : { idOrSlug, version };
+        targetRef.current = next;
+        return next;
+      });
+    },
+    [chat.clearRpcStageOps],
+  );
 
   const autoOpenExplainer = useCallback(
     (idOrSlug: string, version?: number, slug?: string, fromTurn = false) => {
@@ -678,10 +682,12 @@ function Studio(props: StudioProps) {
 
   const handlers = useRef({
     tutor: chat.handleEvent,
+    stageRpcOps: chat.handleStageRpcOps,
     menu: (_action: string, _explainerId?: string) => {},
     phoneDrop: (_ev: PhoneDropAttachedEvent) => {},
   });
   handlers.current.tutor = chat.handleEvent;
+  handlers.current.stageRpcOps = chat.handleStageRpcOps;
   useEffect(
     () =>
       subscribeEvents({
@@ -749,6 +755,7 @@ function Studio(props: StudioProps) {
         airdropReceived: (arrival) => handleAirDropRef.current(arrival),
         airdropWarning: ({ message }) => notify(message, 'bad'),
         phoneDropAttached: (ev) => handlers.current.phoneDrop(ev),
+        stageRpcOps: (ev) => handlers.current.stageRpcOps(ev),
         castStatus: applyCastStatus,
         castFrame: () => {
           setCastFrameTick((n) => n + 1);
@@ -1570,6 +1577,9 @@ function Studio(props: StudioProps) {
                 focus={focused}
                 tutorName={tutorName}
                 crafting={crafting}
+                liveStageOps={chat.liveStageOps}
+                liveStageSource={chat.liveStageSource}
+                onBetCommit={() => chat.revealBetGate?.()}
                 onToggleFocus={() => setFocus((f) => !f)}
                 onClose={closeExplainer}
                 onLoaded={handleExplainerLoaded}
@@ -1603,6 +1613,18 @@ function Studio(props: StudioProps) {
                 shareOpen={shareOpen}
                 onShareOpen={setShareOpen}
                 onShared={applyCastStatus}
+              />
+            ) : (chat.liveStageOps?.length ?? 0) > 0 ? (
+              <LiveStageView
+                deltas={chat.liveStageOps ?? []}
+                sourceKey={chat.liveStageSource}
+                focus={focused}
+                onToggleFocus={() => setFocus((f) => !f)}
+                onClose={() => {
+                  chat.clearRpcStageOps?.();
+                  closeExplainer();
+                }}
+                onBetCommit={() => chat.revealBetGate?.()}
               />
             ) : castStageOpen && cast?.running ? (
               <CastStage

@@ -15,7 +15,7 @@ import {
 import { CopyButton, Markdown } from '../lib/markdown';
 import { learnerError } from '../lib/format';
 import { DECK_STARTER_SLUG, GAME_STARTER_SLUG, LAB_STARTER_SLUG, SOLVE_STARTER_SLUG } from '../lib/starters';
-import { type LiveTurn, type ToolActivity, turnActive, unsavedWork } from '../lib/stream';
+import { type LiveTurn, splitBetHold, type ToolActivity, turnActive, unsavedWork } from '../lib/stream';
 import { type MessageKey, t, tn, useLocale } from '../i18n';
 import type { AttachmentRecord, ChatMessage, ExplainerDetail, InstallProgress, PhoneDropSession } from '../types';
 import { Icon } from './Icons';
@@ -237,6 +237,8 @@ function Message({
   tutorName,
   onRetry,
   onOpenAttachment,
+  betHoldActive,
+  onRevealBetGate,
 }: {
   message: ChatMessage;
   onOpenAttachment?: (attachmentId: string) => void;
@@ -244,6 +246,8 @@ function Message({
   tutorName: string;
   /** Only the newest reply can be asked for again. */
   onRetry?: () => void;
+  betHoldActive?: boolean;
+  onRevealBetGate?: () => void;
 }) {
   if (message.role === 'user') {
     return (
@@ -261,15 +265,27 @@ function Message({
   }
   if (message.role !== 'assistant') return null;
   const tools = message.toolCalls.map((t) => ({ ...t, running: false }));
+  const holdActive = Boolean(betHoldActive && message.content);
+  const parts = holdActive ? splitBetHold(message.content) : null;
+  const visibleText = parts ? parts.first : message.content;
   return (
     <article class="msg msg-tutor" aria-label={tutorName}>
       {message.reasoning && <Thinking text={message.reasoning} live={false} />}
       {tools.filter(shown).map((t) => (
         <ToolPill key={t.id} tool={t} onOpen={onOpen} />
       ))}
-      <Markdown text={message.content} copyable onOpen={onOpen} />
-      {message.content && <CopyButton text={message.content} class="msg-copy" />}
-      {message.content && <ReadAloud text={message.content} class="copy-btn read-aloud" />}
+      <Markdown text={visibleText} copyable onOpen={onOpen} />
+      {parts && parts.rest && (
+        <button
+          type="button"
+          class="button small stage-bet-hold"
+          onClick={() => onRevealBetGate?.()}
+        >
+          {t('chat.betHoldReveal')}
+        </button>
+      )}
+      {visibleText && <CopyButton text={visibleText} class="msg-copy" />}
+      {visibleText && <ReadAloud text={visibleText} class="copy-btn read-aloud" />}
       <Unsaved tools={tools} onRetry={onRetry} />
     </article>
   );
@@ -280,21 +296,38 @@ function Live({
   onOpen,
   tutorName,
   onRetry,
+  onRevealBetGate,
 }: {
   turn: LiveTurn;
   onOpen: (id: string) => void;
   tutorName: string;
   onRetry: () => void;
+  onRevealBetGate?: () => void;
 }) {
   const active = turnActive(turn);
+  const holdActive = Boolean(turn.betGateActive && !turn.betGateRevealed && turn.text);
+  const parts = holdActive ? splitBetHold(turn.text) : null;
   return (
     <article class="msg msg-tutor" aria-label={tutorName} aria-busy={active}>
       {turn.thinking && <Thinking text={turn.thinking} live={active && !turn.text} />}
       {turn.tools.filter(shown).map((t) => (
         <ToolPill key={t.id} tool={t} onOpen={onOpen} />
       ))}
-      {turn.text && <Markdown text={turn.text} copyable onOpen={onOpen} />}
-      {active && !turn.text && !turn.thinking && !turn.tools.some((t) => t.running) && (
+      {turn.text && (
+        <>
+          <Markdown text={parts ? parts.first : turn.text} copyable onOpen={onOpen} />
+          {parts && parts.rest && (
+            <button
+              type="button"
+              class="button small stage-bet-hold"
+              onClick={() => onRevealBetGate?.()}
+            >
+              {t('chat.betHoldReveal')}
+            </button>
+          )}
+        </>
+      )}
+      {active && !turn.text && !turn.thinking && !turn.tools.some((t) => t.running) && !(turn.stageOps?.length) && (
         <p class="chat-waiting">
           <span />
           <span />
@@ -775,15 +808,18 @@ export function ChatPane(props: {
                 onOpen={props.onOpenExplainer}
                 onOpenAttachment={props.onOpenAttachment}
                 tutorName={props.tutorName}
+                betHoldActive={chat.heldBetMessageId === m.id}
+                onRevealBetGate={() => chat.revealBetGate?.()}
                 onRetry={!chat.turn && i === chat.messages.length - 1 ? () => chat.retry(activeExplainer?.id, sourcePage) : undefined}
               />
             ))}
-            {chat.turn && (chat.turn.status !== 'error' || chat.turn.text || chat.turn.thinking || chat.turn.tools.length > 0) && (
+            {chat.turn && (chat.turn.status !== 'error' || chat.turn.text || chat.turn.thinking || chat.turn.tools.length > 0 || (chat.turn.stageOps?.length ?? 0) > 0) && (
               <Live
                 turn={chat.turn}
                 onOpen={props.onOpenExplainer}
                 tutorName={props.tutorName}
                 onRetry={() => chat.retry(activeExplainer?.id, sourcePage)}
+                onRevealBetGate={() => chat.revealBetGate?.()}
               />
             )}
             {chat.turn?.status === 'error' && (

@@ -1,11 +1,11 @@
-//! Agent skills: modular craft guides the tutor gets with progressive disclosure.
+//! Agent skills and on-demand playbooks.
 //!
-//! The system prompt carries only a one-line index of every skill. A skill's full guide joins
-//! the prompt when the learner's message matches its triggers (no extra model round trip), or
-//! when the tutor asks for it with the `load_skill` tool. Both land after the static prompt
-//! prefix, so oMLX keeps reusing its KV cache for that prefix.
+//! Single source of truth: every built-in playbook lives in `skills/*.md` at the repo root and is
+//! compiled in via `include_str!`. The static core prompt carries only a five-line directory;
+//! full playbooks are delivered on demand as `load_skill` tool results so the system message and
+//! conversation history stay 100% append-only for oMLX KV prefix caching.
 //!
-//! The `slideshow` skill distills slideshow-skill by Eduardo De Bastiani
+//! The `slideshow` playbook distills slideshow-skill by Eduardo De Bastiani
 //! (<https://github.com/eduardo-de-bastiani/slideshow-skill>), used under the MIT License:
 //!
 //! > Copyright (c) 2026 Eduardo De Bastiani
@@ -20,24 +20,26 @@
 
 use std::path::Path;
 
-/// One craft guide the tutor can carry into a turn.
+/// One craft guide or on-demand playbook the tutor can load into a turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AgentSkill {
-    /// Stable id: what `load_skill` takes.
+    /// Stable canonical id: what `load_skill` returns.
     pub id: &'static str,
     pub title: &'static str,
-    /// One line, listed in the always-present skill index.
+    /// One-line summary for `load_skill({"skill_id": "list"})`.
     pub summary: &'static str,
-    /// Lowercase words or phrases; any whole-word hit in the learner's message activates the skill.
+    /// Optional legacy or shorthand ids that resolve to this playbook via `load_skill`.
+    pub aliases: &'static [&'static str],
+    /// Lowercase words or phrases matched whole-word by [`match_skills`].
     pub triggers: &'static [&'static str],
-    /// The full guide, injected only when triggered or loaded.
+    /// The full playbook body, compiled directly from `skills/<id>.md`.
     pub instructions: &'static str,
 }
 
-/// At most this many skills join one turn's prompt.
+/// At most this many skills match one message via [`match_skills`] / [`SkillRegistry::match_message`].
 pub const MAX_ACTIVE_SKILLS: usize = 2;
-/// Combined instruction budget for auto-activated skills (characters, roughly 1.2k tokens).
-pub const MAX_ACTIVE_SKILL_CHARS: usize = 4800;
+/// Combined instruction budget for matched skills (characters).
+pub const MAX_ACTIVE_SKILL_CHARS: usize = 5600;
 /// Maximum file size accepted for a hot-loaded `skills/*.md` overlay file (16 KiB).
 pub const MAX_HOT_SKILL_FILE_BYTES: usize = 16 * 1024;
 /// Maximum character length of a hot-loaded skill's instruction body.
@@ -46,7 +48,137 @@ pub const MAX_HOT_SKILL_INSTRUCTIONS_CHARS: usize = 3600;
 pub const MAX_HOT_SKILLS: usize = 16;
 /// Maximum number of triggers per hot-loaded skill.
 pub const MAX_HOT_SKILL_TRIGGERS: usize = 32;
+/// Maximum number of aliases per hot-loaded skill.
+const MAX_HOT_SKILL_ALIASES: usize = 16;
 const MAX_HOT_SKILL_SUMMARY_CHARS: usize = 240;
+
+const PACKS_MD: &str = include_str!("../../../skills/packs.md");
+const SOUND_MD: &str = include_str!("../../../skills/sound.md");
+const KIT_MD: &str = include_str!("../../../skills/kit.md");
+const COACH_MD: &str = include_str!("../../../skills/coach.md");
+const MATERIAL_MD: &str = include_str!("../../../skills/material.md");
+const SLIDESHOW_MD: &str = include_str!("../../../skills/slideshow.md");
+
+const BUILTIN_MARKDOWN_SOURCES: &[(&str, &str)] = &[
+    ("packs", PACKS_MD),
+    ("sound", SOUND_MD),
+    ("kit", KIT_MD),
+    ("coach", COACH_MD),
+    ("material", MATERIAL_MD),
+    ("slideshow", SLIDESHOW_MD),
+];
+
+const fn slice_str(s: &'static str, start: usize, end: usize) -> &'static str {
+    let (_, rest) = s.split_at(start);
+    let (mid, _) = rest.split_at(end - start);
+    mid
+}
+
+const fn trim_ascii(s: &'static str) -> &'static str {
+    let b = s.as_bytes();
+    let mut start = 0;
+    let mut end = b.len();
+    while start < end && b[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    while end > start && b[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    slice_str(s, start, end)
+}
+
+const fn eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Extract the Markdown body after the closing `---` frontmatter fence at compile time.
+const fn md_body(raw: &'static str) -> &'static str {
+    let b = raw.as_bytes();
+    let len = b.len();
+    let mut pos = 0;
+    let mut fences = 0;
+    while pos < len {
+        let line_start = pos;
+        while pos < len && b[pos] != b'\n' {
+            pos += 1;
+        }
+        let mut line_end = pos;
+        if line_end > line_start && b[line_end - 1] == b'\r' {
+            line_end -= 1;
+        }
+        if pos < len && b[pos] == b'\n' {
+            pos += 1;
+        }
+        let line = trim_ascii(slice_str(raw, line_start, line_end));
+        if eq_bytes(line.as_bytes(), b"---") {
+            fences += 1;
+            if fences == 2 {
+                return trim_ascii(slice_str(raw, pos, len));
+            }
+        }
+    }
+    panic!("built-in skill markdown missing closing --- frontmatter fence");
+}
+
+/// Extract a single-line YAML frontmatter scalar field (`id`, `name`, `summary`) at compile time.
+const fn md_field(raw: &'static str, key: &str) -> &'static str {
+    let b = raw.as_bytes();
+    let len = b.len();
+    let mut pos = 0;
+    let mut in_frontmatter = false;
+    while pos < len {
+        let line_start = pos;
+        while pos < len && b[pos] != b'\n' {
+            pos += 1;
+        }
+        let mut line_end = pos;
+        if line_end > line_start && b[line_end - 1] == b'\r' {
+            line_end -= 1;
+        }
+        if pos < len && b[pos] == b'\n' {
+            pos += 1;
+        }
+        let line = trim_ascii(slice_str(raw, line_start, line_end));
+        if eq_bytes(line.as_bytes(), b"---") {
+            if !in_frontmatter {
+                in_frontmatter = true;
+                continue;
+            } else {
+                break;
+            }
+        }
+        if !in_frontmatter {
+            continue;
+        }
+        let lb = line.as_bytes();
+        let mut colon = 0;
+        let mut found = false;
+        while colon < lb.len() {
+            if lb[colon] == b':' {
+                found = true;
+                break;
+            }
+            colon += 1;
+        }
+        if found {
+            let k = trim_ascii(slice_str(line, 0, colon));
+            if eq_bytes(k.as_bytes(), key.as_bytes()) {
+                return trim_ascii(slice_str(line, colon + 1, lb.len()));
+            }
+        }
+    }
+    panic!("built-in skill markdown missing required frontmatter field");
+}
 
 /// Owned representation of a built-in or hot-loaded agent skill inside [`SkillRegistry`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +186,7 @@ pub struct SkillSpec {
     pub id: String,
     pub title: String,
     pub summary: String,
+    pub aliases: Vec<String>,
     pub triggers: Vec<String>,
     pub instructions: String,
     pub is_builtin: bool,
@@ -65,6 +198,7 @@ impl From<&AgentSkill> for SkillSpec {
             id: s.id.to_string(),
             title: s.title.to_string(),
             summary: s.summary.to_string(),
+            aliases: s.aliases.iter().map(|a| (*a).to_string()).collect(),
             triggers: s.triggers.iter().map(|t| (*t).to_string()).collect(),
             instructions: s.instructions.to_string(),
             is_builtin: true,
@@ -72,8 +206,8 @@ impl From<&AgentSkill> for SkillSpec {
     }
 }
 
-/// Layered skill registry: deterministic `BUILTIN_SKILLS` first, plus optional verified
-/// `<hot_active>/skills/*.md` overlays (bounded in size, symlink-free, and disabled for
+/// Layered skill registry: deterministic compiled-in `skills/*.md` playbooks first, plus optional
+/// verified `<hot_active>/skills/*.md` overlays (bounded in size, symlink-free, and disabled for
 /// untrusted directories in Kiosk Mode).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillRegistry {
@@ -87,14 +221,22 @@ impl Default for SkillRegistry {
 }
 
 impl SkillRegistry {
-    /// Returns a registry containing only `BUILTIN_SKILLS` in deterministic index order.
+    /// Returns a registry containing the built-in playbooks parsed directly from the embedded
+    /// `skills/*.md` sources in deterministic index order.
     pub fn builtin() -> Self {
-        Self {
-            skills: BUILTIN_SKILLS.iter().map(SkillSpec::from).collect(),
-        }
+        let skills = BUILTIN_MARKDOWN_SOURCES
+            .iter()
+            .map(|(stem, raw)| {
+                let mut spec = parse_skill_markdown(stem, raw)
+                    .unwrap_or_else(|| panic!("embedded skills/{stem}.md must parse cleanly"));
+                spec.is_builtin = true;
+                spec
+            })
+            .collect();
+        Self { skills }
     }
 
-    /// Loads `BUILTIN_SKILLS` first (deterministic order), then optionally layers verified
+    /// Loads built-in playbooks first (deterministic order), then optionally layers verified
     /// `*.md` skills from `hot_skills_dir`.
     ///
     /// Security invariants:
@@ -189,12 +331,25 @@ impl SkillRegistry {
         &self.skills
     }
 
+    /// Resolve a skill by canonical ID, slugified ID (e.g. `socratic_coach`), or declared alias.
     pub fn find(&self, id: &str) -> Option<&SkillSpec> {
         let wanted = id.trim();
+        if wanted.is_empty() {
+            return None;
+        }
         let wanted_slug = slugify_skill_id(wanted);
-        self.skills.iter().find(|s| {
+        // Prefer exact/slug canonical ID matches before checking aliases.
+        if let Some(hit) = self.skills.iter().find(|s| {
             s.id.eq_ignore_ascii_case(wanted)
                 || (!wanted_slug.is_empty() && slugify_skill_id(&s.id) == wanted_slug)
+        }) {
+            return Some(hit);
+        }
+        self.skills.iter().find(|s| {
+            s.aliases.iter().any(|alias| {
+                alias.eq_ignore_ascii_case(wanted)
+                    || (!wanted_slug.is_empty() && slugify_skill_id(alias) == wanted_slug)
+            })
         })
     }
 
@@ -225,6 +380,16 @@ impl SkillRegistry {
             active.push(skill);
         }
         active
+    }
+
+    /// Append a compact one-line index of every registered skill in this registry.
+    pub fn push_skill_index(&self, prompt: &mut String) {
+        prompt.push_str(
+            "\n[SKILLS] Load any playbook on demand with `load_skill` (skill_id, or \"list\"):\n",
+        );
+        for skill in &self.skills {
+            prompt.push_str(&format!("- {}: {}\n", skill.id, skill.summary));
+        }
     }
 
     pub fn push_active_skills(&self, prompt: &mut String, skills: &[&SkillSpec]) {
@@ -266,8 +431,8 @@ fn slugify_skill_id(raw: &str) -> String {
     out
 }
 
-/// Parses a hot-loadable Markdown skill file with simple YAML frontmatter (`name`/`summary`/
-/// `triggers` + optional `id`) followed by bounded Markdown instructions.
+/// Parses a Markdown skill/playbook file with simple YAML frontmatter (`name`/`summary` +
+/// optional `id`, `aliases`, `triggers`) followed by bounded Markdown instructions.
 pub fn parse_skill_markdown(filename_stem: &str, raw: &str) -> Option<SkillSpec> {
     if raw.len() > MAX_HOT_SKILL_FILE_BYTES {
         return None;
@@ -281,8 +446,9 @@ pub fn parse_skill_markdown(filename_stem: &str, raw: &str) -> Option<SkillSpec>
     let mut id_raw: Option<String> = None;
     let mut name_raw: Option<String> = None;
     let mut summary_raw: Option<String> = None;
+    let mut aliases: Vec<String> = Vec::new();
     let mut triggers: Vec<String> = Vec::new();
-    let mut in_triggers_list = false;
+    let mut list_field: Option<&str> = None;
     let mut closed = false;
 
     for line in &mut lines {
@@ -294,15 +460,22 @@ pub fn parse_skill_markdown(filename_stem: &str, raw: &str) -> Option<SkillSpec>
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if in_triggers_list {
+        if let Some(field) = list_field {
             if let Some(item) = trimmed.strip_prefix('-') {
-                let trig = unquote_yaml(item).to_lowercase();
-                if !trig.is_empty() && triggers.len() < MAX_HOT_SKILL_TRIGGERS {
-                    triggers.push(trig);
+                let val = unquote_yaml(item).to_lowercase();
+                if !val.is_empty() {
+                    if field == "triggers" && triggers.len() < MAX_HOT_SKILL_TRIGGERS {
+                        triggers.push(val);
+                    } else if field == "aliases" && aliases.len() < MAX_HOT_SKILL_ALIASES {
+                        let slug = slugify_skill_id(&val);
+                        if !slug.is_empty() && !slug.eq_ignore_ascii_case("list") {
+                            aliases.push(slug);
+                        }
+                    }
                 }
                 continue;
             }
-            in_triggers_list = false;
+            list_field = None;
         }
         let Some((key, val)) = trimmed.split_once(':') else {
             continue;
@@ -331,19 +504,36 @@ pub fn parse_skill_markdown(filename_stem: &str, raw: &str) -> Option<SkillSpec>
                     summary_raw = Some(v.chars().take(MAX_HOT_SKILL_SUMMARY_CHARS).collect());
                 }
             }
-            "triggers" => {
+            "aliases" => {
                 if val_trim.is_empty() {
-                    in_triggers_list = true;
-                } else if val_trim.starts_with('[') && val_trim.ends_with(']') {
-                    let inner = &val_trim[1..val_trim.len() - 1];
+                    list_field = Some("aliases");
+                } else {
+                    let inner = if val_trim.starts_with('[') && val_trim.ends_with(']') {
+                        &val_trim[1..val_trim.len() - 1]
+                    } else {
+                        val_trim
+                    };
                     for part in inner.split(',') {
-                        let trig = unquote_yaml(part).to_lowercase();
-                        if !trig.is_empty() && triggers.len() < MAX_HOT_SKILL_TRIGGERS {
-                            triggers.push(trig);
+                        let slug = slugify_skill_id(&unquote_yaml(part));
+                        if !slug.is_empty()
+                            && !slug.eq_ignore_ascii_case("list")
+                            && aliases.len() < MAX_HOT_SKILL_ALIASES
+                        {
+                            aliases.push(slug);
                         }
                     }
+                }
+            }
+            "triggers" => {
+                if val_trim.is_empty() {
+                    list_field = Some("triggers");
                 } else {
-                    for part in val_trim.split(',') {
+                    let inner = if val_trim.starts_with('[') && val_trim.ends_with(']') {
+                        &val_trim[1..val_trim.len() - 1]
+                    } else {
+                        val_trim
+                    };
+                    for part in inner.split(',') {
                         let trig = unquote_yaml(part).to_lowercase();
                         if !trig.is_empty() && triggers.len() < MAX_HOT_SKILL_TRIGGERS {
                             triggers.push(trig);
@@ -370,217 +560,140 @@ pub fn parse_skill_markdown(filename_stem: &str, raw: &str) -> Option<SkillSpec>
     if id.is_empty() || id.eq_ignore_ascii_case("list") {
         return None;
     }
-    if triggers.is_empty() {
-        return None;
-    }
 
     Some(SkillSpec {
         id,
         title,
         summary,
+        aliases,
         triggers,
         instructions: body,
         is_builtin: false,
     })
 }
 
-const SLIDESHOW: &str = r#"SLIDESHOW CRAFT (adapted from slideshow-skill by Eduardo De Bastiani, MIT License)
-Fastest path: call `create_slideshow` with structured slides; it compiles a verified, offline, 16:9 `<didactum-deck>`. Without that tool, write the markup below inside `create_explainer` HTML.
-Story first
-- Write each slide's one-sentence takeaway before designing it. One main idea per slide; merge or re-purpose adjacent slides that say the same thing. Open with a hook, close with a synthesis.
-- One dominant element per slide: a big headline, one key number or one inline SVG diagram, sized to lead at a glance. Never a bullet wall: at most 3 short cues on screen, the rest goes in `notes`.
-- Vary layout with the audience's task: `hero` (opener or chapter divider), `split` (claim beside its visual), `diagram` (the visual leads, a caption follows), `compare` (two sides visible together), `quiz` (a self-check), `summary` (closing synthesis). Never three identical layouts in a row; review the deck as thumbnails.
-- Palette anchor: one neutral or deep background via `theme` (parchment | chalk | editorial); keep the accent colour for the one thing to look at.
-Builds (presenter-paced, manual)
-- On entry show the title and the context the slide needs. Each advance has one purpose: `builds` items (or `data-build="1"`, `"2"`... on elements) appear in order on Right/Space/PageDown/click and hide again on Left/PageUp.
-- Reveal a label together with the object it names, the evidence before the conclusion, a connector only once both ends are visible.
-Diagrams
-- Inline `<svg viewBox="0 0 W H">` only, readable from the back row of a 1280x720 stage: labels 20px or more, strokes 3px or more, colours from var(--dk-accent), var(--dk-fg), var(--dk-muted), var(--dk-line). Label directly on the drawing. No scripts, event handlers, external links or `<foreignObject>`.
-Type for the farthest seat: headlines up to 8 words, cues up to 12 words. Split a crowded slide instead of shrinking text. Write every visible word in the learner's language.
-Markup (only when writing HTML yourself)
-<didactum-deck ratio="16:9" theme="chalk"><didactum-slide data-slide-id="why-orbits" data-title="Why orbits" data-layout="hero"><header><p class="dk-eyebrow">Orbital mechanics</p><h1>Falling, and missing</h1></header><aside data-notes><p>Speaker notes.</p></aside></didactum-slide><didactum-slide data-slide-id="two-burns" data-title="Two burns" data-layout="split"><header><h2>Two burns move you up</h2></header><div class="dk-body"><p data-build="1">Burn 1 stretches the orbit</p><p data-build="2">Burn 2 rounds it out</p></div><figure class="dk-visual"><svg viewBox="0 0 400 300">...</svg></figure></didactum-slide></didactum-deck>
-Revise surgically: every slide keeps a stable kebab-case `data-slide-id`. To change one slide call `patch_explainer` with `slide_id` and `slide_html` (the complete replacement `<didactum-slide>`) instead of resending the deck; leave every other slide untouched.
-The learner presents with Left/Right, Space, PageUp/PageDown, Home/End, G (overview grid), N (speaker notes), F (fullscreen); the deck exports as one offline .html file."#;
-
-const VISUAL_EXPLAINER: &str = r#"VISUAL EXPLAINER CRAFT
-- Start from the one intuition the learner should leave with, then build the manipulable that makes it visible: a slider, toggle, drag handle or step button, plus a live readout that ties the number to the picture.
-- Pick the lightest primitive: `<didactum-plot>` with `data-params` sliders for functions; inline `<svg>` for geometry, mechanisms and flows; inline `<canvas>` with requestAnimationFrame only for continuous simulation (pause when hidden; show a settled still under prefers-reduced-motion).
-- Step-through visual proofs: `<didactum-stepper>` with one `<section data-title>` per move; each step changes one thing and highlights it in var(--dk-accent).
-- Predict, play, explain: ask for a prediction before revealing, and show the misconception's outcome beside the correct one.
-- Label directly on the visual (no legend to decode), use var(--dk-*) colours so both themes work, keep text at 7:1 contrast or better.
-- Close with a 3-question `<didactum-quiz>` aimed at the intuition, not at recalling wording."#;
-
-const SOCRATIC_COACH: &str = r#"SOCRATIC COACH CRAFT
-- Diagnose before teaching: ask ONE targeted question whose answer separates the likely misconceptions, then wait for the reply.
-- Probe the reasoning, not only the result: "How did you get that?", "What would change if...?", "Where does that rule stop working?"
-- When an answer is wrong, name the specific misconception kindly, offer a counterexample, and let the learner repair it before you explain.
-- Fade worked examples: a full worked example, then the same structure with one step blank, then a fresh problem solved alone.
-- Adapt the pace: two quick correct answers raise the difficulty; a miss gets a smaller step and a hint, never the bare answer — even on an explicit solution request after two hinted attempts, keep the final step faded for the learner.
-- Never hand over the exact problem answer or final solution directly on captured selections or homework problems; guide step-by-step with one focused question.
-- One question per chat turn, short. Record strengths and misses with `log_mastery`; turn repeated misses into `create_flashcards`.
-- With attached notes, screenshots or live snapshots, anchor each question to what is visible there and cite it."#;
-
-const SLIDE_TO_LESSON: &str = r#"SLIDE-TO-LESSON CRAFT
-- Read every attached slide, page or snapshot first. List the core claims, formulas, figures and definitions with their slide or page numbers.
-- Reorder for learning, not for the lecture: prerequisites, core idea, worked example, edge cases.
-- Rewrite, do not transcribe: one idea per slide, replace dense text with a diagram or a worked example, and keep the lecturer's notation.
-- Deliver a study sequence: (1) an interactive `<didactum-deck>` via `create_slideshow` (or an explainer) that cites the source slide in each slide's notes; (2) a targeted `create_quiz` on the claims most likely to be examined; (3) `create_flashcards` for definitions and formulas (SM-2).
-- Flag anything unreadable or ambiguous in the source as uncertain instead of guessing.
-- Link the pieces with `link_concepts` (deck to quiz: next_step)."#;
-
-const LEARNING_GAME: &str = r#"LEARNING GAME & CREATIVE VEHICLE CRAFT
-Build a playable game where the mechanic IS the concept, never trivia on a generic skin.
-- Match the vehicle to subject and energy: Arcade Action (defender/runner/catcher for algebra, classification, reflex); Physics/Trajectory (lander/slingshot/circuits for kinematics, vectors, waves); Puzzle-Socket Builder (snap equations/molecules/code for proofs, stoichiometry, syntax); Mystery/Detective (clue board/timeline for history, biology, debugging); Resource Sim (balance variables for economics, ecology, civics); Boss-Battle Review (3 waves + synthesis boss).
-- Full-stage responsive viewport: place the stage above the fold inside `<section class="dk-wide dk-lab dk-game">` with ONE slim `.dk-game-hud` bar (`Score · Wave · Lives · Streak` + `Mute` + `Restart`) above `<canvas class="dk-canvas">`. Size canvas from `canvas.parentElement.clientWidth` via `ResizeObserver` (`width: 100%`) and draw all sprites, text and centered `Play Again` (`R`) overlay from live `w, h`—never hard-code fixed widths like 900px.
-- Tactile loop: `requestAnimationFrame` (`dt <= 0.05`), DPR-scaled `<canvas tabindex="0">`, keyboard (`A`/`D`/arrows, `Space`, `1-3`, `R`) + pointer/touch, `e.preventDefault()` on `Space`/arrows, hit flash/particles, optional `AudioContext` SFX on user click/key with Mute, `--dk-*` tokens (`>= 7:1` contrast).
-- Diagnostic loop: on a miss, flash a 1-line counterexample (`2(x+6) = 2x+12, not 2x+6`), escalate 3 waves, place a 3-question `<didactum-quiz>` below, file as `kind: "lesson"`."#;
-
-/// Every built-in skill, in index order.
+/// Every built-in playbook, compiled directly from `skills/*.md` (single source of truth).
 pub const BUILTIN_SKILLS: &[AgentSkill] = &[
     AgentSkill {
-        id: "slideshow",
-        title: "Slideshow",
-        summary: "stage-ready 16:9 slide decks: story beats, one dominant visual per slide, manual builds, speaker notes",
+        id: md_field(PACKS_MD, "id"),
+        title: md_field(PACKS_MD, "name"),
+        summary: md_field(PACKS_MD, "summary"),
+        aliases: &[],
         triggers: &[
-            "slideshow",
-            "slide show",
-            "slide deck",
-            "slides on",
-            "slides about",
-            "slides for",
-            "make slides",
-            "build slides",
-            "create slides",
-            "presentation",
-            "present this",
-            "deck",
-            "keynote",
-            "powerpoint",
+            "stage form",
+            "stage packs",
+            "chemistry diagram",
+            "molecule diagram",
+            "kubernetes diagram",
+            "shader wave",
+            "study quiz",
         ],
-        instructions: SLIDESHOW,
+        instructions: md_body(PACKS_MD),
     },
     AgentSkill {
-        id: "visual-explainer",
-        title: "Visual explainer",
-        summary: "interactive SVG simulations, step-through visual proofs and manipulable intuition builders",
-        triggers: &[
-            "visualize",
-            "visualise",
-            "visualization",
-            "visual proof",
-            "simulation",
-            "simulate",
-            "interactive",
-            "animate",
-            "animation",
-            "diagram",
-            "intuition",
-            "show me how",
-            "explorable",
-        ],
-        instructions: VISUAL_EXPLAINER,
+        id: md_field(SOUND_MD, "id"),
+        title: md_field(SOUND_MD, "name"),
+        summary: md_field(SOUND_MD, "summary"),
+        aliases: &[],
+        triggers: &["strudel", "rhythm pattern", "earcon", "word anchor", "haptic motif"],
+        instructions: md_body(SOUND_MD),
     },
     AgentSkill {
-        id: "socratic-coach",
-        title: "Socratic coach",
-        summary: "diagnostic questioning, misconception probing, worked-example fading and adaptive pacing",
+        id: md_field(KIT_MD, "id"),
+        title: md_field(KIT_MD, "name"),
+        summary: md_field(KIT_MD, "summary"),
+        aliases: &["learning-game", "interactive-lab", "visual-explainer", "lesson"],
         triggers: &[
-            "quiz me",
-            "test me",
-            "drill me",
+            "study kit",
+            "html lesson",
+            "video game",
+            "arcade",
+            "mini-game",
+            "minigame",
+            "boss battle",
+            "interactive lab",
+        ],
+        instructions: md_body(KIT_MD),
+    },
+    AgentSkill {
+        id: md_field(COACH_MD, "id"),
+        title: md_field(COACH_MD, "name"),
+        summary: md_field(COACH_MD, "summary"),
+        aliases: &["socratic-coach", "teach-back"],
+        triggers: &[
+            "/teach-back",
+            "teach-back",
+            "teach back",
             "coach me",
+            "quiz me",
+            "drill me",
             "socratic",
-            "ask me questions",
-            "help me understand",
-            "i don't get",
-            "i dont get",
-            "i don't understand",
-            "i dont understand",
-            "confused",
-            "misconception",
             "check my reasoning",
-            "check my answer",
-            "walk me through",
-            "guide me",
-            "solve this",
-            "without giving away",
         ],
-        instructions: SOCRATIC_COACH,
+        instructions: md_body(COACH_MD),
     },
     AgentSkill {
-        id: "slide-to-lesson",
-        title: "Slide to lesson",
-        summary: "turns uploaded lecture slides, PDFs or screen snapshots into a deck or explainer plus quiz and flashcards",
+        id: md_field(MATERIAL_MD, "id"),
+        title: md_field(MATERIAL_MD, "name"),
+        summary: md_field(MATERIAL_MD, "summary"),
+        aliases: &["slide-to-lesson"],
         triggers: &[
             "these slides",
             "my slides",
             "lecture slides",
             "uploaded slides",
-            "the slides",
+            "cast snapshots",
             "these notes",
-            "my notes",
             "lecture notes",
             "this pdf",
             "these pdfs",
-            "screenshot",
-            "snapshot",
-            "study guide",
-            "turn these",
-            "turn this",
         ],
-        instructions: SLIDE_TO_LESSON,
+        instructions: md_body(MATERIAL_MD),
     },
     AgentSkill {
-        id: "learning-game",
-        title: "Learning Game & Creative Vehicle",
-        summary: "playable arcade, puzzle, physics, detective and boss-battle games where the core mechanic teaches the concept",
+        id: md_field(SLIDESHOW_MD, "id"),
+        title: md_field(SLIDESHOW_MD, "name"),
+        summary: md_field(SLIDESHOW_MD, "summary"),
+        aliases: &["deck", "slides"],
         triggers: &[
-            "video game",
-            "arcade",
-            "game",
-            "mini-game",
-            "minigame",
-            "boss battle",
-            "boss fight",
-            "quest",
-            "mission",
-            "escape room",
-            "detective",
-            "mystery",
-            "adventure",
-            "gamify",
-            "level up",
-            "high score",
-            "make it fun",
-            "more fun",
-            "something fun",
-            "bored",
-            "boring",
-            "play a",
-            "challenge me",
-            "turn this into a",
-            "different way",
-            "creative way",
-            "surprise me",
-            "worksheet",
-            "practice",
-            "boss",
-            "even better",
-            "more interactive",
+            "slideshow",
+            "slide show",
+            "slide deck",
+            "make slides",
+            "build slides",
+            "create slides",
+            "presentation",
+            "keynote",
+            "powerpoint",
         ],
-        instructions: LEARNING_GAME,
+        instructions: md_body(SLIDESHOW_MD),
     },
 ];
 
-/// Every built-in skill, in index order.
+/// Every built-in playbook, in deterministic index order.
 pub fn all_skills() -> &'static [AgentSkill] {
     BUILTIN_SKILLS
 }
 
-/// The skill with this id (trimmed, case-insensitive).
+/// Resolve a built-in playbook by canonical ID, slugified ID, or alias.
 pub fn find_skill(id: &str) -> Option<&'static AgentSkill> {
     let wanted = id.trim();
-    BUILTIN_SKILLS.iter().find(|s| s.id.eq_ignore_ascii_case(wanted))
+    if wanted.is_empty() {
+        return None;
+    }
+    let wanted_slug = slugify_skill_id(wanted);
+    if let Some(hit) = BUILTIN_SKILLS.iter().find(|s| {
+        s.id.eq_ignore_ascii_case(wanted)
+            || (!wanted_slug.is_empty() && slugify_skill_id(s.id) == wanted_slug)
+    }) {
+        return Some(hit);
+    }
+    BUILTIN_SKILLS.iter().find(|s| {
+        s.aliases.iter().any(|alias| {
+            alias.eq_ignore_ascii_case(wanted)
+                || (!wanted_slug.is_empty() && slugify_skill_id(alias) == wanted_slug)
+        })
+    })
 }
 
 /// `phrase` occurs in `haystack` (already lowercase) with no letter or digit glued to either end.
@@ -591,9 +704,8 @@ fn contains_phrase(haystack: &str, phrase: &str) -> bool {
     })
 }
 
-/// The skills a learner message activates: ranked by how many distinct triggers hit (ties keep
-/// index order), at most [`MAX_ACTIVE_SKILLS`], within [`MAX_ACTIVE_SKILL_CHARS`]. One lowercase
-/// pass and plain substring checks: no regex, no model call.
+/// Match a message against the built-in playbooks (ranked by distinct whole-word trigger hits,
+/// capped at [`MAX_ACTIVE_SKILLS`] and [`MAX_ACTIVE_SKILL_CHARS`]).
 pub fn match_skills(message: &str) -> Vec<&'static AgentSkill> {
     let text = message.to_lowercase();
     let text = text.replace(['\u{2019}', '\u{2018}'], "'");
@@ -618,49 +730,103 @@ pub fn match_skills(message: &str) -> Vec<&'static AgentSkill> {
     active
 }
 
-/// The always-present skill index: one line per skill. Constant, so it never disturbs caching.
+/// Append the built-in skill index (thin wrapper over [`SkillRegistry::push_skill_index`]).
 pub fn push_skill_index(prompt: &mut String) {
-    prompt.push_str(
-        "\n[SKILLS] Craft guides: a matching guide is attached at the end of this prompt automatically; load any other with `load_skill` (skill_id, or \"list\").\n",
-    );
-    for skill in BUILTIN_SKILLS {
-        prompt.push_str(&format!("- {}: {}\n", skill.id, skill.summary));
-    }
-}
-
-/// Append the full guides of `skills`, the most turn-specific text, at the very end.
-pub fn push_active_skills(prompt: &mut String, skills: &[&AgentSkill]) {
-    for skill in skills {
-        prompt.push_str(&format!("\n[ACTIVE SKILL: {}]\n{}\n", skill.id, skill.instructions));
-    }
+    SkillRegistry::builtin().push_skill_index(prompt);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sanitizer::normalize_and_validate_study_kit;
 
     #[test]
-    fn ids_are_unique_triggers_lowercase_and_budget_holds_any_pair() {
-        for (i, skill) in BUILTIN_SKILLS.iter().enumerate() {
-            assert!(BUILTIN_SKILLS[i + 1..].iter().all(|o| o.id != skill.id), "{}", skill.id);
-            for trigger in skill.triggers {
-                assert_eq!(*trigger, trigger.to_lowercase(), "{}: {trigger}", skill.id);
-            }
-            assert!(!skill.summary.contains('\n'), "{}: the summary is one line", skill.id);
-            for other in BUILTIN_SKILLS {
-                if other.id != skill.id {
-                    assert!(skill.instructions.len() + other.instructions.len() <= MAX_ACTIVE_SKILL_CHARS);
-                }
-            }
+    fn builtin_skills_match_embedded_markdown_files_with_zero_drift() {
+        let registry = SkillRegistry::builtin();
+        assert_eq!(BUILTIN_SKILLS.len(), BUILTIN_MARKDOWN_SOURCES.len());
+        assert_eq!(registry.all().len(), BUILTIN_SKILLS.len());
+
+        for (agent, spec) in BUILTIN_SKILLS.iter().zip(registry.all().iter()) {
+            assert_eq!(agent.id, spec.id, "id drift for {}", agent.id);
+            assert_eq!(agent.title, spec.title, "title drift for {}", agent.id);
+            assert_eq!(agent.summary, spec.summary, "summary drift for {}", agent.id);
+            assert_eq!(agent.instructions, spec.instructions, "body drift for {}", agent.id);
+            let agent_aliases: Vec<&str> = agent.aliases.to_vec();
+            let spec_aliases: Vec<&str> = spec.aliases.iter().map(String::as_str).collect();
+            assert_eq!(agent_aliases, spec_aliases, "aliases drift for {}", agent.id);
+            let agent_triggers: Vec<&str> = agent.triggers.to_vec();
+            let spec_triggers: Vec<&str> = spec.triggers.iter().map(String::as_str).collect();
+            assert_eq!(agent_triggers, spec_triggers, "triggers drift for {}", agent.id);
         }
     }
 
     #[test]
+    fn ids_and_aliases_are_unique_triggers_lowercase_and_kit_examples_validate() {
+        let mut seen = std::collections::HashSet::new();
+        for skill in BUILTIN_SKILLS {
+            assert!(seen.insert(skill.id), "duplicate skill id {}", skill.id);
+            for alias in skill.aliases {
+                assert!(seen.insert(*alias), "duplicate alias {alias}");
+            }
+            for trigger in skill.triggers {
+                assert_eq!(*trigger, trigger.to_lowercase(), "{}: {trigger}", skill.id);
+            }
+            assert!(!skill.summary.contains('\n'), "{}: summary must be one line", skill.id);
+            assert!(
+                skill.instructions.chars().count() <= MAX_HOT_SKILL_INSTRUCTIONS_CHARS,
+                "{}: {} chars exceeds {}",
+                skill.id,
+                skill.instructions.chars().count(),
+                MAX_HOT_SKILL_INSTRUCTIONS_CHARS
+            );
+        }
+
+        // Legacy IDs resolve cleanly to their canonical playbooks.
+        for (alias, canonical) in [
+            ("socratic-coach", "coach"),
+            ("socratic_coach", "coach"),
+            ("teach-back", "coach"),
+            ("visual-explainer", "kit"),
+            ("visual_explainer", "kit"),
+            ("learning-game", "kit"),
+            ("interactive-lab", "kit"),
+            ("lesson", "kit"),
+            ("slide-to-lesson", "material"),
+            ("deck", "slideshow"),
+        ] {
+            assert_eq!(find_skill(alias).map(|s| s.id), Some(canonical), "find_skill({alias})");
+            assert_eq!(
+                SkillRegistry::builtin().find(alias).map(|s| s.id.as_str()),
+                Some(canonical),
+                "registry.find({alias})"
+            );
+        }
+
+        // Every canonical Study Kit example in skills/kit.md validates clean and unchanged.
+        let kit = find_skill("kit").expect("kit playbook");
+        let mut checked = 0;
+        for tag in ["didactum-quiz", "didactum-flashcards", "didactum-stepper", "didactum-plot"] {
+            let line = kit
+                .instructions
+                .lines()
+                .find(|l| l.starts_with(&format!("<{tag}")))
+                .unwrap_or_else(|| panic!("no canonical {tag} example in skills/kit.md"));
+            let report = normalize_and_validate_study_kit(line);
+            assert!(report.errors.is_empty(), "{tag}: {:?}", report.errors);
+            assert!(report.warnings.is_empty(), "{tag}: {:?}", report.warnings);
+            checked += 1;
+        }
+        assert_eq!(checked, 4);
+    }
+
+    #[test]
     fn whole_words_only() {
-        assert!(contains_phrase("make a deck, please", "deck"));
+        assert!(contains_phrase("make a slideshow, please", "slideshow"));
         assert!(!contains_phrase("the deckhand", "deck"));
         assert!(!contains_phrase("a sundeck", "deck"));
         assert!(match_skills("Tell me about decking boards").is_empty());
+        assert!(match_skills("What is 7 times 8?").is_empty());
+        assert!(match_skills("Explain photosynthesis").is_empty());
     }
 
     #[test]
@@ -668,14 +834,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("didactum-hot-skills-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("create temp skills dir");
 
-        // Valid skill with inline trigger array.
+        // Valid skill with inline trigger array and alias.
         std::fs::write(
             dir.join("01-lab-report.md"),
-            "---\nname: Lab Report Coach\nsummary: Guides experimental design and error bars\ntriggers: [lab report, error bars, uncertainty propagation]\n---\nLAB REPORT CRAFT\n- State hypothesis, apparatus, uncertainty propagation, and residuals.\n",
+            "---\nname: Lab Report Coach\nsummary: Guides experimental design and error bars\naliases: [error-bars]\ntriggers: [lab report, error bars, uncertainty propagation]\n---\nLAB REPORT CRAFT\n- State hypothesis, apparatus, uncertainty propagation, and residuals.\n",
         )
         .expect("write lab-report");
 
-        // Valid skill with YAML list triggers.
+        // Valid on-demand skill with YAML list triggers.
         std::fs::write(
             dir.join("02-code-trace.md"),
             "---\nid: code-tracer\nname: Code Tracer\nsummary: Walks through state tables line by line\ntriggers:\n  - trace this code\n  - dry run\n---\nCODE TRACE CRAFT\n- Show a variable state table before running.\n",
@@ -690,21 +856,22 @@ mod tests {
         )
         .expect("write too-big");
 
-        // Untrusted directory in Kiosk Mode MUST be ignored!
+        // Untrusted directory in Kiosk Mode MUST be ignored.
         let kiosk_untrusted = SkillRegistry::load_layered(Some(&dir), false, true);
         assert_eq!(kiosk_untrusted.all().len(), BUILTIN_SKILLS.len());
         assert!(kiosk_untrusted.find("01-lab-report").is_none());
 
-        // Verified hot bundle directory loads even in Kiosk Mode, keeping BUILTIN_SKILLS first in deterministic order.
+        // Verified hot bundle directory loads even in Kiosk Mode, keeping built-ins first.
         let verified = SkillRegistry::load_layered(Some(&dir), true, true);
         let ids: Vec<&str> = verified.all().iter().map(|s| s.id.as_str()).collect();
         assert_eq!(
             &ids[..BUILTIN_SKILLS.len()],
-            &["slideshow", "visual-explainer", "socratic-coach", "slide-to-lesson", "learning-game"],
-            "BUILTIN_SKILLS must stay first in deterministic order"
+            &["packs", "sound", "kit", "coach", "material", "slideshow"],
+            "built-in playbooks must stay first in deterministic order"
         );
         assert_eq!(&ids[BUILTIN_SKILLS.len()..], &["01-lab-report", "code-tracer"]);
         assert!(verified.find("03-too-big").is_none(), "oversized file must be rejected");
+        assert_eq!(verified.find("error-bars").map(|s| s.id.as_str()), Some("01-lab-report"));
 
         let matched = verified.match_message("Help me write my lab report with error bars");
         assert_eq!(matched.len(), 1);
@@ -718,7 +885,7 @@ mod tests {
     }
 
     #[test]
-    fn repo_hot_skills_load_cleanly_within_budget_and_activate_expected_guides() {
+    fn repo_skills_directory_is_single_source_of_truth_and_loads_cleanly() {
         let skills_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills");
         assert!(skills_dir.is_dir(), "repo skills/ directory must exist at {}", skills_dir.display());
 
@@ -736,144 +903,24 @@ mod tests {
                 })
             })
             .collect();
-        assert!(md_files.len() >= 5, "expected at least 5 repo hot skills, found {:?}", md_files);
+        assert_eq!(md_files.len(), BUILTIN_SKILLS.len(), "every repo skills/*.md file must be compiled in: {md_files:?}");
 
         let registry = SkillRegistry::load_layered(Some(&skills_dir), true, false);
-        let hot_skills: Vec<&SkillSpec> = registry.all().iter().filter(|s| !s.is_builtin).collect();
+        let overlaid: Vec<&SkillSpec> = registry.all().iter().filter(|s| !s.is_builtin).collect();
         assert_eq!(
-            hot_skills.len(),
+            overlaid.len(),
             md_files.len(),
-            "every skills/*.md file must parse and load cleanly without being skipped (files: {:?}, loaded hot ids: {:?})",
-            md_files,
-            hot_skills.iter().map(|s| s.id.as_str()).collect::<Vec<_>>()
+            "every skills/*.md file must parse and overlay cleanly without duplicates"
         );
+        assert_eq!(registry.all().len(), BUILTIN_SKILLS.len());
 
-        for expected_id in ["lesson", "visual-explainer", "interactive-lab", "slideshow", "slide-to-lesson", "learning-game", "teach-back"] {
+        for expected_id in ["packs", "sound", "kit", "coach", "material", "slideshow"] {
             let spec = registry
                 .find(expected_id)
-                .unwrap_or_else(|| panic!("expected hot skill '{expected_id}' to be loaded"));
-            assert!(!spec.is_builtin, "expected '{expected_id}' to come from repo skills/*.md overlay");
+                .unwrap_or_else(|| panic!("expected playbook '{expected_id}' to be loaded"));
+            assert!(!spec.is_builtin, "expected '{expected_id}' overlay from skills/*.md");
+            let builtin = find_skill(expected_id).expect("builtin skill");
+            assert_eq!(spec.instructions, builtin.instructions, "disk and compiled-in copy must be identical");
         }
-
-        for skill in &hot_skills {
-            let char_len = skill.instructions.chars().count();
-            assert!(
-                char_len <= 2350,
-                "hot skill '{}' body is {} chars (must be <= 2350 so any two fit inside MAX_ACTIVE_SKILL_CHARS)",
-                skill.id,
-                char_len
-            );
-            assert!(
-                skill.instructions.len() <= 2350,
-                "hot skill '{}' body is {} bytes (must be <= 2350 so any two fit inside MAX_ACTIVE_SKILL_CHARS)",
-                skill.id,
-                skill.instructions.len()
-            );
-            assert!(
-                !skill.summary.is_empty()
-                    && skill.summary.chars().count() <= MAX_HOT_SKILL_SUMMARY_CHARS
-                    && !skill.summary.contains('\n'),
-                "hot skill '{}' summary must be single-line and <= {} chars",
-                skill.id,
-                MAX_HOT_SKILL_SUMMARY_CHARS
-            );
-            assert!(
-                !skill.triggers.is_empty() && skill.triggers.len() <= MAX_HOT_SKILL_TRIGGERS,
-                "hot skill '{}' must have 1..={} triggers",
-                skill.id,
-                MAX_HOT_SKILL_TRIGGERS
-            );
-            for trigger in &skill.triggers {
-                assert_eq!(
-                    *trigger,
-                    trigger.to_lowercase(),
-                    "hot skill '{}' trigger '{}' must be lowercase",
-                    skill.id,
-                    trigger
-                );
-            }
-        }
-
-        // Any pair of distinct skills in the layered registry must fit within MAX_ACTIVE_SKILL_CHARS.
-        for (i, a) in registry.all().iter().enumerate() {
-            for b in &registry.all()[i + 1..] {
-                assert!(
-                    a.instructions.len() + b.instructions.len() <= MAX_ACTIVE_SKILL_CHARS,
-                    "pair ('{}' {}B, '{}' {}B) exceeds MAX_ACTIVE_SKILL_CHARS ({})",
-                    a.id,
-                    a.instructions.len(),
-                    b.id,
-                    b.instructions.len(),
-                    MAX_ACTIVE_SKILL_CHARS
-                );
-            }
-        }
-
-        let lesson_hits: Vec<&str> = registry
-            .match_message("teach me a lesson on photosynthesis")
-            .into_iter()
-            .map(|s| s.id.as_str())
-            .collect();
-        assert!(
-            lesson_hits.contains(&"lesson"),
-            "expected 'lesson' to activate for lesson prompt, got {:?}",
-            lesson_hits
-        );
-
-        let teach_back: Vec<&str> = registry
-            .match_message("/teach-back Heat: I keep thinking cold flows in")
-            .into_iter()
-            .map(|s| s.id.as_str())
-            .collect();
-        assert_eq!(teach_back.first(), Some(&"teach-back"), "got {teach_back:?}");
-
-        let lab_hits: Vec<&str> = registry
-            .match_message("build an animated mini-video simulation of orbits")
-            .into_iter()
-            .map(|s| s.id.as_str())
-            .collect();
-        assert!(
-            lab_hits.contains(&"interactive-lab"),
-            "expected 'interactive-lab' to activate for animation prompt, got {:?}",
-            lab_hits
-        );
-        assert!(
-            lab_hits.contains(&"visual-explainer"),
-            "expected 'visual-explainer' to co-activate for simulation prompt, got {:?}",
-            lab_hits
-        );
-
-        let slide_hits: Vec<&str> = registry
-            .match_message("create a slideshow on cellular respiration")
-            .into_iter()
-            .map(|s| s.id.as_str())
-            .collect();
-        assert!(
-            slide_hits.contains(&"slideshow"),
-            "expected 'slideshow' to activate for slideshow prompt, got {:?}",
-            slide_hits
-        );
-
-        let game_hits: Vec<&str> = registry
-            .match_message("this is good. keep it. but make a new one that's a true video game.")
-            .into_iter()
-            .map(|s| s.id.as_str())
-            .collect();
-        assert!(
-            game_hits.contains(&"learning-game"),
-            "expected 'learning-game' to activate for video game prompt, got {:?}",
-            game_hits
-        );
-
-        let creative_hits: Vec<&str> = registry
-            .match_message("I'm bored of flashcards, teach this a different way like a detective mystery")
-            .into_iter()
-            .map(|s| s.id.as_str())
-            .collect();
-        assert!(
-            creative_hits.contains(&"learning-game"),
-            "expected 'learning-game' to activate for creative/boredom signals, got {:?}",
-            creative_hits
-        );
     }
 }

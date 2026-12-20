@@ -17,6 +17,7 @@ function connect(overrides: { explainerId?: string; source?: object } = {}) {
     onFault: vi.fn(),
     onDeckState: vi.fn(),
     onStageContext: vi.fn(),
+    onStagePulse: vi.fn(),
     onReadableText: vi.fn(),
     onShortcut: vi.fn(),
   };
@@ -172,6 +173,41 @@ describe('explainer channel host', () => {
     expect(connect({ source: {} }).frame.postMessage).not.toHaveBeenCalled();
     cleanup.splice(0).forEach((undo) => undo());
     expect(connect({ explainerId: 'someone-else' }).frame.postMessage).not.toHaveBeenCalled();
+  });
+
+  it('rate-limits didactum:stage_pulse to >= 40 ms and filters non-semantic kinds', async () => {
+    let nowMs = 10_000;
+    const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => nowMs);
+    try {
+      const { page, frame, deps } = connect();
+      await vi.waitFor(() => expect(page.revision).toBe(4));
+      const port = frame.postMessage.mock.calls[0]?.[2]?.[0] as MessagePort | undefined;
+      expect(port).toBeDefined();
+
+      // 1. First semantic pulse fires.
+      port!.postMessage({ type: 'didactum:stage_pulse', kind: 'tick' });
+      await vi.waitFor(() => expect(deps.onStagePulse).toHaveBeenCalledTimes(1));
+      expect(deps.onStagePulse).toHaveBeenLastCalledWith({ kind: 'tick' });
+
+      // 2. Second pulse within 40 ms cooldown is dropped (kills `< STAGE_PULSE_MIN_INTERVAL_MS * 0`).
+      nowMs += 15;
+      port!.postMessage({ type: 'didactum:stage_pulse', kind: 'snap' });
+      await new Promise((r) => setTimeout(r, 15));
+      expect(deps.onStagePulse).toHaveBeenCalledTimes(1);
+
+      // 3. Invalid non-semantic pulse kind is dropped even after cooldown.
+      nowMs += 50;
+      port!.postMessage({ type: 'didactum:stage_pulse', kind: 'raw_vibrate_500ms' });
+      await new Promise((r) => setTimeout(r, 15));
+      expect(deps.onStagePulse).toHaveBeenCalledTimes(1);
+
+      // 4. Semantic pulse at/after 40 ms cooldown fires cleanly with target.
+      port!.postMessage({ type: 'didactum:stage_pulse', kind: 'detent', target: 'bob' });
+      await vi.waitFor(() => expect(deps.onStagePulse).toHaveBeenCalledTimes(2));
+      expect(deps.onStagePulse).toHaveBeenLastCalledWith({ kind: 'detent', target: 'bob' });
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 });
 

@@ -34,6 +34,7 @@ content.workspace = true
 db.workspace = true
 omlx.workspace = true
 tutor.workspace = true
+stage.workspace = true
 tauri.workspace = true
 serde.workspace = true
 serde_json.workspace = true

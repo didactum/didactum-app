@@ -130,6 +130,7 @@ export const ru: Messages = {
   'chat.remove': 'Убрать {name}',
   'chat.you': 'Вы',
   'chat.stopped': 'Остановлено.',
+  'chat.betHoldReveal': 'Показать после выбора на доске',
   'chat.emptyTitle': 'Что будем изучать?',
   'chat.failed': '{tutor} не смог ответить. {error}',
   'chat.lessonFailed': 'Урок не загрузился.',

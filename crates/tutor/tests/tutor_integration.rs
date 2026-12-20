@@ -14,7 +14,8 @@ use tutor::{
     CreateQuizRequest, ExplainerReadResult, ExplainerWriteResult, FlashcardsWriteResult,
     InklingClient, InklingClientConfig, LibraryOutline, LinkConceptsRequest, LinkConceptsResult,
     LogMasteryRequest, LogMasteryResult, OrganizeLibraryRequest, OrganizeLibraryResult,
-    PatchExplainerRequest, ProcessedAttachment, RecoveryCause, StreamTimeouts, TurnOutput, TurnRequest, TutorEngine, TutorError, TutorHost,
+    PatchExplainerRequest, ProcessedAttachment, RecoveryCause, SaveStageSessionRequest,
+    StreamTimeouts, TurnOutput, TurnRequest, TutorEngine, TutorError, TutorHost,
 };
 
 #[derive(Default)]
@@ -26,6 +27,7 @@ struct HostState {
     organize_requests: Vec<OrganizeLibraryRequest>,
     linked: Vec<LinkConceptsRequest>,
     mastery_logs: Vec<LogMasteryRequest>,
+    saved_stages: Vec<SaveStageSessionRequest>,
 }
 
 #[derive(Clone, Default)]
@@ -259,13 +261,35 @@ impl TutorHost for MockHost {
         explainer_id: &str,
     ) -> BoxFuture<'_, Result<ExplainerReadResult, TutorError>> {
         let id = explainer_id.to_string();
+        let state = self.state.clone();
         Box::pin(async move {
+            let (title, slug, html) = {
+                let guard = state.lock().unwrap();
+                if let Some(idx) = id
+                    .strip_prefix("stage_exp_")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .and_then(|n| n.checked_sub(1))
+                    .and_then(|i| guard.saved_stages.get(i))
+                {
+                    (
+                        idx.title.clone(),
+                        format!("live-stage-{}", id.strip_prefix("stage_exp_").unwrap_or("1")),
+                        idx.html.clone(),
+                    )
+                } else {
+                    (
+                        "Sample".to_string(),
+                        "sample".to_string(),
+                        "<!doctype html><html><body>hi</body></html>".to_string(),
+                    )
+                }
+            };
             Ok(ExplainerReadResult {
                 detail: ExplainerDetail {
                     summary: ExplainerSummary {
                         id: id.clone(),
-                        slug: "sample".to_string(),
-                        title: "Sample".to_string(),
+                        slug,
+                        title,
                         kind: ExplainerKind::Explainer,
                         difficulty: Difficulty::Intermediate,
                         summary: "Sample".to_string(),
@@ -291,7 +315,7 @@ impl TutorHost for MockHost {
                     flashcards: Vec::new(),
                     recent_quizzes: Vec::new(),
                 },
-                html: "<!doctype html><html><body>hi</body></html>".to_string(),
+                html,
             })
         })
     }
@@ -311,6 +335,27 @@ impl TutorHost for MockHost {
             };
             guard.mastery_logs.push(req);
             Ok(res)
+        })
+    }
+
+    fn save_stage_session(
+        &self,
+        req: SaveStageSessionRequest,
+    ) -> BoxFuture<'_, Result<Option<ExplainerWriteResult>, TutorError>> {
+        let state = self.state.clone();
+        Box::pin(async move {
+            let mut guard = state.lock().unwrap();
+            let version = (guard.saved_stages.len() as i64) + 1;
+            let res = ExplainerWriteResult {
+                explainer_id: format!("stage_exp_{version}"),
+                slug: format!("live-stage-{version}"),
+                title: req.title.clone(),
+                version,
+                subject_name: None,
+                topic_name: None,
+            };
+            guard.saved_stages.push(req);
+            Ok(Some(res))
         })
     }
 }
@@ -673,6 +718,7 @@ async fn mock_omlx_sse_end_to_end_multimodal_tool_burst_compact_results_and_self
                     "tool_finished_err"
                 }
             }
+            TutorStreamEvent::StageOps { .. } => "stage_ops",
             TutorStreamEvent::ExplainerUpdated { .. } => "explainer_updated",
             TutorStreamEvent::LibraryChanged { .. } => "library_changed",
             TutorStreamEvent::Done { .. } => "done",
@@ -1393,4 +1439,621 @@ async fn a_reply_the_learner_has_started_reading_is_never_sent_twice() {
     let (res, _) = run_against(engine, Vec::new()).await;
     assert!(res.is_err(), "{res:?}");
     assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn live_stage_streams_ops_before_close_and_persists_self_contained_html() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let release_srv = Arc::clone(&release);
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let _req = read_http_request(&mut sock).await;
+        sock.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let part1 = "<st";
+        let part2 = "age>\nscene \"Pendulum\"\nput pivot \"Pivot\" as:anchor\nput bob \"Bob\" below:pivot feel:heavy\nbeat wait:bob\n";
+        for chunk in [part1, part2] {
+            let ev = sse_data(&json!({"choices":[{"delta":{"content": chunk}}]}));
+            sock.write_all(ev.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+        }
+        // Hold the SSE stream open BEFORE `</stage>` so the test proves ops stream live.
+        release_srv.notified().await;
+        let part3 = "</stage>\nDrag the bob to make a guess.";
+        let ev3 = sse_data(&json!({"choices":[{"delta":{"content": part3}}]}));
+        let done = sse_data(&json!({"choices":[{"delta":{},"finish_reason":"stop"}]}));
+        sock.write_all(ev3.as_bytes()).await.unwrap();
+        sock.write_all(done.as_bytes()).await.unwrap();
+        sock.write_all(b"data: [DONE]\n\n").await.unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let engine = engine_at(&format!("http://{addr}"));
+    let host = MockHost::default();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let host_for_task = host.clone();
+    let turn_task = tokio::spawn(async move {
+        engine
+            .run_turn(
+                TurnRequest {
+                    conversation_id: "conv_stage_live".to_string(),
+                    history: Vec::new(),
+                    user_text: "Show me a pendulum".to_string(),
+                    attachments: Vec::new(),
+                    active_explainer: None,
+                    cancel: CancelToken::new(),
+                },
+                &host_for_task,
+                &tx,
+            )
+            .await
+    });
+
+    // Receive live StageOps WITH bet_gate BEFORE releasing `</stage>`.
+    let mut pre_close_ops = Vec::new();
+    let mut saw_bet_gate = false;
+    let mut pre_close_text = String::new();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !saw_bet_gate {
+            match rx.recv().await.expect("event before close") {
+                TutorStreamEvent::StageOps { delta, bet_gate, .. } => {
+                    pre_close_ops.push(delta);
+                    if bet_gate {
+                        saw_bet_gate = true;
+                    }
+                }
+                TutorStreamEvent::TextDelta { delta, .. } => pre_close_text.push_str(&delta),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("StageOps must stream BEFORE </stage> closes");
+
+    assert!(!pre_close_ops.is_empty());
+    assert!(saw_bet_gate, "beat wait:bob must raise bet_gate");
+    assert!(pre_close_text.is_empty(), "zero <stage> text may leak into chat: {pre_close_text:?}");
+
+    release.notify_one();
+    let out = turn_task.await.unwrap().expect("turn completes");
+    server.await.unwrap();
+
+    let mut streamed_text = pre_close_text;
+    let mut saw_explainer_updated = false;
+    let mut saw_library_changed = false;
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            TutorStreamEvent::TextDelta { delta, .. } => streamed_text.push_str(&delta),
+            TutorStreamEvent::ExplainerUpdated { .. } => saw_explainer_updated = true,
+            TutorStreamEvent::LibraryChanged { .. } => saw_library_changed = true,
+            _ => {}
+        }
+    }
+
+    assert_eq!(out.content.trim(), "Drag the bob to make a guess.");
+    assert_eq!(streamed_text.trim(), "Drag the bob to make a guess.");
+    assert!(!out.content.contains("<stage") && !out.content.contains("put pivot"));
+    assert!(saw_explainer_updated && saw_library_changed);
+
+    let saved = host.state.lock().unwrap();
+    assert_eq!(saved.saved_stages.len(), 1);
+    let page = &saved.saved_stages[0];
+    assert_eq!(page.title, "Pendulum");
+    assert!(!page.html.contains("http://") && !page.html.contains("https://"));
+    assert!(page.html.contains("text/x-didactum-stage"));
+    assert!(page.html.contains("application/json"));
+    assert!(stage::page::extract_stage_source(&page.html)
+        .expect("stage source")
+        .contains("put bob \"Bob\" below:pivot feel:heavy"));
+}
+
+#[tokio::test]
+async fn mid_stage_cancel_preserves_already_emitted_ops_without_leaking_tags() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let _req = read_http_request(&mut sock).await;
+        sock.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let chunk = "<stage>\nscene \"Wave\"\nput crest \"Crest\"\nput trough \"Trough\" right-of:crest\n";
+        let ev = sse_data(&json!({"choices":[{"delta":{"content": chunk}}]}));
+        sock.write_all(ev.as_bytes()).await.unwrap();
+        sock.flush().await.unwrap();
+        let mut discard = [0u8; 32];
+        let _ = tokio::time::timeout(Duration::from_secs(5), sock.read(&mut discard)).await;
+    });
+
+    let engine = engine_at(&format!("http://{addr}"));
+    let host = MockHost::default();
+    let cancel = CancelToken::new();
+    let cancel_trigger = cancel.clone();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let host_for_task = host.clone();
+
+    let turn_task = tokio::spawn(async move {
+        engine
+            .run_turn(
+                TurnRequest {
+                    conversation_id: "conv_stage_cancel".to_string(),
+                    history: Vec::new(),
+                    user_text: "Draw a wave".to_string(),
+                    attachments: Vec::new(),
+                    active_explainer: None,
+                    cancel,
+                },
+                &host_for_task,
+                &tx,
+            )
+            .await
+    });
+
+    let mut emitted_ops = Vec::new();
+    let mut leaked_text = String::new();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while emitted_ops.is_empty() {
+            match rx.recv().await.expect("stage event before cancel") {
+                TutorStreamEvent::StageOps { delta, .. } => emitted_ops.push(delta),
+                TutorStreamEvent::TextDelta { delta, .. } => leaked_text.push_str(&delta),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("receive ops before cancel");
+
+    cancel_trigger.cancel();
+    let res = turn_task.await.unwrap();
+    assert!(matches!(res, Err(TutorError::Cancelled)), "{res:?}");
+    let _ = server.await;
+
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            TutorStreamEvent::StageOps { delta, .. } => emitted_ops.push(delta),
+            TutorStreamEvent::TextDelta { delta, .. } => leaked_text.push_str(&delta),
+            _ => {}
+        }
+    }
+    assert!(leaked_text.is_empty(), "cancelled <stage> must never leak chat text: {leaked_text:?}");
+    let ops_json = serde_json::to_string(&emitted_ops).unwrap();
+    assert!(ops_json.contains("crest") && ops_json.contains("trough"), "{ops_json}");
+
+    let saved = host.state.lock().unwrap();
+    assert_eq!(saved.saved_stages.len(), 1);
+    assert!(saved.saved_stages[0].html.contains("crest"));
+    assert!(saved.saved_stages[0].html.contains("trough"));
+}
+
+#[tokio::test]
+async fn duplicate_consecutive_stage_blocks_deduplicate_and_unclosed_stage_does_not_leak() {
+    let host = MockHost::default();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let out = tutor::run_external_turn_with_callbacks(
+        TurnRequest {
+            conversation_id: "conv_stage_dedup".to_string(),
+            history: Vec::new(),
+            user_text: "Show harmonics".to_string(),
+            attachments: Vec::new(),
+            active_explainer: None,
+            cancel: CancelToken::new(),
+        },
+        &host,
+        &tx,
+        |_sys, _user, mut emit| async move {
+            for chunk in [
+                "<stage>\nscene \"Harmonics\"\nput f1 \"Fundamental\"\n</stage>\n",
+                "<stage>\nscene \"Harmonics\"\nput f1 \"Fundamental\"\n</stage>\n",
+                "Watch the base note.",
+            ] {
+                emit(tutor::ExternalDelta::Text(chunk.to_string()));
+            }
+            Ok(tutor::ExternalTurnResult::default())
+        },
+    )
+    .await
+    .expect("dedup turn succeeds");
+
+    let mut stage_events = Vec::new();
+    let mut text = String::new();
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            TutorStreamEvent::StageOps { delta, .. } => stage_events.push(delta),
+            TutorStreamEvent::TextDelta { delta, .. } => text.push_str(&delta),
+            _ => {}
+        }
+    }
+    let f1_count = stage_events
+        .iter()
+        .flat_map(|d| d["ops"].as_array().into_iter().flatten())
+        .filter(|op| op["op"] == "put" && op["id"] == "f1")
+        .count();
+    assert_eq!(f1_count, 1, "duplicate consecutive <stage> block must emit once: {stage_events:?}");
+    assert_eq!(out.content.trim(), "Watch the base note.");
+    assert_eq!(text.trim(), "Watch the base note.");
+
+    // Unclosed `<stage>` at EOF never leaks raw tags into chat.
+    let mut filter = tutor::engine::ExternalActionFilter::with_stage_id("unclosed");
+    let mut leaked = String::new();
+    let mut ops = Vec::new();
+    filter.push_with_stage(
+        "Intro <stage>\nscene \"Cut\"\nput a \"A\"\n",
+        |v| leaked.push_str(&v),
+        |d, _| ops.push(d.clone()),
+    );
+    let (visible, _) = filter.finish(|tail| leaked.push_str(&tail));
+    assert_eq!(visible, "Intro ");
+    assert_eq!(leaked, "Intro ");
+    assert!(!ops.is_empty());
+}
+
+#[tokio::test]
+async fn stage_only_reply_counts_as_non_empty_saves_once_and_skips_retry() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let req_counter = Arc::clone(&requests);
+
+    let server = tokio::spawn(async move {
+        // Serve at most 2 connections so a broken retry loop would be detected rather than hang.
+        for _ in 0..2 {
+            let Ok(Ok((mut sock, _))) =
+                tokio::time::timeout(Duration::from_millis(400), listener.accept()).await
+            else {
+                break;
+            };
+            req_counter.fetch_add(1, Ordering::SeqCst);
+            let _req = read_http_request(&mut sock).await;
+            let body = concat!(
+                "<stage>\n",
+                "scene \"Only Board\"\n",
+                "put a \"Alpha\"\n",
+                "</stage>"
+            );
+            let payload = format!(
+                "{}{}data: [DONE]\n\n",
+                sse_data(&json!({"choices":[{"delta":{"content": body}}]})),
+                sse_data(&json!({"choices":[{"delta":{},"finish_reason":"stop"}]})),
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+        }
+    });
+
+    let engine = engine_at(&format!("http://{addr}"));
+    let host = MockHost::default();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let out = engine
+        .run_turn(
+            TurnRequest {
+                conversation_id: "conv_stage_only".to_string(),
+                history: Vec::new(),
+                user_text: "Show alpha".to_string(),
+                attachments: Vec::new(),
+                active_explainer: None,
+                cancel: CancelToken::new(),
+            },
+            &host,
+            &tx,
+        )
+        .await
+        .expect("stage-only reply must succeed without EmptyReply");
+    server.await.unwrap();
+
+    assert_eq!(requests.load(Ordering::SeqCst), 1, "stage-only reply must not trigger thinking-off retry");
+    assert_eq!(out.turns_used, 1);
+    assert_eq!(out.updated_explainer_ids, vec!["stage_exp_1"]);
+
+    let mut stage_ids = Vec::new();
+    let mut saw_done = false;
+    let mut saw_error = false;
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            TutorStreamEvent::StageOps { delta, .. } => {
+                if let Some(sid) = delta.get("stageId").and_then(|v| v.as_str()) {
+                    stage_ids.push(sid.to_string());
+                }
+            }
+            TutorStreamEvent::Done { .. } => saw_done = true,
+            TutorStreamEvent::Error { .. } => saw_error = true,
+            _ => {}
+        }
+    }
+    assert!(saw_done && !saw_error);
+    assert!(!stage_ids.is_empty());
+    assert!(
+        stage_ids.iter().all(|id| id == "stage-conv_stage_only-t1"),
+        "stage ops must emit once under turn 1 only: {stage_ids:?}"
+    );
+    {
+        let saved = host.state.lock().unwrap();
+        assert_eq!(saved.saved_stages.len(), 1, "stage-only reply must save exactly once");
+    }
+
+    // External turn path must also treat a `<stage>`-only reply as non-empty.
+    let ext_host = MockHost::default();
+    let (etx, _erx) = mpsc::unbounded_channel();
+    let ext_out = tutor::run_external_turn_with_callbacks(
+        TurnRequest {
+            conversation_id: "conv_stage_only_ext".to_string(),
+            history: Vec::new(),
+            user_text: "Show beta".to_string(),
+            attachments: Vec::new(),
+            active_explainer: None,
+            cancel: CancelToken::new(),
+        },
+        &ext_host,
+        &etx,
+        |_sys, _user, mut emit| async move {
+            emit(tutor::ExternalDelta::Text(
+                "<stage>\nscene \"Ext Only\"\nput b \"Beta\"\n</stage>".to_string(),
+            ));
+            Ok(tutor::ExternalTurnResult::default())
+        },
+    )
+    .await
+    .expect("external stage-only reply must succeed without EmptyReply");
+    assert_eq!(ext_out.updated_explainer_ids, vec!["stage_exp_1"]);
+    assert_eq!(ext_host.state.lock().unwrap().saved_stages.len(), 1);
+}
+
+#[tokio::test]
+#[allow(clippy::approx_constant)]
+async fn stage_edit_loads_prior_source_and_patches_existing_lesson() {
+    let host = MockHost::default();
+    let (tx1, _rx1) = mpsc::unbounded_channel();
+
+    // Turn 1: create initial board with `sun` and `earth`.
+    let out1 = tutor::run_external_turn_with_callbacks(
+        TurnRequest {
+            conversation_id: "conv_stage_edit".to_string(),
+            history: Vec::new(),
+            user_text: "Draw sun and earth".to_string(),
+            attachments: Vec::new(),
+            active_explainer: None,
+            cancel: CancelToken::new(),
+        },
+        &host,
+        &tx1,
+        |_sys, _user, mut emit| async move {
+            emit(tutor::ExternalDelta::Text(
+                "<stage>\nscene \"Orbit\"\nput sun \"Sun\"\nput earth \"Earth\" right-of sun\nput orbit \"Orbit\" as:handle min:0 max:6.28 start:1.57\n</stage>\nInitial board."
+                    .to_string(),
+            ));
+            Ok(tutor::ExternalTurnResult::default())
+        },
+    )
+    .await
+    .expect("initial turn succeeds");
+    assert_eq!(out1.updated_explainer_ids, vec!["stage_exp_1"]);
+
+    // Turn 2: `<stage edit:stage_exp_1>` sends ONLY the changed line (active_explainer NOT set,
+    // exercising the fallback loader in `persist_stage_capture`).
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let _out2 = tutor::run_external_turn_with_callbacks(
+        TurnRequest {
+            conversation_id: "conv_stage_edit".to_string(),
+            history: Vec::new(),
+            user_text: "Rename earth".to_string(),
+            attachments: Vec::new(),
+            active_explainer: None,
+            cancel: CancelToken::new(),
+        },
+        &host,
+        &tx2,
+        |_sys, _user, mut emit| async move {
+            emit(tutor::ExternalDelta::Text(
+                "<stage edit:stage_exp_1>\nput earth \"Blue Marble\" right-of sun\n</stage>\nRenamed."
+                    .to_string(),
+            ));
+            Ok(tutor::ExternalTurnResult::default())
+        },
+    )
+    .await
+    .expect("edit turn succeeds");
+
+    // Turn 3: `<stage edit:stage_exp_1>` WITH `active_explainer` preloaded (live edit seeding).
+    let active = ExplainerSummary {
+        id: "stage_exp_1".to_string(),
+        slug: "live-stage-1".to_string(),
+        title: "Orbit".to_string(),
+        kind: ExplainerKind::Lesson,
+        difficulty: Difficulty::Intermediate,
+        summary: String::new(),
+        subject_id: None,
+        subject_name: None,
+        subject_color: None,
+        topic_id: None,
+        topic_name: None,
+        tags: Vec::new(),
+        pinned: false,
+        mastery_score: 0.0,
+        current_version: 1,
+        due_cards: 0,
+        created_at: 0,
+        updated_at: 0,
+        last_studied_at: None,
+    };
+    let (tx3, mut rx3) = mpsc::unbounded_channel();
+    let _out3 = tutor::run_external_turn_with_callbacks(
+        TurnRequest {
+            conversation_id: "conv_stage_edit".to_string(),
+            history: Vec::new(),
+            user_text: "Add moon".to_string(),
+            attachments: Vec::new(),
+            active_explainer: Some(active),
+            cancel: CancelToken::new(),
+        },
+        &host,
+        &tx3,
+        |_sys, _user, mut emit| async move {
+            emit(tutor::ExternalDelta::Text(
+                "<stage edit:stage_exp_1>\nset orbit feel:snap x:0\nput moon \"Moon\" below earth\n</stage>\nAdded moon."
+                    .to_string(),
+            ));
+            Ok(tutor::ExternalTurnResult::default())
+        },
+    )
+    .await
+    .expect("preloaded edit turn succeeds");
+
+    // Live deltas on turn 3 MUST reflect active seeding (kills Mutant #7 `never seed`):
+    // 1. Only stream the patched ops (not re-streaming `Sun`).
+    // 2. Delta `seq` continues after the seeded prior deltas (`seq > 1`).
+    // 3. `set orbit feel:snap x:0` merges onto the seeded handle preserving `max: 6.28` and label `"Orbit"`.
+    let mut live_ops = Vec::new();
+    while let Ok(ev) = rx3.try_recv() {
+        if let TutorStreamEvent::StageOps { delta, .. } = ev {
+            live_ops.push(delta);
+        }
+    }
+    assert!(!live_ops.is_empty());
+    let live_str = serde_json::to_string(&live_ops).unwrap();
+    assert!(live_str.contains("Moon") && !live_str.contains("\"Sun\""), "{live_str}");
+    assert!(
+        live_ops.iter().all(|d| d["seq"].as_u64().unwrap_or(0) > 1),
+        "active seeded edit must continue seq > 1: {live_str}"
+    );
+    let has_seeded_handle = live_ops.iter().any(|d| {
+        d["ops"].as_array().is_some_and(|ops| {
+            ops.iter().any(|op| {
+                op["op"] == "handle"
+                    && op["id"] == "orbit"
+                    && (op["max"].as_f64().unwrap_or(0.0) - 6.28).abs() < 1e-6
+                    && op["label"] == "Orbit"
+            })
+        })
+    });
+    assert!(
+        has_seeded_handle,
+        "active seeded edit must preserve handle max:6.28 and label from prior stage: {live_str}"
+    );
+
+    let saved = host.state.lock().unwrap();
+    assert_eq!(saved.saved_stages.len(), 3);
+    // Turn 2 saved stage must retain `Orbit` and `Sun` alongside updated `Blue Marble`.
+    let v2 = &saved.saved_stages[1];
+    assert_eq!(v2.edit_target.as_deref(), Some("stage_exp_1"));
+    assert_eq!(v2.title, "Orbit");
+    let v2_src = stage::page::extract_stage_source(&v2.html).expect("v2 stage source");
+    assert!(v2_src.contains("put sun \"Sun\""), "edit must not wipe prior sun: {v2_src}");
+    assert!(v2_src.contains("Blue Marble"), "edit must include updated label: {v2_src}");
+
+    // Turn 3 saved stage must retain `Orbit`, `Sun`, `Earth` alongside newly added `Moon`.
+    let v3 = &saved.saved_stages[2];
+    assert_eq!(v3.title, "Orbit");
+    let v3_src = stage::page::extract_stage_source(&v3.html).expect("v3 stage source");
+    assert!(v3_src.contains("put sun \"Sun\""));
+    assert!(v3_src.contains("put earth \"Earth\""));
+    assert!(v3_src.contains("put moon \"Moon\""));
+}
+
+#[tokio::test]
+async fn stage_edit_targeting_non_stage_kit_lesson_creates_new_lesson_without_overwriting() {
+    // Defect E: `<stage edit:kit_photo>` where `kit_photo` has no stage source must NOT overwrite
+    // or rename the Study Kit lesson — `edit_target` is cleared so a new lesson is created.
+    let host = MockHost::default();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let _out = tutor::run_external_turn_with_callbacks(
+        TurnRequest {
+            conversation_id: "conv_kit_guard".to_string(),
+            history: Vec::new(),
+            user_text: "Add a diagram".to_string(),
+            attachments: Vec::new(),
+            active_explainer: None,
+            cancel: CancelToken::new(),
+        },
+        &host,
+        &tx,
+        |_sys, _user, mut emit| async move {
+            emit(tutor::ExternalDelta::Text(
+                "<stage edit:kit_photo>\nput leaf \"Leaf\"\n</stage>\nHere is a board."
+                    .to_string(),
+            ));
+            Ok(tutor::ExternalTurnResult::default())
+        },
+    )
+    .await
+    .expect("turn succeeds");
+
+    let saved = host.state.lock().unwrap();
+    assert_eq!(saved.saved_stages.len(), 1);
+    assert_eq!(
+        saved.saved_stages[0].edit_target, None,
+        "targeting a non-stage lesson must clear edit_target instead of overwriting the kit"
+    );
+}
+
+#[test]
+fn external_action_filter_stage_route_is_non_nestable() {
+    // Kills Mutant #10 (`EXTERNAL_ROUTES` Stage route mutated to `nestable: true`).
+    let mut filter = tutor::engine::ExternalActionFilter::with_stage_id("non-nest");
+    let mut visible = String::new();
+    let input = "<stage>\nwrite a \"literal <stage > tag inside\"\n</stage>\nAfter stage.";
+    for ch in input.chars() {
+        let mut buf = [0u8; 4];
+        filter.push(ch.encode_utf8(&mut buf), |t| visible.push_str(&t));
+    }
+    filter.finish(|t| visible.push_str(&t));
+    assert_eq!(visible.trim(), "After stage.");
+}
+
+#[tokio::test]
+async fn native_stage_only_reply_with_trailing_whitespace_saves_empty_content() {
+    // Defect J: whitespace-only assistant text on a stage-only reply is saved as `""`.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut req_buf = vec![0u8; 8192];
+        let _ = sock.read(&mut req_buf).await;
+        let payload = "<stage>\nscene \"Clean\"\nput a \"Alpha\"\n</stage>\n\n   ";
+        let sse = format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({ "choices": [{ "delta": { "content": payload } }] }),
+            json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] }),
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+            sse.len()
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let engine = engine_at(&format!("http://{addr}"));
+    let host = MockHost::default();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let out = engine
+        .run_turn(
+            TurnRequest {
+                conversation_id: "conv_ws_stage".to_string(),
+                history: Vec::new(),
+                user_text: "Show alpha".to_string(),
+                attachments: Vec::new(),
+                active_explainer: None,
+                cancel: CancelToken::new(),
+            },
+            &host,
+            &tx,
+        )
+        .await
+        .expect("stage-only whitespace reply succeeds");
+    server.await.unwrap();
+    assert_eq!(out.content, "", "whitespace-only stage reply must save empty content");
 }

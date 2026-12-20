@@ -1,0 +1,970 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  DidactumStage,
+  HapticDispatcher,
+  StageClock,
+  applyDeltaToState,
+  computeSceneHash,
+  createEmptyState,
+  mountStage,
+  parseSayAnchors,
+  replayStageState,
+  serializeStageHtml,
+  type StageContextEmit,
+  type StageDelta,
+} from '../src/stage.js';
+
+function fakeMessagePort() {
+  const sent: unknown[] = [];
+  const listeners = new Set<(ev: MessageEvent) => void>();
+  return {
+    sent,
+    onmessage: null as null | ((ev: { data: unknown }) => void),
+    addEventListener(type: string, fn: (ev: MessageEvent) => void) {
+      if (type === 'message') listeners.add(fn);
+    },
+    removeEventListener(type: string, fn: (ev: MessageEvent) => void) {
+      if (type === 'message') listeners.delete(fn);
+    },
+    postMessage(msg: unknown) {
+      sent.push(msg);
+    },
+    start() {},
+    close() {},
+    dispatch(data: unknown) {
+      const ev = { data } as MessageEvent;
+      this.onmessage?.(ev);
+      for (const fn of listeners) fn(ev);
+    },
+  };
+}
+
+describe('<didactum-stage>', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    document.body.innerHTML = '';
+    delete (window as unknown as Record<string, unknown>).__didactumHaptic;
+    delete (window as unknown as Record<string, unknown>).Didactum;
+  });
+
+  afterEach(() => {
+    document.body.innerHTML = '';
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    delete (window as unknown as Record<string, unknown>).__didactumHaptic;
+    delete (window as unknown as Record<string, unknown>).Didactum;
+  });
+
+  it('paints the first mark immediately after the first stage_ops chunk before stream close', () => {
+    const port = fakeMessagePort();
+    const host = document.createElement('div');
+    document.body.append(host);
+    const stage = mountStage(host, { port: port as unknown as MessagePort, muted: true });
+
+    // Chunk 1 arrives while stream is still open (no beat/end yet).
+    port.dispatch({
+      type: 'didactum:stage_ops',
+      delta: {
+        stageId: 's1',
+        seq: 1,
+        ir: 1,
+        frame: '',
+        ops: [
+          { op: 'scene', title: 'Seasons' },
+          { op: 'put', id: 'sun', label: 'Sun', place: { at: 'local', x: 200, y: 500 } },
+        ],
+      } satisfies StageDelta,
+    });
+
+    const firstNode = stage.querySelector('g.ds-node[data-id="sun"]');
+    expect(firstNode).not.toBeNull();
+    expect(firstNode?.textContent).toBe('Sun');
+    const firstTransform = firstNode?.getAttribute('transform');
+
+    // Chunk 2 adds a deferred relative node (target arrives later) and an immediate node.
+    port.dispatch({
+      type: 'didactum:stage_ops',
+      delta: {
+        stageId: 's1',
+        seq: 2,
+        ir: 1,
+        frame: '',
+        ops: [
+          { op: 'put', id: 'moon', label: 'Moon', place: { at: 'rel', rel: 'right-of', of: 'earth' } },
+          { op: 'put', id: 'earth', label: 'Earth', place: { at: 'rel', rel: 'right-of', of: 'sun' } },
+          { op: 'link', id: 'sun>earth', from: 'sun', to: 'earth', label: 'light' },
+        ],
+      } satisfies StageDelta,
+    });
+
+    // Append-stable: exact same DOM node reference for `sun`, pinned coords untouched.
+    expect(stage.querySelector('g.ds-node[data-id="sun"]')).toBe(firstNode);
+    expect(firstNode?.getAttribute('transform')).toBe(firstTransform);
+
+    // Deferred node `moon` stays pinned until a `beat` op moves it.
+    const moonBeforeBeat = stage.querySelector('g.ds-node[data-id="moon"]')?.getAttribute('transform');
+    port.dispatch({
+      type: 'didactum:stage_ops',
+      delta: { stageId: 's1', seq: 3, ir: 1, frame: '', ops: [{ op: 'beat', n: 1 }] } satisfies StageDelta,
+    });
+    const moonAfterBeat = stage.querySelector('g.ds-node[data-id="moon"]')?.getAttribute('transform');
+    expect(moonAfterBeat).not.toBe(moonBeforeBeat);
+    expect(stage.querySelector('g.ds-link[data-id="sun>earth"] text')?.textContent).toBe('light');
+
+    // Does not clobber existing MessagePort `onmessage` handler.
+    let hostSaw = 0;
+    port.onmessage = () => hostSaw++;
+    port.dispatch({ type: 'didactum:stage_context', context: { step: 1 } });
+    expect(hostSaw).toBe(1);
+
+    stage.destroy();
+  });
+
+  it('produces identical sceneHash for live streaming vs scrubbed/replayed state at every beat', () => {
+    const deltas: StageDelta[] = [
+      {
+        stageId: 'eq',
+        seq: 1,
+        ir: 1,
+        frame: '',
+        ops: [
+          { op: 'scene', title: 'Momentum' },
+          { op: 'put', id: 'a', label: 'Cart A', place: { at: 'auto' } },
+          { op: 'beat', n: 1 },
+        ],
+      },
+      {
+        stageId: 'eq',
+        seq: 2,
+        ir: 1,
+        frame: '',
+        ops: [
+          { op: 'put', id: 'b', label: 'Cart B', place: { at: 'rel', rel: 'right-of', of: 'a' } },
+          { op: 'link', id: 'a>b', from: 'a', to: 'b', label: 'hits' },
+          { op: 'mark', target: 'b', mark: 'focus' },
+          { op: 'beat', n: 2 },
+        ],
+      },
+      {
+        stageId: 'eq',
+        seq: 3,
+        ir: 1,
+        frame: '',
+        ops: [
+          { op: 'text', id: 'note', text: 'p is conserved', place: { at: 'rel', rel: 'below', of: 'a' } },
+          { op: 'beat', n: 3 },
+        ],
+      },
+    ];
+
+    const live = new DidactumStage({ muted: true });
+    document.body.append(live);
+    const liveHashes = new Map<number, string>();
+    for (const d of deltas) {
+      live.applyDelta(d);
+      liveHashes.set(live.state.beat, live.liveSceneHash());
+    }
+
+    // Scrub through every beat and compare against live hashes AND fresh replay.
+    for (const beat of [1, 2, 3, 2, 1, 3]) {
+      const scrubbed = live.scrubToBeat(beat);
+      const pureReplay = computeSceneHash(replayStageState(deltas, beat));
+      expect(scrubbed).toBe(liveHashes.get(beat));
+      expect(pureReplay).toBe(liveHashes.get(beat));
+    }
+
+    // Fresh offline-hydrated stage matches every beat hash.
+    const replayEl = new DidactumStage({ muted: true });
+    document.body.append(replayEl);
+    for (const d of deltas) replayEl.applyDelta(d);
+    for (const beat of [0, 1, 2, 3]) {
+      expect(replayEl.sceneHash(beat)).toBe(live.sceneHash(beat));
+    }
+
+    live.destroy();
+    replayEl.destroy();
+  });
+
+  it('supports word-anchored @anchor cues with deterministic char-proportion fallback and explicit timestamps', () => {
+    const fallback = parseSayAnchors('Which is [zero]{z}?', 0);
+    expect(fallback.cleanText).toBe('Which is zero?');
+    expect(fallback.anchors).toHaveLength(1);
+    expect(fallback.anchors[0].id).toBe('z');
+    expect(fallback.anchors[0].charStart).toBe(9);
+    // Deterministic char-proportion: 9 / 14 of durationMs
+    expect(fallback.anchors[0].startMs).toBe(Math.round((9 / 14) * fallback.durationMs));
+
+    const explicit = parseSayAnchors('Which is [zero]{z}?', 100, { z: { startMs: 420, endMs: 650 } });
+    expect(explicit.anchors[0].startMs).toBe(520);
+    expect(explicit.anchors[0].endMs).toBe(750);
+
+    const clock = new StageClock();
+    const stage = new DidactumStage({ clock, muted: true });
+    document.body.append(stage);
+    stage.applyDelta({
+      stageId: 'cue',
+      seq: 1,
+      ir: 1,
+      frame: '',
+      ops: [
+        { op: 'put', id: 'v', label: '0', place: { at: 'auto' } },
+        { op: 'say', text: 'Which is [zero]{z}?', marks: { z: { startMs: 500, endMs: 700 } } },
+        { op: 'mark', target: 'v', mark: 'focus', at: '@z' },
+      ],
+    });
+
+    // Not fired before @z timestamp.
+    clock.advance(400);
+    expect(stage.querySelector('g.ds-node[data-id="v"]')?.classList.contains('ds-mark-focus')).toBe(false);
+    // Fires right at @z timestamp.
+    clock.advance(120);
+    expect(stage.querySelector('g.ds-node[data-id="v"]')?.classList.contains('ds-mark-focus')).toBe(true);
+
+    stage.destroy();
+  });
+
+  it('halts progression on beat wait:ID until resolved, then resumes and emits stage_context', () => {
+    const emitted: StageContextEmit[] = [];
+    const clock = new StageClock();
+    const port = fakeMessagePort();
+    const stage = new DidactumStage({
+      clock,
+      port: port as unknown as MessagePort,
+      muted: true,
+      onContext: (ctx) => emitted.push(ctx),
+    });
+    document.body.append(stage);
+
+    stage.applyDelta({
+      stageId: 'w',
+      seq: 1,
+      ir: 1,
+      frame: '',
+      ops: [
+        { op: 'put', id: 'b', label: 'Ball', place: { at: 'auto' } },
+        { op: 'say', text: 'Watch [now]{n}.', marks: { n: { startMs: 300, endMs: 500 } } },
+        { op: 'mark', target: 'b', mark: 'highlight', at: '@n' },
+        { op: 'beat', n: 1, wait: 'bet', prompt: 'Does it bounce higher?', options: ['Higher', 'Lower'] },
+      ],
+    });
+
+    expect(stage.getAttribute('data-waiting')).toBe('bet');
+    expect(clock.heldBy).toBe('bet');
+    // No modal dialog used — clean inline wait bar only.
+    expect(stage.querySelector('dialog, [role="dialog"]')).toBeNull();
+
+    // Progression is frozen while wait:bet is unresolved.
+    clock.advance(600);
+    expect(clock.timeMs).toBe(0);
+    expect(stage.querySelector('g.ds-node[data-id="b"]')?.classList.contains('ds-mark-highlight')).toBe(false);
+
+    // Click option button to resolve hold.
+    const lowerBtn = [...stage.querySelectorAll('.ds-wait button')].find((b) => b.textContent === 'Lower') as HTMLButtonElement;
+    expect(lowerBtn).toBeDefined();
+    lowerBtn.click();
+
+    expect(stage.getAttribute('data-waiting')).toBeNull();
+    expect(clock.heldBy).toBeNull();
+    expect(emitted.some((e) => e.stage.includes('[STAGE]') && e.stage.includes('wait:bet=Lower'))).toBe(true);
+    expect(
+      port.sent.some(
+        (m: any) => m?.type === 'didactum:stage_context' && String(m.context?.stage).includes('wait:bet=Lower'),
+      ),
+    ).toBe(true);
+
+    // Clock resumes cleanly after hold release.
+    clock.advance(350);
+    expect(clock.timeMs).toBe(350);
+    expect(stage.querySelector('g.ds-node[data-id="b"]')?.classList.contains('ds-mark-highlight')).toBe(true);
+
+    stage.destroy();
+  });
+
+  it('keeps `mark ID lie` why text completely hidden from DOM until learner submits or reveals', () => {
+    const secretWhy = 'SECRET_REASON_HEAT_FLOWS_HOT_TO_COLD';
+    const emitted: StageContextEmit[] = [];
+    const stage = new DidactumStage({ muted: true, onContext: (c) => emitted.push(c) });
+    document.body.append(stage);
+
+    stage.applyDelta({
+      stageId: 'hunt',
+      seq: 1,
+      ir: 1,
+      frame: '',
+      ops: [
+        { op: 'put', id: 'c1', label: 'Heat rises', place: { at: 'auto' } },
+        { op: 'put', id: 'c2', label: 'Cold flows into tea', place: { at: 'auto' } },
+        { op: 'mark', target: 'c2', mark: `lie why:"${secretWhy}"` },
+      ],
+    });
+
+    // Zero leakage anywhere in serialized DOM, textContent, or aria attributes!
+    expect(stage.innerHTML).not.toContain(secretWhy);
+    expect(stage.textContent).not.toContain(secretWhy);
+    expect(stage.innerHTML).not.toContain('is-lie');
+    expect(stage.querySelector('g.ds-node[data-id="c2"]')?.getAttribute('data-marks')).toBeNull();
+    expect(stage.querySelector('g.ds-node[data-id="c1"]')?.getAttribute('class')).toBe(
+      stage.querySelector('g.ds-node[data-id="c2"]')?.getAttribute('class'),
+    );
+
+    // Miss does not leak why either.
+    expect(stage.submitLieGuess('c1')).toBe('miss');
+    expect(stage.innerHTML).not.toContain(secretWhy);
+    expect(emitted[emitted.length - 1].stage).toBe('[STAGE] hunt miss=c1');
+
+    // Correct guess reveals why via textContent.
+    expect(stage.submitLieGuess('c2')).toBe('found');
+    expect(stage.querySelector('.ds-hunt-note')?.textContent).toContain(secretWhy);
+    expect(emitted[emitted.length - 1].stage).toBe('[STAGE] hunt found=c2');
+
+    // Also test explicit Reveal button with `why` field on op.
+    const stage2 = new DidactumStage({ muted: true, onContext: (c) => emitted.push(c) });
+    document.body.append(stage2);
+    stage2.applyDelta({
+      stageId: 'hunt2',
+      seq: 1,
+      ir: 1,
+      frame: '',
+      ops: [
+        { op: 'put', id: 'x', label: 'Claim X', place: { at: 'auto' } },
+        { op: 'mark', target: 'x', mark: 'lie', why: 'HIDDEN_EXPLANATION_2' },
+      ],
+    });
+    expect(stage2.innerHTML).not.toContain('HIDDEN_EXPLANATION_2');
+    (stage2.querySelector('.ds-hunt button') as HTMLButtonElement).click();
+    expect(stage2.querySelector('.ds-hunt-note')?.textContent).toContain('HIDDEN_EXPLANATION_2');
+
+    stage.destroy();
+    stage2.destroy();
+  });
+
+  it('rate-limits triple-fallback haptics and degrades cleanly on MacBook Neo (no Force Touch / AudioContext)', () => {
+    let clockNow = 1000;
+    const nativeCalls: string[] = [];
+    (window as unknown as Record<string, unknown>).__didactumHaptic = (k: string) => nativeCalls.push(k);
+
+    const haptics = new HapticDispatcher({ now: () => clockNow, minIntervalMs: 60, windowMax: 3 });
+    const target = document.createElement('div');
+    document.body.append(target);
+
+    // 1. Native fires + visual settle fires.
+    const r1 = haptics.trigger('snap', target);
+    expect(r1).toMatchObject({ channel: 'native', nativeFired: true, audioFired: false, visualFired: true });
+    expect(target.getAttribute('data-pulse')).toBe('snap');
+
+    // Rate-limited inside 60ms cooldown.
+    clockNow += 20;
+    const throttled = haptics.trigger('thud', target);
+    expect(throttled.channel).toBe('throttled');
+    expect(nativeCalls).toEqual(['snap']);
+
+    // Allowed after cooldown up to sliding window cap (3 per 1000ms).
+    clockNow += 60;
+    expect(haptics.trigger('heavy', target).channel).toBe('native');
+    clockNow += 60;
+    expect(haptics.trigger('sticky', target).channel).toBe('native');
+    clockNow += 60;
+    expect(haptics.trigger('tick', target).channel).toBe('throttled');
+
+    // 2. MacBook Neo simulation: no Force Touch bridge, no AudioContext -> visual pseudo-haptic fallback.
+    delete (window as unknown as Record<string, unknown>).__didactumHaptic;
+    const savedAudio = (window as unknown as { AudioContext?: unknown }).AudioContext;
+    delete (window as unknown as { AudioContext?: unknown }).AudioContext;
+    try {
+      clockNow += 1500;
+      const neo = haptics.trigger('snap', target);
+      expect(neo).toMatchObject({ channel: 'visual', nativeFired: false, audioFired: false, visualFired: true });
+      expect(target.classList.contains('ds-pulse-snap')).toBe(true);
+    } finally {
+      if (savedAudio !== undefined) (window as unknown as { AudioContext?: unknown }).AudioContext = savedAudio;
+    }
+
+    // 3. Pointer gain curves for pseudo-haptics.
+    expect(haptics.applyPointerGain(10, 'heavy')).toBeCloseTo(4.5);
+    expect(haptics.applyPointerGain(10, 'sticky', true)).toBeCloseTo(2.5);
+    expect(haptics.applyPointerGain(10, 'snap', false)).toBeCloseTo(11.5);
+
+    // 4. Audio click fallback when AudioContext exists and Force Touch is absent.
+    let started = 0;
+    class FakeAudioContext {
+      sampleRate = 44100;
+      state = 'running';
+      currentTime = 0;
+      destination = {};
+      createBuffer(_ch: number, len: number) {
+        return { getChannelData: () => new Float32Array(len) };
+      }
+      createBufferSource() {
+        return { buffer: null, connect() {}, start: () => void started++ };
+      }
+      createBiquadFilter() {
+        return { type: '', frequency: { value: 0 }, Q: { value: 0 }, connect() {} };
+      }
+      createGain() {
+        return { gain: { value: 0 }, connect() {} };
+      }
+      close() {
+        return Promise.resolve();
+      }
+    }
+    (window as unknown as { AudioContext?: unknown }).AudioContext = FakeAudioContext;
+    clockNow += 1500;
+    const audioFallback = haptics.trigger('tick', target);
+    expect(audioFallback).toMatchObject({ channel: 'audio', nativeFired: false, audioFired: true, visualFired: true });
+    expect(started).toBe(1);
+
+    haptics.destroy();
+  });
+
+  it('guards against XSS across labels, captions, embeds, glyphs, and offline HTML serialization', () => {
+    const xssTitle = '<script>window.__xss=1</script>';
+    const xssLabel = '<img src=x onerror="window.__xss=2">';
+    const xssSay = '</script><svg onload="window.__xss=3">';
+    const stage = new DidactumStage({ muted: true });
+    document.body.append(stage);
+
+    const deltas: StageDelta[] = [
+      {
+        stageId: 'xss',
+        seq: 1,
+        ir: 1,
+        frame: '',
+        ops: [
+          { op: 'scene', title: xssTitle },
+          { op: 'glyph', name: 'bad', viewBox: [0, 0, 10, 10], d: 'M0 0"><script>alert(1)</script>' },
+          { op: 'put', id: 'n1', label: xssLabel, place: { at: 'auto' } },
+          { op: 'link', id: 'l1', from: 'n1', to: 'n1', label: xssLabel },
+          { op: 'say', text: xssSay },
+          { op: 'embed', id: 'badTag', tag: 'script' as any, json: { bad: true } },
+          { op: 'future_op_v99', foo: 'bar' },
+        ],
+      },
+    ];
+
+    for (const d of deltas) stage.applyDelta(d);
+
+    // Strictly literal text inside live DOM — zero injected <script>, <img>, or disallowed embed tags.
+    expect(stage.querySelector('script')).toBeNull();
+    expect(stage.querySelector('img')).toBeNull();
+    expect(stage.querySelector('[onerror]')).toBeNull();
+    expect(stage.querySelector('[onload]')).toBeNull();
+    expect(stage.querySelector('.ds-title')?.textContent).toBe(xssTitle);
+    expect(stage.querySelector('g.ds-node[data-id="n1"] text')?.textContent).toBe(xssLabel);
+    expect(stage.querySelector('.ds-say')?.textContent).toBe(xssSay);
+    expect(stage.querySelector('symbol')).toBeNull();
+
+    // Offline self-contained HTML serialization escapes tags, scripts, and uses zero external CDNs.
+    const html = serializeStageHtml({ title: xssTitle, deltas, source: 'put a "</script><!-- comment --><b>"' });
+    expect(html).not.toContain('https://');
+    expect(html).not.toContain('http://');
+    expect(html).toContain('&lt;script&gt;window.__xss=1&lt;/script&gt;');
+    expect(html).toContain('&lt;img src=x onerror=&quot;window.__xss=2&quot;&gt;');
+    expect(html).toContain('\\u003c/script>');
+    expect(html).not.toContain('<\\!--');
+    // Parsing serialized HTML produces zero executable scripts, zero imgs, zero event handlers.
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    expect(doc.querySelector('img')).toBeNull();
+    expect(doc.querySelector('[onerror], [onload]')).toBeNull();
+    const scripts = [...doc.querySelectorAll('script')];
+    expect(scripts.every((s) => s.type === 'application/json' || s.type === 'text/x-didactum-stage')).toBe(true);
+    expect(doc.title).toBe(xssTitle);
+
+    // Defect #5: embedded JSON with `<!--` and `</script>` round-trips cleanly via JSON.parse.
+    const commentDeltas: StageDelta[] = [
+      {
+        stageId: 'comments',
+        seq: 1,
+        ir: 1,
+        frame: '',
+        ops: [
+          { op: 'text', id: 't', text: 'HTML comments start with <!-- and close </script>', place: { at: 'auto' } },
+        ],
+      },
+    ];
+    const commentHtml = serializeStageHtml({ title: 'Comments', deltas: commentDeltas });
+    const commentDoc = new DOMParser().parseFromString(commentHtml, 'text/html');
+    const jsonScript = commentDoc.querySelector('script[type="application/json"]')?.textContent ?? '';
+    expect(jsonScript).not.toContain('<!--');
+    expect(jsonScript).not.toContain('</');
+    expect(jsonScript).not.toContain('<\\!--');
+    const parsed = JSON.parse(jsonScript) as StageDelta[];
+    expect(parsed).toEqual(commentDeltas);
+
+    stage.destroy();
+  });
+
+  it('handles crates/stage wire JSON for gate boundaries, mark reveal, and detent handles', () => {
+    // Exact JSON delta shapes serialized by `crates/stage::Session` (zero wire drift!).
+    const rustGateDeltas: StageDelta[] = JSON.parse(
+      JSON.stringify([
+        {
+          stageId: 'rust-wire',
+          seq: 1,
+          ir: 1,
+          frame: '',
+          ops: [
+            { op: 'put', id: 'a', label: 'A', glyph: '', place: { at: 'auto' } },
+            { op: 'beat', n: 1 },
+          ],
+        },
+        {
+          stageId: 'rust-wire',
+          seq: 2,
+          ir: 1,
+          frame: '',
+          ops: [
+            { op: 'put', id: 'b', label: 'B', glyph: '', place: { at: 'auto' } },
+            { op: 'handle', id: 'bob', param: 'bob', min: 0, max: 1, value: 0.5, label: 'Bob', feel: 'detent' },
+            { op: 'gate', n: 2, wait: 'bob' },
+          ],
+        },
+        {
+          stageId: 'rust-wire',
+          seq: 3,
+          ir: 1,
+          frame: '',
+          ops: [
+            { op: 'put', id: 'c', label: 'C', glyph: '', place: { at: 'auto' } },
+            { op: 'beat', n: 3 },
+          ],
+        },
+      ]),
+    );
+
+    // 1. Live `applyDeltaToState` must honor `gate` (kills deleting `case 'gate':`).
+    const live = createEmptyState();
+    applyDeltaToState(live, rustGateDeltas[0]);
+    expect(live.beat).toBe(1);
+    expect(live.waits.size).toBe(0);
+    applyDeltaToState(live, rustGateDeltas[1]);
+    expect(live.beat).toBe(2);
+    expect(live.waits.get('bob')).toMatchObject({ id: 'bob', beat: 2, resolved: false });
+    expect(live.handles.get('bob')?.feel).toBe('detent');
+
+    // 2. Scrubbing/replaying treats `gate` as a real beat boundary.
+    const atBeat1 = replayStageState(rustGateDeltas, 1);
+    const atBeat2 = replayStageState(rustGateDeltas, 2);
+    const atBeat3 = replayStageState(rustGateDeltas, 3);
+    expect([...atBeat1.nodes.keys()]).toEqual(['a']);
+    expect(atBeat1.waits.size).toBe(0);
+    expect([...atBeat2.nodes.keys()].sort()).toEqual(['a', 'b']);
+    expect(atBeat2.waits.has('bob')).toBe(true);
+    expect(atBeat2.beat).toBe(2);
+    expect(computeSceneHash(atBeat1)).not.toBe(computeSceneHash(atBeat2));
+    expect([...atBeat3.nodes.keys()].sort()).toEqual(['a', 'b', 'c']);
+    expect(atBeat3.beat).toBe(3);
+
+    // 3. `mark ID reveal` (as emitted by `board.rs`) flips `lie.revealed = true` and lifts the hunt bar.
+    const stage = new DidactumStage({ muted: true });
+    document.body.append(stage);
+    const lieDeltas: StageDelta[] = [
+      {
+        stageId: 'rust-lie',
+        seq: 1,
+        ir: 1,
+        frame: '',
+        ops: [
+          { op: 'text', id: 's1', text: 'a = b', place: { at: 'auto' } },
+          { op: 'text', id: 's2', text: '2 = 1', place: { at: 'auto' } },
+          { op: 'mark', target: 's2', mark: 'lie', why: 'Divided by zero.', hidden: true },
+          { op: 'gate', n: 1, wait: 'lie' },
+        ],
+      },
+      {
+        stageId: 'rust-lie',
+        seq: 2,
+        ir: 1,
+        frame: '',
+        ops: [{ op: 'mark', target: 's2', mark: 'reveal' }],
+      },
+    ];
+    stage.applyDelta(lieDeltas[0]);
+    expect(stage.state.lies.get('s2')?.revealed).toBe(false);
+    expect(stage.querySelector('.ds-hunt-prompt')?.textContent).toContain('Spot the lie');
+    expect(stage.textContent).not.toContain('Divided by zero.');
+
+    // Post-gate `mark s2 reveal` stays buffered while `wait:lie` is unresolved (Defect C).
+    stage.applyDelta(lieDeltas[1]);
+    expect(stage.state.lies.get('s2')?.revealed).toBe(false);
+    expect(stage.textContent).not.toContain('Divided by zero.');
+
+    // Releasing the gate flushes `mark s2 reveal`, sets `revealed = true`, and lifts the hunt bar.
+    expect(stage.resolveWait('lie', 'continue')).toBe(true);
+    expect(stage.state.lies.get('s2')?.revealed).toBe(true);
+    expect(stage.querySelector('.ds-hunt-prompt')).toBeNull();
+    expect(stage.querySelector('.ds-hunt-note')?.textContent).toContain('Divided by zero.');
+    expect(stage.querySelector('g.ds-node[data-id="s2"]')?.classList.contains('is-lie-revealed')).toBe(true);
+
+    // 4. `detent` haptic kind uses exact 880 Hz audio click frequency (kills Mutant #13).
+    const recordedFreqs: number[] = [];
+    class DetentAudioContext {
+      sampleRate = 44100;
+      state = 'running';
+      destination = {};
+      createBuffer(_c: number, len: number) {
+        return { getChannelData: () => new Float32Array(len) };
+      }
+      createBufferSource() {
+        return { buffer: null, connect() {}, start() {} };
+      }
+      createBiquadFilter() {
+        const freq = {
+          _v: 0,
+          set value(v: number) {
+            this._v = v;
+            recordedFreqs.push(v);
+          },
+          get value() {
+            return this._v;
+          },
+        };
+        return { type: '', frequency: freq, Q: { value: 0 }, connect() {} };
+      }
+      createGain() {
+        return { gain: { value: 0 }, connect() {} };
+      }
+      close() {
+        return Promise.resolve();
+      }
+    }
+    const prevAudioCtx = (window as unknown as { AudioContext?: unknown }).AudioContext;
+    (window as unknown as { AudioContext?: unknown }).AudioContext = DetentAudioContext;
+    const haptics = new HapticDispatcher({ now: () => 5000 });
+    const target = document.createElement('div');
+    document.body.append(target);
+    const detentRes = haptics.trigger('detent', target);
+    expect(detentRes.kind).toBe('detent');
+    expect(detentRes.audioFired).toBe(true);
+    expect(detentRes.visualFired).toBe(true);
+    expect(recordedFreqs).toEqual([880]);
+    expect(haptics.applyPointerGain(10, 'detent', true)).toBeCloseTo(3.0);
+
+    haptics.destroy();
+    (window as unknown as { AudioContext?: unknown }).AudioContext = prevAudioCtx;
+    stage.destroy();
+  });
+
+  it('buffers post-gate ops for real crates/stage prompt examples 1 & 2 until bet handle move or lie find', () => {
+    // Prompt Example 1 (exact wire shape produced by `crates/stage::Session`):
+    const ex1Deltas: StageDelta[] = [
+      {
+        stageId: 'ex1',
+        seq: 1,
+        ir: 1,
+        frame: '',
+        ops: [{ op: 'scene', title: 'Where sine climbs fastest' }],
+      },
+      {
+        stageId: 'ex1',
+        seq: 2,
+        ir: 1,
+        frame: 'wave',
+        ops: [
+          { op: 'frame', form: 'shader.wave', layout: 'flow' },
+          { op: 'field', id: 'wave.field', expr: 'sin(k*x)', params: [['k', 1]] },
+        ],
+      },
+      {
+        stageId: 'ex1',
+        seq: 3,
+        ir: 1,
+        frame: '',
+        ops: [
+          { op: 'handle', id: 'bet', param: 'bet', min: 0, max: 6.28, value: 1.57, label: 'your bet' },
+          { op: 'say', text: 'Drag the handle to where the curve climbs fastest.' },
+          { op: 'gate', n: 1, wait: 'bet' },
+          { op: 'note', id: 'sfx9', atMs: 0, durMs: 350, hz: 660, voice: 'rise' },
+          {
+            op: 'say',
+            text: 'Higher slope, faster climb. It peaks here.',
+            anchors: { p: { word: 'here', start: 36, end: 40 } },
+          },
+          { op: 'mark', target: 'bet', mark: 'spotlight', at: 'p' },
+          { op: 'handle', id: 'bet', param: 'bet', min: 0, max: 6.28, value: 0, label: 'your bet', feel: 'snap' },
+          { op: 'beat', n: 2 },
+          { op: 'text', id: 'rule', text: '$\\frac{d}{dx}\\sin x = \\cos x$', place: { at: 'rel', rel: 'below', of: 'bet' } },
+          { op: 'say', text: 'At the top, where most people point, it is not climbing at all.' },
+        ],
+      },
+    ];
+
+    const stage1 = new DidactumStage({ muted: true });
+    document.body.append(stage1);
+    for (const d of ex1Deltas) stage1.applyDelta(d);
+
+    // Before moving `bet`: gate holds! `rule`, closing caption, and post-gate `set bet` must NOT leak.
+    expect(stage1.getAttribute('data-waiting')).toBe('bet');
+    expect(stage1.querySelector('g.ds-node[data-id="rule"]')).toBeNull();
+    expect(stage1.querySelector('.ds-say')?.textContent).toBe('Drag the handle to where the curve climbs fastest.');
+    expect(stage1.state.handles.get('bet')).toMatchObject({ min: 0, max: 6.28, value: 1.57 });
+    expect(stage1.state.handles.get('bet')?.feel).toBeUndefined();
+
+    // Moving handle `bet` resolves `wait:bet` and flushes post-gate `rule`, caption, and `set bet`.
+    stage1.setHandleValue('bet', 0.25);
+    expect(stage1.getAttribute('data-waiting')).toBeNull();
+    expect(stage1.querySelector('g.ds-node[data-id="rule"]')).not.toBeNull();
+    expect(stage1.querySelector('.ds-say')?.textContent).toBe(
+      'At the top, where most people point, it is not climbing at all.',
+    );
+    expect(stage1.state.handles.get('bet')).toMatchObject({ min: 0, max: 6.28, value: 0, feel: 'snap' });
+    stage1.destroy();
+
+    // Prompt Example 2 (exact wire shape produced by `crates/stage::Session`):
+    const ex2Deltas: StageDelta[] = [
+      {
+        stageId: 'ex2',
+        seq: 1,
+        ir: 1,
+        frame: '',
+        ops: [
+          { op: 'scene', title: 'A proof that 2 = 1' },
+          { op: 'text', id: 's4', text: '$(a+b)(a-b) = b(a-b)$', place: { at: 'auto' } },
+          { op: 'text', id: 's5', text: '$a + b = b$', place: { at: 'rel', rel: 'below', of: 's4' } },
+          { op: 'mark', target: 's5', mark: 'lie', why: 'Reached by dividing by a - b, which is 0.', hidden: true },
+          { op: 'say', text: 'Six steps. Each looks legal. One is not. Tap it.' },
+          { op: 'gate', n: 1, wait: 'lie' },
+        ],
+      },
+      {
+        stageId: 'ex2',
+        seq: 2,
+        ir: 1,
+        frame: '',
+        ops: [
+          { op: 'say', text: 'Step five divides both sides by a minus b. Which is zero.' },
+          { op: 'text', id: 's4', text: '$(a+b)\\cdot 0 = b\\cdot 0$', place: { at: 'auto' } },
+          { op: 'mark', target: 's5', mark: 'reveal' },
+          { op: 'beat', n: 2 },
+          { op: 'say', text: 'That is what one missing rule costs.' },
+        ],
+      },
+    ];
+
+    const stage2 = new DidactumStage({ muted: true });
+    document.body.append(stage2);
+    for (const d of ex2Deltas) stage2.applyDelta(d);
+
+    // Before finding the lie: `s4` is NOT rewritten, closing caption is NOT shown, `why` is hidden.
+    expect(stage2.getAttribute('data-waiting')).toBe('lie');
+    expect(stage2.querySelector('g.ds-node[data-id="s4"] text')?.textContent).toBe('$(a+b)(a-b) = b(a-b)$');
+    expect(stage2.querySelector('.ds-say')?.textContent).toBe('Six steps. Each looks legal. One is not. Tap it.');
+    expect(stage2.textContent).not.toContain('Reached by dividing by a - b');
+
+    // Finding lie `s5` resolves `wait:lie` and flushes post-gate rewrite + closing caption.
+    expect(stage2.submitLieGuess('s5')).toBe('found');
+    expect(stage2.getAttribute('data-waiting')).toBeNull();
+    expect(stage2.querySelector('g.ds-node[data-id="s4"] text')?.textContent).toBe('$(a+b)\\cdot 0 = b\\cdot 0$');
+    expect(stage2.querySelector('.ds-say')?.textContent).toBe('That is what one missing rule costs.');
+    expect(stage2.querySelector('.ds-hunt-note')?.textContent).toContain('Reached by dividing by a - b');
+    stage2.destroy();
+  });
+
+  it('never leaks buffered post-gate ops or captions when scrubbing to 0 and back to max while pending (Defect K)', () => {
+    // Case 1: Stage ending with beat wait:bet, write rule, say (no later beat).
+    const sBet = new DidactumStage({ muted: true });
+    document.body.append(sBet);
+    sBet.applyDelta({
+      stageId: 'k-bet',
+      seq: 1,
+      ir: 1,
+      frame: '',
+      ops: [
+        { op: 'handle', id: 'bet', param: 'bet', min: 0, max: 6.28, value: 1.57, label: 'bet' },
+        { op: 'say', text: 'Place your bet first.' },
+        { op: 'gate', n: 1, wait: 'bet' },
+        { op: 'text', id: 'rule', text: 'ANSWER-42', place: { at: 'auto' } },
+        { op: 'say', text: 'The answer is 42.' },
+      ],
+    });
+    expect(sBet.getAttribute('data-waiting')).toBe('bet');
+    sBet.scrubToBeat(0);
+    sBet.scrubToBeat(sBet.state.maxBeat);
+    expect(sBet.getAttribute('data-waiting')).toBe('bet');
+    expect(sBet.querySelector('g.ds-node[data-id="rule"]')).toBeNull();
+    expect(sBet.textContent).not.toContain('ANSWER-42');
+    expect(sBet.querySelector('.ds-say')?.textContent).toBe('Place your bet first.');
+    sBet.destroy();
+
+    // Case 2: Unknown-id wait: with buffered trailing ops (separate delta).
+    const sUnknown = new DidactumStage({ muted: true });
+    document.body.append(sUnknown);
+    sUnknown.applyDelta({
+      stageId: 'k-unk',
+      seq: 1,
+      ir: 1,
+      frame: '',
+      ops: [
+        { op: 'put', id: 'p1', label: 'Question', place: { at: 'auto' } },
+        { op: 'say', text: 'Think first.' },
+        { op: 'beat', n: 1, wait: 'unknown_id' },
+      ],
+    });
+    sUnknown.applyDelta({
+      stageId: 'k-unk',
+      seq: 2,
+      ir: 1,
+      frame: '',
+      ops: [
+        { op: 'text', id: 'rule', text: 'ANSWER-42', place: { at: 'auto' } },
+        { op: 'say', text: 'The answer is 42.' },
+      ],
+    });
+    expect(sUnknown.getAttribute('data-waiting')).toBe('unknown_id');
+    sUnknown.scrubToBeat(0);
+    sUnknown.scrubToBeat(sUnknown.state.maxBeat);
+    expect(sUnknown.getAttribute('data-waiting')).toBe('unknown_id');
+    expect(sUnknown.querySelector('g.ds-node[data-id="rule"]')).toBeNull();
+    expect(sUnknown.textContent).not.toContain('ANSWER-42');
+    expect(sUnknown.querySelector('.ds-say')?.textContent).toBe('Think first.');
+    sUnknown.destroy();
+
+    // Case 3: Lie-by-id wait:s5 with buffered reveal & answer caption.
+    const sLie = new DidactumStage({ muted: true });
+    document.body.append(sLie);
+    sLie.applyDelta({
+      stageId: 'k-lie',
+      seq: 1,
+      ir: 1,
+      frame: '',
+      ops: [
+        { op: 'text', id: 's5', text: '2 = 1', place: { at: 'auto' } },
+        { op: 'mark', target: 's5', mark: 'lie', why: 'SECRET-DIV-ZERO', hidden: true },
+        { op: 'say', text: 'Tap the bad step.' },
+        { op: 'gate', n: 1, wait: 's5' },
+        { op: 'mark', target: 's5', mark: 'reveal' },
+        { op: 'text', id: 'rule', text: 'ANSWER-42', place: { at: 'auto' } },
+        { op: 'say', text: 'The answer is 42.' },
+      ],
+    });
+    expect(sLie.getAttribute('data-waiting')).toBe('s5');
+    sLie.scrubToBeat(0);
+    sLie.scrubToBeat(sLie.state.maxBeat);
+    expect(sLie.getAttribute('data-waiting')).toBe('s5');
+    expect(sLie.querySelector('g.ds-node[data-id="rule"]')).toBeNull();
+    expect(sLie.textContent).not.toContain('ANSWER-42');
+    expect(sLie.textContent).not.toContain('SECRET-DIV-ZERO');
+    expect(sLie.querySelector('.ds-say')?.textContent).toBe('Tap the bad step.');
+    sLie.destroy();
+  });
+
+  it('resolves handle wait on change (release) rather than input drag and snaps slider DOM on post-gate set (Defect L)', () => {
+    const emitted: StageContextEmit[] = [];
+    const stage = new DidactumStage({ muted: true, onContext: (c) => emitted.push(c) });
+    document.body.append(stage);
+
+    stage.applyDelta({
+      stageId: 'ex1-drag',
+      seq: 1,
+      ir: 1,
+      frame: '',
+      ops: [
+        { op: 'scene', title: 'Where sine climbs fastest' },
+        { op: 'handle', id: 'bet', param: 'bet', min: 0, max: 6.28, value: 1.57, label: 'your bet' },
+        { op: 'say', text: 'Drag the handle to where the curve climbs fastest.' },
+        { op: 'gate', n: 1, wait: 'bet' },
+        { op: 'say', text: 'Higher slope, faster climb. It peaks here.' },
+        { op: 'handle', id: 'bet', param: 'bet', min: 0, max: 6.28, value: 0, label: 'your bet', feel: 'snap' },
+        { op: 'beat', n: 2 },
+        { op: 'text', id: 'rule', text: 'cos x', place: { at: 'auto' } },
+        { op: 'say', text: 'At the top, where most people point, it is not climbing at all.' },
+      ],
+    });
+
+    const slider = stage.querySelector('.ds-handle[data-id="bet"] input[type="range"]') as HTMLInputElement;
+    const readout = stage.querySelector('.ds-handle[data-id="bet"] .ds-handle-val') as HTMLElement;
+    expect(slider).not.toBeNull();
+
+    // Dragging emits `input` events — updates live value smoothly, must NOT resolve wait or flush reveal.
+    for (const v of ['1.63', '3.1', '4.71']) {
+      slider.value = v;
+      slider.dispatchEvent(new Event('input', { bubbles: true }));
+      expect(stage.getAttribute('data-waiting')).toBe('bet');
+      expect(stage.state.handles.get('bet')?.value).toBeCloseTo(Number(v), 2);
+      expect(readout.textContent).toBe(String(Number(v)));
+      expect(emitted.some((e) => e.stage.includes('wait:bet='))).toBe(false);
+      expect(stage.querySelector('g.ds-node[data-id="rule"]')).toBeNull();
+      expect(stage.querySelector('.ds-say')?.textContent).toBe('Drag the handle to where the curve climbs fastest.');
+    }
+
+    // Releasing fires `change` — resolves wait:bet=4.71 once, flushes FIFO, and snaps slider DOM to 0.
+    slider.dispatchEvent(new Event('change', { bubbles: true }));
+    const waitEmits = emitted.filter((e) => e.stage.includes('wait:bet='));
+    expect(waitEmits).toHaveLength(1);
+    expect(waitEmits[0].stage).toContain('wait:bet=4.71');
+    expect(stage.getAttribute('data-waiting')).toBeNull();
+    expect(stage.querySelector('g.ds-node[data-id="rule"]')?.textContent).toBe('cos x');
+    expect(stage.querySelector('.ds-say')?.textContent).toBe(
+      'At the top, where most people point, it is not climbing at all.',
+    );
+    expect(stage.state.handles.get('bet')?.value).toBe(0);
+    expect(slider.value).toBe('0');
+    expect(readout.textContent).toBe('0');
+
+    // Subsequent change does not re-emit wait:bet=.
+    slider.value = '1.2';
+    slider.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(emitted.filter((e) => e.stage.includes('wait:bet='))).toHaveLength(1);
+    stage.destroy();
+  });
+
+  it('stops draining buffered ops at a second beat wait:y gate until y resolves (C second gate guard)', () => {
+    const stage = new DidactumStage({ muted: true });
+    document.body.append(stage);
+
+    stage.applyDelta({
+      stageId: 'two-gates',
+      seq: 1,
+      ir: 1,
+      frame: '',
+      ops: [
+        { op: 'put', id: 'p0', label: 'Start', place: { at: 'auto' } },
+        { op: 'gate', n: 1, wait: 'x' },
+      ],
+    });
+    stage.applyDelta({
+      stageId: 'two-gates',
+      seq: 2,
+      ir: 1,
+      frame: '',
+      ops: [
+        { op: 'text', id: 'afterX', text: 'First reveal', place: { at: 'auto' } },
+        { op: 'gate', n: 2, wait: 'y' },
+      ],
+    });
+    stage.applyDelta({
+      stageId: 'two-gates',
+      seq: 3,
+      ir: 1,
+      frame: '',
+      ops: [
+        { op: 'text', id: 'afterY', text: 'Second reveal', place: { at: 'auto' } },
+        { op: 'say', text: 'Both gates done.' },
+      ],
+    });
+
+    expect(stage.getAttribute('data-waiting')).toBe('x');
+    expect(stage.querySelector('g.ds-node[data-id="afterX"]')).toBeNull();
+    expect(stage.querySelector('g.ds-node[data-id="afterY"]')).toBeNull();
+
+    // Resolving first gate `x` flushes `afterX` and MUST stop at second gate `y`.
+    expect(stage.resolveWait('x', 'go')).toBe(true);
+    expect(stage.getAttribute('data-waiting')).toBe('y');
+    expect(stage.querySelector('g.ds-node[data-id="afterX"]')?.textContent).toBe('First reveal');
+    expect(stage.querySelector('g.ds-node[data-id="afterY"]')).toBeNull();
+    expect(stage.textContent).not.toContain('Second reveal');
+    expect(stage.textContent).not.toContain('Both gates done.');
+
+    // Scrubbing while `y` is pending must also keep `afterY` hidden.
+    stage.scrubToBeat(0);
+    stage.scrubToBeat(stage.state.maxBeat);
+    expect(stage.getAttribute('data-waiting')).toBe('y');
+    expect(stage.querySelector('g.ds-node[data-id="afterY"]')).toBeNull();
+
+    // Resolving `y` flushes the remaining post-y ops.
+    expect(stage.resolveWait('y', 'go')).toBe(true);
+    expect(stage.getAttribute('data-waiting')).toBeNull();
+    expect(stage.querySelector('g.ds-node[data-id="afterY"]')?.textContent).toBe('Second reveal');
+    expect(stage.querySelector('.ds-say')?.textContent).toBe('Both gates done.');
+    stage.destroy();
+  });
+});

@@ -128,6 +128,7 @@ export const fr: Messages = {
   'chat.remove': 'Retirer {name}',
   'chat.you': 'Vous',
   'chat.stopped': 'Arrêté.',
+  'chat.betHoldReveal': 'Révéler après votre choix',
   'chat.emptyTitle': 'Qu’étudions-nous ?',
   'chat.failed': '{tutor} n’a pas pu répondre. {error}',
   'chat.lessonFailed': 'La leçon n’a pas chargé.',

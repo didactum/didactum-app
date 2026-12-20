@@ -979,6 +979,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "socket2",
+ "stage",
  "str0m",
  "tauri",
  "tauri-build",
@@ -4087,6 +4088,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
+name = "stage"
+version = "0.4.6"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "static_vcruntime"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4905,6 +4914,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "stage",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

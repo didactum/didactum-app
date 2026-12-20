@@ -128,6 +128,7 @@ export const hi: Messages = {
   'chat.remove': '{name} हटाएँ',
   'chat.you': 'आप',
   'chat.stopped': 'रोका गया।',
+  'chat.betHoldReveal': 'अनुमान लगाने के बाद दिखाएँ',
   'chat.emptyTitle': 'आज क्या पढ़ें?',
   'chat.failed': '{tutor} जवाब नहीं दे सका। {error}',
   'chat.lessonFailed': 'पाठ लोड नहीं हुआ।',

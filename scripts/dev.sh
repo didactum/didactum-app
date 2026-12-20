@@ -36,6 +36,7 @@ gate() {
   run "web tests"      bash -c 'cd web && npm test'
   run "clippy"         cargo clippy --workspace --all-targets --locked -- -D warnings
   run "cargo test"     cargo test --workspace --locked
+  run "stage-mcp test" cargo test --manifest-path crates/stage-mcp/Cargo.toml --locked
   echo "GATE PASSED"
 }
 

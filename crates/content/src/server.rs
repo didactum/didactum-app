@@ -23,8 +23,8 @@ use crate::showing::{Showing, ShowingRegistry};
 use crate::store::{BlobStore, StoreSlot, StoredBlob};
 use crate::{
     new_runtime_override_slot, read_runtime_override, write_runtime_override,
-    RuntimeAssetsOverride, RuntimeAssetsSlot, KIT_CSS, KIT_JS, LABS_JS, RUNTIME_JS,
-    RUNTIME_VERSION, SOLVE_JS,
+    RuntimeAssetsOverride, RuntimeAssetsSlot, KIT_CSS, KIT_JS, LABS_JS, RUNTIME_JS, RUNTIME_VERSION,
+    SOLVE_JS, STAGE_CSS, STAGE_JS,
 };
 
 const MAX_HEAD_BYTES: usize = 16 * 1024;
@@ -475,12 +475,16 @@ fn percent_decode(segment: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// The embedded lazy sibling (`solve`, `labs`) that `name` asks for under version `ver`.
-fn lazy_sibling(name: &str, ver: &str) -> Option<&'static [u8]> {
+/// The embedded lazy sibling (`solve`, `labs`, `stage`) that `name` asks for under version `ver`.
+fn lazy_sibling(name: &str, ver: &str) -> Option<(&'static [u8], &'static str)> {
     if name == format!("solve.{ver}.js") {
-        Some(SOLVE_JS)
+        Some((SOLVE_JS, "text/javascript; charset=utf-8"))
     } else if name == format!("labs.{ver}.js") {
-        Some(LABS_JS)
+        Some((LABS_JS, "text/javascript; charset=utf-8"))
+    } else if name == format!("stage.{ver}.js") {
+        (!STAGE_JS.is_empty()).then_some((STAGE_JS, "text/javascript; charset=utf-8"))
+    } else if name == format!("stage.{ver}.css") {
+        (!STAGE_CSS.is_empty()).then_some((STAGE_CSS, "text/css; charset=utf-8"))
     } else {
         None
     }
@@ -500,8 +504,7 @@ fn shared_asset(name: &str, context: &Context) -> Response {
             Some((ov.kit_css, "text/css; charset=utf-8"))
         } else {
             // A hot update that predates a sibling keeps serving the embedded one.
-            lazy_sibling(name, &ver)
-                .map(|bytes| (Arc::new(bytes.to_vec()), "text/javascript; charset=utf-8"))
+            lazy_sibling(name, &ver).map(|(bytes, ct)| (Arc::new(bytes.to_vec()), ct))
         };
         return match found {
             Some((bytes, content_type)) => Response::new(200, (*bytes).clone())
@@ -512,17 +515,14 @@ fn shared_asset(name: &str, context: &Context) -> Response {
         };
     }
 
-    let assets: [(String, &[u8], &str); 5] = [
-        (
-            format!("solve.{RUNTIME_VERSION}.js"),
-            SOLVE_JS,
-            "text/javascript; charset=utf-8",
-        ),
-        (
-            format!("labs.{RUNTIME_VERSION}.js"),
-            LABS_JS,
-            "text/javascript; charset=utf-8",
-        ),
+    if let Some((bytes, content_type)) = lazy_sibling(name, RUNTIME_VERSION) {
+        return Response::new(200, bytes.to_vec())
+            .with("Content-Type", content_type)
+            .with("Cache-Control", IMMUTABLE)
+            .with("Content-Security-Policy", fallback_sandbox_csp(app_origins));
+    }
+
+    let assets: [(String, &[u8], &str); 3] = [
         (
             format!("runtime.{RUNTIME_VERSION}.js"),
             RUNTIME_JS,
@@ -634,7 +634,18 @@ fn html_page(context: &Context, host: &str, showing: Showing, blob: &StoredBlob)
     let active_version = read_runtime_override(&context.runtime_override)
         .map(|ov| ov.version)
         .unwrap_or_else(|| RUNTIME_VERSION.to_string());
-    let tags = build_bootstrap_tags(&bootstrap, &active_version, &content_origin);
+    let mut tags = build_bootstrap_tags(&bootstrap, &active_version, &content_origin);
+    if !STAGE_JS.is_empty()
+        && protocol::markup::contains_start_tag(&String::from_utf8_lossy(&blob.bytes), "didactum-stage")
+    {
+        let origin = protocol::escape::escape_html(&content_origin);
+        let safe_ver = sanitize_runtime_version(&active_version);
+        let base = format!("{origin}{}", brand::RUNTIME_PATH_PREFIX);
+        if !STAGE_CSS.is_empty() {
+            tags.push_str(&format!("<link rel=\"stylesheet\" href=\"{base}/stage.{safe_ver}.css\">"));
+        }
+        tags.push_str(&format!("<script src=\"{base}/stage.{safe_ver}.js\"></script>"));
+    }
     Response::new(200, inject_html_bytes(&blob.bytes, &tags))
         .with("Content-Type", "text/html; charset=utf-8")
         .with("Cache-Control", NO_STORE)

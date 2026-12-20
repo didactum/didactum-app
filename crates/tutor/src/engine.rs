@@ -26,7 +26,7 @@ use crate::tools::{
     inspect_attachment, parse_link_concepts_args, parse_log_mastery_args, parse_organize_library_args,
     parse_patch_explainer_args_tallied, parse_save_learner_profile_args, parse_search_library_args,
     repair_lesson_json, resolve_slide_patch, slide_patch_target, tutor_tool_definitions, InferenceSample,
-    LibraryOutline, OrganizeLibraryResult, SanitizerTally, TurnFault, TutorHost,
+    LibraryOutline, OrganizeLibraryResult, SanitizerTally, SaveStageSessionRequest, TurnFault, TutorHost,
     TOOL_CREATE_EXPLAINER, TOOL_CREATE_FLASHCARDS, TOOL_CREATE_QUIZ, TOOL_CREATE_SLIDESHOW,
     TOOL_GET_EXPLAINER, TOOL_INSPECT_ATTACHMENT, TOOL_LINK_CONCEPTS, TOOL_LOAD_SKILL, TOOL_LOG_MASTERY,
     TOOL_ORGANIZE_LIBRARY, TOOL_PATCH_EXPLAINER, TOOL_SAVE_LEARNER_PROFILE, TOOL_SEARCH_LIBRARY,
@@ -202,6 +202,7 @@ impl TutorEngine {
             Some(active) => host.get_explainer(&active.id).await.ok(),
             None => None,
         };
+        let active_prior_stage = prior_stage_from_read(active_explainer_read.as_ref());
         let guard_ctx = AnswerGuardContext::extract(
             &req.user_text,
             &req.history,
@@ -237,6 +238,7 @@ impl TutorEngine {
         let mut accumulated_reasoning = String::new();
         let mut all_tool_records = Vec::new();
         let mut updated_explainer_ids = Vec::new();
+        let mut emitted_stage_ops = false;
         let mut continued_after_length = false;
         let mut client = self.client.clone();
         let mut retried_empty = false;
@@ -260,10 +262,17 @@ impl TutorEngine {
 
             let mut emitted_visible_this_attempt = false;
             let mut resends = 0;
-            let attempt = loop {
+            let (attempt, streamed_visible, stage_capture) = loop {
                 let conv_for_cb = conv_id.clone();
+                let tx_for_stage = event_tx.clone();
+                let conv_for_stage = conv_id.clone();
                 let mut emitted_thinking = false;
                 let mut stream_filter = ProtocolArtifactFilter::new();
+                let mut stage_filter =
+                    ExternalActionFilter::with_stage_id(format!("stage-{conv_id}-t{}", turn + 1))
+                        .with_prior_stage(active_prior_stage.clone());
+                let mut visible_buf = String::new();
+                let emitted_stage_this_attempt = std::sync::atomic::AtomicBool::new(false);
                 let attempt = client
                     .stream_chat_completion(&messages, &self.tools, &req.cancel, |delta| match delta {
                         StreamDelta::Thinking(chunk) => {
@@ -274,22 +283,73 @@ impl TutorEngine {
                             });
                         }
                         StreamDelta::Text(chunk) => {
-                            let clean = stream_filter.push(&chunk);
-                            if !clean.is_empty() {
-                                emitted_visible_this_attempt = true;
-                                if !guard_ctx.is_active() {
-                                    let _ = event_tx.send(TutorStreamEvent::TextDelta {
-                                        conversation_id: conv_for_cb.clone(),
-                                        delta: clean,
-                                    });
-                                }
-                            }
+                            stage_filter.push_with_stage(
+                                &chunk,
+                                |visible| {
+                                    let clean = stream_filter.push(&visible);
+                                    if !clean.is_empty() {
+                                        emitted_visible_this_attempt = true;
+                                        visible_buf.push_str(&clean);
+                                        if !guard_ctx.is_active() {
+                                            let _ = event_tx.send(TutorStreamEvent::TextDelta {
+                                                conversation_id: conv_for_cb.clone(),
+                                                delta: clean,
+                                            });
+                                        }
+                                    }
+                                },
+                                |stage_delta, bet_gate| {
+                                    emitted_stage_this_attempt
+                                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                                    emit_stage_delta(&tx_for_stage, &conv_for_stage, stage_delta, bet_gate);
+                                },
+                            );
                         }
                     })
                     .await;
-                let tail = stream_filter.finish();
-                if attempt.is_ok() && !tail.is_empty() {
+                if emitted_stage_this_attempt.load(std::sync::atomic::Ordering::Relaxed) {
                     emitted_visible_this_attempt = true;
+                }
+                let (tail_stage_err, stage_capture) = {
+                    let tx_flush = event_tx.clone();
+                    let conv_flush = conv_id.clone();
+                    let mut flush_stage = |stage_delta: &stage::StageDelta, bet_gate: bool| {
+                        emitted_stage_this_attempt
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                        emit_stage_delta(&tx_flush, &conv_flush, stage_delta, bet_gate);
+                    };
+                    if attempt.is_ok() {
+                        let (_, _actions, capture) = stage_filter.finish_with_stage(
+                            |visible| {
+                                let clean = stream_filter.push(&visible);
+                                if !clean.is_empty() {
+                                    emitted_visible_this_attempt = true;
+                                    visible_buf.push_str(&clean);
+                                    if !guard_ctx.is_active() {
+                                        let _ = event_tx.send(TutorStreamEvent::TextDelta {
+                                            conversation_id: conv_id.clone(),
+                                            delta: clean,
+                                        });
+                                    }
+                                }
+                            },
+                            &mut flush_stage,
+                        );
+                        (None, capture)
+                    } else {
+                        // On mid-block cancel or transport error, flush partial `<stage>` lines
+                        // cleanly so already-emitted ops are preserved without leaking tags.
+                        let capture = stage_filter.finish_stage_on_interrupt(&mut flush_stage);
+                        (Some(()), capture)
+                    }
+                };
+                if emitted_stage_this_attempt.load(std::sync::atomic::Ordering::Relaxed) {
+                    emitted_visible_this_attempt = true;
+                }
+                let tail = stream_filter.finish();
+                if tail_stage_err.is_none() && attempt.is_ok() && !tail.is_empty() {
+                    emitted_visible_this_attempt = true;
+                    visible_buf.push_str(&tail);
                     if !guard_ctx.is_active() {
                         let _ = event_tx.send(TutorStreamEvent::TextDelta {
                             conversation_id: conv_id.clone(),
@@ -298,7 +358,7 @@ impl TutorEngine {
                     }
                 }
                 let Err(err) = &attempt else {
-                    break attempt;
+                    break (attempt, visible_buf, stage_capture);
                 };
                 if !retried_text_only_after_vision_400
                     && !emitted_visible_this_attempt
@@ -345,15 +405,26 @@ impl TutorEngine {
                 let Some((base_url, api_key)) = resend else {
                     // Stop pressed while waiting is a stop, not the server's error.
                     break if req.cancel.is_cancelled() {
-                        Err(TutorError::Cancelled)
+                        (Err(TutorError::Cancelled), visible_buf, stage_capture)
                     } else {
-                        attempt
+                        (attempt, visible_buf, stage_capture)
                     };
                 };
                 resends += 1;
                 client = client.with_endpoint(base_url.clone(), api_key);
                 endpoint_base_url = base_url;
             };
+
+            // Persist streamed `<stage>` ops (even on mid-block cancel if ops were already emitted)
+            // inside a single `explainers/<id>/v<n>/index.html` with zero sidecar files.
+            if let Some(capture) = stage_capture {
+                emitted_stage_ops = true;
+                if let Some(saved_id) =
+                    persist_stage_capture(host, event_tx, &conv_id, capture, locale.code).await
+                {
+                    updated_explainer_ids.push(saved_id);
+                }
+            }
 
             let resp = match attempt {
                 Ok(r) => r,
@@ -387,7 +458,7 @@ impl TutorEngine {
                 }
                 accumulated_reasoning.push_str(&resp.reasoning);
             }
-            let sanitized_content = strip_protocol_artifacts(&resp.content);
+            let sanitized_content = strip_protocol_artifacts(&streamed_visible);
             let turn_content = if !resp.tool_calls.is_empty()
                 && looks_like_leaked_tool_fragment(&sanitized_content)
             {
@@ -416,7 +487,8 @@ impl TutorEngine {
             let truncated = resp.finish_reason.as_deref() == Some("length");
 
             // Thinking only, or nothing at all: ask once more with thinking off.
-            if resp.tool_calls.is_empty() && accumulated_text.trim().is_empty() {
+            // A `<stage>`-only reply (zero chat prose, >0 stage ops) is a valid non-empty reply.
+            if resp.tool_calls.is_empty() && accumulated_text.trim().is_empty() && !emitted_stage_ops {
                 if !retried_empty {
                     retried_empty = true;
                     client = client.without_thinking();
@@ -458,6 +530,9 @@ impl TutorEngine {
                             delta: TRUNCATED_NOTE.to_string(),
                         });
                     }
+                }
+                if accumulated_text.trim().is_empty() {
+                    accumulated_text.clear();
                 }
                 let mut output = finalize_turn(
                     Uuid::new_v4().to_string(),
@@ -2156,151 +2231,480 @@ pub enum ExternalAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActiveExternalTag {
+enum ExternalRouteKey {
     ExplainerJson,
     DidactumTool,
+    Stage,
 }
 
-impl ActiveExternalTag {
-    fn open_tag(self) -> &'static str {
-        match self {
-            Self::ExplainerJson => EXPLAINER_OPEN_TAG,
-            Self::DidactumTool => DIDACTUM_TOOL_OPEN_TAG,
+const EXTERNAL_ROUTES: &[stage::Route<ExternalRouteKey>] = &[
+    stage::Route {
+        key: ExternalRouteKey::ExplainerJson,
+        open: &["<explainer_json"],
+        close: &[EXPLAINER_CLOSE_TAG],
+        stream: false,
+        swallow_stray_close: false,
+        nestable: false,
+    },
+    stage::Route {
+        key: ExternalRouteKey::DidactumTool,
+        open: &["<didactum_tool"],
+        close: &[DIDACTUM_TOOL_CLOSE_TAG],
+        stream: false,
+        swallow_stray_close: false,
+        nestable: false,
+    },
+    stage::Route {
+        key: ExternalRouteKey::Stage,
+        open: &["<stage"],
+        close: &["</stage>"],
+        stream: true,
+        swallow_stray_close: true,
+        nestable: false,
+    },
+];
+
+/// Finished `<stage>` session data ready for single-file `explainers/<id>/v<n>/index.html` storage.
+pub(crate) struct StageCapture {
+    pub edit_target: Option<String>,
+    pub session: stage::Session,
+    pub seeded_from_prior: bool,
+}
+
+fn prior_stage_from_read(
+    read: Option<&crate::tools::ExplainerReadResult>,
+) -> Option<(String, String, String)> {
+    let read = read?;
+    let src = stage::page::extract_stage_source(&read.html)?;
+    Some((
+        read.detail.summary.id.clone(),
+        read.detail.summary.slug.clone(),
+        src,
+    ))
+}
+
+fn parse_stage_attrs(attrs: &str) -> (Option<String>, Option<String>) {
+    let mut edit_target = None;
+    let mut explicit_id = None;
+    for raw_tok in attrs.split_whitespace() {
+        let tok = raw_tok.trim();
+        if let Some(val) = tok
+            .strip_prefix("edit:")
+            .or_else(|| tok.strip_prefix("edit="))
+        {
+            let clean = val.trim_matches(['"', '\'']);
+            if !clean.is_empty() {
+                edit_target = Some(clean.to_string());
+                if explicit_id.is_none() {
+                    explicit_id = Some(clean.to_string());
+                }
+            }
+        } else if let Some(val) = tok.strip_prefix("id=").or_else(|| tok.strip_prefix("id:")) {
+            let clean = val.trim_matches(['"', '\'']);
+            if !clean.is_empty() {
+                explicit_id = Some(clean.to_string());
+            }
         }
     }
+    (edit_target, explicit_id)
+}
 
-    fn close_tag(self) -> &'static str {
-        match self {
-            Self::ExplainerJson => EXPLAINER_CLOSE_TAG,
-            Self::DidactumTool => DIDACTUM_TOOL_CLOSE_TAG,
+fn session_has_bet_gate(session: &stage::Session) -> bool {
+    session
+        .scene()
+        .iter()
+        .any(|(_, op)| matches!(op, stage::Op::Gate { .. } | stage::Op::Mark { hidden: true, .. }))
+}
+
+fn stage_session_title(session: &stage::Session) -> String {
+    session
+        .scene()
+        .iter()
+        .rev()
+        .find_map(|(_, op)| match op {
+            stage::Op::Scene { title } if !title.trim().is_empty() => Some(title.trim().to_string()),
+            _ => None,
+        })
+        .unwrap_or_else(|| "Live Stage".to_string())
+}
+
+fn emit_stage_delta(
+    event_tx: &mpsc::UnboundedSender<TutorStreamEvent>,
+    conv_id: &str,
+    delta: &stage::StageDelta,
+    bet_gate: bool,
+) {
+    if let Ok(json_delta) = serde_json::to_value(delta) {
+        let _ = event_tx.send(TutorStreamEvent::StageOps {
+            conversation_id: conv_id.to_string(),
+            delta: json_delta,
+            bet_gate,
+        });
+    }
+}
+
+async fn persist_stage_capture(
+    host: &dyn TutorHost,
+    event_tx: &mpsc::UnboundedSender<TutorStreamEvent>,
+    conv_id: &str,
+    mut capture: StageCapture,
+    lang: &str,
+) -> Option<String> {
+    if capture.session.log().is_empty() {
+        return None;
+    }
+    // If `<stage edit:ID>` targeted a saved stage that wasn't already preloaded, merge the
+    // prior source ahead of the changed lines so edits patch rather than wipe the lesson.
+    // If the target exists in the library but is NOT a stage lesson (e.g. a Study Kit), clear
+    // `edit_target` so we create a new stage lesson instead of overwriting/renaming the kit.
+    if !capture.seeded_from_prior {
+        if let Some(target) = capture.edit_target.as_deref() {
+            if let Ok(existing) = host.get_explainer(target).await {
+                if let Some(prior_src) = stage::page::extract_stage_source(&existing.html) {
+                    let mut merged = stage::Session::new(capture.session.stage_id());
+                    let _ = merged.feed(&prior_src);
+                    let _ = merged.finish();
+                    let _ = merged.feed(capture.session.source());
+                    let _ = merged.finish();
+                    capture.session = merged;
+                } else {
+                    capture.edit_target = None;
+                }
+            }
         }
     }
-
-    fn into_action(self, payload: String) -> ExternalAction {
-        match self {
-            Self::ExplainerJson => ExternalAction::ExplainerJson(payload),
-            Self::DidactumTool => ExternalAction::DidactumTool(payload),
+    let title = stage_session_title(&capture.session);
+    let dir = resolve_locale(lang).dir();
+    let html = stage::page::stage_html(&capture.session, &title, lang, dir);
+    let summary = stage::eyes::text_map(capture.session.scene())
+        .lines()
+        .take(3)
+        .collect::<Vec<_>>()
+        .join(" ");
+    match host
+        .save_stage_session(SaveStageSessionRequest {
+            edit_target: capture.edit_target,
+            stage_id: capture.session.stage_id().to_string(),
+            title,
+            html,
+            lang: lang.to_string(),
+            summary,
+        })
+        .await
+    {
+        Ok(Some(res)) => {
+            let _ = event_tx.send(TutorStreamEvent::ExplainerUpdated {
+                conversation_id: conv_id.to_string(),
+                explainer_id: res.explainer_id.clone(),
+                slug: res.slug,
+                version: res.version,
+            });
+            let _ = event_tx.send(TutorStreamEvent::LibraryChanged {
+                conversation_id: conv_id.to_string(),
+            });
+            Some(res.explainer_id)
         }
-    }
-
-    fn truncation_note(self) -> &'static str {
-        match self {
-            Self::ExplainerJson => TRUNCATED_EXPLAINER_BLOCK_NOTE,
-            Self::DidactumTool => TRUNCATED_TOOL_BLOCK_NOTE,
+        Ok(None) => None,
+        Err(err) => {
+            warn!(conversation_id = %conv_id, error = %err, "failed to persist live stage session");
+            None
         }
     }
 }
 
-/// Streaming filter that passes visible tutor prose straight through while capturing both
-/// `<explainer_json>...</explainer_json>` and `<didactum_tool>...</didactum_tool>` blocks in
-/// stream order without leaking raw JSON into chat bubbles.
-#[derive(Debug, Default)]
+/// Streaming filter backed by `stage::TagRouter` that passes visible tutor prose straight through,
+/// captures `<explainer_json>` / `<didactum_tool>` blocks whole, and streams `<stage>` blocks
+/// incrementally through `stage::Session` (deduplicating identical consecutive `<stage>` blocks)
+/// with zero `<stage>` text leaking into chat.
 pub struct ExternalActionFilter {
-    pending: String,
-    active_tag: Option<ActiveExternalTag>,
-    current_block: String,
+    router: stage::TagRouter<ExternalRouteKey>,
+    deduper: stage::StageBlockDeduper,
+    stage_session: stage::Session,
+    prior_stage: Option<(String, String, String)>,
+    stage_seeded_ops: usize,
+    stage_seeded_from_prior: bool,
+    edit_target: Option<String>,
+    stage_default_id: String,
+    stage_started: bool,
     actions: Vec<ExternalAction>,
     visible: String,
 }
 
+impl std::fmt::Debug for ExternalActionFilter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExternalActionFilter")
+            .field("visible_len", &self.visible.len())
+            .field("actions", &self.actions.len())
+            .field("stage_ops", &self.stage_session.log().len())
+            .finish()
+    }
+}
+
+impl Default for ExternalActionFilter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ExternalActionFilter {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_stage_id("stage-live")
+    }
+
+    pub fn with_stage_id(stage_id: impl Into<String>) -> Self {
+        let sid = stage_id.into();
+        Self {
+            router: stage::TagRouter::new(EXTERNAL_ROUTES),
+            deduper: stage::StageBlockDeduper::new(),
+            stage_session: stage::Session::new(sid.clone()),
+            prior_stage: None,
+            stage_seeded_ops: 0,
+            stage_seeded_from_prior: false,
+            edit_target: None,
+            stage_default_id: sid,
+            stage_started: false,
+            actions: Vec::new(),
+            visible: String::new(),
+        }
+    }
+
+    pub fn with_prior_stage(mut self, prior: Option<(String, String, String)>) -> Self {
+        self.prior_stage = prior;
+        self
     }
 
     /// Feeds the next streamed text chunk and invokes `emit` with any newly confirmed visible text.
-    pub fn push(&mut self, chunk: &str, mut emit: impl FnMut(String)) {
+    /// Any `<stage>` block is stripped from visible text without leaking.
+    pub fn push(&mut self, chunk: &str, emit: impl FnMut(String)) {
+        self.push_with_stage(chunk, emit, |_, _| {});
+    }
+
+    /// Feeds the next streamed text chunk, emitting visible chat prose to `emit_text` and live
+    /// line-by-line `StageDelta`s (plus `bet_gate` flag) to `emit_stage` before `</stage>` closes.
+    pub fn push_with_stage(
+        &mut self,
+        chunk: &str,
+        mut emit_text: impl FnMut(String),
+        mut emit_stage: impl FnMut(&stage::StageDelta, bool),
+    ) {
         if chunk.is_empty() {
             return;
         }
-        self.pending.push_str(chunk);
+        let mut pieces = Vec::new();
+        self.router.push(chunk, &mut pieces);
+        self.dispatch_pieces(pieces, &mut emit_text, &mut emit_stage);
+    }
 
-        loop {
-            match self.active_tag {
-                None => {
-                    let next_open = [ActiveExternalTag::ExplainerJson, ActiveExternalTag::DidactumTool]
-                        .into_iter()
-                        .filter_map(|tag| self.pending.find(tag.open_tag()).map(|idx| (idx, tag)))
-                        .min_by_key(|(idx, _)| *idx);
-
-                    if let Some((idx, tag)) = next_open {
-                        if idx > 0 {
-                            let visible_part = self.pending[..idx].to_string();
-                            self.visible.push_str(&visible_part);
-                            emit(visible_part);
-                        }
-                        self.pending.drain(..idx + tag.open_tag().len());
-                        self.active_tag = Some(tag);
-                        self.current_block.clear();
-                        continue;
+    fn dispatch_pieces(
+        &mut self,
+        pieces: Vec<stage::Piece<ExternalRouteKey>>,
+        emit_text: &mut impl FnMut(String),
+        emit_stage: &mut impl FnMut(&stage::StageDelta, bool),
+    ) {
+        for piece in pieces {
+            match piece {
+                stage::Piece::Text(t) => {
+                    if !t.is_empty() {
+                        self.deduper.note_text(&t);
+                        self.visible.push_str(&t);
+                        emit_text(t);
                     }
-
-                    let keep = crate::client::partial_tag_suffix(&self.pending, EXPLAINER_OPEN_TAG)
-                        .max(crate::client::partial_tag_suffix(&self.pending, DIDACTUM_TOOL_OPEN_TAG));
-                    let flush_len = self.pending.len().saturating_sub(keep);
-                    if flush_len > 0 {
-                        let visible_part = self.pending[..flush_len].to_string();
-                        self.pending.drain(..flush_len);
-                        self.visible.push_str(&visible_part);
-                        emit(visible_part);
-                    }
-                    break;
                 }
-                Some(tag) => {
-                    let close_tag = tag.close_tag();
-                    if let Some(idx) = self.pending.find(close_tag) {
-                        self.current_block.push_str(&self.pending[..idx]);
-                        let completed = std::mem::take(&mut self.current_block);
-                        if !completed.trim().is_empty() {
-                            self.actions.push(tag.into_action(completed));
+                stage::Piece::Open(ExternalRouteKey::Stage, attrs) => {
+                    let (edit, explicit_id) = parse_stage_attrs(&attrs);
+                    if !self.stage_started {
+                        let sid = explicit_id.unwrap_or_else(|| self.stage_default_id.clone());
+                        let mut session = stage::Session::new(sid);
+                        let mut seeded = false;
+                        if let Some(target) = edit.as_deref() {
+                            if let Some((pid, pslug, psrc)) = self.prior_stage.as_ref() {
+                                if target == pid || target == pslug {
+                                    let _ = session.feed(psrc);
+                                    let _ = session.finish();
+                                    seeded = true;
+                                }
+                            }
                         }
-                        self.pending.drain(..idx + close_tag.len());
-                        self.active_tag = None;
-                        continue;
+                        self.stage_seeded_ops = session.log().len();
+                        self.stage_seeded_from_prior = seeded;
+                        self.stage_session = session;
+                        self.edit_target = edit;
+                        self.stage_started = true;
                     }
-                    let keep = crate::client::partial_tag_suffix(&self.pending, close_tag);
-                    let consume_len = self.pending.len().saturating_sub(keep);
-                    if consume_len > 0 {
-                        self.current_block.push_str(&self.pending[..consume_len]);
-                        self.pending.drain(..consume_len);
+                    self.deduper.open();
+                }
+                stage::Piece::Open(..) => {}
+                stage::Piece::Inner(ExternalRouteKey::Stage, body) => {
+                    let session = &mut self.stage_session;
+                    self.deduper.push(&body, |raw| {
+                        let deltas = session.feed(raw);
+                        if !deltas.is_empty() {
+                            let bet_gate = session_has_bet_gate(session);
+                            for delta in &deltas {
+                                emit_stage(delta, bet_gate);
+                            }
+                        }
+                    });
+                }
+                stage::Piece::Inner(..) => {}
+                stage::Piece::Close(ExternalRouteKey::ExplainerJson, payload) => {
+                    if !payload.trim().is_empty() {
+                        self.actions.push(ExternalAction::ExplainerJson(payload));
                     }
-                    break;
+                }
+                stage::Piece::Close(ExternalRouteKey::DidactumTool, payload) => {
+                    if !payload.trim().is_empty() {
+                        self.actions.push(ExternalAction::DidactumTool(payload));
+                    }
+                }
+                stage::Piece::Close(ExternalRouteKey::Stage, _) => {
+                    let session = &mut self.stage_session;
+                    let dup = self.deduper.close(|raw| {
+                        let deltas = session.feed(raw);
+                        let bet_gate = session_has_bet_gate(session);
+                        for delta in &deltas {
+                            emit_stage(delta, bet_gate);
+                        }
+                    });
+                    if !dup {
+                        let deltas = session.finish();
+                        if !deltas.is_empty() {
+                            let bet_gate = session_has_bet_gate(session);
+                            for delta in &deltas {
+                                emit_stage(delta, bet_gate);
+                            }
+                        }
+                    }
+                }
+                stage::Piece::Unclosed(ExternalRouteKey::ExplainerJson, payload) => {
+                    warn!(
+                        tag = EXPLAINER_OPEN_TAG,
+                        dropped_bytes = payload.len(),
+                        "external CLI stream ended inside an unclosed action block"
+                    );
+                    let note = if self.visible.trim().is_empty() {
+                        TRUNCATED_EXPLAINER_BLOCK_NOTE.to_string()
+                    } else {
+                        format!("\n\n{TRUNCATED_EXPLAINER_BLOCK_NOTE}")
+                    };
+                    self.visible.push_str(&note);
+                    emit_text(note);
+                }
+                stage::Piece::Unclosed(ExternalRouteKey::DidactumTool, payload) => {
+                    warn!(
+                        tag = DIDACTUM_TOOL_OPEN_TAG,
+                        dropped_bytes = payload.len(),
+                        "external CLI stream ended inside an unclosed action block"
+                    );
+                    let note = if self.visible.trim().is_empty() {
+                        TRUNCATED_TOOL_BLOCK_NOTE.to_string()
+                    } else {
+                        format!("\n\n{TRUNCATED_TOOL_BLOCK_NOTE}")
+                    };
+                    self.visible.push_str(&note);
+                    emit_text(note);
+                }
+                stage::Piece::Unclosed(ExternalRouteKey::Stage, _) => {
+                    if !self.deduper.finish_unclosed() {
+                        let deltas = self.stage_session.finish();
+                        if !deltas.is_empty() {
+                            let bet_gate = session_has_bet_gate(&self.stage_session);
+                            for delta in &deltas {
+                                emit_stage(delta, bet_gate);
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
     /// Flushes any trailing buffered visible text once the stream completes.
-    ///
-    /// If the stream ended while still inside an unclosed `<explainer_json>` or `<didactum_tool>`
-    /// block (for example after a max-tokens cutoff), emits a clear, learner-friendly note instead
-    /// of silently dropping the response or leaking truncated JSON.
-    pub fn finish(mut self, mut emit: impl FnMut(String)) -> (String, Vec<ExternalAction>) {
-        match self.active_tag {
-            None => {
-                if !self.pending.is_empty() {
-                    let tail = std::mem::take(&mut self.pending);
-                    self.visible.push_str(&tail);
-                    emit(tail);
+    pub fn finish(self, emit: impl FnMut(String)) -> (String, Vec<ExternalAction>) {
+        let (visible, actions, _) = self.finish_with_stage(emit, |_, _| {});
+        (visible, actions)
+    }
+
+    /// Flushes trailing visible text AND any unfinished `<stage>` line, returning the finished
+    /// `StageCapture` when at least one op was emitted.
+    pub(crate) fn finish_with_stage(
+        mut self,
+        mut emit_text: impl FnMut(String),
+        mut emit_stage: impl FnMut(&stage::StageDelta, bool),
+    ) -> (String, Vec<ExternalAction>, Option<StageCapture>) {
+        let router = std::mem::replace(&mut self.router, stage::TagRouter::new(EXTERNAL_ROUTES));
+        let mut pieces = Vec::new();
+        router.finish(&mut pieces);
+        self.dispatch_pieces(pieces, &mut emit_text, &mut emit_stage);
+        let capture = (self.stage_session.log().len() > self.stage_seeded_ops).then_some(StageCapture {
+            edit_target: self.edit_target,
+            session: self.stage_session,
+            seeded_from_prior: self.stage_seeded_from_prior,
+        });
+        (self.visible, self.actions, capture)
+    }
+
+    /// Flush only pending `<stage>` work on mid-turn cancel / error without emitting truncation
+    /// notes or raw `<stage>` text into chat.
+    pub(crate) fn finish_stage_on_interrupt(
+        mut self,
+        mut emit_stage: impl FnMut(&stage::StageDelta, bool),
+    ) -> Option<StageCapture> {
+        let router = std::mem::replace(&mut self.router, stage::TagRouter::new(EXTERNAL_ROUTES));
+        let mut pieces = Vec::new();
+        router.finish(&mut pieces);
+        for piece in pieces {
+            match piece {
+                stage::Piece::Inner(ExternalRouteKey::Stage, body) => {
+                    let session = &mut self.stage_session;
+                    self.deduper.push(&body, |raw| {
+                        let deltas = session.feed(raw);
+                        if !deltas.is_empty() {
+                            let bet_gate = session_has_bet_gate(session);
+                            for delta in &deltas {
+                                emit_stage(delta, bet_gate);
+                            }
+                        }
+                    });
                 }
-            }
-            Some(tag) => {
-                let dropped_bytes = self.current_block.len() + self.pending.len();
-                warn!(
-                    tag = tag.open_tag(),
-                    dropped_bytes,
-                    "external CLI stream ended inside an unclosed action block"
-                );
-                let note = if self.visible.trim().is_empty() {
-                    tag.truncation_note().to_string()
-                } else {
-                    format!("\n\n{}", tag.truncation_note())
-                };
-                self.visible.push_str(&note);
-                emit(note);
+                stage::Piece::Close(ExternalRouteKey::Stage, _) => {
+                    let session = &mut self.stage_session;
+                    let dup = self.deduper.close(|raw| {
+                        let deltas = session.feed(raw);
+                        let bet_gate = session_has_bet_gate(session);
+                        for delta in &deltas {
+                            emit_stage(delta, bet_gate);
+                        }
+                    });
+                    if !dup {
+                        let deltas = session.finish();
+                        if !deltas.is_empty() {
+                            let bet_gate = session_has_bet_gate(session);
+                            for delta in &deltas {
+                                emit_stage(delta, bet_gate);
+                            }
+                        }
+                    }
+                }
+                stage::Piece::Unclosed(ExternalRouteKey::Stage, _)
+                    if !self.deduper.finish_unclosed() =>
+                {
+                    let deltas = self.stage_session.finish();
+                    if !deltas.is_empty() {
+                        let bet_gate = session_has_bet_gate(&self.stage_session);
+                        for delta in &deltas {
+                            emit_stage(delta, bet_gate);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
-        (self.visible, self.actions)
+        (self.stage_session.log().len() > self.stage_seeded_ops).then_some(StageCapture {
+            edit_target: self.edit_target,
+            session: self.stage_session,
+            seeded_from_prior: self.stage_seeded_from_prior,
+        })
     }
 }
 
@@ -2626,6 +3030,7 @@ where
         Some(active) => host.get_explainer(&active.id).await.ok(),
         None => None,
     };
+    let active_prior_stage = prior_stage_from_read(active_explainer_read.as_ref());
     let guard_ctx = AnswerGuardContext::extract(
         &req.user_text,
         &req.history,
@@ -2651,25 +3056,36 @@ where
         user_part.push_str(&cue);
     }
 
-    let filter = std::sync::Arc::new(std::sync::Mutex::new(ExternalActionFilter::new()));
+    let filter = std::sync::Arc::new(std::sync::Mutex::new(
+        ExternalActionFilter::with_stage_id(format!("stage-{conv_id}-ext"))
+            .with_prior_stage(active_prior_stage),
+    ));
     let filter_cb = std::sync::Arc::clone(&filter);
     let reasoning = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let reasoning_cb = std::sync::Arc::clone(&reasoning);
     let tx_cb = event_tx.clone();
     let conv_cb = conv_id.clone();
+    let tx_stage_cb = event_tx.clone();
+    let conv_stage_cb = conv_id.clone();
     let stream_text_live = !guard_ctx.is_active();
 
     let on_event: Box<dyn FnMut(ExternalDelta) + Send> = Box::new(move |ev: ExternalDelta| match ev {
         ExternalDelta::Text(chunk) => {
             if let Ok(mut guard) = filter_cb.lock() {
-                guard.push(&chunk, |visible| {
-                    if stream_text_live {
-                        let _ = tx_cb.send(TutorStreamEvent::TextDelta {
-                            conversation_id: conv_cb.clone(),
-                            delta: visible,
-                        });
-                    }
-                });
+                guard.push_with_stage(
+                    &chunk,
+                    |visible| {
+                        if stream_text_live {
+                            let _ = tx_cb.send(TutorStreamEvent::TextDelta {
+                                conversation_id: conv_cb.clone(),
+                                delta: visible,
+                            });
+                        }
+                    },
+                    |stage_delta, bet_gate| {
+                        emit_stage_delta(&tx_stage_cb, &conv_stage_cb, stage_delta, bet_gate);
+                    },
+                );
             }
         }
         ExternalDelta::Thinking(chunk) => {
@@ -2689,6 +3105,16 @@ where
     let ext_result = match generate(system_part, user_part, external_images, on_event).await {
         Ok(res) => res,
         Err(err) => {
+            let taken = match filter.lock() {
+                Ok(mut guard) => std::mem::take(&mut *guard),
+                Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+            };
+            let capture = taken.finish_stage_on_interrupt(|stage_delta, bet_gate| {
+                emit_stage_delta(event_tx, &conv_id, stage_delta, bet_gate);
+            });
+            if let Some(cap) = capture {
+                let _ = persist_stage_capture(host, event_tx, &conv_id, cap, locale.code).await;
+            }
             if !matches!(err, TutorError::Cancelled) {
                 host.record_turn_fault(TurnFault::Stream { http_status: None }, 0);
             }
@@ -2700,21 +3126,28 @@ where
         }
     };
 
-    let (visible_text, external_actions) = {
+    let (visible_text, external_actions, stage_capture) = {
         let taken = match filter.lock() {
             Ok(mut guard) => std::mem::take(&mut *guard),
             Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
         };
         let tx_flush = event_tx.clone();
         let conv_flush = conv_id.clone();
-        taken.finish(|tail| {
-            if stream_text_live {
-                let _ = tx_flush.send(TutorStreamEvent::TextDelta {
-                    conversation_id: conv_flush.clone(),
-                    delta: tail,
-                });
-            }
-        })
+        let tx_stage_flush = event_tx.clone();
+        let conv_stage_flush = conv_id.clone();
+        taken.finish_with_stage(
+            |tail| {
+                if stream_text_live {
+                    let _ = tx_flush.send(TutorStreamEvent::TextDelta {
+                        conversation_id: conv_flush.clone(),
+                        delta: tail,
+                    });
+                }
+            },
+            |stage_delta, bet_gate| {
+                emit_stage_delta(&tx_stage_flush, &conv_stage_flush, stage_delta, bet_gate);
+            },
+        )
     };
 
     let accumulated_reasoning = match reasoning.lock() {
@@ -2724,6 +3157,15 @@ where
 
     let mut all_tool_records = Vec::new();
     let mut updated_explainer_ids = Vec::new();
+    let emitted_stage_ops = stage_capture.is_some();
+
+    if let Some(capture) = stage_capture {
+        if let Some(saved_id) =
+            persist_stage_capture(host, event_tx, &conv_id, capture, locale.code).await
+        {
+            updated_explainer_ids.push(saved_id);
+        }
+    }
 
     for (idx, action) in external_actions.iter().enumerate() {
         if req.cancel.is_cancelled() {
@@ -2782,7 +3224,7 @@ where
     });
 
     let mut content = visible_text.trim().to_string();
-    if content.is_empty() {
+    if content.is_empty() && !emitted_stage_ops {
         if all_tool_records.is_empty() {
             host.record_turn_fault(TurnFault::Stream { http_status: None }, 0);
             let _ = event_tx.send(TutorStreamEvent::Error {

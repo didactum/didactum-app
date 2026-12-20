@@ -7,6 +7,7 @@ export type TutorEvent = { conversationId: string } & (
   | { type: 'text_delta'; delta: string }
   | { type: 'tool_started'; toolId: string; name: string }
   | { type: 'tool_finished'; record: ToolCallRecord }
+  | { type: 'stage_ops'; delta: Record<string, unknown>; betGate?: boolean }
   | { type: 'explainer_updated'; explainerId: string; slug: string; version: number }
   | { type: 'library_changed' }
   | { type: 'done'; messageId: string }
@@ -65,11 +66,51 @@ export interface LiveTurn {
   thinking: string;
   text: string;
   tools: ToolActivity[];
+  stageOps?: Record<string, unknown>[];
+  betGateActive?: boolean;
+  betGateRevealed?: boolean;
   status: TurnStatus;
   error: string | null;
 }
 
-export const newTurn = (): LiveTurn => ({ thinking: '', text: '', tools: [], status: 'streaming', error: null });
+export const newTurn = (): LiveTurn => ({
+  thinking: '',
+  text: '',
+  tools: [],
+  stageOps: [],
+  betGateActive: false,
+  betGateRevealed: false,
+  status: 'streaming',
+  error: null,
+});
+
+/**
+ * Defense-in-depth bet-hold guard: splits prose into its first sentence and the held remainder
+ * so a stray LLM slip cannot spoil an active `beat wait:ID` bet or lie hunt before commitment.
+ */
+export function splitBetHold(text: string): { first: string; rest: string } {
+  const trimmed = text.trimStart();
+  if (!trimmed) return { first: '', rest: '' };
+  const lead = text.slice(0, text.length - trimmed.length);
+  // Find the first sentence terminator followed by whitespace or end (handles Latin, CJK, Arabic).
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]!;
+    if (ch === '。' || ch === '！' || ch === '？' || ch === '؟') {
+      const first = lead + trimmed.slice(0, i + 1);
+      const rest = trimmed.slice(i + 1).trimStart();
+      return { first, rest };
+    }
+    if (ch === '.' || ch === '!' || ch === '?') {
+      const next = trimmed[i + 1];
+      if (next === undefined || /\s/.test(next)) {
+        const first = lead + trimmed.slice(0, i + 1);
+        const rest = trimmed.slice(i + 1).trimStart();
+        return { first, rest };
+      }
+    }
+  }
+  return { first: text, rest: '' };
+}
 
 export const turnActive = (turn: LiveTurn | undefined): boolean =>
   turn?.status === 'streaming' || turn?.status === 'stopping';
@@ -80,6 +121,12 @@ export function reduceTurn(turn: LiveTurn, event: TutorEvent): LiveTurn {
       return { ...turn, thinking: turn.thinking + event.delta };
     case 'text_delta':
       return { ...turn, text: turn.text + event.delta };
+    case 'stage_ops':
+      return {
+        ...turn,
+        stageOps: [...(turn.stageOps ?? []), event.delta],
+        betGateActive: Boolean(turn.betGateActive || event.betGate),
+      };
     case 'tool_started': {
       const tool = { id: event.toolId, name: event.name, running: true, ok: true, summary: '', explainerId: null };
       return { ...turn, tools: [...turn.tools.filter((t) => t.id !== tool.id), tool] };
