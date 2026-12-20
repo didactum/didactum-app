@@ -337,6 +337,95 @@ function createMockServer() {
       return;
     }
 
+    // Static files from assets/ (kit.css, stage.css, stage.js) for real iframe explainer verification
+    if (url.pathname.startsWith('/__assets/')) {
+      const assetName = url.pathname.slice('/__assets/'.length);
+      if (assetName.includes('..') || assetName.includes('/')) {
+        res.writeHead(400);
+        res.end('Bad asset');
+        return;
+      }
+      const assetPath = join(ROOT, 'assets', assetName);
+      if (!existsSync(assetPath)) {
+        res.writeHead(404);
+        res.end('Asset not found');
+        return;
+      }
+      const ext = extname(assetPath).toLowerCase();
+      res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
+      res.end(readFileSync(assetPath));
+      return;
+    }
+
+    // Real full-bleed HTML explainer page (reproduces Balancing Organic Chemistry Equations with kit.css)
+    if (url.pathname === '/__fixture/chemistry.html') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html>
+<html lang="en" data-theme="light" data-skin="modern">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/__assets/kit.css">
+<title>Balancing Organic Chemistry Equations</title>
+<style>
+  body { margin: 0; padding: 0; background: #F5F1E8; color: #15251F; font-family: -apple-system, system-ui, sans-serif; line-height: 1.55; }
+  header { background: #15251F; color: #F5F1E8; padding: 2rem 1.25rem 1.5rem; text-align: center; }
+  header h1 { margin: 0 0 .35rem; font-size: 1.9rem; color: #60a5fa; }
+  header .kicker { color: #F7D16C; text-transform: uppercase; letter-spacing: .18em; font-size: .72rem; font-weight: 700; }
+  main { max-width: 60rem; margin: 0 auto; padding: 1.5rem 1.25rem 3rem; }
+  .card { background: #fffdf7; border: 1px solid #d8d0bf; border-radius: 12px; padding: 1.25rem; margin: 1rem 0; }
+</style>
+</head>
+<body>
+<header>
+  <div class="kicker">ORGANIC CHEMISTRY</div>
+  <h1>Balancing Equations</h1>
+  <p>Atoms are never created or destroyed — only rearranged.</p>
+</header>
+<main>
+  <div class="card"><strong>1. Never touch subscripts.</strong> Changing H<sub>2</sub>O to H<sub>3</sub>O changes the substance.</div>
+  <div class="card"><strong>2. Only change coefficients.</strong> 2H<sub>2</sub>O is two water molecules.</div>
+</main>
+</body>
+</html>`);
+      return;
+    }
+
+    // Real saved <didactum-stage> HTML page (reproduces Band to car radio with sync <script> in <head>!)
+    if (url.pathname === '/__fixture/band-radio-stage.html') {
+      const stageOps = [
+        { stageId: 's-band', seq: 1, ir: 1, frame: '', ops: [{ op: 'scene', title: 'Band to car radio' }] },
+        { stageId: 's-band', seq: 2, ir: 1, frame: '', ops: [{ op: 'put', id: 'band', label: 'Musician', place: { at: 'auto' } }] },
+        { stageId: 's-band', seq: 3, ir: 1, frame: '', ops: [{ op: 'text', id: 't1', text: 'Chemical → Kinetic', place: { at: 'rel', rel: 'below', of: 'band' } }, { op: 'link', id: 'band>t1', from: 'band', to: 't1', label: '' }, { op: 'beat', n: 1 }] },
+        { stageId: 's-band', seq: 4, ir: 1, frame: '', ops: [{ op: 'put', id: 'inst', label: 'Instrument', place: { at: 'rel', rel: 'right-of', of: 'band' } }, { op: 'link', id: 'band>inst', from: 'band', to: 'inst', label: 'motion' }, { op: 'beat', n: 2 }] },
+        { stageId: 's-band', seq: 5, ir: 1, frame: '', ops: [{ op: 'put', id: 'mic', label: 'Microphone', place: { at: 'rel', rel: 'right-of', of: 'inst' } }, { op: 'link', id: 'inst>mic', from: 'inst', to: 'mic', label: 'sound' }, { op: 'beat', n: 3 }] },
+        { stageId: 's-band', seq: 6, ir: 1, frame: '', ops: [{ op: 'put', id: 'tower', label: 'Radio tower', place: { at: 'rel', rel: 'right-of', of: 'mic' } }, { op: 'link', id: 'mic>tower', from: 'mic', to: 'tower', label: 'signal' }, { op: 'beat', n: 4 }] },
+        { stageId: 's-band', seq: 7, ir: 1, frame: '', ops: [{ op: 'put', id: 'ant', label: 'Car antenna', place: { at: 'rel', rel: 'below', of: 't1' } }, { op: 'link', id: 'tower>ant', from: 'tower', to: 'ant', label: 'EM wave' }, { op: 'beat', n: 5 }] },
+        { stageId: 's-band', seq: 8, ir: 1, frame: '', ops: [{ op: 'put', id: 'radio', label: 'Car radio', place: { at: 'rel', rel: 'right-of', of: 'ant' } }, { op: 'link', id: 'ant>radio', from: 'ant', to: 'radio', label: 'weak signal' }, { op: 'beat', n: 6 }] },
+        { stageId: 's-band', seq: 9, ir: 1, frame: '', ops: [{ op: 'put', id: 'spk', label: 'Car speaker', place: { at: 'rel', rel: 'right-of', of: 'radio' } }, { op: 'link', id: 'radio>spk', from: 'radio', to: 'spk', label: 'current' }, { op: 'beat', n: 7 }] },
+        { stageId: 's-band', seq: 10, ir: 1, frame: '', ops: [{ op: 'put', id: 'ear', label: 'Your ear', place: { at: 'rel', rel: 'right-of', of: 'spk' } }, { op: 'link', id: 'spk>ear', from: 'spk', to: 'ear', label: 'air wave' }, { op: 'beat', n: 8 }] },
+      ];
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html>
+<html lang="en" dir="ltr" data-theme="light" data-skin="modern">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/__assets/kit.css">
+<link rel="stylesheet" href="/__assets/stage.css">
+<script src="/__assets/stage.js"></script>
+<title>Band to car radio</title>
+<style>html,body{height:100%;margin:0;padding:0}</style>
+</head>
+<body>
+<didactum-stage data-ir="1">
+<script type="application/json">${JSON.stringify(stageOps)}</script>
+</didactum-stage>
+</body>
+</html>`);
+      return;
+    }
+
     // Static files from web/dist
     let relPath = url.pathname === '/' ? '/index.html' : url.pathname;
     if (relPath.includes('..')) {
@@ -820,6 +909,78 @@ async function main() {
           issues: attachOk.ok ? [] : [`Attach popover issue: ${JSON.stringify(attachOk)}`],
         });
       }
+      await context.close();
+    }
+
+    // ---- Scenario 6: Real Full-Bleed HTML Lesson (`kit.css` + `body { margin: 0 }` — ZERO right dead space!) ----
+    {
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 2 });
+      const page = await context.newPage();
+      page.on('pageerror', (err) => consoleErrors.push(`pageerror: ${err.message}`));
+      await page.goto(`${baseUrl}/__fixture/chemistry.html`, { waitUntil: 'networkidle' });
+      await page.waitForTimeout(250);
+      await page.screenshot({ path: join(opts.outDir, '11_real_iframe_chemistry_fullbleed_1280x800.png') });
+      const chemCheck = await page.evaluate(() => {
+        const bodyR = document.body.getBoundingClientRect();
+        const headR = document.querySelector('header')?.getBoundingClientRect();
+        const issues = [];
+        if (bodyR.width < window.innerWidth - 2) {
+          issues.push(`Right deadspace on HTML lesson body: width=${Math.round(bodyR.width)} < innerWidth=${window.innerWidth}`);
+        }
+        if (!headR || headR.width < window.innerWidth - 2) {
+          issues.push(`Right deadspace on full-bleed header: width=${Math.round(headR?.width || 0)} < innerWidth=${window.innerWidth}`);
+        }
+        return { bodyW: Math.round(bodyR.width), headerW: Math.round(headR?.width || 0), issues };
+      });
+      results.push({
+        label: '11_real_iframe_chemistry_fullbleed_1280x800',
+        present: true,
+        viewport: { width: 1280, height: 800 },
+        itemCount: 2,
+        canvases: [],
+        issues: chemCheck.issues,
+      });
+      await context.close();
+    }
+
+    // ---- Scenario 7: Real Saved <didactum-stage> (`Band to car radio` with sync <script> in <head>!) ----
+    {
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 2 });
+      const page = await context.newPage();
+      page.on('pageerror', (err) => consoleErrors.push(`pageerror: ${err.message}`));
+      await page.goto(`${baseUrl}/__fixture/band-radio-stage.html`, { waitUntil: 'networkidle' });
+      await page.waitForTimeout(350);
+      await page.screenshot({ path: join(opts.outDir, '12_real_iframe_stage_band_radio_1280x800.png') });
+      const stageCheck = await page.evaluate(() => {
+        const issues = [];
+        const stage = document.querySelector('didactum-stage');
+        if (!stage) return { nodes: 0, issues: ['didactum-stage missing'] };
+        const nodes = stage.querySelectorAll('g.ds-node').length;
+        const beat = stage.querySelector('.ds-beat')?.textContent?.trim() || '';
+        const shellR = stage.querySelector('.ds-shell')?.getBoundingClientRect();
+        const waitEl = stage.querySelector('.ds-wait');
+        const huntEl = stage.querySelector('.ds-hunt');
+        const statusEl = stage.querySelector('.ds-status');
+        if (nodes < 8) issues.push(`Stage failed to hydrate nodes (got ${nodes}, expected >= 8)`);
+        if (beat !== '8/8') issues.push(`Stage beat readout wrong: "${beat}" (expected "8/8")`);
+        if (!shellR || shellR.width < window.innerWidth - 4) {
+          issues.push(`Stage has right deadspace: shellW=${Math.round(shellR?.width || 0)} < innerWidth=${window.innerWidth}`);
+        }
+        if (waitEl && waitEl.getBoundingClientRect().height > 0) issues.push('Hidden .ds-wait bar rendered visibly!');
+        if (huntEl && huntEl.getBoundingClientRect().height > 0) issues.push('Hidden .ds-hunt bar rendered visibly!');
+        if (statusEl && statusEl.getBoundingClientRect().height > 0 && statusEl.textContent?.trim() === 'Live') {
+          issues.push('Misleading "Live" pill rendered on saved stage!');
+        }
+        return { nodes, beat, issues };
+      });
+      results.push({
+        label: '12_real_iframe_stage_band_radio_1280x800',
+        present: true,
+        viewport: { width: 1280, height: 800 },
+        itemCount: stageCheck.nodes,
+        canvases: [],
+        issues: stageCheck.issues,
+      });
       await context.close();
     }
   } finally {

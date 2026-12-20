@@ -335,6 +335,111 @@ pub fn resolve_canonical_category(
     ))
 }
 
+/// Best-effort canonical subject/topic classification for streamed `<stage>` boards so they
+/// file into the learner's active syllabus or existing library instead of landing in `Unfiled`.
+fn infer_stage_category(
+    title: &str,
+    summary: &str,
+    syllabus: Option<&Syllabus>,
+    library: &[Subject],
+) -> CanonicalCategory {
+    let haystack = format!("{} {}", title, summary).to_lowercase();
+    let tokens: std::collections::HashSet<&str> = haystack
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 3)
+        .collect();
+
+    // 1. Unified score across active syllabus subjects, topics, and domain keywords so a single
+    //    incidental word ("chemical" in an energy-transformation chain) never beats 5 Physics hits.
+    const DOMAIN_HINTS: &[(&str, &str, &[&str])] = &[
+        ("physics", "Physics", &["energy", "kinetic", "potential", "radio", "wave", "waves", "sound", "speaker", "microphone", "antenna", "frequency", "velocity", "acceleration", "force", "gravity", "circuit", "voltage", "current", "optics", "photon", "momentum", "heat", "thermal", "electromagnetic", "magnetic", "harmonic", "resonance", "electrical"]),
+        ("chemistry", "Chemistry", &["molecule", "molecular", "atom", "atoms", "chemical", "reaction", "stoichiometry", "molar", "acid", "base", "organic", "alkane", "bond", "covalent", "ionic", "electron", "periodic", "oxidation", "enthalpy"]),
+        ("mathematics", "Mathematics", &["equation", "equations", "algebra", "quadratic", "sine", "cosine", "tangent", "derivative", "integral", "calculus", "fourier", "matrix", "vector", "polynomial", "geometry", "triangle", "circle", "probability", "statistics", "combinatorics", "odds", "chance", "paradox", "binom", "pairs", "dice", "coin", "distribution", "variance", "theorem", "proof", "parity", "fraction", "slope", "graph"]),
+        ("biology", "Biology", &["cell", "cells", "dna", "rna", "protein", "enzyme", "photosynthesis", "mitosis", "meiosis", "genetics", "evolution", "neuron", "organism", "ecosystem", "membrane", "metabolism"]),
+        ("computer science", "Computer Science", &["algorithm", "recursion", "binary", "database", "kubernetes", "network", "protocol", "compiler", "memory", "cache", "pointer", "sorting", "complexity"]),
+        ("history", "History", &["empire", "revolution", "treaty", "century", "dynasty", "colonial", "constitution", "war", "renaissance"]),
+        ("economics", "Economics", &["inflation", "supply", "demand", "market", "interest", "gdp", "fiscal", "monetary", "elasticity"]),
+    ];
+
+    if let Some(syl) = syllabus {
+        let mut best: Option<(usize, String, Option<String>)> = None;
+        for sub in &syl.subjects {
+            let s_low = sub.name.to_lowercase();
+            let mut sub_score: usize = if haystack.contains(&s_low) { 12 } else { 0 };
+            for (domain, _, kws) in DOMAIN_HINTS {
+                if s_low == *domain || s_low.contains(domain) {
+                    sub_score += kws.iter().filter(|kw| tokens.contains(**kw)).count() * 4;
+                }
+            }
+
+            let mut best_topic: Option<(usize, String)> = None;
+            for topic in &sub.topics {
+                let t_low = topic.name.to_lowercase();
+                let t_score = if haystack.contains(&t_low) {
+                    15 + t_low.len()
+                } else {
+                    t_low
+                        .split(|c: char| !c.is_alphanumeric())
+                        .filter(|w| w.len() >= 4 && tokens.contains(w))
+                        .count()
+                        * 3
+                };
+                if t_score > 0 && best_topic.as_ref().is_none_or(|b| t_score > b.0) {
+                    best_topic = Some((t_score, topic.name.clone()));
+                }
+            }
+
+            let total_score = sub_score + best_topic.as_ref().map_or(0, |(s, _)| *s);
+            if total_score > 0 && best.as_ref().is_none_or(|b| total_score > b.0) {
+                best = Some((total_score, sub.name.clone(), best_topic.map(|(_, t)| t)));
+            }
+        }
+        if let Some((_, subject, topic)) = best {
+            return CanonicalCategory {
+                subject: Some(subject),
+                topic,
+            };
+        }
+    }
+
+    // 2. Match existing library subjects/topics when no syllabus matched.
+    for sub in library {
+        for topic in &sub.topics {
+            if haystack.contains(&topic.name.to_lowercase()) {
+                return CanonicalCategory {
+                    subject: Some(sub.name.clone()),
+                    topic: Some(topic.name.clone()),
+                };
+            }
+        }
+        if haystack.contains(&sub.name.to_lowercase()) {
+            return CanonicalCategory {
+                subject: Some(sub.name.clone()),
+                topic: None,
+            };
+        }
+    }
+
+    // 3. When no syllabus is active, classify into a clean canonical domain subject if unambiguous.
+    if syllabus.is_none() {
+        let mut best: Option<(usize, &str)> = None;
+        for (_, label, kws) in DOMAIN_HINTS {
+            let hits = kws.iter().filter(|kw| tokens.contains(**kw)).count();
+            if hits > 0 && best.is_none_or(|b| hits > b.0) {
+                best = Some((hits, *label));
+            }
+        }
+        if let Some((_, label)) = best {
+            return CanonicalCategory {
+                subject: Some(label.to_string()),
+                topic: None,
+            };
+        }
+    }
+
+    CanonicalCategory::default()
+}
+
 fn resolve_subject<'a>(tree: &'a [Subject], query: &str) -> Result<&'a Subject, TutorError> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
@@ -587,6 +692,25 @@ impl AppTutorHost {
                 .map_err(TutorError::Rejected)?;
         Ok((category.subject, category.topic))
     }
+
+    /// Resolves explicit `subject`/`topic` strictly, or falls back to syllabus/domain inference
+    /// when the model omitted both so lessons/quizzes/flashcards never silently land in `Unfiled`.
+    fn canonical_category_or_infer(
+        &self,
+        subject: Option<String>,
+        topic: Option<String>,
+        title: &str,
+        summary: &str,
+    ) -> Result<(Option<String>, Option<String>), TutorError> {
+        if subject.is_some() || topic.is_some() {
+            return self.canonical_category(subject, topic);
+        }
+        let host = |e: db::DbError| TutorError::Host(e.to_string());
+        let syllabus = self.profile.db.active_syllabus().map_err(host)?;
+        let library = self.profile.db.list_subjects_tree().map_err(host)?;
+        let inferred = infer_stage_category(title, summary, syllabus.as_ref(), &library);
+        Ok((inferred.subject, inferred.topic))
+    }
 }
 
 impl TutorHost for AppTutorHost {
@@ -669,7 +793,12 @@ impl TutorHost for AppTutorHost {
     ) -> BoxFuture<'_, Result<ExplainerWriteResult, TutorError>> {
         Box::pin(async move {
             // `parse_create_explainer_args` already sanitized `req.html`.
-            let (subject, topic) = self.canonical_category(req.subject_name, req.topic_name)?;
+            let (subject, topic) = self.canonical_category_or_infer(
+                req.subject_name,
+                req.topic_name,
+                &req.title,
+                &req.summary,
+            )?;
             let detail = self
                 .state
                 .persist_new_lesson(
@@ -761,7 +890,12 @@ impl TutorHost for AppTutorHost {
         req: CreateQuizRequest,
     ) -> BoxFuture<'_, Result<ExplainerWriteResult, TutorError>> {
         Box::pin(async move {
-            let (subject, topic) = self.canonical_category(req.subject_name, req.topic_name)?;
+            let (subject, topic) = self.canonical_category_or_infer(
+                req.subject_name,
+                req.topic_name,
+                &req.title,
+                &req.summary,
+            )?;
             // The parser ships sanitized HTML; only a host-side compile fallback needs a pass.
             let html = if req.html.trim().is_empty() {
                 sanitize_explainer_html(&compile_quiz_html(
@@ -858,12 +992,20 @@ impl TutorHost for AppTutorHost {
                         false,
                     )
                 } else {
-                    let (subject, topic) =
-                        self.canonical_category(req.subject_name, req.topic_name)?;
                     let title = req
                         .title
                         .clone()
                         .unwrap_or_else(|| "Flashcards Study Deck".to_string());
+                    let summary = format!(
+                        "Spaced-repetition deck with {} active-recall cards.",
+                        req.cards.len()
+                    );
+                    let (subject, topic) = self.canonical_category_or_infer(
+                        req.subject_name,
+                        req.topic_name,
+                        &title,
+                        &summary,
+                    )?;
                     let html = req.deck_html.unwrap_or_else(|| {
                         sanitize_explainer_html(&compile_flashcards_html(
                             &title,
@@ -883,10 +1025,7 @@ impl TutorHost for AppTutorHost {
                                 slug: req.slug,
                                 kind: ExplainerKind::Flashcards,
                                 difficulty: protocol::Difficulty::Intermediate,
-                                summary: format!(
-                                    "Spaced-repetition deck with {} active-recall cards.",
-                                    req.cards.len()
-                                ),
+                                summary,
                                 subject,
                                 topic,
                                 tags: req.tags,
@@ -1448,6 +1587,11 @@ impl TutorHost for AppTutorHost {
         Box::pin(async move {
             // Single-file persistence inside existing `explainers/<id>/v<n>/index.html`
             // (source script + delta log + transcript — zero sidecar files).
+            let inferred = {
+                let syl = self.profile.db.active_syllabus().ok().flatten();
+                let lib = self.profile.db.list_subjects_tree().unwrap_or_default();
+                infer_stage_category(&req.title, &req.summary, syl.as_ref(), &lib)
+            };
             let note = format!("Live stage update ({})", req.stage_id);
             let detail = if let Some(target) = req.edit_target.as_deref() {
                 let existing_stage = self.profile.db.get_explainer(target).ok().filter(|existing| {
@@ -1497,8 +1641,8 @@ impl TutorHost for AppTutorHost {
                                 kind: ExplainerKind::Lesson,
                                 difficulty: protocol::Difficulty::Intermediate,
                                 summary: req.summary.clone(),
-                                subject: None,
-                                topic: None,
+                                subject: inferred.subject.clone(),
+                                topic: inferred.topic.clone(),
                                 tags: vec!["stage".to_string()],
                                 pinned: false,
                                 html_body: req.html,
@@ -1522,8 +1666,8 @@ impl TutorHost for AppTutorHost {
                             kind: ExplainerKind::Lesson,
                             difficulty: protocol::Difficulty::Intermediate,
                             summary: req.summary.clone(),
-                            subject: None,
-                            topic: None,
+                            subject: inferred.subject,
+                            topic: inferred.topic,
                             tags: vec!["stage".to_string()],
                             pinned: false,
                             html_body: req.html,
@@ -1766,5 +1910,25 @@ mod tests {
 
         state.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn infer_stage_category_files_physics_and_math_boards_into_active_syllabus() {
+        let syl = standard();
+        let radio = infer_stage_category(
+            "Band to car radio",
+            "Musician · Chemical → Kinetic · Radio wave → Electrical · Car speaker",
+            Some(&syl),
+            &[],
+        );
+        assert_eq!(radio.subject.as_deref(), Some("Physics"));
+
+        let eq = infer_stage_category(
+            "Where two equations agree",
+            "Solve linear equations where y = x + 1 meets y = 5 - x",
+            Some(&syl),
+            &[],
+        );
+        assert_eq!(eq.subject.as_deref(), Some("Mathematics"));
     }
 }

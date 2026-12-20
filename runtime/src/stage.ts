@@ -865,23 +865,23 @@ function autoSlot(order: number, frameOffset: number): { x: number; y: number } 
 function relOffset(of: StageNode, rel: RelKind): { x: number; y: number } {
   switch (rel) {
     case 'right-of':
-      return { x: round2(Math.min(STAGE_W - 90, of.x + 210)), y: of.y };
+      return { x: round2(of.x + 244), y: of.y };
     case 'left-of':
-      return { x: round2(Math.max(90, of.x - 210)), y: of.y };
+      return { x: round2(of.x - 244), y: of.y };
     case 'above':
-      return { x: of.x, y: round2(Math.max(60, of.y - 108)) };
+      return { x: of.x, y: round2(of.y - 116) };
     case 'below':
-      return { x: of.x, y: round2(Math.min(STAGE_H - 60, of.y + 108)) };
+      return { x: of.x, y: round2(of.y + 116) };
     case 'below-right-of':
-      return { x: round2(Math.min(STAGE_W - 90, of.x + 210)), y: round2(Math.min(STAGE_H - 60, of.y + 108)) };
+      return { x: round2(of.x + 244), y: round2(of.y + 116) };
     case 'below-left-of':
-      return { x: round2(Math.max(90, of.x - 210)), y: round2(Math.min(STAGE_H - 60, of.y + 108)) };
+      return { x: round2(of.x - 244), y: round2(of.y + 116) };
     case 'above-right-of':
-      return { x: round2(Math.min(STAGE_W - 90, of.x + 210)), y: round2(Math.max(60, of.y - 108)) };
+      return { x: round2(of.x + 244), y: round2(of.y - 116) };
     case 'above-left-of':
-      return { x: round2(Math.max(90, of.x - 210)), y: round2(Math.max(60, of.y - 108)) };
+      return { x: round2(of.x - 244), y: round2(of.y - 116) };
     case 'inside':
-      return { x: of.x, y: round2(Math.min(STAGE_H - 60, of.y + 22)) };
+      return { x: of.x, y: round2(of.y + 22) };
   }
 }
 
@@ -1411,8 +1411,13 @@ export class DidactumStage extends BASE_ELEMENT {
   private _onContext?: (ctx: StageContextEmit) => void;
   private _mounted = false;
   private _markerId = `ds-arrow-${Math.random().toString(36).slice(2, 8)}`;
+  private _hydrateObserver: MutationObserver | null = null;
+  private _onDomReady: (() => void) | null = null;
+  private _beatTimer: ReturnType<typeof setInterval> | null = null;
 
   // Stable DOM references (append-stable SVG nodes!)
+  private _headEl!: HTMLElement;
+  private _barEl!: HTMLElement;
   private _titleEl!: HTMLElement;
   private _statusEl!: HTMLElement;
   private _svg!: SVGSVGElement;
@@ -1467,12 +1472,54 @@ export class DidactumStage extends BASE_ELEMENT {
     if (!this._mounted) this._mountDom();
     this._attachWindowListeners();
     this._hydrateEmbeddedScript();
+    // If `<script src="stage.js">` ran in `<head>` synchronously, `connectedCallback` fires
+    // BEFORE the parser finishes reading our child `<script type="application/json">`.
+    // Watch for the embedded JSON script via microtask + MutationObserver + DOMContentLoaded!
+    if (this._log.length === 0) {
+      if (typeof queueMicrotask === 'function') {
+        queueMicrotask(() => this._hydrateEmbeddedScript());
+      }
+      if (typeof MutationObserver !== 'undefined' && !this._hydrateObserver) {
+        this._hydrateObserver = new MutationObserver(() => {
+          this._hydrateEmbeddedScript();
+          if (this._log.length > 0) {
+            this._hydrateObserver?.disconnect();
+            this._hydrateObserver = null;
+          }
+        });
+        this._hydrateObserver.observe(this, { childList: true });
+      }
+      if (typeof document !== 'undefined' && document.readyState === 'loading' && !this._onDomReady) {
+        this._onDomReady = () => {
+          this._hydrateEmbeddedScript();
+          if (this._hydrateObserver) {
+            this._hydrateObserver.disconnect();
+            this._hydrateObserver = null;
+          }
+        };
+        document.addEventListener('DOMContentLoaded', this._onDomReady, { once: true });
+      }
+    }
   }
 
   disconnectedCallback(): void {
+    this._stopBeatPlayback();
+    this._hydrateObserver?.disconnect();
+    this._hydrateObserver = null;
+    if (this._onDomReady && typeof document !== 'undefined') {
+      document.removeEventListener('DOMContentLoaded', this._onDomReady);
+      this._onDomReady = null;
+    }
     this._detachWindowListeners();
     this.detachPort();
     this.clock.pause();
+  }
+
+  private _stopBeatPlayback(): void {
+    if (this._beatTimer !== null) {
+      clearInterval(this._beatTimer);
+      this._beatTimer = null;
+    }
   }
 
   get state(): StageSceneState {
@@ -1813,10 +1860,10 @@ export class DidactumStage extends BASE_ELEMENT {
   private _mountDom(): void {
     this._mounted = true;
     // Read embedded source/ops before clearing non-script display chrome.
-    const head = htmlEl('header', { class: 'ds-head' });
+    this._headEl = htmlEl('header', { class: 'ds-head', hidden: '' });
     this._titleEl = htmlEl('div', { class: 'ds-title' }, '');
-    this._statusEl = htmlEl('div', { class: 'ds-status', 'aria-live': 'polite' }, 'Live');
-    head.append(this._titleEl, this._statusEl);
+    this._statusEl = htmlEl('div', { class: 'ds-status', 'aria-live': 'polite', hidden: '' }, '');
+    this._headEl.append(this._titleEl, this._statusEl);
 
     const canvasWrap = htmlEl('div', { class: 'ds-canvas' });
     this._svg = svgEl('svg', {
@@ -1850,12 +1897,34 @@ export class DidactumStage extends BASE_ELEMENT {
     this._huntEl = htmlEl('div', { class: 'ds-hunt', hidden: '' });
     this._waitEl = htmlEl('div', { class: 'ds-wait', role: 'region', 'aria-label': 'Check point', hidden: '' });
 
-    const bar = htmlEl('div', { class: 'ds-bar' });
+    this._barEl = htmlEl('div', { class: 'ds-bar', hidden: '' });
     this._playBtn = htmlEl('button', { type: 'button', class: 'ds-btn', 'aria-label': 'Play or pause' }, 'Play');
     this._playBtn.addEventListener('click', () => {
-      if (this.clock.playing) this.clock.pause();
-      else this.clock.play();
-      this._playBtn.textContent = this.clock.playing ? 'Pause' : 'Play';
+      if (this._beatTimer !== null || this.clock.playing) {
+        this._stopBeatPlayback();
+        this.clock.pause();
+        this._playBtn.textContent = 'Play';
+        return;
+      }
+      if (this.clock.durationMs > 0) {
+        this.clock.play();
+        this._playBtn.textContent = 'Pause';
+        return;
+      }
+      if (this._state.maxBeat > 0) {
+        let next = this.viewBeat >= this._state.maxBeat ? 1 : this.viewBeat + 1;
+        this.scrubToBeat(next);
+        this._playBtn.textContent = 'Pause';
+        this._beatTimer = setInterval(() => {
+          next += 1;
+          if (next > this._state.maxBeat) {
+            this._stopBeatPlayback();
+            this._playBtn.textContent = 'Play';
+            return;
+          }
+          this.scrubToBeat(next);
+        }, 900);
+      }
     });
 
     this._scrubberEl = htmlEl('input', {
@@ -1865,9 +1934,11 @@ export class DidactumStage extends BASE_ELEMENT {
       max: '0',
       value: '0',
       step: '1',
-      'aria-label': 'Beat scrubber',
+      'aria-label': 'Step scrubber',
     });
     this._scrubberEl.addEventListener('input', () => {
+      this._stopBeatPlayback();
+      this._playBtn.textContent = 'Play';
       this.scrubToBeat(Number(this._scrubberEl.value));
     });
 
@@ -1879,10 +1950,10 @@ export class DidactumStage extends BASE_ELEMENT {
       this._muteBtn.textContent = this.haptics.muted ? 'Muted' : 'Sound';
     });
 
-    bar.append(this._playBtn, this._scrubberEl, this._beatReadoutEl, this._muteBtn);
+    this._barEl.append(this._playBtn, this._scrubberEl, this._beatReadoutEl, this._muteBtn);
 
     const shell = htmlEl('div', { class: 'ds-shell' });
-    shell.append(head, canvasWrap, this._handlesEl, this._fieldsEl, this._embedsEl, this._sayEl, this._huntEl, this._waitEl, bar);
+    shell.append(this._headEl, canvasWrap, this._handlesEl, this._fieldsEl, this._embedsEl, this._sayEl, this._huntEl, this._waitEl, this._barEl);
     this.append(shell);
   }
 
@@ -1940,7 +2011,14 @@ export class DidactumStage extends BASE_ELEMENT {
   private _syncDomFromState(state: StageSceneState, isReplay = false): void {
     this._titleEl.textContent = state.title;
     this._svg.setAttribute('aria-label', state.title || 'Didactum Stage');
-    this._statusEl.textContent = isReplay ? `Beat ${state.beat}` : 'Live';
+    if (isReplay && state.maxBeat > 0) {
+      this._statusEl.textContent = `Step ${state.beat}/${state.maxBeat}`;
+      this._statusEl.removeAttribute('hidden');
+    } else {
+      this._statusEl.textContent = '';
+      this._statusEl.setAttribute('hidden', '');
+    }
+    this._headEl.toggleAttribute('hidden', !state.title && this._statusEl.hasAttribute('hidden'));
 
     // Glyphs (append-stable).
     for (const [name, g] of state.glyphs) {
@@ -2060,15 +2138,56 @@ export class DidactumStage extends BASE_ELEMENT {
         this._linkLayer.append(group);
         this._linkEls.set(id, group);
       }
+      const dx = to.x - from.x;
+      const dy = to.y - from.y;
+      const dist = Math.hypot(dx, dy) || 1;
+      const ux = dx / dist;
+      const uy = dy / dist;
+      const rectExit = (hw: number, hh: number) =>
+        Math.min(
+          Math.abs(ux) > 1e-6 ? hw / Math.abs(ux) : Infinity,
+          Math.abs(uy) > 1e-6 ? hh / Math.abs(uy) : Infinity,
+        );
+      const padFrom = from.kind === 'put' ? rectExit(NODE_W / 2, NODE_H / 2) : 14;
+      const padTo = to.kind === 'put' ? rectExit(NODE_W / 2 + 4, NODE_H / 2 + 4) : 18;
+      const x1 = dist > padFrom + padTo ? round2(from.x + ux * padFrom) : from.x;
+      const y1 = dist > padFrom + padTo ? round2(from.y + uy * padFrom) : from.y;
+      const x2 = dist > padFrom + padTo ? round2(to.x - ux * padTo) : to.x;
+      const y2 = dist > padFrom + padTo ? round2(to.y - uy * padTo) : to.y;
       const line = group.querySelector('line')!;
-      line.setAttribute('x1', String(from.x));
-      line.setAttribute('y1', String(from.y));
-      line.setAttribute('x2', String(to.x));
-      line.setAttribute('y2', String(to.y));
+      line.setAttribute('x1', String(x1));
+      line.setAttribute('y1', String(y1));
+      line.setAttribute('x2', String(x2));
+      line.setAttribute('y2', String(y2));
       const label = group.querySelector('text')!;
-      label.setAttribute('x', String(round2((from.x + to.x) / 2)));
-      label.setAttribute('y', String(round2((from.y + to.y) / 2 - 8)));
+      label.setAttribute('x', String(round2((x1 + x2) / 2)));
+      label.setAttribute('y', String(round2((y1 + y2) / 2 - 8)));
       label.textContent = link.label;
+    }
+
+    // Auto-fit SVG viewBox to rendered nodes so wide/tall diagrams never clip or shrink into a corner.
+    if (state.nodes.size > 0) {
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const n of state.nodes.values()) {
+        const halfW = n.kind === 'put' ? NODE_W / 2 + 12 : Math.max(NODE_W / 2, n.label.length * 4.5);
+        const halfH = n.kind === 'put' ? NODE_H / 2 + 10 : 20;
+        if (n.x - halfW < minX) minX = n.x - halfW;
+        if (n.x + halfW > maxX) maxX = n.x + halfW;
+        if (n.y - halfH < minY) minY = n.y - halfH;
+        if (n.y + halfH > maxY) maxY = n.y + halfH;
+      }
+      const pad = 44;
+      let vbW = Math.max(640, maxX - minX + pad * 2);
+      let vbH = Math.max(320, maxY - minY + pad * 2);
+      const cx = (minX + maxX) / 2;
+      const cy = (minY + maxY) / 2;
+      this._svg.setAttribute(
+        'viewBox',
+        `${Math.round(cx - vbW / 2)} ${Math.round(cy - vbH / 2)} ${Math.round(vbW)} ${Math.round(vbH)}`,
+      );
     }
 
     this._renderHandles(state);
@@ -2257,6 +2376,7 @@ export class DidactumStage extends BASE_ELEMENT {
     this._scrubberEl.value = String(current);
     this._scrubberEl.disabled = maxBeat === 0;
     this._beatReadoutEl.textContent = `${current}/${maxBeat}`;
+    this._barEl.toggleAttribute('hidden', maxBeat === 0 && this.clock.durationMs === 0);
   }
 
   private _emitContext(summary: string, extra: Partial<Omit<StageContextEmit, 'stage'>>): void {

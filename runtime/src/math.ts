@@ -137,11 +137,30 @@ export function renderMath(target: Element): void {
   target.replaceChildren(mathNodes(source));
 }
 
-/** Appends prose in which `$…$` spans are formulas. */
+/** Appends prose with safe inline `**bold**`, `*italic*`, and `` `code` `` spans. */
+function appendInlineProse(target: Element, prose: string): void {
+  const tokenRe = /\*\*(?!\s)([^*\n]+?)(?<!\s)\*\*|`([^`\n]+?)`|\*(?!\s)([^*\n]+?)(?<!\s)\*/g;
+  let last = 0;
+  let match: RegExpExecArray | null;
+  while ((match = tokenRe.exec(prose)) !== null) {
+    if (match.index > last) target.append(prose.slice(last, match.index));
+    if (match[1] !== undefined) {
+      target.append(el('strong', '', match[1]));
+    } else if (match[2] !== undefined) {
+      target.append(el('code', '', match[2]));
+    } else if (match[3] !== undefined) {
+      target.append(el('em', '', match[3]));
+    }
+    last = match.index + match[0].length;
+  }
+  if (last < prose.length) target.append(prose.slice(last));
+}
+
+/** Appends prose in which `$…$` spans are formulas and inline markdown renders cleanly. */
 export function appendRichText(target: Element, text: string): void {
   const parts = String(text).split(/\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\d)/);
   parts.forEach((part, index) => {
-    if (index % 2 === 0) return target.append(part);
+    if (index % 2 === 0) return appendInlineProse(target, part);
     const span = el('span', '', part);
     renderMath(span);
     target.append(span);

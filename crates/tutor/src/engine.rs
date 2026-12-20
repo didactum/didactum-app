@@ -1978,13 +1978,20 @@ blocks anywhere in your reply. Multiple `<didactum_tool>` blocks may be emitted 
 `rename_topic` (`topic`, `new_name`, optional `subject`), `delete_topic` (`topic`, optional `subject`), and `list`.\n\
    - `create_explainer`, `create_slideshow`, `create_quiz`, `create_flashcards`, `update_explainer`, \
 `patch_explainer`, `link_concepts`, `log_mastery`, `search_library`, `save_learner_profile`.\n\
-2. **Interactive lessons & slideshows (version iterations!)** — when polishing, revising, or iterating \
-on the Currently open explainer or an explainer already created in this conversation, ALWAYS update it \
-in place to a new version via `<didactum_tool>{\"name\":\"patch_explainer\",\"arguments\":{\"explainer_id\":\"...\",\"version_note\":\"...\",\"title\":\"...\",\"summary\":\"...\",\"tags\":[...],\"html\":\"...\"}}</didactum_tool>` \
+2. **Choose the best creative medium — NEVER force everything into `<stage>`!**\n\
+   - **Visualizations, animated scenes, interactive simulations, games & full lessons** → emit `<explainer_json>...</explainer_json>` \
+containing a `create_explainer` JSON object (`title`, `kind`, `difficulty`, `summary`, `subject`, `topic`, `tags`, `html` \
+with rich full-bleed responsive SVG/Canvas/CSS/JS — set `body{margin:0;width:100%}` and fill the viewport cleanly!).\n\
+   - **Presentations & slide decks** → emit `<didactum_tool>{\"name\":\"create_slideshow\",\"arguments\":{...}}</didactum_tool>`.\n\
+   - **Flashcards** → emit `<didactum_tool>{\"name\":\"create_flashcards\",\"arguments\":{...}}</didactum_tool>`.\n\
+   - **Quizzes** → emit `<didactum_tool>{\"name\":\"create_quiz\",\"arguments\":{...}}</didactum_tool>`.\n\
+   - **Live bet-sliders, lie-hunts, live shader waves, or rhythm boards** → `<stage>...</stage>` is great here, \
+NOT for static boxes-and-arrows when an animated interactive visualizer or deck is far better.\n\
+   - **Version iterations** — when polishing, revising, or iterating on the Currently open explainer or an explainer \
+already created in this conversation, ALWAYS update it in place to a new version via \
+`<didactum_tool>{\"name\":\"patch_explainer\",\"arguments\":{\"explainer_id\":\"...\",\"version_note\":\"...\",\"title\":\"...\",\"summary\":\"...\",\"tags\":[...],\"html\":\"...\"}}</didactum_tool>` \
 (or include `\"explainer_id\"` and `\"version_note\"` inside `<explainer_json>...</explainer_json>`) — \
-NEVER create a duplicate v1 card for an iteration. For a genuinely new topic, emit `<explainer_json>...</explainer_json>` \
-containing a `create_explainer` JSON object (`title`, `kind`, `difficulty`, `summary`, `subject`, `topic`, `tags`, `html`), \
-and Didactum will extract and render it on the canvas automatically.\n\
+NEVER create a duplicate v1 card for an iteration.\n\
 Answer directly in clear Markdown. NEVER wrap `<didactum_tool>` or `<explainer_json>` inside code fences; \
 Didactum parses and executes them silently without leaking JSON into chat bubbles. \
 Inside JSON strings escape every double quote, backslash and newline. You write your reply before \
@@ -2615,6 +2622,59 @@ fn emit_stage_delta(
     }
 }
 
+fn stage_session_summary(session: &stage::Session, title: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for (_, op) in session.scene() {
+        let candidate = match op {
+            stage::Op::Say { text, .. } => {
+                // Strip inline `[word]{anchor}` timing markers so library cards stay readable.
+                let mut clean = String::with_capacity(text.len());
+                let mut chars = text.chars().peekable();
+                while let Some(c) = chars.next() {
+                    if c == '[' {
+                        continue;
+                    }
+                    if c == ']' && chars.peek() == Some(&'{') {
+                        chars.next();
+                        for ch in chars.by_ref() {
+                            if ch == '}' {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    clean.push(c);
+                }
+                clean
+            }
+            stage::Op::Text { text, .. } => text.clone(),
+            stage::Op::Put { label, .. } => label.clone(),
+            _ => continue,
+        };
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(title) {
+            continue;
+        }
+        if !parts.iter().any(|p| p.eq_ignore_ascii_case(trimmed)) {
+            parts.push(trimmed.to_string());
+        }
+        if parts.len() >= 4 {
+            break;
+        }
+    }
+    if parts.is_empty() {
+        return format!("Interactive board: {title}");
+    }
+    let joined = parts.join(" · ");
+    if joined.chars().count() > 140 {
+        let mut s: String = joined.chars().take(139).collect();
+        s.push('…');
+        s
+    } else {
+        joined
+    }
+}
+
 async fn persist_stage_capture(
     host: &dyn TutorHost,
     event_tx: &mpsc::UnboundedSender<TutorStreamEvent>,
@@ -2648,11 +2708,7 @@ async fn persist_stage_capture(
     let title = stage_session_title(&capture.session);
     let dir = resolve_locale(lang).dir();
     let html = stage::page::stage_html(&capture.session, &title, lang, dir);
-    let summary = stage::eyes::text_map(capture.session.scene())
-        .lines()
-        .take(3)
-        .collect::<Vec<_>>()
-        .join(" ");
+    let summary = stage_session_summary(&capture.session, &title);
     match host
         .save_stage_session(SaveStageSessionRequest {
             edit_target: capture.edit_target,

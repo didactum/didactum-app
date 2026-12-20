@@ -161,9 +161,8 @@ didactum-deck[theme='editorial'] {
 :where(html) { background: var(--dk-bg); overflow-x: clip; }
 :where(body) {
   width: 100%;
-  max-width: min(64rem, 100%);
   min-height: 100dvh;
-  margin: 0 auto;
+  margin: 0;
   padding: clamp(1.25rem, 3.5vw, 2.75rem);
   background: var(--dk-bg);
   color: var(--dk-fg);
