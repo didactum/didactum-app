@@ -281,6 +281,29 @@ pub struct Conversation {
     pub updated_at: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeletedItemKind {
+    Explainer,
+    Conversation,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeletedItem {
+    pub item_type: DeletedItemKind,
+    pub id: String,
+    pub title: String,
+    pub kind: Option<ExplainerKind>,
+    pub summary: String,
+    pub subject_name: Option<String>,
+    pub subject_color: Option<String>,
+    pub topic_name: Option<String>,
+    pub item_count: i64,
+    pub deleted_at: i64,
+    pub expires_at: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolCallRecord {
@@ -307,6 +330,51 @@ pub struct AttachmentRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_app: Option<String>,
     pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SourcePageWork {
+    pub page: i64,
+    pub notes: String,
+    pub ink_strokes: Vec<Vec<[f64; 2]>>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceLessonLink {
+    pub attachment_id: String,
+    pub page: i64,
+    pub explainer_id: String,
+    pub explainer_slug: String,
+    pub explainer_title: String,
+    pub explainer_kind: ExplainerKind,
+    pub explainer_mastery: f64,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplainerSourceLink {
+    pub attachment_id: String,
+    pub filename: String,
+    pub page: i64,
+    pub page_count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_app: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceWorkState {
+    pub attachment_id: String,
+    pub last_page: i64,
+    pub zoom: f64,
+    pub has_view_state: bool,
+    pub pages: Vec<SourcePageWork>,
+    pub lessons: Vec<SourceLessonLink>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

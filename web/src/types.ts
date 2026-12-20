@@ -53,6 +53,7 @@ export interface Syllabus {
   isActive: boolean;
   isBuiltin: boolean;
   createdAt: number;
+  targetDate?: number | null;
   subjects: SyllabusSubject[];
 }
 
@@ -62,8 +63,23 @@ export interface SyllabusSummary {
   isActive: boolean;
   isBuiltin: boolean;
   createdAt: number;
+  targetDate?: number | null;
   subjectCount: number;
   topicCount: number;
+}
+
+export interface ExamReadiness {
+  targetDate: number;
+  daysRemaining: number;
+  readinessPct: number;
+  coveragePct: number;
+  recallPct: number;
+  dueBeforeExam: number;
+  pulledForward: number;
+  sprintCount: number;
+  openTraps: number;
+  uncoveredUnits: number;
+  dailyTarget: number;
 }
 
 export interface CoverageUnit {
@@ -87,6 +103,8 @@ export interface SyllabusCoverage {
   syllabusName: string;
   unitCount: number;
   coveredCount: number;
+  targetDate?: number | null;
+  readiness?: ExamReadiness | null;
   subjects: CoverageSubject[];
 }
 
@@ -157,6 +175,13 @@ export interface Flashcard {
 /** A card in an off-schedule drill; a `missed:` id is a quiz concept with no card to rate. */
 export interface PracticeItem extends Flashcard {
   missed: boolean;
+}
+
+/** A card queued in a Pre-Exam Sprint, pulling forward cards due after the exam target date. */
+export interface PreExamSprintItem extends Flashcard {
+  pulledForward: boolean;
+  retrievability: number;
+  openTraps: number;
 }
 
 /** A recorded wrong belief that is still open. */
@@ -360,6 +385,42 @@ export interface AttachmentRecord {
   createdAt: number;
 }
 
+export interface SourcePageWork {
+  page: number;
+  notes: string;
+  inkStrokes: [number, number][][];
+  updatedAt: number;
+}
+
+export interface SourceLessonLink {
+  attachmentId: string;
+  page: number;
+  explainerId: string;
+  explainerSlug: string;
+  explainerTitle: string;
+  explainerKind: ExplainerKind;
+  explainerMastery: number;
+  createdAt: number;
+}
+
+export interface ExplainerSourceLink {
+  attachmentId: string;
+  filename: string;
+  page: number;
+  pageCount: number | null;
+  sourceApp?: string | null;
+  createdAt: number;
+}
+
+export interface SourceWorkState {
+  attachmentId: string;
+  lastPage: number;
+  zoom: number;
+  hasViewState: boolean;
+  pages: SourcePageWork[];
+  lessons: SourceLessonLink[];
+}
+
 export interface SourceShowing {
   attachment: AttachmentRecord;
   kind: 'pdf' | 'image' | 'text' | 'pptx';
@@ -367,6 +428,7 @@ export interface SourceShowing {
   pages: string[];
   /** Page `n` is the image at this address followed by `n`; absent when there is only text. */
   pageImageBase: string | null;
+  work?: SourceWorkState;
 }
 
 export interface ChatMessage {
@@ -639,6 +701,7 @@ export interface Showing {
   token: string;
   url: string;
   explainer: ExplainerDetail;
+  sources?: ExplainerSourceLink[];
 }
 
 export interface LibraryChanged {
@@ -834,4 +897,20 @@ export interface PhoneDropSession {
 export interface PhoneDropAttachedEvent {
   conversationId?: string | null;
   attachment: AttachmentRecord;
+}
+
+export type DeletedItemKind = 'explainer' | 'conversation';
+
+export interface DeletedItem {
+  itemType: DeletedItemKind;
+  id: string;
+  title: string;
+  kind: ExplainerKind | null;
+  summary: string;
+  subjectName: string | null;
+  subjectColor: string | null;
+  topicName: string | null;
+  itemCount: number;
+  deletedAt: number;
+  expiresAt: number;
 }

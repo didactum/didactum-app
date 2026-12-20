@@ -8,7 +8,17 @@ import { downloadText } from '../lib/files';
 import { speakText, stopSpeech } from '../lib/speech';
 import { setStageFocus } from '../lib/stageFocus';
 import { reportExplainer } from '../lib/telemetry';
-import type { CastStatus, ExplainerDetail, ExplainerLink, Misconception, Showing, Skin, Subject, Theme } from '../types';
+import type {
+  CastStatus,
+  ExplainerDetail,
+  ExplainerLink,
+  ExplainerSourceLink,
+  Misconception,
+  Showing,
+  Skin,
+  Subject,
+  Theme,
+} from '../types';
 import { takeRestored, useCheckpoint } from '../lib/checkpoint';
 import { Icon } from './Icons';
 import { OrganizePopover } from './OrganizePopover';
@@ -151,6 +161,15 @@ function primaryJump(detail: ExplainerDetail): ExplainerLink | undefined {
 }
 
 const SANDBOX = 'allow-scripts allow-forms allow-modals allow-downloads';
+
+const newStudySessionId = () =>
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `${Date.now().toString(16)}-${Math.random().toString(16).slice(2, 10)}`;
+
+const recordStudySession = (sessionKind: 'quiz' | 'teach_back', sessionId: string) => {
+  void Promise.resolve(call('telemetry_record_study', { sessionKind, sessionId })).catch(() => {});
+};
 export const ZOOM_STEPS = [0.75, 0.85, 1, 1.15, 1.3, 1.5] as const;
 export const DEFAULT_ZOOM_IDX = 2;
 
@@ -217,6 +236,8 @@ export interface ExplainerStageProps {
   onRepair: (prompt: string, explainer: ExplainerDetail, diagnostic: string) => void;
   /** Step to a linked concept. */
   onOpenLink: (idOrSlug: string) => void;
+  /** Jump back to a source page this lesson was built from. */
+  onOpenSource?: (attachmentId: string, page?: number) => void;
   /** Review just this lesson's due cards, or with `trap`, open its Trap Check. */
   onReview: (explainerId: string, trap?: number) => void;
   /** A review waiting where the learner left it. */
@@ -413,6 +434,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
   const locale = useLocale();
   const [showing, setShowing] = useState<Showing | null>(null);
   const [detail, setDetail] = useState<ExplainerDetail | null>(null);
+  const [sources, setSources] = useState<ExplainerSourceLink[]>([]);
   const [version, setVersion] = useState(props.target.version);
   const [reload, setReload] = useState(0);
   const [error, setError] = useState<string | null>(null);
@@ -522,7 +544,14 @@ export function ExplainerStage(props: ExplainerStageProps) {
         generation.current += 1;
         setFrameReady(false);
         setShowing(next);
+        setSources(Array.isArray(next.sources) ? next.sources : []);
         adopt(next.explainer);
+        if (!Array.isArray(next.sources)) {
+          call<ExplainerSourceLink[]>('list_explainer_sources', { explainerId: next.explainer.id }).then(
+            (list) => !stale && Array.isArray(list) && setSources(list),
+            () => {},
+          );
+        }
       },
       (reason) => !stale && setError(errorText(reason)),
     );
@@ -557,6 +586,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
           setQuizOutcome(parseQuizOutcome(payload));
           setQuizNonce((n) => n + 1);
           latest.current.onLibraryChanged();
+          recordStudySession('quiz', newStudySessionId());
         } else if (name === 'flashcard_rate') {
           latest.current.onLibraryChanged();
         }
@@ -663,6 +693,10 @@ export function ExplainerStage(props: ExplainerStageProps) {
         if ((reason as { code?: string }).code === 'not_found') latest.current.onClose();
       },
     );
+    call<ExplainerSourceLink[]>('list_explainer_sources', { explainerId: current.id }).then(
+      (list) => !stale && Array.isArray(list) && setSources(list),
+      () => {},
+    );
     return () => {
       stale = true;
     };
@@ -766,6 +800,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
     setTeachBackOpen(false);
     setTeachBackText('');
     setTeachBackConcepts([]);
+    recordStudySession('teach_back', newStudySessionId());
     props.onRepair(`/teach-back ${promptBody}`, detail, '');
   };
 
@@ -975,6 +1010,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
                       props.onLibraryChanged();
                       props.onClose();
                     }}
+                    onRestored={props.onLibraryChanged}
                   >
                     <div class="lesson-menu" role="group" aria-label={t('stage.actions')}>
                       <div class="lesson-menu-bar">
@@ -1149,10 +1185,28 @@ export function ExplainerStage(props: ExplainerStageProps) {
           />
         )}
       </div>
-      {(moreLinks.length > 0 || postQuizAction || teachBackOpen) && (
+      {(moreLinks.length > 0 || (sources.length > 0 && Boolean(props.onOpenSource)) || postQuizAction || teachBackOpen) && (
         <footer class="stage-foot" aria-label={t('stage.footer')}>
-          {moreLinks.length > 0 && (
+          {(moreLinks.length > 0 || (sources.length > 0 && Boolean(props.onOpenSource))) && (
             <div class="lesson-links">
+              {props.onOpenSource &&
+                sources.map((src) => (
+                  <button
+                    key={`${src.attachmentId}-${src.page}`}
+                    type="button"
+                    class="tag link-chip source-link-chip"
+                    dir="auto"
+                    onClick={() => props.onOpenSource?.(src.attachmentId, src.page)}
+                  >
+                    <Icon name="file" size={12} />
+                    <span>
+                      {t(/\.pptx$/i.test(src.filename) ? 'stage.sourceSlideLink' : 'stage.sourceLink', {
+                        file: src.filename,
+                        page: src.page,
+                      })}
+                    </span>
+                  </button>
+                ))}
               {moreLinks.map((l) => (
                 <button key={`${l.targetId}-${l.relation}`} type="button" class="tag link-chip" dir="auto" title={linkLabel(l)} onClick={() => props.onOpenLink(l.targetId)}>
                   {linkLabel(l)}

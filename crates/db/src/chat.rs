@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 
-use protocol::types::{AttachmentRecord, ChatMessage, Conversation, ToolCallRecord};
+use protocol::types::{
+    AttachmentRecord, ChatMessage, Conversation, ExplainerKind, ExplainerSourceLink,
+    SourceLessonLink, SourcePageWork, SourceWorkState, ToolCallRecord,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
@@ -8,6 +11,12 @@ use crate::db::{
     new_id, now_secs, resolve_explainer_id, resolve_subject_id, DidactumDb,
 };
 use crate::error::DbError;
+use crate::recall::live_mastery_sql;
+
+/// Maximum persisted notes size per source page.
+pub const MAX_SOURCE_NOTES_BYTES: usize = 128 * 1024;
+/// Maximum persisted freehand ink JSON size per source page.
+pub const MAX_SOURCE_INK_BYTES: usize = 512 * 1024;
 
 /// Input payload for [`DidactumDb::append_message`].
 #[derive(Debug, Clone)]
@@ -33,6 +42,17 @@ pub struct SaveAttachmentInput {
     pub extracted_text: Option<String>,
     pub page_count: Option<i64>,
     pub source_app: Option<String>,
+}
+
+/// Input payload for [`DidactumDb::save_source_work`].
+#[derive(Debug, Clone, Default)]
+pub struct SaveSourceWorkInput {
+    pub attachment_id: String,
+    pub last_page: Option<i64>,
+    pub zoom: Option<f64>,
+    pub page: Option<i64>,
+    pub notes: Option<String>,
+    pub ink_strokes: Option<Vec<Vec<[f64; 2]>>>,
 }
 
 impl DidactumDb {
@@ -86,6 +106,7 @@ impl DidactumDb {
                         COUNT(m.id) AS message_count, c.created_at, c.updated_at
                  FROM conversations c
                  LEFT JOIN messages m ON m.conversation_id = c.id
+                 WHERE c.deleted_at IS NULL
                  GROUP BY c.id
                  ORDER BY c.updated_at DESC, c.rowid DESC
                  LIMIT ?1",
@@ -118,7 +139,7 @@ impl DidactumDb {
                 Option<String>,
             ) = tx
                 .query_row(
-                    "SELECT title, subject_id, active_explainer_id FROM conversations WHERE id = ?1",
+                    "SELECT title, subject_id, active_explainer_id FROM conversations WHERE id = ?1 AND deleted_at IS NULL",
                     params![id],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
@@ -156,9 +177,79 @@ impl DidactumDb {
         self.read(|conn| load_conversation(conn, id))
     }
 
-    /// Deletes a conversation and cleans up `messages_fts` and `attachments_fts`.
+    /// Soft-deletes a conversation (`deleted_at = now`) and cleans up `messages_fts` and `attachments_fts`.
     pub fn delete_conversation(&self, id: &str) -> Result<(), DbError> {
+        let now = now_secs();
         self.write_tx(|tx| {
+            let updated = tx.execute(
+                "UPDATE conversations SET deleted_at = ?1 WHERE id = ?2 AND deleted_at IS NULL",
+                params![now, id],
+            )?;
+            if updated == 0 {
+                return Err(DbError::NotFound(format!("conversation '{id}' not found")));
+            }
+            tx.execute(
+                "DELETE FROM messages_fts WHERE conversation_id = ?1",
+                params![id],
+            )?;
+            tx.execute(
+                "DELETE FROM attachments_fts WHERE conversation_id = ?1",
+                params![id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Restores a soft-deleted conversation and rebuilds its `messages_fts` and `attachments_fts` rows.
+    pub fn restore_conversation(&self, id: &str) -> Result<Conversation, DbError> {
+        self.write_tx(|tx| {
+            let updated = tx.execute(
+                "UPDATE conversations SET deleted_at = NULL WHERE id = ?1 AND deleted_at IS NOT NULL",
+                params![id],
+            )?;
+            if updated == 0 {
+                return Err(DbError::NotFound(format!("deleted conversation '{id}' not found")));
+            }
+            tx.execute(
+                "DELETE FROM messages_fts WHERE conversation_id = ?1",
+                params![id],
+            )?;
+            tx.execute(
+                "INSERT INTO messages_fts (message_id, conversation_id, content)
+                 SELECT id, conversation_id, content
+                 FROM messages
+                 WHERE conversation_id = ?1",
+                params![id],
+            )?;
+            tx.execute(
+                "DELETE FROM attachments_fts WHERE conversation_id = ?1",
+                params![id],
+            )?;
+            tx.execute(
+                "INSERT INTO attachments_fts (attachment_id, conversation_id, filename, extracted_text)
+                 SELECT id, COALESCE(conversation_id, ''), filename, COALESCE(extracted_text, '')
+                 FROM attachments
+                 WHERE conversation_id = ?1",
+                params![id],
+            )?;
+            Ok(())
+        })?;
+        self.read(|conn| load_conversation(conn, id))
+    }
+
+    /// Permanently deletes a conversation (active or soft-deleted), returning its attachment blob IDs for blob purge.
+    pub fn purge_conversation(&self, id: &str) -> Result<Vec<String>, DbError> {
+        self.write_tx(|tx| {
+            let mut stmt = tx.prepare("SELECT id, storage_path FROM attachments WHERE conversation_id = ?1")?;
+            let att_ids: Vec<String> = stmt
+                .query_map(params![id], |r| {
+                    let att_id: String = r.get(0)?;
+                    let storage_path: String = r.get(1)?;
+                    Ok(attachment_blob_id(&att_id, &storage_path))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+
             tx.execute(
                 "DELETE FROM messages_fts WHERE conversation_id = ?1",
                 params![id],
@@ -171,7 +262,22 @@ impl DidactumDb {
             if deleted == 0 {
                 return Err(DbError::NotFound(format!("conversation '{id}' not found")));
             }
-            Ok(())
+            Ok(att_ids)
+        })
+    }
+
+    /// Lists attachment blob IDs linked to a conversation (used to trash/restore attachment blobs).
+    pub fn list_conversation_attachment_ids(&self, conversation_id: &str) -> Result<Vec<String>, DbError> {
+        self.read(|conn| {
+            let mut stmt = conn.prepare("SELECT id, storage_path FROM attachments WHERE conversation_id = ?1")?;
+            let rows = stmt
+                .query_map(params![conversation_id], |r| {
+                    let att_id: String = r.get(0)?;
+                    let storage_path: String = r.get(1)?;
+                    Ok(attachment_blob_id(&att_id, &storage_path))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
         })
     }
 
@@ -188,7 +294,7 @@ impl DidactumDb {
         self.write_tx(|tx| {
             let exists: Option<String> = tx
                 .query_row(
-                    "SELECT id FROM conversations WHERE id = ?1",
+                    "SELECT id FROM conversations WHERE id = ?1 AND deleted_at IS NULL",
                     params![input.conversation_id],
                     |row| row.get(0),
                 )
@@ -249,7 +355,7 @@ impl DidactumDb {
         self.read(|conn| {
             let exists: Option<String> = conn
                 .query_row(
-                    "SELECT id FROM conversations WHERE id = ?1",
+                    "SELECT id FROM conversations WHERE id = ?1 AND deleted_at IS NULL",
                     params![conversation_id],
                     |row| row.get(0),
                 )
@@ -357,15 +463,17 @@ impl DidactumDb {
         self.read(|conn| load_attachment(conn, id))
     }
 
-    /// Lists ingested sources/attachments, newest first.
+    /// Lists ingested sources/attachments, newest first, skipping those from deleted chats.
     pub fn list_attachments(&self, limit: Option<usize>) -> Result<Vec<AttachmentRecord>, DbError> {
         let cap = limit.unwrap_or(100).clamp(1, 500) as i64;
         self.read(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, conversation_id, message_id, filename, mime_type, byte_size,
-                        sha256, storage_path, extracted_text, page_count, source_app, created_at
-                 FROM attachments
-                 ORDER BY created_at DESC, rowid DESC
+                "SELECT a.id, a.conversation_id, a.message_id, a.filename, a.mime_type, a.byte_size,
+                        a.sha256, a.storage_path, a.extracted_text, a.page_count, a.source_app, a.created_at
+                 FROM attachments a
+                 LEFT JOIN conversations c ON c.id = a.conversation_id
+                 WHERE c.id IS NULL OR c.deleted_at IS NULL
+                 ORDER BY a.created_at DESC, a.rowid DESC
                  LIMIT ?1",
             )?;
             let rows = stmt
@@ -387,7 +495,9 @@ impl DidactumDb {
         self.write_tx(|tx| {
             let conversation_id: String = tx
                 .query_row(
-                    "SELECT conversation_id FROM messages WHERE id = ?1",
+                    "SELECT m.conversation_id FROM messages m
+                     JOIN conversations c ON c.id = m.conversation_id
+                     WHERE m.id = ?1 AND c.deleted_at IS NULL",
                     params![message_id],
                     |row| row.get(0),
                 )
@@ -440,6 +550,210 @@ impl DidactumDb {
             Ok(())
         })
     }
+
+    /// Reads persisted workbench state (last page, zoom, per-page notes/ink, and derived lessons)
+    /// for `attachment_id` in this learner's database.
+    pub fn get_source_work(&self, attachment_id: &str) -> Result<SourceWorkState, DbError> {
+        let now = now_secs();
+        self.read(|conn| load_source_work(conn, attachment_id, now))
+    }
+
+    /// Persists view state (`last_page`, `zoom`) and/or per-page notes and ink strokes for
+    /// `attachment_id` in this learner's database.
+    pub fn save_source_work(&self, input: SaveSourceWorkInput) -> Result<SourceWorkState, DbError> {
+        let attachment_id = input.attachment_id.trim().to_string();
+        if attachment_id.is_empty() {
+            return Err(DbError::InvalidInput("attachmentId cannot be empty".to_string()));
+        }
+        if let Some(lp) = input.last_page {
+            if lp < 1 {
+                return Err(DbError::InvalidInput("lastPage must be >= 1".to_string()));
+            }
+        }
+        if let Some(z) = input.zoom {
+            if !z.is_finite() || !(0.25..=4.0).contains(&z) {
+                return Err(DbError::InvalidInput("zoom must be between 0.25 and 4.0".to_string()));
+            }
+        }
+        if let Some(p) = input.page {
+            if p < 1 {
+                return Err(DbError::InvalidInput("page must be >= 1".to_string()));
+            }
+        }
+        if let Some(ref notes) = input.notes {
+            if notes.len() > MAX_SOURCE_NOTES_BYTES {
+                return Err(DbError::InvalidInput("source page notes exceed size limit".to_string()));
+            }
+        }
+        let encoded_ink = match input.ink_strokes {
+            Some(ref strokes) => {
+                for stroke in strokes {
+                    for pt in stroke {
+                        if !pt[0].is_finite() || !pt[1].is_finite() {
+                            return Err(DbError::InvalidInput("ink stroke coordinates must be finite".to_string()));
+                        }
+                    }
+                }
+                let json = serde_json::to_string(strokes)?;
+                if json.len() > MAX_SOURCE_INK_BYTES {
+                    return Err(DbError::InvalidInput("source page ink exceeds size limit".to_string()));
+                }
+                Some(json)
+            }
+            None => None,
+        };
+        if (input.notes.is_some() || encoded_ink.is_some()) && input.page.is_none() {
+            return Err(DbError::InvalidInput("page is required when saving notes or inkStrokes".to_string()));
+        }
+
+        let now = now_secs();
+        self.write_tx(|tx| {
+            ensure_attachment_exists(tx, &attachment_id)?;
+
+            if input.last_page.is_some() || input.zoom.is_some() {
+                let existing: Option<(i64, f64)> = tx
+                    .query_row(
+                        "SELECT last_page, zoom FROM source_view_state WHERE attachment_id = ?1",
+                        params![attachment_id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                let next_page = input
+                    .last_page
+                    .unwrap_or_else(|| existing.map(|e| e.0).unwrap_or(1));
+                let next_zoom = input
+                    .zoom
+                    .unwrap_or_else(|| existing.map(|e| e.1).unwrap_or(1.0));
+                tx.execute(
+                    "INSERT INTO source_view_state (attachment_id, last_page, zoom, updated_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(attachment_id) DO UPDATE SET
+                         last_page = excluded.last_page,
+                         zoom = excluded.zoom,
+                         updated_at = excluded.updated_at",
+                    params![attachment_id, next_page, next_zoom, now],
+                )?;
+            }
+
+            if let Some(page) = input.page {
+                if input.notes.is_some() || encoded_ink.is_some() {
+                    let existing: Option<(String, String)> = tx
+                        .query_row(
+                            "SELECT notes, ink_json FROM source_work WHERE attachment_id = ?1 AND page = ?2",
+                            params![attachment_id, page],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .optional()?;
+                    let next_notes = input
+                        .notes
+                        .unwrap_or_else(|| existing.as_ref().map(|e| e.0.clone()).unwrap_or_default());
+                    let next_ink = encoded_ink
+                        .unwrap_or_else(|| existing.as_ref().map(|e| e.1.clone()).unwrap_or_else(|| "[]".to_string()));
+                    if next_notes.is_empty() && next_ink == "[]" {
+                        tx.execute(
+                            "DELETE FROM source_work WHERE attachment_id = ?1 AND page = ?2",
+                            params![attachment_id, page],
+                        )?;
+                    } else {
+                        tx.execute(
+                            "INSERT INTO source_work (attachment_id, page, notes, ink_json, updated_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5)
+                             ON CONFLICT(attachment_id, page) DO UPDATE SET
+                                 notes = excluded.notes,
+                                 ink_json = excluded.ink_json,
+                                 updated_at = excluded.updated_at",
+                            params![attachment_id, page, next_notes, next_ink, now],
+                        )?;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+
+        self.read(|conn| load_source_work(conn, &attachment_id, now))
+    }
+
+    /// Links a source attachment page to a derived explainer (idempotent).
+    pub fn link_source_explainer(
+        &self,
+        attachment_id: &str,
+        page: i64,
+        explainer_id_or_slug: &str,
+    ) -> Result<SourceLessonLink, DbError> {
+        let attachment_id = attachment_id.trim();
+        if attachment_id.is_empty() {
+            return Err(DbError::InvalidInput("attachmentId cannot be empty".to_string()));
+        }
+        if page < 1 {
+            return Err(DbError::InvalidInput("page must be >= 1".to_string()));
+        }
+        let now = now_secs();
+        let explainer_id = self.write_tx(|tx| {
+            ensure_attachment_exists(tx, attachment_id)?;
+            let explainer_id = resolve_explainer_id(tx, explainer_id_or_slug)?;
+            tx.execute(
+                "INSERT INTO source_explainer_links (attachment_id, page, explainer_id, created_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(attachment_id, page, explainer_id) DO NOTHING",
+                params![attachment_id, page, explainer_id, now],
+            )?;
+            Ok(explainer_id)
+        })?;
+
+        self.read(|conn| {
+            conn.query_row(
+                &format!(
+                    "SELECT l.attachment_id, l.page, l.explainer_id, e.slug, e.title, e.kind, {}, l.created_at
+                     FROM source_explainer_links l
+                     JOIN explainers e ON e.id = l.explainer_id
+                     WHERE l.attachment_id = ?1 AND l.page = ?2 AND l.explainer_id = ?3",
+                    live_mastery_sql("e", now)
+                ),
+                params![attachment_id, page, explainer_id],
+                row_to_source_lesson_link,
+            )
+            .map_err(DbError::from)
+        })
+    }
+
+    /// Lists all source pages linked to an explainer, newest first.
+    pub fn list_explainer_sources(
+        &self,
+        explainer_id_or_slug: &str,
+    ) -> Result<Vec<ExplainerSourceLink>, DbError> {
+        self.read(|conn| {
+            let explainer_id = resolve_explainer_id(conn, explainer_id_or_slug)?;
+            let mut stmt = conn.prepare(
+                "SELECT l.attachment_id, a.filename, l.page, a.page_count, a.source_app, l.created_at
+                 FROM source_explainer_links l
+                 JOIN attachments a ON a.id = l.attachment_id
+                 LEFT JOIN conversations c ON c.id = a.conversation_id
+                 WHERE l.explainer_id = ?1 AND (c.id IS NULL OR c.deleted_at IS NULL)
+                 ORDER BY l.created_at DESC, l.page ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![explainer_id], |row| {
+                    Ok(ExplainerSourceLink {
+                        attachment_id: row.get(0)?,
+                        filename: row.get(1)?,
+                        page: row.get(2)?,
+                        page_count: row.get(3)?,
+                        source_app: row.get(4)?,
+                        created_at: row.get(5)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+}
+
+pub(crate) fn attachment_blob_id(id: &str, storage_path: &str) -> String {
+    storage_path
+        .strip_prefix("attachments/")
+        .and_then(|rest| rest.split_once('/'))
+        .map(|(blob_id, _)| blob_id.to_string())
+        .unwrap_or_else(|| id.to_string())
 }
 
 fn link_attachments_tx(
@@ -491,7 +805,7 @@ fn load_conversation(conn: &Connection, id: &str) -> Result<Conversation, DbErro
                 COUNT(m.id) AS message_count, c.created_at, c.updated_at
          FROM conversations c
          LEFT JOIN messages m ON m.conversation_id = c.id
-         WHERE c.id = ?1
+         WHERE c.id = ?1 AND c.deleted_at IS NULL
          GROUP BY c.id",
         params![id],
         row_to_conversation,
@@ -519,10 +833,11 @@ fn row_to_attachment(row: &rusqlite::Row<'_>) -> rusqlite::Result<AttachmentReco
 
 fn load_attachment(conn: &Connection, id: &str) -> Result<AttachmentRecord, DbError> {
     conn.query_row(
-        "SELECT id, conversation_id, message_id, filename, mime_type, byte_size,
-                sha256, storage_path, extracted_text, page_count, source_app, created_at
-         FROM attachments
-         WHERE id = ?1",
+        "SELECT a.id, a.conversation_id, a.message_id, a.filename, a.mime_type, a.byte_size,
+                a.sha256, a.storage_path, a.extracted_text, a.page_count, a.source_app, a.created_at
+         FROM attachments a
+         LEFT JOIN conversations c ON c.id = a.conversation_id
+         WHERE a.id = ?1 AND (c.id IS NULL OR c.deleted_at IS NULL)",
         params![id],
         row_to_attachment,
     )
@@ -545,4 +860,86 @@ fn load_attachments_for_message(
         .query_map(params![message_id], row_to_attachment)?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+fn ensure_attachment_exists(conn: &Connection, attachment_id: &str) -> Result<(), DbError> {
+    let exists: Option<String> = conn
+        .query_row(
+            "SELECT id FROM attachments WHERE id = ?1",
+            params![attachment_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if exists.is_none() {
+        return Err(DbError::NotFound(format!("attachment '{attachment_id}' not found")));
+    }
+    Ok(())
+}
+
+fn row_to_source_lesson_link(row: &rusqlite::Row<'_>) -> rusqlite::Result<SourceLessonLink> {
+    let kind_str: String = row.get(5)?;
+    Ok(SourceLessonLink {
+        attachment_id: row.get(0)?,
+        page: row.get(1)?,
+        explainer_id: row.get(2)?,
+        explainer_slug: row.get(3)?,
+        explainer_title: row.get(4)?,
+        explainer_kind: ExplainerKind::parse(&kind_str).unwrap_or(ExplainerKind::Explainer),
+        explainer_mastery: row.get(6)?,
+        created_at: row.get(7)?,
+    })
+}
+
+fn load_source_work(conn: &Connection, attachment_id: &str, now: i64) -> Result<SourceWorkState, DbError> {
+    ensure_attachment_exists(conn, attachment_id)?;
+    let view: Option<(i64, f64)> = conn
+        .query_row(
+            "SELECT last_page, zoom FROM source_view_state WHERE attachment_id = ?1",
+            params![attachment_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let (last_page, zoom, has_view_state) = match view {
+        Some((p, z)) => (p, z, true),
+        None => (1, 1.0, false),
+    };
+
+    let mut page_stmt = conn.prepare(
+        "SELECT page, notes, ink_json, updated_at
+         FROM source_work
+         WHERE attachment_id = ?1
+         ORDER BY page ASC",
+    )?;
+    let pages = page_stmt
+        .query_map(params![attachment_id], |row| {
+            let ink_json: String = row.get(2)?;
+            Ok(SourcePageWork {
+                page: row.get(0)?,
+                notes: row.get(1)?,
+                ink_strokes: serde_json::from_str(&ink_json).unwrap_or_default(),
+                updated_at: row.get(3)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut link_stmt = conn.prepare(&format!(
+        "SELECT l.attachment_id, l.page, l.explainer_id, e.slug, e.title, e.kind, {}, l.created_at
+         FROM source_explainer_links l
+         JOIN explainers e ON e.id = l.explainer_id
+         WHERE l.attachment_id = ?1 AND e.deleted_at IS NULL
+         ORDER BY l.created_at DESC, l.page ASC",
+        live_mastery_sql("e", now)
+    ))?;
+    let lessons = link_stmt
+        .query_map(params![attachment_id], row_to_source_lesson_link)?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(SourceWorkState {
+        attachment_id: attachment_id.to_string(),
+        last_page,
+        zoom,
+        has_view_state,
+        pages,
+        lessons,
+    })
 }

@@ -321,11 +321,14 @@ impl DidactumDb {
             let explainer_id = explainer_id_or_slug
                 .map(|s| resolve_explainer_id(conn, s))
                 .transpose()?;
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {MISCONCEPTION_COLS} FROM misconceptions
-                 WHERE resolved_at IS NULL AND (?1 IS NULL OR explainer_id = ?1)
-                 ORDER BY hits DESC, last_hit_at DESC, id ASC"
-            ))?;
+            let mut stmt = conn.prepare(
+                "SELECT m.id, m.explainer_id, m.concept, m.wrong_belief, m.correction,
+                        m.hits, m.last_hit_at, m.resolved_at
+                 FROM misconceptions m
+                 JOIN explainers e ON e.id = m.explainer_id
+                 WHERE m.resolved_at IS NULL AND e.deleted_at IS NULL AND (?1 IS NULL OR m.explainer_id = ?1)
+                 ORDER BY m.hits DESC, m.last_hit_at DESC, m.id ASC",
+            )?;
             let rows = stmt
                 .query_map(params![explainer_id], row_to_misconception)?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -463,7 +466,12 @@ impl DidactumDb {
     pub fn retrievability_by_explainer(&self) -> Result<HashMap<String, f64>, DbError> {
         let now = now_secs();
         self.read(|conn| {
-            let mut stmt = conn.prepare("SELECT explainer_id, interval_days, last_reviewed_at FROM flashcards")?;
+            let mut stmt = conn.prepare(
+                "SELECT f.explainer_id, f.interval_days, f.last_reviewed_at
+                 FROM flashcards f
+                 JOIN explainers e ON e.id = f.explainer_id
+                 WHERE e.deleted_at IS NULL",
+            )?;
             let rows = stmt
                 .query_map([], |r| Ok((r.get::<_, String>(0)?, retrievability(r.get(1)?, r.get(2)?, now))))?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -493,7 +501,8 @@ impl DidactumDb {
                 "SELECT q.explainer_id, e.title, q.missed_concepts_json, q.created_at
                  FROM quiz_attempts q
                  JOIN explainers e ON e.id = q.explainer_id
-                 WHERE q.created_at >= ?1
+                 WHERE e.deleted_at IS NULL
+                   AND q.created_at >= ?1
                    AND q.rowid = (SELECT l.rowid FROM quiz_attempts l
                                   WHERE l.explainer_id = q.explainer_id
                                   ORDER BY l.created_at DESC, l.rowid DESC LIMIT 1)
@@ -588,7 +597,7 @@ impl DidactumDb {
             let mut stmt = conn.prepare(
                 "SELECT l.target_id, e.title FROM explainer_links l
                  JOIN explainers e ON e.id = l.target_id
-                 WHERE l.source_id = ?1 AND l.relation = 'prerequisite'
+                 WHERE l.source_id = ?1 AND l.relation = 'prerequisite' AND e.deleted_at IS NULL
                  ORDER BY e.title ASC, e.id ASC",
             )?;
             let mut visited = HashSet::from([start.clone()]);

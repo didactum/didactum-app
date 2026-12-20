@@ -146,7 +146,9 @@ pub async fn dispatch_command(
         "syllabus_list" => cmd_syllabus_list(state),
         "syllabus_get_active" => to_json(state.db().active_syllabus()?),
         "get_syllabus_coverage" => to_json(state.db().syllabus_coverage()?),
+        "get_exam_readiness" => to_json(state.db().exam_readiness()?),
         "syllabus_set_active" => cmd_syllabus_set_active(state, args),
+        "syllabus_set_target_date" => cmd_syllabus_set_target_date(state, args),
         "syllabus_import_text" => cmd_syllabus_import_text(state, args),
         "syllabus_import_file" => cmd_syllabus_import_file(state, args).await,
         "syllabus_delete" => cmd_syllabus_delete(state, args),
@@ -158,6 +160,9 @@ pub async fn dispatch_command(
         "open_explainer_showing" => cmd_open_explainer_showing(state, args),
         "organize_explainer" => cmd_organize_explainer(state, args),
         "delete_explainer" => cmd_delete_explainer(state, args),
+        "restore_explainer" => cmd_restore_explainer(state, args),
+        "purge_explainer" => cmd_purge_explainer(state, args),
+        "list_recently_deleted" => cmd_list_recently_deleted(state),
         "list_concept_graph" => cmd_list_concept_graph(state, args),
         "list_retrievability" => to_json(state.db().retrievability_by_explainer()?),
         "weakest_prerequisite" => {
@@ -169,6 +174,7 @@ pub async fn dispatch_command(
         "explainer_action" => cmd_explainer_action(state, args),
 
         "list_due_flashcards" => cmd_list_due_flashcards(state, args),
+        "pre_exam_sprint" => cmd_pre_exam_sprint(state, args),
         "list_practice_candidates" => cmd_list_practice_candidates(state, args),
         "list_open_misconceptions" => to_json(
             state
@@ -189,8 +195,14 @@ pub async fn dispatch_command(
         "list_conversations" => cmd_list_conversations(state),
         "create_conversation" => cmd_create_conversation(state, args),
         "delete_conversation" => cmd_delete_conversation(state, args),
+        "restore_conversation" => cmd_restore_conversation(state, args),
+        "purge_conversation" => cmd_purge_conversation(state, args),
         "list_messages" => cmd_list_messages(state, args),
         "list_attachments" => cmd_list_attachments(state, args),
+        "get_source_work" => cmd_get_source_work(state, args),
+        "save_source_work" => cmd_save_source_work(state, args),
+        "link_source_explainer" => cmd_link_source_explainer(state, args),
+        "list_explainer_sources" => cmd_list_explainer_sources(state, args),
         "list_pending_arrivals" => cmd_list_pending_arrivals(state),
         "draft_flashcards_from_attachment" => cmd_draft_flashcards_from_attachment(state, args),
         "upload_attachment" => cmd_upload_attachment(state, args).await,
@@ -254,6 +266,7 @@ pub async fn dispatch_command(
         "open_privacy_settings" => cmd_open_privacy_settings(state, &args),
 
         "telemetry_record_explainer" => cmd_telemetry_record_explainer(state, &args),
+        "telemetry_record_study" => cmd_telemetry_record_study(state, &args),
         "telemetry_report_frontend_error" => cmd_telemetry_report_frontend_error(state, &args),
 
         unknown => Err(ApiError::not_found(format!("unknown command '{unknown}'"))),
@@ -1661,6 +1674,19 @@ fn cmd_telemetry_record_explainer(state: &Arc<AppState>, args: &Value) -> Result
     Ok(json!({ "ok": true }))
 }
 
+/// Count one completed study session into the lossless daily counter ledger.
+fn cmd_telemetry_record_study(state: &Arc<AppState>, args: &Value) -> Result<Value, ApiError> {
+    let session_kind = req_str(args, "sessionKind")?;
+    if !crate::telemetry::STUDY_SESSION_KINDS.contains(&session_kind) {
+        return Err(ApiError::bad_request(
+            "sessionKind must be one of 'review_round', 'quiz', 'practice_exam', 'teach_back'",
+        ));
+    }
+    let session_id = opt_str(args, "sessionId");
+    let recorded = state.telemetry.record_study(session_kind, session_id);
+    Ok(json!({ "recorded": recorded }))
+}
+
 /// A JavaScript error from the app window. Everything is scrubbed and capped on this side, and
 /// at most five a minute are kept; the answer says whether this one was.
 fn cmd_telemetry_report_frontend_error(state: &Arc<AppState>, args: &Value) -> Result<Value, ApiError> {
@@ -2016,6 +2042,35 @@ fn cmd_syllabus_set_active(state: &Arc<AppState>, args: Value) -> Result<Value, 
     to_json(active)
 }
 
+fn parse_optional_target_date(val: Option<&Value>) -> Result<Option<i64>, ApiError> {
+    match val {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(db::parse_target_date(s)?),
+        Some(Value::Number(n)) => {
+            let ts = n
+                .as_i64()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| ApiError::bad_request("targetDate must be a positive timestamp"))?;
+            Ok(Some(ts))
+        }
+        Some(_) => Err(ApiError::bad_request(
+            "targetDate must be YYYY-MM-DD, Unix seconds, or null",
+        )),
+    }
+}
+
+fn cmd_syllabus_set_target_date(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let target_date = parse_optional_target_date(
+        args.get("targetDate").or_else(|| args.get("target_date")),
+    )?;
+    let result = match opt_str(&args, "id") {
+        Some(id) => Some(state.db().set_syllabus_target_date(id, target_date)?),
+        None => state.db().set_active_syllabus_target_date(target_date)?,
+    };
+    state.emit(AppEvent::library_changed(None, None, None));
+    to_json(result)
+}
+
 /// Parses an outline offline and stores it (active unless `activate: false`).
 fn import_syllabus_text(
     db: &db::DidactumDb,
@@ -2174,11 +2229,16 @@ fn cmd_open_explainer_showing(state: &Arc<AppState>, args: Value) -> Result<Valu
         "{}/s/{}/v/{}/",
         state.content_origin, showing.token, showing.version
     );
+    let sources = state
+        .db()
+        .list_explainer_sources(&detail.summary.id)
+        .unwrap_or_default();
 
     Ok(json!({
         "token": showing.token,
         "url": url,
         "explainer": detail,
+        "sources": sources,
     }))
 }
 
@@ -2266,18 +2326,55 @@ fn cmd_delete_explainer(state: &Arc<AppState>, args: Value) -> Result<Value, Api
     let canonical_id = detail.summary.id;
 
     state.revoke_showings(&canonical_id);
+    state.cast.unpublish_study(&canonical_id);
     state.db().delete_explainer(&canonical_id)?;
     state
         .blobs()
-        .delete_explainer(&canonical_id)
+        .trash_explainer(&canonical_id)
         .map_err(content_error_to_api)?;
 
     state.emit(AppEvent::library_changed(
-        Some(canonical_id),
+        Some(canonical_id.clone()),
         Some(detail.summary.slug),
         None,
     ));
+    Ok(json!({ "ok": true, "id": canonical_id, "title": detail.summary.title }))
+}
+
+fn cmd_restore_explainer(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let explainer_id = opt_str(&args, "explainerId")
+        .or_else(|| opt_str(&args, "id"))
+        .ok_or_else(|| ApiError::bad_request("missing required field 'explainerId'"))?;
+    let detail = state.db().restore_explainer(explainer_id)?;
+    if let Err(err) = state.blobs().restore_explainer(&detail.summary.id) {
+        let _ = state.db().delete_explainer(&detail.summary.id);
+        return Err(content_error_to_api(err));
+    }
+    state.emit(AppEvent::library_changed(
+        Some(detail.summary.id.clone()),
+        Some(detail.summary.slug.clone()),
+        None,
+    ));
+    to_json(detail)
+}
+
+fn cmd_purge_explainer(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let explainer_id = opt_str(&args, "explainerId")
+        .or_else(|| opt_str(&args, "id"))
+        .ok_or_else(|| ApiError::bad_request("missing required field 'explainerId'"))?;
+    let canonical_id = state.db().purge_explainer(explainer_id)?;
+    state.revoke_showings(&canonical_id);
+    state.cast.unpublish_study(&canonical_id);
+    state
+        .blobs()
+        .purge_explainer(&canonical_id)
+        .map_err(content_error_to_api)?;
+    state.emit(AppEvent::library_changed(Some(canonical_id), None, None));
     Ok(json!({ "ok": true }))
+}
+
+fn cmd_list_recently_deleted(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    to_json(state.db().list_recently_deleted()?)
 }
 
 fn cmd_list_concept_graph(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
@@ -2639,6 +2736,14 @@ fn cmd_list_due_flashcards(state: &Arc<AppState>, args: Value) -> Result<Value, 
     to_json(state.db().list_due_flashcards_scoped(scope, limit)?)
 }
 
+fn cmd_pre_exam_sprint(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let (scope, limit) = card_scope(&args);
+    let target_date = parse_optional_target_date(
+        args.get("targetDate").or_else(|| args.get("target_date")),
+    )?;
+    to_json(state.db().pre_exam_sprint(scope, target_date, limit)?)
+}
+
 fn cmd_list_practice_candidates(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let (scope, limit) = card_scope(&args);
     to_json(state.db().list_practice_candidates(scope, limit)?)
@@ -2894,7 +2999,56 @@ fn cmd_delete_conversation(state: &Arc<AppState>, args: Value) -> Result<Value, 
     if let Some(token) = cancelled {
         token.cancel();
     }
+    let att_ids = state.db().list_conversation_attachment_ids(id)?;
     state.db().delete_conversation(id)?;
+    for att_id in att_ids {
+        state
+            .blobs()
+            .trash_attachment(&att_id)
+            .map_err(content_error_to_api)?;
+    }
+    state.emit(AppEvent::library_changed(None, None, None));
+    Ok(json!({ "ok": true }))
+}
+
+fn cmd_restore_conversation(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let id = opt_str(&args, "id")
+        .or_else(|| opt_str(&args, "conversationId"))
+        .ok_or_else(|| ApiError::bad_request("missing required field 'id'"))?;
+    let conv = state.db().restore_conversation(id)?;
+    let att_ids = state.db().list_conversation_attachment_ids(&conv.id)?;
+    for att_id in att_ids {
+        if let Err(err) = state.blobs().restore_attachment(&att_id) {
+            let _ = state.db().delete_conversation(&conv.id);
+            return Err(content_error_to_api(err));
+        }
+    }
+    state.emit(AppEvent::library_changed(None, None, None));
+    to_json(conv)
+}
+
+fn cmd_purge_conversation(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let id = opt_str(&args, "id")
+        .or_else(|| opt_str(&args, "conversationId"))
+        .ok_or_else(|| ApiError::bad_request("missing required field 'id'"))?;
+    let cancelled = {
+        let mut turns = state
+            .active_turns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        turns.remove(id)
+    };
+    if let Some(token) = cancelled {
+        token.cancel();
+    }
+    let att_ids = state.db().purge_conversation(id)?;
+    for att_id in att_ids {
+        state
+            .blobs()
+            .purge_attachment(&att_id)
+            .map_err(content_error_to_api)?;
+    }
+    state.emit(AppEvent::library_changed(None, None, None));
     Ok(json!({ "ok": true }))
 }
 
@@ -2936,6 +3090,76 @@ fn cmd_list_attachments(state: &Arc<AppState>, args: Value) -> Result<Value, Api
         .and_then(|n| usize::try_from(n).ok());
     let list = state.db().list_attachments(limit)?;
     to_json(list)
+}
+
+fn cmd_get_source_work(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let attachment_id = req_str(&args, "attachmentId")?;
+    let work = state.db().get_source_work(attachment_id)?;
+    to_json(work)
+}
+
+fn cmd_save_source_work(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let attachment_id = req_str(&args, "attachmentId")?.to_string();
+    let last_page = match args.get("lastPage").filter(|v| !v.is_null()) {
+        Some(v) => Some(
+            v.as_i64()
+                .ok_or_else(|| ApiError::bad_request("lastPage must be an integer"))?,
+        ),
+        None => None,
+    };
+    let zoom = match args.get("zoom").filter(|v| !v.is_null()) {
+        Some(v) => Some(
+            v.as_f64()
+                .ok_or_else(|| ApiError::bad_request("zoom must be a number"))?,
+        ),
+        None => None,
+    };
+    let page = match args.get("page").filter(|v| !v.is_null()) {
+        Some(v) => Some(
+            v.as_i64()
+                .ok_or_else(|| ApiError::bad_request("page must be an integer"))?,
+        ),
+        None => None,
+    };
+    let notes = args
+        .get("notes")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let ink_strokes = match args.get("inkStrokes").filter(|v| !v.is_null()) {
+        Some(v) => Some(
+            serde_json::from_value::<Vec<Vec<[f64; 2]>>>(v.clone())
+                .map_err(|e| ApiError::bad_request(format!("invalid inkStrokes: {e}")))?,
+        ),
+        None => None,
+    };
+    let work = state.db().save_source_work(db::SaveSourceWorkInput {
+        attachment_id,
+        last_page,
+        zoom,
+        page,
+        notes,
+        ink_strokes,
+    })?;
+    to_json(work)
+}
+
+fn cmd_link_source_explainer(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let attachment_id = req_str(&args, "attachmentId")?;
+    let explainer_id = req_str(&args, "explainerId")?;
+    let page = args
+        .get("page")
+        .and_then(Value::as_i64)
+        .unwrap_or(1);
+    let link = state
+        .db()
+        .link_source_explainer(attachment_id, page, explainer_id)?;
+    to_json(link)
+}
+
+fn cmd_list_explainer_sources(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let explainer_id = req_str(&args, "explainerId")?;
+    let sources = state.db().list_explainer_sources(explainer_id)?;
+    to_json(sources)
 }
 
 /// Builds an offline flashcard deck + SM-2 cards directly from a stored source attachment.
@@ -3022,6 +3246,8 @@ fn cmd_draft_flashcards_from_attachment(
         })
         .collect();
     let inserted = db.add_flashcards(&detail.summary.id, new_cards)?;
+    let page = args.get("page").and_then(Value::as_i64).unwrap_or(1).max(1);
+    let _ = db.link_source_explainer(attachment_id, page, &detail.summary.id);
 
     state.emit(AppEvent::library_changed(
         Some(detail.summary.id.clone()),
@@ -3210,6 +3436,7 @@ async fn cmd_open_attachment_showing(
     let shown = state.showings.issue_attachment(&blob_id, filename, pages);
     let page_image_base =
         images.then(|| format!("{}/a/{}/p/", state.content_origin, shown.token));
+    let work = state.db().get_source_work(&record.id)?;
     Ok(json!({
         "attachment": record,
         "kind": match kind {
@@ -3220,6 +3447,7 @@ async fn cmd_open_attachment_showing(
         },
         "pages": shown.pages.as_ref(),
         "pageImageBase": page_image_base,
+        "work": work,
     }))
 }
 
@@ -3365,6 +3593,42 @@ async fn source_page_attachment(
         extracted_text: (!text.trim().is_empty()).then_some(text),
         page_count: None,
         image_data_uris,
+        normalized_bytes: None,
+    })
+}
+
+const MAX_INK_DATA_URI_BYTES: usize = 512 * 1024;
+
+/// Freehand ink working drawn on the SourceWorkbench scratchpad, attached alongside `sourcePage`.
+fn source_ink_attachment(
+    uri: &str,
+    source: Option<&Value>,
+    supports_vision: bool,
+) -> Result<ProcessedAttachment, ApiError> {
+    if uri.len() > MAX_INK_DATA_URI_BYTES || !tutor::media::is_valid_image_data_uri(uri) {
+        return Err(ApiError::bad_request("invalid ink image data URI"));
+    }
+    let page = source
+        .and_then(|s| s.get("page"))
+        .and_then(Value::as_u64)
+        .filter(|p| *p > 0);
+    let filename = match page {
+        Some(n) => format!("Handwritten ink working (page {n}, open on screen).png"),
+        None => "Handwritten ink working.png".to_string(),
+    };
+    Ok(ProcessedAttachment {
+        filename,
+        mime_type: "image/png".to_string(),
+        kind: AttachmentKind::Image,
+        sha256: String::new(),
+        byte_size: uri.len(),
+        extracted_text: Some("[Learner's handwritten scratchpad working attached]".to_string()),
+        page_count: None,
+        image_data_uris: if supports_vision {
+            vec![uri.to_string()]
+        } else {
+            Vec::new()
+        },
         normalized_bytes: None,
     })
 }
@@ -3686,6 +3950,39 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         processed_attachments
             .extend(source_page_attachment(state, source, supports_vision).await);
     }
+    let ink_uri = args
+        .get("ink")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            args.get("sourcePage")
+                .and_then(|s| s.get("ink"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(uri) = ink_uri {
+        processed_attachments.push(source_ink_attachment(
+            uri,
+            args.get("sourcePage").filter(|v| !v.is_null()),
+            supports_vision,
+        )?);
+    }
+    let mut source_refs: Vec<(String, i64)> = Vec::new();
+    if let Some(source) = args.get("sourcePage").filter(|v| !v.is_null()) {
+        if let (Some(att_id), Some(page)) = (
+            source.get("attachmentId").and_then(Value::as_str),
+            source.get("page").and_then(Value::as_i64),
+        ) {
+            if !att_id.trim().is_empty() && page >= 1 {
+                source_refs.push((att_id.trim().to_string(), page));
+            }
+        }
+    }
+    for att in &user_message.attachments {
+        if !source_refs.iter().any(|(id, _)| id == &att.id) {
+            source_refs.push((att.id.clone(), 1));
+        }
+    }
     if let Some(note) = diagnostic_note(opt_str(&args, "diagnostic")) {
         turn_user_text = format!("{note}\n\n{turn_user_text}");
     }
@@ -3757,7 +4054,8 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                 model,
             } => {
                 let host = AppTutorHost::for_profile(Arc::clone(&bg_state), profile)
-                    .for_model(model.clone(), thinking_enabled);
+                    .for_model(model.clone(), thinking_enabled)
+                    .with_sources(source_refs);
                 let client_cfg = InklingClientConfig::new(base_url, api_key, model)
                     .with_affinity_key(format!("didactum-{bg_conv_id}"))
                     .with_thinking(thinking_enabled);
@@ -3786,7 +4084,8 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                     CliProvider::Claude => format!("claude:{model}"),
                 };
                 let host = AppTutorHost::for_profile(Arc::clone(&bg_state), profile)
-                    .for_model(host_model, effort != "low");
+                    .for_model(host_model, effort != "low")
+                    .with_sources(source_refs);
                 let cancel_for_cli = cancel.clone();
                 let telemetry_state = Arc::clone(&bg_state);
                 tutor::run_external_turn_multimodal(
