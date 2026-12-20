@@ -260,6 +260,7 @@ pub async fn dispatch_command(
         "open_privacy_settings" => cmd_open_privacy_settings(state, &args),
 
         "telemetry_record_explainer" => cmd_telemetry_record_explainer(state, &args),
+        "telemetry_record_study" => cmd_telemetry_record_study(state, &args),
         "telemetry_report_frontend_error" => cmd_telemetry_report_frontend_error(state, &args),
 
         unknown => Err(ApiError::not_found(format!("unknown command '{unknown}'"))),
@@ -1664,6 +1665,19 @@ fn cmd_telemetry_record_explainer(state: &Arc<AppState>, args: &Value) -> Result
         .telemetry
         .record_explainer(kind, render_ms, fault, opt_str(args, "locale"), None);
     Ok(json!({ "ok": true }))
+}
+
+/// Count one completed study session into the lossless daily counter ledger.
+fn cmd_telemetry_record_study(state: &Arc<AppState>, args: &Value) -> Result<Value, ApiError> {
+    let session_kind = req_str(args, "sessionKind")?;
+    if !crate::telemetry::STUDY_SESSION_KINDS.contains(&session_kind) {
+        return Err(ApiError::bad_request(
+            "sessionKind must be one of 'review_round', 'quiz', 'practice_exam', 'teach_back'",
+        ));
+    }
+    let session_id = opt_str(args, "sessionId");
+    let recorded = state.telemetry.record_study(session_kind, session_id);
+    Ok(json!({ "recorded": recorded }))
 }
 
 /// A JavaScript error from the app window. Everything is scrubbed and capped on this side, and

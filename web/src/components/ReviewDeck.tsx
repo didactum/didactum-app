@@ -123,6 +123,15 @@ interface ExamRound {
 
 const NEW_EXAM: ExamRound = { questions: null, at: 0, picks: {}, result: null, error: null };
 
+const newStudySessionId = () =>
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `${Date.now().toString(16)}-${Math.random().toString(16).slice(2, 10)}`;
+
+const recordStudySession = (sessionKind: 'review_round' | 'quiz' | 'practice_exam' | 'teach_back', sessionId: string) => {
+  void Promise.resolve(call('telemetry_record_study', { sessionKind, sessionId })).catch(() => {});
+};
+
 interface TrapRound {
   questions: TrapQuestion[];
   at: number;
@@ -237,9 +246,17 @@ export function useReviewSession(scope: ReviewScope, enabled = true, persist = f
   /** Typed or Teach-Back recall for one card; kept here so a trip to the lesson does not wipe it. */
   const [draft, setDraft] = useState<{ id: string; text: string; mode?: 'type' | 'teach' } | null>(null);
   const [teachBackRound, setTeachBackRound] = useState<TeachBackRound | null>(null);
+  const roundSessionIdRef = useRef<string>(newStudySessionId());
+  const roundReportedRef = useRef<boolean>(false);
+  const examSessionIdRef = useRef<string>(newStudySessionId());
+  const examReportedRef = useRef<boolean>(false);
+  const trapSessionIdRef = useRef<string>(newStudySessionId());
+  const trapReportedRef = useRef<boolean>(false);
 
   useEffect(() => {
     let stale = false;
+    roundSessionIdRef.current = newStudySessionId();
+    roundReportedRef.current = false;
     setError(null);
     setQueue(null);
     setDone(0);
@@ -309,6 +326,8 @@ export function useReviewSession(scope: ReviewScope, enabled = true, persist = f
     if (!enabled || !scope.exam) return;
     let stale = false;
     const { subjectSlug, topicId, explainerId } = scope;
+    examSessionIdRef.current = newStudySessionId();
+    examReportedRef.current = false;
     setExam(NEW_EXAM);
     call<ExamQuestion[]>('forge_subject_exam', { subjectSlug, topicId, explainerId, count: 12, seed: Date.now() }).then(
       (questions) => !stale && setExam({ ...NEW_EXAM, questions }),
@@ -345,6 +364,7 @@ export function useReviewSession(scope: ReviewScope, enabled = true, persist = f
     history, setHistory, flipped, setFlipped, hinted, setHinted, next, setNext, error, attempt, setAttempt,
     practice, setPractice, wantPractice, setWantPractice, trap, setTrap, wantTrap, setWantTrap, exam, setExam,
     draft, setDraft, teachBackRound, setTeachBackRound,
+    roundSessionIdRef, roundReportedRef, examSessionIdRef, examReportedRef, trapSessionIdRef, trapReportedRef,
   };
 }
 
@@ -418,6 +438,7 @@ export function ReviewDeck(props: {
     history, setHistory, flipped, setFlipped, hinted, setHinted, next, setNext, error, attempt, setAttempt,
     practice, setPractice, wantPractice, setWantPractice, trap, setTrap, wantTrap, setWantTrap, exam, setExam,
     draft, setDraft, teachBackRound, setTeachBackRound,
+    roundSessionIdRef, roundReportedRef, examSessionIdRef, examReportedRef, trapSessionIdRef, trapReportedRef,
   } = props.session ?? own;
   const [saving, setSaving] = useState(false);
   const [offer, setOffer] = useState<Flashcard[]>([]);
@@ -568,9 +589,27 @@ export function ReviewDeck(props: {
   }, [teachBackRound, props.revision, props.lastMastery]);
 
   const startTraps = (direct: boolean) => {
+    trapSessionIdRef.current = newStudySessionId();
+    trapReportedRef.current = false;
     setTrap({ questions: traps, at: 0, picked: null, cleared: 0, direct });
     root.current?.focus();
   };
+
+  useEffect(() => {
+    if (queue !== null && queue.length === 0 && done > 0 && !trap && !exam && !roundReportedRef.current) {
+      roundReportedRef.current = true;
+      if (!roundSessionIdRef.current) roundSessionIdRef.current = newStudySessionId();
+      recordStudySession('review_round', roundSessionIdRef.current);
+    }
+  }, [queue, done, trap, exam]);
+
+  useEffect(() => {
+    if (trap && trap.questions.length > 0 && trap.at >= trap.questions.length && !trapReportedRef.current) {
+      trapReportedRef.current = true;
+      if (!trapSessionIdRef.current) trapSessionIdRef.current = newStudySessionId();
+      recordStudySession('quiz', trapSessionIdRef.current);
+    }
+  }, [trap]);
   // Asked for from outside: a finished round is replaced, a running one is kept.
   useEffect(() => {
     if (!wantTrap) return;
@@ -641,6 +680,11 @@ export function ReviewDeck(props: {
         answers: paper.map((q) => ({ id: q.id, choice: exam!.picks[q.id] ?? '' })),
       });
       setExam((e) => e && { ...e, result });
+      if (!examReportedRef.current) {
+        examReportedRef.current = true;
+        if (!examSessionIdRef.current) examSessionIdRef.current = newStudySessionId();
+        recordStudySession('practice_exam', examSessionIdRef.current);
+      }
       props.onRated();
       root.current?.focus();
     } catch (reason) {
@@ -721,6 +765,7 @@ export function ReviewDeck(props: {
       status: 'active',
     });
     setDraft(null);
+    recordStudySession('teach_back', newStudySessionId());
     props.onAskTutor(card, `/teach-back ${t('teachBack.cardPrompt', { front: card.front, explanation: clean })}`);
   };
   const lastUndo = history[history.length - 1];
@@ -836,6 +881,8 @@ export function ReviewDeck(props: {
   };
 
   const restart = (cards: Flashcard[]) => {
+    roundSessionIdRef.current = newStudySessionId();
+    roundReportedRef.current = false;
     setQueue(cards);
     setDone(0);
     setLapses(0);

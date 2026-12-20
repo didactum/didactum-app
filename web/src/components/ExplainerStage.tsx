@@ -161,6 +161,15 @@ function primaryJump(detail: ExplainerDetail): ExplainerLink | undefined {
 }
 
 const SANDBOX = 'allow-scripts allow-forms allow-modals allow-downloads';
+
+const newStudySessionId = () =>
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `${Date.now().toString(16)}-${Math.random().toString(16).slice(2, 10)}`;
+
+const recordStudySession = (sessionKind: 'quiz' | 'teach_back', sessionId: string) => {
+  void Promise.resolve(call('telemetry_record_study', { sessionKind, sessionId })).catch(() => {});
+};
 export const ZOOM_STEPS = [0.75, 0.85, 1, 1.15, 1.3, 1.5] as const;
 export const DEFAULT_ZOOM_IDX = 2;
 
@@ -577,6 +586,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
           setQuizOutcome(parseQuizOutcome(payload));
           setQuizNonce((n) => n + 1);
           latest.current.onLibraryChanged();
+          recordStudySession('quiz', newStudySessionId());
         } else if (name === 'flashcard_rate') {
           latest.current.onLibraryChanged();
         }
@@ -790,6 +800,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
     setTeachBackOpen(false);
     setTeachBackText('');
     setTeachBackConcepts([]);
+    recordStudySession('teach_back', newStudySessionId());
     props.onRepair(`/teach-back ${promptBody}`, detail, '');
   };
 
