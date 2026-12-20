@@ -429,6 +429,8 @@ pub fn build_seatbelt_profile(binary_path: &Path, canonical_binary: &Path) -> St
             timezone_read: false,
             extra_reads: "  (subpath (string-append (param \"HOME\") \"/.gemini/antigravity-cli\"))\n  (subpath (string-append (param \"HOME\") \"/.gemini/config/projects\"))\n",
             extra_writes: "  (subpath (string-append (param \"HOME\") \"/.gemini/antigravity-cli\"))\n  (subpath (string-append (param \"HOME\") \"/.gemini/config/projects\"))\n",
+            extra_execs: "",
+            extra_net_outbound: "",
             protect_block: ";; Protect agy history, settings, binaries, and builtins from tampering or exfiltration
 (deny file-read-data file-write*
   (literal (string-append (param \"HOME\") \"/.gemini/antigravity-cli/history.jsonl\")))
@@ -829,6 +831,7 @@ impl CliEngine for AgyEngine {
                 cellar_param: "AGY_CELLAR",
                 legacy_no_seatbelt_env: ENV_NO_SEATBELT,
                 bin_override_env: ENV_AGY_BIN,
+                extra_params: Vec::new(),
             },
             env_allowlist: AGY_ENV_ALLOWLIST,
             override_env: Vec::new(),

@@ -26,14 +26,20 @@ This file is the quick-reference map for AI coding agents and contributors worki
 
 ## Repository Architecture
 
-- `crates/protocol/`: Shared API types, `ExplainerKind`, `LinkRelation`, brand constants, and the strict offline CSP.
+- `crates/protocol/`: Shared API types, `ExplainerKind`, `LinkRelation`, brand constants, local control-plane IPC contract (`control.rs`), and the strict offline CSP.
 - `crates/content/`: Content-addressed local blob store and loopback HTTP content server with Study Kit bootstrap injection.
-- `crates/db/`: SQLite knowledge base, FTS5 full-text search, SM-2 spaced repetition scheduler, syllabus manager, concept prerequisite graph, and single-file HTML export.
+- `crates/db/`: SQLite knowledge base, FTS5 full-text search, SM-2 spaced repetition scheduler, syllabus manager, concept prerequisite graph, canonical spoiler-stripping boundary (`spoilers.rs`), and single-file HTML export.
 - `crates/omlx/`: Apple Silicon hardware probe, benchmarked local model catalog (Gemma 4, Qwen, Inkling), oMLX installer, lifecycle supervisor, and model downloader/swapper.
-- `crates/tutor/`: Native macOS ingestion (PDFKit, Apple Vision ANE OCR, ImageIO HEIC/PNG/JPEG normalization, DOCX), OpenAI-compatible SSE streaming client (`client.rs`), tutor tool schemas/executors (`tools.rs`), HTML sanitizer (`sanitizer.rs`), and layered skills (`skills.rs`).
+- `crates/stage/`: Living Sheet / Stage DSL compiler, incremental `argstream` parser, layout engine, and registered `@form` packs.
+- `crates/truth/`: Pure-Rust Truth Kernel (CAS equivalence & math lie verification, numeric reactive evaluator, SI dimensional analysis, chemistry stoichiometry & SMILES verifier, physics conservation).
+- `crates/sheet-log/`: Event-sourced Living Sheet delta log, spatial island memory, distilled Tier-2 behavioral signals, and open KC graph.
+- `crates/dsp/`: Pure-Rust DSP acoustics synthesizer (`fundsp`), Tidal mini-notation parser, and word-anchored master clock.
+- `crates/render/`: Pure-Rust multi-sensory renderer (LaTeX math, chemistry depictions, diagrams, ink, music notation, WGSL shader validation, and `resvg` visual QA + SIL OFL 1.1 notices).
+- `crates/didactum-mcp/`: Unified pure-Rust `rmcp` MCP server (`didactum-mcp` binary: stdio + Streamable HTTP, T5 `express`/`find`/`look`/`read`/`record` surface, default-on `resvg` eyes, macOS `LOCAL_PEERTOKEN` `control.sock` auth).
+- `crates/tutor/`: Native macOS ingestion (PDFKit, Apple Vision ANE OCR, ImageIO HEIC/PNG/JPEG normalization, DOCX), OpenAI-compatible SSE streaming client (`client.rs`), Tier 0/1/2 KV prompt layout (`prompt.rs`), cognitive-ordered tool schemas (`tools.rs`), Truth Kernel Stage gate (`engine.rs`), HTML sanitizer (`sanitizer.rs`), and layered skills (`skills.rs`).
 - `crates/airplay-bridge/`: Standalone excluded Cargo workspace housing the AirPlay screen-mirroring sidecar (H.264 AVCC-to-Annex-B bridge over Unix domain socket).
 - `runtime/`: Sandboxed Study Kit JS/CSS (`didactum-deck`, quizzes, flashcards, plots, offline KaTeX). Total gzipped size must stay `<= 22,250 B`.
-- `src-tauri/`: Tauri v2 shell (`lib.rs`), command dispatcher (`commands.rs`), dual-stack LAN Cast receiver (`cast.rs`), Mac-to-Mac Cast sender (`cast_sender.rs`), Teacher Sight (`cast_sight.rs`), VideoToolbox H.264 decoder (`native/macos_video.m`, `video_decode.rs`), Kiosk Mode (`kiosk.rs`), live hot-updater (`updater.rs`), headless test server (`headless.rs`), and stdio MCP server (`bin/didactum_mcp.rs`).
+- `src-tauri/`: Tauri v2 shell (`lib.rs`), command dispatcher (`commands.rs`), zero-config `control.sock` + loopback MCP server (`mcp_control.rs`), contained Claude/agy CLI runners (`claude_cli.rs`, `agy.rs`, `cli_sandbox.rs`), native macOS haptics & AVFoundation MP4 export (`native/macos_haptics.m`, `native/macos_video_export.m`), dual-stack LAN Cast receiver (`cast.rs`), Mac-to-Mac Cast sender (`cast_sender.rs`), Teacher Sight (`cast_sight.rs`), VideoToolbox H.264 decoder (`native/macos_video.m`, `video_decode.rs`), Kiosk Mode (`kiosk.rs`), live hot-updater (`updater.rs`), and headless test server (`headless.rs`).
 - `web/`: Preact Study Studio UI (`src/app.tsx`, `src/components/`, `src/hooks/`, `src/styles/`, `src/i18n/`), plus Vitest test suite (`tests/`).
 
 ## Adding a New Local Inference Engine (Ollama, llama.cpp, LM Studio, vLLM)

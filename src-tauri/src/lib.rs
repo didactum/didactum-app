@@ -39,6 +39,7 @@ use tracing_subscriber::EnvFilter;
 use crate::state::{AppEvent, AppState, AppStateConfig, AppStateGate};
 
 type McpSlot = Arc<tokio::sync::Mutex<Option<mcp_control::McpControlServer>>>;
+type ControlSockSlot = Arc<tokio::sync::Mutex<Option<mcp_control::ControlSockServer>>>;
 
 /// Returns the enclosing `.app` bundle directory for `exe_path`, or `None` for non-bundle
 /// and Cargo dev/build paths (`target/debug/...`, `target/release/...`).
@@ -436,6 +437,7 @@ async fn finish_desktop_setup(
     app_handle: tauri::AppHandle,
     gate: AppStateGate,
     mcp_slot: McpSlot,
+    control_sock_slot: ControlSockSlot,
     shut_down: Arc<AtomicBool>,
 ) {
     let state = match AppState::init(AppStateConfig::from_env()).await {
@@ -501,6 +503,9 @@ async fn finish_desktop_setup(
                         tauri::async_runtime::spawn_blocking(move || {
                             dock.tick(&state);
                         });
+                    }
+                    if let AppEvent::StagePulse { kind, .. } = &ev {
+                        tutor_host::perform_stage_pulse_haptic(kind);
                     }
                     if let AppEvent::LanguageChanged(locale) = &ev {
                         let (handle, locale) = (bridge_handle.clone(), *locale);
@@ -611,8 +616,31 @@ async fn finish_desktop_setup(
         }
     }
 
+    // Zero-config local Unix-domain socket (`<data_dir>/control.sock`, `0700` dir, `0600` sock)
+    // active by default on desktop launch in `tutor:live` scope, peer-authenticated via
+    // macOS `LOCAL_PEERTOKEN` + `SecCodeCopyGuestWithAttributes` + `SecCodeCheckValidity`.
+    let sock_cfg = mcp_control::ControlSockConfig::default_tutor_live(&state.data_dir);
+    match mcp_control::ControlSockServer::spawn(
+        Arc::clone(&state),
+        sock_cfg,
+        Some(app_handle.clone()),
+    )
+    .await
+    {
+        Ok(sock_server) => {
+            if shut_down.load(Ordering::SeqCst) {
+                sock_server.shutdown().await;
+            } else {
+                *control_sock_slot.lock().await = Some(sock_server);
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "could not start default control.sock listener");
+        }
+    }
+
     // Optional loopback MCP control server — strictly opt-in via DIDACTUM_MCP=1 or
-    // DIDACTUM_CONTROL_PORT. Never enabled in normal user launches.
+    // DIDACTUM_CONTROL_PORT. Kept for backwards compatibility with scripts and tests.
     if let Some(mcp_cfg) =
         mcp_control::McpControlConfig::from_env(mcp_control::ControlMode::Desktop)
     {
@@ -639,6 +667,11 @@ async fn finish_desktop_setup(
 
 fn shutdown_desktop_runtime(app_handle: &tauri::AppHandle) {
     tauri::async_runtime::block_on(async {
+        if let Some(sock_slot) = app_handle.try_state::<ControlSockSlot>() {
+            if let Some(sock_server) = sock_slot.lock().await.take() {
+                sock_server.shutdown().await;
+            }
+        }
         if let Some(mcp_slot) = app_handle.try_state::<McpSlot>() {
             if let Some(server) = mcp_slot.lock().await.take() {
                 server.shutdown().await;
@@ -698,8 +731,10 @@ pub fn run() {
         .setup(move |app| {
             let gate = AppStateGate::new();
             let mcp_slot: McpSlot = Arc::new(tokio::sync::Mutex::new(None));
+            let control_sock_slot: ControlSockSlot = Arc::new(tokio::sync::Mutex::new(None));
             app.manage(gate.clone());
             app.manage(Arc::clone(&mcp_slot));
+            app.manage(Arc::clone(&control_sock_slot));
 
             // Install the native menu bar immediately; relabeled once the learner profile loads.
             menu::install(app.handle(), protocol::locale::LOCALES[0])?;
@@ -735,7 +770,8 @@ pub fn run() {
             let app_handle = app.handle().clone();
             let shut_down = Arc::clone(&shut_down_for_setup);
             tauri::async_runtime::spawn(async move {
-                finish_desktop_setup(app_handle, gate, mcp_slot, shut_down).await;
+                finish_desktop_setup(app_handle, gate, mcp_slot, control_sock_slot, shut_down)
+                    .await;
             });
 
             Ok(())

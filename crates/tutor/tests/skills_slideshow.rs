@@ -112,12 +112,14 @@ fn skill_guidance_never_disturbs_the_cached_static_prefix() {
     assert_eq!(cached, DIDACTUM_STATIC_SYSTEM_PROMPT);
     assert!(cached.contains("PLAYBOOKS (load_skill") && cached.contains("- slideshow:") && cached.contains("load_skill"));
 
-    // Playbooks are delivered on demand via load_skill tool results, so the system prompt stays
-    // strictly byte-identical across turns and never invalidates oMLX KV prefix caching.
+    // Playbooks are delivered on demand via load_skill tool results, and mutable learner state
+    // rides in Tier 2 on the user message, so Tier 0 `system` stays strictly byte-identical.
     for message in ["hello", "Build a slideshow on Kepler", "quiz me", "turn these slides into a lesson"] {
         let prompt = build_system_prompt_for_turn(&outline, None, Some(&profile), message);
-        assert_eq!(prompt, base, "{message}: system prompt must stay byte-identical across turns");
+        assert_eq!(prompt, DIDACTUM_STATIC_SYSTEM_PROMPT, "{message}: Tier-0 system prompt must stay byte-identical across turns");
         assert!(!prompt.contains("[ACTIVE SKILL:"), "{message}: no auto-attached guide bloat");
+        assert!(!prompt.contains("\n[LEARNER PROFILE]\n"), "{message}: mutable learner state block must not sit in Tier-0 system");
+        assert!(!prompt.contains("## Current Library Context"), "{message}: mutable library context must not sit in Tier-0 system");
     }
 }
 

@@ -19,7 +19,10 @@ use crate::client::{
 };
 use crate::error::TutorError;
 use crate::media::{AttachmentKind, ProcessedAttachment};
-use crate::prompt::{build_system_prompt_for_turn_with_registry, push_explainer_outline_line};
+use crate::prompt::{
+    build_system_prompt_for_turn_with_registry, build_tier2_context_tail,
+    push_explainer_outline_line,
+};
 use crate::tools::{
     execute_load_skill_with_registry, parse_create_explainer_args_tallied, parse_create_flashcards_args,
     parse_create_quiz_args, parse_create_slideshow_args_tallied, parse_get_explainer_args,
@@ -203,6 +206,14 @@ impl TutorEngine {
             None => None,
         };
         let active_prior_stage = prior_stage_from_read(active_explainer_read.as_ref());
+        let recent_forms = extract_recent_forms(active_prior_stage.as_ref(), &req.history);
+        let tier2_tail = build_tier2_context_tail(
+            &outline,
+            req.active_explainer.as_ref(),
+            profile.as_ref(),
+            &recent_forms,
+        );
+        append_text(&mut user_message, &tier2_tail);
         let guard_ctx = AnswerGuardContext::extract(
             &req.user_text,
             &req.history,
@@ -240,6 +251,7 @@ impl TutorEngine {
         let mut updated_explainer_ids = Vec::new();
         let mut emitted_stage_ops = false;
         let mut continued_after_length = false;
+        let mut retried_stage_truth = false;
         let mut client = self.client.clone();
         let mut retried_empty = false;
         let mut turns_used = 0;
@@ -415,14 +427,31 @@ impl TutorEngine {
                 endpoint_base_url = base_url;
             };
 
-            // Persist streamed `<stage>` ops (even on mid-block cancel if ops were already emitted)
-            // inside a single `explainers/<id>/v<n>/index.html` with zero sidecar files.
+            // Pre-flight Class-B Truth Kernel gate on streamed `<stage>` block: reject broken
+            // math lies, molecular formulas, unbalanced equations, or mismatched SI units with
+            // line-numbered repair guidance instead of persisting them to the learner's sheet.
+            let mut stage_truth_repair: Option<String> = None;
             if let Some(capture) = stage_capture {
-                emitted_stage_ops = true;
-                if let Some(saved_id) =
-                    persist_stage_capture(host, event_tx, &conv_id, capture, locale.code).await
-                {
-                    updated_explainer_ids.push(saved_id);
+                if !capture.truth_errors.is_empty() {
+                    let details = capture
+                        .truth_errors
+                        .iter()
+                        .map(|f| f.message.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    warn!(
+                        conversation_id = %conv_id,
+                        errors = capture.truth_errors.len(),
+                        "Stage block failed Class-B truth verification; withholding persistence"
+                    );
+                    stage_truth_repair = Some(details);
+                } else {
+                    emitted_stage_ops = true;
+                    if let Some(saved_id) =
+                        persist_stage_capture(host, event_tx, &conv_id, capture, locale.code).await
+                    {
+                        updated_explainer_ids.push(saved_id);
+                    }
                 }
             }
 
@@ -522,6 +551,16 @@ impl TutorEngine {
             }
 
             if resp.tool_calls.is_empty() {
+                if let Some(repair_errors) = stage_truth_repair {
+                    if !retried_stage_truth && turn + 1 < self.max_turns {
+                        retried_stage_truth = true;
+                        messages.push(ChatCompletionMessage::assistant(turn_content, Vec::new()));
+                        messages.push(ChatCompletionMessage::user_text(format!(
+                            "Your <stage> script failed Truth Kernel Class-B verification and was NOT shown to the learner:\n{repair_errors}\n\nFix the cited line(s) and emit a corrected <stage> block."
+                        )));
+                        continue;
+                    }
+                }
                 if truncated {
                     accumulated_text.push_str(TRUNCATED_NOTE);
                     if !guard_ctx.is_active() {
@@ -2269,6 +2308,239 @@ pub(crate) struct StageCapture {
     pub edit_target: Option<String>,
     pub session: stage::Session,
     pub seeded_from_prior: bool,
+    pub truth_errors: Vec<stage::Finding>,
+}
+
+/// Extracts recent `@form` identifiers from the active prior stage and recent history so Tier 2
+/// can nudge the tutor to vary forms across boards.
+fn extract_recent_forms(
+    active_prior_stage: Option<&(String, String, String)>,
+    history: &[ChatMessage],
+) -> Vec<String> {
+    let mut forms = Vec::new();
+    let mut push_from_text = |text: &str| {
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix('@') {
+                let tok = rest.split_whitespace().next().unwrap_or("");
+                if !tok.is_empty()
+                    && !tok.eq_ignore_ascii_case("end")
+                    && !tok.eq_ignore_ascii_case("form")
+                    && stage::registry().get(tok).is_some()
+                    && !forms.iter().any(|f: &String| f == tok)
+                {
+                    forms.push(tok.to_string());
+                }
+            }
+        }
+    };
+    if let Some((_, _, src)) = active_prior_stage {
+        push_from_text(src);
+    }
+    for msg in history.iter().rev().take(6) {
+        if msg.role == "assistant" {
+            push_from_text(&msg.content);
+        }
+    }
+    forms.truncate(6);
+    forms
+}
+
+/// Normalizes simple LaTeX math notation inside a quoted `write`/`step` line so `truth::cas`
+/// can algebraically verify Stage derivations like `write s2 "$a^2 = ab$"`.
+fn normalize_stage_math_line(raw: &str, single_vars: &std::collections::BTreeSet<char>) -> String {
+    let mut s = raw
+        .replace('$', "")
+        .replace("\\cdot", "*")
+        .replace("\\times", "*");
+    if single_vars.len() >= 2 {
+        if let Some(q1) = s.find('"') {
+            if let Some(rel_q2) = s[q1 + 1..].find('"') {
+                let q2 = q1 + 1 + rel_q2;
+                let expr = &s[q1 + 1..q2];
+                let mut expanded = String::with_capacity(expr.len() + 4);
+                let chars: Vec<char> = expr.chars().collect();
+                let mut i = 0;
+                while i < chars.len() {
+                    if chars[i].is_ascii_alphabetic() {
+                        let start = i;
+                        while i < chars.len() && chars[i].is_ascii_alphabetic() {
+                            i += 1;
+                        }
+                        let word: String = chars[start..i].iter().collect();
+                        let next_is_call = chars.get(i) == Some(&'(');
+                        let is_builtin = matches!(
+                            word.as_str(),
+                            "sin" | "cos" | "tan" | "log" | "ln" | "exp" | "abs" | "sqrt" | "pi"
+                        );
+                        if !next_is_call
+                            && !is_builtin
+                            && word.len() >= 2
+                            && word.chars().all(|c| single_vars.contains(&c))
+                        {
+                            for (idx, c) in word.chars().enumerate() {
+                                if idx > 0 {
+                                    expanded.push('*');
+                                }
+                                expanded.push(c);
+                            }
+                        } else {
+                            expanded.push_str(&word);
+                        }
+                    } else {
+                        expanded.push(chars[i]);
+                        i += 1;
+                    }
+                }
+                s = format!("{}\"{expanded}\"{}", &s[..q1], &s[q2 + 1..]);
+            }
+        }
+    }
+    s
+}
+
+fn collect_single_letter_vars(raw: &str, out: &mut std::collections::BTreeSet<char>) {
+    if let Some(q1) = raw.find('"') {
+        if let Some(rel_q2) = raw[q1 + 1..].find('"') {
+            let expr = raw[q1 + 1..q1 + 1 + rel_q2].replace('$', "");
+            let chars: Vec<char> = expr.chars().collect();
+            let mut i = 0;
+            while i < chars.len() {
+                if chars[i].is_ascii_alphabetic() {
+                    let start = i;
+                    while i < chars.len() && chars[i].is_ascii_alphabetic() {
+                        i += 1;
+                    }
+                    if i - start == 1 {
+                        out.insert(chars[start]);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Pre-flight Class-B Truth Kernel verification for Stage/Sheet scripts (`crates/truth`).
+///
+/// Validates:
+/// - `mark <id> lie` math proof chains (`truth::verify_math_lie` via `verify_batch`)
+/// - Molecular formula vs SMILES / element validity (`truth::verify_formula_match`, `truth::is_valid_element`)
+/// - Chemical reaction stoichiometry (`truth::verify_equation_balance`)
+/// - SI unit dimensional consistency & conversions (`truth::verify_equation_units`)
+/// - Explicit `eq`/`assert`/`verify`/`conserve`/`bet` claims
+///
+/// Returns 1-indexed line-numbered repair errors before broken claims reach the learner.
+pub fn verify_stage_truth(source: &str) -> Vec<stage::Finding> {
+    let raw_lines: Vec<&str> = source.lines().collect();
+    let has_lie_directive = raw_lines.iter().any(|l| {
+        let t = l.trim();
+        t.starts_with("mark ") && t.split_whitespace().any(|w| w.eq_ignore_ascii_case("lie"))
+    });
+
+    let mut findings = Vec::new();
+    let mut normalized_lines: Vec<String> = Vec::with_capacity(raw_lines.len());
+    let mut active_form: Option<String> = None;
+    let mut single_vars = std::collections::BTreeSet::new();
+
+    for (idx, &raw) in raw_lines.iter().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw.trim();
+
+        if let Some(rest) = trimmed.strip_prefix('@') {
+            let tok = rest.split_whitespace().next().unwrap_or("");
+            if tok.eq_ignore_ascii_case("end") {
+                active_form = None;
+            } else if !tok.is_empty() && !tok.eq_ignore_ascii_case("board") {
+                active_form = Some(tok.to_ascii_lowercase());
+            }
+            normalized_lines.push(String::new());
+            continue;
+        }
+
+        if let Some(form) = active_form.as_deref() {
+            if form == "chem.molecule" {
+                let parts: Vec<&str> = trimmed.split_whitespace().collect();
+                if parts.first().is_some_and(|w| w.eq_ignore_ascii_case("atom")) && parts.len() >= 3
+                {
+                    let elem = parts[2];
+                    if !truth::is_valid_element(elem) {
+                        findings.push(stage::Finding {
+                            severity: stage::Severity::Error,
+                            line: line_no as u32,
+                            message: format!(
+                                "Line {line_no}: unknown chemical element `{elem}` in `@chem.molecule`. Repair: use a valid IUPAC element symbol."
+                            ),
+                        });
+                    }
+                    normalized_lines.push(String::new());
+                    continue;
+                }
+                let first_lower = parts
+                    .first()
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if matches!(first_lower.as_str(), "formula" | "mol" | "molecule" | "smiles") {
+                    normalized_lines.push(raw.to_string());
+                    continue;
+                }
+            }
+            normalized_lines.push(String::new());
+            continue;
+        }
+
+        if truth::classify_line(raw) != truth::TruthClass::ClassB {
+            normalized_lines.push(String::new());
+            continue;
+        }
+
+        let verb = trimmed
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let should_verify = match verb.as_str() {
+            "write" | "step" | "mark" => has_lie_directive,
+            "eq" | "assert" | "verify" | "check" | "chem" | "rxn" | "reaction" | "balance"
+            | "formula" | "mol" | "molecule" | "smiles" | "unit" | "units" | "dim" | "convert"
+            | "conserve" | "conservation" | "bet" | "compute" | "readout" | "steepest" => true,
+            _ => false,
+        };
+        if should_verify {
+            if matches!(verb.as_str(), "write" | "step") {
+                collect_single_letter_vars(raw, &mut single_vars);
+                normalized_lines.push(normalize_stage_math_line(raw, &single_vars));
+            } else {
+                normalized_lines.push(raw.to_string());
+            }
+        } else {
+            normalized_lines.push(String::new());
+        }
+    }
+
+    let refs: Vec<&str> = normalized_lines.iter().map(String::as_str).collect();
+    let report = truth::verify_batch(&refs);
+    for verdict in report.refutations {
+        if let truth::TruthVerdict::Refuted {
+            line,
+            reason,
+            expected,
+            got,
+            fix_hint,
+        } = verdict
+        {
+            findings.push(stage::Finding {
+                severity: stage::Severity::Error,
+                line: line as u32,
+                message: format!(
+                    "Line {line}: {reason} (expected {expected}, got {got}). Repair: {fix_hint}"
+                ),
+            });
+        }
+    }
+
+    findings
 }
 
 fn prior_stage_from_read(
@@ -2636,10 +2908,16 @@ impl ExternalActionFilter {
         let mut pieces = Vec::new();
         router.finish(&mut pieces);
         self.dispatch_pieces(pieces, &mut emit_text, &mut emit_stage);
+        let truth_errors = if self.stage_session.log().len() > self.stage_seeded_ops {
+            verify_stage_truth(self.stage_session.source())
+        } else {
+            Vec::new()
+        };
         let capture = (self.stage_session.log().len() > self.stage_seeded_ops).then_some(StageCapture {
             edit_target: self.edit_target,
             session: self.stage_session,
             seeded_from_prior: self.stage_seeded_from_prior,
+            truth_errors,
         });
         (self.visible, self.actions, capture)
     }
@@ -2700,10 +2978,16 @@ impl ExternalActionFilter {
                 _ => {}
             }
         }
+        let truth_errors = if self.stage_session.log().len() > self.stage_seeded_ops {
+            verify_stage_truth(self.stage_session.source())
+        } else {
+            Vec::new()
+        };
         (self.stage_session.log().len() > self.stage_seeded_ops).then_some(StageCapture {
             edit_target: self.edit_target,
             session: self.stage_session,
             seeded_from_prior: self.stage_seeded_from_prior,
+            truth_errors,
         })
     }
 }
@@ -2833,6 +3117,7 @@ fn normalize_external_tool_invocation(name: &str, args: Value) -> (String, Value
 
 fn build_external_prompt_parts(
     system_prompt: &str,
+    tier2_tail: &str,
     outline: &LibraryOutline,
     history: &[ChatMessage],
     user_text: &str,
@@ -2840,15 +3125,9 @@ fn build_external_prompt_parts(
 ) -> (String, String) {
     let mut system_out = String::with_capacity(system_prompt.len() + 1024);
     system_out.push_str(system_prompt);
-    if outline.recent_explainers.len() > 12 {
-        system_out.push_str("\n- Additional library items (for direct organize_library actions):\n");
-        for item in outline.recent_explainers.iter().skip(12) {
-            push_explainer_outline_line(&mut system_out, item);
-        }
-    }
     system_out.push_str(EXTERNAL_EXPLAINER_PROTOCOL_NOTE);
 
-    let mut user_out = String::with_capacity(1024);
+    let mut user_out = String::with_capacity(1536);
 
     let history_items: Vec<&ChatMessage> = history
         .iter()
@@ -2904,6 +3183,16 @@ fn build_external_prompt_parts(
 
     user_out.push_str("\n\n## Current Learner Message\n");
     user_out.push_str(user_body.trim());
+    if !tier2_tail.trim().is_empty() {
+        user_out.push('\n');
+        user_out.push_str(tier2_tail);
+    }
+    if outline.recent_explainers.len() > 12 {
+        user_out.push_str("\n- Additional library items (for direct organize_library actions):\n");
+        for item in outline.recent_explainers.iter().skip(12) {
+            push_explainer_outline_line(&mut user_out, item);
+        }
+    }
     (system_out, user_out)
 }
 
@@ -3044,8 +3333,16 @@ where
             active_misconceptions: &outline.active_misconceptions,
         },
     );
+    let recent_forms = extract_recent_forms(active_prior_stage.as_ref(), &req.history);
+    let tier2_tail = build_tier2_context_tail(
+        &outline,
+        req.active_explainer.as_ref(),
+        profile.as_ref(),
+        &recent_forms,
+    );
     let (system_part, mut user_part) = build_external_prompt_parts(
         &system_prompt,
+        &tier2_tail,
         &outline,
         &req.history,
         &req.user_text,
@@ -3157,13 +3454,22 @@ where
 
     let mut all_tool_records = Vec::new();
     let mut updated_explainer_ids = Vec::new();
-    let emitted_stage_ops = stage_capture.is_some();
+    let mut emitted_stage_ops = false;
 
     if let Some(capture) = stage_capture {
-        if let Some(saved_id) =
-            persist_stage_capture(host, event_tx, &conv_id, capture, locale.code).await
-        {
-            updated_explainer_ids.push(saved_id);
+        if !capture.truth_errors.is_empty() {
+            warn!(
+                conversation_id = %conv_id,
+                errors = capture.truth_errors.len(),
+                "External <stage> block failed Class-B truth verification; withholding persistence"
+            );
+        } else {
+            emitted_stage_ops = true;
+            if let Some(saved_id) =
+                persist_stage_capture(host, event_tx, &conv_id, capture, locale.code).await
+            {
+                updated_explainer_ids.push(saved_id);
+            }
         }
     }
 
@@ -3358,7 +3664,24 @@ mod tests {
         assert_eq!(out.content, "Part one. Part two.");
         assert_eq!(out.turns_used, 2);
         assert!(bodies[1].contains("Continue exactly where you stopped"), "{}", bodies[1]);
-        assert!(bodies[0].contains("[LEARNER PROFILE]"), "profile reaches the system prompt");
+        assert!(bodies[0].contains("[LEARNER PROFILE]"), "profile reaches the Tier-2 user tail");
+        let parsed: Value = serde_json::from_str(&bodies[0]).unwrap();
+        let msgs = parsed["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(
+            msgs[0]["content"].as_str().unwrap(),
+            crate::prompt::DIDACTUM_STATIC_SYSTEM_PROMPT,
+            "Tier-0 system message must stay strictly byte-identical without mutable learner state"
+        );
+        assert!(
+            !msgs[0]["content"].as_str().unwrap().contains("\n[LEARNER PROFILE]\n"),
+            "Tier-0 system message must not embed the mutable learner profile block"
+        );
+        let user_msg = msgs.iter().rfind(|m| m["role"] == "user").unwrap();
+        assert!(
+            user_msg["content"].as_str().unwrap().contains("[LEARNER PROFILE]"),
+            "mutable learner profile must ride in Tier-2 user message tail"
+        );
 
         let (out, _) = run(vec![("Part one. ", "length"), ("Part two, still long", "length")]).await;
         assert!(out.content.starts_with("Part one. Part two, still long"));
@@ -3894,6 +4217,52 @@ mod tests {
             .is_none(),
             "quiz alongside a lesson must create a quiz, not overwrite the lesson"
         );
+    }
+
+    #[test]
+    fn stage_truth_preflight_catches_broken_lies_molecules_equations_and_units() {
+        // 1. Valid 2 = 1 divide-by-zero proof passes with zero errors.
+        let valid_proof = "\
+scene \"A proof that 2 = 1\"
+write s1 \"$a = b$\"
+write s2 \"$a^2 = ab$\" below s1
+write s3 \"$a^2 - b^2 = ab - b^2$\" below s2
+write s4 \"$(a+b)(a-b) = b(a-b)$\" below s3
+write s5 \"$a + b = b$\" below s4
+mark s5 lie why:\"Divides by a - b = 0.\"";
+        assert!(
+            verify_stage_truth(valid_proof).is_empty(),
+            "valid 2 = 1 lie proof must pass: {:?}",
+            verify_stage_truth(valid_proof)
+        );
+
+        // 2. Broken hunt_sqrt_lie (step 1 is ALREADY invalid, or marked lie isn't the real break).
+        let broken_lie = "\
+scene \"Broken sqrt proof\"
+write s1 \"1 = 2\"
+write s2 \"2 = 4\"
+mark s2 lie why:\"bad\"";
+        let lie_errs = verify_stage_truth(broken_lie);
+        assert!(!lie_errs.is_empty(), "broken lie proof must be refuted");
+        assert!(lie_errs[0].line >= 1);
+
+        // 3. Caffeine missing-methyl SMILES vs formula C8H10N4O2 (`verify_formula_match`).
+        let broken_mol = "scene \"Caffeine\"\nformula C8H10N4O2 CN1C=NC2=C1C(=O)N(C(=O)N2)C";
+        let mol_errs = verify_stage_truth(broken_mol);
+        assert!(!mol_errs.is_empty(), "mismatched caffeine SMILES must be refuted");
+        assert_eq!(mol_errs[0].line, 2);
+
+        // 4. Unbalanced chemical equation (`verify_equation_balance`).
+        let broken_rxn = "scene \"Water\"\nchem H2 + O2 -> H2O";
+        let rxn_errs = verify_stage_truth(broken_rxn);
+        assert!(!rxn_errs.is_empty(), "unbalanced H2 + O2 -> H2O must be refuted");
+        assert_eq!(rxn_errs[0].line, 2);
+
+        // 5. Mismatched SI unit equation (`verify_equation_units`).
+        let broken_unit = "scene \"Force\"\nunit 10 kg * 9.8 m/s = 98 N";
+        let unit_errs = verify_stage_truth(broken_unit);
+        assert!(!unit_errs.is_empty(), "kg*m/s != N must be refuted");
+        assert_eq!(unit_errs[0].line, 2);
     }
 
 }

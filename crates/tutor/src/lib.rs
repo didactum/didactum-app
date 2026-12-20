@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 pub mod answer_guard;
 pub mod client;
 pub mod docx;
@@ -18,17 +20,19 @@ pub use answer_guard::{
     ExplainerKeyContext, GuardCheckResult,
 };
 pub use client::{
-    canonicalize_json, http_status_of, to_canonical_json_string, AssistantToolCall, CancelToken,
-    ChatCompletionMessage, CompletionResponse, ContentPart, FunctionCall, ImageUrlPart,
-    InklingClient, InklingClientConfig, MessageContent, PromptTokensDetails, StreamDelta,
-    StreamTimeouts, StreamTiming, StreamUsage, ToolDefinition, ToolFunctionDef,
+    canonicalize_json, canonicalize_schema_preserving_properties, http_status_of,
+    to_canonical_json_string, AssistantToolCall, CancelToken, ChatCompletionMessage,
+    CompletionResponse, ContentPart, FunctionCall, ImageUrlPart, InklingClient,
+    InklingClientConfig, MessageContent, PromptTokensDetails, StreamDelta, StreamTimeouts,
+    StreamTiming, StreamUsage, ToolDefinition, ToolFunctionDef, AGENT_MIN_MAX_TOKENS,
 };
 pub use engine::{
     clear_text_only_endpoints, extract_external_images, is_image_rejection_http_400,
     is_known_text_only_endpoint, mark_text_only_endpoint, run_external_turn,
     run_external_turn_multimodal, run_external_turn_with_callbacks, run_external_turn_with_system,
-    strip_protocol_artifacts, ExplainerTagFilter, ExternalDelta, ExternalImage, ExternalTurnResult,
-    EndpointRecovery, RecoveryCause, TurnOutput, TurnRequest, TutorEngine,
+    strip_protocol_artifacts, verify_stage_truth, ExplainerTagFilter, ExternalDelta,
+    ExternalImage, ExternalTurnResult, EndpointRecovery, RecoveryCause, TurnOutput, TurnRequest,
+    TutorEngine,
 };
 pub use error::TutorError;
 pub use reply_json::{extract_json_object, strip_code_fence, strip_think_blocks};
@@ -45,7 +49,7 @@ pub use media::{
 };
 pub use prompt::{
     build_system_prompt, build_system_prompt_for_turn, build_system_prompt_for_turn_with_registry,
-    build_system_prompt_with_profile, DIDACTUM_STATIC_SYSTEM_PROMPT,
+    build_system_prompt_with_profile, build_tier2_context_tail, DIDACTUM_STATIC_SYSTEM_PROMPT,
 };
 pub use sanitizer::{
     normalize_and_validate_study_kit, replace_slide, sanitize_explainer_html, sanitize_fragment,

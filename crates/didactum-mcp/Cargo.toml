@@ -1,0 +1,45 @@
+[package]
+name = "didactum-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unified pure-Rust rmcp server for Didactum Living Sheet v1 (T5 no-aim, default-on resvg eyes, control.sock audit-token auth, full MCP primitives)"
+rust-version = "1.89"
+
+[lints]
+workspace = true
+
+[features]
+default = ["stdio", "http", "eyes"]
+stdio = ["rmcp/transport-io", "tokio/io-std"]
+http = [
+    "rmcp/transport-streamable-http-server",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:http",
+    "dep:http-body-util",
+]
+eyes = ["dep:resvg", "dep:tiny-skia"]
+
+[dependencies]
+protocol.workspace = true
+db.workspace = true
+stage.workspace = true
+truth.workspace = true
+render.workspace = true
+sheet-log.workspace = true
+rmcp = { version = "3.16", default-features = false, features = ["server"] }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+libc.workspace = true
+resvg = { version = "0.51", default-features = false, features = ["text", "system-fonts"], optional = true }
+tiny-skia = { version = "0.12", optional = true }
+hyper = { version = "1", features = ["http1", "server"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio", "service"], optional = true }
+http = { version = "1", optional = true }
+http-body-util = { version = "0.1", optional = true }
+
+[dev-dependencies]
+rmcp = { version = "3.16", default-features = false, features = ["server", "client", "transport-io"] }
+tokio.workspace = true

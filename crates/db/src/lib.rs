@@ -12,6 +12,7 @@ pub mod misconceptions;
 pub mod recall;
 pub mod search;
 pub mod sm2;
+pub mod spoilers;
 pub mod starters;
 pub mod syllabus;
 pub mod taxonomy;
@@ -48,6 +49,10 @@ pub use telemetry::{DailyCounterRow, TelemetryRow, TELEMETRY_QUEUE_CAP};
 pub use sm2::{
     compute_sm2, DueScope, FlashcardSnapshot, NewFlashcard, PreExamSprintItem,
     RecordStudySessionInput, Sm2Step, EASE_FLOOR, MAX_INTERVAL_DAYS, SECONDS_PER_DAY,
+};
+pub use spoilers::{
+    is_spoiler_key, is_unrevealed_spoiler_key, strip_flashcard_back,
+    strip_misconception_correction, strip_spoilers_value, SPOILER_KEYS, UNREVEALED_SPOILER_KEYS,
 };
 pub use starters::{FLAGSHIP_STARTER_SLUG, STARTER_REVISION_KEY, STARTER_SEEDED_KEY};
 pub use recall::retrievability;

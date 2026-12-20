@@ -40,6 +40,87 @@ pub const DEFAULT_CLAUDE_MODEL: &str = "sonnet";
 
 pub const ENV_CLAUDE_BIN: &str = "DIDACTUM_CLAUDE_BIN";
 pub const ENV_CLAUDE_NO_SEATBELT: &str = "DIDACTUM_CLAUDE_NO_SEATBELT";
+pub const ENV_MCP_BIN: &str = "DIDACTUM_MCP_BIN";
+
+/// Exact T5 Living Sheet MCP tools allowlisted for contained Claude Code turns.
+/// Any other tool (host `Bash`/`Read`/`Write`, `app_*`, `kiosk_*`, or third-party MCP) triggers
+/// an immediate Layer 2 kill.
+pub const CLAUDE_ALLOWED_MCP_TOOLS: &[&str] = &[
+    "mcp__didactum__express",
+    "mcp__didactum__find",
+    "mcp__didactum__look",
+    "mcp__didactum__read",
+    "mcp__didactum__record",
+];
+
+/// Returns `true` ONLY for the 5 allowlisted T5 Living Sheet MCP tools (`mcp__didactum__*`).
+pub fn is_allowed_claude_mcp_tool(tool_name: &str) -> bool {
+    CLAUDE_ALLOWED_MCP_TOOLS.contains(&tool_name)
+}
+
+/// Resolves the unified `didactum-mcp` binary sibling of the current executable (app bundle
+/// `Contents/MacOS/didactum-mcp` or Cargo `target/{debug,release}/didactum-mcp`), honoring an
+/// optional `DIDACTUM_MCP_BIN` override.
+pub fn resolve_didactum_mcp_binary() -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var(ENV_MCP_BIN) {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("off") {
+            return None;
+        }
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            return is_executable_file(&p).then(|| std::fs::canonicalize(&p).unwrap_or(p));
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let direct = dir.join("didactum-mcp");
+    if is_executable_file(&direct) {
+        return Some(std::fs::canonicalize(&direct).unwrap_or(direct));
+    }
+    // When running from `target/{debug,release}/deps/<test-bin>`, check parent `target/{debug,release}/`.
+    if dir.file_name().and_then(|n| n.to_str()) == Some("deps") {
+        if let Some(parent) = dir.parent() {
+            let dev_bin = parent.join("didactum-mcp");
+            if is_executable_file(&dev_bin) {
+                return Some(std::fs::canonicalize(&dev_bin).unwrap_or(dev_bin));
+            }
+        }
+    }
+    None
+}
+
+/// Writes an ephemeral per-turn MCP config JSON inside `work_dir` (`TempWorkDir`) pointing
+/// strictly to `didactum-mcp --stdio --scope tutor` (and `--socket <control.sock>` when present).
+pub fn write_ephemeral_mcp_config(
+    work_dir: &Path,
+    mcp_bin: &Path,
+    control_sock: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let mut mcp_args = vec![
+        "--stdio".to_string(),
+        "--scope".to_string(),
+        "tutor".to_string(),
+    ];
+    if let Some(sock) = control_sock {
+        mcp_args.push("--socket".to_string());
+        mcp_args.push(sock.display().to_string());
+    }
+    let cfg = serde_json::json!({
+        "mcpServers": {
+            "didactum": {
+                "command": mcp_bin.display().to_string(),
+                "args": mcp_args,
+            }
+        }
+    });
+    let cfg_path = work_dir.join(".didactum-mcp-config.json");
+    let bytes = serde_json::to_vec_pretty(&cfg)
+        .map_err(|e| format!("failed to serialize ephemeral MCP config: {e}"))?;
+    std::fs::write(&cfg_path, bytes)
+        .map_err(|e| format!("failed to write ephemeral MCP config: {e}"))?;
+    Ok(cfg_path)
+}
 
 pub const OFFLINE_FORBIDDEN_MSG: &str =
     "Strict Offline Mode blocks cloud models like Claude Code. Switch to local oMLX or turn off Strict Offline Mode.";
@@ -329,6 +410,38 @@ pub async fn discover_claude_cli() -> ClaudeCliStatus {
 /// `$HOME/.claude/history.jsonl` and permits only what Claude Code needs to authenticate via
 /// Keychain and stream HTTPS responses from its per-call isolated scratch workspace.
 pub fn build_claude_seatbelt_profile(binary_path: &Path, canonical_binary: &Path) -> String {
+    build_claude_seatbelt_profile_with_mcp(binary_path, canonical_binary, false, false)
+}
+
+/// Layer 0 Seatbelt profile for `claude` with optional contained `didactum-mcp` (`MCP_BIN`)
+/// read/exec allowlist and strict literal `control.sock` (`CONTROL_SOCK`, `tutor:live` scope)
+/// outbound allowlist.
+pub fn build_claude_seatbelt_profile_with_mcp(
+    binary_path: &Path,
+    canonical_binary: &Path,
+    has_mcp_bin: bool,
+    has_control_sock: bool,
+) -> String {
+    let mut extra_reads = String::from(
+        "  (subpath (string-append (param \"HOME\") \"/.claude\"))\n  (literal (string-append (param \"HOME\") \"/.claude.json\"))\n",
+    );
+    if has_mcp_bin {
+        extra_reads.push_str("  (literal (param \"MCP_BIN\"))\n");
+    }
+    if has_control_sock {
+        extra_reads.push_str("  (literal (param \"CONTROL_SOCK\"))\n");
+    }
+    let extra_execs = if has_mcp_bin {
+        "  (literal (param \"MCP_BIN\"))\n"
+    } else {
+        ""
+    };
+    let extra_net_outbound = if has_control_sock {
+        "\n  (literal (param \"CONTROL_SOCK\"))"
+    } else {
+        ""
+    };
+
     cli_build_seatbelt_profile(
         binary_path,
         canonical_binary,
@@ -336,8 +449,10 @@ pub fn build_claude_seatbelt_profile(binary_path: &Path, canonical_binary: &Path
             binary_param: "CLAUDE",
             cellar_param: "CLAUDE_PKG",
             timezone_read: true,
-            extra_reads: "  (subpath (string-append (param \"HOME\") \"/.claude\"))\n  (literal (string-append (param \"HOME\") \"/.claude.json\"))\n",
+            extra_reads: &extra_reads,
             extra_writes: "",
+            extra_execs,
+            extra_net_outbound,
             protect_block: ";; Protect Claude projects and history from exfiltration or tampering
 (deny file-read-data file-write*
   (subpath (string-append (param \"HOME\") \"/.claude/projects\"))
@@ -407,9 +522,13 @@ pub fn parse_claude_ndjson_line(line: &str) -> Option<ClaudeStreamEvent> {
                         let tool_name = block
                             .get("name")
                             .and_then(Value::as_str)
-                            .unwrap_or("unknown")
-                            .to_string();
-                        return Some(ClaudeStreamEvent::ToolViolation { tool_name });
+                            .unwrap_or("unknown");
+                        if is_allowed_claude_mcp_tool(tool_name) {
+                            return Some(ClaudeStreamEvent::Ignored);
+                        }
+                        return Some(ClaudeStreamEvent::ToolViolation {
+                            tool_name: tool_name.to_string(),
+                        });
                     }
                     Some(ClaudeStreamEvent::Ignored)
                 }
@@ -448,9 +567,13 @@ pub fn parse_claude_ndjson_line(line: &str) -> Option<ClaudeStreamEvent> {
                         let tool_name = block
                             .get("name")
                             .and_then(Value::as_str)
-                            .unwrap_or("unknown")
-                            .to_string();
-                        return Some(ClaudeStreamEvent::ToolViolation { tool_name });
+                            .unwrap_or("unknown");
+                        if is_allowed_claude_mcp_tool(tool_name) {
+                            continue;
+                        }
+                        return Some(ClaudeStreamEvent::ToolViolation {
+                            tool_name: tool_name.to_string(),
+                        });
                     }
                 }
             }
@@ -511,6 +634,20 @@ pub fn build_claude_cli_args_for_input(
     system_prompt: &str,
     stream_json_input: bool,
 ) -> Vec<String> {
+    build_claude_cli_args_with_mcp(model, effort, system_prompt, stream_json_input, None)
+}
+
+/// Builds the locked-down Layer 1 arguments passed to `claude` with optional ephemeral
+/// `didactum-mcp` config JSON (strictly allowlisting ONLY the 5 T5 `mcp__didactum__*` tools
+/// with `--tools ""`, `--strict-mcp-config`, `--permission-prompts none`, and
+/// `--include-partial-messages`).
+pub fn build_claude_cli_args_with_mcp(
+    model: &str,
+    effort: &str,
+    system_prompt: &str,
+    stream_json_input: bool,
+    mcp_config_path: Option<&Path>,
+) -> Vec<String> {
     let clamped_effort = clamp_claude_effort(model, effort);
     let mut args = vec![
         "--print".to_string(),
@@ -532,6 +669,14 @@ pub fn build_claude_cli_args_for_input(
         "--system-prompt".to_string(),
         system_prompt.to_string(),
     ];
+    if let Some(cfg_path) = mcp_config_path {
+        args.push("--mcp-config".to_string());
+        args.push(cfg_path.display().to_string());
+        args.push("--allowedTools".to_string());
+        args.push(CLAUDE_ALLOWED_MCP_TOOLS.join(","));
+        args.push("--permission-prompts".to_string());
+        args.push("none".to_string());
+    }
     if stream_json_input {
         args.push("--input-format".to_string());
         args.push("stream-json".to_string());
@@ -613,23 +758,58 @@ impl CliEngine for ClaudeEngine {
             .filter(|s| !s.is_empty())
             .unwrap_or(DEFAULT_TUTOR_SYSTEM_PROMPT);
         let has_images = !self.images.is_empty();
-        let args = build_claude_cli_args_for_input(model, effort, system_prompt, has_images);
+        let mcp_bin = resolve_didactum_mcp_binary();
+        let control_sock = if mcp_bin.is_some() {
+            let sock = didactum_mcp::ipc::canonical_control_sock_path();
+            sock.exists()
+                .then(|| std::fs::canonicalize(&sock).unwrap_or(sock))
+        } else {
+            None
+        };
+        let mcp_cfg = match mcp_bin.as_deref() {
+            Some(bin) => Some(write_ephemeral_mcp_config(
+                work,
+                bin,
+                control_sock.as_deref(),
+            )?),
+            None => None,
+        };
+        let args = build_claude_cli_args_with_mcp(
+            model,
+            effort,
+            system_prompt,
+            has_images,
+            mcp_cfg.as_deref(),
+        );
         let prompt = std::mem::take(&mut self.prompt);
         let stdin_payload = if has_images {
             build_claude_stream_json_input(&prompt, &self.images)
         } else {
             prompt
         };
+        let mut extra_params = Vec::new();
+        if let Some(bin) = &mcp_bin {
+            extra_params.push(("MCP_BIN", bin.clone()));
+        }
+        if let Some(sock) = &control_sock {
+            extra_params.push(("CONTROL_SOCK", sock.clone()));
+        }
         Ok(CliLaunch {
             args,
             seatbelt: SeatbeltSpec {
                 profile_filename: ".didactum-claude-seatbelt.sb",
-                profile_body: build_claude_seatbelt_profile(&resolved.raw_path, &resolved.exec_path),
+                profile_body: build_claude_seatbelt_profile_with_mcp(
+                    &resolved.raw_path,
+                    &resolved.exec_path,
+                    mcp_bin.is_some(),
+                    control_sock.is_some(),
+                ),
                 binary_param: "CLAUDE",
                 real_binary_param: "CLAUDE_REAL",
                 cellar_param: "CLAUDE_PKG",
                 legacy_no_seatbelt_env: ENV_CLAUDE_NO_SEATBELT,
                 bin_override_env: ENV_CLAUDE_BIN,
+                extra_params,
             },
             env_allowlist: CLAUDE_ENV_ALLOWLIST,
             override_env: vec![
@@ -1051,5 +1231,88 @@ echo escaped > {}
         assert_eq!(blocks[1]["type"], "image");
         assert_eq!(blocks[1]["source"]["media_type"], "image/jpeg");
         assert_eq!(blocks[1]["source"]["data"], "AAAA");
+    }
+
+    #[test]
+    fn ephemeral_mcp_config_flags_seatbelt_and_t5_allowlist_enforce_containment() {
+        let tmp = TempWorkDir::create("claude-mcp").expect("tmp");
+        let mcp_bin = Path::new("/Applications/Didactum.app/Contents/MacOS/didactum-mcp");
+        let sock = tmp.path().join("control.sock");
+        let cfg_path = write_ephemeral_mcp_config(tmp.path(), mcp_bin, Some(&sock))
+            .expect("write ephemeral mcp config");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&cfg_path).expect("read cfg")).expect("json");
+        assert_eq!(
+            parsed["mcpServers"]["didactum"]["command"],
+            mcp_bin.display().to_string()
+        );
+        let mcp_args: Vec<&str> = parsed["mcpServers"]["didactum"]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            mcp_args,
+            vec!["--stdio", "--scope", "tutor", "--socket", sock.to_str().unwrap()]
+        );
+
+        // CLI args carry --mcp-config + --strict-mcp-config + --tools "" + --allowedTools + --permission-prompts none + --include-partial-messages.
+        let args = build_claude_cli_args_with_mcp("sonnet", "medium", "sys", false, Some(&cfg_path));
+        assert!(args.windows(2).any(|w| w == ["--mcp-config", cfg_path.to_str().unwrap()]));
+        assert!(args.contains(&"--strict-mcp-config".to_string()));
+        assert!(args.windows(2).any(|w| w == ["--tools", ""]));
+        assert!(args.windows(2).any(|w| {
+            w == [
+                "--allowedTools",
+                "mcp__didactum__express,mcp__didactum__find,mcp__didactum__look,mcp__didactum__read,mcp__didactum__record",
+            ]
+        }));
+        assert!(args.windows(2).any(|w| w == ["--permission-prompts", "none"]));
+        assert!(args.contains(&"--include-partial-messages".to_string()));
+
+        // Seatbelt profile allows MCP_BIN read/exec and CONTROL_SOCK literal only while keeping all denies.
+        let sb = build_claude_seatbelt_profile_with_mcp(
+            Path::new("/opt/homebrew/bin/claude"),
+            Path::new("/opt/homebrew/share/claude/versions/2.1.336"),
+            true,
+            true,
+        );
+        assert!(sb.contains("(literal (param \"MCP_BIN\"))"));
+        assert!(sb.contains("(literal (param \"CONTROL_SOCK\"))"));
+        assert!(sb.contains("(deny process-exec*)"));
+        assert!(sb.contains("(deny network*)"));
+        assert!(sb.contains("/.claude/projects"));
+
+        // Layer 2 parser allows ONLY the 5 T5 mcp__didactum__* tools and kills on everything else.
+        for allowed in CLAUDE_ALLOWED_MCP_TOOLS {
+            let line = format!(
+                r#"{{"type":"stream_event","event":{{"type":"content_block_start","index":1,"content_block":{{"type":"mcp_tool_use","id":"t1","name":"{allowed}","input":{{}}}}}}}}"#
+            );
+            assert_eq!(
+                parse_claude_ndjson_line(&line),
+                Some(ClaudeStreamEvent::Ignored),
+                "{allowed} must be allowlisted"
+            );
+        }
+        for forbidden in [
+            "Bash",
+            "Read",
+            "mcp__didactum__app_kiosk",
+            "mcp__didactum__didactum_command",
+            "mcp__didactum__app_settings",
+            "mcp__evil__exec",
+        ] {
+            let line = format!(
+                r#"{{"type":"stream_event","event":{{"type":"content_block_start","index":1,"content_block":{{"type":"tool_use","id":"t2","name":"{forbidden}","input":{{}}}}}}}}"#
+            );
+            assert_eq!(
+                parse_claude_ndjson_line(&line),
+                Some(ClaudeStreamEvent::ToolViolation {
+                    tool_name: forbidden.to_string(),
+                }),
+                "{forbidden} must trigger immediate Layer 2 ToolViolation"
+            );
+        }
     }
 }

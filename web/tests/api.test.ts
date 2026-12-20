@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import hotBootSource from '../public/hot-boot.js?raw';
-import { call, EVENTS, subscribeEvents } from '../src/api';
+import { call, EVENTS, exportSheetMp4, subscribeEvents } from '../src/api';
 
 const invoke = vi.hoisted(() => vi.fn(async () => 'from-tauri'));
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
@@ -65,6 +65,37 @@ describe('event bus lag', () => {
     const stop = subscribeEvents({ reconnected });
     listeners.get(EVENTS.resync)?.({ data: '{}' });
     expect(reconnected).toHaveBeenCalledTimes(1);
+    stop();
+    vi.unstubAllGlobals();
+  });
+
+  it('routes stagePulse events and calls export_sheet_mp4 cleanly', async () => {
+    const fetch = vi.fn(async () => new Response('{"path":"/tmp/sheet.mp4","ok":true}', { status: 200 }));
+    vi.stubGlobal('fetch', fetch);
+    await expect(exportSheetMp4({ sheetId: 'sheet-1', durationMs: 8000 })).resolves.toEqual({
+      path: '/tmp/sheet.mp4',
+      ok: true,
+    });
+    expect(fetch).toHaveBeenCalledWith('/api/cmd/export_sheet_mp4', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{"sheetId":"sheet-1","durationMs":8000}',
+    });
+
+    const listeners = new Map<string, (e: unknown) => void>();
+    class FakeSource {
+      onopen: (() => void) | null = null;
+      addEventListener(name: string, fn: (e: unknown) => void) {
+        listeners.set(name, fn);
+      }
+      close() {}
+    }
+    vi.stubGlobal('EventSource', FakeSource);
+    const stagePulse = vi.fn();
+    const stop = subscribeEvents({ stagePulse });
+    expect(EVENTS.stagePulse).toBe('didactum:stage-pulse');
+    listeners.get(EVENTS.stagePulse)?.({ data: '{"kind":"snap","intensity":0.8,"durationMs":120}' });
+    expect(stagePulse).toHaveBeenCalledWith({ kind: 'snap', intensity: 0.8, durationMs: 120 });
     stop();
     vi.unstubAllGlobals();
   });

@@ -98,6 +98,34 @@ export function toggleFacet(query: string, facet: string): string {
   return [...tokens.filter((t) => !t.startsWith(prefix)), facet].join(' ') + ' ';
 }
 
+export interface PaletteQuickAction {
+  id: string;
+  label: string;
+  meta: string;
+  icon: IconName;
+  keywords: string;
+  run: () => void;
+}
+
+/** Filters Cmd+K quick actions cleanly against plain query text (supports optional leading `>`). */
+export function matchQuickActions(
+  actions: readonly PaletteQuickAction[],
+  rawText: string,
+  hasFacets = false,
+): PaletteQuickAction[] {
+  if (actions.length === 0) return [];
+  const trimmed = rawText.trim();
+  const stripped = trimmed.startsWith('>') ? trimmed.slice(1).trim() : plainQuery(trimmed);
+  if (!stripped) {
+    return hasFacets ? [] : [...actions];
+  }
+  const terms = stripped.toLowerCase().split(/\s+/).filter(Boolean);
+  return actions.filter((action) => {
+    const haystack = `${action.label} ${action.meta} ${action.keywords}`.toLowerCase();
+    return terms.every((term) => haystack.includes(term));
+  });
+}
+
 export function SearchPalette(props: {
   subjects: Subject[];
   onClose: () => void;
@@ -105,6 +133,15 @@ export function SearchPalette(props: {
   /** Nothing matched: teach the plain words instead of stopping at a dead end. */
   onAsk: (query: string) => void;
   tutorName: string;
+  /** Optional Cmd+K Spotlight quick actions (zero extra modal or toolbar clutter). */
+  voiceListening?: boolean;
+  onToggleVoice?: () => void;
+  onOpenKcMap?: () => void;
+  onTeachBack?: () => void;
+  onExportMp4?: () => void;
+  onOpenEngines?: () => void;
+  onOpenProfile?: () => void;
+  onOpenKiosk?: () => void;
 }) {
   const [text, setText] = useState('');
   const [scope, setScope] = useState<SearchScope>('all');
@@ -118,6 +155,99 @@ export function SearchPalette(props: {
   const [facets, setFacets] = useState<string[]>([]);
   const query = [text.trim(), ...facets].filter(Boolean).join(' ');
   const askQuery = hits?.length === 0 ? plainQuery(text) : '';
+
+  const allActions: PaletteQuickAction[] = [];
+  if (props.onToggleVoice) {
+    allActions.push({
+      id: 'voice',
+      label: props.voiceListening ? t('chat.micStop') : t('chat.mic'),
+      meta: 'Voice',
+      icon: 'mic',
+      keywords: 'voice mic microphone dictate speak listen toggle',
+      run: props.onToggleVoice,
+    });
+  }
+  if (props.onOpenKcMap) {
+    allActions.push({
+      id: 'kc-map',
+      label: t('nav.graph'),
+      meta: 'KC Map',
+      icon: 'graph',
+      keywords: 'kc map concept graph zoom out knowledge overview',
+      run: props.onOpenKcMap,
+    });
+  }
+  if (props.onTeachBack) {
+    allActions.push({
+      id: 'teach-back',
+      label: t('teachBack.action'),
+      meta: 'Sheet',
+      icon: 'spark',
+      keywords: 'teach back explain memory sheet active recall',
+      run: props.onTeachBack,
+    });
+  }
+  if (props.onExportMp4) {
+    allActions.push({
+      id: 'export-mp4',
+      label: 'Export Sheet MP4',
+      meta: 'Video',
+      icon: 'download',
+      keywords: 'export sheet mp4 video render movie download',
+      run: props.onExportMp4,
+    });
+  }
+  if (props.onOpenEngines) {
+    allActions.push({
+      id: 'engines',
+      label: 'Settings & Engines',
+      meta: 'Settings',
+      icon: 'settings',
+      keywords: 'settings engines model setup local cloud preferences',
+      run: props.onOpenEngines,
+    });
+  }
+  if (props.onOpenProfile) {
+    allActions.push({
+      id: 'profile',
+      label: t('profile.title'),
+      meta: 'Profile',
+      icon: 'user',
+      keywords: 'profile learner preferences language',
+      run: props.onOpenProfile,
+    });
+  }
+  if (props.onOpenKiosk) {
+    allActions.push({
+      id: 'kiosk',
+      label: t('app.kioskShortcut'),
+      meta: 'Kiosk',
+      icon: 'lock',
+      keywords: 'kiosk lock exam mode educator',
+      run: props.onOpenKiosk,
+    });
+  }
+
+  const matchedActions = matchQuickActions(allActions, text, facets.length > 0);
+  const hitList = hits ?? [];
+
+  type PaletteRow =
+    | { kind: 'action'; domId: string; action: PaletteQuickAction }
+    | { kind: 'hit'; domId: string; hit: SearchHit }
+    | { kind: 'ask'; domId: string; query: string };
+
+  const rows: PaletteRow[] = [
+    ...matchedActions.map((action): PaletteRow => ({ kind: 'action', domId: `action-${action.id}`, action })),
+    ...hitList.map((hit, i): PaletteRow => ({ kind: 'hit', domId: `hit-${i}`, hit })),
+    ...(askQuery ? [{ kind: 'ask', domId: 'hit-ask', query: askQuery } as PaletteRow] : []),
+  ];
+
+  const activeIndex = rows.length > 0 ? Math.min(active, rows.length - 1) : -1;
+
+  const runAction = (action: PaletteQuickAction) => {
+    props.onClose();
+    action.run();
+  };
 
   useEffect(() => {
     const mine = ++sequence.current;
@@ -138,10 +268,14 @@ export function SearchPalette(props: {
     return () => clearTimeout(timer);
   }, [query, scope]);
 
+  useEffect(() => {
+    setActive(0);
+  }, [text]);
+
   useEffect(() => input.current?.focus(), []);
   useEffect(() => {
-    list.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
-  }, [active, hits]);
+    list.current?.querySelector('[aria-selected="true"]')?.scrollIntoView?.({ block: 'nearest' });
+  }, [activeIndex, hits, matchedActions.length]);
 
   const apply = (facet: string) => {
     setFacets((current) => tokenizeQuery(toggleFacet(current.join(' '), facet), true));
@@ -150,15 +284,17 @@ export function SearchPalette(props: {
   };
 
   const onKey = (event: KeyboardEvent) => {
-    const count = hits?.length ?? 0;
+    const count = rows.length;
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault();
       if (count) setActive((i) => (i + (event.key === 'ArrowDown' ? 1 : count - 1)) % count);
     } else if (event.key === 'Enter' && !event.isComposing) {
       event.preventDefault();
-      const hit = hits?.[active];
-      if (hit) props.onPick(hit);
-      else if (askQuery) props.onAsk(askQuery);
+      const row = activeIndex >= 0 ? rows[activeIndex] : undefined;
+      if (!row) return;
+      if (row.kind === 'action') runAction(row.action);
+      else if (row.kind === 'hit') props.onPick(row.hit);
+      else props.onAsk(row.query);
     } else if (event.key === 'Escape') {
       event.preventDefault();
       props.onClose();
@@ -175,7 +311,7 @@ export function SearchPalette(props: {
           role="combobox"
           aria-expanded="true"
           aria-controls="palette-results"
-          aria-activedescendant={hits?.length ? `hit-${active}` : askQuery ? 'hit-ask' : undefined}
+          aria-activedescendant={activeIndex >= 0 ? rows[activeIndex]?.domId : undefined}
           aria-label={t('search.placeholder')}
           placeholder={t('search.placeholder')}
           dir="auto"
@@ -232,41 +368,73 @@ export function SearchPalette(props: {
         )}
       </div>
       <ul class="results" id="palette-results" role="listbox" aria-label={t('search.results')} ref={list}>
-        {hits?.map((hit, i) => (
-          <li
-            key={`${hit.hitType}-${hit.id}`}
-            id={`hit-${i}`}
-            role="option"
-            aria-selected={i === active}
-            onMouseMove={() => setActive(i)}
-            onClick={() => props.onPick(hit)}
-          >
-            <Icon name={hit.kind && hit.hitType === 'explainer' ? hit.kind : HIT_ICON[hit.hitType]} />
-            <div>
-              <p class="hit-title ellipsis" dir="auto">{hit.title}</p>
-              {hit.snippet && (
-                <p class="hit-snippet" dir="auto">
-                  <Snippet text={hit.snippet} />
-                </p>
-              )}
-            </div>
-            <span class="hit-meta">
-              {[hit.subjectName, hit.topicName].filter(Boolean).join(' › ')}
-              {hit.masteryScore !== null && hit.masteryScore !== undefined ? ` · ${percent(hit.masteryScore)}%` : ''}
-            </span>
-          </li>
-        ))}
-        {askQuery && (
-          <li id="hit-ask" role="option" aria-selected="true" onClick={() => props.onAsk(askQuery)}>
-            <Icon name="spark" />
-            <div>
-              <p class="hit-title ellipsis" dir="auto">{t('search.ask', { tutor: props.tutorName, query: askQuery })}</p>
-            </div>
-          </li>
-        )}
+        {rows.map((row, idx) => {
+          if (row.kind === 'action') {
+            return (
+              <li
+                key={row.domId}
+                id={row.domId}
+                class="palette-action"
+                role="option"
+                data-action-id={row.action.id}
+                aria-selected={idx === activeIndex}
+                onMouseMove={() => setActive(idx)}
+                onClick={() => runAction(row.action)}
+              >
+                <Icon name={row.action.icon} />
+                <div>
+                  <p class="hit-title ellipsis" dir="auto">{row.action.label}</p>
+                </div>
+                <span class="hit-meta palette-action-badge">{row.action.meta}</span>
+              </li>
+            );
+          }
+          if (row.kind === 'hit') {
+            const { hit } = row;
+            return (
+              <li
+                key={`${hit.hitType}-${hit.id}`}
+                id={row.domId}
+                role="option"
+                aria-selected={idx === activeIndex}
+                onMouseMove={() => setActive(idx)}
+                onClick={() => props.onPick(hit)}
+              >
+                <Icon name={hit.kind && hit.hitType === 'explainer' ? hit.kind : HIT_ICON[hit.hitType]} />
+                <div>
+                  <p class="hit-title ellipsis" dir="auto">{hit.title}</p>
+                  {hit.snippet && (
+                    <p class="hit-snippet" dir="auto">
+                      <Snippet text={hit.snippet} />
+                    </p>
+                  )}
+                </div>
+                <span class="hit-meta">
+                  {[hit.subjectName, hit.topicName].filter(Boolean).join(' › ')}
+                  {hit.masteryScore !== null && hit.masteryScore !== undefined ? ` · ${percent(hit.masteryScore)}%` : ''}
+                </span>
+              </li>
+            );
+          }
+          return (
+            <li
+              key={row.domId}
+              id={row.domId}
+              role="option"
+              aria-selected={idx === activeIndex}
+              onMouseMove={() => setActive(idx)}
+              onClick={() => props.onAsk(row.query)}
+            >
+              <Icon name="spark" />
+              <div>
+                <p class="hit-title ellipsis" dir="auto">{t('search.ask', { tutor: props.tutorName, query: row.query })}</p>
+              </div>
+            </li>
+          );
+        })}
       </ul>
       <p class="palette-foot" role="status">
-        {error ?? (hits === null ? t('search.searching') : hits.length === 0 ? t('search.none') : t('search.help'))}
+        {error ?? (hits === null && matchedActions.length === 0 ? t('search.searching') : rows.length === 0 ? t('search.none') : t('search.help'))}
       </p>
     </Modal>
   );

@@ -380,6 +380,10 @@ export function ChatPane(props: {
   phoneAttachAllowed?: boolean;
   /** Incremented when a PhoneDrop attachment auto-sends so the QR popover closes immediately. */
   phoneDropCloseSeq?: number;
+  /** Incremented by the Cmd+K launcher to toggle voice input without duplicating mic state. */
+  voiceToggleSeq?: number;
+  /** Reports active mic listening state to shell launchers such as Cmd+K. */
+  onVoiceListeningChange?: (listening: boolean) => void;
   /** Jumps straight into ReviewDeck or Library after importing a dropped `.apkg` / `.tsv` / `.csv` deck. */
   onImportedDeck?: (deck: ExplainerDetail) => void;
 }) {
@@ -615,6 +619,26 @@ export function ChatPane(props: {
     },
   });
   voiceStopRef.current = voice.stop;
+
+  const voiceToggleRef = useRef(voice.toggle);
+  voiceToggleRef.current = voice.toggle;
+  const voiceSupportedRef = useRef(voice.supported);
+  voiceSupportedRef.current = voice.supported;
+  const lastVoiceSeqRef = useRef(props.voiceToggleSeq ?? 0);
+  useEffect(() => {
+    const seq = props.voiceToggleSeq ?? 0;
+    if (seq > lastVoiceSeqRef.current) {
+      lastVoiceSeqRef.current = seq;
+      if (voiceSupportedRef.current) voiceToggleRef.current();
+      else notify(t('chat.micUnavailable'), 'bad');
+    }
+  }, [props.voiceToggleSeq]);
+
+  const onVoiceListeningChangeRef = useRef(props.onVoiceListeningChange);
+  onVoiceListeningChangeRef.current = props.onVoiceListeningChange;
+  useEffect(() => {
+    onVoiceListeningChangeRef.current?.(voice.listening);
+  }, [voice.listening]);
 
   useEffect(() => {
     if (!speakNextReplyRef.current) return;

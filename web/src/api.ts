@@ -197,6 +197,9 @@ export const startCastSend = (input: {
 export const stopCastSend = (): Promise<CastSendStatus> =>
   call<CastSendStatus>('cast_send_stop');
 
+export const exportSheetMp4 = <T = unknown>(args: Record<string, unknown> = {}): Promise<T> =>
+  call<T>('export_sheet_mp4', args);
+
 export const EVENTS = {
   tutor: `${BRAND.MSG_PREFIX}tutor-event`,
   install: `${BRAND.MSG_PREFIX}install-progress`,
@@ -218,6 +221,7 @@ export const EVENTS = {
   deckCommand: `${BRAND.MSG_PREFIX}deck-command`,
   phoneDropAttached: `${BRAND.MSG_PREFIX}phone-drop-attached`,
   stageRpcOps: `${BRAND.MSG_PREFIX}stage-rpc-ops`,
+  stagePulse: `${BRAND.MSG_PREFIX}stage-pulse`,
   resync: `${BRAND.MSG_PREFIX}resync`,
 } as const;
 
@@ -260,8 +264,10 @@ export interface EventHandlers {
   deckCommand?: (cmd: { action: DeckCommandAction }) => void;
   /** A file uploaded over local Wi-Fi via "Attach → From phone" landed in the active composer. */
   phoneDropAttached?: (event: PhoneDropAttachedEvent) => void;
-  /** External `stage_rpc` ops (e.g. `stage-mcp --attach`), delivered off the tutor-turn stream. */
+  /** External `stage_rpc` ops (e.g. `didactum-mcp`), delivered off the tutor-turn stream. */
   stageRpcOps?: (event: { delta: Record<string, unknown>; betGate?: boolean }) => void;
+  /** Semantic tactile/visual pulse cue emitted by the host or Living Sheet. */
+  stagePulse?: (event: { kind: string; intensity?: number; durationMs?: number }) => void;
   /** The stream dropped and came back, so events may have been missed. */
   reconnected?: () => void;
 }
@@ -289,6 +295,7 @@ export function subscribeEvents(handlers: EventHandlers): () => void {
     [EVENTS.deckCommand, handlers.deckCommand],
     [EVENTS.phoneDropAttached, handlers.phoneDropAttached],
     [EVENTS.stageRpcOps, handlers.stageRpcOps],
+    [EVENTS.stagePulse, handlers.stagePulse],
     [EVENTS.resync, handlers.reconnected && (() => handlers.reconnected?.())],
   ];
 

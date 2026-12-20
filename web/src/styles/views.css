@@ -1153,6 +1153,14 @@ dialog::backdrop {
   text-align: end;
 }
 
+.palette-action-badge {
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--line);
+  background: var(--panel);
+  font-size: 11px;
+}
+
 .palette-foot {
   padding: 8px 14px;
   border-top: 1px solid var(--line);

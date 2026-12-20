@@ -36,7 +36,6 @@ gate() {
   run "web tests"      bash -c 'cd web && npm test'
   run "clippy"         cargo clippy --workspace --all-targets --locked -- -D warnings
   run "cargo test"     cargo test --workspace --locked
-  run "stage-mcp test" cargo test --manifest-path crates/stage-mcp/Cargo.toml --locked
   echo "GATE PASSED"
 }
 
@@ -47,8 +46,8 @@ verify_mcp() {
   if [[ ! -f assets/runtime.js || ! -f assets/kit.js || ! -f assets/kit.css ]]; then
     run "build assets" node scripts/build-assets.mjs
   fi
-  run "build didactum_headless + didactum_mcp" \
-    cargo build --bin didactum_headless --bin didactum_mcp --locked
+  run "build didactum_headless + didactum-mcp" \
+    cargo build -p didactum-desktop --bin didactum_headless -p didactum-mcp --bin didactum-mcp --locked
   run "live MCP harness" node scripts/verify-live-mcp.mjs "$@"
   echo "VERIFY-MCP PASSED"
 }

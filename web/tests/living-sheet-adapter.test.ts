@@ -1,0 +1,181 @@
+import { describe, expect, it } from 'vitest';
+import { adaptLiveStageOps, buildPinnedExplainerArtifact } from '../src/lib/livingSheetAdapter';
+import type { ExplainerDetail } from '../src/types';
+
+describe('adaptLiveStageOps', () => {
+  it('adapts stage.add, stage.update, stage.patch, express, and truthClass cleanly', () => {
+    const res = adaptLiveStageOps([
+      {
+        stageId: 'sheet-optics',
+        seq: 1,
+        ops: [
+          { op: 'scene', title: 'Snell Law Lab' },
+          { op: 'stage.add', id: 'n1', label: 'Incident Ray', body: 'Initial angle', truth_class: 'class_a', x: 10, y: 20 },
+          { op: 'express', id: 'n2', form: 'math', label: 'Snell Equation', source: 'n1 sin(theta1) = n2 sin(theta2)', truthClass: 'class_a' },
+          { op: 'put', id: 'n3', label: 'Refracted Ray', truthClass: 'class_b' },
+        ],
+      },
+      {
+        stageId: 'sheet-optics',
+        seq: 2,
+        ops: [
+          { op: 'stage.update', id: 'n1', body: 'Bends toward normal in glass' },
+          { op: 'stage.patch', id: 'n3', body: 'Slower phase velocity', x: 120 },
+        ],
+      },
+    ]);
+
+    expect(res.sheetId).toBe('sheet-optics');
+    expect(res.title).toBe('Snell Law Lab');
+    expect(res.liveOps).toEqual([
+      { id: 'n1', label: 'Incident Ray', body: 'Bends toward normal in glass', truthClass: 'class_a', x: 10, y: 20 },
+      { id: 'n2', label: 'Snell Equation', body: 'n1 sin(theta1) = n2 sin(theta2)', truthClass: 'class_a' },
+      { id: 'n3', label: 'Refracted Ray', body: 'Slower phase velocity', truthClass: 'class_b', x: 120 },
+    ]);
+  });
+
+  it('routes @shader.*, field, and WGSL express ops strictly to FieldShaderSpec (never fake text-chip liveOps)', () => {
+    const wgslCode = '@fragment fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> { return vec4<f32>(uv, 0.5, 1.0); }';
+    const res = adaptLiveStageOps([
+      {
+        stageId: 'sheet-shaders',
+        ops: [
+          { op: 'field', id: 'wave-2d', expr: 'sin(x + t) * cos(y)', params: [['k', 2.5]] },
+          {
+            op: '@shader.interference',
+            id: 'wgsl-ripples',
+            wgsl: wgslCode,
+            uniformBlocks: [
+              { name: 'Uniforms', binding: 0, byteSize: 16, fields: [{ name: 't', offset: 0, size: 4, type: 'f32' }] },
+            ],
+            params: { freq: 3 },
+            domain: { minX: -4, maxX: 4, minY: -2, maxY: 2 },
+          },
+          { op: 'express', id: 'wgsl-direct', form: 'shader', source: wgslCode },
+        ],
+      },
+    ]);
+
+    expect(res.liveOps).toEqual([]);
+    expect(res.fields).toHaveLength(3);
+    expect(res.fields[0]).toEqual({
+      id: 'wave-2d',
+      expr: 'sin(x + t) * cos(y)',
+      params: { k: 2.5 },
+    });
+    expect(res.fields[1]).toEqual({
+      id: 'wgsl-ripples',
+      wgsl: wgslCode,
+      uniformBlocks: [
+        { name: 'Uniforms', binding: 0, group: undefined, byteSize: 16, fields: [{ name: 't', offset: 0, size: 4, type: 'f32' }] },
+      ],
+      params: { freq: 3 },
+      domain: { minX: -4, maxX: 4, minY: -2, maxY: 2 },
+    });
+    expect(res.fields[2]).toEqual({
+      id: 'wgsl-direct',
+      wgsl: wgslCode,
+    });
+  });
+
+  it('maps distinct interactive controls (handle, slider, toggle, vector, token, rule) and bet gates without eval', () => {
+    const res = adaptLiveStageOps([
+      {
+        stageId: 'sheet-controls',
+        ops: [
+          { op: 'handle', id: 'apex', param: 'apex', label: 'Apex Height', min: 0, max: 10, step: 1, value: 3, feel: 'heavy' },
+          { op: 'slider', id: 'freq', param: 'freq', label: 'Frequency', min: 1, max: 20, value: 5, unit: 'Hz', ticks: [1, 10, 20] },
+          { op: 'toggle', id: 'cups', param: 'cups', label: 'Three Cups', states: ['up', 'down'], count: 3, value: ['up', 'up', 'up'] },
+          { op: 'vector', id: 'vel', param: 'vel', label: 'Launch Velocity', minX: -5, maxX: 5, minY: -5, maxY: 5, value: { x: 2, y: 3 } },
+          { op: 'token', id: 'piece', param: 'piece', label: 'Electron', slots: ['n=1', 'n=2', 'n=3'], value: 'n=1' },
+          { op: 'rule', id: 'parity', label: 'All Cups Down', ruleKind: 'win', targetId: 'cups', equals: ['down', 'down', 'down'] },
+          { op: 'beat', n: 2, wait: 'bet', target: 'apex', prompt: 'Predict the apex height', answer: 8 },
+          { op: 'note', id: 'c4', atMs: 14_000, durMs: 1_500, hz: 261.63 },
+        ],
+      },
+    ]);
+
+    expect(res.hasBetGate).toBe(true);
+    expect(res.maxBeat).toBe(2);
+    expect(res.durationMs).toBe(15_500);
+    expect(res.controlOps).toHaveLength(7);
+    expect(res.controlOps[0]).toMatchObject({ op: 'control', spec: { kind: 'handle', id: 'apex', feel: 'heavy' } });
+    expect(res.controlOps[1]).toMatchObject({ op: 'control', spec: { kind: 'slider', id: 'freq', unit: 'Hz' } });
+    expect(res.controlOps[2]).toMatchObject({ op: 'control', spec: { kind: 'toggle', id: 'cups', count: 3 } });
+    expect(res.controlOps[3]).toMatchObject({ op: 'control', spec: { kind: 'vector', id: 'vel', value: { x: 2, y: 3 } } });
+    expect(res.controlOps[4]).toMatchObject({ op: 'control', spec: { kind: 'token', id: 'piece', value: 'n=1' } });
+    expect(res.controlOps[6]).toMatchObject({
+      op: 'bet_gate',
+      targetControlId: 'apex',
+      prompt: 'Predict the apex height',
+      hiddenTruth: 8,
+    });
+
+    // Safe declarative rule evaluator works deterministically without eval.
+    const ruleOp = res.controlOps[5];
+    expect(ruleOp.op).toBe('control');
+    if (ruleOp.op === 'control' && ruleOp.spec.kind === 'rule') {
+      expect(ruleOp.spec.evaluate({ cups: ['up', 'up', 'up'] }).satisfied).toBe(false);
+      expect(ruleOp.spec.evaluate({ cups: ['down', 'down', 'down'] }).satisfied).toBe(true);
+    }
+  });
+
+  it('never leaks hidden lie rationales pre-reveal and honors clear/drop ops', () => {
+    const res = adaptLiveStageOps([
+      {
+        stageId: 'sheet-hunt',
+        ops: [
+          { op: 'put', id: 'step-1', label: 'Step 1', body: 'Take derivative of x^2' },
+          { op: 'put', id: 'step-2', label: 'Step 2', body: 'Write 2x + 1' },
+          { op: 'mark', target: 'step-2', mark: 'lie', why: 'SECRET: dropped constant rule', hidden: true },
+        ],
+      },
+    ]);
+
+    expect(res.hasBetGate).toBe(true);
+    expect(JSON.stringify(res.liveOps)).not.toContain('SECRET');
+
+    const cleared = adaptLiveStageOps([
+      { stageId: 's', ops: [{ op: 'put', id: 'old', label: 'Old' }] },
+      { stageId: 's', ops: [{ op: 'clear' }, { op: 'put', id: 'fresh', label: 'Fresh' }, { op: 'drop', id: 'missing' }] },
+    ]);
+    expect(cleared.liveOps.map((o) => o.id)).toEqual(['fresh']);
+  });
+});
+
+describe('buildPinnedExplainerArtifact', () => {
+  it('builds a read-only Study Kit pinned artifact from ExplainerDetail or target fallback', () => {
+    const detail = {
+      id: 'exp-1',
+      slug: 'standing-waves',
+      title: 'Standing Waves',
+      kind: 'quiz',
+      masteryScore: 0.85,
+      dueCards: 3,
+      currentVersion: 2,
+      subjectName: 'Physics',
+    } as unknown as ExplainerDetail;
+
+    expect(buildPinnedExplainerArtifact(detail, { idOrSlug: 'standing-waves' })).toEqual([
+      {
+        id: 'legacy-explainer:exp-1',
+        kind: 'quiz',
+        title: 'Standing Waves',
+        summary: 'Mastery 85% · 3 due · v2',
+        sourceLabel: 'Physics',
+      },
+    ]);
+
+    expect(buildPinnedExplainerArtifact(null, { idOrSlug: 'optics-101', version: 4 })).toEqual([
+      {
+        id: 'legacy-explainer:optics-101',
+        kind: 'explainer',
+        title: 'optics-101',
+        summary: 'Legacy Study Kit lesson · v4',
+        sourceLabel: 'Study Kit',
+      },
+    ]);
+
+    expect(buildPinnedExplainerArtifact(null, null)).toEqual([]);
+  });
+});
