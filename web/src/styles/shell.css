@@ -3598,20 +3598,37 @@ button.studio-row:hover:not(:disabled) {
   color: var(--accent);
 }
 
-/* Source pages sit in the same board frame as lessons; the page scrolls inside it. */
-.source-page.board {
-  margin-bottom: 0;
+/* Source pages sit on canvas inside the same outer board frame as lessons; the page scrolls inside. */
+.source-frame.board {
+  margin-bottom: 10px;
 }
 
-:root[data-skin='minimalist'] .source-page.board {
+:root[data-skin='modern'] .source-frame.board {
+  margin-bottom: 10px;
+}
+
+:root[data-skin='minimalist'] .source-frame.board {
   margin: 0;
 }
 
-:root[data-skin='minimalist'] :is(.nav-rail, .studio-menu, .tool-pill) {
+.source-frame .source-page {
+  width: 100%;
+  height: 100%;
+  padding: 12px 16px;
+  background: var(--canvas);
+  border-radius: max(0px, calc(var(--radius) - var(--board-pad, 0px)));
+  box-sizing: border-box;
+}
+
+:root[data-skin='minimalist'] .source-frame .source-page {
+  padding: 12px 0;
+}
+
+:root[data-skin='minimalist'] :is(.studio-menu, .tool-pill) {
   border-radius: 0;
   box-shadow: none;
 }
 
-:root[data-skin='modern'] :is(.studio-menu, .tool-pill) {
-  border-radius: var(--radius-pill);
+:root[data-skin='modern'] .studio-menu {
+  border-radius: var(--radius-card);
 }

@@ -206,23 +206,25 @@ export function SourceWorkbench(props: {
           <p>{t('source.failed', { error })}</p>
         </div>
       ) : (
-        <div class="source-page board" style={{ '--zoom': zoom }}>
-          {shown?.pageImageBase && !imageFailed ? (
-            <img src={`${shown.pageImageBase}${page}`} alt={text || filename} onError={() => setImageFailed(true)} />
-          ) : slide ? (
-            <div class="source-slide">
-              {slide.body && <pre dir="auto">{slide.body}</pre>}
-              {slide.notes && (
-                <aside class="source-notes" aria-label={t('source.speakerNotes')}>
-                  <div class="source-notes-label">{t('source.speakerNotes')}</div>
-                  <pre dir="auto">{slide.notes}</pre>
-                </aside>
-              )}
-              {!slide.body && !slide.notes && <p class="source-slide-empty" dir="auto">{t('source.emptySlide')}</p>}
-            </div>
-          ) : (
-            shown && <pre dir="auto">{text}</pre>
-          )}
+        <div class="source-frame board">
+          <div class="source-page" style={{ '--zoom': zoom }}>
+            {shown?.pageImageBase && !imageFailed ? (
+              <img src={`${shown.pageImageBase}${page}`} alt={text || filename} onError={() => setImageFailed(true)} />
+            ) : slide ? (
+              <div class="source-slide">
+                {slide.body && <pre dir="auto">{slide.body}</pre>}
+                {slide.notes && (
+                  <aside class="source-notes" aria-label={t('source.speakerNotes')}>
+                    <div class="source-notes-label">{t('source.speakerNotes')}</div>
+                    <pre dir="auto">{slide.notes}</pre>
+                  </aside>
+                )}
+                {!slide.body && !slide.notes && <p class="source-slide-empty" dir="auto">{t('source.emptySlide')}</p>}
+              </div>
+            ) : (
+              shown && <pre dir="auto">{text}</pre>
+            )}
+          </div>
         </div>
       )}
       {shown && (

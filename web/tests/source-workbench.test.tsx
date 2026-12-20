@@ -66,7 +66,7 @@ describe('source document workbench', () => {
     await settle(); // the open answer renders after the act that asked
     expect(image()).toBe('http://127.0.0.1:1/a/t/p/1');
 
-    expect(root.querySelector('.source .source-page.board')).not.toBeNull(); // skins frame the page like a lesson
+    expect(root.querySelector('.source .source-frame.board .source-page')).not.toBeNull(); // skins frame the page outside the scroller like a lesson
     await click('.source-next');
     expect(image()).toBe('http://127.0.0.1:1/a/t/p/2');
     // Focus Mode toggle works from SourceWorkbench header.
