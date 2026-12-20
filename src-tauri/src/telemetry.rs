@@ -24,6 +24,7 @@ use protocol::{ExplainerKind, HardwareProfile};
 use rand::Rng;
 use regex::{Captures, Regex};
 use serde_json::{json, Map, Value};
+use tokio::sync::Notify;
 use tutor::{GuardBlockEvent, InferenceSample, TurnFault};
 
 use crate::state::AppSettings;
@@ -66,7 +67,7 @@ pub const DIAGNOSTIC_KINDS: &[&str] = &[
 /// How long a panic waits for its report to reach SQLite before the process goes on dying.
 const PANIC_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// The six sources the server accepts from the Mac app.
+/// The seven sources the server accepts from the Mac app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     Hardware,
@@ -75,6 +76,7 @@ pub enum Source {
     Explainer,
     Update,
     Guard,
+    Study,
 }
 
 impl Source {
@@ -86,6 +88,7 @@ impl Source {
             Self::Explainer => "app.explainer",
             Self::Update => "app.update",
             Self::Guard => "app.guard",
+            Self::Study => "app.study",
         }
     }
 }
@@ -100,11 +103,19 @@ enum Rule {
     InstallId,
     Chip,
     Locale,
+    Day,
     Int(i64, i64),
     Num(f64, f64),
     Bool,
     OneOf(&'static [&'static str]),
 }
+
+pub const STUDY_SESSION_KINDS: &[&str] = &[
+    "review_round",
+    "quiz",
+    "practice_exam",
+    "teach_back",
+];
 
 pub const ERROR_CATEGORIES: &[&str] = &[
     "omlx_crash_exit",
@@ -112,6 +123,8 @@ pub const ERROR_CATEGORIES: &[&str] = &[
     "omlx_oom_507",
     "omlx_auth_401",
     "omlx_http_error",
+    "omlx_self_healed",
+    "omlx_heal_circuit_open",
     "tutor_stream_error",
     "tutor_tool_malformed_json",
     "tutor_max_turns",
@@ -189,6 +202,8 @@ fn fields(source: Source) -> &'static [(&'static str, Rule)] {
             ("http_status", Rule::Int(0, 599)),
             ("uptime_s", Rule::Int(0, 31_536_000)),
             ("turn_index", Rule::Int(0, 10_000)),
+            ("attempt", Rule::Int(0, 10_000)),
+            ("restarts", Rule::Int(0, 10_000)),
             ("app_version", Rule::Version),
             ("omlx_version", Rule::Version),
             ("install_id", Rule::InstallId),
@@ -219,8 +234,21 @@ fn fields(source: Source) -> &'static [(&'static str, Rule)] {
             ("action", Rule::OneOf(&["rewritten"])),
             ("attempt_rung", Rule::Int(1, 100)),
             ("explicit_solution_request", Rule::Bool),
+            ("offline", Rule::Bool),
+            ("day", Rule::Day),
+            ("count", Rule::Int(1, 1_000_000)),
+            ("session_id", Rule::InstallId),
             ("model_family", Rule::Token),
             ("model_quant", Rule::Token),
+            ("app_version", Rule::Version),
+            ("install_id", Rule::InstallId),
+        ],
+        Source::Study => &[
+            ("session_kind", Rule::OneOf(STUDY_SESSION_KINDS)),
+            ("offline", Rule::Bool),
+            ("day", Rule::Day),
+            ("count", Rule::Int(1, 1_000_000)),
+            ("session_id", Rule::InstallId),
             ("app_version", Rule::Version),
             ("install_id", Rule::InstallId),
         ],
@@ -267,6 +295,17 @@ fn check(rule: Rule, value: &Value) -> Option<Value> {
                 || ((2..=4).contains(&region.len()) && region.chars().all(|c| c.is_ascii_alphabetic()));
             (lang_ok && region_ok && !s.ends_with('-')).then(|| value.clone())
         }
+        Rule::Day => {
+            let s = value.as_str()?;
+            let b = s.as_bytes();
+            (b.len() == 10
+                && b[4] == b'-'
+                && b[7] == b'-'
+                && b[..4].iter().all(u8::is_ascii_digit)
+                && b[5..7].iter().all(u8::is_ascii_digit)
+                && b[8..10].iter().all(u8::is_ascii_digit))
+            .then(|| value.clone())
+        }
         Rule::Int(lo, hi) => {
             let n = value.as_f64().filter(|n| n.is_finite())?;
             Some(json!((n as i64).clamp(lo, hi)))
@@ -290,6 +329,12 @@ pub fn sanitize(source: Source, raw: &Map<String, Value>) -> Option<Map<String, 
         }
     }
     if source == Source::Error && !out.contains_key("category") {
+        return None;
+    }
+    if source == Source::Study && !out.contains_key("session_kind") {
+        return None;
+    }
+    if source == Source::Guard && (!out.contains_key("guard") || !out.contains_key("answer_source")) {
         return None;
     }
     Some(out)
@@ -464,6 +509,7 @@ pub struct Telemetry {
     host: Arc<Mutex<HostFacts>>,
     /// When each recent frontend error was accepted, for the per-minute cap.
     frontend_errors: Arc<Mutex<VecDeque<Instant>>>,
+    wakeup: Arc<Notify>,
     started: Instant,
 }
 
@@ -503,8 +549,14 @@ impl Telemetry {
             omlx_version: Arc::new(Mutex::new(None)),
             host: Arc::new(Mutex::new(HostFacts::default())),
             frontend_errors: Arc::new(Mutex::new(VecDeque::new())),
+            wakeup: Arc::new(Notify::new()),
             started: Instant::now(),
         }
+    }
+
+    /// Wake the background shipping loop from an idle sleep.
+    pub fn wake(&self) {
+        self.wakeup.notify_one();
     }
 
     pub fn with_diagnostics_endpoint(mut self, endpoint: Option<String>) -> Self {
@@ -559,11 +611,51 @@ impl Telemetry {
         }
     }
 
+    /// Sanitize and fold one event into the lossless per-day aggregate counter ledger, if the
+    /// learner consented. Flagged offline or online from Strict Offline Mode, and deduped on
+    /// `session_id` when provided.
+    fn record_counter(&self, source: Source, mut raw: Map<String, Value>, session_id: Option<&str>) -> bool {
+        let consent = Consent::read(&self.db);
+        if !consent.enabled {
+            return false;
+        }
+        raw.insert("offline".into(), consent.offline_mode.into());
+        if !raw.contains_key("install_id") {
+            if let Some(id) = self.install_id() {
+                raw.insert("install_id".into(), id.into());
+            }
+        }
+        let Some(sanitized) = sanitize(source, &raw) else {
+            return false;
+        };
+        let now = now_secs();
+        let day = utc_day(now);
+        // serde_json::Map is a BTreeMap, so the serialized keys form a deterministic bucket key.
+        let payload_json = Value::Object(sanitized).to_string();
+        match self.db.increment_daily_counter(
+            &day,
+            source.as_str(),
+            &payload_json,
+            &payload_json,
+            session_id,
+            now,
+        ) {
+            Ok(counted) => counted,
+            Err(error) => {
+                tracing::debug!(%error, "could not increment telemetry daily counter");
+                false
+            }
+        }
+    }
+
     /// Send one batch of events (at most 20 events and 14 KB), then up to
     /// [`MAX_DIAGNOSTICS_PER_FLUSH`] crash reports; each row is deleted only on 2xx. No request
     /// at all without consent or with Strict Offline Mode on.
     pub async fn flush_once(&self) -> FlushOutcome {
-        if !Consent::read(&self.db).may_send() {
+        let may_send = db_blocking(&self.db, |db| Consent::read(&db).may_send())
+            .await
+            .unwrap_or(false);
+        if !may_send {
             return FlushOutcome::NotAllowed;
         }
         let events = self.flush_events().await;
@@ -575,40 +667,102 @@ impl Telemetry {
         let Some(endpoint) = self.endpoint.as_deref() else {
             return FlushOutcome::NotAllowed;
         };
-        let Ok(rows) = self.db.peek_telemetry(MAX_BATCH_EVENTS) else {
-            return FlushOutcome::Failed;
-        };
-        let mut events = Vec::new();
-        let mut ids = Vec::new();
-        let mut unusable = Vec::new();
-        // `{"events":[]}` plus a comma per event.
-        let mut size = 13;
-        for row in rows {
-            let Ok(event) = serde_json::from_str::<Value>(&row.payload_json) else {
-                unusable.push(row.id);
-                continue;
+        let prepared = db_blocking(&self.db, |db| {
+            let Ok(rows) = db.peek_telemetry(MAX_BATCH_EVENTS) else {
+                return Err(FlushOutcome::Failed);
             };
-            let len = row.payload_json.len() + usize::from(!events.is_empty());
-            if 13 + len > MAX_BATCH_BYTES {
-                unusable.push(row.id);
-                continue;
+            let mut events = Vec::new();
+            let mut queue_ids = Vec::new();
+            let mut unusable_queue = Vec::new();
+            // `{"events":[]}` plus a comma per event.
+            let mut size = 13;
+            for row in rows {
+                let Ok(event) = serde_json::from_str::<Value>(&row.payload_json) else {
+                    unusable_queue.push(row.id);
+                    continue;
+                };
+                let len = row.payload_json.len() + usize::from(!events.is_empty());
+                if 13 + len > MAX_BATCH_BYTES {
+                    unusable_queue.push(row.id);
+                    continue;
+                }
+                if size + len > MAX_BATCH_BYTES {
+                    break;
+                }
+                size += len;
+                events.push(event);
+                queue_ids.push(row.id);
             }
-            if size + len > MAX_BATCH_BYTES {
-                break;
+
+            let mut counter_ids = Vec::new();
+            let mut unusable_counters = Vec::new();
+            if events.len() < MAX_BATCH_EVENTS {
+                let room = MAX_BATCH_EVENTS - events.len();
+                let Ok(counters) = db.peek_daily_counters(room) else {
+                    return Err(FlushOutcome::Failed);
+                };
+                for row in counters {
+                    let Ok(mut obj) = serde_json::from_str::<Map<String, Value>>(&row.payload_json) else {
+                        unusable_counters.push(row.id);
+                        continue;
+                    };
+                    obj.insert("type".into(), row.event_type.into());
+                    obj.insert("property".into(), PROPERTY.into());
+                    obj.insert("product".into(), PROPERTY.into());
+                    obj.insert("day".into(), row.day.into());
+                    obj.insert("count".into(), row.count.into());
+                    obj.insert("session_id".into(), row.flush_id.into());
+                    obj.insert("ts".into(), iso8601(row.updated_at).into());
+                    let serialized = Value::Object(obj).to_string();
+                    let len = serialized.len() + usize::from(!events.is_empty());
+                    if 13 + len > MAX_BATCH_BYTES {
+                        unusable_counters.push(row.id);
+                        continue;
+                    }
+                    if size + len > MAX_BATCH_BYTES {
+                        break;
+                    }
+                    let Ok(event) = serde_json::from_str::<Value>(&serialized) else {
+                        unusable_counters.push(row.id);
+                        continue;
+                    };
+                    size += len;
+                    events.push(event);
+                    counter_ids.push(row.id);
+                }
             }
-            size += len;
-            events.push(event);
-            ids.push(row.id);
-        }
-        // A row that can never be sent would block the queue forever.
-        let _ = self.db.delete_telemetry(&unusable);
-        if events.is_empty() {
-            return FlushOutcome::Empty;
-        }
+
+            // Rows that can never be sent would block the queue forever.
+            if !unusable_queue.is_empty() {
+                let _ = db.delete_telemetry(&unusable_queue);
+            }
+            if !unusable_counters.is_empty() {
+                let _ = db.delete_daily_counters(&unusable_counters);
+            }
+            if events.is_empty() {
+                Err(FlushOutcome::Empty)
+            } else {
+                if !counter_ids.is_empty() && db.seal_daily_counters(&counter_ids).is_err() {
+                    return Err(FlushOutcome::Failed);
+                }
+                Ok((events, queue_ids, counter_ids))
+            }
+        })
+        .await;
+        let (events, queue_ids, counter_ids) = match prepared {
+            Some(Ok(batch)) => batch,
+            Some(Err(outcome)) => return outcome,
+            None => return FlushOutcome::Failed,
+        };
         match self.transport.post(endpoint, json!({ "events": events })).await {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
-                let _ = self.db.delete_telemetry(&ids);
-                FlushOutcome::Sent(ids.len())
+                let sent = queue_ids.len() + counter_ids.len();
+                let _ = db_blocking(&self.db, move |db| {
+                    let _ = db.delete_telemetry(&queue_ids);
+                    let _ = db.delete_daily_counters(&counter_ids);
+                })
+                .await;
+                FlushOutcome::Sent(sent)
             }
             Ok(PostOutcome { status: 429, retry_after }) => {
                 FlushOutcome::RetryAfter(retry_after.unwrap_or(BACKOFF_FIRST).min(RETRY_AFTER_MAX))
@@ -631,18 +785,32 @@ impl Telemetry {
         let Some(endpoint) = self.diagnostics_endpoint.as_deref() else {
             return FlushOutcome::NotAllowed;
         };
-        let Ok(rows) = self.db.peek_diagnostics(MAX_DIAGNOSTICS_PER_FLUSH) else {
-            return FlushOutcome::Failed;
+        let prepared = db_blocking(&self.db, |db| {
+            let Ok(rows) = db.peek_diagnostics(MAX_DIAGNOSTICS_PER_FLUSH) else {
+                return Err(FlushOutcome::Failed);
+            };
+            let mut reports = Vec::with_capacity(rows.len());
+            for row in rows {
+                match serde_json::from_str::<Value>(&row.payload_json) {
+                    Ok(report) => reports.push((row.id, report)),
+                    Err(_) => {
+                        let _ = db.delete_diagnostic(row.id);
+                    }
+                }
+            }
+            Ok(reports)
+        })
+        .await;
+        let reports = match prepared {
+            Some(Ok(reports)) => reports,
+            Some(Err(outcome)) => return outcome,
+            None => return FlushOutcome::Failed,
         };
         let mut sent = 0;
-        for row in rows {
-            let Ok(report) = serde_json::from_str::<Value>(&row.payload_json) else {
-                let _ = self.db.delete_diagnostic(row.id);
-                continue;
-            };
+        for (id, report) in reports {
             match self.transport.post(endpoint, report).await {
                 Ok(outcome) if (200..300).contains(&outcome.status) => {
-                    let _ = self.db.delete_diagnostic(row.id);
+                    let _ = db_blocking(&self.db, move |db| db.delete_diagnostic(id)).await;
                     sent += 1;
                 }
                 Ok(PostOutcome { status: 429, retry_after }) => {
@@ -650,7 +818,7 @@ impl Telemetry {
                 }
                 Ok(PostOutcome { status: 400 | 413 | 422, .. }) => {
                     tracing::debug!("a diagnostic report was refused as malformed; dropping it");
-                    let _ = self.db.delete_diagnostic(row.id);
+                    let _ = db_blocking(&self.db, move |db| db.delete_diagnostic(id)).await;
                 }
                 Ok(outcome) => {
                     tracing::debug!(status = outcome.status, "diagnostic report refused");
@@ -677,36 +845,62 @@ impl Telemetry {
 
     /// Ship forever: a random 5-45 s after launch, then whenever there is something to send.
     pub async fn run(self, hardware: impl Fn() -> Option<Map<String, Value>> + Send + 'static) {
-        let jitter = rand::thread_rng().gen_range(5..=45);
-        tokio::time::sleep(Duration::from_secs(jitter)).await;
+        let jitter = Duration::from_secs(rand::thread_rng().gen_range(5..=45));
+        self.run_with_initial_delay(jitter, hardware).await;
+    }
+
+    async fn run_with_initial_delay(
+        &self,
+        initial_delay: Duration,
+        hardware: impl Fn() -> Option<Map<String, Value>> + Send + 'static,
+    ) {
+        if !initial_delay.is_zero() {
+            tokio::select! {
+                _ = tokio::time::sleep(initial_delay) => {}
+                _ = self.wakeup.notified() => {}
+            }
+        }
         let mut backoff = BACKOFF_FIRST;
         loop {
             if let Some(snapshot) = hardware() {
-                self.record_hardware(snapshot, now_secs());
+                self.record_hardware(snapshot, now_secs()).await;
             }
-            let wait = match self.flush_once().await {
+            let (wait, wakeable) = match self.flush_once().await {
                 FlushOutcome::Sent(_) => {
                     backoff = BACKOFF_FIRST;
-                    let reports = self.db.diagnostics_len().unwrap_or(0);
-                    let events = self.db.telemetry_queue_len().unwrap_or(0);
+                    let (reports, events) = db_blocking(&self.db, |db| {
+                        (
+                            db.diagnostics_len().unwrap_or(0),
+                            db.telemetry_queue_len().unwrap_or(0) + db.daily_counters_len().unwrap_or(0),
+                        )
+                    })
+                    .await
+                    .unwrap_or((0, 0));
                     if reports > 0 {
                         // Reports go one per request, and the server allows 6 a minute.
-                        Duration::from_secs(60)
+                        (Duration::from_secs(60), false)
                     } else if events > 0 {
-                        Duration::from_secs(2)
+                        (Duration::from_secs(2), false)
                     } else {
-                        IDLE_INTERVAL
+                        (IDLE_INTERVAL, true)
                     }
                 }
-                FlushOutcome::NotAllowed | FlushOutcome::Empty => IDLE_INTERVAL,
-                FlushOutcome::RetryAfter(wait) => wait.max(Duration::from_secs(1)),
+                FlushOutcome::NotAllowed | FlushOutcome::Empty => (IDLE_INTERVAL, true),
+                FlushOutcome::RetryAfter(wait) => (wait.max(Duration::from_secs(1)), false),
                 FlushOutcome::Failed => {
                     let wait = backoff + Duration::from_secs(rand::thread_rng().gen_range(0..=15));
                     backoff = (backoff * 2).min(BACKOFF_MAX);
-                    wait
+                    (wait, false)
                 }
             };
-            tokio::time::sleep(wait).await;
+            if wakeable {
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    _ = self.wakeup.notified() => {}
+                }
+            } else {
+                tokio::time::sleep(wait).await;
+            }
         }
     }
 
@@ -730,7 +924,14 @@ impl Telemetry {
 
     /// Queue the hardware snapshot once a day, or sooner when the app, oMLX or model changes.
     /// Returns whether it was queued.
-    pub fn record_hardware(&self, snapshot: Map<String, Value>, now: i64) -> bool {
+    pub async fn record_hardware(&self, snapshot: Map<String, Value>, now: i64) -> bool {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.record_hardware_sync(snapshot, now))
+            .await
+            .unwrap_or(false)
+    }
+
+    fn record_hardware_sync(&self, snapshot: Map<String, Value>, now: i64) -> bool {
         // Without consent nothing is queued, and no install id is ever minted.
         if !Consent::read(&self.db).enabled {
             return false;
@@ -907,7 +1108,7 @@ impl Telemetry {
         self.record(Source::Update, raw);
     }
 
-    pub fn record_guard(&self, model_id: &str, event: GuardBlockEvent) {
+    pub fn record_guard(&self, model_id: &str, event: GuardBlockEvent) -> bool {
         let mut raw = if model_id.trim().is_empty() {
             Map::new()
         } else {
@@ -922,7 +1123,16 @@ impl Telemetry {
             event.explicit_solution_request.into(),
         );
         raw.insert("app_version".into(), app_version().into());
-        self.record(Source::Guard, raw);
+        self.record_counter(Source::Guard, raw, None)
+    }
+
+    /// Count one completed study session (`review_round`, `quiz`, `practice_exam`, `teach_back`)
+    /// into the lossless daily counter ledger, deduped on `session_id` when provided.
+    pub fn record_study(&self, session_kind: &str, session_id: Option<&str>) -> bool {
+        let mut raw = Map::new();
+        raw.insert("session_kind".into(), session_kind.into());
+        raw.insert("app_version".into(), app_version().into());
+        self.record_counter(Source::Study, raw, session_id)
     }
 
     /* ---- crash and error reports ---- */
@@ -946,7 +1156,10 @@ impl Telemetry {
             return false;
         };
         match self.db.enqueue_diagnostic(&Value::Object(report).to_string(), now_secs()) {
-            Ok(_) => true,
+            Ok(_) => {
+                self.wake();
+                true
+            }
             Err(error) => {
                 tracing::debug!(%error, "could not queue a diagnostic report");
                 false
@@ -1095,6 +1308,14 @@ impl Telemetry {
         }
         self.record(Source::Update, raw);
     }
+}
+
+async fn db_blocking<T: Send + 'static>(
+    db: &DidactumDb,
+    f: impl FnOnce(DidactumDb) -> T + Send + 'static,
+) -> Option<T> {
+    let db = db.clone();
+    tokio::task::spawn_blocking(move || f(db)).await.ok()
 }
 
 fn combine(events: FlushOutcome, diagnostics: FlushOutcome) -> FlushOutcome {
@@ -1253,10 +1474,9 @@ pub fn hardware_snapshot(
     raw
 }
 
-/// `2026-12-05T17:21:00Z`, from Unix seconds (UTC, proleptic Gregorian).
-pub fn iso8601(secs: i64) -> String {
+/// `(year, month, day)` in UTC (proleptic Gregorian).
+fn utc_ymd(secs: i64) -> (i64, i64, i64) {
     let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
     // Howard Hinnant's civil_from_days.
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -1267,6 +1487,19 @@ pub fn iso8601(secs: i64) -> String {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
+/// `2026-12-05`, from Unix seconds (UTC).
+pub fn utc_day(secs: i64) -> String {
+    let (year, month, day) = utc_ymd(secs);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// `2026-12-05T17:21:00Z`, from Unix seconds (UTC, proleptic Gregorian).
+pub fn iso8601(secs: i64) -> String {
+    let (year, month, day) = utc_ymd(secs);
+    let rem = secs.rem_euclid(86_400);
     format!(
         "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
         rem / 3600,
@@ -1286,7 +1519,9 @@ mod tests {
         status: u16,
         retry_after: Option<Duration>,
         last_body: Mutex<Option<Value>>,
+        bodies: Mutex<Vec<Value>>,
         urls: Mutex<Vec<String>>,
+        posted: Notify,
     }
 
     impl Fake {
@@ -1296,7 +1531,9 @@ mod tests {
                 status,
                 retry_after,
                 last_body: Mutex::new(None),
+                bodies: Mutex::new(Vec::new()),
                 urls: Mutex::new(Vec::new()),
+                posted: Notify::new(),
             })
         }
         fn calls(&self) -> usize {
@@ -1308,7 +1545,9 @@ mod tests {
         fn post<'a>(&'a self, url: &'a str, body: Value) -> BoxFuture<'a, Result<PostOutcome, String>> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.urls.lock().unwrap().push(url.to_string());
+            self.bodies.lock().unwrap().push(body.clone());
             *self.last_body.lock().unwrap() = Some(body);
+            self.posted.notify_one();
             let outcome = PostOutcome { status: self.status, retry_after: self.retry_after };
             Box::pin(async move { Ok(outcome) })
         }
@@ -1341,7 +1580,7 @@ mod tests {
         let fake = Fake::answering(204, None);
         let telemetry = setup(false, false, &fake);
         assert!(!telemetry.record(Source::Error, error_event()));
-        assert!(!telemetry.record_hardware(error_event(), 1_000));
+        assert!(!telemetry.record_hardware(error_event(), 1_000).await);
         assert_eq!(telemetry.db.telemetry_queue_len().unwrap(), 0);
         assert_eq!(telemetry.db.get_setting(SETTING_INSTALL_ID).unwrap(), None, "no id minted");
         assert_eq!(telemetry.flush_once().await, FlushOutcome::NotAllowed);
@@ -1406,8 +1645,8 @@ mod tests {
         assert_eq!(omlx_source_token(Some("running oMLX (127.0.0.1:8000)")), Some("discovered"));
     }
 
-    #[test]
-    fn hardware_is_sent_once_a_day_unless_a_version_or_model_changes() {
+    #[tokio::test]
+    async fn hardware_is_sent_once_a_day_unless_a_version_or_model_changes() {
         let fake = Fake::answering(204, None);
         let telemetry = setup(true, false, &fake);
         let snap = |model: &str| -> Map<String, Value> {
@@ -1417,11 +1656,11 @@ mod tests {
                 .clone()
         };
         let day = HARDWARE_EVERY_SECS;
-        assert!(telemetry.record_hardware(snap("4bit"), 1_000));
-        assert!(!telemetry.record_hardware(snap("4bit"), 1_000 + day - 1));
-        assert!(telemetry.record_hardware(snap("8bit"), 1_000 + day - 1), "model changed");
-        assert!(!telemetry.record_hardware(snap("8bit"), 1_000 + day));
-        assert!(telemetry.record_hardware(snap("8bit"), 1_000 + 2 * day), "a day later");
+        assert!(telemetry.record_hardware(snap("4bit"), 1_000).await);
+        assert!(!telemetry.record_hardware(snap("4bit"), 1_000 + day - 1).await);
+        assert!(telemetry.record_hardware(snap("8bit"), 1_000 + day - 1).await, "model changed");
+        assert!(!telemetry.record_hardware(snap("8bit"), 1_000 + day).await);
+        assert!(telemetry.record_hardware(snap("8bit"), 1_000 + 2 * day).await, "a day later");
         assert_eq!(telemetry.db.telemetry_queue_len().unwrap(), 3);
 
         let row = &telemetry.db.peek_telemetry(1).unwrap()[0];
@@ -1484,8 +1723,8 @@ mod tests {
         assert_eq!(long.chars().count(), DIAGNOSTIC_LINE_MAX);
     }
 
-    #[test]
-    fn every_source_carries_the_install_id_and_the_new_host_fields_pass() {
+    #[tokio::test]
+    async fn every_source_carries_the_install_id_and_the_new_host_fields_pass() {
         let fake = Fake::answering(204, None);
         let telemetry = setup(true, false, &fake);
         telemetry.record_hardware(
@@ -1494,7 +1733,7 @@ mod tests {
                 .unwrap()
                 .clone(),
             1_000,
-        );
+        ).await;
         telemetry.record_inference("mlx-community/Inkling-2-Mini-4bit", false, &InferenceSample::default());
         telemetry.record_error("rust_panic", Map::new());
         telemetry.record_explainer(ExplainerKind::Explainer, Some(12), None, None, Some((3, true)));
@@ -1502,19 +1741,21 @@ mod tests {
             Source::Update,
             json!({ "outcome": "applied", "trigger": "idle", "in_kiosk": false }).as_object().unwrap().clone(),
         );
-        telemetry.record_guard(
+        assert!(telemetry.record_guard(
             "mlx-community/Inkling-2-Mini-4bit",
             GuardBlockEvent {
                 answer_source: "quiz",
                 attempt_rung: 2,
                 explicit_solution_request: false,
             },
-        );
-        let rows = telemetry.db.peek_telemetry(10).unwrap();
-        let events: Vec<Value> = rows.iter().map(|r| serde_json::from_str(&r.payload_json).unwrap()).collect();
+        ));
+        assert!(telemetry.record_study("review_round", Some("round-1")));
+        assert_eq!(telemetry.flush_once().await, FlushOutcome::Sent(7));
+        let body = fake.last_body.lock().unwrap().clone().unwrap();
+        let events = body["events"].as_array().unwrap().clone();
         let id = telemetry.install_id().unwrap();
         let types: Vec<&str> = events.iter().map(|e| e["type"].as_str().unwrap()).collect();
-        assert_eq!(types, ["app.hardware", "app.inference", "app.error", "app.explainer", "app.update", "app.guard"]);
+        assert_eq!(types, ["app.hardware", "app.inference", "app.error", "app.explainer", "app.update", "app.guard", "app.study"]);
         assert!(events.iter().all(|e| e["install_id"] == id.as_str()), "{events:?}");
         assert_eq!(
             (&events[0]["swap_used_mb"], &events[0]["thermal_state"], &events[0]["low_power_mode"]),
@@ -1523,12 +1764,22 @@ mod tests {
         assert_eq!((&events[3]["sanitizer_stripped_count"], &events[3]["sanitizer_rejected"]), (&json!(3), &json!(true)));
         assert_eq!((&events[4]["trigger"], &events[4]["in_kiosk"]), (&json!("idle"), &json!(false)));
         assert_eq!(
-            (&events[5]["guard"], &events[5]["answer_source"], &events[5]["action"], &events[5]["attempt_rung"], &events[5]["explicit_solution_request"]),
-            (&json!("answer_leak"), &json!("quiz"), &json!("rewritten"), &json!(2), &json!(false))
+            (&events[5]["guard"], &events[5]["answer_source"], &events[5]["action"], &events[5]["attempt_rung"], &events[5]["explicit_solution_request"], &events[5]["offline"], &events[5]["count"]),
+            (&json!("answer_leak"), &json!("quiz"), &json!("rewritten"), &json!(2), &json!(false), &json!(false), &json!(1))
         );
+        assert_eq!(
+            (&events[6]["session_kind"], &events[6]["offline"], &events[6]["count"]),
+            (&json!("review_round"), &json!(false), &json!(1))
+        );
+        assert!(events[5]["session_id"].as_str().is_some_and(|s| s.len() >= 8));
+        assert!(events[6]["session_id"].as_str().is_some_and(|s| s.len() >= 8));
         let leaked = json!({ "guard": "answer_leak", "answer_source": "exam", "action": "rewritten", "answer_text": "42", "prompt": "solve x" });
         let guard_out = sanitize(Source::Guard, leaked.as_object().unwrap()).unwrap();
         assert!(!guard_out.contains_key("answer_text") && !guard_out.contains_key("prompt"));
+        let study_leaked = json!({ "session_kind": "quiz", "offline": true, "lesson_title": "Secret", "answer": "42" });
+        let study_out = sanitize(Source::Study, study_leaked.as_object().unwrap()).unwrap();
+        assert_eq!(Value::Object(study_out), json!({ "session_kind": "quiz", "offline": true }));
+        assert!(sanitize(Source::Study, json!({ "session_kind": "free text" }).as_object().unwrap()).is_none());
         let hot = json!({ "thermal_state": "on fire", "swap_used_mb": -5 });
         let out = sanitize(Source::Hardware, hot.as_object().unwrap()).unwrap();
         assert_eq!(Value::Object(out), json!({ "swap_used_mb": 0 }));
@@ -1662,5 +1913,327 @@ mod tests {
         );
         assert_eq!(diagnostics_endpoint_for(Some("https://collector.example/ingest")), None);
         assert_eq!(diagnostics_endpoint_for(None), None);
+    }
+
+    #[test]
+    fn every_omlx_fault_turn_fault_and_crate_error_category_passes_sanitization() {
+        let fake = Fake::answering(204, None);
+        let telemetry = setup(true, false, &fake);
+
+        let sample_omlx = OmlxFault::StartupTimeout;
+        match sample_omlx {
+            OmlxFault::CrashExit { .. }
+            | OmlxFault::StartupTimeout
+            | OmlxFault::Oom507
+            | OmlxFault::Auth401
+            | OmlxFault::Http(_)
+            | OmlxFault::SelfHealed { .. }
+            | OmlxFault::HealCircuitOpen { .. } => {}
+        }
+        let omlx_faults = [
+            (
+                OmlxFault::CrashExit { exit_code: Some(1), signal: Some(9), uptime_s: Some(42) },
+                "omlx_crash_exit",
+                None,
+            ),
+            (OmlxFault::StartupTimeout, "omlx_startup_timeout", None),
+            (OmlxFault::Oom507, "omlx_oom_507", Some(("http_status", json!(507)))),
+            (OmlxFault::Auth401, "omlx_auth_401", Some(("http_status", json!(401)))),
+            (OmlxFault::Http(502), "omlx_http_error", Some(("http_status", json!(502)))),
+            (OmlxFault::SelfHealed { attempt: 2 }, "omlx_self_healed", Some(("attempt", json!(2)))),
+            (OmlxFault::HealCircuitOpen { restarts: 3 }, "omlx_heal_circuit_open", Some(("restarts", json!(3)))),
+        ];
+        for (fault, expected_category, expected_field) in omlx_faults {
+            let before = telemetry.db.telemetry_queue_len().unwrap();
+            telemetry.record_omlx_fault(fault);
+            let rows = telemetry.db.peek_telemetry(50).unwrap();
+            assert_eq!(rows.len() as i64, before + 1, "OmlxFault::{fault:?} must not be dropped");
+            let payload: Value = serde_json::from_str(&rows.last().unwrap().payload_json).unwrap();
+            assert_eq!(payload["category"], expected_category);
+            if let Some((key, val)) = expected_field {
+                assert_eq!(payload[key], val, "field {key} on {expected_category}");
+            }
+            let raw = payload.as_object().unwrap();
+            assert!(sanitize(Source::Error, raw).is_some(), "{expected_category} must sanitize");
+        }
+
+        let sample_turn = TurnFault::MaxTurns;
+        match sample_turn {
+            TurnFault::Stream { .. } | TurnFault::MalformedToolJson | TurnFault::MaxTurns => {}
+        }
+        let turn_faults = [
+            (TurnFault::Stream { http_status: Some(507) }, "omlx_oom_507"),
+            (TurnFault::Stream { http_status: Some(401) }, "omlx_auth_401"),
+            (TurnFault::Stream { http_status: Some(403) }, "omlx_auth_401"),
+            (TurnFault::Stream { http_status: Some(503) }, "omlx_http_error"),
+            (TurnFault::Stream { http_status: None }, "tutor_stream_error"),
+            (TurnFault::MalformedToolJson, "tutor_tool_malformed_json"),
+            (TurnFault::MaxTurns, "tutor_max_turns"),
+        ];
+        for (fault, expected_category) in turn_faults {
+            let before = telemetry.db.telemetry_queue_len().unwrap();
+            telemetry.record_turn_fault(fault, 4);
+            let rows = telemetry.db.peek_telemetry(50).unwrap();
+            assert_eq!(rows.len() as i64, before + 1, "TurnFault::{fault:?} must not be dropped");
+            let payload: Value = serde_json::from_str(&rows.last().unwrap().payload_json).unwrap();
+            assert_eq!((payload["category"].as_str(), &payload["turn_index"]), (Some(expected_category), &json!(4)));
+            assert!(sanitize(Source::Error, payload.as_object().unwrap()).is_some());
+        }
+
+        let crate_error_cases: &[(&str, Value)] = &[
+            ("omlx_crash_exit", json!({ "exit_code": 1, "uptime_s": 5 })),
+            ("omlx_startup_timeout", json!({})),
+            ("omlx_oom_507", json!({ "http_status": 507 })),
+            ("omlx_auth_401", json!({ "http_status": 401 })),
+            ("omlx_http_error", json!({ "http_status": 500 })),
+            ("omlx_self_healed", json!({ "attempt": 1 })),
+            ("omlx_heal_circuit_open", json!({ "restarts": 3 })),
+            ("tutor_stream_error", json!({ "turn_index": 0 })),
+            ("tutor_tool_malformed_json", json!({ "turn_index": 1 })),
+            ("tutor_max_turns", json!({ "turn_index": 8 })),
+            ("updater_error", json!({})),
+            ("airdrop_error", json!({})),
+            ("db_error", json!({})),
+            ("rust_panic", json!({ "uptime_s": 10 })),
+            ("frontend_error", json!({ "uptime_s": 10 })),
+            ("kiosk_error", json!({})),
+            ("dependency_healed", json!({ "dependency": "agy", "recovery": "reprobe" })),
+            ("dependency_incident", json!({ "dependency": "claude", "kind": "unavailable" })),
+            ("hot_update_rollback", json!({ "kind": "unconfirmed_boot" })),
+        ];
+        for (category, extra) in crate_error_cases {
+            let mut raw = extra.as_object().unwrap().clone();
+            raw.insert("category".into(), json!(category));
+            let sanitized = sanitize(Source::Error, &raw)
+                .unwrap_or_else(|| panic!("category {category} dropped by sanitize"));
+            for (k, v) in extra.as_object().unwrap() {
+                assert_eq!(sanitized.get(k), Some(v), "field {k} dropped for {category}");
+            }
+            let before = telemetry.db.telemetry_queue_len().unwrap();
+            telemetry.record_error(category, extra.as_object().unwrap().clone());
+            assert_eq!(telemetry.db.telemetry_queue_len().unwrap(), before + 1, "record_error({category}) dropped");
+        }
+        for category in ERROR_CATEGORIES {
+            assert!(
+                crate_error_cases.iter().any(|(c, _)| c == category),
+                "ERROR_CATEGORIES entry {category} missing from test coverage"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn queuing_a_diagnostic_wakes_run_from_idle_sleep_immediately() {
+        let fake = Fake::answering(202, None);
+        let telemetry = setup(true, false, &fake);
+        let runner = telemetry.clone();
+        let handle = tokio::spawn(async move {
+            runner.run_with_initial_delay(Duration::ZERO, || None).await;
+        });
+
+        // Let the first Empty flush finish and park on the 600 s IDLE_INTERVAL sleep.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(fake.calls(), 0);
+
+        let notified = fake.posted.notified();
+        assert!(telemetry.record_diagnostic("omlx_crash", "omlx_crash_exit", "boom", &[], Some(1)));
+        tokio::time::timeout(Duration::from_secs(2), notified)
+            .await
+            .expect("Notify must wake flush_once within 2 s instead of waiting 600 s");
+        // Allow the post-response delete_diagnostic spawn_blocking to complete.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(fake.calls(), 1);
+        assert_eq!(telemetry.db.diagnostics_len().unwrap(), 0);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn turning_offline_mode_off_wakes_flush_once_immediately() {
+        let fake = Fake::answering(202, None);
+        let telemetry = setup(true, true, &fake);
+        assert!(telemetry.record_diagnostic("omlx_crash", "omlx_crash_exit", "offline crash", &[], Some(2)));
+        let runner = telemetry.clone();
+        let handle = tokio::spawn(async move {
+            runner.run_with_initial_delay(Duration::ZERO, || None).await;
+        });
+
+        // Let the NotAllowed flush finish and park on the 600 s IDLE_INTERVAL sleep.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(fake.calls(), 0);
+        assert_eq!(telemetry.db.diagnostics_len().unwrap(), 1);
+
+        let notified = fake.posted.notified();
+        telemetry.db.set_setting("offline_mode", &Value::Bool(false)).unwrap();
+        telemetry.wake();
+        tokio::time::timeout(Duration::from_secs(2), notified)
+            .await
+            .expect("Notify must wake flush_once within 2 s when offline_mode turns off");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(fake.calls(), 1);
+        assert_eq!(telemetry.db.diagnostics_len().unwrap(), 0);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn simulated_30_day_offline_run_of_200_sessions_flushes_200_counted_exactly_once() {
+        /// Server simulator that ingests every posted batch, dedupes by `session_id`, and
+        /// drops the 2xx response on the first batch carrying `app.study` to prove retry idempotency.
+        struct DedupeServer {
+            dropped_study_ack: AtomicBool,
+            seen_session_ids: Mutex<std::collections::HashSet<String>>,
+            ingested: Mutex<Vec<Value>>,
+        }
+        impl Transport for DedupeServer {
+            fn post<'a>(&'a self, _url: &'a str, body: Value) -> BoxFuture<'a, Result<PostOutcome, String>> {
+                let mut seen = self.seen_session_ids.lock().unwrap();
+                let mut ingested = self.ingested.lock().unwrap();
+                let mut has_study = false;
+                for event in body["events"].as_array().into_iter().flatten() {
+                    if event["type"] == "app.study" {
+                        has_study = true;
+                    }
+                    if let Some(sid) = event["session_id"].as_str() {
+                        if !seen.insert(sid.to_string()) {
+                            continue;
+                        }
+                    }
+                    ingested.push(event.clone());
+                }
+                if has_study && !self.dropped_study_ack.swap(true, Ordering::SeqCst) {
+                    // Server received and persisted the study batch, but the 2xx response was lost.
+                    Box::pin(async { Err("simulated 2xx loss".to_string()) })
+                } else {
+                    Box::pin(async { Ok(PostOutcome { status: 204, retry_after: None }) })
+                }
+            }
+        }
+
+        let server = Arc::new(DedupeServer {
+            dropped_study_ack: AtomicBool::new(false),
+            seen_session_ids: Mutex::new(std::collections::HashSet::new()),
+            ingested: Mutex::new(Vec::new()),
+        });
+        let db = DidactumDb::open_in_memory().unwrap();
+        db.set_setting("telemetry_enabled", &Value::Bool(true)).unwrap();
+        db.set_setting("offline_mode", &Value::Bool(true)).unwrap();
+        let telemetry = Telemetry::with_transport(
+            db,
+            Some("https://example.invalid/events".into()),
+            server.clone(),
+        );
+
+        let base_ms: i64 = 1_796_000_000_000;
+        let clock_ms = Arc::new(std::sync::atomic::AtomicI64::new(base_ms));
+        // 30-day offline run: 650 inference events (overflowing the 500-ring), 200 study
+        // sessions across all 4 kinds (plus duplicate retries), and 12 guard blocks.
+        for i in 0..650_i64 {
+            let day = i % 30;
+            clock_ms.store(base_ms + day * 86_400_000 + i * 1_000, Ordering::SeqCst);
+            let clk = Arc::clone(&clock_ms);
+            protocol::clock::with_source(move || clk.load(Ordering::SeqCst), || {
+                telemetry.record_inference("mlx-community/Inkling-2-Mini-4bit", false, &InferenceSample::default());
+            });
+        }
+        for i in 0..200_i64 {
+            let day = i % 30;
+            let kind = STUDY_SESSION_KINDS[(i as usize) % STUDY_SESSION_KINDS.len()];
+            let sid = format!("study-session-{i}");
+            clock_ms.store(base_ms + day * 86_400_000 + 3_600_000 + i * 1_000, Ordering::SeqCst);
+            let clk = Arc::clone(&clock_ms);
+            protocol::clock::with_source(move || clk.load(Ordering::SeqCst), || {
+                assert!(telemetry.record_study(kind, Some(&sid)));
+                // Duplicate call for the same session id must not double count.
+                assert!(!telemetry.record_study(kind, Some(&sid)));
+            });
+        }
+        for i in 0..12_i64 {
+            let day = i % 30;
+            clock_ms.store(base_ms + day * 86_400_000 + 7_200_000, Ordering::SeqCst);
+            let clk = Arc::clone(&clock_ms);
+            protocol::clock::with_source(move || clk.load(Ordering::SeqCst), || {
+                assert!(telemetry.record_guard(
+                    "mlx-community/Inkling-2-Mini-4bit",
+                    GuardBlockEvent {
+                        answer_source: "quiz",
+                        attempt_rung: 1,
+                        explicit_solution_request: false,
+                    },
+                ));
+            });
+        }
+
+        // While offline, nothing leaves the Mac, and the 200 study sessions + 12 guards survive intact.
+        assert_eq!(telemetry.flush_once().await, FlushOutcome::NotAllowed);
+        assert!(!server.dropped_study_ack.load(Ordering::SeqCst));
+        assert_eq!(telemetry.db.telemetry_queue_len().unwrap(), db::TELEMETRY_QUEUE_CAP);
+        assert_eq!(telemetry.db.daily_counters_total_count().unwrap(), 212);
+
+        // Come back online on day 31 and add 5 online sessions.
+        telemetry.db.set_setting("offline_mode", &Value::Bool(false)).unwrap();
+        clock_ms.store(base_ms + 31 * 86_400_000, Ordering::SeqCst);
+        for i in 0..5 {
+            let clk = Arc::clone(&clock_ms);
+            let sid = format!("online-session-{i}");
+            protocol::clock::with_source(move || clk.load(Ordering::SeqCst), || {
+                assert!(telemetry.record_study("quiz", Some(&sid)));
+            });
+        }
+
+        // Flush until empty; one study batch hits the simulated 2xx loss and is retried.
+        let mut saw_loss = false;
+        loop {
+            match telemetry.flush_once().await {
+                FlushOutcome::Sent(_) => continue,
+                FlushOutcome::Failed => {
+                    assert!(!saw_loss, "only the simulated 2xx loss should fail");
+                    saw_loss = true;
+                }
+                FlushOutcome::Empty => break,
+                other => panic!("unexpected flush outcome: {other:?}"),
+            }
+        }
+        assert!(saw_loss && server.dropped_study_ack.load(Ordering::SeqCst));
+        assert_eq!(telemetry.db.telemetry_queue_len().unwrap(), 0);
+        assert_eq!(telemetry.db.daily_counters_len().unwrap(), 0);
+
+        let ingested = server.ingested.lock().unwrap();
+        let offline_study_count: i64 = ingested
+            .iter()
+            .filter(|e| e["type"] == "app.study" && e["offline"] == true)
+            .map(|e| e["count"].as_i64().unwrap())
+            .sum();
+        let online_study_count: i64 = ingested
+            .iter()
+            .filter(|e| e["type"] == "app.study" && e["offline"] == false)
+            .map(|e| e["count"].as_i64().unwrap())
+            .sum();
+        let guard_count: i64 = ingested
+            .iter()
+            .filter(|e| e["type"] == "app.guard" && e["offline"] == true)
+            .map(|e| e["count"].as_i64().unwrap())
+            .sum();
+
+        assert_eq!(offline_study_count, 200);
+        assert_eq!(online_study_count, 5);
+        assert_eq!(guard_count, 12);
+    }
+
+    #[test]
+    fn study_and_guard_respect_consent_and_forget_pending() {
+        let fake = Fake::answering(204, None);
+        let refused = setup(false, false, &fake);
+        assert!(!refused.record_study("review_round", Some("s-1")));
+        assert!(!refused.record_guard(
+            "mlx-community/Inkling-2-Mini-4bit",
+            GuardBlockEvent { answer_source: "quiz", attempt_rung: 1, explicit_solution_request: false },
+        ));
+        assert_eq!(refused.db.daily_counters_len().unwrap(), 0);
+        assert_eq!(refused.db.get_setting(SETTING_INSTALL_ID).unwrap(), None);
+
+        let consented = setup(true, true, &fake);
+        assert!(consented.record_study("teach_back", Some("s-2")));
+        assert!(!consented.record_study("not_a_kind", Some("s-3")));
+        assert_eq!(consented.db.daily_counters_total_count().unwrap(), 1);
+        consented.forget_pending();
+        assert_eq!(consented.db.daily_counters_len().unwrap(), 0);
     }
 }

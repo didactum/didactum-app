@@ -53,6 +53,7 @@ export interface Syllabus {
   isActive: boolean;
   isBuiltin: boolean;
   createdAt: number;
+  targetDate?: number | null;
   subjects: SyllabusSubject[];
 }
 
@@ -62,8 +63,23 @@ export interface SyllabusSummary {
   isActive: boolean;
   isBuiltin: boolean;
   createdAt: number;
+  targetDate?: number | null;
   subjectCount: number;
   topicCount: number;
+}
+
+export interface ExamReadiness {
+  targetDate: number;
+  daysRemaining: number;
+  readinessPct: number;
+  coveragePct: number;
+  recallPct: number;
+  dueBeforeExam: number;
+  pulledForward: number;
+  sprintCount: number;
+  openTraps: number;
+  uncoveredUnits: number;
+  dailyTarget: number;
 }
 
 export interface CoverageUnit {
@@ -87,6 +103,8 @@ export interface SyllabusCoverage {
   syllabusName: string;
   unitCount: number;
   coveredCount: number;
+  targetDate?: number | null;
+  readiness?: ExamReadiness | null;
   subjects: CoverageSubject[];
 }
 
@@ -157,6 +175,13 @@ export interface Flashcard {
 /** A card in an off-schedule drill; a `missed:` id is a quiz concept with no card to rate. */
 export interface PracticeItem extends Flashcard {
   missed: boolean;
+}
+
+/** A card queued in a Pre-Exam Sprint, pulling forward cards due after the exam target date. */
+export interface PreExamSprintItem extends Flashcard {
+  pulledForward: boolean;
+  retrievability: number;
+  openTraps: number;
 }
 
 /** A recorded wrong belief that is still open. */
@@ -267,6 +292,68 @@ export interface StudyStats {
   totalQuizzesTaken: number;
 }
 
+export type StudySessionKind = 'quiz' | 'flashcards' | 'lab_fix' | 'trap_check' | 'cast_recap';
+
+export interface StudySessionRecord {
+  id: string;
+  kind: StudySessionKind;
+  explainerId: string | null;
+  subjectId: string | null;
+  subjectName: string | null;
+  title: string;
+  cardsReviewed: number;
+  quizzesPassed: number;
+  misconceptionsCleared: number;
+  score: number | null;
+  durationSecs: number;
+  createdAt: number;
+}
+
+export interface StudyWindowStats {
+  sessionsCompleted: number;
+  activeDays: number;
+  cardsReviewed: number;
+  quizzesPassed: number;
+  misconceptionsCleared: number;
+}
+
+export interface StudyDayPulse {
+  date: string;
+  sessionsCompleted: number;
+  cardsReviewed: number;
+  quizzesPassed: number;
+  misconceptionsCleared: number;
+}
+
+export interface SubjectMasterySummary {
+  subjectId: string;
+  subjectName: string;
+  subjectColor: string;
+  lessonCount: number;
+  averageMastery: number;
+  sessionsCompleted: number;
+}
+
+export interface RepairedMisconceptionSummary {
+  id: string;
+  explainerId: string;
+  explainerTitle: string;
+  subjectName: string | null;
+  concept: string;
+  correction: string;
+  resolvedAt: number;
+}
+
+export interface StudyDigest {
+  generatedAt: number;
+  week: StudyWindowStats;
+  month: StudyWindowStats;
+  days: StudyDayPulse[];
+  subjects: SubjectMasterySummary[];
+  repairedMisconceptions: RepairedMisconceptionSummary[];
+  recentSessions: StudySessionRecord[];
+}
+
 export interface Conversation {
   id: string;
   title: string;
@@ -298,6 +385,42 @@ export interface AttachmentRecord {
   createdAt: number;
 }
 
+export interface SourcePageWork {
+  page: number;
+  notes: string;
+  inkStrokes: [number, number][][];
+  updatedAt: number;
+}
+
+export interface SourceLessonLink {
+  attachmentId: string;
+  page: number;
+  explainerId: string;
+  explainerSlug: string;
+  explainerTitle: string;
+  explainerKind: ExplainerKind;
+  explainerMastery: number;
+  createdAt: number;
+}
+
+export interface ExplainerSourceLink {
+  attachmentId: string;
+  filename: string;
+  page: number;
+  pageCount: number | null;
+  sourceApp?: string | null;
+  createdAt: number;
+}
+
+export interface SourceWorkState {
+  attachmentId: string;
+  lastPage: number;
+  zoom: number;
+  hasViewState: boolean;
+  pages: SourcePageWork[];
+  lessons: SourceLessonLink[];
+}
+
 export interface SourceShowing {
   attachment: AttachmentRecord;
   kind: 'pdf' | 'image' | 'text' | 'pptx';
@@ -305,6 +428,7 @@ export interface SourceShowing {
   pages: string[];
   /** Page `n` is the image at this address followed by `n`; absent when there is only text. */
   pageImageBase: string | null;
+  work?: SourceWorkState;
 }
 
 export interface ChatMessage {
@@ -333,10 +457,16 @@ export interface ModelCatalogItem {
   displayName: string;
   repoId: string;
   family: string;
+  /** What the tutor is called when this model serves (`Gemma 4`), else the folder name. */
+  shortName: string;
+  /** The family's brand name for grouping; empty for any other family. */
+  familyLabel: string;
   sizeGb: number;
   minRamGb: number;
   supportsVision: boolean;
   recommendedForHost: boolean;
+  /** This Mac has less memory than `minRamGb`. */
+  shortOfRam: boolean;
   fitLabel: string;
   installed: boolean;
   localPath: string | null;
@@ -354,6 +484,8 @@ export interface OmlxStatus {
   baseUrl: string | null;
   activeModel: string | null;
   loadedModels: string[];
+  /** Short name of the served model, from the backend's own naming. */
+  servedModelName?: string | null;
   hardware: HardwareProfile;
   lastError: string | null;
 }
@@ -585,6 +717,7 @@ export interface Showing {
   token: string;
   url: string;
   explainer: ExplainerDetail;
+  sources?: ExplainerSourceLink[];
 }
 
 export interface LibraryChanged {
@@ -780,4 +913,20 @@ export interface PhoneDropSession {
 export interface PhoneDropAttachedEvent {
   conversationId?: string | null;
   attachment: AttachmentRecord;
+}
+
+export type DeletedItemKind = 'explainer' | 'conversation';
+
+export interface DeletedItem {
+  itemType: DeletedItemKind;
+  id: string;
+  title: string;
+  kind: ExplainerKind | null;
+  summary: string;
+  subjectName: string | null;
+  subjectColor: string | null;
+  topicName: string | null;
+  itemCount: number;
+  deletedAt: number;
+  expiresAt: number;
 }

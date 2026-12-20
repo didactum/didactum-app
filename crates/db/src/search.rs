@@ -1,5 +1,5 @@
 use protocol::types::{ExplainerKind, SearchHit, SearchQuery, SearchScope};
-use protocol::validation::slugify;
+use protocol::validation::{has_unspaced_script, slugify, tokenize_raw_query};
 use rusqlite::{params_from_iter, types::Value as SqlValue, Connection};
 
 use crate::db::{now_secs, DidactumDb};
@@ -33,32 +33,6 @@ pub struct ParsedSearchQuery {
     /// never match them. ANDed with `fts_match` when both are present.
     pub substring_terms: Vec<String>,
     pub limit: usize,
-}
-
-/// Splits `q` into raw tokens, preserving double-quoted spans (including facet values
-/// like `sub:"quantum physics"` or `"O(n^2)"`).
-fn tokenize_raw_query(q: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-
-    for ch in q.chars() {
-        match ch {
-            '"' => {
-                in_quotes = !in_quotes;
-            }
-            c if c.is_whitespace() && !in_quotes => {
-                if !current.is_empty() {
-                    tokens.push(std::mem::take(&mut current));
-                }
-            }
-            c => current.push(c),
-        }
-    }
-    if !current.is_empty() {
-        tokens.push(current);
-    }
-    tokens
 }
 
 /// Parses inline facets (`sub:`, `topic:`, `kind:`, `tag:`, `due:today`,
@@ -188,17 +162,9 @@ pub fn build_fts_match(tokens: &[String]) -> Option<String> {
 }
 
 /// True for a token the FTS5 `unicode61` tokenizer cannot usefully segment:
-/// it contains Han, Hiragana, Katakana, Hangul or Arabic letters.
+/// it contains Han, Hiragana, Katakana, Hangul, Arabic, or Thai letters.
 pub fn needs_substring_match(token: &str) -> bool {
-    token.chars().any(|c| {
-        matches!(c as u32,
-            0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF // Arabic
-            | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF                 // Arabic presentation forms
-            | 0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF // Hangul
-            | 0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F // Kana
-            | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF // Han
-            | 0x20000..=0x2FA1F)
-    })
+    has_unspaced_script(token)
 }
 
 /// One `(col LIKE ? OR ...)` group per term, ANDed, with `%`/`_`/`\` escaped so
@@ -261,6 +227,7 @@ pub(crate) fn append_explainer_filters(
     clauses: &mut Vec<String>,
     params: &mut Vec<SqlValue>,
 ) {
+    clauses.push("e.deleted_at IS NULL".to_string());
     if let Some(ref sub) = parsed.subject {
         let trimmed = sub.trim();
         let slug = slugify(trimmed);
@@ -578,7 +545,7 @@ fn search_messages(
     parsed: &ParsedSearchQuery,
     out: &mut Vec<SearchHit>,
 ) -> Result<(), DbError> {
-    let mut clauses = Vec::new();
+    let mut clauses = vec!["c.deleted_at IS NULL".to_string()];
     let mut params: Vec<SqlValue> = Vec::new();
 
     let (from_join, snippet_expr, rank_expr) = if let Some(ref fts) = parsed.fts_match {
@@ -675,7 +642,7 @@ fn search_attachments(
     parsed: &ParsedSearchQuery,
     out: &mut Vec<SearchHit>,
 ) -> Result<(), DbError> {
-    let mut clauses = Vec::new();
+    let mut clauses = vec!["(c.id IS NULL OR c.deleted_at IS NULL)".to_string()];
     let mut params: Vec<SqlValue> = Vec::new();
 
     let (from_join, snippet_expr, rank_expr) = if let Some(ref fts) = parsed.fts_match {
@@ -765,4 +732,32 @@ fn search_attachments(
         out.push(row?);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CreateExplainerInput;
+
+    #[test]
+    fn thai_unspaced_script_matches_as_substring() {
+        let db = DidactumDb::open_in_memory().expect("in-memory db");
+        let exp = db
+            .create_explainer(CreateExplainerInput {
+                title: "การตลาดและการเงิน".to_string(),
+                html_body: "<p>การวางแผนการตลาด</p>".to_string(),
+                ..Default::default()
+            })
+            .expect("create explainer");
+
+        let hits = db
+            .search(&SearchQuery {
+                q: "ตลาด".to_string(),
+                scope: Some(SearchScope::Explainers),
+                ..Default::default()
+            })
+            .expect("thai substring search");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, exp.summary.id);
+    }
 }

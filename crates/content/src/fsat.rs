@@ -94,12 +94,21 @@ pub(crate) fn create_new_at(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<File
 }
 
 pub(crate) fn rename_at(dir: BorrowedFd<'_>, from: &CStr, to: &CStr) -> io::Result<()> {
-    // SAFETY: valid fd and NUL-terminated names.
+    rename_between(dir, from, dir, to)
+}
+
+pub(crate) fn rename_between(
+    from_dir: BorrowedFd<'_>,
+    from: &CStr,
+    to_dir: BorrowedFd<'_>,
+    to: &CStr,
+) -> io::Result<()> {
+    // SAFETY: valid fds and NUL-terminated names.
     check(unsafe {
         libc::renameat(
-            dir.as_raw_fd(),
+            from_dir.as_raw_fd(),
             from.as_ptr(),
-            dir.as_raw_fd(),
+            to_dir.as_raw_fd(),
             to.as_ptr(),
         )
     })?;

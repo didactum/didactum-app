@@ -33,6 +33,7 @@ async fn uses_a_running_server_to_load_and_download_models() {
     assert_eq!(status.base_url, Some(server.url.clone()));
     assert_eq!(status.loaded_models, ["tiny"]);
     assert_eq!(status.active_model.as_deref(), Some("tiny"));
+    assert_eq!(status.served_model_name.as_deref(), Some("tiny"));
 
     let (progress, events) = recorder();
     supervisor
