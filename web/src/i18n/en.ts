@@ -855,6 +855,12 @@ export const en = {
   'digest.kind.lab_fix': 'Lab Fix',
   'digest.kind.trap_check': 'Trap Check',
   'digest.kind.cast_recap': 'Cast Recap',
+  'library.buildCheatsheet': 'Build Cheatsheet',
+  'library.buildingCheatsheet': 'Building Cheatsheet…',
+  'stage.print': 'Print / Save PDF',
+  'stage.enrichCheatsheet': 'Enrich with {tutor}',
+  'stage.enrichingCheatsheet': 'Enriching…',
+  'stage.cheatsheetEnriched': 'Saved enriched version v{version}',
 } as const;
 
 export type MessageKey = keyof typeof en;

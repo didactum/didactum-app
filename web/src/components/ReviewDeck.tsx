@@ -457,6 +457,7 @@ export function ReviewDeck(props: {
     roundSessionIdRef, roundReportedRef, examSessionIdRef, examReportedRef, trapSessionIdRef, trapReportedRef,
   } = props.session ?? own;
   const [saving, setSaving] = useState(false);
+  const [buildingCheatsheet, setBuildingCheatsheet] = useState(false);
   const [offer, setOffer] = useState<Flashcard[]>([]);
   const [sprintOffer, setSprintOffer] = useState<PreExamSprintItem[]>([]);
   const coverage = useSyllabusCoverage(props.revision ?? 0);
@@ -748,6 +749,24 @@ export function ReviewDeck(props: {
   const repairLesson = () =>
     props.onStartLesson?.(t('exam.repairPrompt', { topics: repairTopics.map((topic) => topic.name).join(', ') }));
   const writeExam = () => props.onStartLesson?.(t('exam.writePrompt', { scope: props.subjectSlug ?? props.topicId ?? '' }));
+  const buildExamCheatsheet = async () => {
+    if (buildingCheatsheet || !exam?.result) return;
+    setBuildingCheatsheet(true);
+    try {
+      const res = await call<{ explainerId: string }>('build_cheatsheet', {
+        subjectSlug,
+        topicId,
+        explainerId,
+        examResult: exam.result,
+      });
+      props.onRated();
+      if (res?.explainerId) props.onOpenExplainer(res.explainerId);
+    } catch (reason) {
+      notify(errorText(reason), 'bad');
+    } finally {
+      setBuildingCheatsheet(false);
+    }
+  };
 
   const front = card && (isConcept(card) ? t('review.explainConcept', { concept: card.front }) : card.front);
   const back = card && (card.back || t('review.checkLesson'));
@@ -1205,6 +1224,15 @@ export function ReviewDeck(props: {
                 {t('exam.repair')}
               </button>
             )}
+            <button
+              type="button"
+              class="button exam-build-cheatsheet"
+              disabled={buildingCheatsheet}
+              onClick={() => void buildExamCheatsheet()}
+            >
+              <Icon name="cheatsheet" size={14} />
+              {t(buildingCheatsheet ? 'library.buildingCheatsheet' : 'library.buildCheatsheet')}
+            </button>
             {examDrill.length > 0 && (
               <button type="button" class="button primary" onClick={drillExam}>
                 {tn('review.drillMissed', examDrill.length)}

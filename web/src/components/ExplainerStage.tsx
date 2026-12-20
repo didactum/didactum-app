@@ -450,6 +450,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
   const [teachBackOpen, setTeachBackOpen] = useState(false);
   const [teachBackText, setTeachBackText] = useState('');
   const [teachBackConcepts, setTeachBackConcepts] = useState<string[]>([]);
+  const [enrichingCheatsheet, setEnrichingCheatsheet] = useState(false);
   const teachBackSpoken = useRef('');
   const teachBackVoice = useVoiceInput({
     lang: locale,
@@ -737,6 +738,34 @@ export function ExplainerStage(props: ExplainerStageProps) {
       notify(t('stage.exported', { file: filename }));
     } catch (reason) {
       notify(errorText(reason), 'bad');
+    }
+  };
+
+  const printLesson = () => {
+    if (host.current?.print()) return;
+    try {
+      frame.current?.contentWindow?.print();
+    } catch {
+      window.print();
+    }
+  };
+
+  const enrichCheatsheet = async () => {
+    if (!detail || detail.kind !== 'cheatsheet' || enrichingCheatsheet) return;
+    setEnrichingCheatsheet(true);
+    try {
+      const res = await call<{ explainer?: ExplainerDetail; version?: number }>('enrich_cheatsheet', {
+        explainerId: detail.id,
+      });
+      if (res?.explainer) adopt(res.explainer);
+      setVersion(undefined);
+      setReload((n) => n + 1);
+      props.onLibraryChanged();
+      notify(t('stage.cheatsheetEnriched', { version: res?.version ?? detail.currentVersion + 1 }));
+    } catch (reason) {
+      notify(errorText(reason), 'bad');
+    } finally {
+      setEnrichingCheatsheet(false);
     }
   };
 
@@ -1045,6 +1074,37 @@ export function ExplainerStage(props: ExplainerStageProps) {
                         <Icon name="download" size={14} />
                         <span>{t('stage.export')}</span>
                       </button>
+                      <button
+                        type="button"
+                        class="lesson-menu-item lesson-print"
+                        aria-label={t('stage.print')}
+                        onClick={() => {
+                          closeMenu();
+                          printLesson();
+                        }}
+                      >
+                        <Icon name="print" size={14} />
+                        <span>{t('stage.print')}</span>
+                      </button>
+                      {detail.kind === 'cheatsheet' && (
+                        <button
+                          type="button"
+                          class="lesson-menu-item lesson-enrich-cheatsheet"
+                          aria-label={t('stage.enrichCheatsheet', { tutor: props.tutorName })}
+                          disabled={enrichingCheatsheet}
+                          onClick={() => {
+                            closeMenu();
+                            void enrichCheatsheet();
+                          }}
+                        >
+                          <Icon name="spark" size={14} />
+                          <span>
+                            {enrichingCheatsheet
+                              ? t('stage.enrichingCheatsheet')
+                              : t('stage.enrichCheatsheet', { tutor: props.tutorName })}
+                          </span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         class="lesson-menu-item lesson-teach-back"

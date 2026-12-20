@@ -854,4 +854,10 @@ export const hi: Messages = {
   'digest.kind.lab_fix': 'लैब सुधार',
   'digest.kind.trap_check': 'भ्रांति जाँच',
   'digest.kind.cast_recap': 'कास्ट सारांश',
+  'library.buildCheatsheet': 'सार-पत्रक बनाएँ',
+  'library.buildingCheatsheet': 'सार-पत्रक बन रहा है…',
+  'stage.print': 'प्रिंट / PDF सहेजें',
+  'stage.enrichCheatsheet': '{tutor} से समृद्ध करें',
+  'stage.enrichingCheatsheet': 'समृद्ध हो रहा है…',
+  'stage.cheatsheetEnriched': 'समृद्ध संस्करण v{version} सहेजा गया',
 };

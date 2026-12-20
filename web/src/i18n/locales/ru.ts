@@ -856,4 +856,10 @@ export const ru: Messages = {
   'digest.kind.lab_fix': 'Правка лаборатории',
   'digest.kind.trap_check': 'Проверка ловушек',
   'digest.kind.cast_recap': 'Итог трансляции',
+  'library.buildCheatsheet': 'Создать шпаргалку',
+  'library.buildingCheatsheet': 'Создание шпаргалки…',
+  'stage.print': 'Печать / Сохранить PDF',
+  'stage.enrichCheatsheet': 'Дополнить с {tutor}',
+  'stage.enrichingCheatsheet': 'Дополнение…',
+  'stage.cheatsheetEnriched': 'Сохранена дополненная версия v{version}',
 };

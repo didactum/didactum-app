@@ -854,4 +854,10 @@ export const ko: Messages = {
   'digest.kind.lab_fix': '실험 수정',
   'digest.kind.trap_check': '함정 확인',
   'digest.kind.cast_recap': 'Cast 요약',
+  'library.buildCheatsheet': '요약 노트 만들기',
+  'library.buildingCheatsheet': '요약 노트 만드는 중…',
+  'stage.print': '인쇄 / PDF 저장',
+  'stage.enrichCheatsheet': '{tutor}로 보강하기',
+  'stage.enrichingCheatsheet': '보강하는 중…',
+  'stage.cheatsheetEnriched': '보강된 버전 v{version} 저장됨',
 };

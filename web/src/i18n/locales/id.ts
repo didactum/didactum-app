@@ -854,4 +854,10 @@ export const id: Messages = {
   'digest.kind.lab_fix': 'Perbaikan lab',
   'digest.kind.trap_check': 'Uji jebakan',
   'digest.kind.cast_recap': 'Ringkasan Cast',
+  'library.buildCheatsheet': 'Buat Ringkasan',
+  'library.buildingCheatsheet': 'Membuat Ringkasan…',
+  'stage.print': 'Cetak / Simpan PDF',
+  'stage.enrichCheatsheet': 'Perkaya dengan {tutor}',
+  'stage.enrichingCheatsheet': 'Memperkaya…',
+  'stage.cheatsheetEnriched': 'Versi diperkaya v{version} disimpan',
 };

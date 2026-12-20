@@ -12,6 +12,7 @@ export type SmartView =
   | 'lesson'
   | 'quiz'
   | 'flashcards'
+  | 'cheatsheet'
   | 'sources'
   | 'weak'
   | 'pinned'

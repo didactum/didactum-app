@@ -856,4 +856,10 @@ export const ar: Messages = {
   'digest.kind.lab_fix': 'إصلاح المختبر',
   'digest.kind.trap_check': 'فحص الفخاخ',
   'digest.kind.cast_recap': 'ملخص البث',
+  'library.buildCheatsheet': 'إنشاء ملخّص',
+  'library.buildingCheatsheet': 'جارٍ إنشاء الملخّص…',
+  'stage.print': 'طباعة / حفظ PDF',
+  'stage.enrichCheatsheet': 'إثراء عبر {tutor}',
+  'stage.enrichingCheatsheet': 'جارٍ الإثراء…',
+  'stage.cheatsheetEnriched': 'تم حفظ النسخة المُثراة v{version}',
 };

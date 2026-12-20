@@ -854,4 +854,10 @@ export const pt: Messages = {
   'digest.kind.lab_fix': 'Correção de lab',
   'digest.kind.trap_check': 'Checagem de armadilhas',
   'digest.kind.cast_recap': 'Resumo do Cast',
+  'library.buildCheatsheet': 'Criar resumo',
+  'library.buildingCheatsheet': 'Criando resumo…',
+  'stage.print': 'Imprimir / Salvar PDF',
+  'stage.enrichCheatsheet': 'Enriquecer com {tutor}',
+  'stage.enrichingCheatsheet': 'Enriquecendo…',
+  'stage.cheatsheetEnriched': 'Versão enriquecida v{version} salva',
 };

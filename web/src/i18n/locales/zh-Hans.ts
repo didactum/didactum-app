@@ -854,4 +854,10 @@ export const zhHans: Messages = {
   'digest.kind.lab_fix': '实验修复',
   'digest.kind.trap_check': '陷阱排查',
   'digest.kind.cast_recap': '投屏回顾',
+  'library.buildCheatsheet': '生成速查表',
+  'library.buildingCheatsheet': '正在生成速查表…',
+  'stage.print': '打印 / 存储为 PDF',
+  'stage.enrichCheatsheet': '用 {tutor} 充实内容',
+  'stage.enrichingCheatsheet': '正在充实…',
+  'stage.cheatsheetEnriched': '已保存充实版本 v{version}',
 };

@@ -854,4 +854,10 @@ export const ja: Messages = {
   'digest.kind.lab_fix': 'ラボ修正',
   'digest.kind.trap_check': 'トラップ確認',
   'digest.kind.cast_recap': 'Castまとめ',
+  'library.buildCheatsheet': 'まとめシートを作成',
+  'library.buildingCheatsheet': 'まとめシートを作成中…',
+  'stage.print': '印刷 / PDFを保存',
+  'stage.enrichCheatsheet': '{tutor}で充実させる',
+  'stage.enrichingCheatsheet': '充実させています…',
+  'stage.cheatsheetEnriched': '充実版 v{version} を保存しました',
 };

@@ -854,4 +854,10 @@ export const de: Messages = {
   'digest.kind.lab_fix': 'Labor-Fix',
   'digest.kind.trap_check': 'Fallen-Check',
   'digest.kind.cast_recap': 'Cast-Rückblick',
+  'library.buildCheatsheet': 'Spickzettel erstellen',
+  'library.buildingCheatsheet': 'Spickzettel wird erstellt…',
+  'stage.print': 'Drucken / Als PDF sichern',
+  'stage.enrichCheatsheet': 'Mit {tutor} vertiefen',
+  'stage.enrichingCheatsheet': 'Wird vertieft…',
+  'stage.cheatsheetEnriched': 'Vertiefte Version v{version} gespeichert',
 };
