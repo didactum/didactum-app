@@ -165,6 +165,15 @@ pub fn save_recap_to_profile(
     )?;
     let (id, slug) = (made.summary.id, made.summary.slug);
     if let Err(e) = db.add_flashcards(&id, starter_cards(&title, recap)) {
+        let _ = db.purge_explainer(&id);
+        return Err(e.to_string());
+    }
+    if let Err(e) = db.record_study_session(db::RecordStudySessionInput {
+        kind: protocol::StudySessionKind::CastRecap,
+        explainer_id: Some(id.clone()),
+        title: Some(title.clone()),
+        ..Default::default()
+    }) {
         let _ = db.delete_explainer(&id);
         return Err(e.to_string());
     }

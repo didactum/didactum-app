@@ -267,7 +267,7 @@ fn load_subjects_tree(conn: &Connection) -> Result<Vec<Subject>, DbError> {
                 COUNT(e.id) AS explainer_count,
                 COALESCE(AVG(e.mastery_score) * 100.0, 0.0) AS mastery_pct
          FROM topics t
-         LEFT JOIN explainers e ON e.topic_id = t.id
+         LEFT JOIN explainers e ON e.topic_id = t.id AND e.deleted_at IS NULL
          GROUP BY t.id
          ORDER BY t.sort_order ASC, lower(t.name) ASC",
     )?;
@@ -296,7 +296,7 @@ fn load_subjects_tree(conn: &Connection) -> Result<Vec<Subject>, DbError> {
         "SELECT s.id, s.slug, s.name, s.color, s.icon, s.sort_order,
                 COUNT(e.id) AS explainer_count
          FROM subjects s
-         LEFT JOIN explainers e ON e.subject_id = s.id
+         LEFT JOIN explainers e ON e.subject_id = s.id AND e.deleted_at IS NULL
          GROUP BY s.id
          ORDER BY s.sort_order ASC, lower(s.name) ASC",
     )?;
@@ -332,7 +332,7 @@ fn load_topic(conn: &Connection, id: &str) -> Result<Topic, DbError> {
                 COUNT(e.id) AS explainer_count,
                 COALESCE(AVG(e.mastery_score) * 100.0, 0.0) AS mastery_pct
          FROM topics t
-         LEFT JOIN explainers e ON e.topic_id = t.id
+         LEFT JOIN explainers e ON e.topic_id = t.id AND e.deleted_at IS NULL
          WHERE t.id = ?1
          GROUP BY t.id",
         params![id],

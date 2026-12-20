@@ -369,8 +369,13 @@ fn map_db_err(err: db::DbError) -> TutorError {
 }
 
 fn syllabus_outline(syllabus: &Syllabus) -> SyllabusOutline {
+    let now = protocol::clock::now_secs();
     SyllabusOutline {
         name: syllabus.name.clone(),
+        target_date: syllabus.target_date,
+        days_remaining: syllabus
+            .target_date
+            .map(|ts| (ts - now).div_euclid(db::SECONDS_PER_DAY)),
         subjects: syllabus
             .subjects
             .iter()
@@ -392,6 +397,8 @@ pub struct AppTutorHost {
     /// The model and Deep Reasoning switch this turn runs with, for diagnostics.
     model: String,
     thinking: bool,
+    /// Source `(attachment_id, page)` references in view when this turn began.
+    source_refs: Vec<(String, i64)>,
 }
 
 impl AppTutorHost {
@@ -406,6 +413,7 @@ impl AppTutorHost {
             profile,
             model: String::new(),
             thinking: false,
+            source_refs: Vec::new(),
         }
     }
 
@@ -413,6 +421,29 @@ impl AppTutorHost {
         self.model = model.into();
         self.thinking = thinking;
         self
+    }
+
+    pub fn with_sources(mut self, source_refs: Vec<(String, i64)>) -> Self {
+        self.source_refs = source_refs;
+        self
+    }
+
+    fn link_sources_to_explainer(&self, explainer_id: &str) {
+        for (attachment_id, page) in &self.source_refs {
+            if let Err(err) = self
+                .profile
+                .db
+                .link_source_explainer(attachment_id, *page, explainer_id)
+            {
+                tracing::warn!(
+                    attachment_id = %attachment_id,
+                    page = *page,
+                    explainer_id = %explainer_id,
+                    error = %err,
+                    "could not link source page to explainer"
+                );
+            }
+        }
     }
 
     /// The canonical (subject, topic) for a write tool, or the self-repair error.
@@ -538,6 +569,7 @@ impl TutorHost for AppTutorHost {
                     "explainer HTML",
                 )
                 .map_err(TutorError::Host)?;
+            self.link_sources_to_explainer(&detail.summary.id);
             self.state.announce_lesson(&detail);
 
             Ok(ExplainerWriteResult {
@@ -586,6 +618,7 @@ impl TutorHost for AppTutorHost {
                     },
                 )
                 .map_err(TutorError::Host)?;
+            self.link_sources_to_explainer(&detail.summary.id);
             self.state.announce_lesson(&detail);
 
             Ok(ExplainerWriteResult {
@@ -658,6 +691,7 @@ impl TutorHost for AppTutorHost {
                 }
             }
 
+            self.link_sources_to_explainer(&detail.summary.id);
             self.state.announce_lesson(&detail);
 
             Ok(ExplainerWriteResult {
@@ -756,6 +790,7 @@ impl TutorHost for AppTutorHost {
                 .add_flashcards(&explainer_id, new_cards)
                 .map_err(|e| TutorError::Host(e.to_string()))?;
 
+            self.link_sources_to_explainer(&explainer_id);
             self.state.emit(AppEvent::library_changed(
                 Some(explainer_id.clone()),
                 slug.clone(),
@@ -941,11 +976,12 @@ impl TutorHost for AppTutorHost {
                     let deleted_title = detail.summary.title;
 
                     self.state.revoke_showings(&deleted_id);
+                    self.state.cast.unpublish_study(&deleted_id);
                     self.profile
                         .db
                         .delete_explainer(&deleted_id)
                         .map_err(map_db_err)?;
-                    let _ = self.profile.blobs.delete_explainer(&deleted_id);
+                    let _ = self.profile.blobs.trash_explainer(&deleted_id);
 
                     self.state.emit(AppEvent::library_changed(None, None, None));
 
@@ -1258,9 +1294,18 @@ impl TutorHost for AppTutorHost {
         req: SaveLearnerProfileRequest,
     ) -> BoxFuture<'_, Result<LearnerProfile, String>> {
         Box::pin(async move {
+            let exam_date = req.exam_date.clone();
             let base = load_learner_profile(&self.profile.db);
             let saved = store_learner_profile(&self.profile.db, req.apply_to(base))
                 .map_err(|e| e.to_string())?;
+            if let Some(raw_date) = exam_date {
+                let parsed = db::parse_target_date(&raw_date).map_err(|e| e.to_string())?;
+                self.profile
+                    .db
+                    .set_active_syllabus_target_date(parsed)
+                    .map_err(|e| e.to_string())?;
+                self.state.emit(AppEvent::library_changed(None, None, None));
+            }
             self.state.set_learner_language(&saved.language);
             Ok(saved)
         })
@@ -1284,6 +1329,7 @@ mod tests {
             is_active: true,
             is_builtin: true,
             created_at: 0,
+            target_date: None,
             subjects: db::standard_syllabus(),
         }
     }

@@ -1,5 +1,6 @@
-//! The telemetry outboxes: a ring of the newest [`TELEMETRY_QUEUE_CAP`] events, and a ring of
-//! the newest [`TELEMETRY_DIAGNOSTICS_CAP`] crash and error reports.
+//! The telemetry outboxes: a ring of the newest [`TELEMETRY_QUEUE_CAP`] events, a ring of
+//! the newest [`TELEMETRY_DIAGNOSTICS_CAP`] crash and error reports, and the lossless
+//! per-day aggregate counter ledger (`telemetry_daily_counters`) with no count eviction cap.
 
 use rusqlite::params;
 
@@ -17,6 +18,20 @@ pub struct TelemetryRow {
     pub event_type: String,
     pub payload_json: String,
     pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DailyCounterRow {
+    pub id: i64,
+    pub day: String,
+    pub event_type: String,
+    pub bucket_key: String,
+    pub payload_json: String,
+    pub count: i64,
+    pub flush_id: String,
+    pub state: String,
+    pub created_at: i64,
+    pub updated_at: i64,
 }
 
 impl DidactumDb {
@@ -73,9 +88,126 @@ impl DidactumDb {
         })
     }
 
-    /// Drop every queued event: the learner turned sharing off.
+    /// Drop every queued event and counter ledger row: the learner turned sharing off.
     pub fn clear_telemetry(&self) -> Result<usize, DbError> {
-        self.write_tx(|tx| Ok(tx.execute("DELETE FROM telemetry_queue", [])?))
+        self.write_tx(|tx| {
+            let mut removed = tx.execute("DELETE FROM telemetry_queue", [])?;
+            removed += tx.execute("DELETE FROM telemetry_daily_counters", [])?;
+            tx.execute("DELETE FROM telemetry_seen_sessions", [])?;
+            Ok(removed)
+        })
+    }
+
+    /// Increments an open per-day aggregate counter row, deduplicating on `session_id` when
+    /// provided. Returns `true` if counted, or `false` if `session_id` was already seen.
+    pub fn increment_daily_counter(
+        &self,
+        day: &str,
+        event_type: &str,
+        bucket_key: &str,
+        payload_json: &str,
+        session_id: Option<&str>,
+        now: i64,
+    ) -> Result<bool, DbError> {
+        self.write_tx(|tx| {
+            if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+                let inserted = tx.execute(
+                    "INSERT OR IGNORE INTO telemetry_seen_sessions (session_id, created_at) VALUES (?1, ?2)",
+                    params![sid, now],
+                )?;
+                if inserted == 0 {
+                    return Ok(false);
+                }
+            }
+            let flush_id = uuid::Uuid::new_v4().to_string();
+            tx.execute(
+                "INSERT INTO telemetry_daily_counters
+                    (day, event_type, bucket_key, payload_json, count, flush_id, state, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5, 'open', ?6, ?6)
+                 ON CONFLICT(day, event_type, bucket_key) WHERE state = 'open'
+                 DO UPDATE SET
+                    count = telemetry_daily_counters.count + 1,
+                    updated_at = MAX(telemetry_daily_counters.updated_at, excluded.updated_at)",
+                params![day, event_type, bucket_key, payload_json, flush_id, now],
+            )?;
+            Ok(true)
+        })
+    }
+
+    /// Oldest pending daily counter rows, sealed retries first so lost-2xx retries finish
+    /// before newer days.
+    pub fn peek_daily_counters(&self, limit: usize) -> Result<Vec<DailyCounterRow>, DbError> {
+        self.read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, day, event_type, bucket_key, payload_json, count, flush_id, state, created_at, updated_at
+                 FROM telemetry_daily_counters
+                 ORDER BY CASE state WHEN 'sealed' THEN 0 ELSE 1 END, id ASC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |r| {
+                Ok(DailyCounterRow {
+                    id: r.get(0)?,
+                    day: r.get(1)?,
+                    event_type: r.get(2)?,
+                    bucket_key: r.get(3)?,
+                    payload_json: r.get(4)?,
+                    count: r.get(5)?,
+                    flush_id: r.get(6)?,
+                    state: r.get(7)?,
+                    created_at: r.get(8)?,
+                    updated_at: r.get(9)?,
+                })
+            })?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+    }
+
+    /// Freezes the selected rows as `'sealed'` so their `flush_id` and `count` cannot mutate
+    /// while a flush retry is in flight.
+    pub fn seal_daily_counters(&self, ids: &[i64]) -> Result<usize, DbError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        self.write_tx(|tx| {
+            let mut stmt = tx.prepare(
+                "UPDATE telemetry_daily_counters SET state = 'sealed' WHERE id = ?1 AND state = 'open'",
+            )?;
+            let mut sealed = 0;
+            for id in ids {
+                sealed += stmt.execute(params![id])?;
+            }
+            Ok(sealed)
+        })
+    }
+
+    pub fn delete_daily_counters(&self, ids: &[i64]) -> Result<usize, DbError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        self.write_tx(|tx| {
+            let mut stmt = tx.prepare("DELETE FROM telemetry_daily_counters WHERE id = ?1")?;
+            let mut deleted = 0;
+            for id in ids {
+                deleted += stmt.execute(params![id])?;
+            }
+            Ok(deleted)
+        })
+    }
+
+    pub fn daily_counters_len(&self) -> Result<i64, DbError> {
+        self.read(|conn| {
+            Ok(conn.query_row("SELECT COUNT(*) FROM telemetry_daily_counters", [], |r| r.get(0))?)
+        })
+    }
+
+    pub fn daily_counters_total_count(&self) -> Result<i64, DbError> {
+        self.read(|conn| {
+            Ok(conn.query_row(
+                "SELECT COALESCE(SUM(count), 0) FROM telemetry_daily_counters",
+                [],
+                |r| r.get(0),
+            )?)
+        })
     }
 
     pub fn enqueue_diagnostic(&self, payload_json: &str, created_at: i64) -> Result<i64, DbError> {
@@ -176,5 +308,86 @@ mod tests {
         let db = DidactumDb::open(&path).unwrap();
         assert_eq!(db.telemetry_queue_len().unwrap(), 1);
         assert_eq!(db.diagnostics_len().unwrap(), 1);
+    }
+
+    #[test]
+    fn daily_counter_ledger_survives_queue_ring_overflow_and_dedupes_by_session_id() {
+        let db = DidactumDb::open_in_memory().unwrap();
+        // Overflow the 500-row telemetry_queue ring while recording 200 study sessions across 30 days.
+        for n in 0..750 {
+            db.enqueue_telemetry("app.inference", &format!("{{\"n\":{n}}}"), n).unwrap();
+        }
+        for i in 0..200_i64 {
+            let day_num = (i % 30) + 1;
+            let day = format!("2026-11-{day_num:02}");
+            let sid = format!("sess-{i}");
+            assert!(
+                db.increment_daily_counter(
+                    &day,
+                    "app.study",
+                    "review_round|offline=true",
+                    r#"{"session_kind":"review_round","offline":true}"#,
+                    Some(&sid),
+                    1_700_000_000 + day_num * 86_400 + i,
+                )
+                .unwrap()
+            );
+            // Repeated recording with the same session_id is ignored.
+            assert!(
+                !db.increment_daily_counter(
+                    &day,
+                    "app.study",
+                    "review_round|offline=true",
+                    r#"{"session_kind":"review_round","offline":true}"#,
+                    Some(&sid),
+                    1_700_000_000 + day_num * 86_400 + i,
+                )
+                .unwrap()
+            );
+        }
+        assert_eq!(db.telemetry_queue_len().unwrap(), TELEMETRY_QUEUE_CAP);
+        assert_eq!(db.daily_counters_len().unwrap(), 30);
+        assert_eq!(db.daily_counters_total_count().unwrap(), 200);
+
+        // Sealing keeps flush_id and count fixed while new sessions on the same day open a new row.
+        let rows = db.peek_daily_counters(10).unwrap();
+        let sealed_ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+        let first_flush_id = rows[0].flush_id.clone();
+        let first_count = rows[0].count;
+        let first_day = rows[0].day.clone();
+        assert_eq!(db.seal_daily_counters(&sealed_ids).unwrap(), 10);
+
+        assert!(
+            db.increment_daily_counter(
+                &first_day,
+                "app.study",
+                "review_round|offline=true",
+                r#"{"session_kind":"review_round","offline":true}"#,
+                Some("sess-extra"),
+                1_700_999_999,
+            )
+            .unwrap()
+        );
+        let after = db.peek_daily_counters(10).unwrap();
+        assert_eq!(after[0].flush_id, first_flush_id);
+        assert_eq!(after[0].count, first_count);
+        assert_eq!(after[0].state, "sealed");
+        assert_eq!(db.daily_counters_total_count().unwrap(), 201);
+
+        // Clearing telemetry wipes both the queue and the counter/dedupe ledger.
+        db.clear_telemetry().unwrap();
+        assert_eq!(db.daily_counters_len().unwrap(), 0);
+        assert!(
+            db.increment_daily_counter(
+                &first_day,
+                "app.study",
+                "review_round|offline=true",
+                r#"{"session_kind":"review_round","offline":true}"#,
+                Some("sess-0"),
+                1_700_999_999,
+            )
+            .unwrap(),
+            "seen sessions were cleared with consent revocation"
+        );
     }
 }
