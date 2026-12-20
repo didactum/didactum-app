@@ -23,6 +23,7 @@ import {
 } from '../lib/engines';
 import { servedModel } from '../lib/format';
 import type { AgyEffort, CastStatus, InstallProgress, ModelCatalogItem, OmlxStatus, ProfilesState, Skin, Theme } from '../types';
+import { CustomServerPicker } from './CustomServerPicker';
 import { Icon, type IconName } from './Icons';
 import { findLocalModel, LocalModelPicker } from './LocalModelPicker';
 import { profileColor } from './ProfileSwitcher';
@@ -63,7 +64,7 @@ const FOCUSABLE = 'button:not(:disabled), select:not(:disabled), [tabindex="0"]'
 const effortLabel = (effort: AgyEffort, short = false): string =>
   t((short && effort === 'medium' ? 'engine.effort.mediumShort' : `engine.effort.${effort}`) as MessageKey);
 
-const PROVIDER_LABEL: Record<Provider, MessageKey> = { omlx: 'engine.localShort', agy: 'engine.agy', claude: 'engine.claude' };
+const PROVIDER_LABEL: Record<Provider, MessageKey> = { omlx: 'engine.localShort', agy: 'engine.agy', claude: 'engine.claude', custom: 'engine.custom' };
 
 /** `Leo` -> `L`; a name that starts with an emoji or a non-Latin letter keeps its first character. */
 const initial = (name: string): string => [...name.trim()][0]?.toLocaleUpperCase() ?? '';
@@ -127,6 +128,11 @@ function TutorPanel(props: {
   const providers = installedProviders(engines);
   const cli = activeCli(engines);
   const offline = engines?.offlineMode ?? omlx?.offlineMode ?? false;
+  const custom = engines?.custom ?? null;
+  const [customOpen, setCustomOpen] = useState(false);
+  const customActive = engines?.provider === 'custom';
+  const showCustom = Boolean(custom) && (customActive || customOpen);
+  const localShown = (!cli || offline) && !showCustom;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -249,16 +255,20 @@ function TutorPanel(props: {
 
   return (
     <div class="studio-tutor" id="studio-tutor-panel">
-      {engines && providers.length > 0 && (
+      {engines && (providers.length > 0 || custom) && (
         <div class="segmented studio-providers" role="group" aria-label={t('engine.title')}>
-          {(['omlx', ...providers] as Provider[]).map((p) => (
+          {(['omlx', ...providers, ...(custom ? (['custom'] as const) : [])] as Provider[]).map((p) => (
             <button
               key={p}
               type="button"
-              aria-pressed={(cli && !offline ? engines.provider : 'omlx') === p}
-              disabled={busy || (p !== 'omlx' && offline)}
-              title={p !== 'omlx' && offline ? t('engine.offlineBlocked') : undefined}
-              onClick={() => void choose({ provider: p })}
+              aria-pressed={(showCustom ? 'custom' : cli && !offline ? engines.provider : 'omlx') === p}
+              disabled={busy || (p !== 'omlx' && p !== 'custom' && offline)}
+              title={p !== 'omlx' && p !== 'custom' && offline ? t('engine.offlineBlocked') : undefined}
+              onClick={() => {
+                if (p === 'custom') return setCustomOpen(true);
+                setCustomOpen(false);
+                void choose({ provider: p });
+              }}
             >
               {t(PROVIDER_LABEL[p])}
             </button>
@@ -278,7 +288,7 @@ function TutorPanel(props: {
         </p>
       )}
 
-      {(!cli || offline) && (
+      {localShown && (
         <LocalModelPicker
           labelled
           models={localModels}
@@ -291,7 +301,7 @@ function TutorPanel(props: {
         />
       )}
 
-      {(!cli || offline) && omlx?.installed && !omlx.running && !omlx.loading && (
+      {localShown && omlx?.installed && !omlx.running && !omlx.loading && (
         <div class="studio-field" data-testid="studio-local-start">
           <span class="studio-note">{t('ai.stopped')}</span>
           <button
@@ -306,7 +316,9 @@ function TutorPanel(props: {
         </div>
       )}
 
-      {cli && !offline && (
+      {showCustom && custom && <CustomServerPicker custom={custom} busy={busy} onUse={(next) => void choose(next)} />}
+
+      {cli && !offline && !showCustom && (
         <>
           <div class="studio-field">
             <span class="studio-field-label" id="studio-model-label">
@@ -531,7 +543,7 @@ export function StudioMenu(props: StudioMenuProps) {
           </div>
 
           <div class="studio-group" role="group" aria-label={t('studio.aiTutor')}>
-            {providers.length > 0 || Boolean(props.omlx?.installed) ? (
+            {providers.length > 0 || Boolean(props.omlx?.installed) || Boolean(props.engines?.custom) ? (
               <>
                 <button
                   type="button"

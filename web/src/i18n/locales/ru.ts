@@ -546,6 +546,11 @@ export const ru: Messages = {
 
   'engine.title': 'Движок репетитора',
   'engine.localShort': 'Локальный',
+  'engine.custom': 'Other',
+  'engine.customTitle': 'Other Local / LAN Server',
+  'engine.customAddress': 'Server address',
+  'engine.customKey': 'API key (optional)',
+  'engine.customUse': 'Use this server',
   'engine.agy': 'Antigravity',
   'engine.model': 'Модель',
   'engine.noModels': 'Нет доступных моделей Antigravity.',

@@ -557,6 +557,11 @@ export const en = {
 
   'engine.title': 'Tutor Engine',
   'engine.localShort': 'Local',
+  'engine.custom': 'Other',
+  'engine.customTitle': 'Other Local / LAN Server',
+  'engine.customAddress': 'Server address',
+  'engine.customKey': 'API key (optional)',
+  'engine.customUse': 'Use this server',
   'engine.agy': 'Antigravity',
   'engine.model': 'Model',
   'engine.noModels': 'No Antigravity models available.',

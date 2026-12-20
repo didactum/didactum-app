@@ -412,7 +412,8 @@ async fn cmd_get_app_info(state: &Arc<AppState>, args: &Value) -> Result<Value, 
         learner_profile,
     ) = db_snapshot?;
     let engines = clis.map(|(agy, claude)| {
-        engines_status_payload(&omlx_status, &agy, &claude, &settings)
+        let custom = custom_engine_stub(&settings);
+        engines_status_payload(&omlx_status, &agy, &claude, custom, &settings)
     });
     let runtime_override = state.runtime_override();
     Ok(json!({
@@ -971,6 +972,7 @@ fn engines_status_payload(
     omlx: &protocol::OmlxStatus,
     agy: &crate::agy::AgyStatus,
     claude: &crate::claude_cli::ClaudeCliStatus,
+    custom: Value,
     settings: &crate::state::AppSettings,
 ) -> Value {
     let selected_agy_model = settings
@@ -987,11 +989,67 @@ fn engines_status_payload(
         "omlx": omlx,
         "agy": agy,
         "claude": claude,
+        "custom": custom,
         "agyModel": selected_agy_model,
         "agyEffort": settings.agy_effort,
         "claudeModel": selected_claude_model,
         "claudeEffort": settings.claude_effort,
     })
+}
+
+/// Lightweight custom-engine snapshot for startup (no loopback probing on boot).
+fn custom_engine_stub(settings: &crate::state::AppSettings) -> Value {
+    json!({
+        "url": settings.custom_endpoint_url,
+        "model": settings.custom_model,
+        "keySet": settings.custom_api_key_set,
+        "reachable": false,
+        "models": [],
+        "discovered": [],
+    })
+}
+
+/// The "Other Local / LAN Server" engine: the saved endpoint and its models, plus every
+/// Ollama / LM Studio / llama.cpp / MLX-LM server found running on this Mac.
+async fn custom_engine_payload(state: &Arc<AppState>, settings: &crate::state::AppSettings) -> Value {
+    let key = custom_api_key(state);
+    let saved = settings
+        .custom_endpoint_url
+        .clone()
+        .filter(|url| !settings.offline_mode || omlx::is_loopback_url(url));
+    let (discovered, saved_models) = tokio::join!(omlx::discover_local_engines(), async {
+        match saved.as_deref() {
+            Some(url) => omlx::probe_openai_models(url, key.as_deref()).await,
+            None => None,
+        }
+    });
+    let discovered: Vec<Value> = discovered
+        .iter()
+        .map(|e| {
+            json!({
+                "label": e.kind.label(),
+                "baseUrl": e.base_url,
+                "models": e.models,
+            })
+        })
+        .collect();
+    json!({
+        "url": settings.custom_endpoint_url,
+        "model": settings.custom_model,
+        "keySet": settings.custom_api_key_set,
+        "reachable": saved_models.is_some(),
+        "models": saved_models.unwrap_or_default(),
+        "discovered": discovered,
+    })
+}
+
+fn custom_api_key(state: &Arc<AppState>) -> Option<String> {
+    state
+        .get_setting(crate::state::SETTING_CUSTOM_API_KEY)
+        .ok()
+        .flatten()
+        .and_then(|v| v.as_str().map(|k| k.trim().to_string()))
+        .filter(|k| !k.is_empty())
 }
 
 async fn cmd_agy_status(state: &Arc<AppState>) -> Result<Value, ApiError> {
@@ -1246,7 +1304,8 @@ async fn cmd_engines_status(state: &Arc<AppState>) -> Result<Value, ApiError> {
         );
         (engines, settings?)
     };
-    Ok(engines_status_payload(&omlx, &agy, &claude, &settings))
+    let custom = custom_engine_payload(state, &settings).await;
+    Ok(engines_status_payload(&omlx, &agy, &claude, custom, &settings))
 }
 
 /// Switches between local `omlx`, Kiosk-safe `agy`, and Kiosk-safe `claude`, and selects model
@@ -1256,10 +1315,13 @@ async fn cmd_set_inference_selection(state: &Arc<AppState>, args: Value) -> Resu
     let provider = req_str(&args, "provider")?;
     if !matches!(
         provider,
-        crate::agy::PROVIDER_OMLX | crate::agy::PROVIDER_AGY | crate::claude_cli::PROVIDER_CLAUDE
+        crate::agy::PROVIDER_OMLX
+            | crate::agy::PROVIDER_AGY
+            | crate::claude_cli::PROVIDER_CLAUDE
+            | crate::agy::PROVIDER_CUSTOM
     ) {
         return Err(ApiError::bad_request(
-            "provider must be 'omlx', 'agy', or 'claude'",
+            "provider must be 'omlx', 'agy', 'claude', or 'custom'",
         ));
     }
 
@@ -1309,6 +1371,41 @@ async fn cmd_set_inference_selection(state: &Arc<AppState>, args: Value) -> Resu
         state.claude.status(),
     );
     let current_settings = current_settings?;
+
+    // Custom OpenAI-compatible server: validate against Strict Offline Mode before anything is saved.
+    let custom_url = match opt_str(&args, "customUrl") {
+        Some(raw) => Some(crate::state::validate_custom_endpoint(raw, current_settings.offline_mode)?),
+        None => None,
+    };
+    let custom_model = opt_str(&args, "customModel");
+    if provider == crate::agy::PROVIDER_CUSTOM {
+        let url = custom_url
+            .clone()
+            .or_else(|| current_settings.custom_endpoint_url.clone())
+            .ok_or_else(|| ApiError::bad_request("missing required string field 'customUrl'"))?;
+        crate::state::validate_custom_endpoint(&url, current_settings.offline_mode)?;
+        if custom_model.or(current_settings.custom_model.as_deref()).is_none() {
+            return Err(ApiError::bad_request("Choose a model on that server."));
+        }
+    }
+    if let Some(url) = &custom_url {
+        state.set_setting(crate::state::SETTING_CUSTOM_URL, &Value::String(url.clone()))?;
+    }
+    if let Some(model) = custom_model {
+        state.set_setting(crate::state::SETTING_CUSTOM_MODEL, &Value::String(model.to_string()))?;
+    }
+    match args.get("customApiKey") {
+        None => {}
+        Some(Value::Null) => state.set_setting(crate::state::SETTING_CUSTOM_API_KEY, &Value::Null)?,
+        Some(Value::String(key)) => {
+            let key = key.trim();
+            state.set_setting(
+                crate::state::SETTING_CUSTOM_API_KEY,
+                &if key.is_empty() { Value::Null } else { Value::String(key.to_string()) },
+            )?;
+        }
+        Some(_) => return Err(ApiError::bad_request("customApiKey must be a string or null")),
+    }
 
     if provider == crate::agy::PROVIDER_AGY {
         if current_settings.offline_mode {
@@ -1403,6 +1500,7 @@ async fn cmd_set_inference_selection(state: &Arc<AppState>, args: Value) -> Resu
         map.insert("claude".to_string(), json!(claude_status));
         map.insert("claudeModel".to_string(), json!(selected_claude));
         map.insert("claudeEffort".to_string(), json!(updated.claude_effort));
+        map.insert("custom".to_string(), custom_engine_payload(state, &updated).await);
     }
     Ok(payload)
 }
@@ -3845,17 +3943,24 @@ async fn enrich_cheatsheet_with_backend(
         None => base.context_digest.clone(),
     };
 
+    let is_custom_backend = matches!(backend, EngineBackend::Custom { .. });
     let (reply, version_note) = match backend {
         EngineBackend::Omlx {
             base_url,
             api_key,
             model,
+        }
+        | EngineBackend::Custom {
+            base_url,
+            api_key,
+            model,
         } => {
+            let is_custom = is_custom_backend;
             let messages = vec![
                 tutor::ChatCompletionMessage::system(system_prompt),
                 tutor::ChatCompletionMessage::user_text(user_prompt),
             ];
-            let text = if background_only {
+            let text = if background_only && !is_custom {
                 let endpoint = crate::background::Endpoint {
                     base_url,
                     api_key,
@@ -3879,8 +3984,12 @@ async fn enrich_cheatsheet_with_backend(
                 .map_err(|e| ApiError::unavailable(format!("Cheatsheet enrichment cancelled: {e}")))?
             } else {
                 let mut cfg = InklingClientConfig::new(&base_url, &api_key, &model)
-                    .with_thinking(false)
-                    .with_affinity_key("didactum-cheatsheet-enrich");
+                    .with_thinking(false);
+                if is_custom {
+                    cfg = cfg.generic_openai();
+                } else {
+                    cfg = cfg.with_affinity_key("didactum-cheatsheet-enrich");
+                }
                 cfg.max_tokens = 1800;
                 cfg.temperature = 0.25;
                 let client = InklingClient::new(cfg);
@@ -4387,6 +4496,11 @@ pub(crate) enum EngineBackend {
         api_key: String,
         model: String,
     },
+    Custom {
+        base_url: String,
+        api_key: String,
+        model: String,
+    },
     Cli(CliTurnConfig),
 }
 
@@ -4416,6 +4530,22 @@ pub(crate) async fn resolve_engine_backend(
     settings: &crate::state::AppSettings,
     surface: EngineSurface,
 ) -> Result<EngineBackend, ApiError> {
+    if settings.engine_provider == crate::agy::PROVIDER_CUSTOM {
+        let url = settings.custom_endpoint_url.clone().ok_or_else(|| {
+            ApiError::unavailable("No server is set up. Pick one in Studio.")
+        })?;
+        // Layer 3 — Strict Offline Mode keeps every request on this Mac.
+        let base_url = crate::state::validate_custom_endpoint(&url, settings.offline_mode)?;
+        let model = settings
+            .custom_model
+            .clone()
+            .ok_or_else(|| ApiError::unavailable("Choose a model on that server."))?;
+        return Ok(EngineBackend::Custom {
+            base_url,
+            api_key: custom_api_key(state).unwrap_or_default(),
+            model,
+        });
+    }
     let provider = if settings.engine_provider == crate::agy::PROVIDER_AGY {
         Some(CliProvider::Agy)
     } else if settings.engine_provider == crate::claude_cli::PROVIDER_CLAUDE {
@@ -4804,6 +4934,20 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                         Some((omlx.base_url()?, omlx.api_key().unwrap_or_default()))
                     })
                 }));
+                engine.run_turn(req, &host, &turn_tx).await
+            }
+            EngineBackend::Custom {
+                base_url,
+                api_key,
+                model,
+            } => {
+                let host = AppTutorHost::for_profile(Arc::clone(&bg_state), profile)
+                    .for_model(model.clone(), thinking_enabled)
+                    .with_sources(source_refs);
+                let client_cfg = InklingClientConfig::new(base_url, api_key, model)
+                    .generic_openai()
+                    .with_thinking(thinking_enabled);
+                let engine = TutorEngine::new(InklingClient::new(client_cfg));
                 engine.run_turn(req, &host, &turn_tx).await
             }
             EngineBackend::Cli(cli) => {
@@ -5741,7 +5885,8 @@ const VISION_URIS_SIDECAR: &str = ".didactum-vision-uris.json";
 
 fn backend_supports_vision(backend: &EngineBackend) -> bool {
     match backend {
-        EngineBackend::Omlx { base_url, model, .. } => {
+        EngineBackend::Omlx { base_url, model, .. }
+        | EngineBackend::Custom { base_url, model, .. } => {
             !tutor::is_known_text_only_endpoint(base_url, model)
         }
         EngineBackend::Cli(cli) => {

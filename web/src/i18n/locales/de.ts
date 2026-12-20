@@ -544,6 +544,11 @@ export const de: Messages = {
 
   'engine.title': 'Tutor-Engine',
   'engine.localShort': 'Lokal',
+  'engine.custom': 'Other',
+  'engine.customTitle': 'Other Local / LAN Server',
+  'engine.customAddress': 'Server address',
+  'engine.customKey': 'API key (optional)',
+  'engine.customUse': 'Use this server',
   'engine.agy': 'Antigravity',
   'engine.model': 'Modell',
   'engine.noModels': 'Keine Antigravity-Modelle verfügbar.',

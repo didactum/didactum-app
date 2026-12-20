@@ -28,6 +28,7 @@ import { detectLocale, hasChosenLocale, isRtl, type Locale, matchLocale, setLoca
 import {
   activeCli,
   type Bootstrap,
+  customReady,
   detectUnified,
   type Engines,
   fetchEngines,
@@ -184,6 +185,7 @@ function Studio(props: StudioProps) {
   const offlineMode = status?.offlineMode ?? engines?.offlineMode ?? true;
   // A cloud CLI (agy or Claude) answers instead of the local model.
   const cliActive = activeCli(engines) !== null;
+  const customActive = customReady(engines);
   const tutorName = engineTutorName(engines && { ...engines, offlineMode }, status);
   const aiUp = status === null || (cliActive ? !offlineMode : aiStatus(status).state === 'ready');
   const [seed] = useState(() => props.boot.then((info) => info?.conversations));
@@ -637,7 +639,7 @@ function Studio(props: StudioProps) {
       if (found) setEngines(found);
       const bootCli = activeCli(found ?? null) !== null;
       const bootOffline = omlx?.offlineMode ?? found?.offlineMode ?? true;
-      const bootReady = bootCli ? !bootOffline : aiStatus(omlx).state === 'ready';
+      const bootReady = customReady(found ?? null) || (bootCli ? !bootOffline : aiStatus(omlx).state === 'ready');
       const pending = Array.isArray(info?.pendingArrivals) ? info.pendingArrivals : [];
       const latePending = await call<AirDropArrival[]>('list_pending_arrivals').catch(() => []);
       if (cancelled) return;
@@ -1108,7 +1110,7 @@ function Studio(props: StudioProps) {
     // Anything short of a click inside the explainer leaves the prompt waiting in the composer.
     const clicked = askedByClick(navigator.userActivation?.isActive, performance.now() - ownInput.current);
     const busy = chat.turn?.status === 'streaming' || chat.turn?.status === 'stopping';
-    const engineReady = cliActive ? !offlineMode : aiStatus(status).state === 'ready';
+    const engineReady = customActive || (cliActive ? !offlineMode : aiStatus(status).state === 'ready');
     if (clicked && !busy && engineReady) {
       void chat.send(prompt, { activeExplainerId: source.id });
     } else {
@@ -1173,7 +1175,7 @@ function Studio(props: StudioProps) {
   const sendOrPrefill = useCallback(
     (prompt: string, options?: { castDeckMode?: boolean; activeExplainerId?: string; diagnostic?: string }) => {
       const busy = chat.turn?.status === 'streaming' || chat.turn?.status === 'stopping';
-      const engineReady = cliActive ? !offlineMode : aiStatus(status).state === 'ready';
+      const engineReady = customActive || (cliActive ? !offlineMode : aiStatus(status).state === 'ready');
       if (!busy && engineReady) {
         void chat.send(prompt, options);
       } else {
@@ -1191,7 +1193,7 @@ function Studio(props: StudioProps) {
     });
   };
 
-  const ready = cliActive ? !offlineMode : aiStatus(status).state === 'ready';
+  const ready = customActive || (cliActive ? !offlineMode : aiStatus(status).state === 'ready');
   const readyRef = useRef(ready);
   readyRef.current = status !== null && ready;
   const handledServicesRef = useRef(new Set<string>());
