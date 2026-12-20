@@ -961,3 +961,189 @@ fn stage_wire_json_matches_runtime_contract_for_gate_reveal_and_detent() {
             && op.get("hidden").is_none()
     }));
 }
+
+#[test]
+fn stages_bounds_enforce_lru_eviction_id_length_and_source_limits() {
+    let mut stages = Stages::default();
+    let mut host = Collect(Vec::new());
+
+    // 1. Over-long id (> 128 chars) rejected cleanly.
+    let long_id = "x".repeat(stage::api::MAX_STAGE_ID_CHARS + 1);
+    let req_long_id = StageRequest::StageShow {
+        aim: "Test".into(),
+        form: "board".into(),
+        source: "put a \"A\"".into(),
+        id: Some(long_id.clone()),
+        edit: None,
+    };
+    assert!(req_long_id.validate().is_err());
+    let resp = stages.handle(req_long_id, &mut host);
+    assert!(!resp.ok);
+
+    // 2. Over-sized source (> 64 KiB) rejected cleanly.
+    let big_src = format!("write a \"{}\"", "z".repeat(stage::api::MAX_SOURCE_BYTES + 16));
+    let req_big = StageRequest::StageShow {
+        aim: "Test".into(),
+        form: "board".into(),
+        source: big_src,
+        id: None,
+        edit: None,
+    };
+    assert!(req_big.validate().is_err());
+    assert!(!stages.handle(req_big, &mut host).ok);
+
+    // 3. Over-many lines (> 500) rejected cleanly.
+    let many_lines = (0..=stage::api::MAX_SOURCE_LINES)
+        .map(|i| format!("put n{i} \"N{i}\""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let req_lines = StageRequest::StageShow {
+        aim: "Test".into(),
+        form: "board".into(),
+        source: many_lines,
+        id: None,
+        edit: None,
+    };
+    assert!(req_lines.validate().is_err());
+    assert!(!stages.handle(req_lines, &mut host).ok);
+
+    // 4. LRU eviction caps live sessions at MAX_SESSIONS and retains recently accessed sessions.
+    for i in 0..stage::api::MAX_SESSIONS {
+        let r = stages.handle(
+            StageRequest::StageShow {
+                aim: "Fill".into(),
+                form: "board".into(),
+                source: format!("put n{i} \"N{i}\""),
+                id: Some(format!("sess-{i}")),
+                edit: None,
+            },
+            &mut host,
+        );
+        assert!(r.ok);
+    }
+    assert_eq!(stages.session_count(), stage::api::MAX_SESSIONS);
+
+    // Touch sess-0 via stage_look so sess-1 becomes the LRU victim.
+    let look0 = stages.handle(
+        StageRequest::StageLook {
+            stage_id: "sess-0".into(),
+            mode: stage::api::LookMode::Summary,
+            beat: None,
+        },
+        &mut host,
+    );
+    assert!(look0.ok);
+
+    // Insert one more session: sess-1 evicted, sess-0 retained, count stays capped.
+    let extra = stages.handle(
+        StageRequest::StageShow {
+            aim: "Overflow".into(),
+            form: "board".into(),
+            source: "put z \"Z\"".into(),
+            id: Some("sess-overflow".into()),
+            edit: None,
+        },
+        &mut host,
+    );
+    assert!(extra.ok);
+    assert_eq!(stages.session_count(), stage::api::MAX_SESSIONS);
+    assert!(stages.session("sess-0").is_some(), "recently looked session must not be evicted");
+    assert!(stages.session("sess-1").is_none(), "least-recently-used session must be evicted");
+    assert!(stages.session("sess-overflow").is_some());
+}
+
+#[test]
+#[allow(clippy::approx_constant)]
+fn board_set_merges_existing_handles_and_puts_without_clobbering_fields() {
+    let mut s = Session::new("merge-set");
+    s.feed(concat!(
+        "put bet \"your bet\" as:handle min:0 max:6.28 start:1.57\n",
+        "put box \"Box\" feel:heavy\n",
+        "set bet feel:snap x:0\n",
+        "set box color:red\n",
+    ));
+    s.finish();
+
+    let bet = s
+        .scene()
+        .iter()
+        .find_map(|(_, op)| match op {
+            Op::Handle { id, min, max, value, label, feel, .. } if id == "bet" => {
+                Some((*min, *max, *value, label.clone(), *feel))
+            }
+            _ => None,
+        })
+        .expect("bet handle present");
+    assert_eq!(bet.0, 0.0);
+    assert!((bet.1 - 6.28).abs() < 1e-6, "set must preserve handle max:6.28, got {}", bet.1);
+    assert_eq!(bet.2, 0.0);
+    assert_eq!(bet.3, "your bet", "set must preserve handle label");
+    assert_eq!(bet.4, Some(stage::ir::Feel::Snap));
+
+    // `set box color:red` on a Put must keep it a Put, never turning it into a 0..1 slider!
+    assert!(
+        s.scene().iter().any(|(_, op)| matches!(op, Op::Put { id, label, .. } if id == "box" && label == "Box")),
+        "set on a Put must preserve Put kind: {:?}",
+        s.scene()
+    );
+    assert!(
+        !s.scene().iter().any(|(_, op)| matches!(op, Op::Handle { id, .. } if id == "box")),
+        "set on a Put without numeric keys must not create a Handle"
+    );
+}
+
+#[test]
+fn tag_router_finish_preserves_short_prose_lt_tails_while_dropping_stage_partials() {
+    // Defect G: replies ending in `c <d`, `a <e`, `r <s`, or `foo <di` must not lose their tail.
+    for prose in ["c <d", "a <e", "r <s", "foo <di", "bar <ex", "x < 5", "y <"] {
+        let mut router = TagRouter::new(&[
+            Route {
+                key: 1u8,
+                open: &["<didactum_tool"],
+                close: &["</didactum_tool>"],
+                stream: false,
+                swallow_stray_close: false,
+                nestable: false,
+            },
+            Route {
+                key: 2u8,
+                open: &["<explainer_json"],
+                close: &["</explainer_json>"],
+                stream: false,
+                swallow_stray_close: false,
+                nestable: false,
+            },
+            Route {
+                key: 3u8,
+                open: &["<stage"],
+                close: &["</stage>"],
+                stream: true,
+                swallow_stray_close: true,
+                nestable: false,
+            },
+        ]);
+        let mut pieces = Vec::new();
+        router.push(prose, &mut pieces);
+        router.finish(&mut pieces);
+        let text: String = pieces
+            .into_iter()
+            .filter_map(|p| match p {
+                Piece::Text(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, prose, "prose tail `{prose}` must not be dropped");
+    }
+}
+
+#[test]
+fn extract_stage_source_round_trips_literal_escapes_and_closing_tags_verbatim() {
+    // Defect H: literal `\u003c/`, `<\/`, `</script>`, and `<!--` must survive stage_html -> extract_stage_source byte-for-byte.
+    let tricky = "scene \"Escapes\"\nwrite a \"literal \\u003c/ and <\\/ and </script> and <!--\"\n";
+    let mut s = Session::new("roundtrip");
+    s.feed(tricky);
+    s.finish();
+    let html = page::stage_html(&s, "Escapes", "en", "ltr");
+    let extracted = page::extract_stage_source(&html).expect("extracted source");
+    assert_eq!(extracted, tricky);
+}

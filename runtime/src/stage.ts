@@ -1436,6 +1436,7 @@ export class DidactumStage extends BASE_ELEMENT {
   private _embedEls = new Map<string, HTMLElement>();
   private _fieldEls = new Map<string, HTMLElement>();
   private _cueUnsubs: (() => void)[] = [];
+  private _gatedOps: StageDelta[] = [];
   private _audioEnabled = true;
 
   constructor(opts?: StageOptions) {
@@ -1544,7 +1545,14 @@ export class DidactumStage extends BASE_ELEMENT {
     }
   }
 
-  /** Applies one streaming `StageDelta` immediately and incrementally to the live stage. */
+  private _unresolvedWait(): StageWait | undefined {
+    for (const w of this._state.waits.values()) {
+      if (!w.resolved) return w;
+    }
+    return undefined;
+  }
+
+  /** Applies one streaming `StageDelta` immediately, buffering post-gate ops until the gate resolves. */
   applyDelta(delta: StageDelta): void {
     if (!this._mounted) this._mountDom();
     const sid = delta.stageId ?? delta.stage_id ?? '';
@@ -1552,8 +1560,45 @@ export class DidactumStage extends BASE_ELEMENT {
     if (delta.seq > 0 && this._seenSeq.has(dedupKey)) return;
     if (delta.seq > 0) this._seenSeq.add(dedupKey);
 
-    const prevBeat = this._state.beat;
     this._log.push(delta);
+    this._applyOrBuffer(delta);
+  }
+
+  private _applyOrBuffer(delta: StageDelta): void {
+    const ops = delta.ops ?? [];
+    if (!ops.length) return;
+    if (this._unresolvedWait()) {
+      this._gatedOps.push(delta);
+      return;
+    }
+    const gateIdx = ops.findIndex(
+      (op) =>
+        (op.op === 'gate' || op.op === 'beat') &&
+        typeof op.wait === 'string' &&
+        op.wait.trim().length > 0,
+    );
+    if (gateIdx >= 0 && gateIdx + 1 < ops.length) {
+      this._applyImmediate({ ...delta, ops: ops.slice(0, gateIdx + 1) });
+      this._gatedOps.push({ ...delta, ops: ops.slice(gateIdx + 1) });
+      return;
+    }
+    this._applyImmediate(delta);
+  }
+
+  private _drainGatedOps(): void {
+    if (this._unresolvedWait() || !this._gatedOps.length) return;
+    const queued = this._gatedOps.splice(0);
+    for (let i = 0; i < queued.length; i++) {
+      if (this._unresolvedWait()) {
+        this._gatedOps.push(...queued.slice(i));
+        return;
+      }
+      this._applyOrBuffer(queued[i]!);
+    }
+  }
+
+  private _applyImmediate(delta: StageDelta): void {
+    const prevBeat = this._state.beat;
     const effects = applyDeltaToState(this._state, delta);
 
     // Record beat snapshot hash once we advance beats (for instant audit comparison).
@@ -1624,7 +1669,7 @@ export class DidactumStage extends BASE_ELEMENT {
     return hash;
   }
 
-  /** Resolves an active `beat wait:ID` learner hold, resuming StageClock progression. */
+  /** Resolves an active `beat wait:ID` learner hold, resuming StageClock and flushing post-gate ops. */
   resolveWait(waitId: string, response = 'continue'): boolean {
     const wait = this._state.waits.get(waitId);
     if (!wait || wait.resolved) return false;
@@ -1638,6 +1683,7 @@ export class DidactumStage extends BASE_ELEMENT {
       `[STAGE] beat=${this._state.beat} wait:${waitId}=${response.slice(0, 80)}`,
       { step: this._state.beat, stepCount: Math.max(1, this._state.maxBeat) },
     );
+    this._drainGatedOps();
     return true;
   }
 
@@ -1656,6 +1702,10 @@ export class DidactumStage extends BASE_ELEMENT {
         `[STAGE] hunt found=${nodeId}`,
         { step: this._state.beat, stepCount: Math.max(1, this._state.maxBeat) },
       );
+      const lieWait = this._state.waits.get('lie') ?? this._state.waits.get(nodeId);
+      if (lieWait && !lieWait.resolved) {
+        this.resolveWait(lieWait.id, nodeId);
+      }
       return 'found';
     }
     this._state.misses.add(nodeId);
@@ -1690,6 +1740,12 @@ export class DidactumStage extends BASE_ELEMENT {
       `[STAGE] hunt revealed=${ids.join(',')}`,
       { step: this._state.beat, stepCount: Math.max(1, this._state.maxBeat) },
     );
+    const lieWait =
+      this._state.waits.get('lie') ??
+      ids.map((id) => this._state.waits.get(id)).find((w) => w && !w.resolved);
+    if (lieWait && !lieWait.resolved) {
+      this.resolveWait(lieWait.id, 'reveal');
+    }
   }
 
   /** Updates a handle parameter with optional pseudo-haptic detent & emits `[STAGE]` context. */
@@ -1718,6 +1774,12 @@ export class DidactumStage extends BASE_ELEMENT {
         params: { ...this._state.params },
       },
     );
+    const waitForHandle =
+      this._state.waits.get(handleId) ??
+      (h.param !== handleId ? this._state.waits.get(h.param) : undefined);
+    if (waitForHandle && !waitForHandle.resolved) {
+      this.resolveWait(waitForHandle.id, String(next));
+    }
     return next;
   }
 

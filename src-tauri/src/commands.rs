@@ -187,7 +187,7 @@ pub async fn dispatch_command(
                 "pulse": pulse,
             }))
         }
-        "stage_rpc" => cmd_stage_rpc(state, args),
+        "stage_rpc" => off_state(state, move |s| cmd_stage_rpc(s, args)).await,
 
         "list_explainers" => off_state(state, move |s| cmd_list_explainers(s, args)).await,
         "get_explainer" => off_state(state, move |s| cmd_get_explainer(s, args)).await,
@@ -6271,7 +6271,6 @@ async fn share_app_via_airdrop_native(
 
 struct AppStageHost<'a> {
     state: &'a AppState,
-    conversation_id: String,
     bet_gate: bool,
 }
 
@@ -6285,11 +6284,12 @@ impl stage::StageHost for AppStageHost<'_> {
             self.bet_gate = true;
         }
         if let Ok(json_delta) = serde_json::to_value(delta) {
-            self.state.emit(AppEvent::TutorEvent(TutorStreamEvent::StageOps {
-                conversation_id: self.conversation_id.clone(),
+            // Deliver attached `stage_rpc` deltas on a dedicated non-turn event so an open
+            // chat never gets stuck in `streaming` state waiting for a tutor `Done` (Defect B).
+            self.state.emit(AppEvent::StageRpcOps {
                 delta: json_delta,
                 bet_gate: self.bet_gate,
-            }));
+            });
         }
     }
 }
@@ -6297,12 +6297,11 @@ impl stage::StageHost for AppStageHost<'_> {
 fn cmd_stage_rpc(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let request: stage::StageRequest = serde_json::from_value(args)
         .map_err(|e| ApiError::bad_request(format!("invalid stage_rpc request: {e}")))?;
-    let conversation_id = state
-        .open_conversation()
-        .unwrap_or_else(|| "stage-mcp".to_string());
+    request
+        .validate()
+        .map_err(|e| ApiError::bad_request(format!("stage_rpc request out of bounds: {e}")))?;
     let mut host = AppStageHost {
         state,
-        conversation_id,
         bet_gate: false,
     };
     let mut stages = state
@@ -6854,7 +6853,8 @@ mod tests {
         assert!(find_resp.ok);
         assert!(find_resp.text.contains("shader.wave"), "{}", find_resp.text);
 
-        // 2. stage_show compiles a stage, emits StageOps on the event bus, and returns stage_id.
+        // 2. stage_show compiles a stage, emits dedicated non-turn StageRpcOps (NOT TutorStreamEvent::StageOps),
+        //    and returns stage_id (Defect B).
         let show_val = dispatch_command(
             &state,
             "stage_rpc",
@@ -6872,15 +6872,26 @@ mod tests {
         assert!(show_resp.ok);
         let stage_id = show_resp.stage_id.expect("assigned stage_id");
 
-        let mut saw_stage_ops = false;
+        let mut saw_stage_rpc_ops = false;
+        let mut saw_tutor_stage_ops = false;
         let mut saw_bet_gate = false;
         while let Ok(ev) = rx.try_recv() {
-            if let AppEvent::TutorEvent(TutorStreamEvent::StageOps { bet_gate, .. }) = ev {
-                saw_stage_ops = true;
-                saw_bet_gate |= bet_gate;
+            match ev {
+                AppEvent::StageRpcOps { bet_gate, .. } => {
+                    saw_stage_rpc_ops = true;
+                    saw_bet_gate |= bet_gate;
+                }
+                AppEvent::TutorEvent(TutorStreamEvent::StageOps { .. }) => {
+                    saw_tutor_stage_ops = true;
+                }
+                _ => {}
             }
         }
-        assert!(saw_stage_ops, "stage_rpc stage_show must broadcast StageOps");
+        assert!(saw_stage_rpc_ops, "stage_rpc stage_show must broadcast StageRpcOps");
+        assert!(
+            !saw_tutor_stage_ops,
+            "stage_rpc must NOT emit TutorStreamEvent::StageOps (would hang open chat turn)"
+        );
         assert!(saw_bet_gate, "beat wait:bob must set bet_gate");
 
         // 3. stage_look inspects the live session created by stage_show.
@@ -6896,22 +6907,66 @@ mod tests {
         assert!(look_resp.ok);
         assert!(look_resp.text.contains("Pendulum"), "{}", look_resp.text);
 
-        // 4. Invalid stage_rpc payload returns BadRequest.
+        // 4. Invalid / out-of-bounds stage_rpc payloads return BadRequest (Defect D).
         let bad = dispatch_command(&state, "stage_rpc", json!({ "tool": "unknown" }))
             .await
             .expect_err("unknown tool rejected");
         assert_eq!(bad.code, ErrorCode::BadRequest);
 
-        // 5. stage_pulse emits an honest AppEvent::StagePulse without claiming native fire.
-        let pulse_val = dispatch_command(
+        let long_id_err = dispatch_command(
             &state,
-            "stage_pulse",
-            json!({ "kind": "detent", "target": "bob" }),
+            "stage_rpc",
+            json!({
+                "tool": "stage_show",
+                "aim": "Too long id",
+                "form": "board",
+                "id": "a".repeat(stage::api::MAX_STAGE_ID_CHARS + 1),
+                "source": "put a \"A\""
+            }),
         )
         .await
-        .expect("stage_pulse succeeds");
-        assert!(pulse_val.get("fired").is_none(), "must not claim fake fired:true");
-        if pulse_val["accepted"].as_bool() == Some(true) {
+        .expect_err("overlong id rejected");
+        assert_eq!(long_id_err.code, ErrorCode::BadRequest);
+
+        let many_lines_err = dispatch_command(
+            &state,
+            "stage_rpc",
+            json!({
+                "tool": "stage_show",
+                "aim": "Too many lines",
+                "form": "board",
+                "source": (0..=stage::api::MAX_SOURCE_LINES)
+                    .map(|i| format!("put n{i} \"N{i}\""))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }),
+        )
+        .await
+        .expect_err("over-many lines rejected");
+        assert_eq!(many_lines_err.code, ErrorCode::BadRequest);
+
+        // 5. stage_pulse emits an honest AppEvent::StagePulse without claiming native fire.
+        //    Reset the limiter before dispatch so this assertion NEVER skips under parallel cargo test (Mutant #9).
+        {
+            {
+                let _pulse_guard = crate::tutor_host::STAGE_PULSE_TEST_LOCK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                crate::tutor_host::reset_stage_pulse_limiter();
+            }
+            let pulse_val = dispatch_command(
+                &state,
+                "stage_pulse",
+                json!({ "kind": "detent", "target": "bob" }),
+            )
+            .await
+            .expect("stage_pulse succeeds");
+            assert!(pulse_val.get("fired").is_none(), "must not claim fake fired:true");
+            assert_eq!(
+                pulse_val["accepted"],
+                json!(true),
+                "fresh stage_pulse must be accepted: {pulse_val}"
+            );
             let mut saw_pulse_event = false;
             while let Ok(ev) = rx.try_recv() {
                 if let AppEvent::StagePulse { kind, target } = ev {
@@ -6921,6 +6976,10 @@ mod tests {
                 }
             }
             assert!(saw_pulse_event, "accepted stage_pulse must broadcast AppEvent::StagePulse");
+            let _pulse_guard = crate::tutor_host::STAGE_PULSE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            crate::tutor_host::reset_stage_pulse_limiter();
         }
 
         state.shutdown().await;

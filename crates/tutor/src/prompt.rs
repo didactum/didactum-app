@@ -76,8 +76,8 @@ If ok:false, apply its fix and retry; if that fails, tell the learner without qu
 If [LEARNER PROFILE] has configured=false and no question yet, ask once who they are and what they want to learn, then save_learner_profile. If asked something, teach first.
 
 PLAYBOOKS (load_skill before you need detail; "list" for all)
-- packs: Stage nouns for chemistry, circuits, music staves, maps, timelines, UML, shaders, grid games
-- sound: partials, beats, Doppler, rhythm notation, sonify
+- packs: registered Stage @forms (arch.k8s, audio.strudel, chem.molecule, haptics.motif, shader.wave, study.quiz)
+- sound: Stage earcons (sound rise|fall), @audio.strudel note cycles, @haptics.motif cues, and @anchor word timing
 - kit: offline HTML Study Kit lessons, labs, quizzes, flashcards and canvas games
 - slideshow: 16:9 decks with manual builds and surgical slide edits
 - coach: questioning, teach-back, fading worked examples
@@ -130,20 +130,20 @@ One of these six steps is illegal. Find it on the board.
 Learner: how can you prove something is impossible?
 <stage>
 scene "Three cups"
-put a "" as:toggle look:cup state:down
-put b "" as:toggle look:cup state:down right-of a
-put c "" as:toggle look:cup state:down right-of b
-put game "flip exactly two per move" as:rule goal:"all up"
+put a "Cup 1 (down)"
+put b "Cup 2 (down)" right-of a
+put c "Cup 3 (down)" right-of b
+put moves "2-cup moves" as:handle min:0 max:6 start:0 feel:detent
 @audio.strudel
 note "c4 e4" cycle:1000
 @end
-say "Flip two cups per move. Get all three standing. Take your time."
-beat wait:game
+say "Each move flips two cups. Try to get all three standing."
+beat wait:moves
 say "You can stop. Listen to what you were playing: [two notes]{n}. Only ever two."
 write tally "cups down: always 3 or 1" below b @n
 beat
 say "Each move changes that count by two or by nothing. Odd stays odd. Zero is even."
-put d "" as:toggle look:cup state:down right-of c
+put d "Cup 4 (down)" below c
 say "Four cups. Try now, and tell me what changed."
 </stage>
 Play it on the board.
@@ -658,15 +658,69 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::approx_constant)]
     fn every_prompt_stage_example_verb_and_form_compiles_cleanly() {
-        // 1. Every registered form must be named in the prompt, and every example in the registry
-        //    must compile cleanly through stage::Session.
-        let registered: Vec<&str> = stage::registry().entries().iter().map(|(id, _)| *id).collect();
-        for id in &registered {
+        use std::collections::BTreeSet;
+
+        // 1. Registered forms and named forms in THE STAGE must match bidirectionally:
+        //    registered ⊆ named AND named ⊆ registered (kills unregistered form mutations like `math.graph`).
+        let registered: BTreeSet<&str> =
+            stage::registry().entries().iter().map(|(id, _)| *id).collect();
+        let stage_form_line = DIDACTUM_STATIC_SYSTEM_PROMPT
+            .lines()
+            .find(|l| l.contains("Switch forms with @<form-id>"))
+            .expect("THE STAGE form list line");
+        let list_start = stage_form_line.find('(').expect("open paren for form list") + 1;
+        let list_end = stage_form_line[list_start..]
+            .find(';')
+            .map(|i| list_start + i)
+            .expect("semicolon ending form list");
+        let named_forms: BTreeSet<&str> = stage_form_line[list_start..list_end]
+            .split(',')
+            .map(|tok| tok.trim().trim_matches('`'))
+            .filter(|tok| !tok.is_empty())
+            .collect();
+        assert_eq!(
+            named_forms, registered,
+            "THE STAGE form list must equal registered forms exactly (no missing or unregistered forms)"
+        );
+
+        // Also scan every `@<family>.<name>` token across the entire static prompt.
+        let extract_at_forms = |text: &str| -> BTreeSet<String> {
+            let mut found = BTreeSet::new();
+            let bytes = text.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'@' {
+                    let start = i + 1;
+                    let mut end = start;
+                    while end < bytes.len()
+                        && (bytes[end].is_ascii_alphanumeric()
+                            || bytes[end] == b'.'
+                            || bytes[end] == b'_')
+                    {
+                        end += 1;
+                    }
+                    let token = &text[start..end];
+                    if token.contains('.') && token != "example" && !token.starts_with('.') && !token.ends_with('.') {
+                        found.insert(token.to_string());
+                    }
+                    i = end;
+                } else {
+                    i += 1;
+                }
+            }
+            found
+        };
+
+        for form_ref in extract_at_forms(DIDACTUM_STATIC_SYSTEM_PROMPT) {
             assert!(
-                DIDACTUM_STATIC_SYSTEM_PROMPT.contains(id),
-                "registered stage form `{id}` missing from DIDACTUM_STATIC_SYSTEM_PROMPT"
+                registered.contains(form_ref.as_str()),
+                "static prompt references unregistered form `@{form_ref}`"
             );
+        }
+
+        for id in &registered {
             let form = stage::registry().get(id).expect("registered form");
             let mut s = stage::Session::new(format!("form-{id}"));
             let script = if *id == "board" {
@@ -686,18 +740,18 @@ mod tests {
         }
 
         // 2. Every `<stage>...</stage>` example block in the prompt must compile cleanly with zero
-        //    errors and zero `Skipped` warnings.
+        //    errors, zero `Skipped` warnings, and real semantic IR objects (no silently dropped options).
         let mut cursor = DIDACTUM_STATIC_SYSTEM_PROMPT;
-        let mut block_count = 0;
+        let mut compiled_examples = Vec::new();
         while let Some(open) = cursor.find("<stage>\n") {
             let after_open = &cursor[open + "<stage>\n".len()..];
             let close = after_open.find("</stage>").expect("closing </stage>");
             let body = &after_open[..close];
-            block_count += 1;
-            let mut s = stage::Session::new(format!("prompt-ex-{block_count}"));
+            let block_idx = compiled_examples.len() + 1;
+            let mut s = stage::Session::new(format!("prompt-ex-{block_idx}"));
             s.feed(body);
             s.finish();
-            assert!(!s.log().is_empty(), "prompt example #{block_count} produced zero ops");
+            assert!(!s.log().is_empty(), "prompt example #{block_idx} produced zero ops");
             let bad: Vec<_> = s
                 .findings()
                 .into_iter()
@@ -707,11 +761,49 @@ mod tests {
                 .collect();
             assert!(
                 bad.is_empty(),
-                "prompt example #{block_count} has unimplemented syntax: {bad:?}"
+                "prompt example #{block_idx} has unimplemented syntax: {bad:?}"
             );
+            compiled_examples.push(s);
             cursor = &after_open[close + "</stage>".len()..];
         }
-        assert!(block_count >= 3, "expected at least 3 <stage> examples in prompt");
+        assert_eq!(compiled_examples.len(), 3, "expected 3 <stage> examples in prompt");
+
+        // Verify Example 1 preserves `bet` handle bounds & label across `set bet feel:snap x:0`.
+        let ex1_scene = compiled_examples[0].scene();
+        assert!(ex1_scene.iter().any(|(_, op)| matches!(op, stage::Op::Field { .. })));
+        assert!(
+            ex1_scene.iter().any(|(_, op)| matches!(
+                op,
+                stage::Op::Handle { id, max, label, feel: Some(stage::ir::Feel::Snap), .. }
+                    if id == "bet" && (*max - 6.28).abs() < 1e-6 && label == "your bet"
+            )),
+            "example 1 `set bet` must preserve max:6.28 and label: {ex1_scene:?}"
+        );
+        assert!(ex1_scene.iter().any(|(_, op)| matches!(op, stage::Op::Gate { wait, .. } if wait == "bet")));
+
+        // Verify Example 2 has a hidden lie and a reveal op.
+        let ex2_scene = compiled_examples[1].scene();
+        assert!(ex2_scene.iter().any(|(_, op)| matches!(op, stage::Op::Mark { target, mark, hidden: true, .. } if target == "s5" && mark == "lie")));
+        assert!(ex2_scene.iter().any(|(_, op)| matches!(op, stage::Op::Mark { target, mark, .. } if target == "s5" && mark == "reveal")));
+
+        // Verify Example 3 produces real Put cups with non-empty labels, a real detent `moves` handle, and Strudel notes.
+        let ex3_scene = compiled_examples[2].scene();
+        for cup_id in ["a", "b", "c", "d"] {
+            assert!(
+                ex3_scene.iter().any(|(_, op)| matches!(op, stage::Op::Put { id, label, .. } if id == cup_id && !label.is_empty())),
+                "example 3 cup `{cup_id}` must compile to a labelled Put (not a dropped slider): {ex3_scene:?}"
+            );
+        }
+        assert!(
+            ex3_scene.iter().any(|(_, op)| matches!(
+                op,
+                stage::Op::Handle { id, max, feel: Some(stage::ir::Feel::Detent), label, .. }
+                    if id == "moves" && (*max - 6.0).abs() < 1e-6 && !label.is_empty()
+            )),
+            "example 3 must have a real `moves` handle with detent feel: {ex3_scene:?}"
+        );
+        assert!(ex3_scene.iter().any(|(_, op)| matches!(op, stage::Op::Note { .. })));
+        assert!(ex3_scene.iter().any(|(_, op)| matches!(op, stage::Op::Gate { wait, .. } if wait == "moves")));
 
         // 3. Every verb taught in THE STAGE compiles cleanly through stage::Session.
         let mut verbs = stage::Session::new("prompt-verbs");
@@ -742,5 +834,84 @@ mod tests {
             .filter(|f| f.severity == stage::Severity::Error || f.message.starts_with("Skipped "))
             .collect();
         assert!(bad_verbs.is_empty(), "taught verbs produced errors/skips: {bad_verbs:?}");
+
+        // 4. ALL built-in skills (especially `sound` and `packs`): every referenced `@form` must be
+        //    registered, every `<stage>...</stage>` block must compile with zero Error/Skipped and
+        //    real ops, and every `sound ...` verb taught in `sound.md` must compile cleanly.
+        let registry = SkillRegistry::builtin();
+        let mut skill_stage_blocks = 0usize;
+        for skill in registry.all() {
+            for form_ref in extract_at_forms(&skill.instructions) {
+                assert!(
+                    registered.contains(form_ref.as_str()),
+                    "built-in skill `{}` references unregistered form `@{form_ref}`",
+                    skill.id
+                );
+            }
+            let mut sc = skill.instructions.as_str();
+            while let Some(open) = sc.find("<stage>\n") {
+                let after_open = &sc[open + "<stage>\n".len()..];
+                let close = after_open.find("</stage>").expect("closing </stage> in skill");
+                let body = &after_open[..close];
+                skill_stage_blocks += 1;
+                let mut s = stage::Session::new(format!("skill-{}-{skill_stage_blocks}", skill.id));
+                s.feed(body);
+                s.finish();
+                assert!(
+                    !s.log().is_empty(),
+                    "skill `{}` stage block #{skill_stage_blocks} produced zero ops",
+                    skill.id
+                );
+                let bad: Vec<_> = s
+                    .findings()
+                    .into_iter()
+                    .filter(|f| {
+                        f.severity == stage::Severity::Error || f.message.starts_with("Skipped ")
+                    })
+                    .collect();
+                assert!(
+                    bad.is_empty(),
+                    "skill `{}` stage block #{skill_stage_blocks} has unimplemented syntax: {bad:?}",
+                    skill.id
+                );
+                sc = &after_open[close + "</stage>".len()..];
+            }
+            if skill.id == "sound" {
+                for line in skill.instructions.lines() {
+                    for seg in line.split('`').skip(1).step_by(2) {
+                        if seg.starts_with("sound ") {
+                            let mut s = stage::Session::new("skill-sound-verb");
+                            s.feed(seg);
+                            s.finish();
+                            assert!(
+                                !s.log().is_empty(),
+                                "sound.md verb `{seg}` produced zero ops"
+                            );
+                            let bad: Vec<_> = s
+                                .findings()
+                                .into_iter()
+                                .filter(|f| {
+                                    f.severity == stage::Severity::Error
+                                        || f.message.starts_with("Skipped ")
+                                })
+                                .collect();
+                            assert!(
+                                bad.is_empty(),
+                                "sound.md verb `{seg}` failed to compile: {bad:?}"
+                            );
+                        }
+                    }
+                }
+            }
+            if skill.id == "packs" {
+                for id in &registered {
+                    assert!(
+                        skill.instructions.contains(id),
+                        "packs.md should document registered form `{id}`"
+                    );
+                }
+            }
+        }
+        assert!(skill_stage_blocks >= 4, "expected compiled <stage> blocks in sound.md and packs.md");
     }
 }

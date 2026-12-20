@@ -8,10 +8,18 @@ import { useChat } from '../src/hooks/useChat';
 import type { ChatMessage } from '../src/types';
 
 const call = vi.hoisted(() => vi.fn());
+const speakText = vi.hoisted(() => vi.fn(async (_text: string, _opts?: unknown) => true));
 vi.mock('../src/api', () => ({
   call,
   errorText: (e: unknown) => (e instanceof Error ? e.message : String(e)),
 }));
+vi.mock('../src/lib/speech', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/lib/speech')>();
+  return {
+    ...actual,
+    speakText,
+  };
+});
 
 let root: HTMLDivElement;
 let chatApi: ReturnType<typeof useChat>;
@@ -33,6 +41,8 @@ function Harness() {
 
 beforeEach(async () => {
   call.mockReset();
+  speakText.mockReset();
+  speakText.mockResolvedValue(true);
   call.mockResolvedValue([]);
   root = document.createElement('div');
   document.body.append(root);
@@ -107,6 +117,29 @@ describe('ChatPane bet-hold gating', () => {
     const settledBtn = root.querySelector('button.stage-bet-hold') as HTMLButtonElement | null;
     expect(settledBtn).not.toBeNull();
 
+    // 2b. Copy & Read-Aloud on the held settled message MUST be scoped to visible prose only
+    //     (kills both Mutant #3 survivors in `ChatPane.tsx:287-288`).
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+    const copyBtn = root.querySelector('button.msg-copy') as HTMLButtonElement | null;
+    expect(copyBtn).not.toBeNull();
+    await act(async () => {
+      copyBtn!.click();
+    });
+    expect(writeText).toHaveBeenCalledWith('Make your bet on the board first.');
+    expect(writeText).not.toHaveBeenCalledWith(fullText);
+
+    const readBtn = root.querySelector('button.read-aloud') as HTMLButtonElement | null;
+    expect(readBtn).not.toBeNull();
+    await act(async () => {
+      readBtn!.click();
+    });
+    expect(speakText).toHaveBeenCalledTimes(1);
+    expect(speakText.mock.calls[0]?.[0]).toBe('Make your bet on the board first.');
+
     // 3. Learner commits on the board (or clicks reveal) -> `revealBetGate` lifts the hold.
     await act(() => {
       settledBtn!.click();
@@ -115,5 +148,43 @@ describe('ChatPane bet-hold gating', () => {
     expect(chatApi.heldBetMessageId).toBeNull();
     expect(root.textContent).toContain('The secret answer is 42.');
     expect(root.querySelector('button.stage-bet-hold')).toBeNull();
+  });
+
+  it('delivers attached stage_rpc ops without opening a streaming chat turn so send() dispatches immediately (Defect B)', async () => {
+    const rpcDelta = {
+      stageId: 's1',
+      seq: 1,
+      ir: 1,
+      frame: '',
+      ops: [{ op: 'scene', title: 'Pendulum' }, { op: 'put', id: 'bob', label: 'Bob' }],
+    };
+
+    call.mockImplementation(async (cmd: string) => {
+      if (cmd === 'send_chat_message') return { ok: true };
+      if (cmd === 'list_messages') return [];
+      if (cmd === 'list_conversations') return [];
+      return null;
+    });
+
+    // External `stage_rpc` ops arrive via dedicated non-turn path.
+    await act(() => {
+      chatApi.handleStageRpcOps?.({ delta: rpcDelta, betGate: true });
+    });
+
+    // Stage viewer receives the delta, while chat turn stays completely idle (NOT aria-busy).
+    expect(chatApi.liveStageOps).toEqual([rpcDelta]);
+    expect(chatApi.turn).toBeUndefined();
+    expect(root.querySelector('[aria-busy="true"]')).toBeNull();
+
+    // Next user message dispatches immediately to backend instead of being parked in `queued`.
+    await act(async () => {
+      await chatApi.send('What is a pendulum?');
+    });
+
+    expect(chatApi.queued).toBeNull();
+    expect(call).toHaveBeenCalledWith(
+      'send_chat_message',
+      expect.objectContaining({ conversationId: 'c1', content: 'What is a pendulum?' }),
+    );
   });
 });

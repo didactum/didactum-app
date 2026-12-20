@@ -678,10 +678,12 @@ function Studio(props: StudioProps) {
 
   const handlers = useRef({
     tutor: chat.handleEvent,
+    stageRpcOps: chat.handleStageRpcOps,
     menu: (_action: string, _explainerId?: string) => {},
     phoneDrop: (_ev: PhoneDropAttachedEvent) => {},
   });
   handlers.current.tutor = chat.handleEvent;
+  handlers.current.stageRpcOps = chat.handleStageRpcOps;
   useEffect(
     () =>
       subscribeEvents({
@@ -749,6 +751,7 @@ function Studio(props: StudioProps) {
         airdropReceived: (arrival) => handleAirDropRef.current(arrival),
         airdropWarning: ({ message }) => notify(message, 'bad'),
         phoneDropAttached: (ev) => handlers.current.phoneDrop(ev),
+        stageRpcOps: (ev) => handlers.current.stageRpcOps(ev),
         castStatus: applyCastStatus,
         castFrame: () => {
           setCastFrameTick((n) => n + 1);
@@ -1570,7 +1573,7 @@ function Studio(props: StudioProps) {
                 focus={focused}
                 tutorName={tutorName}
                 crafting={crafting}
-                liveStageOps={chat.turn?.stageOps}
+                liveStageOps={chat.liveStageOps}
                 onBetCommit={() => chat.revealBetGate?.()}
                 onToggleFocus={() => setFocus((f) => !f)}
                 onClose={closeExplainer}
@@ -1606,12 +1609,15 @@ function Studio(props: StudioProps) {
                 onShareOpen={setShareOpen}
                 onShared={applyCastStatus}
               />
-            ) : (chat.turn?.stageOps?.length ?? 0) > 0 ? (
+            ) : (chat.liveStageOps?.length ?? 0) > 0 ? (
               <LiveStageView
-                deltas={chat.turn?.stageOps ?? []}
+                deltas={chat.liveStageOps ?? []}
                 focus={focused}
                 onToggleFocus={() => setFocus((f) => !f)}
-                onClose={closeExplainer}
+                onClose={() => {
+                  chat.clearRpcStageOps?.();
+                  closeExplainer();
+                }}
                 onBetCommit={() => chat.revealBetGate?.()}
               />
             ) : castStageOpen && cast?.running ? (

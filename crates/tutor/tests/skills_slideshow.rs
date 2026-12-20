@@ -81,8 +81,8 @@ fn learner_messages_auto_activate_at_most_two_matching_skills() {
     assert_eq!(ids(&match_skills("Quiz me on the chain rule")), ["coach"]);
     assert_eq!(ids(&match_skills("Build an interactive lab for a pendulum")), ["kit"]);
     assert_eq!(ids(&match_skills("Make a true video game for linear equations")), ["kit"]);
-    assert_eq!(ids(&match_skills("Show acoustic beats and sonify the slope")), ["sound"]);
-    assert_eq!(ids(&match_skills("Draw a circuit diagram on the stage")), ["packs"]);
+    assert_eq!(ids(&match_skills("Play a strudel rhythm pattern with word anchor timing")), ["sound"]);
+    assert_eq!(ids(&match_skills("Draw a chemistry diagram on the stage")), ["packs"]);
     assert!(match_skills("What is entropy?").is_empty());
     assert!(match_skills("What is 7 times 8?").is_empty());
     assert!(match_skills("The deckhand tied a knot").is_empty(), "whole words only");
@@ -140,11 +140,11 @@ fn load_skill_lists_skills_and_returns_a_full_guide() {
 
     let packs = execute_load_skill(&json!({ "skill_id": "packs" })).unwrap();
     assert_eq!(packs["skill"], "packs");
-    assert!(packs["instructions"].as_str().unwrap().contains("STAGE PACKS & FORM FAMILIES"));
+    assert!(packs["instructions"].as_str().unwrap().contains("STAGE PACKS & REGISTERED FORMS"));
 
     let sound = execute_load_skill(&json!({ "skill_id": "sound" })).unwrap();
     assert_eq!(sound["skill"], "sound");
-    assert!(sound["instructions"].as_str().unwrap().contains("STAGE SOUND, VOICE & SONIFICATION"));
+    assert!(sound["instructions"].as_str().unwrap().contains("STAGE SOUND, VOICE & WORD ANCHORS"));
 
     let empty_list = execute_load_skill(&json!({})).unwrap();
     assert_eq!(empty_list["ok"], true);

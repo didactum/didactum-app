@@ -281,7 +281,7 @@ function Message({
           class="button small stage-bet-hold"
           onClick={() => onRevealBetGate?.()}
         >
-          Commit on the board to reveal
+          {t('chat.betHoldReveal')}
         </button>
       )}
       {visibleText && <CopyButton text={visibleText} class="msg-copy" />}
@@ -322,7 +322,7 @@ function Live({
               class="button small stage-bet-hold"
               onClick={() => onRevealBetGate?.()}
             >
-              Commit on the board to reveal
+              {t('chat.betHoldReveal')}
             </button>
           )}
         </>

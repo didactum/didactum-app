@@ -1,32 +1,50 @@
 ---
 id: sound
-name: Stage Sound, Voice & Sonification
-summary: Acoustic partials, beats, Doppler, Tidal/Strudel rhythm notation, pointer sonification and word-anchored @anchor timing
+name: Stage Sound, Voice & Word Anchors
+summary: Board earcons (sound rise|fall), @audio.strudel note cycles, @haptics.motif cues, and word-anchored @anchor timing
 triggers:
-  - sonify
-  - acoustic beats
   - strudel
-  - harmonics
-  - doppler
+  - rhythm pattern
+  - earcon
+  - word anchor
+  - haptic motif
 ---
-STAGE SOUND, VOICE & SONIFICATION
-Use sound when the ear resolves a relation faster than the eye (ratios, error, slope, periodicity, tension).
+STAGE SOUND, VOICE & WORD ANCHORS
+Use sound when the ear resolves a relation faster than the eye (ratios, intervals, timing, tension).
 
-VERBS IN `<stage>`
-- `sound tone hz:440 dur:600` — pitch
-- `sound chord "c4 e4 g4" hold` — unresolved tension; resolve after the learner supplies the missing step
-- `sound partials base:220 weights:1,0.5,0.25` — draggable harmonic spectrum
-- `sound beats a:440 b:444` — beat rate = error between guess and truth
-- `sound doppler freq:440 speed:0.3` — moving-source shift
-- `sound rhythm "c4 [e4 g4] ~" bpm:110` — Tidal/Strudel (`~` rest, `[a b]` subdivide, `bd(3,8)` Euclidean)
-- `sound sonify ID property:pitch follow:HANDLE` — pointer-scrubbed sonification (slope/count -> pitch)
-- `sound rise` / `sound fall` — earcons (`fall` is for a broken assumption, never the learner)
+BOARD EARCONS IN `<stage>`
+- `sound rise` — upward earcon (confirmation, lift, or reveal)
+- `sound fall` — downward earcon (for a broken assumption, never the learner)
+
+RHYTHM & PITCH CYCLES (`@audio.strudel`)
+Write one `note` line per voice; use note names (`c4`, `f#3`) and `~` for rests:
+- `note "c4 e4 g4 c5" cycle:1600`
+- `note "c3 ~ g3 ~" cycle:1600 voice:triangle` (voices: `sine`, `square`, `triangle`)
+- Optional trailing `@anchor` fires the cycle on a spoken word.
+
+SEMANTIC TACTILE CUES (`@haptics.motif`)
+Never write raw vibration ms/Hz specs; use semantic cues (`feel:heavy|sticky|snap|detent` or `tick|snap|thud|detent`, up to 8 lines):
+- `feel:heavy 0`
+- `feel:detent 250`
+- `feel:snap 500`
 
 WORD ANCHORS (`@anchor`)
-Tag any word in `say` and fire visuals/sound on that syllable across all 12 locales:
-  say "Step five divides by [zero]{z}."
-  mark s5 spotlight @z
-  sound fall @z
+Tag any word in `say` and fire visuals, sound, or cues on that syllable across all 12 locales:
+<stage>
+scene "Dividing by zero"
+write s5 "$a + b = b$"
+mark s5 lie why:"Divided by a - b = 0."
+say "Step five divides by [zero]{z}."
+mark s5 reveal @z
+sound fall @z
+@audio.strudel
+note "c4 e4 ~ g4" cycle:1600 voice:triangle @z
+@end
+@haptics.motif
+feel:heavy 0
+feel:snap 300
+@end
+</stage>
 
 BUDGET
 Every sound adds information or confirms an action. No music under speech. Never rely on sound alone (Stage starts silent until first gesture; learners may be muted or deaf). Detents arrive only after a bet reveal.

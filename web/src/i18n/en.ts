@@ -129,6 +129,7 @@ export const en = {
   'chat.remove': 'Remove {name}',
   'chat.you': 'You',
   'chat.stopped': 'Stopped.',
+  'chat.betHoldReveal': 'Reveal after your bet',
   'chat.emptyTitle': 'What are we studying?',
   'chat.failed': '{tutor} could not answer. {error}',
   'chat.lessonFailed': 'That lesson didn’t load.',

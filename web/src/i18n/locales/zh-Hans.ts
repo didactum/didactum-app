@@ -128,6 +128,7 @@ export const zhHans: Messages = {
   'chat.remove': '移除 {name}',
   'chat.you': '你',
   'chat.stopped': '已停止。',
+  'chat.betHoldReveal': '完成预测后显示',
   'chat.emptyTitle': '今天学点什么？',
   'chat.failed': '{tutor} 无法回复。{error}',
   'chat.lessonFailed': '课程没有加载成功。',

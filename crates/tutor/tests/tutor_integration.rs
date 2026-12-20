@@ -1548,7 +1548,9 @@ async fn live_stage_streams_ops_before_close_and_persists_self_contained_html() 
     assert!(!page.html.contains("http://") && !page.html.contains("https://"));
     assert!(page.html.contains("text/x-didactum-stage"));
     assert!(page.html.contains("application/json"));
-    assert!(page.html.contains("put bob \"Bob\" below:pivot feel:heavy"));
+    assert!(stage::page::extract_stage_source(&page.html)
+        .expect("stage source")
+        .contains("put bob \"Bob\" below:pivot feel:heavy"));
 }
 
 #[tokio::test]
@@ -1811,6 +1813,7 @@ async fn stage_only_reply_counts_as_non_empty_saves_once_and_skips_retry() {
 }
 
 #[tokio::test]
+#[allow(clippy::approx_constant)]
 async fn stage_edit_loads_prior_source_and_patches_existing_lesson() {
     let host = MockHost::default();
     let (tx1, _rx1) = mpsc::unbounded_channel();
@@ -1829,7 +1832,7 @@ async fn stage_edit_loads_prior_source_and_patches_existing_lesson() {
         &tx1,
         |_sys, _user, mut emit| async move {
             emit(tutor::ExternalDelta::Text(
-                "<stage>\nscene \"Orbit\"\nput sun \"Sun\"\nput earth \"Earth\" right-of sun\n</stage>\nInitial board."
+                "<stage>\nscene \"Orbit\"\nput sun \"Sun\"\nput earth \"Earth\" right-of sun\nput orbit \"Orbit\" as:handle min:0 max:6.28 start:1.57\n</stage>\nInitial board."
                     .to_string(),
             ));
             Ok(tutor::ExternalTurnResult::default())
@@ -1900,7 +1903,7 @@ async fn stage_edit_loads_prior_source_and_patches_existing_lesson() {
         &tx3,
         |_sys, _user, mut emit| async move {
             emit(tutor::ExternalDelta::Text(
-                "<stage edit:stage_exp_1>\nput moon \"Moon\" below earth\n</stage>\nAdded moon."
+                "<stage edit:stage_exp_1>\nset orbit feel:snap x:0\nput moon \"Moon\" below earth\n</stage>\nAdded moon."
                     .to_string(),
             ));
             Ok(tutor::ExternalTurnResult::default())
@@ -1909,16 +1912,37 @@ async fn stage_edit_loads_prior_source_and_patches_existing_lesson() {
     .await
     .expect("preloaded edit turn succeeds");
 
-    // Live deltas on turn 3 only stream the new `moon` op (not re-streaming `sun`), while the
-    // saved HTML preserves the entire lesson (`Orbit`, `Sun`, `Earth`, `Moon`).
+    // Live deltas on turn 3 MUST reflect active seeding (kills Mutant #7 `never seed`):
+    // 1. Only stream the patched ops (not re-streaming `Sun`).
+    // 2. Delta `seq` continues after the seeded prior deltas (`seq > 1`).
+    // 3. `set orbit feel:snap x:0` merges onto the seeded handle preserving `max: 6.28` and label `"Orbit"`.
     let mut live_ops = Vec::new();
     while let Ok(ev) = rx3.try_recv() {
         if let TutorStreamEvent::StageOps { delta, .. } = ev {
             live_ops.push(delta);
         }
     }
+    assert!(!live_ops.is_empty());
     let live_str = serde_json::to_string(&live_ops).unwrap();
     assert!(live_str.contains("Moon") && !live_str.contains("\"Sun\""), "{live_str}");
+    assert!(
+        live_ops.iter().all(|d| d["seq"].as_u64().unwrap_or(0) > 1),
+        "active seeded edit must continue seq > 1: {live_str}"
+    );
+    let has_seeded_handle = live_ops.iter().any(|d| {
+        d["ops"].as_array().is_some_and(|ops| {
+            ops.iter().any(|op| {
+                op["op"] == "handle"
+                    && op["id"] == "orbit"
+                    && (op["max"].as_f64().unwrap_or(0.0) - 6.28).abs() < 1e-6
+                    && op["label"] == "Orbit"
+            })
+        })
+    });
+    assert!(
+        has_seeded_handle,
+        "active seeded edit must preserve handle max:6.28 and label from prior stage: {live_str}"
+    );
 
     let saved = host.state.lock().unwrap();
     assert_eq!(saved.saved_stages.len(), 3);
@@ -1926,13 +1950,110 @@ async fn stage_edit_loads_prior_source_and_patches_existing_lesson() {
     let v2 = &saved.saved_stages[1];
     assert_eq!(v2.edit_target.as_deref(), Some("stage_exp_1"));
     assert_eq!(v2.title, "Orbit");
-    assert!(v2.html.contains("put sun \"Sun\""), "edit must not wipe prior sun: {}", v2.html);
-    assert!(v2.html.contains("Blue Marble"), "edit must include updated label: {}", v2.html);
+    let v2_src = stage::page::extract_stage_source(&v2.html).expect("v2 stage source");
+    assert!(v2_src.contains("put sun \"Sun\""), "edit must not wipe prior sun: {v2_src}");
+    assert!(v2_src.contains("Blue Marble"), "edit must include updated label: {v2_src}");
 
     // Turn 3 saved stage must retain `Orbit`, `Sun`, `Earth` alongside newly added `Moon`.
     let v3 = &saved.saved_stages[2];
     assert_eq!(v3.title, "Orbit");
-    assert!(v3.html.contains("put sun \"Sun\""));
-    assert!(v3.html.contains("put earth \"Earth\""));
-    assert!(v3.html.contains("put moon \"Moon\""));
+    let v3_src = stage::page::extract_stage_source(&v3.html).expect("v3 stage source");
+    assert!(v3_src.contains("put sun \"Sun\""));
+    assert!(v3_src.contains("put earth \"Earth\""));
+    assert!(v3_src.contains("put moon \"Moon\""));
+}
+
+#[tokio::test]
+async fn stage_edit_targeting_non_stage_kit_lesson_creates_new_lesson_without_overwriting() {
+    // Defect E: `<stage edit:kit_photo>` where `kit_photo` has no stage source must NOT overwrite
+    // or rename the Study Kit lesson — `edit_target` is cleared so a new lesson is created.
+    let host = MockHost::default();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let _out = tutor::run_external_turn_with_callbacks(
+        TurnRequest {
+            conversation_id: "conv_kit_guard".to_string(),
+            history: Vec::new(),
+            user_text: "Add a diagram".to_string(),
+            attachments: Vec::new(),
+            active_explainer: None,
+            cancel: CancelToken::new(),
+        },
+        &host,
+        &tx,
+        |_sys, _user, mut emit| async move {
+            emit(tutor::ExternalDelta::Text(
+                "<stage edit:kit_photo>\nput leaf \"Leaf\"\n</stage>\nHere is a board."
+                    .to_string(),
+            ));
+            Ok(tutor::ExternalTurnResult::default())
+        },
+    )
+    .await
+    .expect("turn succeeds");
+
+    let saved = host.state.lock().unwrap();
+    assert_eq!(saved.saved_stages.len(), 1);
+    assert_eq!(
+        saved.saved_stages[0].edit_target, None,
+        "targeting a non-stage lesson must clear edit_target instead of overwriting the kit"
+    );
+}
+
+#[test]
+fn external_action_filter_stage_route_is_non_nestable() {
+    // Kills Mutant #10 (`EXTERNAL_ROUTES` Stage route mutated to `nestable: true`).
+    let mut filter = tutor::engine::ExternalActionFilter::with_stage_id("non-nest");
+    let mut visible = String::new();
+    let input = "<stage>\nwrite a \"literal <stage > tag inside\"\n</stage>\nAfter stage.";
+    for ch in input.chars() {
+        let mut buf = [0u8; 4];
+        filter.push(ch.encode_utf8(&mut buf), |t| visible.push_str(&t));
+    }
+    filter.finish(|t| visible.push_str(&t));
+    assert_eq!(visible.trim(), "After stage.");
+}
+
+#[tokio::test]
+async fn native_stage_only_reply_with_trailing_whitespace_saves_empty_content() {
+    // Defect J: whitespace-only assistant text on a stage-only reply is saved as `""`.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut req_buf = vec![0u8; 8192];
+        let _ = sock.read(&mut req_buf).await;
+        let payload = "<stage>\nscene \"Clean\"\nput a \"Alpha\"\n</stage>\n\n   ";
+        let sse = format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({ "choices": [{ "delta": { "content": payload } }] }),
+            json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] }),
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+            sse.len()
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let engine = engine_at(&format!("http://{addr}"));
+    let host = MockHost::default();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let out = engine
+        .run_turn(
+            TurnRequest {
+                conversation_id: "conv_ws_stage".to_string(),
+                history: Vec::new(),
+                user_text: "Show alpha".to_string(),
+                attachments: Vec::new(),
+                active_explainer: None,
+                cancel: CancelToken::new(),
+            },
+            &host,
+            &tx,
+        )
+        .await
+        .expect("stage-only whitespace reply succeeds");
+    server.await.unwrap();
+    assert_eq!(out.content, "", "whitespace-only stage reply must save empty content");
 }

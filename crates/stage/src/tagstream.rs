@@ -301,10 +301,11 @@ impl<K: Copy + 'static> TagRouter<K> {
                 }
             }
             None if !rest.is_empty() => {
-                // Drop incomplete trailing tag fragments (e.g. `<stag`, `<stage id="x"`, `</sta`)
-                // instead of leaking raw partial tag syntax into visible chat.
-                let is_partial_tag = rest.len() >= 2
-                    && self.routes.iter().any(|route| {
+                // Drop incomplete trailing tag fragments for streamed routes (e.g. `<stag`,
+                // `<stage id="x"`, `</sta`, `<thi`) while preserving short prose/math tails
+                // like `a <`, `c <d`, `a <e`, `r <s`, or `<di`.
+                let is_partial_tag = rest.len() >= 3
+                    && self.routes.iter().filter(|r| r.stream).any(|route| {
                         route.open.iter().any(|tag| pending_open_len(&rest, tag) == rest.len())
                             || (route.swallow_stray_close
                                 && route

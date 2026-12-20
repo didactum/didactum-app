@@ -128,6 +128,7 @@ export const ja: Messages = {
   'chat.remove': '{name} を外す',
   'chat.you': 'あなた',
   'chat.stopped': '停止しました。',
+  'chat.betHoldReveal': '予想した後に表示',
   'chat.emptyTitle': '何を学びましょうか？',
   'chat.failed': '{tutor} は回答できませんでした。{error}',
   'chat.lessonFailed': 'レッスンを読み込めませんでした。',

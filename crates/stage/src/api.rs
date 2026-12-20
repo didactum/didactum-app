@@ -6,7 +6,16 @@ use crate::registry::{registry, DEFAULT_FORM};
 use crate::session::{Session, StageDelta};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+
+/// Hard cap on live in-memory stage sessions (LRU eviction prevents unbounded growth).
+pub const MAX_SESSIONS: usize = 64;
+/// Maximum caller-supplied stage identifier length in Unicode scalar values.
+pub const MAX_STAGE_ID_CHARS: usize = 128;
+/// Maximum stage script payload size in bytes (64 KiB).
+pub const MAX_SOURCE_BYTES: usize = 64 * 1024;
+/// Maximum stage script line count per request.
+pub const MAX_SOURCE_LINES: usize = 500;
 
 /// `tools/list`, verbatim. A literal: it cannot grow with the registry.
 pub const TOOLS_JSON: &str = include_str!("tools.json");
@@ -72,6 +81,45 @@ impl StageRequest {
         object.insert("tool".into(), Value::String(name.into()));
         serde_json::from_value(Value::Object(object)).map_err(|e| e.to_string())
     }
+
+    /// Validates caller-supplied bounds (stage ID length, script size, line count).
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            StageRequest::StageShow { id, source, .. } => {
+                if let Some(stage_id) = id {
+                    let chars = stage_id.chars().count();
+                    if chars > MAX_STAGE_ID_CHARS {
+                        return Err(format!(
+                            "stage id exceeds maximum length of {MAX_STAGE_ID_CHARS} characters ({chars})"
+                        ));
+                    }
+                }
+                if source.len() > MAX_SOURCE_BYTES {
+                    return Err(format!(
+                        "stage source exceeds maximum size of {MAX_SOURCE_BYTES} bytes ({})",
+                        source.len()
+                    ));
+                }
+                let lines = source.lines().count();
+                if lines > MAX_SOURCE_LINES {
+                    return Err(format!(
+                        "stage source exceeds maximum of {MAX_SOURCE_LINES} lines ({lines})"
+                    ));
+                }
+                Ok(())
+            }
+            StageRequest::StageLook { stage_id, .. } => {
+                let chars = stage_id.chars().count();
+                if chars > MAX_STAGE_ID_CHARS {
+                    return Err(format!(
+                        "stage_id exceeds maximum length of {MAX_STAGE_ID_CHARS} characters ({chars})"
+                    ));
+                }
+                Ok(())
+            }
+            StageRequest::StageFind { .. } => Ok(()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -110,6 +158,7 @@ pub trait StageHost {
 #[derive(Default)]
 pub struct Stages {
     sessions: HashMap<String, Session>,
+    lru: VecDeque<String>,
     next: u32,
 }
 
@@ -118,7 +167,39 @@ impl Stages {
         self.sessions.get(id)
     }
 
+    pub fn session_count(&self) -> usize {
+        self.sessions.len()
+    }
+
+    fn touch(&mut self, id: &str) {
+        if let Some(pos) = self.lru.iter().position(|k| k == id) {
+            self.lru.remove(pos);
+        }
+        self.lru.push_back(id.to_string());
+    }
+
+    fn evict_if_full(&mut self) {
+        while self.sessions.len() >= MAX_SESSIONS {
+            if let Some(oldest) = self.lru.pop_front() {
+                self.sessions.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
     pub fn handle(&mut self, request: StageRequest, host: &mut dyn StageHost) -> StageResponse {
+        if let Err(err) = request.validate() {
+            return StageResponse {
+                ok: false,
+                stage_id: None,
+                rev: None,
+                text: err,
+                fix: Vec::new(),
+                better_form_hint: None,
+                film_png: None,
+            };
+        }
         match request {
             StageRequest::StageFind { need } => StageResponse {
                 ok: true,
@@ -148,6 +229,9 @@ impl Stages {
                         };
                     };
                     if let Some(mut session) = self.sessions.remove(&target) {
+                        if let Some(pos) = self.lru.iter().position(|k| k == &target) {
+                            self.lru.remove(pos);
+                        }
                         for delta in session.reset_for_replace() {
                             host.deliver(&delta);
                         }
@@ -178,6 +262,10 @@ impl Stages {
                     format!("s{}", self.next)
                 });
                 let is_existing = self.sessions.contains_key(&stage_id);
+                if !is_existing {
+                    self.evict_if_full();
+                }
+                self.touch(&stage_id);
                 let session = self
                     .sessions
                     .entry(stage_id.clone())
@@ -227,6 +315,9 @@ impl Stages {
                 }
             }
             StageRequest::StageLook { stage_id, mode, beat } => {
+                if self.sessions.contains_key(&stage_id) {
+                    self.touch(&stage_id);
+                }
                 let Some(session) = self.sessions.get(&stage_id) else {
                     return StageResponse {
                         ok: false,

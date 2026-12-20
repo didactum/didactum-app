@@ -217,6 +217,7 @@ export const EVENTS = {
   castSightUpdate: `${BRAND.MSG_PREFIX}cast-sight-update`,
   deckCommand: `${BRAND.MSG_PREFIX}deck-command`,
   phoneDropAttached: `${BRAND.MSG_PREFIX}phone-drop-attached`,
+  stageRpcOps: `${BRAND.MSG_PREFIX}stage-rpc-ops`,
   resync: `${BRAND.MSG_PREFIX}resync`,
 } as const;
 
@@ -259,6 +260,8 @@ export interface EventHandlers {
   deckCommand?: (cmd: { action: DeckCommandAction }) => void;
   /** A file uploaded over local Wi-Fi via "Attach → From phone" landed in the active composer. */
   phoneDropAttached?: (event: PhoneDropAttachedEvent) => void;
+  /** External `stage_rpc` ops (e.g. `stage-mcp --attach`), delivered off the tutor-turn stream. */
+  stageRpcOps?: (event: { delta: Record<string, unknown>; betGate?: boolean }) => void;
   /** The stream dropped and came back, so events may have been missed. */
   reconnected?: () => void;
 }
@@ -285,6 +288,7 @@ export function subscribeEvents(handlers: EventHandlers): () => void {
     [EVENTS.castSightUpdate, handlers.castSightUpdate],
     [EVENTS.deckCommand, handlers.deckCommand],
     [EVENTS.phoneDropAttached, handlers.phoneDropAttached],
+    [EVENTS.stageRpcOps, handlers.stageRpcOps],
     [EVENTS.resync, handlers.reconnected && (() => handlers.reconnected?.())],
   ];
 

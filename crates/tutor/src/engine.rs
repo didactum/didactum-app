@@ -531,6 +531,9 @@ impl TutorEngine {
                         });
                     }
                 }
+                if accumulated_text.trim().is_empty() {
+                    accumulated_text.clear();
+                }
                 let mut output = finalize_turn(
                     Uuid::new_v4().to_string(),
                     accumulated_text,
@@ -2352,6 +2355,8 @@ async fn persist_stage_capture(
     }
     // If `<stage edit:ID>` targeted a saved stage that wasn't already preloaded, merge the
     // prior source ahead of the changed lines so edits patch rather than wipe the lesson.
+    // If the target exists in the library but is NOT a stage lesson (e.g. a Study Kit), clear
+    // `edit_target` so we create a new stage lesson instead of overwriting/renaming the kit.
     if !capture.seeded_from_prior {
         if let Some(target) = capture.edit_target.as_deref() {
             if let Ok(existing) = host.get_explainer(target).await {
@@ -2362,6 +2367,8 @@ async fn persist_stage_capture(
                     let _ = merged.feed(capture.session.source());
                     let _ = merged.finish();
                     capture.session = merged;
+                } else {
+                    capture.edit_target = None;
                 }
             }
         }

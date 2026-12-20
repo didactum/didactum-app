@@ -25,6 +25,13 @@ pub fn extract_stage_source(html: &str) -> Option<String> {
     let rest = &html[start..];
     let end = rest.find(CLOSE)?;
     let body = rest[..end].strip_prefix('\n').unwrap_or(&rest[..end]);
+    // Current pages store the source as a JSON-encoded string (lossless round-trip for literal
+    // `</`, `<!--`, `\u003c/`, etc. without blind string replacement).
+    if body.trim_start().starts_with('"') {
+        if let Ok(decoded) = serde_json::from_str::<String>(body.trim()) {
+            return (!decoded.trim().is_empty()).then_some(decoded);
+        }
+    }
     let unescaped = body
         .replace("\\u003c/", "</")
         .replace("\\u003c!--", "<!--")
@@ -81,10 +88,11 @@ pub fn transcript(scene: &[(String, Op)]) -> String {
 /// transcript.
 pub fn stage_html(session: &Session, title: &str, lang: &str, dir: &str) -> String {
     let ops = serde_json::to_string(&session.log()).unwrap_or_else(|_| "[]".into());
+    let src_json = serde_json::to_string(session.source()).unwrap_or_else(|_| "\"\"".into());
     let body = format!(
-        "<didactum-stage data-ir=\"{}\">\n<script type=\"text/x-didactum-stage\">\n{}</script>\n<script type=\"application/json\">{}</script>\n<noscript>\n{}</noscript>\n</didactum-stage>",
+        "<didactum-stage data-ir=\"{}\">\n<script type=\"text/x-didactum-stage\">{}</script>\n<script type=\"application/json\">{}</script>\n<noscript>\n{}</noscript>\n</didactum-stage>",
         crate::ir::IR_VERSION,
-        escape_script(session.source()),
+        escape_script(&src_json),
         escape_script(&ops),
         transcript(session.scene()),
     );

@@ -100,6 +100,7 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
   const [messages, setMessages] = useState<Record<string, ChatMessage[]>>({});
   const [turns, setTurns] = useState<Record<string, LiveTurn>>({});
   const [heldBetMessages, setHeldBetMessages] = useState<Record<string, string>>({});
+  const [rpcStageOps, setRpcStageOps] = useState<Record<string, unknown>[]>([]);
   const [draft, setDraft] = useState('');
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const [queued, setQueued] = useState<QueuedFollowUp | null>(null);
@@ -600,6 +601,15 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
     setFocusRequest((n) => n + 1);
   }, []);
 
+  /** Delivers external `stage_rpc` ops directly to the Stage viewer without opening a streaming chat turn (Defect B). */
+  const handleStageRpcOps = useCallback((ev: { delta?: Record<string, unknown>; betGate?: boolean }) => {
+    if (ev?.delta && typeof ev.delta === 'object') {
+      setRpcStageOps((prev) => [...prev, ev.delta!]);
+    }
+  }, []);
+
+  const clearRpcStageOps = useCallback(() => setRpcStageOps([]), []);
+
   /** Releases held chat prose after a learner commits on a bet/lie Stage gate or clicks reveal. */
   const revealBetGate = useCallback(
     (conversationId?: string) => {
@@ -620,11 +630,15 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
     [patchTurns],
   );
 
+  const activeTurn = activeId ? turns[activeId] : undefined;
+  const liveStageOps = activeTurn?.stageOps?.length ? activeTurn.stageOps : rpcStageOps;
+
   return {
     conversations,
     activeId,
     messages: activeId ? (messages[activeId] ?? []) : [],
-    turn: activeId ? turns[activeId] : undefined,
+    turn: activeTurn,
+    liveStageOps,
     heldBetMessageId: activeId ? (heldBetMessages[activeId] ?? null) : null,
     draft,
     setDraft,
@@ -638,6 +652,8 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
     focusRequest,
     prefill,
     revealBetGate,
+    handleStageRpcOps,
+    clearRpcStageOps,
     select,
     send,
     retry,
@@ -652,11 +668,21 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
 
 export type Chat = Omit<
   ReturnType<typeof useChat>,
-  'queued' | 'cancelQueued' | 'appendAttachment' | 'revealBetGate' | 'heldBetMessageId'
+  | 'queued'
+  | 'cancelQueued'
+  | 'appendAttachment'
+  | 'revealBetGate'
+  | 'heldBetMessageId'
+  | 'liveStageOps'
+  | 'handleStageRpcOps'
+  | 'clearRpcStageOps'
 > & {
   queued?: QueuedFollowUp | null;
   cancelQueued?: () => void;
   appendAttachment?: (record: AttachmentRecord) => void;
   revealBetGate?: (conversationId?: string) => void;
   heldBetMessageId?: string | null;
+  liveStageOps?: Record<string, unknown>[];
+  handleStageRpcOps?: (ev: { delta?: Record<string, unknown>; betGate?: boolean }) => void;
+  clearRpcStageOps?: () => void;
 };

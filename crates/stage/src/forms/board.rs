@@ -53,7 +53,7 @@ fn extract_place(tokens: &[&str], self_id: &str, ir: &Ir) -> Place {
 fn is_modifier_token(tok: &str) -> bool {
     if let Some((k, v)) = tok.split_once(':') {
         !v.is_empty()
-            && (matches!(k, "as" | "feel" | "min" | "max" | "value" | "x" | "start" | "from" | "to" | "on" | "look" | "state" | "goal")
+            && (matches!(k, "as" | "feel" | "min" | "max" | "value" | "x" | "start" | "from" | "to" | "on")
                 || parse_rel_kind(k).is_some())
     } else {
         parse_rel_kind(tok).is_some()
@@ -281,25 +281,123 @@ crate::form!(
                     let Some(feel) = parse_feel_opt(n, opts, ir) else {
                         continue;
                     };
-                    let min = option(opts, "min").and_then(|v| v.parse().ok()).unwrap_or(0.0);
-                    let max = option(opts, "max").and_then(|v| v.parse().ok()).unwrap_or(1.0);
-                    let value = option(opts, "value")
+                    let full_id = ir.id(id);
+                    let prior = ir
+                        .ops
+                        .iter()
+                        .rev()
+                        .find(|op| op.key() == Some(full_id.as_str()))
+                        .cloned();
+                    let min_opt = option(opts, "min").and_then(|v| v.parse::<f64>().ok());
+                    let max_opt = option(opts, "max").and_then(|v| v.parse::<f64>().ok());
+                    let val_opt = option(opts, "value")
+                        .or_else(|| option(opts, "start"))
                         .or_else(|| option(opts, "x"))
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(0.0);
-                    ir.push(
-                        Op::Handle {
-                            id: ir.id(id),
-                            param: (*id).to_string(),
+                        .and_then(|v| v.parse::<f64>().ok());
+                    let label_opt = option(opts, "label").map(str::to_string);
+                    let place_opt = match extract_place(&w[2..], id, ir) {
+                        Place::Auto => None,
+                        other => Some(other),
+                    };
+                    match prior {
+                        Some(Op::Handle {
+                            id: pid,
+                            param,
                             min,
                             max,
                             value,
-                            label: String::new(),
-                            feel,
-                            at: None,
+                            label,
+                            feel: pfeel,
+                            ..
+                        }) => {
+                            let next_min = min_opt.unwrap_or(min);
+                            let next_max = max_opt.unwrap_or(max);
+                            let next_val = val_opt.unwrap_or(value).clamp(next_min, next_max);
+                            ir.push(
+                                Op::Handle {
+                                    id: pid,
+                                    param,
+                                    min: next_min,
+                                    max: next_max,
+                                    value: next_val,
+                                    label: label_opt.unwrap_or(label),
+                                    feel: feel.or(pfeel),
+                                    at: None,
+                                }
+                                .with_anchor(at),
+                            );
                         }
-                        .with_anchor(at),
-                    );
+                        Some(Op::Put {
+                            id: pid,
+                            label,
+                            glyph,
+                            place,
+                            feel: pfeel,
+                            ..
+                        }) => {
+                            if min_opt.is_some() || max_opt.is_some() || val_opt.is_some() {
+                                let next_min = min_opt.unwrap_or(0.0);
+                                let next_max = max_opt.unwrap_or(1.0);
+                                let next_val = val_opt
+                                    .unwrap_or((next_min + next_max) * 0.5)
+                                    .clamp(next_min, next_max);
+                                ir.push(
+                                    Op::Handle {
+                                        id: pid,
+                                        param: (*id).to_string(),
+                                        min: next_min,
+                                        max: next_max,
+                                        value: next_val,
+                                        label: label_opt.unwrap_or(label),
+                                        feel: feel.or(pfeel),
+                                        at: None,
+                                    }
+                                    .with_anchor(at),
+                                );
+                            } else {
+                                ir.push(
+                                    Op::Put {
+                                        id: pid,
+                                        label: label_opt.unwrap_or(label),
+                                        glyph,
+                                        place: place_opt.unwrap_or(place),
+                                        feel: feel.or(pfeel),
+                                        at: None,
+                                    }
+                                    .with_anchor(at),
+                                );
+                            }
+                        }
+                        Some(Op::Text { id: pid, text, place, .. }) => {
+                            ir.push(
+                                Op::Text {
+                                    id: pid,
+                                    text: label_opt.unwrap_or(text),
+                                    place: place_opt.unwrap_or(place),
+                                    at: None,
+                                }
+                                .with_anchor(at),
+                            );
+                        }
+                        _ => {
+                            let min = min_opt.unwrap_or(0.0);
+                            let max = max_opt.unwrap_or(1.0);
+                            let value = val_opt.unwrap_or(0.0).clamp(min, max);
+                            ir.push(
+                                Op::Handle {
+                                    id: full_id,
+                                    param: (*id).to_string(),
+                                    min,
+                                    max,
+                                    value,
+                                    label: label_opt.unwrap_or_default(),
+                                    feel,
+                                    at: None,
+                                }
+                                .with_anchor(at),
+                            );
+                        }
+                    }
                 }
                 ["sound", kind @ ("rise" | "fall")] => {
                     let hz = if *kind == "rise" { 660.0 } else { 220.0 };

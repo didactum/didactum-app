@@ -583,22 +583,179 @@ describe('<didactum-stage>', () => {
     expect(stage.querySelector('.ds-hunt-prompt')?.textContent).toContain('Spot the lie');
     expect(stage.textContent).not.toContain('Divided by zero.');
 
+    // Post-gate `mark s2 reveal` stays buffered while `wait:lie` is unresolved (Defect C).
     stage.applyDelta(lieDeltas[1]);
+    expect(stage.state.lies.get('s2')?.revealed).toBe(false);
+    expect(stage.textContent).not.toContain('Divided by zero.');
+
+    // Releasing the gate flushes `mark s2 reveal`, sets `revealed = true`, and lifts the hunt bar.
+    expect(stage.resolveWait('lie', 'continue')).toBe(true);
     expect(stage.state.lies.get('s2')?.revealed).toBe(true);
     expect(stage.querySelector('.ds-hunt-prompt')).toBeNull();
     expect(stage.querySelector('.ds-hunt-note')?.textContent).toContain('Divided by zero.');
     expect(stage.querySelector('g.ds-node[data-id="s2"]')?.classList.contains('is-lie-revealed')).toBe(true);
 
-    // 4. `detent` haptic kind works end-to-end without missing frequency/duration table entries.
+    // 4. `detent` haptic kind uses exact 880 Hz audio click frequency (kills Mutant #13).
+    const recordedFreqs: number[] = [];
+    class DetentAudioContext {
+      sampleRate = 44100;
+      state = 'running';
+      destination = {};
+      createBuffer(_c: number, len: number) {
+        return { getChannelData: () => new Float32Array(len) };
+      }
+      createBufferSource() {
+        return { buffer: null, connect() {}, start() {} };
+      }
+      createBiquadFilter() {
+        const freq = {
+          _v: 0,
+          set value(v: number) {
+            this._v = v;
+            recordedFreqs.push(v);
+          },
+          get value() {
+            return this._v;
+          },
+        };
+        return { type: '', frequency: freq, Q: { value: 0 }, connect() {} };
+      }
+      createGain() {
+        return { gain: { value: 0 }, connect() {} };
+      }
+      close() {
+        return Promise.resolve();
+      }
+    }
+    const prevAudioCtx = (window as unknown as { AudioContext?: unknown }).AudioContext;
+    (window as unknown as { AudioContext?: unknown }).AudioContext = DetentAudioContext;
     const haptics = new HapticDispatcher({ now: () => 5000 });
     const target = document.createElement('div');
     document.body.append(target);
     const detentRes = haptics.trigger('detent', target);
     expect(detentRes.kind).toBe('detent');
+    expect(detentRes.audioFired).toBe(true);
     expect(detentRes.visualFired).toBe(true);
+    expect(recordedFreqs).toEqual([880]);
     expect(haptics.applyPointerGain(10, 'detent', true)).toBeCloseTo(3.0);
 
     haptics.destroy();
+    (window as unknown as { AudioContext?: unknown }).AudioContext = prevAudioCtx;
     stage.destroy();
+  });
+
+  it('buffers post-gate ops for real crates/stage prompt examples 1 & 2 until bet handle move or lie find', () => {
+    // Prompt Example 1 (exact wire shape produced by `crates/stage::Session`):
+    const ex1Deltas: StageDelta[] = [
+      {
+        stageId: 'ex1',
+        seq: 1,
+        ir: 1,
+        frame: '',
+        ops: [{ op: 'scene', title: 'Where sine climbs fastest' }],
+      },
+      {
+        stageId: 'ex1',
+        seq: 2,
+        ir: 1,
+        frame: 'wave',
+        ops: [
+          { op: 'frame', form: 'shader.wave', layout: 'flow' },
+          { op: 'field', id: 'wave.field', expr: 'sin(k*x)', params: [['k', 1]] },
+        ],
+      },
+      {
+        stageId: 'ex1',
+        seq: 3,
+        ir: 1,
+        frame: '',
+        ops: [
+          { op: 'handle', id: 'bet', param: 'bet', min: 0, max: 6.28, value: 1.57, label: 'your bet' },
+          { op: 'say', text: 'Drag the handle to where the curve climbs fastest.' },
+          { op: 'gate', n: 1, wait: 'bet' },
+          { op: 'note', id: 'sfx9', atMs: 0, durMs: 350, hz: 660, voice: 'rise' },
+          {
+            op: 'say',
+            text: 'Higher slope, faster climb. It peaks here.',
+            anchors: { p: { word: 'here', start: 36, end: 40 } },
+          },
+          { op: 'mark', target: 'bet', mark: 'spotlight', at: 'p' },
+          { op: 'handle', id: 'bet', param: 'bet', min: 0, max: 6.28, value: 0, label: 'your bet', feel: 'snap' },
+          { op: 'beat', n: 2 },
+          { op: 'text', id: 'rule', text: '$\\frac{d}{dx}\\sin x = \\cos x$', place: { at: 'rel', rel: 'below', of: 'bet' } },
+          { op: 'say', text: 'At the top, where most people point, it is not climbing at all.' },
+        ],
+      },
+    ];
+
+    const stage1 = new DidactumStage({ muted: true });
+    document.body.append(stage1);
+    for (const d of ex1Deltas) stage1.applyDelta(d);
+
+    // Before moving `bet`: gate holds! `rule`, closing caption, and post-gate `set bet` must NOT leak.
+    expect(stage1.getAttribute('data-waiting')).toBe('bet');
+    expect(stage1.querySelector('g.ds-node[data-id="rule"]')).toBeNull();
+    expect(stage1.querySelector('.ds-say')?.textContent).toBe('Drag the handle to where the curve climbs fastest.');
+    expect(stage1.state.handles.get('bet')).toMatchObject({ min: 0, max: 6.28, value: 1.57 });
+    expect(stage1.state.handles.get('bet')?.feel).toBeUndefined();
+
+    // Moving handle `bet` resolves `wait:bet` and flushes post-gate `rule`, caption, and `set bet`.
+    stage1.setHandleValue('bet', 0.25);
+    expect(stage1.getAttribute('data-waiting')).toBeNull();
+    expect(stage1.querySelector('g.ds-node[data-id="rule"]')).not.toBeNull();
+    expect(stage1.querySelector('.ds-say')?.textContent).toBe(
+      'At the top, where most people point, it is not climbing at all.',
+    );
+    expect(stage1.state.handles.get('bet')).toMatchObject({ min: 0, max: 6.28, value: 0, feel: 'snap' });
+    stage1.destroy();
+
+    // Prompt Example 2 (exact wire shape produced by `crates/stage::Session`):
+    const ex2Deltas: StageDelta[] = [
+      {
+        stageId: 'ex2',
+        seq: 1,
+        ir: 1,
+        frame: '',
+        ops: [
+          { op: 'scene', title: 'A proof that 2 = 1' },
+          { op: 'text', id: 's4', text: '$(a+b)(a-b) = b(a-b)$', place: { at: 'auto' } },
+          { op: 'text', id: 's5', text: '$a + b = b$', place: { at: 'rel', rel: 'below', of: 's4' } },
+          { op: 'mark', target: 's5', mark: 'lie', why: 'Reached by dividing by a - b, which is 0.', hidden: true },
+          { op: 'say', text: 'Six steps. Each looks legal. One is not. Tap it.' },
+          { op: 'gate', n: 1, wait: 'lie' },
+        ],
+      },
+      {
+        stageId: 'ex2',
+        seq: 2,
+        ir: 1,
+        frame: '',
+        ops: [
+          { op: 'say', text: 'Step five divides both sides by a minus b. Which is zero.' },
+          { op: 'text', id: 's4', text: '$(a+b)\\cdot 0 = b\\cdot 0$', place: { at: 'auto' } },
+          { op: 'mark', target: 's5', mark: 'reveal' },
+          { op: 'beat', n: 2 },
+          { op: 'say', text: 'That is what one missing rule costs.' },
+        ],
+      },
+    ];
+
+    const stage2 = new DidactumStage({ muted: true });
+    document.body.append(stage2);
+    for (const d of ex2Deltas) stage2.applyDelta(d);
+
+    // Before finding the lie: `s4` is NOT rewritten, closing caption is NOT shown, `why` is hidden.
+    expect(stage2.getAttribute('data-waiting')).toBe('lie');
+    expect(stage2.querySelector('g.ds-node[data-id="s4"] text')?.textContent).toBe('$(a+b)(a-b) = b(a-b)$');
+    expect(stage2.querySelector('.ds-say')?.textContent).toBe('Six steps. Each looks legal. One is not. Tap it.');
+    expect(stage2.textContent).not.toContain('Reached by dividing by a - b');
+
+    // Finding lie `s5` resolves `wait:lie` and flushes post-gate rewrite + closing caption.
+    expect(stage2.submitLieGuess('s5')).toBe('found');
+    expect(stage2.getAttribute('data-waiting')).toBeNull();
+    expect(stage2.querySelector('g.ds-node[data-id="s4"] text')?.textContent).toBe('$(a+b)\\cdot 0 = b\\cdot 0$');
+    expect(stage2.querySelector('.ds-say')?.textContent).toBe('That is what one missing rule costs.');
+    expect(stage2.querySelector('.ds-hunt-note')?.textContent).toContain('Reached by dividing by a - b');
+    stage2.destroy();
   });
 });
