@@ -3,7 +3,10 @@
 
 use std::io::{Read, Write};
 
-use quick_xml::events::BytesRef;
+use quick_xml::events::{BytesRef, Event};
+use quick_xml::Reader;
+
+use crate::error::TutorError;
 
 const EOCD_SIG: u32 = 0x0605_4b50;
 const CDIR_SIG: u32 = 0x0201_4b50;
@@ -117,18 +120,43 @@ pub fn list_entries(archive: &[u8]) -> Result<Vec<Entry>, &'static str> {
 }
 
 /// Reads and inflates one ZIP entry, enforcing `budget` against both header and decoded bytes.
-pub fn read_entry_bounded(archive: &[u8], entry: &Entry, budget: u64) -> Result<Vec<u8>, String> {
-    if entry.inflated > budget {
-        return Err(format!("entry '{}' exceeds {} byte limit", entry.name, budget));
+pub fn open_entries(bytes: &[u8], ext: &str) -> Result<Vec<Entry>, TutorError> {
+    let corrupt = |what: &str| TutorError::Media(format!("not a readable .{ext}: {what}"));
+    if !bytes.starts_with(b"PK\x03\x04") {
+        return Err(corrupt("missing ZIP signature"));
     }
+    let end = end_record(bytes).map_err(corrupt)?;
+    let cdir = bytes.get(end.offset as usize..).unwrap_or_default();
+    central_directory(cdir, end.count).map_err(corrupt)
+}
+
+/// Reads one ZIP entry, inflating at most `budget` bytes; a larger entry is refused.
+pub fn read_entry_bounded(
+    bytes: &[u8],
+    entry: &Entry,
+    budget: u64,
+    max_bytes: u64,
+    ext: &str,
+) -> Result<Vec<u8>, TutorError> {
+    let corrupt = |what: &str| TutorError::Media(format!("not a readable .{ext}: {what}"));
     let local = usize::try_from(entry.local_offset)
         .ok()
-        .and_then(|at| archive.get(at..))
-        .ok_or_else(|| "bad local file header".to_string())?;
-    let data = entry_data(local, entry).map_err(str::to_string)?;
-    let out = inflate(entry.method, data, budget)?;
+        .and_then(|at| bytes.get(at..))
+        .ok_or_else(|| corrupt("bad local file header"))?;
+    let data = entry_data(local, entry).map_err(corrupt)?;
+    let too_big = || {
+        TutorError::InvalidInput(format!(
+            "document expands past the {} MiB limit",
+            max_bytes / (1024 * 1024)
+        ))
+    };
+    if entry.inflated > budget {
+        return Err(too_big());
+    }
+    let out = inflate(entry.method, data, budget)
+        .map_err(|e| corrupt(&format!("{e} in {}", entry.name)))?;
     if out.len() as u64 > budget {
-        return Err(format!("entry '{}' exceeds {} byte limit", entry.name, budget));
+        return Err(too_big());
     }
     Ok(out)
 }
@@ -235,6 +263,55 @@ pub fn xml_ref_char(r: &BytesRef<'_>) -> Option<char> {
     }
 }
 
+/// Collapses runs of blank lines (at most one consecutive blank line, trimmed ends).
+pub fn collapse_blank_lines(text: &str) -> String {
+    let mut clean = String::with_capacity(text.len());
+    let mut blank = 0;
+    for line in text.lines().map(str::trim_end) {
+        if line.trim().is_empty() {
+            blank += 1;
+            if blank > 1 || clean.is_empty() {
+                continue;
+            }
+        } else {
+            blank = 0;
+        }
+        clean.push_str(line);
+        clean.push('\n');
+    }
+    clean.trim_end().to_string()
+}
+
+/// Normalizes a document title: strips control chars, collapses whitespace, caps at 200 chars.
+pub fn normalize_title(raw: &str) -> Option<String> {
+    let normalized = protocol::validation::clip_text(raw, 200);
+    (!normalized.is_empty()).then_some(normalized)
+}
+
+/// Extracts `<dc:title>` from an OOXML `docProps/core.xml` payload.
+pub fn extract_dc_title(xml: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(xml).ok()?;
+    let mut reader = Reader::from_str(text);
+    let mut in_title = false;
+    let mut out = String::new();
+    loop {
+        match reader.read_event().ok()? {
+            Event::Start(e) if e.local_name().as_ref() == "title" => {
+                in_title = true;
+                out.clear();
+            }
+            Event::End(e) if in_title && e.local_name().as_ref() == "title" => {
+                return normalize_title(&out);
+            }
+            Event::Text(t) if in_title => out.push_str(&t),
+            Event::CData(c) if in_title => out.push_str(&c),
+            Event::GeneralRef(r) if in_title => out.extend(xml_ref_char(&r)),
+            Event::Eof => return None,
+            _ => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,8 +322,22 @@ mod tests {
         let archive = write_zip(&[("deck.tsv", &payload), ("media", b"{}")], true).unwrap();
         let entries = list_entries(&archive).unwrap();
         assert_eq!(entries.len(), 2);
-        let decoded = read_entry_bounded(&archive, &entries[0], payload.len() as u64).unwrap();
+        let decoded = read_entry_bounded(
+            &archive,
+            &entries[0],
+            payload.len() as u64,
+            payload.len() as u64,
+            "apkg",
+        )
+        .unwrap();
         assert_eq!(decoded, payload);
-        assert!(read_entry_bounded(&archive, &entries[0], (payload.len() - 1) as u64).is_err());
+        assert!(read_entry_bounded(
+            &archive,
+            &entries[0],
+            (payload.len() - 1) as u64,
+            (payload.len() - 1) as u64,
+            "apkg",
+        )
+        .is_err());
     }
 }

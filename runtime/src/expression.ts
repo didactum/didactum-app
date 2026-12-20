@@ -9,23 +9,10 @@ type Fn = ((...v: number[]) => number) & { arity?: number };
 const two = (fn: (a: number, b: number) => number): Fn => Object.assign(fn, { arity: 2 });
 
 const FUNCTIONS = new Map<string, Fn>([
-  ['sin', Math.sin],
-  ['cos', Math.cos],
-  ['tan', Math.tan],
-  ['asin', Math.asin],
-  ['acos', Math.acos],
-  ['atan', Math.atan],
-  ['sqrt', Math.sqrt],
-  ['abs', Math.abs],
-  ['log', Math.log],
+  ...('sin cos tan asin acos atan sqrt abs log log10 log2 exp floor ceil round sign'
+    .split(' ')
+    .map((k) => [k, (Math as any)[k]] as [string, Fn])),
   ['ln', Math.log],
-  ['log10', Math.log10],
-  ['log2', Math.log2],
-  ['exp', Math.exp],
-  ['floor', Math.floor],
-  ['ceil', Math.ceil],
-  ['round', Math.round],
-  ['sign', Math.sign],
   ['min', two(Math.min)],
   ['max', two(Math.max)],
   ['pow', two(Math.pow)],
@@ -35,7 +22,7 @@ const CONSTANTS = new Map([
   ['e', Math.E],
 ]);
 const MAX_LENGTH = 300;
-const TOKEN = /\s*(?:(\d+\.?\d*|\.\d+)|([A-Za-z_]\w*)|([-+*/^(),]))/y;
+const TOKEN = /\s*(?:(\d+\.?\d*(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?)|([A-Za-z_]\w*)|([-+*/^(),]))/y;
 
 export const isReservedName = (name: string): boolean =>
   name === 'x' || FUNCTIONS.has(name) || CONSTANTS.has(name);
@@ -47,6 +34,25 @@ const toFormula = (source: string): string =>
     .replace(/\bMath\.E\b/g, 'e')
     .replace(/\bMath\./g, '')
     .replace(/\*\*/g, '^');
+
+/** Variable names referenced by `source` (excluding `x`, constants, and functions). */
+export function expressionVariables(source: string): string[] {
+  const text = toFormula(source.trim()).trim();
+  if (!text || text.length > MAX_LENGTH) return [];
+  const vars: string[] = [];
+  const seen = new Set<string>();
+  TOKEN.lastIndex = 0;
+  while (TOKEN.lastIndex < text.length) {
+    const match = TOKEN.exec(text);
+    if (!match) return [];
+    const id = match[2];
+    if (id && !isReservedName(id) && !seen.has(id)) {
+      seen.add(id);
+      vars.push(id);
+    }
+  }
+  return vars;
+}
 
 export function compileExpression(source: string, parameters: readonly string[] = []): Compiled {
   const text = toFormula(source.trim()).trim();

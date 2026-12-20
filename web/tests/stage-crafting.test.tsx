@@ -45,7 +45,7 @@ vi.mock('../src/api', () => ({
 }));
 
 vi.mock('../src/hooks/useAppUpdate', () => ({
-  consumeHotReloadState: () => {
+  consumeHotReloadState: async () => {
     const next = hotReloadSeed.current;
     hotReloadSeed.current = null;
     return next;
@@ -253,6 +253,14 @@ beforeEach(() => {
         return [...conversationsDb];
       case 'list_messages':
         return [...(messagesDb.get(String(args.conversationId)) ?? [])];
+      case 'list_due_flashcards':
+      case 'list_missed_concepts':
+      case 'list_open_misconceptions':
+        return [];
+      case 'syllabus_get_active':
+        return null;
+      case 'list_concept_graph':
+        return { nodes: [], edges: [] };
       case 'create_conversation': {
         const created: Conversation = {
           id: 'conv-1',
@@ -281,6 +289,12 @@ beforeEach(() => {
         };
         messagesDb.set(convId, [...(messagesDb.get(convId) ?? []), msg]);
         return { userMessage: msg };
+      }
+      case 'get_explainer': {
+        const key = String(args.idOrSlug);
+        const found = explainersDb.get(key) ?? [...explainersDb.values()].find((e) => e.slug === key);
+        if (!found) throw new Error(`unknown explainer ${key}`);
+        return found;
       }
       case 'open_explainer_showing': {
         const key = String(args.idOrSlug);
@@ -358,7 +372,17 @@ describe('StageCraftingOverlay & ExplainerStage polish in App', () => {
     expect(stage).not.toBeNull();
     expect(stage!.getAttribute('data-phase')).toBe('thinking');
     expect(stage!.querySelector('[data-step="thinking"]')?.getAttribute('data-status')).toBe('active');
+    expect(stage!.querySelector('[data-step="skill"]')).toBeNull();
+    expect(stage!.querySelector('.crafting-sub')).toBeNull();
     expect(stage!.querySelector('.crafting-orb')).toBeNull();
+
+    // Internal load_skill stays hidden from both StageCrafting steps and ChatPane tool pills.
+    await emitTutor({ type: 'tool_started', conversation_id: 'conv-1', tool_id: 't-skill', name: 'load_skill' });
+    expect(root.querySelector('[data-step="skill"]')).toBeNull();
+    expect(root.querySelector('.crafting-sub')).toBeNull();
+    expect(root.querySelector('[data-step="thinking"]')?.getAttribute('data-status')).toBe('active');
+    expect(root.querySelector('[data-testid="stage-crafting-stage"]')!.textContent).not.toContain('blueprint');
+    expect(root.querySelectorAll('.chat .tool-pill')).toHaveLength(0);
 
     // Tool progression upgrades phase to building.
     await emitTutor({ type: 'tool_started', conversation_id: 'conv-1', tool_id: 't-create', name: 'create_explainer' });
@@ -434,6 +458,7 @@ describe('StageCraftingOverlay & ExplainerStage polish in App', () => {
       castStageOpen: false,
       focus: false,
       draft: 'keep my draft',
+      reloaded: true,
       updatedVersion: '0.3.1',
     };
 
@@ -443,5 +468,58 @@ describe('StageCraftingOverlay & ExplainerStage polish in App', () => {
     const toast = root.querySelector('.toasts .toast');
     expect(toast).not.toBeNull();
     expect(toast!.textContent).toContain('0.3.1');
+  });
+
+  it('clears hidden background explainer context from ChatPane when switching to Review or Concept Graph', async () => {
+    await act(() => void render(<App />, root));
+    await settle();
+
+    // Open an explainer in Studio first.
+    await sendInComposer('Show gravity');
+    await emitTutor({
+      type: 'explainer_updated',
+      conversation_id: 'conv-1',
+      explainer_id: 'exp-1',
+      slug: 'gravity',
+      version: 1,
+    });
+    await emitTutor({ type: 'done', conversation_id: 'conv-1', message_id: 'a1' });
+    expect(root.querySelector('.composer-context')?.textContent).toContain('Gravity & Orbits');
+
+    // Switch to Review while the lesson remains in Studio background.
+    const dueBtn = [...root.querySelectorAll<HTMLButtonElement>('.rail-item')].find((b) =>
+      b.textContent?.includes('Due Today'),
+    )!;
+    await act(() => void dueBtn.click());
+    await settle();
+
+    expect(root.querySelector('.composer-context')).toBeNull();
+    await sendInComposer('Help me review');
+    const reviewSend = call.mock.calls.filter(([cmd]) => cmd === 'send_chat_message').at(-1)![1] as {
+      activeExplainerId?: string;
+    };
+    expect(reviewSend.activeExplainerId).toBeUndefined();
+
+    // Returning to Studio from Review restores the active explainer binding.
+    const backBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+      b.textContent?.includes('Back to the studio'),
+    )!;
+    await act(() => void backBtn.click());
+    await settle();
+    expect(root.querySelector('.composer-context')?.textContent).toContain('Gravity & Orbits');
+
+    // Switch to Concept Graph: still no stale Studio explainer bleed.
+    const graphBtn = [...root.querySelectorAll<HTMLButtonElement>('.rail-item')].find((b) =>
+      b.textContent?.includes('Concept Graph'),
+    )!;
+    await act(() => void graphBtn.click());
+    await settle();
+
+    expect(root.querySelector('.composer-context')).toBeNull();
+    await sendInComposer('What should I study next?');
+    const graphSend = call.mock.calls.filter(([cmd]) => cmd === 'send_chat_message').at(-1)![1] as {
+      activeExplainerId?: string;
+    };
+    expect(graphSend.activeExplainerId).toBeUndefined();
   });
 });

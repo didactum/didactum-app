@@ -1,7 +1,7 @@
 # Didactum
 
-**A study studio for macOS on Apple Silicon.** Ask a tutor that runs on your Mac, get interactive
-lessons, and keep them in a searchable library.
+**An offline-first study studio for macOS on Apple Silicon.** Learn immediately from bundled
+interactive lessons, or ask an on-device tutor that keeps everything in a searchable library.
 
 ## Install
 
@@ -17,8 +17,11 @@ and double-click **Install Didactum.command**. Release notes and checksums are o
 
 ## What it does
 
-- **Local tutor.** Pick a model in the Studio menu; Didactum sets up
-  [oMLX](https://github.com/jundot/omlx) and downloads it. Offline Mode keeps everything on the Mac.
+- **First-minute offline studio.** Six bundled lessons — interactive labs, a playable game, a
+  16:9 slide deck, and flashcards — run out of the box on any Mac with no model download.
+- **Local tutor (8 GB+ Macs).** Pick a model in the Studio menu; Didactum sets up
+  [oMLX](https://github.com/jundot/omlx) and matches your RAM (starting with Qwen 3.5 4B at
+  3.06 GB on 8 GB Macs). Offline Mode keeps everything on the Mac.
 - **Lessons you can use.** Ask a question, or drop in a PDF, photo, slide deck or code. Get lessons,
   quizzes, flashcards, walkthroughs and plots.
 - **Cast.** Mirror an iPad, iPhone, Chromebook or Mac. Teacher Sight coaches without giving the
@@ -44,8 +47,10 @@ Pull requests are welcome, AI-assisted ones included. See
 
 ## Requirements
 
-- macOS on Apple Silicon (M1 or later), 16 GB of memory or more
-- Node.js 20+, Rust (stable), Xcode Command Line Tools
+- **To run Didactum:** macOS 14+ on Apple Silicon (M1 or later), 8 GB of memory or more — bundled
+  offline lessons run immediately with no model download; Qwen 3.5 4B (3.06 GB) fits 8 GB Macs,
+  and 16 GB+ unlocks larger local models.
+- **To build from source:** Node.js 20+, Rust (stable), Xcode Command Line Tools.
 
 ## Quickstart
 

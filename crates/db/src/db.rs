@@ -1,17 +1,26 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use protocol::validation::slugify;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 
 use crate::error::DbError;
+use crate::recall;
 
 const INIT_SQL: &str = include_str!("../migrations/001_init.sql");
 const TELEMETRY_QUEUE_SQL: &str = include_str!("../migrations/002_telemetry_queue.sql");
 const SYLLABUS_SQL: &str = include_str!("../migrations/003_syllabus.sql");
 const TELEMETRY_DIAGNOSTICS_SQL: &str = include_str!("../migrations/004_telemetry_diagnostics.sql");
 const MISCONCEPTIONS_SQL: &str = include_str!("../migrations/005_misconceptions.sql");
+const ATTACHMENT_SOURCE_APP_SQL: &str = include_str!("../migrations/006_attachment_source_app.sql");
+const SESSION_CHECKPOINTS_SQL: &str = include_str!("../migrations/007_session_checkpoints.sql");
+const SOFT_DELETE_SQL: &str = include_str!("../migrations/008_soft_delete.sql");
+const SOURCE_WORK_SQL: &str = include_str!("../migrations/009_source_work.sql");
+const TELEMETRY_LEDGER_SQL: &str = include_str!("../migrations/010_telemetry_ledger.sql");
+const SYLLABUS_TARGET_DATE_SQL: &str = include_str!("../migrations/011_syllabus_target_date.sql");
+const STUDY_SESSIONS_SQL: &str = include_str!("../migrations/012_study_sessions.sql");
+const FLASHCARDS_EXPLAINER_DUE_INDEX_SQL: &str =
+    include_str!("../migrations/013_flashcards_explainer_due.sql");
 
 /// Thread-safe handle to Didactum's local SQLite + FTS5 knowledge database.
 ///
@@ -78,6 +87,7 @@ impl DidactumDb {
             "PRAGMA foreign_keys = ON;\n\
              PRAGMA busy_timeout = 5000;",
         )?;
+        recall::register(&conn)?;
         apply_migrations(&conn)?;
 
         let shared = Arc::new(Mutex::new(conn));
@@ -101,6 +111,17 @@ impl DidactumDb {
             return Err(DbError::Conflict("database is in use; write-ahead log not folded back".to_string()));
         }
         Ok(())
+    }
+
+    /// Returns `(journal_mode, synchronous)` configured on the writer connection.
+    pub fn writer_wal_sync_mode(&self) -> Result<(String, i64), DbError> {
+        let conn = self
+            .writer
+            .lock()
+            .map_err(|_| DbError::Conflict("database writer lock poisoned".to_string()))?;
+        let journal: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+        let sync_mode: i64 = conn.query_row("PRAGMA synchronous", [], |row| row.get(0))?;
+        Ok((journal, sync_mode))
     }
 
     pub(crate) fn read<T>(
@@ -132,10 +153,11 @@ impl DidactumDb {
 fn configure_writer(conn: &Connection) -> Result<(), DbError> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;\n\
-         PRAGMA synchronous = FULL;\n\
+         PRAGMA synchronous = NORMAL;\n\
          PRAGMA foreign_keys = ON;\n\
          PRAGMA busy_timeout = 5000;",
     )?;
+    recall::register(conn)?;
     Ok(())
 }
 
@@ -145,6 +167,7 @@ fn configure_reader(conn: &Connection) -> Result<(), DbError> {
          PRAGMA busy_timeout = 5000;\n\
          PRAGMA query_only = ON;",
     )?;
+    recall::register(conn)?;
     Ok(())
 }
 
@@ -152,7 +175,21 @@ fn configure_reader(conn: &Connection) -> Result<(), DbError> {
 /// commit together, so a crash or a failed statement leaves the previous version whole. A newer
 /// schema is left alone: the updater may roll back to an older build.
 fn apply_migrations(conn: &Connection) -> Result<(), DbError> {
-    let steps = [INIT_SQL, TELEMETRY_QUEUE_SQL, SYLLABUS_SQL, TELEMETRY_DIAGNOSTICS_SQL, MISCONCEPTIONS_SQL];
+    let steps = [
+        INIT_SQL,
+        TELEMETRY_QUEUE_SQL,
+        SYLLABUS_SQL,
+        TELEMETRY_DIAGNOSTICS_SQL,
+        MISCONCEPTIONS_SQL,
+        ATTACHMENT_SOURCE_APP_SQL,
+        SESSION_CHECKPOINTS_SQL,
+        SOFT_DELETE_SQL,
+        SOURCE_WORK_SQL,
+        TELEMETRY_LEDGER_SQL,
+        SYLLABUS_TARGET_DATE_SQL,
+        STUDY_SESSIONS_SQL,
+        FLASHCARDS_EXPLAINER_DUE_INDEX_SQL,
+    ];
     for (version, sql) in (1_i64..).zip(steps) {
         if user_version(conn)? >= version {
             continue;
@@ -175,11 +212,35 @@ fn user_version(conn: &Connection) -> Result<i64, DbError> {
     Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
 }
 
-pub(crate) fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+pub(crate) use protocol::clock::{now_secs, stamp_after};
+
+/// The latest stamp already on an explainer row: a write to it never lands before this.
+pub(crate) fn explainer_floor(conn: &Connection, explainer_id: &str) -> Result<i64, DbError> {
+    Ok(conn.query_row(
+        "SELECT MAX(updated_at, COALESCE(last_studied_at, 0)) FROM explainers WHERE id = ?1",
+        params![explainer_id],
+        |row| row.get(0),
+    )?)
+}
+
+/// Stamp for a write to an explainer row.
+pub(crate) fn stamp_explainer(conn: &Connection, explainer_id: &str) -> Result<i64, DbError> {
+    Ok(stamp_after(now_secs(), explainer_floor(conn, explainer_id)?))
+}
+
+/// Stamp for a write to a flashcard and its explainer: past both rows' last stamps.
+pub(crate) fn stamp_card(conn: &Connection, card_id: &str) -> Result<i64, DbError> {
+    let floor: Option<i64> = conn
+        .query_row(
+            "SELECT MAX(f.updated_at, COALESCE(f.last_reviewed_at, 0),
+                        e.updated_at, COALESCE(e.last_studied_at, 0))
+             FROM flashcards f JOIN explainers e ON e.id = f.explainer_id
+             WHERE f.id = ?1",
+            params![card_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(stamp_after(now_secs(), floor.unwrap_or(0)))
 }
 
 pub(crate) fn new_id() -> String {
@@ -290,7 +351,7 @@ pub(crate) fn resolve_or_create_topic(
 pub(crate) fn resolve_explainer_id(conn: &Connection, id_or_slug: &str) -> Result<String, DbError> {
     let trimmed = id_or_slug.trim();
     conn.query_row(
-        "SELECT id FROM explainers WHERE id = ?1 OR slug = ?1 LIMIT 1",
+        "SELECT id FROM explainers WHERE (id = ?1 OR slug = ?1) AND deleted_at IS NULL LIMIT 1",
         params![trimmed],
         |row| row.get(0),
     )
@@ -320,7 +381,7 @@ pub(crate) fn sync_explainer_fts(conn: &Connection, explainer_id: &str) -> Resul
              FROM explainers e
              LEFT JOIN subjects s ON s.id = e.subject_id
              LEFT JOIN topics t ON t.id = e.topic_id
-             WHERE e.id = ?1",
+             WHERE e.id = ?1 AND e.deleted_at IS NULL",
             params![explainer_id],
             |r| {
                 Ok(ExplainerFtsRow {

@@ -1,13 +1,14 @@
 import { coverageKey, useSyllabusCoverage } from '../lib/coverage';
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
 import { type MessageKey, t, tn, useLocale } from '../i18n';
 import { useVoiceInput } from '../hooks/useVoiceInput';
 import { toggleSpeech } from '../lib/speech';
-import { searchQuery } from '../lib/format';
+import { examCountdownText, searchQuery } from '../lib/format';
 import { Markdown } from '../lib/markdown';
+import { takeRestored, peekRestored, useCheckpoint } from '../lib/checkpoint';
 import { diffRecall, type RecallWord } from '../lib/recall';
-import type { ExamQuestion, ExamResult, ExplainerSummary, Flashcard, FlashcardRating, FlashcardSnapshot, PracticeItem, TrapQuestion } from '../types';
+import type { ExamQuestion, ExamResult, ExplainerSummary, Flashcard, FlashcardRating, FlashcardSnapshot, PracticeItem, PreExamSprintItem, TrapQuestion } from '../types';
 import { Icon } from './Icons';
 import { EmptyState, notify, Progress } from './ui';
 
@@ -18,19 +19,32 @@ const RATINGS: [FlashcardRating, MessageKey][] = [
   ['easy', 'rate.easy'],
 ];
 
-/** The interval each rating would give next: the same classic SM-2 as `crates/db/src/sm2.rs`. */
+/** The scheduler's ease floor and longest gap (`crates/db/src/sm2.rs`); `sm2-contract.test.ts` holds them equal. */
+const EASE_FLOOR = 1.3;
+const MAX_INTERVAL_DAYS = 36_500;
+
+/**
+ * The interval each rating would give next: the scheduler's classic SM-2 transition
+ * (`compute_sm2` in `crates/db/src/sm2.rs`). Damaged state is pulled into range the same way, and
+ * `crates/db/tests/fixtures/sm2_contract.json` pins every row of it.
+ */
 export function sm2Interval(card: Pick<Flashcard, 'easeFactor' | 'intervalDays' | 'repetitions'>, rating: FlashcardRating): number {
-  const { easeFactor: ease, intervalDays: days, repetitions: reps } = card;
-  switch (rating) {
-    case 'again':
-      return 1;
-    case 'hard':
-      return reps === 0 ? 1 : reps === 1 ? 3 : Math.max(Math.round(days * 1.2), days + 1);
-    case 'good':
-      return reps === 0 ? 1 : reps === 1 ? 6 : Math.max(Math.round(days * ease), 1);
-    case 'easy':
-      return reps === 0 ? 4 : reps === 1 ? 8 : Math.max(Math.round(days * ease * 1.3), days + 1);
-  }
+  const ease = Number.isFinite(card.easeFactor) ? Math.max(card.easeFactor, EASE_FLOOR) : 2.5;
+  const days = Math.min(Math.max(card.intervalDays, 0), MAX_INTERVAL_DAYS);
+  const reps = Math.max(card.repetitions, 0);
+  const next = (): number => {
+    switch (rating) {
+      case 'again':
+        return 1;
+      case 'hard':
+        return reps === 0 ? 1 : reps === 1 ? 3 : Math.max(Math.round(days * 1.2), days + 1);
+      case 'good':
+        return reps === 0 ? 1 : reps === 1 ? 6 : Math.max(Math.round(days * ease), 1);
+      case 'easy':
+        return reps === 0 ? 4 : reps === 1 ? 8 : Math.max(Math.round(days * ease * 1.3), days + 1);
+    }
+  };
+  return Math.min(next(), MAX_INTERVAL_DAYS);
 }
 
 /** `<1d` for a card that comes straight back; otherwise days, months or years. */
@@ -93,6 +107,10 @@ export interface ReviewScope {
   trap?: number;
   /** Open a Practice Exam over the scope; a new value asks for a new one. */
   exam?: number;
+  /** Open straight into a Fading Recall drill; a new value starts again. */
+  practice?: number;
+  /** Open straight into a Pre-Exam Sprint; a new value starts again. */
+  sprint?: number;
 }
 
 interface ExamRound {
@@ -106,6 +124,15 @@ interface ExamRound {
 }
 
 const NEW_EXAM: ExamRound = { questions: null, at: 0, picks: {}, result: null, error: null };
+
+const newStudySessionId = () =>
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `${Date.now().toString(16)}-${Math.random().toString(16).slice(2, 10)}`;
+
+const recordStudySession = (sessionKind: 'review_round' | 'quiz' | 'practice_exam' | 'teach_back', sessionId: string) => {
+  void Promise.resolve(call('telemetry_record_study', { sessionKind, sessionId })).catch(() => {});
+};
 
 interface TrapRound {
   questions: TrapQuestion[];
@@ -128,8 +155,75 @@ async function forgeTraps({ subjectSlug, topicId, explainerId }: ReviewScope): P
   return questions.filter((q) => ids.has(q.explainerId));
 }
 
+export interface MasteryUpdate {
+  explainerId: string;
+  summary: string;
+  nonce: number;
+}
+
+export interface TeachBackRound {
+  cardId: string;
+  explainerId: string;
+  concept: string;
+  baselineRevision: number;
+  baselineMasteryNonce: number;
+  baselineTrapIds: string[];
+  status: 'active' | 'settled';
+  masteryScore?: number;
+  clearedCount?: number;
+  detectedCount?: number;
+}
+
+function parseMasteryPercent(summary: string): number | undefined {
+  const match = summary.match(/(\d+(?:\.\d+)?)%/);
+  if (!match) return undefined;
+  const n = Number(match[1]);
+  return Number.isFinite(n) ? Math.max(0, Math.min(1, n / 100)) : undefined;
+}
+
+
+/** The lessons a review covers; every checkpoint of a round carries it so a relaunch reopens the same one. */
+type RoundScope = Pick<ReviewScope, 'subjectSlug' | 'topicId' | 'explainerId'>;
+
+interface RoundCheckpoint {
+  scope: RoundScope;
+  queue: string[];
+  done: number;
+  lapses: number;
+  misses: Record<string, number>;
+  missedCards: Flashcard[];
+  flipped: boolean;
+  hinted: boolean;
+}
+
+interface DraftCheckpoint {
+  scope: RoundScope;
+  id: string;
+  text: string;
+  mode: 'type' | 'teach';
+}
+
+interface QuizCheckpoint {
+  scope: RoundScope;
+  trap?: TrapRound;
+  exam?: Pick<ExamRound, 'questions' | 'at' | 'picks'>;
+}
+
+const roundScope = ({ subjectSlug, topicId, explainerId }: ReviewScope): RoundScope => ({ subjectSlug, topicId, explainerId });
+const sameScope = (a: RoundScope | undefined, b: RoundScope) =>
+  !!a && a.subjectSlug === b.subjectSlug && a.topicId === b.topicId && a.explainerId === b.explainerId;
+
+/** The review the last launch left unfinished, if any. */
+export function restoredReviewScope(): ReviewScope | null {
+  for (const kind of ['review_round', 'recall_draft', 'teachback_draft', 'quiz_progress'] as const) {
+    const saved = peekRestored<{ scope?: RoundScope }>(kind, 'review');
+    if (saved?.scope && typeof saved.scope === 'object') return { ...saved.scope };
+  }
+  return null;
+}
+
 /** The learner's place in a review: held by the app so it outlives the deck's own mount. */
-export function useReviewSession(scope: ReviewScope, enabled = true) {
+export function useReviewSession(scope: ReviewScope, enabled = true, persist = false) {
   const [queue, setQueue] = useState<Flashcard[] | null>(null);
   const [done, setDone] = useState(0);
   const [lapses, setLapses] = useState(0);
@@ -141,15 +235,37 @@ export function useReviewSession(scope: ReviewScope, enabled = true) {
   const [next, setNext] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
-  const [practice, setPractice] = useState(false);
+  const [practice, setPracticeState] = useState(false);
+  const practiceRef = useRef(false);
+  const setPractice = useCallback((value: boolean) => {
+    practiceRef.current = value;
+    setPracticeState(value);
+  }, []);
+  const [wantPractice, setWantPractice] = useState(false);
+  const [sprint, setSprintState] = useState(false);
+  const sprintRef = useRef(false);
+  const setSprint = useCallback((value: boolean) => {
+    sprintRef.current = value;
+    setSprintState(value);
+  }, []);
+  const [wantSprint, setWantSprint] = useState(false);
   const [trap, setTrap] = useState<TrapRound | null>(null);
   const [wantTrap, setWantTrap] = useState(false);
   const [exam, setExam] = useState<ExamRound | null>(null);
-  /** Typed recall for one card; kept here so a trip to the lesson does not wipe it. */
-  const [draft, setDraft] = useState<{ id: string; text: string } | null>(null);
+  /** Typed or Teach-Back recall for one card; kept here so a trip to the lesson does not wipe it. */
+  const [draft, setDraft] = useState<{ id: string; text: string; mode?: 'type' | 'teach' } | null>(null);
+  const [teachBackRound, setTeachBackRound] = useState<TeachBackRound | null>(null);
+  const roundSessionIdRef = useRef<string>(newStudySessionId());
+  const roundReportedRef = useRef<boolean>(false);
+  const examSessionIdRef = useRef<string>(newStudySessionId());
+  const examReportedRef = useRef<boolean>(false);
+  const trapSessionIdRef = useRef<string>(newStudySessionId());
+  const trapReportedRef = useRef<boolean>(false);
 
   useEffect(() => {
     let stale = false;
+    roundSessionIdRef.current = newStudySessionId();
+    roundReportedRef.current = false;
     setError(null);
     setQueue(null);
     setDone(0);
@@ -161,15 +277,46 @@ export function useReviewSession(scope: ReviewScope, enabled = true) {
     setHinted(false);
     setNext('');
     setPractice(false);
+    setWantPractice(false);
+    setSprint(false);
+    setWantSprint(false);
     setTrap(null);
     setWantTrap(false);
     setExam(null);
     setDraft(null);
+    setTeachBackRound(null);
     if (!enabled) return;
     const { subjectSlug, topicId, explainerId } = scope;
+    const here = roundScope(scope);
+    const round = persist ? takeRestored<RoundCheckpoint>('review_round', 'review') : null;
+    const recall = persist ? takeRestored<DraftCheckpoint>('recall_draft', 'review') : null;
+    const teach = persist ? takeRestored<DraftCheckpoint>('teachback_draft', 'review') : null;
+    const quiz = persist ? takeRestored<QuizCheckpoint>('quiz_progress', 'review') : null;
     call<Flashcard[]>('list_due_flashcards', { subjectSlug, topicId, explainerId, limit: 200 }).then(
-      // A backend that does not narrow by lesson still must not show another lesson's cards.
-      (cards) => !stale && setQueue(explainerId ? cards.filter((c) => c.explainerId === explainerId) : cards),
+      (all) => {
+        if (stale || practiceRef.current || sprintRef.current) return;
+        // A backend that does not narrow by lesson still must not show another lesson's cards.
+        const cards = explainerId ? all.filter((c) => c.explainerId === explainerId) : all;
+        // Resume only what is still due: a card rated before the kill is already scheduled forward.
+        const byId = new Map(cards.map((c) => [c.id, c]));
+        const left = sameScope(round?.scope, here) ? (round!.queue ?? []).flatMap((id) => byId.get(id) ?? []) : [];
+        if (round && left.length > 0) {
+          setQueue(left);
+          setDone(round.done);
+          setLapses(round.lapses);
+          setMisses(round.misses ?? {});
+          setMissedCards(round.missedCards ?? []);
+          setFlipped(round.flipped === true);
+          setHinted(round.hinted === true);
+        } else setQueue(cards);
+        const front = (round && left.length > 0 ? left : cards)[0];
+        const draft = [recall, teach].find((d) => d && sameScope(d.scope, here) && d.id === front?.id && d.text);
+        if (draft) setDraft({ id: draft.id, text: draft.text, mode: draft.mode === 'teach' ? 'teach' : 'type' });
+        if (sameScope(quiz?.scope, here)) {
+          if (quiz!.trap?.questions?.length) setTrap(quiz!.trap);
+          else if (quiz!.exam?.questions?.length) setExam({ ...NEW_EXAM, ...quiz!.exam });
+        }
+      },
       (reason) => !stale && setError(errorText(reason)),
     );
     return () => {
@@ -177,15 +324,25 @@ export function useReviewSession(scope: ReviewScope, enabled = true) {
     };
   }, [enabled, scope.subjectSlug, scope.topicId, scope.explainerId, attempt]);
 
-  // Declared after the reset above, so a fresh session still opens into the check.
+  // Declared after the reset above, so a fresh session still opens into the check or drill.
   useEffect(() => {
     if (enabled && scope.trap) setWantTrap(true);
   }, [enabled, scope.trap]);
 
   useEffect(() => {
+    if (enabled && scope.practice) setWantPractice(true);
+  }, [enabled, scope.practice]);
+
+  useEffect(() => {
+    if (enabled && scope.sprint) setWantSprint(true);
+  }, [enabled, scope.sprint]);
+
+  useEffect(() => {
     if (!enabled || !scope.exam) return;
     let stale = false;
     const { subjectSlug, topicId, explainerId } = scope;
+    examSessionIdRef.current = newStudySessionId();
+    examReportedRef.current = false;
     setExam(NEW_EXAM);
     call<ExamQuestion[]>('forge_subject_exam', { subjectSlug, topicId, explainerId, count: 12, seed: Date.now() }).then(
       (questions) => !stale && setExam({ ...NEW_EXAM, questions }),
@@ -196,10 +353,33 @@ export function useReviewSession(scope: ReviewScope, enabled = true) {
     };
   }, [enabled, scope.exam, scope.subjectSlug, scope.topicId, scope.explainerId, attempt]);
 
+  const inRound = persist && queue !== null && queue.length > 0 && !practice && !sprint && !trap && !exam;
+  const here = roundScope(scope);
+  useCheckpoint(
+    'review_round',
+    'review',
+    inRound && (done > 0 || missedCards.length > 0)
+      ? { scope: here, queue: queue.map((c) => c.id), done, lapses, misses, missedCards, flipped, hinted }
+      : null,
+  );
+  const typing = persist && draft && draft.text.trim() !== '' ? draft : null;
+  useCheckpoint('recall_draft', 'review', typing && typing.mode !== 'teach' ? { scope: here, ...typing, mode: 'type' } : null);
+  useCheckpoint('teachback_draft', 'review', typing && typing.mode === 'teach' ? { scope: here, ...typing, mode: 'teach' } : null);
+  const quizPlace: QuizCheckpoint | null = !persist
+    ? null
+    : trap && trap.at < trap.questions.length
+      ? { scope: here, trap }
+      : exam?.questions?.length && !exam.result
+        ? { scope: here, exam: { questions: exam.questions, at: exam.at, picks: exam.picks } }
+        : null;
+  useCheckpoint('quiz_progress', 'review', quizPlace);
+
   return {
     queue, setQueue, done, setDone, lapses, setLapses, misses, setMisses, missedCards, setMissedCards,
     history, setHistory, flipped, setFlipped, hinted, setHinted, next, setNext, error, attempt, setAttempt,
-    practice, setPractice, trap, setTrap, wantTrap, setWantTrap, exam, setExam, draft, setDraft,
+    practice, setPractice, wantPractice, setWantPractice, sprint, setSprint, wantSprint, setWantSprint,
+    trap, setTrap, wantTrap, setWantTrap, exam, setExam, draft, setDraft, teachBackRound, setTeachBackRound,
+    roundSessionIdRef, roundReportedRef, examSessionIdRef, examReportedRef, trapSessionIdRef, trapReportedRef,
   };
 }
 
@@ -245,17 +425,25 @@ export function ReviewDeck(props: {
   explainerId?: string;
   trap?: number;
   exam?: number;
+  practice?: number;
+  sprint?: number;
   /** Hoisted session; the deck keeps its own when none is given. */
   session?: ReviewSession;
   tutorName: string;
-  /** For the syllabus units an empty exam can start lessons on. */
+  /** For the header scope and syllabus units an empty exam can start lessons on. */
   subjectName?: string;
+  topicName?: string;
+  explainerTitle?: string;
   revision?: number;
+  lastMastery?: MasteryUpdate | null;
   /** Hands the tutor a lesson request; absent when it cannot be sent. */
   onStartLesson?: (prompt: string) => void;
   onExit: () => void;
-  onOpenExplainer: (id: string) => void;
-  /** Stuck on a card: hand its front and back to the tutor, against its own lesson. */
+  onOpenExplainer: (id: string, version?: number) => void;
+  /** Repair or tutor-built lesson ready to open without interrupting the active session. */
+  pendingLesson?: { idOrSlug: string; version?: number } | null;
+  onOpenPendingLesson?: (lesson: { idOrSlug: string; version?: number }) => void;
+  /** Stuck on a card: hand its front (and any attempt) to the tutor without leaking unflipped answers. */
   onAskTutor: (card: Flashcard, prompt?: string) => void;
   /** `cardId` is set when that card was scheduled forward and is no longer due. */
   onRated: (cardId?: string) => void;
@@ -263,11 +451,17 @@ export function ReviewDeck(props: {
   const own = useReviewSession(props, !props.session);
   const {
     queue, setQueue, done, setDone, lapses, setLapses, misses, setMisses, missedCards, setMissedCards,
-    history, setHistory, flipped, setFlipped, hinted, setHinted, next, setNext, error, setAttempt, practice, setPractice,
-    trap, setTrap, wantTrap, setWantTrap, exam, setExam, draft, setDraft,
+    history, setHistory, flipped, setFlipped, hinted, setHinted, next, setNext, error, attempt, setAttempt,
+    practice, setPractice, wantPractice, setWantPractice, sprint, setSprint, wantSprint, setWantSprint,
+    trap, setTrap, wantTrap, setWantTrap, exam, setExam, draft, setDraft, teachBackRound, setTeachBackRound,
+    roundSessionIdRef, roundReportedRef, examSessionIdRef, examReportedRef, trapSessionIdRef, trapReportedRef,
   } = props.session ?? own;
   const [saving, setSaving] = useState(false);
+  const [buildingCheatsheet, setBuildingCheatsheet] = useState(false);
   const [offer, setOffer] = useState<Flashcard[]>([]);
+  const [sprintOffer, setSprintOffer] = useState<PreExamSprintItem[]>([]);
+  const coverage = useSyllabusCoverage(props.revision ?? 0);
+  const readiness = coverage?.readiness ?? null;
   /** Cards for what the handed-in exam got wrong. */
   const [examDrill, setExamDrill] = useState<Flashcard[]>([]);
   const root = useRef<HTMLElement>(null);
@@ -275,18 +469,22 @@ export function ReviewDeck(props: {
   useEffect(() => root.current?.focus(), []);
 
   const card = queue?.[0];
-  const recalling = !!card && draft?.id === card.id;
-  const typed = recalling ? draft.text : '';
+  const recalling = !!card && draft?.id === card.id && draft.mode !== 'teach';
+  const teachingBack = !!card && draft?.id === card.id && draft.mode === 'teach';
+  const activeRound = card && teachBackRound?.cardId === card.id ? teachBackRound : null;
+  const typed = draft && card && draft.id === card.id ? draft.text : '';
   const locale = useLocale();
   // Spoken recall: the dictated words land in the same field the learner would type into.
   const spoken = useRef({ id: '', base: '' });
+  const draftModeRef = useRef<'type' | 'teach'>('type');
+  draftModeRef.current = teachingBack ? 'teach' : 'type';
   const voice = useVoiceInput({
     lang: locale,
     onTranscript: (text, isFinal) => {
       const { id, base } = spoken.current;
       if (!id) return;
       const joined = base ? `${base} ${text}` : text;
-      setDraft({ id, text: joined });
+      setDraft({ id, text: joined, mode: draftModeRef.current });
       if (isFinal) spoken.current.base = joined;
     },
     onError: () => notify(t('chat.micDenied'), 'bad'),
@@ -299,23 +497,60 @@ export function ReviewDeck(props: {
   const startRecall = () => {
     if (!card) return;
     setFlipped(false);
-    setDraft({ id: card.id, text: typed });
+    setDraft({ id: card.id, text: typed, mode: 'type' });
+  };
+  const startTeachBack = () => {
+    if (!card) return;
+    setFlipped(false);
+    setDraft({ id: card.id, text: typed, mode: 'teach' });
   };
   const cleared = queue?.length === 0;
   const { subjectSlug, topicId, explainerId } = props;
   useEffect(() => {
     setOffer([]);
-    if (!cleared) return;
     let stale = false;
-    // A failed read leaves the finished deck as it is.
+    // Load practice candidates eagerly so Fading Recall is accessible without clearing due cards first.
     call<PracticeItem[]>('list_practice_candidates', { subjectSlug, topicId, explainerId }).then(
-      (items) => !stale && Array.isArray(items) && setOffer(items),
-      () => {},
+      (items) => {
+        if (stale) return;
+        const valid = Array.isArray(items)
+          ? explainerId
+            ? items.filter((c) => c.explainerId === explainerId)
+            : items
+          : [];
+        setOffer(valid);
+        if (valid.length === 0) setWantPractice(false);
+      },
+      () => !stale && setWantPractice(false),
     );
     return () => {
       stale = true;
     };
-  }, [cleared, subjectSlug, topicId, explainerId]);
+  }, [subjectSlug, topicId, explainerId, attempt, props.revision]);
+  const needSprint = Boolean(readiness || props.sprint || wantSprint || sprint);
+  useEffect(() => {
+    if (!needSprint) {
+      setSprintOffer([]);
+      return;
+    }
+    let stale = false;
+    call<PreExamSprintItem[]>('pre_exam_sprint', { subjectSlug, topicId, explainerId }).then(
+      (items) => {
+        if (stale) return;
+        const valid = Array.isArray(items)
+          ? explainerId
+            ? items.filter((c) => c.explainerId === explainerId)
+            : items
+          : [];
+        setSprintOffer(valid);
+        if (valid.length === 0) setWantSprint(false);
+      },
+      () => !stale && setWantSprint(false),
+    );
+    return () => {
+      stale = true;
+    };
+  }, [subjectSlug, topicId, explainerId, attempt, props.revision, readiness?.targetDate, needSprint]);
   const examResult = exam?.result;
   useEffect(() => {
     setExamDrill([]);
@@ -334,7 +569,6 @@ export function ReviewDeck(props: {
   const [traps, setTraps] = useState<TrapQuestion[]>([]);
   const inTrap = trap !== null;
   useEffect(() => {
-    setTraps([]);
     if (inTrap) return;
     let stale = false;
     // A failed read leaves the deck without the check.
@@ -350,12 +584,76 @@ export function ReviewDeck(props: {
     return () => {
       stale = true;
     };
-  }, [inTrap, subjectSlug, topicId, explainerId]);
+  }, [inTrap, subjectSlug, topicId, explainerId, props.revision]);
+
+  // Reconcile an active Teach-Back round once `log_mastery` / `resolve_misconception` updates library state.
+  useEffect(() => {
+    if (!teachBackRound || teachBackRound.status !== 'active') return;
+    const masteryHit =
+      props.lastMastery &&
+      props.lastMastery.explainerId === teachBackRound.explainerId &&
+      props.lastMastery.nonce > teachBackRound.baselineMasteryNonce;
+    const revisionHit = (props.revision ?? 0) > teachBackRound.baselineRevision;
+    if (!masteryHit && !revisionHit) return;
+
+    let stale = false;
+    const settleRound = async () => {
+      const freshTraps = await forgeTraps({ subjectSlug, topicId, explainerId }).catch(() => traps);
+      if (stale) return;
+      setTraps(freshTraps);
+      const currentForExplainer = freshTraps.filter((q) => q.explainerId === teachBackRound.explainerId);
+      const currentIds = new Set(currentForExplainer.map((q) => q.misconceptionId));
+      const baselineSet = new Set(teachBackRound.baselineTrapIds);
+      const clearedCount = teachBackRound.baselineTrapIds.filter((id) => !currentIds.has(id)).length;
+      const detectedCount = currentForExplainer.filter((q) => !baselineSet.has(q.misconceptionId)).length;
+      let masteryScore = masteryHit ? parseMasteryPercent(props.lastMastery!.summary) : undefined;
+      if (masteryScore === undefined) {
+        const detail = await call<ExplainerSummary>('get_explainer', { idOrSlug: teachBackRound.explainerId }).catch(() => null);
+        if (!stale && detail && typeof detail.masteryScore === 'number') {
+          masteryScore = detail.masteryScore;
+        }
+      }
+      if (stale) return;
+      setTeachBackRound((cur) =>
+        cur && cur.cardId === teachBackRound.cardId && cur.status === 'active'
+          ? {
+              ...cur,
+              status: 'settled',
+              masteryScore,
+              clearedCount,
+              detectedCount,
+            }
+          : cur,
+      );
+    };
+    void settleRound();
+    return () => {
+      stale = true;
+    };
+  }, [teachBackRound, props.revision, props.lastMastery]);
 
   const startTraps = (direct: boolean) => {
+    trapSessionIdRef.current = newStudySessionId();
+    trapReportedRef.current = false;
     setTrap({ questions: traps, at: 0, picked: null, cleared: 0, direct });
     root.current?.focus();
   };
+
+  useEffect(() => {
+    if (queue !== null && queue.length === 0 && done > 0 && !trap && !exam && !roundReportedRef.current) {
+      roundReportedRef.current = true;
+      if (!roundSessionIdRef.current) roundSessionIdRef.current = newStudySessionId();
+      recordStudySession('review_round', roundSessionIdRef.current);
+    }
+  }, [queue, done, trap, exam]);
+
+  useEffect(() => {
+    if (trap && trap.questions.length > 0 && trap.at >= trap.questions.length && !trapReportedRef.current) {
+      trapReportedRef.current = true;
+      if (!trapSessionIdRef.current) trapSessionIdRef.current = newStudySessionId();
+      recordStudySession('quiz', trapSessionIdRef.current);
+    }
+  }, [trap]);
   // Asked for from outside: a finished round is replaced, a running one is kept.
   useEffect(() => {
     if (!wantTrap) return;
@@ -426,6 +724,11 @@ export function ReviewDeck(props: {
         answers: paper.map((q) => ({ id: q.id, choice: exam!.picks[q.id] ?? '' })),
       });
       setExam((e) => e && { ...e, result });
+      if (!examReportedRef.current) {
+        examReportedRef.current = true;
+        if (!examSessionIdRef.current) examSessionIdRef.current = newStudySessionId();
+        recordStudySession('practice_exam', examSessionIdRef.current);
+      }
       props.onRated();
       root.current?.focus();
     } catch (reason) {
@@ -446,14 +749,58 @@ export function ReviewDeck(props: {
   const repairLesson = () =>
     props.onStartLesson?.(t('exam.repairPrompt', { topics: repairTopics.map((topic) => topic.name).join(', ') }));
   const writeExam = () => props.onStartLesson?.(t('exam.writePrompt', { scope: props.subjectSlug ?? props.topicId ?? '' }));
+  const buildExamCheatsheet = async () => {
+    if (buildingCheatsheet || !exam?.result) return;
+    setBuildingCheatsheet(true);
+    try {
+      const res = await call<{ explainerId: string }>('build_cheatsheet', {
+        subjectSlug,
+        topicId,
+        explainerId,
+        examResult: exam.result,
+      });
+      props.onRated();
+      if (res?.explainerId) props.onOpenExplainer(res.explainerId);
+    } catch (reason) {
+      notify(errorText(reason), 'bad');
+    } finally {
+      setBuildingCheatsheet(false);
+    }
+  };
 
   const front = card && (isConcept(card) ? t('review.explainConcept', { concept: card.front }) : card.front);
   const back = card && (card.back || t('review.checkLesson'));
   const ratings = practice ? PRACTICE_RATINGS : RATINGS;
+  const cardMisses = card ? (misses[card.id] ?? 0) : 0;
   const askTutor = () => {
     if (!card) return;
-    if (isConcept(card)) props.onAskTutor(card, t('review.conceptPrompt', { concept: card.front }));
-    else props.onAskTutor(card);
+    voice.stop();
+    const attempt = typed.trim();
+    if (!flipped) {
+      if (cardMisses >= 2) {
+        props.onAskTutor(
+          card,
+          t('review.hookHintPrompt', { n: cardMisses, front: card.front }),
+        );
+      } else if (attempt) {
+        props.onAskTutor(card, t('review.askAttemptPrompt', { front: card.front, attempt }));
+      } else if (isConcept(card)) {
+        props.onAskTutor(card, t('review.conceptPrompt', { concept: card.front }));
+      } else {
+        props.onAskTutor(card, t('review.askPrompt', { front: card.front }));
+      }
+      return;
+    }
+    if (cardMisses >= 2) {
+      props.onAskTutor(
+        card,
+        t('review.hookPrompt', { n: cardMisses, front: card.front, back: card.back }),
+      );
+    } else if (isConcept(card)) {
+      props.onAskTutor(card, t('review.conceptPrompt', { concept: card.front }));
+    } else {
+      props.onAskTutor(card);
+    }
   };
   const checkExplanation = () => {
     if (!card) return;
@@ -462,8 +809,28 @@ export function ReviewDeck(props: {
     voice.stop();
     props.onAskTutor(card, t('review.checkPrompt', { concept: card.front, answer: typed.trim() }));
   };
+  const submitTeachBack = () => {
+    if (!card) return;
+    const clean = typed.trim();
+    if (!clean) return startTeachBack();
+    voice.stop();
+    const baselineTrapIds = traps
+      .filter((q) => q.explainerId === card.explainerId)
+      .map((q) => q.misconceptionId);
+    setTeachBackRound({
+      cardId: card.id,
+      explainerId: card.explainerId,
+      concept: card.front,
+      baselineRevision: props.revision ?? 0,
+      baselineMasteryNonce: props.lastMastery?.nonce ?? 0,
+      baselineTrapIds,
+      status: 'active',
+    });
+    setDraft(null);
+    recordStudySession('teach_back', newStudySessionId());
+    props.onAskTutor(card, `/teach-back ${t('teachBack.cardPrompt', { front: card.front, explanation: clean })}`);
+  };
   const lastUndo = history[history.length - 1];
-  const cardMisses = card ? (misses[card.id] ?? 0) : 0;
 
   const rate = async (rating: FlashcardRating) => {
     if (!card || saving) return;
@@ -474,6 +841,20 @@ export function ReviewDeck(props: {
       const { card: updated, prior }: { card?: Flashcard; prior?: FlashcardSnapshot } = persists
         ? await call<{ card?: Flashcard; prior?: FlashcardSnapshot }>('rate_flashcard', { cardId: card.id, rating })
         : {};
+      // Rating Good/Easy on a card whose concept matches an open misconception resolves that trap too.
+      if (rating === 'good' || rating === 'easy') {
+        const needle = card.front.trim().toLowerCase();
+        const matchingTraps = traps.filter(
+          (q) => q.explainerId === card.explainerId && q.concept.trim().toLowerCase() === needle,
+        );
+        for (const match of matchingTraps) {
+          await call('resolve_misconception', { id: match.misconceptionId });
+        }
+        if (matchingTraps.length > 0) {
+          const resolvedIds = new Set(matchingTraps.map((m) => m.misconceptionId));
+          setTraps((cur) => cur.filter((q) => !resolvedIds.has(q.misconceptionId)));
+        }
+      }
       const nextCard = updated ?? card;
       const wasNewMiss = rating === 'again' && !missedCards.some((c) => c.id === card.id);
       setHistory((h) => [...h, { card, rating, prior, wasNewMiss }]);
@@ -502,6 +883,16 @@ export function ReviewDeck(props: {
       setFlipped(false);
       setHinted(false);
       setDraft(null);
+      setTeachBackRound(null);
+      if (rating !== 'again' && queue && queue.length === 1) {
+        void call('record_study_session', {
+          kind: 'flashcards',
+          explainerId: props.explainerId ?? card.explainerId,
+          subjectSlug: props.subjectSlug,
+          title: scopeParts.length > 0 ? scopeParts.join(' · ') : (card.explainerTitle ?? undefined),
+          cardsReviewed: history.length + 1,
+        }).catch(() => {});
+      }
       props.onRated(persists && rating !== 'again' ? card.id : undefined);
       root.current?.focus();
     } catch (reason) {
@@ -549,6 +940,7 @@ export function ReviewDeck(props: {
       setFlipped(true);
       setHinted(false);
       setDraft(null);
+      setTeachBackRound(null);
       setNext(t('review.undone'));
       props.onRated();
       root.current?.focus();
@@ -560,6 +952,8 @@ export function ReviewDeck(props: {
   };
 
   const restart = (cards: Flashcard[]) => {
+    roundSessionIdRef.current = newStudySessionId();
+    roundReportedRef.current = false;
     setQueue(cards);
     setDone(0);
     setLapses(0);
@@ -569,6 +963,7 @@ export function ReviewDeck(props: {
     setFlipped(false);
     setHinted(false);
     setDraft(null);
+    setTeachBackRound(null);
     setNext('');
     root.current?.focus();
   };
@@ -578,17 +973,40 @@ export function ReviewDeck(props: {
   };
 
   const startPractice = () => {
+    setExam(null);
+    setTrap(null);
+    setSprint(false);
     setPractice(true);
     restart(offer);
   };
+
+  useEffect(() => {
+    if (!wantPractice || offer.length === 0) return;
+    setWantPractice(false);
+    startPractice();
+  }, [wantPractice, offer]);
+
+  const startSprint = () => {
+    setExam(null);
+    setTrap(null);
+    setPractice(false);
+    setSprint(true);
+    restart(sprintOffer);
+  };
+
+  useEffect(() => {
+    if (!wantSprint || sprintOffer.length === 0) return;
+    setWantSprint(false);
+    startSprint();
+  }, [wantSprint, sprintOffer]);
 
   const drillExam = () => {
     setExam(null);
     setPractice(true);
     restart(examDrill);
   };
-  /** A concept card with something typed offers the check where the typing is. */
-  const answerToCheck = !!card && isConcept(card) && !!typed.trim();
+  /** Any card with something typed or spoken offers the explanation check. */
+  const answerToCheck = !!card && !!typed.trim();
 
   const keys = useRef<(event: KeyboardEvent) => void>(() => {});
   keys.current = (event) => {
@@ -598,6 +1016,31 @@ export function ReviewDeck(props: {
     if (exam) {
       if (event.metaKey || event.ctrlKey) return;
       if (event.key === 'Escape') return props.onExit();
+      if (!paper || !item) return;
+      const rtl = document.documentElement.dir === 'rtl';
+      const forward = rtl ? 'ArrowLeft' : 'ArrowRight';
+      const backKey = rtl ? 'ArrowRight' : 'ArrowLeft';
+      if (event.key === forward) {
+        if (!lastItem) {
+          event.preventDefault();
+          goExam(exam.at + 1);
+        }
+        return;
+      }
+      if (event.key === backKey) {
+        if (exam.at > 0) {
+          event.preventDefault();
+          goExam(exam.at - 1);
+        }
+        return;
+      }
+      if (event.key === 'Enter' && !(event.target instanceof HTMLButtonElement)) {
+        if (examAnswered === paper.length) {
+          event.preventDefault();
+          void finishExam();
+        }
+        return;
+      }
       pickExam(Number(event.key) - 1);
       return;
     }
@@ -630,6 +1073,9 @@ export function ReviewDeck(props: {
     } else if (key === 't' && !flipped) {
       event.preventDefault();
       startRecall();
+    } else if (key === 'e' && !flipped) {
+      event.preventDefault();
+      startTeachBack();
     } else if (key === 's') {
       speak((flipped ? back : front)!, locale);
     } else if (key === 'a') {
@@ -648,12 +1094,41 @@ export function ReviewDeck(props: {
 
   const total = exam ? (exam.questions?.length ?? 0) : trap ? trap.questions.length : done + (queue?.length ?? 0);
   const passed = exam ? (exam.result ? total : examAnswered) : trap ? trap.at : done;
-  const title = exam ? 'exam.title' : trap ? 'trap.title' : practice ? 'review.practiceTitle' : 'app.review';
+  const title = exam ? 'exam.title' : trap ? 'trap.title' : sprint ? 'exam.sprintTitle' : practice ? 'review.practiceTitle' : 'app.review';
+  const lessonTitle =
+    props.explainerTitle ??
+    (props.explainerId
+      ? (queue?.find((c) => c.explainerTitle)?.explainerTitle ??
+        offer.find((c) => c.explainerTitle)?.explainerTitle ??
+        missedCards.find((c) => c.explainerTitle)?.explainerTitle ??
+        paper?.find((q) => q.explainerTitle)?.explainerTitle ??
+        undefined)
+      : undefined);
+  const scopeParts = [props.subjectName ?? props.subjectSlug, props.topicName, lessonTitle].filter(
+    (part, i, arr): part is string => Boolean(part) && arr.indexOf(part) === i,
+  );
+  const baseScopeLabel =
+    scopeParts.length > 0
+      ? scopeParts.join(' · ')
+      : props.explainerId
+        ? t('kind.lesson')
+        : props.topicId
+          ? t('nav.topic')
+          : t('nav.all');
+  const scopeLabel = readiness
+    ? `${baseScopeLabel} · ${examCountdownText(readiness.daysRemaining)} · ${t('exam.readiness', { value: readiness.readinessPct })}`
+    : baseScopeLabel;
+  const rtl = document.documentElement.dir === 'rtl';
 
   return (
     <section ref={root} class="review" aria-label={t('review.label')} tabIndex={-1}>
       <header class="review-head">
-        <h1>{t(title)}</h1>
+        <div class="review-heading">
+          <h1>{t(title)}</h1>
+          <p class="review-scope" dir="auto">
+            {scopeLabel}
+          </p>
+        </div>
         {total > 0 && (
           <Progress
             value={(passed / total) * 100}
@@ -665,15 +1140,41 @@ export function ReviewDeck(props: {
             {passed} / {total}
           </span>
         )}
-        {!trap && !exam && traps.length > 0 && (
-          <button type="button" class="button small trap-open" onClick={() => startTraps(false)}>
-            {t('trap.open', { n: traps.length })}
+        <div class="review-head-actions">
+          {!trap && !exam && !practice && !sprint && !cleared && sprintOffer.length > 0 && (
+            <button type="button" class="button small sprint-open" onClick={startSprint}>
+              {t('exam.sprintOpen', { n: sprintOffer.length })}
+            </button>
+          )}
+          {!trap && !exam && !practice && !cleared && offer.length > 0 && (
+            <button type="button" class="button small practice-open" onClick={startPractice}>
+              {t('review.fadingOpen', { n: offer.length })}
+            </button>
+          )}
+          {!trap && !exam && traps.length > 0 && (
+            <button type="button" class="button small trap-open" onClick={() => startTraps(false)}>
+              {t('trap.open', { n: traps.length })}
+            </button>
+          )}
+          {props.pendingLesson && (
+            <button
+              type="button"
+              class="badge due review-pill review-open-lesson"
+              onClick={() =>
+                props.onOpenPendingLesson
+                  ? props.onOpenPendingLesson(props.pendingLesson!)
+                  : props.onOpenExplainer(props.pendingLesson!.idOrSlug, props.pendingLesson!.version)
+              }
+            >
+              <Icon name="link" size={13} />
+              {t('review.openLesson')}
+            </button>
+          )}
+          <button type="button" class="button ghost" onClick={props.onExit}>
+            {t('review.end')}
+            <kbd>Esc</kbd>
           </button>
-        )}
-        <button type="button" class="button ghost" onClick={props.onExit}>
-          {t('review.end')}
-          <kbd>Esc</kbd>
-        </button>
+        </div>
       </header>
 
       {exam?.result ? (
@@ -723,6 +1224,15 @@ export function ReviewDeck(props: {
                 {t('exam.repair')}
               </button>
             )}
+            <button
+              type="button"
+              class="button exam-build-cheatsheet"
+              disabled={buildingCheatsheet}
+              onClick={() => void buildExamCheatsheet()}
+            >
+              <Icon name="cheatsheet" size={14} />
+              {t(buildingCheatsheet ? 'library.buildingCheatsheet' : 'library.buildCheatsheet')}
+            </button>
             {examDrill.length > 0 && (
               <button type="button" class="button primary" onClick={drillExam}>
                 {tn('review.drillMissed', examDrill.length)}
@@ -808,17 +1318,17 @@ export function ReviewDeck(props: {
           <div class="rating-bar">
             {exam.at > 0 && (
               <button type="button" class="button" onClick={() => goExam(exam.at - 1)}>
-                {t('exam.back')}
+                {t('exam.back')} <kbd>{rtl ? '→' : '←'}</kbd>
               </button>
             )}
             {!lastItem && (
               <button type="button" class="button" onClick={() => goExam(exam.at + 1)}>
-                {t('trap.next')}
+                {t('trap.next')} <kbd>{rtl ? '←' : '→'}</kbd>
               </button>
             )}
             {examAnswered === paper!.length ? (
               <button type="button" class="button primary" disabled={saving} onClick={() => void finishExam()}>
-                {t('exam.finish')}
+                {t('exam.finish')} <kbd>Enter</kbd>
               </button>
             ) : (
               lastItem &&
@@ -903,7 +1413,7 @@ export function ReviewDeck(props: {
             {t('common.tryAgain')}
           </button>
         </EmptyState>
-      ) : queue === null ? (
+      ) : queue === null || wantPractice || wantSprint ? (
         <div class="board-loading" role="status">
           {t('review.gathering')}
         </div>
@@ -914,7 +1424,7 @@ export function ReviewDeck(props: {
             <path class="chalk-stroke late" pathLength={1} d="M28 126c48-9 101-9 146-2" />
             <path class="chalk-dust" d="M34 38v12M28 44h12M171 74v10M166 79h10M44 98v6M41 101h6" />
           </svg>
-          <h2>{t(practice ? 'review.practiceDone' : done > 0 ? 'review.clear' : 'review.nothingDue')}</h2>
+          <h2>{t(sprint ? 'exam.sprintDone' : practice ? 'review.practiceDone' : done > 0 ? 'review.clear' : 'review.nothingDue')}</h2>
           <p>
             {done > 0
               ? lapses
@@ -923,12 +1433,17 @@ export function ReviewDeck(props: {
               : t('review.resting')}
           </p>
           <div class="row">
-            {!practice && offer.length > 0 && (
-              <button type="button" class="button primary" onClick={startPractice}>
+            {!practice && !sprint && sprintOffer.length > 0 && (
+              <button type="button" class="button primary sprint-start" onClick={startSprint}>
+                {t('exam.sprintStart')}
+              </button>
+            )}
+            {!practice && !sprint && offer.length > 0 && (
+              <button type="button" class={`button ${sprintOffer.length > 0 ? '' : 'primary'}`} onClick={startPractice}>
                 {t('review.practice')}
               </button>
             )}
-            <button type="button" class={`button ${!practice && offer.length > 0 ? '' : 'primary'}`} onClick={props.onExit}>
+            <button type="button" class={`button ${!practice && !sprint && (offer.length > 0 || sprintOffer.length > 0) ? '' : 'primary'}`} onClick={props.onExit}>
               {t('review.back')}
             </button>
             {lapses > 0 && missedCards.length > 0 && (
@@ -942,6 +1457,9 @@ export function ReviewDeck(props: {
               </button>
             )}
           </div>
+          {sprint && props.onStartLesson && props.subjectName && !props.topicId && (
+            <UncoveredUnits subjectName={props.subjectName} revision={props.revision ?? 0} onStartLesson={props.onStartLesson} />
+          )}
         </div>
       ) : (
         <div class="deck">
@@ -973,13 +1491,18 @@ export function ReviewDeck(props: {
               <Icon name="link" size={13} />
               {card.explainerTitle ?? t('review.openSource')}
             </button>
-            <button type="button" class="link" onClick={askTutor}>
-              {t('review.askTutor', { tutor: props.tutorName })} <kbd>A</kbd>
-            </button>
+            {sprint && (card as Partial<PreExamSprintItem>).pulledForward && (
+              <span class="sprint-pulled">{t('exam.pulledForward')}</span>
+            )}
+            {cardMisses < 2 && (
+              <button type="button" class="link" onClick={askTutor}>
+                {t('review.askTutor', { tutor: props.tutorName })} <kbd>A</kbd>
+              </button>
+            )}
             <button type="button" class="link" onClick={() => speak((flipped ? back : front)!, locale)}>
               {t('review.speak')} <kbd>S</kbd>
             </button>
-            {isConcept(card) && !recalling && !(flipped && answerToCheck) && (
+            {!recalling && !teachingBack && !(flipped && answerToCheck) && (
               <button type="button" class="link" onClick={checkExplanation}>
                 {t('review.checkMine')}
               </button>
@@ -996,18 +1519,26 @@ export function ReviewDeck(props: {
                 {t('review.stuckNudge', { n: cardMisses })}
                 {card.hint ? ` · ${card.hint}` : ''}
               </span>
-              <button
-                type="button"
-                class="link"
-                onClick={() =>
-                  props.onAskTutor(
-                    card,
-                    t('review.hookPrompt', { n: cardMisses, front: card.front, back: card.back }),
-                  )
-                }
-              >
-                {t('review.askTutorHook', { tutor: props.tutorName })}
+              <button type="button" class="link" onClick={askTutor}>
+                {t('review.askTutorHook', { tutor: props.tutorName })} <kbd>A</kbd>
               </button>
+            </div>
+          )}
+          {activeRound && (
+            <div class={`teach-back-status ${activeRound.status === 'settled' ? 'is-settled' : ''}`} role="status" aria-live="polite">
+              <span>
+                {activeRound.status === 'active'
+                  ? t('teachBack.roundActive')
+                  : [
+                      typeof activeRound.masteryScore === 'number'
+                        ? t('common.mastery', { value: Math.round(activeRound.masteryScore * 100) })
+                        : null,
+                      activeRound.clearedCount ? tn('teachBack.cleared', activeRound.clearedCount) : null,
+                      activeRound.detectedCount ? tn('teachBack.logged', activeRound.detectedCount) : null,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ') || t('teachBack.roundDone')}
+              </span>
             </div>
           )}
           {flipped ? (
@@ -1020,22 +1551,22 @@ export function ReviewDeck(props: {
                 </button>
               ))}
             </div>
-          ) : recalling ? (
+          ) : teachingBack ? (
             <form
-              class={isConcept(card) ? 'rating-bar recall-bar has-check' : 'rating-bar recall-bar'}
+              class="rating-bar recall-bar teach-back-bar"
               onSubmit={(event) => {
                 event.preventDefault();
-                setFlipped(true);
+                submitTeachBack();
               }}
             >
               <input
                 class="input"
-                // biome-ignore lint/a11y/noAutofocus: typing is the point of pressing T
                 autoFocus
+                dir="auto"
                 value={typed}
-                placeholder={t('review.recall')}
-                aria-label={t('review.recall')}
-                onInput={(event) => setDraft({ id: card.id, text: (event.target as HTMLInputElement).value })}
+                placeholder={t('teachBack.cardPlaceholder')}
+                aria-label={t('teachBack.cardPlaceholder')}
+                onInput={(event) => setDraft({ id: card.id, text: (event.target as HTMLInputElement).value, mode: 'teach' })}
               />
               {voice.supported && (
                 <button
@@ -1048,11 +1579,51 @@ export function ReviewDeck(props: {
                   {voice.listening ? t('chat.micStop') : t('chat.mic')}
                 </button>
               )}
-              {isConcept(card) && (
-                <button type="button" class="button" disabled={!typed.trim()} onClick={checkExplanation}>
-                  {t('review.checkMine')}
+              <button type="submit" class="button primary teach-back-send" disabled={!typed.trim()}>
+                {t('teachBack.submit')}
+              </button>
+              <button
+                type="button"
+                class="button"
+                onClick={() => {
+                  voice.stop();
+                  setFlipped(true);
+                }}
+              >
+                {t('review.showAnswer')}
+              </button>
+            </form>
+          ) : recalling ? (
+            <form
+              class="rating-bar recall-bar has-check"
+              onSubmit={(event) => {
+                event.preventDefault();
+                setFlipped(true);
+              }}
+            >
+              <input
+                class="input"
+                // biome-ignore lint/a11y/noAutofocus: typing is the point of pressing T
+                autoFocus
+                value={typed}
+                placeholder={t('review.recall')}
+                aria-label={t('review.recall')}
+                onInput={(event) => setDraft({ id: card.id, text: (event.target as HTMLInputElement).value, mode: 'type' })}
+              />
+              {voice.supported && (
+                <button
+                  type="button"
+                  class={`button ghost ${voice.listening ? 'mic-active' : ''}`}
+                  aria-pressed={voice.listening}
+                  onClick={toggleMic}
+                >
+                  <Icon name="mic" size={15} />
+                  {voice.listening ? t('chat.micStop') : t('chat.mic')}
                 </button>
               )}
+              <button type="button" class="button" disabled={!typed.trim()} onClick={checkExplanation}>
+                {t('review.checkMine')}
+              </button>
               <button type="submit" class="button primary" onClick={voice.stop}>
                 {t('review.showAnswer')}
               </button>
@@ -1066,6 +1637,11 @@ export function ReviewDeck(props: {
               <button type="button" class="button" onClick={startRecall}>
                 {t('review.typeAnswer')}
                 <kbd>T</kbd>
+              </button>
+              <button type="button" class="button teach-back-open" onClick={startTeachBack}>
+                <Icon name="mic" size={14} />
+                {t('teachBack.action')}
+                <kbd>E</kbd>
               </button>
             </div>
           )}

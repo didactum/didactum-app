@@ -6,6 +6,7 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
 import { t, tn } from '../i18n';
 import { acceptList, mimeTypeOf, toBase64 } from '../lib/files';
+import { targetDateIso } from '../lib/format';
 import type { ReclassifyReport, Syllabus, SyllabusList } from '../types';
 import { Icon } from './Icons';
 import { IconButton, Modal, notify } from './ui';
@@ -13,7 +14,7 @@ import { IconButton, Modal, notify } from './ui';
 const counts = (subjects: number, units: number) =>
   t('syllabus.counts', { subjects: tn('count.subject', subjects), units: tn('count.unit', units) });
 
-export const SYLLABUS_ACCEPT = acceptList('pdf', 'docx', 'image', 'txt', 'md', 'markdown');
+export const SYLLABUS_ACCEPT = acceptList('pdf', 'docx', 'pptx', 'image', 'txt', 'md', 'markdown');
 
 export function SyllabusModal(props: { onClose: () => void; onLibraryChanged?: () => void }) {
   const [list, setList] = useState<SyllabusList | null>(null);
@@ -88,6 +89,15 @@ export function SyllabusModal(props: { onClose: () => void; onLibraryChanged?: (
       notify(t('syllabus.deleted', { name: label }));
     });
 
+  const setTargetDate = (id: string, date: string) =>
+    run('targetDate', async () => {
+      await call<Syllabus | null>('syllabus_set_target_date', {
+        id,
+        targetDate: date || null,
+      });
+      notify(date ? t('syllabus.targetDateSaved', { date }) : t('syllabus.targetDateCleared'));
+    });
+
   const organize = () =>
     run('organize', async () => {
       const result = await call<ReclassifyReport>('reclassify_uncategorized_explainers');
@@ -141,6 +151,7 @@ export function SyllabusModal(props: { onClose: () => void; onLibraryChanged?: (
                       <span>
                         {item.isBuiltin ? `${t('syllabus.builtIn')} · ` : ''}
                         {counts(item.subjectCount, item.topicCount)}
+                        {item.targetDate ? ` · ${targetDateIso(item.targetDate)}` : ''}
                       </span>
                     </button>
                     {!item.isBuiltin && (
@@ -165,6 +176,27 @@ export function SyllabusModal(props: { onClose: () => void; onLibraryChanged?: (
             {active && (
               <section aria-label={t('syllabus.subjectsOf', { name: active.name })}>
                 <h3>{active.name}</h3>
+                <label class="field syllabus-target-date">
+                  <span>{t('syllabus.targetDate')}</span>
+                  <div class="syllabus-date-row">
+                    <input
+                      type="date"
+                      value={targetDateIso(active.targetDate)}
+                      disabled={busy !== null}
+                      onChange={(e) => void setTargetDate(active.id, e.currentTarget.value)}
+                    />
+                    {active.targetDate != null && (
+                      <button
+                        type="button"
+                        class="button ghost small"
+                        disabled={busy !== null}
+                        onClick={() => void setTargetDate(active.id, '')}
+                      >
+                        {t('syllabus.targetDateClear')}
+                      </button>
+                    )}
+                  </div>
+                </label>
                 <div class="syllabus-subjects">
                   {active.subjects.map((subject) => (
                     <details key={subject.name}>

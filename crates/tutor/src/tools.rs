@@ -1,6 +1,7 @@
 use std::future::Future;
 use protocol::escape::escape_html;
 use protocol::quiz;
+use protocol::text::{collapse_whitespace, is_unspaced_script, reading_len, sentences, truncate_chars};
 use std::pin::Pin;
 
 use protocol::constants::limits;
@@ -43,6 +44,10 @@ pub struct LibraryOutline {
 pub struct SyllabusOutline {
     pub name: String,
     pub subjects: Vec<SyllabusOutlineSubject>,
+    #[serde(default)]
+    pub target_date: Option<i64>,
+    #[serde(default)]
+    pub days_remaining: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -208,6 +213,9 @@ pub struct LogMasteryRequest {
     /// Wrong beliefs the learner showed, each with the correction that repaired it. Persisted by the host.
     #[serde(default)]
     pub misconceptions: Vec<MisconceptionNote>,
+    /// Open misconception IDs or concept names the learner just repaired.
+    #[serde(default)]
+    pub resolved_misconceptions: Vec<String>,
 }
 
 /// One wrong belief the tutor saw, as `log_mastery` carries it.
@@ -223,6 +231,8 @@ pub struct MisconceptionNote {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActiveMisconception {
+    #[serde(default)]
+    pub id: String,
     pub concept: String,
     pub wrong_belief: String,
     pub correction: String,
@@ -243,6 +253,8 @@ pub struct SaveLearnerProfileRequest {
     pub hates: Option<String>,
     pub risk: Option<String>,
     pub language: Option<String>,
+    #[serde(default)]
+    pub exam_date: Option<String>,
 }
 
 impl SaveLearnerProfileRequest {
@@ -397,6 +409,10 @@ pub struct ExplainerReadResult {
 pub struct LogMasteryResult {
     pub explainer_id: String,
     pub mastery_score: f64,
+    #[serde(default)]
+    pub misconceptions_recorded: usize,
+    #[serde(default)]
+    pub misconceptions_resolved: usize,
 }
 
 /// Numbers from one model call, for the host's diagnostics. Carries no text by construction.
@@ -415,6 +431,14 @@ pub enum TurnFault {
     Stream { http_status: Option<u16> },
     MalformedToolJson,
     MaxTurns,
+}
+
+/// A blocked answer leak counted by the host without storing answer or prompt text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuardBlockEvent {
+    pub answer_source: &'static str,
+    pub attempt_rung: usize,
+    pub explicit_solution_request: bool,
 }
 
 /// Decoupled host boundary allowing `crates/tutor` to operate independently of
@@ -476,6 +500,10 @@ pub trait TutorHost: Send + Sync {
     /// Model-authored explainer HTML was sanitized (and saved, unless `tally.rejected`). Hosts
     /// that keep diagnostics override this; it must not block.
     fn record_sanitizer(&self, _tally: SanitizerTally) {}
+
+    /// An answer-guard check blocked and rewrote a reply before display. Hosts that keep
+    /// diagnostics override this; it must not block and never carries answer text.
+    fn record_guard(&self, _event: GuardBlockEvent) {}
 
     /// The learner's saved profile, injected into every turn's system prompt. Hosts that persist
     /// it override this; the default says "none saved", which the prompt handles.
@@ -841,7 +869,12 @@ pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
                         "type": "array",
                         "items": { "type": "string" }
                     },
-                    "notes": { "type": "string" }
+                    "notes": { "type": "string" },
+                    "resolved_misconceptions": {
+                        "type": "array",
+                        "description": "Open misconception IDs or concept names the learner just repaired accurately.",
+                        "items": { "type": "string" }
+                    }
                 }
             }),
         ),
@@ -961,13 +994,14 @@ pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::function(
             TOOL_SAVE_LEARNER_PROFILE,
-            "Save the learner's profile (who they are, where they live, what they will use answers for, plus optional preferences) so every later answer is personal. Call once after the SETUP questions are answered, and again only when the learner changes a setting.",
+            "Save the learner's profile (who they are, where they live, what they will use answers for, plus optional preferences and active syllabus exam_date) so every later answer is personal. Call once after the SETUP questions are answered, and again when the learner changes a setting or shares an exam target date.",
             json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["who", "location", "use_case"],
                 "properties": {
                     "answer_length": { "type": "string", "description": "Chat answer length, e.g. \"short, 5 lines max\"." },
+                    "exam_date": { "type": "string", "description": "Optional exam target date in YYYY-MM-DD format (or \"\" to clear) for the active syllabus." },
                     "hates": { "type": "string", "description": "What the learner dislikes in answers." },
                     "language": { "type": "string", "description": "Language to answer in." },
                     "level": { "type": "string", "description": "e.g. beginner, intermediate, advanced." },
@@ -1877,21 +1911,63 @@ pub fn parse_create_flashcards_args(args: &Value, locale: Locale) -> Result<Crea
     })
 }
 
-/// Parse a `save_learner_profile` payload. The three SETUP answers are required.
+fn validate_exam_date(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let parts: Vec<&str> = trimmed.split('-').collect();
+    if parts.len() != 3 || parts[0].len() != 4 || parts[1].len() != 2 || parts[2].len() != 2 {
+        return Err("field 'exam_date' must be YYYY-MM-DD or \"\" to clear".to_string());
+    }
+    let y: i32 = parts[0].parse().map_err(|_| "invalid year in 'exam_date'".to_string())?;
+    let m: u32 = parts[1].parse().map_err(|_| "invalid month in 'exam_date'".to_string())?;
+    let d: u32 = parts[2].parse().map_err(|_| "invalid day in 'exam_date'".to_string())?;
+    let leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+    let max_d = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if leap { 29 } else { 28 },
+        _ => 0,
+    };
+    if !(1970..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=max_d).contains(&d) {
+        return Err(format!("invalid calendar date '{trimmed}' for 'exam_date'"));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Parse a `save_learner_profile` payload. The three SETUP answers are required unless only
+/// `exam_date` is being updated on an existing profile.
 pub fn parse_save_learner_profile_args(args: &Value) -> Result<SaveLearnerProfileRequest, String> {
     const MAX: usize = 200;
+    let exam_date = match args.get("exam_date").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => {
+            let s = v.as_str().ok_or_else(|| "field 'exam_date' must be a string".to_string())?;
+            Some(validate_exam_date(s)?)
+        }
+    };
+    let setup_omitted = ["who", "location", "use_case"]
+        .iter()
+        .all(|k| args.get(k).is_none_or(Value::is_null));
     let required = |key: &str| required_str(args, key, MAX).map(Some);
     let optional = |key: &str| Ok::<_, String>(optional_trimmed(args, key).map(|s| truncate_chars(&s, MAX)));
+    let (who, location, use_case) = if exam_date.is_some() && setup_omitted {
+        (None, None, None)
+    } else {
+        (required("who")?, required("location")?, required("use_case")?)
+    };
     Ok(SaveLearnerProfileRequest {
-        who: required("who")?,
-        location: required("location")?,
-        use_case: required("use_case")?,
+        who,
+        location,
+        use_case,
         level: optional("level")?,
         answer_length: optional("answer_length")?,
         sources: optional("sources")?,
         hates: optional("hates")?,
         risk: optional("risk")?,
         language: optional("language")?,
+        exam_date,
     })
 }
 
@@ -2289,12 +2365,28 @@ pub fn parse_log_mastery_args(args: &Value) -> Result<LogMasteryRequest, String>
         })
         .unwrap_or_default();
 
+    let resolved_misconceptions = args
+        .get("resolved_misconceptions")
+        .or_else(|| args.get("resolvedMisconceptions"))
+        .or_else(|| args.get("resolved_concepts"))
+        .or_else(|| args.get("resolvedConcepts"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .take(20)
+                .collect()
+        })
+        .unwrap_or_default();
+
     Ok(LogMasteryRequest {
         explainer_id,
         mastery_score: normalize_mastery_score(score),
         notes: optional_trimmed(args, "notes"),
         missed_concepts,
         misconceptions,
+        resolved_misconceptions,
     })
 }
 
@@ -2442,8 +2534,322 @@ fn normalize_slug(provided: Option<&str>, fallback_title: &str) -> String {
     slugify(fallback_title)
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    s.chars().take(max_chars).collect()
+const PASSAGE_CARD_LIMIT: usize = 8;
+const PASSAGE_FRONT_MAX: usize = 200;
+const PASSAGE_BACK_MAX: usize = 400;
+const PASSAGE_HINT_MAX: usize = 120;
+
+fn strip_truncation_footer(passage: &str) -> &str {
+    match passage.rfind("\n\n[Truncated:") {
+        Some(idx) => &passage[..idx],
+        None => passage,
+    }
+}
+
+fn clean_one_line(raw: &str, max_chars: usize) -> String {
+    let collapsed = collapse_whitespace(raw);
+    if collapsed.chars().count() <= max_chars {
+        return collapsed;
+    }
+    let clipped: String = collapsed.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{}…", clipped.trim_end())
+}
+
+/// Derives a concise flashcard deck title from a selected passage and optional source app name.
+pub fn draft_flashcard_deck_title(passage: &str, source_app: Option<&str>) -> String {
+    let body = strip_truncation_footer(passage);
+    let first_line = body
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let collapsed = collapse_whitespace(first_line);
+    if collapsed.is_empty() {
+        return match source_app.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(app) => format!("{app} Flashcards"),
+            None => "Study Flashcards".to_string(),
+        };
+    }
+    let snippet: String = collapsed.chars().take(48).collect();
+    let topic = if collapsed.chars().count() > 48 {
+        format!("{}…", snippet.trim_end())
+    } else {
+        snippet
+    };
+    truncate_chars(&format!("Cards: {topic}"), limits::TITLE_MAX)
+}
+
+fn split_passage_sentences(paragraph: &str) -> Vec<String> {
+    sentences(paragraph)
+        .into_iter()
+        .map(collapse_whitespace)
+        .filter(|s| reading_len(s) >= 18)
+        .collect()
+}
+
+fn is_generic_pronoun(subject: &str) -> bool {
+    let first = subject
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        first.as_str(),
+        "it" | "this" | "that" | "these" | "those" | "there" | "here" | "they" | "he" | "she" | "we"
+    )
+}
+
+fn extract_definition_card(sentence: &str) -> Option<FlashcardInput> {
+    for sep in [": ", " — ", " - "] {
+        if let Some((term, def)) = sentence.split_once(sep) {
+            let term = term.trim();
+            let def = def.trim();
+            let words = term.split_whitespace().count();
+            if (1..=6).contains(&words) && term.chars().count() >= 2 && def.chars().count() >= 14 {
+                return Some(FlashcardInput {
+                    front: clean_one_line(&format!("What is {term}?"), PASSAGE_FRONT_MAX),
+                    back: clean_one_line(def, PASSAGE_BACK_MAX),
+                    hint: None,
+                });
+            }
+        }
+    }
+    let lower = sentence.to_ascii_lowercase();
+    for (pat, verb) in [
+        (" refers to ", "does"),
+        (" consists of ", "does"),
+        (" is defined as ", "is"),
+        (" means ", "does"),
+        (" are ", "are"),
+        (" is ", "is"),
+    ] {
+        if let Some(pos) = lower.find(pat) {
+            let subject = sentence[..pos].trim();
+            let predicate = sentence[pos + pat.len()..].trim();
+            let words = subject.split_whitespace().count();
+            if (1..=6).contains(&words)
+                && !is_generic_pronoun(subject)
+                && predicate.chars().count() >= 12
+                && !subject.contains(',')
+            {
+                let front = if verb == "are" {
+                    format!("What are {subject}?")
+                } else if verb == "does" {
+                    format!("What does {subject} mean?")
+                } else {
+                    format!("What is {subject}?")
+                };
+                return Some(FlashcardInput {
+                    front: clean_one_line(&front, PASSAGE_FRONT_MAX),
+                    back: clean_one_line(sentence, PASSAGE_BACK_MAX),
+                    hint: None,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn extract_causal_card(sentence: &str) -> Option<FlashcardInput> {
+    let lower = sentence.to_ascii_lowercase();
+    if let Some(pos) = lower.find(" because ") {
+        let effect = sentence[..pos].trim().trim_end_matches(',');
+        let cause = sentence[pos + " because ".len()..].trim();
+        if effect.chars().count() >= 12 && cause.chars().count() >= 10 {
+            return Some(FlashcardInput {
+                front: clean_one_line(&format!("Why is it true that {effect}?"), PASSAGE_FRONT_MAX),
+                back: clean_one_line(sentence, PASSAGE_BACK_MAX),
+                hint: None,
+            });
+        }
+    }
+    for conn in [" leads to ", " causes ", " results in ", " produces "] {
+        if let Some(pos) = lower.find(conn) {
+            let cause = sentence[..pos].trim();
+            let effect = sentence[pos + conn.len()..].trim();
+            if cause.chars().count() >= 6
+                && cause.split_whitespace().count() <= 10
+                && effect.chars().count() >= 8
+            {
+                return Some(FlashcardInput {
+                    front: clean_one_line(&format!("What does {cause} lead to?"), PASSAGE_FRONT_MAX),
+                    back: clean_one_line(sentence, PASSAGE_BACK_MAX),
+                    hint: None,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Gap candidates inside text written without spaces: runs of Han or Katakana (the content words;
+/// Hiragana mostly carries particles) and Latin words such as `ATP`. A long Han run is a whole
+/// clause, so only its opening is gapped.
+fn unspaced_terms(token: &str) -> Vec<(usize, String)> {
+    fn is_content(c: char) -> bool {
+        matches!(c as u32, 0x30A0..=0x30FF | 0x31F0..=0x31FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF)
+    }
+    let mut terms = Vec::new();
+    let mut run = String::new();
+    let mut latin = false;
+    let mut flush = |run: &mut String, latin: bool| {
+        let len = run.chars().count();
+        let han_clause = !latin && len > 6 && run.chars().all(|c| !matches!(c as u32, 0x30A0..=0x30FF));
+        let word = if han_clause { truncate_chars(run, 4) } else { run.clone() };
+        let len = word.chars().count();
+        if len >= if latin { 3 } else { 2 } && len <= 8 {
+            terms.push((len, word));
+        }
+        run.clear();
+    };
+    for c in token.chars() {
+        let is_latin = c.is_ascii_alphanumeric();
+        if (is_content(c) && !latin) || (is_latin && (latin || run.is_empty())) {
+            latin = is_latin;
+            run.push(c);
+        } else {
+            flush(&mut run, latin);
+            latin = is_latin;
+            if is_content(c) || is_latin {
+                run.push(c);
+            }
+        }
+    }
+    flush(&mut run, latin);
+    terms
+}
+
+fn pick_cloze_card(sentence: &str, paragraph_index: usize) -> Option<FlashcardInput> {
+    const STOP: &[&str] = &[
+        "about", "above", "after", "again", "against", "because", "before", "between",
+        "could", "during", "every", "first", "found", "great", "other", "should", "since",
+        "small", "still", "study", "their", "there", "these", "thing", "think", "those",
+        "through", "under", "using", "where", "which", "while", "would",
+    ];
+    let target = sentence
+        .split_whitespace()
+        .flat_map(|raw| {
+            let clean = raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '-');
+            if clean.chars().any(is_unspaced_script) {
+                return unspaced_terms(clean);
+            }
+            let len = clean.chars().count();
+            if len < 5 || STOP.contains(&clean.to_ascii_lowercase().as_str()) {
+                return Vec::new();
+            }
+            let bonus = usize::from(clean.chars().next().is_some_and(char::is_uppercase));
+            vec![(len + bonus * 2, clean.to_string())]
+        })
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, w)| w)?;
+
+    let masked = sentence.replacen(&target, "______", 1);
+    if masked == sentence {
+        return None;
+    }
+    Some(FlashcardInput {
+        front: clean_one_line(&format!("Complete the key concept: {masked}"), PASSAGE_FRONT_MAX),
+        back: clean_one_line(&format!("{target} — {sentence}"), PASSAGE_BACK_MAX),
+        hint: Some(clean_one_line(
+            &format!("Paragraph {} key term", paragraph_index + 1),
+            PASSAGE_HINT_MAX,
+        )),
+    })
+}
+
+fn push_passage_card(
+    cards: &mut Vec<FlashcardInput>,
+    seen_fronts: &mut Vec<String>,
+    source_hint: Option<&str>,
+    mut card: FlashcardInput,
+) -> bool {
+    if cards.len() >= PASSAGE_CARD_LIMIT {
+        return false;
+    }
+    let key = card.front.to_ascii_lowercase();
+    if seen_fronts.iter().any(|k| k == &key) {
+        return false;
+    }
+    if card.hint.is_none() {
+        card.hint = source_hint.map(str::to_string);
+    }
+    seen_fronts.push(key);
+    cards.push(card);
+    true
+}
+
+/// Builds a deterministic, zero-network flashcard draft from a selected passage.
+pub fn draft_flashcards_from_passage(passage: &str, source_app: Option<&str>) -> Vec<FlashcardInput> {
+    let body = strip_truncation_footer(passage).trim();
+    if body.is_empty() {
+        return Vec::new();
+    }
+
+    let source_hint = source_app
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|app| clean_one_line(&format!("From {app}"), PASSAGE_HINT_MAX));
+
+    let paragraphs: Vec<&str> = body
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    let paragraphs = if paragraphs.is_empty() {
+        vec![body]
+    } else {
+        paragraphs
+    };
+
+    let mut cards: Vec<FlashcardInput> = Vec::new();
+    let mut seen_fronts: Vec<String> = Vec::new();
+
+    for (p_idx, para) in paragraphs.iter().enumerate() {
+        let sentences = split_passage_sentences(para);
+        let mut added_from_para = 0usize;
+        for sentence in &sentences {
+            if cards.len() >= PASSAGE_CARD_LIMIT || added_from_para >= 3 {
+                break;
+            }
+            if let Some(card) = extract_definition_card(sentence)
+                .or_else(|| extract_causal_card(sentence))
+            {
+                if push_passage_card(&mut cards, &mut seen_fronts, source_hint.as_deref(), card) {
+                    added_from_para += 1;
+                }
+            }
+        }
+        if added_from_para == 0 {
+            for sentence in &sentences {
+                if let Some(card) = pick_cloze_card(sentence, p_idx) {
+                    if push_passage_card(&mut cards, &mut seen_fronts, source_hint.as_deref(), card) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if cards.is_empty() {
+        push_passage_card(
+            &mut cards,
+            &mut seen_fronts,
+            source_hint.as_deref(),
+            FlashcardInput {
+                front: clean_one_line(
+                    &match source_app.map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(app) => format!("Key takeaway from {app} selection"),
+                        None => "Key takeaway from selected passage".to_string(),
+                    },
+                    PASSAGE_FRONT_MAX,
+                ),
+                back: clean_one_line(body, PASSAGE_BACK_MAX),
+                hint: None,
+            },
+        );
+    }
+
+    cards
 }
 
 #[cfg(test)]
@@ -2601,11 +3007,13 @@ mod tests {
             "misconceptions": [
                 {"concept": "Heat", "wrong_belief": "cold flows in", "correction": "heat flows out"},
                 {"concept": "", "wrong_belief": "x", "correction": "y"}
-            ]
+            ],
+            "resolved_misconceptions": ["m-1", "Momentum"]
         }))
         .unwrap();
         assert_eq!(req.misconceptions.len(), 1, "an entry missing a field is dropped");
         assert_eq!(req.misconceptions[0].wrong_belief, "cold flows in");
+        assert_eq!(req.resolved_misconceptions, vec!["m-1", "Momentum"]);
 
         let att = crate::media::ProcessedAttachment {
             filename: "notes.pdf".into(),
@@ -2630,6 +3038,9 @@ mod tests {
     #[test]
     fn save_learner_profile_requires_the_setup_answers_and_layers_over_defaults() {
         assert!(parse_save_learner_profile_args(&json!({ "who": "nurse" })).is_err());
+        assert!(parse_save_learner_profile_args(&json!({ "exam_date": "next week" })).is_err());
+        let date_only = parse_save_learner_profile_args(&json!({ "exam_date": "2026-12-26" })).unwrap();
+        assert_eq!(date_only.exam_date.as_deref(), Some("2026-12-26"));
         let req = parse_save_learner_profile_args(
             &json!({ "who": "nurse", "location": "Dallas", "use_case": "boards", "level": "advanced" }),
         )
@@ -3020,5 +3431,55 @@ mod tests {
 
         let (req, _) = parse_create_explainer_args(&parsed).expect("repaired game explainer must validate");
         assert_eq!(req.kind, ExplainerKind::Lesson);
+    }
+
+    #[test]
+    fn passage_flashcard_drafter_extracts_cards_from_three_paragraphs_offline() {
+        let passage = "Chloroplasts are organelles that conduct photosynthesis in plant cells.\n\n\
+            Light-dependent reactions capture solar energy because chlorophyll absorbs red and blue wavelengths.\n\n\
+            The Calvin cycle fixes carbon dioxide into three-carbon sugars inside the stroma.\n\n\
+            [Truncated: kept 32000 of 40000 characters (8000 omitted)]";
+
+        let cards = draft_flashcards_from_passage(passage, Some("Preview"));
+        assert!(cards.len() >= 3 && cards.len() <= PASSAGE_CARD_LIMIT, "cards={cards:?}");
+        assert!(cards.iter().any(|c| c.front.contains("Chloroplasts")));
+        assert!(!cards.iter().any(|c| c.front.contains("Truncated") || c.back.contains("Truncated")));
+        assert_eq!(cards[0].hint.as_deref(), Some("From Preview"));
+
+        let title = draft_flashcard_deck_title(passage, Some("Preview"));
+        assert!(title.starts_with("Cards: Chloroplasts"));
+    }
+
+    #[test]
+    fn passage_flashcards_come_from_real_sentences_in_japanese_arabic_and_hindi() {
+        let passages = [
+            (
+                "ja",
+                "光合成は植物が光エネルギーを使って二酸化炭素と水から糖を作る反応です。この反応は葉緑体で行われます。\n\n\
+                 細胞膜はリン脂質の二重層でできています。膜には物質の出入りを調節する働きがあります。\n\n\
+                 ミトコンドリアは細胞の中でエネルギーを作り出す器官です。呼吸によってATPが生成されます。",
+            ),
+            (
+                "ar",
+                "تحول النباتات الطاقة الضوئية إلى طاقة كيميائية داخل البلاستيدات الخضراء. تحدث هذه العملية في الأوراق.\n\n\
+                 يتكون الغشاء الخلوي من طبقة مزدوجة من الدهون الفوسفورية. ينظم الغشاء دخول المواد وخروجها.\n\n\
+                 تنتج الميتوكوندريا الطاقة اللازمة لنشاط الخلية. يتم تخزين هذه الطاقة في جزيئات خاصة.",
+            ),
+            (
+                "hi",
+                "पौधे प्रकाश ऊर्जा को रासायनिक ऊर्जा में बदलते हैं। यह प्रक्रिया पत्तियों के हरित लवक में होती है।\n\n\
+                 कोशिका झिल्ली वसा की दोहरी परत से बनी होती है। यह झिल्ली पदार्थों के आने जाने को नियंत्रित करती है।\n\n\
+                 माइटोकॉन्ड्रिया कोशिका के लिए ऊर्जा उत्पन्न करता है। यह ऊर्जा विशेष अणुओं में संचित होती है।",
+            ),
+        ];
+        for (code, passage) in passages {
+            let cards = draft_flashcards_from_passage(passage, None);
+            assert!(cards.len() >= 3, "{code}: {cards:?}");
+            for card in &cards {
+                let context = card.front.replace("______", "");
+                assert!(card.front.contains("______"), "{code}: {card:?}");
+                assert!(context.chars().count() > 40, "{code}: the cloze kept no sentence around the gap: {card:?}");
+            }
+        }
     }
 }

@@ -626,8 +626,8 @@ async fn full_command_dispatcher_and_tutor_round_trip() {
     let due_before = dispatch_command(&state, "list_due_flashcards", json!({}))
         .await
         .expect("list_due_flashcards");
-    // Two Fourier cards plus the 12 bundled starter cards every new learner begins with.
-    assert_eq!(due_before.as_array().unwrap().len(), 2 + 12);
+    // Two Fourier cards plus the 24 bundled starter cards every new learner begins with.
+    assert_eq!(due_before.as_array().unwrap().len(), 2 + 24);
     let card_id = due_before
         .as_array()
         .unwrap()
@@ -656,7 +656,7 @@ async fn full_command_dispatcher_and_tutor_round_trip() {
     let due_after = dispatch_command(&state, "list_due_flashcards", json!({}))
         .await
         .expect("list_due_flashcards after rating");
-    assert_eq!(due_after.as_array().unwrap().len(), 1 + 12);
+    assert_eq!(due_after.as_array().unwrap().len(), 1 + 24);
 
     let step_res = dispatch_command(
         &state,
@@ -1207,11 +1207,12 @@ async fn learner_profile_ipc_merges_persists_and_is_shared_with_the_tutor_host()
         .await
         .unwrap_err();
 
-    // A save from the tutor's tool lands in the same row the editor reads.
+    // A save from the tutor's tool lands in the same row the editor reads, and exam_date sets the active syllabus target.
     let host = AppTutorHost::new(Arc::clone(&state));
     let from_tool = host
         .save_learner_profile(SaveLearnerProfileRequest {
             language: Some("Español".to_string()),
+            exam_date: Some("2026-12-26".to_string()),
             ..Default::default()
         })
         .await
@@ -1220,6 +1221,13 @@ async fn learner_profile_ipc_merges_persists_and_is_shared_with_the_tutor_host()
     assert_eq!(from_tool.language, "es");
     assert_eq!(state.showings.locale().code, "es");
     assert_eq!(from_tool.who, "nursing student, Dallas", "the tool layers over the editor's brackets");
+    let readiness = dispatch_command(&state, "get_exam_readiness", json!({})).await.unwrap();
+    assert!(readiness["targetDate"].as_i64().is_some());
+    let outline = host.list_library_outline().await.unwrap();
+    assert!(outline.syllabus.as_ref().and_then(|s| s.target_date).is_some());
+    dispatch_command(&state, "syllabus_set_target_date", json!({ "targetDate": null })).await.unwrap();
+    assert!(dispatch_command(&state, "get_exam_readiness", json!({})).await.unwrap().is_null());
+    assert_eq!(dispatch_command(&state, "pre_exam_sprint", json!({})).await.unwrap(), json!([]));
     let seen_by_tutor = host.get_learner_profile().await.unwrap().unwrap();
     assert_eq!(seen_by_tutor, from_tool);
     let reread = dispatch_command(&state, "get_learner_profile", json!({})).await.unwrap();
@@ -1573,7 +1581,7 @@ async fn learners_are_fully_partitioned_and_switching_back_finds_everything_inta
     assert_eq!(announced.name, "Leo");
 
     assert_eq!(count(&state, "list_conversations").await, 0);
-    assert_eq!(count(&state, "list_explainers").await, 3, "a new learner starts with the bundled starters");
+    assert_eq!(count(&state, "list_explainers").await, 6, "a new learner starts with the bundled starters");
     assert_eq!(call(&state, "get_settings", json!({})).await["theme"], "light");
     assert_eq!(call(&state, "get_settings", json!({})).await["skin"], "classic");
     assert_eq!(state.showings.locale().code, "en", "the language is the learner's own");
@@ -1583,14 +1591,14 @@ async fn learners_are_fully_partitioned_and_switching_back_finds_everything_inta
         .await
         .unwrap_err();
     write_explainer(&state, "Volcanoes", "volcanoes").await;
-    assert_eq!(count(&state, "list_explainers").await, 4);
+    assert_eq!(count(&state, "list_explainers").await, 7);
 
     call(&state, "profiles_switch", json!({ "id": maya_id })).await;
     let convs = call(&state, "list_conversations", json!({})).await;
     assert_eq!(convs.as_array().unwrap().len(), 1);
     assert_eq!(convs[0]["title"], "Maya's fractions");
     let explainers = call(&state, "list_explainers", json!({})).await;
-    assert_eq!(explainers.as_array().unwrap().len(), 4);
+    assert_eq!(explainers.as_array().unwrap().len(), 7);
     assert!(explainers.as_array().unwrap().iter().any(|e| e["slug"] == "fractions"));
     assert!(!explainers.as_array().unwrap().iter().any(|e| e["slug"] == "volcanoes"), "Leo's lesson stays Leo's");
     assert_eq!(call(&state, "get_settings", json!({})).await["theme"], "dark");
@@ -1620,7 +1628,7 @@ async fn learners_are_fully_partitioned_and_switching_back_finds_everything_inta
     let listed = call(&state, "profiles_list", json!({})).await;
     assert_eq!(listed["activeProfileId"], maya_id.as_str());
     assert_eq!(state.showings.locale().code, "ar");
-    assert_eq!(count(&state, "list_explainers").await, 4);
+    assert_eq!(count(&state, "list_explainers").await, 7);
     state.shutdown().await;
 }
 
@@ -1705,7 +1713,7 @@ async fn the_last_learner_cannot_be_deleted_and_deleting_the_active_one_switches
     assert_eq!(after["activeProfileId"], "default");
     assert_eq!(after["profiles"].as_array().unwrap().len(), 1);
     assert!(!leo_dir.exists(), "a deleted learner's files are gone");
-    assert_eq!(count(&state, "list_explainers").await, 3);
+    assert_eq!(count(&state, "list_explainers").await, 6);
     state.shutdown().await;
 }
 
@@ -3465,4 +3473,326 @@ async fn send_recovers_dropped_vision_cache_off_the_runtime_and_writes_it_back()
     let first = serde_json::to_string(&recorded_reqs.lock().unwrap()[0]).unwrap();
     assert!(first.contains("data:image/jpeg;base64,"));
     assert!(state.attachment_gates.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn text_only_endpoint_and_persisted_vision_sidecar_skip_blob_reprocessing() {
+    let dir = TestDir::new("vision-sidecar-textonly");
+    let (mock_url, recorded_reqs) = spawn_mock_omlx_serving("sidecar-test-model").await;
+    let state = init_state(&dir, Some(mock_url.clone())).await;
+    dispatch_command(
+        &state,
+        "update_settings",
+        json!({ "onboardingCompleted": true, "activeModel": "sidecar-test-model" }),
+    )
+    .await
+    .unwrap();
+    let conv = dispatch_command(&state, "create_conversation", json!({}))
+        .await
+        .unwrap();
+    let conv_id = conv["id"].as_str().unwrap().to_string();
+
+    let photo_bytes = include_bytes!("../../crates/tutor/tests/fixtures/two_lines.png");
+    let png_att = dispatch_command(
+        &state,
+        "upload_attachment",
+        json!({
+            "conversationId": conv_id,
+            "filename": "notes_photo.png",
+            "mimeType": "image/png",
+            "dataBase64": base64::engine::general_purpose::STANDARD.encode(photo_bytes),
+        }),
+    )
+    .await
+    .unwrap();
+    let png_id = png_att["id"].as_str().unwrap().to_string();
+    let png_storage = png_att["storagePath"].as_str().unwrap().to_string();
+    #[cfg(target_os = "macos")]
+    assert!(
+        png_att["extractedText"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Photosynthesis"),
+        "expected OCR extracted text on photo, got: {png_att}"
+    );
+
+    let pdf_bytes = make_minimal_pdf("Didactum offline study notes with enough native text to skip OCR");
+    let pdf_att = dispatch_command(
+        &state,
+        "upload_attachment",
+        json!({
+            "conversationId": conv_id,
+            "filename": "notes.pdf",
+            "mimeType": "application/pdf",
+            "dataBase64": base64::engine::general_purpose::STANDARD.encode(&pdf_bytes),
+        }),
+    )
+    .await
+    .unwrap();
+    let pdf_id = pdf_att["id"].as_str().unwrap().to_string();
+    let pdf_storage = pdf_att["storagePath"].as_str().unwrap().to_string();
+
+    // Remove the raw attachment files so only the persisted `.didactum-vision-uris.json`
+    // sidecar remains; clearing RAM cache must still recover the PNG data URI for a VLM.
+    let blobs_root = state.blobs().root().to_path_buf();
+    std::fs::remove_file(blobs_root.join(&png_storage)).expect("remove raw png");
+    std::fs::remove_file(blobs_root.join(&pdf_storage)).expect("remove raw pdf");
+    state.vision_cache.lock().unwrap().clear();
+
+    let mut events_rx = state.event_tx.subscribe();
+    dispatch_command(
+        &state,
+        "send_chat_message",
+        json!({ "conversationId": conv_id, "content": "Explain", "attachmentIds": [png_id, pdf_id] }),
+    )
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(10), async {
+        loop {
+            match events_rx.recv().await.unwrap() {
+                AppEvent::TutorEvent(TutorStreamEvent::Done { .. }) => break,
+                AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }) => {
+                    panic!("unexpected tutor error: {message}")
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for VLM turn");
+
+    let req0 = serde_json::to_string(&recorded_reqs.lock().unwrap()[0]).unwrap();
+    assert!(req0.contains("data:image/jpeg;base64,"), "expected sidecar JPEG URI: {req0}");
+    assert!(req0.contains("Didactum offline study notes"));
+
+    // Mark endpoint text-only, clear both RAM cache and sidecar, and verify the turn skips
+    // Vision/ImageIO regeneration and still sends stored extracted text.
+    let png_dir = blobs_root.join(&png_storage).parent().unwrap().to_path_buf();
+    let _ = std::fs::remove_file(png_dir.join(".didactum-vision-uris.json"));
+    state.vision_cache.lock().unwrap().clear();
+    recorded_reqs.lock().unwrap().clear();
+    tutor::mark_text_only_endpoint(&mock_url, "sidecar-test-model");
+
+    dispatch_command(
+        &state,
+        "send_chat_message",
+        json!({ "conversationId": conv_id, "content": "Summarize", "attachmentIds": [png_id, pdf_id] }),
+    )
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(10), async {
+        loop {
+            match events_rx.recv().await.unwrap() {
+                AppEvent::TutorEvent(TutorStreamEvent::Done { .. }) => break,
+                AppEvent::TutorEvent(TutorStreamEvent::Error { message, .. }) => {
+                    panic!("unexpected tutor error: {message}")
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for text-only turn");
+
+    let req1 = serde_json::to_string(&recorded_reqs.lock().unwrap()[0]).unwrap();
+    assert!(!req1.contains("image_url"));
+    assert!(req1.contains("Didactum offline study notes"));
+    #[cfg(target_os = "macos")]
+    assert!(req1.contains("Photosynthesis"));
+    tutor::clear_text_only_endpoints();
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn recently_deleted_restores_lessons_chats_and_blobs_until_30_day_purge() {
+    use db::{CreateExplainerInput, NewFlashcard, RETENTION_SECS};
+    use didactum_desktop_lib::dock::{self, Dock};
+    use protocol::types::FlashcardRating;
+
+    let dir = TestDir::new("recently_deleted");
+    let state = Arc::new(
+        AppState::init(AppStateConfig {
+            data_dir: dir.path().to_path_buf(),
+            extra_app_origins: Vec::new(),
+            external_omlx_url: Some("http://127.0.0.1:9".to_string()),
+            external_omlx_api_key: None,
+            omlx_binary_override: None,
+        })
+        .await
+        .expect("init AppState"),
+    );
+
+    let html = "<!doctype html><html><body><h1>Wave Interference</h1></body></html>";
+    let detail = state
+        .persist_new_lesson(
+            &state.db(),
+            &state.blobs(),
+            CreateExplainerInput {
+                title: "Wave Interference".to_string(),
+                subject: Some("Physics".to_string()),
+                html_body: html.to_string(),
+                ..Default::default()
+            },
+            "lesson page",
+        )
+        .expect("create lesson");
+    let eid = detail.summary.id.clone();
+
+    let cards: Vec<NewFlashcard> = (0..12)
+        .map(|i| NewFlashcard {
+            front: format!("Q{i}"),
+            back: format!("A{i}"),
+            hint: None,
+        })
+        .collect();
+    let created_cards = state.db().add_flashcards(&eid, cards).expect("add 12 cards");
+    let rated = state
+        .db()
+        .rate_flashcard(&created_cards[0].id, FlashcardRating::Good)
+        .expect("rate card");
+    state
+        .db()
+        .record_quiz_attempt(&eid, 4, 5, vec!["phase".to_string()])
+        .expect("attempt 1");
+    state
+        .db()
+        .record_quiz_attempt(&eid, 5, 5, Vec::new())
+        .expect("attempt 2");
+
+    // Conversation with attachment.
+    let conv = dispatch_command(
+        &state,
+        "create_conversation",
+        json!({ "title": "Physics Chat", "activeExplainerId": eid }),
+    )
+    .await
+    .expect("create_conversation");
+    let conv_id = conv["id"].as_str().unwrap().to_string();
+    let att_bytes = b"lecture-notes-bytes";
+    let att = dispatch_command(
+        &state,
+        "upload_attachment",
+        json!({
+            "conversationId": conv_id,
+            "filename": "notes.txt",
+            "mimeType": "text/plain",
+            "dataBase64": base64::engine::general_purpose::STANDARD.encode(att_bytes),
+        }),
+    )
+    .await
+    .expect("upload_attachment");
+    let att_blob_id = att["storagePath"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("attachments/")
+        .unwrap()
+        .split_once('/')
+        .unwrap()
+        .0
+        .to_string();
+
+    // Soft-delete both via Tauri commands.
+    let del_exp = dispatch_command(&state, "delete_explainer", json!({ "explainerId": eid }))
+        .await
+        .expect("delete_explainer");
+    assert_eq!(del_exp["ok"], true);
+    let del_conv = dispatch_command(&state, "delete_conversation", json!({ "id": conv_id }))
+        .await
+        .expect("delete_conversation");
+    assert_eq!(del_conv["ok"], true);
+
+    assert!(state.blobs().read_explainer_file(&eid, 1, "index.html").is_err());
+    assert!(state.blobs().read_attachment(&att_blob_id, "notes.txt").is_err());
+    assert!(dispatch_command(&state, "get_explainer", json!({ "idOrSlug": eid })).await.is_err());
+    assert!(dispatch_command(&state, "list_conversations", json!({}))
+        .await
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    let trash = dispatch_command(&state, "list_recently_deleted", json!({}))
+        .await
+        .expect("list_recently_deleted");
+    assert_eq!(trash.as_array().unwrap().len(), 2);
+
+    // Background tick right now (under 30 days) must leave both items untouched.
+    let dock = Dock::new(Box::new(|_| {}));
+    let _ = dock.tick(&state);
+    assert_eq!(
+        dispatch_command(&state, "list_recently_deleted", json!({}))
+            .await
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Restore both via commands: all 12 cards keep due_at, 2 attempts remain, blobs byte-identical.
+    let restored_exp = dispatch_command(&state, "restore_explainer", json!({ "explainerId": eid }))
+        .await
+        .expect("restore_explainer");
+    let cards_after = restored_exp["flashcards"].as_array().unwrap();
+    assert_eq!(cards_after.len(), 12);
+    let restored_rated = cards_after
+        .iter()
+        .find(|c| c["id"].as_str() == Some(created_cards[0].id.as_str()))
+        .expect("rated card restored");
+    assert_eq!(restored_rated["dueAt"].as_i64(), Some(rated.due_at));
+    assert_eq!(restored_exp["recentQuizzes"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        state
+            .blobs()
+            .read_explainer_file(&eid, 1, "index.html")
+            .unwrap()
+            .bytes,
+        html.as_bytes()
+    );
+
+    let restored_conv = dispatch_command(&state, "restore_conversation", json!({ "id": conv_id }))
+        .await
+        .expect("restore_conversation");
+    assert_eq!(restored_conv["id"], conv_id);
+    assert_eq!(
+        state.blobs().read_attachment(&att_blob_id, "notes.txt").unwrap().bytes,
+        att_bytes
+    );
+
+    // Delete again and verify 30-day purge boundary removes DB rows + trashed blobs.
+    dispatch_command(&state, "delete_explainer", json!({ "explainerId": eid }))
+        .await
+        .unwrap();
+    dispatch_command(&state, "delete_conversation", json!({ "id": conv_id }))
+        .await
+        .unwrap();
+
+    let deleted_at = state
+        .db()
+        .list_recently_deleted()
+        .unwrap()
+        .iter()
+        .map(|i| i.deleted_at)
+        .max()
+        .unwrap();
+
+    let under = state
+        .purge_expired_deleted_at(deleted_at + RETENTION_SECS - 1)
+        .expect("under 30d");
+    assert!(under.explainer_ids.is_empty());
+    assert!(under.conversation_ids.is_empty());
+
+    let expired = state
+        .purge_expired_deleted_at(deleted_at + RETENTION_SECS)
+        .expect("at 30d");
+    assert_eq!(expired.explainer_ids, vec![eid.clone()]);
+    assert_eq!(expired.conversation_ids, vec![conv_id.clone()]);
+    assert_eq!(expired.attachment_ids, vec![att_blob_id.clone()]);
+    assert!(state.db().list_recently_deleted().unwrap().is_empty());
+    let blobs_root = state.blobs().root().to_path_buf();
+    assert!(!blobs_root.join("trash/explainers").join(&eid).exists());
+    assert!(!blobs_root.join("trash/attachments").join(&att_blob_id).exists());
+    let _ = dock::badge_label(0);
+
+    state.shutdown().await;
 }

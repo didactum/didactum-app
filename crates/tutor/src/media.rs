@@ -1,23 +1,26 @@
 use base64::Engine as _;
 use protocol::constants::files::{self, FileKind};
 use protocol::constants::limits;
+use protocol::text::truncate_utf8;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::docx::extract_docx_text;
 use crate::error::TutorError;
+use crate::pptx::{extract_pptx_deck, format_pptx_text, format_slide_page};
 
 pub const DEFAULT_IMAGE_MAX_DIM: u32 = 2048;
 pub const DEFAULT_PDF_MAX_PAGES: u32 = 40;
 pub const DEFAULT_PDF_MAX_OCR_PAGES: u32 = 6;
 pub const MAX_EXTRACTED_TEXT_BYTES: usize = 64 * 1024;
-pub use protocol::constants::files::DOCX_MIME;
+pub use protocol::constants::files::{DOCX_MIME, PPTX_MIME};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttachmentKind {
     Image,
     Pdf,
+    Pptx,
     Text,
 }
 
@@ -618,6 +621,7 @@ pub fn is_valid_image_data_uri(uri: &str) -> bool {
 /// Normalize an image (HEIC/HEIF/PNG/TIFF/WebP/JPEG) to an EXIF-oriented RGB JPEG
 /// bounded to `max_dim` pixels on the longer side.
 pub fn normalize_image_to_jpeg(bytes: &[u8], max_dim: u32) -> Result<Vec<u8>, TutorError> {
+    IMAGE_NORMALIZATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(target_os = "macos")]
     {
         macos_ffi::normalize_image_to_jpeg(bytes, max_dim)
@@ -649,6 +653,7 @@ pub fn speech_recognition_available() -> bool {
 
 /// Read the text in a photo (a printed syllabus, a whiteboard) with on-device Vision OCR.
 pub fn ocr_image_text(bytes: &[u8]) -> Result<String, TutorError> {
+    IMAGE_OCR_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(target_os = "macos")]
     {
         macos_ffi::ocr_image_text(bytes)
@@ -816,6 +821,22 @@ pub fn dictation_poll() -> DictationSnapshot {
     }
 }
 
+/// Controls which outputs [`process_attachment_with_options`] computes during recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttachmentProcessOptions {
+    pub extract_text: bool,
+    pub render_images: bool,
+}
+
+impl Default for AttachmentProcessOptions {
+    fn default() -> Self {
+        Self {
+            extract_text: true,
+            render_images: true,
+        }
+    }
+}
+
 /// Process a user-uploaded attachment (image, PDF, or text/markdown/code/CSV/JSON)
 /// into normalized media and extracted text ready for Inkling multimodal prompts.
 pub fn process_attachment(
@@ -823,11 +844,34 @@ pub fn process_attachment(
     mime_type: &str,
     bytes: &[u8],
 ) -> Result<ProcessedAttachment, TutorError> {
-    process_attachment_pages(filename, mime_type, bytes).map(|(processed, _)| processed)
+    process_attachment_with_options(
+        filename,
+        mime_type,
+        bytes,
+        AttachmentProcessOptions::default(),
+    )
+}
+
+/// [`process_attachment`] with explicit control over OCR/text extraction and image data-URI
+/// rendering so recovery skips redundant Vision/ImageIO passes when one half is already known
+/// or unused by the active model.
+pub fn process_attachment_with_options(
+    filename: &str,
+    mime_type: &str,
+    bytes: &[u8],
+    options: AttachmentProcessOptions,
+) -> Result<ProcessedAttachment, TutorError> {
+    let mut pages = Vec::new();
+    process_attachment_into(filename, mime_type, bytes, options, &mut pages)
 }
 
 /// How many times a PDF has been parsed in this process.
 pub static PDF_EXTRACTIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// How many times on-device Vision OCR ran on an image in this process.
+pub static IMAGE_OCR_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// How many times ImageIO image normalization ran in this process.
+pub static IMAGE_NORMALIZATIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// [`process_attachment`], plus the text of each page when the file is a PDF read in full
 /// (empty otherwise), so the document viewer never parses the same file again.
@@ -837,7 +881,13 @@ pub fn process_attachment_pages(
     bytes: &[u8],
 ) -> Result<(ProcessedAttachment, Vec<String>), TutorError> {
     let mut pages = Vec::new();
-    let processed = process_attachment_into(filename, mime_type, bytes, &mut pages)?;
+    let processed = process_attachment_into(
+        filename,
+        mime_type,
+        bytes,
+        AttachmentProcessOptions::default(),
+        &mut pages,
+    )?;
     Ok((processed, pages))
 }
 
@@ -845,6 +895,7 @@ fn process_attachment_into(
     filename: &str,
     mime_type: &str,
     bytes: &[u8],
+    options: AttachmentProcessOptions,
     pages_out: &mut Vec<String>,
 ) -> Result<ProcessedAttachment, TutorError> {
     if bytes.is_empty() {
@@ -879,6 +930,20 @@ fn process_attachment_into(
 
     match kind {
         AttachmentKind::Image => {
+            if !options.extract_text && !options.render_images {
+                return Ok(ProcessedAttachment {
+                    filename: filename.to_string(),
+                    mime_type: mime_type.to_string(),
+                    kind: AttachmentKind::Image,
+                    sha256,
+                    byte_size: bytes.len(),
+                    extracted_text: None,
+                    page_count: None,
+                    image_data_uris: Vec::new(),
+                    normalized_bytes: None,
+                });
+            }
+
             #[cfg(target_os = "macos")]
             let (out_mime, normalized) = (
                 "image/jpeg".to_string(),
@@ -903,22 +968,30 @@ fn process_attachment_into(
                 (mime, bytes.to_vec())
             };
 
-            let data_uri = data_uri(&out_mime, &normalized);
-            let image_data_uris = if is_valid_image_data_uri(&data_uri) {
-                vec![data_uri]
+            let image_data_uris = if options.render_images {
+                let uri = data_uri(&out_mime, &normalized);
+                if is_valid_image_data_uri(&uri) {
+                    vec![uri]
+                } else {
+                    Vec::new()
+                }
             } else {
                 Vec::new()
             };
 
             #[cfg(target_os = "macos")]
-            let extracted_text = ocr_image_text(&normalized).ok().and_then(|raw| {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(truncate_utf8_with_notice(trimmed, MAX_EXTRACTED_TEXT_BYTES))
-                }
-            });
+            let extracted_text = if options.extract_text {
+                ocr_image_text(&normalized).ok().and_then(|raw| {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(truncate_utf8_with_notice(trimmed, MAX_EXTRACTED_TEXT_BYTES))
+                    }
+                })
+            } else {
+                None
+            };
             #[cfg(not(target_os = "macos"))]
             let extracted_text = None;
 
@@ -931,15 +1004,29 @@ fn process_attachment_into(
                 extracted_text,
                 page_count: None,
                 image_data_uris,
-                normalized_bytes: Some(normalized),
+                normalized_bytes: options.render_images.then_some(normalized),
             })
         }
         AttachmentKind::Pdf => {
+            if !options.extract_text && !options.render_images {
+                return Ok(ProcessedAttachment {
+                    filename: filename.to_string(),
+                    mime_type: "application/pdf".to_string(),
+                    kind: AttachmentKind::Pdf,
+                    sha256,
+                    byte_size: bytes.len(),
+                    extracted_text: None,
+                    page_count: None,
+                    image_data_uris: Vec::new(),
+                    normalized_bytes: None,
+                });
+            }
+
             let extracted = extract_pdf(bytes, DEFAULT_PDF_MAX_PAGES, DEFAULT_PDF_MAX_OCR_PAGES)?;
             if extracted.page_count > 0 && extracted.page_count <= i64::from(DEFAULT_PDF_MAX_PAGES) {
                 *pages_out = pdf_page_slots(extracted.page_count as usize, &extracted.pages);
             }
-            let text = if extracted.text.trim().is_empty() {
+            let text = if !options.extract_text || extracted.text.trim().is_empty() {
                 None
             } else {
                 Some(truncate_utf8_with_notice(
@@ -947,18 +1034,22 @@ fn process_attachment_into(
                     MAX_EXTRACTED_TEXT_BYTES,
                 ))
             };
-            let image_data_uris = extracted
-                .rendered_pages_b64
-                .into_iter()
-                .filter_map(|b64| {
-                    let trimmed = b64.trim();
-                    if trimmed.is_empty() {
-                        return None;
-                    }
-                    let uri = base64_data_uri("image/jpeg", trimmed);
-                    is_valid_image_data_uri(&uri).then_some(uri)
-                })
-                .collect();
+            let image_data_uris = if options.render_images {
+                extracted
+                    .rendered_pages_b64
+                    .into_iter()
+                    .filter_map(|b64| {
+                        let trimmed = b64.trim();
+                        if trimmed.is_empty() {
+                            return None;
+                        }
+                        let uri = base64_data_uri("image/jpeg", trimmed);
+                        is_valid_image_data_uri(&uri).then_some(uri)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
 
             Ok(ProcessedAttachment {
                 filename: filename.to_string(),
@@ -973,6 +1064,25 @@ fn process_attachment_into(
                     None
                 },
                 image_data_uris,
+                normalized_bytes: None,
+            })
+        }
+        AttachmentKind::Pptx => {
+            let deck = extract_pptx_deck(bytes)?;
+            *pages_out = deck.slides.iter().map(format_slide_page).collect();
+            let text = format_pptx_text(&deck)
+                .map(|t| truncate_utf8_with_notice(&t, MAX_EXTRACTED_TEXT_BYTES));
+            let page_count = (!deck.slides.is_empty()).then_some(deck.slides.len() as i64);
+
+            Ok(ProcessedAttachment {
+                filename: filename.to_string(),
+                mime_type: PPTX_MIME.to_string(),
+                kind: AttachmentKind::Pptx,
+                sha256,
+                byte_size: bytes.len(),
+                extracted_text: text,
+                page_count,
+                image_data_uris: Vec::new(),
                 normalized_bytes: None,
             })
         }
@@ -1013,6 +1123,12 @@ pub fn is_docx(filename: &str, mime_type: &str) -> bool {
         || mime_type.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(DOCX_MIME)
 }
 
+/// A PowerPoint presentation, by name or declared type. Its slides come from [`extract_pptx_deck`].
+pub fn is_pptx(filename: &str, mime_type: &str) -> bool {
+    files::study_kind(filename) == Some(FileKind::Pptx)
+        || mime_type.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(PPTX_MIME)
+}
+
 /// What a file's name and declared type say it is. `None` when neither says.
 pub fn classify_attachment(filename: &str, mime_type: &str) -> Option<AttachmentKind> {
     let mime = mime_type
@@ -1027,6 +1143,8 @@ pub fn classify_attachment(filename: &str, mime_type: &str) -> Option<Attachment
         Some(AttachmentKind::Pdf)
     } else if mime.starts_with("image/") || kind == Some(FileKind::Image) {
         Some(AttachmentKind::Image)
+    } else if is_pptx(filename, mime_type) {
+        Some(AttachmentKind::Pptx)
     } else if mime.starts_with("text/")
         || files::TEXT_MIME_ALIASES.contains(&mime.as_str())
         || kind == Some(FileKind::Text)
@@ -1077,14 +1195,11 @@ fn detect_attachment_kind(
 }
 
 fn truncate_utf8_with_notice(input: &str, max_bytes: usize) -> String {
-    if input.len() <= max_bytes {
+    let kept = truncate_utf8(input, max_bytes);
+    if kept.len() == input.len() {
         return input.to_string();
     }
-    let mut end = max_bytes;
-    while end > 0 && !input.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}\n\n[truncated at {} bytes]", &input[..end], end)
+    format!("{kept}\n\n[truncated at {} bytes]", kept.len())
 }
 
 #[cfg(test)]
@@ -1353,6 +1468,21 @@ mod tests {
         let text = processed.extracted_text.expect("docx text");
         assert!(text.contains("Photosynthesis") && text.contains("Input\tOutput"), "{text}");
         assert!(process_attachment("broken.docx", DOCX_MIME, b"PK\x03\x04junk").is_err());
+    }
+
+    #[test]
+    fn pptx_attachments_preserve_slide_pages_and_notes() {
+        let deck = crate::pptx::fixtures::pptx(true);
+        let (processed, pages) =
+            process_attachment_pages("Lecture.PPTX", "", &deck).expect("pptx attachment");
+        assert_eq!(processed.kind, AttachmentKind::Pptx);
+        assert_eq!(processed.mime_type, PPTX_MIME);
+        assert_eq!(processed.page_count, Some(3));
+        assert_eq!(pages.len(), 3);
+        assert!(pages[0].contains("ATP Synthesis") && pages[0].contains("net 2 ATP in glycolysis"));
+        let text = processed.extracted_text.expect("pptx text");
+        assert!(text.contains("--- Page 1 ---") && text.contains("--- Page 3 ---"), "{text}");
+        assert!(process_attachment("broken.pptx", PPTX_MIME, b"PK\x03\x04junk").is_err());
     }
 
     #[test]

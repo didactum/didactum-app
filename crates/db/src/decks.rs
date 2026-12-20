@@ -307,8 +307,14 @@ pub fn parse_apkg_deck(bytes: &[u8], fallback_title: &str) -> Result<ParsedDeck,
         }));
     };
 
-    let db_bytes = tutor::zip::read_entry_bounded(bytes, db_entry, MAX_APKG_INFLATED_BYTES)
-        .map_err(|e| DbError::InvalidInput(format!("unreadable .apkg database: {e}")))?;
+    let db_bytes = tutor::zip::read_entry_bounded(
+        bytes,
+        db_entry,
+        MAX_APKG_INFLATED_BYTES,
+        MAX_APKG_INFLATED_BYTES,
+        "apkg",
+    )
+    .map_err(|e| DbError::InvalidInput(format!("unreadable .apkg database: {e}")))?;
     if !db_bytes.starts_with(b"SQLite format 3\0") {
         return Err(DbError::InvalidInput(
             "invalid .apkg database: expected SQLite 3 collection".to_string(),

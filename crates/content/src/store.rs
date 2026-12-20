@@ -16,9 +16,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use protocol::constants::limits;
+use protocol::sha256::sha256_hex;
 use protocol::validation::is_safe_path;
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 
 use crate::error::ContentError;
 use crate::fsat::{self, Kind};
@@ -156,24 +156,40 @@ impl BlobStore {
         Ok(out)
     }
 
-    /// Removes every version of an explainer. Removing an unknown one is not an error.
+    /// Moves every version of an explainer into `<root>/trash/explainers/<id>` so it can be restored.
+    /// Moving an unknown one is not an error.
+    pub fn trash_explainer(&self, explainer_id: &str) -> Result<(), ContentError> {
+        self.move_entry(&["explainers"], &["trash", "explainers"], explainer_id)
+    }
+
+    /// Restores a trashed explainer from `<root>/trash/explainers/<id>` back to `<root>/explainers/<id>`.
+    pub fn restore_explainer(&self, explainer_id: &str) -> Result<(), ContentError> {
+        self.move_entry(&["trash", "explainers"], &["explainers"], explainer_id)
+    }
+
+    /// Permanently removes an explainer from both active storage and trash. Removing an unknown one is not an error.
+    pub fn purge_explainer(&self, explainer_id: &str) -> Result<(), ContentError> {
+        self.purge_entry(&[&["explainers"], &["trash", "explainers"]], explainer_id)
+    }
+
+    /// Permanently removes every version of an explainer. Removing an unknown one is not an error.
     pub fn delete_explainer(&self, explainer_id: &str) -> Result<(), ContentError> {
-        check_id(explainer_id)?;
-        let _guard = self.swap.write().unwrap_or_else(PoisonError::into_inner);
-        let parent = match self.descend(&["explainers"], false) {
-            Ok(fd) => fd,
-            Err(ContentError::NotFound(_)) => return Ok(()),
-            Err(e) => return Err(e),
-        };
-        let name = fsat::cstring(explainer_id)?;
-        match fsat::kind_at(parent.as_fd(), &name) {
-            Ok(Kind::Symlink) => Err(ContentError::Forbidden(format!(
-                "symlink in store: {explainer_id}"
-            ))),
-            Ok(_) => remove_tree(parent.as_fd(), &name).map_err(|e| map_io(e, explainer_id)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(map_io(e, explainer_id)),
-        }
+        self.purge_explainer(explainer_id)
+    }
+
+    /// Moves an attachment into `<root>/trash/attachments/<id>` so it can be restored with its chat.
+    pub fn trash_attachment(&self, attachment_id: &str) -> Result<(), ContentError> {
+        self.move_entry(&["attachments"], &["trash", "attachments"], attachment_id)
+    }
+
+    /// Restores a trashed attachment back to `<root>/attachments/<id>`.
+    pub fn restore_attachment(&self, attachment_id: &str) -> Result<(), ContentError> {
+        self.move_entry(&["trash", "attachments"], &["attachments"], attachment_id)
+    }
+
+    /// Permanently removes an attachment from both active storage and trash.
+    pub fn purge_attachment(&self, attachment_id: &str) -> Result<(), ContentError> {
+        self.purge_entry(&[&["attachments"], &["trash", "attachments"]], attachment_id)
     }
 
     pub fn write_attachment(
@@ -235,6 +251,66 @@ impl BlobStore {
 
     fn descend(&self, parts: &[&str], create: bool) -> Result<OwnedFd, ContentError> {
         descend_from(self.root.as_fd(), parts, create)
+    }
+
+    fn move_entry(
+        &self,
+        from_parts: &[&str],
+        to_parts: &[&str],
+        id: &str,
+    ) -> Result<(), ContentError> {
+        check_id(id)?;
+        let _guard = self.swap.write().unwrap_or_else(PoisonError::into_inner);
+        let src_parent = match self.descend(from_parts, false) {
+            Ok(fd) => fd,
+            Err(ContentError::NotFound(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let name = fsat::cstring(id)?;
+        match fsat::kind_at(src_parent.as_fd(), &name) {
+            Ok(Kind::Symlink) => {
+                return Err(ContentError::Forbidden(format!("symlink in store: {id}")));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(map_io(e, id)),
+        }
+        let dst_parent = self.descend(to_parts, true)?;
+        match fsat::kind_at(dst_parent.as_fd(), &name) {
+            Ok(Kind::Symlink) => {
+                return Err(ContentError::Forbidden(format!("symlink in store: {id}")));
+            }
+            Ok(_) => remove_tree(dst_parent.as_fd(), &name).map_err(|e| map_io(e, id))?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(map_io(e, id)),
+        }
+        fsat::rename_between(src_parent.as_fd(), &name, dst_parent.as_fd(), &name)
+            .map_err(|e| map_io(e, id))?;
+        sync_dir(dst_parent)?;
+        sync_dir(src_parent)?;
+        Ok(())
+    }
+
+    fn purge_entry(&self, roots: &[&[&str]], id: &str) -> Result<(), ContentError> {
+        check_id(id)?;
+        let _guard = self.swap.write().unwrap_or_else(PoisonError::into_inner);
+        let name = fsat::cstring(id)?;
+        for parts in roots {
+            let parent = match self.descend(parts, false) {
+                Ok(fd) => fd,
+                Err(ContentError::NotFound(_)) => continue,
+                Err(e) => return Err(e),
+            };
+            match fsat::kind_at(parent.as_fd(), &name) {
+                Ok(Kind::Symlink) => {
+                    return Err(ContentError::Forbidden(format!("symlink in store: {id}")));
+                }
+                Ok(_) => remove_tree(parent.as_fd(), &name).map_err(|e| map_io(e, id))?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(map_io(e, id)),
+            }
+        }
+        Ok(())
     }
 
     fn read_blob(&self, parts: &[&str], label: &str, limit: u64) -> Result<StoredBlob, ContentError> {
@@ -522,10 +598,6 @@ fn list_into(
         }
     }
     Ok(())
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
 }
 
 fn stored_file(path: &str, bytes: &[u8]) -> StoredFile {

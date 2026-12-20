@@ -53,6 +53,10 @@ export const FILES = {
       "mime": "application/vnd.anki.apkg",
       "kind": "deck"
     },
+    "pptx": {
+      "mime": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+      "kind": "pptx"
+    },
     "md": {
       "mime": "text/markdown",
       "kind": "text"

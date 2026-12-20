@@ -52,8 +52,36 @@ export function routeHit(hit: SearchHit): HitRoute {
   return null;
 }
 
-/** Whitespace-separated tokens; a quoted `sub:"two words"` stays whole. */
-const tokenize = (query: string): string[] => query.match(/(?:[^\s"]+|"[^"]*"?)+/g) ?? [];
+/**
+ * Splits a search query into tokens, preserving double-quoted spans (`sub:"two words"`)
+ * and dropping empty quotes (`""`). Mirrors `tokenize_raw_query` in
+ * `crates/protocol/src/validation.rs`; `preserveQuotes` keeps `"` characters intact
+ * when rewriting serialized facet tokens.
+ */
+function tokenizeQuery(query: string, preserveQuotes = false): string[] {
+  const tokens: string[] = [];
+  let current = '';
+  let content = '';
+  let inQuotes = false;
+
+  for (const ch of query) {
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      if (preserveQuotes) current += ch;
+    } else if (/\s/.test(ch) && !inQuotes) {
+      if (content) tokens.push(current);
+      current = '';
+      content = '';
+    } else {
+      current += ch;
+      content += ch;
+    }
+  }
+  if (content) tokens.push(current);
+  return tokens;
+}
+
+const tokenize = (query: string): string[] => tokenizeQuery(query);
 
 /** What is left once the facet tokens (`kind:lesson`, `sub:"a b"`) are taken out: the words to teach. */
 export const plainQuery = (query: string): string =>
@@ -64,7 +92,7 @@ export const plainQuery = (query: string): string =>
 
 /** Adds or removes a facet token; a new kind or subject replaces the old one. */
 export function toggleFacet(query: string, facet: string): string {
-  const tokens = tokenize(query);
+  const tokens = tokenizeQuery(query, true);
   if (tokens.includes(facet)) return tokens.filter((t) => t !== facet).join(' ');
   const prefix = facet.slice(0, facet.indexOf(':') + 1);
   return [...tokens.filter((t) => !t.startsWith(prefix)), facet].join(' ') + ' ';
@@ -116,7 +144,7 @@ export function SearchPalette(props: {
   }, [active, hits]);
 
   const apply = (facet: string) => {
-    setFacets((current) => tokenize(toggleFacet(current.join(' '), facet)));
+    setFacets((current) => tokenizeQuery(toggleFacet(current.join(' '), facet), true));
     setPicking(false);
     input.current?.focus();
   };

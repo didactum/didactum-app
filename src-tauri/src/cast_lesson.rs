@@ -94,7 +94,6 @@ pub fn save_misconception(state: &AppState, note: &MisconceptionNote) -> Result<
 
 /// `rows` are `(concept, wrong belief, correction)`, all model text, so everything is escaped.
 fn lesson_html(title: &str, rows: &[(&str, &str, &str)]) -> String {
-    let title = esc(title);
     let mut body = String::new();
     for (concept, wrong, right) in rows {
         body.push_str(&format!(
@@ -104,14 +103,18 @@ fn lesson_html(title: &str, rows: &[(&str, &str, &str)]) -> String {
             esc(right)
         ));
     }
-    page(&title, &body)
+    page(title, &body)
 }
 
-/// `title` and `body` are already escaped.
 fn page(title: &str, body: &str) -> String {
-    format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><title>{title}</title><style>body{{max-width:40rem;margin:0 auto;padding:2rem 1.25rem;font:1rem/1.6 system-ui,sans-serif}}section,figure{{margin:2rem 0 0}}img{{max-width:100%;height:auto;border-radius:8px}}s{{opacity:.65}}</style></head><body>\n<h1 dir=\"auto\">{title}</h1>\n{body}</body></html>"
-    )
+    let head = concat!(
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n",
+        "<meta name=\"color-scheme\" content=\"light dark\">\n",
+        "<style>body{max-width:40rem;margin:0 auto;padding:2rem 1.25rem;font:1rem/1.6 system-ui,sans-serif}",
+        "section,figure{margin:2rem 0 0}img{max-width:100%;height:auto;border-radius:8px}s{opacity:.65}</style>"
+    );
+    let full_body = format!("<h1 dir=\"auto\">{}</h1>\n{body}", esc(title));
+    protocol::markup::HtmlDocument::compose(title, head, &full_body).into_html()
 }
 
 /// Saves a finished session as a recap lesson with starter flashcards, built only from what was
@@ -119,6 +122,17 @@ fn page(title: &str, body: &str) -> String {
 pub fn save_recap(state: &Arc<AppState>, recap: &CastRecap) -> Result<(), String> {
     let db = state.db();
     let blobs = state.blobs();
+    save_recap_to_profile(state, &db, &blobs, recap)
+}
+
+/// Same as [`save_recap`], targeting a specific learner's `(db, blobs)` captured before a
+/// profile switch so background recap persistence never writes into a newly activated learner.
+pub fn save_recap_to_profile(
+    state: &Arc<AppState>,
+    db: &DidactumDb,
+    blobs: &Arc<BlobStore>,
+    recap: &CastRecap,
+) -> Result<(), String> {
     let subject = recap
         .notes
         .iter()
@@ -136,8 +150,8 @@ pub fn save_recap(state: &Arc<AppState>, recap: &CastRecap) -> Result<(), String
         .map(|n| n.observation.clone())
         .unwrap_or_else(|| recap.device_name.clone());
     let made = state.persist_new_lesson(
-        &db,
-        &blobs,
+        db,
+        blobs,
         CreateExplainerInput {
             title: title.clone(),
             kind: ExplainerKind::Lesson,
@@ -151,11 +165,20 @@ pub fn save_recap(state: &Arc<AppState>, recap: &CastRecap) -> Result<(), String
     )?;
     let (id, slug) = (made.summary.id, made.summary.slug);
     if let Err(e) = db.add_flashcards(&id, starter_cards(&title, recap)) {
+        let _ = db.purge_explainer(&id);
+        return Err(e.to_string());
+    }
+    if let Err(e) = db.record_study_session(db::RecordStudySessionInput {
+        kind: protocol::StudySessionKind::CastRecap,
+        explainer_id: Some(id.clone()),
+        title: Some(title.clone()),
+        ..Default::default()
+    }) {
         let _ = db.delete_explainer(&id);
         return Err(e.to_string());
     }
     state.emit(AppEvent::cast_recap(id.clone(), slug));
-    spawn_enrichment(state, db, blobs, id, title, recap.clone());
+    spawn_enrichment(state, db.clone(), Arc::clone(blobs), id, title, recap.clone());
     Ok(())
 }
 
@@ -205,7 +228,7 @@ fn recap_html(title: &str, recap: &CastRecap, summary: Option<&str>) -> String {
     for utt in &recap.utterances {
         body.push_str(&format!("<blockquote dir=\"auto\">{}</blockquote>\n", esc(&utt.text)));
     }
-    page(&esc(title), &body)
+    page(title, &body)
 }
 
 /// Cards from, in order: wrong beliefs, the coach's follow-up questions, and `term: meaning` or

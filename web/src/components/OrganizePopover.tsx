@@ -11,8 +11,10 @@ const parseTags = (text: string) => [...new Set(text.split(',').map((t) => t.tri
 export function OrganizePopover(props: {
   explainer: ExplainerDetail;
   subjects: Subject[];
+  label?: string;
   onSaved: (explainer: ExplainerDetail) => void;
   onDeleted: () => void;
+  onRestored?: () => void;
   onClose: () => void;
   /** The lesson's own tools, above the filing fields. */
   children?: ComponentChildren;
@@ -25,7 +27,6 @@ export function OrganizePopover(props: {
   const [difficulty, setDifficulty] = useState<Difficulty>(explainer.difficulty);
   const [tags, setTags] = useState(explainer.tags.join(', '));
   const [busy, setBusy] = useState(false);
-  const [confirming, setConfirming] = useState(false);
   const ref = useRef<HTMLFormElement>(null);
 
   useEffect(() => {
@@ -67,11 +68,24 @@ export function OrganizePopover(props: {
   };
 
   const remove = async () => {
-    if (!confirming) return setConfirming(true);
+    setBusy(true);
     try {
       await call('delete_explainer', { explainerId: explainer.id });
+      const onRestored = props.onRestored;
       props.onDeleted();
+      notify(t('trash.deleted', { title: explainer.title }), 'note', [
+        {
+          label: t('common.undo'),
+          run: () => {
+            void call('restore_explainer', { explainerId: explainer.id }).then(
+              () => onRestored?.(),
+              (error) => notify(errorText(error), 'bad'),
+            );
+          },
+        },
+      ]);
     } catch (error) {
+      setBusy(false);
       notify(errorText(error), 'bad');
     }
   };
@@ -80,7 +94,7 @@ export function OrganizePopover(props: {
     <form
       ref={ref}
       class="popover organize"
-      aria-label={t('organize.label')}
+      aria-label={props.label ?? t('organize.label')}
       onSubmit={save}
       onKeyDown={(e) => e.key === 'Escape' && (e.stopPropagation(), props.onClose())}
     >
@@ -134,8 +148,8 @@ export function OrganizePopover(props: {
         <input value={tags} placeholder={t('organize.tagsExample')} dir="auto" onInput={(e) => setTags(e.currentTarget.value)} />
       </label>
       <footer>
-        <button type="button" class="button danger" onClick={() => void remove()}>
-          {confirming ? t('organize.deleteForGood') : t('common.delete')}
+        <button type="button" class="button danger" disabled={busy} onClick={() => void remove()}>
+          {t('common.delete')}
         </button>
         <button type="button" class="button ghost" onClick={props.onClose}>
           {t('common.cancel')}

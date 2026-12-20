@@ -7,12 +7,20 @@ use protocol::types::{FlashcardRating, SearchQuery};
 use rusqlite::Connection;
 
 /// The shipped migrations, oldest first: `MIGRATIONS[..n]` is exactly a schema-`n` database.
-const MIGRATIONS: [&str; 5] = [
+const MIGRATIONS: [&str; 13] = [
     include_str!("../migrations/001_init.sql"),
     include_str!("../migrations/002_telemetry_queue.sql"),
     include_str!("../migrations/003_syllabus.sql"),
     include_str!("../migrations/004_telemetry_diagnostics.sql"),
     include_str!("../migrations/005_misconceptions.sql"),
+    include_str!("../migrations/006_attachment_source_app.sql"),
+    include_str!("../migrations/007_session_checkpoints.sql"),
+    include_str!("../migrations/008_soft_delete.sql"),
+    include_str!("../migrations/009_source_work.sql"),
+    include_str!("../migrations/010_telemetry_ledger.sql"),
+    include_str!("../migrations/011_syllabus_target_date.sql"),
+    include_str!("../migrations/012_study_sessions.sql"),
+    include_str!("../migrations/013_flashcards_explainer_due.sql"),
 ];
 
 const SEED_V1: &str = "
@@ -70,22 +78,27 @@ fn assert_fts_parity(conn: &Connection) {
                     COALESCE((SELECT group_concat(value, ' ') FROM json_each(e.tags_json)), ''),
                     COALESCE(s.name, ''), COALESCE(t.name, ''), e.body_text
              FROM explainers e
-             LEFT JOIN subjects s ON s.id = e.subject_id LEFT JOIN topics t ON t.id = e.topic_id",
+             LEFT JOIN subjects s ON s.id = e.subject_id LEFT JOIN topics t ON t.id = e.topic_id
+             WHERE e.deleted_at IS NULL",
         ),
         (
             "flashcards_fts",
             "SELECT flashcard_id, explainer_id, front, back, hint FROM flashcards_fts",
-            "SELECT id, explainer_id, front, back, COALESCE(hint, '') FROM flashcards",
+            "SELECT f.id, f.explainer_id, f.front, f.back, COALESCE(f.hint, '')
+             FROM flashcards f JOIN explainers e ON e.id = f.explainer_id WHERE e.deleted_at IS NULL",
         ),
         (
             "messages_fts",
             "SELECT message_id, conversation_id, content FROM messages_fts",
-            "SELECT id, conversation_id, content FROM messages",
+            "SELECT m.id, m.conversation_id, m.content
+             FROM messages m JOIN conversations c ON c.id = m.conversation_id WHERE c.deleted_at IS NULL",
         ),
         (
             "attachments_fts",
             "SELECT attachment_id, conversation_id, filename, extracted_text FROM attachments_fts",
-            "SELECT id, COALESCE(conversation_id, ''), filename, COALESCE(extracted_text, '') FROM attachments",
+            "SELECT a.id, COALESCE(a.conversation_id, ''), a.filename, COALESCE(a.extracted_text, '')
+             FROM attachments a LEFT JOIN conversations c ON c.id = a.conversation_id
+             WHERE c.id IS NULL OR c.deleted_at IS NULL",
         ),
     ];
     for (table, indexed, source) in pairs {
@@ -118,7 +131,7 @@ fn assert_upgraded(path: &Path, from: usize) {
     drop(db);
 
     let conn = raw(path);
-    assert_eq!(int(&conn, "PRAGMA user_version"), 5);
+    assert_eq!(int(&conn, "PRAGMA user_version"), 13);
     // A v3 learner's own syllabus survives; older ones get the built-in one, once.
     assert_eq!(int(&conn, "SELECT COUNT(*) FROM syllabi"), 1);
     assert_eq!(int(&conn, "SELECT COUNT(*) FROM syllabi WHERE id = 'mine'"), i64::from(from >= 3));
@@ -126,8 +139,8 @@ fn assert_upgraded(path: &Path, from: usize) {
 }
 
 #[test]
-fn every_shipped_schema_upgrades_to_v5_with_data_intact() {
-    for from in 1..=4 {
+fn every_shipped_schema_upgrades_to_v13_with_data_intact() {
+    for from in 1..=12 {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("didactum.db");
         fixture(&path, from);
@@ -163,7 +176,7 @@ fn cut_points(wal: &[u8]) -> Vec<usize> {
 
 #[test]
 fn power_loss_during_upgrade_leaves_a_whole_schema_version_that_still_upgrades() {
-    for from in 1..=4 {
+    for from in 1..=12 {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("didactum.db");
         fixture(&path, from);
@@ -175,7 +188,7 @@ fn power_loss_during_upgrade_leaves_a_whole_schema_version_that_still_upgrades()
         drop(live);
 
         // The object list each whole version has, to compare the survivors against.
-        let schemas: Vec<Vec<String>> = (from..=5)
+        let schemas: Vec<Vec<String>> = (from..=13)
             .map(|v| {
                 let conn = Connection::open_in_memory().expect("mem");
                 MIGRATIONS[..v].iter().for_each(|sql| conn.execute_batch(sql).expect("migration"));
@@ -328,6 +341,7 @@ fn search_index_matches_its_source_after_every_kind_of_change() {
             storage_path: "notes.txt".to_string(),
             extracted_text: Some("notes".to_string()),
             page_count: None,
+            source_app: None,
         })
         .expect("attachment");
     db.append_message(AppendMessageInput {
@@ -344,6 +358,16 @@ fn search_index_matches_its_source_after_every_kind_of_change() {
     db.delete_explainer(&a).expect("delete explainer");
     check();
     db.delete_conversation(&chat.id).expect("delete conversation");
+    check();
+    assert_eq!(int(&conn, "SELECT COUNT(*) FROM explainers WHERE deleted_at IS NULL"), 1);
+    db.restore_explainer(&a).expect("restore explainer");
+    check();
+    db.restore_conversation(&chat.id).expect("restore conversation");
+    check();
+    assert_eq!(int(&conn, "SELECT COUNT(*) FROM explainers WHERE deleted_at IS NULL"), 2);
+    db.purge_explainer(&a).expect("purge explainer");
+    check();
+    db.purge_conversation(&chat.id).expect("purge conversation");
     check();
     assert_eq!(int(&conn, "SELECT COUNT(*) FROM explainers"), 1);
     for table in ["explainer_fts", "flashcards_fts", "messages_fts", "attachments_fts"] {

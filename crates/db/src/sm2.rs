@@ -1,12 +1,20 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use protocol::validation::slugify;
-use protocol::types::{Flashcard, FlashcardRating, QuizAttempt, StudyStats};
+use protocol::types::{
+    Flashcard, FlashcardRating, QuizAttempt, RepairedMisconceptionSummary, StudyDayPulse,
+    StudyDigest, StudySessionKind, StudySessionRecord, StudyStats, StudyWindowStats,
+    SubjectMasterySummary,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use crate::db::{new_id, now_secs, resolve_explainer_id, DidactumDb};
+use crate::db::{
+    explainer_floor, new_id, now_secs, resolve_explainer_id, resolve_subject_id, stamp_after,
+    stamp_card, stamp_explainer, DidactumDb,
+};
 use crate::error::DbError;
+use crate::recall::{card_mastery_score, due_sql, live_mastery_sql, retrievability};
 
 pub const EASE_FLOOR: f64 = 1.3;
 pub const SECONDS_PER_DAY: i64 = 86_400;
@@ -21,6 +29,38 @@ pub struct NewFlashcard {
     pub hint: Option<String>,
 }
 
+/// Input payload for recording a completed study session in the offline ledger.
+#[derive(Debug, Clone)]
+pub struct RecordStudySessionInput {
+    pub kind: StudySessionKind,
+    pub explainer_id: Option<String>,
+    pub subject_id: Option<String>,
+    pub title: Option<String>,
+    pub cards_reviewed: i64,
+    pub quizzes_passed: i64,
+    pub misconceptions_cleared: i64,
+    pub score: Option<f64>,
+    pub duration_secs: i64,
+    pub created_at: Option<i64>,
+}
+
+impl Default for RecordStudySessionInput {
+    fn default() -> Self {
+        Self {
+            kind: StudySessionKind::Quiz,
+            explainer_id: None,
+            subject_id: None,
+            title: None,
+            cards_reviewed: 0,
+            quizzes_passed: 0,
+            misconceptions_cleared: 0,
+            score: None,
+            duration_secs: 0,
+            created_at: None,
+        }
+    }
+}
+
 /// Scope of a due-card review: any combination narrows the deck (all must match).
 /// Subject and topic accept an id, a name or a slug; the explainer an id or a slug.
 #[derive(Debug, Clone, Copy, Default)]
@@ -30,23 +70,24 @@ pub struct DueScope<'a> {
     pub topic: Option<&'a str>,
 }
 
-const SCOPE_JOINS: &str = "LEFT JOIN subjects s ON s.id = e.subject_id
+pub(crate) const SCOPE_JOINS: &str = "LEFT JOIN subjects s ON s.id = e.subject_id
                  LEFT JOIN topics t ON t.id = e.topic_id";
-const SCOPE_FILTER: &str = "(?2 IS NULL OR e.id = ?2)
+pub(crate) const SCOPE_FILTER: &str = "e.deleted_at IS NULL
+                   AND (?2 IS NULL OR e.id = ?2)
                    AND (?3 IS NULL OR s.id = ?3 OR lower(s.name) = lower(?3) OR s.slug = ?4)
                    AND (?5 IS NULL OR t.id = ?5 OR lower(t.name) = lower(?5) OR t.slug = ?6)";
 
 /// A [`DueScope`] with blanks dropped, ready to bind to [`SCOPE_FILTER`].
-struct ScopeArgs {
-    explainer: Option<String>,
-    subject: Option<String>,
-    subject_slug: Option<String>,
-    topic: Option<String>,
-    topic_slug: Option<String>,
+pub(crate) struct ScopeArgs {
+    pub(crate) explainer: Option<String>,
+    pub(crate) subject: Option<String>,
+    pub(crate) subject_slug: Option<String>,
+    pub(crate) topic: Option<String>,
+    pub(crate) topic_slug: Option<String>,
 }
 
 impl ScopeArgs {
-    fn new(scope: DueScope<'_>) -> Self {
+    pub(crate) fn new(scope: DueScope<'_>) -> Self {
         let clean = |v: Option<&str>| v.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         let subject = clean(scope.subject);
         let topic = clean(scope.topic);
@@ -84,6 +125,21 @@ pub struct FlashcardSnapshot {
     pub last_reviewed_at: Option<i64>,
     pub explainer_mastery_score: f64,
     pub explainer_last_studied_at: Option<i64>,
+}
+
+/// A flashcard queued in a Pre-Exam Sprint, pulling forward cards due after `target_date`
+/// ordered by lowest projected retrievability at the exam horizon and open misconceptions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreExamSprintItem {
+    #[serde(flatten)]
+    pub card: Flashcard,
+    /// True when the card's normal SM-2 `due_at` falls after the exam target date.
+    pub pulled_forward: bool,
+    /// Projected recall probability at the exam horizon (`0.0..=1.0`).
+    pub retrievability: f64,
+    /// Unresolved misconceptions recorded on this card's lesson.
+    pub open_traps: i64,
 }
 
 fn sm2_ease_delta(quality: i32) -> f64 {
@@ -165,15 +221,6 @@ pub fn compute_sm2(
         lapses: next_lapses,
         due_at: now.saturating_add(next_interval * SECONDS_PER_DAY),
     }
-}
-
-fn card_mastery_score(repetitions: i64, ease_factor: f64, last_reviewed_at: Option<i64>) -> f64 {
-    if last_reviewed_at.is_none() || repetitions <= 0 {
-        return 0.0;
-    }
-    let base = 1.0 - 0.6_f64.powi(repetitions.min(10) as i32);
-    let ease_scale = (ease_factor / 2.5).clamp(0.75, 1.05);
-    (base * ease_scale).clamp(0.0, 1.0)
 }
 
 impl DidactumDb {
@@ -261,6 +308,122 @@ impl DidactumDb {
         self.query_cards(scope, Some(now_secs()), cap)
     }
 
+    /// Builds the Pre-Exam Sprint queue for `scope` against `target_date` (defaulting to the
+    /// active syllabus's `target_date`). Pulls forward cards whose `due_at` falls after
+    /// `target_date` alongside cards due before the exam, ordered by lowest projected
+    /// retrievability at the exam horizon, then most open misconceptions, then most lapses.
+    pub fn pre_exam_sprint(
+        &self,
+        scope: DueScope<'_>,
+        target_date: Option<i64>,
+        limit: Option<usize>,
+    ) -> Result<Vec<PreExamSprintItem>, DbError> {
+        let now = now_secs();
+        let target_date = match target_date {
+            Some(ts) => ts,
+            None => {
+                let active: Option<i64> = self
+                    .read(|conn| {
+                        conn.query_row(
+                            "SELECT target_date FROM syllabi WHERE is_active = 1 LIMIT 1",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(DbError::from)
+                    })?
+                    .flatten();
+                match active {
+                    Some(ts) => ts,
+                    None => return Ok(Vec::new()),
+                }
+            }
+        };
+        let cap = limit.unwrap_or(100).clamp(1, 500);
+        let cards = self.list_cards_scoped(scope)?;
+        if cards.is_empty() {
+            return Ok(Vec::new());
+        }
+        let trap_counts: HashMap<String, i64> = self.read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT explainer_id, COUNT(*) FROM misconceptions
+                 WHERE resolved_at IS NULL
+                 GROUP BY explainer_id",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+                .collect::<Result<HashMap<_, _>, _>>()?;
+            Ok(rows)
+        })?;
+
+        let horizon = target_date.max(now);
+        let mut items: Vec<PreExamSprintItem> = cards
+            .into_iter()
+            .map(|card| {
+                let r = retrievability(card.interval_days, card.last_reviewed_at, horizon);
+                let open_traps = trap_counts.get(&card.explainer_id).copied().unwrap_or(0);
+                let pulled_forward = card.due_at > target_date;
+                PreExamSprintItem {
+                    card,
+                    pulled_forward,
+                    retrievability: r,
+                    open_traps,
+                }
+            })
+            .collect();
+
+        items.sort_by(|a, b| {
+            a.retrievability
+                .total_cmp(&b.retrievability)
+                .then_with(|| b.open_traps.cmp(&a.open_traps))
+                .then_with(|| b.card.lapses.cmp(&a.card.lapses))
+                .then_with(|| a.card.due_at.cmp(&b.card.due_at))
+                .then_with(|| a.card.id.cmp(&b.card.id))
+        });
+        items.truncate(cap);
+        Ok(items)
+    }
+
+    /// How many flashcards are due at or before now, across the whole library.
+    pub fn count_due_flashcards(&self) -> Result<i64, DbError> {
+        let now = now_secs();
+        self.read(|conn| count_due(conn, now))
+    }
+
+    /// The earliest `due_at` still in the future: when the due count next grows by itself.
+    pub fn next_flashcard_due_at(&self) -> Result<Option<i64>, DbError> {
+        let now = now_secs();
+        self.read(|conn| {
+            Ok(conn.query_row(
+                &format!(
+                    "SELECT MIN(f.due_at)
+                     FROM flashcards f
+                     JOIN explainers e ON e.id = f.explainer_id
+                     WHERE e.deleted_at IS NULL AND NOT ({})",
+                    due_sql("f", 1)
+                ),
+                params![now],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
+    /// The lesson the learner worked on last: most recently studied, else most recently changed.
+    pub fn last_active_explainer_id(&self) -> Result<Option<String>, DbError> {
+        self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT id FROM explainers
+                     WHERE deleted_at IS NULL
+                     ORDER BY COALESCE(last_studied_at, updated_at) DESC, rowid DESC
+                     LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        })
+    }
+
     /// Every card in scope, due or not.
     pub(crate) fn list_cards_scoped(&self, scope: DueScope<'_>) -> Result<Vec<Flashcard>, DbError> {
         self.query_cards(scope, None, -1)
@@ -277,6 +440,7 @@ impl DidactumDb {
             let explainer_id = explainer
                 .map(|s| resolve_explainer_id(conn, &s))
                 .transpose()?;
+            let due = due_sql("f", 1);
             let mut stmt = conn.prepare(&format!(
                 "SELECT f.id, f.explainer_id, e.title, f.front, f.back, f.hint,
                         f.ease_factor, f.interval_days, f.repetitions, f.lapses,
@@ -284,7 +448,7 @@ impl DidactumDb {
                  FROM flashcards f
                  JOIN explainers e ON e.id = f.explainer_id
                  {SCOPE_JOINS}
-                 WHERE (?1 IS NULL OR f.due_at <= ?1) AND {SCOPE_FILTER}
+                 WHERE (?1 IS NULL OR {due}) AND {SCOPE_FILTER}
                  ORDER BY f.due_at ASC, f.created_at ASC, f.rowid ASC
                  LIMIT ?7"
             ))?;
@@ -337,7 +501,6 @@ impl DidactumDb {
         flashcard_id: &str,
         rating: FlashcardRating,
     ) -> Result<(Flashcard, FlashcardSnapshot), DbError> {
-        let now = now_secs();
         let snapshot = self.write_tx(|tx| {
             let (
                 explainer_id,
@@ -365,7 +528,7 @@ impl DidactumDb {
                             f.due_at, f.last_reviewed_at, e.mastery_score, e.last_studied_at
                      FROM flashcards f
                      JOIN explainers e ON e.id = f.explainer_id
-                     WHERE f.id = ?1",
+                     WHERE f.id = ?1 AND e.deleted_at IS NULL",
                     params![flashcard_id],
                     |row| {
                         Ok((
@@ -397,6 +560,7 @@ impl DidactumDb {
                 explainer_last_studied_at,
             };
 
+            let now = stamp_card(tx, flashcard_id)?;
             let step = compute_sm2(ease, interval, reps, lapses, rating, now);
             tx.execute(
                 "UPDATE flashcards
@@ -478,11 +642,13 @@ impl DidactumDb {
             ));
         }
 
-        let now = now_secs();
         self.write_tx(|tx| {
             let actual_explainer_id: String = tx
                 .query_row(
-                    "SELECT explainer_id FROM flashcards WHERE id = ?1",
+                    "SELECT f.explainer_id
+                     FROM flashcards f
+                     JOIN explainers e ON e.id = f.explainer_id
+                     WHERE f.id = ?1 AND e.deleted_at IS NULL",
                     params![snapshot.card_id],
                     |row| row.get(0),
                 )
@@ -497,6 +663,7 @@ impl DidactumDb {
                 ));
             }
 
+            let now = stamp_card(tx, &snapshot.card_id)?;
             tx.execute(
                 "UPDATE flashcards
                  SET ease_factor = ?1,
@@ -572,10 +739,10 @@ impl DidactumDb {
         } else {
             score.clamp(0.0, 1.0)
         };
-        let now = now_secs();
 
         self.write_tx(|tx| {
             let explainer_id = resolve_explainer_id(tx, explainer_id_or_slug)?;
+            let now = stamp_explainer(tx, &explainer_id)?;
             tx.execute(
                 "UPDATE explainers
                  SET mastery_score = ?1, last_studied_at = ?2, updated_at = ?2
@@ -591,23 +758,28 @@ impl DidactumDb {
         let now = now_secs();
         self.read(|conn| {
             let total_explainers: i64 =
-                conn.query_row("SELECT COUNT(*) FROM explainers", [], |r| r.get(0))?;
+                conn.query_row("SELECT COUNT(*) FROM explainers WHERE deleted_at IS NULL", [], |r| r.get(0))?;
             let total_subjects: i64 =
                 conn.query_row("SELECT COUNT(*) FROM subjects", [], |r| r.get(0))?;
-            let total_flashcards: i64 =
-                conn.query_row("SELECT COUNT(*) FROM flashcards", [], |r| r.get(0))?;
-            let due_flashcards: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM flashcards WHERE due_at <= ?1",
-                params![now],
-                |r| r.get(0),
-            )?;
-            let average_mastery: f64 = conn.query_row(
-                "SELECT COALESCE(AVG(mastery_score), 0.0) FROM explainers",
+            let total_flashcards: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM flashcards f JOIN explainers e ON e.id = f.explainer_id WHERE e.deleted_at IS NULL",
                 [],
                 |r| r.get(0),
             )?;
-            let total_quizzes_taken: i64 =
-                conn.query_row("SELECT COUNT(*) FROM quiz_attempts", [], |r| r.get(0))?;
+            let due_flashcards = count_due(conn, now)?;
+            let average_mastery: f64 = conn.query_row(
+                &format!(
+                    "SELECT COALESCE(AVG({}), 0.0) FROM explainers e WHERE e.deleted_at IS NULL",
+                    live_mastery_sql("e", now)
+                ),
+                [],
+                |r| r.get(0),
+            )?;
+            let total_quizzes_taken: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM quiz_attempts q JOIN explainers e ON e.id = q.explainer_id WHERE e.deleted_at IS NULL",
+                [],
+                |r| r.get(0),
+            )?;
 
             Ok(StudyStats {
                 total_explainers,
@@ -619,6 +791,366 @@ impl DidactumDb {
             })
         })
     }
+
+    /// Durably records a completed study session in the local SQLite ledger.
+    pub fn record_study_session(
+        &self,
+        input: RecordStudySessionInput,
+    ) -> Result<StudySessionRecord, DbError> {
+        let now = input.created_at.unwrap_or_else(now_secs);
+        self.write_tx(|tx| insert_study_session(tx, input, now))
+    }
+
+    /// Builds the 7-day study rhythm and 7-day / 30-day Progress Digest rollup.
+    pub fn get_study_digest(&self, tz_offset_secs: i64) -> Result<StudyDigest, DbError> {
+        self.get_study_digest_at(now_secs(), tz_offset_secs)
+    }
+
+    /// Deterministic digest rollup anchored at `now` (Unix seconds) and `tz_offset_secs`.
+    pub fn get_study_digest_at(
+        &self,
+        now: i64,
+        tz_offset_secs: i64,
+    ) -> Result<StudyDigest, DbError> {
+        let offset = tz_offset_secs.clamp(-43_200, 50_400);
+        let today_day = local_day_index(now, offset);
+        let week_start_day = today_day - 6;
+        let month_start_day = today_day - 29;
+        let month_cutoff_utc = month_start_day * SECONDS_PER_DAY - offset;
+
+        self.read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT ss.id, ss.kind, ss.explainer_id,
+                        COALESCE(ss.subject_id, e.subject_id),
+                        NULLIF(COALESCE(s.name, ss.subject_name), ''),
+                        CASE WHEN TRIM(ss.title) != '' THEN ss.title ELSE COALESCE(e.title, '') END,
+                        ss.cards_reviewed, ss.quizzes_passed, ss.misconceptions_cleared,
+                        ss.score, ss.duration_secs, ss.created_at
+                 FROM study_sessions ss
+                 LEFT JOIN explainers e ON e.id = ss.explainer_id
+                 LEFT JOIN subjects s ON s.id = COALESCE(ss.subject_id, e.subject_id)
+                 WHERE ss.created_at >= ?1
+                 ORDER BY ss.created_at DESC, ss.rowid DESC",
+            )?;
+            let sessions: Vec<StudySessionRecord> = stmt
+                .query_map(params![month_cutoff_utc], |row| {
+                    let kind_str: String = row.get(1)?;
+                    let kind = StudySessionKind::parse(&kind_str).unwrap_or(StudySessionKind::Quiz);
+                    let raw_title: String = row.get(5)?;
+                    let title = if raw_title.trim().is_empty() {
+                        default_session_title(kind).to_string()
+                    } else {
+                        raw_title
+                    };
+                    Ok(StudySessionRecord {
+                        id: row.get(0)?,
+                        kind,
+                        explainer_id: row.get(2)?,
+                        subject_id: row.get(3)?,
+                        subject_name: row.get(4)?,
+                        title,
+                        cards_reviewed: row.get(6)?,
+                        quizzes_passed: row.get(7)?,
+                        misconceptions_cleared: row.get(8)?,
+                        score: row.get(9)?,
+                        duration_secs: row.get(10)?,
+                        created_at: row.get(11)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+
+            let mut days: Vec<StudyDayPulse> = (week_start_day..=today_day)
+                .map(|day| StudyDayPulse {
+                    date: format_utc_date(day),
+                    sessions_completed: 0,
+                    cards_reviewed: 0,
+                    quizzes_passed: 0,
+                    misconceptions_cleared: 0,
+                })
+                .collect();
+
+            let mut week = StudyWindowStats::default();
+            let mut month = StudyWindowStats::default();
+            let mut week_days = HashSet::new();
+            let mut month_days = HashSet::new();
+            let mut sessions_by_subject: HashMap<String, i64> = HashMap::new();
+            let mut unfiled_sessions: i64 = 0;
+
+            for s in &sessions {
+                let day = local_day_index(s.created_at, offset);
+                if day < month_start_day || day > today_day {
+                    continue;
+                }
+                month.sessions_completed += 1;
+                month.cards_reviewed += s.cards_reviewed;
+                month.quizzes_passed += s.quizzes_passed;
+                month.misconceptions_cleared += s.misconceptions_cleared;
+                month_days.insert(day);
+
+                if let Some(ref sid) = s.subject_id {
+                    *sessions_by_subject.entry(sid.clone()).or_insert(0) += 1;
+                } else {
+                    unfiled_sessions += 1;
+                }
+
+                if day >= week_start_day {
+                    week.sessions_completed += 1;
+                    week.cards_reviewed += s.cards_reviewed;
+                    week.quizzes_passed += s.quizzes_passed;
+                    week.misconceptions_cleared += s.misconceptions_cleared;
+                    week_days.insert(day);
+
+                    let idx = (day - week_start_day) as usize;
+                    if let Some(slot) = days.get_mut(idx) {
+                        slot.sessions_completed += 1;
+                        slot.cards_reviewed += s.cards_reviewed;
+                        slot.quizzes_passed += s.quizzes_passed;
+                        slot.misconceptions_cleared += s.misconceptions_cleared;
+                    }
+                }
+            }
+            week.active_days = week_days.len() as i64;
+            month.active_days = month_days.len() as i64;
+
+            let live_mastery = live_mastery_sql("e", now);
+            let mut sub_stmt = conn.prepare(&format!(
+                "SELECT s.id, s.name, s.color, COUNT(e.id), COALESCE(AVG({live_mastery}), 0.0)
+                 FROM subjects s
+                 LEFT JOIN explainers e ON e.subject_id = s.id
+                 GROUP BY s.id
+                 ORDER BY s.sort_order ASC, lower(s.name) ASC"
+            ))?;
+            let mut subjects: Vec<SubjectMasterySummary> = sub_stmt
+                .query_map([], |row| {
+                    let id: String = row.get(0)?;
+                    let sessions_completed = sessions_by_subject.get(&id).copied().unwrap_or(0);
+                    Ok(SubjectMasterySummary {
+                        subject_id: id,
+                        subject_name: row.get(1)?,
+                        subject_color: row.get(2)?,
+                        lesson_count: row.get(3)?,
+                        average_mastery: row.get(4)?,
+                        sessions_completed,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .filter(|s| s.lesson_count > 0 || s.sessions_completed > 0)
+                .collect();
+            drop(sub_stmt);
+
+            let (unfiled_count, unfiled_mastery): (i64, f64) = conn.query_row(
+                &format!(
+                    "SELECT COUNT(*), COALESCE(AVG({live_mastery}), 0.0)
+                     FROM explainers e WHERE e.subject_id IS NULL"
+                ),
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if unfiled_count > 0 || unfiled_sessions > 0 {
+                subjects.push(SubjectMasterySummary {
+                    subject_id: String::new(),
+                    subject_name: "General".to_string(),
+                    subject_color: "#8a6848".to_string(),
+                    lesson_count: unfiled_count,
+                    average_mastery: unfiled_mastery,
+                    sessions_completed: unfiled_sessions,
+                });
+            }
+            subjects.sort_by(|a, b| {
+                b.sessions_completed
+                    .cmp(&a.sessions_completed)
+                    .then_with(|| b.lesson_count.cmp(&a.lesson_count))
+                    .then_with(|| a.subject_name.to_lowercase().cmp(&b.subject_name.to_lowercase()))
+            });
+
+            let mut misc_stmt = conn.prepare(
+                "SELECT m.id, m.explainer_id, e.title, s.name, m.concept, m.correction, m.resolved_at
+                 FROM misconceptions m
+                 JOIN explainers e ON e.id = m.explainer_id
+                 LEFT JOIN subjects s ON s.id = e.subject_id
+                 WHERE m.resolved_at IS NOT NULL AND m.resolved_at >= ?1
+                 ORDER BY m.resolved_at DESC, m.id ASC
+                 LIMIT 25",
+            )?;
+            let repaired_misconceptions: Vec<RepairedMisconceptionSummary> = misc_stmt
+                .query_map(params![month_cutoff_utc], |row| {
+                    Ok(RepairedMisconceptionSummary {
+                        id: row.get(0)?,
+                        explainer_id: row.get(1)?,
+                        explainer_title: row.get(2)?,
+                        subject_name: row.get(3)?,
+                        concept: row.get(4)?,
+                        correction: row.get(5)?,
+                        resolved_at: row.get(6)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(misc_stmt);
+
+            let recent_sessions = sessions.into_iter().take(20).collect();
+
+            Ok(StudyDigest {
+                generated_at: now,
+                week,
+                month,
+                days,
+                subjects,
+                repaired_misconceptions,
+                recent_sessions,
+            })
+        })
+    }
+}
+
+fn default_session_title(kind: StudySessionKind) -> &'static str {
+    match kind {
+        StudySessionKind::Quiz => "Quiz",
+        StudySessionKind::Flashcards => "Flashcard Review",
+        StudySessionKind::LabFix => "Lab Fix",
+        StudySessionKind::TrapCheck => "Trap Check",
+        StudySessionKind::CastRecap => "Cast Recap",
+    }
+}
+
+fn local_day_index(unix_secs: i64, tz_offset_secs: i64) -> i64 {
+    unix_secs.saturating_add(tz_offset_secs).div_euclid(SECONDS_PER_DAY)
+}
+
+/// Howard Hinnant's civil-from-days algorithm: formats UTC day index as `YYYY-MM-DD`.
+pub fn format_utc_date(day_index: i64) -> String {
+    let z = day_index + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+pub(crate) fn insert_study_session(
+    tx: &Connection,
+    input: RecordStudySessionInput,
+    now: i64,
+) -> Result<StudySessionRecord, DbError> {
+    if input.cards_reviewed < 0 || input.quizzes_passed < 0 || input.misconceptions_cleared < 0 {
+        return Err(DbError::InvalidInput(
+            "study session counts must be non-negative".to_string(),
+        ));
+    }
+    let score = match input.score {
+        Some(s) => {
+            if !s.is_finite() || s < 0.0 {
+                return Err(DbError::InvalidInput(
+                    "study session score must be finite and non-negative".to_string(),
+                ));
+            }
+            Some(if s > 1.0 && s <= 100.0 {
+                (s / 100.0).clamp(0.0, 1.0)
+            } else {
+                s.clamp(0.0, 1.0)
+            })
+        }
+        None => None,
+    };
+
+    let (resolved_explainer_id, exp_title, exp_subject_id, exp_subject_name) = match input
+        .explainer_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let eid = resolve_explainer_id(tx, raw)?;
+            let (etitle, sid, sname): (String, Option<String>, Option<String>) = tx.query_row(
+                "SELECT e.title, e.subject_id, s.name
+                 FROM explainers e
+                 LEFT JOIN subjects s ON s.id = e.subject_id
+                 WHERE e.id = ?1",
+                params![eid],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            (Some(eid), Some(etitle), sid, sname)
+        }
+        None => (None, None, None, None),
+    };
+
+    let (subject_id, subject_name) = match input
+        .subject_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            if let Some(sid) = resolve_subject_id(tx, raw)? {
+                let sname: Option<String> = tx
+                    .query_row(
+                        "SELECT name FROM subjects WHERE id = ?1",
+                        params![sid],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                (Some(sid), sname)
+            } else {
+                (exp_subject_id, exp_subject_name)
+            }
+        }
+        None => (exp_subject_id, exp_subject_name),
+    };
+
+    let title = input
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(exp_title)
+        .unwrap_or_else(|| default_session_title(input.kind).to_string());
+
+    let duration_secs = input.duration_secs.max(0);
+    let id = new_id();
+    let subject_name_col = subject_name.as_deref().unwrap_or("");
+    tx.execute(
+        "INSERT INTO study_sessions (
+            id, kind, explainer_id, subject_id, subject_name, title,
+            cards_reviewed, quizzes_passed, misconceptions_cleared,
+            score, duration_secs, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            id,
+            input.kind.as_str(),
+            resolved_explainer_id,
+            subject_id,
+            subject_name_col,
+            title,
+            input.cards_reviewed,
+            input.quizzes_passed,
+            input.misconceptions_cleared,
+            score,
+            duration_secs,
+            now,
+        ],
+    )?;
+
+    Ok(StudySessionRecord {
+        id,
+        kind: input.kind,
+        explainer_id: resolved_explainer_id,
+        subject_id,
+        subject_name,
+        title,
+        cards_reviewed: input.cards_reviewed,
+        quizzes_passed: input.quizzes_passed,
+        misconceptions_cleared: input.misconceptions_cleared,
+        score,
+        duration_secs,
+        created_at: now,
+    })
 }
 
 /// Logs one attempt against a resolved explainer id and rolls its score into the mastery.
@@ -638,6 +1170,7 @@ pub(crate) fn insert_quiz_attempt(
         params![explainer_id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    let now = stamp_after(now, explainer_floor(tx, &explainer_id)?);
 
     tx.execute(
         "INSERT INTO quiz_attempts
@@ -669,6 +1202,21 @@ pub(crate) fn insert_quiz_attempt(
     })
 }
 
+/// Cards due at or before `now`: the one count behind the Dock badge, Library total and stats.
+fn count_due(conn: &Connection, now: i64) -> Result<i64, DbError> {
+    Ok(conn.query_row(
+        &format!(
+            "SELECT COUNT(*)
+             FROM flashcards f
+             JOIN explainers e ON e.id = f.explainer_id
+             WHERE e.deleted_at IS NULL AND {}",
+            due_sql("f", 1)
+        ),
+        params![now],
+        |r| r.get(0),
+    )?)
+}
+
 fn row_to_flashcard(row: &rusqlite::Row<'_>) -> rusqlite::Result<Flashcard> {
     Ok(Flashcard {
         id: row.get(0)?,
@@ -693,7 +1241,7 @@ fn load_flashcard(conn: &Connection, id: &str) -> Result<Flashcard, DbError> {
                 f.due_at, f.last_reviewed_at
          FROM flashcards f
          JOIN explainers e ON e.id = f.explainer_id
-         WHERE f.id = ?1",
+         WHERE f.id = ?1 AND e.deleted_at IS NULL",
         params![id],
         row_to_flashcard,
     )

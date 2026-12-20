@@ -22,6 +22,8 @@ export interface QueuedFollowUp {
   castDeckMode?: boolean;
   diagnostic?: string;
   sourcePage?: SourcePage;
+  ink?: string;
+  serviceGuided?: boolean;
 }
 
 interface SendOptions {
@@ -34,6 +36,9 @@ interface SendOptions {
   diagnostic?: string;
   /** The page on the Stage: the tutor reads it with this turn. */
   sourcePage?: SourcePage;
+  /** Optional PNG data URI of freehand ink working on `sourcePage`. */
+  ink?: string;
+  serviceGuided?: boolean;
 }
 
 const SETTLE_TRIES = 6;
@@ -102,11 +107,13 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
   const activeRef = useRef(activeId);
   const turnsRef = useRef(turns);
   const queuedRef = useRef(queued);
+  const conversationsRef = useRef(conversations);
   const sendRef = useRef<(text: string, options?: SendOptions) => Promise<void>>(async () => {});
   const creating = useRef<Promise<string> | null>(null);
   const settling = useRef(new Set<string>());
   activeRef.current = activeId;
   queuedRef.current = queued;
+  conversationsRef.current = conversations;
   const aiReadyRef = useRef(aiReady);
   aiReadyRef.current = aiReady;
   // Deltas arrive 60-150+ times a second; they render once per frame, never one by one.
@@ -225,6 +232,8 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
       castDeckMode: item.castDeckMode,
       diagnostic: item.diagnostic,
       sourcePage: item.sourcePage,
+      ink: item.ink,
+      serviceGuided: item.serviceGuided,
     });
     return true;
   }, []);
@@ -381,6 +390,8 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
           castDeckMode: options.castDeckMode,
           diagnostic: options.diagnostic,
           sourcePage: options.sourcePage,
+          ink: options.ink,
+          serviceGuided: options.serviceGuided,
         };
         queuedRef.current = next;
         setQueued(next);
@@ -424,6 +435,8 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
           ...(options.diagnostic ? { diagnostic: options.diagnostic } : {}),
           ...(stageFocus ? { stageFocus } : {}),
           ...(options.sourcePage ? { sourcePage: options.sourcePage } : {}),
+          ...(options.ink ? { ink: options.ink } : {}),
+          ...(options.serviceGuided ? { serviceGuided: true } : {}),
         });
         setMessages((all) => ({
           ...all,
@@ -484,20 +497,38 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
     }
   }, [flushQueued, patchTurns, settle]);
 
-  const remove = useCallback(
-    async (id: string) => {
+  const restore = useCallback(
+    async (id: string, selectAfter = false) => {
       try {
-        clearQueued(id);
-        if (turnActive(turnsRef.current[id])) await call('stop_chat_generation', { conversationId: id });
-        await call('delete_conversation', { id });
-        dropTurn(id);
-        if (activeRef.current === id) await select(null);
+        await call<Conversation>('restore_conversation', { id });
         await refreshConversations();
+        if (selectAfter && !activeRef.current) await select(id);
       } catch (error) {
         notify(errorText(error), 'bad');
       }
     },
-    [clearQueued, dropTurn, refreshConversations, select],
+    [refreshConversations, select],
+  );
+
+  const remove = useCallback(
+    async (id: string) => {
+      try {
+        const title = conversationsRef.current.find((c) => c.id === id)?.title;
+        const wasActive = activeRef.current === id;
+        clearQueued(id);
+        if (turnActive(turnsRef.current[id])) await call('stop_chat_generation', { conversationId: id });
+        await call('delete_conversation', { id });
+        dropTurn(id);
+        if (wasActive) await select(null);
+        await refreshConversations();
+        notify(title ? t('trash.deleted', { title }) : t('trash.deletedChat'), 'note', [
+          { label: t('common.undo'), run: () => void restore(id, wasActive) },
+        ]);
+      } catch (error) {
+        notify(errorText(error), 'bad');
+      }
+    },
+    [clearQueued, dropTurn, refreshConversations, restore, select],
   );
 
   const addFiles = useCallback(

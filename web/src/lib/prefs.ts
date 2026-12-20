@@ -20,6 +20,14 @@ export function writePref(name: string, value: string): void {
   }
 }
 
+export function removePref(name: string): void {
+  try {
+    localStorage.removeItem?.(BRAND.STORAGE_KEY_PREFIX + name);
+  } catch {
+    // Private mode or minimal test stubs without removeItem.
+  }
+}
+
 export const storedTheme = (): Theme => (readPref('theme') === 'light' ? 'light' : 'dark');
 
 export function applyTheme(theme: Theme): void {

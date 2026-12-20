@@ -32,6 +32,58 @@ didactum-deck[theme='editorial'] {
   color-scheme: light;
 }
 
+:root[data-theme='dark'][data-skin='modern'] {
+  --dk-bg:#0f1117;
+  --dk-surface:#161922;
+  --dk-fg:#f1f5f9;
+  --dk-muted:#94a3b8;
+  --dk-accent:#60a5fa;
+  --dk-on-accent:#0b1120;
+  --dk-wood:#2a3040;
+  --dk-line:rgba(241,245,249,0.14);
+  --dk-good:#34d399;
+  --dk-bad:#f87171;
+}
+
+:root[data-theme='light'][data-skin='modern'] {
+  --dk-bg:#f6f7fb;
+  --dk-surface:#ffffff;
+  --dk-fg:#0f172a;
+  --dk-muted:#475569;
+  --dk-accent:#2563eb;
+  --dk-on-accent:#ffffff;
+  --dk-wood:#cbd5e1;
+  --dk-line:rgba(15,23,42,0.14);
+  --dk-good:#059669;
+  --dk-bad:#dc2626;
+}
+
+:root[data-theme='dark'][data-skin='minimalist'] {
+  --dk-bg:#111111;
+  --dk-surface:#181818;
+  --dk-fg:#f4f4f5;
+  --dk-muted:#a1a1aa;
+  --dk-accent:#fafafa;
+  --dk-on-accent:#111111;
+  --dk-wood:#27272a;
+  --dk-line:rgba(255,255,255,0.14);
+  --dk-good:#4ade80;
+  --dk-bad:#f87171;
+}
+
+:root[data-theme='light'][data-skin='minimalist'] {
+  --dk-bg:#ffffff;
+  --dk-surface:#fafafa;
+  --dk-fg:#111111;
+  --dk-muted:#52525b;
+  --dk-accent:#111111;
+  --dk-on-accent:#ffffff;
+  --dk-wood:#e4e4e7;
+  --dk-line:rgba(17,17,17,0.14);
+  --dk-good:#15803d;
+  --dk-bad:#b91c1c;
+}
+
 /* Exported standalone pages have no host to set a theme. */
 @media (prefers-color-scheme: light) {
   :root:not([data-theme]) {
@@ -46,65 +98,6 @@ didactum-deck[theme='editorial'] {
     --dk-bad:#8f2a16;
     color-scheme: light;
   }
-}
-
-:root[data-theme='dark'][data-skin='modern'] {
-  --dk-bg:#0f1117;
-  --dk-surface:#161922;
-  --dk-fg:#f1f5f9;
-  --dk-muted:#94a3b8;
-  --dk-accent:#60a5fa;
-  --dk-on-accent:#0b1120;
-  --dk-wood:#2a3040;
-  --dk-line:rgba(241,245,249,0.14);
-  --dk-good:#34d399;
-  --dk-bad:#f87171;
-  color-scheme: dark;
-}
-
-:root[data-theme='light'][data-skin='modern'] {
-  --dk-bg:#f6f7fb;
-  --dk-surface:#ffffff;
-  --dk-fg:#0f172a;
-  --dk-muted:#475569;
-  --dk-accent:#2563eb;
-  --dk-on-accent:#ffffff;
-  --dk-wood:#cbd5e1;
-  --dk-line:rgba(15,23,42,0.14);
-  --dk-good:#059669;
-  --dk-bad:#dc2626;
-  color-scheme: light;
-}
-
-:root[data-theme='dark'][data-skin='minimalist'] {
-  --dk-bg:#111111;
-  --dk-surface:#181818;
-  --dk-fg:#f4f4f5;
-  --dk-muted:#a1a1aa;
-  --dk-accent:#fafafa;
-  --dk-on-accent:#111111;
-  --dk-wood:#27272a;
-  --dk-line:rgba(255,255,255,0.14);
-  --dk-good:#4ade80;
-  --dk-bad:#f87171;
-  color-scheme: dark;
-}
-
-:root[data-theme='light'][data-skin='minimalist'] {
-  --dk-bg:#ffffff;
-  --dk-surface:#fafafa;
-  --dk-fg:#111111;
-  --dk-muted:#52525b;
-  --dk-accent:#111111;
-  --dk-on-accent:#ffffff;
-  --dk-wood:#e4e4e7;
-  --dk-line:rgba(17,17,17,0.14);
-  --dk-good:#15803d;
-  --dk-bad:#b91c1c;
-  color-scheme: light;
-}
-
-@media (prefers-color-scheme: light) {
   :root:not([data-theme])[data-skin='modern'] {
     --dk-bg:#f6f7fb;
     --dk-surface:#ffffff;
@@ -116,7 +109,6 @@ didactum-deck[theme='editorial'] {
     --dk-line:rgba(15,23,42,0.14);
     --dk-good:#059669;
     --dk-bad:#dc2626;
-    color-scheme: light;
   }
   :root:not([data-theme])[data-skin='minimalist'] {
     --dk-bg:#ffffff;
@@ -129,12 +121,10 @@ didactum-deck[theme='editorial'] {
     --dk-line:rgba(17,17,17,0.14);
     --dk-good:#15803d;
     --dk-bad:#b91c1c;
-    color-scheme: light;
   }
 }
 
-:root,
-:root[data-skin='classic'] {
+:root {
   --dk-font-body: system-ui, sans-serif;
   --dk-font-display: 'Iowan Old Style', Georgia, serif;
   --dk-radius: 14px;
@@ -151,8 +141,6 @@ didactum-deck[theme='editorial'] {
   --dk-font-display: 'Avenir Next', Avenir, 'SF Pro Display', system-ui, sans-serif;
   --dk-radius: 16px;
   --dk-radius-sm: 10px;
-  --dk-card-border: 1px solid var(--dk-line);
-  --dk-card-rule: 1px solid var(--dk-line);
   --dk-deck-border: 1px solid var(--dk-line);
   --dk-motion: 140ms;
   --dk-motion-fast: 100ms;
@@ -160,11 +148,10 @@ didactum-deck[theme='editorial'] {
 
 :root[data-skin='minimalist'] {
   --dk-font-body: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', sans-serif;
-  --dk-font-display: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', sans-serif;
+  --dk-font-display: var(--dk-font-body);
   --dk-radius: 2px;
   --dk-radius-sm: 2px;
   --dk-card-border: 0 solid transparent;
-  --dk-card-rule: 1px solid var(--dk-line);
   --dk-deck-border: 1px solid var(--dk-line);
   --dk-motion: 1ms;
   --dk-motion-fast: 1ms;
@@ -315,11 +302,10 @@ didactum-quiz, didactum-flashcards, didactum-stepper, didactum-plot, didactum-pe
 .dk-dot { width: 0.8rem; min-height: 0.8rem; height: 0.8rem; padding: 0; border-radius: 50%; background: var(--dk-line); border: 0; }
 .dk-dot[aria-current] { background: var(--dk-accent); }
 
-didactum-plot svg { display: block; width: 100%; border: var(--dk-card-border); border-bottom: var(--dk-card-rule); border-radius: var(--dk-radius-sm); background: var(--dk-bg); }
+didactum-plot svg { display: block; width: 100%; border: var(--dk-card-border); border-bottom: var(--dk-card-rule); border-radius: var(--dk-radius-sm); background: var(--dk-bg); touch-action: pan-y; }
 .dk-axis { stroke: var(--dk-line); }
 .dk-curve { fill: none; stroke: var(--dk-accent); stroke-width: 2.5; stroke-linejoin: round; }
 .dk-tick { fill: var(--dk-muted); font-size: 10px; }
-didactum-plot svg { touch-action: pan-y; }
 .dk-cross { stroke: var(--dk-muted); stroke-dasharray: 3 3; }
 .dk-point { fill: var(--dk-accent); }
 .dk-readout { fill: var(--dk-fg); font-size: 11px; font-variant-numeric: tabular-nums; }
@@ -366,7 +352,6 @@ didactum-slide {
   position: absolute;
   inset: 0;
   display: grid;
-  align-content: center;
   align-content: safe center;
   gap: 28px;
   padding: 48px 72px;
@@ -461,7 +446,7 @@ didactum-perspectives > [role='tabpanel'] { animation: dk-fade var(--dk-motion) 
 @media print{
   :root{--dk-bg:#fff;--dk-surface:#fff;--dk-fg:#000;--dk-muted:#333;--dk-accent:#000;--dk-line:#999}
   body{background:#fff;color:#000}
-  .dk-ask-pill,.dk-row,.dk-dots,.dk-slider input,didactum-scratchpad .dk-row{display:none!important}
-  didactum-stepper>section[hidden],didactum-stepper>[hidden]{display:block!important}
+  .dk-ask-pill,.dk-row,.dk-dots,.dk-slider input{display:none!important}
+  didactum-stepper>[hidden]{display:block!important}
   .dk-ink,didactum-quiz,didactum-flashcards,didactum-plot,didactum-stepper,didactum-solve{break-inside:avoid}
 }

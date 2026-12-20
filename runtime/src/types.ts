@@ -16,8 +16,21 @@ export interface IframeBootstrap {
   offline?: boolean;
 }
 
+export interface TrapMiss {
+  concept: string;
+  wrongBelief: string;
+  correction: string;
+}
+
 export type ProgressReport =
-  | { kind: 'quiz_submit'; score: number; correctCount: number; totalCount: number; missedConcepts: string[] }
+  | {
+      kind: 'quiz_submit';
+      score: number;
+      correctCount: number;
+      totalCount: number;
+      missedConcepts: string[];
+      traps?: TrapMiss[];
+    }
   | { kind: 'flashcard_rate'; cardId: string; front: string; rating: 'again' | 'hard' | 'good' | 'easy' }
   | { kind: 'step_complete'; step: number; total: number };
 
@@ -69,4 +82,5 @@ export interface DidactumSdk {
   reportFault: (message: string) => void;
   reportDeckState?: (state: DeckState | null) => void;
   reportStageContext?: (patch: StageContext) => void;
+  reportReadableText?: (text: string) => void;
 }

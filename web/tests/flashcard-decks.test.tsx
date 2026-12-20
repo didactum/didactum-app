@@ -259,10 +259,12 @@ describe('flashcard deck import and export', () => {
     });
     await flush();
 
-    expect(root.querySelector('.stage-head [aria-label="Export offline lesson"]')).not.toBeNull();
+    await act(() => void root.querySelector<HTMLButtonElement>('.lesson-actions-toggle')!.click());
+    expect(root.querySelector('.lesson-menu [aria-label="Export offline lesson"]')).not.toBeNull();
     await act(async () => void root.querySelector<HTMLButtonElement>('[aria-label="Export .apkg"]')!.click());
     expect(call).toHaveBeenCalledWith('export_flashcard_deck', { explainerId: 'deck-1', format: 'apkg' });
 
+    await act(() => void root.querySelector<HTMLButtonElement>('.lesson-actions-toggle')!.click());
     await act(async () => void root.querySelector<HTMLButtonElement>('[aria-label="Export .tsv"]')!.click());
     expect(call).toHaveBeenCalledWith('export_flashcard_deck', { explainerId: 'deck-1', format: 'tsv' });
 

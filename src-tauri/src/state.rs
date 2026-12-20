@@ -1,3 +1,4 @@
+use protocol::clock::now_millis;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -90,6 +91,10 @@ pub enum AppEvent {
         kind: String,
         via_airdrop: bool,
         title: Option<String>,
+        source_app: Option<String>,
+        service_action: Option<String>,
+        original_chars: Option<usize>,
+        kept_chars: Option<usize>,
     },
     /// The AirDrop watcher cannot do its job (for example, no access to Downloads).
     AirDropWarning {
@@ -166,15 +171,33 @@ impl AppEvent {
                 kind,
                 via_airdrop,
                 title,
-            } => json!({
-                "id": id,
-                "path": path,
-                "filename": filename,
-                "sizeBytes": size_bytes,
-                "kind": kind,
-                "viaAirdrop": via_airdrop,
-                "title": title,
-            }),
+                source_app,
+                service_action,
+                original_chars,
+                kept_chars,
+            } => {
+                let mut map = serde_json::Map::new();
+                map.insert("id".into(), json!(id));
+                map.insert("path".into(), json!(path));
+                map.insert("filename".into(), json!(filename));
+                map.insert("sizeBytes".into(), json!(size_bytes));
+                map.insert("kind".into(), json!(kind));
+                map.insert("viaAirdrop".into(), json!(via_airdrop));
+                map.insert("title".into(), json!(title));
+                if let Some(app) = source_app {
+                    map.insert("sourceApp".into(), json!(app));
+                }
+                if let Some(action) = service_action {
+                    map.insert("serviceAction".into(), json!(action));
+                }
+                if let Some(orig) = original_chars {
+                    map.insert("originalChars".into(), json!(orig));
+                }
+                if let Some(kept) = kept_chars {
+                    map.insert("keptChars".into(), json!(kept));
+                }
+                Value::Object(map)
+            }
             Self::AirDropWarning { message } => json!({ "message": message }),
             Self::AppUpdateReady { version, notes } => json!({ "version": version, "notes": notes }),
             Self::HotUpdateApplied {
@@ -233,7 +256,7 @@ impl AppEvent {
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     pub theme: String,
-    #[serde(default = "default_skin")]
+    #[serde(default = "protocol::markup::default_skin")]
     pub skin: String,
     pub offline_mode: bool,
     pub active_model: Option<String>,
@@ -268,10 +291,6 @@ pub struct AppSettings {
     pub omlx_api_key_set: bool,
 }
 
-fn default_skin() -> String {
-    "classic".to_string()
-}
-
 fn default_true() -> bool {
     true
 }
@@ -291,8 +310,8 @@ fn default_claude_model() -> Option<String> {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            theme: "light".to_string(),
-            skin: default_skin(),
+            theme: protocol::markup::DEFAULT_THEME.to_string(),
+            skin: protocol::markup::default_skin(),
             offline_mode: true,
             active_model: None,
             onboarding_completed: false,
@@ -384,34 +403,81 @@ pub struct AppStateConfig {
     pub omlx_binary_override: Option<PathBuf>,
 }
 
+/// Readiness gate for [`AppState`] so Tauri `setup` yields immediately to the AppKit
+/// event loop while `AppState::init` finishes on the async runtime.
+#[derive(Clone)]
+pub struct AppStateGate {
+    tx: tokio::sync::watch::Sender<Option<Result<Arc<AppState>, ApiError>>>,
+}
+
+impl AppStateGate {
+    pub fn new() -> Self {
+        let (tx, _) = tokio::sync::watch::channel(None);
+        Self { tx }
+    }
+
+    pub fn resolve(&self, outcome: Result<Arc<AppState>, ApiError>) {
+        // `send()` is a no-op when zero receivers exist (dropping the initial `_` receiver),
+        // which would leave `None` stored forever and wedge every subsequent `wait()`.
+        self.tx.send_replace(Some(outcome));
+    }
+
+    pub fn get_ready(&self) -> Option<Arc<AppState>> {
+        self.tx
+            .borrow()
+            .as_ref()
+            .and_then(|res| res.as_ref().ok().cloned())
+    }
+
+    pub async fn wait(&self) -> Result<Arc<AppState>, ApiError> {
+        let mut rx = self.tx.subscribe();
+        let outcome = rx
+            .wait_for(|v| v.is_some())
+            .await
+            .map_err(|_| ApiError::internal("backend initialization channel closed"))?
+            .as_ref()
+            .cloned()
+            .unwrap_or_else(|| Err(ApiError::internal("backend state unavailable")));
+        outcome
+    }
+}
+
+impl Default for AppStateGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A variable's trimmed value; unset or blank is `None`.
+pub fn env_non_empty(key: &str) -> Option<String> {
+    std::env::var(key).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// The first of `keys` that holds a non-blank value.
+pub fn first_env_non_empty(keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|k| env_non_empty(k))
+}
+
+/// The library folder: `DIDACTUM_DATA_DIR`, else `didactum` in the platform data directory.
+/// The app, the headless server and the MCP sidecar all open the library through this.
+pub fn resolve_data_dir() -> PathBuf {
+    std::env::var_os("DIDACTUM_DATA_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("didactum"))
+}
+
+/// Where the running app publishes its MCP control file.
+pub fn default_control_file_path() -> PathBuf {
+    resolve_data_dir().join(crate::mcp_control::CONTROL_FILENAME)
+}
+
 impl AppStateConfig {
     pub fn from_env() -> Self {
-        let data_dir = std::env::var_os("DIDACTUM_DATA_DIR")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                dirs::data_dir()
-                    .unwrap_or_else(|| PathBuf::from("."))
-                    .join("didactum")
-            });
-
-        let external_omlx_url = ["DIDACTUM_OMLX_URL", "OMLX_BASE_URL", "OMLX_URL"]
-            .into_iter()
-            .find_map(|k| {
-                std::env::var(k)
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            });
-
-        let external_omlx_api_key = ["DIDACTUM_OMLX_API_KEY", "OMLX_API_KEY"]
-            .into_iter()
-            .find_map(|k| {
-                std::env::var(k)
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            });
+        let data_dir = resolve_data_dir();
+        let external_omlx_url =
+            first_env_non_empty(&["DIDACTUM_OMLX_URL", "OMLX_BASE_URL", "OMLX_URL"]);
+        let external_omlx_api_key = first_env_non_empty(&["DIDACTUM_OMLX_API_KEY", "OMLX_API_KEY"]);
 
         Self {
             data_dir,
@@ -486,11 +552,35 @@ pub struct AppState {
 
 pub type SystemIdleProbe = Box<dyn Fn() -> Option<Duration> + Send + Sync>;
 
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
+struct ProfileSwitchCleanup {
+    leaving_db: DidactumDb,
+    leaving_blobs: Arc<BlobStore>,
+    recap_work: Option<crate::cast_sight::PreparedRecap>,
+    old_snapshot_paths: Vec<PathBuf>,
+}
+
+impl ProfileSwitchCleanup {
+    /// Persists any leaving learner's cast recap (reading its snapshot files first) and then
+    /// deletes the old snapshot files from disk, all outside `profile_switch` and `CastInner`.
+    fn run(self) {
+        if let Some(recap) = self.recap_work {
+            recap.persist_to_profile(&self.leaving_db, &self.leaving_blobs);
+        }
+        for path in self.old_snapshot_paths {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    fn spawn_or_run(self) {
+        if self.recap_work.is_none() && self.old_snapshot_paths.is_empty() {
+            return;
+        }
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn_blocking(move || self.run());
+        } else {
+            self.run();
+        }
+    }
 }
 
 impl AppState {
@@ -542,18 +632,29 @@ impl AppState {
         omlx_cfg.external_api_key = config.external_omlx_api_key;
         omlx_cfg.binary_override = config.omlx_binary_override;
 
-        // `sw_vers`, `uname` and `sysctl` block, so they run beside the port probe.
+        // `sw_vers`, `uname` and `sysctl` block, so they run beside the port probe and hot-bundle sync.
+        let hot_updates = Arc::new(HotBundleManager::new(&config.data_dir));
+        let startup = {
+            let (hot_updates, slot) = (Arc::clone(&hot_updates), runtime_override.clone());
+            tokio::task::spawn_blocking(move || {
+                hot_updates.startup_sync(crate::updater::current_version(), &slot)
+            })
+        };
         let hardware_dir = omlx_cfg.models_dir.clone();
         let hardware = tokio::task::spawn_blocking(move || omlx::probe_hardware(&hardware_dir));
         let discover =
             omlx_cfg.external_base_url.is_none() && omlx_cfg.binary_override.is_none();
-        let (hardware, discovered_local) = tokio::join!(hardware, async {
-            if discover {
-                omlx::discover_running_omlx().await
-            } else {
-                None
-            }
-        });
+        let (hardware, discovered_local, startup_outcome) = tokio::join!(
+            hardware,
+            async {
+                if discover {
+                    omlx::discover_running_omlx().await
+                } else {
+                    None
+                }
+            },
+            startup
+        );
         let hardware =
             hardware.map_err(|e| ApiError::internal(format!("hardware probe failed: {e}")))?;
         let auto_discovered = discovered_local.is_some();
@@ -619,15 +720,7 @@ impl AppState {
         // Everything that can fail has started: tell a pending update relaunch this build works.
         crate::updater::write_boot_ok(&config.data_dir);
 
-        let hot_updates = Arc::new(HotBundleManager::new(&config.data_dir));
-        let startup = {
-            let (hot_updates, slot) = (Arc::clone(&hot_updates), runtime_override.clone());
-            tokio::task::spawn_blocking(move || {
-                hot_updates.startup_sync(crate::updater::current_version(), &slot)
-            })
-        };
-        match startup
-            .await
+        match startup_outcome
             .map_err(|e| ApiError::internal(format!("hot update startup failed: {e}")))?
         {
             HotStartupOutcome::None => {}
@@ -713,7 +806,7 @@ impl AppState {
             cast_sight,
             steward: StewardEngine::new(),
             phone_drop: PhoneDropServer::new(),
-            last_activity_ms: AtomicI64::new(now_ms()),
+            last_activity_ms: AtomicI64::new(now_millis()),
             system_idle_probe: OnceLock::new(),
             sleep_notify: tokio::sync::Notify::new(),
             updater_relaunching: AtomicBool::new(false),
@@ -724,13 +817,13 @@ impl AppState {
 
     /// A learner did something: a silent update waits another full idle period.
     pub fn touch_activity(&self) {
-        self.last_activity_ms.fetch_max(now_ms(), Ordering::SeqCst);
+        self.last_activity_ms.fetch_max(now_millis(), Ordering::SeqCst);
     }
 
     /// How long nobody has used Didactum — nor, where the OS says, the Mac at all: a
     /// learner reading a lesson moves the mouse, one in another app is not idle either.
     pub fn idle_duration(&self) -> Duration {
-        let since = now_ms().saturating_sub(self.last_activity_ms.load(Ordering::SeqCst));
+        let since = now_millis().saturating_sub(self.last_activity_ms.load(Ordering::SeqCst));
         let in_app = Duration::from_millis(u64::try_from(since).unwrap_or(0));
         match self.system_idle_probe.get().and_then(|probe| probe()) {
             Some(system) => in_app.min(system),
@@ -933,7 +1026,26 @@ impl AppState {
     }
 
     pub fn set_setting(&self, key: &str, value: &Value) -> Result<(), ApiError> {
-        Ok(self.settings_db(key).set_setting(key, value)?)
+        let turning_online = key == "offline_mode"
+            && value.as_bool() == Some(false)
+            && self
+                .machine_db
+                .get_setting("offline_mode")?
+                .and_then(|v| v.as_bool())
+                .unwrap_or(AppSettings::default().offline_mode);
+        self.settings_db(key).set_setting(key, value)?;
+        if turning_online {
+            self.telemetry.wake();
+        }
+        Ok(())
+    }
+
+    /// Updates Strict Offline Mode across oMLX, persisted settings, events, and telemetry wakeup.
+    pub async fn set_offline_mode(&self, offline: bool) -> Result<OmlxStatus, ApiError> {
+        let status = self.omlx.set_offline_mode(offline).await?;
+        self.set_setting("offline_mode", &Value::Bool(offline))?;
+        self.emit(AppEvent::OmlxStatus(status.clone()));
+        Ok(status)
     }
 
     pub fn list_profiles(&self) -> ProfilesState {
@@ -943,18 +1055,71 @@ impl AppState {
     /// Makes another learner active. Kiosk Mode and oMLX are machine-wide and untouched:
     /// only the learner's database and files change, and what was showing of the last one.
     pub fn switch_profile(&self, id: &str) -> Result<ProfileSummary, ApiError> {
+        let (summary, cleanup) = self.switch_profile_locked(id)?;
+        self.emit(AppEvent::ProfileSwitched(summary.clone()));
+        cleanup.spawn_or_run();
+        Ok(summary)
+    }
+
+    /// Async counterpart to [`Self::switch_profile`] that runs profile activation and leaving-profile
+    /// recap/snapshot cleanup on `tokio::task::spawn_blocking` outside `profile_switch`.
+    pub async fn switch_profile_async(self: &Arc<Self>, id: &str) -> Result<ProfileSummary, ApiError> {
+        let state = Arc::clone(self);
+        let id = id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let (summary, cleanup) = state.switch_profile_locked(&id)?;
+            state.emit(AppEvent::ProfileSwitched(summary.clone()));
+            cleanup.run();
+            Ok(summary)
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("profile switch task failed: {e}")))?
+    }
+
+    fn switch_profile_locked(&self, id: &str) -> Result<(ProfileSummary, ProfileSwitchCleanup), ApiError> {
         let _serial = self
             .profile_switch
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let next = self.profiles.open(id)?;
-        let summary = self.activate_locked(next)?;
-        self.emit(AppEvent::ProfileSwitched(summary.clone()));
-        Ok(summary)
+        self.activate_locked(next)
     }
 
     /// Deletes a learner and their data, switching away first if they are the active one.
     pub fn delete_profile(&self, id: &str) -> Result<ProfilesState, ApiError> {
+        let (listing, switched, cleanup) = self.delete_profile_locked(id)?;
+        if let Some(summary) = switched {
+            self.emit(AppEvent::ProfileSwitched(summary));
+        }
+        if let Some(cleanup) = cleanup {
+            cleanup.spawn_or_run();
+        }
+        Ok(listing)
+    }
+
+    /// Async counterpart to [`Self::delete_profile`] that runs profile deletion and leaving-profile
+    /// recap/snapshot cleanup on `tokio::task::spawn_blocking` outside `profile_switch`.
+    pub async fn delete_profile_async(self: &Arc<Self>, id: &str) -> Result<ProfilesState, ApiError> {
+        let state = Arc::clone(self);
+        let id = id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let (listing, switched, cleanup) = state.delete_profile_locked(&id)?;
+            if let Some(summary) = switched {
+                state.emit(AppEvent::ProfileSwitched(summary));
+            }
+            if let Some(cleanup) = cleanup {
+                cleanup.run();
+            }
+            Ok(listing)
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("profile delete task failed: {e}")))?
+    }
+
+    fn delete_profile_locked(
+        &self,
+        id: &str,
+    ) -> Result<(ProfilesState, Option<ProfileSummary>, Option<ProfileSwitchCleanup>), ApiError> {
         let _serial = self
             .profile_switch
             .lock()
@@ -966,6 +1131,8 @@ impl AppState {
         if !listing.profiles.iter().any(|p| p.id == id) {
             return Err(ApiError::not_found("That learner no longer exists."));
         }
+        let mut switched = None;
+        let mut cleanup = None;
         if listing.active_profile_id == id {
             let fallback = listing
                 .profiles
@@ -975,14 +1142,18 @@ impl AppState {
                 .map(|p| p.id.clone())
                 .ok_or_else(|| ApiError::bad_request("The last learner cannot be deleted."))?;
             let next = self.profiles.open(&fallback)?;
-            let summary = self.activate_locked(next)?;
-            self.emit(AppEvent::ProfileSwitched(summary));
+            let (summary, c) = self.activate_locked(next)?;
+            switched = Some(summary);
+            cleanup = Some(c);
         }
         self.profiles.remove(id)?;
-        Ok(self.profiles.list())
+        Ok((self.profiles.list(), switched, cleanup))
     }
 
-    fn activate_locked(&self, next: ActiveProfile) -> Result<ProfileSummary, ApiError> {
+    fn activate_locked(
+        &self,
+        next: ActiveProfile,
+    ) -> Result<(ProfileSummary, ProfileSwitchCleanup), ApiError> {
         let tokens: Vec<CancelToken> = self
             .active_turns
             .lock()
@@ -993,8 +1164,11 @@ impl AppState {
         for token in tokens {
             token.cancel();
         }
-        // A cast still running belongs to the learner being left.
-        self.cast_sight.save_recap_now();
+        // A cast still running belongs to the learner being left; capture their handles before
+        // activating `next` so disk persistence runs outside `profile_switch` afterwards.
+        let leaving_db = self.db();
+        let leaving_blobs = self.blobs();
+        let recap_work = self.cast_sight.take_recap_for_persist();
         let blobs = Arc::clone(&next.blobs);
         let summary = self.profiles.activate(next)?;
         self.store_slot.replace(blobs);
@@ -1007,7 +1181,7 @@ impl AppState {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
-        self.cast.switch_snapshots_dir(
+        let old_snapshot_paths = self.cast.take_snapshots_for_dir_switch(
             self.profiles
                 .profile_dir(&summary.id)
                 .join("cast_snapshots"),
@@ -1015,7 +1189,15 @@ impl AppState {
         self.cast_sight.clear();
         // The language is the learner's own: pages, the menu bar and the UI follow the new one.
         self.set_learner_language(&crate::tutor_host::load_learner_profile(&self.db()).language);
-        Ok(summary)
+        Ok((
+            summary,
+            ProfileSwitchCleanup {
+                leaving_db,
+                leaving_blobs,
+                recap_work,
+                old_snapshot_paths,
+            },
+        ))
     }
 
     /// Makes `language` the one explainer pages boot with and tells the shell, which
@@ -1032,14 +1214,14 @@ impl AppState {
         let defaults = AppSettings::default();
         let theme = self
             .get_setting("theme")?
-            .and_then(|v| v.as_str().map(str::to_string))
-            .filter(|t| matches!(t.as_str(), "light" | "dark" | "system"))
+            .and_then(|v| v.as_str().and_then(protocol::markup::validate_theme))
+            .map(str::to_string)
             .unwrap_or(defaults.theme);
 
         let skin = self
             .get_setting("skin")?
-            .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
-            .filter(|s| matches!(s.as_str(), "classic" | "modern" | "minimalist"))
+            .and_then(|v| v.as_str().and_then(protocol::markup::validate_skin))
+            .map(str::to_string)
             .unwrap_or(defaults.skin);
 
         let offline_mode = self
@@ -1159,10 +1341,33 @@ impl AppState {
         let html = input.html_body.clone();
         let detail = db.create_explainer(input).map_err(|e| e.to_string())?;
         if let Err(err) = write_lesson_page(blobs, &detail.summary.id, detail.summary.current_version, html) {
-            let _ = db.delete_explainer(&detail.summary.id);
+            let _ = db.purge_explainer(&detail.summary.id);
             return Err(format!("failed to persist {what}: {err}"));
         }
         Ok(detail)
+    }
+
+    /// Hard-purges expired soft-deleted lessons, chats, and their trashed blobs (30+ days old).
+    pub fn purge_expired_deleted(&self) -> Result<db::PurgeReport, ApiError> {
+        self.purge_expired_deleted_at(protocol::clock::now_secs())
+    }
+
+    /// Hard-purges soft-deleted lessons and chats expired as of `now` (Unix seconds).
+    pub fn purge_expired_deleted_at(&self, now: i64) -> Result<db::PurgeReport, ApiError> {
+        let profile = self.profiles.active();
+        let report = profile.db.purge_expired_deleted_at(now)?;
+        for id in &report.explainer_ids {
+            self.revoke_showings(id);
+            self.cast.unpublish_study(id);
+            let _ = profile.blobs.purge_explainer(id);
+        }
+        for att_id in &report.attachment_ids {
+            let _ = profile.blobs.purge_attachment(att_id);
+        }
+        if !report.explainer_ids.is_empty() || !report.conversation_ids.is_empty() {
+            self.emit(AppEvent::library_changed(None, None, None));
+        }
+        Ok(report)
     }
 
     /// The one write path for a new version of an existing lesson: bytes first, so a blob failure
@@ -1204,10 +1409,10 @@ impl AppState {
         let theme = settings
             .as_ref()
             .map(|s| s.theme.clone())
-            .unwrap_or_else(|| "light".to_string());
+            .unwrap_or_else(|| protocol::markup::DEFAULT_THEME.to_string());
         let skin = settings
             .map(|s| s.skin)
-            .unwrap_or_else(|| "classic".to_string());
+            .unwrap_or_else(protocol::markup::default_skin);
         let mut map = self
             .showing_tokens
             .lock()
@@ -1332,5 +1537,33 @@ mod settings_tests {
         assert!(online.telemetry_allowed());
         let refused = AppSettings { telemetry_enabled: false, ..online };
         assert!(!refused.telemetry_allowed());
+    }
+
+    #[tokio::test]
+    async fn app_state_gate_waits_for_resolution_without_blocking() {
+        let gate = super::AppStateGate::new();
+        assert!(gate.get_ready().is_none());
+
+        let waiter = gate.clone();
+        let task = tokio::spawn(async move { waiter.wait().await });
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished());
+
+        gate.resolve(Err(protocol::ApiError::unavailable("init failed")));
+        let res = task.await.unwrap();
+        assert!(matches!(res, Err(err) if err.message == "init failed"));
+    }
+
+    #[tokio::test]
+    async fn app_state_gate_resolve_before_wait_does_not_hang() {
+        // Scar: AppStateGate::new drops the initial watch::Receiver, so resolving before any
+        // WebView IPC command subscribes must still store the outcome via send_replace().
+        let gate = super::AppStateGate::new();
+        gate.resolve(Err(protocol::ApiError::unavailable("ready before wait")));
+
+        let res = tokio::time::timeout(std::time::Duration::from_millis(200), gate.wait())
+            .await
+            .expect("wait() after resolve() with zero receivers must not hang");
+        assert!(matches!(res, Err(err) if err.message == "ready before wait"));
     }
 }
