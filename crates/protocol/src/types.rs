@@ -281,6 +281,29 @@ pub struct Conversation {
     pub updated_at: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeletedItemKind {
+    Explainer,
+    Conversation,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeletedItem {
+    pub item_type: DeletedItemKind,
+    pub id: String,
+    pub title: String,
+    pub kind: Option<ExplainerKind>,
+    pub summary: String,
+    pub subject_name: Option<String>,
+    pub subject_color: Option<String>,
+    pub topic_name: Option<String>,
+    pub item_count: i64,
+    pub deleted_at: i64,
+    pub expires_at: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolCallRecord {
@@ -307,6 +330,51 @@ pub struct AttachmentRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_app: Option<String>,
     pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SourcePageWork {
+    pub page: i64,
+    pub notes: String,
+    pub ink_strokes: Vec<Vec<[f64; 2]>>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceLessonLink {
+    pub attachment_id: String,
+    pub page: i64,
+    pub explainer_id: String,
+    pub explainer_slug: String,
+    pub explainer_title: String,
+    pub explainer_kind: ExplainerKind,
+    pub explainer_mastery: f64,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplainerSourceLink {
+    pub attachment_id: String,
+    pub filename: String,
+    pub page: i64,
+    pub page_count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_app: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceWorkState {
+    pub attachment_id: String,
+    pub last_page: i64,
+    pub zoom: f64,
+    pub has_view_state: bool,
+    pub pages: Vec<SourcePageWork>,
+    pub lessons: Vec<SourceLessonLink>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -575,4 +643,114 @@ pub struct IframeBootstrap {
 
 fn default_skin() -> String {
     "classic".to_string()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StudySessionKind {
+    Quiz,
+    Flashcards,
+    LabFix,
+    TrapCheck,
+    CastRecap,
+}
+
+impl StudySessionKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Quiz => "quiz",
+            Self::Flashcards => "flashcards",
+            Self::LabFix => "lab_fix",
+            Self::TrapCheck => "trap_check",
+            Self::CastRecap => "cast_recap",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s
+            .trim()
+            .to_ascii_lowercase()
+            .replace(['-', ' '], "_")
+            .as_str()
+        {
+            "quiz" | "exam" => Some(Self::Quiz),
+            "flashcards" | "flashcard" | "review" => Some(Self::Flashcards),
+            "lab_fix" | "lab" => Some(Self::LabFix),
+            "trap_check" | "trap" => Some(Self::TrapCheck),
+            "cast_recap" | "cast" => Some(Self::CastRecap),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StudySessionRecord {
+    pub id: String,
+    pub kind: StudySessionKind,
+    pub explainer_id: Option<String>,
+    pub subject_id: Option<String>,
+    pub subject_name: Option<String>,
+    pub title: String,
+    pub cards_reviewed: i64,
+    pub quizzes_passed: i64,
+    pub misconceptions_cleared: i64,
+    pub score: Option<f64>,
+    pub duration_secs: i64,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StudyWindowStats {
+    pub sessions_completed: i64,
+    pub active_days: i64,
+    pub cards_reviewed: i64,
+    pub quizzes_passed: i64,
+    pub misconceptions_cleared: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StudyDayPulse {
+    pub date: String,
+    pub sessions_completed: i64,
+    pub cards_reviewed: i64,
+    pub quizzes_passed: i64,
+    pub misconceptions_cleared: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubjectMasterySummary {
+    pub subject_id: String,
+    pub subject_name: String,
+    pub subject_color: String,
+    pub lesson_count: i64,
+    pub average_mastery: f64,
+    pub sessions_completed: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepairedMisconceptionSummary {
+    pub id: String,
+    pub explainer_id: String,
+    pub explainer_title: String,
+    pub subject_name: Option<String>,
+    pub concept: String,
+    pub correction: String,
+    pub resolved_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StudyDigest {
+    pub generated_at: i64,
+    pub week: StudyWindowStats,
+    pub month: StudyWindowStats,
+    pub days: Vec<StudyDayPulse>,
+    pub subjects: Vec<SubjectMasterySummary>,
+    pub repaired_misconceptions: Vec<RepairedMisconceptionSummary>,
+    pub recent_sessions: Vec<StudySessionRecord>,
 }

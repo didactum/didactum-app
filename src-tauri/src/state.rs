@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast;
 use tutor::CancelToken;
 
-use crate::agy::{AgyManager, DEFAULT_EFFORT, PROVIDER_AGY, PROVIDER_OMLX};
+use crate::agy::{AgyManager, DEFAULT_EFFORT, PROVIDER_AGY, PROVIDER_CUSTOM, PROVIDER_OMLX};
 use crate::airdrop::{AirDropConfig, AirDropInbox};
 use crate::cast::{CastFrameEvent, CastReceiver, CastStatus, DeckCommandEvent};
 use crate::cast_sender::{CastSendStatus, CastSender};
@@ -289,6 +289,15 @@ pub struct AppSettings {
     /// The learner entered a key for an external oMLX. The key itself never leaves the backend.
     #[serde(default)]
     pub omlx_api_key_set: bool,
+    /// Endpoint of an Ollama, LM Studio, llama.cpp, MLX-LM or other OpenAI-compatible server.
+    #[serde(default)]
+    pub custom_endpoint_url: Option<String>,
+    /// Model id served by that endpoint.
+    #[serde(default)]
+    pub custom_model: Option<String>,
+    /// A key is stored for the endpoint. The key itself never leaves the backend.
+    #[serde(default)]
+    pub custom_api_key_set: bool,
 }
 
 fn default_true() -> bool {
@@ -325,6 +334,9 @@ impl Default for AppSettings {
             claude_model: default_claude_model(),
             claude_effort: default_agy_effort(),
             omlx_api_key_set: false,
+            custom_endpoint_url: None,
+            custom_model: None,
+            custom_api_key_set: false,
         }
     }
 }
@@ -338,6 +350,27 @@ impl AppSettings {
 
 /// Machine setting holding the key a learner entered for an external oMLX.
 pub const SETTING_OMLX_API_KEY: &str = "omlx_api_key";
+/// Machine settings of the custom OpenAI-compatible engine.
+pub const SETTING_CUSTOM_URL: &str = "custom_endpoint_url";
+pub const SETTING_CUSTOM_MODEL: &str = "custom_model";
+pub const SETTING_CUSTOM_API_KEY: &str = "custom_api_key";
+
+pub const OFFLINE_CUSTOM_MSG: &str =
+    "Strict Offline Mode only allows servers on this Mac. Turn it off to use a server on your network.";
+
+/// Normalizes a learner-entered endpoint to `scheme://host[:port]` (a trailing `/v1` is dropped)
+/// and refuses one that Strict Offline Mode forbids: only loopback hosts pass while it is on.
+pub fn validate_custom_endpoint(raw: &str, offline_mode: bool) -> Result<String, ApiError> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let url = trimmed.strip_suffix("/v1").unwrap_or(trimmed).trim_end_matches('/');
+    if !(url.starts_with("http://") || url.starts_with("https://")) || url.len() < 9 || url.contains(char::is_whitespace) {
+        return Err(ApiError::bad_request("Enter the server address, like http://192.0.2.20:1234."));
+    }
+    if offline_mode && !omlx::is_loopback_url(url) {
+        return Err(ApiError::new(ErrorCode::Forbidden, OFFLINE_CUSTOM_MSG));
+    }
+    Ok(url.to_string())
+}
 
 /// Attachment id -> recovered page images, bounded with least-recently-used eviction.
 #[derive(Default)]
@@ -1026,7 +1059,26 @@ impl AppState {
     }
 
     pub fn set_setting(&self, key: &str, value: &Value) -> Result<(), ApiError> {
-        Ok(self.settings_db(key).set_setting(key, value)?)
+        let turning_online = key == "offline_mode"
+            && value.as_bool() == Some(false)
+            && self
+                .machine_db
+                .get_setting("offline_mode")?
+                .and_then(|v| v.as_bool())
+                .unwrap_or(AppSettings::default().offline_mode);
+        self.settings_db(key).set_setting(key, value)?;
+        if turning_online {
+            self.telemetry.wake();
+        }
+        Ok(())
+    }
+
+    /// Updates Strict Offline Mode across oMLX, persisted settings, events, and telemetry wakeup.
+    pub async fn set_offline_mode(&self, offline: bool) -> Result<OmlxStatus, ApiError> {
+        let status = self.omlx.set_offline_mode(offline).await?;
+        self.set_setting("offline_mode", &Value::Bool(offline))?;
+        self.emit(AppEvent::OmlxStatus(status.clone()));
+        Ok(status)
     }
 
     pub fn list_profiles(&self) -> ProfilesState {
@@ -1248,7 +1300,7 @@ impl AppState {
         let engine_provider = self
             .get_setting("engine_provider")?
             .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
-            .filter(|p| matches!(p.as_str(), PROVIDER_OMLX | PROVIDER_AGY | PROVIDER_CLAUDE))
+            .filter(|p| matches!(p.as_str(), PROVIDER_OMLX | PROVIDER_AGY | PROVIDER_CLAUDE | PROVIDER_CUSTOM))
             .unwrap_or(defaults.engine_provider);
 
         let agy_model = self
@@ -1290,6 +1342,18 @@ impl AppState {
             claude_model,
             claude_effort,
             omlx_api_key_set: self.omlx.has_user_api_key(),
+            custom_endpoint_url: self
+                .get_setting(SETTING_CUSTOM_URL)?
+                .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
+                .filter(|s| !s.is_empty()),
+            custom_model: self
+                .get_setting(SETTING_CUSTOM_MODEL)?
+                .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
+                .filter(|s| !s.is_empty()),
+            custom_api_key_set: self
+                .get_setting(SETTING_CUSTOM_API_KEY)?
+                .and_then(|v| v.as_str().map(|k| !k.trim().is_empty()))
+                .unwrap_or(false),
         })
     }
 
@@ -1322,10 +1386,33 @@ impl AppState {
         let html = input.html_body.clone();
         let detail = db.create_explainer(input).map_err(|e| e.to_string())?;
         if let Err(err) = write_lesson_page(blobs, &detail.summary.id, detail.summary.current_version, html) {
-            let _ = db.delete_explainer(&detail.summary.id);
+            let _ = db.purge_explainer(&detail.summary.id);
             return Err(format!("failed to persist {what}: {err}"));
         }
         Ok(detail)
+    }
+
+    /// Hard-purges expired soft-deleted lessons, chats, and their trashed blobs (30+ days old).
+    pub fn purge_expired_deleted(&self) -> Result<db::PurgeReport, ApiError> {
+        self.purge_expired_deleted_at(protocol::clock::now_secs())
+    }
+
+    /// Hard-purges soft-deleted lessons and chats expired as of `now` (Unix seconds).
+    pub fn purge_expired_deleted_at(&self, now: i64) -> Result<db::PurgeReport, ApiError> {
+        let profile = self.profiles.active();
+        let report = profile.db.purge_expired_deleted_at(now)?;
+        for id in &report.explainer_ids {
+            self.revoke_showings(id);
+            self.cast.unpublish_study(id);
+            let _ = profile.blobs.purge_explainer(id);
+        }
+        for att_id in &report.attachment_ids {
+            let _ = profile.blobs.purge_attachment(att_id);
+        }
+        if !report.explainer_ids.is_empty() || !report.conversation_ids.is_empty() {
+            self.emit(AppEvent::library_changed(None, None, None));
+        }
+        Ok(report)
     }
 
     /// The one write path for a new version of an existing lesson: bytes first, so a blob failure
@@ -1474,7 +1561,22 @@ fn write_lesson_page(blobs: &BlobStore, id: &str, version: i64, html: String) ->
 
 #[cfg(test)]
 mod settings_tests {
-    use super::AppSettings;
+    use super::{validate_custom_endpoint, AppSettings};
+
+    #[test]
+    fn strict_offline_mode_allows_only_loopback_custom_endpoints() {
+        assert_eq!(
+            validate_custom_endpoint(" http://127.0.0.1:11434/v1/ ", true).unwrap(),
+            "http://127.0.0.1:11434"
+        );
+        assert!(validate_custom_endpoint("http://192.0.2.20:1234", true).is_err());
+        assert!(validate_custom_endpoint("http://localhost@192.0.2.5:80", true).is_err());
+        assert_eq!(
+            validate_custom_endpoint("http://192.0.2.20:1234", false).unwrap(),
+            "http://192.0.2.20:1234"
+        );
+        assert!(validate_custom_endpoint("llama.local", false).is_err());
+    }
 
     #[test]
     fn telemetry_never_leaves_in_offline_mode_and_old_settings_still_load() {

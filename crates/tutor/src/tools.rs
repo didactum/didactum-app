@@ -44,6 +44,10 @@ pub struct LibraryOutline {
 pub struct SyllabusOutline {
     pub name: String,
     pub subjects: Vec<SyllabusOutlineSubject>,
+    #[serde(default)]
+    pub target_date: Option<i64>,
+    #[serde(default)]
+    pub days_remaining: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -249,6 +253,8 @@ pub struct SaveLearnerProfileRequest {
     pub hates: Option<String>,
     pub risk: Option<String>,
     pub language: Option<String>,
+    #[serde(default)]
+    pub exam_date: Option<String>,
 }
 
 impl SaveLearnerProfileRequest {
@@ -1017,13 +1023,14 @@ pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::function(
             TOOL_SAVE_LEARNER_PROFILE,
-            "Save the learner's profile (who they are, where they live, what they will use answers for, plus optional preferences) so every later answer is personal. Call once after the SETUP questions are answered, and again only when the learner changes a setting.",
+            "Save the learner's profile (who they are, where they live, what they will use answers for, plus optional preferences and active syllabus exam_date) so every later answer is personal. Call once after the SETUP questions are answered, and again when the learner changes a setting or shares an exam target date.",
             json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["who", "location", "use_case"],
                 "properties": {
                     "answer_length": { "type": "string", "description": "Chat answer length, e.g. \"short, 5 lines max\"." },
+                    "exam_date": { "type": "string", "description": "Optional exam target date in YYYY-MM-DD format (or \"\" to clear) for the active syllabus." },
                     "hates": { "type": "string", "description": "What the learner dislikes in answers." },
                     "language": { "type": "string", "description": "Language to answer in." },
                     "level": { "type": "string", "description": "e.g. beginner, intermediate, advanced." },
@@ -1939,21 +1946,63 @@ pub fn parse_create_flashcards_args(args: &Value, locale: Locale) -> Result<Crea
     })
 }
 
-/// Parse a `save_learner_profile` payload. The three SETUP answers are required.
+fn validate_exam_date(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let parts: Vec<&str> = trimmed.split('-').collect();
+    if parts.len() != 3 || parts[0].len() != 4 || parts[1].len() != 2 || parts[2].len() != 2 {
+        return Err("field 'exam_date' must be YYYY-MM-DD or \"\" to clear".to_string());
+    }
+    let y: i32 = parts[0].parse().map_err(|_| "invalid year in 'exam_date'".to_string())?;
+    let m: u32 = parts[1].parse().map_err(|_| "invalid month in 'exam_date'".to_string())?;
+    let d: u32 = parts[2].parse().map_err(|_| "invalid day in 'exam_date'".to_string())?;
+    let leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+    let max_d = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if leap { 29 } else { 28 },
+        _ => 0,
+    };
+    if !(1970..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=max_d).contains(&d) {
+        return Err(format!("invalid calendar date '{trimmed}' for 'exam_date'"));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Parse a `save_learner_profile` payload. The three SETUP answers are required unless only
+/// `exam_date` is being updated on an existing profile.
 pub fn parse_save_learner_profile_args(args: &Value) -> Result<SaveLearnerProfileRequest, String> {
     const MAX: usize = 200;
+    let exam_date = match args.get("exam_date").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => {
+            let s = v.as_str().ok_or_else(|| "field 'exam_date' must be a string".to_string())?;
+            Some(validate_exam_date(s)?)
+        }
+    };
+    let setup_omitted = ["who", "location", "use_case"]
+        .iter()
+        .all(|k| args.get(k).is_none_or(Value::is_null));
     let required = |key: &str| required_str(args, key, MAX).map(Some);
     let optional = |key: &str| Ok::<_, String>(optional_trimmed(args, key).map(|s| truncate_chars(&s, MAX)));
+    let (who, location, use_case) = if exam_date.is_some() && setup_omitted {
+        (None, None, None)
+    } else {
+        (required("who")?, required("location")?, required("use_case")?)
+    };
     Ok(SaveLearnerProfileRequest {
-        who: required("who")?,
-        location: required("location")?,
-        use_case: required("use_case")?,
+        who,
+        location,
+        use_case,
         level: optional("level")?,
         answer_length: optional("answer_length")?,
         sources: optional("sources")?,
         hates: optional("hates")?,
         risk: optional("risk")?,
         language: optional("language")?,
+        exam_date,
     })
 }
 
@@ -3032,6 +3081,9 @@ mod tests {
     #[test]
     fn save_learner_profile_requires_the_setup_answers_and_layers_over_defaults() {
         assert!(parse_save_learner_profile_args(&json!({ "who": "nurse" })).is_err());
+        assert!(parse_save_learner_profile_args(&json!({ "exam_date": "next week" })).is_err());
+        let date_only = parse_save_learner_profile_args(&json!({ "exam_date": "2026-12-26" })).unwrap();
+        assert_eq!(date_only.exam_date.as_deref(), Some("2026-12-26"));
         let req = parse_save_learner_profile_args(
             &json!({ "who": "nurse", "location": "Dallas", "use_case": "boards", "level": "advanced" }),
         )

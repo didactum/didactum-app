@@ -2076,6 +2076,18 @@ button.studio-row:hover:not(:disabled) {
 }
 
 /* Native selects keep the platform's keyboard and screen-reader behaviour; only the face is ours. */
+.studio-input {
+  grid-column: 1 / -1;
+  min-width: 0;
+  padding-block: 5px;
+  font-size: 12.5px;
+}
+
+.studio-field > .studio-select,
+.studio-field > .button {
+  grid-column: 1 / -1;
+}
+
 .studio-select {
   position: relative;
   display: flex;
@@ -3500,6 +3512,35 @@ button.studio-row:hover:not(:disabled) {
 [dir='rtl'] .source-next svg {
   transform: scaleX(-1);
 }
+.source-jump-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.source-page-input {
+  width: 3.1em;
+  height: 24px;
+  padding: 0 4px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-small);
+  background: var(--panel);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+.source-page-input::-webkit-inner-spin-button,
+.source-page-input::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+.source-page-input:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+}
 .source-count {
   color: var(--ink-muted);
   font-size: 12px;
@@ -3581,6 +3622,39 @@ button.studio-row:hover:not(:disabled) {
   resize: vertical;
   max-height: 40vh;
 }
+.source-ink-wrap {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.source-ink {
+  display: block;
+  width: min(100%, 480px);
+  height: auto;
+  aspect-ratio: 480 / 280;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-small);
+  background: var(--card);
+  color: var(--ink);
+  cursor: crosshair;
+  touch-action: none;
+}
+:root[data-skin='minimalist'] .source-ink {
+  border-radius: 0;
+}
+.source-ink-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.source-ink-toggle[aria-pressed='true'] {
+  background: var(--accent-soft);
+  color: var(--ink);
+}
+.source-ink-toggle[data-has-ink='true'] {
+  border-color: var(--accent);
+}
 .source-actions {
   display: flex;
   align-items: center;
@@ -3589,6 +3663,20 @@ button.studio-row:hover:not(:disabled) {
 }
 .source-desk-toggle[aria-expanded='true'] {
   margin-inline-end: auto;
+}
+.source-links-foot {
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+.source-lesson-chip,
+.source-link-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.source-link-page {
+  color: var(--ink-muted);
+  font-size: 11px;
 }
 .chip button.chip-open {
   display: inline-flex;

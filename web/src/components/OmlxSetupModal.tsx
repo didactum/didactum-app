@@ -8,6 +8,7 @@ import { t } from '../i18n';
 import {
   activateLocalModel,
   activeCli,
+  applySelection,
   cliLabel,
   type Engines,
 } from '../lib/engines';
@@ -28,6 +29,7 @@ import type {
   Settings,
   UpdateChannel,
 } from '../types';
+import { CustomServerPicker } from './CustomServerPicker';
 import { Icon } from './Icons';
 import { findLocalModel, LocalModelPicker } from './LocalModelPicker';
 import { IconButton, Modal, notify, Progress } from './ui';
@@ -89,7 +91,7 @@ export function OmlxSetupModal(props: {
   const effectiveEngines = props.engines ? { ...props.engines, offlineMode: effectiveOffline } : null;
   const cli = activeCli(effectiveEngines);
   // True only when Didactum itself is actually using local on-device AI (not agy or Claude).
-  const localActive = cli === null;
+  const localActive = cli === null && effectiveEngines?.provider !== 'custom';
 
   const refresh = async () => {
     try {
@@ -382,6 +384,18 @@ export function OmlxSetupModal(props: {
             </div>
           )}
         </section>
+
+        {props.engines?.custom && props.onEngines && (
+          <section>
+            <CustomServerPicker
+              custom={props.engines.custom}
+              busy={busy !== null}
+              onUse={(next) =>
+                void applySelection(props.engines!, next).then(props.onEngines, (reason) => setError(errorText(reason)))
+              }
+            />
+          </section>
+        )}
 
         <section>
           <h3>{t('omlx.privacy')}</h3>

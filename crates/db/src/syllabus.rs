@@ -19,7 +19,8 @@ use crate::db::{
     resolve_topic_id, sync_explainer_fts, DidactumDb,
 };
 use crate::error::DbError;
-use crate::recall::{due_cards_sql, live_mastery_sql};
+use crate::recall::{due_cards_sql, live_mastery_sql, retrievability};
+use crate::sm2::SECONDS_PER_DAY;
 
 pub const STANDARD_SYLLABUS_NAME: &str = "Standard Syllabus";
 const STANDARD_PACK: &str = include_str!("../syllabus/standard.txt");
@@ -69,6 +70,8 @@ pub struct Syllabus {
     pub is_active: bool,
     pub is_builtin: bool,
     pub created_at: i64,
+    #[serde(default)]
+    pub target_date: Option<i64>,
     pub subjects: Vec<SyllabusSubject>,
 }
 
@@ -80,8 +83,27 @@ pub struct SyllabusSummary {
     pub is_active: bool,
     pub is_builtin: bool,
     pub created_at: i64,
+    #[serde(default)]
+    pub target_date: Option<i64>,
     pub subject_count: i64,
     pub topic_count: i64,
+}
+
+/// Deterministic exam-horizon readiness for the active syllabus when `target_date` is set.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExamReadiness {
+    pub target_date: i64,
+    pub days_remaining: i64,
+    pub readiness_pct: i64,
+    pub coverage_pct: i64,
+    pub recall_pct: i64,
+    pub due_before_exam: i64,
+    pub pulled_forward: i64,
+    pub sprint_count: i64,
+    pub open_traps: i64,
+    pub uncovered_units: i64,
+    pub daily_target: i64,
 }
 
 /// How much of one syllabus unit (or subject) the learner's library holds.
@@ -113,7 +135,95 @@ pub struct SyllabusCoverage {
     pub syllabus_name: String,
     pub unit_count: i64,
     pub covered_count: i64,
+    #[serde(default)]
+    pub target_date: Option<i64>,
+    #[serde(default)]
+    pub readiness: Option<ExamReadiness>,
     pub subjects: Vec<CoverageSubject>,
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if is_leap_year(year) { 29 } else { 28 },
+        _ => 0,
+    }
+}
+
+/// Howard Hinnant's civil-from-days / days-from-civil (UTC, 1970-01-01 = 0).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    (y + i64::from(m <= 2), m, d)
+}
+
+/// Parses `""` -> `None`, a `YYYY-MM-DD` calendar date -> end of that UTC day (`23:59:59Z`),
+/// or a positive Unix timestamp in seconds. Rejects malformed dates.
+pub fn parse_target_date(raw: &str) -> Result<Option<i64>, DbError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let ts: i64 = trimmed
+            .parse()
+            .map_err(|_| DbError::InvalidInput("target date timestamp is out of range".to_string()))?;
+        if ts <= 0 {
+            return Err(DbError::InvalidInput("target date must be a valid future or current date".to_string()));
+        }
+        return Ok(Some(ts));
+    }
+    let parts: Vec<&str> = trimmed.split('-').collect();
+    if parts.len() != 3
+        || parts[0].len() != 4
+        || parts[1].len() != 2
+        || parts[2].len() != 2
+    {
+        return Err(DbError::InvalidInput(
+            "exam target date must use YYYY-MM-DD format".to_string(),
+        ));
+    }
+    let year: i64 = parts[0]
+        .parse()
+        .map_err(|_| DbError::InvalidInput("invalid year in exam target date".to_string()))?;
+    let month: i64 = parts[1]
+        .parse()
+        .map_err(|_| DbError::InvalidInput("invalid month in exam target date".to_string()))?;
+    let day: i64 = parts[2]
+        .parse()
+        .map_err(|_| DbError::InvalidInput("invalid day in exam target date".to_string()))?;
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=days_in_month(year, month)).contains(&day) {
+        return Err(DbError::InvalidInput(format!("invalid calendar date '{trimmed}'")));
+    }
+    let end_of_day = days_from_civil(year, month, day) * SECONDS_PER_DAY + (SECONDS_PER_DAY - 1);
+    Ok(Some(end_of_day))
+}
+
+/// Formats Unix seconds as a UTC `YYYY-MM-DD` date string.
+pub fn format_target_date(ts: i64) -> String {
+    let (year, month, day) = civil_from_days(ts.div_euclid(SECONDS_PER_DAY));
+    format!("{year:04}-{month:02}-{day:02}")
 }
 
 #[derive(Default)]
@@ -558,6 +668,7 @@ fn standard_reference() -> Syllabus {
         is_active: false,
         is_builtin: true,
         created_at: 0,
+        target_date: None,
         subjects: standard_syllabus(),
     }
 }
@@ -764,11 +875,11 @@ fn insert_syllabus(
 }
 
 fn load_syllabus(conn: &Connection, id: &str) -> Result<Syllabus, DbError> {
-    let (name, is_active, is_builtin, created_at): (String, i64, i64, i64) = conn
+    let (name, is_active, is_builtin, created_at, target_date): (String, i64, i64, i64, Option<i64>) = conn
         .query_row(
-            "SELECT name, is_active, is_builtin, created_at FROM syllabi WHERE id = ?1",
+            "SELECT name, is_active, is_builtin, created_at, target_date FROM syllabi WHERE id = ?1",
             params![id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?
         .ok_or_else(|| DbError::NotFound(format!("syllabus '{id}' not found")))?;
@@ -808,7 +919,148 @@ fn load_syllabus(conn: &Connection, id: &str) -> Result<Syllabus, DbError> {
         is_active: is_active == 1,
         is_builtin: is_builtin == 1,
         created_at,
+        target_date,
         subjects,
+    })
+}
+
+fn compute_exam_readiness(
+    conn: &Connection,
+    syllabus: &Syllabus,
+    unit_count: i64,
+    covered_count: i64,
+    target_date: i64,
+    now: i64,
+) -> Result<ExamReadiness, DbError> {
+    let days_remaining = (target_date - now).div_euclid(SECONDS_PER_DAY);
+    let horizon = target_date.max(now);
+    let in_syllabus = |subject_name: Option<&str>| -> bool {
+        subject_name.is_some_and(|name| {
+            let key = match_key(name);
+            syllabus
+                .subjects
+                .iter()
+                .any(|s| names_match(&key, &s.name, &s.code, &s.aliases))
+        })
+    };
+
+    let mut card_stmt = conn.prepare(
+        "SELECT f.interval_days, f.last_reviewed_at, f.due_at, s.name
+         FROM flashcards f
+         JOIN explainers e ON e.id = f.explainer_id
+         LEFT JOIN subjects s ON s.id = e.subject_id
+         WHERE e.deleted_at IS NULL",
+    )?;
+    let cards: Vec<(i64, Option<i64>, i64, Option<String>)> = card_stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut due_before_exam = 0_i64;
+    let mut pulled_forward = 0_i64;
+    let mut syllabus_recall_sum = 0.0_f64;
+    let mut syllabus_card_count = 0_i64;
+    let mut all_recall_sum = 0.0_f64;
+    let mut all_card_count = 0_i64;
+
+    for (interval_days, last_reviewed_at, due_at, subject_name) in cards {
+        if due_at <= target_date {
+            due_before_exam += 1;
+        } else {
+            pulled_forward += 1;
+        }
+        let r = retrievability(interval_days, last_reviewed_at, horizon);
+        all_recall_sum += r;
+        all_card_count += 1;
+        if in_syllabus(subject_name.as_deref()) {
+            syllabus_recall_sum += r;
+            syllabus_card_count += 1;
+        }
+    }
+
+    let mut lesson_stmt = conn.prepare(&format!(
+        "SELECT s.name, {}
+         FROM explainers e
+         LEFT JOIN subjects s ON s.id = e.subject_id
+         WHERE e.deleted_at IS NULL",
+        live_mastery_sql("e", horizon)
+    ))?;
+    let lessons: Vec<(Option<String>, f64)> = lesson_stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut syllabus_mastery_sum = 0.0_f64;
+    let mut syllabus_lesson_count = 0_i64;
+    let mut all_mastery_sum = 0.0_f64;
+    let mut all_lesson_count = 0_i64;
+    for (subject_name, mastery) in lessons {
+        all_mastery_sum += mastery;
+        all_lesson_count += 1;
+        if in_syllabus(subject_name.as_deref()) {
+            syllabus_mastery_sum += mastery;
+            syllabus_lesson_count += 1;
+        }
+    }
+
+    let mut trap_stmt = conn.prepare(
+        "SELECT s.name
+         FROM misconceptions m
+         JOIN explainers e ON e.id = m.explainer_id
+         LEFT JOIN subjects s ON s.id = e.subject_id
+         WHERE m.resolved_at IS NULL AND e.deleted_at IS NULL",
+    )?;
+    let traps: Vec<Option<String>> = trap_stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let syllabus_traps = traps.iter().filter(|s| in_syllabus(s.as_deref())).count() as i64;
+    let open_traps = if syllabus_lesson_count > 0 {
+        syllabus_traps
+    } else {
+        traps.len() as i64
+    };
+
+    let recall_ratio = if syllabus_card_count > 0 {
+        syllabus_recall_sum / syllabus_card_count as f64
+    } else if syllabus_lesson_count > 0 {
+        syllabus_mastery_sum / syllabus_lesson_count as f64
+    } else if all_card_count > 0 {
+        all_recall_sum / all_card_count as f64
+    } else if all_lesson_count > 0 {
+        all_mastery_sum / all_lesson_count as f64
+    } else {
+        0.0
+    };
+
+    let coverage_ratio = if unit_count > 0 {
+        (covered_count as f64 / unit_count as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let trap_penalty = (open_traps as f64 * 0.05).min(0.30);
+    let base_readiness = if unit_count > 0 {
+        0.40 * coverage_ratio + 0.60 * recall_ratio
+    } else {
+        recall_ratio
+    };
+    let readiness_score = (base_readiness - trap_penalty).clamp(0.0, 1.0);
+    let sprint_count = due_before_exam + pulled_forward;
+    let horizon_days = days_remaining.max(1);
+    let daily_target = if sprint_count == 0 {
+        0
+    } else {
+        (sprint_count + horizon_days - 1) / horizon_days
+    };
+
+    Ok(ExamReadiness {
+        target_date,
+        days_remaining,
+        readiness_pct: (readiness_score * 100.0).round() as i64,
+        coverage_pct: (coverage_ratio * 100.0).round() as i64,
+        recall_pct: (recall_ratio * 100.0).round() as i64,
+        due_before_exam,
+        pulled_forward,
+        sprint_count,
+        open_traps,
+        uncovered_units: (unit_count - covered_count).max(0),
+        daily_target,
     })
 }
 
@@ -823,7 +1075,7 @@ impl DidactumDb {
     pub fn list_syllabi(&self) -> Result<Vec<SyllabusSummary>, DbError> {
         self.read(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT s.id, s.name, s.is_active, s.is_builtin, s.created_at,
+                "SELECT s.id, s.name, s.is_active, s.is_builtin, s.created_at, s.target_date,
                         COALESCE(SUM(CASE WHEN n.topic_name = '' THEN 1 ELSE 0 END), 0),
                         COALESCE(SUM(CASE WHEN n.topic_name != '' THEN 1 ELSE 0 END), 0)
                  FROM syllabi s
@@ -839,8 +1091,9 @@ impl DidactumDb {
                         is_active: r.get::<_, i64>(2)? == 1,
                         is_builtin: r.get::<_, i64>(3)? == 1,
                         created_at: r.get(4)?,
-                        subject_count: r.get(5)?,
-                        topic_count: r.get(6)?,
+                        target_date: r.get(5)?,
+                        subject_count: r.get(6)?,
+                        topic_count: r.get(7)?,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -870,7 +1123,8 @@ impl DidactumDb {
                 "SELECT s.name, t.name, {}, {}
                  FROM explainers e
                  JOIN subjects s ON s.id = e.subject_id
-                 LEFT JOIN topics t ON t.id = e.topic_id",
+                 LEFT JOIN topics t ON t.id = e.topic_id
+                 WHERE e.deleted_at IS NULL",
                 live_mastery_sql("e", now),
                 due_cards_sql("e.id", 1),
             ))?;
@@ -938,13 +1192,70 @@ impl DidactumDb {
                 }
             })
             .collect();
+        let readiness = match syllabus.target_date {
+            Some(target_date) => Some(self.read(|conn| {
+                compute_exam_readiness(conn, &syllabus, unit_count, covered_count, target_date, now)
+            })?),
+            None => None,
+        };
         Ok(Some(SyllabusCoverage {
             syllabus_id: syllabus.id,
             syllabus_name: syllabus.name,
             unit_count,
             covered_count,
+            target_date: syllabus.target_date,
+            readiness,
             subjects,
         }))
+    }
+
+    /// Sets or clears the optional exam `target_date` (Unix seconds) on a syllabus.
+    pub fn set_syllabus_target_date(
+        &self,
+        id: &str,
+        target_date: Option<i64>,
+    ) -> Result<Syllabus, DbError> {
+        let id = id.trim();
+        if let Some(ts) = target_date {
+            if ts <= 0 {
+                return Err(DbError::InvalidInput("target_date must be a positive Unix timestamp".to_string()));
+            }
+        }
+        self.write_tx(|tx| {
+            let changed = tx.execute(
+                "UPDATE syllabi SET target_date = ?1 WHERE id = ?2",
+                params![target_date, id],
+            )?;
+            if changed == 0 {
+                return Err(DbError::NotFound(format!("syllabus '{id}' not found")));
+            }
+            Ok(())
+        })?;
+        self.get_syllabus(id)
+    }
+
+    /// Sets or clears `target_date` on the currently active syllabus. Returns `Ok(None)` when no
+    /// syllabus is active and `target_date` is `None`; errors if setting a date with no active syllabus.
+    pub fn set_active_syllabus_target_date(
+        &self,
+        target_date: Option<i64>,
+    ) -> Result<Option<Syllabus>, DbError> {
+        let active_id = self.read(active_syllabus_id)?;
+        let Some(id) = active_id else {
+            if target_date.is_some() {
+                return Err(DbError::InvalidInput(
+                    "no active syllabus: choose or import a syllabus first".to_string(),
+                ));
+            }
+            return Ok(None);
+        };
+        self.set_syllabus_target_date(&id, target_date).map(Some)
+    }
+
+    /// Deterministic exam-horizon readiness for the active syllabus, or `None` if no syllabus or
+    /// no target date is set.
+    pub fn exam_readiness(&self) -> Result<Option<ExamReadiness>, DbError> {
+        Ok(self.syllabus_coverage()?.and_then(|c| c.readiness))
     }
 
     /// Makes `id` the active syllabus; `None` switches enforcement off.
@@ -1185,6 +1496,65 @@ impl DidactumDb {
             .get_setting(SETTING_RECLASSIFY_UNDO)?
             .and_then(|v: Value| v.get("batchId").and_then(Value::as_str).map(str::to_string)))
     }
+
+    /// Matches a candidate lesson or deck against the active syllabus using the same
+    /// deterministic keyword scorer as [`Self::reclassify_uncategorized_explainers`].
+    pub fn classify_under_active_syllabus(
+        &self,
+        title: &str,
+        summary: &str,
+        tags: &[String],
+        placement: &str,
+        body: &str,
+    ) -> Result<Option<(String, Option<String>)>, DbError> {
+        let Some(syllabus) = self.active_syllabus()? else {
+            return Ok(None);
+        };
+        let item = UnfiledExplainer {
+            id: String::new(),
+            title: title.to_string(),
+            summary: summary.to_string(),
+            tags: tags.join(", "),
+            placement: placement.to_string(),
+            body: body.chars().take(2000).collect(),
+            subject_id: None,
+            topic_id: None,
+        };
+        Ok(classify_explainer(&syllabus, &item)
+            .map(|(subject, topic)| (subject.name.clone(), topic.map(|t| t.name.clone()))))
+    }
+
+    /// Snaps explicit subject/topic overrides onto the active syllabus's canonical names when matched.
+    pub fn snap_category_to_active_syllabus(
+        &self,
+        subject: Option<&str>,
+        topic: Option<&str>,
+    ) -> Result<(Option<String>, Option<String>), DbError> {
+        let clean_sub = subject.map(str::trim).filter(|s| !s.is_empty());
+        let clean_top = topic.map(str::trim).filter(|s| !s.is_empty());
+        let Some(syllabus) = self.active_syllabus()? else {
+            return Ok((clean_sub.map(str::to_string), clean_top.map(str::to_string)));
+        };
+        if let Some(sub_raw) = clean_sub {
+            if let Some(sub) = syllabus.find_subject(sub_raw) {
+                let snapped_topic = clean_top.map(|top_raw| {
+                    syllabus
+                        .find_topic(sub, top_raw)
+                        .map(|t| t.name.clone())
+                        .unwrap_or_else(|| top_raw.to_string())
+                });
+                return Ok((Some(sub.name.clone()), snapped_topic));
+            }
+            return Ok((Some(sub_raw.to_string()), clean_top.map(str::to_string)));
+        }
+        if let Some(top_raw) = clean_top {
+            if let Some((sub, top)) = syllabus.find_topic_anywhere(top_raw) {
+                return Ok((Some(sub.name.clone()), Some(top.name.clone())));
+            }
+            return Ok((None, Some(top_raw.to_string())));
+        }
+        Ok((None, None))
+    }
 }
 
 fn existing(tx: &Transaction<'_>, table: &str, id: Option<&str>) -> Result<Option<String>, DbError> {
@@ -1266,6 +1636,7 @@ fn load_unfiled(tx: &Transaction<'_>) -> Result<Vec<UnfiledExplainer>, DbError> 
          FROM explainers e
          LEFT JOIN subjects s ON s.id = e.subject_id
          LEFT JOIN topics t ON t.id = e.topic_id
+         WHERE e.deleted_at IS NULL
          ORDER BY e.created_at ASC, e.id ASC",
     )?;
     let rows = stmt
@@ -1448,6 +1819,7 @@ mod tests {
             is_active: true,
             is_builtin: true,
             created_at: 0,
+            target_date: None,
             subjects: standard_syllabus(),
         };
         for (raw, canonical) in [

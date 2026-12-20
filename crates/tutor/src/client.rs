@@ -95,6 +95,9 @@ pub struct InklingClientConfig {
     pub thinking_enabled: bool,
     /// oMLX scheduling priority (`"interactive"` for foreground chat, `"background"` for Sight).
     pub priority: String,
+    /// Send oMLX-only extensions (`x-omlx-priority`, `x-affinity-key`, `chat_template_kwargs`).
+    /// Off for Ollama, LM Studio, llama.cpp, MLX-LM and other OpenAI servers, which may reject them.
+    pub omlx_extensions: bool,
     pub timeouts: StreamTimeouts,
 }
 
@@ -113,12 +116,19 @@ impl InklingClientConfig {
             affinity_key: None,
             thinking_enabled: false,
             priority: "interactive".to_string(),
+            omlx_extensions: true,
             timeouts: StreamTimeouts::default(),
         }
     }
 
     pub fn with_thinking(mut self, enabled: bool) -> Self {
         self.thinking_enabled = enabled;
+        self
+    }
+
+    /// Target a plain OpenAI-compatible server: no oMLX-only headers or body fields.
+    pub fn generic_openai(mut self) -> Self {
+        self.omlx_extensions = false;
         self
     }
 
@@ -521,7 +531,6 @@ impl InklingClient {
         // Keys are sorted on the way out, so the prefix stays byte-identical turn to turn
         // and oMLX can reuse its KV cache for it.
         let mut payload = serde_json::json!({
-            "chat_template_kwargs": { "enable_thinking": self.config.thinking_enabled },
             "max_tokens": self.config.max_tokens,
             "messages": messages,
             "model": self.config.model,
@@ -529,6 +538,15 @@ impl InklingClient {
             "stream_options": { "include_usage": true },
             "temperature": self.config.temperature,
         });
+
+        if self.config.omlx_extensions {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert(
+                    "chat_template_kwargs".to_string(),
+                    serde_json::json!({ "enable_thinking": self.config.thinking_enabled }),
+                );
+            }
+        }
 
         if !tools.is_empty() {
             let mut sorted_tools = tools.to_vec();
@@ -564,15 +582,17 @@ impl InklingClient {
             .method(Method::POST)
             .uri(&url)
             .header(header::CONTENT_TYPE, "application/json")
-            .header(header::ACCEPT, "text/event-stream")
-            .header("x-omlx-priority", self.config.priority.as_str());
+            .header(header::ACCEPT, "text/event-stream");
+        if self.config.omlx_extensions {
+            builder = builder.header("x-omlx-priority", self.config.priority.as_str());
+        }
         // A keyless oMLX gets no Authorization at all: a made-up bearer is refused by one
         // that has a key, and tells the learner nothing about which key it wanted.
         let api_key = self.config.api_key.trim();
         if !api_key.is_empty() {
             builder = builder.header(header::AUTHORIZATION, format!("Bearer {api_key}"));
         }
-        if let Some(ref affinity) = self.config.affinity_key {
+        if let Some(affinity) = self.config.affinity_key.as_ref().filter(|_| self.config.omlx_extensions) {
             builder = builder.header("x-affinity-key", affinity.as_str());
         }
         let req = builder
@@ -1303,6 +1323,63 @@ mod tests {
         assert!(lower.contains("x-omlx-priority: background"), "{first_head}");
         assert!(lower.contains("x-affinity-key: session-7"), "{first_head}");
         assert_eq!(first_body["model"], "lmstudio-community/gemma-4-12B-it-MLX-4bit");
+    }
+
+    #[tokio::test]
+    async fn generic_openai_server_never_sees_omlx_only_fields() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let (head, body) = read_http_req(&mut stream).await;
+                let lower = head.to_ascii_lowercase();
+                // A strict OpenAI server (Ollama, LM Studio, llama.cpp) refuses unknown fields.
+                let rejected = lower.contains("x-omlx-priority")
+                    || lower.contains("x-affinity-key")
+                    || body.get("chat_template_kwargs").is_some();
+                let (code, payload) = if rejected {
+                    (400, r#"{"error":"unknown field"}"#.to_string())
+                } else {
+                    (
+                        200,
+                        concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+                            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: [DONE]\n\n"
+                        )
+                        .to_string(),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {code} X\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let msgs = [ChatCompletionMessage::user_text("hi")];
+        let cancel = CancelToken::new();
+        let make = |generic: bool| {
+            let cfg = InklingClientConfig::new(format!("http://{addr}"), "", "llama3.2")
+                .with_priority("background")
+                .with_affinity_key("session-7");
+            InklingClient::new(if generic { cfg.generic_openai() } else { cfg })
+        };
+
+        let err = make(false)
+            .stream_chat_completion(&msgs, &[], &cancel, |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(http_status_of(&err), Some(400), "{err}");
+        let ok = make(true)
+            .stream_chat_completion(&msgs, &[], &cancel, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(ok.content, "hi");
     }
 
     #[tokio::test]

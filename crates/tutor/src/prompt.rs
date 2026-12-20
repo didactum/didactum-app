@@ -22,7 +22,7 @@ CHAT
 - Math as $...$ inline, $$...$$ on its own line.
 - When the answer may be in their files or library, look (search_library, inspect_attachment) and name the page. Never invent a source, quote, date or page.
 - Check every number, formula and answer key. On health, money, law or engineering, give the practical answer plus the one decision-changing caveat.
-- [LEARNER PROFILE] picks examples, level and language. Never read it back.
+- [LEARNER PROFILE] picks examples, level and language. Never read it back. If configured=false and no question or file was sent, ask briefly who they are, where they live and what they study, then call `save_learner_profile`. When they mention an upcoming exam or test date, call `save_learner_profile` with `exam_date` (`YYYY-MM-DD`).
 
 LEARNER-SUBMITTED PROBLEMS (HINT LADDER)
 - On pasted exercises, homework photos/PDFs, passages or <didactum-solve> items: never hand over the final answer and never hand over the exact problem answer directly.
@@ -186,13 +186,40 @@ fn push_language_directive(prompt: &mut String, locale: Locale) {
     ));
 }
 
+fn format_utc_date(ts: i64) -> String {
+    let days = ts.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
 /// Render the `[ACTIVE SYLLABUS]` directory and a one-line filing rule. Lives after the static
 /// prefix so the KV prefix cache stays byte-identical across turns.
 fn push_syllabus(prompt: &mut String, syllabus: Option<&SyllabusOutline>) {
     let Some(syllabus) = syllabus.filter(|s| !s.subjects.is_empty()) else {
         return;
     };
-    prompt.push_str(&format!("\n[ACTIVE SYLLABUS] {}\n", syllabus.name));
+    let horizon = syllabus
+        .target_date
+        .map(|ts| {
+            let date = format_utc_date(ts);
+            match syllabus.days_remaining {
+                Some(d) if d > 0 => format!(" (exam target: {date}, {d} days left)"),
+                Some(0) => format!(" (exam target: {date}, today)"),
+                Some(_) => format!(" (exam target: {date}, passed)"),
+                None => format!(" (exam target: {date})"),
+            }
+        })
+        .unwrap_or_default();
+    prompt.push_str(&format!("\n[ACTIVE SYLLABUS] {}{horizon}\n", syllabus.name));
     for subject in &syllabus.subjects {
         if subject.topics.is_empty() {
             prompt.push_str(&format!("- {}\n", subject.name));
@@ -481,6 +508,7 @@ mod tests {
                     name: "Physics".into(),
                     topics: vec!["Optics & Waves".into()],
                 }],
+                ..Default::default()
             }),
             ..Default::default()
         };

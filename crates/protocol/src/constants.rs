@@ -51,6 +51,7 @@ pub mod files {
         Docx,
         Pptx,
         Text,
+        Deck,
         Asset,
     }
 
@@ -80,6 +81,7 @@ pub mod files {
         ("bmp", "image/bmp", FileKind::Image),
         ("pdf", "application/pdf", FileKind::Pdf),
         ("docx", DOCX_MIME, FileKind::Docx),
+        ("apkg", "application/vnd.anki.apkg", FileKind::Deck),
         ("pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation", FileKind::Pptx),
         ("md", "text/markdown; charset=utf-8", FileKind::Text),
         ("markdown", "text/markdown; charset=utf-8", FileKind::Text),

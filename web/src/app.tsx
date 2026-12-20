@@ -28,6 +28,7 @@ import { detectLocale, hasChosenLocale, isRtl, type Locale, matchLocale, setLoca
 import {
   activeCli,
   type Bootstrap,
+  customReady,
   detectUnified,
   type Engines,
   fetchEngines,
@@ -39,7 +40,7 @@ import {
 } from './lib/engines';
 import { aiStatus } from './lib/format';
 import { applySkin, applyTheme, parseSkin, readPref, storedSkin, storedTheme, writePref } from './lib/prefs';
-import type { SourcePage } from './lib/stageFocus';
+import { setPendingSourceInk, type SourcePage } from './lib/stageFocus';
 import { stewardHint } from './lib/stewardHint';
 import { installErrorReporting } from './lib/telemetry';
 import { turnActive } from './lib/stream';
@@ -184,6 +185,7 @@ function Studio(props: StudioProps) {
   const offlineMode = status?.offlineMode ?? engines?.offlineMode ?? true;
   // A cloud CLI (agy or Claude) answers instead of the local model.
   const cliActive = activeCli(engines) !== null;
+  const customActive = customReady(engines);
   const tutorName = engineTutorName(engines && { ...engines, offlineMode }, status);
   const aiUp = status === null || (cliActive ? !offlineMode : aiStatus(status).state === 'ready');
   const [seed] = useState(() => props.boot.then((info) => info?.conversations));
@@ -217,7 +219,7 @@ function Studio(props: StudioProps) {
   const [target, setTarget] = useState<StageTarget | null>(null);
   const [explainer, setExplainer] = useState<ExplainerDetail | null>(null);
   /** A learner's file on the Stage; never beside a lesson. */
-  const [source, setSource] = useState<string | null>(null);
+  const [source, setSource] = useState<{ attachmentId: string; page?: number } | null>(null);
   const [craftingDismissed, setCraftingDismissed] = useState(false);
   const [focus, setFocus] = useState(false);
   const [railCollapsed, setRailCollapsed] = useState(() => readPref('rail') === 'collapsed');
@@ -403,15 +405,16 @@ function Studio(props: StudioProps) {
   }, []);
 
   const openSource = useCallback(
-    (attachmentId: string) => {
+    (attachmentId: string, page?: number) => {
       setMode('studio');
       modeRef.current = 'studio';
       setCastStageOpen(false);
       castStageOpenRef.current = false;
       // The lesson stays where it is, under the file.
       setFocus(false);
-      setSource(attachmentId);
-      sourceRef.current = attachmentId;
+      const next = page && page >= 1 ? { attachmentId, page } : { attachmentId };
+      setSource(next);
+      sourceRef.current = next;
     },
     [],
   );
@@ -477,13 +480,14 @@ function Studio(props: StudioProps) {
       scope.topicId === reviewScope.topicId &&
       scope.explainerId === reviewScope.explainerId &&
       !scope.exam === !reviewScope.exam &&
-      !scope.practice === !reviewScope.practice;
+      !scope.practice === !reviewScope.practice &&
+      !scope.sprint === !reviewScope.sprint;
     if (!paused) {
       setSideScope(null);
       setReviewScope(scope);
       // The same scope again still means a fresh read.
       reviewSession.setAttempt((n) => n + 1);
-    } else if (same && !scope.trap && !scope.practice) {
+    } else if (same && !scope.trap && !scope.practice && !scope.sprint) {
       setSideScope(null);
     } else {
       setSideScope(scope);
@@ -635,7 +639,7 @@ function Studio(props: StudioProps) {
       if (found) setEngines(found);
       const bootCli = activeCli(found ?? null) !== null;
       const bootOffline = omlx?.offlineMode ?? found?.offlineMode ?? true;
-      const bootReady = bootCli ? !bootOffline : aiStatus(omlx).state === 'ready';
+      const bootReady = customReady(found ?? null) || (bootCli ? !bootOffline : aiStatus(omlx).state === 'ready');
       const pending = Array.isArray(info?.pendingArrivals) ? info.pendingArrivals : [];
       const latePending = await call<AirDropArrival[]>('list_pending_arrivals').catch(() => []);
       if (cancelled) return;
@@ -1040,6 +1044,22 @@ function Studio(props: StudioProps) {
     [closeExplainer],
   );
 
+  const jumpToImportedDeck = useCallback(
+    (detail: ExplainerDetail) => {
+      reloadLibraryNow();
+      if (detail.dueCards > 0) {
+        startReview({ explainerId: detail.id });
+      } else {
+        applyFilter({
+          view: 'flashcards',
+          subjectId: detail.subjectId ?? undefined,
+          topicId: detail.topicId ?? undefined,
+        });
+      }
+    },
+    [applyFilter, reloadLibraryNow, startReview],
+  );
+
   /**
    * Opens a past chat on the lesson it was about, so the composer's "Asking about" line is the
    * truth and the next message does not quietly re-point the chat. A lesson that is gone is skipped.
@@ -1090,7 +1110,7 @@ function Studio(props: StudioProps) {
     // Anything short of a click inside the explainer leaves the prompt waiting in the composer.
     const clicked = askedByClick(navigator.userActivation?.isActive, performance.now() - ownInput.current);
     const busy = chat.turn?.status === 'streaming' || chat.turn?.status === 'stopping';
-    const engineReady = cliActive ? !offlineMode : aiStatus(status).state === 'ready';
+    const engineReady = customActive || (cliActive ? !offlineMode : aiStatus(status).state === 'ready');
     if (clicked && !busy && engineReady) {
       void chat.send(prompt, { activeExplainerId: source.id });
     } else {
@@ -1098,13 +1118,18 @@ function Studio(props: StudioProps) {
     }
   };
 
-  const askAboutSource = (prompt: string, sourcePage: SourcePage) => {
+  const askAboutSource = (prompt: string, sourcePage: SourcePage, ink?: string) => {
     setFocus(false);
     const busy = turnActive(chat.turn);
     const engineReady = cliActive ? !offlineMode : aiStatus(status).state === 'ready';
-    // Waiting in the composer, the next send still carries the page on the Stage.
-    if (!busy && engineReady) void chat.send(prompt, { sourcePage });
-    else chat.prefill(prompt);
+    // Waiting in the composer, the next send still carries the page (and ink) on the Stage.
+    if (!busy && engineReady) {
+      setPendingSourceInk(sourcePage.attachmentId, sourcePage.page, undefined);
+      void chat.send(prompt, { sourcePage, ink });
+    } else {
+      setPendingSourceInk(sourcePage.attachmentId, sourcePage.page, ink);
+      chat.prefill(prompt);
+    }
   };
 
   const shareApp = () => {
@@ -1150,7 +1175,7 @@ function Studio(props: StudioProps) {
   const sendOrPrefill = useCallback(
     (prompt: string, options?: { castDeckMode?: boolean; activeExplainerId?: string; diagnostic?: string }) => {
       const busy = chat.turn?.status === 'streaming' || chat.turn?.status === 'stopping';
-      const engineReady = cliActive ? !offlineMode : aiStatus(status).state === 'ready';
+      const engineReady = customActive || (cliActive ? !offlineMode : aiStatus(status).state === 'ready');
       if (!busy && engineReady) {
         void chat.send(prompt, options);
       } else {
@@ -1168,7 +1193,7 @@ function Studio(props: StudioProps) {
     });
   };
 
-  const ready = cliActive ? !offlineMode : aiStatus(status).state === 'ready';
+  const ready = customActive || (cliActive ? !offlineMode : aiStatus(status).state === 'ready');
   const readyRef = useRef(ready);
   readyRef.current = status !== null && ready;
   const handledServicesRef = useRef(new Set<string>());
@@ -1444,6 +1469,7 @@ function Studio(props: StudioProps) {
               offlineLessons={offlineLessons}
               phoneAttachAllowed={!(locked && !allowAirdrop)}
               phoneDropCloseSeq={phoneDropCloseSeq}
+              onImportedDeck={jumpToImportedDeck}
             />
             <div
               class="splitter"
@@ -1519,12 +1545,16 @@ function Studio(props: StudioProps) {
               />
             ) : source ? (
               <SourceWorkbench
-                key={source}
-                attachmentId={source}
+                key={source.attachmentId}
+                attachmentId={source.attachmentId}
+                initialPage={source.page}
+                profileId={profileId ?? undefined}
+                libraryRevision={revision}
                 tutorName={tutorName}
                 focus={focused}
                 onToggleFocus={() => setFocus((f) => !f)}
                 onAsk={askAboutSource}
+                onOpenExplainer={openExplainer}
                 onClose={closeExplainer}
                 onReturn={target ? () => setSource(null) : undefined}
               />
@@ -1556,6 +1586,7 @@ function Studio(props: StudioProps) {
                   });
                 }}
                 onOpenLink={openExplainer}
+                onOpenSource={openSource}
                 onReview={(explainerId, trap) => startReview({ explainerId, trap })}
                 resume={resumeLeft > 0 ? { left: resumeLeft, run: resumeReview } : undefined}
                 onBackToGraph={
@@ -1622,6 +1653,7 @@ function Studio(props: StudioProps) {
                 onSyllabus={() => setSyllabusOpen(true)}
                 onStartLesson={chat.prefill}
                 onLibraryChanged={reloadLibraryNow}
+                onConversationsChanged={() => void chat.refreshConversations()}
                 tutorName={tutorName}
               />
             )}
@@ -1682,6 +1714,11 @@ function Studio(props: StudioProps) {
         arrivals={arrivals}
         streaming={turnActive(chat.turn)}
         ingest={(arrival) => chat.ingestAirDrop(arrival.path)}
+        onImportDeck={async (arrival) => {
+          const detail = await call<ExplainerDetail>('import_flashcard_deck', { path: arrival.path });
+          notify(t('deck.imported', { title: detail.title, cards: tn('count.card', detail.flashcards.length) }));
+          jumpToImportedDeck(detail);
+        }}
         study={(records) => {
           setMode('studio');
           setFocus(false);
