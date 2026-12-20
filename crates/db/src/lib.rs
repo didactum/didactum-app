@@ -1,3 +1,4 @@
+pub mod archive;
 pub mod chat;
 pub mod cheatsheet;
 pub mod checkpoint;
@@ -16,6 +17,7 @@ pub mod syllabus;
 pub mod taxonomy;
 pub mod telemetry;
 
+pub use archive::{Archive, ArchiveBlob, MergeReport, ARCHIVE_EXTENSION, ARCHIVE_FORMAT};
 pub use chat::{AppendMessageInput, SaveAttachmentInput, SaveSourceWorkInput};
 pub use cheatsheet::{
     parse_cheatsheet_enrichment, CheatsheetCard, CheatsheetEnrichment, CheatsheetLessonSummary,

@@ -72,17 +72,57 @@ pub struct BlobStore {
     /// Readers share it; swapping or removing a directory takes it exclusively.
     swap: RwLock<()>,
     keep_free: u64,
-    /// Staging/trash names and attachment IDs held by an in-progress write. Shared by every
-    /// handle on the same root, so a sweep through a fresh handle (profile switch) sees them.
+    /// Staging/trash names, attachment IDs held by an in-progress write, and where the previous
+    /// bounded sweep stopped. Shared by every handle on the same root, so a sweep through a fresh
+    /// handle (profile switch) sees the writes and resumes the rotation instead of restarting it.
     active: Arc<ActiveSets>,
-    /// Where the previous bounded sweep stopped, per bucket; the next one resumes after it.
-    cursors: Mutex<SweepCursors>,
 }
 
 #[derive(Debug, Default)]
 struct ActiveSets {
     staging: Mutex<HashMap<String, usize>>,
     attachments: Mutex<HashMap<String, usize>>,
+    /// Persisted in `<root>/.sweep-cursor` so a restart resumes too.
+    cursors: Mutex<SweepCursors>,
+}
+
+const CURSOR_FILE: &str = ".sweep-cursor";
+const CURSOR_TEMP: &str = ".sweep-cursor.new";
+
+/// Line 1 attachments cursor, line 2 explainers cursor; an empty line is no cursor.
+fn load_cursors(root: &Path) -> SweepCursors {
+    let Ok(text) = std::fs::read_to_string(root.join(CURSOR_FILE)) else {
+        return SweepCursors::default();
+    };
+    let mut lines = text.lines();
+    let mut next = || {
+        lines
+            .next()
+            .filter(|l| !l.is_empty())
+            .and_then(|l| CString::new(l).ok())
+    };
+    let attachments = next();
+    let explainers = next();
+    SweepCursors {
+        attachments,
+        explainers,
+    }
+}
+
+fn store_cursors(root: &Path, cursors: &SweepCursors) {
+    let line = |c: &Option<CString>| c.as_ref().map(|c| c.to_string_lossy().into_owned());
+    let text = format!(
+        "{}\n{}\n",
+        line(&cursors.attachments).unwrap_or_default(),
+        line(&cursors.explainers).unwrap_or_default()
+    );
+    let temp = root.join(CURSOR_TEMP);
+    // Best effort: a lost cursor only costs a rescan from the start.
+    if std::fs::write(&temp, text).is_ok()
+        && std::fs::rename(&temp, root.join(CURSOR_FILE)).is_err()
+    {
+        let _ = std::fs::remove_file(&temp);
+    }
 }
 
 #[derive(Debug, Default)]
@@ -94,11 +134,19 @@ struct SweepCursors {
 fn active_sets_for(root: &Path) -> Arc<ActiveSets> {
     static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Arc<ActiveSets>>>> = OnceLock::new();
     let key = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let loaded = load_cursors(root);
     let mut map = REGISTRY
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    map.entry(key).or_default().clone()
+    map.entry(key)
+        .or_insert_with(|| {
+            Arc::new(ActiveSets {
+                cursors: Mutex::new(loaded),
+                ..ActiveSets::default()
+            })
+        })
+        .clone()
 }
 
 impl BlobStore {
@@ -125,7 +173,6 @@ impl BlobStore {
             swap: RwLock::new(()),
             keep_free: DEFAULT_KEEP_FREE_BYTES,
             active,
-            cursors: Mutex::new(SweepCursors::default()),
         })
     }
 
@@ -301,10 +348,15 @@ impl BlobStore {
             Ok(entries) => entries,
             Err(e) => return Err(map_io(e, "attachments")),
         };
-        let mut cursors = self.cursors.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut cursors = self
+            .active
+            .cursors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let window = Self::window(entries, cursors.attachments.as_ref(), max_entries);
         if let Some(last) = window.last() {
             cursors.attachments = Some(last.clone());
+            store_cursors(&self.root_path, &cursors);
         }
         drop(cursors);
         for name in window {
@@ -352,10 +404,15 @@ impl BlobStore {
             Ok(entries) => entries,
             Err(e) => return Err(map_io(e, "explainers")),
         };
-        let mut cursors = self.cursors.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut cursors = self
+            .active
+            .cursors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let window = Self::window(entries, cursors.explainers.as_ref(), max_entries);
         if let Some(last) = window.last() {
             cursors.explainers = Some(last.clone());
+            store_cursors(&self.root_path, &cursors);
         }
         drop(cursors);
         for name in window {
@@ -874,6 +931,9 @@ fn list_into(
         let text = name
             .to_str()
             .map_err(|_| ContentError::BadPath("non-UTF-8 name in store".into()))?;
+        if prefix.is_empty() && (text == CURSOR_FILE || text == CURSOR_TEMP) {
+            continue;
+        }
         let path = format!("{prefix}{text}");
         let stat = fsat::stat_at(dir, &name).map_err(|e| map_io(e, &path))?;
         match stat.kind {

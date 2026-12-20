@@ -1041,7 +1041,7 @@ dialog::backdrop {
   width: min(680px, calc(100vw - 32px));
   max-height: min(600px, calc(100vh - 100px));
   margin-top: 11vh;
-  border-radius: 14px;
+  border-radius: var(--radius-card);
   overflow: hidden;
 }
 
@@ -1342,7 +1342,7 @@ dialog::backdrop {
 
 .panel-dialog {
   width: min(460px, calc(100vw - 32px));
-  border-radius: 14px;
+  border-radius: var(--radius-card);
 }
 
 .panel-dialog.has-digest {
@@ -1971,4 +1971,25 @@ dialog::backdrop {
 
 .graph-mastery {
   font-variant-numeric: tabular-nums;
+}
+
+/* Completion mark and trap cards follow the skin: chalk only in Classic. */
+:root[data-skin='modern'] .chalk-stroke {
+  stroke: var(--good);
+  stroke-width: 5;
+}
+
+:root[data-skin='minimalist'] .chalk-stroke {
+  stroke: var(--ink);
+  stroke-width: 2;
+}
+
+:root[data-skin='modern'] .chalk-dust,
+:root[data-skin='minimalist'] .chalk-dust {
+  display: none;
+}
+
+:root[data-skin='minimalist'] .trap-option {
+  border-radius: 0;
+  box-shadow: none;
 }

@@ -226,8 +226,8 @@ mod tests {
         let root_fd = open_root(tmp.path()).expect("open root");
 
         // `open_dir_at` uses `DIR_FLAGS` (O_DIRECTORY | O_NOFOLLOW) and must reject a symlink to a dir.
-        let dir_err = open_dir_at(root_fd.as_fd(), c"dir-link")
-            .expect_err("open_dir_at must reject symlink");
+        let dir_err =
+            open_dir_at(root_fd.as_fd(), c"dir-link").expect_err("open_dir_at must reject symlink");
         assert!(matches!(
             dir_err.raw_os_error(),
             Some(libc::ELOOP | libc::ENOTDIR)

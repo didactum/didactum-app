@@ -7,7 +7,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AirDropToast, type AirDropToastProps } from '../src/components/AirDropToast';
 import type { AirDropArrival, AttachmentRecord } from '../src/types';
 
+const call = vi.hoisted(() => vi.fn());
 vi.mock('../src/api', () => ({
+  call,
   errorText: (e: unknown) => (e instanceof Error ? e.message : String(e)),
 }));
 
@@ -171,5 +173,14 @@ describe('AirDrop queue', () => {
     expect(root.textContent).toContain('PDF');
     expect(root.textContent).not.toContain('512 KB');
     expect(root.querySelector('.airdrop-tip')).toBeNull();
+  });
+
+  it('merges a received learner archive instead of studying it', async () => {
+    const h = harness({ arrivals: [arrival('z1', 'Maya.didactum-archive', 'archive'), arrival('a1', 'leaf.heic')] });
+    call.mockResolvedValueOnce({ lessonsAdded: 1, lessonsUpdated: 0, lessonsKeptNewer: 0, flashcardsAdded: 2, flashcardsMerged: 0, quizAttemptsAdded: 1, quizAttemptsPreserved: 0 });
+    await click(buttonNamed(/^Merge$/));
+    expect(call).toHaveBeenCalledWith('profile_archive_merge', { path: '/tmp/Downloads/Maya.didactum-archive' });
+    expect(h.props().ingest).not.toHaveBeenCalled();
+    expect(h.props().onDone).toHaveBeenCalledWith('z1');
   });
 });

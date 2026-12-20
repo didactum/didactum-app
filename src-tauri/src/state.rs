@@ -1534,7 +1534,7 @@ impl AppState {
             what,
         } = meta;
         let current = db.get_explainer(id).map_err(|e| e.to_string())?;
-        let next = current.summary.current_version + 1;
+        let next = db.next_explainer_version(&current.summary.id).map_err(|e| e.to_string())?;
         write_lesson_page(blobs, &current.summary.id, next, html.to_string())
             .map_err(|e| format!("failed to persist {what}: {e}"))?;
         let detail = db

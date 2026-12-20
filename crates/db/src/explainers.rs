@@ -188,6 +188,14 @@ impl DidactumDb {
         self.read(|conn| load_explainer_detail(conn, &explainer_id, now))
     }
 
+    /// The number the next version of this lesson takes: past the current page and every stored version.
+    pub fn next_explainer_version(&self, id_or_slug: &str) -> Result<i64, DbError> {
+        self.read(|c| {
+            let id = resolve_explainer_id(c, id_or_slug)?;
+            next_version_number(c, &id)
+        })
+    }
+
     /// Appends a new version to an explainer, refreshes extracted plain text & `explainer_fts`.
     pub fn record_explainer_version(
         &self,
@@ -203,12 +211,7 @@ impl DidactumDb {
         let explainer_id = self.write_tx(|tx| {
             let id = resolve_explainer_id(tx, id_or_slug)?;
             let now = stamp_explainer(tx, &id)?;
-            let current_version: i64 = tx.query_row(
-                "SELECT current_version FROM explainers WHERE id = ?1",
-                params![id],
-                |row| row.get(0),
-            )?;
-            let next_version = current_version + 1;
+            let next_version = next_version_number(tx, &id)?;
             let ver_id = new_id();
             let clean_note = if note.trim().is_empty() {
                 format!("Version {next_version}")
@@ -435,9 +438,10 @@ impl DidactumDb {
         let now = now_secs();
         self.write_tx(|tx| {
             let id = resolve_explainer_id(tx, id_or_slug)?;
+            let stamp = stamp_explainer(tx, &id)?;
             tx.execute(
-                "UPDATE explainers SET deleted_at = ?1 WHERE id = ?2",
-                params![now, id],
+                "UPDATE explainers SET deleted_at = ?1, updated_at = ?3 WHERE id = ?2",
+                params![now, id, stamp],
             )?;
             tx.execute(
                 "DELETE FROM explainer_fts WHERE explainer_id = ?1",
@@ -465,9 +469,10 @@ impl DidactumDb {
                 .optional()?
                 .ok_or_else(|| DbError::NotFound(format!("deleted explainer '{id_or_slug}' not found")))?;
 
+            let stamp = stamp_explainer(tx, &id)?;
             tx.execute(
-                "UPDATE explainers SET deleted_at = NULL WHERE id = ?1",
-                params![id],
+                "UPDATE explainers SET deleted_at = NULL, updated_at = ?2 WHERE id = ?1",
+                params![id, stamp],
             )?;
             sync_explainer_fts(tx, &id)?;
             tx.execute(
@@ -1108,4 +1113,13 @@ pub(crate) fn load_explainer_detail(
         flashcards,
         recent_quizzes,
     })
+}
+
+fn next_version_number(conn: &rusqlite::Connection, id: &str) -> Result<i64, DbError> {
+    Ok(conn.query_row(
+        "SELECT MAX(e.current_version, COALESCE((SELECT MAX(version) FROM explainer_versions WHERE explainer_id = e.id), 0)) + 1
+         FROM explainers e WHERE e.id = ?1",
+        params![id],
+        |row| row.get(0),
+    )?)
 }

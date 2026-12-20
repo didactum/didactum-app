@@ -414,3 +414,72 @@ fn sweep_spares_staging_in_progress_even_through_another_handle() {
     sweeper.prune_orphans(&none, &none, 64).unwrap();
     assert!(!root.join("explainers/exp1/.tmp-crash").exists());
 }
+
+#[test]
+fn sweeps_converge_across_fresh_handles_past_the_app_budget() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("store");
+    let mut referenced = HashSet::new();
+    for i in 0..600 {
+        let id = format!("ref{i:03}");
+        let dir = root.join(format!("attachments/{id}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), &id).unwrap();
+        std::fs::write(dir.join("a.txt.vision.json"), "{}").unwrap();
+        referenced.insert(id);
+    }
+    for i in 0..40 {
+        let dir = root.join(format!("attachments/zorph{i:02}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "x").unwrap();
+    }
+    for i in 0..600 {
+        let dir = root.join(format!("explainers/lesson{i:03}"));
+        std::fs::create_dir_all(dir.join("v1")).unwrap();
+        std::fs::write(dir.join("v1/index.html"), "<p>ok</p>").unwrap();
+        std::fs::create_dir_all(dir.join(".tmp-crash")).unwrap();
+    }
+
+    let none = HashSet::new();
+    // A new handle per pass is what a restart or `profiles_switch` produces.
+    for _ in 0..4 {
+        let store = open(&tmp);
+        store.prune_orphans(&referenced, &none, 512).unwrap();
+    }
+    for i in 0..40 {
+        assert!(!root.join(format!("attachments/zorph{i:02}")).exists());
+    }
+    for i in 0..600 {
+        assert!(!root
+            .join(format!("explainers/lesson{i:03}/.tmp-crash"))
+            .exists());
+        assert!(root
+            .join(format!("explainers/lesson{i:03}/v1/index.html"))
+            .exists());
+    }
+    for id in &referenced {
+        assert!(root
+            .join(format!("attachments/{id}/a.txt.vision.json"))
+            .exists());
+    }
+}
+
+#[test]
+fn a_persisted_cursor_resumes_the_sweep_after_a_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("store");
+    for id in ["a1", "b2", "c3"] {
+        std::fs::create_dir_all(root.join(format!("attachments/{id}"))).unwrap();
+    }
+    std::fs::write(root.join(".sweep-cursor"), "b2\n\n").unwrap();
+    let store = open(&tmp);
+    store
+        .prune_orphans(&HashSet::new(), &HashSet::new(), 1)
+        .unwrap();
+    assert!(!root.join("attachments/c3").exists());
+    assert!(root.join("attachments/a1").exists() && root.join("attachments/b2").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join(".sweep-cursor")).unwrap(),
+        "c3\n\n"
+    );
+}

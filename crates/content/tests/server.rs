@@ -75,10 +75,9 @@ async fn start() -> (tempfile::TempDir, ContentServerHandle) {
             ],
         )
         .unwrap();
-    let handle =
-        ContentServerHandle::spawn(Arc::new(store), vec!["tauri://localhost".to_string()])
-            .await
-            .unwrap();
+    let handle = ContentServerHandle::spawn(Arc::new(store), vec!["tauri://localhost".to_string()])
+        .await
+        .unwrap();
     (tmp, handle)
 }
 
@@ -88,17 +87,19 @@ async fn rejects_bad_requests_before_touching_content() {
     let port = server.port;
 
     assert_eq!(raw(port, b"nonsense\r\n\r\n").await.status, 400);
-    assert_eq!(
-        raw(port, b"GET / HTTP/1.1\nHost: x\n\n").await.status,
-        400
-    );
+    assert_eq!(raw(port, b"GET / HTTP/1.1\nHost: x\n\n").await.status, 400);
     assert_eq!(raw(port, b"GET / HTTP/1.1\r\n\r\n").await.status, 400);
 
     let post = send(port, "POST", "/", "Content-Length: 3\r\n").await;
     assert_eq!(post.status, 405);
     assert_eq!(post.header("allow"), Some("GET, HEAD"));
 
-    for host in ["evil.example", "127.0.0.1", "127.0.0.1:1", "localhost.evil:80"] {
+    for host in [
+        "evil.example",
+        "127.0.0.1",
+        "127.0.0.1:1",
+        "localhost.evil:80",
+    ] {
         let request = format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n");
         assert_eq!(raw(port, request.as_bytes()).await.status, 421, "{host}");
     }
@@ -125,7 +126,10 @@ async fn serves_a_showing_with_bootstrap_and_offline_csp() {
         json!({ "step": 3 }),
     );
     let base = format!("/s/{}/v/2", showing.token);
-    assert_eq!(server.showing_url(&showing), format!("{}{base}/", server.origin));
+    assert_eq!(
+        server.showing_url(&showing),
+        format!("{}{base}/", server.origin)
+    );
 
     let redirect = get(port, &format!("{base}?a=1")).await;
     assert_eq!(redirect.status, 303);
@@ -141,7 +145,10 @@ async fn serves_a_showing_with_bootstrap_and_offline_csp() {
     );
     let html = String::from_utf8(page.body.clone()).unwrap();
     let version = content::runtime_version();
-    assert!(html.contains("<head><script>window.__DIDACTUM__={"), "{html}");
+    assert!(
+        html.contains("<head><script>window.__DIDACTUM__={"),
+        "{html}"
+    );
     for needle in [
         "\"protocol\":2",
         "\"appOrigins\":[\"tauri://localhost\"]",
@@ -155,7 +162,10 @@ async fn serves_a_showing_with_bootstrap_and_offline_csp() {
     assert!(html.contains("\"locale\":\"en\",\"dir\":\"ltr\""), "{html}");
     server.registry.set_locale("Arabic");
     let arabic = String::from_utf8(get(port, &format!("{base}/")).await.body).unwrap();
-    assert!(arabic.contains("\"locale\":\"ar\",\"dir\":\"rtl\""), "{arabic}");
+    assert!(
+        arabic.contains("\"locale\":\"ar\",\"dir\":\"rtl\""),
+        "{arabic}"
+    );
     for path in [
         format!("/__didactum/kit.{version}.css"),
         format!("/__didactum/runtime.{version}.js"),
@@ -186,13 +196,23 @@ async fn serves_a_showing_with_bootstrap_and_offline_csp() {
     assert_eq!(head.header("content-length"), page.header("content-length"));
 
     // A new version moves the token with it; revoking kills it.
-    assert!(server
-        .registry
-        .update_bootstrap(&showing.token, 3, "light", "minimalist", json!({}), json!({})));
+    assert!(server.registry.update_bootstrap(
+        &showing.token,
+        3,
+        "light",
+        "minimalist",
+        json!({}),
+        json!({})
+    ));
     assert_eq!(get(port, &format!("{base}/")).await.status, 404);
-    server
-        .registry
-        .update_bootstrap(&showing.token, 2, "light", "minimalist", json!({}), json!({}));
+    server.registry.update_bootstrap(
+        &showing.token,
+        2,
+        "light",
+        "minimalist",
+        json!({}),
+        json!({}),
+    );
     assert_eq!(get(port, &format!("{base}/")).await.status, 200);
     assert_eq!(server.registry.revoke_explainer("exp1"), 1);
     assert_eq!(get(port, &format!("{base}/")).await.status, 404);
@@ -205,14 +225,18 @@ async fn serves_a_showing_with_bootstrap_and_offline_csp() {
 async fn serves_ranges_and_blocks_traversal() {
     let (tmp, server) = start().await;
     let port = server.port;
-    let showing = server
-        .registry
-        .issue("exp1", "waves", 2, "dark", "classic", json!({}), json!({}));
+    let showing =
+        server
+            .registry
+            .issue("exp1", "waves", 2, "dark", "classic", json!({}), json!({}));
     let base = format!("/s/{}/v/2", showing.token);
     let clip = format!("{base}/media/clip%20one.bin");
 
     let full = get(port, &clip).await;
-    assert_eq!((full.status, full.body.as_slice()), (200, &b"0123456789"[..]));
+    assert_eq!(
+        (full.status, full.body.as_slice()),
+        (200, &b"0123456789"[..])
+    );
     assert_eq!(full.header("accept-ranges"), Some("bytes"));
     assert!(full
         .header("content-security-policy")
@@ -260,21 +284,39 @@ async fn serves_ranges_and_blocks_traversal() {
 #[tokio::test]
 async fn an_open_file_serves_page_images_only_by_its_token() {
     let tmp = tempfile::tempdir().unwrap();
-    let store = BlobStore::open(tmp.path().join("store")).unwrap().with_keep_free(0);
-    store.write_attachment("blob1", "page.svg", b"<svg onload=alert(1)>").unwrap();
-    let mut server = ContentServerHandle::spawn(Arc::new(store), Vec::new()).await.unwrap();
+    let store = BlobStore::open(tmp.path().join("store"))
+        .unwrap()
+        .with_keep_free(0);
+    store
+        .write_attachment("blob1", "page.svg", b"<svg onload=alert(1)>")
+        .unwrap();
+    let mut server = ContentServerHandle::spawn(Arc::new(store), Vec::new())
+        .await
+        .unwrap();
     let port = server.port;
     // Page 1 renders to a JPEG; page 2 hands the stored bytes straight back.
-    server.registry.set_page_renderer(Arc::new(|_: &str, bytes: &[u8], page: u32| match page {
-        1 => Some(vec![0xFF, 0xD8, 0xFF, 0xD9]),
-        2 => Some(bytes.to_vec()),
-        _ => None,
-    }));
-    let token = server.registry.issue_attachment("blob1", "page.svg", vec![String::new()]).token;
+    server
+        .registry
+        .set_page_renderer(Arc::new(|_: &str, bytes: &[u8], page: u32| match page {
+            1 => Some(vec![0xFF, 0xD8, 0xFF, 0xD9]),
+            2 => Some(bytes.to_vec()),
+            _ => None,
+        }));
+    let token = server
+        .registry
+        .issue_attachment("blob1", "page.svg", vec![String::new()])
+        .token;
 
     let page = get(port, &format!("/a/{token}/p/1")).await;
-    assert_eq!((page.status, page.header("content-type")), (200, Some("image/jpeg")));
-    assert_eq!(get(port, &format!("/a/{token}/p/2")).await.status, 404, "never a non-raster body");
+    assert_eq!(
+        (page.status, page.header("content-type")),
+        (200, Some("image/jpeg"))
+    );
+    assert_eq!(
+        get(port, &format!("/a/{token}/p/2")).await.status,
+        404,
+        "never a non-raster body"
+    );
     assert_eq!(get(port, &format!("/a/{token}/p/0")).await.status, 404);
     assert_eq!(get(port, "/a/guess/p/1").await.status, 404);
 
@@ -298,7 +340,12 @@ fn a_page_renders_once_however_often_it_is_asked_for() {
             scope.spawn(|| assert!(registry.render_page("blob", 3, render).is_some()));
         }
     });
-    assert!(registry.render_page("blob", 3, || panic!("cached")).is_some());
+    assert!(registry
+        .render_page("blob", 3, || panic!("cached"))
+        .is_some());
     assert_eq!(renders.load(Ordering::SeqCst), 1);
-    assert!(registry.render_page("blob", 4, || None).is_none(), "a failed render is not kept");
+    assert!(
+        registry.render_page("blob", 4, || None).is_none(),
+        "a failed render is not kept"
+    );
 }

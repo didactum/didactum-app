@@ -194,9 +194,18 @@ mod tests {
 
     #[test]
     fn parse_single_ranges_and_reject_invalid() {
-        assert_eq!(parse_range("bytes=0-99"), Some(RangeSpec::FromTo { start: 0, end: 99 }));
-        assert_eq!(parse_range("BYTES=50-"), Some(RangeSpec::From { start: 50 }));
-        assert_eq!(parse_range("bytes=-128"), Some(RangeSpec::Suffix { len: 128 }));
+        assert_eq!(
+            parse_range("bytes=0-99"),
+            Some(RangeSpec::FromTo { start: 0, end: 99 })
+        );
+        assert_eq!(
+            parse_range("BYTES=50-"),
+            Some(RangeSpec::From { start: 50 })
+        );
+        assert_eq!(
+            parse_range("bytes=-128"),
+            Some(RangeSpec::Suffix { len: 128 })
+        );
         assert_eq!(parse_range("bytes=10-5"), None);
         assert_eq!(parse_range("bytes=0-1, 2-3"), None);
         assert_eq!(parse_range("items=0-5"), None);
