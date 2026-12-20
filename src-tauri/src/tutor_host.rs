@@ -335,8 +335,35 @@ pub fn resolve_canonical_category(
     ))
 }
 
-/// Best-effort canonical subject/topic classification for streamed `<stage>` boards so they
-/// file into the learner's active syllabus or existing library instead of landing in `Unfiled`.
+/// Returns true when `needle` appears in `haystack` on whole alphanumeric word boundaries.
+fn contains_whole_phrase(haystack: &str, needle: &str) -> bool {
+    let trimmed = needle.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(trimmed) {
+        let idx = start + rel;
+        let end = idx + trimmed.len();
+        let left_ok = haystack[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let right_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + trimmed.chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+/// Best-effort canonical subject/topic classification for streamed `<stage>` boards (and omitted-subject
+/// writes) so clear subject matches file into the learner's active syllabus or library instead of `Unfiled`,
+/// while ambiguous or tied inputs stay `Unfiled` rather than misfiling.
 fn infer_stage_category(
     title: &str,
     summary: &str,
@@ -354,7 +381,7 @@ fn infer_stage_category(
     const DOMAIN_HINTS: &[(&str, &str, &[&str])] = &[
         ("physics", "Physics", &["energy", "kinetic", "potential", "radio", "wave", "waves", "sound", "speaker", "microphone", "antenna", "frequency", "velocity", "acceleration", "force", "gravity", "circuit", "voltage", "current", "optics", "photon", "momentum", "heat", "thermal", "electromagnetic", "magnetic", "harmonic", "resonance", "electrical"]),
         ("chemistry", "Chemistry", &["molecule", "molecular", "atom", "atoms", "chemical", "reaction", "stoichiometry", "molar", "acid", "base", "organic", "alkane", "bond", "covalent", "ionic", "electron", "periodic", "oxidation", "enthalpy"]),
-        ("mathematics", "Mathematics", &["equation", "equations", "algebra", "quadratic", "sine", "cosine", "tangent", "derivative", "integral", "calculus", "fourier", "matrix", "vector", "polynomial", "geometry", "triangle", "circle", "probability", "statistics", "combinatorics", "odds", "chance", "paradox", "binom", "pairs", "dice", "coin", "distribution", "variance", "theorem", "proof", "parity", "fraction", "slope", "graph"]),
+        ("mathematics", "Mathematics", &["equation", "equations", "linear", "algebra", "quadratic", "sine", "cosine", "tangent", "derivative", "integral", "calculus", "fourier", "matrix", "vector", "polynomial", "geometry", "triangle", "circle", "probability", "statistics", "combinatorics", "odds", "chance", "paradox", "binom", "pairs", "dice", "coin", "distribution", "variance", "theorem", "proof", "parity", "fraction", "slope", "graph"]),
         ("biology", "Biology", &["cell", "cells", "dna", "rna", "protein", "enzyme", "photosynthesis", "mitosis", "meiosis", "genetics", "evolution", "neuron", "organism", "ecosystem", "membrane", "metabolism"]),
         ("computer science", "Computer Science", &["algorithm", "recursion", "binary", "database", "kubernetes", "network", "protocol", "compiler", "memory", "cache", "pointer", "sorting", "complexity"]),
         ("history", "History", &["empire", "revolution", "treaty", "century", "dynasty", "colonial", "constitution", "war", "renaissance"]),
@@ -363,11 +390,16 @@ fn infer_stage_category(
 
     if let Some(syl) = syllabus {
         let mut best: Option<(usize, String, Option<String>)> = None;
+        let mut second_score: usize = 0;
         for sub in &syl.subjects {
             let s_low = sub.name.to_lowercase();
-            let mut sub_score: usize = if haystack.contains(&s_low) { 12 } else { 0 };
+            let mut sub_score: usize = if contains_whole_phrase(&haystack, &s_low) {
+                12
+            } else {
+                0
+            };
             for (domain, _, kws) in DOMAIN_HINTS {
-                if s_low == *domain || s_low.contains(domain) {
+                if s_low == *domain || contains_whole_phrase(&s_low, domain) {
                     sub_score += kws.iter().filter(|kw| tokens.contains(**kw)).count() * 4;
                 }
             }
@@ -375,7 +407,7 @@ fn infer_stage_category(
             let mut best_topic: Option<(usize, String)> = None;
             for topic in &sub.topics {
                 let t_low = topic.name.to_lowercase();
-                let t_score = if haystack.contains(&t_low) {
+                let t_score = if contains_whole_phrase(&haystack, &t_low) {
                     15 + t_low.len()
                 } else {
                     t_low
@@ -390,11 +422,67 @@ fn infer_stage_category(
             }
 
             let total_score = sub_score + best_topic.as_ref().map_or(0, |(s, _)| *s);
-            if total_score > 0 && best.as_ref().is_none_or(|b| total_score > b.0) {
-                best = Some((total_score, sub.name.clone(), best_topic.map(|(_, t)| t)));
+            if total_score > 0 {
+                if let Some((best_score, _, _)) = &best {
+                    if total_score > *best_score {
+                        second_score = *best_score;
+                        best = Some((total_score, sub.name.clone(), best_topic.map(|(_, t)| t)));
+                    } else if total_score > second_score {
+                        second_score = total_score;
+                    }
+                } else {
+                    best = Some((total_score, sub.name.clone(), best_topic.map(|(_, t)| t)));
+                }
             }
         }
-        if let Some((_, subject, topic)) = best {
+        // Require at least 2 domain signals (score >= 8) or an explicit subject/topic phrase,
+        // and a strict lead over the runner-up so ties never misfile by table order.
+        if let Some((score, subject, topic)) = best {
+            if score >= 8 && score > second_score {
+                return CanonicalCategory {
+                    subject: Some(subject),
+                    topic,
+                };
+            }
+        }
+    }
+
+    // 2. Match existing library subjects/topics on whole word boundaries when no syllabus matched.
+    let mut lib_best: Option<(usize, String, Option<String>)> = None;
+    let mut lib_second: usize = 0;
+    for sub in library {
+        let s_low = sub.name.to_lowercase();
+        let mut score = if contains_whole_phrase(&haystack, &s_low) {
+            10 + s_low.len()
+        } else {
+            0
+        };
+        let mut matched_topic: Option<(usize, String)> = None;
+        for topic in &sub.topics {
+            let t_low = topic.name.to_lowercase();
+            if contains_whole_phrase(&haystack, &t_low) {
+                let t_score = 15 + t_low.len();
+                if matched_topic.as_ref().is_none_or(|b| t_score > b.0) {
+                    matched_topic = Some((t_score, topic.name.clone()));
+                }
+            }
+        }
+        score += matched_topic.as_ref().map_or(0, |(s, _)| *s);
+        if score > 0 {
+            if let Some((best_score, _, _)) = &lib_best {
+                if score > *best_score {
+                    lib_second = *best_score;
+                    lib_best = Some((score, sub.name.clone(), matched_topic.map(|(_, t)| t)));
+                } else if score > lib_second {
+                    lib_second = score;
+                }
+            } else {
+                lib_best = Some((score, sub.name.clone(), matched_topic.map(|(_, t)| t)));
+            }
+        }
+    }
+    if let Some((score, subject, topic)) = lib_best {
+        if score > lib_second {
             return CanonicalCategory {
                 subject: Some(subject),
                 topic,
@@ -402,38 +490,33 @@ fn infer_stage_category(
         }
     }
 
-    // 2. Match existing library subjects/topics when no syllabus matched.
-    for sub in library {
-        for topic in &sub.topics {
-            if haystack.contains(&topic.name.to_lowercase()) {
-                return CanonicalCategory {
-                    subject: Some(sub.name.clone()),
-                    topic: Some(topic.name.clone()),
-                };
-            }
-        }
-        if haystack.contains(&sub.name.to_lowercase()) {
-            return CanonicalCategory {
-                subject: Some(sub.name.clone()),
-                topic: None,
-            };
-        }
-    }
-
-    // 3. When no syllabus is active, classify into a clean canonical domain subject if unambiguous.
+    // 3. When no syllabus is active, classify into a clean canonical domain subject only on
+    //    >= 2 distinct keyword hits with a strict unambiguous winner (never a single word or tie).
     if syllabus.is_none() {
         let mut best: Option<(usize, &str)> = None;
+        let mut second: usize = 0;
         for (_, label, kws) in DOMAIN_HINTS {
             let hits = kws.iter().filter(|kw| tokens.contains(**kw)).count();
-            if hits > 0 && best.is_none_or(|b| hits > b.0) {
-                best = Some((hits, *label));
+            if hits > 0 {
+                if let Some((best_hits, _)) = best {
+                    if hits > best_hits {
+                        second = best_hits;
+                        best = Some((hits, *label));
+                    } else if hits > second {
+                        second = hits;
+                    }
+                } else {
+                    best = Some((hits, *label));
+                }
             }
         }
-        if let Some((_, label)) = best {
-            return CanonicalCategory {
-                subject: Some(label.to_string()),
-                topic: None,
-            };
+        if let Some((hits, label)) = best {
+            if hits >= 2 && hits > second {
+                return CanonicalCategory {
+                    subject: Some(label.to_string()),
+                    topic: None,
+                };
+            }
         }
     }
 
@@ -1587,7 +1670,7 @@ impl TutorHost for AppTutorHost {
         Box::pin(async move {
             // Single-file persistence inside existing `explainers/<id>/v<n>/index.html`
             // (source script + delta log + transcript — zero sidecar files).
-            let inferred = {
+            let infer_new_category = || {
                 let syl = self.profile.db.active_syllabus().ok().flatten();
                 let lib = self.profile.db.list_subjects_tree().unwrap_or_default();
                 infer_stage_category(&req.title, &req.summary, syl.as_ref(), &lib)
@@ -1626,6 +1709,7 @@ impl TutorHost for AppTutorHost {
                         )
                         .map_err(TutorError::Host)?
                 } else {
+                    let inferred = infer_new_category();
                     let slug = if self.profile.db.get_explainer(target).is_ok() {
                         stage_session_slug(&req.title, &req.stage_id)
                     } else {
@@ -1641,8 +1725,8 @@ impl TutorHost for AppTutorHost {
                                 kind: ExplainerKind::Lesson,
                                 difficulty: protocol::Difficulty::Intermediate,
                                 summary: req.summary.clone(),
-                                subject: inferred.subject.clone(),
-                                topic: inferred.topic.clone(),
+                                subject: inferred.subject,
+                                topic: inferred.topic,
                                 tags: vec!["stage".to_string()],
                                 pinned: false,
                                 html_body: req.html,
@@ -1655,6 +1739,7 @@ impl TutorHost for AppTutorHost {
                         .map_err(TutorError::Host)?
                 }
             } else {
+                let inferred = infer_new_category();
                 let slug = stage_session_slug(&req.title, &req.stage_id);
                 self.state
                     .persist_new_lesson(
@@ -1930,5 +2015,52 @@ mod tests {
             &[],
         );
         assert_eq!(eq.subject.as_deref(), Some("Mathematics"));
+
+        let bday = infer_stage_category(
+            "Birthday Paradox: 23 people",
+            "23 people, 365 days · Slide to guess the odds two share a birthday · 253 pairs",
+            Some(&syl),
+            &[],
+        );
+        assert_eq!(bday.subject.as_deref(), Some("Mathematics"));
+    }
+
+    #[test]
+    fn infer_stage_category_refuses_thin_evidence_ties_and_substring_false_positives() {
+        let syl = standard();
+        // Single common word with no syllabus stays Unfiled rather than misfiling.
+        let thin = infer_stage_category("Weekly market note", "A short personal reminder", None, &[]);
+        assert_eq!(thin.subject, None);
+
+        // Exact 2-vs-2 tie between two domains stays Unfiled instead of picking by table order.
+        let tie = infer_stage_category("Energy and atom", "Kinetic molecule", None, &[]);
+        assert_eq!(tie.subject, None);
+        // Exact tie inside active syllabus also stays Unfiled.
+        let syl_tie = infer_stage_category("Photon and enzyme", "Velocity mitosis", Some(&syl), &[]);
+        assert_eq!(syl_tie.subject, None);
+
+        // Library matching uses whole-word boundaries: "Art" must not match "start", "Ions" must not match "equations".
+        let lib = vec![
+            Subject {
+                id: "s-art".into(),
+                slug: "art".into(),
+                name: "Art".into(),
+                color: String::new(),
+                icon: String::new(),
+                sort_order: 0,
+                explainer_count: 0,
+                topics: vec![Topic {
+                    id: "t-ions".into(),
+                    subject_id: "s-art".into(),
+                    slug: "ions".into(),
+                    name: "Ions".into(),
+                    sort_order: 0,
+                    explainer_count: 0,
+                    mastery_pct: 0.0,
+                }],
+            },
+        ];
+        let false_sub = infer_stage_category("How to start", "Quick notes on transitions", None, &lib);
+        assert_eq!(false_sub.subject, None);
     }
 }

@@ -135,15 +135,13 @@ export function renderMath(target: Element): void {
   target.replaceChildren(mathNodes(source));
 }
 
-/** Appends prose in which `$…$` spans are formulas and inline markdown renders cleanly. */
+/** Appends prose in which `$…$` spans are formulas and `**bold**` / `` `code` `` render cleanly. */
 export function appendRichText(target: Element, text: string): void {
   const str = String(text);
   let i = 0;
-  for (const m of str.matchAll(/\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\d)|(\*\*|\*|`)(?!\s)([^*\n`]+?)(?<!\s)\2/g)) {
+  for (const m of str.matchAll(/\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\d)|\*\*(?!\s)([^*\n]+?)(?<!\s)\*\*|`([^`\n]+?)`/g)) {
     if (m.index! > i) target.append(str.slice(i, m.index));
-    const node = m[1]
-      ? el('span', '', m[1])
-      : el(m[2] === '**' ? 'strong' : m[2] === '`' ? 'code' : 'em', '', m[3]);
+    const node = m[1] ? el('span', '', m[1]) : el(m[2] ? 'strong' : 'code', '', m[2] || m[3]);
     if (m[1]) renderMath(node);
     target.append(node);
     i = m.index! + m[0].length;

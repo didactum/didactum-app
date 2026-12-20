@@ -1199,11 +1199,11 @@ describe('study kit', () => {
       }
     });
 
-    it('renders inline markdown (**bold**, `code`, *italic*) cleanly on flashcard faces without breaking math or multiplication', () => {
+    it('renders inline **bold** and `code` cleanly on flashcard faces without breaking math or multiplication', () => {
       mount(`
         <didactum-flashcards>
           <script type="application/json">
-            [{"front":"What is a **hydroxyl** group (\`-OH\`) in *polar* $H_2O$ when 2 * 3 = 6?","back":"**Alcohol** functional group"}]
+            [{"front":"What is a **hydroxyl** group (\`-OH\`) in $H_2O$ when a*b*c = 2*3*4?","back":"**Alcohol** functional group"}]
           </script>
         </didactum-flashcards>
       `);
@@ -1212,9 +1212,9 @@ describe('study kit', () => {
       expect(face.textContent).not.toContain('`-OH`');
       expect(face.querySelector('strong')?.textContent).toBe('hydroxyl');
       expect(face.querySelector('code')?.textContent).toBe('-OH');
-      expect(face.querySelector('em')?.textContent).toBe('polar');
+      expect(face.querySelector('em')).toBeNull();
       expect(face.querySelector('.dk-math')).not.toBeNull();
-      expect(face.textContent).toContain('2 * 3 = 6');
+      expect(face.textContent).toContain('a*b*c = 2*3*4');
     });
   });
 });

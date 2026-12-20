@@ -1487,7 +1487,7 @@ export class DidactumStage extends BASE_ELEMENT {
             this._hydrateObserver = null;
           }
         });
-        this._hydrateObserver.observe(this, { childList: true });
+        this._hydrateObserver.observe(this, { childList: true, subtree: true, characterData: true });
       }
       if (typeof document !== 'undefined' && document.readyState === 'loading' && !this._onDomReady) {
         this._onDomReady = () => {
@@ -2188,6 +2188,8 @@ export class DidactumStage extends BASE_ELEMENT {
         'viewBox',
         `${Math.round(cx - vbW / 2)} ${Math.round(cy - vbH / 2)} ${Math.round(vbW)} ${Math.round(vbH)}`,
       );
+    } else {
+      this._svg.setAttribute('viewBox', '0 0 1000 560');
     }
 
     this._renderHandles(state);
@@ -2376,7 +2378,7 @@ export class DidactumStage extends BASE_ELEMENT {
     this._scrubberEl.value = String(current);
     this._scrubberEl.disabled = maxBeat === 0;
     this._beatReadoutEl.textContent = `${current}/${maxBeat}`;
-    this._barEl.toggleAttribute('hidden', maxBeat === 0 && this.clock.durationMs === 0);
+    this._barEl.toggleAttribute('hidden', maxBeat === 0 && this.clock.durationMs === 0 && this._state.notes.size === 0);
   }
 
   private _emitContext(summary: string, extra: Partial<Omit<StageContextEmit, 'stage'>>): void {

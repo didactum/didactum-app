@@ -73,7 +73,7 @@ didactum-stage [hidden] {
   display: block;
   width: 100%;
   height: auto;
-  max-height: calc(100dvh - 240px);
+  max-height: max(180px, calc(100dvh - 240px));
 }
 
 .ds-box {

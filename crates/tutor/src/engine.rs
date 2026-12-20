@@ -2627,23 +2627,24 @@ fn stage_session_summary(session: &stage::Session, title: &str) -> String {
     for (_, op) in session.scene() {
         let candidate = match op {
             stage::Op::Say { text, .. } => {
-                // Strip inline `[word]{anchor}` timing markers so library cards stay readable.
+                // Strip only inline `[phrase]{anchor}` timing markers; preserve ordinary brackets like `[0, 1]`.
                 let mut clean = String::with_capacity(text.len());
-                let mut chars = text.chars().peekable();
-                while let Some(c) = chars.next() {
-                    if c == '[' {
-                        continue;
-                    }
-                    if c == ']' && chars.peek() == Some(&'{') {
-                        chars.next();
-                        for ch in chars.by_ref() {
-                            if ch == '}' {
-                                break;
+                let bytes = text.as_bytes();
+                let mut i = 0;
+                while i < bytes.len() {
+                    if bytes[i] == b'[' {
+                        if let Some(rel_close) = text[i + 1..].find("]{") {
+                            let phrase_end = i + 1 + rel_close;
+                            if let Some(rel_brace) = text[phrase_end + 2..].find('}') {
+                                clean.push_str(&text[i + 1..phrase_end]);
+                                i = phrase_end + 2 + rel_brace + 1;
+                                continue;
                             }
                         }
-                        continue;
                     }
-                    clean.push(c);
+                    let ch = text[i..].chars().next().unwrap();
+                    clean.push(ch);
+                    i += ch.len_utf8();
                 }
                 clean
             }
