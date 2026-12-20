@@ -967,4 +967,32 @@ describe('<didactum-stage>', () => {
     expect(stage.querySelector('.ds-say')?.textContent).toBe('Both gates done.');
     stage.destroy();
   });
+
+  it('hydrates embedded JSON script even when appended after connectedCallback (sync <head> script parser order)', async () => {
+    const stage = document.createElement('didactum-stage') as DidactumStage;
+    stage.setAttribute('data-ir', '1');
+    // Mount FIRST (before child <script> exists — reproduces <script src="stage.js"> in <head>!).
+    document.body.append(stage);
+    expect(stage.querySelectorAll('g.ds-node')).toHaveLength(0);
+
+    const script = document.createElement('script');
+    script.type = 'application/json';
+    script.textContent = JSON.stringify([
+      { stageId: 's-late', seq: 1, ir: 1, frame: '', ops: [{ op: 'scene', title: 'Band to car radio' }] },
+      { stageId: 's-late', seq: 2, ir: 1, frame: '', ops: [{ op: 'put', id: 'band', label: 'Musician', place: { at: 'auto' } }] },
+      { stageId: 's-late', seq: 3, ir: 1, frame: '', ops: [{ op: 'put', id: 'mic', label: 'Microphone', place: { at: 'rel', rel: 'right-of', of: 'band' } }, { op: 'beat', n: 1 }] },
+    ]);
+    stage.append(script);
+
+    // Flush microtasks (MutationObserver + queueMicrotask) without relying on real timers under vi.useFakeTimers().
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(stage.querySelectorAll('g.ds-node')).toHaveLength(2);
+    expect(stage.querySelector('.ds-beat')?.textContent).toBe('1/1');
+    expect(stage.querySelector('.ds-status')?.hasAttribute('hidden')).toBe(true);
+    expect(stage.querySelector('.ds-wait')?.hasAttribute('hidden')).toBe(true);
+    expect(stage.querySelector('.ds-hunt')?.hasAttribute('hidden')).toBe(true);
+    stage.destroy();
+  });
 });

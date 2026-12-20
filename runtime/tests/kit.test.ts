@@ -1198,5 +1198,23 @@ describe('study kit', () => {
         await ctx.close();
       }
     });
+
+    it('renders inline **bold** and `code` cleanly on flashcard faces without breaking math or multiplication', () => {
+      mount(`
+        <didactum-flashcards>
+          <script type="application/json">
+            [{"front":"What is a **hydroxyl** group (\`-OH\`) in $H_2O$ when a*b*c = 2*3*4?","back":"**Alcohol** functional group"}]
+          </script>
+        </didactum-flashcards>
+      `);
+      const face = document.querySelector('didactum-flashcards .dk-card')!;
+      expect(face.textContent).not.toContain('**');
+      expect(face.textContent).not.toContain('`-OH`');
+      expect(face.querySelector('strong')?.textContent).toBe('hydroxyl');
+      expect(face.querySelector('code')?.textContent).toBe('-OH');
+      expect(face.querySelector('em')).toBeNull();
+      expect(face.querySelector('.dk-math')).not.toBeNull();
+      expect(face.textContent).toContain('a*b*c = 2*3*4');
+    });
   });
 });

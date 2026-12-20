@@ -1,5 +1,5 @@
 import { initBindings, type BindingController } from './bindings.js';
-import { BRAND } from './brand.generated.js';
+import * as BRAND from './brand.generated.js';
 import { installSandboxHardening } from './hardening.js';
 import { PROTOCOL } from './protocol.generated.js';
 import { installStoragePolyfill } from './storage.js';

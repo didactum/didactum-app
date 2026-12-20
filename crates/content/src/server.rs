@@ -644,7 +644,7 @@ fn html_page(context: &Context, host: &str, showing: Showing, blob: &StoredBlob)
         if !STAGE_CSS.is_empty() {
             tags.push_str(&format!("<link rel=\"stylesheet\" href=\"{base}/stage.{safe_ver}.css\">"));
         }
-        tags.push_str(&format!("<script src=\"{base}/stage.{safe_ver}.js\"></script>"));
+        tags.push_str(&format!("<script defer src=\"{base}/stage.{safe_ver}.js\"></script>"));
     }
     Response::new(200, inject_html_bytes(&blob.bytes, &tags))
         .with("Content-Type", "text/html; charset=utf-8")

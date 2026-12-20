@@ -11,18 +11,17 @@ const SYMBOLS = new Map<string, string>(
     .split(' ')
     .map((pair) => pair.split(':') as [string, string]),
 );
-const BIG = new Set(['sum', 'int']);
-/** Spacing commands; without this `\\,` would show up as a comma. */
-const SPACES = new Map([
-  [',', '\u2009'],
-  [':', '\u2005'],
-  [';', '\u2004'],
-  [' ', ' '],
-  ['!', ''],
-  ['quad', '\u2003'],
-  ['qquad', '\u2003\u2003'],
-]);
+const SPACES: Record<string, string> = {
+  ',': '\u2009',
+  ':': '\u2005',
+  ';': '\u2004',
+  ' ': ' ',
+  '!': '',
+  quad: '\u2003',
+  qquad: '\u2003\u2003',
+};
 const MAX_DEPTH = 40;
+const txt = (s: string) => document.createTextNode(s);
 
 function el(tag: string, className: string, ...children: (Node | string)[]): HTMLElement {
   const node = document.createElement(tag);
@@ -57,7 +56,7 @@ export function mathNodes(source: string, extend?: MathExtension): DocumentFragm
 
   const argument = (depth: number): Node => {
     while (source[at] === ' ') at++;
-    return at < source.length ? atom(depth) : document.createTextNode('');
+    return at < source.length ? atom(depth) : txt('');
   };
 
   const atom = (depth: number): Node => {
@@ -65,18 +64,18 @@ export function mathNodes(source: string, extend?: MathExtension): DocumentFragm
     if (depth > MAX_DEPTH) {
       const rest = source.slice(at);
       at = source.length;
-      return document.createTextNode(rest);
+      return txt(rest);
     }
     const c = source[at++];
     if (c === '{') return group('}', depth + 1);
     if (c !== '\\') {
-      return /[a-zA-Z]/.test(c) ? el('i', '', c) : document.createTextNode(c);
+      return /[a-zA-Z]/.test(c) ? el('i', '', c) : txt(c);
     }
 
     const name = /^[a-zA-Z]+/.exec(source.slice(at))?.[0];
     if (!name) {
       const escaped = source[at++] ?? '\\';
-      return document.createTextNode(SPACES.get(escaped) ?? escaped);
+      return txt(typeof SPACES[escaped] === 'string' ? SPACES[escaped] : escaped);
     }
     at += name.length;
     const extra = extend?.(name, () => argument(depth + 1), (end) => {
@@ -86,12 +85,11 @@ export function mathNodes(source: string, extend?: MathExtension): DocumentFragm
       return body;
     });
     if (extra) return extra;
-    const space = SPACES.get(name);
-    if (space !== undefined) return document.createTextNode(space);
+    if (typeof SPACES[name] === 'string') return txt(SPACES[name]);
     // Delimiter sizing: the bracket itself follows, and `.` stands for "none".
     if (name === 'left' || name === 'right') {
       if (source[at] === '.') at++;
-      return document.createTextNode('');
+      return txt('');
     }
     // Units and words keep their spacing and stay upright.
     if ((name === 'text' || name === 'mathrm') && source[at] === '{') {
@@ -115,8 +113,8 @@ export function mathNodes(source: string, extend?: MathExtension): DocumentFragm
       return root;
     }
     const symbol = SYMBOLS.get(name);
-    if (!symbol) return document.createTextNode(`\\${name}`);
-    return BIG.has(name) ? el('span', 'dk-bigop', symbol) : document.createTextNode(symbol);
+    if (!symbol) return txt(`\\${name}`);
+    return name === 'sum' || name === 'int' ? el('span', 'dk-bigop', symbol) : txt(symbol);
   };
 
   return group('', 0);
@@ -137,13 +135,16 @@ export function renderMath(target: Element): void {
   target.replaceChildren(mathNodes(source));
 }
 
-/** Appends prose in which `$…$` spans are formulas. */
+/** Appends prose in which `$…$` spans are formulas and `**bold**` / `` `code` `` render cleanly. */
 export function appendRichText(target: Element, text: string): void {
-  const parts = String(text).split(/\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\d)/);
-  parts.forEach((part, index) => {
-    if (index % 2 === 0) return target.append(part);
-    const span = el('span', '', part);
-    renderMath(span);
-    target.append(span);
-  });
+  const str = String(text);
+  let i = 0;
+  for (const m of str.matchAll(/\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\d)|\*\*(?!\s)([^*\n]+?)(?<!\s)\*\*|`([^`\n]+?)`/g)) {
+    if (m.index! > i) target.append(str.slice(i, m.index));
+    const node = m[1] ? el('span', '', m[1]) : el(m[2] ? 'strong' : 'code', '', m[2] || m[3]);
+    if (m[1]) renderMath(node);
+    target.append(node);
+    i = m.index! + m[0].length;
+  }
+  if (i < str.length) target.append(str.slice(i));
 }
