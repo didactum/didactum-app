@@ -78,7 +78,9 @@ impl ContentServerHandle {
         app_origins: Vec<String>,
     ) -> Result<Self, ContentError> {
         if let Some(bad) = app_origins.iter().find(|o| !is_origin(o)) {
-            return Err(ContentError::BadPath(format!("invalid app origin: {bad:?}")));
+            return Err(ContentError::BadPath(format!(
+                "invalid app origin: {bad:?}"
+            )));
         }
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let port = listener.local_addr()?.port();
@@ -122,10 +124,7 @@ impl ContentServerHandle {
 
     /// The iframe `src` for a showing.
     pub fn showing_url(&self, showing: &Showing) -> String {
-        format!(
-            "{}/s/{}/v/{}/",
-            self.origin, showing.token, showing.version
-        )
+        format!("{}/s/{}/v/{}/", self.origin, showing.token, showing.version)
     }
 
     /// Stops accepting, drops open connections and releases the port.
@@ -281,10 +280,13 @@ impl Response {
     }
 
     fn error(status: u16, app_origins: &[String]) -> Self {
-        Self::new(status, format!("{status} {}\n", reason(status)).into_bytes())
-            .with("Content-Type", "text/plain; charset=utf-8")
-            .with("Cache-Control", NO_STORE)
-            .with("Content-Security-Policy", fallback_sandbox_csp(app_origins))
+        Self::new(
+            status,
+            format!("{status} {}\n", reason(status)).into_bytes(),
+        )
+        .with("Content-Type", "text/plain; charset=utf-8")
+        .with("Cache-Control", NO_STORE)
+        .with("Content-Security-Policy", fallback_sandbox_csp(app_origins))
     }
 }
 
@@ -314,7 +316,10 @@ async fn serve_connection(mut stream: TcpStream, context: Arc<Context>) {
                 .unwrap_or_else(|_| Response::error(500, &context.app_origins))
         }
     };
-    if write_response(&mut stream, response, head_only).await.is_ok() {
+    if write_response(&mut stream, response, head_only)
+        .await
+        .is_ok()
+    {
         close_gracefully(stream).await;
     }
 }
@@ -444,7 +449,9 @@ fn decode_path(path: &str) -> Option<Vec<String>> {
         if (decoded.is_empty() && !last)
             || decoded == "."
             || decoded == ".."
-            || decoded.chars().any(|c| c == '/' || c == '\\' || c.is_control())
+            || decoded
+                .chars()
+                .any(|c| c == '/' || c == '\\' || c.is_control())
         {
             return None;
         }
@@ -557,7 +564,9 @@ fn attachment_page(context: &Context, token: &str, page: &str) -> Response {
     };
     let store = context.store.get();
     let Some(image) = context.registry.render_page(&shown.blob_id, page, || {
-        let blob = store.read_attachment(&shown.blob_id, &shown.filename).ok()?;
+        let blob = store
+            .read_attachment(&shown.blob_id, &shown.filename)
+            .ok()?;
         render(&shown.filename, &blob.bytes, page)
     }) else {
         return missing();
@@ -579,26 +588,25 @@ fn explainer_file(
     rel_path: &str,
 ) -> Response {
     let origins = &context.app_origins;
-    let blob =
-        match context
-            .store
-            .get()
-            .read_explainer_file(&showing.explainer_id, showing.version, rel_path)
-        {
-            Ok(blob) => blob,
-            Err(e) => {
-                let status = match e {
-                    ContentError::NotFound(_) => 404,
-                    ContentError::BadPath(_) => 400,
-                    ContentError::Forbidden(_) => 403,
-                    other => {
-                        tracing::warn!(error = %other, "could not read an explainer file");
-                        500
-                    }
-                };
-                return Response::error(status, origins);
-            }
-        };
+    let blob = match context.store.get().read_explainer_file(
+        &showing.explainer_id,
+        showing.version,
+        rel_path,
+    ) {
+        Ok(blob) => blob,
+        Err(e) => {
+            let status = match e {
+                ContentError::NotFound(_) => 404,
+                ContentError::BadPath(_) => 400,
+                ContentError::Forbidden(_) => 403,
+                other => {
+                    tracing::warn!(error = %other, "could not read an explainer file");
+                    500
+                }
+            };
+            return Response::error(status, origins);
+        }
+    };
     if blob.content_type.starts_with("text/html") {
         html_page(context, host, showing, &blob)
     } else {

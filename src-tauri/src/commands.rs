@@ -144,6 +144,9 @@ pub async fn dispatch_command(
         "profiles_switch" => cmd_profiles_switch(state, args).await,
         "profiles_rename" => cmd_profiles_rename(state, args).await,
         "profiles_delete" => cmd_profiles_delete(state, args).await,
+        "profile_archive_export" => cmd_profile_archive_export(state).await,
+        "profile_archive_merge" => cmd_profile_archive_merge(state, args).await,
+        "profile_sync_folder" => cmd_profile_sync_folder(state, args).await,
 
         "get_learner_profile" => off_state(state, cmd_get_learner_profile).await,
         "update_learner_profile" => cmd_update_learner_profile(state, args).await,
@@ -2224,6 +2227,7 @@ async fn cmd_profiles_create(state: &Arc<AppState>, args: Value) -> Result<Value
 
 async fn cmd_profiles_switch(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let profile = state.switch_profile_async(req_str(&args, "id")?).await?;
+    state.schedule_orphan_sweep();
     state
         .cast
         .set_display_name(&cast_display_name_for_profile(&profile.name))
@@ -2260,12 +2264,108 @@ async fn cmd_profiles_delete(state: &Arc<AppState>, args: Value) -> Result<Value
     let prev_active = state.active_profile_id();
     let profiles = state.delete_profile_async(req_str(&args, "id")?).await?;
     if profiles.active_profile_id != prev_active {
+        state.schedule_orphan_sweep();
         state
             .cast
             .set_display_name(&active_cast_display_name(state))
             .await;
     }
     to_json(profiles)
+}
+
+/// The active learner's complete archive, handed to the page to save wherever the learner chooses.
+async fn cmd_profile_archive_export(state: &Arc<AppState>) -> Result<Value, ApiError> {
+    use base64::Engine as _;
+    let active = state.profiles.active();
+    let name = active_profile_name(state);
+    let (db, blobs) = (active.db, active.blobs.root().to_path_buf());
+    let learner = name.clone();
+    let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ApiError> {
+        Ok(db.export_archive(&learner, Some(&blobs))?.to_bytes()?)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("archive task failed: {e}")))??;
+    Ok(json!({
+        "filename": crate::profiles::archive_file_name(&name),
+        "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+    }))
+}
+
+fn active_profile_name(state: &Arc<AppState>) -> String {
+    let listing = state.list_profiles();
+    listing
+        .profiles
+        .iter()
+        .find(|p| p.id == listing.active_profile_id)
+        .map_or_else(|| crate::profiles::DEFAULT_PROFILE_NAME.to_string(), |p| p.name.clone())
+}
+
+/// Merges an archive the learner picked (`data`, base64) or one AirDrop delivered (`path`) into
+/// the active learner. Their database is copied aside first and nothing local is overwritten.
+async fn cmd_profile_archive_merge(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    use base64::Engine as _;
+    let bytes = if let Some(data) = opt_str(&args, "data") {
+        base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|_| ApiError::bad_request("This is not a Didactum archive."))?
+    } else {
+        let path = std::path::PathBuf::from(req_str(&args, "path")?);
+        let received = state.airdrop.get(&path).ok_or_else(|| {
+            ApiError::new(ErrorCode::Forbidden, "Only files Didactum announced as received can be merged this way.")
+        })?;
+        let source = received.path;
+        tokio::task::spawn_blocking(move || std::fs::read(&source))
+            .await
+            .map_err(|e| ApiError::internal(format!("archive read failed: {e}")))?
+            .map_err(|e| ApiError::internal(format!("failed to read archive: {e}")))?
+    };
+    let active = state.profiles.active();
+    let snapshots = state.profiles.profile_dir(&active.id).join("snapshots");
+    let report = tokio::task::spawn_blocking(move || {
+        let archive = db::Archive::from_bytes(&bytes)?;
+        crate::profiles::merge_archive(&active.db, active.blobs.root(), &snapshots, &archive)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("merge task failed: {e}")))??;
+    to_json(report)
+}
+
+const SYNC_FOLDER_KEY: &str = "sync_folder";
+const SYNC_MACHINE_KEY: &str = "sync_machine_id";
+
+/// Merges what other Macs left in the sync folder, then leaves this Mac's archive there.
+async fn cmd_profile_sync_folder(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let expand = |raw: &str| match raw.strip_prefix("~/") {
+        Some(rest) => dirs::home_dir().map_or_else(|| std::path::PathBuf::from(raw), |h| h.join(rest)),
+        None => std::path::PathBuf::from(raw),
+    };
+    let folder = match opt_str(&args, "folder") {
+        Some(raw) => {
+            state.set_setting(SYNC_FOLDER_KEY, &json!(raw))?;
+            expand(raw)
+        }
+        None => match state.get_setting(SYNC_FOLDER_KEY)?.as_ref().and_then(Value::as_str) {
+            Some(saved) => expand(saved),
+            None => return Err(ApiError::bad_request("Choose a sync folder.")),
+        },
+    };
+    let machine_id = match state.get_setting(SYNC_MACHINE_KEY)?.as_ref().and_then(Value::as_str) {
+        Some(id) => id.to_string(),
+        None => {
+            let id = uuid::Uuid::new_v4().to_string();
+            state.set_setting(SYNC_MACHINE_KEY, &json!(id))?;
+            id
+        }
+    };
+    let active = state.profiles.active();
+    let snapshots = state.profiles.profile_dir(&active.id).join("snapshots");
+    let learner = active_profile_name(state);
+    let report = tokio::task::spawn_blocking(move || {
+        crate::profiles::sync_folder(&active.db, active.blobs.root(), &snapshots, &learner, &machine_id, &folder)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("sync task failed: {e}")))??;
+    to_json(report)
 }
 
 fn cmd_kiosk_status(state: &Arc<AppState>) -> Result<Value, ApiError> {
@@ -4172,22 +4272,15 @@ pub(crate) async fn store_attachment_record_with_source(
     source_app: Option<String>,
 ) -> Result<protocol::AttachmentRecord, ApiError> {
     let blob_id = uuid::Uuid::new_v4().to_string();
-    let blobs = state.blobs();
-    let blob_id_clone = blob_id.clone();
-    let fname_for_blob = safe_filename.clone();
-    let bytes_for_blob = raw_bytes.clone();
+    let profile = state.profiles.active();
+    let _in_flight = state.mark_attachment_in_flight(&blob_id);
 
-    tokio::task::spawn_blocking(move || {
-        blobs.write_attachment(&blob_id_clone, &fname_for_blob, &bytes_for_blob)
-    })
-    .await
-    .map_err(|e| ApiError::internal(format!("attachment write task failed: {e}")))?
-    .map_err(content_error_to_api)?;
-
+    // Process bytes in memory before holding the sweep read-guard so slow PDF/OCR never blocks sweeps.
     let fname_for_proc = safe_filename.clone();
     let mime_for_proc = mime_type.clone();
+    let bytes_for_proc = raw_bytes.clone();
     let (processed, pages) = tokio::task::spawn_blocking(move || {
-        tutor::process_attachment_pages(&fname_for_proc, &mime_for_proc, &raw_bytes)
+        tutor::process_attachment_pages(&fname_for_proc, &mime_for_proc, &bytes_for_proc)
     })
     .await
     .map_err(|e| ApiError::internal(format!("attachment processing task failed: {e}")))?
@@ -4195,23 +4288,45 @@ pub(crate) async fn store_attachment_record_with_source(
 
     let storage_path = format!("attachments/{blob_id}/{safe_filename}");
     let record_name = safe_filename.clone();
-    let record = off_state(state, move |s| {
-        s.db()
-            .save_attachment(SaveAttachmentInput {
-                conversation_id,
-                message_id: None,
-                filename: safe_filename,
-                mime_type: processed.mime_type,
-                byte_size: processed.byte_size as i64,
-                sha256: processed.sha256,
-                storage_path,
-                extracted_text: processed.extracted_text,
-                page_count: processed.page_count,
-                source_app,
-            })
-            .map_err(ApiError::from)
+    let sweep_lock = Arc::clone(&state.attachment_sweep_lock);
+    let profile_for_attach = profile.clone();
+    let blob_id_for_attach = blob_id.clone();
+    let fname_for_attach = safe_filename.clone();
+    let proc_mime = processed.mime_type.clone();
+    let proc_byte_size = processed.byte_size as i64;
+    let proc_sha256 = processed.sha256.clone();
+    let proc_extracted_text = processed.extracted_text.clone();
+    let proc_page_count = processed.page_count;
+
+    // Hold the shared sweep read-lock across blob write + DB commit (and rollback on error)
+    // so a concurrent orphan sweep can never delete a blob whose row is committing.
+    let record = tokio::task::spawn_blocking(move || {
+        let _attach_guard = sweep_lock.read().unwrap_or_else(PoisonError::into_inner);
+        profile_for_attach
+            .blobs
+            .write_attachment(&blob_id_for_attach, &fname_for_attach, &raw_bytes)
+            .map_err(content_error_to_api)?;
+        match profile_for_attach.db.save_attachment(SaveAttachmentInput {
+            conversation_id,
+            message_id: None,
+            filename: fname_for_attach,
+            mime_type: proc_mime,
+            byte_size: proc_byte_size,
+            sha256: proc_sha256,
+            storage_path,
+            extracted_text: proc_extracted_text,
+            page_count: proc_page_count,
+            source_app,
+        }) {
+            Ok(record) => Ok(record),
+            Err(e) => {
+                rollback_attachment_blob_sync(&profile_for_attach.blobs, &blob_id_for_attach);
+                Err(ApiError::from(e))
+            }
+        }
     })
-    .await?;
+    .await
+    .map_err(|e| ApiError::internal(format!("attachment attach task failed: {e}")))??;
 
     // A PDF read in full keeps its page text for the Stage, so opening it parses nothing again.
     if !pages.is_empty() {
@@ -4237,6 +4352,12 @@ pub(crate) async fn store_attachment_record_with_source(
     }
 
     Ok(record)
+}
+
+fn rollback_attachment_blob_sync(blobs: &content::BlobStore, blob_id: &str) {
+    if let Err(err) = blobs.delete_attachment(blob_id) {
+        tracing::warn!(blob_id, error = %err, "failed to roll back attachment blob");
+    }
 }
 
 /// Opens a stored file on the Stage: the text of each page, and where its page images are served.
@@ -6240,9 +6361,12 @@ async fn share_app_via_airdrop_native(
             ));
         }
         let bundle = crate::airdrop::running_app_bundle().map_err(ApiError::unavailable)?;
-        let cache = dirs::cache_dir()
-            .ok_or_else(|| ApiError::internal("no Caches folder"))?
-            .join("didactum");
+        let cache = match state.share_cache_dir() {
+            Some(dir) => dir,
+            None => dirs::cache_dir()
+                .ok_or_else(|| ApiError::internal("no Caches folder"))?
+                .join("didactum"),
+        };
         let version = app.package_info().version.to_string();
         let dmg = tokio::task::spawn_blocking(move || {
             crate::airdrop::build_share_dmg(&bundle, &cache, &version)

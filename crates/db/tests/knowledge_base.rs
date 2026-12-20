@@ -570,8 +570,17 @@ fn conversations_messages_attachments_settings_and_fts_cleanup() {
     db.set_setting("theme", &json!("forest")).expect("set setting");
     assert_eq!(db.get_setting("theme").unwrap(), Some(json!("forest")));
 
-    // Delete conversation cleans up messages_fts & attachments_fts.
+    // Delete (soft-delete) conversation cleans up messages_fts and attachments_fts while keeping
+    // the attachment row recoverable; purge permanently deletes it and returns its blob ID.
+    assert_eq!(
+        db.list_attachment_storage_paths().unwrap(),
+        vec!["blobs/carnot-notes.pdf"]
+    );
     db.delete_conversation(&conv.id).expect("delete conv");
+    assert_eq!(
+        db.list_attachment_storage_paths().unwrap(),
+        vec!["blobs/carnot-notes.pdf"]
+    );
     assert!(db
         .search(&SearchQuery {
             q: "Carnot".to_string(),
@@ -588,6 +597,9 @@ fn conversations_messages_attachments_settings_and_fts_cleanup() {
         })
         .unwrap()
         .is_empty());
+    let purged_ids = db.purge_conversation(&conv.id).expect("purge conv");
+    assert_eq!(purged_ids, vec![att.id]);
+    assert!(db.list_attachment_storage_paths().unwrap().is_empty());
 }
 
 #[test]

@@ -14,15 +14,17 @@ pub mod showing;
 pub mod store;
 
 pub use error::ContentError;
-pub use store::{content_type_for_path, BlobStore, StoreSlot, StoredBlob, StoredFile};
 pub use html::{
     build_bootstrap_tags, inject_html_bytes, sanitize_runtime_version, should_inject_html,
     HtmlTagInjector, HELD_MOST,
 };
-pub use server::ContentServerHandle;
-pub use showing::{AttachmentShowing, PageRenderer, Showing, ShowingRegistry};
 pub use range::{
     accept_ranges_header, evaluate_range, if_range_matches, parse_range, RangeOutcome, RangeSpec,
+};
+pub use server::ContentServerHandle;
+pub use showing::{AttachmentShowing, PageRenderer, Showing, ShowingRegistry};
+pub use store::{
+    content_type_for_path, BlobStore, ListedFile, PruneReport, StoreSlot, StoredBlob, StoredFile,
 };
 
 /// In-memory hot-swapped Study Kit & Sandbox runtime assets.
@@ -71,9 +73,7 @@ pub fn new_runtime_override_slot() -> RuntimeAssetsSlot {
 }
 
 pub fn read_runtime_override(slot: &RuntimeAssetsSlot) -> Option<RuntimeAssetsOverride> {
-    slot.read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone()
+    slot.read().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
 pub fn write_runtime_override(
@@ -104,7 +104,9 @@ pub fn embedded_kit_css() -> &'static [u8] {
 }
 
 /// Effective runtime version string: active override version (sanitized) or compiled-in version.
-pub fn active_runtime_version(override_assets: Option<&RuntimeAssetsOverride>) -> Cow<'static, str> {
+pub fn active_runtime_version(
+    override_assets: Option<&RuntimeAssetsOverride>,
+) -> Cow<'static, str> {
     match override_assets {
         Some(ov) => Cow::Owned(sanitize_runtime_version(&ov.version)),
         None => Cow::Borrowed(RUNTIME_VERSION),

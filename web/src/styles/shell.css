@@ -477,7 +477,7 @@ body,
 .msg-user > p {
   max-width: 88%;
   padding: 8px 13px;
-  border-radius: 14px 14px 4px 14px;
+  border-radius: var(--radius) var(--radius) 4px var(--radius);
   background: var(--card);
   border: 1px solid var(--line);
   white-space: pre-wrap;
@@ -802,7 +802,7 @@ button.tool-pill:hover {
   padding: 8px;
   background: var(--panel);
   border: 1px solid var(--line-strong);
-  border-radius: 14px;
+  border-radius: var(--radius-card);
 }
 
 .composer:focus-within {
@@ -880,7 +880,7 @@ button.tool-pill:hover {
   justify-items: center;
   gap: 8px;
   border: 2px dashed var(--accent);
-  border-radius: 14px;
+  border-radius: var(--radius-card);
   background: color-mix(in srgb, var(--canvas) 90%, transparent);
   color: var(--accent);
   font: 700 15px var(--font-display);
@@ -3199,7 +3199,7 @@ button.studio-row:hover:not(:disabled) {
   align-items: center;
   gap: 6px;
   padding: 6px 10px;
-  border-radius: 8px;
+  border-radius: var(--radius-small);
   background: var(--panel);
   border: 1px solid var(--line);
   font-size: 12px;
@@ -3394,7 +3394,7 @@ button.studio-row:hover:not(:disabled) {
   max-width: 100%;
   padding-block: 5px;
   padding-inline: 11px 8px;
-  border-radius: 10px;
+  border-radius: var(--radius);
   border: 1px solid var(--line);
   background: var(--card);
   color: var(--ink-muted);
@@ -3689,4 +3689,39 @@ button.studio-row:hover:not(:disabled) {
 .stage .crumbs .stage-back {
   max-width: none;
   color: var(--accent);
+}
+
+/* Source pages sit on canvas inside the same outer board frame as lessons; the page scrolls inside. */
+.source-frame.board {
+  margin-bottom: 10px;
+}
+
+:root[data-skin='modern'] .source-frame.board {
+  margin-bottom: 10px;
+}
+
+:root[data-skin='minimalist'] .source-frame.board {
+  margin: 0;
+}
+
+.source-frame .source-page {
+  width: 100%;
+  height: 100%;
+  padding: 12px 16px;
+  background: var(--canvas);
+  border-radius: max(0px, calc(var(--radius) - var(--board-pad, 0px)));
+  box-sizing: border-box;
+}
+
+:root[data-skin='minimalist'] .source-frame .source-page {
+  padding: 12px 0;
+}
+
+:root[data-skin='minimalist'] :is(.studio-menu, .tool-pill) {
+  border-radius: 0;
+  box-shadow: none;
+}
+
+:root[data-skin='modern'] .studio-menu {
+  border-radius: var(--radius-card);
 }

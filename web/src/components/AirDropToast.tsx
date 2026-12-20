@@ -3,13 +3,21 @@
 // (e.g. a multi-page worksheet) can be inspected and studied together in one turn.
 
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { errorText } from '../api';
+import { call, errorText } from '../api';
 import { t, tn } from '../i18n';
 import type { AirDropArrival, AttachmentRecord } from '../types';
 import { Icon } from './Icons';
+import type { ArchiveMergeReport } from '../types';
+import { mergeSummary } from './ProfileSwitcher';
 import { notify } from './ui';
 
-const KIND_LABEL = { image: 'airdrop.photo', pdf: 'airdrop.pdf', docx: 'airdrop.docx', apkg: 'airdrop.apkg' } as const;
+const KIND_LABEL = {
+  image: 'airdrop.photo',
+  pdf: 'airdrop.pdf',
+  docx: 'airdrop.docx',
+  apkg: 'airdrop.apkg',
+  archive: 'airdrop.archive',
+} as const;
 const kindLabel = (kind: string) => t(KIND_LABEL[kind as keyof typeof KIND_LABEL] ?? 'airdrop.file');
 const isApkg = (arrival: AirDropArrival) => arrival.kind === 'apkg' || /\.apkg$/i.test(arrival.filename);
 const isDeckText = (arrival: AirDropArrival) => /\.(tsv|csv)$/i.test(arrival.filename);
@@ -145,25 +153,61 @@ export function AirDropToast(props: AirDropToastProps) {
 
   if (props.arrivals.length === 0 && staged.length === 0) return null;
 
-  const isMulti = props.arrivals.length >= 2;
-  const selectedArrivals = props.arrivals.filter((a) => !deselected.has(a.id));
-  const anyBusy = props.arrivals.some((a) => working.has(a.id));
-  const totalBytes = props.arrivals.reduce((sum, a) => sum + a.sizeBytes, 0);
+  // A learner archive is merged into the library, never studied: it keeps its own card.
+  const archives = props.arrivals.filter((a) => a.kind === 'archive');
+  const files = props.arrivals.filter((a) => a.kind !== 'archive');
+  const mergeArchive = async (arrival: AirDropArrival) => {
+    setWorking((all) => new Set(all).add(arrival.id));
+    try {
+      notify(mergeSummary(await call<ArchiveMergeReport>('profile_archive_merge', { path: arrival.path })));
+      props.onDone(arrival.id);
+    } catch (error) {
+      notify(errorText(error), 'bad');
+    } finally {
+      setWorking((all) => {
+        const next = new Set(all);
+        next.delete(arrival.id);
+        return next;
+      });
+    }
+  };
+
+  const isMulti = files.length >= 2;
+  const selectedArrivals = files.filter((a) => !deselected.has(a.id));
+  const anyBusy = files.some((a) => working.has(a.id));
+  const totalBytes = files.reduce((sum, a) => sum + a.sizeBytes, 0);
 
   return (
     <aside class="airdrop-queue" aria-label={t('airdrop.label')}>
-      {isMulti ? (
-        <div class="airdrop-card airdrop-batch" role="region" aria-label={t('airdrop.batchTitle', { files: tn('count.file', props.arrivals.length) })}>
+      {archives.map((arrival) => (
+        <div key={arrival.id} class="airdrop-card" role="status">
           <Icon name="airdrop" size={18} />
           <div class="airdrop-text">
-            <strong>{t('airdrop.batchTitle', { files: tn('count.file', props.arrivals.length) })}</strong>
+            <strong class="ellipsis">{arrival.filename}</strong>
+            <small>{arrivalMeta(arrival, true)}</small>
+          </div>
+          <div class="airdrop-actions">
+            <button type="button" class="button primary" disabled={working.has(arrival.id)} onClick={() => void mergeArchive(arrival)}>
+              {t('airdrop.merge')}
+            </button>
+            <button type="button" class="button ghost" disabled={working.has(arrival.id)} onClick={() => props.onDone(arrival.id)}>
+              {t('common.dismiss')}
+            </button>
+          </div>
+        </div>
+      ))}
+      {isMulti ? (
+        <div class="airdrop-card airdrop-batch" role="region" aria-label={t('airdrop.batchTitle', { files: tn('count.file', files.length) })}>
+          <Icon name="airdrop" size={18} />
+          <div class="airdrop-text">
+            <strong>{t('airdrop.batchTitle', { files: tn('count.file', files.length) })}</strong>
             <small>
               {sizeLabel(totalBytes)}
-              {props.arrivals.some((a) => a.viaAirdrop) ? ' · AirDrop' : ''}
+              {files.some((a) => a.viaAirdrop) ? ' · AirDrop' : ''}
             </small>
           </div>
           <ul class="airdrop-batch-list">
-            {props.arrivals.map((arrival) => {
+            {files.map((arrival) => {
               const busy = working.has(arrival.id);
               const checked = !deselected.has(arrival.id);
               const displayName = arrivalTitle(arrival);
@@ -246,7 +290,7 @@ export function AirDropToast(props: AirDropToastProps) {
               class="button ghost"
               disabled={anyBusy}
               onClick={() => {
-                for (const a of props.arrivals) props.onDone(a.id);
+                for (const a of files) props.onDone(a.id);
               }}
             >
               {t('airdrop.dismissAll')}
@@ -254,7 +298,7 @@ export function AirDropToast(props: AirDropToastProps) {
           </div>
         </div>
       ) : (
-        props.arrivals.map((arrival) => {
+        files.map((arrival) => {
           const busy = working.has(arrival.id);
           return (
             <div key={arrival.id} class="airdrop-card" role="status">

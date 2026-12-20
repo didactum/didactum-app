@@ -1,5 +1,5 @@
 use protocol::clock::now_millis;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -12,8 +12,8 @@ use content::{
 use db::{CreateExplainerInput, DidactumDb};
 use omlx::{OmlxConfig, OmlxSupervisor};
 use protocol::{
-    ApiError, ErrorCode, ExplainerDetail, InstallProgress, KioskStatus, OmlxStatus,
-    ProfileSummary, ProfilesState, TutorStreamEvent,
+    ApiError, ErrorCode, ExplainerDetail, InstallProgress, KioskStatus, OmlxStatus, ProfileSummary,
+    ProfilesState, TutorStreamEvent,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -23,21 +23,21 @@ use tutor::CancelToken;
 use crate::agy::{AgyManager, DEFAULT_EFFORT, PROVIDER_AGY, PROVIDER_CUSTOM, PROVIDER_OMLX};
 use crate::airdrop::{AirDropConfig, AirDropInbox};
 use crate::cast::{CastFrameEvent, CastReceiver, CastStatus, DeckCommandEvent};
+pub use crate::cast::{EVENT_CAST_FRAME, EVENT_CAST_STATUS, EVENT_DECK_COMMAND};
+pub use crate::cast_sender::EVENT_CAST_SEND_STATUS;
 use crate::cast_sender::{CastSendStatus, CastSender};
+pub use crate::cast_sight::EVENT_CAST_SIGHT_UPDATE;
 use crate::cast_sight::{CastSightEngine, CastSightState};
-use crate::steward::StewardEngine;
 use crate::claude_cli::{ClaudeCliManager, DEFAULT_CLAUDE_MODEL, PROVIDER_CLAUDE};
 use crate::hot_update::{HotBundleManager, HotProtocolResponse, HotStartupOutcome};
 use crate::kiosk::KioskManager;
-use crate::phone_drop::{PhoneDropAttachedEvent, PhoneDropServer};
-use crate::profiles::{ActiveProfile, ProfileManager};
-use crate::telemetry::Telemetry;
-use crate::updater::{Tools as UpdaterTools, Updater};
-pub use crate::cast::{EVENT_CAST_FRAME, EVENT_CAST_STATUS, EVENT_DECK_COMMAND};
-pub use crate::cast_sender::EVENT_CAST_SEND_STATUS;
-pub use crate::cast_sight::EVENT_CAST_SIGHT_UPDATE;
 pub use crate::kiosk::{EVENT_KIOSK_STATUS, EVENT_KIOSK_UNLOCK_REQUESTED};
 pub use crate::phone_drop::EVENT_PHONE_DROP_ATTACHED;
+use crate::phone_drop::{PhoneDropAttachedEvent, PhoneDropServer};
+use crate::profiles::{ActiveProfile, ProfileManager};
+use crate::steward::StewardEngine;
+use crate::telemetry::Telemetry;
+use crate::updater::{Tools as UpdaterTools, Updater};
 
 /// Sent to every reader after the bus dropped events for it.
 pub const EVENT_RESYNC: &str = "didactum:resync";
@@ -214,7 +214,9 @@ impl AppEvent {
                 Value::Object(map)
             }
             Self::AirDropWarning { message } => json!({ "message": message }),
-            Self::AppUpdateReady { version, notes } => json!({ "version": version, "notes": notes }),
+            Self::AppUpdateReady { version, notes } => {
+                json!({ "version": version, "notes": notes })
+            }
             Self::HotUpdateApplied {
                 version,
                 build_sha,
@@ -573,6 +575,12 @@ pub struct AppState {
     pub vision_cache: Mutex<VisionCache>,
     /// One gate per attachment id so concurrent turns share a single OCR/PDF extraction.
     pub attachment_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Blob IDs currently in-flight inside `store_attachment_record`, protected from orphan sweeps.
+    in_flight_attachments: Arc<Mutex<HashMap<String, usize>>>,
+    /// Shared gate serializing orphan sweeps (`write`) against attachment blob-write + DB-save (`read`).
+    pub(crate) attachment_sweep_lock: Arc<std::sync::RwLock<()>>,
+    /// Cache directory holding `Didactum-<version>.dmg` share images when configured.
+    share_cache_dir: Mutex<Option<PathBuf>>,
     showing_tokens: Mutex<HashMap<String, Vec<String>>>,
     /// Files announced to the UI; touched only by the AirDrop watcher and `ingest_airdrop_file`.
     pub airdrop: Arc<AirDropInbox>,
@@ -663,8 +671,8 @@ impl AppState {
 
         let content_server =
             ContentServerHandle::spawn_with_slot(Arc::clone(&store_slot), app_origins.clone())
-            .await
-            .map_err(content_error_to_api)?;
+                .await
+                .map_err(content_error_to_api)?;
         let content_origin = content_server.origin.clone();
         let showings = Arc::clone(&content_server.registry);
         let runtime_override = content_server.runtime_override_slot();
@@ -812,7 +820,8 @@ impl AppState {
         let updater = Updater::with_hot_manager(UpdaterTools::default(), Arc::clone(&hot_updates))
             .with_machine_db(machine_db.clone());
 
-        showings.set_locale(&crate::tutor_host::load_learner_profile(&profiles.active().db).language);
+        showings
+            .set_locale(&crate::tutor_host::load_learner_profile(&profiles.active().db).language);
 
         let cast_dir = profiles
             .profile_dir(&profiles.active().id)
@@ -852,6 +861,9 @@ impl AppState {
             turn_started: tokio::sync::watch::Sender::new(0),
             vision_cache: Mutex::new(VisionCache::default()),
             attachment_gates: Mutex::new(HashMap::new()),
+            in_flight_attachments: Arc::new(Mutex::new(HashMap::new())),
+            attachment_sweep_lock: Arc::new(std::sync::RwLock::new(())),
+            share_cache_dir: Mutex::new(None),
             showing_tokens: Mutex::new(HashMap::new()),
             airdrop: Arc::new(AirDropInbox::default()),
             airdrop_watcher: Mutex::new(None),
@@ -919,8 +931,15 @@ impl AppState {
             let stale = status.running
                 && status.binary_path.is_none()
                 && !status.loaded_models.is_empty()
-                && !status.loaded_models.iter().any(|m| m.eq_ignore_ascii_case(&model));
-            return Some(if stale { loaded_first.unwrap_or(model) } else { model });
+                && !status
+                    .loaded_models
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(&model));
+            return Some(if stale {
+                loaded_first.unwrap_or(model)
+            } else {
+                model
+            });
         }
         loaded_first.or_else(|| {
             self.get_settings()
@@ -1065,6 +1084,84 @@ impl AppState {
     /// The active learner's explainers and attachments.
     pub fn blobs(&self) -> Arc<BlobStore> {
         self.profiles.active().blobs
+    }
+
+    /// Configures the cache directory holding `Didactum-<version>.dmg` share images.
+    pub fn set_share_cache_dir(&self, dir: PathBuf) {
+        *self
+            .share_cache_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(dir);
+    }
+
+    pub fn share_cache_dir(&self) -> Option<PathBuf> {
+        self.share_cache_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Marks `blob_id` as currently ingesting so concurrent orphan sweeps do not prune it.
+    pub(crate) fn mark_attachment_in_flight(&self, blob_id: &str) -> InFlightAttachmentGuard<'_> {
+        let mut guard = self
+            .in_flight_attachments
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard.entry(blob_id.to_string()).or_insert(0) += 1;
+        InFlightAttachmentGuard {
+            state: self,
+            blob_id: blob_id.to_string(),
+        }
+    }
+
+    /// Runs a bounded orphan sweep for the currently active profile, pruning unreferenced
+    /// attachment directories, `.tmp-*`/`.trash-*` leftovers, and superseded share DMGs.
+    pub async fn sweep_active_profile_orphans(&self) -> Result<content::PruneReport, ApiError> {
+        const ORPHAN_SWEEP_MAX_ENTRIES: usize = 256;
+        let profile = self.profiles.active();
+        let sweep_lock = Arc::clone(&self.attachment_sweep_lock);
+        let in_flight_map = Arc::clone(&self.in_flight_attachments);
+        let share_cache = self.share_cache_dir();
+        let version = crate::updater::current_version().to_string();
+
+        tokio::task::spawn_blocking(move || {
+            let sweep_guard = sweep_lock.write().unwrap_or_else(PoisonError::into_inner);
+            let in_flight: HashSet<String> = in_flight_map
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .keys()
+                .cloned()
+                .collect();
+            let paths = profile.db.list_attachment_storage_paths()?;
+            let referenced: HashSet<String> = paths
+                .iter()
+                .filter_map(|p| attachment_blob_id(p).map(str::to_string))
+                .collect();
+            let report = profile
+                .blobs
+                .prune_orphans(&referenced, &in_flight, ORPHAN_SWEEP_MAX_ENTRIES)
+                .map_err(content_error_to_api)?;
+            drop(sweep_guard);
+            if let Some(cache_dir) = share_cache {
+                crate::airdrop::prune_share_dmg_cache(&cache_dir, &version);
+            }
+            Ok(report)
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("orphan sweep task failed: {e}")))?
+    }
+
+    /// Schedules a non-blocking bounded orphan sweep on the active Tokio runtime.
+    pub fn schedule_orphan_sweep(self: &Arc<Self>) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let state = Arc::clone(self);
+        handle.spawn(async move {
+            if let Err(err) = state.sweep_active_profile_orphans().await {
+                tracing::warn!(error = %err, "orphan sweep failed");
+            }
+        });
     }
 
     /// Settings are machine-wide except the learner's own (`theme`, `skin`, `learner_profile`).
@@ -1293,7 +1390,11 @@ impl AppState {
         let live_model = live.running.then_some(live.active_model.clone()).flatten();
         let active_model = match (stored_model, live_model) {
             (Some(stored), Some(live_id)) => {
-                if live.loaded_models.iter().any(|m| m.eq_ignore_ascii_case(&stored)) {
+                if live
+                    .loaded_models
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(&stored))
+                {
                     Some(stored)
                 } else {
                     Some(live_id)
@@ -1448,9 +1549,14 @@ impl AppState {
         html: &str,
         meta: LessonVersionMeta<'_>,
     ) -> Result<ExplainerDetail, String> {
-        let LessonVersionMeta { note, title, summary, what } = meta;
+        let LessonVersionMeta {
+            note,
+            title,
+            summary,
+            what,
+        } = meta;
         let current = db.get_explainer(id).map_err(|e| e.to_string())?;
-        let next = current.summary.current_version + 1;
+        let next = db.next_explainer_version(&current.summary.id).map_err(|e| e.to_string())?;
         write_lesson_page(blobs, &current.summary.id, next, html.to_string())
             .map_err(|e| format!("failed to persist {what}: {e}"))?;
         let detail = db
@@ -1554,6 +1660,36 @@ impl AppState {
     }
 }
 
+pub(crate) struct InFlightAttachmentGuard<'a> {
+    state: &'a AppState,
+    blob_id: String,
+}
+
+impl Drop for InFlightAttachmentGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .state
+            .in_flight_attachments
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = guard.get_mut(&self.blob_id) {
+            if *count <= 1 {
+                guard.remove(&self.blob_id);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+/// Extracts `<blob_id>` from `"attachments/<blob_id>/<filename>"`.
+pub(crate) fn attachment_blob_id(storage_path: &str) -> Option<&str> {
+    storage_path
+        .strip_prefix("attachments/")
+        .and_then(|rest| rest.split('/').next())
+        .filter(|id| !id.is_empty())
+}
+
 pub fn content_error_to_api(err: ContentError) -> ApiError {
     match err {
         ContentError::BadPath(msg) => ApiError::bad_request(msg),
@@ -1574,9 +1710,18 @@ pub struct LessonVersionMeta<'a> {
     pub what: &'a str,
 }
 
-fn write_lesson_page(blobs: &BlobStore, id: &str, version: i64, html: String) -> Result<(), String> {
+fn write_lesson_page(
+    blobs: &BlobStore,
+    id: &str,
+    version: i64,
+    html: String,
+) -> Result<(), String> {
     blobs
-        .write_explainer_files(id, version, &[("index.html".to_string(), html.into_bytes())])
+        .write_explainer_files(
+            id,
+            version,
+            &[("index.html".to_string(), html.into_bytes())],
+        )
         .map(|_| ())
         .map_err(|e| e.to_string())
 }
@@ -1614,10 +1759,19 @@ mod settings_tests {
         assert_eq!(old.agy_model, None);
         assert_eq!(old.agy_effort, "medium");
 
-        assert!(!old.telemetry_allowed(), "consent alone must not send telemetry offline");
-        let online = AppSettings { offline_mode: false, ..old.clone() };
+        assert!(
+            !old.telemetry_allowed(),
+            "consent alone must not send telemetry offline"
+        );
+        let online = AppSettings {
+            offline_mode: false,
+            ..old.clone()
+        };
         assert!(online.telemetry_allowed());
-        let refused = AppSettings { telemetry_enabled: false, ..online };
+        let refused = AppSettings {
+            telemetry_enabled: false,
+            ..online
+        };
         assert!(!refused.telemetry_allowed());
     }
 

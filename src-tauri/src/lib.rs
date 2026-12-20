@@ -534,6 +534,12 @@ async fn finish_desktop_setup(
     #[cfg(target_os = "macos")]
     wire_macos_kiosk(&app_handle, &state);
 
+    if std::env::var_os("DIDACTUM_DATA_DIR").is_none() {
+        if let Some(cache) = dirs::cache_dir() {
+            state.set_share_cache_dir(cache.join("didactum"));
+        }
+    }
+    state.schedule_orphan_sweep();
     state.steward.schedule_sweep(&state);
     if let Some(config) = airdrop::AirDropConfig::from_env() {
         Arc::clone(&state).start_airdrop_watcher(config);

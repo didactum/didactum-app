@@ -32,11 +32,17 @@ fn main() {
     let kit_css_path = assets_dir.join("kit.css");
 
     let has_runtime = runtime_path.is_file()
-        && fs::metadata(&runtime_path).map(|m| m.len() > 32).unwrap_or(false);
+        && fs::metadata(&runtime_path)
+            .map(|m| m.len() > 32)
+            .unwrap_or(false);
     let has_kit_js = kit_js_path.is_file()
-        && fs::metadata(&kit_js_path).map(|m| m.len() > 16).unwrap_or(false);
+        && fs::metadata(&kit_js_path)
+            .map(|m| m.len() > 16)
+            .unwrap_or(false);
     let has_kit_css = kit_css_path.is_file()
-        && fs::metadata(&kit_css_path).map(|m| m.len() > 16).unwrap_or(false);
+        && fs::metadata(&kit_css_path)
+            .map(|m| m.len() > 16)
+            .unwrap_or(false);
 
     let (runtime_bytes, kit_js_bytes, kit_css_bytes, runtime_version, is_placeholder) =
         if has_runtime && has_kit_js && has_kit_css {
