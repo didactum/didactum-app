@@ -4,8 +4,9 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
 import { t } from '../i18n';
-import type { ProfilesReply, ProfilesState, ProfileSummary } from '../types';
+import type { ProfilesReply, ProfilesState, ProfileSummary, StudyDigest } from '../types';
 import { Icon } from './Icons';
+import { WeeklyDigestDrawer } from './LibraryView';
 import { ConfirmButton, IconButton, Modal, notify } from './ui';
 
 export const PROFILE_COLORS = ['#4f46e5', '#e11d48', '#16a34a', '#d97706', '#0ea5e9', '#9333ea', '#db2777'];
@@ -100,8 +101,32 @@ export interface ProfileSwitcherProps {
 export function ProfileSwitcher(props: ProfileSwitcherProps) {
   const [adding, setAdding] = useState(false);
   const [editing, setEditing] = useState<string | null>(null);
+  const [digestEntry, setDigestEntry] = useState<{ profile: ProfileSummary; digest: StudyDigest } | null>(null);
+  const [loadingDigestId, setLoadingDigestId] = useState<string | null>(null);
   const { state } = props;
   const only = state.profiles.length <= 1;
+
+  const toggleDigest = async (profile: ProfileSummary) => {
+    if (digestEntry?.profile.id === profile.id) {
+      setDigestEntry(null);
+      return;
+    }
+    if (loadingDigestId) return;
+    setLoadingDigestId(profile.id);
+    try {
+      const digest = await call<StudyDigest>('get_study_digest', {
+        profileId: profile.id,
+        tzOffsetSecs: -new Date().getTimezoneOffset() * 60,
+      });
+      if (digest && typeof digest === 'object' && digest.week) {
+        setDigestEntry({ profile, digest });
+      }
+    } catch (error) {
+      notify(errorText(error), 'bad');
+    } finally {
+      setLoadingDigestId((cur) => (cur === profile.id ? null : cur));
+    }
+  };
 
   const run = async (cmd: string, args: Record<string, unknown>) => {
     const reply = await call<ProfilesReply>(cmd, args);
@@ -129,7 +154,7 @@ export function ProfileSwitcher(props: ProfileSwitcherProps) {
   };
 
   return (
-    <Modal label={t('profiles.title')} class="panel-dialog" onClose={props.onClose}>
+    <Modal label={t('profiles.title')} class={`panel-dialog ${digestEntry ? 'has-digest' : ''}`} onClose={props.onClose}>
       <div class="panel-body">
         <header class="panel-head">
           <span class="panel-badge">
@@ -170,6 +195,16 @@ export function ProfileSwitcher(props: ProfileSwitcherProps) {
                   <span class="ellipsis">{profile.name}</span>
                   {profile.id === state.activeProfileId && <Icon name="check" size={14} />}
                 </button>
+                <button
+                  type="button"
+                  class="button ghost small profile-digest-btn"
+                  aria-label={t('digest.openFor', { name: profile.name })}
+                  aria-pressed={digestEntry?.profile.id === profile.id}
+                  disabled={loadingDigestId === profile.id}
+                  onClick={() => void toggleDigest(profile)}
+                >
+                  {t('digest.short')}
+                </button>
                 <button type="button" class="button ghost small" onClick={() => setEditing(profile.id)}>
                   {t('profiles.rename')}
                 </button>
@@ -205,6 +240,15 @@ export function ProfileSwitcher(props: ProfileSwitcherProps) {
           </div>
         )}
         {props.locked && !only && <p class="field-note">{t('profiles.unlockToDelete')}</p>}
+        {digestEntry && (
+          <WeeklyDigestDrawer
+            id="profile-weekly-digest"
+            digest={digestEntry.digest}
+            profileId={digestEntry.profile.id}
+            learnerName={digestEntry.profile.name}
+            onClose={() => setDigestEntry(null)}
+          />
+        )}
       </div>
     </Modal>
   );

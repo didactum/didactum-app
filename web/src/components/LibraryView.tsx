@@ -2,7 +2,17 @@ import { useEffect, useState } from 'preact/hooks';
 import { call, errorText } from '../api';
 import { type MessageKey, t, tn } from '../i18n';
 import { coverageKey, useSyllabusCoverage } from '../lib/coverage';
-import { isFading, kindLabel, type LibrarySort, percent, relativeTime, searchQuery, sortExplainers } from '../lib/format';
+import { downloadText } from '../lib/files';
+import {
+  examCountdownText,
+  isFading,
+  kindLabel,
+  type LibrarySort,
+  percent,
+  relativeTime,
+  searchQuery,
+  sortExplainers,
+} from '../lib/format';
 import type {
   AttachmentRecord,
   DeletedItem,
@@ -10,13 +20,16 @@ import type {
   ExplainerSummary,
   Misconception,
   PracticeItem,
+  PreExamSprintItem,
   SearchQuery,
+  StudyDigest,
+  StudySessionKind,
   Subject,
 } from '../types';
 import { Icon } from './Icons';
 import { type LibraryFilter, subjectColor } from './NavRail';
 import type { ReviewScope } from './ReviewDeck';
-import { EmptyState, MasteryRing, notify, SubjectPill } from './ui';
+import { EmptyState, IconButton, MasteryRing, notify, SubjectPill } from './ui';
 
 /** What the shelf holds: each option is a library view. */
 const KIND_VIEW_OPTIONS: [LibraryFilter['view'], MessageKey][] = [
@@ -24,6 +37,7 @@ const KIND_VIEW_OPTIONS: [LibraryFilter['view'], MessageKey][] = [
   ['lesson', 'nav.lessons'],
   ['quiz', 'nav.quizzes'],
   ['flashcards', 'nav.flashcards'],
+  ['cheatsheet', 'library.cheatsheets'],
   ['sources', 'library.sources'],
   ['weak', 'nav.weak'],
   ['trash', 'library.recentlyDeleted'],
@@ -36,7 +50,7 @@ const SORTS: [LibrarySort, MessageKey][] = [
   ['fading', 'library.fading'],
 ];
 
-const KIND_VIEWS = ['lesson', 'quiz', 'flashcards'] as const;
+const KIND_VIEWS = ['lesson', 'quiz', 'flashcards', 'cheatsheet'] as const;
 
 function queryFor(filter: LibraryFilter): SearchQuery {
   const viewKind = KIND_VIEWS.find((k) => k === filter.view);
@@ -56,6 +70,7 @@ function titleFor(filter: LibraryFilter, subjects: Subject[]): string {
     lesson: 'nav.lessons',
     quiz: 'nav.quizzes',
     flashcards: 'library.flashcardDecks',
+    cheatsheet: 'library.cheatsheets',
     sources: 'library.sources',
     weak: 'library.weak',
     pinned: 'nav.pinned',
@@ -259,6 +274,187 @@ function SourceCard({ att, onOpen }: { att: AttachmentRecord; onOpen?: (attachme
   );
 }
 
+const tzOffsetSecs = () => -new Date().getTimezoneOffset() * 60;
+
+const sessionKindLabel = (kind: StudySessionKind): string => t(`digest.kind.${kind}` as MessageKey);
+
+export function WeeklyDigestDrawer(props: {
+  id?: string;
+  digest: StudyDigest;
+  profileId?: string;
+  learnerName?: string;
+  onOpenExplainer?: (id: string) => void;
+  onClose: () => void;
+}) {
+  const { digest } = props;
+  const [exporting, setExporting] = useState(false);
+  const maxDay = Math.max(1, ...digest.days.map((d) => d.sessionsCompleted));
+
+  const handleExport = async () => {
+    if (exporting) return;
+    setExporting(true);
+    try {
+      const { filename, html } = await call<{ filename: string; html: string }>('export_study_digest_html', {
+        ...(props.profileId ? { profileId: props.profileId } : {}),
+        tzOffsetSecs: tzOffsetSecs(),
+      });
+      downloadText(filename, html);
+      notify(t('digest.exported', { file: filename }));
+    } catch (reason) {
+      notify(errorText(reason), 'bad');
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  return (
+    <section id={props.id} class="digest-drawer" aria-label={t('digest.title')}>
+      <header class="digest-head">
+        <div>
+          <h2>{props.learnerName ? t('digest.titleFor', { name: props.learnerName }) : t('digest.title')}</h2>
+          <p class="digest-note">{t('digest.privacyNote')}</p>
+        </div>
+        <div class="digest-actions">
+          <button
+            type="button"
+            class="button small digest-export"
+            disabled={exporting}
+            onClick={() => void handleExport()}
+          >
+            <Icon name="download" size={14} />
+            <span>{t('digest.export')}</span>
+          </button>
+          <IconButton icon="close" label={t('common.close')} onClick={props.onClose} />
+        </div>
+      </header>
+
+      <div class="digest-rhythm" aria-label={t('digest.rhythm')}>
+        {digest.days.map((day) => {
+          const pct = day.sessionsCompleted > 0 ? Math.max(24, Math.round((day.sessionsCompleted / maxDay) * 100)) : 8;
+          return (
+            <div
+              key={day.date}
+              class={`digest-day ${day.sessionsCompleted > 0 ? 'is-active' : ''}`}
+              title={`${day.date}: ${day.sessionsCompleted}`}
+            >
+              <span class="digest-day-track" aria-hidden="true">
+                <span class="digest-day-fill" style={{ height: `${pct}%` }} />
+              </span>
+              <span class="digest-day-count">{day.sessionsCompleted}</span>
+              <span class="digest-day-date">{day.date.slice(5)}</span>
+            </div>
+          );
+        })}
+      </div>
+
+      <table class="digest-table">
+        <thead>
+          <tr>
+            <th>{t('digest.metric')}</th>
+            <th class="num">{t('digest.week')}</th>
+            <th class="num">{t('digest.month')}</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>{t('digest.sessions')}</td>
+            <td class="num"><strong>{digest.week.sessionsCompleted}</strong></td>
+            <td class="num">{digest.month.sessionsCompleted}</td>
+          </tr>
+          <tr>
+            <td>{t('digest.activeDays')}</td>
+            <td class="num"><strong>{digest.week.activeDays} / 7</strong></td>
+            <td class="num">{digest.month.activeDays} / 30</td>
+          </tr>
+          <tr>
+            <td>{t('digest.cards')}</td>
+            <td class="num"><strong>{digest.week.cardsReviewed}</strong></td>
+            <td class="num">{digest.month.cardsReviewed}</td>
+          </tr>
+          <tr>
+            <td>{t('digest.quizzes')}</td>
+            <td class="num"><strong>{digest.week.quizzesPassed}</strong></td>
+            <td class="num">{digest.month.quizzesPassed}</td>
+          </tr>
+          <tr>
+            <td>{t('digest.cleared')}</td>
+            <td class="num"><strong>{digest.week.misconceptionsCleared}</strong></td>
+            <td class="num">{digest.month.misconceptionsCleared}</td>
+          </tr>
+        </tbody>
+      </table>
+
+      {digest.subjects.length > 0 && (
+        <div class="digest-section">
+          <h3>{t('digest.subjects')}</h3>
+          <ul class="digest-list">
+            {digest.subjects.map((sub) => (
+              <li key={sub.subjectId || sub.subjectName} class="digest-row">
+                <span class="subject-pill">
+                  <span class="dot" style={{ background: subjectColor(sub.subjectColor) }} />
+                  <span>{sub.subjectName}</span>
+                </span>
+                <span class="digest-meta">
+                  {tn('count.lesson', sub.lessonCount)} · {percent(sub.averageMastery)}%
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {digest.repairedMisconceptions.length > 0 && (
+        <div class="digest-section">
+          <h3>{t('digest.repaired')}</h3>
+          <ul class="digest-list">
+            {digest.repairedMisconceptions.map((item) => (
+              <li key={item.id} class="digest-misconception">
+                <div class="digest-row">
+                  <strong>{item.concept}</strong>
+                  <span class="digest-meta">{relativeTime(item.resolvedAt)}</span>
+                </div>
+                <p>{item.correction}</p>
+                {props.onOpenExplainer ? (
+                  <button type="button" class="link digest-source" onClick={() => props.onOpenExplainer!(item.explainerId)}>
+                    {item.explainerTitle}
+                  </button>
+                ) : (
+                  <span class="digest-meta">{item.explainerTitle}</span>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {digest.recentSessions.length > 0 ? (
+        <div class="digest-section">
+          <h3>{t('digest.recent')}</h3>
+          <ul class="digest-list">
+            {digest.recentSessions.slice(0, 6).map((s) => (
+              <li key={s.id} class="digest-row">
+                <span class="digest-session-title">
+                  <span class="badge">{sessionKindLabel(s.kind)}</span>
+                  <span class="ellipsis" dir="auto">{s.title}</span>
+                </span>
+                <span class="digest-meta">
+                  {s.cardsReviewed > 0 ? `${tn('count.card', s.cardsReviewed)} · ` : ''}
+                  {s.score !== null ? `${percent(s.score)}% · ` : ''}
+                  {relativeTime(s.createdAt)}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : (
+        digest.subjects.length === 0 && digest.repairedMisconceptions.length === 0 && (
+          <p class="digest-note">{t('digest.empty')}</p>
+        )
+      )}
+    </section>
+  );
+}
+
 function daysRemaining(expiresAt: number): number {
   const now = Math.floor(Date.now() / 1000);
   return Math.max(0, Math.ceil((expiresAt - now) / 86_400));
@@ -346,11 +542,17 @@ export function LibraryView(props: {
   const [retry, setRetry] = useState(0);
   const [recall, setRecall] = useState<Record<string, number>>({});
   const [practiceItems, setPracticeItems] = useState<PracticeItem[]>([]);
+  const [sprintItems, setSprintItems] = useState<PreExamSprintItem[] | null>(null);
   const [traps, setTraps] = useState<Misconception[]>([]);
+  const [digest, setDigest] = useState<StudyDigest | null>(null);
+  const [digestOpen, setDigestOpen] = useState(false);
   const [pinningId, setPinningId] = useState<string | null>(null);
+  const [buildingCheatsheet, setBuildingCheatsheet] = useState(false);
   const coverage = useSyllabusCoverage(props.revision);
+  const readiness = coverage?.readiness ?? null;
   const fixedKind = KIND_VIEWS.some((k) => k === filter.view);
   const isTrash = filter.view === 'trash';
+  const isSourcesView = filter.view === 'sources';
 
   useEffect(() => {
     setSort(filter.view === 'weak' ? 'mastery' : 'recent');
@@ -396,6 +598,14 @@ export function LibraryView(props: {
       (list) => !stale && Array.isArray(list) && setSources(list),
       () => {},
     );
+    call<StudyDigest>('get_study_digest', { tzOffsetSecs: tzOffsetSecs() }).then(
+      (reply) => {
+        if (!stale && reply && typeof reply === 'object' && reply.week && Array.isArray(reply.days)) {
+          setDigest(reply);
+        }
+      },
+      () => {},
+    );
     return () => {
       stale = true;
     };
@@ -405,6 +615,25 @@ export function LibraryView(props: {
   const scopedIds = filter.subjectId || filter.topicId ? new Set((items ?? []).map((x) => x.id)) : null;
   const fadingItems = scopedIds ? practiceItems.filter((x) => scopedIds.has(x.explainerId)) : practiceItems;
   const subject = props.subjects.find((s) => s.id === filter.subjectId);
+  useEffect(() => {
+    if (!readiness) {
+      setSprintItems(null);
+      return;
+    }
+    let stale = false;
+    call<PreExamSprintItem[]>('pre_exam_sprint', {
+      subjectSlug: subject?.slug,
+      topicId: filter.topicId,
+      limit: 500,
+    }).then(
+      (list) => !stale && Array.isArray(list) && setSprintItems(list),
+      () => !stale && setSprintItems(null),
+    );
+    return () => {
+      stale = true;
+    };
+  }, [readiness?.targetDate, subject?.slug, filter.topicId, props.revision]);
+  const sprintCount = sprintItems !== null ? sprintItems.length : (readiness?.sprintCount ?? 0);
   // Weakest: things the student has touched or can be tested on, lowest first.
   const shown = isTrash
     ? []
@@ -470,6 +699,24 @@ export function LibraryView(props: {
     }
   };
 
+  const buildCheatsheet = async () => {
+    if (buildingCheatsheet || (!subject && !topic)) return;
+    setBuildingCheatsheet(true);
+    try {
+      const res = await call<{ explainerId: string }>('build_cheatsheet', {
+        subjectId: subject?.id,
+        subjectSlug: subject?.slug,
+        topicId: topic?.id,
+      });
+      props.onLibraryChanged?.();
+      if (res?.explainerId) props.onOpen(res.explainerId);
+    } catch (reason) {
+      notify(errorText(reason), 'bad');
+    } finally {
+      setBuildingCheatsheet(false);
+    }
+  };
+
   const restoreDeleted = async (item: DeletedItem) => {
     if (trashBusyId === item.id) return;
     setTrashBusyId(item.id);
@@ -531,69 +778,134 @@ export function LibraryView(props: {
         <div class="library-title">
           <div class="library-heading">
             <h1>{titleFor(filter, props.subjects)}</h1>
-            {shown.length > 0 && (
-              <p class="study-pulse">
-                {due > 0 ? (
-                  <button
-                    type="button"
-                    class="pulse-link pulse-due"
-                    onClick={() => props.onReview({ subjectSlug: subject?.slug, topicId: filter.topicId })}
-                  >
-                    {t('library.pulseDue', { n: due })}
-                  </button>
-                ) : (
-                  <span class="pulse-stat">{t('library.pulseDue', { n: due })}</span>
-                )}
-                <span class="pulse-sep" aria-hidden="true">·</span>
-                {filter.view !== 'weak' ? (
-                  <button type="button" class="pulse-link pulse-weak" onClick={() => props.onFilter({ view: 'weak', subjectId: filter.subjectId, topicId: filter.topicId })}>
-                    {t('library.pulseMastery', { value: avgMastery })}
-                  </button>
-                ) : (
-                  <span class="pulse-stat">{t('library.pulseMastery', { value: avgMastery })}</span>
-                )}
-                {showCoverage && (
-                  <>
-                    <span class="pulse-sep" aria-hidden="true">·</span>
-                    {props.onSyllabus ? (
-                      <button type="button" class="pulse-link pulse-coverage" onClick={props.onSyllabus}>
-                        {coverageText}
+            {isSourcesView ? (
+              sources.length > 0 && (
+                <p class="study-pulse">
+                  <span class="pulse-stat">{tn('library.sourcesCount', sources.length)}</span>
+                </p>
+              )
+            ) : (
+              shown.length > 0 && (
+                <p class="study-pulse">
+                  {due > 0 ? (
+                    <button
+                      type="button"
+                      class="pulse-link pulse-due"
+                      onClick={() => props.onReview({ subjectSlug: subject?.slug, topicId: filter.topicId })}
+                    >
+                      {t('library.pulseDue', { n: due })}
+                    </button>
+                  ) : (
+                    <span class="pulse-stat">{t('library.pulseDue', { n: due })}</span>
+                  )}
+                  <span class="pulse-sep" aria-hidden="true">·</span>
+                  {filter.view !== 'weak' ? (
+                    <button type="button" class="pulse-link pulse-weak" onClick={() => props.onFilter({ view: 'weak', subjectId: filter.subjectId, topicId: filter.topicId })}>
+                      {t('library.pulseMastery', { value: avgMastery })}
+                    </button>
+                  ) : (
+                    <span class="pulse-stat">{t('library.pulseMastery', { value: avgMastery })}</span>
+                  )}
+                  {showCoverage && (
+                    <>
+                      <span class="pulse-sep" aria-hidden="true">·</span>
+                      {props.onSyllabus ? (
+                        <button type="button" class="pulse-link pulse-coverage" onClick={props.onSyllabus}>
+                          {coverageText}
+                        </button>
+                      ) : (
+                        <span class="pulse-stat pulse-coverage">{coverageText}</span>
+                      )}
+                    </>
+                  )}
+                  {trapCount > 0 && (
+                    <>
+                      <span class="pulse-sep" aria-hidden="true">·</span>
+                      <button
+                        type="button"
+                        class="pulse-link pulse-traps"
+                        onClick={() => props.onReview({ subjectSlug: subject?.slug, topicId: filter.topicId, trap: Date.now() })}
+                      >
+                        {t('trap.open', { n: trapCount })}
                       </button>
-                    ) : (
-                      <span class="pulse-stat pulse-coverage">{coverageText}</span>
-                    )}
-                  </>
-                )}
-                {trapCount > 0 && (
-                  <>
-                    <span class="pulse-sep" aria-hidden="true">·</span>
-                    <button
-                      type="button"
-                      class="pulse-link pulse-traps"
-                      onClick={() => props.onReview({ subjectSlug: subject?.slug, topicId: filter.topicId, trap: Date.now() })}
-                    >
-                      {t('trap.open', { n: trapCount })}
-                    </button>
-                  </>
-                )}
-                {nextTarget && (
-                  <>
-                    <span class="pulse-sep" aria-hidden="true">·</span>
-                    <button
-                      type="button"
-                      class="pulse-link pulse-next"
-                      title={nextTarget.title}
-                      onClick={() => props.onOpen(nextTarget.id)}
-                    >
-                      {t('library.pulseNext', { topic: nextTarget.title })}
-                    </button>
-                  </>
-                )}
-              </p>
+                    </>
+                  )}
+                  {readiness && (
+                    <>
+                      <span class="pulse-sep" aria-hidden="true">·</span>
+                      {props.onSyllabus ? (
+                        <button type="button" class="pulse-link pulse-exam" onClick={props.onSyllabus}>
+                          {examCountdownText(readiness.daysRemaining)} · {t('exam.readiness', { value: readiness.readinessPct })}
+                        </button>
+                      ) : (
+                        <span class="pulse-stat pulse-exam">
+                          {examCountdownText(readiness.daysRemaining)} · {t('exam.readiness', { value: readiness.readinessPct })}
+                        </span>
+                      )}
+                      {sprintCount > 0 && readiness.daysRemaining >= 0 && (
+                        <>
+                          <span class="pulse-sep" aria-hidden="true">·</span>
+                          <button
+                            type="button"
+                            class="pulse-link pulse-sprint"
+                            onClick={() => props.onReview({ subjectSlug: subject?.slug, topicId: filter.topicId, sprint: Date.now() })}
+                          >
+                            {t('exam.sprintOpen', { n: sprintCount })}
+                          </button>
+                        </>
+                      )}
+                    </>
+                  )}
+                  {nextTarget && (
+                    <>
+                      <span class="pulse-sep" aria-hidden="true">·</span>
+                      <button
+                        type="button"
+                        class="pulse-link pulse-next"
+                        title={nextTarget.title}
+                        onClick={() => props.onOpen(nextTarget.id)}
+                      >
+                        {t('library.pulseNext', { topic: nextTarget.title })}
+                      </button>
+                    </>
+                  )}
+                  {digest && (
+                    <>
+                      <span class="pulse-sep" aria-hidden="true">·</span>
+                      <button
+                        type="button"
+                        class="pulse-link pulse-rhythm"
+                        aria-expanded={digestOpen}
+                        aria-controls="library-weekly-digest"
+                        onClick={() => setDigestOpen((open) => !open)}
+                      >
+                        <span class="rhythm-bars" aria-hidden="true">
+                          {digest.days.map((day) => {
+                            const level = day.sessionsCompleted > 0 ? Math.min(4, day.sessionsCompleted) : 0;
+                            return (
+                              <span
+                                key={day.date}
+                                class={`rhythm-bar ${level > 0 ? 'is-active' : ''}`}
+                                style={{ height: `${level === 0 ? 3 : 4 + level * 2}px` }}
+                              />
+                            );
+                          })}
+                        </span>
+                        <span>
+                          {t('digest.pulseSummary', {
+                            days: digest.week.activeDays,
+                            sessions: digest.week.sessionsCompleted,
+                          })}
+                        </span>
+                      </button>
+                    </>
+                  )}
+                </p>
+              )
             )}
           </div>
           <div class="panel-actions">
-            {props.onSyllabus && !showCoverage && !filter.topicId && !isTrash && (
+            {!isSourcesView && !isTrash && props.onSyllabus && !showCoverage && !filter.topicId && (
               <button type="button" class="button ghost" onClick={props.onSyllabus}>
                 <Icon name="library" />
                 {t('syllabus.title')}
@@ -609,7 +921,7 @@ export function LibraryView(props: {
                 {t('review.fadingOpen', { n: fadingItems.length })}
               </button>
             )}
-            {shown.length > 0 && (
+            {!isSourcesView && !isTrash && shown.length > 0 && (
               <button
                 type="button"
                 class="button"
@@ -617,6 +929,17 @@ export function LibraryView(props: {
               >
                 <Icon name="check" />
                 {t('library.exam')}
+              </button>
+            )}
+            {(subject || topic) && shown.length > 0 && (
+              <button
+                type="button"
+                class="button library-build-cheatsheet"
+                disabled={buildingCheatsheet}
+                onClick={() => void buildCheatsheet()}
+              >
+                <Icon name="cheatsheet" />
+                {t(buildingCheatsheet ? 'library.buildingCheatsheet' : 'library.buildCheatsheet')}
               </button>
             )}
           </div>
@@ -641,7 +964,7 @@ export function LibraryView(props: {
             ))}
             {filter.view === 'pinned' && <option value="pinned">{t('nav.pinned')}</option>}
           </select>
-          {!isTrash && (
+          {!isSourcesView && !isTrash && (
             <select aria-label={t('library.sortBy')} value={sort} onChange={(e) => setSort(e.currentTarget.value as LibrarySort)}>
               {SORTS.map(([value, label]) => (
                 <option key={value} value={value}>
@@ -652,6 +975,15 @@ export function LibraryView(props: {
           )}
         </div>
       </header>
+
+      {digestOpen && digest && (
+        <WeeklyDigestDrawer
+          id="library-weekly-digest"
+          digest={digest}
+          onOpenExplainer={props.onOpen}
+          onClose={() => setDigestOpen(false)}
+        />
+      )}
 
       {uncoveredUnits.length > 0 && subject && (
         <details key={subject.id} class="unit-launch">

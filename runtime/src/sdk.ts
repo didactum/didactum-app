@@ -384,6 +384,9 @@ export class BrowserRuntime implements DidactumSdk {
         if (text || prev) this.reportReadableText(text || prev);
         break;
       }
+      case type('print'):
+        window.print();
+        break;
     }
   }
 

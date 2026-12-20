@@ -157,7 +157,11 @@ pub async fn dispatch_command(
         "syllabus_list" => off_state(state, cmd_syllabus_list).await,
         "syllabus_get_active" => off_state(state, |s| to_json(s.db().active_syllabus()?)).await,
         "get_syllabus_coverage" => off_state(state, |s| to_json(s.db().syllabus_coverage()?)).await,
+        "get_exam_readiness" => off_state(state, |s| to_json(s.db().exam_readiness()?)).await,
         "syllabus_set_active" => off_state(state, move |s| cmd_syllabus_set_active(s, args)).await,
+        "syllabus_set_target_date" => {
+            off_state(state, move |s| cmd_syllabus_set_target_date(s, args)).await
+        }
         "syllabus_import_text" => off_state(state, move |s| cmd_syllabus_import_text(s, args)).await,
         "syllabus_import_file" => cmd_syllabus_import_file(state, args).await,
         "syllabus_delete" => off_state(state, move |s| cmd_syllabus_delete(s, args)).await,
@@ -189,6 +193,8 @@ pub async fn dispatch_command(
         "export_explainer_html" => {
             off_state(state, move |s| cmd_export_explainer_html(s, args)).await
         }
+        "build_cheatsheet" => cmd_build_cheatsheet(state, args).await,
+        "enrich_cheatsheet" => cmd_enrich_cheatsheet(state, args).await,
         "search_library" => off_state(state, move |s| cmd_search_library(s, args)).await,
         "explainer_store_patch" => {
             off_state(state, move |s| cmd_explainer_store_patch(s, args)).await
@@ -196,6 +202,7 @@ pub async fn dispatch_command(
         "explainer_action" => off_state(state, move |s| cmd_explainer_action(s, args)).await,
 
         "list_due_flashcards" => off_state(state, move |s| cmd_list_due_flashcards(s, args)).await,
+        "pre_exam_sprint" => off_state(state, move |s| cmd_pre_exam_sprint(s, args)).await,
         "list_practice_candidates" => {
             off_state(state, move |s| cmd_list_practice_candidates(s, args)).await
         }
@@ -219,6 +226,11 @@ pub async fn dispatch_command(
             off_state(state, move |s| cmd_undo_flashcard_rating(s, args)).await
         }
         "get_study_stats" => off_state(state, cmd_get_study_stats).await,
+        "record_study_session" => off_state(state, move |s| cmd_record_study_session(s, args)).await,
+        "get_study_digest" => off_state(state, move |s| cmd_get_study_digest(s, args)).await,
+        "export_study_digest_html" => {
+            off_state(state, move |s| cmd_export_study_digest_html(s, args)).await
+        }
 
         "list_conversations" => off_state(state, cmd_list_conversations).await,
         "create_conversation" => off_state(state, move |s| cmd_create_conversation(s, args)).await,
@@ -227,6 +239,14 @@ pub async fn dispatch_command(
         "purge_conversation" => off_state(state, move |s| cmd_purge_conversation(s, args)).await,
         "list_messages" => off_state(state, move |s| cmd_list_messages(s, args)).await,
         "list_attachments" => off_state(state, move |s| cmd_list_attachments(s, args)).await,
+        "get_source_work" => off_state(state, move |s| cmd_get_source_work(s, args)).await,
+        "save_source_work" => off_state(state, move |s| cmd_save_source_work(s, args)).await,
+        "link_source_explainer" => {
+            off_state(state, move |s| cmd_link_source_explainer(s, args)).await
+        }
+        "list_explainer_sources" => {
+            off_state(state, move |s| cmd_list_explainer_sources(s, args)).await
+        }
         "list_pending_arrivals" => cmd_list_pending_arrivals(state),
         "draft_flashcards_from_attachment" => {
             off_state(state, move |s| cmd_draft_flashcards_from_attachment(s, args)).await
@@ -295,6 +315,9 @@ pub async fn dispatch_command(
         "open_privacy_settings" => cmd_open_privacy_settings(state, &args),
 
         "telemetry_record_explainer" => cmd_telemetry_record_explainer(state, &args).await,
+        "telemetry_record_study" => {
+            off_state(state, move |s| cmd_telemetry_record_study(s, &args)).await
+        }
         "telemetry_report_frontend_error" => {
             off_state(state, move |s| cmd_telemetry_report_frontend_error(s, &args)).await
         }
@@ -321,6 +344,7 @@ fn is_status_poll(cmd: &str) -> bool {
             | "kiosk_status"
             | "profiles_list"
             | "get_study_stats"
+            | "get_study_digest"
             | "cast_status"
             | "cast_latest_frame"
             | "cast_list_snapshots"
@@ -1888,6 +1912,19 @@ async fn cmd_telemetry_record_explainer(state: &Arc<AppState>, args: &Value) -> 
     Ok(json!({ "ok": true }))
 }
 
+/// Count one completed study session into the lossless daily counter ledger.
+fn cmd_telemetry_record_study(state: &Arc<AppState>, args: &Value) -> Result<Value, ApiError> {
+    let session_kind = req_str(args, "sessionKind")?;
+    if !crate::telemetry::STUDY_SESSION_KINDS.contains(&session_kind) {
+        return Err(ApiError::bad_request(
+            "sessionKind must be one of 'review_round', 'quiz', 'practice_exam', 'teach_back'",
+        ));
+    }
+    let session_id = opt_str(args, "sessionId");
+    let recorded = state.telemetry.record_study(session_kind, session_id);
+    Ok(json!({ "recorded": recorded }))
+}
+
 /// A JavaScript error from the app window. Everything is scrubbed and capped on this side, and
 /// at most five a minute are kept; the answer says whether this one was.
 fn cmd_telemetry_report_frontend_error(state: &Arc<AppState>, args: &Value) -> Result<Value, ApiError> {
@@ -2264,6 +2301,35 @@ fn cmd_syllabus_set_active(state: &Arc<AppState>, args: Value) -> Result<Value, 
     to_json(active)
 }
 
+fn parse_optional_target_date(val: Option<&Value>) -> Result<Option<i64>, ApiError> {
+    match val {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(db::parse_target_date(s)?),
+        Some(Value::Number(n)) => {
+            let ts = n
+                .as_i64()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| ApiError::bad_request("targetDate must be a positive timestamp"))?;
+            Ok(Some(ts))
+        }
+        Some(_) => Err(ApiError::bad_request(
+            "targetDate must be YYYY-MM-DD, Unix seconds, or null",
+        )),
+    }
+}
+
+fn cmd_syllabus_set_target_date(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let target_date = parse_optional_target_date(
+        args.get("targetDate").or_else(|| args.get("target_date")),
+    )?;
+    let result = match opt_str(&args, "id") {
+        Some(id) => Some(state.db().set_syllabus_target_date(id, target_date)?),
+        None => state.db().set_active_syllabus_target_date(target_date)?,
+    };
+    state.emit(AppEvent::library_changed(None, None, None));
+    to_json(result)
+}
+
 /// Parses an outline offline and stores it (active unless `activate: false`).
 fn import_syllabus_text(
     db: &db::DidactumDb,
@@ -2422,11 +2488,16 @@ fn cmd_open_explainer_showing(state: &Arc<AppState>, args: Value) -> Result<Valu
         "{}/s/{}/v/{}/",
         state.content_origin, showing.token, showing.version
     );
+    let sources = state
+        .db()
+        .list_explainer_sources(&detail.summary.id)
+        .unwrap_or_default();
 
     Ok(json!({
         "token": showing.token,
         "url": url,
         "explainer": detail,
+        "sources": sources,
     }))
 }
 
@@ -2746,6 +2817,24 @@ fn cmd_explainer_action(state: &Arc<AppState>, args: Value) -> Result<Value, Api
             )?;
             let recorded_traps = record_payload_traps(state, &attempt.explainer_id, &payload)?;
             let detail = state.db().get_explainer(&attempt.explainer_id)?;
+            let is_lab = payload
+                .get("source")
+                .or_else(|| payload.get("sessionKind"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| matches!(s, "lab" | "lab_fix"));
+            state.db().record_study_session(db::RecordStudySessionInput {
+                kind: if is_lab {
+                    protocol::StudySessionKind::LabFix
+                } else {
+                    protocol::StudySessionKind::Quiz
+                },
+                explainer_id: Some(detail.summary.id.clone()),
+                subject_id: detail.summary.subject_id.clone(),
+                title: Some(detail.summary.title.clone()),
+                quizzes_passed: i64::from(attempt.score >= 0.7),
+                score: Some(attempt.score),
+                ..Default::default()
+            })?;
             state.steward.submit(
                 state,
                 crate::steward::Job::Quiz {
@@ -2906,6 +2995,14 @@ fn cmd_list_due_flashcards(state: &Arc<AppState>, args: Value) -> Result<Value, 
     to_json(state.db().list_due_flashcards_scoped(scope, limit)?)
 }
 
+fn cmd_pre_exam_sprint(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let (scope, limit) = card_scope(&args);
+    let target_date = parse_optional_target_date(
+        args.get("targetDate").or_else(|| args.get("target_date")),
+    )?;
+    to_json(state.db().pre_exam_sprint(scope, target_date, limit)?)
+}
+
 fn cmd_list_practice_candidates(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
     let (scope, limit) = card_scope(&args);
     to_json(state.db().list_practice_candidates(scope, limit)?)
@@ -2922,7 +3019,22 @@ fn cmd_forge_trap_exam(state: &Arc<AppState>, args: Value) -> Result<Value, ApiE
 }
 
 fn cmd_resolve_misconception(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
-    state.db().resolve_misconception(req_str(&args, "id")?)?;
+    let id = req_str(&args, "id")?;
+    let db = state.db();
+    let open = db
+        .list_open_misconceptions(None)?
+        .into_iter()
+        .find(|m| m.id == id);
+    db.resolve_misconception(id)?;
+    if let Some(m) = open {
+        db.record_study_session(db::RecordStudySessionInput {
+            kind: protocol::StudySessionKind::TrapCheck,
+            explainer_id: Some(m.explainer_id),
+            title: Some(m.concept),
+            misconceptions_cleared: 1,
+            ..Default::default()
+        })?;
+    }
     state.emit(AppEvent::library_changed(None, None, None));
     Ok(json!({}))
 }
@@ -2958,6 +3070,20 @@ fn cmd_submit_subject_exam(state: &Arc<AppState>, args: Value) -> Result<Value, 
         .ok_or_else(|| ApiError::bad_request("missing field 'answers'"))?;
     let (scope, _) = card_scope(&args);
     let (result, attempts) = state.db().submit_subject_exam(scope, &answers, exam_html(state))?;
+    let score = if result.total > 0 {
+        (result.correct as f64 / result.total as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    state.db().record_study_session(db::RecordStudySessionInput {
+        kind: protocol::StudySessionKind::Quiz,
+        explainer_id: opt_str(&args, "explainerId").map(str::to_string),
+        subject_id: opt_str(&args, "subjectSlug").map(str::to_string),
+        title: Some("Practice Exam".to_string()),
+        quizzes_passed: i64::from(result.total > 0 && score >= 0.7),
+        score: Some(score),
+        ..Default::default()
+    })?;
     for attempt in attempts {
         state.steward.submit(
             state,
@@ -3015,6 +3141,93 @@ fn cmd_undo_flashcard_rating(state: &Arc<AppState>, args: Value) -> Result<Value
 
 fn cmd_get_study_stats(state: &Arc<AppState>) -> Result<Value, ApiError> {
     to_json(state.db().get_study_stats()?)
+}
+
+fn cmd_record_study_session(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let raw_kind = req_str(&args, "kind")?;
+    let kind = protocol::StudySessionKind::parse(raw_kind)
+        .ok_or_else(|| ApiError::bad_request(format!("unknown study session kind '{raw_kind}'")))?;
+    let int_field = |keys: &[&str]| -> i64 {
+        keys.iter()
+            .find_map(|k| args.get(*k).and_then(Value::as_i64))
+            .unwrap_or(0)
+    };
+    let explainer_id = opt_str(&args, "explainerId")
+        .or_else(|| opt_str(&args, "explainer_id"))
+        .map(str::to_string);
+    let subject_id = opt_str(&args, "subjectId")
+        .or_else(|| opt_str(&args, "subject_id"))
+        .or_else(|| opt_str(&args, "subjectSlug"))
+        .map(str::to_string);
+    let title = opt_str(&args, "title").map(str::to_string);
+    let score = args.get("score").and_then(Value::as_f64);
+
+    let record = state.db().record_study_session(db::RecordStudySessionInput {
+        kind,
+        explainer_id: explainer_id.clone(),
+        subject_id,
+        title,
+        cards_reviewed: int_field(&["cardsReviewed", "cards_reviewed"]),
+        quizzes_passed: int_field(&["quizzesPassed", "quizzes_passed"]),
+        misconceptions_cleared: int_field(&["misconceptionsCleared", "misconceptions_cleared"]),
+        score,
+        duration_secs: int_field(&["durationSecs", "duration_secs"]),
+        created_at: None,
+    })?;
+
+    state.emit(AppEvent::library_changed(explainer_id, None, None));
+    to_json(record)
+}
+
+fn resolve_digest_target(
+    state: &Arc<AppState>,
+    args: &Value,
+) -> Result<(db::DidactumDb, String, i64), ApiError> {
+    let profile_id = opt_str(args, "profileId").or_else(|| opt_str(args, "profile_id"));
+    let tz_offset = args
+        .get("tzOffsetSecs")
+        .or_else(|| args.get("tz_offset_secs"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let profiles = state.list_profiles();
+    let target_id = profile_id.unwrap_or(profiles.active_profile_id.as_str());
+    let learner_name = profiles
+        .profiles
+        .iter()
+        .find(|p| p.id == target_id)
+        .map(|p| p.name.clone())
+        .ok_or_else(|| ApiError::not_found("That learner no longer exists."))?;
+    let db = if target_id == state.active_profile_id() {
+        state.db()
+    } else {
+        state.profiles.open(target_id)?.db
+    };
+    Ok((db, learner_name, tz_offset))
+}
+
+fn cmd_get_study_digest(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let (db, _, tz_offset) = resolve_digest_target(state, &args)?;
+    to_json(db.get_study_digest(tz_offset)?)
+}
+
+fn cmd_export_study_digest_html(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let (db, learner_name, tz_offset) = resolve_digest_target(state, &args)?;
+    let digest = db.get_study_digest(tz_offset)?;
+    let settings = state.get_settings().unwrap_or_default();
+    let html = db::export_weekly_digest_html(
+        &digest,
+        Some(&learner_name),
+        &db::ExportAppearance {
+            theme: &settings.theme,
+            skin: &settings.skin,
+            locale: state.showings.locale(),
+        },
+    );
+    let filename = format!("{}-weekly-digest.html", protocol::validation::slugify(&learner_name));
+    Ok(json!({
+        "filename": filename,
+        "html": html,
+    }))
 }
 
 /* ---------------- conversations & tutor chat ---------------- */
@@ -3138,6 +3351,76 @@ fn cmd_list_attachments(state: &Arc<AppState>, args: Value) -> Result<Value, Api
     to_json(list)
 }
 
+fn cmd_get_source_work(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let attachment_id = req_str(&args, "attachmentId")?;
+    let work = state.db().get_source_work(attachment_id)?;
+    to_json(work)
+}
+
+fn cmd_save_source_work(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let attachment_id = req_str(&args, "attachmentId")?.to_string();
+    let last_page = match args.get("lastPage").filter(|v| !v.is_null()) {
+        Some(v) => Some(
+            v.as_i64()
+                .ok_or_else(|| ApiError::bad_request("lastPage must be an integer"))?,
+        ),
+        None => None,
+    };
+    let zoom = match args.get("zoom").filter(|v| !v.is_null()) {
+        Some(v) => Some(
+            v.as_f64()
+                .ok_or_else(|| ApiError::bad_request("zoom must be a number"))?,
+        ),
+        None => None,
+    };
+    let page = match args.get("page").filter(|v| !v.is_null()) {
+        Some(v) => Some(
+            v.as_i64()
+                .ok_or_else(|| ApiError::bad_request("page must be an integer"))?,
+        ),
+        None => None,
+    };
+    let notes = args
+        .get("notes")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let ink_strokes = match args.get("inkStrokes").filter(|v| !v.is_null()) {
+        Some(v) => Some(
+            serde_json::from_value::<Vec<Vec<[f64; 2]>>>(v.clone())
+                .map_err(|e| ApiError::bad_request(format!("invalid inkStrokes: {e}")))?,
+        ),
+        None => None,
+    };
+    let work = state.db().save_source_work(db::SaveSourceWorkInput {
+        attachment_id,
+        last_page,
+        zoom,
+        page,
+        notes,
+        ink_strokes,
+    })?;
+    to_json(work)
+}
+
+fn cmd_link_source_explainer(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let attachment_id = req_str(&args, "attachmentId")?;
+    let explainer_id = req_str(&args, "explainerId")?;
+    let page = args
+        .get("page")
+        .and_then(Value::as_i64)
+        .unwrap_or(1);
+    let link = state
+        .db()
+        .link_source_explainer(attachment_id, page, explainer_id)?;
+    to_json(link)
+}
+
+fn cmd_list_explainer_sources(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let explainer_id = req_str(&args, "explainerId")?;
+    let sources = state.db().list_explainer_sources(explainer_id)?;
+    to_json(sources)
+}
+
 /// Builds an offline flashcard deck + SM-2 cards directly from a stored source attachment.
 /// Requires zero network access so macOS Services flashcards work completely offline.
 fn cmd_draft_flashcards_from_attachment(
@@ -3222,6 +3505,8 @@ fn cmd_draft_flashcards_from_attachment(
         })
         .collect();
     let inserted = db.add_flashcards(&detail.summary.id, new_cards)?;
+    let page = args.get("page").and_then(Value::as_i64).unwrap_or(1).max(1);
+    let _ = db.link_source_explainer(attachment_id, page, &detail.summary.id);
 
     state.emit(AppEvent::library_changed(
         Some(detail.summary.id.clone()),
@@ -3235,6 +3520,346 @@ fn cmd_draft_flashcards_from_attachment(
         "title": detail.summary.title,
         "cardCount": inserted.len(),
     }))
+}
+
+async fn cmd_build_cheatsheet(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let subject = opt_str(&args, "subject")
+        .or_else(|| opt_str(&args, "subjectId"))
+        .or_else(|| opt_str(&args, "subjectSlug"))
+        .map(str::to_string);
+    let topic = opt_str(&args, "topic")
+        .or_else(|| opt_str(&args, "topicId"))
+        .or_else(|| opt_str(&args, "topicSlug"))
+        .map(str::to_string);
+    let explainer_id = opt_str(&args, "explainerId").map(str::to_string);
+    let title = opt_str(&args, "title").map(str::to_string);
+    let exam_result: Option<db::ExamResult> = args
+        .get("examResult")
+        .filter(|v| !v.is_null())
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()
+        .map_err(|e| ApiError::bad_request(format!("invalid examResult: {e}")))?;
+    let enrich = args
+        .get("enrich")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let profile = state.profiles.active();
+    let db = profile.db.clone();
+    let blobs = Arc::clone(&profile.blobs);
+    let locale = state.showings.locale();
+
+    let base = db.synthesize_cheatsheet(
+        &db::CheatsheetRequest {
+            subject,
+            topic,
+            explainer_id,
+            exam_result,
+            title,
+        },
+        locale,
+        exam_html(state),
+    )?;
+
+    let source_ids = base.source_explainer_ids.clone();
+    let mut create_input = base.clone().into_create_input();
+    let sanitized = tutor::sanitize_explainer_html(&create_input.html_body);
+    if !sanitized.errors.is_empty() {
+        return Err(ApiError::internal(format!(
+            "synthesized cheatsheet failed validation: {}",
+            sanitized.errors.join("; ")
+        )));
+    }
+    create_input.html_body = sanitized.html;
+
+    let detail = state
+        .persist_new_lesson(&db, &blobs, create_input, "cheatsheet page")
+        .map_err(ApiError::internal)?;
+
+    for src_id in source_ids.iter().take(4) {
+        if src_id != &detail.summary.id {
+            let _ = db.link_explainers(
+                &detail.summary.id,
+                src_id,
+                protocol::LinkRelation::Related,
+            );
+        }
+    }
+    let detail = db.get_explainer(&detail.summary.id)?;
+    state.announce_lesson(&detail);
+
+    let backend = if enrich {
+        resolve_cheatsheet_enrichment_backend(state, false).await?
+    } else {
+        None
+    };
+    let enriching = backend.is_some();
+    if let Some(backend) = backend {
+        let bg_state = Arc::clone(state);
+        let bg_id = detail.summary.id.clone();
+        tokio::spawn(async move {
+            let _ = enrich_cheatsheet_with_backend(
+                &bg_state,
+                &db,
+                &blobs,
+                &bg_id,
+                &base,
+                backend,
+                None,
+                true,
+            )
+            .await;
+        });
+    }
+
+    Ok(json!({
+        "explainer": detail,
+        "explainerId": detail.summary.id,
+        "slug": detail.summary.slug,
+        "title": detail.summary.title,
+        "version": detail.summary.current_version,
+        "enriching": enriching,
+    }))
+}
+
+async fn cmd_enrich_cheatsheet(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let explainer_id = req_str(&args, "explainerId")?;
+    let instruction = opt_str(&args, "instruction").map(str::to_string);
+    let backend = resolve_cheatsheet_enrichment_backend(state, true)
+        .await?
+        .ok_or_else(|| {
+            ApiError::unavailable(
+                "No local or CLI model is currently running to enrich this cheatsheet.",
+            )
+        })?;
+
+    let profile = state.profiles.active();
+    let db = profile.db.clone();
+    let blobs = Arc::clone(&profile.blobs);
+    let locale = state.showings.locale();
+    let (canonical_id, base) = db.cheatsheet_enrichment_base(explainer_id, locale, exam_html(state))?;
+
+    let updated = enrich_cheatsheet_with_backend(
+        state,
+        &db,
+        &blobs,
+        &canonical_id,
+        &base,
+        backend,
+        instruction.as_deref(),
+        false,
+    )
+    .await?;
+
+    Ok(json!({
+        "explainer": updated,
+        "explainerId": updated.summary.id,
+        "slug": updated.summary.slug,
+        "title": updated.summary.title,
+        "version": updated.summary.current_version,
+        "enriched": true,
+    }))
+}
+
+async fn resolve_cheatsheet_enrichment_backend(
+    state: &Arc<AppState>,
+    strict: bool,
+) -> Result<Option<EngineBackend>, ApiError> {
+    let settings = state.get_settings()?;
+    if settings.engine_provider == crate::agy::PROVIDER_OMLX {
+        let status = state.omlx.status();
+        if status.running && !status.loading {
+            if let Some(ep) = crate::background::Endpoint::local(state) {
+                return Ok(Some(EngineBackend::Omlx {
+                    base_url: ep.base_url,
+                    api_key: ep.api_key,
+                    model: ep.model,
+                }));
+            }
+        }
+        if strict {
+            return Err(ApiError::unavailable(
+                "Start Local AI or choose an online tutor model to enrich this cheatsheet.",
+            ));
+        }
+        return Ok(None);
+    }
+
+    if settings.offline_mode {
+        if strict {
+            return Err(ApiError::new(
+                ErrorCode::Forbidden,
+                if settings.engine_provider == crate::agy::PROVIDER_AGY {
+                    crate::agy::OFFLINE_FORBIDDEN_MSG
+                } else {
+                    crate::claude_cli::OFFLINE_FORBIDDEN_MSG
+                },
+            ));
+        }
+        return Ok(None);
+    }
+
+    match resolve_engine_backend(state, &settings, EngineSurface::Chat).await {
+        Ok(backend) => Ok(Some(backend)),
+        Err(err) => {
+            if strict {
+                Err(err)
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn enrich_cheatsheet_with_backend(
+    state: &Arc<AppState>,
+    db: &db::DidactumDb,
+    blobs: &Arc<content::BlobStore>,
+    explainer_id: &str,
+    base: &db::SynthesizedCheatsheet,
+    backend: EngineBackend,
+    instruction: Option<&str>,
+    background_only: bool,
+) -> Result<protocol::ExplainerDetail, ApiError> {
+    let profile_lang = load_learner_profile(db).language;
+    let locale = protocol::locale::resolve_locale(&profile_lang);
+    let system_prompt = format!(
+        "You distill a student's studied material into a sharper one-page cheatsheet enrichment. \
+         Write in {}. Reply with ONE valid JSON object only (no markdown fences, no commentary): \
+         {{\"summary\":\"1-2 sentence focus\",\"synthesis\":[\"3-5 crisp high-yield mental models or formulas\"],\
+         \"mnemonics\":[{{\"concept\":\"...\",\"hook\":\"...\"}}],\
+         \"traps\":[{{\"concept\":\"...\",\"wrongBelief\":\"...\",\"correction\":\"...\"}}],\
+         \"cards\":[{{\"front\":\"...\",\"back\":\"...\",\"hint\":\"...\"}}],\
+         \"questions\":[{{\"q\":\"...\",\"options\":[\"...\",\"...\"],\"answer\":0,\"explanation\":\"...\",\"concept\":\"...\"}}]}}",
+        locale.english
+    );
+    let user_prompt = match instruction.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(extra) => format!("{}\n\nLearner instruction: {extra}", base.context_digest),
+        None => base.context_digest.clone(),
+    };
+
+    let (reply, version_note) = match backend {
+        EngineBackend::Omlx {
+            base_url,
+            api_key,
+            model,
+        } => {
+            let messages = vec![
+                tutor::ChatCompletionMessage::system(system_prompt),
+                tutor::ChatCompletionMessage::user_text(user_prompt),
+            ];
+            let text = if background_only {
+                let endpoint = crate::background::Endpoint {
+                    base_url,
+                    api_key,
+                    model: model.clone(),
+                };
+                let job = crate::background::Job {
+                    affinity_key: "didactum-cheatsheet-enrich",
+                    max_tokens: 1800,
+                    temperature: 0.25,
+                };
+                crate::background::YieldSignal::tutor_turns(state).idle().await;
+                let mut signal = crate::background::YieldSignal::tutor_turns(state);
+                crate::background::complete(
+                    &endpoint,
+                    job,
+                    &messages,
+                    &mut signal,
+                    &CancelToken::new(),
+                )
+                .await
+                .map_err(|e| ApiError::unavailable(format!("Cheatsheet enrichment cancelled: {e}")))?
+            } else {
+                let mut cfg = InklingClientConfig::new(&base_url, &api_key, &model)
+                    .with_thinking(false)
+                    .with_affinity_key("didactum-cheatsheet-enrich");
+                cfg.max_tokens = 1800;
+                cfg.temperature = 0.25;
+                let client = InklingClient::new(cfg);
+                client
+                    .stream_chat_completion(&messages, &[], &CancelToken::new(), |_| {})
+                    .await
+                    .map_err(|e| ApiError::unavailable(format!("Cheatsheet enrichment failed: {e}")))?
+                    .content
+            };
+            (text, format!("Tutor enrichment ({model})"))
+        }
+        EngineBackend::Cli(cfg) => {
+            let model_name = cfg.model.clone();
+            let text = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+            let sink = std::sync::Arc::clone(&text);
+            run_cli_provider_turn(
+                state,
+                cfg,
+                format!("{system_prompt}\n\n"),
+                user_prompt,
+                Vec::new(),
+                CancelToken::new(),
+                Box::new(move |ev| {
+                    if let tutor::ExternalDelta::Text(t) = ev {
+                        sink.lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push_str(&t);
+                    }
+                }),
+            )
+            .await
+            .map_err(|e| ApiError::unavailable(format!("Cheatsheet enrichment failed: {e}")))?;
+            let content = text
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            (content, format!("Tutor enrichment ({model_name})"))
+        }
+    };
+
+    let json = tutor::extract_json_object(&reply)
+        .ok_or_else(|| ApiError::internal("Tutor reply did not contain valid JSON enrichment."))?;
+    let enrichment = db::parse_cheatsheet_enrichment(&json);
+    let has_content = enrichment.summary.is_some()
+        || !enrichment.synthesis.is_empty()
+        || !enrichment.mnemonics.is_empty()
+        || !enrichment.traps.is_empty()
+        || !enrichment.cards.is_empty()
+        || !enrichment.questions.is_empty();
+    if !has_content {
+        return Err(ApiError::internal("Tutor enrichment returned no cheatsheet additions."));
+    }
+
+    if background_only {
+        let current = db.get_explainer(explainer_id)?;
+        if current.summary.current_version != 1 {
+            return Ok(current);
+        }
+    }
+
+    let (raw_html, enriched_summary) = base.render_enriched_html(&enrichment, locale);
+    let sanitized = tutor::sanitize_explainer_html(&raw_html);
+    if !sanitized.errors.is_empty() {
+        return Err(ApiError::internal(format!(
+            "Enriched cheatsheet failed validation: {}",
+            sanitized.errors.join("; ")
+        )));
+    }
+
+    let updated = state
+        .persist_lesson_version(
+            db,
+            blobs,
+            explainer_id,
+            &sanitized.html,
+            crate::state::LessonVersionMeta {
+                note: &version_note,
+                title: None,
+                summary: Some(&enriched_summary),
+                what: "cheatsheet page",
+            },
+        )
+        .map_err(ApiError::internal)?;
+    state.announce_lesson(&updated);
+    Ok(updated)
 }
 
 /// Attaches a file the AirDrop watcher (or "Open with Didactum", or macOS Services) announced,
@@ -3421,6 +4046,7 @@ async fn cmd_open_attachment_showing(
     let shown = state.showings.issue_attachment(&blob_id, &filename, pages);
     let page_image_base =
         images.then(|| format!("{}/a/{}/p/", state.content_origin, shown.token));
+    let work = state.db().get_source_work(&record.id)?;
     Ok(json!({
         "attachment": record,
         "kind": match kind {
@@ -3431,6 +4057,7 @@ async fn cmd_open_attachment_showing(
         },
         "pages": shown.pages.as_ref(),
         "pageImageBase": page_image_base,
+        "work": work,
     }))
 }
 
@@ -3576,6 +4203,42 @@ async fn source_page_attachment(
         extracted_text: (!text.trim().is_empty()).then_some(text),
         page_count: None,
         image_data_uris,
+        normalized_bytes: None,
+    })
+}
+
+const MAX_INK_DATA_URI_BYTES: usize = 512 * 1024;
+
+/// Freehand ink working drawn on the SourceWorkbench scratchpad, attached alongside `sourcePage`.
+fn source_ink_attachment(
+    uri: &str,
+    source: Option<&Value>,
+    supports_vision: bool,
+) -> Result<ProcessedAttachment, ApiError> {
+    if uri.len() > MAX_INK_DATA_URI_BYTES || !tutor::media::is_valid_image_data_uri(uri) {
+        return Err(ApiError::bad_request("invalid ink image data URI"));
+    }
+    let page = source
+        .and_then(|s| s.get("page"))
+        .and_then(Value::as_u64)
+        .filter(|p| *p > 0);
+    let filename = match page {
+        Some(n) => format!("Handwritten ink working (page {n}, open on screen).png"),
+        None => "Handwritten ink working.png".to_string(),
+    };
+    Ok(ProcessedAttachment {
+        filename,
+        mime_type: "image/png".to_string(),
+        kind: AttachmentKind::Image,
+        sha256: String::new(),
+        byte_size: uri.len(),
+        extracted_text: Some("[Learner's handwritten scratchpad working attached]".to_string()),
+        page_count: None,
+        image_data_uris: if supports_vision {
+            vec![uri.to_string()]
+        } else {
+            Vec::new()
+        },
         normalized_bytes: None,
     })
 }
@@ -3916,6 +4579,39 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
         processed_attachments
             .extend(source_page_attachment(state, source, supports_vision).await);
     }
+    let ink_uri = args
+        .get("ink")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            args.get("sourcePage")
+                .and_then(|s| s.get("ink"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(uri) = ink_uri {
+        processed_attachments.push(source_ink_attachment(
+            uri,
+            args.get("sourcePage").filter(|v| !v.is_null()),
+            supports_vision,
+        )?);
+    }
+    let mut source_refs: Vec<(String, i64)> = Vec::new();
+    if let Some(source) = args.get("sourcePage").filter(|v| !v.is_null()) {
+        if let (Some(att_id), Some(page)) = (
+            source.get("attachmentId").and_then(Value::as_str),
+            source.get("page").and_then(Value::as_i64),
+        ) {
+            if !att_id.trim().is_empty() && page >= 1 {
+                source_refs.push((att_id.trim().to_string(), page));
+            }
+        }
+    }
+    for att in &user_message.attachments {
+        if !source_refs.iter().any(|(id, _)| id == &att.id) {
+            source_refs.push((att.id.clone(), 1));
+        }
+    }
     if let Some(note) = diagnostic_note(opt_str(&args, "diagnostic")) {
         turn_user_text = format!("{note}\n\n{turn_user_text}");
     }
@@ -3981,7 +4677,8 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                 model,
             } => {
                 let host = AppTutorHost::for_profile(Arc::clone(&bg_state), profile)
-                    .for_model(model.clone(), thinking_enabled);
+                    .for_model(model.clone(), thinking_enabled)
+                    .with_sources(source_refs);
                 let client_cfg = InklingClientConfig::new(base_url, api_key, model)
                     .with_affinity_key(format!("didactum-{bg_conv_id}"))
                     .with_thinking(thinking_enabled);
@@ -4010,7 +4707,8 @@ async fn cmd_send_chat_message(state: &Arc<AppState>, args: Value) -> Result<Val
                     CliProvider::Claude => format!("claude:{model}"),
                 };
                 let host = AppTutorHost::for_profile(Arc::clone(&bg_state), profile)
-                    .for_model(host_model, effort != "low");
+                    .for_model(host_model, effort != "low")
+                    .with_sources(source_refs);
                 let cancel_for_cli = cancel.clone();
                 let telemetry_state = Arc::clone(&bg_state);
                 tutor::run_external_turn_multimodal(
@@ -5662,6 +6360,147 @@ mod tests {
             "concurrent IPC burst stalled Tokio ticks (ticks={concurrent_ticks})"
         );
 
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn build_and_enrich_cheatsheet_commands_work_offline_and_upgrade_version() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "didactum-cmd-sheet-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+
+        // Local mock oMLX server returning JSON enrichment.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 16 * 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("/v1/models") {
+                    let body = r#"{"data":[{"id":"qwen-test"}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"summary\\\":\\\"Enriched Newton focus.\\\",\\\"synthesis\\\":[\\\"Net force drives acceleration, not velocity.\\\"],\\\"mnemonics\\\":[{\\\"concept\\\":\\\"F=ma\\\",\\\"hook\\\":\\\"Push changes pace.\\\"}]}\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let state = Arc::new(
+            AppState::init(crate::state::AppStateConfig {
+                data_dir: dir.clone(),
+                extra_app_origins: Vec::new(),
+                external_omlx_url: Some(format!("http://{addr}")),
+                external_omlx_api_key: None,
+                omlx_binary_override: None,
+            })
+            .await
+            .expect("init state"),
+        );
+
+        let db = state.db();
+        let blobs = state.blobs();
+        let lesson = state
+            .persist_new_lesson(
+                &db,
+                &blobs,
+                db::CreateExplainerInput {
+                    title: "Newtonian Dynamics".into(),
+                    kind: ExplainerKind::Lesson,
+                    summary: "F = ma relates net force to acceleration.".into(),
+                    subject: Some("Physics".into()),
+                    topic: Some("Dynamics".into()),
+                    html_body: r#"<!doctype html><html><body><p>Force equals mass times acceleration.</p><didactum-quiz>[{"q":"What is F_net when velocity is constant?","options":["0","ma"],"answer":0,"concept":"Equilibrium","explanation":"Zero acceleration means zero net force."}]</didactum-quiz></body></html>"#.into(),
+                    ..Default::default()
+                },
+                "lesson",
+            )
+            .unwrap();
+        db.add_flashcards(
+            &lesson.summary.id,
+            vec![db::NewFlashcard {
+                front: "Newton's 2nd law?".into(),
+                back: "F_net = m * a".into(),
+                hint: Some("Net force, not just one force".into()),
+            }],
+        )
+        .unwrap();
+        db.record_misconception(
+            &lesson.summary.id,
+            "Equilibrium",
+            "Constant velocity requires a constant net force",
+            "Constant velocity means zero acceleration and zero net force.",
+        )
+        .unwrap();
+
+        // 1. Offline deterministic synthesis (enrich: false / no model needed).
+        let built = dispatch_command(
+            &state,
+            "build_cheatsheet",
+            json!({
+                "subject": "Physics",
+                "topic": "Dynamics",
+                "enrich": false,
+            }),
+        )
+        .await
+        .expect("build_cheatsheet offline");
+        let sheet_id = built["explainerId"].as_str().unwrap().to_string();
+        assert_eq!(built["version"].as_i64(), Some(1));
+        assert_eq!(built["enriching"].as_bool(), Some(false));
+
+        let exported = dispatch_command(&state, "export_explainer_html", json!({ "explainerId": sheet_id }))
+            .await
+            .expect("export cheatsheet");
+        let exported_html = exported["html"].as_str().unwrap();
+        assert!(exported_html.contains("Newtonian Dynamics"));
+        assert!(exported_html.contains("Constant velocity requires a constant net force"));
+
+        // 2. CLI provider is blocked in offline mode.
+        state.set_setting("engine_provider", &json!("agy")).unwrap();
+        state.set_setting("offline_mode", &json!(true)).unwrap();
+        let offline_err = dispatch_command(&state, "enrich_cheatsheet", json!({ "explainerId": sheet_id }))
+            .await
+            .expect_err("offline mode blocks CLI enrichment");
+        assert_eq!(offline_err.code, ErrorCode::Forbidden);
+
+        // 3. Local oMLX enrichment creates v2 cleanly even when offline_mode is true.
+        state.set_setting("engine_provider", &json!("omlx")).unwrap();
+        let _ = state.omlx.refresh_health().await;
+        let enriched = dispatch_command(&state, "enrich_cheatsheet", json!({ "explainerId": sheet_id }))
+            .await
+            .expect("enrich_cheatsheet with local omlx");
+        assert_eq!(enriched["version"].as_i64(), Some(2));
+        assert_eq!(enriched["enriched"].as_bool(), Some(true));
+
+        let detail = db.get_explainer(&sheet_id).unwrap();
+        assert_eq!(detail.summary.current_version, 2);
+        assert_eq!(detail.versions.len(), 2);
+        let v2_html = explainer_source(&state, &sheet_id, 2).unwrap();
+        assert!(v2_html.contains("Net force drives acceleration, not velocity."));
+        assert!(v2_html.contains("Push changes pace."));
+
+        srv.abort();
         state.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

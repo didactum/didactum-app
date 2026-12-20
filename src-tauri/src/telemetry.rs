@@ -67,7 +67,7 @@ pub const DIAGNOSTIC_KINDS: &[&str] = &[
 /// How long a panic waits for its report to reach SQLite before the process goes on dying.
 const PANIC_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// The six sources the server accepts from the Mac app.
+/// The seven sources the server accepts from the Mac app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     Hardware,
@@ -76,6 +76,7 @@ pub enum Source {
     Explainer,
     Update,
     Guard,
+    Study,
 }
 
 impl Source {
@@ -87,6 +88,7 @@ impl Source {
             Self::Explainer => "app.explainer",
             Self::Update => "app.update",
             Self::Guard => "app.guard",
+            Self::Study => "app.study",
         }
     }
 }
@@ -101,11 +103,19 @@ enum Rule {
     InstallId,
     Chip,
     Locale,
+    Day,
     Int(i64, i64),
     Num(f64, f64),
     Bool,
     OneOf(&'static [&'static str]),
 }
+
+pub const STUDY_SESSION_KINDS: &[&str] = &[
+    "review_round",
+    "quiz",
+    "practice_exam",
+    "teach_back",
+];
 
 pub const ERROR_CATEGORIES: &[&str] = &[
     "omlx_crash_exit",
@@ -224,8 +234,21 @@ fn fields(source: Source) -> &'static [(&'static str, Rule)] {
             ("action", Rule::OneOf(&["rewritten"])),
             ("attempt_rung", Rule::Int(1, 100)),
             ("explicit_solution_request", Rule::Bool),
+            ("offline", Rule::Bool),
+            ("day", Rule::Day),
+            ("count", Rule::Int(1, 1_000_000)),
+            ("session_id", Rule::InstallId),
             ("model_family", Rule::Token),
             ("model_quant", Rule::Token),
+            ("app_version", Rule::Version),
+            ("install_id", Rule::InstallId),
+        ],
+        Source::Study => &[
+            ("session_kind", Rule::OneOf(STUDY_SESSION_KINDS)),
+            ("offline", Rule::Bool),
+            ("day", Rule::Day),
+            ("count", Rule::Int(1, 1_000_000)),
+            ("session_id", Rule::InstallId),
             ("app_version", Rule::Version),
             ("install_id", Rule::InstallId),
         ],
@@ -272,6 +295,17 @@ fn check(rule: Rule, value: &Value) -> Option<Value> {
                 || ((2..=4).contains(&region.len()) && region.chars().all(|c| c.is_ascii_alphabetic()));
             (lang_ok && region_ok && !s.ends_with('-')).then(|| value.clone())
         }
+        Rule::Day => {
+            let s = value.as_str()?;
+            let b = s.as_bytes();
+            (b.len() == 10
+                && b[4] == b'-'
+                && b[7] == b'-'
+                && b[..4].iter().all(u8::is_ascii_digit)
+                && b[5..7].iter().all(u8::is_ascii_digit)
+                && b[8..10].iter().all(u8::is_ascii_digit))
+            .then(|| value.clone())
+        }
         Rule::Int(lo, hi) => {
             let n = value.as_f64().filter(|n| n.is_finite())?;
             Some(json!((n as i64).clamp(lo, hi)))
@@ -295,6 +329,12 @@ pub fn sanitize(source: Source, raw: &Map<String, Value>) -> Option<Map<String, 
         }
     }
     if source == Source::Error && !out.contains_key("category") {
+        return None;
+    }
+    if source == Source::Study && !out.contains_key("session_kind") {
+        return None;
+    }
+    if source == Source::Guard && (!out.contains_key("guard") || !out.contains_key("answer_source")) {
         return None;
     }
     Some(out)
@@ -571,6 +611,43 @@ impl Telemetry {
         }
     }
 
+    /// Sanitize and fold one event into the lossless per-day aggregate counter ledger, if the
+    /// learner consented. Flagged offline or online from Strict Offline Mode, and deduped on
+    /// `session_id` when provided.
+    fn record_counter(&self, source: Source, mut raw: Map<String, Value>, session_id: Option<&str>) -> bool {
+        let consent = Consent::read(&self.db);
+        if !consent.enabled {
+            return false;
+        }
+        raw.insert("offline".into(), consent.offline_mode.into());
+        if !raw.contains_key("install_id") {
+            if let Some(id) = self.install_id() {
+                raw.insert("install_id".into(), id.into());
+            }
+        }
+        let Some(sanitized) = sanitize(source, &raw) else {
+            return false;
+        };
+        let now = now_secs();
+        let day = utc_day(now);
+        // serde_json::Map is a BTreeMap, so the serialized keys form a deterministic bucket key.
+        let payload_json = Value::Object(sanitized).to_string();
+        match self.db.increment_daily_counter(
+            &day,
+            source.as_str(),
+            &payload_json,
+            &payload_json,
+            session_id,
+            now,
+        ) {
+            Ok(counted) => counted,
+            Err(error) => {
+                tracing::debug!(%error, "could not increment telemetry daily counter");
+                false
+            }
+        }
+    }
+
     /// Send one batch of events (at most 20 events and 14 KB), then up to
     /// [`MAX_DIAGNOSTICS_PER_FLUSH`] crash reports; each row is deleted only on 2xx. No request
     /// at all without consent or with Strict Offline Mode on.
@@ -595,18 +672,18 @@ impl Telemetry {
                 return Err(FlushOutcome::Failed);
             };
             let mut events = Vec::new();
-            let mut ids = Vec::new();
-            let mut unusable = Vec::new();
+            let mut queue_ids = Vec::new();
+            let mut unusable_queue = Vec::new();
             // `{"events":[]}` plus a comma per event.
             let mut size = 13;
             for row in rows {
                 let Ok(event) = serde_json::from_str::<Value>(&row.payload_json) else {
-                    unusable.push(row.id);
+                    unusable_queue.push(row.id);
                     continue;
                 };
                 let len = row.payload_json.len() + usize::from(!events.is_empty());
                 if 13 + len > MAX_BATCH_BYTES {
-                    unusable.push(row.id);
+                    unusable_queue.push(row.id);
                     continue;
                 }
                 if size + len > MAX_BATCH_BYTES {
@@ -614,28 +691,77 @@ impl Telemetry {
                 }
                 size += len;
                 events.push(event);
-                ids.push(row.id);
+                queue_ids.push(row.id);
             }
-            // A row that can never be sent would block the queue forever.
-            if !unusable.is_empty() {
-                let _ = db.delete_telemetry(&unusable);
+
+            let mut counter_ids = Vec::new();
+            let mut unusable_counters = Vec::new();
+            if events.len() < MAX_BATCH_EVENTS {
+                let room = MAX_BATCH_EVENTS - events.len();
+                let Ok(counters) = db.peek_daily_counters(room) else {
+                    return Err(FlushOutcome::Failed);
+                };
+                for row in counters {
+                    let Ok(mut obj) = serde_json::from_str::<Map<String, Value>>(&row.payload_json) else {
+                        unusable_counters.push(row.id);
+                        continue;
+                    };
+                    obj.insert("type".into(), row.event_type.into());
+                    obj.insert("property".into(), PROPERTY.into());
+                    obj.insert("product".into(), PROPERTY.into());
+                    obj.insert("day".into(), row.day.into());
+                    obj.insert("count".into(), row.count.into());
+                    obj.insert("session_id".into(), row.flush_id.into());
+                    obj.insert("ts".into(), iso8601(row.updated_at).into());
+                    let serialized = Value::Object(obj).to_string();
+                    let len = serialized.len() + usize::from(!events.is_empty());
+                    if 13 + len > MAX_BATCH_BYTES {
+                        unusable_counters.push(row.id);
+                        continue;
+                    }
+                    if size + len > MAX_BATCH_BYTES {
+                        break;
+                    }
+                    let Ok(event) = serde_json::from_str::<Value>(&serialized) else {
+                        unusable_counters.push(row.id);
+                        continue;
+                    };
+                    size += len;
+                    events.push(event);
+                    counter_ids.push(row.id);
+                }
+            }
+
+            // Rows that can never be sent would block the queue forever.
+            if !unusable_queue.is_empty() {
+                let _ = db.delete_telemetry(&unusable_queue);
+            }
+            if !unusable_counters.is_empty() {
+                let _ = db.delete_daily_counters(&unusable_counters);
             }
             if events.is_empty() {
                 Err(FlushOutcome::Empty)
             } else {
-                Ok((events, ids))
+                if !counter_ids.is_empty() && db.seal_daily_counters(&counter_ids).is_err() {
+                    return Err(FlushOutcome::Failed);
+                }
+                Ok((events, queue_ids, counter_ids))
             }
         })
         .await;
-        let (events, ids) = match prepared {
+        let (events, queue_ids, counter_ids) = match prepared {
             Some(Ok(batch)) => batch,
             Some(Err(outcome)) => return outcome,
             None => return FlushOutcome::Failed,
         };
         match self.transport.post(endpoint, json!({ "events": events })).await {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
-                let sent = ids.len();
-                let _ = db_blocking(&self.db, move |db| db.delete_telemetry(&ids)).await;
+                let sent = queue_ids.len() + counter_ids.len();
+                let _ = db_blocking(&self.db, move |db| {
+                    let _ = db.delete_telemetry(&queue_ids);
+                    let _ = db.delete_daily_counters(&counter_ids);
+                })
+                .await;
                 FlushOutcome::Sent(sent)
             }
             Ok(PostOutcome { status: 429, retry_after }) => {
@@ -746,7 +872,10 @@ impl Telemetry {
                 FlushOutcome::Sent(_) => {
                     backoff = BACKOFF_FIRST;
                     let (reports, events) = db_blocking(&self.db, |db| {
-                        (db.diagnostics_len().unwrap_or(0), db.telemetry_queue_len().unwrap_or(0))
+                        (
+                            db.diagnostics_len().unwrap_or(0),
+                            db.telemetry_queue_len().unwrap_or(0) + db.daily_counters_len().unwrap_or(0),
+                        )
                     })
                     .await
                     .unwrap_or((0, 0));
@@ -1078,12 +1207,14 @@ impl Telemetry {
         self.record(Source::Update, raw);
     }
 
-    pub fn record_guard(&self, model_id: &str, event: GuardBlockEvent) {
+    pub fn enqueue_guard(&self, model_id: &str, event: GuardBlockEvent) {
         let model_id = model_id.to_string();
-        self.enqueue_off_worker(move |this| this.record_guard_sync(&model_id, event));
+        self.enqueue_off_worker(move |this| {
+            let _ = this.record_guard(&model_id, event);
+        });
     }
 
-    fn record_guard_sync(&self, model_id: &str, event: GuardBlockEvent) {
+    pub fn record_guard(&self, model_id: &str, event: GuardBlockEvent) -> bool {
         let mut raw = if model_id.trim().is_empty() {
             Map::new()
         } else {
@@ -1098,7 +1229,16 @@ impl Telemetry {
             event.explicit_solution_request.into(),
         );
         raw.insert("app_version".into(), app_version().into());
-        self.record(Source::Guard, raw);
+        self.record_counter(Source::Guard, raw, None)
+    }
+
+    /// Count one completed study session (`review_round`, `quiz`, `practice_exam`, `teach_back`)
+    /// into the lossless daily counter ledger, deduped on `session_id` when provided.
+    pub fn record_study(&self, session_kind: &str, session_id: Option<&str>) -> bool {
+        let mut raw = Map::new();
+        raw.insert("session_kind".into(), session_kind.into());
+        raw.insert("app_version".into(), app_version().into());
+        self.record_counter(Source::Study, raw, session_id)
     }
 
     /* ---- crash and error reports ---- */
@@ -1477,10 +1617,9 @@ pub fn hardware_snapshot(
     raw
 }
 
-/// `2026-12-05T17:21:00Z`, from Unix seconds (UTC, proleptic Gregorian).
-pub fn iso8601(secs: i64) -> String {
+/// `(year, month, day)` in UTC (proleptic Gregorian).
+fn utc_ymd(secs: i64) -> (i64, i64, i64) {
     let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
     // Howard Hinnant's civil_from_days.
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -1491,6 +1630,19 @@ pub fn iso8601(secs: i64) -> String {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
+/// `2026-12-05`, from Unix seconds (UTC).
+pub fn utc_day(secs: i64) -> String {
+    let (year, month, day) = utc_ymd(secs);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// `2026-12-05T17:21:00Z`, from Unix seconds (UTC, proleptic Gregorian).
+pub fn iso8601(secs: i64) -> String {
+    let (year, month, day) = utc_ymd(secs);
+    let rem = secs.rem_euclid(86_400);
     format!(
         "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
         rem / 3600,
@@ -1510,6 +1662,7 @@ mod tests {
         status: u16,
         retry_after: Option<Duration>,
         last_body: Mutex<Option<Value>>,
+        bodies: Mutex<Vec<Value>>,
         urls: Mutex<Vec<String>>,
         posted: Notify,
     }
@@ -1521,6 +1674,7 @@ mod tests {
                 status,
                 retry_after,
                 last_body: Mutex::new(None),
+                bodies: Mutex::new(Vec::new()),
                 urls: Mutex::new(Vec::new()),
                 posted: Notify::new(),
             })
@@ -1534,6 +1688,7 @@ mod tests {
         fn post<'a>(&'a self, url: &'a str, body: Value) -> BoxFuture<'a, Result<PostOutcome, String>> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.urls.lock().unwrap().push(url.to_string());
+            self.bodies.lock().unwrap().push(body.clone());
             *self.last_body.lock().unwrap() = Some(body);
             self.posted.notify_one();
             let outcome = PostOutcome { status: self.status, retry_after: self.retry_after };
@@ -1729,19 +1884,21 @@ mod tests {
             Source::Update,
             json!({ "outcome": "applied", "trigger": "idle", "in_kiosk": false }).as_object().unwrap().clone(),
         );
-        telemetry.record_guard_sync(
+        assert!(telemetry.record_guard(
             "mlx-community/Inkling-2-Mini-4bit",
             GuardBlockEvent {
                 answer_source: "quiz",
                 attempt_rung: 2,
                 explicit_solution_request: false,
             },
-        );
-        let rows = telemetry.db.peek_telemetry(10).unwrap();
-        let events: Vec<Value> = rows.iter().map(|r| serde_json::from_str(&r.payload_json).unwrap()).collect();
+        ));
+        assert!(telemetry.record_study("review_round", Some("round-1")));
+        assert_eq!(telemetry.flush_once().await, FlushOutcome::Sent(7));
+        let body = fake.last_body.lock().unwrap().clone().unwrap();
+        let events = body["events"].as_array().unwrap().clone();
         let id = telemetry.install_id().unwrap();
         let types: Vec<&str> = events.iter().map(|e| e["type"].as_str().unwrap()).collect();
-        assert_eq!(types, ["app.hardware", "app.inference", "app.error", "app.explainer", "app.update", "app.guard"]);
+        assert_eq!(types, ["app.hardware", "app.inference", "app.error", "app.explainer", "app.update", "app.guard", "app.study"]);
         assert!(events.iter().all(|e| e["install_id"] == id.as_str()), "{events:?}");
         assert_eq!(
             (&events[0]["swap_used_mb"], &events[0]["thermal_state"], &events[0]["low_power_mode"]),
@@ -1750,12 +1907,22 @@ mod tests {
         assert_eq!((&events[3]["sanitizer_stripped_count"], &events[3]["sanitizer_rejected"]), (&json!(3), &json!(true)));
         assert_eq!((&events[4]["trigger"], &events[4]["in_kiosk"]), (&json!("idle"), &json!(false)));
         assert_eq!(
-            (&events[5]["guard"], &events[5]["answer_source"], &events[5]["action"], &events[5]["attempt_rung"], &events[5]["explicit_solution_request"]),
-            (&json!("answer_leak"), &json!("quiz"), &json!("rewritten"), &json!(2), &json!(false))
+            (&events[5]["guard"], &events[5]["answer_source"], &events[5]["action"], &events[5]["attempt_rung"], &events[5]["explicit_solution_request"], &events[5]["offline"], &events[5]["count"]),
+            (&json!("answer_leak"), &json!("quiz"), &json!("rewritten"), &json!(2), &json!(false), &json!(false), &json!(1))
         );
+        assert_eq!(
+            (&events[6]["session_kind"], &events[6]["offline"], &events[6]["count"]),
+            (&json!("review_round"), &json!(false), &json!(1))
+        );
+        assert!(events[5]["session_id"].as_str().is_some_and(|s| s.len() >= 8));
+        assert!(events[6]["session_id"].as_str().is_some_and(|s| s.len() >= 8));
         let leaked = json!({ "guard": "answer_leak", "answer_source": "exam", "action": "rewritten", "answer_text": "42", "prompt": "solve x" });
         let guard_out = sanitize(Source::Guard, leaked.as_object().unwrap()).unwrap();
         assert!(!guard_out.contains_key("answer_text") && !guard_out.contains_key("prompt"));
+        let study_leaked = json!({ "session_kind": "quiz", "offline": true, "lesson_title": "Secret", "answer": "42" });
+        let study_out = sanitize(Source::Study, study_leaked.as_object().unwrap()).unwrap();
+        assert_eq!(Value::Object(study_out), json!({ "session_kind": "quiz", "offline": true }));
+        assert!(sanitize(Source::Study, json!({ "session_kind": "free text" }).as_object().unwrap()).is_none());
         let hot = json!({ "thermal_state": "on fire", "swap_used_mb": -5 });
         let out = sanitize(Source::Hardware, hot.as_object().unwrap()).unwrap();
         assert_eq!(Value::Object(out), json!({ "swap_used_mb": 0 }));
@@ -2047,5 +2214,169 @@ mod tests {
         assert_eq!(fake.calls(), 1);
         assert_eq!(telemetry.db.diagnostics_len().unwrap(), 0);
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn simulated_30_day_offline_run_of_200_sessions_flushes_200_counted_exactly_once() {
+        /// Server simulator that ingests every posted batch, dedupes by `session_id`, and
+        /// drops the 2xx response on the first batch carrying `app.study` to prove retry idempotency.
+        struct DedupeServer {
+            dropped_study_ack: AtomicBool,
+            seen_session_ids: Mutex<std::collections::HashSet<String>>,
+            ingested: Mutex<Vec<Value>>,
+        }
+        impl Transport for DedupeServer {
+            fn post<'a>(&'a self, _url: &'a str, body: Value) -> BoxFuture<'a, Result<PostOutcome, String>> {
+                let mut seen = self.seen_session_ids.lock().unwrap();
+                let mut ingested = self.ingested.lock().unwrap();
+                let mut has_study = false;
+                for event in body["events"].as_array().into_iter().flatten() {
+                    if event["type"] == "app.study" {
+                        has_study = true;
+                    }
+                    if let Some(sid) = event["session_id"].as_str() {
+                        if !seen.insert(sid.to_string()) {
+                            continue;
+                        }
+                    }
+                    ingested.push(event.clone());
+                }
+                if has_study && !self.dropped_study_ack.swap(true, Ordering::SeqCst) {
+                    // Server received and persisted the study batch, but the 2xx response was lost.
+                    Box::pin(async { Err("simulated 2xx loss".to_string()) })
+                } else {
+                    Box::pin(async { Ok(PostOutcome { status: 204, retry_after: None }) })
+                }
+            }
+        }
+
+        let server = Arc::new(DedupeServer {
+            dropped_study_ack: AtomicBool::new(false),
+            seen_session_ids: Mutex::new(std::collections::HashSet::new()),
+            ingested: Mutex::new(Vec::new()),
+        });
+        let db = DidactumDb::open_in_memory().unwrap();
+        db.set_setting("telemetry_enabled", &Value::Bool(true)).unwrap();
+        db.set_setting("offline_mode", &Value::Bool(true)).unwrap();
+        let telemetry = Telemetry::with_transport(
+            db,
+            Some("https://example.invalid/events".into()),
+            server.clone(),
+        );
+
+        let base_ms: i64 = 1_796_000_000_000;
+        let clock_ms = Arc::new(std::sync::atomic::AtomicI64::new(base_ms));
+        // 30-day offline run: 650 inference events (overflowing the 500-ring), 200 study
+        // sessions across all 4 kinds (plus duplicate retries), and 12 guard blocks.
+        for i in 0..650_i64 {
+            let day = i % 30;
+            clock_ms.store(base_ms + day * 86_400_000 + i * 1_000, Ordering::SeqCst);
+            let clk = Arc::clone(&clock_ms);
+            protocol::clock::with_source(move || clk.load(Ordering::SeqCst), || {
+                telemetry.record_inference("mlx-community/Inkling-2-Mini-4bit", false, &InferenceSample::default());
+            });
+        }
+        for i in 0..200_i64 {
+            let day = i % 30;
+            let kind = STUDY_SESSION_KINDS[(i as usize) % STUDY_SESSION_KINDS.len()];
+            let sid = format!("study-session-{i}");
+            clock_ms.store(base_ms + day * 86_400_000 + 3_600_000 + i * 1_000, Ordering::SeqCst);
+            let clk = Arc::clone(&clock_ms);
+            protocol::clock::with_source(move || clk.load(Ordering::SeqCst), || {
+                assert!(telemetry.record_study(kind, Some(&sid)));
+                // Duplicate call for the same session id must not double count.
+                assert!(!telemetry.record_study(kind, Some(&sid)));
+            });
+        }
+        for i in 0..12_i64 {
+            let day = i % 30;
+            clock_ms.store(base_ms + day * 86_400_000 + 7_200_000, Ordering::SeqCst);
+            let clk = Arc::clone(&clock_ms);
+            protocol::clock::with_source(move || clk.load(Ordering::SeqCst), || {
+                assert!(telemetry.record_guard(
+                    "mlx-community/Inkling-2-Mini-4bit",
+                    GuardBlockEvent {
+                        answer_source: "quiz",
+                        attempt_rung: 1,
+                        explicit_solution_request: false,
+                    },
+                ));
+            });
+        }
+
+        // While offline, nothing leaves the Mac, and the 200 study sessions + 12 guards survive intact.
+        assert_eq!(telemetry.flush_once().await, FlushOutcome::NotAllowed);
+        assert!(!server.dropped_study_ack.load(Ordering::SeqCst));
+        assert_eq!(telemetry.db.telemetry_queue_len().unwrap(), db::TELEMETRY_QUEUE_CAP);
+        assert_eq!(telemetry.db.daily_counters_total_count().unwrap(), 212);
+
+        // Come back online on day 31 and add 5 online sessions.
+        telemetry.db.set_setting("offline_mode", &Value::Bool(false)).unwrap();
+        clock_ms.store(base_ms + 31 * 86_400_000, Ordering::SeqCst);
+        for i in 0..5 {
+            let clk = Arc::clone(&clock_ms);
+            let sid = format!("online-session-{i}");
+            protocol::clock::with_source(move || clk.load(Ordering::SeqCst), || {
+                assert!(telemetry.record_study("quiz", Some(&sid)));
+            });
+        }
+
+        // Flush until empty; one study batch hits the simulated 2xx loss and is retried.
+        let mut saw_loss = false;
+        loop {
+            match telemetry.flush_once().await {
+                FlushOutcome::Sent(_) => continue,
+                FlushOutcome::Failed => {
+                    assert!(!saw_loss, "only the simulated 2xx loss should fail");
+                    saw_loss = true;
+                }
+                FlushOutcome::Empty => break,
+                other => panic!("unexpected flush outcome: {other:?}"),
+            }
+        }
+        assert!(saw_loss && server.dropped_study_ack.load(Ordering::SeqCst));
+        assert_eq!(telemetry.db.telemetry_queue_len().unwrap(), 0);
+        assert_eq!(telemetry.db.daily_counters_len().unwrap(), 0);
+
+        let ingested = server.ingested.lock().unwrap();
+        let offline_study_count: i64 = ingested
+            .iter()
+            .filter(|e| e["type"] == "app.study" && e["offline"] == true)
+            .map(|e| e["count"].as_i64().unwrap())
+            .sum();
+        let online_study_count: i64 = ingested
+            .iter()
+            .filter(|e| e["type"] == "app.study" && e["offline"] == false)
+            .map(|e| e["count"].as_i64().unwrap())
+            .sum();
+        let guard_count: i64 = ingested
+            .iter()
+            .filter(|e| e["type"] == "app.guard" && e["offline"] == true)
+            .map(|e| e["count"].as_i64().unwrap())
+            .sum();
+
+        assert_eq!(offline_study_count, 200);
+        assert_eq!(online_study_count, 5);
+        assert_eq!(guard_count, 12);
+    }
+
+    #[tokio::test]
+    async fn study_and_guard_respect_consent_and_forget_pending() {
+        let fake = Fake::answering(204, None);
+        let refused = setup(false, false, &fake);
+        assert!(!refused.record_study("review_round", Some("s-1")));
+        assert!(!refused.record_guard(
+            "mlx-community/Inkling-2-Mini-4bit",
+            GuardBlockEvent { answer_source: "quiz", attempt_rung: 1, explicit_solution_request: false },
+        ));
+        assert_eq!(refused.db.daily_counters_len().unwrap(), 0);
+        assert_eq!(refused.db.get_setting(SETTING_INSTALL_ID).unwrap(), None);
+
+        let consented = setup(true, true, &fake);
+        assert!(consented.record_study("teach_back", Some("s-2")));
+        assert!(!consented.record_study("not_a_kind", Some("s-3")));
+        assert_eq!(consented.db.daily_counters_total_count().unwrap(), 1);
+        consented.forget_pending().await;
+        assert_eq!(consented.db.daily_counters_len().unwrap(), 0);
     }
 }
