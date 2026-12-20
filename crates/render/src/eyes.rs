@@ -155,14 +155,8 @@ fn validate_url_refs(lower: &str, context: &str) -> RenderResult<()> {
     Ok(())
 }
 
-fn validate_css_content(css: &str, context: &str) -> RenderResult<()> {
-    if css.contains('\\') {
-        return Err(RenderError::InvalidInput(format!(
-            "forbidden CSS backslash escape in {context}"
-        )));
-    }
-    let uncommented = strip_css_comments(css);
-    let lower = uncommented.to_ascii_lowercase();
+fn check_css_text(text: &str, context: &str) -> RenderResult<()> {
+    let lower = text.to_ascii_lowercase();
     let compact: String = lower
         .chars()
         .filter(|c| !c.is_ascii_whitespace() && !c.is_ascii_control())
@@ -192,6 +186,19 @@ fn validate_css_content(css: &str, context: &str) -> RenderResult<()> {
     }
     validate_url_refs(&lower, context)?;
     Ok(())
+}
+
+fn validate_css_content(css: &str, context: &str) -> RenderResult<()> {
+    if css.contains('\\') {
+        return Err(RenderError::InvalidInput(format!(
+            "forbidden CSS backslash escape in {context}"
+        )));
+    }
+    // Check both raw CSS (defeats `"/*"` comment-in-string smuggling) and
+    // comment-stripped CSS (defeats `url(/**/https://...)` comment splitting).
+    check_css_text(css, context)?;
+    let uncommented = strip_css_comments(css);
+    check_css_text(&uncommented, context)
 }
 
 fn validate_attr_value(attr_local: &str, val: &str) -> RenderResult<()> {

@@ -1666,6 +1666,18 @@ async fn svg_sanitizer_hardening_usvg_no_local_file_read_and_xlink_filmstrip_gua
             "s2-xml-stylesheet-pi",
             "<?xml-stylesheet type=\"text/xsl\" href=\"https://evil.example/x.xsl\"?><svg xmlns=\"http://www.w3.org/2000/svg\"><circle cx=\"10\" cy=\"10\" r=\"5\"/></svg>",
         ),
+        (
+            "s2-css-string-comment-style-attr",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"><circle cx=\"10\" cy=\"10\" r=\"5\" style='font-family:\"/*\";fill:url(https://evil.example/x.svg#g);font-family:\"*/\"'/></svg>",
+        ),
+        (
+            "s2-css-string-comment-import",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"><style>@charset \"/*\";@import \"https://evil.example/a.css\";x{font-family:\"*/\"}</style><circle cx=\"10\" cy=\"10\" r=\"5\"/></svg>",
+        ),
+        (
+            "s2-css-string-comment-javascript",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"><circle cx=\"10\" cy=\"10\" r=\"5\" style='font-family:\"/*\";background:url(javascript:alert(1));font-family:\"*/\"'/></svg>",
+        ),
     ];
 
     for (sheet_id, payload) in bypass_payloads {
@@ -1733,6 +1745,15 @@ async fn svg_sanitizer_hardening_usvg_no_local_file_read_and_xlink_filmstrip_gua
     let red_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"32\" height=\"32\" viewBox=\"0 0 32 32\"><rect width=\"32\" height=\"32\" fill=\"#ff0000\"/></svg>";
     let red_png = render::eyes::rasterize_svg_png(red_svg, 32, 32).expect("generate red PNG");
     std::fs::write(&secret_png_path, &red_png).expect("write temp secret PNG");
+    assert!(
+        (resolvers.image_href.resolve_string)(
+            &secret_png_path.display().to_string(),
+            &opts,
+            &resolvers
+        )
+        .is_none(),
+        "resolve_string must refuse an existing local PNG file path"
+    );
 
     let exfil_svg = format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"32\" height=\"32\" viewBox=\"0 0 32 32\"><image href=\"{}\" width=\"32\" height=\"32\"/></svg>",
@@ -1741,8 +1762,8 @@ async fn svg_sanitizer_hardening_usvg_no_local_file_read_and_xlink_filmstrip_gua
     let exfil_rgba =
         render::eyes::rasterize_svg_rgba(&exfil_svg, 32, 32).expect("rasterize returns empty canvas");
     assert!(
-        render::eyes::detect_blank_frame(&exfil_rgba, 32, 32),
-        "rasterize_svg_rgba MUST NOT read local PNG from disk into rendered pixels!"
+        exfil_rgba.chunks(4).all(|p| p[3] == 0),
+        "rasterize_svg_rgba MUST NOT read local PNG from disk (expected 0 opaque pixels)!"
     );
     let _ = std::fs::remove_file(&secret_png_path);
 
