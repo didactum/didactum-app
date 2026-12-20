@@ -323,6 +323,42 @@ export interface AttachmentRecord {
   createdAt: number;
 }
 
+export interface SourcePageWork {
+  page: number;
+  notes: string;
+  inkStrokes: [number, number][][];
+  updatedAt: number;
+}
+
+export interface SourceLessonLink {
+  attachmentId: string;
+  page: number;
+  explainerId: string;
+  explainerSlug: string;
+  explainerTitle: string;
+  explainerKind: ExplainerKind;
+  explainerMastery: number;
+  createdAt: number;
+}
+
+export interface ExplainerSourceLink {
+  attachmentId: string;
+  filename: string;
+  page: number;
+  pageCount: number | null;
+  sourceApp?: string | null;
+  createdAt: number;
+}
+
+export interface SourceWorkState {
+  attachmentId: string;
+  lastPage: number;
+  zoom: number;
+  hasViewState: boolean;
+  pages: SourcePageWork[];
+  lessons: SourceLessonLink[];
+}
+
 export interface SourceShowing {
   attachment: AttachmentRecord;
   kind: 'pdf' | 'image' | 'text' | 'pptx';
@@ -330,6 +366,7 @@ export interface SourceShowing {
   pages: string[];
   /** Page `n` is the image at this address followed by `n`; absent when there is only text. */
   pageImageBase: string | null;
+  work?: SourceWorkState;
 }
 
 export interface ChatMessage {
@@ -602,6 +639,7 @@ export interface Showing {
   token: string;
   url: string;
   explainer: ExplainerDetail;
+  sources?: ExplainerSourceLink[];
 }
 
 export interface LibraryChanged {

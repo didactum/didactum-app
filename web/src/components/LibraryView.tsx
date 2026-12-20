@@ -363,6 +363,7 @@ export function LibraryView(props: {
   const readiness = coverage?.readiness ?? null;
   const fixedKind = KIND_VIEWS.some((k) => k === filter.view);
   const isTrash = filter.view === 'trash';
+  const isSourcesView = filter.view === 'sources';
 
   useEffect(() => {
     setSort(filter.view === 'weak' ? 'mastery' : 'recent');
@@ -562,95 +563,103 @@ export function LibraryView(props: {
         <div class="library-title">
           <div class="library-heading">
             <h1>{titleFor(filter, props.subjects)}</h1>
-            {shown.length > 0 && (
-              <p class="study-pulse">
-                {due > 0 ? (
-                  <button
-                    type="button"
-                    class="pulse-link pulse-due"
-                    onClick={() => props.onReview({ subjectSlug: subject?.slug, topicId: filter.topicId })}
-                  >
-                    {t('library.pulseDue', { n: due })}
-                  </button>
-                ) : (
-                  <span class="pulse-stat">{t('library.pulseDue', { n: due })}</span>
-                )}
-                <span class="pulse-sep" aria-hidden="true">·</span>
-                {filter.view !== 'weak' ? (
-                  <button type="button" class="pulse-link pulse-weak" onClick={() => props.onFilter({ view: 'weak', subjectId: filter.subjectId, topicId: filter.topicId })}>
-                    {t('library.pulseMastery', { value: avgMastery })}
-                  </button>
-                ) : (
-                  <span class="pulse-stat">{t('library.pulseMastery', { value: avgMastery })}</span>
-                )}
-                {showCoverage && (
-                  <>
-                    <span class="pulse-sep" aria-hidden="true">·</span>
-                    {props.onSyllabus ? (
-                      <button type="button" class="pulse-link pulse-coverage" onClick={props.onSyllabus}>
-                        {coverageText}
-                      </button>
-                    ) : (
-                      <span class="pulse-stat pulse-coverage">{coverageText}</span>
-                    )}
-                  </>
-                )}
-                {trapCount > 0 && (
-                  <>
-                    <span class="pulse-sep" aria-hidden="true">·</span>
+            {isSourcesView ? (
+              sources.length > 0 && (
+                <p class="study-pulse">
+                  <span class="pulse-stat">{tn('library.sourcesCount', sources.length)}</span>
+                </p>
+              )
+            ) : (
+              shown.length > 0 && (
+                <p class="study-pulse">
+                  {due > 0 ? (
                     <button
                       type="button"
-                      class="pulse-link pulse-traps"
-                      onClick={() => props.onReview({ subjectSlug: subject?.slug, topicId: filter.topicId, trap: Date.now() })}
+                      class="pulse-link pulse-due"
+                      onClick={() => props.onReview({ subjectSlug: subject?.slug, topicId: filter.topicId })}
                     >
-                      {t('trap.open', { n: trapCount })}
+                      {t('library.pulseDue', { n: due })}
                     </button>
-                  </>
-                )}
-                {readiness && (
-                  <>
-                    <span class="pulse-sep" aria-hidden="true">·</span>
-                    {props.onSyllabus ? (
-                      <button type="button" class="pulse-link pulse-exam" onClick={props.onSyllabus}>
-                        {examCountdownText(readiness.daysRemaining)} · {t('exam.readiness', { value: readiness.readinessPct })}
-                      </button>
-                    ) : (
-                      <span class="pulse-stat pulse-exam">
-                        {examCountdownText(readiness.daysRemaining)} · {t('exam.readiness', { value: readiness.readinessPct })}
-                      </span>
-                    )}
-                    {sprintCount > 0 && readiness.daysRemaining >= 0 && (
-                      <>
-                        <span class="pulse-sep" aria-hidden="true">·</span>
-                        <button
-                          type="button"
-                          class="pulse-link pulse-sprint"
-                          onClick={() => props.onReview({ subjectSlug: subject?.slug, topicId: filter.topicId, sprint: Date.now() })}
-                        >
-                          {t('exam.sprintOpen', { n: sprintCount })}
+                  ) : (
+                    <span class="pulse-stat">{t('library.pulseDue', { n: due })}</span>
+                  )}
+                  <span class="pulse-sep" aria-hidden="true">·</span>
+                  {filter.view !== 'weak' ? (
+                    <button type="button" class="pulse-link pulse-weak" onClick={() => props.onFilter({ view: 'weak', subjectId: filter.subjectId, topicId: filter.topicId })}>
+                      {t('library.pulseMastery', { value: avgMastery })}
+                    </button>
+                  ) : (
+                    <span class="pulse-stat">{t('library.pulseMastery', { value: avgMastery })}</span>
+                  )}
+                  {showCoverage && (
+                    <>
+                      <span class="pulse-sep" aria-hidden="true">·</span>
+                      {props.onSyllabus ? (
+                        <button type="button" class="pulse-link pulse-coverage" onClick={props.onSyllabus}>
+                          {coverageText}
                         </button>
-                      </>
-                    )}
-                  </>
-                )}
-                {nextTarget && (
-                  <>
-                    <span class="pulse-sep" aria-hidden="true">·</span>
-                    <button
-                      type="button"
-                      class="pulse-link pulse-next"
-                      title={nextTarget.title}
-                      onClick={() => props.onOpen(nextTarget.id)}
-                    >
-                      {t('library.pulseNext', { topic: nextTarget.title })}
-                    </button>
-                  </>
-                )}
-              </p>
+                      ) : (
+                        <span class="pulse-stat pulse-coverage">{coverageText}</span>
+                      )}
+                    </>
+                  )}
+                  {trapCount > 0 && (
+                    <>
+                      <span class="pulse-sep" aria-hidden="true">·</span>
+                      <button
+                        type="button"
+                        class="pulse-link pulse-traps"
+                        onClick={() => props.onReview({ subjectSlug: subject?.slug, topicId: filter.topicId, trap: Date.now() })}
+                      >
+                        {t('trap.open', { n: trapCount })}
+                      </button>
+                    </>
+                  )}
+                  {readiness && (
+                    <>
+                      <span class="pulse-sep" aria-hidden="true">·</span>
+                      {props.onSyllabus ? (
+                        <button type="button" class="pulse-link pulse-exam" onClick={props.onSyllabus}>
+                          {examCountdownText(readiness.daysRemaining)} · {t('exam.readiness', { value: readiness.readinessPct })}
+                        </button>
+                      ) : (
+                        <span class="pulse-stat pulse-exam">
+                          {examCountdownText(readiness.daysRemaining)} · {t('exam.readiness', { value: readiness.readinessPct })}
+                        </span>
+                      )}
+                      {sprintCount > 0 && readiness.daysRemaining >= 0 && (
+                        <>
+                          <span class="pulse-sep" aria-hidden="true">·</span>
+                          <button
+                            type="button"
+                            class="pulse-link pulse-sprint"
+                            onClick={() => props.onReview({ subjectSlug: subject?.slug, topicId: filter.topicId, sprint: Date.now() })}
+                          >
+                            {t('exam.sprintOpen', { n: sprintCount })}
+                          </button>
+                        </>
+                      )}
+                    </>
+                  )}
+                  {nextTarget && (
+                    <>
+                      <span class="pulse-sep" aria-hidden="true">·</span>
+                      <button
+                        type="button"
+                        class="pulse-link pulse-next"
+                        title={nextTarget.title}
+                        onClick={() => props.onOpen(nextTarget.id)}
+                      >
+                        {t('library.pulseNext', { topic: nextTarget.title })}
+                      </button>
+                    </>
+                  )}
+                </p>
+              )
             )}
           </div>
           <div class="panel-actions">
-            {props.onSyllabus && !showCoverage && !filter.topicId && !isTrash && (
+            {!isSourcesView && !isTrash && props.onSyllabus && !showCoverage && !filter.topicId && (
               <button type="button" class="button ghost" onClick={props.onSyllabus}>
                 <Icon name="library" />
                 {t('syllabus.title')}
@@ -666,7 +675,7 @@ export function LibraryView(props: {
                 {t('review.fadingOpen', { n: fadingItems.length })}
               </button>
             )}
-            {shown.length > 0 && (
+            {!isSourcesView && !isTrash && shown.length > 0 && (
               <button
                 type="button"
                 class="button"
@@ -698,7 +707,7 @@ export function LibraryView(props: {
             ))}
             {filter.view === 'pinned' && <option value="pinned">{t('nav.pinned')}</option>}
           </select>
-          {!isTrash && (
+          {!isSourcesView && !isTrash && (
             <select aria-label={t('library.sortBy')} value={sort} onChange={(e) => setSort(e.currentTarget.value as LibrarySort)}>
               {SORTS.map(([value, label]) => (
                 <option key={value} value={value}>

@@ -14,7 +14,7 @@ pub mod syllabus;
 pub mod taxonomy;
 pub mod telemetry;
 
-pub use chat::{AppendMessageInput, SaveAttachmentInput};
+pub use chat::{AppendMessageInput, SaveAttachmentInput, SaveSourceWorkInput};
 pub use checkpoint::{SessionCheckpoint, CHECKPOINT_KINDS, MAX_CHECKPOINT_BYTES};
 pub use db::DidactumDb;
 pub use error::DbError;
@@ -31,7 +31,7 @@ pub use syllabus::{
     ReclassifiedExplainer, ReclassifyReport, Syllabus, SyllabusCoverage, SyllabusSubject,
     SyllabusSummary, SyllabusTopic, MAX_SYLLABUS_TEXT_BYTES, STANDARD_SYLLABUS_NAME,
 };
-pub use telemetry::{TelemetryRow, TELEMETRY_QUEUE_CAP};
+pub use telemetry::{DailyCounterRow, TelemetryRow, TELEMETRY_QUEUE_CAP};
 pub use sm2::{
     compute_sm2, DueScope, FlashcardSnapshot, NewFlashcard, PreExamSprintItem, Sm2Step,
     EASE_FLOOR, MAX_INTERVAL_DAYS, SECONDS_PER_DAY,
