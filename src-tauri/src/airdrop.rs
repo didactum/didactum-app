@@ -27,6 +27,8 @@ const TEMP_SUFFIXES: &[&str] = &["download", "part", "crdownload", "tmp"];
 
 pub const DEFAULT_SCAN_INTERVAL: Duration = Duration::from_millis(1500);
 pub const DEFAULT_SETTLE: Duration = Duration::from_millis(400);
+/// A learner archive carries their media, so it may exceed a single study file.
+const ARCHIVE_BYTES: u64 = 1 << 30;
 pub const AIRDROP_DIR_ENV: &str = "DIDACTUM_AIRDROP_DIR";
 /// Hard byte ceiling for peeking document titles during AirDrop registration.
 pub const TITLE_PEEK_BYTES: usize = 4096;
@@ -414,7 +416,11 @@ fn extension(name: &str) -> Option<String> {
 pub fn is_candidate_name(name: &str) -> bool {
     !name.starts_with('.')
         && !extension(name).is_some_and(|ext| TEMP_SUFFIXES.contains(&ext.as_str()))
-        && files::study_kind(name).is_some()
+        && (is_archive_name(name) || files::study_kind(name).is_some())
+}
+
+fn is_archive_name(name: &str) -> bool {
+    extension(name).as_deref() == Some(db::ARCHIVE_EXTENSION)
 }
 
 /// Text has no magic number: no NUL bytes, and UTF-8 up to a character cut at the end.
@@ -432,6 +438,7 @@ pub fn classify_with_origin(path: &Path, require_airdrop_for_text: bool) -> Resu
     let name = file_name(path);
     let ext = extension(&name).unwrap_or_default();
     let by_name = match files::study_kind(&name) {
+        _ if is_archive_name(&name) => "archive",
         Some(FileKind::Image) => "image",
         Some(FileKind::Pdf) => "pdf",
         Some(FileKind::Docx) => "docx",
@@ -447,14 +454,22 @@ pub fn classify_with_origin(path: &Path, require_airdrop_for_text: bool) -> Resu
         return Err(format!("{name} is not a file"));
     }
     let size = meta.len();
-    if size == 0 || size > limits::ATTACHMENT_BYTES {
+    let ceiling = if by_name == "archive" { ARCHIVE_BYTES } else { limits::ATTACHMENT_BYTES };
+    if size == 0 || size > ceiling {
         return Err(format!("{name}: size {size} bytes is outside what can be studied"));
     }
-    let mut head = [0u8; 16];
+    let mut head = [0u8; 32];
     let read = std::fs::File::open(path)
         .and_then(|mut f| f.read(&mut head))
         .map_err(|e| format!("{name}: {e}"))?;
     let head = &head[..read];
+    if by_name == "archive" {
+        return if head.starts_with(br#"{"format":"didactum-archive""#) {
+            Ok((by_name, size))
+        } else {
+            Err(format!("{name}: its contents are not a learner archive"))
+        };
+    }
     let sniffed = tutor::sniff_file_kind(head);
     let matches = match by_name {
         "text" => looks_like_text(head) && sniffed != Some(FileKind::Pdf),
@@ -1035,6 +1050,19 @@ mod tests {
         ] {
             assert!(!is_candidate_name(skip), "{skip}");
         }
+    }
+
+    #[test]
+    fn a_learner_archive_is_a_candidate_and_only_when_its_contents_are_one() {
+        assert!(is_candidate_name("Maya.didactum-archive"));
+        let dir = std::env::temp_dir().join(format!("didactum-airdrop-archive-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = db::DidactumDb::open_in_memory().unwrap().export_archive("Maya", None).unwrap();
+        std::fs::write(dir.join("ok.didactum-archive"), real.to_bytes().unwrap()).unwrap();
+        std::fs::write(dir.join("junk.didactum-archive"), b"just some text, not an archive").unwrap();
+        assert_eq!(classify(&dir.join("ok.didactum-archive")).unwrap().0, "archive");
+        assert!(classify(&dir.join("junk.didactum-archive")).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

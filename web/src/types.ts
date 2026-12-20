@@ -679,6 +679,22 @@ export interface ProfilesState {
 }
 
 /** What every `profiles_*` change returns: the registry and the learner it was about. */
+/** What merging a learner archive changed; nothing local is ever removed. */
+export interface ArchiveMergeReport {
+  lessonsAdded: number;
+  lessonsUpdated: number;
+  lessonsKeptNewer: number;
+  flashcardsAdded: number;
+  flashcardsMerged: number;
+  quizAttemptsAdded: number;
+  quizAttemptsPreserved: number;
+}
+
+export interface ArchiveSyncReport {
+  merge: ArchiveMergeReport;
+  archivesMerged: number;
+}
+
 export interface ProfilesReply extends ProfilesState {
   profile?: ProfileSummary;
 }

@@ -113,6 +113,12 @@ impl DidactumDb {
         Ok(())
     }
 
+    pub(crate) fn writer_lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, DbError> {
+        self.writer
+            .lock()
+            .map_err(|_| DbError::Conflict("database writer lock poisoned".to_string()))
+    }
+
     /// Returns `(journal_mode, synchronous)` configured on the writer connection.
     pub fn writer_wal_sync_mode(&self) -> Result<(String, i64), DbError> {
         let conn = self
