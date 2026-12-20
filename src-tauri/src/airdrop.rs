@@ -1053,6 +1053,19 @@ mod tests {
     }
 
     #[test]
+    fn a_learner_archive_is_a_candidate_and_only_when_its_contents_are_one() {
+        assert!(is_candidate_name("Maya.didactum-archive"));
+        let dir = std::env::temp_dir().join(format!("didactum-airdrop-archive-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = db::DidactumDb::open_in_memory().unwrap().export_archive("Maya", None).unwrap();
+        std::fs::write(dir.join("ok.didactum-archive"), real.to_bytes().unwrap()).unwrap();
+        std::fs::write(dir.join("junk.didactum-archive"), b"just some text, not an archive").unwrap();
+        assert_eq!(classify(&dir.join("ok.didactum-archive")).unwrap().0, "archive");
+        assert!(classify(&dir.join("junk.didactum-archive")).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn magic_bytes_decide_the_kind() {
     }
 

@@ -488,9 +488,14 @@ pub fn sync_folder(
         trim_snapshots(snapshot_dir);
     }
     for archive in &incoming {
-        let one = learner_db.merge_archive(archive, Some(blobs_root), None)?;
-        report.merge.absorb(&one);
-        report.archives_merged += 1;
+        // One damaged peer file must not stop the healthy ones or this Mac's own archive.
+        match learner_db.merge_archive(archive, Some(blobs_root), None) {
+            Ok(one) => {
+                report.merge.absorb(&one);
+                report.archives_merged += 1;
+            }
+            Err(_) => report.archives_skipped += 1,
+        }
     }
 
     let bytes = learner_db.export_archive(learner, Some(blobs_root))?.to_bytes()?;
@@ -601,6 +606,37 @@ mod tests {
         assert_eq!(serde_json::to_value(&h).unwrap(), serde_json::to_value(&s).unwrap());
         assert_eq!((h.explainers.len(), h.flashcards.len(), h.quiz_attempts.len(), h.blobs.len()), (2, 2, 2, 2));
         assert!(std::fs::read_dir(&home_snaps).unwrap().count() >= 1, "a rollback copy was saved before merging");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sync_skips_damaged_and_foreign_peer_files_but_still_merges_the_healthy_one_and_writes_its_own() {
+        let root = temp_dir("sync-skip");
+        let folder = root.join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let blobs = root.join("blobs");
+        let snaps = root.join("snaps");
+        let mine = DidactumDb::open_in_memory().unwrap();
+
+        let peer = |title: &str| {
+            let d = DidactumDb::open_in_memory().unwrap();
+            d.create_explainer(db::CreateExplainerInput { title: title.into(), html_body: "<p>x</p>".into(), ..Default::default() }).unwrap();
+            d
+        };
+        let write_archive = |name: &str, a: &db::Archive| std::fs::write(folder.join(name), a.to_bytes().unwrap()).unwrap();
+        write_archive("good.didactum-archive", &peer("Optics").export_archive("Maya", None).unwrap());
+        // A parseable archive whose file is damaged (hash does not match its bytes).
+        let mut damaged = peer("Chemistry").export_archive("Maya", None).unwrap();
+        damaged.blobs.push(db::ArchiveBlob { path: "a.txt".into(), sha256: "00".repeat(32), size: 1, data: "eA==".into() });
+        write_archive("damaged.didactum-archive", &damaged);
+        // Another learner's archive never enters this learner's library.
+        write_archive("zed.didactum-archive", &peer("Poetry").export_archive("Zed", None).unwrap());
+
+        let report = sync_folder(&mine, &blobs, &snaps, "Maya", "aaaaaaaa", &folder).unwrap();
+        assert_eq!((report.archives_merged, report.archives_skipped), (1, 2));
+        let slugs: Vec<String> = mine.export_archive("Maya", None).unwrap().explainers.iter().map(|e| e["slug"].as_str().unwrap().to_string()).collect();
+        assert_eq!(slugs, vec!["optics".to_string()]);
+        assert!(folder.join(format!("maya-aaaaaaaa.{}", db::ARCHIVE_EXTENSION)).is_file(), "this Mac's own archive is still written");
         std::fs::remove_dir_all(root).unwrap();
     }
 }

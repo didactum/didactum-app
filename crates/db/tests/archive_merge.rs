@@ -141,3 +141,271 @@ fn files_travel_with_their_hash_and_a_newer_local_lesson_is_kept() {
     let local = dst.get_explainer("waves").unwrap();
     assert_eq!(local.summary.current_version, 2);
 }
+
+// ---- Fable round 3 regressions -------------------------------------------------------------
+
+use db::ArchiveBlob;
+use protocol::types::LinkRelation;
+use std::collections::BTreeMap;
+use std::path::Path;
+
+fn seeded() -> DidactumDb {
+    let db = DidactumDb::open_in_memory().unwrap();
+    assert!(db.seed_starter_lessons(|_, _, _| Ok(())).unwrap());
+    db
+}
+
+fn exp(a: &Archive, slug: &str) -> serde_json::Map<String, serde_json::Value> {
+    a.explainers.iter().find(|e| e["slug"] == slug).unwrap().clone()
+}
+
+/// version number -> body text, for the lesson `slug`.
+fn versions(a: &Archive, slug: &str) -> BTreeMap<i64, String> {
+    let id = exp(a, slug)["id"].clone();
+    a.explainer_versions
+        .iter()
+        .filter(|v| v["explainer_id"] == id)
+        .map(|v| (v["version"].as_i64().unwrap(), v["body_text"].as_str().unwrap().to_string()))
+        .collect()
+}
+
+fn write(root: &Path, rel: &str, body: &str) {
+    let p = root.join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, body).unwrap();
+}
+
+fn blob(path: &str, bytes: &[u8]) -> ArchiveBlob {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    ArchiveBlob {
+        path: path.into(),
+        sha256: hex::encode(sha2::Sha256::digest(bytes)),
+        size: bytes.len() as u64,
+        data: base64::engine::general_purpose::STANDARD.encode(bytes),
+    }
+}
+
+#[test]
+fn two_fresh_macs_converge_on_the_same_starter_lessons_without_doubling() {
+    let (a, b) = (seeded(), seeded());
+    for _ in 0..3 {
+        let (ea, eb) = (a.export_archive("Maya", None).unwrap(), b.export_archive("Maya", None).unwrap());
+        a.merge_archive(&eb, None, None).unwrap();
+        b.merge_archive(&ea, None, None).unwrap();
+    }
+    let (ea, eb) = (a.export_archive("Maya", None).unwrap(), b.export_archive("Maya", None).unwrap());
+    assert_eq!((ea.explainers.len(), eb.explainers.len()), (6, 6));
+    assert_eq!((ea.flashcards.len(), ea.explainer_versions.len()), (eb.flashcards.len(), eb.explainer_versions.len()));
+    let slugs = |x: &Archive| {
+        let mut v = x.explainers.iter().map(|e| e["slug"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        v.sort();
+        v
+    };
+    assert_eq!(slugs(&ea), slugs(&eb));
+    assert_eq!(ea.explainer_links.len(), eb.explainer_links.len());
+    let again = a.merge_archive(&eb, None, None).unwrap();
+    assert_eq!((again.lessons_added, again.lessons_updated, again.lessons_kept_newer, again.versions_added), (0, 0, 0, 0));
+}
+
+#[test]
+fn a_renumbered_version_brings_its_page_along_and_both_macs_agree_in_either_order() {
+    let (_, base) = origin();
+    let root = tempfile::tempdir().unwrap();
+    let id = base.explainers[0]["id"].as_str().unwrap().to_string();
+    let mac = |name: &str, edit: &str| {
+        let (db, dir) = (copy_of(&base), root.path().join(name));
+        write(&dir, &format!("explainers/{id}/v1/index.html"), "<p>Waves carry energy.</p>");
+        db.record_explainer_version("waves", &format!("<p>{edit}</p>"), edit, None, None).unwrap();
+        write(&dir, &format!("explainers/{id}/v2/index.html"), &format!("<p>{edit}</p>"));
+        (db, dir)
+    };
+    let (home, hd) = mac("home", "home edit");
+    let (school, sd) = mac("school", "school edit");
+    let (ha, sa) = (home.export_archive("Maya", Some(&hd)).unwrap(), school.export_archive("Maya", Some(&sd)).unwrap());
+    home.merge_archive(&sa, Some(&hd), None).unwrap();
+    school.merge_archive(&ha, Some(&sd), None).unwrap();
+
+    let (h, s) = (home.export_archive("Maya", Some(&hd)).unwrap(), school.export_archive("Maya", Some(&sd)).unwrap());
+    assert_eq!(serde_json::to_value(&h).unwrap(), serde_json::to_value(&s).unwrap(), "same rows and same files on both Macs");
+    let map = versions(&h, "waves");
+    assert_eq!(map.len(), 3);
+    for (no, body) in &map {
+        let page = std::fs::read_to_string(hd.join(format!("explainers/{id}/v{no}/index.html"))).unwrap();
+        assert!(page.contains(body.trim()) || *no == 1, "v{no} page matches its version row: {page} / {body}");
+        let other = std::fs::read_to_string(sd.join(format!("explainers/{id}/v{no}/index.html"))).unwrap();
+        assert_eq!(page, other);
+    }
+    let cur = exp(&h, "waves")["current_version"].as_i64().unwrap();
+    assert_eq!(cur, *map.keys().max().unwrap());
+    // The current page exists and the lesson can be edited again.
+    assert!(hd.join(format!("explainers/{id}/v{cur}/index.html")).is_file());
+    home.record_explainer_version("waves", "<p>third</p>", "third", None, None).unwrap();
+}
+
+#[test]
+fn a_quiz_attempt_on_one_mac_never_reverts_a_rewrite_on_the_other() {
+    let (_, base) = origin();
+    let (home, school) = (copy_of(&base), copy_of(&base));
+    home.record_explainer_version("waves", "<p>Rewritten at home.</p>", "home", None, None).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    school.record_quiz_attempt("waves", 1, 1, vec![]).unwrap();
+    let (ha, sa) = (home.export_archive("Maya", None).unwrap(), school.export_archive("Maya", None).unwrap());
+    home.merge_archive(&sa, None, None).unwrap();
+    school.merge_archive(&ha, None, None).unwrap();
+    for db in [&home, &school] {
+        let d = db.get_explainer("waves").unwrap();
+        assert_eq!(d.summary.current_version, 2);
+        let body = exp(&db.export_archive("Maya", None).unwrap(), "waves")["body_text"].as_str().unwrap().to_string();
+        assert!(body.contains("Rewritten at home"), "body: {body}");
+        assert_eq!(db.export_archive("Maya", None).unwrap().quiz_attempts.len(), 1);
+    }
+    home.record_explainer_version("waves", "<p>Again.</p>", "again", None, None).unwrap();
+}
+
+#[test]
+fn version_numbers_do_not_depend_on_merge_order() {
+    let (_, base) = origin();
+    let (home, school) = (copy_of(&base), copy_of(&base));
+    home.record_explainer_version("waves", "<p>home</p>", "home", None, None).unwrap();
+    school.record_explainer_version("waves", "<p>school</p>", "school", None, None).unwrap();
+    home.merge_archive(&school.export_archive("Maya", None).unwrap(), None, None).unwrap();
+    school.record_explainer_version("waves", "<p>school3</p>", "school3", None, None).unwrap();
+    let (a, b) = (home.export_archive("Maya", None).unwrap(), school.export_archive("Maya", None).unwrap());
+    let (x, y) = (copy_of(&a), copy_of(&b));
+    x.merge_archive(&b, None, None).unwrap();
+    y.merge_archive(&a, None, None).unwrap();
+    let (x, y) = (x.export_archive("Maya", None).unwrap(), y.export_archive("Maya", None).unwrap());
+    assert_eq!(versions(&x, "waves"), versions(&y, "waves"));
+    assert_eq!(exp(&x, "waves")["current_version"], exp(&y, "waves")["current_version"]);
+}
+
+#[test]
+fn a_deleted_lesson_stays_deleted_and_a_later_restore_wins() {
+    let (_, base) = origin();
+    let (home, school) = (copy_of(&base), copy_of(&base));
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    home.delete_explainer("waves").unwrap();
+    school.merge_archive(&home.export_archive("Maya", None).unwrap(), None, None).unwrap();
+    assert!(school.get_explainer("waves").is_err(), "deleted lessons stay in Recently Deleted");
+    let fresh = DidactumDb::open_in_memory().unwrap();
+    fresh.merge_archive(&home.export_archive("Maya", None).unwrap(), None, None).unwrap();
+    assert!(fresh.get_explainer("waves").is_err());
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    home.restore_explainer("waves").unwrap();
+    school.merge_archive(&home.export_archive("Maya", None).unwrap(), None, None).unwrap();
+    assert!(school.get_explainer("waves").is_ok(), "a restore after the delete wins");
+}
+
+#[test]
+fn a_merged_card_keeps_its_stage_id_and_a_stage_card_is_not_doubled() {
+    let (_, base) = origin();
+    let mut staged = base.clone();
+    staged.flashcards[0]["stage_uuid"] = json!("stage-1");
+    let id = staged.flashcards[0]["id"].as_str().unwrap().to_string();
+    let home = copy_of(&staged);
+    let school = copy_of(&base);
+    school.rate_flashcard(&id, Good).unwrap();
+    home.merge_archive(&school.export_archive("Maya", None).unwrap(), None, None).unwrap();
+    let merged = home.export_archive("Maya", None).unwrap();
+    let card = merged.flashcards.iter().find(|c| c["id"] == id.as_str()).unwrap();
+    assert_eq!(card["stage_uuid"], "stage-1");
+    assert_eq!(card["repetitions"], 1);
+    // The same Stage card arriving under another id folds into the one already here.
+    let mut other = staged.clone();
+    other.flashcards[0]["id"] = json!("zzzz-other-id");
+    home.merge_archive(&other, None, None).unwrap();
+    assert_eq!(home.export_archive("Maya", None).unwrap().flashcards.len(), 2);
+}
+
+#[test]
+fn export_skips_hidden_files_so_the_app_can_merge_its_own_archive() {
+    let (src, _) = origin();
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to) = (dir.path().join("a"), dir.path().join("b"));
+    write(&from, "explainers/e1/v1/index.html", "<p>one</p>");
+    write(&from, "explainers/.DS_Store", "junk");
+    write(&from, ".DS_Store", "junk");
+    let archive = src.export_archive("Maya", Some(&from)).unwrap();
+    assert_eq!(archive.blobs.len(), 1);
+    DidactumDb::open_in_memory().unwrap().merge_archive(&archive, Some(&to), None).unwrap();
+}
+
+#[test]
+fn a_file_failure_rolls_the_database_and_the_files_back() {
+    let (_, base) = origin();
+    let local = copy_of(&base);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("blobs");
+    let before = serde_json::to_value(local.export_archive("Maya", None).unwrap()).unwrap();
+    let mut bad = base.clone();
+    bad.quiz_attempts.push(serde_json::from_value(json!({"id":"q-x","explainer_id":base.explainers[0]["id"],"score":1.0,"correct_count":1,"total_count":1,"missed_concepts_json":"[]","created_at":9})).unwrap());
+    bad.blobs = vec![blob("a", b"file"), blob("a/b", b"under a file")];
+    assert!(local.merge_archive(&bad, Some(&root), None).is_err());
+    assert_eq!(before, serde_json::to_value(local.export_archive("Maya", None).unwrap()).unwrap());
+    assert!(!root.join("a").exists(), "the file written before the failure is removed again");
+}
+
+#[test]
+fn a_differing_local_file_is_never_overwritten() {
+    let (_, base) = origin();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("blobs");
+    write(&root, "notes/a.txt", "mine");
+    let mut inc = base.clone();
+    inc.blobs = vec![blob("notes/a.txt", b"theirs"), blob("notes/b.txt", b"new")];
+    let r = DidactumDb::open_in_memory().unwrap().merge_archive(&inc, Some(&root), None).unwrap();
+    assert_eq!((r.blobs_kept_local, r.blobs_added), (1, 1));
+    assert_eq!(std::fs::read_to_string(root.join("notes/a.txt")).unwrap(), "mine");
+}
+
+#[test]
+fn mastery_takes_the_higher_and_newer_card_text_wins() {
+    let (_, base) = origin();
+    let local = copy_of(&base);
+    let card = base.flashcards[0]["id"].as_str().unwrap().to_string();
+    let mut inc = base.clone();
+    inc.explainers[0]["mastery_score"] = json!(0.8);
+    local.merge_archive(&inc, None, None).unwrap();
+    let m = |db: &DidactumDb| exp(&db.export_archive("x", None).unwrap(), "waves")["mastery_score"].as_f64().unwrap();
+    assert!((m(&local) - 0.8).abs() < 1e-9);
+    inc.explainers[0]["mastery_score"] = json!(0.1);
+    local.merge_archive(&inc, None, None).unwrap();
+    assert!((m(&local) - 0.8).abs() < 1e-9, "a lower incoming mastery never lowers it");
+
+    let back = |db: &DidactumDb| {
+        db.export_archive("x", None).unwrap().flashcards.iter().find(|c| c["id"] == card.as_str()).unwrap()["back"].as_str().unwrap().to_string()
+    };
+    let mut newer = base.clone();
+    newer.flashcards[0]["back"] = json!("Incoming, newer");
+    newer.flashcards[0]["updated_at"] = json!(i64::from(u32::MAX));
+    local.merge_archive(&newer, None, None).unwrap();
+    assert_eq!(back(&local), "Incoming, newer");
+    let mut older = base.clone();
+    older.flashcards[0]["back"] = json!("Incoming, older");
+    older.flashcards[0]["updated_at"] = json!(1);
+    local.merge_archive(&older, None, None).unwrap();
+    assert_eq!(back(&local), "Incoming, newer", "an older incoming text never replaces a newer one here");
+}
+
+#[test]
+fn a_prerequisite_that_would_close_a_loop_is_skipped() {
+    let (db, _) = origin();
+    db.create_explainer(CreateExplainerInput { title: "Optics".into(), html_body: "<p>Lenses</p>".into(), ..Default::default() }).unwrap();
+    let base = db.export_archive("Maya", None).unwrap();
+    let (here, there) = (copy_of(&base), copy_of(&base));
+    here.link_explainers("waves", "optics", LinkRelation::Prerequisite).unwrap();
+    there.link_explainers("optics", "waves", LinkRelation::Prerequisite).unwrap();
+    let r = here.merge_archive(&there.export_archive("Maya", None).unwrap(), None, None).unwrap();
+    assert_eq!(r.links_added, 0);
+    assert_eq!(here.export_archive("Maya", None).unwrap().explainer_links.len(), 1);
+}
+
+#[test]
+fn a_newer_format_archive_is_refused() {
+    let (_, base) = origin();
+    let mut newer = base.clone();
+    newer.version = 1 + 1;
+    assert!(DidactumDb::open_in_memory().unwrap().merge_archive(&newer, None, None).is_err());
+    assert!(Archive::from_bytes(&newer.to_bytes().unwrap()).is_err());
+}
