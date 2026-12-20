@@ -7,12 +7,17 @@ members = [
   "crates/omlx",
   "crates/tutor",
   "crates/stage",
+  "crates/truth",
+  "crates/sheet-log",
+  "crates/dsp",
+  "crates/render",
+  "crates/didactum-mcp",
   "src-tauri",
 ]
 exclude = ["crates/airplay-bridge"]
 
 [workspace.package]
-version = "0.4.6"
+version = "1.0.0"
 edition = "2021"
 license = "MIT"
 
@@ -29,6 +34,11 @@ db = { path = "crates/db" }
 omlx = { path = "crates/omlx" }
 tutor = { path = "crates/tutor" }
 stage = { path = "crates/stage" }
+truth = { path = "crates/truth" }
+sheet-log = { path = "crates/sheet-log" }
+didactum-dsp = { path = "crates/dsp" }
+render = { path = "crates/render" }
+didactum-mcp = { path = "crates/didactum-mcp" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

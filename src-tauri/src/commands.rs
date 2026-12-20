@@ -191,6 +191,15 @@ pub async fn dispatch_command(
             }))
         }
         "stage_rpc" => off_state(state, move |s| cmd_stage_rpc(s, args)).await,
+        "sheet_express" => off_state(state, move |s| cmd_sheet_express(s, args)).await,
+        "sheet_look" => off_state(state, move |s| cmd_sheet_look(s, args)).await,
+        "sheet_find" => {
+            let need = opt_str(&args, "need").unwrap_or("");
+            let result = didactum_mcp::playbooks::find_unified(need, stage::Senses::ALL);
+            Ok(json!({ "need": need, "result": result }))
+        }
+        "sheet_read" => cmd_sheet_read(state, args).await,
+        "export_sheet_mp4" => off_state(state, move |s| cmd_export_sheet_mp4(s, args)).await,
 
         "list_explainers" => off_state(state, move |s| cmd_list_explainers(s, args)).await,
         "get_explainer" => off_state(state, move |s| cmd_get_explainer(s, args)).await,
@@ -6424,6 +6433,33 @@ fn cmd_stage_rpc(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> 
     request
         .validate()
         .map_err(|e| ApiError::bad_request(format!("stage_rpc request out of bounds: {e}")))?;
+    if let stage::StageRequest::StageShow {
+        ref source,
+        ref id,
+        edit,
+        ..
+    } = request
+    {
+        if !matches!(edit, Some(stage::EditMode::Remove)) {
+            let truth_errors = didactum_mcp::backend::verify_stage_source_truth(source);
+            if !truth_errors.is_empty() {
+                let text = truth_errors
+                    .iter()
+                    .map(|f| f.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                return to_json(stage::StageResponse {
+                    ok: false,
+                    stage_id: id.clone(),
+                    rev: None,
+                    text,
+                    fix: truth_errors,
+                    better_form_hint: None,
+                    film_png: None,
+                });
+            }
+        }
+    }
     let mut host = AppStageHost {
         state,
         bet_gate: false,
@@ -6434,6 +6470,288 @@ fn cmd_stage_rpc(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> 
         .unwrap_or_else(PoisonError::into_inner);
     let response = stages.handle(request, &mut host);
     to_json(response)
+}
+
+fn cmd_sheet_express(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let req: didactum_mcp::tools::ExpressArgs = serde_json::from_value(args)
+        .map_err(|e| ApiError::bad_request(format!("invalid sheet_express request: {e}")))?;
+    let outcome = crate::mcp_control::exec_sheet_express(state, req)?;
+    to_json(outcome)
+}
+
+fn cmd_sheet_look(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let req: didactum_mcp::tools::LookArgs = serde_json::from_value(args)
+        .map_err(|e| ApiError::bad_request(format!("invalid sheet_look request: {e}")))?;
+    let outcome = crate::mcp_control::exec_sheet_look(state, req)?;
+    to_json(outcome)
+}
+
+async fn cmd_sheet_read(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    let req: didactum_mcp::tools::ReadArgs = serde_json::from_value(args)
+        .map_err(|e| ApiError::bad_request(format!("invalid sheet_read request: {e}")))?;
+    Box::pin(crate::mcp_control::exec_sheet_read(state, req)).await
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod video_export_native {
+    use std::ffi::c_char;
+
+    extern "C" {
+        pub fn didactum_export_mp4(
+            output_path_utf8: *const c_char,
+            width: u32,
+            height: u32,
+            fps: u32,
+            codec: i32,
+            rgba_frames: *const u8,
+            frame_count: u32,
+            pcm_f32: *const f32,
+            pcm_frame_count: usize,
+            audio_sample_rate: u32,
+            audio_channels: u32,
+            err_buf: *mut c_char,
+            err_buf_len: usize,
+        ) -> i32;
+    }
+}
+
+/// Native macOS MP4 exporter (`AVFoundation` + `CoreMedia` + `CoreVideo` + `AudioToolbox`,
+/// zero ffmpeg). Accepts `rgbaFramesBase64`, `svgFrames`, or a live `sheetId`/`stageId`,
+/// plus optional `pcmF32Base64` or `tidalAudio` synthesized via `didactum-dsp`.
+fn cmd_export_sheet_mp4(state: &Arc<AppState>, args: Value) -> Result<Value, ApiError> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (state, args);
+        return Err(ApiError::unavailable(
+            "native MP4 export requires macOS AVFoundation",
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        use base64::Engine as _;
+
+        let raw_width = args.get("width").and_then(Value::as_u64).unwrap_or(640) as u32;
+        let raw_height = args.get("height").and_then(Value::as_u64).unwrap_or(360) as u32;
+        // H.264/HEVC require even dimensions.
+        let width = (raw_width.clamp(64, 1920) / 2) * 2;
+        let height = (raw_height.clamp(64, 1080) / 2) * 2;
+        let fps = (args.get("fps").and_then(Value::as_u64).unwrap_or(30) as u32).clamp(1, 60);
+        let codec_str = opt_str(&args, "codec").unwrap_or("h264");
+        let codec_code = match codec_str.to_ascii_lowercase().as_str() {
+            "h264" | "avc" => 0,
+            "hevc" | "h265" => 1,
+            other => {
+                return Err(ApiError::bad_request(format!(
+                    "unsupported codec '{other}' (expected 'h264' or 'hevc')"
+                )));
+            }
+        };
+
+        let frame_bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| ApiError::bad_request("video frame dimensions overflow"))?;
+
+        let mut rgba_frames: Vec<u8> = Vec::new();
+        let mut frame_count: u32 = 0;
+
+        if let Some(arr) = args.get("rgbaFramesBase64").and_then(Value::as_array) {
+            if arr.is_empty() {
+                return Err(ApiError::bad_request("rgbaFramesBase64 must not be empty"));
+            }
+            if arr.len() > 600 {
+                return Err(ApiError::bad_request("export exceeds 600 frame limit"));
+            }
+            rgba_frames.reserve(arr.len() * frame_bytes);
+            for (idx, item) in arr.iter().enumerate() {
+                let b64 = item.as_str().ok_or_else(|| {
+                    ApiError::bad_request(format!("rgbaFramesBase64[{idx}] must be a base64 string"))
+                })?;
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(b64.trim())
+                    .map_err(|e| {
+                        ApiError::bad_request(format!("invalid base64 in frame {idx}: {e}"))
+                    })?;
+                if decoded.len() != frame_bytes {
+                    return Err(ApiError::bad_request(format!(
+                        "frame {idx} length {} != expected {frame_bytes} ({width}x{height} RGBA)",
+                        decoded.len()
+                    )));
+                }
+                rgba_frames.extend_from_slice(&decoded);
+                frame_count += 1;
+            }
+        } else if let Some(svgs) = args.get("svgFrames").and_then(Value::as_array) {
+            if svgs.is_empty() {
+                return Err(ApiError::bad_request("svgFrames must not be empty"));
+            }
+            if svgs.len() > 600 {
+                return Err(ApiError::bad_request("export exceeds 600 frame limit"));
+            }
+            rgba_frames.reserve(svgs.len() * frame_bytes);
+            for (idx, item) in svgs.iter().enumerate() {
+                let svg = item.as_str().ok_or_else(|| {
+                    ApiError::bad_request(format!("svgFrames[{idx}] must be an SVG string"))
+                })?;
+                let pixels = render::eyes::rasterize_svg_rgba(svg, width, height).map_err(|e| {
+                    ApiError::bad_request(format!("failed to rasterize SVG frame {idx}: {e}"))
+                })?;
+                rgba_frames.extend_from_slice(&pixels);
+                frame_count += 1;
+            }
+        } else if let Some(sheet_id) = opt_str(&args, "sheetId").or_else(|| opt_str(&args, "stageId")) {
+            let repeat = (args
+                .get("frameCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(u64::from(fps)) as u32)
+                .clamp(1, 300);
+            let svg = {
+                let stages = state
+                    .stages
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let session = stages.session(sheet_id).ok_or_else(|| {
+                    ApiError::not_found(format!("no active sheet/stage '{sheet_id}'"))
+                })?;
+                didactum_mcp::eyes::render_filmstrip_svg(session, None)
+            };
+            let pixels = render::eyes::rasterize_svg_rgba(&svg, width, height)
+                .map_err(|e| ApiError::internal(format!("failed to rasterize sheet SVG: {e}")))?;
+            rgba_frames.reserve(repeat as usize * frame_bytes);
+            for _ in 0..repeat {
+                rgba_frames.extend_from_slice(&pixels);
+            }
+            frame_count = repeat;
+        } else {
+            return Err(ApiError::bad_request(
+                "export_sheet_mp4 requires 'rgbaFramesBase64', 'svgFrames', or 'sheetId'",
+            ));
+        }
+
+        // Optional audio track: either raw little-endian f32 PCM or Tidal mini-notation synthesized via didactum-dsp.
+        let mut audio_sample_rate = args
+            .get("audioSampleRate")
+            .and_then(Value::as_u64)
+            .unwrap_or(48_000) as u32;
+        let mut audio_channels = args
+            .get("audioChannels")
+            .and_then(Value::as_u64)
+            .unwrap_or(1) as u32;
+        let mut pcm_f32: Vec<f32> = Vec::new();
+
+        if let Some(pcm_b64) = opt_str(&args, "pcmF32Base64") {
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(pcm_b64.trim())
+                .map_err(|e| ApiError::bad_request(format!("invalid pcmF32Base64: {e}")))?;
+            if raw.len() % 4 != 0 {
+                return Err(ApiError::bad_request(
+                    "pcmF32Base64 byte length must be a multiple of 4",
+                ));
+            }
+            pcm_f32 = raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&b| f32::from_le_bytes(b))
+                .collect();
+        } else if let Some(tidal_pattern) = opt_str(&args, "tidalAudio") {
+            let duration_ms = (f64::from(frame_count) / f64::from(fps)) * 1000.0;
+            let events = didactum_dsp::compile_tidal(tidal_pattern, 1, duration_ms.max(250.0), 0)
+                .map_err(|e| ApiError::bad_request(format!("invalid tidalAudio pattern: {e}")))?;
+            audio_sample_rate = audio_sample_rate.clamp(8_000, 96_000);
+            audio_channels = 1;
+            pcm_f32 = didactum_dsp::render_events_pcm(&events, audio_sample_rate, duration_ms);
+        }
+
+        let pcm_frame_count = if !pcm_f32.is_empty() && audio_channels > 0 {
+            pcm_f32.len() / (audio_channels as usize)
+        } else {
+            0
+        };
+
+        let output_path = if let Some(raw_out) = opt_str(&args, "outputPath") {
+            let p = std::path::PathBuf::from(raw_out);
+            if let Some(parent) = p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        ApiError::internal(format!("failed to create export directory: {e}"))
+                    })?;
+                }
+            }
+            p
+        } else {
+            let dir = state.data_dir.join("exports");
+            std::fs::create_dir_all(&dir).map_err(|e| {
+                ApiError::internal(format!("failed to create exports directory: {e}"))
+            })?;
+            let stem = opt_str(&args, "sheetId")
+                .or_else(|| opt_str(&args, "stageId"))
+                .map(protocol::validation::slugify)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "sheet".to_string());
+            dir.join(format!("{stem}-{}.mp4", uuid::Uuid::new_v4().simple()))
+        };
+
+        let c_path = std::ffi::CString::new(output_path.to_string_lossy().as_bytes())
+            .map_err(|_| ApiError::bad_request("outputPath contains interior NUL byte"))?;
+        let mut err_buf = [0u8; 512];
+
+        #[allow(unsafe_code)]
+        let rc = unsafe {
+            video_export_native::didactum_export_mp4(
+                c_path.as_ptr(),
+                width,
+                height,
+                fps,
+                codec_code,
+                rgba_frames.as_ptr(),
+                frame_count,
+                if pcm_frame_count > 0 {
+                    pcm_f32.as_ptr()
+                } else {
+                    std::ptr::null()
+                },
+                pcm_frame_count,
+                if pcm_frame_count > 0 {
+                    audio_sample_rate
+                } else {
+                    0
+                },
+                if pcm_frame_count > 0 {
+                    audio_channels
+                } else {
+                    0
+                },
+                err_buf.as_mut_ptr().cast::<std::ffi::c_char>(),
+                err_buf.len(),
+            )
+        };
+
+        if rc != 0 {
+            let nul = err_buf.iter().position(|&b| b == 0).unwrap_or(err_buf.len());
+            let detail = String::from_utf8_lossy(&err_buf[..nul]).trim().to_string();
+            return Err(ApiError::internal(if detail.is_empty() {
+                format!("didactum_export_mp4 failed with code {rc}")
+            } else {
+                detail
+            }));
+        }
+
+        let bytes = std::fs::metadata(&output_path).map(|m| m.len()).unwrap_or(0);
+        Ok(json!({
+            "ok": true,
+            "path": output_path.display().to_string(),
+            "bytes": bytes,
+            "width": width,
+            "height": height,
+            "fps": fps,
+            "frameCount": frame_count,
+            "codec": if codec_code == 1 { "hevc" } else { "h264" },
+            "hasAudio": pcm_frame_count > 0,
+        }))
+    }
 }
 
 #[cfg(test)]

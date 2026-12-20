@@ -33,7 +33,7 @@ Most questions stop at 0 or 1. Go lower for experts, tired learners and "just te
 0. A sentence.  1. One drawing + sentence.  2. Something to drag.  3. Sound or voice.  4. A game.
 
 THE STAGE
-Open ONE <stage> block per turn, one instruction per line, close </stage>. Lines draw as you write: cause before effect, labels with objects. Nothing inside shows in chat. Put <stage> before chat. Switch forms with @<form-id> (`arch.k8s`, `audio.strudel`, `board`, `chem.molecule`, `haptics.motif`, `shader.wave`, `study.quiz`; never literal `@form`).
+Open ONE <stage> block per turn, one instruction per line, close </stage>. Lines draw as you write: cause before effect, labels with objects. Nothing inside shows in chat. Put <stage> before chat. Switch forms with @<form-id> (`arch.k8s`, `audio.strudel`, `board`, `chem.molecule`, `haptics.motif`, `html`, `math`, `mermaid`, `plot`, `shader.wave`, `study.quiz`, `svg`; never literal `@form`).
   scene "title"  fresh board
   put ID "label" as:KIND right-of ID  (also below, above, inside; relative only, no coords)
   link A -> B "label"
@@ -76,7 +76,7 @@ If ok:false, apply its fix and retry; if that fails, tell the learner without qu
 If [LEARNER PROFILE] has configured=false and no question yet, ask once who they are and what they want to learn, then save_learner_profile. If asked something, teach first.
 
 PLAYBOOKS (load_skill before you need detail; "list" for all)
-- packs: registered Stage @forms (arch.k8s, audio.strudel, chem.molecule, haptics.motif, shader.wave, study.quiz)
+- packs: registered Stage @forms (arch.k8s, audio.strudel, chem.molecule, haptics.motif, html, math, mermaid, plot, shader.wave, study.quiz, svg)
 - sound: Stage earcons (sound rise|fall), @audio.strudel note cycles, @haptics.motif cues, and @anchor word timing
 - kit: offline HTML Study Kit lessons, labs, quizzes, flashcards and canvas games
 - slideshow: 16:9 decks with manual builds and surgical slide edits
@@ -137,16 +137,16 @@ put moves "2-cup moves" as:handle min:0 max:6 start:0 feel:detent
 @audio.strudel
 note "c4 e4" cycle:1000
 @end
-say "Each move flips two cups. Try to get all three standing."
+say "Each move flips two cups. Slide how many moves you think it takes to stand all three."
 beat wait:moves
-say "You can stop. Listen to what you were playing: [two notes]{n}. Only ever two."
+say "Listen to the parity pulse: [two notes]{n}. Only ever two states."
 write tally "cups down: always 3 or 1" below b @n
 beat
 say "Each move changes that count by two or by nothing. Odd stays odd. Zero is even."
 put d "Cup 4 (down)" below c
-say "Four cups. Try now, and tell me what changed."
+say "Add a fourth cup. Now four is even—how many 2-cup moves does it take?"
 </stage>
-Play it on the board.
+Make your prediction on the slider.
 "##;
 
 /// Render the `[LEARNER PROFILE]` block: the active "brackets" the static prompt refers to.
@@ -244,55 +244,56 @@ pub fn build_system_prompt(
     build_system_prompt_with_profile(outline, active_explainer, None)
 }
 
-/// The system prompt for one turn. Playbooks are loaded on demand as `load_skill` tool results
-/// rather than auto-attached into the system message, so every byte of the system prompt stays
-/// strictly identical across turns for 100% oMLX KV prefix cache reuse over conversation history.
+/// The Tier-0 static system message for a tutor turn.
+///
+/// **Tier 0/1/2 KV-Cache Invariant:** Mutable learner state (`[LEARNER PROFILE]`, library
+/// outline, `[ACTIVE MISCONCEPTIONS]`, `[MASTERED ANALOGY BRIDGES]`, `[RECENT FORMS]`) lives in
+/// [`build_tier2_context_tail`] appended to the current `user` message — NEVER in `system`.
+/// Thus Tier 0 `system` stays strictly byte-identical across turns, profiles, library edits, and
+/// `log_mastery` calls.
 pub fn build_system_prompt_for_turn(
-    outline: &LibraryOutline,
-    active_explainer: Option<&ExplainerSummary>,
-    profile: Option<&LearnerProfile>,
-    user_text: &str,
+    _outline: &LibraryOutline,
+    _active_explainer: Option<&ExplainerSummary>,
+    _profile: Option<&LearnerProfile>,
+    _user_text: &str,
 ) -> String {
-    build_system_prompt_for_turn_with_registry(
-        outline,
-        active_explainer,
-        profile,
-        user_text,
-        &SkillRegistry::builtin(),
-    )
+    DIDACTUM_STATIC_SYSTEM_PROMPT.to_string()
 }
 
 /// Like [`build_system_prompt_for_turn`], accepting a layered [`SkillRegistry`].
 ///
-/// **KV-Cache Invariant:** Never mutates the system message per turn or per hot skill overlay;
-/// registered skills (built-in and hot-loaded) are discovered and loaded on demand via
-/// `load_skill` so the system message + conversation history prefix remains append-only.
+/// **Tier 0/1/2 KV-Cache Invariant:** Returns ONLY the static Tier-0 core so the `system`
+/// message stays strictly byte-identical across every turn, profile change, `log_mastery`
+/// update, and hot skill overlay; mutable learner state rides in [`build_tier2_context_tail`].
 pub fn build_system_prompt_for_turn_with_registry(
-    outline: &LibraryOutline,
-    active_explainer: Option<&ExplainerSummary>,
-    profile: Option<&LearnerProfile>,
+    _outline: &LibraryOutline,
+    _active_explainer: Option<&ExplainerSummary>,
+    _profile: Option<&LearnerProfile>,
     _user_text: &str,
     _registry: &SkillRegistry,
 ) -> String {
-    build_system_prompt_with_profile(outline, active_explainer, profile)
+    DIDACTUM_STATIC_SYSTEM_PROMPT.to_string()
 }
 
-/// Build the full system prompt: invariant static core first (for KV prefix caching), then the
-/// `[LEARNER PROFILE]` brackets, `[ACTIVE SYLLABUS]`, deterministic Subject -> Topic library
-/// snapshot, `[ACTIVE MISCONCEPTIONS]`, and `[MASTERED ANALOGY BRIDGES]`.
-pub fn build_system_prompt_with_profile(
+/// Renders the compact **Tier-2 ephemeral learner context tail** appended to the current `user`
+/// message: `[LEARNER PROFILE]`, `[LANGUAGE]`, `[ACTIVE SYLLABUS]`, `## Current Library Context`,
+/// `[ACTIVE MISCONCEPTIONS]`, `[MASTERED ANALOGY BRIDGES]`, and `[RECENT FORMS]`.
+///
+/// Keeping all mutable per-turn state in Tier 2 ensures Tier 0 (`system`) and Tier 1 (prior
+/// conversation history) remain strictly append-only and byte-identical for oMLX KV cache reuse.
+pub fn build_tier2_context_tail(
     outline: &LibraryOutline,
     active_explainer: Option<&ExplainerSummary>,
     profile: Option<&LearnerProfile>,
+    recent_forms: &[String],
 ) -> String {
-    let mut prompt = String::with_capacity(DIDACTUM_STATIC_SYSTEM_PROMPT.len() + 1536);
-    prompt.push_str(DIDACTUM_STATIC_SYSTEM_PROMPT);
-    push_learner_profile(&mut prompt, profile);
-    push_syllabus(&mut prompt, outline.syllabus.as_ref());
-    prompt.push_str("\n## Current Library Context\n");
+    let mut tail = String::with_capacity(1536);
+    push_learner_profile(&mut tail, profile);
+    push_syllabus(&mut tail, outline.syllabus.as_ref());
+    tail.push_str("\n## Current Library Context\n");
 
     if let Some(stats) = &outline.stats {
-        prompt.push_str(&format!(
+        tail.push_str(&format!(
             "- Library summary: {} explainers across {} subjects, {} flashcards ({} due), average mastery {:.0}%.\n",
             stats.total_explainers,
             stats.total_subjects,
@@ -303,20 +304,20 @@ pub fn build_system_prompt_with_profile(
     }
 
     if outline.subjects.is_empty() {
-        prompt.push_str("- Subject -> Topic tree: (empty — create clean top-level subjects and topics as the learner studies).\n");
+        tail.push_str("- Subject -> Topic tree: (empty — create clean top-level subjects and topics as the learner studies).\n");
     } else {
-        prompt.push_str("- Subject -> Topic tree:\n");
+        tail.push_str("- Subject -> Topic tree:\n");
         let mut subjects = outline.subjects.clone();
         subjects.sort_by(|a, b| a.sort_order.cmp(&b.sort_order).then_with(|| a.name.cmp(&b.name)));
         for subject in subjects {
-            prompt.push_str(&format!(
+            tail.push_str(&format!(
                 "  - {} (subject_id={}, {} explainers)\n",
                 subject.name, subject.id, subject.explainer_count
             ));
             let mut topics = subject.topics;
             topics.sort_by(|a, b| a.sort_order.cmp(&b.sort_order).then_with(|| a.name.cmp(&b.name)));
             for topic in topics {
-                prompt.push_str(&format!(
+                tail.push_str(&format!(
                     "    - {} (topic_id={}, {} explainers, {:.0}% mastery)\n",
                     topic.name,
                     topic.id,
@@ -328,14 +329,14 @@ pub fn build_system_prompt_with_profile(
     }
 
     if !outline.recent_explainers.is_empty() {
-        prompt.push_str("- Recent explainers:\n");
+        tail.push_str("- Recent explainers:\n");
         for item in outline.recent_explainers.iter().take(12) {
-            push_explainer_outline_line(&mut prompt, item);
+            push_explainer_outline_line(&mut tail, item);
         }
     }
 
     if let Some(active) = active_explainer {
-        prompt.push_str(&format!(
+        tail.push_str(&format!(
             "- Currently open explainer: explainer_id={} slug={} title=\"{}\" kind={} version=v{}\n",
             active.id,
             active.slug,
@@ -345,9 +346,42 @@ pub fn build_system_prompt_with_profile(
         ));
     }
 
-    push_misconceptions(&mut prompt, &outline.active_misconceptions);
-    push_analogy_bridges(&mut prompt, &outline.recent_explainers);
+    push_misconceptions(&mut tail, &outline.active_misconceptions);
+    push_analogy_bridges(&mut tail, &outline.recent_explainers);
+    push_recent_forms(&mut tail, recent_forms);
 
+    tail
+}
+
+/// Recent Stage `@forms` used in this session so the tutor varies form instead of falling into a rut.
+fn push_recent_forms(prompt: &mut String, recent_forms: &[String]) {
+    let clean: Vec<&str> = recent_forms
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .take(6)
+        .collect();
+    if clean.is_empty() {
+        return;
+    }
+    prompt.push_str("\n[RECENT FORMS]\n");
+    prompt.push_str(&format!(
+        "recent: {} (vary form across boards unless asked)\n",
+        clean.join(", ")
+    ));
+}
+
+/// Build the combined static + Tier-2 prompt (retained for offline diagnostics/tests; live turns
+/// send Tier 0 in `system` and Tier 2 via [`build_tier2_context_tail`] on the current `user` turn).
+pub fn build_system_prompt_with_profile(
+    outline: &LibraryOutline,
+    active_explainer: Option<&ExplainerSummary>,
+    profile: Option<&LearnerProfile>,
+) -> String {
+    let tail = build_tier2_context_tail(outline, active_explainer, profile, &[]);
+    let mut prompt = String::with_capacity(DIDACTUM_STATIC_SYSTEM_PROMPT.len() + tail.len());
+    prompt.push_str(DIDACTUM_STATIC_SYSTEM_PROMPT);
+    prompt.push_str(&tail);
     prompt
 }
 
@@ -648,11 +682,30 @@ mod tests {
             &registry,
         );
 
-        assert_eq!(turn_quiet, prompt_a);
-        assert_eq!(turn_slideshow, prompt_a, "slideshow turn must not invalidate KV prefix cache");
-        assert_eq!(turn_hot, prompt_a, "hot-skill turn must not invalidate KV prefix cache");
+        assert_eq!(turn_quiet, DIDACTUM_STATIC_SYSTEM_PROMPT);
+        assert_eq!(
+            turn_slideshow, DIDACTUM_STATIC_SYSTEM_PROMPT,
+            "slideshow turn must not invalidate Tier-0 KV prefix cache"
+        );
+        assert_eq!(
+            turn_hot, DIDACTUM_STATIC_SYSTEM_PROMPT,
+            "hot-skill turn must not invalidate Tier-0 KV prefix cache"
+        );
+        assert!(!turn_quiet.contains("\n[LEARNER PROFILE]\n"), "mutable profile block belongs in Tier 2, not Tier 0 system");
+        assert!(!turn_quiet.contains("## Current Library Context"), "mutable library outline belongs in Tier 2, not Tier 0 system");
         assert!(!turn_slideshow.contains("[ACTIVE SKILL:"));
         assert!(!turn_hot.contains("[ACTIVE SKILL:"));
+
+        // Tier-2 ephemeral tail carries mutable profile, library, misconceptions, bridges, and recent forms.
+        let tail = build_tier2_context_tail(
+            &outline,
+            None,
+            Some(&profile_b),
+            &["shader.wave".to_string(), "audio.strudel".to_string()],
+        );
+        assert!(tail.contains("[LEARNER PROFILE]"));
+        assert!(tail.contains("nurse"));
+        assert!(tail.contains("[RECENT FORMS]\nrecent: shader.wave, audio.strudel"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -32,6 +32,63 @@ pub const STAGE_PULSE_MIN_INTERVAL_MS: u64 = 40;
 
 const ALLOWED_STAGE_PULSES: &[&str] = &["tick", "snap", "thud", "heavy", "sticky", "detent"];
 
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod haptics_native {
+    extern "C" {
+        pub fn didactum_haptics_available() -> i32;
+        pub fn didactum_haptic_perform(kind: i32) -> i32;
+    }
+}
+
+/// Maps a semantic pulse name onto the native macOS haptic kind enum:
+/// `0 = tick (Generic)`, `1 = snap (Alignment)`, `2 = thud (LevelChange)`.
+pub fn stage_pulse_haptic_code(kind: &str) -> Option<i32> {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "tick" | "detent" => Some(0),
+        "snap" | "sticky" => Some(1),
+        "thud" | "heavy" => Some(2),
+        _ => None,
+    }
+}
+
+/// Returns `true` when an Apple Force Touch actuator is detected on this Mac.
+pub fn haptics_available() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        #[allow(unsafe_code)]
+        // SAFETY: `didactum_haptics_available` takes no pointers and performs an IOKit query.
+        let avail = unsafe { haptics_native::didactum_haptics_available() };
+        avail == 1
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Fires a native macOS Force Touch haptic cue for a semantic Stage pulse kind.
+/// Enforces a 40 ms minimum cooldown inside the native shim and acts as a safe no-op
+/// when Force Touch hardware is absent.
+pub fn perform_stage_pulse_haptic(kind: &str) -> bool {
+    let Some(code) = stage_pulse_haptic_code(kind) else {
+        return false;
+    };
+    #[cfg(target_os = "macos")]
+    {
+        #[allow(unsafe_code)]
+        // SAFETY: `didactum_haptic_perform` takes only an i32 enum value and dispatches
+        // to AppKit's main queue when Force Touch hardware is present.
+        let rc = unsafe { haptics_native::didactum_haptic_perform(code) };
+        rc == 1
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = code;
+        false
+    }
+}
+
 /// Rate-limiter helper backed by a caller-supplied atomic timestamp (used by `allow_stage_pulse`
 /// and isolated unit tests).
 pub(crate) fn allow_stage_pulse_with(
@@ -74,15 +131,17 @@ pub fn allow_stage_pulse(kind: &str, now_ms: u64) -> Option<&'static str> {
     allow_stage_pulse_with(&LAST_STAGE_PULSE_MS, kind, now_ms)
 }
 
-/// Validates and rate-limits a semantic `stage_pulse` event from the Stage iframe.
+/// Validates and rate-limits a semantic `stage_pulse` event from the Stage iframe, and triggers
+/// the native macOS Force Touch haptic shim (rate-limited at 40 ms, safe no-op without Force Touch).
 /// Returns the canonical semantic pulse name when accepted so the caller can broadcast
-/// `didactum:stage-pulse` to frontend/host listeners (does not claim hardware Force Touch fire).
+/// `didactum:stage-pulse` to frontend/host listeners.
 pub fn handle_stage_pulse(kind: &str) -> Option<&'static str> {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64);
     let pulse = allow_stage_pulse(kind, now_ms)?;
-    tracing::debug!(pulse, "stage_pulse semantic cue accepted");
+    let performed = perform_stage_pulse_haptic(pulse);
+    tracing::debug!(pulse, performed, "stage_pulse semantic cue accepted");
     Some(pulse)
 }
 

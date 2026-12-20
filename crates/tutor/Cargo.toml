@@ -13,6 +13,7 @@ cc.workspace = true
 [dependencies]
 protocol.workspace = true
 stage.workspace = true
+truth.workspace = true
 omlx.workspace = true
 serde.workspace = true
 serde_json.workspace = true

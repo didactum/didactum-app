@@ -819,6 +819,8 @@ async fn external_turn_executes_multiple_didactum_tool_organize_library_calls_wi
     let (tx, mut rx) = mpsc::unbounded_channel();
     let captured_system = Arc::new(Mutex::new(String::new()));
     let sys_sink = Arc::clone(&captured_system);
+    let captured_user = Arc::new(Mutex::new(String::new()));
+    let user_sink = Arc::clone(&captured_user);
 
     let output = tutor::run_external_turn_with_callbacks(
         TurnRequest {
@@ -832,8 +834,9 @@ async fn external_turn_executes_multiple_didactum_tool_organize_library_calls_wi
         },
         &host,
         &tx,
-        move |system_prompt, _user_prompt, mut emit| async move {
+        move |system_prompt, user_prompt, mut emit| async move {
             *sys_sink.lock().unwrap() = system_prompt;
+            *user_sink.lock().unwrap() = user_prompt;
             for chunk in [
                 "Cleaned up your library! ",
                 "<didactum_",
@@ -851,13 +854,15 @@ async fn external_turn_executes_multiple_didactum_tool_organize_library_calls_wi
     .await
     .expect("external turn succeeds");
 
-    // 1. External system prompt carries concrete subject_id / topic_id / explainer_id values.
+    // 1. Tier-0 system prompt stays strictly static while Tier-2 user prompt carries live outline IDs.
     let sys = captured_system.lock().unwrap().clone();
-    assert!(sys.contains("subject_id=subj_phys"), "missing subject_id in outline:\n{sys}");
-    assert!(sys.contains("topic_id=top_waves"), "missing topic_id in outline:\n{sys}");
-    assert!(sys.contains("explainer_id=exp_keep"), "missing explainer_id in outline:\n{sys}");
-    assert!(sys.contains("explainer_id=exp_dup_1"), "missing duplicate explainer_id:\n{sys}");
+    let usr = captured_user.lock().unwrap().clone();
     assert!(sys.contains("<didactum_tool>"), "missing didactum_tool protocol note");
+    assert!(!sys.contains("subject_id=subj_phys"), "mutable library outline must not sit in Tier-0 system");
+    assert!(usr.contains("subject_id=subj_phys"), "missing subject_id in Tier-2 outline:\n{usr}");
+    assert!(usr.contains("topic_id=top_waves"), "missing topic_id in Tier-2 outline:\n{usr}");
+    assert!(usr.contains("explainer_id=exp_keep"), "missing explainer_id in Tier-2 outline:\n{usr}");
+    assert!(usr.contains("explainer_id=exp_dup_1"), "missing duplicate explainer_id:\n{usr}");
 
     // 2. Visible chat text has zero leaked JSON or XML tags.
     assert_eq!(output.content, "Cleaned up your library! Everything is tidy now.");
@@ -1264,7 +1269,9 @@ async fn a_long_lopsided_history_is_trimmed_to_budget_and_strictly_alternates() 
     assert!(sent.len() < 66_000, "history over budget: {}", sent.len());
     assert!(sent.len() > 40_000, "trimmed too hard: {}", sent.len());
     assert!(sent.contains("message-199 ") && !sent.contains("message-0 "));
-    assert!(sent.ends_with("Explain resonance"));
+    let last_user = turns.last().unwrap()["content"].as_str().unwrap();
+    assert!(last_user.contains("Explain resonance"), "current user turn must include user text");
+    assert!(last_user.contains("[LEARNER PROFILE]"), "current user turn carries Tier-2 ephemeral tail");
 
     // One reply bigger than the whole budget keeps its end, on a character boundary.
     let huge = ChatMessage {

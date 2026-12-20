@@ -273,7 +273,7 @@ fn norm_zip_name(name: &str) -> &str {
     name.trim_start_matches("./").trim_start_matches('/')
 }
 
-/// Parses a bounded Anki `.apkg` ZIP archive into flashcards using `tutor::zip` and `rusqlite`.
+/// Parses a bounded Anki `.apkg` ZIP archive into flashcards using `protocol::zip` and `rusqlite`.
 pub fn parse_apkg_deck(bytes: &[u8], fallback_title: &str) -> Result<ParsedDeck, DbError> {
     if bytes.is_empty() {
         return Err(DbError::InvalidInput("flashcard package is empty".to_string()));
@@ -284,7 +284,7 @@ pub fn parse_apkg_deck(bytes: &[u8], fallback_title: &str) -> Result<ParsedDeck,
             MAX_APKG_BYTES / (1024 * 1024)
         )));
     }
-    let entries = tutor::zip::list_entries(bytes)
+    let entries = protocol::zip::list_entries(bytes)
         .map_err(|e| DbError::InvalidInput(format!("invalid .apkg archive: {e}")))?;
 
     let db_entry = entries
@@ -307,7 +307,7 @@ pub fn parse_apkg_deck(bytes: &[u8], fallback_title: &str) -> Result<ParsedDeck,
         }));
     };
 
-    let db_bytes = tutor::zip::read_entry_bounded(
+    let db_bytes = protocol::zip::read_entry_bounded(
         bytes,
         db_entry,
         MAX_APKG_INFLATED_BYTES,
@@ -810,7 +810,7 @@ pub fn build_apkg_bytes(title: &str, cards: &[Flashcard]) -> Result<Vec<u8>, DbE
     }
 
     let db_bytes = std::fs::read(&tmp.0)?;
-    tutor::zip::write_zip(&[("collection.anki2", &db_bytes), ("media", b"{}")], true)
+    protocol::zip::write_zip(&[("collection.anki2", &db_bytes), ("media", b"{}")], true)
         .map_err(|e| DbError::InvalidInput(format!("failed to package .apkg: {e}")))
 }
 

@@ -155,6 +155,18 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         at: Option<String>,
     },
+    /// Validated, self-contained SVG vector asset (RaTeX math, Mermaid diagram, inline SVG, plot).
+    Svg {
+        id: String,
+        label: String,
+        svg: String,
+        width: f32,
+        height: f32,
+        #[serde(default)]
+        place: Place,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<String>,
+    },
     Mark {
         target: String,
         mark: String,
@@ -226,6 +238,7 @@ impl Op {
             Op::Put { id, .. }
             | Op::Link { id, .. }
             | Op::Text { id, .. }
+            | Op::Svg { id, .. }
             | Op::Handle { id, .. }
             | Op::Note { id, .. }
             | Op::Field { id, .. }
@@ -241,6 +254,7 @@ impl Op {
             Op::Put { .. }
             | Op::Link { .. }
             | Op::Text { .. }
+            | Op::Svg { .. }
             | Op::Mark { .. }
             | Op::Handle { .. }
             | Op::Bind { .. } => Scene,
@@ -265,6 +279,7 @@ impl Op {
                 Op::Put { at, .. }
                 | Op::Link { at, .. }
                 | Op::Text { at, .. }
+                | Op::Svg { at, .. }
                 | Op::Mark { at, .. }
                 | Op::Handle { at, .. }
                 | Op::Note { at, .. }
@@ -280,6 +295,7 @@ impl Op {
             Op::Put { at, .. }
             | Op::Link { at, .. }
             | Op::Text { at, .. }
+            | Op::Svg { at, .. }
             | Op::Mark { at, .. }
             | Op::Handle { at, .. }
             | Op::Note { at, .. }

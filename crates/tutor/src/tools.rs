@@ -249,9 +249,7 @@ pub struct SaveLearnerProfileRequest {
     pub use_case: Option<String>,
     pub level: Option<String>,
     pub answer_length: Option<String>,
-    pub sources: Option<String>,
     pub hates: Option<String>,
-    pub risk: Option<String>,
     pub language: Option<String>,
     #[serde(default)]
     pub exam_date: Option<String>,
@@ -267,9 +265,9 @@ impl SaveLearnerProfileRequest {
             use_case: self.use_case.unwrap_or(base.use_case),
             level: self.level.unwrap_or(base.level),
             answer_length: self.answer_length.unwrap_or(base.answer_length),
-            sources: self.sources.unwrap_or(base.sources),
+            sources: base.sources,
             hates: self.hates.unwrap_or(base.hates),
-            risk: self.risk.unwrap_or(base.risk),
+            risk: base.risk,
             language: self.language.unwrap_or(base.language),
         }
     }
@@ -578,7 +576,7 @@ pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
         builtin_playbooks.join(", ")
     );
     let mut defs = vec![
-        ToolDefinition::function(
+        ToolDefinition::function_ordered(
             TOOL_CREATE_EXPLAINER,
             "Create a new self-contained offline interactive HTML explainer, lesson, or cheatsheet in the Didactum library.",
             json!({
@@ -586,53 +584,65 @@ pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
                 "additionalProperties": false,
                 "required": ["title", "summary", "html"],
                 "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": "Clear, descriptive explainer title."
+                    },
+                    "summary": {
+                        "type": "string",
+                        "description": "Concise 1-2 sentence summary of what the learner will master."
+                    },
                     "difficulty": {
                         "type": "string",
                         "enum": ["introductory", "intermediate", "advanced"],
                         "description": "Pedagogical depth level."
-                    },
-                    "html": {
-                        "type": "string",
-                        "description": "Complete self-contained offline HTML document (no external CDNs, links, scripts, or iframes). May use inline <style>, <script>, <svg>, <canvas>, and <didactum-quiz>/<didactum-flashcards>/<didactum-stepper>/<didactum-plot>/<didactum-lab>/<didactum-deck>."
                     },
                     "kind": {
                         "type": "string",
                         "enum": ["lesson", "explainer", "cheatsheet", "quiz", "flashcards"],
                         "description": "Artifact kind; defaults to explainer."
                     },
-                    "slug": {
-                        "type": "string",
-                        "description": "Optional URL-safe lowercase slug; auto-generated from title if omitted."
-                    },
                     "subject": {
                         "type": "string",
                         "description": "Subject name from the existing Subject -> Topic library tree (or a new broad discipline)."
                     },
-                    "summary": {
+                    "topic": {
                         "type": "string",
-                        "description": "Concise 1-2 sentence summary of what the learner will master."
+                        "description": "Topic name nested under the subject."
                     },
                     "tags": {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "Up to 20 short topical tags."
                     },
-                    "title": {
+                    "slug": {
                         "type": "string",
-                        "description": "Clear, descriptive explainer title."
-                    },
-                    "topic": {
-                        "type": "string",
-                        "description": "Topic name nested under the subject."
+                        "description": "Optional URL-safe lowercase slug; auto-generated from title if omitted."
                     },
                     "version_note": {
                         "type": "string",
                         "description": "Short changelog note for version 1."
+                    },
+                    "html": {
+                        "type": "string",
+                        "description": "Complete self-contained offline HTML document (no external CDNs, links, scripts, or iframes). May use inline <style>, <script>, <svg>, <canvas>, and <didactum-quiz>/<didactum-flashcards>/<didactum-stepper>/<didactum-plot>/<didactum-lab>/<didactum-deck>."
                     }
                 }
             }),
+            &[
+                "title",
+                "summary",
+                "difficulty",
+                "kind",
+                "subject",
+                "topic",
+                "tags",
+                "slug",
+                "version_note",
+                "html",
+            ],
         ),
-        ToolDefinition::function(
+        ToolDefinition::function_ordered(
             TOOL_CREATE_FLASHCARDS,
             "Persist SM-2 spaced-repetition flashcards to the library, optionally compiling an interactive offline <didactum-flashcards> study deck.",
             json!({
@@ -640,6 +650,34 @@ pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
                 "additionalProperties": false,
                 "required": ["cards"],
                 "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": "Title for a standalone flashcard deck."
+                    },
+                    "subject": {
+                        "type": "string",
+                        "description": "Subject name for a new flashcard deck."
+                    },
+                    "topic": {
+                        "type": "string",
+                        "description": "Topic name for a new flashcard deck."
+                    },
+                    "tags": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                    },
+                    "slug": {
+                        "type": "string",
+                        "description": "Optional slug if creating a standalone flashcard deck."
+                    },
+                    "explainer_id": {
+                        "type": "string",
+                        "description": "Existing explainer ID to attach these flashcards to."
+                    },
+                    "create_deck_explainer": {
+                        "type": "boolean",
+                        "description": "When true (or when explainer_id is omitted), also compile an offline <didactum-flashcards> deck explainer."
+                    },
                     "cards": {
                         "type": "array",
                         "minItems": 1,
@@ -648,45 +686,27 @@ pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
                             "additionalProperties": false,
                             "required": ["front", "back"],
                             "properties": {
-                                "back": { "type": "string", "description": "Concise answer or explanation." },
                                 "front": { "type": "string", "description": "Active-recall prompt or question." },
+                                "back": { "type": "string", "description": "Concise answer or explanation." },
                                 "hint": { "type": "string", "description": "Optional subtle nudge before revealing the answer." }
                             }
                         },
                         "description": "List of SM-2 flashcards to create."
-                    },
-                    "create_deck_explainer": {
-                        "type": "boolean",
-                        "description": "When true (or when explainer_id is omitted), also compile an offline <didactum-flashcards> deck explainer."
-                    },
-                    "explainer_id": {
-                        "type": "string",
-                        "description": "Existing explainer ID to attach these flashcards to."
-                    },
-                    "slug": {
-                        "type": "string",
-                        "description": "Optional slug if creating a standalone flashcard deck."
-                    },
-                    "subject": {
-                        "type": "string",
-                        "description": "Subject name for a new flashcard deck."
-                    },
-                    "tags": {
-                        "type": "array",
-                        "items": { "type": "string" }
-                    },
-                    "title": {
-                        "type": "string",
-                        "description": "Title for a standalone flashcard deck."
-                    },
-                    "topic": {
-                        "type": "string",
-                        "description": "Topic name for a new flashcard deck."
                     }
                 }
             }),
+            &[
+                "title",
+                "subject",
+                "topic",
+                "tags",
+                "slug",
+                "explainer_id",
+                "create_deck_explainer",
+                "cards",
+            ],
         ),
-        ToolDefinition::function(
+        ToolDefinition::function_ordered(
             TOOL_CREATE_QUIZ,
             "Compile and save an interactive offline mastery quiz using <didactum-quiz> with explanations and concept tags.",
             json!({
@@ -694,9 +714,22 @@ pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
                 "additionalProperties": false,
                 "required": ["title", "questions"],
                 "properties": {
+                    "title": { "type": "string" },
+                    "summary": { "type": "string" },
                     "difficulty": {
                         "type": "string",
                         "enum": ["introductory", "intermediate", "advanced"]
+                    },
+                    "subject": { "type": "string" },
+                    "topic": { "type": "string" },
+                    "tags": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                    },
+                    "slug": { "type": "string" },
+                    "source_explainer_id": {
+                        "type": "string",
+                        "description": "Optional source explainer ID this quiz assesses."
                     },
                     "questions": {
                         "type": "array",
@@ -706,15 +739,19 @@ pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
                             "additionalProperties": false,
                             "required": ["prompt", "choices", "correct_index", "explanation"],
                             "properties": {
+                                "concept": {
+                                    "type": "string",
+                                    "description": "Short concept label tested by this question."
+                                },
+                                "prompt": {
+                                    "type": "string",
+                                    "description": "Question stem."
+                                },
                                 "choices": {
                                     "type": "array",
                                     "minItems": 2,
                                     "items": { "type": "string" },
                                     "description": "Multiple-choice options."
-                                },
-                                "concept": {
-                                    "type": "string",
-                                    "description": "Short concept label tested by this question."
                                 },
                                 "correct_index": {
                                     "type": "integer",
@@ -724,31 +761,25 @@ pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
                                 "explanation": {
                                     "type": "string",
                                     "description": "Clear explanation shown after answering."
-                                },
-                                "prompt": {
-                                    "type": "string",
-                                    "description": "Question stem."
                                 }
                             }
                         }
-                    },
-                    "slug": { "type": "string" },
-                    "source_explainer_id": {
-                        "type": "string",
-                        "description": "Optional source explainer ID this quiz assesses."
-                    },
-                    "subject": { "type": "string" },
-                    "summary": { "type": "string" },
-                    "tags": {
-                        "type": "array",
-                        "items": { "type": "string" }
-                    },
-                    "title": { "type": "string" },
-                    "topic": { "type": "string" }
+                    }
                 }
             }),
+            &[
+                "title",
+                "summary",
+                "difficulty",
+                "subject",
+                "topic",
+                "tags",
+                "slug",
+                "source_explainer_id",
+                "questions",
+            ],
         ),
-        ToolDefinition::function(
+        ToolDefinition::function_ordered(
             TOOL_CREATE_SLIDESHOW,
             "Compile structured slides into a verified, offline, 16:9 interactive <didactum-deck> slideshow (manual builds, speaker notes, overview grid, inline SVG diagrams, embedded quizzes) and save it to the library.",
             json!({
@@ -756,10 +787,17 @@ pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
                 "additionalProperties": false,
                 "required": ["title", "slides"],
                 "properties": {
+                    "title": { "type": "string" },
+                    "summary": { "type": "string" },
                     "difficulty": {
                         "type": "string",
                         "enum": ["introductory", "intermediate", "advanced"]
                     },
+                    "theme": { "type": "string", "enum": DECK_THEMES, "description": "Deck palette; omit to follow the learner's theme." },
+                    "subject": { "type": "string" },
+                    "topic": { "type": "string" },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "slug": { "type": "string" },
                     "slides": {
                         "type": "array",
                         "minItems": 1,
@@ -769,38 +807,42 @@ pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
                             "additionalProperties": false,
                             "required": ["title"],
                             "properties": {
-                                "bodyHtml": { "type": "string", "description": "Optional short HTML body: <p>, <ul>, <strong>, <span class=\"math\">. At most 3 short cues." },
-                                "builds": { "type": "array", "items": { "type": "string" }, "description": "Cues revealed one per advance, in order." },
-                                "eyebrow": { "type": "string", "description": "Optional small kicker above the title." },
                                 "id": { "type": "string", "description": "Stable kebab-case slide id, used to patch this slide later." },
                                 "layout": { "type": "string", "enum": SLIDE_LAYOUTS },
-                                "notes": { "type": "string", "description": "Speaker or study notes (N key)." },
+                                "eyebrow": { "type": "string", "description": "Optional small kicker above the title." },
+                                "title": { "type": "string", "description": "The slide's headline: up to 8 words." },
+                                "bodyHtml": { "type": "string", "description": "Optional short HTML body: <p>, <ul>, <strong>, <span class=\"math\">. At most 3 short cues." },
+                                "builds": { "type": "array", "items": { "type": "string" }, "description": "Cues revealed one per advance, in order." },
+                                "visualSvg": { "type": "string", "description": "Optional inline <svg viewBox=...> diagram: the slide's dominant visual." },
                                 "quiz": {
                                     "type": "object",
                                     "additionalProperties": false,
                                     "required": ["q", "options", "answer"],
                                     "properties": {
-                                        "answer": { "type": "integer", "minimum": 0, "description": "0-based index of the correct option." },
                                         "concept": { "type": "string" },
-                                        "explanation": { "type": "string" },
+                                        "q": { "type": "string" },
                                         "options": { "type": "array", "minItems": 2, "items": { "type": "string" } },
-                                        "q": { "type": "string" }
+                                        "answer": { "type": "integer", "minimum": 0, "description": "0-based index of the correct option." },
+                                        "explanation": { "type": "string" }
                                     }
                                 },
-                                "title": { "type": "string", "description": "The slide's headline: up to 8 words." },
-                                "visualSvg": { "type": "string", "description": "Optional inline <svg viewBox=...> diagram: the slide's dominant visual." }
+                                "notes": { "type": "string", "description": "Speaker or study notes (N key)." }
                             }
                         }
-                    },
-                    "slug": { "type": "string" },
-                    "subject": { "type": "string" },
-                    "summary": { "type": "string" },
-                    "tags": { "type": "array", "items": { "type": "string" } },
-                    "theme": { "type": "string", "enum": DECK_THEMES, "description": "Deck palette; omit to follow the learner's theme." },
-                    "title": { "type": "string" },
-                    "topic": { "type": "string" }
+                    }
                 }
             }),
+            &[
+                "title",
+                "summary",
+                "difficulty",
+                "theme",
+                "subject",
+                "topic",
+                "tags",
+                "slug",
+                "slides",
+            ],
         ),
         ToolDefinition::function(
             TOOL_GET_EXPLAINER,
@@ -983,7 +1025,7 @@ pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
                 }
             }),
         ),
-        ToolDefinition::function(
+        ToolDefinition::function_ordered(
             TOOL_PATCH_EXPLAINER,
             "Publish a new version of an existing explainer with updated offline HTML and optional metadata. For a slideshow, send slide_id + slide_html instead of html to replace just that slide.",
             json!({
@@ -991,37 +1033,48 @@ pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
                 "additionalProperties": false,
                 "required": ["explainer_id", "version_note"],
                 "properties": {
+                    "explainer_id": { "type": "string" },
+                    "version_note": {
+                        "type": "string",
+                        "description": "Short summary of what changed in this version."
+                    },
+                    "title": { "type": "string" },
+                    "summary": { "type": "string" },
                     "difficulty": {
                         "type": "string",
                         "enum": ["introductory", "intermediate", "advanced"]
                     },
-                    "explainer_id": { "type": "string" },
-                    "html": {
-                        "type": "string",
-                        "description": "Complete updated self-contained offline HTML document."
-                    },
-                    "slide_html": {
-                        "type": "string",
-                        "description": "One complete replacement <didactum-slide> element for slide_id."
+                    "tags": {
+                        "type": "array",
+                        "items": { "type": "string" }
                     },
                     "slide_id": {
                         "type": "string",
                         "description": "data-slide-id of the one slide to replace in a <didactum-deck>."
                     },
-                    "summary": { "type": "string" },
-                    "tags": {
-                        "type": "array",
-                        "items": { "type": "string" }
-                    },
-                    "title": { "type": "string" },
-                    "version_note": {
+                    "slide_html": {
                         "type": "string",
-                        "description": "Short summary of what changed in this version."
+                        "description": "One complete replacement <didactum-slide> element for slide_id."
+                    },
+                    "html": {
+                        "type": "string",
+                        "description": "Complete updated self-contained offline HTML document."
                     }
                 }
             }),
+            &[
+                "explainer_id",
+                "version_note",
+                "title",
+                "summary",
+                "difficulty",
+                "tags",
+                "slide_id",
+                "slide_html",
+                "html",
+            ],
         ),
-        ToolDefinition::function(
+        ToolDefinition::function_ordered(
             TOOL_SAVE_LEARNER_PROFILE,
             "Save the learner's profile (who they are, where they live, what they will use answers for, plus optional preferences and active syllabus exam_date) so every later answer is personal. Call once after the SETUP questions are answered, and again when the learner changes a setting or shares an exam target date.",
             json!({
@@ -1029,18 +1082,26 @@ pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
                 "additionalProperties": false,
                 "required": ["who", "location", "use_case"],
                 "properties": {
+                    "who": { "type": "string", "description": "Who the learner is, e.g. \"nursing student, 20, Dallas\"." },
+                    "location": { "type": "string", "description": "City and region where the learner lives." },
+                    "use_case": { "type": "string", "description": "What the learner will use the answers for." },
+                    "level": { "type": "string", "description": "e.g. beginner, intermediate, advanced." },
                     "answer_length": { "type": "string", "description": "Chat answer length, e.g. \"short, 5 lines max\"." },
-                    "exam_date": { "type": "string", "description": "Optional exam target date in YYYY-MM-DD format (or \"\" to clear) for the active syllabus." },
                     "hates": { "type": "string", "description": "What the learner dislikes in answers." },
                     "language": { "type": "string", "description": "Language to answer in." },
-                    "level": { "type": "string", "description": "e.g. beginner, intermediate, advanced." },
-                    "location": { "type": "string", "description": "City and region where the learner lives." },
-                    "risk": { "type": "string", "description": "Risk appetite, e.g. \"medium, balanced\"." },
-                    "sources": { "type": "string", "description": "Preferred sources, e.g. \"official sites first\"." },
-                    "use_case": { "type": "string", "description": "What the learner will use the answers for." },
-                    "who": { "type": "string", "description": "Who the learner is, e.g. \"nursing student, 20, Dallas\"." }
+                    "exam_date": { "type": "string", "description": "Optional exam target date in YYYY-MM-DD format (or \"\" to clear) for the active syllabus." }
                 }
             }),
+            &[
+                "who",
+                "location",
+                "use_case",
+                "level",
+                "answer_length",
+                "hates",
+                "language",
+                "exam_date",
+            ],
         ),
         ToolDefinition::function(
             TOOL_SEARCH_LIBRARY,
@@ -1998,9 +2059,7 @@ pub fn parse_save_learner_profile_args(args: &Value) -> Result<SaveLearnerProfil
         use_case,
         level: optional("level")?,
         answer_length: optional("answer_length")?,
-        sources: optional("sources")?,
         hates: optional("hates")?,
-        risk: optional("risk")?,
         language: optional("language")?,
         exam_date,
     })
@@ -3524,5 +3583,43 @@ mod tests {
                 assert!(context.chars().count() > 40, "{code}: the cloze kept no sentence around the gap: {card:?}");
             }
         }
+    }
+
+    #[test]
+    fn cognitive_parameter_order_puts_planning_fields_before_payloads_and_drops_dead_profile_fields() {
+        let defs = tutor_tool_definitions();
+        let raw = serde_json::to_string(&defs).unwrap();
+
+        for (tool_name, before, after) in [
+            (TOOL_CREATE_EXPLAINER, &["title", "summary", "difficulty"][..], "html"),
+            (TOOL_CREATE_FLASHCARDS, &["title", "subject"][..], "cards"),
+            (TOOL_CREATE_QUIZ, &["title", "summary", "difficulty"][..], "questions"),
+            (TOOL_CREATE_SLIDESHOW, &["title", "summary", "difficulty"][..], "slides"),
+        ] {
+            let def = defs.iter().find(|d| d.function.name == tool_name).unwrap();
+            let tool_json = serde_json::to_string(def).unwrap();
+            let after_pos = tool_json
+                .find(&format!("\"{after}\":{{"))
+                .unwrap_or_else(|| panic!("{tool_name}: missing {after}"));
+            for field in before {
+                let field_pos = tool_json
+                    .find(&format!("\"{field}\":{{"))
+                    .unwrap_or_else(|| panic!("{tool_name}: missing {field}"));
+                assert!(
+                    field_pos < after_pos,
+                    "{tool_name}: expected `{field}` before `{after}` in serialized schema"
+                );
+            }
+            assert!(raw.contains(tool_name));
+        }
+
+        // `save_learner_profile` drops dead `risk` and `sources` fields.
+        let prof = defs
+            .iter()
+            .find(|d| d.function.name == TOOL_SAVE_LEARNER_PROFILE)
+            .unwrap();
+        let props = prof.function.parameters["properties"].as_object().unwrap();
+        assert!(!props.contains_key("risk"), "dead `risk` field must be removed");
+        assert!(!props.contains_key("sources"), "dead `sources` field must be removed");
     }
 }

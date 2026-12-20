@@ -1,6 +1,7 @@
 //! The stage core: pure functions over text and data. No I/O, no async, no threads, no clock,
 //! so the same code runs in Didactum.app, in the standalone MCP server and as wasm in a view.
 pub mod api;
+pub mod argstream;
 pub mod audit;
 pub mod eyes;
 pub mod form;
@@ -14,6 +15,10 @@ pub mod session;
 pub mod tagstream;
 
 pub use api::{primer, EditMode, LookMode, StageHost, StageRequest, StageResponse, Stages, PRIMER, TOOLS_JSON};
+pub use argstream::{
+    ArgMeta, ArgStream, ArgStreamError, ArgStreamErrorKind, ArgStreamEvent, ArgStreamPool,
+    StreamEpoch,
+};
 pub use form::{Block, ExpressionForm, FormCard, RendererKind, Senses};
 pub use interaction::{format_stage_interaction, format_stage_interactions, StageInteraction};
 pub use ir::{AnchorSpan, Feel, Finding, Ir, KitTag, Layout, Op, Place, PulseKind, Rel, Severity, WireOp, IR_VERSION};

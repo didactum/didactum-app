@@ -1338,6 +1338,17 @@ button.tool-pill:hover {
   padding: 4px 10px 8px;
 }
 
+.app[data-stage-pulse] .workspace {
+  box-shadow: inset 0 0 0 2px var(--accent-soft);
+  transition: box-shadow var(--motion-fast) var(--ease);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app[data-stage-pulse] .workspace {
+    transition: none;
+  }
+}
+
 .focused .stage-head {
   min-height: 32px;
   gap: 8px;

@@ -1,0 +1,51 @@
+[package]
+name = "render"
+version.workspace = true
+edition = "2021"
+license = "MIT"
+description = "Pure-Rust multi-sensory rendering, layout, shader cross-compilation, and numeric eyes engine for Didactum Living Sheet v1"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[dependencies]
+# Core serialization & errors
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+
+# 1. Math & Chemical Equations (MIT code + SIL OFL 1.1 embedded KaTeX fonts)
+ratex-svg = { version = "0.1.16", features = ["embed-fonts", "mhchem"] }
+ratex-parser = { version = "0.1.16", features = ["mhchem"] }
+ratex-layout = { version = "0.1.16", features = ["mhchem"] }
+
+# 2. 2D Molecules & Reactions (MIT / Apache-2.0)
+chematic = { version = "1.3.10", features = ["smiles", "chem", "depict", "rxn"] }
+chematic-depict = "1.3.10"
+
+# 3. Music Notation (MIT / Apache-2.0 + SMuFL Bravura SIL OFL 1.1)
+acorde = { version = "3.3.1", features = ["abc"] }
+acorde-render-svg = "3.3.1"
+
+# 4. Diagrams, Layered DAG & Pinned Constraint Layout (MIT / Apache-2.0)
+merman = "0.13.1"
+petgraph = "0.8.3"
+rust-sugiyama = "0.4.0"
+kasuari = "0.4.13"
+
+# 5. Ink, Sketch & Shaped Typography (MIT / Apache-2.0)
+roughr = "0.14.0"
+perfect_freehand = "0.1.1"
+kurbo = "0.13.2"
+parley = "0.14.0"
+harfrust = "0.16.2"
+
+# 6. WGSL Shader Validation & Cross-Compile (MIT / Apache-2.0)
+naga = { version = "31.0.1", features = ["wgsl-in", "glsl-out", "msl-out"] }
+
+# 7. Deterministic Rasterizer & Numeric Eyes (MIT / Apache-2.0 / BSD-3-Clause)
+resvg = "0.51.0"
+roxmltree = "0.21"
+tiny-skia = "0.12.0"

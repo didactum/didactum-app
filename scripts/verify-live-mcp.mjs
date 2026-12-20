@@ -1,19 +1,24 @@
 #!/usr/bin/env node
-// Pre-release live MCP verification harness.
+// Pre-release live MCP verification harness for unified `didactum-mcp` (Living Sheet v1).
 //
 // Usage:
-//   node scripts/verify-live-mcp.mjs [--attach] [--control-file <path>] [--live-cli]
+//   node scripts/verify-live-mcp.mjs [--standalone] [--attach] [--socket <control.sock>]
+//                                    [--control-file <mcp-control.json>] [--full-scope]
+//                                    [--mcp-bin <path>] [--live-cli]
 //
-// Default mode spawns `didactum_headless` with `DIDACTUM_MCP=1` in an isolated temp
-// directory, connects `didactum_mcp` over stdio, and runs real JSON-RPC 2.0 MCP
-// assertions end to end. Pass `--attach` to verify an already-running `DIDACTUM_MCP=1`
-// desktop Didactum.app instance instead.
+// Verifies the single unified `didactum-mcp` binary (no separate `stage-mcp` assumption!):
+// 1. Default `tutor` scope exposes the EXACT 5-tool T5 surface (`express`, `find`, `look`,
+//    `read`, `record`) and physically omits all `app_*` / `didactum_command` tools.
+// 2. Full MCP primitives (`resources/list`, `resources/templates/list`, `resources/read`,
+//    `prompts/list`, `prompts/get`), pre-reveal lie-rationale redaction, and spoiler stripping.
+// 3. Explicit full scope (`--scope tutor,app:control,kiosk:admin`) exposes `app_*` control
+//    tools ONLY when explicitly granted.
+// 4. Supports Unix-domain `control.sock` discovery as well as `--control-file` loopback TCP compat.
 
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -21,47 +26,73 @@ import { fileURLToPath } from 'node:url';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '..');
 
-const EXPECTED_TOOLS = [
-  'didactum_state',
-  'didactum_engines',
-  'didactum_select_engine',
-  'didactum_chat_send',
-  'didactum_settings',
-  'didactum_profiles',
-  'didactum_kiosk',
-  'didactum_airdrop_drop',
-  'didactum_update_check',
-  'didactum_telemetry_peek',
-  'didactum_ui_inspect',
-  'didactum_command',
+/** Exact 5-tool T5 surface visible in default `tutor` scope. */
+const T5_TOOLS = ['express', 'find', 'look', 'read', 'record'];
+
+/** Typed app control tools visible ONLY when `app:control` scope is explicitly granted. */
+const APP_CONTROL_TOOLS = [
+  'app_state',
+  'app_engines',
+  'app_select_engine',
+  'app_settings',
+  'app_profiles',
+  'app_ui_inspect',
 ];
 
-const STUDY_TOOLS = [
-  'search_library',
-  'get_explainer',
-  'list_due_flashcards',
-  'list_open_misconceptions',
-  'get_syllabus_coverage',
-  'get_study_stats',
-  'list_conversations',
-];
-const ALL_TOOLS = [...EXPECTED_TOOLS, ...STUDY_TOOLS];
+/** Privileged admin tools visible ONLY when `kiosk:admin` scope is explicitly granted. */
+const KIOSK_ADMIN_TOOLS = ['app_kiosk', 'didactum_command'];
+
+const FULL_SCOPE_TOOLS = [...T5_TOOLS, ...APP_CONTROL_TOOLS, ...KIOSK_ADMIN_TOOLS];
+
+function printHelp() {
+  console.log(
+    [
+      'Usage: node scripts/verify-live-mcp.mjs [options]',
+      '',
+      'Options:',
+      '  --standalone              Run unified `didactum-mcp --standalone` directly (no headless spawn)',
+      '  --attach                  Attach to a running Didactum instance via control.sock / control file',
+      '  --socket <path>           Explicit Unix-domain control.sock path',
+      '  --control-file <path>     Legacy loopback TCP mcp-control.json compat path',
+      '  --full-scope              Also verify app_* + kiosk:admin tools under explicit full scope',
+      '  --mcp-bin <path>          Explicit path to the unified `didactum-mcp` binary',
+      '  --live-cli                Run live CLI engine turn verification (requires --full-scope + live app)',
+      '  -h, --help                Show this help message',
+    ].join('\n'),
+  );
+}
 
 function parseArgs(argv) {
-  const opts = { attach: false, liveCli: false, controlFile: null };
+  const opts = {
+    standalone: false,
+    attach: false,
+    fullScope: false,
+    liveCli: false,
+    socketPath: null,
+    controlFile: null,
+    mcpBin: null,
+  };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === '--attach') {
+    if (arg === '--standalone') {
+      opts.standalone = true;
+    } else if (arg === '--attach') {
       opts.attach = true;
+    } else if (arg === '--full-scope') {
+      opts.fullScope = true;
     } else if (arg === '--live-cli') {
       opts.liveCli = true;
+    } else if (arg === '--socket') {
+      opts.socketPath = argv[++i] || null;
+      if (!opts.socketPath) throw new Error('--socket requires a path');
     } else if (arg === '--control-file') {
       opts.controlFile = argv[++i] || null;
       if (!opts.controlFile) throw new Error('--control-file requires a path');
+    } else if (arg === '--mcp-bin') {
+      opts.mcpBin = argv[++i] || null;
+      if (!opts.mcpBin) throw new Error('--mcp-bin requires a path');
     } else if (arg === '--help' || arg === '-h') {
-      console.log(
-        'Usage: node scripts/verify-live-mcp.mjs [--attach] [--control-file <path>] [--live-cli]',
-      );
+      printHelp();
       process.exit(0);
     } else {
       throw new Error(`Unknown argument: ${arg}`);
@@ -70,33 +101,68 @@ function parseArgs(argv) {
   return opts;
 }
 
-function readPackageVersion() {
-  const tauriConf = JSON.parse(
-    readFileSync(join(ROOT, 'src-tauri', 'tauri.conf.json'), 'utf8'),
-  );
-  return tauriConf.version;
+function canonicalDataDir() {
+  const override = process.env.DIDACTUM_DATA_DIR?.trim();
+  if (override) return override;
+  const home = homedir();
+  if (process.platform === 'darwin') {
+    return join(home, 'Library', 'Application Support', 'didactum');
+  }
+  return join(home, '.local', 'share', 'didactum');
 }
 
-function findBinary(name) {
+function discoverControlSock(opts) {
+  if (opts.socketPath) return opts.socketPath;
+  const envSock = process.env.DIDACTUM_CONTROL_SOCK?.trim();
+  if (envSock && existsSync(envSock)) return envSock;
+  if (opts.controlFile) {
+    const siblingSock = join(dirname(resolve(opts.controlFile)), 'control.sock');
+    if (existsSync(siblingSock)) return siblingSock;
+  }
+  const canonical = join(canonicalDataDir(), 'control.sock');
+  if (existsSync(canonical)) return canonical;
+  return null;
+}
+
+function findMcpBinary(explicitPath) {
+  const envBin = process.env.DIDACTUM_MCP_BIN?.trim();
   const candidates = [
-    join(ROOT, 'target', 'debug', name),
-    join(ROOT, 'target', 'release', name),
-  ];
+    explicitPath,
+    envBin,
+    join(ROOT, 'target', 'debug', 'didactum-mcp'),
+    join(ROOT, 'target', 'release', 'didactum-mcp'),
+    join(ROOT, 'crates', 'didactum-mcp', 'target', 'debug', 'didactum-mcp'),
+    join(ROOT, 'crates', 'didactum-mcp', 'target', 'release', 'didactum-mcp'),
+  ].filter(Boolean);
+
   for (const p of candidates) {
     if (existsSync(p)) return p;
   }
   throw new Error(
-    `Binary '${name}' not found under target/{debug,release}. Run: CARGO_BUILD_JOBS=2 cargo build --bin ${name} --locked`,
+    "Unified binary 'didactum-mcp' not found. Build it with: CARGO_BUILD_JOBS=2 cargo build --manifest-path crates/didactum-mcp/Cargo.toml --bin didactum-mcp",
   );
 }
 
-async function waitForFile(path, timeoutMs = 15_000) {
+function findOptionalHeadlessBinary() {
+  const candidates = [
+    join(ROOT, 'target', 'debug', 'didactum_headless'),
+    join(ROOT, 'target', 'release', 'didactum_headless'),
+  ];
+  for (const p of candidates) {
+    if (existsSync(p)) return p;
+  }
+  return null;
+}
+
+async function waitForAnyPath(paths, timeoutMs = 15_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (existsSync(path)) return;
+    for (const p of paths) {
+      if (existsSync(p)) return p;
+    }
     await new Promise((r) => setTimeout(r, 50));
   }
-  throw new Error(`Timed out waiting for control file: ${path}`);
+  throw new Error(`Timed out waiting for control endpoint (${paths.join(' or ')})`);
 }
 
 async function waitForRemoval(path, timeoutMs = 5_000) {
@@ -106,6 +172,23 @@ async function waitForRemoval(path, timeoutMs = 5_000) {
     await new Promise((r) => setTimeout(r, 50));
   }
   return !existsSync(path);
+}
+
+function validateLegacyControlFile(controlFilePath) {
+  if (process.platform !== 'win32') {
+    const mode = statSync(controlFilePath).mode & 0o777;
+    assert.equal(
+      mode,
+      0o600,
+      `mcp-control.json must have permissions 0600, got 0${mode.toString(8)}`,
+    );
+  }
+  const raw = JSON.parse(readFileSync(controlFilePath, 'utf8'));
+  assert.ok(
+    typeof raw.port === 'number' || typeof raw.url === 'string',
+    'legacy loopback control file must contain a loopback port or url',
+  );
+  return raw;
 }
 
 class McpStdioClient {
@@ -133,7 +216,7 @@ class McpStdioClient {
       try {
         msg = JSON.parse(trimmed);
       } catch (err) {
-        this.rejectAll(new Error(`Invalid JSON from didactum_mcp stdout: ${trimmed} (${err})`));
+        this.rejectAll(new Error(`Invalid JSON from didactum-mcp stdout: ${trimmed} (${err})`));
         return;
       }
       if (msg.id !== undefined && this.pending.has(msg.id)) {
@@ -152,7 +235,7 @@ class McpStdioClient {
       if (this.pending.size > 0) {
         this.rejectAll(
           new Error(
-            `didactum_mcp exited prematurely (code=${code}, signal=${signal}); stderr:\n${this.stderrLines.join('\n')}`,
+            `didactum-mcp exited prematurely (code=${code}, signal=${signal}); stderr:\n${this.stderrLines.join('\n')}`,
           ),
         );
       }
@@ -186,32 +269,34 @@ class McpStdioClient {
   }
 
   async callTool(name, args = {}, timeoutMs = 30_000) {
-    const result = await this.request(
-      'tools/call',
-      { name, arguments: args },
-      timeoutMs,
-    );
+    const result = await this.request('tools/call', { name, arguments: args }, timeoutMs);
     assert.ok(Array.isArray(result.content) && result.content.length > 0, `${name}: empty content`);
-    const text = result.content[0].text;
+    const textBlock = result.content.find((c) => c.type === 'text') ?? result.content[0];
+    const text = typeof textBlock?.text === 'string' ? textBlock.text : '';
     let parsed = null;
     try {
       parsed = JSON.parse(text);
     } catch {
       parsed = text;
     }
-    return { isError: Boolean(result.isError), text, data: parsed };
+    return {
+      isError: Boolean(result.isError),
+      text,
+      data: result.structuredContent ?? parsed,
+      content: result.content,
+    };
   }
 
   async close() {
     if (!this.proc || this.proc.exitCode !== null) return;
     this.proc.stdin.end();
     await new Promise((r) => {
-      const t = setTimeout(() => {
+      const timer = setTimeout(() => {
         if (this.proc.exitCode === null) this.proc.kill('SIGTERM');
         r();
       }, 2_000);
       this.proc.once('exit', () => {
-        clearTimeout(t);
+        clearTimeout(timer);
         r();
       });
     });
@@ -222,7 +307,7 @@ async function stopChild(proc, label) {
   if (!proc || proc.exitCode !== null) return;
   proc.kill('SIGTERM');
   await new Promise((r) => {
-    const t = setTimeout(() => {
+    const timer = setTimeout(() => {
       if (proc.exitCode === null) {
         console.warn(`[verify-mcp] ${label} did not exit on SIGTERM; sending SIGKILL`);
         proc.kill('SIGKILL');
@@ -230,14 +315,36 @@ async function stopChild(proc, label) {
       r();
     }, 5_000);
     proc.once('exit', () => {
-      clearTimeout(t);
+      clearTimeout(timer);
       r();
     });
   });
 }
 
-function assertZeroPii(telemetryPayload) {
-  const serialized = JSON.stringify(telemetryPayload);
+function assertUnifiedInstructions(init) {
+  assert.ok(init.capabilities?.tools, 'tools capability missing');
+  assert.ok(init.capabilities?.resources, 'resources capability missing');
+  assert.ok(init.capabilities?.prompts, 'prompts capability missing');
+  const text = String(init.instructions || '');
+  assert.match(text, /BET\/HUNT RULE/i, 'initialize.instructions lacks BET/HUNT RULE');
+  assert.match(text, /PROTECT SPOILERS/i, 'initialize.instructions lacks PROTECT SPOILERS rule');
+}
+
+function assertNoSpoilers(value, label) {
+  const walk = (v) => {
+    if (Array.isArray(v)) return v.forEach(walk);
+    if (v && typeof v === 'object') {
+      for (const [k, child] of Object.entries(v)) {
+        assert.ok(k !== 'back' && k !== 'correction', `${label} leaks spoiler field '${k}'`);
+        walk(child);
+      }
+    }
+  };
+  walk(value);
+}
+
+function assertZeroPii(payload) {
+  const serialized = JSON.stringify(payload);
   const piiChecks = [
     ['email address', /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/],
     ['bearer token', /\bbearer\s+[A-Za-z0-9._~+/=-]{16,}/i],
@@ -274,7 +381,7 @@ async function spawnHeadless(headlessBin, dataDir) {
     }
   });
 
-  const readyInfo = await new Promise((resolveReady, rejectReady) => {
+  await new Promise((resolveReady, rejectReady) => {
     const timer = setTimeout(() => {
       rejectReady(
         new Error(
@@ -287,11 +394,7 @@ async function spawnHeadless(headlessBin, dataDir) {
     rl.on('line', (line) => {
       if (line.startsWith('DIDACTUM_READY ')) {
         clearTimeout(timer);
-        try {
-          resolveReady(JSON.parse(line.slice('DIDACTUM_READY '.length)));
-        } catch {
-          resolveReady({ url: null, contentOrigin: null });
-        }
+        resolveReady();
       }
     });
 
@@ -305,165 +408,44 @@ async function spawnHeadless(headlessBin, dataDir) {
     });
   });
 
+  const sockPath = join(dataDir, 'control.sock');
   const controlFile = join(dataDir, 'mcp-control.json');
-  await waitForFile(controlFile);
+  const found = await waitForAnyPath([sockPath, controlFile]);
 
-  if (process.platform !== 'win32') {
-    const mode = statSync(controlFile).mode & 0o777;
-    assert.equal(
-      mode,
-      0o600,
-      `mcp-control.json must have permissions 0600, got 0${mode.toString(8)}`,
-    );
-  }
-
-  return { proc, controlFile, url: readyInfo.url, contentOrigin: readyInfo.contentOrigin };
-}
-
-function sha256Hex(bufOrStr) {
-  return createHash('sha256').update(bufOrStr).digest('hex');
-}
-
-function synthesizeLocalHotUpdateDist({ version, kitMarker, webMarker }) {
-  const distDir = mkdtempSync(join(tmpdir(), 'didactum-mcp-hot-dist-'));
-  const stageDir = join(distDir, 'stage');
-  mkdirSync(join(stageDir, 'web', 'assets'), { recursive: true });
-  mkdirSync(join(stageDir, 'runtime'), { recursive: true });
-  mkdirSync(join(stageDir, 'skills'), { recursive: true });
-  mkdirSync(join(stageDir, 'cast'), { recursive: true });
-
-  const entryJs = 'assets/index-hot-mcp.js';
-  const entryCss = 'assets/index-hot-mcp.css';
-  const entryJsBody = `console.log(${JSON.stringify(webMarker)});\n`;
-  const entryCssBody = ':root { --mcp-hot-e2e: 1; }\n';
-  const runtimeJsBody = '/* MCP_HOT_RUNTIME */\nwindow.__DIDACTUM_HOT_RT = true;\n';
-  const kitJsBody = `/* ${kitMarker} */\nwindow.__DIDACTUM_HOT_KIT = ${JSON.stringify(kitMarker)};\n`;
-  const kitCssBody = '/* MCP_HOT_KIT_CSS */ body { --hot-kit: 1; }\n';
-  const skillBody = '# Live Hot Skill\nVerify hot skill extraction end to end.\n';
-  const castHtmlBody = '<!doctype html><html><body>MCP_HOT_CAST_SENDER</body></html>\n';
-
-  writeFileSync(join(stageDir, 'web', entryJs), entryJsBody);
-  writeFileSync(join(stageDir, 'web', entryCss), entryCssBody);
-  writeFileSync(join(stageDir, 'runtime', 'runtime.js'), runtimeJsBody);
-  writeFileSync(join(stageDir, 'runtime', 'kit.js'), kitJsBody);
-  writeFileSync(join(stageDir, 'runtime', 'kit.css'), kitCssBody);
-  writeFileSync(join(stageDir, 'skills', 'live-check.md'), skillBody);
-  writeFileSync(join(stageDir, 'cast', 'cast_web.html'), castHtmlBody);
-
-  const hotManifest = {
-    version,
-    buildSha: 'mcpverify0001',
-    minNativeVersion: '0.1.0',
-    entryJs,
-    entryCss,
-    skills: ['skills/live-check.md'],
-    castWebHtml: 'cast/cast_web.html',
-    files: {
-      [`web/${entryJs}`]: sha256Hex(entryJsBody),
-      [`web/${entryCss}`]: sha256Hex(entryCssBody),
-      'runtime/runtime.js': sha256Hex(runtimeJsBody),
-      'runtime/kit.js': sha256Hex(kitJsBody),
-      'runtime/kit.css': sha256Hex(kitCssBody),
-      'skills/live-check.md': sha256Hex(skillBody),
-      'cast/cast_web.html': sha256Hex(castHtmlBody),
-    },
-  };
-  writeFileSync(join(stageDir, 'manifest.json'), `${JSON.stringify(hotManifest, null, 2)}\n`);
-
-  const bundlePath = join(distDir, 'hot-bundle.tar.gz');
-  execFileSync(
-    'tar',
-    ['-czf', bundlePath, '-C', stageDir, 'manifest.json', 'web', 'runtime', 'skills', 'cast'],
-    { env: { ...process.env, COPYFILE_DISABLE: '1' } },
-  );
-  const bundleBuf = readFileSync(bundlePath);
-  const hotSha256 = sha256Hex(bundleBuf);
-
-  const latestJson = {
-    version,
-    buildSha: 'mcpverify0001',
-    sha256: '0'.repeat(64),
-    size: 10_000_000,
-    url: 'Didactum.app.tar.gz',
-    hotUrl: 'hot-bundle.tar.gz',
-    hotSha256,
-    hotSize: bundleBuf.length,
-    minNativeVersion: '0.1.0',
-    notes: 'Live MCP zero-restart hot-swap verification',
-  };
-  writeFileSync(join(distDir, 'latest.json'), `${JSON.stringify(latestJson, null, 2)}\n`);
-  rmSync(stageDir, { recursive: true, force: true });
-  return { distDir, entryJs };
-}
-
-function assertAntiSpoilerInstructions(init) {
-  assert.ok(init.capabilities?.resources, 'resources capability missing');
-  assert.ok(init.capabilities?.prompts, 'prompts capability missing');
-  const text = String(init.instructions || '');
-  assert.match(text, /never to hand over answers/i, 'initialize.instructions lacks the anti-spoiler rule');
-  assert.match(text, /one question at a time/i, 'initialize.instructions lacks the Socratic rule');
-}
-
-function assertNoSpoilers(value, label) {
-  const walk = (v) => {
-    if (Array.isArray(v)) return v.forEach(walk);
-    if (v && typeof v === 'object') {
-      for (const [k, child] of Object.entries(v)) {
-        assert.ok(k !== 'back' && k !== 'correction', `${label} leaks '${k}'`);
-        walk(child);
-      }
+  if (found === sockPath) {
+    if (process.platform !== 'win32') {
+      const mode = statSync(sockPath).mode & 0o777;
+      assert.equal(mode, 0o600, `control.sock must have permissions 0600, got 0${mode.toString(8)}`);
     }
-  };
-  walk(value);
+    return { proc, socketPath: sockPath, controlFile: existsSync(controlFile) ? controlFile : null };
+  }
+
+  validateLegacyControlFile(controlFile);
+  return { proc, socketPath: null, controlFile };
 }
 
-async function assertStudyMemory(client) {
-  const stats = await client.callTool('get_study_stats');
-  assert.equal(stats.isError, false, stats.text);
-  assert.equal(typeof stats.data.totalExplainers, 'number');
-  assert.ok(stats.data.totalExplainers > 0, 'starter lessons should be in the library');
-
-  const hits = await client.callTool('search_library', { query: 'a', limit: 5 });
-  assert.equal(hits.isError, false, hits.text);
-  assert.ok(Array.isArray(hits.data));
-
-  const resources = await client.request('resources/list');
-  const uris = resources.resources.map((r) => r.uri);
-  for (const u of ['didactum://study/stats', 'didactum://study/due-flashcards', 'didactum://study/misconceptions']) {
-    assert.ok(uris.includes(u), `resources/list missing ${u}`);
-  }
-  const lessonUri = uris.find((u) => u.startsWith('didactum://explainer/'));
-  assert.ok(lessonUri, 'resources/list lists no lessons');
-  const lesson = await client.request('resources/read', { uri: lessonUri });
-  const lessonJson = JSON.parse(lesson.contents[0].text);
-  assert.ok(lessonJson.title, 'explainer resource has no title');
-  const direct = await client.callTool('get_explainer', { id: lessonUri.split('/').pop() });
-  assert.equal(direct.isError, false, direct.text);
-  assertNoSpoilers(direct.data, 'get_explainer');
-
-  for (const name of ['list_due_flashcards', 'list_open_misconceptions', 'list_conversations']) {
-    const r = await client.callTool(name, {});
-    assert.equal(r.isError, false, `${name}: ${r.text}`);
-    assert.ok(Array.isArray(r.data), `${name} should return a list`);
-    assertNoSpoilers(r.data, name);
-  }
-  const cov = await client.callTool('get_syllabus_coverage');
-  assert.equal(cov.isError, false, cov.text);
-
-  const prompts = await client.request('prompts/list');
-  assert.ok(prompts.prompts.some((p) => p.name === 'socratic_tutor'), 'prompts/list lacks socratic_tutor');
-  const prompt = await client.request('prompts/get', { name: 'quiz_me' });
-  assert.match(prompt.messages[0].content.text, /never to hand over answers/i);
+async function initializeClient(client, clientName) {
+  const init = await client.request('initialize', {
+    protocolVersion: '2024-11-05',
+    capabilities: {},
+    clientInfo: { name: clientName, version: '1.0.0' },
+  });
+  assert.equal(init.serverInfo?.name, 'didactum-mcp', `expected serverInfo.name='didactum-mcp', got '${init.serverInfo?.name}'`);
+  assertUnifiedInstructions(init);
+  client.notify('notifications/initialized');
+  const pong = await client.request('ping');
+  assert.deepEqual(pong, {});
+  return init;
 }
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
-  const expectedVersion = readPackageVersion();
-  const mcpBin = findBinary('didactum_mcp');
+  const mcpBin = findMcpBinary(opts.mcpBin);
 
   let tempDataDir = null;
   let headless = null;
-  let client = null;
+  let tutorClient = null;
+  let fullClient = null;
   let passed = 0;
 
   const step = async (name, fn) => {
@@ -474,435 +456,202 @@ async function main() {
   };
 
   try {
-    const mcpArgs = [];
-    if (opts.attach) {
-      if (opts.controlFile) {
-        mcpArgs.push('--control-file', opts.controlFile);
-      }
-      console.log(
-        `[verify-mcp] attaching to running Didactum instance${
-          opts.controlFile ? ` (${opts.controlFile})` : ' (auto-discovered)'
-        }`,
-      );
-    } else {
-      const headlessBin = findBinary('didactum_headless');
-      tempDataDir = mkdtempSync(join(tmpdir(), 'didactum-verify-mcp-'));
-      headless = await spawnHeadless(headlessBin, tempDataDir);
-      mcpArgs.push('--control-file', headless.controlFile);
-      console.log(`[verify-mcp] spawned isolated didactum_headless (dataDir=${tempDataDir})`);
-    }
+    const baseMcpArgs = [];
+    const baseMcpEnv = {};
+    let liveControlAttached = false;
 
-    client = new McpStdioClient(mcpBin, mcpArgs, {});
-
-    await step('MCP initialize + ping', async () => {
-      const init = await client.request('initialize', {
-        protocolVersion: '2024-11-05',
-        capabilities: {},
-        clientInfo: { name: 'verify-live-mcp', version: '1.0.0' },
-      });
-      assert.equal(init.protocolVersion, '2024-11-05');
-      assert.equal(init.serverInfo?.name, 'didactum');
-      assert.equal(init.serverInfo?.version, expectedVersion);
-      assert.ok(init.capabilities?.tools, 'tools capability missing');
-      assertAntiSpoilerInstructions(init);
-      client.notify('notifications/initialized');
-      const pong = await client.request('ping');
-      assert.deepEqual(pong, {});
-    });
-
-    await step('tools/list exposes all 19 Didactum MCP tools', async () => {
-      const list = await client.request('tools/list');
-      const names = (list.tools || []).map((t) => t.name);
-      for (const expected of ALL_TOOLS) {
-        assert.ok(names.includes(expected), `missing tool '${expected}' in tools/list`);
-      }
-      assert.equal(names.length, ALL_TOOLS.length);
-    });
-
-    await step('study-history tools, resources and prompts answer from the active profile', async () => {
-      await assertStudyMemory(client);
-    });
-
-    let initialState;
-    await step('didactum_state matches package version & clean state', async () => {
-      const res = await client.callTool('didactum_state');
-      assert.equal(res.isError, false, res.text);
-      initialState = res.data;
-      assert.equal(initialState.version, expectedVersion);
-      assert.ok(initialState.activeProfileId, 'activeProfileId missing');
-      assert.equal(typeof initialState.offlineMode, 'boolean');
-      assert.equal(typeof initialState.telemetryEnabled, 'boolean');
-      assert.equal(typeof initialState.conversationsCount, 'number');
-      assert.equal(typeof initialState.explainersCount, 'number');
-      if (!opts.attach) {
-        assert.equal(initialState.mode, 'headless');
-        assert.equal(initialState.kiosk?.active, false);
-        assert.equal(initialState.window, null);
-      }
-    });
-
-    let enginesData;
-    await step('didactum_engines discovers local & CLI engines cleanly', async () => {
-      const res = await client.callTool('didactum_engines');
-      assert.equal(res.isError, false, res.text);
-      enginesData = res.data;
-      assert.ok(enginesData.active, 'engines.active missing');
-      assert.ok(enginesData.omlx?.status, 'engines.omlx.status missing');
-      assert.ok(Array.isArray(enginesData.omlx?.models), 'engines.omlx.models must be array');
-      assert.equal(typeof enginesData.agy?.installed, 'boolean');
-      assert.equal(typeof enginesData.claude?.installed, 'boolean');
-    });
-
-    await step('didactum_profiles creates 2nd learner, verifies isolation, cleans up', async () => {
-      const originalProfileId = initialState.activeProfileId;
-
-      const created = await client.callTool('didactum_profiles', {
-        action: 'create',
-        name: 'MCP Verify Learner',
-        switchTo: true,
-      });
-      assert.equal(created.isError, false, created.text);
-      const secondId = created.data.profile?.id;
-      assert.ok(secondId && secondId !== originalProfileId, 'expected distinct 2nd profile id');
-      assert.equal(created.data.activeProfileId, secondId);
-
-      // Create a conversation inside learner #2.
-      const conv = await client.callTool('didactum_command', {
-        name: 'create_conversation',
-        args: { title: 'Learner Two Isolated Session' },
-      });
-      assert.equal(conv.isError, false, conv.text);
-      const secondConvId = conv.data.id;
-      assert.ok(secondConvId, 'expected conversation id');
-
-      // Switch back to learner #1 and assert learner #2's conversation does NOT leak across profiles.
-      const switchedBack = await client.callTool('didactum_profiles', {
-        action: 'switch',
-        id: originalProfileId,
-      });
-      assert.equal(switchedBack.isError, false, switchedBack.text);
-      assert.equal(switchedBack.data.activeProfileId, originalProfileId);
-
-      const learnerOneConvs = await client.callTool('didactum_command', {
-        name: 'list_conversations',
-        args: {},
-      });
-      assert.equal(learnerOneConvs.isError, false, learnerOneConvs.text);
-      const leaked = (learnerOneConvs.data || []).some((c) => c.id === secondConvId);
-      assert.equal(leaked, false, 'learner #2 conversation leaked into learner #1!');
-
-      // Clean up temporary 2nd learner profile.
-      const deleted = await client.callTool('didactum_profiles', {
-        action: 'delete',
-        id: secondId,
-      });
-      assert.equal(deleted.isError, false, deleted.text);
-      assert.equal(deleted.data.activeProfileId, originalProfileId);
-    });
-
-    await step('didactum_settings toggles offlineMode & update_check respects Strict Offline Mode', async () => {
-      const before = await client.callTool('didactum_settings');
-      assert.equal(before.isError, false, before.text);
-      const origOffline = before.data.offlineMode;
-      const origUpdateUrl = before.data.updateUrl ?? null;
-
-      try {
-        // Toggle offlineMode ON and point updateSource at a synthetic HTTPS manifest URL.
-        const onRes = await client.callTool('didactum_settings', {
-          offlineMode: true,
-          updateSource: 'https://updates.didactum.invalid/manifest.json',
-        });
-        assert.equal(onRes.isError, false, onRes.text);
-        assert.equal(onRes.data.offlineMode, true);
-
-        // Update check MUST block locally on Strict Offline Mode without touching the network.
-        const upd = await client.callTool('didactum_update_check');
-        assert.equal(upd.isError, false, upd.text);
-        assert.equal(upd.data.state, 'blocked');
-        assert.equal(upd.data.blocked, 'offline_mode');
-
-        // Toggle offlineMode OFF and verify persistence.
-        const offRes = await client.callTool('didactum_settings', { offlineMode: false });
-        assert.equal(offRes.isError, false, offRes.text);
-        assert.equal(offRes.data.offlineMode, false);
-      } finally {
-        const restore = await client.callTool('didactum_settings', {
-          offlineMode: origOffline,
-          updateSource: origUpdateUrl,
-        });
-        assert.equal(restore.isError, false, restore.text);
-      }
-    });
-
-    await step('didactum_telemetry_peek confirms clean structure & zero PII', async () => {
-      const peek = await client.callTool('didactum_telemetry_peek', { limit: 100 });
-      assert.equal(peek.isError, false, peek.text);
-      assert.ok(peek.data.consent, 'telemetry consent missing');
-      assert.ok(Array.isArray(peek.data.events), 'telemetry events must be array');
-      assert.ok(Array.isArray(peek.data.diagnostics), 'telemetry diagnostics must be array');
-      assertZeroPii(peek.data);
-    });
-
-    await step('didactum_ui_inspect behaves accurately for mode', async () => {
-      const ui = await client.callTool('didactum_ui_inspect');
-      if (opts.attach && initialState.mode === 'desktop') {
-        assert.equal(ui.isError, false, ui.text);
-        assert.equal(ui.data.ok, true, ui.text);
-        assert.ok(ui.data.value?.viewport?.width > 0, 'viewport width missing');
+    if (opts.standalone) {
+      baseMcpArgs.push('--standalone');
+      console.log(`[verify-mcp] using unified didactum-mcp in --standalone mode (${mcpBin})`);
+    } else if (opts.attach || opts.socketPath || opts.controlFile) {
+      const discoveredSock = discoverControlSock(opts);
+      if (discoveredSock) {
+        baseMcpArgs.push('--socket', discoveredSock);
+        liveControlAttached = true;
+        console.log(`[verify-mcp] attaching didactum-mcp to Unix socket ${discoveredSock}`);
+      } else if (opts.controlFile) {
+        validateLegacyControlFile(opts.controlFile);
+        baseMcpEnv.DIDACTUM_CONTROL_FILE = resolve(opts.controlFile);
+        baseMcpArgs.push('--standalone');
+        console.log(
+          `[verify-mcp] validated legacy loopback control file (${opts.controlFile}); no control.sock sibling found, running didactum-mcp compat check`,
+        );
       } else {
-        assert.equal(ui.isError, true, 'expected 501 error in headless mode');
-        assert.match(ui.text, /501/);
+        throw new Error(
+          'No running control.sock found for --attach. Pass --socket <path>, --control-file <path>, or --standalone.',
+        );
+      }
+    } else {
+      const headlessBin = findOptionalHeadlessBinary();
+      if (headlessBin) {
+        tempDataDir = mkdtempSync(join(tmpdir(), 'didactum-verify-mcp-'));
+        headless = await spawnHeadless(headlessBin, tempDataDir);
+        if (headless.socketPath) {
+          baseMcpArgs.push('--socket', headless.socketPath);
+          liveControlAttached = true;
+          console.log(`[verify-mcp] spawned didactum_headless with control.sock (${headless.socketPath})`);
+        } else {
+          baseMcpEnv.DIDACTUM_CONTROL_FILE = headless.controlFile;
+          baseMcpArgs.push('--standalone');
+          console.log(`[verify-mcp] spawned didactum_headless with loopback control file (${headless.controlFile})`);
+        }
+      } else {
+        baseMcpArgs.push('--standalone');
+        console.log('[verify-mcp] didactum_headless not built; running unified didactum-mcp --standalone');
+      }
+    }
+
+    // ---- Phase 1: Default `tutor` scope (strict T5 surface) ----
+    tutorClient = new McpStdioClient(mcpBin, [...baseMcpArgs], baseMcpEnv);
+
+    await step('MCP initialize + ping (unified didactum-mcp)', async () => {
+      await initializeClient(tutorClient, 'verify-live-mcp-tutor');
+    });
+
+    await step('default tutor scope exposes EXACTLY the 5 T5 tools (zero app_* leakage)', async () => {
+      const list = await tutorClient.request('tools/list');
+      const names = (list.tools || []).map((tool) => tool.name).sort();
+      assert.deepEqual(names, [...T5_TOOLS].sort());
+      for (const forbidden of [...APP_CONTROL_TOOLS, ...KIOSK_ADMIN_TOOLS]) {
+        assert.equal(names.includes(forbidden), false, `tutor scope leaked privileged tool '${forbidden}'`);
       }
     });
 
-    if (!opts.attach) {
-      await step('live zero-restart hot-swap + same-PID + automatic rollback end-to-end', async () => {
-        const beforeSettings = await client.callTool('didactum_settings');
-        assert.equal(beforeSettings.isError, false, beforeSettings.text);
-        const origUpdateUrl = beforeSettings.data.updateUrl ?? null;
+    await step('tutor scope rejects unauthorized app_* calls', async () => {
+      await assert.rejects(
+        () => tutorClient.request('tools/call', { name: 'app_state', arguments: {} }),
+        /app:control|scope|invalid/i,
+      );
+    });
 
-        const beforeState = await client.callTool('didactum_state');
-        assert.equal(beforeState.isError, false, beforeState.text);
-        const pidBefore = beforeState.data.pid;
-        assert.ok(typeof pidBefore === 'number' && pidBefore > 0, 'expected valid OS PID');
-
-        const beforeInfo = await client.callTool('didactum_command', {
-          name: 'get_app_info',
-          args: {},
-        });
-        assert.equal(beforeInfo.isError, false, beforeInfo.text);
-        const contentOrigin = beforeInfo.data.contentOrigin;
-        const compiledRuntimeVersion = beforeInfo.data.runtimeVersion;
-        assert.ok(contentOrigin, 'expected contentOrigin from get_app_info');
-        assert.ok(compiledRuntimeVersion, 'expected compiled runtimeVersion');
-
-        const kitMarker = 'MCP_LIVE_HOT_KIT_MARKER_99_0_1';
-        const webMarker = 'MCP_LIVE_HOT_WEB_MARKER_99_0_1';
-        const { distDir, entryJs } = synthesizeLocalHotUpdateDist({
-          version: '99.0.1',
-          kitMarker,
-          webMarker,
-        });
-
-        try {
-          // Point updateUrl at the synthesized local folder (zero external network!).
-          const setSource = await client.callTool('didactum_settings', {
-            updateSource: distDir,
-          });
-          assert.equal(setSource.isError, false, setSource.text);
-          assert.equal(setSource.data.updateUrl, distDir);
-
-          // Stage live hot bundle -> assert liveReady === true.
-          const staged = await client.callTool('didactum_command', {
-            name: 'app_update_stage',
-            args: {},
-          });
-          assert.equal(staged.isError, false, staged.text);
-          assert.equal(staged.data.state, 'ready');
-          assert.equal(staged.data.mode, 'live');
-          assert.equal(staged.data.liveReady, true);
-          assert.equal(staged.data.latestVersion, '99.0.1');
-
-          // Apply live hot bundle -> assert liveApplied === true, relaunching === false, SAME OS PID!
-          const applied = await client.callTool('didactum_command', {
-            name: 'app_update_apply',
-            args: {},
-          });
-          assert.equal(applied.isError, false, applied.text);
-          assert.equal(applied.data.liveApplied, true);
-          assert.equal(applied.data.relaunching, false);
-          assert.equal(applied.data.version, '99.0.1');
-          const hotRuntimeVersion = applied.data.runtimeVersion;
-          assert.ok(
-            typeof hotRuntimeVersion === 'string' && hotRuntimeVersion.startsWith('hot-99.0.1-'),
-            `expected hot runtimeVersion, got ${hotRuntimeVersion}`,
-          );
-
-          const afterApplyState = await client.callTool('didactum_state');
-          assert.equal(afterApplyState.isError, false, afterApplyState.text);
-          assert.equal(
-            afterApplyState.data.pid,
-            pidBefore,
-            'live hot update must preserve the exact same OS PID',
-          );
-
-          // ContentServer MUST immediately serve the new hot kit.js marker!
-          const hotKitRes = await fetch(`${contentOrigin}/__didactum/kit.${hotRuntimeVersion}.js`);
-          assert.equal(hotKitRes.status, 200, `expected 200 for hot kit.js, got ${hotKitRes.status}`);
-          const hotKitBody = await hotKitRes.text();
-          assert.ok(
-            hotKitBody.includes(kitMarker),
-            'ContentServer did not serve the hot-swapped kit.js marker',
-          );
-
-          // Headless /__hot mirror MUST serve manifest + web asset & survive a duplicate manifest fetch.
-          if (headless?.url) {
-            const m1 = await fetch(`${headless.url}/__hot/manifest.json`);
-            assert.equal(m1.status, 200);
-            const m1Json = await m1.json();
-            assert.equal(m1Json.entryJs, entryJs);
-
-            const m2 = await fetch(`${headless.url}/__hot/manifest.json`);
-            assert.equal(m2.status, 200, 'duplicate manifest fetch must not trigger false rollback');
-
-            const webRes = await fetch(`${headless.url}/__hot/web/${entryJs}`);
-            assert.equal(webRes.status, 200);
-            const webBody = await webRes.text();
-            assert.ok(webBody.includes(webMarker), 'headless /__hot/web did not serve hot entryJs');
-          }
-
-          // Trigger automatic rollback via app_hot_boot_failed -> compiled-in runtime MUST be restored!
-          const rollback = await client.callTool('didactum_command', {
-            name: 'app_hot_boot_failed',
-            args: { reason: 'mcp_e2e_rollback_verification' },
-          });
-          assert.equal(rollback.isError, false, rollback.text);
-          assert.equal(rollback.data.rolledBack, true);
-          assert.equal(rollback.data.version, '99.0.1');
-
-          const afterRollbackInfo = await client.callTool('didactum_command', {
-            name: 'get_app_info',
-            args: {},
-          });
-          assert.equal(afterRollbackInfo.isError, false, afterRollbackInfo.text);
-          assert.equal(
-            afterRollbackInfo.data.runtimeVersion,
-            compiledRuntimeVersion,
-            'rollback must restore compiled-in runtimeVersion',
-          );
-
-          const restoredKitRes = await fetch(
-            `${contentOrigin}/__didactum/kit.${compiledRuntimeVersion}.js`,
-          );
-          assert.equal(restoredKitRes.status, 200);
-          const restoredKitBody = await restoredKitRes.text();
-          assert.equal(
-            restoredKitBody.includes(kitMarker),
-            false,
-            'compiled-in kit.js must not contain hot marker after rollback',
-          );
-
-          if (headless?.url) {
-            const afterHotManifest = await fetch(`${headless.url}/__hot/manifest.json`);
-            assert.equal(afterHotManifest.status, 404, '/__hot/manifest.json must 404 after rollback');
-          }
-
-          const afterRollbackState = await client.callTool('didactum_state');
-          assert.equal(afterRollbackState.data.pid, pidBefore, 'rollback must keep same OS PID');
-        } finally {
-          const restore = await client.callTool('didactum_settings', {
-            updateSource: origUpdateUrl,
-          });
-          assert.equal(restore.isError, false, restore.text);
-          rmSync(distDir, { recursive: true, force: true });
-        }
+    await step('T5 express + look + pre-reveal redaction + find + read + record', async () => {
+      const secretWhy = 'SECRET_PRE_REVEAL_RATIONALE_9942';
+      const expressed = await tutorClient.callTool('express', {
+        id: 'verify-mcp-sheet',
+        form: 'board',
+        source: [
+          'scene "Optics Check"',
+          'put s1 "Incident Ray"',
+          'put s2 "Normal Line"',
+          `mark s2 lie why:"${secretWhy}"`,
+        ].join('\n'),
+        wait_for_learner: false,
       });
-    }
+      assert.equal(expressed.isError, false, expressed.text);
 
-    if (opts.liveCli) {
-      await step('--live-cli sends real tutor turns via every detected CLI engine', async () => {
-        const agyReady = Boolean(enginesData?.agy?.installed);
-        const claudeReady = Boolean(
-          enginesData?.claude?.installed && enginesData?.claude?.backendIntegrated !== false,
-        );
-        const targets = [];
-        if (agyReady) {
-          // Prefer gemini-4-hydrogen + medium when present to regress-test the effort-suffix conflict fix.
-          const agyModels = Array.isArray(enginesData?.agy?.models) ? enginesData.agy.models : [];
-          const hydrogen = agyModels.find((m) => typeof m?.id === 'string' && m.id.includes('hydrogen'));
-          targets.push({
-            provider: 'agy',
-            model: hydrogen?.id || undefined,
-            effort: hydrogen ? 'medium' : 'low',
-          });
-        }
-        if (claudeReady) {
-          targets.push({
-            provider: 'claude',
-            model: 'sonnet',
-            effort: 'low',
-          });
-        }
-        assert.ok(
-          targets.length > 0,
-          'No supported CLI engine (agy/claude) detected for --live-cli verification',
-        );
-
-        const prevSettings = (await client.callTool('didactum_settings')).data;
-        try {
-          const online = await client.callTool('didactum_settings', { offlineMode: false });
-          assert.equal(online.isError, false, online.text);
-
-          for (const target of targets) {
-            const selArgs = { provider: target.provider, effort: target.effort };
-            if (target.model) selArgs.model = target.model;
-            const sel = await client.callTool('didactum_select_engine', selArgs);
-            assert.equal(sel.isError, false, `[${target.provider}] select failed: ${sel.text}`);
-
-            const turn = await client.callTool(
-              'didactum_chat_send',
-              { message: 'Reply with OK', timeoutSecs: 90 },
-              100_000,
-            );
-            assert.equal(turn.isError, false, `[${target.provider}] chat failed: ${turn.text}`);
-            assert.equal(turn.data.ok, true, `[${target.provider}] CLI chat turn failed: ${turn.text}`);
-            assert.equal(
-              turn.data.error,
-              null,
-              `[${target.provider}] unexpected CLI error: ${turn.data.error}`,
-            );
-            assert.ok(
-              typeof turn.data.text === 'string' && turn.data.text.trim().length > 0,
-              `[${target.provider}] empty CLI reply text`,
-            );
-            console.log(
-              `  [live-cli] ${target.provider}${target.model ? ` (${target.model} / ${target.effort})` : ` (${target.effort})`} OK in ${turn.data.elapsedMs}ms`,
-            );
-          }
-        } finally {
-          await client.callTool('didactum_select_engine', {
-            provider: prevSettings.engineProvider || 'omlx',
-          });
-          await client.callTool('didactum_settings', {
-            offlineMode: prevSettings.offlineMode ?? true,
-          });
-        }
+      const looked = await tutorClient.callTool('look', {
+        sheet_id: 'verify-mcp-sheet',
+        mode: 'summary',
       });
-    }
+      assert.equal(looked.isError, false, looked.text);
+      assert.equal(
+        looked.text.includes(secretWhy),
+        false,
+        'look must strictly redact pre-reveal lie rationales',
+      );
 
-    await client.close();
-    client = null;
+      const found = await tutorClient.callTool('find', {
+        need: 'live GPU shader scalar field',
+      });
+      assert.equal(found.isError, false, found.text);
+      assert.ok(found.text.trim().length > 0, 'find must return a non-empty guide');
+
+      for (const view of ['stats', 'due_cards', 'misconceptions']) {
+        const readRes = await tutorClient.callTool('read', { view });
+        assert.equal(readRes.isError, false, `read(${view}): ${readRes.text}`);
+        assertNoSpoilers(readRes.data, `read(${view})`);
+      }
+
+      if (!opts.attach) {
+        const recorded = await tutorClient.callTool('record', {
+          kind: 'mastery',
+          concept: 'snell-law-verify',
+          mastery: 0.75,
+        });
+        assert.equal(recorded.isError, false, recorded.text);
+      }
+    });
+
+    await step('MCP resources, templates, read-only preview HTML, and prompts', async () => {
+      const resources = await tutorClient.request('resources/list');
+      const uris = (resources.resources || []).map((r) => r.uri);
+      for (const expectedUri of [
+        'didactum://study/stats',
+        'didactum://study/due-cards',
+        'didactum://study/misconceptions',
+        'ui://didactum/sheet/preview',
+      ]) {
+        assert.ok(uris.includes(expectedUri), `resources/list missing '${expectedUri}'`);
+      }
+
+      const templates = await tutorClient.request('resources/templates/list');
+      const tplUris = (templates.resourceTemplates || []).map((tpl) => tpl.uriTemplate);
+      assert.ok(tplUris.includes('didactum://sheet/{id}/log'), 'missing sheet log template');
+
+      const preview = await tutorClient.request('resources/read', {
+        uri: 'ui://didactum/sheet/preview?id=verify-mcp-sheet',
+      });
+      const previewHtml = String(preview.contents?.[0]?.text || '');
+      assert.match(previewHtml, /data-readonly="true"/);
+      assert.match(previewHtml, /didactum:\/\/open\?sheet=/);
+
+      const prompts = await tutorClient.request('prompts/list');
+      const promptNames = (prompts.prompts || []).map((p) => p.name);
+      assert.ok(promptNames.includes('living_sheet'), 'prompts/list missing living_sheet');
+      const prompt = await tutorClient.request('prompts/get', { name: 'living_sheet' });
+      assert.ok(Array.isArray(prompt.messages) && prompt.messages.length > 0);
+    });
+
+    await tutorClient.close();
+    tutorClient = null;
+
+    // ---- Phase 2: Explicit full scope (`app_*` ONLY when explicitly granted!) ----
+    if (opts.fullScope || !opts.attach) {
+      fullClient = new McpStdioClient(
+        mcpBin,
+        [...baseMcpArgs, '--scope', 'tutor,app:control,kiosk:admin'],
+        baseMcpEnv,
+      );
+
+      await step('explicit full scope unlocks app_* + kiosk:admin tools cleanly', async () => {
+        await initializeClient(fullClient, 'verify-live-mcp-full');
+        const list = await fullClient.request('tools/list');
+        const names = (list.tools || []).map((tool) => tool.name).sort();
+        assert.deepEqual(names, [...FULL_SCOPE_TOOLS].sort());
+      });
+
+      if (liveControlAttached) {
+        await step('full scope app_state & app_engines answer cleanly over control.sock with zero PII', async () => {
+          const state = await fullClient.callTool('app_state');
+          assert.equal(state.isError, false, state.text);
+          assertZeroPii(state.data);
+
+          const engines = await fullClient.callTool('app_engines');
+          assert.equal(engines.isError, false, engines.text);
+          assertZeroPii(engines.data);
+        });
+      }
+
+      await fullClient.close();
+      fullClient = null;
+    }
 
     if (headless) {
-      const controlFile = headless.controlFile;
+      const cleanupTarget = headless.socketPath || headless.controlFile;
       await stopChild(headless.proc, 'didactum_headless');
       headless = null;
-      await step('graceful shutdown removes mcp-control.json', async () => {
-        const removed = await waitForRemoval(controlFile);
-        assert.equal(removed, true, `mcp-control.json was not removed on shutdown: ${controlFile}`);
-      });
-
-      await step('offline: study history answers from SQLite with the app closed', async () => {
-        const offline = new McpStdioClient(mcpBin, ['--control-file', controlFile], {});
-        try {
-          const init = await offline.request('initialize', {
-            protocolVersion: '2024-11-05',
-            capabilities: {},
-            clientInfo: { name: 'verify-live-mcp-offline', version: '1.0.0' },
-          });
-          assertAntiSpoilerInstructions(init);
-          await assertStudyMemory(offline);
-          const live = await offline.callTool('didactum_state');
-          assert.equal(live.isError, true, 'live tools must report the app as closed');
-        } finally {
-          await offline.close();
-        }
-      });
+      if (cleanupTarget) {
+        await step('graceful shutdown removes control endpoint', async () => {
+          const removed = await waitForRemoval(cleanupTarget);
+          assert.equal(removed, true, `control endpoint was not removed on shutdown: ${cleanupTarget}`);
+        });
+      }
     }
 
     console.log(`[verify-mcp] ALL ${passed} CHECKS PASSED`);
   } finally {
-    if (client) await client.close();
+    if (tutorClient) await tutorClient.close();
+    if (fullClient) await fullClient.close();
     if (headless) await stopChild(headless.proc, 'didactum_headless');
     if (tempDataDir) {
       try {

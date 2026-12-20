@@ -329,10 +329,10 @@ function buildAppIfNeeded(opts) {
     run('npx', ['tauri', 'build', '--bundles', 'app'], {
       env: releaseEnv,
     });
-    console.log('[distribute] Building didactum_mcp stdio binary...');
+    console.log('[distribute] Building didactum-mcp unified stdio/HTTP binary...');
     run(
       'cargo',
-      ['build', '--release', '--locked', '-p', 'didactum-desktop', '--bin', 'didactum_mcp'],
+      ['build', '--release', '--locked', '-p', 'didactum-mcp', '--bin', 'didactum-mcp'],
       { env: releaseEnv },
     );
     console.log('[distribute] Building didactum-airplay-bridge sidecar binary...');
@@ -357,12 +357,13 @@ function buildAppIfNeeded(opts) {
   }
 
   if (!opts.skipBuild) {
-    const mcpBinSrc = join(ROOT, 'target', 'release', 'didactum_mcp');
-    const mcpBinDest = join(appPath, 'Contents', 'MacOS', 'didactum_mcp');
-    if (existsSync(mcpBinSrc)) {
-      copyFileSync(mcpBinSrc, mcpBinDest);
-      chmodSync(mcpBinDest, 0o755);
+    const mcpBinSrc = join(ROOT, 'target', 'release', 'didactum-mcp');
+    const mcpBinDest = join(appPath, 'Contents', 'MacOS', 'didactum-mcp');
+    if (!existsSync(mcpBinSrc)) {
+      throw new Error(`Missing built didactum-mcp binary at ${mcpBinSrc}`);
     }
+    copyFileSync(mcpBinSrc, mcpBinDest);
+    chmodSync(mcpBinDest, 0o755);
     const airplayBridgeSrc = join(
       ROOT,
       'crates',
@@ -378,12 +379,20 @@ function buildAppIfNeeded(opts) {
     copyFileSync(airplayBridgeSrc, airplayBridgeDest);
     chmodSync(airplayBridgeDest, 0o755);
     const airplayLicenseSrc = join(ROOT, 'crates', 'airplay-bridge', 'LICENSE-LGPL-3.0.txt');
+    const renderCrateDir = join(ROOT, 'crates', 'render');
     const resourcesDir = join(appPath, 'Contents', 'Resources');
     if (existsSync(airplayLicenseSrc) && existsSync(resourcesDir)) {
       copyFileSync(
         airplayLicenseSrc,
         join(resourcesDir, 'LICENSE-LGPL-3.0-airplay-bridge.txt'),
       );
+    }
+    if (existsSync(renderCrateDir) && existsSync(resourcesDir)) {
+      for (const entry of readdirSync(renderCrateDir).sort()) {
+        if (entry.toLowerCase().endsWith('.txt')) {
+          copyFileSync(join(renderCrateDir, entry), join(resourcesDir, entry));
+        }
+      }
     }
     stripAndCheckReleaseBinaries(appPath);
   }

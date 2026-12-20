@@ -1,15 +1,16 @@
-import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
-import { call, errorText, getCastStatus, setCastSight, startCast, stopCast, subscribeEvents } from './api';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { call, errorText, exportSheetMp4, getCastStatus, setCastSight, startCast, stopCast, subscribeEvents } from './api';
 import { askedByClick, type Shortcut } from './channel';
 import { AirDropToast } from './components/AirDropToast';
 import { CastStage } from './components/CastStage';
 import { ChatPane } from './components/ChatPane';
 import { ConceptGraph, type GraphMemory } from './components/ConceptGraph';
-import { ExplainerStage, LiveStageView, type StageTarget } from './components/ExplainerStage';
+import { ExplainerStage, type StageTarget } from './components/ExplainerStage';
 import { Icon } from './components/Icons';
 import { KioskModal } from './components/KioskModal';
 import { LearnerProfileModal } from './components/LearnerProfileModal';
 import { LibraryView } from './components/LibraryView';
+import { LivingSheet } from './components/LivingSheet';
 import { type LibraryFilter, NavRail } from './components/NavRail';
 import { OmlxSetupModal } from './components/OmlxSetupModal';
 import { SyllabusModal } from './components/SyllabusModal';
@@ -22,6 +23,7 @@ import { SourceWorkbench } from './components/SourceWorkbench';
 import { StudioMenu } from './components/StudioMenu';
 import { IconButton, notify, Toasts } from './components/ui';
 import { loadCheckpoints, takeRestored, useCheckpoint } from './lib/checkpoint';
+import { adaptLiveStageOps, buildPinnedExplainerArtifact } from './lib/livingSheetAdapter';
 import { consumeHotReloadState, useAppUpdate, useHotUpdateReload } from './hooks/useAppUpdate';
 import { useChat } from './hooks/useChat';
 import { detectLocale, hasChosenLocale, isRtl, type Locale, matchLocale, setLocale, t, tn, useLocale } from './i18n';
@@ -235,6 +237,15 @@ function Studio(props: StudioProps) {
   const [arrivals, setArrivals] = useState<AirDropArrival[]>([]);
   const [allowAirdrop, setAllowAirdrop] = useState(true);
   const [phoneDropCloseSeq, setPhoneDropCloseSeq] = useState(0);
+  const [voiceToggleSeq, setVoiceToggleSeq] = useState(0);
+  const [voiceListening, setVoiceListening] = useState(false);
+  const [viewingLegacyOverLive, setViewingLegacyOverLive] = useState(false);
+  const [stagePulse, setStagePulse] = useState<{ kind: string; intensity?: number; nonce: number } | null>(null);
+  const stagePulseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const studioMountedRef = useRef(true);
+  const activeSheetBranchRef = useRef('main');
+  const prevLiveStageCountRef = useRef(0);
+  const prevLiveStageSourceRef = useRef('');
   const [cast, setCast] = useState<CastStatus | null>(null);
   const [castStageOpen, setCastStageOpen] = useState(false);
   const [castFrameTick, setCastFrameTick] = useState(0);
@@ -351,7 +362,7 @@ function Studio(props: StudioProps) {
       setCastStageOpen(false);
       castStageOpenRef.current = false;
       setSource(null);
-      chat.clearRpcStageOps();
+      setViewingLegacyOverLive(true);
       setTarget((current) => {
         if (current && current.idOrSlug === idOrSlug && current.version === version) return current;
         const next: StageTarget = version === undefined ? { idOrSlug } : { idOrSlug, version };
@@ -359,7 +370,7 @@ function Studio(props: StudioProps) {
         return next;
       });
     },
-    [chat.clearRpcStageOps],
+    [],
   );
 
   const autoOpenExplainer = useCallback(
@@ -399,6 +410,7 @@ function Studio(props: StudioProps) {
 
   const closeExplainer = useCallback(() => {
     setShareOpen(false);
+    setViewingLegacyOverLive(false);
     targetRef.current = null;
     explainerRef.current = null;
     setTarget(null);
@@ -680,14 +692,61 @@ function Studio(props: StudioProps) {
     };
   }, [revision]);
 
+  useEffect(() => {
+    studioMountedRef.current = true;
+    return () => {
+      studioMountedRef.current = false;
+      if (stagePulseTimerRef.current) {
+        clearTimeout(stagePulseTimerRef.current);
+        stagePulseTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const triggerStagePulse = useCallback((ev: { kind: string; intensity?: number; durationMs?: number }) => {
+    if (!studioMountedRef.current || !ev?.kind) return;
+    const reducedMotion =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (reducedMotion) return;
+    if (stagePulseTimerRef.current) {
+      clearTimeout(stagePulseTimerRef.current);
+      stagePulseTimerRef.current = null;
+    }
+    const duration = Math.min(600, Math.max(80, typeof ev.durationMs === 'number' && Number.isFinite(ev.durationMs) ? ev.durationMs : 180));
+    setStagePulse((prev) => ({
+      kind: ev.kind,
+      intensity: ev.intensity,
+      nonce: (prev?.nonce ?? 0) + 1,
+    }));
+    stagePulseTimerRef.current = setTimeout(() => {
+      stagePulseTimerRef.current = null;
+      if (studioMountedRef.current) setStagePulse(null);
+    }, duration);
+  }, []);
+
+  // Any newly arriving live stage ops surface the Living Sheet immediately — never hidden behind a legacy explainer.
+  useEffect(() => {
+    const count = chat.liveStageOps?.length ?? 0;
+    const src = chat.liveStageSource ?? '';
+    if (count > 0 && (count > prevLiveStageCountRef.current || src !== prevLiveStageSourceRef.current)) {
+      setViewingLegacyOverLive(false);
+    }
+    prevLiveStageCountRef.current = count;
+    prevLiveStageSourceRef.current = src;
+  }, [chat.liveStageOps, chat.liveStageSource]);
+
   const handlers = useRef({
     tutor: chat.handleEvent,
     stageRpcOps: chat.handleStageRpcOps,
+    stagePulse: triggerStagePulse,
     menu: (_action: string, _explainerId?: string) => {},
     phoneDrop: (_ev: PhoneDropAttachedEvent) => {},
   });
   handlers.current.tutor = chat.handleEvent;
   handlers.current.stageRpcOps = chat.handleStageRpcOps;
+  handlers.current.stagePulse = triggerStagePulse;
   useEffect(
     () =>
       subscribeEvents({
@@ -756,6 +815,7 @@ function Studio(props: StudioProps) {
         airdropWarning: ({ message }) => notify(message, 'bad'),
         phoneDropAttached: (ev) => handlers.current.phoneDrop(ev),
         stageRpcOps: (ev) => handlers.current.stageRpcOps(ev),
+        stagePulse: (ev) => handlers.current.stagePulse(ev),
         castStatus: applyCastStatus,
         castFrame: () => {
           setCastFrameTick((n) => n + 1);
@@ -1043,12 +1103,13 @@ function Studio(props: StudioProps) {
       } else {
         setMode('studio');
         modeRef.current = 'studio';
+        chat.clearRpcStageOps?.();
         closeExplainer();
         if (activeTurnRef.current) setCraftingDismissed(true);
       }
       setFilter(next);
     },
-    [closeExplainer],
+    [chat.clearRpcStageOps, closeExplainer],
   );
 
   const jumpToImportedDeck = useCallback(
@@ -1302,8 +1363,51 @@ function Studio(props: StudioProps) {
   const onStage =
     mode === 'studio' && !source && target && explainer && (explainer.id === target.idOrSlug || explainer.slug === target.idOrSlug) ? explainer : null;
 
-  const viewingCastStage = mode === 'studio' && target === null && source === null && castStageOpen && cast?.running === true;
-  const focused = focus && mode === 'studio' && (target !== null || source !== null || viewingCastStage);
+  const hasLiveSheetOps = (chat.liveStageOps?.length ?? 0) > 0;
+  const adaptedSheet = useMemo(
+    () => adaptLiveStageOps(chat.liveStageOps ?? [], { title: onStage?.title ?? 'Living Sheet' }),
+    [chat.liveStageOps, onStage?.title],
+  );
+  const pinnedArtifacts = useMemo(() => buildPinnedExplainerArtifact(onStage, target), [onStage, target]);
+  const showLivingSheet = hasLiveSheetOps && (!target || !viewingLegacyOverLive);
+
+  const openKcMap = useCallback(() => {
+    setFocus(false);
+    setMode('graph');
+    modeRef.current = 'graph';
+    setFilter((f) => ({ view: 'graph', subjectId: f.subjectId }));
+  }, []);
+
+  const startTeachBackOnCurrent = useCallback(() => {
+    setFocus(false);
+    setMode('studio');
+    modeRef.current = 'studio';
+    const currentTitle = hasLiveSheetOps ? adaptedSheet.title : onStage?.title;
+    chat.prefill(currentTitle ? t('teachBack.stagePrompt', { title: currentTitle }) : t('app.teachMe'));
+  }, [adaptedSheet.title, chat.prefill, hasLiveSheetOps, onStage?.title]);
+
+  const handleExportSheetMp4 = useCallback(() => {
+    const sheetId = hasLiveSheetOps ? adaptedSheet.sheetId : (onStage?.id ?? target?.idOrSlug ?? 'living-sheet');
+    const title = hasLiveSheetOps ? adaptedSheet.title : (onStage?.title ?? 'Living Sheet');
+    void exportSheetMp4<{ path?: string; filename?: string }>({
+      sheetId,
+      title,
+      branchId: activeSheetBranchRef.current,
+      durationMs: adaptedSheet.durationMs,
+      maxBeat: adaptedSheet.maxBeat,
+      liveOps: adaptedSheet.liveOps,
+      fields: adaptedSheet.fields,
+    }).then(
+      (res) => {
+        const label = res?.filename || res?.path || `${sheetId}.mp4`;
+        notify(t('stage.exported', { file: label }));
+      },
+      (reason) => notify(errorText(reason), 'bad'),
+    );
+  }, [adaptedSheet, hasLiveSheetOps, onStage?.id, onStage?.title, target?.idOrSlug]);
+
+  const viewingCastStage = mode === 'studio' && target === null && source === null && !hasLiveSheetOps && castStageOpen && cast?.running === true;
+  const focused = focus && mode === 'studio' && (target !== null || source !== null || viewingCastStage || hasLiveSheetOps);
   let latestUserPrompt: string | undefined;
   for (let i = chat.messages.length - 1; i >= 0; i--) {
     if (chat.messages[i]!.role === 'user') {
@@ -1375,7 +1479,10 @@ function Studio(props: StudioProps) {
   };
 
   return (
-    <div class={`app ${railCollapsed ? 'rail-collapsed' : ''} ${focused ? 'focused' : ''} ${locked ? 'kiosk' : ''}`}>
+    <div
+      class={`app ${railCollapsed ? 'rail-collapsed' : ''} ${focused ? 'focused' : ''} ${locked ? 'kiosk' : ''}`}
+      data-stage-pulse={stagePulse?.kind ?? undefined}
+    >
       <header class="titlebar" data-tauri-drag-region>
         <IconButton icon="sidebar" label={t('app.toggleSidebar')} onClick={() => setRailCollapsed(!railCollapsed)} />
         <p class="titlebar-title" data-tauri-drag-region dir="auto">
@@ -1476,6 +1583,8 @@ function Studio(props: StudioProps) {
               offlineLessons={offlineLessons}
               phoneAttachAllowed={!(locked && !allowAirdrop)}
               phoneDropCloseSeq={phoneDropCloseSeq}
+              voiceToggleSeq={voiceToggleSeq}
+              onVoiceListeningChange={setVoiceListening}
               onImportedDeck={jumpToImportedDeck}
             />
             <div
@@ -1565,6 +1674,32 @@ function Studio(props: StudioProps) {
                 onClose={closeExplainer}
                 onReturn={target ? () => setSource(null) : undefined}
               />
+            ) : showLivingSheet ? (
+              <LivingSheet
+                sheetId={adaptedSheet.sheetId}
+                title={adaptedSheet.title}
+                liveOps={adaptedSheet.liveOps}
+                controlOps={adaptedSheet.controlOps}
+                fields={adaptedSheet.fields}
+                pinnedArtifacts={pinnedArtifacts}
+                durationMs={adaptedSheet.durationMs}
+                maxBeat={adaptedSheet.maxBeat}
+                expanded={focused}
+                pulseKind={stagePulse?.kind ?? null}
+                onOpenKcMap={openKcMap}
+                onTeachBack={startTeachBackOnCurrent}
+                onForkBranch={(dag) => {
+                  activeSheetBranchRef.current = dag.branchId;
+                }}
+                onControlChange={(ev) => {
+                  if (ev.commit || ev.betReveal) {
+                    chat.revealBetGate?.();
+                    void call('stage_pulse', { kind: ev.betReveal ? 'snap' : 'tick' }).catch(() => {});
+                  }
+                }}
+                onToggleExpand={(next) => setFocus(next)}
+                onOpenPinnedArtifact={target ? () => setViewingLegacyOverLive(true) : undefined}
+              />
             ) : target ? (
               <ExplainerStage
                 key={target.idOrSlug}
@@ -1580,6 +1715,7 @@ function Studio(props: StudioProps) {
                 liveStageOps={chat.liveStageOps}
                 liveStageSource={chat.liveStageSource}
                 onBetCommit={() => chat.revealBetGate?.()}
+                onReturnToLivingSheet={hasLiveSheetOps ? () => setViewingLegacyOverLive(false) : undefined}
                 onToggleFocus={() => setFocus((f) => !f)}
                 onClose={closeExplainer}
                 onLoaded={handleExplainerLoaded}
@@ -1613,18 +1749,6 @@ function Studio(props: StudioProps) {
                 shareOpen={shareOpen}
                 onShareOpen={setShareOpen}
                 onShared={applyCastStatus}
-              />
-            ) : (chat.liveStageOps?.length ?? 0) > 0 ? (
-              <LiveStageView
-                deltas={chat.liveStageOps ?? []}
-                sourceKey={chat.liveStageSource}
-                focus={focused}
-                onToggleFocus={() => setFocus((f) => !f)}
-                onClose={() => {
-                  chat.clearRpcStageOps?.();
-                  closeExplainer();
-                }}
-                onBetCommit={() => chat.revealBetGate?.()}
               />
             ) : castStageOpen && cast?.running ? (
               <CastStage
@@ -1679,6 +1803,14 @@ function Studio(props: StudioProps) {
           onClose={() => setSearching(false)}
           onPick={pick}
           onAsk={askFromSearch}
+          voiceListening={voiceListening}
+          onToggleVoice={() => setVoiceToggleSeq((n) => n + 1)}
+          onOpenKcMap={openKcMap}
+          onTeachBack={startTeachBackOnCurrent}
+          onExportMp4={handleExportSheetMp4}
+          onOpenEngines={!locked ? openSetup : undefined}
+          onOpenProfile={() => setProfileOpen(true)}
+          onOpenKiosk={kiosk !== null ? toggleKiosk : undefined}
         />
       )}
       {setup && !locked && (

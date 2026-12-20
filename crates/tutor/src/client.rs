@@ -82,6 +82,10 @@ impl Default for StreamTimeouts {
     }
 }
 
+/// Minimum `max_tokens` floor enforced for agentic turns with tool definitions so local models
+/// (e.g. oMLX / Qwen / Gemma) never truncate mid-`<tool_call>` XML/JSON.
+pub const AGENT_MIN_MAX_TOKENS: u32 = 1536;
+
 #[derive(Debug, Clone)]
 pub struct InklingClientConfig {
     pub base_url: String,
@@ -111,7 +115,7 @@ impl InklingClientConfig {
             base_url: base_url.into(),
             api_key: api_key.into(),
             model: model.into(),
-            max_tokens: omlx_defaults::DEFAULT_MAX_TOKENS,
+            max_tokens: omlx_defaults::DEFAULT_MAX_TOKENS.max(AGENT_MIN_MAX_TOKENS),
             temperature: omlx_defaults::DEFAULT_TEMPERATURE,
             affinity_key: None,
             thinking_enabled: false,
@@ -302,11 +306,96 @@ pub struct ToolDefinition {
     pub function: ToolFunctionDef,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct ToolFunctionDef {
     pub name: String,
     pub description: String,
     pub parameters: Value,
+    /// Optional cognitive parameter order for top-level `"properties"` keys (e.g.
+    /// `title`/`summary`/`difficulty` before `html`/`cards`/`questions`/`slides`).
+    /// Preserved deterministically on serialization for both cognitive generation quality
+    /// and byte-identical KV prefix caching.
+    #[serde(skip)]
+    pub property_order: Vec<String>,
+}
+
+/// Helper serializer that renders a JSON `Value` deterministically while ordering keys inside
+/// the top-level `"properties"` object according to `property_order`.
+struct OrderedSchemaValue<'a> {
+    value: &'a Value,
+    property_order: &'a [String],
+    at_schema_root: bool,
+    is_top_properties: bool,
+}
+
+impl serde::Serialize for OrderedSchemaValue<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeSeq};
+        match self.value {
+            Value::Object(map) => {
+                let mut keys: Vec<&String> = Vec::with_capacity(map.len());
+                if self.is_top_properties && !self.property_order.is_empty() {
+                    for pref in self.property_order {
+                        if let Some((k, _)) = map.get_key_value(pref) {
+                            keys.push(k);
+                        }
+                    }
+                    let mut rest: Vec<&String> = map
+                        .keys()
+                        .filter(|k| !self.property_order.iter().any(|p| p == *k))
+                        .collect();
+                    rest.sort_unstable();
+                    keys.extend(rest);
+                } else {
+                    keys.extend(map.keys());
+                    keys.sort_unstable();
+                }
+                let mut ser_map = serializer.serialize_map(Some(keys.len()))?;
+                for k in keys {
+                    let child = OrderedSchemaValue {
+                        value: &map[k],
+                        property_order: self.property_order,
+                        at_schema_root: false,
+                        is_top_properties: self.at_schema_root && k == "properties",
+                    };
+                    ser_map.serialize_entry(k, &child)?;
+                }
+                ser_map.end()
+            }
+            Value::Array(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(&OrderedSchemaValue {
+                        value: item,
+                        property_order: self.property_order,
+                        at_schema_root: false,
+                        is_top_properties: false,
+                    })?;
+                }
+                seq.end()
+            }
+            other => other.serialize(serializer),
+        }
+    }
+}
+
+impl serde::Serialize for ToolFunctionDef {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(3))?;
+        map.serialize_entry("description", &self.description)?;
+        map.serialize_entry("name", &self.name)?;
+        map.serialize_entry(
+            "parameters",
+            &OrderedSchemaValue {
+                value: &self.parameters,
+                property_order: &self.property_order,
+                at_schema_root: true,
+                is_top_properties: false,
+            },
+        )?;
+        map.end()
+    }
 }
 
 impl ToolDefinition {
@@ -315,12 +404,25 @@ impl ToolDefinition {
         description: impl Into<String>,
         parameters: Value,
     ) -> Self {
+        Self::function_ordered(name, description, parameters, &[])
+    }
+
+    /// Defines a function tool whose `"properties"` serialize in the given cognitive `property_order`
+    /// (putting planning fields like `title`/`summary`/`difficulty` before large payloads like
+    /// `html`/`cards`/`questions`/`slides`) while remaining 100% deterministic for KV caching.
+    pub fn function_ordered(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        parameters: Value,
+        property_order: &[&str],
+    ) -> Self {
         Self {
             kind: "function".to_string(),
             function: ToolFunctionDef {
                 name: name.into(),
                 description: description.into(),
                 parameters: canonicalize_json(&parameters),
+                property_order: property_order.iter().map(|s| (*s).to_string()).collect(),
             },
         }
     }
@@ -446,6 +548,65 @@ pub fn to_canonical_json_string(value: &Value) -> Result<String, TutorError> {
     Ok(out)
 }
 
+/// Canonicalizes a JSON Schema deterministically while preserving insertion order inside
+/// `"properties"` objects so cognitive parameter ordering (e.g. `title`/`summary`/`difficulty`
+/// before `html`/`cards`/`questions`/`slides`) survives into the model's Jinja tool prompt
+/// without sacrificing byte-identical KV prefix caching.
+pub fn canonicalize_schema_preserving_properties(value: &Value) -> Value {
+    fn walk(v: &Value, preserve_keys: bool) -> Value {
+        match v {
+            Value::Object(map) => {
+                if preserve_keys {
+                    let mut out = Map::with_capacity(map.len());
+                    for (k, val) in map {
+                        out.insert(k.clone(), walk(val, false));
+                    }
+                    Value::Object(out)
+                } else {
+                    let mut keys: Vec<&String> = map.keys().collect();
+                    keys.sort_unstable();
+                    let mut out = Map::with_capacity(keys.len());
+                    for k in keys {
+                        let preserve_child = k == "properties";
+                        out.insert(k.clone(), walk(&map[k], preserve_child));
+                    }
+                    Value::Object(out)
+                }
+            }
+            Value::Array(items) => Value::Array(items.iter().map(|i| walk(i, false)).collect()),
+            _ => v.clone(),
+        }
+    }
+    walk(value, false)
+}
+
+/// Serialize a request body deterministically for KV prefix caching while honoring each tool's
+/// cognitive `"properties"` ordering (`ToolFunctionDef::property_order`).
+fn serialize_request_body_with_ordered_tools(
+    payload: &Value,
+    sorted_tools: &[ToolDefinition],
+) -> Result<String, TutorError> {
+    let mut base = to_canonical_json_string(payload)?;
+    if sorted_tools.is_empty() {
+        return Ok(base);
+    }
+    let tools_json = serde_json::to_string(sorted_tools)?;
+    // Insert `"tool_choice":"auto","tools":[...]` in canonical alphabetical key position
+    // (after `"temperature"` at the end of the root object since `"tool_choice"` and `"tools"`
+    // sort after `"chat_template_kwargs"`, `"max_tokens"`, `"messages"`, `"model"`, `"stream"`,
+    // `"stream_options"`, `"temperature"`).
+    if base.ends_with('}') {
+        base.pop();
+        if base.len() > 1 {
+            base.push(',');
+        }
+        base.push_str(r#""tool_choice":"auto","tools":"#);
+        base.push_str(&tools_json);
+        base.push('}');
+    }
+    Ok(base)
+}
+
 const HTTP_STATUS_PREFIX: &str = "oMLX returned HTTP ";
 const ERROR_BODY_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_STREAM_ERROR_CHARS: usize = 500;
@@ -528,10 +689,17 @@ impl InklingClient {
         messages: &[ChatCompletionMessage],
         tools: &[ToolDefinition],
     ) -> Result<String, TutorError> {
-        // Keys are sorted on the way out, so the prefix stays byte-identical turn to turn
-        // and oMLX can reuse its KV cache for it.
+        // Enforce the agent `max_tokens >= 1536` floor whenever tool definitions are present
+        // so oMLX / local models never truncate mid-`<tool_call>` XML/JSON.
+        let effective_max_tokens = if !tools.is_empty() {
+            self.config.max_tokens.max(AGENT_MIN_MAX_TOKENS)
+        } else {
+            self.config.max_tokens
+        };
+        // Keys are sorted on the way out (except schema `"properties"` which stay in fixed
+        // cognitive order), so the prefix stays byte-identical turn to turn for oMLX KV cache.
         let mut payload = serde_json::json!({
-            "max_tokens": self.config.max_tokens,
+            "max_tokens": effective_max_tokens,
             "messages": messages,
             "model": self.config.model,
             "stream": true,
@@ -548,16 +716,10 @@ impl InklingClient {
             }
         }
 
-        if !tools.is_empty() {
-            let mut sorted_tools = tools.to_vec();
-            sorted_tools.sort_by(|a, b| a.function.name.cmp(&b.function.name));
-            if let Some(obj) = payload.as_object_mut() {
-                obj.insert("tool_choice".to_string(), Value::String("auto".to_string()));
-                obj.insert("tools".to_string(), serde_json::to_value(sorted_tools)?);
-            }
-        }
+        let mut sorted_tools = tools.to_vec();
+        sorted_tools.sort_by(|a, b| a.function.name.cmp(&b.function.name));
 
-        to_canonical_json_string(&payload)
+        serialize_request_body_with_ordered_tools(&payload, &sorted_tools)
     }
 
     /// Stream an OpenAI-compatible SSE chat completion from oMLX / Inkling.
@@ -1069,6 +1231,34 @@ mod tests {
             .build_request_body(&[], &[])
             .unwrap();
         assert!(raw.starts_with(r#"{"chat_template_kwargs":{"enable_thinking":false},"max_tokens":"#), "{raw}");
+    }
+
+    #[test]
+    fn agent_turns_enforce_1536_max_tokens_floor_and_preserve_cognitive_property_order() {
+        let mut cfg = InklingClientConfig::new("http://127.0.0.1:1", "", "m");
+        cfg.max_tokens = 512;
+        let client = InklingClient::new(cfg);
+        let tools = crate::tools::tutor_tool_definitions();
+
+        // Plain non-tool calls keep caller's max_tokens, while agent tool turns clamp to >= 1536.
+        let plain: Value = serde_json::from_str(&client.build_request_body(&[], &[]).unwrap()).unwrap();
+        assert_eq!(plain["max_tokens"], 512);
+
+        let agent_raw = client.build_request_body(&[], &tools).unwrap();
+        let agent: Value = serde_json::from_str(&agent_raw).unwrap();
+        assert_eq!(agent["max_tokens"], AGENT_MIN_MAX_TOKENS);
+        assert!(agent["max_tokens"].as_u64().unwrap() >= 1536);
+
+        // Cognitive parameter ordering survives into the serialized request body!
+        let explainer_props = agent_raw
+            .split("\"name\":\"create_explainer\"")
+            .nth(1)
+            .expect("create_explainer in request body");
+        let title_pos = explainer_props.find("\"title\":{").expect("title prop");
+        let summary_pos = explainer_props.find("\"summary\":{").expect("summary prop");
+        let diff_pos = explainer_props.find("\"difficulty\":{").expect("difficulty prop");
+        let html_pos = explainer_props.find("\"html\":{").expect("html prop");
+        assert!(title_pos < html_pos && summary_pos < html_pos && diff_pos < html_pos);
     }
 
     #[test]

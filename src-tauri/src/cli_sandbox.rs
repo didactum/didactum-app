@@ -683,6 +683,8 @@ pub struct SeatbeltSpec<'a> {
     pub cellar_param: &'a str,
     pub legacy_no_seatbelt_env: &'a str,
     pub bin_override_env: &'a str,
+    /// Optional additional `-D KEY=VALUE` Seatbelt parameters (e.g., `MCP_BIN`, `CONTROL_SOCK`).
+    pub extra_params: Vec<(&'static str, PathBuf)>,
 }
 
 /// Builds a contained CLI [`Command`] wrapped in macOS Seatbelt (`sandbox-exec`) with
@@ -734,6 +736,9 @@ pub fn build_contained_command(
                 if let Some(cellar) = resolve_cellar_dir(binary, canonical_binary) {
                     sb.arg("-D")
                         .arg(format!("{}={}", seatbelt.cellar_param, cellar.display()));
+                }
+                for (key, val) in &seatbelt.extra_params {
+                    sb.arg("-D").arg(format!("{key}={}", val.display()));
                 }
 
                 // Execute the resolved Mach-O binary directly so symlinks and Homebrew
@@ -1057,6 +1062,10 @@ pub struct SeatbeltProfile<'a> {
     pub extra_reads: &'a str,
     /// Extra `file-write*` allow lines.
     pub extra_writes: &'a str,
+    /// Extra `process-exec*` allow lines (each a full SBPL line ending in `\n`).
+    pub extra_execs: &'a str,
+    /// Extra `network-outbound` allow clauses (each starting with `\n  `).
+    pub extra_net_outbound: &'a str,
     /// Provider-specific protect/deny block, verbatim.
     pub protect_block: &'a str,
     /// Allow outbound and bind on the per-turn scratch workspace.
@@ -1089,6 +1098,8 @@ pub fn build_seatbelt_profile(
     };
     let extra_reads = p.extra_reads;
     let extra_writes = p.extra_writes;
+    let extra_execs = p.extra_execs;
+    let extra_net_outbound = p.extra_net_outbound;
     let protect = p.protect_block;
 
     format!(
@@ -1129,7 +1140,7 @@ pub fn build_seatbelt_profile(
 (allow process-exec*
   (literal (param "{bin}"))
   (literal (param "{bin}_REAL"))
-  (literal "/usr/bin/security"))
+{extra_execs}  (literal "/usr/bin/security"))
 
 ;; Zero LAN or non-HTTPS outbound access; HTTPS + DNS + localhost bind only
 (deny network*)
@@ -1137,7 +1148,7 @@ pub fn build_seatbelt_profile(
   (remote tcp "*:443")
   (remote udp "*:443")
   (remote udp "*:53")
-  (literal "/private/var/run/mDNSResponder"){work_net_out})
+  (literal "/private/var/run/mDNSResponder"){work_net_out}{extra_net_outbound})
 (allow network-bind network-inbound
   (local ip "localhost:*"){work_net_in})
 "#
@@ -1604,6 +1615,7 @@ mod tests {
             cellar_param: "BIN_PKG",
             legacy_no_seatbelt_env: "UNUSED_NO_SB",
             bin_override_env: "UNUSED_BIN",
+            extra_params: Vec::new(),
         };
         let mut cmd = build_contained_command(
             &resolved,
@@ -1681,6 +1693,7 @@ mod tests {
                     cellar_param: "CELLAR",
                     legacy_no_seatbelt_env: SCRIPT_SKIP_SEATBELT,
                     bin_override_env: SCRIPT_SKIP_SEATBELT,
+                    extra_params: Vec::new(),
                 },
                 env_allowlist: &[],
                 override_env: Vec::new(),

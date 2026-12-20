@@ -1,0 +1,552 @@
+/* Living Sheet v1: calm, full-bleed infinite workspace.
+   Strictly uses Didactum skin & theme custom properties (zero hardcoded colors!). */
+
+.living-sheet {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 360px;
+  overflow: hidden;
+  background-color: var(--canvas);
+  background-image: radial-gradient(circle, var(--line) 1px, transparent 1px);
+  background-size: 28px 28px;
+  color: var(--ink);
+  font-family: var(--font-body);
+  outline: none;
+  user-select: none;
+}
+
+.living-sheet:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+.living-sheet[data-expanded='true'] {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+}
+
+.living-sheet[data-pulse-kind] {
+  box-shadow: inset 0 0 0 2px var(--accent);
+  transition: box-shadow var(--motion-fast) var(--ease);
+}
+
+/* ---- Subtle floating header (zero toolbar bloat, zero settings gear, zero zoom strip) ---- */
+
+.ls-whisper-bar {
+  position: absolute;
+  top: 12px;
+  inset-inline: 14px;
+  z-index: 12;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  pointer-events: none;
+}
+
+.ls-sheet-identity {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 11px;
+  border-radius: var(--radius-pill);
+  background: var(--card);
+  border: 1px solid var(--line);
+  box-shadow: var(--card-shadow);
+  pointer-events: auto;
+  max-width: min(55%, 420px);
+}
+
+.ls-sheet-title {
+  font-family: var(--font-display);
+  font-size: 13.5px;
+  font-weight: var(--heading-weight);
+  letter-spacing: var(--heading-tracking);
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ls-live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.ls-whisper-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  pointer-events: auto;
+}
+
+.ls-whisper-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: var(--radius-pill);
+  background: var(--card);
+  border: 1px solid var(--line);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 500;
+  transition:
+    background-color var(--motion-fast) var(--ease),
+    border-color var(--motion-fast) var(--ease);
+}
+
+.ls-whisper-btn:hover:not(:disabled) {
+  background: var(--card-hover);
+  border-color: var(--line-strong);
+}
+
+.ls-whisper-btn[aria-pressed='true'] {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+/* ---- Infinite World Viewport ---- */
+
+.ls-viewport {
+  position: relative;
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  touch-action: none;
+  cursor: grab;
+}
+
+.ls-viewport:active {
+  cursor: grabbing;
+}
+
+.ls-world {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform-origin: 0 0;
+  will-change: transform;
+}
+
+/* ---- Live Tutor / MCP Ops Layer ---- */
+
+.ls-ops-layer {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 320px;
+  max-width: 680px;
+}
+
+.ls-op-card {
+  padding: var(--card-pad);
+  border-radius: var(--radius-card);
+  background: var(--card);
+  border: var(--card-border);
+  box-shadow: var(--card-shadow);
+  color: var(--ink);
+  user-select: text;
+}
+
+.ls-op-card[data-truth-class='class_a'] {
+  border-color: var(--line-strong);
+}
+
+.ls-op-label {
+  font-family: var(--font-display);
+  font-size: 14px;
+  font-weight: var(--heading-weight);
+  color: var(--ink);
+  margin-bottom: 4px;
+}
+
+.ls-op-body {
+  font-size: 13px;
+  color: var(--ink-muted);
+}
+
+.ls-op-svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin-top: 6px;
+  border-radius: var(--radius-small);
+}
+
+/* ---- Live Shader Field Canvas ---- */
+
+.ls-field-card {
+  padding: 10px;
+  border-radius: var(--radius-card);
+  background: var(--card);
+  border: 1px solid var(--line);
+  display: grid;
+  gap: 6px;
+}
+
+.ls-field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.ls-field-canvas {
+  display: block;
+  width: 100%;
+  height: 160px;
+  border-radius: var(--radius-small);
+  border: 1px solid var(--line);
+  background: var(--panel);
+}
+
+/* ---- Interactive Controls Layer ---- */
+
+.ls-controls-layer {
+  display: grid;
+  gap: 10px;
+}
+
+.ls-control {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-card);
+  background: var(--card);
+  border: 1px solid var(--line);
+}
+
+.ls-control[data-bet-pending] {
+  border-color: var(--accent);
+}
+
+.ls-control-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.ls-control-label {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.ls-control-readout {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.ls-range-wrap {
+  position: relative;
+  padding-bottom: 20px;
+}
+
+.ls-range-input {
+  width: 100%;
+  accent-color: var(--accent);
+}
+
+.ls-bet-reveal-layer {
+  position: relative;
+  height: 22px;
+  margin-top: 4px;
+}
+
+.ls-bet-gap {
+  position: absolute;
+  top: 4px;
+  height: 14px;
+  border-inline: 2px solid var(--accent);
+  border-top: 2px solid var(--accent);
+  background: var(--accent-soft);
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 10px;
+  text-align: center;
+  white-space: nowrap;
+}
+
+.ls-bet-ghost,
+.ls-bet-truth {
+  position: absolute;
+  top: 0;
+  transform: translateX(-50%);
+  padding: 1px 5px;
+  border-radius: var(--radius-small);
+  font-family: var(--mono);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.ls-bet-ghost {
+  background: var(--panel);
+  border: 1px dashed var(--line-strong);
+  color: var(--ink-muted);
+}
+
+.ls-bet-truth {
+  background: var(--good);
+  color: var(--on-accent);
+  font-weight: 700;
+}
+
+.ls-commit-btn {
+  justify-self: start;
+  padding: 4px 10px;
+  border-radius: var(--radius-small);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.ls-toggle-group,
+.ls-token-board {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ls-toggle-item,
+.ls-token-slot {
+  padding: 5px 10px;
+  border-radius: var(--radius-small);
+  border: 1px solid var(--line-strong);
+  background: var(--panel);
+  color: var(--ink);
+  font-size: 12px;
+}
+
+.ls-toggle-item[aria-pressed='true'],
+.ls-token-slot[aria-checked='true'] {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.ls-vector-grid {
+  border-radius: var(--radius-small);
+  border: 1px solid var(--line);
+  background: var(--panel);
+  cursor: crosshair;
+}
+
+.ls-vector-axis {
+  stroke: var(--line-strong);
+  stroke-width: 1;
+}
+
+.ls-vector-shaft {
+  stroke: var(--accent);
+  stroke-width: 2.5;
+  stroke-linecap: round;
+}
+
+.ls-vector-tip {
+  fill: var(--accent);
+  stroke: var(--canvas);
+  stroke-width: 2;
+}
+
+.ls-rule-status {
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.ls-control[data-rule-state='satisfied'] {
+  border-color: var(--good);
+}
+
+.ls-control[data-rule-state='impossible'] {
+  border-color: var(--bad);
+}
+
+/* ---- Pinned Read-Only Legacy Study Kit Artifact Cards (never hide live tutor/MCP ops) ---- */
+
+.ls-pinned-artifact {
+  position: absolute;
+  width: 260px;
+  padding: var(--card-pad);
+  border-radius: var(--radius-card);
+  background: var(--panel);
+  border: 1px dashed var(--line-strong);
+  color: var(--ink);
+  pointer-events: auto;
+  user-select: text;
+}
+
+.ls-pinned-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.ls-pinned-badge {
+  font-size: 10.5px;
+  font-family: var(--mono);
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--line-strong);
+  color: var(--ink-muted);
+}
+
+.ls-pinned-title {
+  font-family: var(--font-display);
+  font-size: 13px;
+  font-weight: var(--heading-weight);
+  color: var(--ink);
+}
+
+.ls-pinned-summary {
+  font-size: 12px;
+  color: var(--ink-muted);
+  line-height: 1.45;
+}
+
+.ls-pinned-open-btn {
+  margin-top: 8px;
+  padding: 4px 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--line-strong);
+  background: var(--card);
+  color: var(--ink);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.ls-pinned-open-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+/* ---- Freehand Learner Ink SVG Layer ---- */
+
+.ls-ink-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  overflow: visible;
+}
+
+/* ---- Muted Visual Equivalence Pulse Strip ---- */
+
+.ls-muted-pulse {
+  position: absolute;
+  top: 56px;
+  inset-inline-end: 14px;
+  z-index: 12;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  background: var(--card);
+  border: 1px solid var(--accent);
+  color: var(--ink);
+  font-size: 11.5px;
+  font-family: var(--mono);
+}
+
+.ls-muted-pulse-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+/* ---- Bottom Floating Dock: Strictly Separated Narration Timeline vs Fork Branch DAG ---- */
+
+.ls-bottom-dock {
+  position: absolute;
+  bottom: 14px;
+  inset-inline: 14px;
+  z-index: 12;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  pointer-events: none;
+}
+
+.ls-timeline-bar,
+.ls-fork-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 11px;
+  border-radius: var(--radius-pill);
+  background: var(--card);
+  border: 1px solid var(--line);
+  box-shadow: var(--card-shadow);
+  pointer-events: auto;
+}
+
+.ls-timeline-scrubber {
+  width: 150px;
+  accent-color: var(--accent);
+}
+
+.ls-timeline-meta,
+.ls-fork-rev {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.ls-fork-select {
+  width: auto;
+  min-width: 104px;
+  padding: 3px 8px;
+  font-size: 12px;
+  border-radius: var(--radius-small);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  color: var(--ink);
+}
+
+/* ---- Accessible Live Region ---- */
+
+.ls-live-region {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ls-whisper-btn,
+  .ls-world {
+    transition: none !important;
+    animation: none !important;
+  }
+}

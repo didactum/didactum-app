@@ -133,7 +133,7 @@ pub enum AppEvent {
         kind: String,
         target: Option<String>,
     },
-    /// Live Stage delta pushed by an external `stage_rpc` client (e.g. `stage-mcp --attach`),
+    /// Live Stage delta pushed by an external `stage_rpc` client (e.g. `didactum-mcp`),
     /// delivered off the tutor-turn stream so open chats never hang in `streaming` state.
     StageRpcOps {
         delta: Value,
@@ -608,7 +608,7 @@ pub struct AppState {
     open_conversation: Mutex<Option<String>>,
     /// The conversation to reopen after an update relaunch, handed to the UI once.
     resume_conversation: Mutex<Option<String>>,
-    /// Live Stage sessions driven by attached `stage-mcp` (`/mcp/cmd/stage_rpc`).
+    /// Live Stage sessions driven by attached `didactum-mcp` (`control.sock` / `/mcp/cmd/stage_rpc`).
     pub stages: Mutex<stage::Stages>,
 }
 

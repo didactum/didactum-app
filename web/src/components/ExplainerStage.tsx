@@ -262,6 +262,8 @@ export interface ExplainerStageProps {
   liveStageSource?: string;
   /** Called when the learner commits on a bet/lie gate inside the Stage. */
   onBetCommit?: () => void;
+  /** Optional non-destructive jump back to the live Living Sheet while live ops are active. */
+  onReturnToLivingSheet?: () => void;
 }
 
 function isBetCommitContext(stage?: string): boolean {
@@ -1128,6 +1130,16 @@ export function ExplainerStage(props: ExplainerStageProps) {
           </span>
         </div>
         <div class="stage-actions">
+          {props.onReturnToLivingSheet && (
+            <button
+              type="button"
+              class="badge review-pill"
+              data-action="return-living-sheet"
+              onClick={props.onReturnToLivingSheet}
+            >
+              Living Sheet
+            </button>
+          )}
           {props.resume && (
             <button type="button" class="badge due review-pill" onClick={props.resume.run}>
               {t('review.resume', { n: props.resume.left })}

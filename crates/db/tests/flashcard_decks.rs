@@ -111,7 +111,7 @@ fn apkg_round_trip_strips_html_files_into_syllabus_and_preserves_cards() {
     let stub_db = build_anki_collection_sqlite("Default", true);
     let real_db = build_anki_collection_sqlite("Biology::Cell Biology", false);
     // Anki 2.1 packages carry a stub collection.anki2 alongside the real collection.anki21.
-    let apkg = tutor::zip::write_zip(
+    let apkg = protocol::zip::write_zip(
         &[
             ("collection.anki2", &stub_db),
             ("collection.anki21", &real_db),
@@ -207,7 +207,7 @@ fn rejects_corrupt_apkg_and_empty_deck_export() {
     assert!(db
         .import_flashcard_deck("bad.apkg", b"not-a-zip", None, None, None)
         .is_err());
-    let missing_db = tutor::zip::write_zip(&[("media", b"{}")], true).unwrap();
+    let missing_db = protocol::zip::write_zip(&[("media", b"{}")], true).unwrap();
     assert!(db
         .import_flashcard_deck("missing.apkg", &missing_db, None, None, None)
         .is_err());

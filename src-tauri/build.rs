@@ -56,6 +56,26 @@ fn main() {
             .flag("-Wall")
             .flag("-Wextra")
             .compile("didactum_macos_dock");
+
+        println!("cargo:rerun-if-changed=native/macos_haptics.m");
+        cc::Build::new()
+            .file("native/macos_haptics.m")
+            .flag("-fobjc-arc")
+            .flag("-Wall")
+            .flag("-Wextra")
+            .compile("didactum_macos_haptics");
+        println!("cargo:rustc-link-lib=framework=IOKit");
+
+        println!("cargo:rerun-if-changed=native/macos_video_export.m");
+        cc::Build::new()
+            .file("native/macos_video_export.m")
+            .flag("-fobjc-arc")
+            .flag("-Wall")
+            .flag("-Wextra")
+            .compile("didactum_macos_video_export");
+        println!("cargo:rustc-link-lib=framework=AVFoundation");
+        println!("cargo:rustc-link-lib=framework=AVFAudio");
+        println!("cargo:rustc-link-lib=framework=AudioToolbox");
     }
 
     tauri_build::build()

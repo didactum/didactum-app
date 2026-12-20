@@ -71,6 +71,18 @@ fn node_size(op: &Op) -> Option<(&str, f32, f32, Place)> {
             let w = (text.chars().count() as f32 * 7.5 + 24.0).clamp(80.0, 320.0);
             Some((id.as_str(), w, 34.0, place.clone()))
         }
+        Op::Svg { id, width, height, place, .. } => {
+            let raw_w = if width.is_finite() && *width > 0.0 { *width } else { 240.0 };
+            let raw_h = if height.is_finite() && *height > 0.0 { *height } else { 120.0 };
+            // Scale oversized SVGs down into comfortable stage coordinates (`0..=1000`)
+            // preserving aspect ratio while preventing overflow/clipping.
+            let max_w = 460.0_f32;
+            let max_h = 300.0_f32;
+            let scale = (max_w / raw_w).min(max_h / raw_h).min(1.0);
+            let w = (raw_w * scale).clamp(120.0, max_w);
+            let h = (raw_h * scale).clamp(48.0, max_h);
+            Some((id.as_str(), w, h, place.clone()))
+        }
         Op::Handle { id, param, label, .. } => {
             let shown = if label.is_empty() { param.as_str() } else { label.as_str() };
             let w = (shown.chars().count() as f32 * 8.0 + 36.0).clamp(110.0, 240.0);
@@ -153,11 +165,16 @@ impl LayoutState {
             Place::Local { x, y } => (*x, *y, None),
             Place::Rel { rel, of } => {
                 if let Some(anchor) = self.rects.get(of) {
+                    let clamp_x = |x: f32| {
+                        let min_cx = MARGIN + w * 0.5;
+                        let max_cx = (STAGE_SIZE - MARGIN - w * 0.5).max(min_cx);
+                        x.clamp(min_cx, max_cx)
+                    };
                     match rel {
                         Rel::RightOf => (anchor.x + anchor.w * 0.5 + GAP_X + w * 0.5, anchor.y, None),
                         Rel::LeftOf => (anchor.x - anchor.w * 0.5 - GAP_X - w * 0.5, anchor.y, None),
-                        Rel::Below => (anchor.x, anchor.y + anchor.h * 0.5 + GAP_Y + h * 0.5, None),
-                        Rel::Above => (anchor.x, anchor.y - anchor.h * 0.5 - GAP_Y - h * 0.5, None),
+                        Rel::Below => (clamp_x(anchor.x), anchor.y + anchor.h * 0.5 + GAP_Y + h * 0.5, None),
+                        Rel::Above => (clamp_x(anchor.x), anchor.y - anchor.h * 0.5 - GAP_Y - h * 0.5, None),
                         Rel::BelowRightOf => (
                             anchor.x + anchor.w * 0.5 + GAP_X + w * 0.5,
                             anchor.y + anchor.h * 0.5 + GAP_Y + h * 0.5,
@@ -181,45 +198,49 @@ impl LayoutState {
                         Rel::Inside => (anchor.x, anchor.y, Some(of.clone())),
                     }
                 } else {
-                    let (x, y) = self.next_auto(w);
+                    let (x, y) = self.next_auto(w, h);
                     (x, y, None)
                 }
             }
             Place::Auto => {
-                let (x, y) = self.next_auto(w);
+                let (x, y) = self.next_auto(w, h);
                 (x, y, None)
             }
         }
     }
 
-    fn next_auto(&mut self, w: f32) -> (f32, f32) {
-        if self.cursor_x < START_X {
-            self.cursor_x = START_X;
-            self.cursor_y = START_Y;
+    fn next_auto(&mut self, w: f32, h: f32) -> (f32, f32) {
+        let min_x = START_X.max(MARGIN + w * 0.5);
+        let min_y = START_Y.max(MARGIN + h * 0.5);
+        if self.cursor_x < min_x {
+            self.cursor_x = min_x;
+        }
+        if self.cursor_y < min_y {
+            self.cursor_y = min_y;
         }
         // Try to avoid stepping on any already-pinned node (e.g., from Rel/Local placement).
         for _ in 0..64 {
             if self.cursor_x + w * 0.5 > STAGE_SIZE - MARGIN {
-                self.cursor_x = START_X;
-                self.cursor_y += ROW_STRIDE;
+                self.cursor_x = min_x;
+                self.cursor_y += ROW_STRIDE.max(h + GAP_Y);
             }
-            let cx = self.cursor_x;
-            let cy = self.cursor_y;
+            let cx = self.cursor_x.max(min_x);
+            let cy = self.cursor_y.max(min_y);
             let candidate = PlacedRect {
                 id: String::new(),
                 frame: String::new(),
                 x: cx,
                 y: cy,
                 w,
-                h: 44.0,
+                h,
                 inside_of: None,
             };
-            self.cursor_x += w + GAP_X;
+            self.cursor_x = cx + w + GAP_X;
             if self.rects.values().all(|r| candidate.overlap_ratio(r) == 0.0) {
                 return (cx, cy);
             }
         }
-        (self.cursor_x, self.cursor_y)
+        (self.cursor_x.max(min_x), self.cursor_y.max(min_y))
     }
 
     /// Compute a fresh layout snapshot from a reduced scene.

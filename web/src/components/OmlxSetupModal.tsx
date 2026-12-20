@@ -41,7 +41,7 @@ const CHANNELS = [
 ] as const;
 
 const MCP_CLIENT_CONFIG = JSON.stringify(
-  { mcpServers: { didactum: { command: '/Applications/Didactum.app/Contents/MacOS/didactum_mcp' } } },
+  { mcpServers: { didactum: { command: '/Applications/Didactum.app/Contents/MacOS/didactum-mcp' } } },
   null,
   2,
 );
