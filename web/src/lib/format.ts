@@ -16,6 +16,19 @@ export const searchQuery = (partial: Partial<SearchQuery> = {}): SearchQuery => 
 
 export const percent = (score: number): number => Math.round(Math.max(0, Math.min(1, score || 0)) * 100);
 
+/** Formats Unix seconds (UTC) as `YYYY-MM-DD` for `<input type="date">`, or `""` when unset. */
+export const targetDateIso = (seconds: number | null | undefined): string =>
+  typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0
+    ? new Date(seconds * 1000).toISOString().slice(0, 10)
+    : '';
+
+export const examCountdownText = (daysRemaining: number): string =>
+  daysRemaining < 0
+    ? t('exam.passed')
+    : daysRemaining === 0
+      ? t('exam.today')
+      : tn('exam.countdown', daysRemaining);
+
 export function relativeTime(seconds: number | null, now = Date.now() / 1000): string {
   if (!seconds) return t('time.never');
   const ago = Math.max(0, now - seconds);

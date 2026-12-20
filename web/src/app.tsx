@@ -478,13 +478,14 @@ function Studio(props: StudioProps) {
       scope.topicId === reviewScope.topicId &&
       scope.explainerId === reviewScope.explainerId &&
       !scope.exam === !reviewScope.exam &&
-      !scope.practice === !reviewScope.practice;
+      !scope.practice === !reviewScope.practice &&
+      !scope.sprint === !reviewScope.sprint;
     if (!paused) {
       setSideScope(null);
       setReviewScope(scope);
       // The same scope again still means a fresh read.
       reviewSession.setAttempt((n) => n + 1);
-    } else if (same && !scope.trap && !scope.practice) {
+    } else if (same && !scope.trap && !scope.practice && !scope.sprint) {
       setSideScope(null);
     } else {
       setSideScope(scope);
