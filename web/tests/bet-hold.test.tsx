@@ -4,6 +4,7 @@ import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ChatPane } from '../src/components/ChatPane';
+import { LiveStageView } from '../src/components/ExplainerStage';
 import { useChat } from '../src/hooks/useChat';
 import type { ChatMessage } from '../src/types';
 
@@ -186,5 +187,144 @@ describe('ChatPane bet-hold gating', () => {
       'send_chat_message',
       expect.objectContaining({ conversationId: 'c1', content: 'What is a pendulum?' }),
     );
+  });
+
+  it('clears rpcStageOps on new tutor stage or conversation switch and applies shorter tutor stage in LiveStageView (Defect M)', async () => {
+    const rpcDeltas = [1, 2, 3, 4].map((seq) => ({
+      stageId: 'rpc-1',
+      seq,
+      ir: 1,
+      frame: '',
+      ops: seq === 1
+        ? [{ op: 'scene', title: 'RPC Stage' }, { op: 'put', id: 'r1', label: 'RPC 1' }]
+        : [{ op: 'put', id: `r${seq}`, label: `RPC ${seq}` }],
+    }));
+
+    // 1. Deliver 4 rpc deltas, then switch conversation -> rpcStageOps cleared.
+    await act(() => {
+      for (const delta of rpcDeltas) chatApi.handleStageRpcOps?.({ delta });
+    });
+    expect(chatApi.liveStageOps).toHaveLength(4);
+    expect(chatApi.liveStageSource).toBe('rpc');
+
+    await act(async () => {
+      await chatApi.select('c2');
+    });
+    expect(chatApi.liveStageOps).toEqual([]);
+    expect(chatApi.liveStageSource).toBe('');
+
+    // 2. Deliver 4 rpc deltas again, then start a 2-delta tutor stage -> rpcStageOps cleared even after turn settles.
+    const tutorDeltas = [
+      {
+        stageId: 'tutor-1',
+        seq: 1,
+        ir: 1,
+        frame: '',
+        ops: [{ op: 'scene', title: 'Tutor Stage' }, { op: 'put', id: 't1', label: 'Tutor One' }],
+      },
+      {
+        stageId: 'tutor-1',
+        seq: 2,
+        ir: 1,
+        frame: '',
+        ops: [{ op: 'put', id: 't2', label: 'Tutor Two' }],
+      },
+    ];
+    const savedAssistant: ChatMessage = {
+      id: 'msg-tutor-stage',
+      conversationId: 'c2',
+      role: 'assistant',
+      content: 'Done.',
+      reasoning: null,
+      toolCalls: [],
+      attachments: [],
+      createdAt: 2000,
+    };
+    call.mockImplementation(async (cmd: string) => {
+      if (cmd === 'list_messages') return [savedAssistant];
+      if (cmd === 'list_conversations') return [];
+      return null;
+    });
+
+    await act(() => {
+      for (const delta of rpcDeltas) chatApi.handleStageRpcOps?.({ delta });
+    });
+    expect(chatApi.liveStageOps).toHaveLength(4);
+
+    await act(() => {
+      for (const delta of tutorDeltas) {
+        chatApi.handleEvent({ type: 'stage_ops', conversation_id: 'c2', delta });
+      }
+    });
+    expect(chatApi.liveStageOps).toEqual(tutorDeltas);
+    expect(chatApi.liveStageSource).toBe('turn:c2');
+
+    await act(async () => {
+      chatApi.handleEvent({ type: 'done', conversation_id: 'c2', message_id: 'msg-tutor-stage' });
+      await new Promise((r) => setTimeout(r, 40));
+    });
+    // Stale rpc deltas must NOT reappear once the tutor turn drops.
+    expect(chatApi.liveStageOps).toEqual([]);
+    expect(chatApi.liveStageSource).toBe('');
+
+    // 3. Mounting LiveStageView with 4 rpc deltas then switching to a 2-delta tutor stage applies BOTH tutor deltas.
+    const stageHost = document.createElement('div');
+    document.body.append(stageHost);
+    try {
+      await act(async () => {
+        render(
+          <LiveStageView
+            deltas={rpcDeltas}
+            sourceKey="rpc"
+            focus={false}
+            onToggleFocus={() => {}}
+            onClose={() => {}}
+          />,
+          stageHost,
+        );
+      });
+      await vi.waitFor(() => {
+        expect(stageHost.querySelector('g.ds-node[data-id="r4"]')?.textContent).toBe('RPC 4');
+      });
+
+      await act(async () => {
+        render(
+          <LiveStageView
+            deltas={tutorDeltas}
+            sourceKey="turn:c2"
+            focus={false}
+            onToggleFocus={() => {}}
+            onClose={() => {}}
+          />,
+          stageHost,
+        );
+      });
+      await vi.waitFor(() => {
+        expect(stageHost.querySelector('g.ds-node[data-id="t1"]')?.textContent).toBe('Tutor One');
+        expect(stageHost.querySelector('g.ds-node[data-id="t2"]')?.textContent).toBe('Tutor Two');
+      });
+      expect(stageHost.querySelector('g.ds-node[data-id="r1"]')).toBeNull();
+
+      // Appending to the same tutor source keeps the mounted stage append-stable and applies only the new delta.
+      const t1Node = stageHost.querySelector('g.ds-node[data-id="t1"]');
+      const t3 = { stageId: 'tutor-1', seq: 3, ir: 1, frame: '', ops: [{ op: 'put', id: 't3', label: 'Tutor Three' }] };
+      await act(async () => {
+        render(
+          <LiveStageView
+            deltas={[...tutorDeltas, t3]}
+            sourceKey="turn:c2"
+            focus={false}
+            onToggleFocus={() => {}}
+            onClose={() => {}}
+          />,
+          stageHost,
+        );
+      });
+      expect(stageHost.querySelector('g.ds-node[data-id="t3"]')?.textContent).toBe('Tutor Three');
+      expect(stageHost.querySelector('g.ds-node[data-id="t1"]')).toBe(t1Node);
+    } finally {
+      render(null, stageHost);
+      stageHost.remove();
+    }
   });
 });

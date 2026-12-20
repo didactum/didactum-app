@@ -340,23 +340,27 @@ function Studio(props: StudioProps) {
 
   useEffect(() => () => clearTimeout(timer.current), []);
 
-  const openExplainer = useCallback((idOrSlug: string, version?: number) => {
-    if (modeRef.current === 'review' && reviewReturn.current === 'graph') {
-      setFromGraph(true);
-    }
-    setPendingReviewLesson(null);
-    setMode('studio');
-    modeRef.current = 'studio';
-    setCastStageOpen(false);
-    castStageOpenRef.current = false;
-    setSource(null);
-    setTarget((current) => {
-      if (current && current.idOrSlug === idOrSlug && current.version === version) return current;
-      const next: StageTarget = version === undefined ? { idOrSlug } : { idOrSlug, version };
-      targetRef.current = next;
-      return next;
-    });
-  }, []);
+  const openExplainer = useCallback(
+    (idOrSlug: string, version?: number) => {
+      if (modeRef.current === 'review' && reviewReturn.current === 'graph') {
+        setFromGraph(true);
+      }
+      setPendingReviewLesson(null);
+      setMode('studio');
+      modeRef.current = 'studio';
+      setCastStageOpen(false);
+      castStageOpenRef.current = false;
+      setSource(null);
+      chat.clearRpcStageOps();
+      setTarget((current) => {
+        if (current && current.idOrSlug === idOrSlug && current.version === version) return current;
+        const next: StageTarget = version === undefined ? { idOrSlug } : { idOrSlug, version };
+        targetRef.current = next;
+        return next;
+      });
+    },
+    [chat.clearRpcStageOps],
+  );
 
   const autoOpenExplainer = useCallback(
     (idOrSlug: string, version?: number, slug?: string, fromTurn = false) => {
@@ -1574,6 +1578,7 @@ function Studio(props: StudioProps) {
                 tutorName={tutorName}
                 crafting={crafting}
                 liveStageOps={chat.liveStageOps}
+                liveStageSource={chat.liveStageSource}
                 onBetCommit={() => chat.revealBetGate?.()}
                 onToggleFocus={() => setFocus((f) => !f)}
                 onClose={closeExplainer}
@@ -1612,6 +1617,7 @@ function Studio(props: StudioProps) {
             ) : (chat.liveStageOps?.length ?? 0) > 0 ? (
               <LiveStageView
                 deltas={chat.liveStageOps ?? []}
+                sourceKey={chat.liveStageSource}
                 focus={focused}
                 onToggleFocus={() => setFocus((f) => !f)}
                 onClose={() => {

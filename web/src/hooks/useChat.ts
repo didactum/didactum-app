@@ -252,6 +252,7 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
       activeRef.current = id;
       setActiveId(id);
       setAttachments([]);
+      setRpcStageOps([]);
       clearQueued();
       if (!id) {
         setFocusRequest((n) => n + 1);
@@ -353,6 +354,7 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
       const opens = event.type === 'tool_started' || event.type === 'stage_ops';
       if (!current && !opens) return event;
       if (opens) closedTurns.current.delete(id);
+      if (event.type === 'stage_ops') setRpcStageOps([]);
       patchTurns((all) => ({ ...all, [id]: reduceTurn(all[id] ?? newTurn(), event) }));
       if (ending) {
         const nextStatus = turnsRef.current[id]?.status;
@@ -631,7 +633,9 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
   );
 
   const activeTurn = activeId ? turns[activeId] : undefined;
-  const liveStageOps = activeTurn?.stageOps?.length ? activeTurn.stageOps : rpcStageOps;
+  const hasTurnStageOps = Boolean(activeTurn?.stageOps?.length);
+  const liveStageOps = hasTurnStageOps ? activeTurn!.stageOps : rpcStageOps;
+  const liveStageSource = hasTurnStageOps ? `turn:${activeId}` : rpcStageOps.length ? 'rpc' : '';
 
   return {
     conversations,
@@ -639,6 +643,7 @@ export function useChat(_tutorName = t('ai.tutor'), aiReady = true, seed?: Promi
     messages: activeId ? (messages[activeId] ?? []) : [],
     turn: activeTurn,
     liveStageOps,
+    liveStageSource,
     heldBetMessageId: activeId ? (heldBetMessages[activeId] ?? null) : null,
     draft,
     setDraft,
@@ -674,6 +679,7 @@ export type Chat = Omit<
   | 'revealBetGate'
   | 'heldBetMessageId'
   | 'liveStageOps'
+  | 'liveStageSource'
   | 'handleStageRpcOps'
   | 'clearRpcStageOps'
 > & {
@@ -683,6 +689,7 @@ export type Chat = Omit<
   revealBetGate?: (conversationId?: string) => void;
   heldBetMessageId?: string | null;
   liveStageOps?: Record<string, unknown>[];
+  liveStageSource?: string;
   handleStageRpcOps?: (ev: { delta?: Record<string, unknown>; betGate?: boolean }) => void;
   clearRpcStageOps?: () => void;
 };

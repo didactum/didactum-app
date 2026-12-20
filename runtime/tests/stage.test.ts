@@ -758,4 +758,213 @@ describe('<didactum-stage>', () => {
     expect(stage2.querySelector('.ds-hunt-note')?.textContent).toContain('Reached by dividing by a - b');
     stage2.destroy();
   });
+
+  it('never leaks buffered post-gate ops or captions when scrubbing to 0 and back to max while pending (Defect K)', () => {
+    // Case 1: Stage ending with beat wait:bet, write rule, say (no later beat).
+    const sBet = new DidactumStage({ muted: true });
+    document.body.append(sBet);
+    sBet.applyDelta({
+      stageId: 'k-bet',
+      seq: 1,
+      ir: 1,
+      frame: '',
+      ops: [
+        { op: 'handle', id: 'bet', param: 'bet', min: 0, max: 6.28, value: 1.57, label: 'bet' },
+        { op: 'say', text: 'Place your bet first.' },
+        { op: 'gate', n: 1, wait: 'bet' },
+        { op: 'text', id: 'rule', text: 'ANSWER-42', place: { at: 'auto' } },
+        { op: 'say', text: 'The answer is 42.' },
+      ],
+    });
+    expect(sBet.getAttribute('data-waiting')).toBe('bet');
+    sBet.scrubToBeat(0);
+    sBet.scrubToBeat(sBet.state.maxBeat);
+    expect(sBet.getAttribute('data-waiting')).toBe('bet');
+    expect(sBet.querySelector('g.ds-node[data-id="rule"]')).toBeNull();
+    expect(sBet.textContent).not.toContain('ANSWER-42');
+    expect(sBet.querySelector('.ds-say')?.textContent).toBe('Place your bet first.');
+    sBet.destroy();
+
+    // Case 2: Unknown-id wait: with buffered trailing ops (separate delta).
+    const sUnknown = new DidactumStage({ muted: true });
+    document.body.append(sUnknown);
+    sUnknown.applyDelta({
+      stageId: 'k-unk',
+      seq: 1,
+      ir: 1,
+      frame: '',
+      ops: [
+        { op: 'put', id: 'p1', label: 'Question', place: { at: 'auto' } },
+        { op: 'say', text: 'Think first.' },
+        { op: 'beat', n: 1, wait: 'unknown_id' },
+      ],
+    });
+    sUnknown.applyDelta({
+      stageId: 'k-unk',
+      seq: 2,
+      ir: 1,
+      frame: '',
+      ops: [
+        { op: 'text', id: 'rule', text: 'ANSWER-42', place: { at: 'auto' } },
+        { op: 'say', text: 'The answer is 42.' },
+      ],
+    });
+    expect(sUnknown.getAttribute('data-waiting')).toBe('unknown_id');
+    sUnknown.scrubToBeat(0);
+    sUnknown.scrubToBeat(sUnknown.state.maxBeat);
+    expect(sUnknown.getAttribute('data-waiting')).toBe('unknown_id');
+    expect(sUnknown.querySelector('g.ds-node[data-id="rule"]')).toBeNull();
+    expect(sUnknown.textContent).not.toContain('ANSWER-42');
+    expect(sUnknown.querySelector('.ds-say')?.textContent).toBe('Think first.');
+    sUnknown.destroy();
+
+    // Case 3: Lie-by-id wait:s5 with buffered reveal & answer caption.
+    const sLie = new DidactumStage({ muted: true });
+    document.body.append(sLie);
+    sLie.applyDelta({
+      stageId: 'k-lie',
+      seq: 1,
+      ir: 1,
+      frame: '',
+      ops: [
+        { op: 'text', id: 's5', text: '2 = 1', place: { at: 'auto' } },
+        { op: 'mark', target: 's5', mark: 'lie', why: 'SECRET-DIV-ZERO', hidden: true },
+        { op: 'say', text: 'Tap the bad step.' },
+        { op: 'gate', n: 1, wait: 's5' },
+        { op: 'mark', target: 's5', mark: 'reveal' },
+        { op: 'text', id: 'rule', text: 'ANSWER-42', place: { at: 'auto' } },
+        { op: 'say', text: 'The answer is 42.' },
+      ],
+    });
+    expect(sLie.getAttribute('data-waiting')).toBe('s5');
+    sLie.scrubToBeat(0);
+    sLie.scrubToBeat(sLie.state.maxBeat);
+    expect(sLie.getAttribute('data-waiting')).toBe('s5');
+    expect(sLie.querySelector('g.ds-node[data-id="rule"]')).toBeNull();
+    expect(sLie.textContent).not.toContain('ANSWER-42');
+    expect(sLie.textContent).not.toContain('SECRET-DIV-ZERO');
+    expect(sLie.querySelector('.ds-say')?.textContent).toBe('Tap the bad step.');
+    sLie.destroy();
+  });
+
+  it('resolves handle wait on change (release) rather than input drag and snaps slider DOM on post-gate set (Defect L)', () => {
+    const emitted: StageContextEmit[] = [];
+    const stage = new DidactumStage({ muted: true, onContext: (c) => emitted.push(c) });
+    document.body.append(stage);
+
+    stage.applyDelta({
+      stageId: 'ex1-drag',
+      seq: 1,
+      ir: 1,
+      frame: '',
+      ops: [
+        { op: 'scene', title: 'Where sine climbs fastest' },
+        { op: 'handle', id: 'bet', param: 'bet', min: 0, max: 6.28, value: 1.57, label: 'your bet' },
+        { op: 'say', text: 'Drag the handle to where the curve climbs fastest.' },
+        { op: 'gate', n: 1, wait: 'bet' },
+        { op: 'say', text: 'Higher slope, faster climb. It peaks here.' },
+        { op: 'handle', id: 'bet', param: 'bet', min: 0, max: 6.28, value: 0, label: 'your bet', feel: 'snap' },
+        { op: 'beat', n: 2 },
+        { op: 'text', id: 'rule', text: 'cos x', place: { at: 'auto' } },
+        { op: 'say', text: 'At the top, where most people point, it is not climbing at all.' },
+      ],
+    });
+
+    const slider = stage.querySelector('.ds-handle[data-id="bet"] input[type="range"]') as HTMLInputElement;
+    const readout = stage.querySelector('.ds-handle[data-id="bet"] .ds-handle-val') as HTMLElement;
+    expect(slider).not.toBeNull();
+
+    // Dragging emits `input` events — updates live value smoothly, must NOT resolve wait or flush reveal.
+    for (const v of ['1.63', '3.1', '4.71']) {
+      slider.value = v;
+      slider.dispatchEvent(new Event('input', { bubbles: true }));
+      expect(stage.getAttribute('data-waiting')).toBe('bet');
+      expect(stage.state.handles.get('bet')?.value).toBeCloseTo(Number(v), 2);
+      expect(readout.textContent).toBe(String(Number(v)));
+      expect(emitted.some((e) => e.stage.includes('wait:bet='))).toBe(false);
+      expect(stage.querySelector('g.ds-node[data-id="rule"]')).toBeNull();
+      expect(stage.querySelector('.ds-say')?.textContent).toBe('Drag the handle to where the curve climbs fastest.');
+    }
+
+    // Releasing fires `change` — resolves wait:bet=4.71 once, flushes FIFO, and snaps slider DOM to 0.
+    slider.dispatchEvent(new Event('change', { bubbles: true }));
+    const waitEmits = emitted.filter((e) => e.stage.includes('wait:bet='));
+    expect(waitEmits).toHaveLength(1);
+    expect(waitEmits[0].stage).toContain('wait:bet=4.71');
+    expect(stage.getAttribute('data-waiting')).toBeNull();
+    expect(stage.querySelector('g.ds-node[data-id="rule"]')?.textContent).toBe('cos x');
+    expect(stage.querySelector('.ds-say')?.textContent).toBe(
+      'At the top, where most people point, it is not climbing at all.',
+    );
+    expect(stage.state.handles.get('bet')?.value).toBe(0);
+    expect(slider.value).toBe('0');
+    expect(readout.textContent).toBe('0');
+
+    // Subsequent change does not re-emit wait:bet=.
+    slider.value = '1.2';
+    slider.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(emitted.filter((e) => e.stage.includes('wait:bet='))).toHaveLength(1);
+    stage.destroy();
+  });
+
+  it('stops draining buffered ops at a second beat wait:y gate until y resolves (C second gate guard)', () => {
+    const stage = new DidactumStage({ muted: true });
+    document.body.append(stage);
+
+    stage.applyDelta({
+      stageId: 'two-gates',
+      seq: 1,
+      ir: 1,
+      frame: '',
+      ops: [
+        { op: 'put', id: 'p0', label: 'Start', place: { at: 'auto' } },
+        { op: 'gate', n: 1, wait: 'x' },
+      ],
+    });
+    stage.applyDelta({
+      stageId: 'two-gates',
+      seq: 2,
+      ir: 1,
+      frame: '',
+      ops: [
+        { op: 'text', id: 'afterX', text: 'First reveal', place: { at: 'auto' } },
+        { op: 'gate', n: 2, wait: 'y' },
+      ],
+    });
+    stage.applyDelta({
+      stageId: 'two-gates',
+      seq: 3,
+      ir: 1,
+      frame: '',
+      ops: [
+        { op: 'text', id: 'afterY', text: 'Second reveal', place: { at: 'auto' } },
+        { op: 'say', text: 'Both gates done.' },
+      ],
+    });
+
+    expect(stage.getAttribute('data-waiting')).toBe('x');
+    expect(stage.querySelector('g.ds-node[data-id="afterX"]')).toBeNull();
+    expect(stage.querySelector('g.ds-node[data-id="afterY"]')).toBeNull();
+
+    // Resolving first gate `x` flushes `afterX` and MUST stop at second gate `y`.
+    expect(stage.resolveWait('x', 'go')).toBe(true);
+    expect(stage.getAttribute('data-waiting')).toBe('y');
+    expect(stage.querySelector('g.ds-node[data-id="afterX"]')?.textContent).toBe('First reveal');
+    expect(stage.querySelector('g.ds-node[data-id="afterY"]')).toBeNull();
+    expect(stage.textContent).not.toContain('Second reveal');
+    expect(stage.textContent).not.toContain('Both gates done.');
+
+    // Scrubbing while `y` is pending must also keep `afterY` hidden.
+    stage.scrubToBeat(0);
+    stage.scrubToBeat(stage.state.maxBeat);
+    expect(stage.getAttribute('data-waiting')).toBe('y');
+    expect(stage.querySelector('g.ds-node[data-id="afterY"]')).toBeNull();
+
+    // Resolving `y` flushes the remaining post-y ops.
+    expect(stage.resolveWait('y', 'go')).toBe(true);
+    expect(stage.getAttribute('data-waiting')).toBeNull();
+    expect(stage.querySelector('g.ds-node[data-id="afterY"]')?.textContent).toBe('Second reveal');
+    expect(stage.querySelector('.ds-say')?.textContent).toBe('Both gates done.');
+    stage.destroy();
+  });
 });

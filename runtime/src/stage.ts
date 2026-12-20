@@ -1399,6 +1399,7 @@ export class DidactumStage extends BASE_ELEMENT {
 
   private _state: StageSceneState = createEmptyState();
   private _log: StageDelta[] = [];
+  private _applied: StageDelta[] = [];
   private _seenSeq = new Set<string>();
   private _viewBeat: number | null = null;
   private _beatHashes = new Map<number, string>();
@@ -1492,7 +1493,7 @@ export class DidactumStage extends BASE_ELEMENT {
    */
   sceneHash(beatIndex?: number): string {
     const target = beatIndex ?? this.viewBeat;
-    const replayed = replayStageState(this._log, target);
+    const replayed = replayStageState(this._applied, target);
     return computeSceneHash(replayed);
   }
 
@@ -1598,6 +1599,7 @@ export class DidactumStage extends BASE_ELEMENT {
   }
 
   private _applyImmediate(delta: StageDelta): void {
+    this._applied.push(delta);
     const prevBeat = this._state.beat;
     const effects = applyDeltaToState(this._state, delta);
 
@@ -1658,8 +1660,8 @@ export class DidactumStage extends BASE_ELEMENT {
     const maxBeat = this._state.maxBeat;
     const clamped = clamp(Math.round(beatIndex), 0, maxBeat);
     this._viewBeat = clamped === maxBeat ? null : clamped;
-    const viewState = this._viewBeat === null ? replayStageState(this._log, maxBeat) : replayStageState(this._log, clamped);
-    this._syncDomFromState(viewState, true);
+    const viewState = this._viewBeat === null ? this._state : replayStageState(this._applied, clamped);
+    this._syncDomFromState(viewState, this._viewBeat !== null);
     this._syncScrubber();
     const hash = computeSceneHash(viewState);
     this._emitContext(
@@ -1749,7 +1751,7 @@ export class DidactumStage extends BASE_ELEMENT {
   }
 
   /** Updates a handle parameter with optional pseudo-haptic detent & emits `[STAGE]` context. */
-  setHandleValue(handleId: string, rawValue: number, fromPointerDelta = false): number {
+  setHandleValue(handleId: string, rawValue: number, fromPointerDelta = false, commit = true): number {
     const h = this._state.handles.get(handleId);
     if (!h) return rawValue;
     let next = rawValue;
@@ -1774,11 +1776,13 @@ export class DidactumStage extends BASE_ELEMENT {
         params: { ...this._state.params },
       },
     );
-    const waitForHandle =
-      this._state.waits.get(handleId) ??
-      (h.param !== handleId ? this._state.waits.get(h.param) : undefined);
-    if (waitForHandle && !waitForHandle.resolved) {
-      this.resolveWait(waitForHandle.id, String(next));
+    if (commit) {
+      const waitForHandle =
+        this._state.waits.get(handleId) ??
+        (h.param !== handleId ? this._state.waits.get(h.param) : undefined);
+      if (waitForHandle && !waitForHandle.resolved) {
+        this.resolveWait(waitForHandle.id, String(next));
+      }
     }
     return next;
   }
@@ -2102,14 +2106,22 @@ export class DidactumStage extends BASE_ELEMENT {
           value: String(h.value),
         });
         const readout = htmlEl('span', { class: 'ds-handle-val' }, String(h.value));
-        input.addEventListener('input', () => {
-          const val = this.setHandleValue(id, Number(input.value), true);
-          input.value = String(val);
-          readout.textContent = String(val);
-        });
+        const sync = (commit: boolean) => {
+          const val = this.setHandleValue(id, Number(input.value), !commit, commit);
+          const cur = this._state.handles.get(id)?.value ?? val;
+          input.value = String(cur);
+          readout.textContent = String(cur);
+        };
+        input.addEventListener('input', () => sync(false));
+        input.addEventListener('change', () => sync(true));
         row.append(name, input, readout);
         this._handlesEl.append(row);
         this._handleEls.set(id, row);
+      } else {
+        const inp = row.querySelector('input');
+        const out = row.querySelector('.ds-handle-val');
+        if (inp) inp.value = String(h.value);
+        if (out) out.textContent = String(h.value);
       }
     }
   }

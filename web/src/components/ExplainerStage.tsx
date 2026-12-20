@@ -258,6 +258,8 @@ export interface ExplainerStageProps {
   crafting?: StageCraftingState | null;
   /** Streaming `StageDelta`s arriving live before the persisted `v<n>/index.html` saves. */
   liveStageOps?: Record<string, unknown>[];
+  /** Origin key for `liveStageOps` (`rpc` vs `turn:<id>`). */
+  liveStageSource?: string;
   /** Called when the learner commits on a bet/lie gate inside the Stage. */
   onBetCommit?: () => void;
 }
@@ -276,16 +278,20 @@ function isBetCommitContext(stage?: string): boolean {
  */
 export function LiveStageView(props: {
   deltas: Record<string, unknown>[];
+  sourceKey?: string;
   focus: boolean;
   onToggleFocus: () => void;
   onClose: () => void;
   onBetCommit?: () => void;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
-  const stageElRef = useRef<(HTMLElement & { applyDelta: (d: Record<string, unknown>) => void; haptics?: { setPulseSink?: (cb: (kind: string) => void) => void } }) | null>(null);
+  const stageElRef = useRef<(HTMLElement & { applyDelta: (d: Record<string, unknown>) => void; destroy?: () => void; haptics?: { setPulseSink?: (cb: (kind: string) => void) => void } }) | null>(null);
   const appliedRef = useRef(0);
+  const latestDeltasRef = useRef(props.deltas);
+  latestDeltasRef.current = props.deltas;
   const onBetCommitRef = useRef(props.onBetCommit);
   onBetCommitRef.current = props.onBetCommit;
+  const originDelta = props.deltas[0];
 
   useEffect(() => {
     const container = containerRef.current;
@@ -296,7 +302,7 @@ export function LiveStageView(props: {
       import('../../../runtime/src/stage.css' as string),
     ]).then(([mod]) => {
       if (cancelled || !containerRef.current) return;
-      const mount = (mod as { mountStage?: (target: Element, opts?: Record<string, unknown>) => HTMLElement & { applyDelta: (d: Record<string, unknown>) => void; haptics?: { setPulseSink?: (cb: (kind: string) => void) => void } } }).mountStage;
+      const mount = (mod as { mountStage?: (target: Element, opts?: Record<string, unknown>) => HTMLElement & { applyDelta: (d: Record<string, unknown>) => void; destroy?: () => void; haptics?: { setPulseSink?: (cb: (kind: string) => void) => void } } }).mountStage;
       const el = mount
         ? mount(containerRef.current, {
             onContext: (ctx: { stage?: string }) => {
@@ -312,18 +318,19 @@ export function LiveStageView(props: {
       });
       stageElRef.current = el;
       appliedRef.current = 0;
-      for (const delta of props.deltas) {
+      for (const delta of latestDeltasRef.current) {
         el.applyDelta(delta);
         appliedRef.current += 1;
       }
     });
     return () => {
       cancelled = true;
+      stageElRef.current?.destroy?.();
       stageElRef.current?.remove();
       stageElRef.current = null;
       appliedRef.current = 0;
     };
-  }, []);
+  }, [props.sourceKey, originDelta]);
 
   useEffect(() => {
     const el = stageElRef.current;
@@ -573,6 +580,7 @@ export function ExplainerStage(props: ExplainerStageProps) {
   const zoom = ZOOM_STEPS[zoomIdx];
   const host = useRef<ExplainerHost | null>(null);
   const sentStageOpsRef = useRef(0);
+  const sentStageOpsOriginRef = useRef<{ source?: string; head: unknown }>({ source: undefined, head: undefined });
   /** One per showing received: the frame must be rebuilt even if the token repeats. */
   const generation = useRef(0);
   const latest = useRef(props);
@@ -736,7 +744,8 @@ export function ExplainerStage(props: ExplainerStageProps) {
           rendered = true;
           reportExplainer(kind, { renderMs: performance.now() - openedAt });
         }
-        const pending = latest.current.liveStageOps ?? [];
+        const pending = latest.current.liveStageSource === 'rpc' ? [] : (latest.current.liveStageOps ?? []);
+        sentStageOpsOriginRef.current = { source: latest.current.liveStageSource, head: pending[0] };
         while (sentStageOpsRef.current < pending.length) {
           created.sendStageOps(pending[sentStageOpsRef.current] as unknown as StageDeltaPayload);
           sentStageOpsRef.current += 1;
@@ -790,14 +799,22 @@ export function ExplainerStage(props: ExplainerStageProps) {
   useEffect(() => host.current?.setTheme({ theme: props.theme, skin: props.skin ?? 'classic' }), [props.theme, props.skin]);
 
   useEffect(() => {
-    const ops = props.liveStageOps ?? [];
-    if (ops.length < sentStageOpsRef.current) sentStageOpsRef.current = 0;
+    const ops = props.liveStageSource === 'rpc' ? [] : (props.liveStageOps ?? []);
+    const prev = sentStageOpsOriginRef.current;
+    if (
+      ops.length < sentStageOpsRef.current ||
+      ops[0] !== prev.head ||
+      props.liveStageSource !== prev.source
+    ) {
+      sentStageOpsRef.current = 0;
+      sentStageOpsOriginRef.current = { source: props.liveStageSource, head: ops[0] };
+    }
     if (!host.current) return;
     while (sentStageOpsRef.current < ops.length) {
       host.current.sendStageOps(ops[sentStageOpsRef.current] as unknown as StageDeltaPayload);
       sentStageOpsRef.current += 1;
     }
-  }, [props.liveStageOps]);
+  }, [props.liveStageOps, props.liveStageSource]);
 
   // Library changes refresh the header. Only a new version reloads the frame: anything
   // else would throw away a half-finished quiz.
