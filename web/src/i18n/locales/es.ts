@@ -544,6 +544,11 @@ export const es: Messages = {
 
   'engine.title': 'Motor del tutor',
   'engine.localShort': 'Local',
+  'engine.custom': 'Other',
+  'engine.customTitle': 'Other Local / LAN Server',
+  'engine.customAddress': 'Server address',
+  'engine.customKey': 'API key (optional)',
+  'engine.customUse': 'Use this server',
   'engine.agy': 'Antigravity',
   'engine.model': 'Modelo',
   'engine.noModels': 'No hay modelos de Antigravity disponibles.',

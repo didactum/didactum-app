@@ -2292,6 +2292,13 @@ impl SightAnalyzer for AppSightAnalyzer {
                     analyze_via_omlx(base_url, api_key, model, req, cancel, YieldSignal::tutor_turns(&state))
                         .await
                 }
+                crate::commands::EngineBackend::Custom {
+                    base_url,
+                    api_key,
+                    model,
+                } => {
+                    analyze_via_custom(base_url, api_key, model, req, cancel).await
+                }
                 crate::commands::EngineBackend::Cli(mut cfg) => {
                     cfg.effort = "low".to_string();
                     analyze_via_cli(&state, cfg, req, cancel).await
@@ -2406,6 +2413,74 @@ pub(crate) async fn analyze_via_omlx(
         })?;
 
     parse_sight_analysis_output(&reply)
+}
+
+async fn analyze_via_custom(
+    base_url: String,
+    api_key: String,
+    model: String,
+    req: SightAnalysisRequest,
+    cancel: CancelToken,
+) -> Result<SightAnalysisOutput, SightAnalyzeError> {
+    if cancel.is_cancelled() {
+        return Err(SightAnalyzeError::Cancelled);
+    }
+    let system = build_sight_system_prompt(&req.language);
+    let user = build_sight_user_prompt(&req, req.ocr_text.as_deref());
+    let mut cfg = tutor::InklingClientConfig::new(&base_url, &api_key, &model)
+        .generic_openai()
+        .with_thinking(false);
+    cfg.max_tokens = SIGHT_MAX_TOKENS;
+    cfg.temperature = SIGHT_TEMPERATURE;
+    let client = tutor::InklingClient::new(cfg);
+
+    if !tutor::is_known_text_only_endpoint(&base_url, &model) {
+        let raw_bytes = req.image_bytes.clone();
+        let mime = req.snapshot.mime_type.clone();
+        let data_uri = tokio::task::spawn_blocking(move || {
+            let (out_mime, bytes) =
+                if mime == "image/jpeg" && raw_bytes.len() <= SIGHT_IMAGE_RECOMPRESS_THRESHOLD {
+                    ("image/jpeg".to_string(), raw_bytes)
+                } else {
+                    match tutor::normalize_image_to_jpeg(&raw_bytes, SIGHT_IMAGE_MAX_DIM) {
+                        Ok(norm) => ("image/jpeg".to_string(), norm),
+                        Err(_) => (mime, raw_bytes),
+                    }
+                };
+            tutor::data_uri(&out_mime, &bytes)
+        })
+        .await
+        .map_err(|e| SightAnalyzeError::Failed(format!("image prep failed: {e}")))?;
+
+        let multimodal = vec![
+            ChatCompletionMessage::system(system.clone()),
+            ChatCompletionMessage::user_multimodal(user.clone(), &[data_uri]),
+        ];
+        match client.stream_chat_completion(&multimodal, &[], &cancel, |_| {}).await {
+            Ok(reply) => return parse_sight_analysis_output(&reply.content),
+            Err(TutorError::Cancelled) => return Err(SightAnalyzeError::Cancelled),
+            Err(err) if tutor::is_image_rejection_http_400(&err) => {
+                tutor::mark_text_only_endpoint(&base_url, &model);
+            }
+            Err(other) => return Err(SightAnalyzeError::Failed(other.to_string())),
+        }
+    }
+
+    if !has_non_visual_sight_context(&req) {
+        return Ok(text_only_no_ocr_fallback_output());
+    }
+    let text_only = vec![
+        ChatCompletionMessage::system(system),
+        ChatCompletionMessage::user_text(user),
+    ];
+    let reply = client
+        .stream_chat_completion(&text_only, &[], &cancel, |_| {})
+        .await
+        .map_err(|err| match err {
+            TutorError::Cancelled => SightAnalyzeError::Cancelled,
+            other => SightAnalyzeError::Failed(other.to_string()),
+        })?;
+    parse_sight_analysis_output(&reply.content)
 }
 
 async fn analyze_via_cli(

@@ -544,6 +544,11 @@ export const ko: Messages = {
 
   'engine.title': '튜터 엔진',
   'engine.localShort': '로컬',
+  'engine.custom': 'Other',
+  'engine.customTitle': 'Other Local / LAN Server',
+  'engine.customAddress': 'Server address',
+  'engine.customKey': 'API key (optional)',
+  'engine.customUse': 'Use this server',
   'engine.agy': 'Antigravity',
   'engine.model': '모델',
   'engine.noModels': '사용 가능한 Antigravity 모델이 없습니다.',
