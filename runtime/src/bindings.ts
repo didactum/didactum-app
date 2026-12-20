@@ -1,4 +1,4 @@
-import { BRAND } from './brand.generated.js';
+import * as BRAND from './brand.generated.js';
 import { getByPath } from './utils.js';
 
 export interface BindingController {

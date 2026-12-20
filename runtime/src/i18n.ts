@@ -3,7 +3,7 @@
  * A page's language is its `<html lang>`; the runtime fills that in from the
  * bootstrap when the page did not say.
  */
-import { BRAND } from './brand.generated.js';
+import * as BRAND from './brand.generated.js';
 
 export const LOCALES = ['en', 'es', 'zh-Hans', 'hi', 'ar', 'fr', 'pt', 'de', 'ja', 'ko', 'ru', 'id'] as const;
 export type Locale = (typeof LOCALES)[number];

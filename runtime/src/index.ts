@@ -1,4 +1,4 @@
-import { BRAND } from './brand.generated.js';
+import * as BRAND from './brand.generated.js';
 import { applyDocumentLocale } from './i18n.js';
 import { BrowserRuntime } from './sdk.js';
 import type { IframeBootstrap } from './types.js';

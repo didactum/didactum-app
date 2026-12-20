@@ -2,7 +2,7 @@
  * Offline Study Kit: custom elements explainers use without writing their own scripts.
  * Works without the SDK too (exported standalone pages), just without reporting.
  */
-import { BRAND } from './brand.generated.js';
+import * as BRAND from './brand.generated.js';
 import { compileExpression, isReservedName, type Compiled, type Scope } from './expression.js';
 import { kitText } from './i18n.js';
 import { appendRichText, renderMath } from './math.js';

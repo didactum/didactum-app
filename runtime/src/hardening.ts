@@ -1,4 +1,4 @@
-import { BRAND } from './brand.generated.js';
+import * as BRAND from './brand.generated.js';
 
 const BAD_SCHEME = /^(javascript|data|blob):/;
 const EXTERNAL_SCHEME = /^(mailto|tel|sms):/;
