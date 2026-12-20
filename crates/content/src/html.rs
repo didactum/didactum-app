@@ -179,10 +179,19 @@ mod tests {
 
     #[test]
     fn should_inject_html_requires_html_in_both_ct_and_accept() {
-        assert!(should_inject_html("text/html; charset=utf-8", Some("text/html,application/xhtml+xml")));
-        assert!(should_inject_html("TEXT/HTML", Some("application/json, text/html")));
+        assert!(should_inject_html(
+            "text/html; charset=utf-8",
+            Some("text/html,application/xhtml+xml")
+        ));
+        assert!(should_inject_html(
+            "TEXT/HTML",
+            Some("application/json, text/html")
+        ));
         assert!(!should_inject_html("text/html; charset=utf-8", Some("*/*")));
         assert!(!should_inject_html("text/html; charset=utf-8", None));
-        assert!(!should_inject_html("application/javascript; charset=utf-8", Some("text/html")));
+        assert!(!should_inject_html(
+            "application/javascript; charset=utf-8",
+            Some("text/html")
+        ));
     }
 }

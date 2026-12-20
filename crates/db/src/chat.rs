@@ -463,6 +463,17 @@ impl DidactumDb {
         self.read(|conn| load_attachment(conn, id))
     }
 
+    /// Lists all stored attachment `storage_path` values for orphan blob reconciliation.
+    pub fn list_attachment_storage_paths(&self) -> Result<Vec<String>, DbError> {
+        self.read(|conn| {
+            let mut stmt = conn.prepare("SELECT storage_path FROM attachments")?;
+            let paths = stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(paths)
+        })
+    }
+
     /// Lists ingested sources/attachments, newest first, skipping those from deleted chats.
     pub fn list_attachments(&self, limit: Option<usize>) -> Result<Vec<AttachmentRecord>, DbError> {
         let cap = limit.unwrap_or(100).clamp(1, 500) as i64;

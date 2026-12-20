@@ -175,6 +175,9 @@ async fn process(state: &Arc<AppState>, job: Job) {
     match job {
         Job::Sweep => {
             sweep(&db);
+            if !state.is_generating() {
+                let _ = state.sweep_active_profile_orphans().await;
+            }
         }
         Job::Quiz { explainer_id, score, missed } => {
             calibrate(&db, score);

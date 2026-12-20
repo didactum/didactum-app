@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use rand::RngCore;
 use protocol::locale::{resolve_locale, Locale, DEFAULT_LOCALE};
+use rand::RngCore;
 use serde_json::Value;
 
 const TOKEN_BYTES: usize = 24;
@@ -69,7 +69,11 @@ struct Lru<V> {
 
 impl<V> Lru<V> {
     fn new(cap: usize) -> Self {
-        Self { cap, tick: 0, map: HashMap::new() }
+        Self {
+            cap,
+            tick: 0,
+            map: HashMap::new(),
+        }
     }
 
     fn next(&mut self) -> u64 {
@@ -193,8 +197,7 @@ impl ShowingRegistry {
             state,
             store,
         };
-        self.lock()
-            .insert(showing.token.clone(), showing.clone());
+        self.lock().insert(showing.token.clone(), showing.clone());
         showing
     }
 
@@ -276,7 +279,8 @@ impl ShowingRegistry {
 
     /// Sets the language every explainer page boots with from now on (any tag or name).
     pub fn set_locale(&self, language: &str) {
-        *self.locale.lock().unwrap_or_else(PoisonError::into_inner) = Some(resolve_locale(language));
+        *self.locale.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(resolve_locale(language));
     }
 
     /// The language pages boot with: the learner's, else English.
@@ -331,7 +335,9 @@ impl ShowingRegistry {
     }
 
     fn lock_attachments(&self) -> MutexGuard<'_, Lru<AttachmentShowing>> {
-        self.attachments.lock().unwrap_or_else(PoisonError::into_inner)
+        self.attachments
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn lock(&self) -> MutexGuard<'_, Lru<Showing>> {
@@ -351,7 +357,15 @@ mod lru_tests {
     use serde_json::json;
 
     fn issue(reg: &ShowingRegistry, n: usize) -> Showing {
-        reg.issue(format!("e{n}"), "s", 1, "light", "classic", json!({}), json!({}))
+        reg.issue(
+            format!("e{n}"),
+            "s",
+            1,
+            "light",
+            "classic",
+            json!({}),
+            json!({}),
+        )
     }
 
     #[test]
@@ -359,7 +373,10 @@ mod lru_tests {
         let reg = ShowingRegistry::with_caps(3, 2);
         let open = issue(&reg, 0);
         for n in 1..10 {
-            assert!(reg.resolve(&open.token).is_some(), "open showing evicted at {n}");
+            assert!(
+                reg.resolve(&open.token).is_some(),
+                "open showing evicted at {n}"
+            );
             issue(&reg, n);
         }
         assert!(reg.resolve(&open.token).is_some());
@@ -371,7 +388,10 @@ mod lru_tests {
         let reg = ShowingRegistry::with_caps(3, 2);
         let first = reg.issue_attachment("a", "a.pdf", vec![]);
         reg.issue_attachment("b", "b.pdf", vec![]);
-        assert_eq!(reg.issue_attachment("a", "a.pdf", vec![]).token, first.token);
+        assert_eq!(
+            reg.issue_attachment("a", "a.pdf", vec![]).token,
+            first.token
+        );
         reg.issue_attachment("c", "c.pdf", vec![]);
         assert!(reg.attachment("a").is_some());
         assert!(reg.attachment("b").is_none());
