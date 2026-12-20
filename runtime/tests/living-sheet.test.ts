@@ -453,6 +453,88 @@ describe('2. FieldShaderRenderer (WebGPU -> WebGL2 naga std140 -> 2D Contour + W
     renderer.destroy();
   });
 
+  it('routes pure-expr fields directly to non-black Canvas2D contours even when WebGPU is present', async () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 96;
+    canvas.height = 64;
+    const fakeGpu: WebGpuNavigatorLike = {
+      requestAdapter: async () => ({
+        requestDevice: async () => ({
+          createShaderModule: () => ({}),
+          createBuffer: () => ({ destroy() {} }),
+          queue: { writeBuffer: () => {}, submit: () => {} },
+        }),
+      }),
+    };
+
+    const renderer = new FieldShaderRenderer(
+      canvas,
+      { id: 'wave.field', expr: 'sin(k*x - w*t) + sin(k*y - w*t)', params: { k: 6, w: 2 } },
+      { isSecureContext: true, gpu: fakeGpu },
+    );
+
+    expect(await renderer.init()).toBe('canvas2d');
+    const frame = renderer.renderFrame(0.75);
+    expect(frame.backend).toBe('canvas2d');
+    expect(frame.blankCheck.blank).toBe(false);
+    expect(frame.rgba?.length).toBe(96 * 64 * 4);
+    renderer.destroy();
+  });
+
+  it('upscales downscaled Canvas2D frames across the full destination canvas via drawImage', async () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 80;
+    canvas.height = 60;
+    const drawImageCalls: Array<[number, number, number, number]> = [];
+    const putImageDataCalls: Array<[number, number]> = [];
+    const fakeCtx = {
+      imageSmoothingEnabled: false,
+      createImageData: (w: number, h: number) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+      putImageData: (_img: ImageData, x: number, y: number) => void putImageDataCalls.push([x, y]),
+      drawImage: (_src: unknown, x: number, y: number, w: number, h: number) =>
+        void drawImageCalls.push([x, y, w, h]),
+    };
+    vi.spyOn(canvas, 'getContext').mockImplementation((id: string) =>
+      id === '2d' ? (fakeCtx as unknown as CanvasRenderingContext2D) : null,
+    );
+
+    const origCreate = document.createElement.bind(document);
+    vi.spyOn(document, 'createElement').mockImplementation(((tag: string) => {
+      const el = origCreate(tag);
+      if (tag === 'canvas') {
+        vi.spyOn(el as HTMLCanvasElement, 'getContext').mockImplementation((id: string) =>
+          id === '2d' ? (fakeCtx as unknown as CanvasRenderingContext2D) : null,
+        );
+      }
+      return el;
+    }) as typeof document.createElement);
+
+    let nowVal = 0;
+    const renderer = new FieldShaderRenderer(
+      canvas,
+      { id: 'wave.scaled', expr: 'sin(x) + cos(y)' },
+      {
+        isSecureContext: false,
+        gpu: null,
+        frameBudgetMs: 10,
+        nowMs: () => {
+          nowVal += 25;
+          return nowVal;
+        },
+      },
+    );
+    expect(await renderer.init()).toBe('canvas2d');
+    // Trigger 3 slow frames to step resolutionScale down to 0.75, then render a 4th frame.
+    renderer.renderFrame(0.1);
+    renderer.renderFrame(0.2);
+    renderer.renderFrame(0.3);
+    expect(renderer.resolutionScale).toBe(0.75);
+    renderer.renderFrame(0.4);
+    expect(drawImageCalls.some(([x, y, w, h]) => x === 0 && y === 0 && w === 80 && h === 60)).toBe(true);
+    renderer.destroy();
+    vi.restoreAllMocks();
+  });
+
   it('detectBlankRgba catches empty, transparent, black, uniform flat, and accepts contoured RGBA', () => {
     expect(detectBlankRgba(new Uint8ClampedArray(0), 0, 0).reason).toBe('empty');
     expect(detectBlankRgba(new Uint8ClampedArray(64 * 4), 8, 8).reason).toBe('all_transparent');

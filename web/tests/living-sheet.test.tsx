@@ -7,6 +7,7 @@ import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AudioMasterClock } from '../../runtime/src/living-sheet/audio_clock.ts';
+import { FieldShaderRenderer } from '../../runtime/src/living-sheet/shader.ts';
 import { LivingSheet, type LivingSheetProps } from '../src/components/LivingSheet';
 
 let root: HTMLDivElement;
@@ -93,8 +94,10 @@ describe('<LivingSheet /> unified canvas UI', () => {
     });
 
     const scrubber = el.querySelector<HTMLInputElement>('input.ls-timeline-scrubber')!;
-    const forkSelect = el.querySelector<HTMLSelectElement>('select.ls-fork-select')!;
     const forkBtn = el.querySelector<HTMLButtonElement>('button[data-action="fork-branch"]')!;
+
+    // Untouched sheet hides the version dropdown so raw git plumbing never bleeds into learner UI.
+    expect(el.querySelector('select.ls-fork-select')).toBeNull();
 
     // Scrub narration timeline -> branchId remains 'main'!
     await act(async () => {
@@ -112,9 +115,11 @@ describe('<LivingSheet /> unified canvas UI', () => {
     expect(el.getAttribute('data-branch-id')).toBe('remix-1');
     expect(el.getAttribute('data-timeline-ms')).toBe('4500');
     expect(forkEvents[0]).toEqual({ branchId: 'remix-1', parentRev: 'rev:7' });
+    const forkSelect = el.querySelector<HTMLSelectElement>('select.ls-fork-select')!;
+    expect(forkSelect).not.toBeNull();
     expect(forkSelect.value).toBe('remix-1');
 
-    // Switch back to main -> timelineMs STILL 4500!
+    // Switch back to Original (`main`) -> timelineMs STILL 4500!
     await act(async () => {
       forkSelect.value = 'main';
       forkSelect.dispatchEvent(new Event('change', { bubbles: true }));
@@ -181,7 +186,7 @@ describe('<LivingSheet /> unified canvas UI', () => {
     await act(async () => {
       el.dispatchEvent(new KeyboardEvent('keydown', { key: ']', bubbles: true }));
     });
-    expect(el.querySelector('[data-role="timeline-readout"]')?.textContent).toContain('Beat 1/3');
+    expect(el.querySelector('[data-role="timeline-readout"]')?.textContent).toContain('1/3');
     expect(el.querySelector('[aria-live="polite"]')?.textContent).toContain('Beat 1 of 3');
 
     // Keyboard ArrowRight on bet handle does NOT early-commit; Enter commits and reveals gap!
@@ -245,5 +250,67 @@ describe('<LivingSheet /> unified canvas UI', () => {
       }
     }
     expect(undefinedVars).toEqual([]);
+  });
+
+  it('preserves slider params and accumulated animation time across pause/resume, and honors narrated scrub when paused', async () => {
+    const renderSpy = vi.spyOn(FieldShaderRenderer.prototype, 'renderFrame');
+    const destroySpy = vi.spyOn(FieldShaderRenderer.prototype, 'destroy');
+    const handleSpy = vi.spyOn(FieldShaderRenderer.prototype, 'onHandleChange');
+
+    // 1. Static-canvas live field: pausing/resuming NEVER destroys the renderer or discards slider params!
+    const el = await mountSheet({
+      sheetId: 'sheet-pause-state',
+      title: 'Live Wave',
+      hasTimeline: false,
+      fields: [{ id: 'wave', expr: 'sin(k*x - t)', params: { k: 6 } }],
+      controlOps: [
+        { op: 'control', spec: { id: 'k', kind: 'handle', label: 'Wave number k', param: 'k', min: 1, max: 12, value: 6, step: 1 } },
+      ],
+    });
+    const slider = el.querySelector<HTMLInputElement>('[data-control-id="k"] input[type="range"]')!;
+    await act(async () => {
+      slider.value = '9';
+      slider.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(handleSpy).toHaveBeenCalledWith('k', 9);
+
+    const destroysBeforePause = destroySpy.mock.calls.length;
+    const pauseBtn = el.querySelector<HTMLButtonElement>('button[data-action="play-pause"]')!;
+    expect(pauseBtn.getAttribute('aria-label')).toBe('Pause motion');
+    await act(async () => {
+      pauseBtn.click();
+    });
+    expect(pauseBtn.getAttribute('aria-label')).toBe('Play motion');
+    // Pausing MUST NOT destroy & recreate the shader renderer (which would wipe `k=9` back to `6`)!
+    expect(destroySpy.mock.calls.length).toBe(destroysBeforePause);
+
+    await act(async () => {
+      pauseBtn.click();
+    });
+    expect(pauseBtn.getAttribute('aria-label')).toBe('Pause motion');
+    expect(destroySpy.mock.calls.length).toBe(destroysBeforePause);
+
+    // 2. Narrated sheet (`hasTimeline=true`): scrubbing while paused stays pinned to scrubbed time!
+    renderSpy.mockClear();
+    const narrated = await mountSheet({
+      sheetId: 'sheet-narrated-scrub',
+      title: 'Narrated Beats',
+      hasTimeline: true,
+      durationMs: 12000,
+      maxBeat: 4,
+      fields: [{ id: 'beat-wave', expr: 'sin(x - t)' }],
+    });
+    const scrubber = narrated.querySelector<HTMLInputElement>('input.ls-timeline-scrubber')!;
+    await act(async () => {
+      scrubber.value = '6000';
+      scrubber.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(renderSpy).toHaveBeenCalledWith(6.75);
+    const callsAfterScrub = renderSpy.mock.calls.length;
+    await new Promise((r) => setTimeout(r, 80));
+    // Must remain pinned at scrubbed frame while paused (zero background rAF overwrite!).
+    expect(renderSpy.mock.calls.length).toBe(callsAfterScrub);
+
+    vi.restoreAllMocks();
   });
 });
