@@ -309,13 +309,164 @@ didactum-stage [hidden] {
   100% { opacity: 1; }
 }
 
+/* Full-bleed kinetic & 2.5D stack canvas hosts */
+didactum-stage.ds-full-bleed .ds-shell {
+  height: 100dvh;
+  padding: 0;
+  gap: 0;
+}
+
+didactum-stage.ds-full-bleed .ds-head {
+  padding: 0.5rem 0.75rem;
+}
+
+didactum-stage.ds-full-bleed .ds-bar {
+  padding: 0.4rem 0.75rem;
+  border-top: 1px solid var(--dk-line, #3a4f46);
+}
+
+.ds-embeds {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  width: 100%;
+  min-width: 0;
+}
+
+.ds-embeds.is-full-bleed {
+  flex: 1 1 0;
+  min-height: 0;
+  gap: 0;
+}
+
+.stage-kinetic-host,
+.stage-stack-host {
+  position: relative;
+  width: 100%;
+  min-height: 280px;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  border: 1px solid var(--dk-line, #3a4f46);
+  border-radius: var(--dk-radius, 12px);
+  background: var(--dk-surface, #1d312a);
+}
+
+.ds-embeds.is-full-bleed .stage-kinetic-host,
+.ds-embeds.is-full-bleed .stage-stack-host {
+  flex: 1 1 0;
+  height: 100%;
+  min-height: 240px;
+  aspect-ratio: auto;
+  border: 0;
+  border-radius: 0;
+}
+
+.stage-kinetic-canvas,
+.stage-stack-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+}
+
+.stage-stack-canvas {
+  cursor: grab;
+}
+
+.stage-stack-canvas.is-dragging {
+  cursor: grabbing;
+}
+
+.stage-kinetic-controls,
+.stage-stack-controls {
+  position: absolute;
+  inset-inline-start: 0.75rem;
+  inset-block-end: 0.75rem;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  max-width: calc(100% - 1.5rem);
+  padding: 0.3rem 0.6rem;
+  border: 1px solid color-mix(in srgb, var(--dk-line, #3a4f46) 80%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--dk-bg, #15251f) 84%, transparent);
+  color: var(--dk-fg, #f5f1e8);
+  font-size: 0.78rem;
+}
+
+.stage-kinetic-controls[hidden],
+.stage-stack-controls[hidden] {
+  display: none !important;
+}
+
+.stage-kinetic-pill,
+.stage-stack-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  white-space: nowrap;
+}
+
+.stage-kinetic-pill-name,
+.stage-stack-label {
+  color: var(--dk-muted, #bcc7bd);
+  font-weight: 500;
+}
+
+.stage-kinetic-pill-val {
+  min-width: 2ch;
+  text-align: end;
+  font-variant-numeric: tabular-nums;
+  color: var(--dk-fg, #f5f1e8);
+}
+
+.stage-kinetic-pill input[type='range'],
+.stage-stack-slider {
+  width: 5.25rem;
+  margin: 0;
+  accent-color: var(--dk-accent, #f7d16c);
+}
+
+.stage-kinetic-btn,
+.stage-stack-btn {
+  padding: 0.15rem 0.55rem;
+  border: 1px solid var(--dk-line, #3a4f46);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--dk-fg, #f5f1e8);
+  font: inherit;
+  font-size: 0.76rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.stage-kinetic-btn:focus-visible,
+.stage-stack-btn:focus-visible,
+.stage-kinetic-pill input[type='range']:focus-visible,
+.stage-stack-slider:focus-visible,
+.stage-kinetic-canvas:focus-visible {
+  outline: 2px solid var(--dk-accent, #f7d16c);
+  outline-offset: 2px;
+}
+
+.ds-wave-strip {
+  display: block;
+  width: 88px;
+  height: 18px;
+  flex: 0 0 auto;
+  opacity: 0.9;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .ds-box,
   .ds-pulse-snap,
   .ds-pulse-heavy,
   .ds-pulse-thud,
   .ds-pulse-sticky,
-  .ds-pulse-tick {
+  .ds-pulse-tick,
+  .stage-kinetic-btn,
+  .stage-stack-btn {
     animation: none !important;
     transition: none !important;
   }

@@ -8,3 +8,5 @@ export * from './audio_clock.js';
 export * from './controls.js';
 export * from './creative_cell.js';
 export * from './authoring.js';
+export * from './kinetic.js';
+export * from './stack.js';
