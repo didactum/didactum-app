@@ -422,12 +422,23 @@ export function mountStack(
     ctx.fillStyle = spec.bg;
     ctx.fillRect(0, 0, viewportW, viewportH);
 
-    const scale = Math.min(viewportW / vw, viewportH / vh);
+    const angleRad = (angleDeg * Math.PI) / 180;
+    const layout = computeSliceLayout(spec, explode);
+    let maxShapeR = 48;
+    for (const slice of layout) {
+      for (const sh of slice.shapes) {
+        const rx = Math.max(sh.r ?? 0, sh.rx ?? 0, sh.ry ?? 0, (sh.w ?? 0) * 0.5, (sh.h ?? 0) * 0.5);
+        if (rx > maxShapeR) maxShapeR = rx;
+      }
+    }
+    const verticalSpan =
+      layout.length > 1
+        ? Math.abs(layout[0]!.offsetY - layout[layout.length - 1]!.offsetY) + maxShapeR * 2 * spec.tilt + 60
+        : vh;
+    const scale = Math.min(viewportW / vw, viewportH / Math.max(vh, verticalSpan));
     ctx.translate(viewportW / 2, viewportH / 2);
     ctx.scale(scale, scale);
 
-    const angleRad = (angleDeg * Math.PI) / 180;
-    const layout = computeSliceLayout(spec, explode);
     const labelAnchors: Array<{ label: string; edgeX: number; edgeY: number; side: 1 | -1; color: string }> = [];
 
     // Draw bottom-to-top so upper slices cleanly occlude lower slices.

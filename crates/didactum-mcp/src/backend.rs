@@ -1728,7 +1728,7 @@ fn bucket_ops_by_beat<'a>(
     buckets
 }
 
-fn changed_beats_summary(prev: &[(String, Op)], curr: &[(String, Op)]) -> String {
+pub fn changed_beats_summary(prev: &[(String, Op)], curr: &[(String, Op)]) -> String {
     let revealed: std::collections::BTreeSet<&str> = curr
         .iter()
         .filter_map(|(_, op)| match op {

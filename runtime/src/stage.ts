@@ -56,31 +56,34 @@ function formatInlineMath(raw: string): string {
     '5': '⁵', '6': '⁶', '7': '⁷', '8': '⁸', '9': '⁹',
     '-': '⁻', '+': '⁺', n: 'ⁿ',
   };
-  let s = raw.replace(/\$\$([\s\S]*?)\$\$/g, '$1').replace(/\$([^$]+)\$/g, '$1');
+  let s = raw
+    .replace(/\$\$([\s\S]*?)\$\$/g, '$1')
+    .replace(/(?<!\d)\$([^\s$](?:[^$]*[^\s$])?)\$(?!\d)/g, '$1');
   s = s
     .replace(/\\frac\{([^{}]+)\}\{([^{}]+)\}/g, '($1)/($2)')
+    .replace(/\\sqrt\{([a-zA-Z0-9])\}/g, '√$1')
     .replace(/\\sqrt\{([^{}]+)\}/g, '√($1)')
     .replace(/\^\{\\circ\}|\^\\circ/g, '°')
-    .replace(/\\theta\b/g, 'θ')
-    .replace(/\\varphi\b|\\phi\b/g, 'φ')
-    .replace(/\\pi\b/g, 'π')
-    .replace(/\\omega\b/g, 'ω')
-    .replace(/\\lambda\b/g, 'λ')
-    .replace(/\\Delta\b/g, 'Δ')
-    .replace(/\\Sigma\b/g, 'Σ')
-    .replace(/\\alpha\b/g, 'α')
-    .replace(/\\beta\b/g, 'β')
-    .replace(/\\gamma\b/g, 'γ')
-    .replace(/\\approx\b/g, '≈')
-    .replace(/\\neq\b|\\ne\b/g, '≠')
-    .replace(/\\leq\b|\\le\b/g, '≤')
-    .replace(/\\geq\b|\\ge\b/g, '≥')
-    .replace(/\\times\b/g, '×')
-    .replace(/\\cdot\b/g, '·')
-    .replace(/\\pm\b/g, '±')
-    .replace(/\\infty\b/g, '∞')
-    .replace(/\\to\b|\\rightarrow\b/g, '→')
-    .replace(/\\int\b/g, '∫')
+    .replace(/\\theta(?![a-zA-Z])/g, 'θ')
+    .replace(/\\varphi(?![a-zA-Z])|\\phi(?![a-zA-Z])/g, 'φ')
+    .replace(/\\pi(?![a-zA-Z])/g, 'π')
+    .replace(/\\omega(?![a-zA-Z])/g, 'ω')
+    .replace(/\\lambda(?![a-zA-Z])/g, 'λ')
+    .replace(/\\Delta(?![a-zA-Z])/g, 'Δ')
+    .replace(/\\Sigma(?![a-zA-Z])/g, 'Σ')
+    .replace(/\\alpha(?![a-zA-Z])/g, 'α')
+    .replace(/\\beta(?![a-zA-Z])/g, 'β')
+    .replace(/\\gamma(?![a-zA-Z])/g, 'γ')
+    .replace(/\\approx(?![a-zA-Z])/g, '≈')
+    .replace(/\\neq(?![a-zA-Z])|\\ne(?![a-zA-Z])/g, '≠')
+    .replace(/\\leq(?![a-zA-Z])|\\le(?![a-zA-Z])/g, '≤')
+    .replace(/\\geq(?![a-zA-Z])|\\ge(?![a-zA-Z])/g, '≥')
+    .replace(/\\times(?![a-zA-Z])/g, '×')
+    .replace(/\\cdot(?![a-zA-Z])/g, '·')
+    .replace(/\\pm(?![a-zA-Z])/g, '±')
+    .replace(/\\infty(?![a-zA-Z])/g, '∞')
+    .replace(/\\to(?![a-zA-Z])|\\rightarrow(?![a-zA-Z])/g, '→')
+    .replace(/\\int(?![a-zA-Z])/g, '∫')
     .replace(/\\,|\\;|\\:|\\!/g, ' ')
     .replace(/\\left|\\right/g, '')
     .replace(/_\{([^{}]+)\}/g, (_, g: string) => [...g].map((c) => subMap[c] ?? c).join(''))
@@ -2555,20 +2558,20 @@ export class DidactumStage extends BASE_ELEMENT {
     this._sayEl.removeAttribute('hidden');
     this._sayEl.textContent = '';
     if (!say.anchors.length) {
-      this._sayEl.textContent = say.cleanText;
+      this._sayEl.textContent = formatInlineMath(say.cleanText);
       return;
     }
     let cursor = 0;
     for (const a of say.anchors) {
       if (a.charStart > cursor) {
-        this._sayEl.append(document.createTextNode(say.cleanText.slice(cursor, a.charStart)));
+        this._sayEl.append(document.createTextNode(formatInlineMath(say.cleanText.slice(cursor, a.charStart))));
       }
-      const mark = htmlEl('span', { class: 'ds-anchor', 'data-anchor': a.id }, a.phrase);
+      const mark = htmlEl('span', { class: 'ds-anchor', 'data-anchor': a.id }, formatInlineMath(a.phrase));
       this._sayEl.append(mark);
       cursor = a.charEnd;
     }
     if (cursor < say.cleanText.length) {
-      this._sayEl.append(document.createTextNode(say.cleanText.slice(cursor)));
+      this._sayEl.append(document.createTextNode(formatInlineMath(say.cleanText.slice(cursor))));
     }
   }
 
@@ -2642,8 +2645,12 @@ export class DidactumStage extends BASE_ELEMENT {
     this._scrubberEl.disabled = maxBeat === 0;
     this._beatReadoutEl.textContent = `${current}/${maxBeat}`;
     this._syncWaveformStrip();
+    const hasTimeline = maxBeat > 0 || this.clock.durationMs > 0;
+    this._playBtn.toggleAttribute('hidden', !hasTimeline);
+    this._scrubberEl.toggleAttribute('hidden', !hasTimeline);
+    this._beatReadoutEl.toggleAttribute('hidden', !hasTimeline);
     const hasAudio = this._state.notes.size > 0 || this._hasEmbedAudio || this.audioClock.hasActiveAudio();
-    this._barEl.toggleAttribute('hidden', maxBeat === 0 && this.clock.durationMs === 0 && !hasAudio);
+    this._barEl.toggleAttribute('hidden', !hasTimeline && !hasAudio);
   }
 
   private _emitContext(summary: string, extra: Partial<Omit<StageContextEmit, 'stage'>>): void {

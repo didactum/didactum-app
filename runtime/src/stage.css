@@ -310,17 +310,38 @@ didactum-stage [hidden] {
 }
 
 /* Full-bleed kinetic & 2.5D stack canvas hosts */
-didactum-stage.ds-full-bleed .ds-shell {
+body:has(> didactum-stage.ds-full-bleed) {
+  padding: 0;
+  overflow: hidden;
+}
+
+didactum-stage.ds-full-bleed {
   height: 100dvh;
+  min-height: 0;
+}
+
+didactum-stage.ds-full-bleed .ds-shell {
+  height: 100%;
+  min-height: 0;
   padding: 0;
   gap: 0;
+  overflow: hidden;
 }
 
 didactum-stage.ds-full-bleed .ds-head {
-  padding: 0.5rem 0.75rem;
+  padding: 0.45rem 0.75rem;
+}
+
+didactum-stage.ds-full-bleed .ds-say {
+  margin: 0.45rem 0.75rem;
+}
+
+didactum-stage.ds-full-bleed .ds-embed-callout {
+  margin: 0.25rem 0.75rem 0.45rem;
 }
 
 didactum-stage.ds-full-bleed .ds-bar {
+  justify-content: flex-end;
   padding: 0.4rem 0.75rem;
   border-top: 1px solid var(--dk-line, #3a4f46);
 }

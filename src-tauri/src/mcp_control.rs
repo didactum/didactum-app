@@ -1885,7 +1885,8 @@ pub(crate) fn exec_sheet_look(
             }
         }
         stage::LookMode::Onion => {
-            let mut text = stage::eyes::text_map(&slice);
+            let mut text = didactum_mcp::eyes::onion_beat_summary(session, args.beat);
+            text.push_str(&stage::eyes::text_map(&slice));
             let occ = stage::eyes::occupancy_map(&stage::layout::LayoutState::from_scene(&slice));
             if !occ.is_empty() {
                 text.push_str(&occ);
@@ -1909,7 +1910,11 @@ pub(crate) fn exec_sheet_look(
             }
         }
         stage::LookMode::Diff => {
-            let text = stage::eyes::diff_report(session.prev_scene(), session.scene());
+            let mut text = stage::eyes::diff_report(session.prev_scene(), session.scene());
+            text.push_str(&didactum_mcp::backend::changed_beats_summary(
+                session.prev_scene(),
+                session.scene(),
+            ));
             (true, text, None)
         }
     };

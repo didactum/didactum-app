@@ -1358,14 +1358,14 @@ fn stack_form_compiles_slices_revolve_math_and_enforces_bounds() {
     // Midpoints 0.5, 1.5, 2.5, 3.5 -> x^2 = 0.25 (clamped 0.5), 2.25, 6.25, 12.25.
     assert!((rs[0] - 0.5).abs() < 1e-6 && (rs[1] - 2.25).abs() < 1e-6 && (rs[2] - 6.25).abs() < 1e-6 && (rs[3] - 12.25).abs() < 1e-6, "{rs:?}");
 
-    // Adversarial math & bounds: deep nesting, div-by-zero, negative sqrt, >64 slices, >32 shapes/slice.
-    let deep = format!("{}x{}", "(".repeat(80), ")".repeat(80));
+    // Adversarial math & bounds: deep nesting (both >token cap AND <128 tokens >24 depth), div-by-zero, near-zero div, negative sqrt, >64 slices, >32 shapes/slice.
+    let deep = format!("{}x{}", "(".repeat(28), ")".repeat(28));
     let mut bad = Session::new("st-bad");
     bad.feed(&format!(
-        "@stack\nrevolve expr:\"{deep}\" from:0 to:1 slices:4\nrevolve expr:\"1/0\" from:0 to:1 slices:4\nrevolve expr:\"sqrt(-1)\" from:0 to:1 slices:4\n"
+        "@stack\nrevolve expr:\"{deep}\" from:0 to:1 slices:4\nrevolve expr:\"1/0\" from:0 to:1 slices:4\nrevolve expr:\"1/1e-13\" from:0 to:1 slices:4\nrevolve expr:\"sqrt(-1)\" from:0 to:1 slices:4\n"
     ));
     bad.finish();
-    assert!(bad.findings().iter().filter(|f| f.severity == Severity::Error).count() >= 3);
+    assert!(bad.findings().iter().filter(|f| f.severity == Severity::Error).count() >= 4);
 
     let mut capped = String::from("@stack\nslice many color:#38bdf8\n");
     for _ in 0..40 {

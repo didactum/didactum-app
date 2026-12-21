@@ -835,12 +835,20 @@ crate::form!(
                 if (to - from).abs() >= 1e-6 {
                     let count = pending_disks.clamp(2, MAX_SLICES);
                     let mut samples = Vec::with_capacity(count);
+                    let mut curve_err: Option<String> = None;
                     for i in 0..count {
                         let t = (i as f64 + 0.5) / count as f64;
                         let x = from + t * (to - from);
-                        if let Ok(y) = eval_expr(expr, x) {
-                            samples.push((x, y.abs()));
+                        match eval_expr(expr, x) {
+                            Ok(y) => samples.push((x, y.abs())),
+                            Err(msg) => {
+                                curve_err = Some(msg);
+                                break;
+                            }
                         }
+                    }
+                    if let Some(msg) = curve_err {
+                        ir.error(0, format!("curve \"{expr}\" failed: {msg}"));
                     }
                     let max_r = samples.iter().map(|(_, r)| *r).fold(0.0_f64, f64::max);
                     let scale = if max_r > 1e-6 { (view[0].min(view[1]) * 0.34) / max_r } else { 1.0 };

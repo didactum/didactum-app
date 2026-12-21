@@ -2040,14 +2040,18 @@ async fn v11_onion_and_diff_strictly_redact_hidden_lie_even_before_future_reveal
         .unwrap();
 
     // Update revision with a second hidden lie before reveal.
-    let _ = server
+    let rev2 = server
         .execute_tool(
             "express",
             json!({
                 "id": "red-sheet",
-                "edit": "append",
+                "edit": "replace",
                 "source": format!(
-                    "mark s1 lie why:\"{secret_why}_2\"\n\
+                    "scene \"Redaction Check\"\n\
+                     write s1 \"$a = b$\"\n\
+                     write s5 \"$a + b = b$\" below s1\n\
+                     write s6 \"next step\" below s5\n\
+                     mark s5 lie why:\"{secret_why}_2\"\n\
                      beat\n\
                      mark s5 reveal"
                 ),
@@ -2056,6 +2060,7 @@ async fn v11_onion_and_diff_strictly_redact_hidden_lie_even_before_future_reveal
         )
         .await
         .unwrap();
+    assert_ne!(rev2.is_error, Some(true), "replace express failed: {rev2:?}");
 
     // Calling onion at beat=1 MUST NOT leak s5's lie why OR highlight s5 from future beat 2!
     let onion_b1 = server
@@ -2065,6 +2070,21 @@ async fn v11_onion_and_diff_strictly_redact_hidden_lie_even_before_future_reveal
     let onion_b1_raw = serde_json::to_string(&onion_b1).unwrap();
     assert!(!onion_b1_raw.contains(secret_why), "onion beat=1 leaked secret_why!");
     assert!(!onion_b1_raw.contains(&format!("{secret_why}_2")), "onion beat=1 leaked second secret_why!");
+
+    // Direct SVG check: future beat-2 reveal highlight (`#f7b955`) must NEVER leak into beat 1 onion SVG!
+    let mut direct_sess = stage::Session::new("red-direct");
+    direct_sess.feed(&format!(
+        "scene \"Redaction Direct\"\n\
+         put s1 \"a = b\"\n\
+         put s5 \"a + b = b\" below s1\n\
+         mark s5 lie why:\"{secret_why}\"\n\
+         beat\n\
+         mark s5 reveal\n"
+    ));
+    direct_sess.finish();
+    let b1_svg = didactum_mcp::eyes::render_onion_svg(&direct_sess, Some(1));
+    assert!(!b1_svg.contains(secret_why), "direct onion beat=1 SVG leaked secret_why!");
+    assert!(!b1_svg.contains("#f7b955"), "direct onion beat=1 SVG leaked future beat-2 reveal highlight!");
 
     // Calling diff MUST NOT leak unrevealed s1's lie why!
     let diff_res = server

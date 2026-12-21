@@ -771,7 +771,7 @@ pub fn occupied_area_ratio(boxes: &[AuditBox], viewport_w: f64, viewport_h: f64)
         if !b.x.is_finite() || !b.y.is_finite() || !b.width.is_finite() || !b.height.is_finite() {
             continue;
         }
-        if b.width <= 0.0 || b.height <= 0.0 {
+        if b.width <= 0.0 || b.height <= 0.0 || is_full_bleed_box(b, viewport_w, viewport_h) {
             continue;
         }
         let x0 = (b.x / viewport_w).clamp(0.0, 1.0);
