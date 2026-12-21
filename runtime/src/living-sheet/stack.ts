@@ -37,6 +37,15 @@ export interface StackSliceSpec {
   shapes: StackShapeSpec[];
 }
 
+export interface StackRevolveSpec {
+  expr: string;
+  from: number;
+  to: number;
+  slices?: number;
+  color?: string;
+  label?: string;
+}
+
 export interface StackSpec {
   version?: number;
   view?: [number, number];
@@ -48,6 +57,7 @@ export interface StackSpec {
   depthShade?: boolean;
   depth_shade?: boolean;
   spin?: number;
+  revolve?: StackRevolveSpec;
   slices?: Array<Record<string, unknown> | StackSliceSpec>;
 }
 
@@ -61,7 +71,16 @@ export interface NormalizedStackSpec {
   explode: number;
   depthShade: boolean;
   spin: number;
+  revolve?: StackRevolveSpec;
   slices: StackSliceSpec[];
+}
+
+export interface RevolveResult {
+  slices: StackSliceSpec[];
+  count: number;
+  dx: number;
+  volumeRiemann: number;
+  volumeExact: number;
 }
 
 export interface ProjectedSliceInfo {
@@ -72,14 +91,16 @@ export interface ProjectedSliceInfo {
   shade: number;
   shadedColor: string;
   opacity: number;
+  height?: number;
   shapes: StackShapeSpec[];
 }
 
 export interface StackInteractEvent {
-  kind: 'orbit' | 'explode' | 'spin';
+  kind: 'orbit' | 'explode' | 'spin' | 'slices';
   angle?: number;
   explode?: number;
   spinning?: boolean;
+  slices?: number;
 }
 
 export interface StackMountOptions {
@@ -91,11 +112,18 @@ export interface StackController {
   update: (spec: StackSpec) => void;
   destroy: () => void;
   renderFrame: (angleDeg: number, explode: number) => void;
+  setSpinning: (spinning: boolean) => void;
+  isSpinning: () => boolean;
+  refresh: () => void;
 }
 
 const DEFAULT_VIEW: [number, number] = [420, 320];
-const DEFAULT_BG = '#0d131d';
+const DEFAULT_BG = '#15251f';
+const THEME_BG_TOKEN = 'theme';
 const DEFAULT_SLICE_COLOR = '#38bdf8';
+const MAX_MATH_TOKENS = 128;
+const MAX_MATH_DEPTH = 24;
+const MAX_MATH_EXPR_LEN = 256;
 const SAFE_COLOR_RE = /^(#[0-9a-fA-F]{3,8}|rgba?\([0-9.,%\s/]+\)|hsla?\([0-9.,%\s/a-z]+\)|[a-zA-Z]{3,24})$/;
 const VALID_SHAPES = new Set<StackShapeKind>(['circle', 'ring', 'ellipse', 'rect', 'polygon', 'dot', 'line', 'arc']);
 const CIRCLE_SEGMENTS = 48;
@@ -121,6 +149,46 @@ function safeColor(raw: unknown, fallback?: string): string | undefined {
   return SAFE_COLOR_RE.test(trimmed) ? trimmed : fallback;
 }
 
+function normalizeBgToken(raw: unknown): string {
+  if (typeof raw !== 'string') return THEME_BG_TOKEN;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'theme' || trimmed.toLowerCase() === 'auto') {
+    return THEME_BG_TOKEN;
+  }
+  return safeColor(trimmed, THEME_BG_TOKEN) ?? THEME_BG_TOKEN;
+}
+
+function findOpaqueAncestorBg(el: HTMLElement | null): string | null {
+  if (typeof getComputedStyle !== 'function') return null;
+  let cur: HTMLElement | null = el?.parentElement ?? null;
+  for (let depth = 0; cur && depth < 6; depth += 1) {
+    const bg = getComputedStyle(cur).backgroundColor?.trim();
+    if (bg && bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)') {
+      const m = /^rgba\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*([0-9.]+)\s*\)$/i.exec(bg);
+      if (!m || Number(m[1]) >= 0.4) return bg;
+    }
+    cur = cur.parentElement;
+  }
+  return null;
+}
+
+function resolveContainerBg(container: HTMLElement, rawBg: string): string {
+  const trimmed = rawBg.trim().toLowerCase();
+  if (!trimmed || trimmed === 'theme' || trimmed === 'auto') {
+    const ancestorBg = findOpaqueAncestorBg(container);
+    if (ancestorBg) return ancestorBg;
+    if (typeof getComputedStyle === 'function') {
+      const styles = getComputedStyle(container);
+      const surf = styles.getPropertyValue('--dk-surface').trim();
+      if (surf) return surf;
+      const bg = styles.getPropertyValue('--dk-bg').trim();
+      if (bg) return bg;
+    }
+    return DEFAULT_BG;
+  }
+  return rawBg;
+}
+
 function parseHexRgb(color: string): [number, number, number] | null {
   const hex = color.trim();
   const short = /^#([0-9a-fA-F]{3})$/.exec(hex);
@@ -141,7 +209,325 @@ function parseHexRgb(color: string): [number, number, number] | null {
       clamp(Math.round(Number(rgb[3])), 0, 255),
     ];
   }
+  const hsl = /^hsla?\(\s*[\d.]+\s*,\s*[\d.]+%\s*,\s*([\d.]+)%/i.exec(hex);
+  if (hsl) {
+    const lum = clamp(Math.round((Number(hsl[1]) / 100) * 255), 0, 255);
+    return [lum, lum, lum];
+  }
   return null;
+}
+
+/* ---- Bounded pure-TS recursive-descent math evaluator (zero eval / new Function) ---- */
+
+type MathToken =
+  | { kind: 'num'; value: number }
+  | { kind: 'ident'; name: string }
+  | { kind: 'op'; op: '+' | '-' | '*' | '/' | '^' }
+  | { kind: 'lparen' }
+  | { kind: 'rparen' };
+
+type MathAst =
+  | { kind: 'num'; value: number }
+  | { kind: 'var' }
+  | { kind: 'neg'; arg: MathAst }
+  | { kind: 'bin'; op: '+' | '-' | '*' | '/' | '^'; left: MathAst; right: MathAst }
+  | { kind: 'call'; fn: (v: number) => number; arg: MathAst };
+
+const SAFE_MATH_FNS: Readonly<Record<string, (v: number) => number>> = {
+  sin: Math.sin,
+  cos: Math.cos,
+  tan: Math.tan,
+  sqrt: (v) => (v < 0 ? NaN : Math.sqrt(v)),
+  abs: Math.abs,
+  ln: (v) => (v <= 0 ? NaN : Math.log(v)),
+  log: (v) => (v <= 0 ? NaN : Math.log10(v)),
+  exp: Math.exp,
+};
+
+function tokenizeMathExpr(raw: string): MathToken[] | null {
+  const input = raw.trim();
+  if (!input || input.length > MAX_MATH_EXPR_LEN) return null;
+  const tokens: MathToken[] = [];
+  let i = 0;
+
+  while (i < input.length) {
+    const ch = input[i]!;
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      i++;
+      continue;
+    }
+    if (tokens.length >= MAX_MATH_TOKENS) return null;
+    if ((ch >= '0' && ch <= '9') || ch === '.') {
+      let end = i;
+      let seenDot = false;
+      while (end < input.length) {
+        const c = input[end]!;
+        if (c >= '0' && c <= '9') {
+          end++;
+        } else if (c === '.' && !seenDot) {
+          seenDot = true;
+          end++;
+        } else {
+          break;
+        }
+      }
+      const numStr = input.slice(i, end);
+      const val = Number(numStr);
+      if (numStr === '.' || !Number.isFinite(val)) return null;
+      tokens.push({ kind: 'num', value: val });
+      i = end;
+      continue;
+    }
+    if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
+      let end = i + 1;
+      while (end < input.length) {
+        const c = input[end]!;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) end++;
+        else break;
+      }
+      tokens.push({ kind: 'ident', name: input.slice(i, end).toLowerCase() });
+      i = end;
+      continue;
+    }
+    if (ch === '+' || ch === '-' || ch === '*' || ch === '/' || ch === '^') {
+      tokens.push({ kind: 'op', op: ch });
+      i++;
+      continue;
+    }
+    if (ch === '(') {
+      tokens.push({ kind: 'lparen' });
+      i++;
+      continue;
+    }
+    if (ch === ')') {
+      tokens.push({ kind: 'rparen' });
+      i++;
+      continue;
+    }
+    return null;
+  }
+
+  return tokens.length > 0 ? tokens : null;
+}
+
+/** Compiles a bounded math expression in `x` into a safe evaluator, or `null` if invalid. */
+export function compileMathExpr(expr: string): ((x: number) => number) | null {
+  if (typeof expr !== 'string') return null;
+  const tokens = tokenizeMathExpr(expr);
+  if (!tokens) return null;
+
+  let pos = 0;
+
+  const parseExpr = (depth: number): MathAst | null => {
+    if (depth > MAX_MATH_DEPTH) return null;
+    let left = parseTerm(depth + 1);
+    if (!left) return null;
+    while (pos < tokens.length) {
+      const tok = tokens[pos]!;
+      if (tok.kind === 'op' && (tok.op === '+' || tok.op === '-')) {
+        pos++;
+        const right = parseTerm(depth + 1);
+        if (!right) return null;
+        left = { kind: 'bin', op: tok.op, left, right };
+      } else {
+        break;
+      }
+    }
+    return left;
+  };
+
+  const parseTerm = (depth: number): MathAst | null => {
+    if (depth > MAX_MATH_DEPTH) return null;
+    let left = parseUnary(depth + 1);
+    if (!left) return null;
+    while (pos < tokens.length) {
+      const tok = tokens[pos]!;
+      if (tok.kind === 'op' && (tok.op === '*' || tok.op === '/')) {
+        pos++;
+        const right = parseUnary(depth + 1);
+        if (!right) return null;
+        left = { kind: 'bin', op: tok.op, left, right };
+      } else {
+        break;
+      }
+    }
+    return left;
+  };
+
+  const parseUnary = (depth: number): MathAst | null => {
+    if (depth > MAX_MATH_DEPTH) return null;
+    const tok = tokens[pos];
+    if (tok && tok.kind === 'op' && tok.op === '+') {
+      pos++;
+      return parseUnary(depth + 1);
+    }
+    if (tok && tok.kind === 'op' && tok.op === '-') {
+      pos++;
+      const arg = parseUnary(depth + 1);
+      return arg ? { kind: 'neg', arg } : null;
+    }
+    return parsePower(depth + 1);
+  };
+
+  const parsePower = (depth: number): MathAst | null => {
+    if (depth > MAX_MATH_DEPTH) return null;
+    const base = parsePrimary(depth + 1);
+    if (!base) return null;
+    const tok = tokens[pos];
+    if (tok && tok.kind === 'op' && tok.op === '^') {
+      pos++;
+      const exp = parseUnary(depth + 1);
+      if (!exp) return null;
+      return { kind: 'bin', op: '^', left: base, right: exp };
+    }
+    return base;
+  };
+
+  const parsePrimary = (depth: number): MathAst | null => {
+    if (depth > MAX_MATH_DEPTH) return null;
+    const tok = tokens[pos];
+    if (!tok) return null;
+    if (tok.kind === 'num') {
+      pos++;
+      return { kind: 'num', value: tok.value };
+    }
+    if (tok.kind === 'lparen') {
+      pos++;
+      const inner = parseExpr(depth + 1);
+      if (!inner || tokens[pos]?.kind !== 'rparen') return null;
+      pos++;
+      return inner;
+    }
+    if (tok.kind === 'ident') {
+      if (tok.name === 'x') {
+        pos++;
+        return { kind: 'var' };
+      }
+      if (tok.name === 'pi') {
+        pos++;
+        return { kind: 'num', value: Math.PI };
+      }
+      if (tok.name === 'e') {
+        pos++;
+        return { kind: 'num', value: Math.E };
+      }
+      const fn = SAFE_MATH_FNS[tok.name];
+      if (!fn || tokens[pos + 1]?.kind !== 'lparen') return null;
+      pos += 2;
+      const arg = parseExpr(depth + 1);
+      if (!arg || tokens[pos]?.kind !== 'rparen') return null;
+      pos++;
+      return { kind: 'call', fn, arg };
+    }
+    return null;
+  };
+
+  const ast = parseExpr(0);
+  if (!ast || pos !== tokens.length) return null;
+
+  const evalNode = (node: MathAst, x: number): number => {
+    switch (node.kind) {
+      case 'num':
+        return node.value;
+      case 'var':
+        return x;
+      case 'neg':
+        return -evalNode(node.arg, x);
+      case 'call':
+        return node.fn(evalNode(node.arg, x));
+      case 'bin': {
+        const l = evalNode(node.left, x);
+        const r = evalNode(node.right, x);
+        switch (node.op) {
+          case '+':
+            return l + r;
+          case '-':
+            return l - r;
+          case '*':
+            return l * r;
+          case '/':
+            return r === 0 ? NaN : l / r;
+          case '^':
+            return Math.pow(l, r);
+        }
+      }
+    }
+  };
+
+  return (x: number): number => evalNode(ast, x);
+}
+
+/** Evaluates a safe bounded math expression at `x`, returning `null` if invalid or non-finite. */
+export function evaluateMathExpr(expr: string, x: number): number | null {
+  const fn = compileMathExpr(expr);
+  if (!fn) return null;
+  const val = fn(x);
+  return Number.isFinite(val) ? val : null;
+}
+
+/** Synthesizes disk-method cross-section slices and live Riemann vs Simpson volumes. */
+export function synthesizeRevolveSlices(
+  revolve: StackRevolveSpec,
+  countOverride?: number,
+  view: [number, number] = DEFAULT_VIEW,
+): RevolveResult | null {
+  const fn = compileMathExpr(revolve.expr);
+  if (!fn) return null;
+  if (!Number.isFinite(revolve.from) || !Number.isFinite(revolve.to) || revolve.from === revolve.to) {
+    return null;
+  }
+  const a = Math.min(revolve.from, revolve.to);
+  const b = Math.max(revolve.from, revolve.to);
+  const n = clamp(Math.round(countOverride ?? revolve.slices ?? 16), 4, 32);
+  const dx = (b - a) / n;
+  const color = safeColor(revolve.color, DEFAULT_SLICE_COLOR) ?? DEFAULT_SLICE_COLOR;
+
+  // Compute steady radius scale over fixed samples so solid scale doesn't jump as N changes.
+  let refMaxR = 0.001;
+  for (let s = 0; s <= 64; s++) {
+    const xs = a + ((b - a) * s) / 64;
+    const ys = fn(xs);
+    if (Number.isFinite(ys) && Math.abs(ys) > refMaxR) refMaxR = Math.abs(ys);
+  }
+  const maxPixelR = Math.min(view[0], view[1]) * 0.28;
+  const targetHeight = Math.min(view[1] * 0.52, 160);
+  const diskHeight = clamp(targetHeight / n, 3, 28);
+
+  const slices: StackSliceSpec[] = [];
+  let volumeRiemann = 0;
+  for (let i = 0; i < n; i++) {
+    const xi = a + (i + 0.5) * dx;
+    const rawY = fn(xi);
+    const rMath = Number.isFinite(rawY) ? Math.abs(rawY) : 0;
+    volumeRiemann += Math.PI * rMath * rMath * dx;
+    const pxR = Math.max(2, (rMath / refMaxR) * maxPixelR);
+    let label: string | undefined;
+    if (i === 0) label = `x=${a.toFixed(1)}`;
+    else if (i === n - 1) label = revolve.label ? `${revolve.label} (x=${b.toFixed(1)})` : `x=${b.toFixed(1)}`;
+    slices.push({
+      label,
+      z: xi,
+      color,
+      opacity: 0.9,
+      height: diskHeight,
+      shapes: [{ kind: 'circle', r: pxR }],
+    });
+  }
+
+  // Simpson's rule reference integral for `pi * ∫ f(x)^2 dx`.
+  const simpsonN = 256;
+  const dxS = (b - a) / simpsonN;
+  const integrand = (x: number): number => {
+    const y = fn(x);
+    return Number.isFinite(y) ? Math.PI * y * y : 0;
+  };
+  let simpsonSum = integrand(a) + integrand(b);
+  for (let i = 1; i < simpsonN; i++) {
+    simpsonSum += (i % 2 === 1 ? 4 : 2) * integrand(a + i * dxS);
+  }
+  const volumeExact = (simpsonSum * dxS) / 3;
+
+  return { slices, count: n, dx, volumeRiemann, volumeExact };
 }
 
 /** Scales RGB luminance smoothly for bottom-to-top 2.5D depth shading. */
@@ -228,7 +614,25 @@ export function normalizeStackSpec(raw: StackSpec | unknown): NormalizedStackSpe
   const depthShadeRaw = obj.depthShade ?? obj.depth_shade;
   const depthShade = depthShadeRaw === undefined ? true : depthShadeRaw === true || depthShadeRaw === 'on';
 
-  const slices: StackSliceSpec[] = [];
+  let revolve: StackRevolveSpec | undefined;
+  if (obj.revolve && typeof obj.revolve === 'object') {
+    const rev = obj.revolve as Record<string, unknown>;
+    const expr = typeof rev.expr === 'string' ? rev.expr.trim() : '';
+    const from = finNum(rev.from, NaN);
+    const to = finNum(rev.to, NaN);
+    if (expr && Number.isFinite(from) && Number.isFinite(to) && from !== to && compileMathExpr(expr)) {
+      revolve = {
+        expr,
+        from,
+        to,
+        slices: optNum(rev.slices) !== undefined ? clamp(Math.round(finNum(rev.slices, 16)), 4, 32) : 16,
+        color: safeColor(rev.color, DEFAULT_SLICE_COLOR),
+        label: typeof rev.label === 'string' && rev.label.trim() ? rev.label.trim() : undefined,
+      };
+    }
+  }
+
+  let slices: StackSliceSpec[] = [];
   if (Array.isArray(obj.slices)) {
     for (let i = 0; i < Math.min(128, obj.slices.length); i++) {
       const s = obj.slices[i] as Record<string, unknown>;
@@ -249,16 +653,23 @@ export function normalizeStackSpec(raw: StackSpec | unknown): NormalizedStackSpe
     }
   }
 
+  // Synthesize disk slices dynamically when `revolve` is specified (even if `slices` is omitted!).
+  if (revolve) {
+    const revResult = synthesizeRevolveSlices(revolve, revolve.slices, view);
+    if (revResult) slices = revResult.slices;
+  }
+
   return {
     version: Math.max(1, Math.round(finNum(obj.version, 1))),
     view,
-    bg: safeColor(obj.bg, DEFAULT_BG) ?? DEFAULT_BG,
+    bg: normalizeBgToken(obj.bg),
     angle: ((finNum(obj.angle, 35) % 360) + 360) % 360,
     tilt: clamp(finNum(obj.tilt, 0.55), 0.2, 1.0),
     step: clamp(finNum(obj.step, 6), 1, 48),
     explode: clamp(finNum(obj.explode, 0), 0, 1),
     depthShade,
     spin: clamp(finNum(obj.spin, 0), -120, 120),
+    revolve,
     slices,
   };
 }
@@ -275,7 +686,9 @@ export function computeSliceLayout(
   const n = ordered.length;
   if (n === 0) return [];
   const explode = clamp(explodeOverride ?? spec.explode, 0, 1);
-  const effectiveStep = spec.step * (1 + explode * 3.5);
+  const effectiveStep = spec.revolve
+    ? (Math.min(spec.view[1] * 0.52, 160) / Math.max(1, n)) * (1 + explode * 1.4)
+    : spec.step * (1 + explode * 3.5);
   const totalHeight = (n - 1) * effectiveStep;
   const out: ProjectedSliceInfo[] = [];
 
@@ -293,6 +706,7 @@ export function computeSliceLayout(
       shade,
       shadedColor: applyDepthShade(slice.color, shade),
       opacity: slice.opacity,
+      height: slice.height,
       shapes: slice.shapes,
     });
   }
@@ -360,6 +774,11 @@ export function mountStack(
   canvas.setAttribute('role', 'img');
   canvas.setAttribute('aria-label', 'Interactive 2.5D layer stack');
 
+  const readoutEl = document.createElement('div');
+  readoutEl.className = 'stage-stack-readout';
+  readoutEl.setAttribute('aria-live', 'polite');
+  readoutEl.hidden = true;
+
   const controlsEl = document.createElement('div');
   controlsEl.className = 'stage-stack-controls';
 
@@ -378,6 +797,27 @@ export function mountStack(
   explodeSlider.setAttribute('aria-label', 'Explode layers');
   explodeLabel.append(explodeText, explodeSlider);
 
+  const slicesLabel = document.createElement('label');
+  slicesLabel.className = 'stage-stack-field';
+  slicesLabel.setAttribute('data-stack-slices', 'true');
+  const slicesText = document.createElement('span');
+  slicesText.className = 'stage-stack-label';
+  slicesText.textContent = 'Slices';
+  const slicesSlider = document.createElement('input');
+  slicesSlider.type = 'range';
+  slicesSlider.className = 'stage-stack-slider stage-stack-slices-slider';
+  slicesSlider.min = '4';
+  slicesSlider.max = '32';
+  slicesSlider.step = '1';
+  let revolveSlices = clamp(Math.round(spec.revolve?.slices ?? 16), 4, 32);
+  slicesSlider.value = String(revolveSlices);
+  slicesSlider.setAttribute('aria-label', 'Number of disk slices');
+  const slicesVal = document.createElement('span');
+  slicesVal.className = 'stage-stack-val';
+  slicesVal.textContent = String(revolveSlices);
+  slicesLabel.append(slicesText, slicesSlider, slicesVal);
+  slicesLabel.hidden = !spec.revolve;
+
   const spinBtn = document.createElement('button');
   spinBtn.type = 'button';
   spinBtn.className = 'stage-stack-btn';
@@ -388,8 +828,29 @@ export function mountStack(
   };
   syncSpinBtn();
 
-  controlsEl.append(explodeLabel, spinBtn);
-  container.replaceChildren(canvas, controlsEl);
+  controlsEl.append(explodeLabel, slicesLabel, spinBtn);
+  container.replaceChildren(canvas, readoutEl, controlsEl);
+
+  let activeRevolve: RevolveResult | null = spec.revolve
+    ? synthesizeRevolveSlices(spec.revolve, revolveSlices, spec.view)
+    : null;
+  if (activeRevolve) spec = { ...spec, slices: activeRevolve.slices };
+
+  const syncRevolveReadout = (resolvedBg: string) => {
+    slicesLabel.hidden = !spec.revolve || !activeRevolve;
+    if (!activeRevolve || !spec.revolve) {
+      readoutEl.hidden = true;
+      return;
+    }
+    slicesVal.textContent = String(activeRevolve.count);
+    readoutEl.textContent = `N = ${activeRevolve.count} · Δx = ${activeRevolve.dx.toFixed(2)} · V ≈ ${activeRevolve.volumeRiemann.toFixed(2)} · ∫ ≈ ${activeRevolve.volumeExact.toFixed(2)}`;
+    readoutEl.hidden = false;
+    const lightBg = isLightBackground(resolvedBg);
+    readoutEl.classList.toggle('is-light-bg', lightBg);
+    readoutEl.classList.toggle('is-dark-bg', !lightBg);
+    controlsEl.classList.toggle('is-light-bg', lightBg);
+    controlsEl.classList.toggle('is-dark-bg', !lightBg);
+  };
 
   const ctx = canvas.getContext('2d');
   let angleDeg = spec.angle;
@@ -413,13 +874,15 @@ export function mountStack(
     if (!ctx) return;
 
     const [vw, vh] = spec.view;
-    const lightBg = isLightBackground(spec.bg);
+    const resolvedBg = resolveContainerBg(container, spec.bg);
+    const lightBg = isLightBackground(resolvedBg);
     const labelColor = lightBg ? '#1e293b' : '#e2e8f0';
     const leaderColor = lightBg ? 'rgba(30,41,59,0.45)' : 'rgba(226,232,240,0.42)';
     const rimColor = lightBg ? 'rgba(15,23,42,0.22)' : 'rgba(255,255,255,0.22)';
+    syncRevolveReadout(resolvedBg);
 
     ctx.save();
-    ctx.fillStyle = spec.bg;
+    ctx.fillStyle = resolvedBg;
     ctx.fillRect(0, 0, viewportW, viewportH);
 
     const angleRad = (angleDeg * Math.PI) / 180;
@@ -459,6 +922,33 @@ export function mountStack(
           case 'circle': {
             const r = Math.max(1, sh.r ?? 48);
             const pts = buildEllipseLoop(cx, cy, r, r);
+            if (slice.height && slice.height > 0) {
+              const halfH = slice.height * 0.45;
+              const sideFill = sh.fill
+                ? applyDepthShade(sh.fill, Math.max(0.35, slice.shade * 0.78))
+                : applyDepthShade(slice.shadedColor, 0.78);
+              ctx.beginPath();
+              traceProjectedLoop(ctx, pts, angleRad, spec.tilt, slice.offsetY + halfH);
+              ctx.fillStyle = sideFill;
+              ctx.fill();
+              ctx.beginPath();
+              const centerTop = projectStackPoint(cx, cy, angleRad, spec.tilt);
+              ctx.rect(centerTop.x - r, centerTop.y + slice.offsetY - halfH, r * 2, halfH * 2);
+              ctx.fillStyle = sideFill;
+              ctx.fill();
+              ctx.beginPath();
+              const ext = traceProjectedLoop(ctx, pts, angleRad, spec.tilt, slice.offsetY - halfH);
+              if (ext.maxAbsX > sliceMaxX) {
+                sliceMaxX = ext.maxAbsX;
+                sliceEdgeY = ext.edgeY;
+              }
+              ctx.fillStyle = fill;
+              ctx.fill();
+              ctx.strokeStyle = stroke;
+              ctx.lineWidth = sw;
+              ctx.stroke();
+              break;
+            }
             ctx.beginPath();
             const ext = traceProjectedLoop(ctx, pts, angleRad, spec.tilt, slice.offsetY);
             if (ext.maxAbsX > sliceMaxX) {
@@ -661,6 +1151,17 @@ export function mountStack(
     opts.onInteract?.({ kind: 'explode', explode });
   };
 
+  const onSlicesInput = () => {
+    if (!spec.revolve) return;
+    revolveSlices = clamp(Math.round(finNum(slicesSlider.value, revolveSlices)), 4, 32);
+    activeRevolve = synthesizeRevolveSlices(spec.revolve, revolveSlices, spec.view);
+    if (activeRevolve) {
+      spec = { ...spec, revolve: { ...spec.revolve, slices: revolveSlices }, slices: activeRevolve.slices };
+    }
+    renderFrame(angleDeg, explode);
+    opts.onInteract?.({ kind: 'slices', slices: revolveSlices });
+  };
+
   const spinTick = (nowMs: number) => {
     if (destroyed || !spinning || dragging) {
       rafId = null;
@@ -689,11 +1190,18 @@ export function mountStack(
     rafId = null;
   };
 
-  const onSpinClick = () => {
-    spinning = !spinning;
+  const setSpinning = (next: boolean) => {
+    if (destroyed) return;
+    const flag = Boolean(next);
+    if (flag === spinning) return;
+    spinning = flag;
     syncSpinBtn();
     if (spinning) startSpin();
     else stopSpin();
+  };
+
+  const onSpinClick = () => {
+    setSpinning(!spinning);
     opts.onInteract?.({ kind: 'spin', spinning });
   };
 
@@ -738,6 +1246,7 @@ export function mountStack(
   };
 
   explodeSlider.addEventListener('input', onExplodeInput);
+  slicesSlider.addEventListener('input', onSlicesInput);
   spinBtn.addEventListener('click', onSpinClick);
   canvas.addEventListener('pointerdown', onPointerDown);
   canvas.addEventListener('pointermove', onPointerMove);
@@ -760,6 +1269,14 @@ export function mountStack(
     update(nextSpec: StackSpec) {
       if (destroyed) return;
       spec = normalizeStackSpec(nextSpec);
+      if (spec.revolve) {
+        revolveSlices = clamp(Math.round(nextSpec.revolve?.slices ?? revolveSlices), 4, 32);
+        slicesSlider.value = String(revolveSlices);
+        activeRevolve = synthesizeRevolveSlices(spec.revolve, revolveSlices, spec.view);
+        if (activeRevolve) spec = { ...spec, slices: activeRevolve.slices };
+      } else {
+        activeRevolve = null;
+      }
       if (nextSpec.angle !== undefined) angleDeg = spec.angle;
       if (nextSpec.explode !== undefined) {
         explode = spec.explode;
@@ -771,6 +1288,15 @@ export function mountStack(
       explodeSlider.value = String(clamp(nextExplode, 0, 1));
       renderFrame(nextAngleDeg, nextExplode);
     },
+    setSpinning(next: boolean) {
+      setSpinning(next);
+    },
+    isSpinning() {
+      return spinning;
+    },
+    refresh() {
+      renderFrame(angleDeg, explode);
+    },
     destroy() {
       if (destroyed) return;
       destroyed = true;
@@ -780,6 +1306,7 @@ export function mountStack(
         window.removeEventListener('resize', onWinResize);
       }
       explodeSlider.removeEventListener('input', onExplodeInput);
+      slicesSlider.removeEventListener('input', onSlicesInput);
       spinBtn.removeEventListener('click', onSpinClick);
       canvas.removeEventListener('pointerdown', onPointerDown);
       canvas.removeEventListener('pointermove', onPointerMove);

@@ -10,6 +10,16 @@ const MAX_POLY_POINTS: usize = 64;
 const MAX_EXPR_TOKENS: usize = 128;
 const MAX_EXPR_DEPTH: usize = 24;
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RevolveSpec {
+    expr: String,
+    from: f64,
+    to: f64,
+    slices: usize,
+    color: String,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StackDoc {
@@ -22,6 +32,8 @@ struct StackDoc {
     explode: f64,
     depth_shade: bool,
     spin: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revolve: Option<RevolveSpec>,
     slices: Vec<Slice>,
 }
 
@@ -377,7 +389,7 @@ crate::form!(
             "anatomy",
             "2.5d",
         ],
-        syntax_hint: "view W H · bg #HEX · angle DEG · tilt 0..1 · step N · explode 0..1 · depth_shade on|off · spin DEG_S · slice LABEL [z:N color:#.. opacity:..] then circle|ring|rect|ellipse|polygon|dot · revolve expr:\"sqrt(x)\" from:0 to:4 slices:18 color:#38bdf8",
+        syntax_hint: "view W H · bg theme|#HEX · angle DEG · tilt 0..1 · step N · explode 0..1 · depth_shade on|off · spin DEG_S · slice LABEL [z:N color:#.. opacity:..] then circle|ring|rect|ellipse|polygon|dot · revolve expr:\"sqrt(x)\" from:0 to:4 slices:18 color:#38bdf8",
         example: "view 420 320\nbg #0b1118\nangle 35\ntilt 0.55\nstep 6\ndepth_shade on\nspin 12\nrevolve expr:\"sqrt(x)\" from:0 to:4 slices:18 color:#38bdf8",
     },
     fn compile_to_ir(&self, block: &Block<'_>, ir: &mut Ir) {
@@ -389,6 +401,7 @@ crate::form!(
         let mut explode = 0.0_f64;
         let mut depth_shade = true;
         let mut spin = 0.0_f64;
+        let mut revolve: Option<RevolveSpec> = None;
         let mut slices: Vec<Slice> = Vec::new();
         let mut active_range: Option<(usize, usize)> = None;
         let mut has_content = false;
@@ -418,11 +431,15 @@ crate::form!(
                 }
                 "bg" => {
                     let Some(c) = toks.get(1) else {
-                        ir.warn(n, "bg expects a color, e.g. bg #0b1118.");
+                        ir.warn(n, "bg expects a color or theme, e.g. bg theme or bg #0b1118.");
                         continue;
                     };
                     if is_safe_color(c) {
-                        bg = c.clone();
+                        bg = if c.eq_ignore_ascii_case("theme") {
+                            "theme".to_string()
+                        } else {
+                            c.clone()
+                        };
                         has_content = true;
                     } else {
                         ir.error(n, format!("Invalid bg color \"{c}\"."));
@@ -775,6 +792,13 @@ crate::form!(
                             }],
                         });
                     }
+                    revolve = Some(RevolveSpec {
+                        expr: expr.to_string(),
+                        from,
+                        to,
+                        slices: count,
+                        color,
+                    });
                     active_range = None;
                     has_content = true;
                 }
@@ -852,6 +876,7 @@ crate::form!(
                     }
                     let max_r = samples.iter().map(|(_, r)| *r).fold(0.0_f64, f64::max);
                     let scale = if max_r > 1e-6 { (view[0].min(view[1]) * 0.34) / max_r } else { 1.0 };
+                    let emitted = samples.len();
                     for (i, (x, raw_r)) in samples.into_iter().enumerate() {
                         let r = (raw_r * scale).clamp(1.0, 1000.0);
                         slices.push(Slice {
@@ -876,6 +901,15 @@ crate::form!(
                             }],
                         });
                     }
+                    if emitted > 0 {
+                        revolve = Some(RevolveSpec {
+                            expr: expr.to_string(),
+                            from,
+                            to,
+                            slices: emitted,
+                            color: pending_color.clone(),
+                        });
+                    }
                 }
             }
         }
@@ -893,6 +927,7 @@ crate::form!(
             explode,
             depth_shade,
             spin,
+            revolve,
             slices,
         };
         if let Ok(json) = serde_json::to_value(doc) {

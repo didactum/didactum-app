@@ -1391,6 +1391,106 @@ fn stack_form_compiles_slices_revolve_math_and_enforces_bounds() {
 }
 
 #[test]
+fn kinetic_angle_readout_theme_and_stack_revolve_metadata_compile_cleanly() {
+    let mut k = Session::new("k-v12");
+    k.feed(concat!(
+        "@kinetic\n",
+        "bg THEME\n",
+        "readout \"Golden angle ≈ 137.5°\"\n",
+        "slider ang 120..150 = 137.5 label:\"Angle\"\n",
+        "shape dot circle r:4 fill:#f59e0b\n",
+        "repeat seeds dot count:120 layout:spiral angle:137.5 spacing:8\n",
+        "react seeds on:slider:ang do:angle amount:137.5\n",
+        "react seeds on:slider:ang do:spacing amount:8\n",
+        "react seeds on:slider:ang do:count amount:120\n",
+    ));
+    k.finish();
+    assert!(k.findings().is_empty(), "{:?}", k.findings());
+    let kj = k
+        .scene()
+        .iter()
+        .find_map(|(_, op)| match op {
+            Op::Embed { tag: KitTag::DidactumKinetic, json, .. } => Some(json.clone()),
+            _ => None,
+        })
+        .expect("kinetic embed");
+    assert_eq!(kj["bg"], "theme");
+    assert_eq!(kj["readout"], "Golden angle ≈ 137.5°");
+    assert_eq!(kj["repeats"][0]["angleDeg"], 137.5);
+    assert_eq!(kj["reacts"][0]["doKind"], "angle");
+    assert_eq!(kj["reacts"][1]["doKind"], "spacing");
+    assert_eq!(kj["reacts"][2]["doKind"], "count");
+
+    let mut st = Session::new("st-v12");
+    st.feed(concat!(
+        "@stack\n",
+        "bg theme\n",
+        "revolve expr:\"sqrt(x)\" from:0 to:4 slices:16 color:#22d3ee\n",
+    ));
+    st.finish();
+    assert!(st.findings().is_empty(), "{:?}", st.findings());
+    let sj = st
+        .scene()
+        .iter()
+        .find_map(|(_, op)| match op {
+            Op::Embed { tag: KitTag::DidactumStack, json, .. } => Some(json.clone()),
+            _ => None,
+        })
+        .expect("stack embed");
+    assert_eq!(sj["bg"], "theme");
+    assert_eq!(sj["slices"].as_array().unwrap().len(), 16);
+    assert_eq!(
+        sj["revolve"],
+        serde_json::json!({
+            "expr": "sqrt(x)",
+            "from": 0.0,
+            "to": 4.0,
+            "slices": 16,
+            "color": "#22d3ee",
+        })
+    );
+
+    // Shorthand curve/domain/disks also emits revolve metadata alongside precomputed slices.
+    let mut sh = Session::new("st-shorthand");
+    sh.feed("@stack\ncurve sqrt(x)\ndomain 1..5\ndisks 10\ncolor #a78bfa\n");
+    sh.finish();
+    assert!(sh.findings().is_empty(), "{:?}", sh.findings());
+    let shj = sh
+        .scene()
+        .iter()
+        .find_map(|(_, op)| match op {
+            Op::Embed { tag: KitTag::DidactumStack, json, .. } => Some(json.clone()),
+            _ => None,
+        })
+        .expect("shorthand stack embed");
+    assert_eq!(shj["slices"].as_array().unwrap().len(), 10);
+    assert_eq!(
+        shj["revolve"],
+        serde_json::json!({
+            "expr": "sqrt(x)",
+            "from": 1.0,
+            "to": 5.0,
+            "slices": 10,
+            "color": "#a78bfa",
+        })
+    );
+
+    // Plain slice stack omits revolve metadata.
+    let mut plain = Session::new("st-plain");
+    plain.feed("@stack\nslice base color:#38bdf8\ncircle r:20\n");
+    plain.finish();
+    let pj = plain
+        .scene()
+        .iter()
+        .find_map(|(_, op)| match op {
+            Op::Embed { tag: KitTag::DidactumStack, json, .. } => Some(json.clone()),
+            _ => None,
+        })
+        .expect("plain stack embed");
+    assert!(pj.get("revolve").is_none());
+}
+
+#[test]
 fn look_onion_diff_prev_scene_and_pre_reveal_redaction() {
     // LookMode serde round-trip for Onion and Diff.
     assert_eq!(serde_json::to_value(LookMode::Onion).unwrap(), serde_json::json!("onion"));

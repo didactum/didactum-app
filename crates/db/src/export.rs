@@ -43,7 +43,7 @@ pub fn export_standalone_html(
     let csp = offline_csp();
 
     let mut lazy = String::new();
-    let has_stage = contains_start_tag(raw_html, "didactum-stage");
+    let has_stage = needs_stage_bundle(raw_html);
     for (name, js) in assets.siblings {
         if *name == "stage.css" {
             if has_stage && !js.is_empty() {
@@ -371,4 +371,24 @@ footer{margin-top:24px;padding-top:14px;border-top:1px solid var(--line);font-si
         w_misc = digest.week.misconceptions_cleared,
         m_misc = digest.month.misconceptions_cleared,
     )
+}
+
+fn needs_stage_bundle(html: &str) -> bool {
+    contains_start_tag(html, "didactum-stage")
+        || contains_start_tag(html, "didactum-kinetic")
+        || contains_start_tag(html, "didactum-stack")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::needs_stage_bundle;
+
+    #[test]
+    fn injects_stage_bundle_for_stage_kinetic_and_stack_tags() {
+        assert!(needs_stage_bundle("<didactum-stage></didactum-stage>"));
+        assert!(needs_stage_bundle("<didactum-kinetic></didactum-kinetic>"));
+        assert!(needs_stage_bundle("<didactum-stack></didactum-stack>"));
+        assert!(!needs_stage_bundle("<didactum-quiz></didactum-quiz>"));
+        assert!(!needs_stage_bundle("<p>didactum-stack in text</p>"));
+    }
 }

@@ -625,7 +625,7 @@ pub fn tutor_tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "html": {
                         "type": "string",
-                        "description": "Complete self-contained offline HTML document (no external CDNs, links, scripts, or iframes). May use inline <style>, <script>, <svg>, <canvas>, and <didactum-quiz>/<didactum-flashcards>/<didactum-stepper>/<didactum-plot>/<didactum-lab>/<didactum-deck>."
+                        "description": "Complete self-contained offline HTML document (no external CDNs, links, scripts, or iframes). May use inline <style>, <script>, <svg>, <canvas>, and <didactum-quiz>/<didactum-flashcards>/<didactum-stepper>/<didactum-plot>/<didactum-kinetic>/<didactum-stack>/<didactum-lab>/<didactum-deck>."
                     }
                 }
             }),

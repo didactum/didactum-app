@@ -13,9 +13,12 @@ import {
   applyEasing,
   applyReactToTransform,
   clampAudioVisualDrift,
+  compileMathExpr,
   computeRepeatInstances,
   computeSliceLayout,
+  describeSpiralAngle,
   evaluateBarsFrame,
+  evaluateMathExpr,
   evaluateMotionAt,
   mountKinetic,
   mountStack,
@@ -23,11 +26,17 @@ import {
   normalizeStackSpec,
   parseKineticNoteHz,
   projectStackPoint,
+  synthesizeRevolveSlices,
   type AnalyserNodeLike,
   type AudioContextLike,
   type AudioNodeLike,
 } from '../src/living-sheet/index.js';
-import { DidactumStage, type StageContextEmit } from '../src/stage.js';
+import {
+  DidactumKineticElement,
+  DidactumStackElement,
+  DidactumStage,
+  type StageContextEmit,
+} from '../src/stage.js';
 
 function createRecordingCanvasContext() {
   const ops: Array<{ op: string; args: unknown[] }> = [];
@@ -322,6 +331,97 @@ describe('1. kinetic.ts — combinators, analytic motion, reacts & reduced-motio
     host.querySelectorAll('.stage-kinetic-btn')[1]!.dispatchEvent(new MouseEvent('click'));
     rmCtrl.destroy();
   });
+
+  it('supports parameterizable spiral angleDeg, do:angle/spacing/count, name forgiveness, readout badge, theme bg, and pause/resume', () => {
+    const { ctx, ops } = createRecordingCanvasContext();
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(ctx);
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation(() => 1);
+    const cancelSpy = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {});
+
+    // 1. Parameterized spiral coordinates differ when angleDeg changes.
+    const golden = computeRepeatInstances({ id: 's', source: 'd', count: 20, layout: 'spiral', spacing: 10 });
+    const spoked = computeRepeatInstances({ id: 's', source: 'd', count: 20, layout: 'spiral', spacing: 10, angleDeg: 120 });
+    expect(spoked[3]!.x).toBeCloseTo(10 * Math.sqrt(3), 5);
+    expect(spoked[3]!.y).toBeCloseTo(0, 5);
+    expect(golden[3]!.x).not.toBeCloseTo(spoked[3]!.x, 2);
+
+    expect(describeSpiralAngle(137.5)).toBe('137.5° · Golden angle');
+    expect(describeSpiralAngle(137.0)).toBe('137.0° · Radial spokes');
+
+    // 2. Theme-aware bg resolves from CSS custom property; explicit hex stays verbatim.
+    const host = document.createElement('div');
+    host.style.setProperty('--dk-surface', '#f4efe6');
+    document.body.append(host);
+
+    const { ctx: audioCtx, connections } = createRoutingAudioContext();
+    const audioClock = new AudioMasterClock({ audioContext: audioCtx });
+
+    const ctrl = mountKinetic(
+      host,
+      {
+        bg: 'theme',
+        sliders: [
+          { id: 'ang', label: 'Angle', min: 130, max: 145, value: 137.5, step: 0.1 },
+          { id: 'spread', label: 'Spacing', min: 4, max: 20, value: 8, step: 1 },
+        ],
+        repeats: [{ id: 'phyllo', source: { id: 'dot', kind: 'circle', r: 3, fill: '#0f766e' }, count: 24, layout: 'spiral', spacing: 8 }],
+        reacts: [
+          { target: 'phyllo', on: 'slider:ang', do: 'angle', sound: 'pop' },
+        ],
+      },
+      { reducedMotion: false, audioClock },
+    );
+
+    const readout = host.querySelector('.stage-kinetic-readout') as HTMLElement;
+    expect(readout.hidden).toBe(false);
+    expect(readout.textContent).toBe('137.5° · Golden angle');
+    expect(ops.some((o) => o.op === 'fillRect' && o.args[4] === '#f4efe6')).toBe(true);
+
+    // Drag angle slider to 137.0° -> readout updates live + coordinates shift + feedback-isolated sound fires.
+    const angSlider = host.querySelector('[data-slider-id="ang"] input') as HTMLInputElement;
+    const beforeTranslates = ops.filter((o) => o.op === 'translate').slice(-24).map((o) => o.args);
+    const beforeConns = connections.length;
+    angSlider.value = '137.0';
+    angSlider.dispatchEvent(new Event('input'));
+    expect(readout.textContent).toBe('137.0° · Radial spokes');
+    const afterTranslates = ops.filter((o) => o.op === 'translate').slice(-24).map((o) => o.args);
+    expect(afterTranslates).not.toEqual(beforeTranslates);
+    expect(connections.slice(beforeConns).some((c) => c.to === 'destination')).toBe(true);
+
+    // Pause/resume stops and restarts rAF cleanly.
+    expect(ctrl.isPaused()).toBe(false);
+    ctrl.setPaused(true);
+    expect(ctrl.isPaused()).toBe(true);
+    expect(cancelSpy).toHaveBeenCalled();
+    rafSpy.mockClear();
+    ctrl.setPaused(false);
+    expect(ctrl.isPaused()).toBe(false);
+    expect(rafSpy).toHaveBeenCalledTimes(1);
+
+    // Forgiveness: slider named `divergence` with NO explicit react binds to spiral angleDeg & shows readout.
+    ctrl.destroy();
+    const host2 = document.createElement('div');
+    document.body.append(host2);
+    const forgiveCtrl = mountKinetic(
+      host2,
+      {
+        bg: '#080a14',
+        sliders: [{ id: 'divergence', label: 'Divergence', min: 100, max: 180, value: 137.5, step: 0.5 }],
+        repeats: [{ id: 'sp', source: { id: 's', kind: 'circle', r: 3 }, count: 16, layout: 'spiral' }],
+      },
+      { reducedMotion: true },
+    );
+    const ro2 = host2.querySelector('.stage-kinetic-readout') as HTMLElement;
+    expect(ro2.hidden).toBe(false);
+    expect(ro2.textContent).toBe('137.5° · Golden angle');
+    const divInput = host2.querySelector('[data-slider-id="divergence"] input') as HTMLInputElement;
+    divInput.value = '120';
+    divInput.dispatchEvent(new Event('input'));
+    expect(ro2.textContent).toBe('120.0° · Radial spokes');
+    expect(ro2.classList.contains('is-dark-bg')).toBe(true);
+    forgiveCtrl.destroy();
+    audioClock.destroy();
+  });
 });
 
 describe('2. stack.ts — 2.5D Z-slice depth shading, 360° orbit & explode offset', () => {
@@ -394,6 +494,91 @@ describe('2. stack.ts — 2.5D Z-slice depth shading, 360° orbit & explode offs
     expect(interactions.some((ev) => (ev as { kind?: string; explode?: number }).kind === 'explode' && (ev as { explode?: number }).explode === 0.8)).toBe(true);
 
     ctrl.renderFrame(180, 0.5);
+    ctrl.destroy();
+  });
+
+  it('evaluates bounded pure-TS revolve math expressions safely and rejects unsafe/malformed syntax', () => {
+    expect(evaluateMathExpr('x^2 + 1', 3)).toBeCloseTo(10, 6);
+    expect(evaluateMathExpr('-x^2', 2)).toBeCloseTo(-4, 6);
+    expect(evaluateMathExpr('2^3^2', 0)).toBeCloseTo(512, 6);
+    expect(evaluateMathExpr('sin(pi / 2) + cos(0) + exp(0)', 0)).toBeCloseTo(3, 6);
+    expect(evaluateMathExpr('sqrt(9) + abs(-4) + ln(e) + log(100)', 0)).toBeCloseTo(10, 6);
+    expect(evaluateMathExpr('1 / x', 0)).toBeNull();
+    expect(evaluateMathExpr('sqrt(-1)', 0)).toBeNull();
+
+    // Reject unsafe or bounded-exceeding expressions.
+    for (const bad of [
+      '',
+      'eval("1")',
+      'alert(1)',
+      'constructor',
+      'x; process.exit(1)',
+      'sin(x',
+      '(1 + 2))',
+      'foo(x)',
+      '('.repeat(26) + 'x' + ')'.repeat(26),
+      Array.from({ length: 70 }, () => 'x').join('+'),
+    ]) {
+      expect(compileMathExpr(bad), `should reject: ${bad}`).toBeNull();
+    }
+
+    // Cylinder f(x) = 2 on [0, 2]: V = pi * 2^2 * 2 = 8*pi.
+    const cyl = synthesizeRevolveSlices({ expr: '2', from: 0, to: 2, slices: 4 });
+    expect(cyl).not.toBeNull();
+    expect(cyl!.volumeExact).toBeCloseTo(8 * Math.PI, 4);
+    expect(cyl!.volumeRiemann).toBeCloseTo(8 * Math.PI, 4);
+
+    // Cone f(x) = x on [0, 3]: V = pi * 27/3 = 9*pi; N=32 is strictly closer than N=4.
+    const exactCone = 9 * Math.PI;
+    const coarse = synthesizeRevolveSlices({ expr: 'x', from: 0, to: 3, slices: 4 })!;
+    const fine = synthesizeRevolveSlices({ expr: 'x', from: 0, to: 3, slices: 32 })!;
+    expect(fine.volumeExact).toBeCloseTo(exactCone, 4);
+    expect(Math.abs(fine.volumeRiemann - exactCone)).toBeLessThan(Math.abs(coarse.volumeRiemann - exactCone));
+  });
+
+  it('mounts revolve calculus lab with Slices slider, live Riemann readout, theme bg, and setSpinning()', () => {
+    const { ctx, ops } = createRecordingCanvasContext();
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(ctx);
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation(() => 1);
+    vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {});
+
+    const host = document.createElement('div');
+    host.style.setProperty('--dk-surface', '#faf7f2');
+    document.body.append(host);
+
+    const interactions: unknown[] = [];
+    const ctrl = mountStack(
+      host,
+      {
+        bg: 'auto',
+        spin: 12,
+        revolve: { expr: 'x', from: 0, to: 3, slices: 8, color: '#0284c7', label: 'Cone' },
+      },
+      { reducedMotion: false, onInteract: (ev) => interactions.push(ev) },
+    );
+
+    const slicesField = host.querySelector('[data-stack-slices]') as HTMLElement;
+    const slicesSlider = host.querySelector('.stage-stack-slices-slider') as HTMLInputElement;
+    const readout = host.querySelector('.stage-stack-readout') as HTMLElement;
+    expect(slicesField.hidden).toBe(false);
+    expect(readout.hidden).toBe(false);
+    expect(readout.textContent).toContain('N = 8');
+    expect(readout.textContent).toContain('Δx = 0.38');
+    expect(readout.textContent).toContain('V ≈');
+    expect(readout.textContent).toContain('∫ ≈ 28.27');
+    expect(ops.some((o) => o.op === 'fillRect' && o.args[4] === '#faf7f2')).toBe(true);
+
+    slicesSlider.value = '32';
+    slicesSlider.dispatchEvent(new Event('input'));
+    expect(readout.textContent).toContain('N = 32');
+    expect(readout.textContent).toContain('Δx = 0.09');
+    expect(interactions.some((e) => (e as { kind?: string; slices?: number }).kind === 'slices' && (e as { slices?: number }).slices === 32)).toBe(true);
+
+    expect(ctrl.isSpinning()).toBe(true);
+    ctrl.setSpinning(false);
+    expect(ctrl.isSpinning()).toBe(false);
+    ctrl.setSpinning(true);
+    expect(ctrl.isSpinning()).toBe(true);
     ctrl.destroy();
   });
 });
@@ -530,9 +715,68 @@ describe('4. stage.ts integration & security hygiene', () => {
     stage.destroy();
   });
 
-  it('contains zero eval, new Function, innerHTML, outerHTML, or external URLs in kinetic.ts and stack.ts', () => {
+  it('upgrades standalone <didactum-kinetic> and <didactum-stack> inside slides, reacts to data-theme changes, and destroys on disconnect', async () => {
+    const { ctx, ops } = createRecordingCanvasContext();
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(ctx);
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation(() => 1);
+
+    const slide = document.createElement('didactum-slide');
+    const kin = document.createElement('didactum-kinetic') as DidactumKineticElement;
+    const kinScript = document.createElement('script');
+    kinScript.type = 'application/json';
+    kinScript.textContent = JSON.stringify({
+      bg: 'theme',
+      repeats: [{ id: 'sp', source: { id: 'p', kind: 'circle', r: 3 }, count: 12, layout: 'spiral' }],
+      sliders: [{ id: 'angle', label: 'Angle', min: 130, max: 145, value: 137.5, step: 0.1 }],
+    });
+    kin.append(kinScript);
+
+    const stk = document.createElement('didactum-stack') as DidactumStackElement;
+    slide.append(kin, stk);
+    document.body.append(slide);
+
+    // Late script appended after connectedCallback (sync parser order).
+    const stkScript = document.createElement('script');
+    stkScript.type = 'application/json';
+    stkScript.textContent = JSON.stringify({
+      revolve: { expr: 'sqrt(x)', from: 0, to: 4 },
+    });
+    stk.append(stkScript);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(kin.querySelector('.stage-kinetic-host canvas')).not.toBeNull();
+    expect(kin.querySelector('.stage-kinetic-readout')?.textContent).toBe('137.5° · Golden angle');
+    expect(stk.querySelector('.stage-stack-host canvas')).not.toBeNull();
+    expect(stk.querySelector('.stage-stack-readout')?.textContent).toContain('N = 16');
+
+    const kinCtrl = kin.controller!;
+    const stkCtrl = stk.controller!;
+    expect(kinCtrl).not.toBeNull();
+    expect(stkCtrl).not.toBeNull();
+
+    // Theme attribute change triggers live re-render.
+    const kinRefreshSpy = vi.spyOn(kinCtrl, 'refresh');
+    const stkRefreshSpy = vi.spyOn(stkCtrl, 'refresh');
+    document.documentElement.setAttribute('data-theme', 'light');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(kinRefreshSpy).toHaveBeenCalled();
+    expect(stkRefreshSpy).toHaveBeenCalled();
+
+    // Disconnect cleanly calls destroy().
+    const kinDestroySpy = vi.spyOn(kinCtrl, 'destroy');
+    const stkDestroySpy = vi.spyOn(stkCtrl, 'destroy');
+    slide.remove();
+    expect(kinDestroySpy).toHaveBeenCalled();
+    expect(stkDestroySpy).toHaveBeenCalled();
+    expect(ops.length).toBeGreaterThan(0);
+    document.documentElement.removeAttribute('data-theme');
+  });
+
+  it('contains zero eval, new Function, innerHTML, outerHTML, or external URLs in kinetic.ts, stack.ts, and stage.ts', () => {
     const cwd = (globalThis as unknown as { process: { cwd: () => string } }).process.cwd();
-    for (const rel of ['src/living-sheet/kinetic.ts', 'src/living-sheet/stack.ts']) {
+    for (const rel of ['src/living-sheet/kinetic.ts', 'src/living-sheet/stack.ts', 'src/stage.ts']) {
       const raw = readFileSync(resolve(cwd, rel), 'utf8') as string;
       const codeOnly = raw.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
       expect(/\beval\s*\(/.test(codeOnly), `${rel} uses eval`).toBe(false);

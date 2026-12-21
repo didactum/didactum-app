@@ -26,12 +26,12 @@ REGISTERED FORMS
 - `chem.molecule`: small molecules as atoms and bonds (`atom ID ELEMENT`, `bond A B [2|3]`)
 - `haptics.motif`: semantic trackpad/audio-click motifs (`feel:heavy|sticky|snap|detent [AT_MS|@anchor]`, max 8 cues)
 - `html`: safe declarative interactive widget/card markup lowered to board controls (`<label>`, `<input type="range">`, `<button>`, no `<script>` or `on*=`)
-- `kinetic`: 60 fps composable motion algebra & reactive audio-visual canvas (`bg`, `bpm`, `slider`, `shape`, `repeat layout:fan|ring|spiral|row|grid`, `bars`/`steps`, `motion`, `react on:click|hover|beat|slider:..|audio:low|mid|high`)
+- `kinetic`: 60 fps motion algebra (`bg theme|#HEX`, `bpm`, `readout`, `slider`, `shape`, `repeat layout:fan|ring|spiral|row|grid angle:137.5`, `bars`/`steps`, `motion`, `react do:angle|spacing|count|scale|pulse`)
 - `math`: typeset LaTeX and `mhchem` equations rendered via RaTeX SVG (`x^2 - 4 = 0`, `\frac{a}{b}`)
 - `mermaid`: flowcharts, sequence, state, class, and ER diagrams rendered via `merman`
 - `plot`: Vega-Lite JSON charts (`mark`: `line`, `bar`, `point`/`scatter`, `area`; inline `data.values`)
 - `shader.wave`: 2D space-time wave fields (`NAME = VALUE`, `field EXPR` over `x`, `y`, `t`)
-- `stack`: 2.5D rotatable/explodable cross-section stacker (`angle`, `tilt`, `step`, `explode`, `depth_shade`, `spin`, `slice` + `circle|ring|rect|ellipse|polygon|dot`, `revolve expr:"..." from:A to:B slices:N`)
+- `stack`: 2.5D cross-section stacker (`bg theme|#HEX`, `angle`, `tilt`, `step`, `explode`, `depth_shade`, `spin`, `slice` + `circle|ring|rect|ellipse|polygon|dot`, `revolve expr:"..." from:A to:B slices:N`)
 - `study.quiz`: inline concept check (`q "Question?" | right* | wrong | wrong ; "why"`)
 - `svg`: validated, self-contained inline `<svg>` drawings (no `<script>`, `<image>`, `<a>`, `on*=`, or external URLs)
 
@@ -80,14 +80,15 @@ q "What happens when two crests meet?" | Constructive interference* | Destructiv
 <stage>
 scene "Phyllotaxis spiral"
 @kinetic
-bg #080a14
+bg theme
 view 480 270
 bpm 120
-slider spread 4..18 = 10 label:"Spread"
-shape dot circle r:6 grad:#38bdf8->#a78bfa glow:8
-repeat seeds dot count:96 layout:spiral spacing:10 hue_from:190 hue_to:310
+slider ang 130..145 = 137.5 label:"Angle"
+shape dot circle r:5 grad:#38bdf8->#a78bfa glow:6
+repeat seeds dot count:96 layout:spiral angle:137.5 spacing:9 hue_from:190 hue_to:310
 motion seeds pulse every:4s to:1.25 ease:sine stagger:0.03
-react seeds on:slider:spread do:scale amount:1.2
+react seeds on:slider:ang do:angle amount:137.5
+readout "137.5° golden angle"
 @end
 </stage>
 
@@ -95,7 +96,7 @@ react seeds on:slider:spread do:scale amount:1.2
 scene "Volume of revolution"
 @stack
 view 420 320
-bg #0b1118
+bg theme
 angle 35
 tilt 0.55
 step 6
@@ -105,4 +106,4 @@ revolve expr:"sqrt(x)" from:0 to:4 slices:18 color:#38bdf8
 @end
 </stage>
 
-Give every object a short stable ID so edits tween across `beat`s. Avoid repeating the previous board's form.
+Standalone `<stage>` boards tell a multi-beat story (`>= 3` beats with bets/reveals or audio); full multi-section lessons belong in `create_explainer` (`kit`). Stable IDs tween across `beat`s; vary forms across boards.

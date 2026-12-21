@@ -990,9 +990,172 @@ describe('<didactum-stage>', () => {
 
     expect(stage.querySelectorAll('g.ds-node')).toHaveLength(2);
     expect(stage.querySelector('.ds-beat')?.textContent).toBe('1/1');
+    expect(stage.querySelector('.ds-beat')?.hasAttribute('hidden')).toBe(true);
+    expect(stage.querySelector('.ds-scrub')?.hasAttribute('hidden')).toBe(true);
+    expect(stage.querySelector('[aria-label="Play or pause"]')?.hasAttribute('hidden')).toBe(true);
+    expect(stage.querySelector('.ds-bar')?.hasAttribute('hidden')).toBe(true);
     expect(stage.querySelector('.ds-status')?.hasAttribute('hidden')).toBe(true);
     expect(stage.querySelector('.ds-wait')?.hasAttribute('hidden')).toBe(true);
     expect(stage.querySelector('.ds-hunt')?.hasAttribute('hidden')).toBe(true);
     stage.destroy();
+  });
+
+  it('hides fake Play/1-of-1 scrubber and silent waveform/sound chrome, and plays/pauses beats & kinetic/stack honestly', () => {
+    // 1. Silent 1-beat stage hides entire control bar, Play button, scrubber, Sound button, and waveform strip.
+    const single = new DidactumStage({ muted: false });
+    document.body.append(single);
+    single.applyDelta({
+      stageId: 'single-beat',
+      seq: 1,
+      ir: 1,
+      frame: '',
+      ops: [
+        { op: 'put', id: 'a', label: 'Node A', place: { at: 'auto' } },
+        { op: 'beat', n: 1 },
+      ],
+    });
+    expect(single.querySelector('.ds-bar')?.hasAttribute('hidden')).toBe(true);
+    expect(single.querySelector('[aria-label="Play or pause"]')?.hasAttribute('hidden')).toBe(true);
+    expect(single.querySelector('.ds-scrub')?.hasAttribute('hidden')).toBe(true);
+    expect(single.querySelector('.ds-beat')?.hasAttribute('hidden')).toBe(true);
+    expect(single.querySelector('.ds-wave-strip')?.hasAttribute('hidden')).toBe(true);
+    expect(single.querySelector('.ds-btn-quiet')?.hasAttribute('hidden')).toBe(true);
+
+    // Adding an explicit `sound` op reveals Sound button while keeping dead waveform strip hidden (no active audio).
+    single.applyDelta({
+      stageId: 'single-beat',
+      seq: 2,
+      ir: 1,
+      frame: '',
+      ops: [{ op: 'sound', kind: 'rise' }],
+    });
+    expect(single.querySelector('.ds-bar')?.hasAttribute('hidden')).toBe(false);
+    expect(single.querySelector('.ds-btn-quiet')?.hasAttribute('hidden')).toBe(false);
+    expect(single.querySelector('.ds-wave-strip')?.hasAttribute('hidden')).toBe(true);
+    single.destroy();
+
+    // 2. Multi-beat stage with kinetic & stack embeds: Play steps 1..maxBeat and flips back to Play; Pause freezes mounts.
+    const fakeCtx = {
+      fillStyle: '',
+      strokeStyle: '',
+      lineWidth: 1,
+      lineCap: 'butt',
+      globalAlpha: 1,
+      globalCompositeOperation: 'source-over',
+      shadowBlur: 0,
+      shadowColor: '',
+      filter: 'none',
+      font: '',
+      textAlign: 'start',
+      textBaseline: 'alphabetic',
+      save() {},
+      restore() {},
+      translate() {},
+      rotate() {},
+      scale() {},
+      setTransform() {},
+      fillRect() {},
+      clearRect() {},
+      beginPath() {},
+      closePath() {},
+      moveTo() {},
+      lineTo() {},
+      bezierCurveTo() {},
+      arc() {},
+      ellipse() {},
+      rect() {},
+      fill() {},
+      stroke() {},
+      fillText() {},
+      createLinearGradient: () => ({ addColorStop() {} }),
+      createPattern: () => ({}),
+      createImageData: (w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h }),
+      putImageData() {},
+    } as unknown as CanvasRenderingContext2D;
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(fakeCtx);
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation(() => 1);
+    vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {});
+
+    const spoken: string[] = [];
+    const prevSpeech = (window as unknown as { speechSynthesis?: unknown }).speechSynthesis;
+    const prevUtter = (window as unknown as { SpeechSynthesisUtterance?: unknown }).SpeechSynthesisUtterance;
+    (window as unknown as { SpeechSynthesisUtterance?: unknown }).SpeechSynthesisUtterance = class {
+      text: string;
+      constructor(text: string) {
+        this.text = text;
+      }
+    };
+    (window as unknown as { speechSynthesis?: unknown }).speechSynthesis = {
+      speak: (u: { text: string }) => spoken.push(u.text),
+      cancel() {},
+    };
+
+    try {
+      const multi = new DidactumStage({ muted: false });
+      document.body.append(multi);
+      multi.applyDelta({
+        stageId: 'multi',
+        seq: 1,
+        ir: 1,
+        frame: '',
+        ops: [
+          { op: 'embed', id: 'k', tag: 'didactum-kinetic', json: { shapes: [{ id: 'c', kind: 'circle', r: 12 }] } },
+          { op: 'embed', id: 's', tag: 'didactum-stack', json: { spin: 18, slices: [{ z: 0, color: '#38bdf8', shapes: [{ kind: 'circle', r: 20 }] }] } },
+          { op: 'say', text: 'First beat' },
+          { op: 'beat', n: 1 },
+          { op: 'say', text: 'Second beat' },
+          { op: 'beat', n: 2 },
+        ],
+      });
+
+      const playBtn = multi.querySelector('[aria-label="Play or pause"]') as HTMLButtonElement;
+      expect(playBtn.hasAttribute('hidden')).toBe(false);
+      expect(multi.querySelector('.ds-scrub')?.hasAttribute('hidden')).toBe(false);
+      expect(multi.querySelector('.ds-beat')?.textContent).toBe('2/2');
+
+      // Start playback -> steps beat 1 -> Pause -> Resume -> reaches end -> flips back to Play.
+      playBtn.click();
+      expect(playBtn.textContent).toBe('Pause');
+      expect(multi.querySelector('.ds-beat')?.textContent).toBe('1/2');
+      expect(spoken.length).toBeGreaterThanOrEqual(1);
+
+      playBtn.click();
+      expect(playBtn.textContent).toBe('Play');
+      expect(multi.querySelector('.stage-stack-btn')?.textContent).toBe('Spin');
+
+      playBtn.click();
+      expect(playBtn.textContent).toBe('Pause');
+      expect(multi.querySelector('.stage-stack-btn')?.textContent).toBe('Pause');
+
+      vi.advanceTimersByTime(1000);
+      expect(playBtn.textContent).toBe('Play');
+      expect(multi.querySelector('.ds-beat')?.textContent).toBe('2/2');
+      multi.destroy();
+    } finally {
+      (window as unknown as { speechSynthesis?: unknown }).speechSynthesis = prevSpeech;
+      (window as unknown as { SpeechSynthesisUtterance?: unknown }).SpeechSynthesisUtterance = prevUtter;
+    }
+  });
+
+  it('hides Play, 1/1 scrubber, and Sound on a 1-beat stage even when a plain say caption is present', () => {
+    const single = new DidactumStage({ muted: false });
+    document.body.append(single);
+    single.applyDelta({
+      stageId: 'single-caption',
+      seq: 1,
+      ir: 1,
+      frame: 'main',
+      ops: [
+        { op: 'scene', title: 'Sunflower phyllotaxis' },
+        { op: 'put', id: 'p', label: 'Golden angle' },
+        { op: 'say', text: 'Because that angle resists simple fractions, seeds never stack into spokes.' },
+        { op: 'beat', n: 1 },
+      ],
+    });
+    expect(single.querySelector('.ds-bar')?.hasAttribute('hidden')).toBe(true);
+    expect(single.querySelector('[aria-label="Play or pause"]')?.hasAttribute('hidden')).toBe(true);
+    expect(single.querySelector('.ds-scrub')?.hasAttribute('hidden')).toBe(true);
+    expect(single.querySelector('.ds-btn-quiet')?.hasAttribute('hidden')).toBe(true);
+    single.destroy();
   });
 });

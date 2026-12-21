@@ -1468,7 +1468,12 @@ fn sanitize_svg_color(raw: &str, fallback: &str) -> String {
         if matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return s.to_string();
         }
-    } else if !s.is_empty() && s.len() <= 24 && s.bytes().all(|b| b.is_ascii_alphabetic()) {
+    } else if !s.is_empty()
+        && s.len() <= 24
+        && s.bytes().all(|b| b.is_ascii_alphabetic())
+        && !s.eq_ignore_ascii_case("theme")
+        && !s.eq_ignore_ascii_case("auto")
+    {
         return s.to_string();
     }
     fallback.to_string()
