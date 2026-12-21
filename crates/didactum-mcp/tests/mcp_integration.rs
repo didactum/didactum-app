@@ -1820,3 +1820,376 @@ async fn svg_sanitizer_hardening_usvg_no_local_file_read_and_xlink_filmstrip_gua
         "expected explicit SVG parse error, got: {broken_err}"
     );
 }
+
+#[tokio::test]
+async fn v11_t5_exact_five_tools_and_find_routes_kinetic_and_stack_in_one_trip() {
+    let server = DidactumMcpServer::standalone_tutor();
+    let tools = server.visible_tools();
+    let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
+    assert_eq!(names, T5_TOOL_NAMES);
+    assert_eq!(names.len(), 5, "T5 tool surface must remain exact 5 tools");
+
+    let look_tool = tools.iter().find(|t| t.name == "look").expect("look tool");
+    let mode_enum: Vec<&str> = look_tool.input_schema["properties"]["mode"]["enum"]
+        .as_array()
+        .expect("look mode enum")
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(mode_enum, vec!["summary", "audit", "filmstrip", "onion", "diff"]);
+
+    for (query, expected_form) in [
+        ("motion", "@kinetic"),
+        ("animation", "@kinetic"),
+        ("phyllotaxis", "@kinetic"),
+        ("3d cross section", "@stack"),
+        ("volume of revolution", "@stack"),
+    ] {
+        let res = server
+            .execute_tool("find", json!({ "need": query }))
+            .await
+            .unwrap();
+        let text = match &res.content[0] {
+            ContentBlock::Text(t) => t.text.as_str(),
+            _ => panic!("expected text response for find({query})"),
+        };
+        assert!(
+            text.starts_with(expected_form) || text.lines().next().unwrap_or("").contains(expected_form),
+            "find({query:?}) should route to {expected_form} first, got:\n{text}"
+        );
+        assert!(text.contains("Syntax:"), "find({query:?}) missing syntax card");
+        assert!(text.contains("Example:"), "find({query:?}) missing working example");
+    }
+}
+
+#[tokio::test]
+async fn v11_kinetic_and_stack_real_resvg_previews_filmstrip_onion_and_diff() {
+    use didactum_mcp::eyes::{render_onion_svg, try_render_onion_png_b64};
+
+    let server = DidactumMcpServer::standalone_tutor();
+
+    // 1. @kinetic phyllotaxis spiral: filmstrip shows 3 motion progression panels + real PNG.
+    let kinetic_src = "\
+bg #080a14
+view 480 270
+bpm 120
+slider spread 4..18 = 10 label:\"Spread\"
+shape dot circle r:6 grad:#38bdf8->#a78bfa glow:8
+repeat seeds dot count:64 layout:spiral spacing:10 hue_from:190 hue_to:310
+motion seeds pulse every:4s to:1.35 ease:sine stagger:0.03
+react seeds on:slider:spread do:scale amount:1.2";
+
+    let k_exp = server
+        .execute_tool(
+            "express",
+            json!({ "id": "kin-1", "form": "kinetic", "source": kinetic_src, "wait_for_learner": false }),
+        )
+        .await
+        .unwrap();
+    assert_ne!(k_exp.is_error, Some(true), "kinetic express failed: {k_exp:?}");
+
+    let k_film = server
+        .execute_tool("look", json!({ "sheet_id": "kin-1", "mode": "filmstrip" }))
+        .await
+        .unwrap();
+    assert_ne!(k_film.is_error, Some(true));
+    let k_png_b64 = match &k_film.content[1] {
+        ContentBlock::Image(img) if img.mime_type == "image/png" => img.data.as_str(),
+        _ => panic!("expected filmstrip PNG for @kinetic"),
+    };
+    let k_png = base64_decode(k_png_b64).expect("valid kinetic filmstrip PNG");
+    assert!(k_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert!(
+        k_png.len() > 8_000,
+        "expected rich multi-panel kinetic preview PNG, got {} bytes",
+        k_png.len()
+    );
+
+    let k_onion = server
+        .execute_tool("look", json!({ "sheet_id": "kin-1", "mode": "onion" }))
+        .await
+        .unwrap();
+    assert_ne!(k_onion.is_error, Some(true));
+    let k_onion_text = match &k_onion.content[0] {
+        ContentBlock::Text(t) => t.text.as_str(),
+        _ => panic!("expected text"),
+    };
+    assert!(k_onion_text.contains("onion: kinetic"), "got: {k_onion_text}");
+    let k_onion_b64 = match &k_onion.content[1] {
+        ContentBlock::Image(img) if img.mime_type == "image/png" => img.data.as_str(),
+        _ => panic!("expected onion PNG for @kinetic"),
+    };
+    let k_onion_png = base64_decode(k_onion_b64).expect("valid kinetic onion PNG");
+    assert!(k_onion_png.starts_with(b"\x89PNG\r\n\x1a\n") && k_onion_png.len() > 4_000);
+
+    // Confirm real kinetic motion progression (distinct transforms/scales across t=0, T/3, 2T/3).
+    let mut kin_session = Session::new("kin-svg");
+    kin_session.feed(&format!("@kinetic\n{kinetic_src}\n@end\n"));
+    kin_session.finish();
+    let kin_svg = render_filmstrip_svg(&kin_session, None);
+    assert!(kin_svg.contains("t=0.0s") && kin_svg.contains("t=1.3s") && kin_svg.contains("t=2.7s"));
+    assert!(kin_svg.contains("<circle"), "kinetic preview must render real SVG circles");
+    assert!(kin_svg.contains("scale(1.000)") && kin_svg.contains("scale(1.2"), "motion panels should differ in scale");
+
+    let kin_onion_svg = render_onion_svg(&kin_session, None);
+    assert!(kin_onion_svg.contains("#38bdf8") && kin_onion_svg.contains("opacity=\"0.32\""));
+    assert!(kin_onion_svg.contains("#fbbf24") && kin_onion_svg.contains("opacity=\"0.28\""));
+    assert!(try_render_onion_png_b64(&kin_session, None).is_ok());
+
+    // 2. @stack volume of revolution: filmstrip & onion render real 2.5D projected Z-slices.
+    let stack_src = "\
+view 420 320
+bg #0b1118
+angle 35
+tilt 0.55
+step 6
+depth_shade on
+spin 12
+revolve expr:\"sqrt(x)\" from:0 to:4 slices:18 color:#38bdf8";
+
+    let s_exp = server
+        .execute_tool(
+            "express",
+            json!({ "id": "stk-1", "form": "stack", "source": stack_src, "wait_for_learner": false }),
+        )
+        .await
+        .unwrap();
+    assert_ne!(s_exp.is_error, Some(true), "stack express failed: {s_exp:?}");
+
+    let s_film = server
+        .execute_tool("look", json!({ "sheet_id": "stk-1", "mode": "filmstrip" }))
+        .await
+        .unwrap();
+    assert_ne!(s_film.is_error, Some(true));
+    let s_png_b64 = match &s_film.content[1] {
+        ContentBlock::Image(img) if img.mime_type == "image/png" => img.data.as_str(),
+        _ => panic!("expected filmstrip PNG for @stack"),
+    };
+    let s_png = base64_decode(s_png_b64).expect("valid stack filmstrip PNG");
+    assert!(s_png.starts_with(b"\x89PNG\r\n\x1a\n") && s_png.len() > 6_000);
+
+    let mut stk_session = Session::new("stk-svg");
+    stk_session.feed(&format!("@stack\n{stack_src}\n@end\n"));
+    stk_session.finish();
+    let stk_svg = render_filmstrip_svg(&stk_session, None);
+    assert!(stk_svg.contains("<polygon points="), "stack preview must render real 2.5D polygons");
+    assert!(stk_svg.contains("18 slices"));
+
+    // 3. Revision diff: reports exact added/modified IDs + changedBounds + percentChanged + changedBeats.
+    let _ = server
+        .execute_tool(
+            "express",
+            json!({
+                "id": "diff-sheet",
+                "source": "scene \"Diff v1\"\nput a \"Alpha\"\nbeat\nput b \"Beta\" right-of a",
+                "wait_for_learner": false
+            }),
+        )
+        .await
+        .unwrap();
+    let _ = server
+        .execute_tool(
+            "express",
+            json!({
+                "id": "diff-sheet",
+                "edit": "replace",
+                "source": "scene \"Diff v2\"\nput a \"Alpha Updated\"\nbeat\nput b \"Beta\" right-of a\nput c \"Gamma\" below b",
+                "wait_for_learner": false
+            }),
+        )
+        .await
+        .unwrap();
+    let diff_res = server
+        .execute_tool("look", json!({ "sheet_id": "diff-sheet", "mode": "diff" }))
+        .await
+        .unwrap();
+    assert_ne!(diff_res.is_error, Some(true));
+    let diff_text = match &diff_res.content[0] {
+        ContentBlock::Text(t) => t.text.as_str(),
+        _ => panic!("expected text"),
+    };
+    assert!(diff_text.contains("added: c"), "diff missing added c: {diff_text}");
+    assert!(diff_text.contains("modified: a"), "diff missing modified a: {diff_text}");
+    assert!(diff_text.contains("changedBounds: ["), "diff missing changedBounds: {diff_text}");
+    assert!(diff_text.contains("percentChanged: "), "diff missing percentChanged: {diff_text}");
+    assert!(diff_text.contains("changedBeats: "), "diff missing changedBeats: {diff_text}");
+}
+
+#[tokio::test]
+async fn v11_onion_and_diff_strictly_redact_hidden_lie_even_before_future_reveal() {
+    let server = DidactumMcpServer::standalone_tutor();
+    let secret_why = "ULTRA_SECRET_ONION_DIFF_LIE_RATIONALE";
+
+    let _ = server
+        .execute_tool(
+            "express",
+            json!({
+                "id": "red-sheet",
+                "source": format!(
+                    "scene \"Hidden Lie\"\n\
+                     write s1 \"$a = b$\"\n\
+                     write s5 \"$a + b = b$\" below s1\n\
+                     mark s5 lie why:\"{secret_why}\"\n\
+                     beat wait:lie\n\
+                     write s6 \"next\" below s5"
+                ),
+                "wait_for_learner": false
+            }),
+        )
+        .await
+        .unwrap();
+
+    // Update revision with a second hidden lie before reveal.
+    let _ = server
+        .execute_tool(
+            "express",
+            json!({
+                "id": "red-sheet",
+                "edit": "append",
+                "source": format!(
+                    "mark s1 lie why:\"{secret_why}_2\"\n\
+                     beat\n\
+                     mark s5 reveal"
+                ),
+                "wait_for_learner": false
+            }),
+        )
+        .await
+        .unwrap();
+
+    // Calling onion at beat=1 MUST NOT leak s5's lie why OR highlight s5 from future beat 2!
+    let onion_b1 = server
+        .execute_tool("look", json!({ "sheet_id": "red-sheet", "mode": "onion", "beat": 1 }))
+        .await
+        .unwrap();
+    let onion_b1_raw = serde_json::to_string(&onion_b1).unwrap();
+    assert!(!onion_b1_raw.contains(secret_why), "onion beat=1 leaked secret_why!");
+    assert!(!onion_b1_raw.contains(&format!("{secret_why}_2")), "onion beat=1 leaked second secret_why!");
+
+    // Calling diff MUST NOT leak unrevealed s1's lie why!
+    let diff_res = server
+        .execute_tool("look", json!({ "sheet_id": "red-sheet", "mode": "diff" }))
+        .await
+        .unwrap();
+    let diff_raw = serde_json::to_string(&diff_res).unwrap();
+    assert!(!diff_raw.contains(&format!("{secret_why}_2")), "diff leaked unrevealed lie why!");
+}
+
+#[tokio::test]
+async fn v11_visual_tells_linter_catches_all_four_tells_and_surfaces_in_look() {
+    use didactum_mcp::eyes::{analyze_session_visuals, analyze_visuals};
+    use render::eyes::VisualTellCode;
+    use stage::{Op, Place};
+
+    // 1. NO_QUIET_ZONE + EDGE_CROWD + PALETTE_SPRAWL + ID_JUMP via analyze_visuals
+    let mut crowded_slice = vec![
+        (
+            String::new(),
+            Op::Put {
+                id: "edge_hug".into(),
+                label: "Edge".into(),
+                glyph: String::new(),
+                place: Place::Local { x: 40.0, y: 200.0 },
+                feel: None,
+                at: None,
+            },
+        ),
+        (
+            String::new(),
+            Op::Put {
+                id: "p1".into(),
+                label: "P1".into(),
+                glyph: String::new(),
+                place: Place::Local { x: 100.0, y: 200.0 },
+                feel: None,
+                at: None,
+            },
+        ),
+    ];
+    // 3x3 grid of 320x270 SVG tiles => ~78% occupied area (>72% NO_QUIET_ZONE).
+    let sprawl_svg = r##"<svg viewBox="0 0 100 100"><rect x="0" y="0" width="10" height="10" fill="#ef4444"/><rect x="10" y="0" width="10" height="10" fill="#f97316"/><rect x="20" y="0" width="10" height="10" fill="#eab308"/><rect x="30" y="0" width="10" height="10" fill="#22c55e"/><rect x="40" y="0" width="10" height="10" fill="#06b6d4"/><rect x="50" y="0" width="10" height="10" fill="#3b82f6"/><rect x="60" y="0" width="10" height="10" fill="#a855f7"/><rect x="70" y="0" width="10" height="10" fill="#ec4899"/></svg>"##;
+    for r in 0..3 {
+        for c in 0..3 {
+            crowded_slice.push((
+                String::new(),
+                Op::Svg {
+                    id: format!("tile_{r}_{c}"),
+                    label: "Tile".into(),
+                    svg: sprawl_svg.into(),
+                    width: 320.0,
+                    height: 270.0,
+                    place: Place::Local {
+                        x: 190.0 + c as f32 * 310.0,
+                        y: 180.0 + r as f32 * 265.0,
+                    },
+                    at: None,
+                },
+            ));
+        }
+    }
+    crowded_slice.push((String::new(), Op::Beat { n: 1 }));
+    crowded_slice.push((
+        String::new(),
+        Op::Put {
+            id: "p1".into(),
+            label: "P1 jumped".into(),
+            glyph: String::new(),
+            place: Place::Local { x: 700.0, y: 200.0 },
+            feel: None,
+            at: None,
+        },
+    ));
+    crowded_slice.push((String::new(), Op::Beat { n: 2 }));
+    let diag = analyze_visuals(&crowded_slice);
+    let codes: BTreeSet<VisualTellCode> = diag.tells.iter().map(|t| t.code).collect();
+    assert!(codes.contains(&VisualTellCode::NoQuietZone), "missing NO_QUIET_ZONE: {:?}", diag.tells);
+    assert!(codes.contains(&VisualTellCode::EdgeCrowd), "missing EDGE_CROWD: {:?}", diag.tells);
+    assert!(codes.contains(&VisualTellCode::PaletteSprawl), "missing PALETTE_SPRAWL: {:?}", diag.tells);
+    assert!(codes.contains(&VisualTellCode::IdJump), "missing ID_JUMP: {:?}", diag.tells);
+
+    // 2. Verify PALETTE_SPRAWL also scans @kinetic JSON specs and surfaces in audit/filmstrip/onion.
+    let server = DidactumMcpServer::standalone_tutor();
+    let sprawl_kinetic = "\
+bg #080a14
+shape a circle r:10 fill:#ef4444
+shape b circle r:10 fill:#f97316
+shape c circle r:10 fill:#eab308
+shape d circle r:10 fill:#22c55e
+shape e circle r:10 fill:#06b6d4
+shape f circle r:10 fill:#3b82f6
+shape g circle r:10 fill:#a855f7
+shape h circle r:10 fill:#ec4899";
+
+    let _ = server
+        .execute_tool(
+            "express",
+            json!({ "id": "sprawl-sheet", "form": "kinetic", "source": sprawl_kinetic, "wait_for_learner": false }),
+        )
+        .await
+        .unwrap();
+    for mode in ["audit", "filmstrip", "onion"] {
+        let res = server
+            .execute_tool("look", json!({ "sheet_id": "sprawl-sheet", "mode": mode }))
+            .await
+            .unwrap();
+        let text = match &res.content[0] {
+            ContentBlock::Text(t) => t.text.as_str(),
+            _ => panic!("expected text"),
+        };
+        assert!(
+            text.contains("PALETTE_SPRAWL"),
+            "look(mode={mode}) missing PALETTE_SPRAWL tell: {text}"
+        );
+    }
+
+    // 3. Verify Session replay catches ID_JUMP when an ID is dropped and re-placed far away across beats.
+    let mut jump_session = Session::new("jump");
+    jump_session.feed("scene \"Jump\"\nput a \"Start\"\nbeat\nput b \"B\" right-of a\nput c \"C\" right-of b\nput d \"D\" right-of c\nput e \"E\" right-of d\ndrop a\nput a \"End\" below e\nbeat\n");
+    jump_session.finish();
+    let jdiag = analyze_session_visuals(&jump_session, None);
+    assert!(
+        jdiag.tells.iter().any(|t| t.code == VisualTellCode::IdJump),
+        "expected ID_JUMP via session log replay, got {:?}",
+        jdiag.tells
+    );
+}

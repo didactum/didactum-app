@@ -19,7 +19,8 @@ use stage::{
 use tokio::sync::{broadcast, Notify};
 
 use crate::eyes::{
-    analyze_visuals, redact_findings, render_filmstrip_png_b64, try_render_filmstrip_png_b64,
+    analyze_session_visuals, format_visual_tells, onion_beat_summary, redact_findings,
+    render_filmstrip_png_b64, try_render_filmstrip_png_b64, try_render_onion_png_b64,
 };
 use crate::ipc::ControlSockClient;
 use crate::pedagogy::Tier2Context;
@@ -716,7 +717,8 @@ impl SheetHostBackend for InMemoryBackend {
 
             let slice = scene_at_beat(session.scene(), args.beat);
             let mut findings = redact_findings(session.scene(), &session.findings());
-            let diag = analyze_visuals(&slice);
+            let diag = analyze_session_visuals(session, args.beat);
+            let tells_text = format_visual_tells(&diag.tells);
 
             let (ok, text, film_png) = match args.mode {
                 LookMode::Summary => {
@@ -739,6 +741,11 @@ impl SheetHostBackend for InMemoryBackend {
                             .collect();
                         text.push_str(&format!("overlaps: {}\n", pairs.join(", ")));
                     }
+                    if tells_text.is_empty() {
+                        text.push_str("tells: none\n");
+                    } else {
+                        text.push_str(&tells_text);
+                    }
                     (true, text, None)
                 }
                 LookMode::Filmstrip => {
@@ -748,6 +755,9 @@ impl SheetHostBackend for InMemoryBackend {
                         text.push_str(&occ);
                     }
                     text.push_str(&format!("contrast: {}\n", diag.contrast_hint));
+                    if !tells_text.is_empty() {
+                        text.push_str(&tells_text);
+                    }
                     match try_render_filmstrip_png_b64(session, args.beat) {
                         Ok(png) => (true, text, Some(png)),
                         Err(err) => {
@@ -761,6 +771,36 @@ impl SheetHostBackend for InMemoryBackend {
                             (false, text, None)
                         }
                     }
+                }
+                LookMode::Onion => {
+                    let mut text = onion_beat_summary(session, args.beat);
+                    text.push_str(&stage::eyes::text_map(&slice));
+                    let occ = stage::eyes::occupancy_map(&LayoutState::from_scene(&slice));
+                    if !occ.is_empty() {
+                        text.push_str(&occ);
+                    }
+                    text.push_str(&format!("contrast: {}\n", diag.contrast_hint));
+                    if !tells_text.is_empty() {
+                        text.push_str(&tells_text);
+                    }
+                    match try_render_onion_png_b64(session, args.beat) {
+                        Ok(png) => (true, text, Some(png)),
+                        Err(err) => {
+                            let msg = format!("Failed to render onion PNG: {err}");
+                            text.push_str(&format!("error: {msg}\n"));
+                            findings.push(Finding {
+                                severity: Severity::Error,
+                                line: 0,
+                                message: msg,
+                            });
+                            (false, text, None)
+                        }
+                    }
+                }
+                LookMode::Diff => {
+                    let mut text = stage::eyes::diff_report(session.prev_scene(), session.scene());
+                    text.push_str(&changed_beats_summary(session.prev_scene(), session.scene()));
+                    (true, text, None)
                 }
             };
 
@@ -1656,6 +1696,75 @@ fn redact_delta_log(log: &[StageDelta], scene: &[(String, Op)]) -> Vec<StageDelt
                 .collect(),
         })
         .collect()
+}
+
+fn bucket_ops_by_beat<'a>(
+    scene: &'a [(String, Op)],
+    revealed: &std::collections::BTreeSet<&str>,
+) -> BTreeMap<u32, Vec<&'a Op>> {
+    let mut buckets: BTreeMap<u32, Vec<&'a Op>> = BTreeMap::new();
+    let mut beat = 0u32;
+    for (_, op) in scene {
+        if let Op::Mark {
+            target,
+            hidden: true,
+            ..
+        } = op
+        {
+            if !revealed.contains(target.as_str()) {
+                continue;
+            }
+        }
+        match op {
+            Op::Beat { n } | Op::Gate { n, .. } => {
+                beat = *n;
+                buckets.entry(beat).or_default().push(op);
+            }
+            _ => {
+                buckets.entry(beat).or_default().push(op);
+            }
+        }
+    }
+    buckets
+}
+
+fn changed_beats_summary(prev: &[(String, Op)], curr: &[(String, Op)]) -> String {
+    let revealed: std::collections::BTreeSet<&str> = curr
+        .iter()
+        .filter_map(|(_, op)| match op {
+            Op::Mark {
+                target,
+                mark,
+                hidden: false,
+                ..
+            } if mark == "reveal" => Some(target.as_str()),
+            _ => None,
+        })
+        .collect();
+
+    let prev_b = bucket_ops_by_beat(prev, &revealed);
+    let curr_b = bucket_ops_by_beat(curr, &revealed);
+    let mut keys: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    keys.extend(prev_b.keys().copied());
+    keys.extend(curr_b.keys().copied());
+
+    let changed: Vec<String> = keys
+        .into_iter()
+        .filter(|k| prev_b.get(k) != curr_b.get(k))
+        .map(|k| {
+            if k == 0 {
+                "0(intro)".to_string()
+            } else {
+                k.to_string()
+            }
+        })
+        .collect();
+
+    if changed.is_empty() {
+        "changedBeats: none\n".to_string()
+    } else {
+        format!("changedBeats: {}\n", changed.join(", "))
+    }
 }
 
 /// Returns true when any finding has `Severity::Error`.

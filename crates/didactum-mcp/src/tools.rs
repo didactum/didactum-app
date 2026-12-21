@@ -49,6 +49,7 @@ Choose `form` (or omit `form` to write multi-sensory `@form` blends in one sheet
 - something interactive to try by hand: drag, type, bet, predict -> html (or board handles)\n\
 For these core forms and multi-sensory blends you already know, call `express` straight away; NEVER call `find` first.\n\
 - anything heard (audio/rhythm), felt (haptics/vibration), played (arcade game), rendered on GPU (live shader), \
+animated in composable motion (`kinetic`), stacked as 2.5D cross-sections (`stack`), \
 simulated in a domain runtime (Kubernetes cluster), or drawn in a field's notation (molecules, circuits, staff) -> \
 call `find` first; do NOT imitate it in `svg`, `mermaid`, or `html`.\n\n\
 Specify `id`, `edit`, `form`, and `source` (`edit` defaults to \"create\"; omit `form` for multi-sensory blends). \
@@ -56,6 +57,7 @@ When `source` contains a `beat wait:` / `lie` / `play` gate and `wait_for_learne
 
 const FIND_DESC: &str = "\
 Find a specialized stage `@form` or craft playbook ONLY when the core forms (board, mermaid, svg, math, plot, html) do not fit: \
+composable 60 fps motion/phyllotaxis/reactive audio-visuals (`@kinetic`), 2.5D rotatable/explodable cross-sections & volumes of revolution (`@stack`), \
 audio/rhythm playback, haptics/vibration, playable arcade games, live GPU shaders, domain cluster simulators (e.g. Kubernetes), \
 field notations (molecules, circuits, musical staff), or teaching craft playbooks (slideshow, coach, kit, material). \
 Describe what the learner needs to perceive or do; returns the best form/playbook guide and working example in 1 round trip. \
@@ -63,8 +65,9 @@ NEVER call `find` for flowcharts, drawings, proofs, formulas, plots, drag/bet wi
 
 const LOOK_DESC: &str = "\
 Inspect what is currently on the learner's Living Sheet: active objects, rendered PNG filmstrip (default-on with labels, shapes, \
-overlap markers, and contrast hints), layout audit findings, and learner interactions. Pre-reveal `lie why:` rationales are strictly \
-redacted across ALL modes. Call before revising a sheet whose current state you do not have, or when the learner refers to something on stage. \
+real `@kinetic`/`@stack` vector previews, overlap markers, contrast hints, and visual-tells linter), onion-skin cross-beat composite \
+(`mode=\"onion\"`), revision delta report (`mode=\"diff\"`), layout audit findings, and learner interactions. Pre-reveal `lie why:` rationales \
+are strictly redacted across ALL modes. Call before revising a sheet whose current state you do not have, or to self-critique visual quality. \
 NEVER call `look` to query learner memory, due reviews, or saved library notes.";
 
 const READ_DESC: &str = "\
@@ -164,8 +167,8 @@ fn t5_tool_specs() -> Vec<Value> {
                     },
                     "mode": {
                         "type": "string",
-                        "enum": ["summary", "audit", "filmstrip"],
-                        "description": "Inspection mode: 'filmstrip' (default — text map + rendered resvg PNG contact sheet), 'summary' (text + occupancy grid), or 'audit' (findings + overlap/contrast checks)."
+                        "enum": ["summary", "audit", "filmstrip", "onion", "diff"],
+                        "description": "Inspection mode: 'filmstrip' (default — text map + visual tells + rendered resvg PNG contact sheet), 'onion' (target beat composited over ghosted prev/next beats), 'diff' (revision delta: added/removed/modified IDs, changedBounds, percentChanged), 'summary' (text + occupancy grid), or 'audit' (findings + overlap/contrast/visual tells)."
                     },
                     "beat": {
                         "type": "integer",

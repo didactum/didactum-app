@@ -1,7 +1,7 @@
 ---
 id: sound
 name: Stage Sound, Voice & Word Anchors
-summary: Board earcons (sound rise|fall), @audio.strudel note cycles, @haptics.motif cues, and word-anchored @anchor timing
+summary: Board earcons (sound rise|fall), @audio.strudel note cycles, @kinetic reactive audio-visuals, @haptics.motif cues, and word-anchored @anchor timing
 triggers:
   - strudel
   - rhythm pattern
@@ -43,6 +43,21 @@ note "c4 e4 ~ g4" cycle:1600 voice:triangle @z
 @haptics.motif
 feel:heavy 0
 feel:snap 300
+@end
+</stage>
+
+REACTIVE AUDIO-VISUALS (`@kinetic`)
+Pair `bpm` and `react ... on:beat|audio:low|mid|high` with Strudel cycles so motion drift-locks to the clock (effect sounds like `sound:pop|bell|kick` bypass the analyzer so visuals never trigger themselves):
+<stage>
+scene "Beat-locked pulse"
+@audio.strudel
+note "c4 ~ g4 ~" cycle:1000 voice:sine
+@end
+@kinetic
+bpm 120
+shape orb circle r:28 grad:#38bdf8->#a78bfa glow:10
+motion orb pulse beats:2 to:1.22 ease:sine
+react orb on:beat do:pulse amount:1.15 sound:pop
 @end
 </stage>
 
