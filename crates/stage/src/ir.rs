@@ -108,6 +108,8 @@ pub enum KitTag {
     DidactumPlot,
     DidactumLab,
     DidactumDeck,
+    DidactumKinetic,
+    DidactumStack,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

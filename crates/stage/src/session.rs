@@ -52,6 +52,10 @@ pub struct Session {
     feed_from: usize,
     /// `(frame, op)` after every delta is applied: what is on the stage now.
     scene: Vec<(String, Op)>,
+    /// Bounded snapshot of the scene before the latest revision (at most 1 previous rev).
+    prev_scene: Vec<(String, Op)>,
+    /// True once `prev_scene` has been captured for the active `feed`/`reset_for_replace` revision.
+    prev_locked: bool,
     /// Pinned incremental node layout (never jumps while streaming).
     layout: LayoutState,
 }
@@ -82,6 +86,8 @@ impl Session {
             log: Vec::new(),
             feed_from: 0,
             scene: Vec::new(),
+            prev_scene: Vec::new(),
+            prev_locked: false,
             layout: LayoutState::new(),
         }
     }
@@ -113,6 +119,27 @@ impl Session {
         &self.scene
     }
 
+    /// Snapshot of the scene immediately before the latest revision (bounded to 1 previous rev).
+    pub fn prev_scene(&self) -> &[(String, Op)] {
+        &self.prev_scene
+    }
+
+    /// Prefix of the current scene up through `beat` (inclusive), or the full scene when `None`.
+    pub fn beat_slice(&self, beat: Option<u32>) -> Vec<(String, Op)> {
+        let Some(target) = beat else {
+            return self.scene.clone();
+        };
+        let mut out = Vec::new();
+        for item in &self.scene {
+            out.push(item.clone());
+            match &item.1 {
+                Op::Beat { n } | Op::Gate { n, .. } if *n >= target => break,
+                _ => {}
+            }
+        }
+        out
+    }
+
     /// Pinned node coordinates accumulated incrementally as ops arrived.
     pub fn layout(&self) -> &LayoutState {
         &self.layout
@@ -120,6 +147,8 @@ impl Session {
 
     /// Reset all frames in preparation for replacing the stage content while keeping `seq` monotonic.
     pub fn reset_for_replace(&mut self) -> Vec<StageDelta> {
+        self.prev_scene = self.scene.clone();
+        self.prev_locked = true;
         self.feed_from = self.log.len();
         self.tail.clear();
         self.source.clear();
@@ -160,6 +189,13 @@ impl Session {
 
     /// Feed text as it arrives, cut anywhere. Only whole lines run; the rest waits.
     pub fn feed(&mut self, chunk: &str) -> Vec<StageDelta> {
+        if chunk.is_empty() {
+            return Vec::new();
+        }
+        if !self.prev_locked {
+            self.prev_scene = self.scene.clone();
+            self.prev_locked = true;
+        }
         self.tail.push_str(chunk);
         self.feed_from = self.log.len();
         while let Some(end) = self.tail.find('\n') {
@@ -174,8 +210,12 @@ impl Session {
         self.feed_from = self.log.len();
         let last = std::mem::take(&mut self.tail);
         if !last.trim().is_empty() {
+            if !self.prev_locked {
+                self.prev_scene = self.scene.clone();
+            }
             self.line(&last);
         }
+        self.prev_locked = false;
         self.close_block();
         self.log[self.feed_from..].to_vec()
     }

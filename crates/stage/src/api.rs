@@ -35,6 +35,8 @@ pub enum LookMode {
     Summary,
     Audit,
     Filmstrip,
+    Onion,
+    Diff,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -329,7 +331,7 @@ impl Stages {
                         film_png: None,
                     };
                 };
-                let slice = scene_at_beat(session.scene(), beat);
+                let slice = session.beat_slice(beat);
                 let findings = session.findings();
                 let (text, film) = match mode {
                     LookMode::Summary => {
@@ -352,6 +354,37 @@ impl Stages {
                         }
                         (text, host.film(session, beat))
                     }
+                    LookMode::Onion => {
+                        let max_beat = session
+                            .scene()
+                            .iter()
+                            .filter_map(|(_, op)| match op {
+                                Op::Beat { n } | Op::Gate { n, .. } => Some(*n),
+                                _ => None,
+                            })
+                            .max()
+                            .unwrap_or(0);
+                        let header = match beat {
+                            Some(b) => {
+                                let prev = b.checked_sub(1).filter(|p| *p >= 1);
+                                let next = (max_beat > b).then_some(b + 1);
+                                let prev_s = prev.map_or_else(|| "none".into(), |p| p.to_string());
+                                let next_s = next.map_or_else(|| "none".into(), |n| n.to_string());
+                                format!("onion: beat {b} (prev: {prev_s}, next: {next_s})\n")
+                            }
+                            None => format!("onion: latest (beats: {max_beat})\n"),
+                        };
+                        let mut text = format!("{header}{}", crate::eyes::text_map(&slice));
+                        let occ = crate::eyes::occupancy_map(&crate::layout::LayoutState::from_scene(&slice));
+                        if !occ.is_empty() {
+                            text.push_str(&occ);
+                        }
+                        (text, host.film(session, beat))
+                    }
+                    LookMode::Diff => (
+                        crate::eyes::diff_report(session.prev_scene(), session.scene()),
+                        None,
+                    ),
                 };
                 StageResponse {
                     ok: true,
@@ -398,21 +431,6 @@ fn wrap_with_form(form: &str, source: &str) -> String {
         out.push('@');
         out.push_str(header_id);
         out.push('\n');
-    }
-    out
-}
-
-fn scene_at_beat(scene: &[(String, Op)], beat: Option<u32>) -> Vec<(String, Op)> {
-    let Some(target) = beat else {
-        return scene.to_vec();
-    };
-    let mut out = Vec::new();
-    for item in scene {
-        out.push(item.clone());
-        match &item.1 {
-            Op::Beat { n } | Op::Gate { n, .. } if *n >= target => break,
-            _ => {}
-        }
     }
     out
 }
